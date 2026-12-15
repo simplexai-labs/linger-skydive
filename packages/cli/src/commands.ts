@@ -436,6 +436,7 @@ export async function runServe(
   const engine = new SkydiveEngine({
     socketPath: opts.socketPath,
     authToken: opts.authToken,
+    awaitCommandResults: true,
     logger,
     settings: {
       mode: opts.mode,
@@ -448,7 +449,8 @@ export async function runServe(
         (opts.provider === "fake" ||
           opts.provider === "openai" ||
           opts.provider === "anthropic" ||
-          opts.provider === "gemini"),
+          opts.provider === "gemini" ||
+          opts.provider === "codex-cli"),
     },
     modelConfigResolver: (settings) => ({
       provider: settings.provider,

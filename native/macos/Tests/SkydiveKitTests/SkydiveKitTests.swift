@@ -202,9 +202,16 @@ final class SkydiveKitTests: XCTestCase {
             element: ElementRef(tableId: "ax-1", index: 1)
         )
 
+        let globalShortcutCmd = ComputerCommand(
+            line: "press cmd+space",
+            verb: "press",
+            args: [.string("cmd+space")]
+        )
+
         XCTAssertEqual(ModePolicy.validate(mode: .guide, command: clickCmd), "guide_mode_acting_denied")
         XCTAssertNil(ModePolicy.validate(mode: .guide, command: circleCmd))
-        XCTAssertEqual(ModePolicy.validate(mode: .background, command: clickCmd), "background_mode_requires_ax_target")
+        XCTAssertNil(ModePolicy.validate(mode: .background, command: clickCmd))
+        XCTAssertEqual(ModePolicy.validate(mode: .background, command: globalShortcutCmd), "background_mode_global_shortcut_denied")
         XCTAssertNil(ModePolicy.validate(mode: .background, command: axPressCmd))
 
         // Dry-run executes click visually with ok=true and zero OS events
@@ -239,15 +246,15 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertFalse(guideResult.ok)
         XCTAssertEqual(guideResult.error, "guide_mode_acting_denied")
 
-        let bgResult = executor.execute(payload: ComputerCommandsPayload(
+        let bgShortcutResult = executor.execute(payload: ComputerCommandsPayload(
             cmdId: "cmd-bg-1",
             mode: .background,
             frameSeq: 1,
             frameGen: 1,
-            cmds: [clickCmd]
+            cmds: [globalShortcutCmd]
         ))
-        XCTAssertFalse(bgResult.ok)
-        XCTAssertEqual(bgResult.error, "background_mode_requires_ax_target")
+        XCTAssertFalse(bgShortcutResult.ok)
+        XCTAssertEqual(bgShortcutResult.error, "background_mode_global_shortcut_denied")
 
         _ = fence.bumpGeneration()
         let staleResult = executor.execute(payload: ComputerCommandsPayload(
@@ -315,6 +322,29 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertNotNil(resolvedPx)
         XCTAssertEqual(resolvedPx!.x, 1440 + 960, accuracy: 0.5)
         XCTAssertEqual(resolvedPx!.y, 540, accuracy: 0.5)
+
+        // Drag end_target resolves independently from raw norm1000 args
+        let dragCmd = ComputerCommand(
+            line: "drag 100 100 800 600",
+            verb: "drag",
+            args: [.int(100), .int(100), .int(800), .int(600)],
+            target: CommandTargetPoint(x: 1632, y: 108, display: 2, space: "points"),
+            endTarget: CommandTargetPoint(x: 2976, y: 648, display: 2, space: "points")
+        )
+        let resolvedEnd = executor.resolveEndPoint(cmd: dragCmd, snapshot: snapshot)
+        XCTAssertEqual(resolvedEnd, CGPoint(x: 2976, y: 648))
+
+        // Open resolves Finder in CoreServices and /tmp folder cleanly
+        let finderTarget = executor.resolveOpenTarget("Finder")
+        XCTAssertFalse(finderTarget.isProtected)
+        XCTAssertNotNil(finderTarget.kind)
+        let tmpFolderTarget = executor.resolveOpenTarget("/tmp")
+        XCTAssertFalse(tmpFolderTarget.isProtected)
+        if case .folder = tmpFolderTarget.kind {
+            // Expected folder target
+        } else {
+            XCTFail("Expected /tmp to resolve as .folder, got \(String(describing: tmpFolderTarget.kind))")
+        }
     }
 
     func testCommandExecutorCancelsInFlightBatchOnKillswitch() {

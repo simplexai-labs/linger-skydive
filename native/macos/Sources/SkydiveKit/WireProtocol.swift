@@ -331,19 +331,35 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
     public let args: [JSONValue]
     public let element: ElementRef?
     public let target: CommandTargetPoint?
+    public let endTarget: CommandTargetPoint?
+    public let clickCount: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case line
+        case verb
+        case args
+        case element
+        case target
+        case endTarget = "end_target"
+        case clickCount = "click_count"
+    }
 
     public init(
         line: String,
         verb: String,
         args: [JSONValue] = [],
         element: ElementRef? = nil,
-        target: CommandTargetPoint? = nil
+        target: CommandTargetPoint? = nil,
+        endTarget: CommandTargetPoint? = nil,
+        clickCount: Int? = nil
     ) {
         self.line = line
         self.verb = verb
         self.args = args
         self.element = element
         self.target = target
+        self.endTarget = endTarget
+        self.clickCount = clickCount
     }
 }
 
@@ -352,6 +368,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
     public let mode: SkydiveMode
     public let frameSeq: UInt64
     public let frameGen: UInt64
+    public let targetBundleId: String?
     public let cmds: [ComputerCommand]
 
     enum CodingKeys: String, CodingKey {
@@ -359,7 +376,24 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         case mode
         case frameSeq = "frame_seq"
         case frameGen = "frame_gen"
+        case targetBundleId = "target_bundle_id"
         case cmds
+    }
+
+    public init(
+        cmdId: String,
+        mode: SkydiveMode,
+        frameSeq: UInt64,
+        frameGen: UInt64,
+        targetBundleId: String? = nil,
+        cmds: [ComputerCommand]
+    ) {
+        self.cmdId = cmdId
+        self.mode = mode
+        self.frameSeq = frameSeq
+        self.frameGen = frameGen
+        self.targetBundleId = targetBundleId
+        self.cmds = cmds
     }
 }
 
@@ -423,14 +457,24 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
     public let role: String
     public let name: String
     public let value: String?
+    public let enabled: Bool?
     public let bounds: [Double]
     public let actions: [String]
 
-    public init(n: Int, role: String, name: String, value: String? = nil, bounds: [Double], actions: [String]) {
+    public init(
+        n: Int,
+        role: String,
+        name: String,
+        value: String? = nil,
+        enabled: Bool? = nil,
+        bounds: [Double],
+        actions: [String]
+    ) {
         self.n = n
         self.role = role
         self.name = name
         self.value = value
+        self.enabled = enabled
         self.bounds = bounds
         self.actions = actions
     }

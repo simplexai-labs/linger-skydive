@@ -28,6 +28,21 @@ export interface DisplayFenceCheck {
   readonly reason?: "stale_display_frame";
 }
 
+export type ResolvedCoordinateSpace = "pixels" | "norm1000";
+
+export function resolveEffectiveCoordinateSpace(
+  space: SkydiveCoordinateSpace,
+  provider?: string,
+): ResolvedCoordinateSpace {
+  if (space === "pixels" || space === "norm1000") {
+    return space;
+  }
+  if (provider === "gemini" || provider === "fake") {
+    return "norm1000";
+  }
+  return "pixels";
+}
+
 export class MultiDisplayComposition {
   #frameGen = 0;
   #frameSeq = 0;
@@ -123,8 +138,10 @@ export class MultiDisplayComposition {
     y: number,
     space: SkydiveCoordinateSpace,
   ): GlobalPoint {
+    const effective: ResolvedCoordinateSpace =
+      space === "pixels" ? "pixels" : "norm1000";
     const [rx, ry, rw, rh] = this.#activeRect;
-    if (space === "norm1000") {
+    if (effective === "norm1000") {
       const px = (x / 1000) * this.#pixelWidth;
       const py = (y / 1000) * this.#pixelHeight;
       const gx = rx + (px / this.#pixelWidth) * rw;
@@ -145,6 +162,25 @@ export class MultiDisplayComposition {
     };
   }
 
+  fromGlobalPoint(
+    gx: number,
+    gy: number,
+    space: ResolvedCoordinateSpace,
+  ): readonly [number, number] {
+    const [rx, ry, rw, rh] = this.#activeRect;
+    const safeW = Math.max(1, rw);
+    const safeH = Math.max(1, rh);
+    const nx = Math.max(0, Math.min(1, (gx - rx) / safeW));
+    const ny = Math.max(0, Math.min(1, (gy - ry) / safeH));
+    if (space === "norm1000") {
+      return [Math.round(nx * 1000), Math.round(ny * 1000)];
+    }
+    return [
+      Math.round(nx * this.#pixelWidth),
+      Math.round(ny * this.#pixelHeight),
+    ];
+  }
+
   toGlobalRect(
     x: number,
     y: number,
@@ -152,9 +188,11 @@ export class MultiDisplayComposition {
     h: number,
     space: SkydiveCoordinateSpace,
   ): GlobalRect {
-    const origin = this.toGlobalPoint(x, y, space);
+    const effective: ResolvedCoordinateSpace =
+      space === "pixels" ? "pixels" : "norm1000";
+    const origin = this.toGlobalPoint(x, y, effective);
     const [, , rw, rh] = this.#activeRect;
-    if (space === "norm1000") {
+    if (effective === "norm1000") {
       return {
         x: origin.x,
         y: origin.y,
@@ -213,6 +251,8 @@ export class FrameRing {
   readonly #frames: BufferedFrame[] = [];
   #latestAx: AxElementsData | undefined;
   #strippedSecureIndices = new Set<number>();
+  #frameVersion = 0;
+  #axVersion = 0;
 
   constructor(capacity = 8) {
     if (!Number.isInteger(capacity) || capacity < 1) {
@@ -223,6 +263,14 @@ export class FrameRing {
 
   get size(): number {
     return this.#frames.length;
+  }
+
+  get frameVersion(): number {
+    return this.#frameVersion;
+  }
+
+  get axVersion(): number {
+    return this.#axVersion;
   }
 
   get latestFrame(): BufferedFrame | undefined {
@@ -249,6 +297,7 @@ export class FrameRing {
   }
 
   pushJpeg(seq: number, ts: number, jpeg: Uint8Array, frameGen = 0): void {
+    this.#frameVersion += 1;
     const existing = this.#frames.find((entry) => entry.seq === seq);
     if (existing) {
       const idx = this.#frames.indexOf(existing);
@@ -271,11 +320,31 @@ export class FrameRing {
     for (const idx of postStripped) combined.add(idx);
     this.#strippedSecureIndices = combined;
     this.#latestAx = sanitized;
+    this.#axVersion += 1;
     return sanitized;
   }
 
   findAxElement(index: number): AxElementEntry | undefined {
     return this.#latestAx?.elements.find((el) => el.n === index);
+  }
+
+  findAxElementAtPoint(gx: number, gy: number): AxElementEntry | undefined {
+    const elements = this.#latestAx?.elements;
+    if (!elements || elements.length === 0) return undefined;
+    let best: AxElementEntry | undefined;
+    let bestArea = Number.POSITIVE_INFINITY;
+    for (const el of elements) {
+      const [x, y, w, h] = el.bounds;
+      if (w <= 0 || h <= 0) continue;
+      if (gx >= x && gx <= x + w && gy >= y && gy <= y + h) {
+        const area = w * h;
+        if (area <= bestArea) {
+          best = el;
+          bestArea = area;
+        }
+      }
+    }
+    return best;
   }
 
   isStrippedSecureElement(index: number): boolean {

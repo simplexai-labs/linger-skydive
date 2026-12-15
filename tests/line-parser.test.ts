@@ -91,4 +91,52 @@ describe("LineParser streaming DSL", () => {
     const [badRes] = parser.push("click 1921 500\n");
     expect(badRes?.ok).toBe(false);
   });
+
+  it("handles markdown fences, <think> reasoning blocks, bullets, commas, smart quotes, aliases, and extended guide verbs", () => {
+    const parser = new LineParser({ coordinateSpace: "norm1000" });
+    const noisyOutput = [
+      "<think>",
+      "I should click the search field first.",
+      "</think>",
+      "```dsl",
+      "- click(120, 240)",
+      "1. `double_click 300, 400`",
+      "2) right_click #3",
+      'write #4 \u201Chello world\u201D',
+      "hotkey cmd+shift+g",
+      "hold mouse left",
+      "release mouse",
+      "release all",
+      'box #2 "Search Box"',
+      'step 1 #2 "Type query"',
+      'label 400 500 "Hint"',
+      'answer "Step 1: type in Search"',
+      "sleep 250",
+      'finish "All done"',
+      "```",
+    ].join("\n");
+
+    const outcomes = [...parser.push(noisyOutput), ...parser.flush()];
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    const verbs = outcomes.map((o) => (o.ok ? o.command.verb : ""));
+    expect(verbs).toEqual([
+      "click",
+      "double",
+      "click",
+      "type",
+      "press",
+      "hold",
+      "release",
+      "release",
+      "highlight",
+      "step",
+      "label",
+      "answer",
+      "wait",
+      "done",
+    ]);
+    const typeCmd = outcomes[3];
+    expect(typeCmd?.ok && typeCmd.command.elementIndex).toBe(4);
+    expect(typeCmd?.ok && typeCmd.command.text).toBe("hello world");
+  });
 });

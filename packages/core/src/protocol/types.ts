@@ -64,9 +64,11 @@ export type SkydiveInkShape =
   | "highlight"
   | "arrow"
   | "rect"
-  | "label";
+  | "label"
+  | "step"
+  | "answer";
 
-export type SkydiveCoordinateSpace = "pixels" | "norm1000";
+export type SkydiveCoordinateSpace = "auto" | "pixels" | "norm1000";
 
 export const PROTECTED_MAC_BUNDLE_IDS: readonly string[] = [
   "com.apple.systempreferences",
@@ -177,6 +179,9 @@ export interface SessionCreatedData {
   readonly protected_bundle_ids: readonly string[];
   readonly protocol_version?: number;
   readonly anchor?: SkydiveAnchor;
+  readonly frame_rate?: number;
+  readonly shows_cursor?: boolean;
+  readonly target_bundle_id?: string;
 }
 
 export interface ComputerLabelUpdatedData {
@@ -203,6 +208,8 @@ export interface ComputerCommandItem {
   readonly args: readonly (string | number)[];
   readonly element?: ComputerCommandElementRef;
   readonly target?: ComputerCommandTargetPoint;
+  readonly end_target?: ComputerCommandTargetPoint;
+  readonly click_count?: number;
 }
 
 export interface ComputerCommandsData {
@@ -210,6 +217,7 @@ export interface ComputerCommandsData {
   readonly mode: SkydiveMode;
   readonly frame_seq: number;
   readonly frame_gen: number;
+  readonly target_bundle_id?: string;
   readonly cmds: readonly ComputerCommandItem[];
 }
 
@@ -322,6 +330,7 @@ export interface AxElementEntry {
   readonly role: string;
   readonly name: string;
   readonly value?: string;
+  readonly enabled?: boolean;
   readonly bounds: readonly [number, number, number, number];
   readonly actions: readonly string[];
 }
@@ -340,6 +349,8 @@ export interface ComputerCommandResultsData {
   readonly ok: boolean;
   readonly error?: string;
   readonly applied_at?: number;
+  readonly observed?: Readonly<Record<string, string>>;
+  readonly crop_jpeg_base64?: string;
 }
 
 export interface ComputerInputNackData {

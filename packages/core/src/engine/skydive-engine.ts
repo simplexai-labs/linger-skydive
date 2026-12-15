@@ -65,6 +65,8 @@ export interface SkydiveEngineOptions {
   readonly fastDecider?: FastDecider;
   readonly awaitCommandResults?: boolean;
   readonly turnTimeoutMs?: number;
+  readonly maxTurns?: number;
+  readonly settleTimeoutMs?: number;
 }
 
 export class SkydiveEngine extends EventEmitter {
@@ -145,9 +147,7 @@ export class SkydiveEngine extends EventEmitter {
           reason: verdict.reason,
         });
       },
-      sendCommands: (data) => {
-        this.#server.sendJson("computer.commands", data);
-      },
+      sendCommands: (data) => this.#server.sendJson("computer.commands", data),
       sendConfirmRequest: (confirmId, cmdId, summary, countdownS) => {
         this.#server.sendJson("confirm.request", {
           confirm_id: confirmId,
@@ -177,6 +177,8 @@ export class SkydiveEngine extends EventEmitter {
       logger: this.#logger,
       awaitCommandResults: options.awaitCommandResults ?? false,
       turnTimeoutMs: options.turnTimeoutMs,
+      maxTurns: options.maxTurns,
+      settleTimeoutMs: options.settleTimeoutMs,
     });
 
     this.#wireServerEvents();
@@ -370,6 +372,8 @@ export class SkydiveEngine extends EventEmitter {
     options: {
       readonly requiresVision?: boolean;
       readonly targetBundleId?: string;
+      readonly maxTurns?: number;
+      readonly settleTimeoutMs?: number;
     } = {},
   ): Promise<TurnRunResult> {
     const result = await this.#planner.runTurn({
@@ -379,6 +383,8 @@ export class SkydiveEngine extends EventEmitter {
       requiresVision: options.requiresVision,
       systemPrompt: this.#settings.systemPrompt || undefined,
       targetBundleId: options.targetBundleId,
+      maxTurns: options.maxTurns,
+      settleTimeoutMs: options.settleTimeoutMs,
     });
     if (!result.ok && result.error) {
       this.#lastError = result.error;
@@ -410,6 +416,8 @@ export class SkydiveEngine extends EventEmitter {
         mode: "dry-run",
         coordinateSpace: this.#settings.coordinateSpace,
         requiresVision: false,
+        maxTurns: 1,
+        awaitCommandResults: false,
       });
       return {
         ok: result.ok,
@@ -461,6 +469,8 @@ export class SkydiveEngine extends EventEmitter {
           "permissions",
         ],
         protected_bundle_ids: PROTECTED_MAC_BUNDLE_IDS,
+        frame_rate: this.#settings.displayFrameRate,
+        shows_cursor: this.#settings.compositeVideoCursor,
       });
       this.#server.sendJson("permissions.get", {});
       this.emit("companionAuthenticated", auth);

@@ -1,5 +1,5 @@
 import type { ParsedCommand } from "../parser/line-parser.js";
-import type { SkydiveMode } from "../protocol/types.js";
+import type { AxElementEntry, SkydiveMode } from "../protocol/types.js";
 
 export const DEFAULT_FAST_DECIDER_TIMEOUT_MS = 2_500;
 
@@ -9,6 +9,7 @@ export interface FastDeciderRequest {
   readonly frontmostBundleId?: string;
   readonly frontmostApp?: string;
   readonly activeAxSummary?: string;
+  readonly targetElement?: AxElementEntry;
 }
 
 export interface FastDeciderVerdict {

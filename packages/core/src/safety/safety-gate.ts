@@ -63,7 +63,45 @@ const ALWAYS_CONFIRM_SHORTCUTS = new Set([
   "cmd+shift+delete",
   "cmd+option+delete",
   "shift+forwarddelete",
+  "cmd+return",
+  "cmd+enter",
+  "cmd+shift+d",
 ]);
+
+const ACTIONABLE_CONFIRM_ROLES = new Set([
+  "axbutton",
+  "axlink",
+  "axmenuitem",
+  "axpopupbutton",
+  "axmenubutton",
+  "axradiobutton",
+  "axcheckbox",
+]);
+
+const HIGH_RISK_ELEMENT_PATTERN =
+  /\b(?:send|resend|delete|erase|trash|empty\s+trash|format|pay|purchase|buy\s+now|checkout|transfer|wire|destroy|uninstall|revoke|publish|sign\s+out|log\s+out)\b/i;
+
+function normalizeElementLabel(raw: string): string {
+  return raw
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function isHighRiskActionElement(
+  element: AxElementEntry | undefined,
+): string | undefined {
+  if (!element) return undefined;
+  const role = element.role.trim().toLowerCase();
+  const isActionable =
+    ACTIONABLE_CONFIRM_ROLES.has(role) ||
+    element.actions.some((a) => a.toLowerCase() === "axpress");
+  if (!isActionable) return undefined;
+  const label = normalizeElementLabel(element.name);
+  if (label.length === 0) return undefined;
+  const match = HIGH_RISK_ELEMENT_PATTERN.exec(label);
+  return match?.[0]?.toLowerCase();
+}
 
 export function normalizeShellObfuscation(input: string): string {
   let out = input.replace(/\\\r?\n/g, "");
@@ -108,6 +146,7 @@ export interface SafetyContext {
   readonly secureInput?: boolean;
   readonly targetIsSecureElement?: boolean;
   readonly targetElement?: AxElementEntry;
+  readonly heldModifiers?: readonly string[];
 }
 
 export interface SafetyVerdict {
@@ -144,7 +183,11 @@ export class SafetyGate {
     ctx: SafetyContext,
     signal?: AbortSignal,
   ): Promise<SafetyVerdict> {
-    if (ctx.mode === "guide" && command.category === "acting") {
+    if (
+      ctx.mode === "guide" &&
+      command.category === "acting" &&
+      command.verb !== "inspect"
+    ) {
       return {
         outcome: "block",
         risk: 1,
@@ -216,12 +259,32 @@ export class SafetyGate {
     }
 
     if (command.verb === "press" && command.keys && command.keys.length > 0) {
-      const normalizedCombo = normalizeShortcutCombo(command.keys);
+      const combinedKeys = [
+        ...(ctx.heldModifiers ?? []),
+        ...command.keys,
+      ];
+      const normalizedCombo = normalizeShortcutCombo(combinedKeys);
       if (ALWAYS_CONFIRM_SHORTCUTS.has(normalizedCombo)) {
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
           risk: 0.9,
           reason: `always_confirm_shortcut:${normalizedCombo}`,
+          rule: "rule3_always_confirm",
+        };
+      }
+    }
+
+    if (
+      command.verb === "click" ||
+      command.verb === "double" ||
+      (command.verb === "press" && command.elementIndex !== undefined)
+    ) {
+      const riskWord = isHighRiskActionElement(ctx.targetElement);
+      if (riskWord) {
+        return {
+          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+          risk: 0.85,
+          reason: `high_risk_ui_element:${riskWord}`,
           rule: "rule3_always_confirm",
         };
       }
@@ -246,6 +309,7 @@ export class SafetyGate {
         mode: ctx.mode,
         frontmostBundleId: ctx.frontmostBundleId,
         frontmostApp: ctx.frontmostApp,
+        targetElement: ctx.targetElement,
       },
       signal,
     );

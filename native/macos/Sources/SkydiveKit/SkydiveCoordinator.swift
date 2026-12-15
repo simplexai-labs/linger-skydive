@@ -30,6 +30,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var pendingConfirmFrontmost: String?
     private var pendingConfirmFrameGen: UInt64 = 0
     private var audioSeq: UInt32 = 0
+    private var lastAXFingerprint: String?
     private var workspaceObserver: NSObjectProtocol?
     private var shouldExitOnStop = true
 
@@ -58,7 +59,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             axBuilder: axBuilder,
             modifierTracker: modifierTracker,
             inputTap: inputTap,
-            visuals: overlayController
+            visuals: overlayController,
+            cropProvider: { [captureManager] rect in
+                captureManager.cropLatestFrameJPEG(globalRect: rect)
+            }
         )
         self.micCapture = MicAudioCapture()
         self.speechManager = SpeechManager()
@@ -166,11 +170,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let frameSeq = UInt64(seq)
             let frontBundle = meta["frontmost_bundle_id"]?.stringValue
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                guard let self,
-                      let axSnap = self.axBuilder.captureFrontmostSnapshot(frameSeq: frameSeq, preferredBundleID: frontBundle) else {
-                    return
-                }
-                self.socketClient.sendText(type: "ax.elements", data: axSnap.toJSONObject())
+                guard let self else { return }
+                self.captureAndEmitAX(frameSeq: frameSeq, fallbackBundleID: frontBundle, force: false)
             }
         }
 
@@ -327,6 +328,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 return true
             }
             if shouldApply {
+                let modeNow = stateLock.withLock { currentMode }
+                inputTap.setDrivingTurn(modeNow == .drive && (state == .thinking || state == .working))
                 overlayController.updateState(state, label: label, detail: detail)
             }
 
@@ -432,10 +435,20 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }()
 
         privacyPolicy.updateProtectedBundleIDs(protectedIDs)
+        if let fps = data["frame_rate"]?.intValue {
+            captureManager.setFrameRate(fps)
+        }
+        if let showsCursor = data["shows_cursor"]?.boolValue {
+            captureManager.setShowsCursor(showsCursor)
+        }
+        if let targetBundle = data["target_bundle_id"]?.stringValue, !targetBundle.isEmpty {
+            commandExecutor.setBoundTarget(bundleID: targetBundle)
+        }
         captureManager.forceNextKeyframe()
         stateLock.withLock {
             sessionId = sid
             currentMode = mode
+            lastAXFingerprint = nil
         }
         inputTap.setMode(mode)
         overlayController.updateMode(mode)
@@ -463,7 +476,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             guard let self else { return }
             self.inputTap.setDrivingTurn(payload.mode == .drive)
             let outcome = self.commandExecutor.execute(payload: payload, turnGeneration: enqueueGen)
-            self.inputTap.setDrivingTurn(false)
+            let keepDriving = self.stateLock.withLock {
+                self.currentMode == .drive && (self.currentState == .thinking || self.currentState == .working)
+            }
+            self.inputTap.setDrivingTurn(keepDriving)
 
             if let nack = outcome.nackReason {
                 let released = self.modifierTracker.releaseAllHeld(postEvents: AXIsProcessTrusted())
@@ -484,7 +500,52 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if let err = outcome.error {
                 resultObj["error"] = .string(err)
             }
+            if !outcome.observed.isEmpty {
+                var obsMap: [String: JSONValue] = [:]
+                for (k, v) in outcome.observed {
+                    obsMap[k] = .string(v)
+                }
+                resultObj["observed"] = .object(obsMap)
+            }
+            if let crop = outcome.cropJpegBase64 {
+                resultObj["crop_jpeg_base64"] = .string(crop)
+            }
             self.socketClient.sendText(type: "computer.command.results", data: resultObj)
+
+            if outcome.ok && payload.mode != .dryRun {
+                self.captureManager.forceNextKeyframe()
+                let seqNow = payload.frameSeq
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.06) { [weak self] in
+                    self?.captureAndEmitAX(frameSeq: seqNow, fallbackBundleID: payload.targetBundleId, force: true)
+                }
+            }
+        }
+    }
+
+    private func captureAndEmitAX(frameSeq: UInt64, fallbackBundleID: String?, force: Bool) {
+        let mode = stateLock.withLock { currentMode }
+        let bgTarget = commandExecutor.currentBackgroundTarget()
+        let preferredPID: pid_t? = (mode == .background) ? bgTarget.pid : nil
+        let preferredBundle: String? = (mode == .background)
+            ? (bgTarget.bundleID ?? fallbackBundleID)
+            : fallbackBundleID
+        guard let axSnap = axBuilder.captureFrontmostSnapshot(
+            frameSeq: frameSeq,
+            preferredBundleID: preferredBundle,
+            preferredPID: preferredPID
+        ) else {
+            return
+        }
+        let fp = axSnap.contentFingerprint()
+        let shouldSend = stateLock.withLock { () -> Bool in
+            if !force && lastAXFingerprint == fp {
+                return false
+            }
+            lastAXFingerprint = fp
+            return true
+        }
+        if shouldSend {
+            socketClient.sendText(type: "ax.elements", data: axSnap.toJSONObject())
         }
     }
 

@@ -360,7 +360,10 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       }
       if (msg.type === "computer.commands") {
         // Leave Turn 1's click 111 111 suspended so Turn 2 supersedes it; ack all others
-        if (msg.data.cmds[0]?.line !== "click 111 111 left") {
+        if (
+          client.isConnected &&
+          msg.data.cmds[0]?.line !== "click 111 111 left"
+        ) {
           client.sendJson("computer.command.results", {
             cmd_id: msg.data.cmd_id,
             ok: true,
@@ -474,5 +477,120 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
 
     const doctorReport = runDoctor({});
     expect(doctorReport.ok).toBe(true);
+  });
+
+  it("runs multi-turn observe->act->feedback->inspect->done loop and maps drag end_target accurately", async () => {
+    const seenInputs: Array<{
+      turnNumber?: number;
+      feedback?: readonly string[];
+      hasInspect?: boolean;
+    }> = [];
+    let stepCalls = 0;
+
+    const engine = new SkydiveEngine({
+      awaitCommandResults: true,
+      settleTimeoutMs: 40,
+      settings: {
+        mode: "drive",
+        provider: "fake",
+        coordinateSpace: "norm1000",
+      },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: (input) => {
+          stepCalls += 1;
+          seenInputs.push({
+            turnNumber: input.turnNumber,
+            feedback: input.feedback,
+            hasInspect: input.inspectJpeg !== undefined,
+          });
+          if (stepCalls === 1) {
+            return ["drag 100 200 800 600", "click 500 500 left"];
+          }
+          if (stepCalls === 2) {
+            return ["inspect 200 200 300 300"];
+          }
+          return ['done "Multi-turn complete"'];
+        },
+      }),
+    });
+
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    const dispatchedCmds: HostToCompanionMessage[] = [];
+
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        dispatchedCmds.push(msg);
+        const cmd = msg.data.cmds[0];
+        if (cmd?.verb === "drag") {
+          // Simulate a failure on drag so turn 1 halts remaining batch and feeds error to turn 2
+          client.sendJson("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: false,
+            error: "stale_target",
+          });
+        } else if (cmd?.verb === "inspect") {
+          client.sendJson("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+            crop_jpeg_base64: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString(
+              "base64",
+            ),
+          });
+        } else {
+          client.sendJson("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+          });
+        }
+      }
+    });
+
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+      client.sendJson("media.frame.meta", {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1280,
+        height: 800,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        frontmost_bundle_id: "com.example.editor",
+        cursor: { x: 10, y: 10 },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const result = await engine.runTurn("Perform multi-turn workflow", {
+        requiresVision: false,
+        maxTurns: 5,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(result.doneSummary).toBe("Multi-turn complete");
+      expect(result.telemetry?.turnsUsed).toBe(3);
+      expect(seenInputs[1]?.feedback?.some((f) => f.includes("stale_target"))).toBe(true);
+      expect(seenInputs[2]?.hasInspect).toBe(true);
+
+      // Verify drag end_target was mapped to global points (800/1000 * 1440 = 1152, 600/1000 * 900 = 540)
+      const dragMsg = dispatchedCmds.find(
+        (m) => m.type === "computer.commands" && m.data.cmds[0]?.verb === "drag",
+      );
+      expect(dragMsg?.type).toBe("computer.commands");
+      if (dragMsg?.type === "computer.commands") {
+        expect(dragMsg.data.cmds[0]?.target?.x).toBe(144);
+        expect(dragMsg.data.cmds[0]?.target?.y).toBe(180);
+        expect(dragMsg.data.cmds[0]?.end_target?.x).toBe(1152);
+        expect(dragMsg.data.cmds[0]?.end_target?.y).toBe(540);
+      }
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
   });
 });

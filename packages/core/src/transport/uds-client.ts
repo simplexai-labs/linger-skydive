@@ -59,6 +59,12 @@ export class SkydiveControlClient extends EventEmitter {
     this.#protocolVersion = options.protocolVersion ?? SKYDIVE_PROTOCOL_VERSION;
   }
 
+  get isConnected(): boolean {
+    return Boolean(
+      this.#socket && !this.#socket.destroyed && this.#upgraded && !this.#closing,
+    );
+  }
+
   async connect(autoAuth = true): Promise<void> {
     if (this.#socket && !this.#socket.destroyed) return;
     this.#decoder = new WebSocketFrameDecoder({ requireMasked: false });

@@ -17,9 +17,16 @@ export type ActingVerb =
   | "focus"
   | "inspect";
 
-export type GuideVerb = "point" | "circle" | "arrow" | "highlight" | "clear";
+export type GuideVerb =
+  | "point"
+  | "circle"
+  | "arrow"
+  | "highlight"
+  | "step"
+  | "label"
+  | "clear";
 
-export type MetaVerb = "say" | "note" | "done";
+export type MetaVerb = "say" | "note" | "answer" | "done";
 
 export type SkydiveVerb = ActingVerb | GuideVerb | MetaVerb;
 
@@ -35,6 +42,8 @@ export interface ParsedCommand {
   readonly text?: string;
   readonly keys?: readonly string[];
   readonly waitMs?: number;
+  readonly clickCount?: number;
+  readonly stepNumber?: number;
 }
 
 export interface LineParseSuccess {
@@ -62,13 +71,43 @@ interface Token {
   readonly quoted: boolean;
 }
 
+function isIgnorableLine(trimmed: string): boolean {
+  if (trimmed.length === 0) return true;
+  if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) return true;
+  if (trimmed.startsWith("//") || trimmed.startsWith("<!--")) return true;
+  // Markdown headings or comment lines (`# Heading` or `# comment`), not `#N`.
+  if (/^#(?:\s|#)/.test(trimmed)) return true;
+  return false;
+}
+
+function preprocessLine(rawLine: string): string {
+  let line = rawLine.trim();
+  // Strip leading list markers like "- ", "* ", "1. ", "2) ".
+  line = line.replace(/^(?:[-*•]\s+|\d+[.)]\s+)/, "").trim();
+  // Strip wrapping inline code backticks when the entire line is wrapped.
+  if (line.length >= 2 && line.startsWith("`") && line.endsWith("`")) {
+    line = line.slice(1, -1).trim();
+  }
+  // Normalize smart double quotes to straight ASCII double quotes.
+  line = line.replace(/[\u201C\u201D]/g, '"');
+  // Convert call-style syntax `verb(arg1, arg2)` into `verb arg1 arg2`.
+  const callMatch = /^([a-zA-Z_][a-zA-Z0-9_-]*)\((.*)\)$/.exec(line);
+  if (callMatch?.[1] !== undefined && callMatch[2] !== undefined) {
+    line = `${callMatch[1]} ${callMatch[2].trim()}`.trim();
+  }
+  return line;
+}
+
 function tokenizeLine(rawLine: string): Token[] {
   const tokens: Token[] = [];
   let i = 0;
   const len = rawLine.length;
 
   while (i < len) {
-    while (i < len && (rawLine[i] === " " || rawLine[i] === "\t")) {
+    while (
+      i < len &&
+      (rawLine[i] === " " || rawLine[i] === "\t" || rawLine[i] === ",")
+    ) {
       i += 1;
     }
     if (i >= len) break;
@@ -89,6 +128,7 @@ function tokenizeLine(rawLine: string): Token[] {
           else if (next === "n") out += "\n";
           else if (next === "r") out += "\r";
           else if (next === "t") out += "\t";
+          else if (next === "'") out += "'";
           else {
             throw new Error(`Unsupported escape sequence \\${next}`);
           }
@@ -106,7 +146,12 @@ function tokenizeLine(rawLine: string): Token[] {
       if (!closed) {
         throw new Error("Unterminated quoted string");
       }
-      if (i < len && rawLine[i] !== " " && rawLine[i] !== "\t") {
+      if (
+        i < len &&
+        rawLine[i] !== " " &&
+        rawLine[i] !== "\t" &&
+        rawLine[i] !== ","
+      ) {
         throw new Error("Unexpected trailing character after closing quote");
       }
       tokens.push({ value: out, quoted: true });
@@ -114,7 +159,12 @@ function tokenizeLine(rawLine: string): Token[] {
     }
 
     const start = i;
-    while (i < len && rawLine[i] !== " " && rawLine[i] !== "\t") {
+    while (
+      i < len &&
+      rawLine[i] !== " " &&
+      rawLine[i] !== "\t" &&
+      rawLine[i] !== ","
+    ) {
       if (rawLine[i] === '"') {
         throw new Error("Unexpected quote inside unquoted token");
       }
@@ -152,11 +202,33 @@ function parseElementRef(token: Token | undefined): number {
   return idx;
 }
 
+function isElementRefToken(token: Token | undefined): boolean {
+  return Boolean(token && !token.quoted && token.value.startsWith("#"));
+}
+
 function parseQuotedString(token: Token | undefined, label: string): string {
   if (!token || !token.quoted) {
     throw new Error(`Expected double-quoted string for ${label}`);
   }
   return token.value;
+}
+
+function parseMouseButton(token: Token | undefined): "left" | "right" | "middle" {
+  if (!token || token.quoted) {
+    throw new Error("Expected mouse button (left|right|middle)");
+  }
+  const lower = token.value.toLowerCase();
+  if (lower !== "left" && lower !== "right" && lower !== "middle") {
+    throw new Error(`Invalid mouse button: ${token.value}`);
+  }
+  return lower;
+}
+
+function parseClickCount(token: Token): number | undefined {
+  if (token.quoted) return undefined;
+  const match = /^x([1-3])$/i.exec(token.value);
+  if (!match?.[1]) return undefined;
+  return Number(match[1]);
 }
 
 function parseKeyCombo(token: Token | undefined): readonly string[] {
@@ -180,8 +252,32 @@ function parseSingleKey(token: Token | undefined): string {
   return token.value.toLowerCase();
 }
 
+const VERB_ALIASES: Readonly<Record<string, string>> = {
+  double_click: "double",
+  doubleclick: "double",
+  dblclick: "double",
+  right_click: "right_click",
+  rightclick: "right_click",
+  rclick: "right_click",
+  hotkey: "press",
+  key: "press",
+  shortcut: "press",
+  keypress: "press",
+  write: "type",
+  input: "type",
+  type_text: "type",
+  sleep: "wait",
+  pause: "wait",
+  finish: "done",
+  complete: "done",
+  launch: "open",
+  switch: "open",
+  box: "highlight",
+};
+
 export class LineParser {
   #buffer = "";
+  #inThinkBlock = false;
   readonly #coordinateSpace: SkydiveCoordinateSpace;
   readonly #maxWidth: number;
   readonly #maxHeight: number;
@@ -203,10 +299,7 @@ export class LineParser {
     while (newlineIdx !== -1) {
       const raw = this.#buffer.slice(0, newlineIdx).replace(/\r$/, "");
       this.#buffer = this.#buffer.slice(newlineIdx + 1);
-      const trimmed = raw.trim();
-      if (trimmed.length > 0) {
-        results.push(this.parseLine(trimmed));
-      }
+      this.#consumeRawLine(raw, results);
       newlineIdx = this.#buffer.indexOf("\n");
     }
 
@@ -214,18 +307,50 @@ export class LineParser {
   }
 
   flush(): LineParseOutcome[] {
-    const trimmed = this.#buffer.replace(/\r$/, "").trim();
+    const raw = this.#buffer.replace(/\r$/, "");
     this.#buffer = "";
-    if (trimmed.length === 0) return [];
-    return [this.parseLine(trimmed)];
+    const results: LineParseOutcome[] = [];
+    this.#consumeRawLine(raw, results);
+    return results;
   }
 
   reset(): void {
     this.#buffer = "";
+    this.#inThinkBlock = false;
+  }
+
+  #consumeRawLine(raw: string, results: LineParseOutcome[]): void {
+    let remaining = raw;
+    while (remaining.length > 0) {
+      if (this.#inThinkBlock) {
+        const closeIdx = remaining.toLowerCase().indexOf("</think>");
+        if (closeIdx === -1) {
+          return;
+        }
+        remaining = remaining.slice(closeIdx + "</think>".length);
+        this.#inThinkBlock = false;
+        continue;
+      }
+      const openIdx = remaining.toLowerCase().indexOf("<think>");
+      if (openIdx === -1) {
+        break;
+      }
+      const before = remaining.slice(0, openIdx).trim();
+      if (!isIgnorableLine(before)) {
+        results.push(this.parseLine(before));
+      }
+      remaining = remaining.slice(openIdx + "<think>".length);
+      this.#inThinkBlock = true;
+    }
+
+    const trimmed = remaining.trim();
+    if (!isIgnorableLine(trimmed)) {
+      results.push(this.parseLine(trimmed));
+    }
   }
 
   parseLine(rawLine: string): LineParseOutcome {
-    const line = rawLine.trim();
+    const line = preprocessLine(rawLine);
     let tokens: Token[];
     try {
       tokens = tokenizeLine(line);
@@ -248,7 +373,8 @@ export class LineParser {
       };
     }
 
-    const verb = head.value;
+    const rawVerb = head.value.toLowerCase();
+    const verb = VERB_ALIASES[rawVerb] ?? rawVerb;
     try {
       const command = this.#parseCommand(line, verb, tokens.slice(1));
       return { ok: true, command };
@@ -315,35 +441,98 @@ export class LineParser {
         };
       }
 
+      case "right_click": {
+        if (args.length === 1 && isElementRefToken(args[0])) {
+          const elementIndex = parseElementRef(args[0]);
+          return {
+            line,
+            verb: "click",
+            category: "acting",
+            args: [`#${elementIndex}`, "right"],
+            elementIndex,
+            clickCount: 1,
+          };
+        }
+        this.#assertArity(args, 2, "right_click");
+        const x = this.#assertX(parseFiniteNumber(args[0], "x"));
+        const y = this.#assertY(parseFiniteNumber(args[1], "y"));
+        return {
+          line,
+          verb: "click",
+          category: "acting",
+          args: [x, y, "right"],
+          targetPoint: [x, y],
+          clickCount: 1,
+        };
+      }
+
       case "click": {
-        if (args.length < 2 || args.length > 3) {
-          throw new Error(`click expects 2 or 3 arguments, got ${args.length}`);
+        if (isElementRefToken(args[0])) {
+          if (args.length < 1 || args.length > 3) {
+            throw new Error(
+              `click #N expects 1 to 3 arguments, got ${args.length}`,
+            );
+          }
+          const elementIndex = parseElementRef(args[0]);
+          let button: "left" | "right" | "middle" = "left";
+          let clickCount = 1;
+          for (const extra of args.slice(1)) {
+            const count = parseClickCount(extra);
+            if (count !== undefined) {
+              clickCount = count;
+            } else {
+              button = parseMouseButton(extra);
+            }
+          }
+          return {
+            line,
+            verb: clickCount === 2 && button === "left" ? "double" : "click",
+            category: "acting",
+            args: [`#${elementIndex}`, button],
+            elementIndex,
+            clickCount,
+          };
+        }
+
+        if (args.length < 2 || args.length > 4) {
+          throw new Error(
+            `click expects 2 to 4 arguments, got ${args.length}`,
+          );
         }
         const x = this.#assertX(parseFiniteNumber(args[0], "x"));
         const y = this.#assertY(parseFiniteNumber(args[1], "y"));
-        const buttonToken = args[2];
-        let button = "left";
-        if (buttonToken) {
-          if (
-            buttonToken.quoted ||
-            (buttonToken.value !== "left" &&
-              buttonToken.value !== "right" &&
-              buttonToken.value !== "middle")
-          ) {
-            throw new Error(`Invalid mouse button: ${buttonToken.value}`);
+        let button: "left" | "right" | "middle" = "left";
+        let clickCount = 1;
+        for (const extra of args.slice(2)) {
+          const count = parseClickCount(extra);
+          if (count !== undefined) {
+            clickCount = count;
+          } else {
+            button = parseMouseButton(extra);
           }
-          button = buttonToken.value;
         }
         return {
           line,
-          verb,
+          verb: clickCount === 2 && button === "left" ? "double" : "click",
           category: "acting",
           args: [x, y, button],
           targetPoint: [x, y],
+          clickCount,
         };
       }
 
       case "double": {
+        if (args.length === 1 && isElementRefToken(args[0])) {
+          const elementIndex = parseElementRef(args[0]);
+          return {
+            line,
+            verb,
+            category: "acting",
+            args: [`#${elementIndex}`],
+            elementIndex,
+            clickCount: 2,
+          };
+        }
         this.#assertArity(args, 2, verb);
         const x = this.#assertX(parseFiniteNumber(args[0], "x"));
         const y = this.#assertY(parseFiniteNumber(args[1], "y"));
@@ -353,6 +542,7 @@ export class LineParser {
           category: "acting",
           args: [x, y],
           targetPoint: [x, y],
+          clickCount: 2,
         };
       }
 
@@ -425,7 +615,7 @@ export class LineParser {
       case "press": {
         this.#assertArity(args, 1, verb);
         const arg = args[0];
-        if (arg && !arg.quoted && arg.value.startsWith("#")) {
+        if (isElementRefToken(arg)) {
           const elementIndex = parseElementRef(arg);
           return {
             line,
@@ -446,6 +636,21 @@ export class LineParser {
       }
 
       case "hold": {
+        if (
+          args.length >= 1 &&
+          args.length <= 2 &&
+          !args[0]?.quoted &&
+          args[0]?.value.toLowerCase() === "mouse"
+        ) {
+          const button = args[1] ? parseMouseButton(args[1]) : "left";
+          return {
+            line,
+            verb,
+            category: "acting",
+            args: ["mouse", button],
+            keys: [`mouse:${button}`],
+          };
+        }
         this.#assertArity(args, 1, verb);
         const key = parseSingleKey(args[0]);
         return {
@@ -458,6 +663,21 @@ export class LineParser {
       }
 
       case "release": {
+        if (
+          args.length >= 1 &&
+          args.length <= 2 &&
+          !args[0]?.quoted &&
+          args[0]?.value.toLowerCase() === "mouse"
+        ) {
+          const button = args[1] ? parseMouseButton(args[1]) : "left";
+          return {
+            line,
+            verb,
+            category: "acting",
+            args: ["mouse", button],
+            keys: [`mouse:${button}`],
+          };
+        }
         this.#assertArity(args, 1, verb);
         const key = parseSingleKey(args[0]);
         return {
@@ -560,7 +780,28 @@ export class LineParser {
         };
       }
 
+      case "answer": {
+        this.#assertArity(args, 1, verb);
+        const text = parseQuotedString(args[0], "answer text");
+        return {
+          line,
+          verb,
+          category: "meta",
+          args: [text],
+          text,
+        };
+      }
+
       case "done": {
+        if (args.length === 0) {
+          return {
+            line,
+            verb,
+            category: "meta",
+            args: ["Done"],
+            text: "Done",
+          };
+        }
         this.#assertArity(args, 1, verb);
         const summary = parseQuotedString(args[0], "done summary");
         return {
@@ -573,7 +814,17 @@ export class LineParser {
       }
 
       case "point": {
-        if (args.length === 2) {
+        if (args.length === 1 && isElementRefToken(args[0])) {
+          const elementIndex = parseElementRef(args[0]);
+          return {
+            line,
+            verb,
+            category: "guide",
+            args: [`#${elementIndex}`],
+            elementIndex,
+          };
+        }
+        if (args.length === 2 && isElementRefToken(args[0])) {
           const elementIndex = parseElementRef(args[0]);
           const label = parseQuotedString(args[1], "label");
           return {
@@ -583,6 +834,17 @@ export class LineParser {
             args: [`#${elementIndex}`, label],
             elementIndex,
             text: label,
+          };
+        }
+        if (args.length === 2) {
+          const x = this.#assertX(parseFiniteNumber(args[0], "x"));
+          const y = this.#assertY(parseFiniteNumber(args[1], "y"));
+          return {
+            line,
+            verb,
+            category: "guide",
+            args: [x, y],
+            targetPoint: [x, y],
           };
         }
         if (args.length === 3) {
@@ -598,11 +860,32 @@ export class LineParser {
             text: label,
           };
         }
-        throw new Error(`point expects 2 or 3 arguments, got ${args.length}`);
+        throw new Error(`point expects 1 to 3 arguments, got ${args.length}`);
       }
 
       case "circle": {
-        this.#assertArity(args, 3, verb);
+        if (isElementRefToken(args[0])) {
+          if (args.length < 1 || args.length > 2) {
+            throw new Error(
+              `circle #N expects 1 or 2 arguments, got ${args.length}`,
+            );
+          }
+          const elementIndex = parseElementRef(args[0]);
+          const label = args[1] ? parseQuotedString(args[1], "label") : undefined;
+          return {
+            line,
+            verb,
+            category: "guide",
+            args: label ? [`#${elementIndex}`, label] : [`#${elementIndex}`],
+            elementIndex,
+            text: label,
+          };
+        }
+        if (args.length < 3 || args.length > 4) {
+          throw new Error(
+            `circle expects 3 or 4 arguments, got ${args.length}`,
+          );
+        }
         const x = this.#assertX(parseFiniteNumber(args[0], "x"));
         const y = this.#assertY(parseFiniteNumber(args[1], "y"));
         const r = this.#assertDim(
@@ -610,34 +893,61 @@ export class LineParser {
           Math.max(this.#maxWidth, this.#maxHeight),
           "r",
         );
+        const label = args[3] ? parseQuotedString(args[3], "label") : undefined;
         return {
           line,
           verb,
           category: "guide",
-          args: [x, y, r],
+          args: label ? [x, y, r, label] : [x, y, r],
           targetPoint: [x, y],
           rect: [x - r, y - r, r * 2, r * 2],
+          text: label,
         };
       }
 
       case "arrow": {
-        this.#assertArity(args, 4, verb);
+        if (args.length < 4 || args.length > 5) {
+          throw new Error(`arrow expects 4 or 5 arguments, got ${args.length}`);
+        }
         const x1 = this.#assertX(parseFiniteNumber(args[0], "x1"));
         const y1 = this.#assertY(parseFiniteNumber(args[1], "y1"));
         const x2 = this.#assertX(parseFiniteNumber(args[2], "x2"));
         const y2 = this.#assertY(parseFiniteNumber(args[3], "y2"));
+        const label = args[4] ? parseQuotedString(args[4], "label") : undefined;
         return {
           line,
           verb,
           category: "guide",
-          args: [x1, y1, x2, y2],
+          args: label ? [x1, y1, x2, y2, label] : [x1, y1, x2, y2],
           targetPoint: [x1, y1],
           endPoint: [x2, y2],
+          text: label,
         };
       }
 
       case "highlight": {
-        this.#assertArity(args, 4, verb);
+        if (isElementRefToken(args[0])) {
+          if (args.length < 1 || args.length > 2) {
+            throw new Error(
+              `highlight #N expects 1 or 2 arguments, got ${args.length}`,
+            );
+          }
+          const elementIndex = parseElementRef(args[0]);
+          const label = args[1] ? parseQuotedString(args[1], "label") : undefined;
+          return {
+            line,
+            verb,
+            category: "guide",
+            args: label ? [`#${elementIndex}`, label] : [`#${elementIndex}`],
+            elementIndex,
+            text: label,
+          };
+        }
+        if (args.length < 4 || args.length > 5) {
+          throw new Error(
+            `highlight expects 4 or 5 arguments, got ${args.length}`,
+          );
+        }
         const x = this.#assertX(parseFiniteNumber(args[0], "x"));
         const y = this.#assertY(parseFiniteNumber(args[1], "y"));
         const w = this.#assertDim(
@@ -650,12 +960,83 @@ export class LineParser {
           this.#maxHeight,
           "h",
         );
+        const label = args[4] ? parseQuotedString(args[4], "label") : undefined;
         return {
           line,
           verb,
           category: "guide",
-          args: [x, y, w, h],
+          args: label ? [x, y, w, h, label] : [x, y, w, h],
           rect: [x, y, w, h],
+          text: label,
+        };
+      }
+
+      case "step": {
+        if (args.length < 2 || args.length > 4) {
+          throw new Error(`step expects 2 to 4 arguments, got ${args.length}`);
+        }
+        const k = parseFiniteNumber(args[0], "step number");
+        if (!Number.isInteger(k) || k < 1 || k > 99) {
+          throw new Error(`step number out of range [1, 99]: ${k}`);
+        }
+        if (isElementRefToken(args[1])) {
+          const elementIndex = parseElementRef(args[1]);
+          const label = args[2]
+            ? parseQuotedString(args[2], "label")
+            : undefined;
+          return {
+            line,
+            verb,
+            category: "guide",
+            args: label
+              ? [k, `#${elementIndex}`, label]
+              : [k, `#${elementIndex}`],
+            elementIndex,
+            stepNumber: k,
+            text: label,
+          };
+        }
+        if (args.length < 3) {
+          throw new Error(`step expects K X Y ["label"]`);
+        }
+        const x = this.#assertX(parseFiniteNumber(args[1], "x"));
+        const y = this.#assertY(parseFiniteNumber(args[2], "y"));
+        const label = args[3] ? parseQuotedString(args[3], "label") : undefined;
+        return {
+          line,
+          verb,
+          category: "guide",
+          args: label ? [k, x, y, label] : [k, x, y],
+          targetPoint: [x, y],
+          stepNumber: k,
+          text: label,
+        };
+      }
+
+      case "label": {
+        if (args.length === 2 && isElementRefToken(args[0])) {
+          const elementIndex = parseElementRef(args[0]);
+          const text = parseQuotedString(args[1], "label text");
+          return {
+            line,
+            verb,
+            category: "guide",
+            args: [`#${elementIndex}`, text],
+            elementIndex,
+            text,
+          };
+        }
+        this.#assertArity(args, 3, verb);
+        const x = this.#assertX(parseFiniteNumber(args[0], "x"));
+        const y = this.#assertY(parseFiniteNumber(args[1], "y"));
+        const text = parseQuotedString(args[2], "label text");
+        return {
+          line,
+          verb,
+          category: "guide",
+          args: [x, y, text],
+          targetPoint: [x, y],
+          text,
         };
       }
 

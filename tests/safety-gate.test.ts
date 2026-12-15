@@ -340,4 +340,56 @@ describe("SafetyGate & TurnExecutionQueue", () => {
     expect(await Promise.all([c2, c3])).toEqual([false, false]);
     expect(executed).toEqual([]);
   });
+
+  it("enforces send combos, held-modifier composition, and high-risk UI element confirm floor", async () => {
+    const gate = new SafetyGate();
+
+    for (const combo of ["press cmd+return", "press cmd+shift+d"]) {
+      const verdict = await gate.assess(parseSingle(combo), { mode: "drive" });
+      expect(verdict.outcome).toBe("confirm");
+      expect(verdict.rule).toBe("rule3_always_confirm");
+    }
+
+    // Held `cmd` + `press delete` composes into `cmd+delete` -> confirm
+    const composed = await gate.assess(parseSingle("press delete"), {
+      mode: "drive",
+      heldModifiers: ["cmd"],
+    });
+    expect(composed.outcome).toBe("confirm");
+    expect(composed.reason).toContain("cmd+delete");
+
+    // Clicking a "Send" button triggers confirm in drive and would_confirm in dry-run
+    const sendButton = {
+      n: 5,
+      role: "AXButton",
+      name: "Send",
+      bounds: [300, 300, 80, 32] as const,
+      actions: ["AXPress"],
+    };
+    const driveSend = await gate.assess(parseSingle("press #5"), {
+      mode: "drive",
+      targetElement: sendButton,
+    });
+    expect(driveSend.outcome).toBe("confirm");
+    expect(driveSend.reason).toContain("high_risk_ui_element:send");
+
+    const drySend = await gate.assess(parseSingle("click 340 316"), {
+      mode: "dry-run",
+      targetElement: sendButton,
+    });
+    expect(drySend.outcome).toBe("would_confirm");
+
+    // Harmless buttons like "Search" or "Export Summary" remain allowed
+    const harmless = await gate.assess(parseSingle("press #6"), {
+      mode: "drive",
+      targetElement: {
+        n: 6,
+        role: "AXButton",
+        name: "Export Summary",
+        bounds: [100, 100, 120, 32],
+        actions: ["AXPress"],
+      },
+    });
+    expect(harmless.outcome).toBe("allow");
+  });
 });

@@ -239,7 +239,17 @@ public final class InkLayerView: NSView {
             let end = endPoint ?? CGPoint(x: viewRect.maxX, y: viewRect.minY)
             shapeLayer.fillColor = NSColor.clear.cgColor
             shapeLayer.path = makeArrowPath(from: start, to: end)
-        default: // circle / point
+        case "step":
+            let badgeRect = CGRect(x: viewRect.midX - 14, y: viewRect.midY - 14, width: 28, height: 28)
+            shapeLayer.fillColor = strokeColor.withAlphaComponent(0.92).cgColor
+            shapeLayer.path = CGPath(ellipseIn: badgeRect, transform: nil)
+        case "answer":
+            let cardW = min(420, max(200, bounds.width * 0.35))
+            let cardH: CGFloat = 96
+            let cardRect = CGRect(x: (bounds.width - cardW) / 2, y: bounds.height - cardH - 72, width: cardW, height: cardH)
+            shapeLayer.fillColor = NSColor.windowBackgroundColor.withAlphaComponent(0.92).cgColor
+            shapeLayer.path = CGPath(roundedRect: cardRect, cornerWidth: 12, cornerHeight: 12, transform: nil)
+        default: // circle / label / point
             shapeLayer.fillColor = strokeColor.withAlphaComponent(0.10).cgColor
             shapeLayer.path = CGPath(ellipseIn: viewRect, transform: nil)
         }
@@ -566,6 +576,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             }
 
             panel.orderFrontRegardless()
+            if payload.shape.lowercased() == "label" || payload.shape.lowercased() == "step" {
+                self.cursorView?.move(to: CGPoint(x: viewRect.midX, y: viewRect.midY), duration: 0.22)
+            }
             self.inkView?.addAnnotation(payload: payload, viewRect: viewRect, endPoint: endPt, clipRect: clipViewRect)
         }
     }

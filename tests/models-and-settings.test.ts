@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   AnthropicModelAdapter,
@@ -11,6 +12,8 @@ import {
   buildFencedPlannerPrompt,
   buildSkydiveSettingsSections,
   createSkydiveSettingsState,
+  resolveEffectiveCoordinateSpace,
+  type ModelTurnUsage,
 } from "../packages/core/src/index.js";
 import { parseServeOptions } from "../packages/cli/src/commands.js";
 
@@ -201,5 +204,102 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(() =>
       parseServeOptions(["--mode", "yolo"], {}),
     ).toThrow(/Unsupported mode/);
+  });
+
+  it("includes AX values and projected coordinates in prompt, resolves auto space, attaches codex-cli images cleanly, and captures usage", async () => {
+    expect(resolveEffectiveCoordinateSpace("auto", "gemini")).toBe("norm1000");
+    expect(resolveEffectiveCoordinateSpace("auto", "openai")).toBe("pixels");
+    expect(resolveEffectiveCoordinateSpace("auto", "anthropic")).toBe("pixels");
+    expect(resolveEffectiveCoordinateSpace("auto", "fake")).toBe("norm1000");
+
+    const prompt = buildFencedPlannerPrompt({
+      turnId: "t-ax",
+      userText: "Read calculator value",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      frameMeta: {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1280,
+        height: 800,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        cursor: { x: 720, y: 450 },
+      },
+      axElements: {
+        table_id: "tbl-1",
+        frame_seq: 1,
+        target_bundle_id: "com.apple.calculator",
+        target_pid: 99,
+        truncated: false,
+        elements: [
+          {
+            n: 1,
+            role: "AXStaticText",
+            name: "Display",
+            value: "9735",
+            bounds: [620, 400, 200, 100],
+            actions: [],
+          },
+        ],
+      },
+    });
+    expect(prompt.user).toContain('="9735"');
+    expect(prompt.user).toContain("@500,500");
+    expect(prompt.user).toContain("Cursor at: 500 500");
+
+    // CodexCliModelAdapter writes temp JPEG for -i and cleans it up in finally
+    let capturedImagePaths: readonly string[] | undefined;
+    const codexVision = new CodexCliModelAdapter({
+      supportsVision: true,
+      runner: async function* (_prompt, opts) {
+        capturedImagePaths = opts.imagePaths;
+        expect(opts.imagePaths?.length).toBe(1);
+        expect(existsSync(opts.imagePaths![0]!)).toBe(true);
+        yield 'done "seen"\n';
+      },
+    });
+    let codexOut = "";
+    for await (const c of codexVision.planStream({
+      turnId: "t-codex",
+      userText: "see screen",
+      mode: "dry-run",
+      coordinateSpace: "pixels",
+      frameJpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+    })) {
+      codexOut += c;
+    }
+    expect(codexOut).toBe('done "seen"\n');
+    expect(capturedImagePaths?.[0]).toBeDefined();
+    expect(existsSync(capturedImagePaths![0]!)).toBe(false);
+
+    // OpenAI usage telemetry
+    let usage: ModelTurnUsage | undefined;
+    const openai = new OpenAIModelAdapter({
+      model: "gpt-4.1",
+      apiKey: "test-key",
+      fetchFn: async () =>
+        sseResponse([
+          'data: {"choices":[{"delta":{"content":"done \\"ok\\"\\n"}}]}\n\n',
+          'data: {"choices":[],"usage":{"prompt_tokens":120,"completion_tokens":8}}\n\n',
+          "data: [DONE]\n\n",
+        ]),
+    });
+    for await (const _chunk of openai.planStream({
+      turnId: "t-usage",
+      userText: "hi",
+      mode: "dry-run",
+      coordinateSpace: "pixels",
+      requiresVision: false,
+      onUsage: (u) => {
+        usage = u;
+      },
+    })) {
+      // consume stream
+    }
+    expect(usage?.inputTokens).toBe(120);
+    expect(usage?.outputTokens).toBe(8);
   });
 });

@@ -27,10 +27,10 @@ public final class FrameChangeDetector: @unchecked Sendable {
     private var lastSentAt: TimeInterval = 0
 
     public init(
-        gridWidth: Int = 32,
-        gridHeight: Int = 18,
+        gridWidth: Int = 256,
+        gridHeight: Int = 160,
         deltaThreshold: Double = 2.5,
-        maxKeepaliveInterval: TimeInterval = 3.0
+        maxKeepaliveInterval: TimeInterval = 4.0
     ) {
         self.gridWidth = max(4, gridWidth)
         self.gridHeight = max(4, gridHeight)
@@ -103,7 +103,7 @@ public final class FrameChangeDetector: @unchecked Sendable {
         return FrameDiffResult(changed: changed, meanDelta: mean, diffBox: box)
     }
 
-    public static func sampleBGRA(_ pixelBuffer: CVPixelBuffer, gridWidth: Int = 32, gridHeight: Int = 18) -> [UInt8]? {
+    public static func sampleBGRA(_ pixelBuffer: CVPixelBuffer, gridWidth: Int = 256, gridHeight: Int = 160) -> [UInt8]? {
         CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
         defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
 
@@ -178,7 +178,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     private var stream: SCStream?
     private var activeDisplayID: CGDirectDisplayID = 0
-    private var targetFPS: Int32 = 2
+    private var targetFPS: Int32 = 4
+    private var showsCursor: Bool = true
     private var jpegQuality: Double = 0.72
     private var isRunning = false
     private var frameSeq: UInt32 = 0
@@ -186,6 +187,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var lastSuppressedBundleID: String?
     private var cachedDisplays: [DisplayDescriptor] = []
     private var displayCheckCounter: Int = 0
+    private var latestCGImage: CGImage?
+    private var latestSnapshot: DisplayFrameSnapshot?
 
     public var onFrameReady: FrameHandler?
     public var onPrivacySuppressed: PrivacySuppressionHandler?
@@ -216,6 +219,54 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 await self?.reconfigureStream(currentStream, displayID: currentDisplay, fps: clamped)
             }
         }
+    }
+
+    public func setShowsCursor(_ show: Bool) {
+        stateLock.lock()
+        let changed = showsCursor != show
+        showsCursor = show
+        let currentStream = stream
+        let currentDisplay = activeDisplayID
+        let fps = targetFPS
+        stateLock.unlock()
+
+        if changed, let currentStream, currentDisplay != 0 {
+            Task { [weak self] in
+                await self?.reconfigureStream(currentStream, displayID: currentDisplay, fps: fps)
+            }
+        }
+    }
+
+    public func cropLatestFrameJPEG(globalRect: CGRect, quality: Double = 0.82) -> Data? {
+        let (img, snap) = stateLock.withLock { (latestCGImage, latestSnapshot) }
+        guard let img, let snap, snap.displayRect.width > 0, snap.displayRect.height > 0 else {
+            return nil
+        }
+        let imgW = CGFloat(img.width)
+        let imgH = CGFloat(img.height)
+        let scaleX = imgW / snap.displayRect.width
+        let scaleY = imgH / snap.displayRect.height
+
+        let rx = max(0, min(imgW - 1, (globalRect.origin.x - snap.displayRect.origin.x) * scaleX))
+        let ry = max(0, min(imgH - 1, (globalRect.origin.y - snap.displayRect.origin.y) * scaleY))
+        let rw = max(16, min(imgW - rx, globalRect.width * scaleX))
+        let rh = max(16, min(imgH - ry, globalRect.height * scaleY))
+        let cropRect = CGRect(x: rx, y: ry, width: rw, height: rh).integral
+        guard cropRect.width >= 4, cropRect.height >= 4, let cropped = img.cropping(to: cropRect) else {
+            return nil
+        }
+        let mutableData = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        let options: [CFString: Any] = [
+            kCGImageDestinationLossyCompressionQuality: quality,
+        ]
+        CGImageDestinationAddImage(dest, cropped, options as CFDictionary)
+        guard CGImageDestinationFinalize(dest) else {
+            return nil
+        }
+        return mutableData as Data
     }
 
     public func start() {
@@ -335,14 +386,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private func makeConfiguration(for display: SCDisplay, fps: Int32) -> SCStreamConfiguration {
         let cfg = SCStreamConfiguration()
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
-        cfg.showsCursor = false
+        cfg.showsCursor = stateLock.withLock { showsCursor }
         cfg.queueDepth = 3
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: max(1, fps))
 
         let scale = displayBackingScale(displayID: display.displayID)
         let rawW = Double(display.width) * scale
         let rawH = Double(display.height) * scale
-        let maxLongEdge = 1536.0
+        let maxLongEdge = 1280.0
         let longEdge = max(rawW, rawH)
         let ratio = longEdge > maxLongEdge ? (maxLongEdge / longEdge) : 1.0
         let outW = max(320, (Int((rawW * ratio).rounded()) / 2) * 2)
@@ -430,7 +481,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
         }
 
-        guard let lumaGrid = FrameChangeDetector.sampleBGRA(pixelBuffer) else { return }
+        guard let lumaGrid = FrameChangeDetector.sampleBGRA(
+            pixelBuffer,
+            gridWidth: diffDetector.gridWidth,
+            gridHeight: diffDetector.gridHeight
+        ) else { return }
         let diff = diffDetector.evaluate(lumaGrid: lumaGrid)
         guard diff.changed else { return }
 
@@ -438,10 +493,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let height = CVPixelBufferGetHeight(pixelBuffer)
         guard width > 0, height > 0 else { return }
 
-        guard let jpegData = encodeJPEG(pixelBuffer: pixelBuffer, quality: jpegQuality),
-              jpegData.count <= SkydiveProtocolConstants.maxScreenFrameBytes else {
+        guard let encoded = encodeJPEGAndImage(pixelBuffer: pixelBuffer, quality: jpegQuality),
+              encoded.data.count <= SkydiveProtocolConstants.maxScreenFrameBytes else {
             return
         }
+        let jpegData = encoded.data
 
         let currentDisplayID = stateLock.withLock { activeDisplayID }
         let displays = stateLock.withLock { cachedDisplays }
@@ -459,6 +515,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             frameHeight: height,
             scale: scale
         )
+        stateLock.withLock {
+            latestCGImage = encoded.image
+            latestSnapshot = fenceSnap
+        }
 
         let seq = stateLock.withLock { () -> UInt32 in
             frameSeq &+= 1
@@ -534,7 +594,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         return nil
     }
 
-    private func encodeJPEG(pixelBuffer: CVPixelBuffer, quality: Double) -> Data? {
+    private func encodeJPEGAndImage(pixelBuffer: CVPixelBuffer, quality: Double) -> (data: Data, image: CGImage)? {
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent, format: .RGBA8, colorSpace: colorSpace) else {
@@ -551,7 +611,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         guard CGImageDestinationFinalize(dest) else {
             return nil
         }
-        return mutableData as Data
+        return (mutableData as Data, cgImage)
     }
 }
 

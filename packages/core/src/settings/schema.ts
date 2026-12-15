@@ -41,7 +41,7 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
   showInputStatusHUD: true,
   clickQuietPeriodMs: 120,
   keyboardQuietPeriodMs: 80,
-  coordinateSpace: "norm1000",
+  coordinateSpace: "auto",
   systemPrompt: "",
 };
 
@@ -123,6 +123,7 @@ export function buildSkydiveSettingsSections(
           value: state.coordinateSpace,
           enabled: true,
           choices: [
+            { value: "auto", label: "Auto (Provider Optimal)" },
             { value: "norm1000", label: "Normalized 0-1000" },
             { value: "pixels", label: "Frame Pixels" },
           ],
@@ -326,7 +327,7 @@ export function applySkydiveSettingUpdate(
       return { ok: true, nextState: { ...state, mode: value } };
     }
     case "coordinateSpace": {
-      if (value !== "norm1000" && value !== "pixels") {
+      if (value !== "auto" && value !== "norm1000" && value !== "pixels") {
         return {
           ok: false,
           nextState: state,
@@ -410,6 +411,7 @@ export function applySkydiveSettingUpdate(
         value === "openai" ||
         value === "anthropic" ||
         value === "gemini" ||
+        value === "codex-cli" ||
         value === "fake";
       return {
         ok: true,

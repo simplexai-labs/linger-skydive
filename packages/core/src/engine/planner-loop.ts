@@ -2,10 +2,13 @@ import {
   DisplayFrameFence,
   FrameRing,
   MultiDisplayComposition,
+  resolveEffectiveCoordinateSpace,
+  type ResolvedCoordinateSpace,
 } from "../display/composition.js";
 import {
   assertVisionSupport,
   type ModelAdapter,
+  type ModelTurnUsage,
   type PlannerTurnInput,
 } from "../models/adapters.js";
 import { LineParser, type ParsedCommand } from "../parser/line-parser.js";
@@ -37,7 +40,7 @@ export interface PlannerDispatchSink {
   ): void;
   sendSafetyStarted(cmdId: string): void;
   sendSafetyFinished(cmdId: string, verdict: SafetyVerdict): void;
-  sendCommands(data: ComputerCommandsData): void;
+  sendCommands(data: ComputerCommandsData): boolean | void;
   sendConfirmRequest(
     confirmId: string,
     cmdId: string,
@@ -55,6 +58,17 @@ export interface ExecutedCommandRecord {
   readonly verdict: SafetyVerdict;
   readonly executed: boolean;
   readonly globalCommand?: ComputerCommandItem;
+  readonly commandResult?: ComputerCommandResultsData;
+}
+
+export interface TurnTelemetry {
+  readonly turnsUsed: number;
+  readonly ttftMs?: number;
+  readonly ttfaMs?: number;
+  readonly totalMs: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly parseErrorCount: number;
 }
 
 export interface TurnRunResult {
@@ -63,6 +77,8 @@ export interface TurnRunResult {
   readonly cancelledReason?: string;
   readonly error?: string;
   readonly errorCode?: string;
+  readonly doneSummary?: string;
+  readonly telemetry?: TurnTelemetry;
   readonly records: readonly ExecutedCommandRecord[];
   readonly parseErrors: readonly {
     readonly line: string;
@@ -82,6 +98,8 @@ export interface PlannerLoopOptions {
   readonly turnTimeoutMs?: number;
   readonly awaitCommandResults?: boolean;
   readonly commandResultTimeoutMs?: number;
+  readonly maxTurns?: number;
+  readonly settleTimeoutMs?: number;
 }
 
 interface PendingConfirm {
@@ -164,6 +182,22 @@ class PausableTimeout {
   }
 }
 
+function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 export class PlannerLoop {
   #model: ModelAdapter;
   readonly #safetyGate: SafetyGate;
@@ -175,6 +209,8 @@ export class PlannerLoop {
   readonly #turnTimeoutMs: number;
   readonly #awaitCommandResults: boolean;
   readonly #commandResultTimeoutMs: number;
+  readonly #defaultMaxTurns: number | undefined;
+  readonly #settleTimeoutMs: number;
   readonly #queue = new TurnExecutionQueue();
 
   #turnCounter = 0;
@@ -195,6 +231,8 @@ export class PlannerLoop {
     this.#turnTimeoutMs = options.turnTimeoutMs ?? 60_000;
     this.#awaitCommandResults = options.awaitCommandResults ?? false;
     this.#commandResultTimeoutMs = options.commandResultTimeoutMs ?? 10_000;
+    this.#defaultMaxTurns = options.maxTurns;
+    this.#settleTimeoutMs = options.settleTimeoutMs ?? 1_000;
   }
 
   get isRunning(): boolean {
@@ -295,29 +333,32 @@ export class PlannerLoop {
     readonly requiresVision?: boolean;
     readonly systemPrompt?: string;
     readonly targetBundleId?: string;
+    readonly maxTurns?: number;
+    readonly settleTimeoutMs?: number;
+    readonly awaitCommandResults?: boolean;
   }): Promise<TurnRunResult> {
     if (this.#activeTurn) {
       this.cancelActiveTurn("superseded_by_new_turn");
     }
 
+    const startedAtMs = Date.now();
     this.#turnCounter += 1;
     const turnId = `turn-${this.#turnCounter}`;
     const turnFrameGen = this.#composition.frameGen;
     const turnBundleId =
       params.targetBundleId ?? this.#composition.frontmostBundleId;
 
-    const latestFrame = this.#frameRing.latestFrame;
-    const input: PlannerTurnInput = {
-      turnId,
-      userText: params.userText,
-      mode: params.mode,
-      coordinateSpace: params.coordinateSpace,
-      requiresVision: params.requiresVision,
-      frameJpeg: latestFrame?.jpeg,
-      frameMeta: latestFrame?.meta,
-      axElements: this.#frameRing.latestAx,
-      systemPrompt: params.systemPrompt,
-    };
+    const effectiveSpace = resolveEffectiveCoordinateSpace(
+      params.coordinateSpace,
+      this.#model.provider,
+    );
+    const maxTurns = Math.max(
+      1,
+      params.maxTurns ??
+        this.#defaultMaxTurns ??
+        (this.#model.provider === "fake" ? 1 : 8),
+    );
+    const settleTimeoutMs = params.settleTimeoutMs ?? this.#settleTimeoutMs;
 
     const records: ExecutedCommandRecord[] = [];
     const parseErrors: Array<{
@@ -326,8 +367,21 @@ export class PlannerLoop {
       readonly error: string;
     }> = [];
 
+    const initialFrame = this.#frameRing.latestFrame;
+    const probeInput: PlannerTurnInput = {
+      turnId,
+      userText: params.userText,
+      mode: params.mode,
+      coordinateSpace: effectiveSpace,
+      requiresVision: params.requiresVision,
+      frameJpeg: initialFrame?.jpeg,
+      frameMeta: initialFrame?.meta,
+      axElements: this.#frameRing.latestAx,
+      systemPrompt: params.systemPrompt,
+    };
+
     try {
-      assertVisionSupport(this.#model, input);
+      assertVisionSupport(this.#model, probeInput);
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error);
       const code =
@@ -361,61 +415,292 @@ export class PlannerLoop {
     };
     this.#activeTurn = turn;
 
-    this.#sink.sendLabelUpdated("thinking", "Planning");
+    const confirmed: string[] = [];
+    const feedback: string[] = [];
+    const notes: string[] = [];
+    const heldModifiers = new Set<string>();
+    let pendingInspectJpeg: Uint8Array | undefined;
+    let pendingInspectRect:
+      | readonly [number, number, number, number]
+      | undefined;
 
-    const parser = new LineParser({
-      coordinateSpace: params.coordinateSpace,
-      maxWidth:
-        params.coordinateSpace === "norm1000"
-          ? 1000
-          : this.#composition.pixelWidth,
-      maxHeight:
-        params.coordinateSpace === "norm1000"
-          ? 1000
-          : this.#composition.pixelHeight,
+    let turnsUsed = 0;
+    let firstTtftMs: number | undefined;
+    let firstActionAtMs: number | undefined;
+    let totalInputTokens = 0;
+    let totalOutputTokens = 0;
+    let doneSummary: string | undefined;
+    let lastActionSignature = "";
+    let repeatSignatureCount = 0;
+
+    const buildTelemetry = (): TurnTelemetry => ({
+      turnsUsed,
+      ttftMs: firstTtftMs,
+      ttfaMs:
+        firstActionAtMs !== undefined
+          ? Math.max(0, firstActionAtMs - startedAtMs)
+          : undefined,
+      totalMs: Math.max(0, Date.now() - startedAtMs),
+      inputTokens: totalInputTokens,
+      outputTokens: totalOutputTokens,
+      parseErrorCount: parseErrors.length,
     });
 
-    const queuedTasks: Array<Promise<boolean>> = [];
-    const enqueueOutcomes = (
-      outcomes: ReturnType<LineParser["push"]>,
-    ): void => {
-      for (const outcome of outcomes) {
-        if (turn.abort.signal.aborted || turn.cancelledReason) break;
-        if (!outcome.ok) {
-          parseErrors.push({
-            line: outcome.line,
-            code: outcome.code,
-            error: outcome.error,
-          });
-          this.#logger.warn("skydive.parser.rejected_line", {
-            code: outcome.code,
-          });
-          continue;
-        }
-        const task = this.#enqueueParsedCommand(
-          turn,
-          outcome.command,
-          params,
-          records,
-        );
-        queuedTasks.push(task);
-      }
-    };
-
     try {
-      for await (const chunk of this.#model.planStream(
-        input,
-        turnAbort.signal,
-      )) {
+      for (let step = 1; step <= maxTurns; step += 1) {
         if (turnAbort.signal.aborted || turn.cancelledReason) break;
-        enqueueOutcomes(parser.push(chunk));
-      }
-      if (!turnAbort.signal.aborted && !turn.cancelledReason) {
-        enqueueOutcomes(parser.flush());
-      }
-      await Promise.all(queuedTasks);
-      if (!turnAbort.signal.aborted && !turn.cancelledReason) {
-        await this.#queue.waitForIdle();
+
+        turnsUsed = step;
+        this.#sink.sendLabelUpdated(
+          "thinking",
+          maxTurns > 1 ? `Planning (${step}/${maxTurns})` : "Planning",
+        );
+
+        const frameVersionBefore = this.#frameRing.frameVersion;
+        const axVersionBefore = this.#frameRing.axVersion;
+        const latestFrame = this.#frameRing.latestFrame;
+
+        const stepInput: PlannerTurnInput = {
+          turnId: maxTurns > 1 ? `${turnId}-s${step}` : turnId,
+          userText: params.userText,
+          mode: params.mode,
+          coordinateSpace: effectiveSpace,
+          requiresVision: params.requiresVision,
+          frameJpeg: latestFrame?.jpeg,
+          frameMeta: latestFrame?.meta,
+          axElements: this.#frameRing.latestAx,
+          systemPrompt: params.systemPrompt,
+          turnNumber: maxTurns > 1 ? step : undefined,
+          maxTurns: maxTurns > 1 ? maxTurns : undefined,
+          heldModifiers: heldModifiers.size > 0 ? [...heldModifiers] : undefined,
+          confirmedCommands: confirmed.length > 0 ? [...confirmed] : undefined,
+          feedback: feedback.length > 0 ? [...feedback] : undefined,
+          notes: notes.length > 0 ? [...notes] : undefined,
+          inspectJpeg: pendingInspectJpeg,
+          inspectRect: pendingInspectRect,
+          onUsage: (usage: ModelTurnUsage) => {
+            if (firstTtftMs === undefined && usage.ttftMs !== undefined) {
+              firstTtftMs = usage.ttftMs;
+            }
+            if (usage.inputTokens !== undefined) {
+              totalInputTokens += usage.inputTokens;
+            }
+            if (usage.outputTokens !== undefined) {
+              totalOutputTokens += usage.outputTokens;
+            }
+          },
+        };
+        pendingInspectJpeg = undefined;
+        pendingInspectRect = undefined;
+
+        const parser = new LineParser({
+          coordinateSpace: effectiveSpace,
+          maxWidth:
+            effectiveSpace === "norm1000"
+              ? 1000
+              : this.#composition.pixelWidth,
+          maxHeight:
+            effectiveSpace === "norm1000"
+              ? 1000
+              : this.#composition.pixelHeight,
+        });
+
+        let stepSawDone = false;
+        let stepHadInspect = false;
+        let stepHadOpen = false;
+        let stepHadError = false;
+        let stepBatchHalted = false;
+        let stepParseErrors = 0;
+        let stepActingExecuted = 0;
+        let stepGuideExecuted = 0;
+        const stepActionLines: string[] = [];
+
+        const queuedTasks: Array<Promise<boolean>> = [];
+
+        const enqueueOutcomes = (
+          outcomes: ReturnType<LineParser["push"]>,
+        ): void => {
+          for (const outcome of outcomes) {
+            if (
+              turn.abort.signal.aborted ||
+              turn.cancelledReason ||
+              stepSawDone ||
+              stepBatchHalted
+            ) {
+              break;
+            }
+            if (!outcome.ok) {
+              stepParseErrors += 1;
+              parseErrors.push({
+                line: outcome.line,
+                code: outcome.code,
+                error: outcome.error,
+              });
+              feedback.push(
+                `Parse error (${outcome.code}): ${outcome.error} for line "${outcome.line.slice(0, 80)}"`,
+              );
+              this.#logger.warn("skydive.parser.rejected_line", {
+                code: outcome.code,
+              });
+              continue;
+            }
+
+            const cmd = outcome.command;
+            if (cmd.verb === "done") {
+              stepSawDone = true;
+            }
+
+            const task = this.#enqueueParsedCommand(
+              turn,
+              cmd,
+              {
+                mode: params.mode,
+                coordinateSpace: effectiveSpace,
+                targetBundleId: params.targetBundleId,
+                awaitCommandResults:
+                  params.awaitCommandResults ?? this.#awaitCommandResults,
+              },
+              records,
+              {
+                heldModifiers,
+                isStepHalted: () => stepBatchHalted,
+                onCommandBlocked: (verdict) => {
+                  feedback.push(`Blocked (${verdict.reason}): ${cmd.line}`);
+                },
+                onCommandExecuted: (cmdResult) => {
+                  if (cmd.category === "acting") {
+                    if (firstActionAtMs === undefined) {
+                      firstActionAtMs = Date.now();
+                    }
+                    stepActingExecuted += 1;
+                    stepActionLines.push(cmd.line);
+                  } else if (cmd.category === "guide") {
+                    stepGuideExecuted += 1;
+                  }
+
+                  if (cmd.verb === "note" && cmd.text) {
+                    notes.push(cmd.text);
+                  }
+                  if (cmd.verb === "done") {
+                    doneSummary = cmd.text ?? "Done";
+                  }
+                  if (cmd.verb === "open") {
+                    stepHadOpen = true;
+                  }
+                  if (cmd.verb === "hold" && cmd.keys) {
+                    for (const k of cmd.keys) heldModifiers.add(k);
+                  } else if (cmd.verb === "release" && cmd.keys) {
+                    for (const k of cmd.keys) {
+                      if (k === "all") {
+                        heldModifiers.clear();
+                      } else {
+                        heldModifiers.delete(k);
+                      }
+                    }
+                  }
+
+                  if (cmdResult && !cmdResult.ok) {
+                    stepHadError = true;
+                    stepBatchHalted = true;
+                    feedback.push(
+                      `Command failed (${cmdResult.error ?? "unknown_error"}): ${cmd.line}`,
+                    );
+                    return;
+                  }
+
+                  confirmed.push(cmd.line);
+
+                  if (cmd.verb === "inspect") {
+                    stepHadInspect = true;
+                    if (cmdResult?.crop_jpeg_base64) {
+                      try {
+                        pendingInspectJpeg = Buffer.from(
+                          cmdResult.crop_jpeg_base64,
+                          "base64",
+                        );
+                        pendingInspectRect = cmd.rect;
+                      } catch {
+                        // Ignore malformed crop base64.
+                      }
+                    }
+                  }
+                },
+              },
+            );
+            queuedTasks.push(task);
+          }
+        };
+
+        for await (const chunk of this.#model.planStream(
+          stepInput,
+          turnAbort.signal,
+        )) {
+          if (turnAbort.signal.aborted || turn.cancelledReason) break;
+          enqueueOutcomes(parser.push(chunk));
+        }
+        if (!turnAbort.signal.aborted && !turn.cancelledReason) {
+          enqueueOutcomes(parser.flush());
+        }
+        await Promise.all(queuedTasks);
+        if (!turnAbort.signal.aborted && !turn.cancelledReason) {
+          await this.#queue.waitForIdle();
+        }
+
+        if (turn.cancelledReason || turnAbort.signal.aborted) {
+          break;
+        }
+
+        if (doneSummary !== undefined) {
+          break;
+        }
+
+        if (params.mode === "guide" && !stepHadInspect) {
+          if (stepGuideExecuted > 0 || stepParseErrors === 0) {
+            break;
+          }
+        }
+
+        if (
+          stepActingExecuted === 0 &&
+          !stepHadInspect &&
+          !stepHadError &&
+          stepParseErrors === 0
+        ) {
+          break;
+        }
+
+        if (step < maxTurns) {
+          if (params.mode !== "dry-run" && (stepActingExecuted > 0 || stepHadOpen)) {
+            await this.#waitForSettle(
+              frameVersionBefore,
+              axVersionBefore,
+              stepHadOpen,
+              settleTimeoutMs,
+              turnAbort.signal,
+            );
+          }
+
+          const signature = stepActionLines.join(" | ");
+          const screenOrAxChanged =
+            this.#frameRing.frameVersion > frameVersionBefore ||
+            this.#frameRing.axVersion > axVersionBefore;
+          if (signature.length > 0 && signature === lastActionSignature && !screenOrAxChanged) {
+            repeatSignatureCount += 1;
+            feedback.push(
+              `Warning: repeated the same commands (${signature}) with no visible change; try a different approach or element.`,
+            );
+            if (repeatSignatureCount >= 2) {
+              this.#logger.warn("skydive.planner.stuck_loop_guard", {
+                step,
+                signature,
+              });
+              break;
+            }
+          } else {
+            lastActionSignature = signature;
+            repeatSignatureCount = 0;
+          }
+        }
       }
 
       if (turn.cancelledReason) {
@@ -431,6 +716,7 @@ export class PlannerLoop {
           turnId,
           ok: false,
           cancelledReason: turn.cancelledReason,
+          telemetry: buildTelemetry(),
           records,
           parseErrors,
         };
@@ -445,6 +731,8 @@ export class PlannerLoop {
       return {
         turnId,
         ok: true,
+        doneSummary,
+        telemetry: buildTelemetry(),
         records,
         parseErrors,
       };
@@ -454,6 +742,7 @@ export class PlannerLoop {
           turnId,
           ok: false,
           cancelledReason: turn.cancelledReason,
+          telemetry: buildTelemetry(),
           records,
           parseErrors,
         };
@@ -467,6 +756,7 @@ export class PlannerLoop {
         turnId,
         ok: false,
         error: message,
+        telemetry: buildTelemetry(),
         records,
         parseErrors,
       };
@@ -478,15 +768,54 @@ export class PlannerLoop {
     }
   }
 
+  async #waitForSettle(
+    frameVersionBefore: number,
+    axVersionBefore: number,
+    hadOpen: boolean,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const minWaitMs = hadOpen ? 350 : 80;
+    const maxWaitMs = Math.max(minWaitMs, hadOpen ? Math.max(timeoutMs, 1_500) : timeoutMs);
+    const deadline = Date.now() + maxWaitMs;
+    await abortableSleep(minWaitMs, signal);
+
+    let sawUpdate = false;
+    while (!signal.aborted && Date.now() < deadline) {
+      if (
+        this.#frameRing.frameVersion > frameVersionBefore ||
+        this.#frameRing.axVersion > axVersionBefore
+      ) {
+        sawUpdate = true;
+        break;
+      }
+      await abortableSleep(40, signal);
+    }
+
+    if (sawUpdate && !signal.aborted) {
+      // Brief debounce so both the fresh frame and fresh AX snapshot arrive together.
+      await abortableSleep(120, signal);
+    }
+  }
+
   #enqueueParsedCommand(
     turn: ActiveTurnState,
     command: ParsedCommand,
     params: {
       readonly mode: SkydiveMode;
-      readonly coordinateSpace: SkydiveCoordinateSpace;
+      readonly coordinateSpace: ResolvedCoordinateSpace;
       readonly targetBundleId?: string;
+      readonly awaitCommandResults: boolean;
     },
     records: ExecutedCommandRecord[],
+    callbacks: {
+      readonly heldModifiers: ReadonlySet<string>;
+      readonly isStepHalted: () => boolean;
+      readonly onCommandBlocked: (verdict: SafetyVerdict) => void;
+      readonly onCommandExecuted: (
+        result: ComputerCommandResultsData | undefined,
+      ) => void;
+    },
   ): Promise<boolean> {
     this.#cmdCounter += 1;
     const cmdId = `cmd-${this.#cmdCounter}`;
@@ -499,10 +828,25 @@ export class PlannerLoop {
         this.#sink.sendSafetyStarted(id);
       },
       assess: (signal) => {
-        const targetElement =
+        let targetElement =
           command.elementIndex !== undefined
             ? this.#frameRing.findAxElement(command.elementIndex)
             : undefined;
+        if (
+          !targetElement &&
+          command.targetPoint !== undefined &&
+          (command.verb === "click" || command.verb === "double")
+        ) {
+          const globalPt = this.#composition.toGlobalPoint(
+            command.targetPoint[0],
+            command.targetPoint[1],
+            params.coordinateSpace,
+          );
+          targetElement = this.#frameRing.findAxElementAtPoint(
+            globalPt.x,
+            globalPt.y,
+          );
+        }
         const targetIsSecureElement =
           command.elementIndex !== undefined &&
           this.#frameRing.isStrippedSecureElement(command.elementIndex);
@@ -518,6 +862,7 @@ export class PlannerLoop {
             secureInput: this.#composition.secureInput,
             targetIsSecureElement,
             targetElement,
+            heldModifiers: [...callbacks.heldModifiers],
           },
           signal,
         );
@@ -531,6 +876,7 @@ export class PlannerLoop {
             verdict,
             executed: false,
           });
+          callbacks.onCommandBlocked(verdict);
         }
       },
       onRejected: (verdict) => {
@@ -601,7 +947,11 @@ export class PlannerLoop {
         });
       },
       execute: async (verdict) => {
-        if (turn.cancelledReason || turn.abort.signal.aborted) {
+        if (
+          turn.cancelledReason ||
+          turn.abort.signal.aborted ||
+          callbacks.isStepHalted()
+        ) {
           return;
         }
         const fenceResult = this.#fence.check(turnFrameGen);
@@ -617,28 +967,32 @@ export class PlannerLoop {
         }
 
         const item = this.#buildCommandItem(command, params.coordinateSpace);
-        await this.#dispatchCommand(
+        const cmdResult = await this.#dispatchCommand(
           cmdId,
           command,
           item,
           params.mode,
           params.coordinateSpace,
           turnFrameGen,
+          params.targetBundleId,
+          params.awaitCommandResults,
         );
         records.push({
           cmdId,
           command,
           verdict,
-          executed: true,
+          executed: cmdResult ? cmdResult.ok : true,
           globalCommand: item,
+          commandResult: cmdResult,
         });
+        callbacks.onCommandExecuted(cmdResult);
       },
     });
   }
 
   #buildCommandItem(
     command: ParsedCommand,
-    space: SkydiveCoordinateSpace,
+    space: ResolvedCoordinateSpace,
   ): ComputerCommandItem {
     const element =
       command.elementIndex !== undefined && this.#frameRing.latestAx
@@ -661,10 +1015,7 @@ export class PlannerLoop {
         display: global.displayId,
         space: "points",
       };
-    } else if (
-      command.verb === "point" &&
-      command.elementIndex !== undefined
-    ) {
+    } else if (command.elementIndex !== undefined) {
       const axEl = this.#frameRing.findAxElement(command.elementIndex);
       if (axEl) {
         const cx = Math.round((axEl.bounds[0] + axEl.bounds[2] / 2) * 100) / 100;
@@ -678,12 +1029,46 @@ export class PlannerLoop {
       }
     }
 
+    let endTarget: ComputerCommandItem["end_target"];
+    if (command.endPoint) {
+      const globalEnd = this.#composition.toGlobalPoint(
+        command.endPoint[0],
+        command.endPoint[1],
+        space,
+      );
+      endTarget = {
+        x: globalEnd.x,
+        y: globalEnd.y,
+        display: globalEnd.displayId,
+        space: "points",
+      };
+    }
+
+    let args = command.args;
+    if (command.verb === "inspect" && command.rect) {
+      const globalRect = this.#composition.toGlobalRect(
+        command.rect[0],
+        command.rect[1],
+        command.rect[2],
+        command.rect[3],
+        space,
+      );
+      args = [
+        globalRect.x,
+        globalRect.y,
+        globalRect.width,
+        globalRect.height,
+      ];
+    }
+
     return {
       line: command.line,
       verb: command.verb,
-      args: command.args,
+      args,
       element,
       target,
+      end_target: endTarget,
+      click_count: command.clickCount,
     };
   }
 
@@ -692,22 +1077,33 @@ export class PlannerLoop {
     command: ParsedCommand,
     item: ComputerCommandItem,
     mode: SkydiveMode,
-    space: SkydiveCoordinateSpace,
+    space: ResolvedCoordinateSpace,
     frameGen: number,
-  ): Promise<void> {
+    targetBundleId: string | undefined,
+    awaitCommandResults: boolean,
+  ): Promise<ComputerCommandResultsData | undefined> {
     switch (command.verb) {
       case "say":
         this.#sink.sendSay(command.text ?? "", true);
-        return;
+        return undefined;
+      case "answer":
+        this.#sink.sendInkDraw({
+          shape: "answer",
+          rect: [0, 0, 1, 1],
+          text: command.text,
+          ttl_ms: 8_000,
+        });
+        this.#sink.sendLabelUpdated("working", command.text ?? "");
+        return undefined;
       case "note":
         this.#sink.sendLabelUpdated("working", command.text ?? "");
-        return;
+        return undefined;
       case "done":
         this.#sink.sendLabelUpdated("done", command.text ?? "Done");
-        return;
+        return undefined;
       case "clear":
         this.#sink.sendInkClear();
-        return;
+        return undefined;
       case "point": {
         const pt = item.target ?? { x: 0, y: 0 };
         this.#sink.sendInkDraw({
@@ -716,9 +1112,48 @@ export class PlannerLoop {
           text: command.text,
           ttl_ms: 4_000,
         });
-        return;
+        return undefined;
+      }
+      case "label": {
+        const pt = item.target ?? { x: 0, y: 0 };
+        this.#sink.sendInkDraw({
+          shape: "label",
+          rect: [pt.x, pt.y, 1, 1],
+          text: command.text,
+          ttl_ms: 4_000,
+        });
+        return undefined;
+      }
+      case "step": {
+        const pt = item.target ?? { x: 0, y: 0 };
+        const badge = command.text
+          ? `${command.stepNumber ?? 1}. ${command.text}`
+          : String(command.stepNumber ?? 1);
+        this.#sink.sendInkDraw({
+          shape: "step",
+          rect: [pt.x, pt.y, 28, 28],
+          text: badge,
+          ttl_ms: 5_000,
+        });
+        return undefined;
       }
       case "circle": {
+        if (command.elementIndex !== undefined) {
+          const axEl = this.#frameRing.findAxElement(command.elementIndex);
+          if (axEl) {
+            const [x, y, w, h] = axEl.bounds;
+            const r = Math.max(16, Math.hypot(w, h) / 2);
+            const cx = x + w / 2;
+            const cy = y + h / 2;
+            this.#sink.sendInkDraw({
+              shape: "circle",
+              rect: [cx - r, cy - r, r * 2, r * 2],
+              text: command.text,
+              ttl_ms: 4_000,
+            });
+            return undefined;
+          }
+        }
         const raw = command.rect ?? [0, 0, 40, 40];
         const global = this.#composition.toGlobalRect(
           raw[0],
@@ -730,28 +1165,37 @@ export class PlannerLoop {
         this.#sink.sendInkDraw({
           shape: "circle",
           rect: [global.x, global.y, global.width, global.height],
+          text: command.text,
           ttl_ms: 4_000,
         });
-        return;
+        return undefined;
       }
       case "arrow": {
         const start = item.target ?? { x: 0, y: 0 };
-        const end = command.endPoint
-          ? this.#composition.toGlobalPoint(
-              command.endPoint[0],
-              command.endPoint[1],
-              space,
-            )
-          : { x: start.x, y: start.y };
+        const end = item.end_target ?? { x: start.x, y: start.y };
         this.#sink.sendInkDraw({
           shape: "arrow",
           rect: [start.x, start.y, 1, 1],
           end: [end.x, end.y],
+          text: command.text,
           ttl_ms: 4_000,
         });
-        return;
+        return undefined;
       }
       case "highlight": {
+        if (command.elementIndex !== undefined) {
+          const axEl = this.#frameRing.findAxElement(command.elementIndex);
+          if (axEl) {
+            const [x, y, w, h] = axEl.bounds;
+            this.#sink.sendInkDraw({
+              shape: "highlight",
+              rect: [x, y, Math.max(4, w), Math.max(4, h)],
+              text: command.text,
+              ttl_ms: 4_000,
+            });
+            return undefined;
+          }
+        }
         const raw = command.rect ?? [0, 0, 100, 40];
         const global = this.#composition.toGlobalRect(
           raw[0],
@@ -763,9 +1207,10 @@ export class PlannerLoop {
         this.#sink.sendInkDraw({
           shape: "highlight",
           rect: [global.x, global.y, global.width, global.height],
+          text: command.text,
           ttl_ms: 4_000,
         });
-        return;
+        return undefined;
       }
       default: {
         this.#sink.sendLabelUpdated("working", command.verb);
@@ -774,9 +1219,10 @@ export class PlannerLoop {
           mode,
           frame_seq: this.#composition.frameSeq,
           frame_gen: frameGen,
+          target_bundle_id: targetBundleId,
           cmds: [item],
         };
-        if (this.#awaitCommandResults) {
+        if (awaitCommandResults) {
           const waitPromise = new Promise<ComputerCommandResultsData>(
             (resolve) => {
               const timer = setTimeout(() => {
@@ -791,11 +1237,19 @@ export class PlannerLoop {
               this.#pendingResults.set(cmdId, { cmdId, resolve, timer });
             },
           );
-          this.#sink.sendCommands(payload);
-          await waitPromise;
-        } else {
-          this.#sink.sendCommands(payload);
+          const sent = this.#sink.sendCommands(payload);
+          if (sent === false) {
+            const pending = this.#pendingResults.get(cmdId);
+            if (pending) {
+              clearTimeout(pending.timer);
+              this.#pendingResults.delete(cmdId);
+            }
+            return undefined;
+          }
+          return await waitPromise;
         }
+        this.#sink.sendCommands(payload);
+        return undefined;
       }
     }
   }

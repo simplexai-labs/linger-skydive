@@ -535,7 +535,9 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           d.shape === "highlight" ||
           d.shape === "arrow" ||
           d.shape === "rect" ||
-          d.shape === "label") &&
+          d.shape === "label" ||
+          d.shape === "step" ||
+          d.shape === "answer") &&
           isTuple4Numbers(d.rect) &&
           (d.end === undefined || isTuple2Numbers(d.end)) &&
           isFiniteNumber(d.ttl_ms),
