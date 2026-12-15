@@ -1,0 +1,836 @@
+import CommonCrypto
+import Darwin
+import Foundation
+import XCTest
+@testable import SkydiveKit
+
+final class SkydiveKitTests: XCTestCase {
+    func testMediaFrameBinaryCodecRoundTripAndExactBytes() throws {
+        let payload = Data([0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02])
+        let ts = 1700000123.5
+        let seq: UInt32 = 0x01020304
+        let frame = MediaFrame(kind: .screenJPEG, timestamp: ts, seq: seq, payload: payload)
+
+        let encoded = try MediaFrameCodec.encode(frame)
+        XCTAssertEqual(encoded.count, 13 + payload.count)
+        XCTAssertEqual(encoded[0], 1)
+        // Verify big-endian seq at bytes 9..12
+        XCTAssertEqual(Array(encoded[9..<13]), [0x01, 0x02, 0x03, 0x04])
+
+        let decoded = try MediaFrameCodec.decode(encoded)
+        XCTAssertEqual(decoded, frame)
+
+        // Verify kind=2 and kind=3
+        let mic = MediaFrame(kind: .micPCM16, timestamp: 42.25, seq: 9, payload: Data([0x10, 0x20]))
+        XCTAssertEqual(try MediaFrameCodec.decode(try MediaFrameCodec.encode(mic)), mic)
+
+        let tts = MediaFrame(kind: .ttsPCM16, timestamp: 43.75, seq: 10, payload: Data([0x30, 0x40]))
+        XCTAssertEqual(try MediaFrameCodec.decode(try MediaFrameCodec.encode(tts)), tts)
+    }
+
+    func testMediaFrameRejectsOversizedScreenFrameAndTruncatedHeader() {
+        let oversized = Data(repeating: 0xAA, count: SkydiveProtocolConstants.maxScreenFrameBytes + 1)
+        let frame = MediaFrame(kind: .screenJPEG, timestamp: 1.0, seq: 1, payload: oversized)
+        XCTAssertThrowsError(try MediaFrameCodec.encode(frame)) { err in
+            XCTAssertEqual(err as? MediaFrameCodecError, .payloadTooLarge(oversized.count))
+        }
+        XCTAssertThrowsError(try MediaFrameCodec.decode(Data([1, 2, 3]))) { err in
+            XCTAssertEqual(err as? MediaFrameCodecError, .truncatedHeader)
+        }
+    }
+
+    func testControlTokenLoaderPriorityFDFileUnlinkAndEnv() throws {
+        // 1. Pipe FD takes highest priority
+        var fds: [Int32] = [0, 0]
+        XCTAssertEqual(Darwin.pipe(&fds), 0)
+        let tokenBytes = Data("pipe-secret-token\n".utf8)
+        tokenBytes.withUnsafeBytes { raw in
+            _ = Darwin.write(fds[1], raw.baseAddress, raw.count)
+        }
+        Darwin.close(fds[1])
+
+        let tempFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("skydive-tok-\(UUID().uuidString)")
+        try Data("file-secret-token\n".utf8).write(to: tempFile)
+
+        let fromFD = try ControlTokenLoader.load(environment: [
+            "SKYDIVE_CONTROL_TOKEN_FD": "\(fds[0])",
+            "SKYDIVE_CONTROL_TOKEN_FILE": tempFile.path,
+            "SKYDIVE_CONTROL_TOKEN": "env-secret-token",
+        ])
+        XCTAssertEqual(fromFD, "pipe-secret-token")
+        // File was not unlinked because FD succeeded first
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempFile.path))
+
+        // 2. File takes priority over ENV and is unlinked after read
+        let fromFile = try ControlTokenLoader.load(environment: [
+            "SKYDIVE_CONTROL_TOKEN_FILE": tempFile.path,
+            "SKYDIVE_CONTROL_TOKEN": "env-secret-token",
+        ])
+        XCTAssertEqual(fromFile, "file-secret-token")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tempFile.path))
+
+        // 3. ENV fallback
+        let fromEnv = try ControlTokenLoader.load(environment: [
+            "SKYDIVE_CONTROL_TOKEN": "  env-secret-token \n",
+        ])
+        XCTAssertEqual(fromEnv, "env-secret-token")
+
+        // 4. Missing throws
+        XCTAssertThrowsError(try ControlTokenLoader.load(environment: [:]))
+    }
+
+    func testPrivacyPolicyProtectedBundleIDsAndSecureInput() {
+        let policy = PrivacyPolicy(additionalBundleIDs: ["com.1password.1password"])
+        XCTAssertEqual(
+            policy.evaluate(frontmostBundleID: "com.apple.KeychainAccess", secureInputChecker: { false }),
+            .suppressed(.protectedApp)
+        )
+        XCTAssertEqual(
+            policy.evaluate(frontmostBundleID: "com.apple.systempreferences", secureInputChecker: { false }),
+            .suppressed(.protectedApp)
+        )
+        XCTAssertEqual(
+            policy.evaluate(frontmostBundleID: "com.apple.SecurityAgent", secureInputChecker: { false }),
+            .suppressed(.protectedApp)
+        )
+        XCTAssertEqual(
+            policy.evaluate(frontmostBundleID: "com.apple.UserNotificationCenter", secureInputChecker: { false }),
+            .suppressed(.protectedApp)
+        )
+        XCTAssertEqual(
+            policy.evaluate(frontmostBundleID: "com.1password.1password", secureInputChecker: { false }),
+            .suppressed(.protectedApp)
+        )
+        XCTAssertEqual(
+            policy.evaluate(frontmostBundleID: "com.apple.TextEdit", secureInputChecker: { true }),
+            .suppressed(.secureInput)
+        )
+        XCTAssertEqual(
+            policy.evaluate(frontmostBundleID: "com.apple.TextEdit", secureInputChecker: { false }),
+            .allowed
+        )
+    }
+
+    func testDisplayFrameFenceAndCoordinateMapper() {
+        let fence = DisplayFrameFence()
+        let (snap1, switched1) = fence.recordFrame(
+            displayID: 1,
+            displayRect: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            frameWidth: 1536,
+            frameHeight: 960,
+            scale: 2.0
+        )
+        XCTAssertTrue(switched1)
+        XCTAssertEqual(snap1.frameGen, 1)
+        XCTAssertTrue(fence.validate(commandFrameGen: 1))
+
+        let (snap2, switched2) = fence.recordFrame(
+            displayID: 2,
+            displayRect: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+            frameWidth: 1536,
+            frameHeight: 864,
+            scale: 2.0
+        )
+        XCTAssertTrue(switched2)
+        XCTAssertEqual(snap2.frameGen, 2)
+        XCTAssertFalse(fence.validate(commandFrameGen: 1))
+        XCTAssertTrue(fence.validate(commandFrameGen: 2))
+
+        let mapped = CoordinateMapper.toGlobalPoint(x: 500, y: 500, space: .norm1000, snapshot: snap2)
+        XCTAssertEqual(mapped.x, 1440 + 960, accuracy: 0.5)
+        XCTAssertEqual(mapped.y, 540, accuracy: 0.5)
+    }
+
+    func testFrameChangeDetectorSuppressesIdenticalFrames() {
+        let detector = FrameChangeDetector(gridWidth: 8, gridHeight: 4, deltaThreshold: 2.0, maxKeepaliveInterval: 10.0)
+        let frameA = [UInt8](repeating: 40, count: 32)
+        let r1 = detector.evaluate(lumaGrid: frameA, now: 100.0)
+        XCTAssertTrue(r1.changed)
+
+        let r2 = detector.evaluate(lumaGrid: frameA, now: 101.0)
+        XCTAssertFalse(r2.changed)
+
+        var frameB = frameA
+        frameB[10] = 200
+        let r3 = detector.evaluate(lumaGrid: frameB, now: 101.5)
+        XCTAssertTrue(r3.changed)
+        XCTAssertNotNil(r3.diffBox)
+    }
+
+    func testAXSecurityFilterStripsSecureTextFieldAndDescendants() {
+        let root = AXRawNode(
+            role: "AXWindow",
+            name: "OpenSkydive Fixture",
+            children: [
+                AXRawNode(role: "AXButton", name: "Click Target", bounds: [24, 100, 160, 34], actions: ["AXPress"]),
+                AXRawNode(
+                    role: "AXSecureTextField",
+                    name: "Secret Input",
+                    value: "fixture-secret-12345",
+                    bounds: [140, 200, 280, 26],
+                    children: [
+                        AXRawNode(role: "AXStaticText", name: "LeakedChild", value: "fixture-secret-12345"),
+                    ]
+                ),
+                AXRawNode(role: "AXTextField", name: "Public Input", value: "hello", bounds: [140, 150, 280, 26]),
+            ]
+        )
+
+        let (entries, truncated) = AXSecurityFilter.flatten(root: root)
+        XCTAssertFalse(truncated)
+        XCTAssertEqual(entries.map(\.name), ["OpenSkydive Fixture", "Click Target", "Public Input"])
+        XCTAssertFalse(entries.contains(where: { $0.role == "AXSecureTextField" || $0.name == "LeakedChild" }))
+        XCTAssertFalse(entries.contains(where: { $0.value?.contains("fixture-secret") == true }))
+    }
+
+    func testModePoliciesAndDryRunExecutor() {
+        let clickCmd = ComputerCommand(
+            line: "click 500 500",
+            verb: "click",
+            args: [.int(500), .int(500)]
+        )
+        let circleCmd = ComputerCommand(
+            line: "circle 500 500 32",
+            verb: "circle",
+            args: [.int(500), .int(500), .int(32)]
+        )
+        let axPressCmd = ComputerCommand(
+            line: "press #1",
+            verb: "press",
+            args: [],
+            element: ElementRef(tableId: "ax-1", index: 1)
+        )
+
+        XCTAssertEqual(ModePolicy.validate(mode: .guide, command: clickCmd), "guide_mode_acting_denied")
+        XCTAssertNil(ModePolicy.validate(mode: .guide, command: circleCmd))
+        XCTAssertEqual(ModePolicy.validate(mode: .background, command: clickCmd), "background_mode_requires_ax_target")
+        XCTAssertNil(ModePolicy.validate(mode: .background, command: axPressCmd))
+
+        // Dry-run executes click visually with ok=true and zero OS events
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(displayID: 1, displayRect: CGRect(x: 0, y: 0, width: 1440, height: 900), frameWidth: 1440, frameHeight: 900, scale: 2.0)
+        let executor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.example.FixtureApp" },
+            secureInputChecker: { false }
+        )
+        let dryResult = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-dry-1",
+            mode: .dryRun,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [clickCmd]
+        ))
+        XCTAssertTrue(dryResult.ok)
+
+        let guideResult = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-guide-1",
+            mode: .guide,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [clickCmd]
+        ))
+        XCTAssertFalse(guideResult.ok)
+        XCTAssertEqual(guideResult.error, "guide_mode_acting_denied")
+
+        let bgResult = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-bg-1",
+            mode: .background,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [clickCmd]
+        ))
+        XCTAssertFalse(bgResult.ok)
+        XCTAssertEqual(bgResult.error, "background_mode_requires_ax_target")
+
+        _ = fence.bumpGeneration()
+        let staleResult = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-stale-1",
+            mode: .drive,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [clickCmd]
+        ))
+        XCTAssertFalse(staleResult.ok)
+        XCTAssertEqual(staleResult.error, "stale_display_frame")
+        XCTAssertEqual(staleResult.nackReason, "stale_display_frame")
+    }
+
+    func testResolvePointDefaultsToGlobalPointsWhenSpaceOmitted() {
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        let (snapshot, _) = fence.recordFrame(
+            displayID: 2,
+            displayRect: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+            frameWidth: 1536,
+            frameHeight: 864,
+            scale: 2.0
+        )
+        let executor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.example.FixtureApp" },
+            secureInputChecker: { false }
+        )
+
+        // Omitted target.space -> already global display points (must NOT clamp or rescale as norm1000)
+        let omittedSpaceCmd = ComputerCommand(
+            line: "click 1620 1180",
+            verb: "click",
+            args: [.int(1620), .int(1180)],
+            target: CommandTargetPoint(x: 1620, y: 1180, display: 2, space: nil)
+        )
+        let resolvedGlobal = executor.resolvePoint(cmd: omittedSpaceCmd, snapshot: snapshot)
+        XCTAssertEqual(resolvedGlobal, CGPoint(x: 1620, y: 1180))
+
+        // Explicit space: "norm1000" -> scales within active display rect
+        let normCmd = ComputerCommand(
+            line: "click 500 500",
+            verb: "click",
+            args: [.int(500), .int(500)],
+            target: CommandTargetPoint(x: 500, y: 500, display: 2, space: "norm1000")
+        )
+        let resolvedNorm = executor.resolvePoint(cmd: normCmd, snapshot: snapshot)
+        XCTAssertNotNil(resolvedNorm)
+        XCTAssertEqual(resolvedNorm!.x, 1440 + 960, accuracy: 0.5)
+        XCTAssertEqual(resolvedNorm!.y, 540, accuracy: 0.5)
+
+        // Explicit space: "pixels" -> maps frame pixel dimensions into display rect
+        let pxCmd = ComputerCommand(
+            line: "click 768 432",
+            verb: "click",
+            args: [.int(768), .int(432)],
+            target: CommandTargetPoint(x: 768, y: 432, display: 2, space: "pixels")
+        )
+        let resolvedPx = executor.resolvePoint(cmd: pxCmd, snapshot: snapshot)
+        XCTAssertNotNil(resolvedPx)
+        XCTAssertEqual(resolvedPx!.x, 1440 + 960, accuracy: 0.5)
+        XCTAssertEqual(resolvedPx!.y, 540, accuracy: 0.5)
+    }
+
+    func testCommandExecutorCancelsInFlightBatchOnKillswitch() {
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(
+            displayID: 1,
+            displayRect: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            frameWidth: 1440,
+            frameHeight: 900,
+            scale: 2.0
+        )
+        let executor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.example.FixtureApp" },
+            secureInputChecker: { false }
+        )
+
+        final class VisualRecorder: OverlayCommandVisuals, @unchecked Sendable {
+            let lock = NSLock()
+            var spoken: [String] = []
+            func animateCursorMove(to point: CGPoint, duration: TimeInterval) {}
+            func animateCursorClick(at point: CGPoint) {}
+            func drawInk(payload: InkDrawPayload) {}
+            func clearInk() {}
+            func speakText(_ text: String) {
+                lock.lock()
+                spoken.append(text)
+                lock.unlock()
+            }
+        }
+        let recorder = VisualRecorder()
+        executor.setVisuals(recorder)
+
+        let payload = ComputerCommandsPayload(
+            cmdId: "cmd-cancel-1",
+            mode: .background,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [
+                ComputerCommand(line: "wait 3000", verb: "wait", args: [.int(3000)]),
+                ComputerCommand(line: "say \"should not run\"", verb: "say", args: [.string("should not run")]),
+            ]
+        )
+
+        let gen = executor.currentCancellationGeneration()
+        let exp = expectation(description: "Batch aborts quickly")
+        final class OutcomeBox: @unchecked Sendable {
+            var outcome: CommandExecutionOutcome?
+        }
+        let outcomeBox = OutcomeBox()
+
+        let startedAt = Date()
+        DispatchQueue.global(qos: .userInitiated).async {
+            outcomeBox.outcome = executor.execute(payload: payload, turnGeneration: gen)
+            exp.fulfill()
+        }
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.08) {
+            executor.cancelCurrentExecution()
+        }
+
+        wait(for: [exp], timeout: 1.5)
+        let elapsed = Date().timeIntervalSince(startedAt)
+        XCTAssertLessThan(elapsed, 0.8)
+        XCTAssertEqual(outcomeBox.outcome?.ok, false)
+        XCTAssertEqual(outcomeBox.outcome?.error, "cancelled")
+        recorder.lock.lock()
+        let spokenCount = recorder.spoken.count
+        recorder.lock.unlock()
+        XCTAssertEqual(spokenCount, 0)
+    }
+
+    func testOpenTargetRejectsProtectedAppsByPathBundleOrNameAndValidNackReasons() {
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(
+            displayID: 1,
+            displayRect: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            frameWidth: 1440,
+            frameHeight: 900,
+            scale: 2.0
+        )
+        let executor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.example.FixtureApp" },
+            secureInputChecker: { false }
+        )
+
+        for target in [
+            "/System/Applications/System Settings.app",
+            "/System/Applications/Utilities/Keychain Access.app",
+            "System Settings",
+            "Keychain Access",
+            "com.apple.keychainaccess",
+        ] {
+            XCTAssertTrue(executor.resolveOpenTarget(target).isProtected, "Expected protected for \(target)")
+            let res = executor.execute(payload: ComputerCommandsPayload(
+                cmdId: "cmd-open-\(target)",
+                mode: .dryRun,
+                frameSeq: 1,
+                frameGen: 1,
+                cmds: [ComputerCommand(line: "open \"\(target)\"", verb: "open", args: [.string(target)])]
+            ))
+            XCTAssertFalse(res.ok)
+            XCTAssertEqual(res.error, "protected_app")
+            XCTAssertEqual(res.nackReason, "protected_app")
+        }
+
+        XCTAssertFalse(SkydiveProtocolConstants.validNackReasons.contains("user_stop"))
+        XCTAssertTrue(SkydiveProtocolConstants.validNackReasons.contains("escape_killswitch"))
+        XCTAssertTrue(SkydiveProtocolConstants.validNackReasons.contains("user_takeover"))
+    }
+
+    func testCommandExecutorBlocksProtectedFrontmostBundleAndSecureInput() {
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(
+            displayID: 1,
+            displayRect: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            frameWidth: 1440,
+            frameHeight: 900,
+            scale: 2.0
+        )
+        let clickCmd = ComputerCommand(
+            line: "click 100 100",
+            verb: "click",
+            args: [.int(100), .int(100)],
+            target: CommandTargetPoint(x: 100, y: 100, display: 1, space: nil)
+        )
+
+        let protectedExecutor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.apple.UserNotificationCenter" },
+            secureInputChecker: { false }
+        )
+        let protectedOutcome = protectedExecutor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-protected-front",
+            mode: .dryRun,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [clickCmd]
+        ))
+        XCTAssertFalse(protectedOutcome.ok)
+        XCTAssertEqual(protectedOutcome.error, "protected_app")
+        XCTAssertEqual(protectedOutcome.nackReason, "protected_app")
+
+        let secureExecutor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.example.FixtureApp" },
+            secureInputChecker: { true }
+        )
+        let secureOutcome = secureExecutor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-secure-front",
+            mode: .dryRun,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [clickCmd]
+        ))
+        XCTAssertFalse(secureOutcome.ok)
+        XCTAssertEqual(secureOutcome.error, "secure_input")
+        XCTAssertEqual(secureOutcome.nackReason, "secure_input")
+    }
+
+    func testKillswitchIgnoresStalePausedLabelAndLabelUpdateDoesNotEchoLauncherState() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sd-ks-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent("c.sock").path
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFD, 0)
+        defer { Darwin.close(listenFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(sockPath.utf8CString)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dst in
+                for i in 0..<pathBytes.count { dst[i] = pathBytes[i] }
+            }
+        }
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(listenFD, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        XCTAssertEqual(Darwin.listen(listenFD, 2), 0)
+
+        final class ServerBox: @unchecked Sendable {
+            let lock = NSLock()
+            var receivedTypes: [(String, String?)] = []
+            var clientFD: Int32 = -1
+        }
+        let serverBox = ServerBox()
+        let killswitchSent = expectation(description: "Server received killswitch nack & idle launcher.state")
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            guard clientFD >= 0 else { return }
+            serverBox.lock.lock()
+            serverBox.clientFD = clientFD
+            serverBox.lock.unlock()
+            defer { Darwin.close(clientFD) }
+
+            var reqBuf = [UInt8](repeating: 0, count: 4096)
+            let n = Darwin.read(clientFD, &reqBuf, reqBuf.count)
+            guard n > 0, let req = String(bytes: reqBuf[0..<n], encoding: .utf8),
+                  let keyLine = req.split(separator: "\r\n").first(where: { $0.lowercased().hasPrefix("sec-websocket-key:") }) else {
+                return
+            }
+            let key = keyLine.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)
+            let accept = Self.wsAcceptKey(for: key)
+            let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
+            _ = response.utf8CString.withUnsafeBufferPointer { ptr in
+                Darwin.write(clientFD, ptr.baseAddress, ptr.count - 1)
+            }
+
+            var pending = Data()
+            var fulfilled = false
+            while true {
+                var buf = [UInt8](repeating: 0, count: 4096)
+                let rn = Darwin.read(clientFD, &buf, buf.count)
+                if rn <= 0 { break }
+                pending.append(contentsOf: buf[0..<rn])
+                while pending.count >= 6 {
+                    let b1 = pending[1]
+                    var offset = 2
+                    var len = Int(b1 & 0x7F)
+                    if len == 126 {
+                        guard pending.count >= 8 else { break }
+                        len = (Int(pending[2]) << 8) | Int(pending[3])
+                        offset = 4
+                    }
+                    let masked = (b1 & 0x80) != 0
+                    let maskLen = masked ? 4 : 0
+                    let total = offset + maskLen + len
+                    guard pending.count >= total else { break }
+                    var payload = pending.subdata(in: (offset + maskLen)..<total)
+                    if masked {
+                        let mask = Array(pending[offset..<(offset + 4)])
+                        for i in 0..<payload.count { payload[i] ^= mask[i % 4] }
+                    }
+                    pending.removeSubrange(0..<total)
+                    if let env = try? WireEnvelope.decode(payload) {
+                        let st = env.data["state"]?.stringValue
+                        serverBox.lock.lock()
+                        serverBox.receivedTypes.append((env.type, st))
+                        let hasKillswitch = serverBox.receivedTypes.contains(where: { $0.0 == "computer.input.nack" })
+                            && serverBox.receivedTypes.filter({ $0.0 == "launcher.state" && $0.1 == "idle" }).count >= 2
+                        serverBox.lock.unlock()
+                        if hasKillswitch && !fulfilled {
+                            fulfilled = true
+                            killswitchSent.fulfill()
+                        }
+                    }
+                }
+            }
+        }
+
+        let coordinator = SkydiveCoordinator(
+            socketPath: sockPath,
+            authToken: "tok-ks",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        coordinator.connectSocketOnlyForTesting()
+
+        // Wait briefly for auth/initial frames, then trigger killswitch.
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
+            coordinator.triggerKillswitch()
+        }
+        wait(for: [killswitchSent], timeout: 5.0)
+
+        serverBox.lock.lock()
+        let countBeforeLabelUpdates = serverBox.receivedTypes.count
+        serverBox.lock.unlock()
+
+        // Delayed stale "paused" label update right after killswitch must be ignored and must NOT echo launcher.state.
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.label.updated",
+            id: "lbl-paused",
+            seq: 1,
+            ts: 100.0,
+            data: ["state": .string("paused"), "label": .string("Paused")]
+        ))
+        XCTAssertEqual(coordinator.currentBuddyState(), .idle)
+
+        // New active label update applies locally, and still must NOT echo launcher.state.
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.label.updated",
+            id: "lbl-work",
+            seq: 2,
+            ts: 101.0,
+            data: ["state": .string("working"), "label": .string("Working")]
+        ))
+        XCTAssertEqual(coordinator.currentBuddyState(), .working)
+
+        Thread.sleep(forTimeInterval: 0.15)
+        serverBox.lock.lock()
+        let trailing = Array(serverBox.receivedTypes.dropFirst(countBeforeLabelUpdates))
+        serverBox.lock.unlock()
+        XCTAssertFalse(trailing.contains(where: { $0.0 == "launcher.state" }), "Unexpected launcher.state echo: \(trailing)")
+
+        coordinator.stop(reason: "user_stop")
+    }
+
+    func testModifierTrackerAndEscapeKillswitch() {
+        let tracker = ModifierTracker()
+        tracker.markModifierDown("command")
+        tracker.markModifierDown("shift")
+        tracker.markMouseDown("left")
+        XCTAssertEqual(tracker.snapshotHeld(), ["cmd", "mouse:left", "shift"])
+
+        let released = tracker.releaseAllHeld(postEvents: false)
+        XCTAssertEqual(Set(released), Set(["cmd", "shift", "mouse:left"]))
+        XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+
+        let detector = EscKillswitchDetector(windowSeconds: 1.0)
+        XCTAssertEqual(detector.recordEscape(at: 10.0, ttsSpeaking: true), .singleEscapeInterrupt)
+        XCTAssertEqual(detector.recordEscape(at: 10.6, ttsSpeaking: false), .doubleEscapeKillswitch)
+        // Window resets after killswitch triggers
+        XCTAssertEqual(detector.recordEscape(at: 10.8, ttsSpeaking: false), .none)
+        XCTAssertEqual(detector.recordEscape(at: 12.5, ttsSpeaking: false), .none)
+    }
+
+    func testHotKeyParsingAndOverlayCoordinateHelper() {
+        let spec = HotKeySpec.parse("ctrl+space")
+        XCTAssertEqual(spec, .defaultLauncher)
+        XCTAssertNil(HotKeySpec.parse(""))
+
+        let pt = OverlayCoordinateHelper.cgPointToAppKitScreen(CGPoint(x: 100, y: 200), primaryScreenHeight: 900)
+        XCTAssertEqual(pt, CGPoint(x: 100, y: 700))
+
+        let rect = OverlayCoordinateHelper.cgRectToAppKitScreen(CGRect(x: 50, y: 100, width: 200, height: 40), primaryScreenHeight: 900)
+        XCTAssertEqual(rect, CGRect(x: 50, y: 760, width: 200, height: 40))
+    }
+
+    func testControlSocketClientUnixWebSocketAuthHandshake() throws {
+        // Real AF_UNIX RFC6455 server verifying NWEndpoint.unix + NWProtocolWebSocket auth frame.
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sd-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent("c.sock").path
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFD, 0)
+        defer { Darwin.close(listenFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(sockPath.utf8CString)
+        XCTAssertLessThan(pathBytes.count, MemoryLayout.size(ofValue: addr.sun_path))
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dst in
+                for i in 0..<pathBytes.count { dst[i] = pathBytes[i] }
+            }
+        }
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(listenFD, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        XCTAssertEqual(Darwin.listen(listenFD, 4), 0)
+
+        let authExpectation = expectation(description: "Received auth frame over UDS WebSocket")
+        let rxTextExpectation = expectation(description: "Client received server text frame")
+        let rxBinaryExpectation = expectation(description: "Client received >125 byte binary TTS frame")
+
+        final class Box: @unchecked Sendable {
+            let lock = NSLock()
+            var authToken: String?
+            var labelState: String?
+            var ttsBytes: Int = 0
+        }
+        let box = Box()
+
+        let ttsPayload = Data(repeating: 0x42, count: 240)
+        let ttsFrameBytes = try MediaFrameCodec.encode(
+            MediaFrame(kind: .ttsPCM16, timestamp: 123.0, seq: 7, payload: ttsPayload)
+        )
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            guard clientFD >= 0 else { return }
+            defer { Darwin.close(clientFD) }
+
+            var buf = [UInt8](repeating: 0, count: 4096)
+            let n = Darwin.read(clientFD, &buf, buf.count)
+            guard n > 0, let req = String(bytes: buf[0..<n], encoding: .utf8) else { return }
+            guard let keyLine = req.split(separator: "\r\n").first(where: { $0.lowercased().hasPrefix("sec-websocket-key:") }) else {
+                return
+            }
+            let key = keyLine.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)
+            let accept = Self.wsAcceptKey(for: key)
+            let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
+            _ = response.utf8CString.withUnsafeBufferPointer { ptr in
+                Darwin.write(clientFD, ptr.baseAddress, ptr.count - 1)
+            }
+
+            // Read first masked WebSocket frame
+            var frameBuf = [UInt8](repeating: 0, count: 4096)
+            let fn = Darwin.read(clientFD, &frameBuf, frameBuf.count)
+            if fn >= 6 {
+                var offset = 2
+                var len = Int(frameBuf[1] & 0x7F)
+                if len == 126 && fn >= 8 {
+                    len = (Int(frameBuf[2]) << 8) | Int(frameBuf[3])
+                    offset = 4
+                }
+                if fn >= offset + 4 + len {
+                    let mask = Array(frameBuf[offset..<(offset + 4)])
+                    var payload = Data(count: len)
+                    for i in 0..<len {
+                        payload[i] = frameBuf[offset + 4 + i] ^ mask[i % 4]
+                    }
+                    if let env = try? WireEnvelope.decode(payload), env.type == "auth" {
+                        box.lock.lock()
+                        box.authToken = env.data["token"]?.stringValue
+                        box.lock.unlock()
+                        authExpectation.fulfill()
+                    }
+                }
+            }
+
+            // Send server -> client text frame and 16-bit extended binary frame
+            let serverEnv = WireEnvelope(
+                type: "computer.label.updated",
+                id: "srv-1",
+                seq: 1,
+                ts: 100.0,
+                data: ["state": .string("working"), "label": .string("Testing")]
+            )
+            if let textData = try? WireEnvelope.encode(serverEnv) {
+                let wsText = Self.encodeServerWSFrame(opcode: 0x1, payload: textData)
+                wsText.withUnsafeBytes { ptr in
+                    _ = Darwin.write(clientFD, ptr.baseAddress, ptr.count)
+                }
+            }
+            let wsBin = Self.encodeServerWSFrame(opcode: 0x2, payload: ttsFrameBytes)
+            wsBin.withUnsafeBytes { ptr in
+                _ = Darwin.write(clientFD, ptr.baseAddress, ptr.count)
+            }
+            Thread.sleep(forTimeInterval: 0.25)
+        }
+
+        let client = ControlSocketClient(socketPath: sockPath, authToken: "test-token-123", appVersion: "0.1.0")
+        client.onTextFrame = { env in
+            if env.type == "computer.label.updated" {
+                box.lock.lock()
+                box.labelState = env.data["state"]?.stringValue
+                box.lock.unlock()
+                rxTextExpectation.fulfill()
+            }
+        }
+        client.onBinaryFrame = { frame in
+            if frame.kind == .ttsPCM16 {
+                box.lock.lock()
+                box.ttsBytes = frame.payload.count
+                box.lock.unlock()
+                rxBinaryExpectation.fulfill()
+            }
+        }
+        client.connect()
+        wait(for: [authExpectation, rxTextExpectation, rxBinaryExpectation], timeout: 5.0)
+        client.disconnect()
+        box.lock.lock()
+        let capturedAuthToken = box.authToken
+        let receivedLabelState = box.labelState
+        let receivedTTSBytes = box.ttsBytes
+        box.lock.unlock()
+        XCTAssertEqual(capturedAuthToken, "test-token-123")
+        XCTAssertEqual(receivedLabelState, "working")
+        XCTAssertEqual(receivedTTSBytes, 240)
+    }
+
+    private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {
+        var out = Data([0x80 | opcode])
+        if payload.count < 126 {
+            out.append(UInt8(payload.count))
+        } else {
+            out.append(126)
+            var len16 = UInt16(payload.count).bigEndian
+            withUnsafeBytes(of: &len16) { out.append(contentsOf: $0) }
+        }
+        out.append(payload)
+        return out
+    }
+
+    private static func wsAcceptKey(for clientKey: String) -> String {
+        let combined = clientKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        let data = Data(combined.utf8)
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA1_DIGEST_LENGTH))
+        data.withUnsafeBytes { ptr in
+            _ = CC_SHA1(ptr.baseAddress, CC_LONG(data.count), &digest)
+        }
+        return Data(digest).base64EncodedString()
+    }
+}

@@ -1,0 +1,478 @@
+import { readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { describe, expect, it } from "vitest";
+import {
+  BINARY_KIND_JPEG,
+  FakeModelAdapter,
+  SkydiveControlClient,
+  SkydiveEngine,
+  type HostToCompanionMessage,
+} from "../packages/core/src/index.js";
+import { runDemo, runDoctor } from "../packages/cli/src/commands.js";
+
+function collectTsFiles(dir: string): string[] {
+  const results: string[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectTsFiles(full));
+    } else if (entry.name.endsWith(".ts")) {
+      results.push(full);
+    }
+  }
+  return results;
+}
+
+describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
+  it("contains zero process.env reads and zero CJK ideographs inside packages/core/src", () => {
+    const coreFiles = collectTsFiles(
+      path.resolve(import.meta.dirname, "../packages/core/src"),
+    );
+    expect(coreFiles.length).toBeGreaterThan(0);
+    for (const file of coreFiles) {
+      const content = readFileSync(file, "utf8");
+      expect(content).not.toMatch(/process\.env\b/);
+      expect(content).not.toMatch(/[\u4e00-\u9fff]/);
+    }
+  });
+
+  it("pauses turn timeout during confirm.request and auto-cancels on stale_display_frame", async () => {
+    const engine = new SkydiveEngine({
+      turnTimeoutMs: 120,
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ["press cmd+delete", "click 500 500 left"],
+      }),
+    });
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    const messages: HostToCompanionMessage[] = [];
+    client.on("message", (msg) => messages.push(msg));
+
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+
+      // Seed frame_gen = 1
+      client.sendJson("media.frame.meta", {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1440,
+        height: 900,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        frontmost_bundle_id: "com.example.target",
+        cursor: { x: 10, y: 10 },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const turnPromise = engine.runTurn("confirm delete");
+      await new Promise((r) => setTimeout(r, 50));
+
+      // While awaiting confirm, turn timeout must be paused (> 120ms without expiring)
+      expect(engine.planner.hasPendingConfirm).toBe(true);
+      expect(engine.planner.isTurnTimeoutPaused).toBe(true);
+
+      await new Promise((r) => setTimeout(r, 110));
+      expect(engine.planner.hasPendingConfirm).toBe(true);
+
+      // Display change (frame_gen 1 -> 2) auto-cancels pending confirm and flushes C3
+      client.sendJson("media.frame.meta", {
+        seq: 2,
+        frame_gen: 2,
+        display_id: 2,
+        width: 1920,
+        height: 1080,
+        scale: 2,
+        active_display_rect: [1440, 0, 1920, 1080],
+        displays: [],
+        frontmost_bundle_id: "com.example.target",
+        cursor: { x: 1500, y: 100 },
+      });
+
+      const result = await turnPromise;
+      expect(result.ok).toBe(false);
+      expect(result.cancelledReason).toBe("stale_display_frame");
+      expect(result.records.some((r) => r.executed)).toBe(false);
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("auto-cancels pending confirm on app switch and suppresses protected-app frames", async () => {
+    const engine = new SkydiveEngine({
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ["press cmd+delete", "click 300 300 left"],
+      }),
+    });
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+
+      client.sendJson("media.frame.meta", {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1440,
+        height: 900,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        frontmost_bundle_id: "com.example.editor",
+        cursor: { x: 10, y: 10 },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const turnPromise = engine.runTurn("confirm delete");
+      await new Promise((r) => setTimeout(r, 40));
+      expect(engine.planner.hasPendingConfirm).toBe(true);
+
+      // Frontmost app switches to Keychain Access -> cancels & clears frames
+      client.sendJson("media.frame.meta", {
+        seq: 2,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1440,
+        height: 900,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        frontmost_bundle_id: "com.apple.keychainaccess",
+        cursor: { x: 10, y: 10 },
+      });
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        2,
+        new Uint8Array([0xff, 0xd8]),
+      );
+
+      const result = await turnPromise;
+      expect(result.ok).toBe(false);
+      expect(result.cancelledReason).toBe("protected_app");
+      expect(engine.frameRing.size).toBe(0);
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("auto-cancels pending confirm on non-protected app switch and computer.input.nack", async () => {
+    const engine = new SkydiveEngine({
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ["press cmd+delete", "click 300 300 left"],
+      }),
+    });
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+
+      client.sendJson("media.frame.meta", {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1440,
+        height: 900,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        frontmost_bundle_id: "com.example.editor",
+        cursor: { x: 10, y: 10 },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const turn1 = engine.runTurn("confirm delete");
+      await new Promise((r) => setTimeout(r, 40));
+      expect(engine.planner.hasPendingConfirm).toBe(true);
+
+      // Switching frontmost app to Safari during confirm auto-cancels confirm and flushes C3
+      client.sendJson("media.frame.meta", {
+        seq: 2,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1440,
+        height: 900,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        frontmost_bundle_id: "com.apple.Safari",
+        cursor: { x: 10, y: 10 },
+      });
+
+      const res1 = await turn1;
+      expect(res1.ok).toBe(false);
+      expect(res1.cancelledReason).toBe("app_switch");
+      expect(res1.records.some((r) => r.executed)).toBe(false);
+
+      // Now test computer.input.nack (escape_killswitch & user_takeover)
+      const turn2 = engine.runTurn("confirm delete 2");
+      await new Promise((r) => setTimeout(r, 40));
+      expect(engine.planner.hasPendingConfirm).toBe(true);
+
+      client.sendJson("computer.input.nack", {
+        reason: "escape_killswitch",
+        held_released: ["cmd"],
+      });
+      const res2 = await turn2;
+      expect(res2.ok).toBe(false);
+      expect(res2.cancelledReason).toBe("escape_killswitch");
+      expect(res2.records.some((r) => r.executed)).toBe(false);
+
+      const turn3 = engine.runTurn("confirm delete 3");
+      await new Promise((r) => setTimeout(r, 40));
+      client.sendJson("computer.input.nack", {
+        reason: "user_takeover",
+        held_released: [],
+      });
+      const res3 = await turn3;
+      expect(res3.ok).toBe(false);
+      expect(res3.cancelledReason).toBe("user_takeover");
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("resolves point #N bounds, blocks stripped AXSecureTextField #N, and flushes C3 on confirm denial", async () => {
+    const engine = new SkydiveEngine({
+      settings: { mode: "drive", provider: "fake" },
+    });
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    const messages: HostToCompanionMessage[] = [];
+    client.on("message", (msg) => messages.push(msg));
+
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+
+      client.sendJson("ax.elements", {
+        table_id: "tbl-sec",
+        frame_seq: 1,
+        target_bundle_id: "com.example.editor",
+        target_pid: 42,
+        truncated: false,
+        elements: [
+          {
+            n: 1,
+            role: "AXButton",
+            name: "Submit",
+            bounds: [100, 200, 80, 40],
+            actions: ["AXPress"],
+          },
+          {
+            n: 2,
+            role: "AXSecureTextField",
+            name: "Password",
+            value: "secret",
+            bounds: [100, 260, 120, 30],
+            actions: [],
+          },
+        ],
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      engine.setModelAdapter(
+        new FakeModelAdapter({
+          scriptedLines: ['point #1 "Click Submit"', 'type #2 "injected"'],
+        }),
+      );
+      const res1 = await engine.runTurn("point and test secure", {
+        requiresVision: false,
+      });
+      expect(res1.ok).toBe(true);
+      await new Promise((r) => setTimeout(r, 25));
+      const inkMsg = messages.find((m) => m.type === "ink.draw");
+      expect(inkMsg?.type).toBe("ink.draw");
+      if (inkMsg?.type === "ink.draw") {
+        expect(inkMsg.data.rect).toEqual([140, 220, 1, 1]);
+      }
+      const blockedSecure = res1.records.find(
+        (r) => r.command.verb === "type",
+      );
+      expect(blockedSecure?.verdict.outcome).toBe("block");
+      expect(blockedSecure?.verdict.reason).toBe("secure_input");
+
+      // Deny confirm -> flushes C3 (click)
+      messages.length = 0;
+      engine.setModelAdapter(
+        new FakeModelAdapter({
+          scriptedLines: ["press cmd+delete", "click 300 300 left"],
+        }),
+      );
+      const denyListener = (msg: HostToCompanionMessage): void => {
+        if (msg.type === "confirm.request") {
+          client.sendJson("confirm.response", {
+            confirm_id: msg.data.confirm_id,
+            approved: false,
+          });
+        }
+      };
+      client.on("message", denyListener);
+      const res2 = await engine.runTurn("confirm then click", {
+        requiresVision: false,
+      });
+      client.off("message", denyListener);
+      expect(res2.records.some((r) => r.executed)).toBe(false);
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("isolates superseded runTurn state, cleans up on mid-stream error, and preserves concurrent setModelAdapter during runDryRunCheck", async () => {
+    const engine = new SkydiveEngine({
+      awaitCommandResults: true,
+      settings: { mode: "drive", provider: "fake" },
+    });
+    const labels: Array<{ state: string; label: string }> = [];
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.label.updated") {
+        labels.push({ state: msg.data.state, label: msg.data.label });
+      }
+      if (msg.type === "computer.commands") {
+        // Leave Turn 1's click 111 111 suspended so Turn 2 supersedes it; ack all others
+        if (msg.data.cmds[0]?.line !== "click 111 111 left") {
+          client.sendJson("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+          });
+        }
+      }
+    });
+
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+
+      engine.setModelAdapter(
+        new FakeModelAdapter({ scriptedLines: ["click 111 111 left"] }),
+      );
+      const t1 = engine.runTurn("turn 1", { requiresVision: false });
+      await new Promise((r) => setTimeout(r, 25));
+
+      engine.setModelAdapter(
+        new FakeModelAdapter({ scriptedLines: ["click 222 222 left"] }),
+      );
+      const t2 = engine.runTurn("turn 2", { requiresVision: false });
+
+      const [r1, r2] = await Promise.all([t1, t2]);
+      expect(r1.ok).toBe(false);
+      expect(r1.cancelledReason).toBe("superseded_by_new_turn");
+      expect(r2.ok).toBe(true);
+
+      // Mid-stream planStream failure must cancel pending confirm
+      engine.setModelAdapter({
+        id: "err-stream",
+        provider: "fake",
+        model: "err",
+        supportsVision: true,
+        async *planStream() {
+          yield "press cmd+delete\n";
+          await new Promise((r) => setTimeout(r, 20));
+          throw new Error("stream_boom");
+        },
+      });
+      const errRes = await engine.runTurn("mid-stream error", {
+        requiresVision: false,
+      });
+      expect(errRes.ok).toBe(false);
+      expect(errRes.error).toContain("stream_boom");
+      expect(engine.planner.hasPendingConfirm).toBe(false);
+
+      // Concurrent setModelAdapter during runDryRunCheck must not be clobbered
+      const newAdapter = new FakeModelAdapter({
+        id: "new-adapter",
+        scriptedLines: ["wait 10"],
+      });
+      const dryRunPromise = engine.runDryRunCheck("check");
+      engine.setModelAdapter(newAdapter);
+      await dryRunPromise;
+      expect(engine.planner.getModelAdapter()).toBe(newAdapter);
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+    expect(labels.length).toBeGreaterThan(0);
+  });
+
+  it("transitions getBuddyState() from paused to idle immediately on escape_killswitch nack", async () => {
+    const engine = new SkydiveEngine({
+      settings: { mode: "drive", provider: "fake" },
+    });
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+
+      client.sendJson("launcher.state", {
+        visible: true,
+        working: false,
+        state: "paused",
+        settings_ready: true,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(engine.getBuddyState()).toBe("paused");
+
+      client.sendJson("computer.input.nack", {
+        reason: "escape_killswitch",
+        held_released: ["cmd"],
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(engine.getBuddyState()).toBe("idle");
+      expect(engine.getStatus().state).toBe("visible");
+
+      client.sendJson("computer.input.nack", {
+        reason: "user_takeover",
+        held_released: [],
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(engine.getBuddyState()).toBe("paused");
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("runs CLI demo and doctor cleanly", async () => {
+    const demoReport = await runDemo();
+    expect(demoReport.ok).toBe(true);
+    expect(demoReport.checks.every((c) => c.ok)).toBe(true);
+
+    const doctorReport = runDoctor({});
+    expect(doctorReport.ok).toBe(true);
+  });
+});

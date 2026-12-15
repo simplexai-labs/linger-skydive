@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+jobs:
+  node:
+    name: Node (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm open-skydive demo
+      - run: pnpm open-skydive doctor
+
+  macos-swift:
+    name: macOS Swift Companion
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash -n scripts/e2e-macos-smoke.sh
+      - run: swift test --package-path native/macos
+      - run: swift build -c release --package-path native/macos
+      - name: Verify flat zero-dependency swiftc build
+        run: |
+          swiftc -O -target arm64-apple-macos14.0 \
+            native/macos/Sources/SkydiveKit/*.swift \
+            native/macos/Sources/SkydiveApp/main.swift \
+            -o "${RUNNER_TEMP}/linger-skydive-flat"
+          file "${RUNNER_TEMP}/linger-skydive-flat"
+      - name: Run macOS companion UDS smoke (headless CI mode)
+        run: bash scripts/e2e-macos-smoke.sh --allow-no-tcc

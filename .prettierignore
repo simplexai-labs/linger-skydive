@@ -1,0 +1,5 @@
+node_modules
+dist
+coverage
+native/macos/.build
+pnpm-lock.yaml

@@ -1,0 +1,405 @@
+export const SKYDIVE_PROTOCOL_VERSION = 1 as const;
+export const MAX_SOCKET_PATH_BYTES = 103;
+export const AUTH_TIMEOUT_MS = 5_000;
+export const BINARY_HEADER_BYTES = 13;
+export const MAX_JPEG_BYTES = 8 * 1024 * 1024;
+export const MAX_WAIT_MS = 10_000;
+export const CONFIRM_COUNTDOWN_SECONDS = 30;
+export const SKYDIVE_EVENT_SOURCE_USER_DATA = 0x534b5944;
+
+export const BINARY_KIND_JPEG = 1 as const;
+export const BINARY_KIND_MIC_PCM16 = 2 as const;
+export const BINARY_KIND_TTS_PCM16 = 3 as const;
+
+export type SkydiveBinaryKind =
+  | typeof BINARY_KIND_JPEG
+  | typeof BINARY_KIND_MIC_PCM16
+  | typeof BINARY_KIND_TTS_PCM16;
+
+export type SkydiveMode = "dry-run" | "background" | "drive" | "guide";
+export type SkydiveLauncherState = "closed" | "visible" | "working";
+export type SkydiveBuddyState =
+  | "idle"
+  | "listening"
+  | "thinking"
+  | "working"
+  | "waiting"
+  | "paused"
+  | "error"
+  | "done";
+
+export type SkydiveSafetyOutcome =
+  | "allow"
+  | "confirm"
+  | "block"
+  | "would_confirm";
+
+export type SkydiveStopReason =
+  | "user_stop"
+  | "escape_killswitch"
+  | "shutdown"
+  | "update_if_idle";
+
+export type SkydiveNackReason =
+  | "user_takeover"
+  | "escape_killswitch"
+  | "stale_display_frame"
+  | "protected_app"
+  | "secure_input"
+  | "tcc_denied"
+  | "user_stop"
+  | "shutdown"
+  | "update_if_idle";
+
+export type SkydivePermissionValue = "granted" | "denied" | "not_determined";
+export type SkydiveBinaryPermissionValue = "granted" | "denied";
+export type SkydivePermissionName =
+  | "screen_recording"
+  | "accessibility"
+  | "microphone";
+export type SkydivePermissionAction = "prompt" | "open_settings" | "relaunch";
+
+export type SkydiveInkShape =
+  | "circle"
+  | "highlight"
+  | "arrow"
+  | "rect"
+  | "label";
+
+export type SkydiveCoordinateSpace = "pixels" | "norm1000";
+
+export const PROTECTED_MAC_BUNDLE_IDS: readonly string[] = [
+  "com.apple.systempreferences",
+  "com.apple.keychainaccess",
+  "com.apple.SecurityAgent",
+  "com.apple.UserNotificationCenter",
+];
+
+export function isProtectedBundleId(bundleId: string | undefined): boolean {
+  if (!bundleId) return false;
+  const trimmed = bundleId.trim().toLowerCase();
+  if (trimmed.length === 0) return false;
+  return PROTECTED_MAC_BUNDLE_IDS.some(
+    (entry) => entry.toLowerCase() === trimmed,
+  );
+}
+
+export interface SkydiveLogger {
+  info(event: string, fields?: Record<string, unknown>): void;
+  warn(event: string, fields?: Record<string, unknown>): void;
+  error(event: string, fields?: Record<string, unknown>): void;
+}
+
+export function createNoopLogger(): SkydiveLogger {
+  return {
+    info: () => {},
+    warn: () => {},
+    error: () => {},
+  };
+}
+
+export interface SkydiveControlOption {
+  readonly value: string;
+  readonly label: string;
+  readonly caption?: string;
+}
+
+export interface SkydiveSettingControl {
+  readonly id: string;
+  readonly label: string;
+  readonly kind:
+    | "toggle"
+    | "choice"
+    | "slider"
+    | "text"
+    | "shortcut"
+    | "action"
+    | "info";
+  readonly value: string;
+  readonly enabled: boolean;
+  readonly hint?: string;
+  readonly choices?: readonly SkydiveControlOption[];
+  readonly minimum?: number;
+  readonly maximum?: number;
+  readonly step?: number;
+}
+
+export interface SkydiveSettingsSection {
+  readonly title: string;
+  readonly controls: readonly SkydiveSettingControl[];
+}
+
+export interface SkydiveAnchor {
+  readonly x: number;
+  readonly y: number;
+  readonly diameter?: number;
+}
+
+export interface SkydivePermissionsStatus {
+  readonly screen_recording: SkydivePermissionValue;
+  readonly accessibility: SkydiveBinaryPermissionValue;
+  readonly microphone: SkydivePermissionValue;
+  readonly relaunch_required: boolean;
+}
+
+export interface SkydiveStatus {
+  readonly available: boolean;
+  readonly enabled: boolean;
+  readonly state: SkydiveLauncherState;
+  readonly mode: SkydiveMode;
+  readonly settingsReady: boolean;
+  readonly companionConnected: boolean;
+  readonly error?: string;
+}
+
+export interface SkydiveEnvelope<
+  TType extends string = string,
+  TData extends object = Record<string, unknown>,
+> {
+  readonly type: TType;
+  readonly id: string;
+  readonly seq: number;
+  readonly ts: number;
+  readonly data: TData;
+}
+
+export interface SkydiveBinaryFrame {
+  readonly kind: SkydiveBinaryKind;
+  readonly ts: number;
+  readonly seq: number;
+  readonly payload: Uint8Array;
+}
+
+export interface SessionCreatedData {
+  readonly session_id: string;
+  readonly mode: SkydiveMode;
+  readonly capabilities: readonly string[];
+  readonly protected_bundle_ids: readonly string[];
+  readonly protocol_version?: number;
+  readonly anchor?: SkydiveAnchor;
+}
+
+export interface ComputerLabelUpdatedData {
+  readonly state: SkydiveBuddyState;
+  readonly label: string;
+  readonly detail?: string;
+}
+
+export interface ComputerCommandElementRef {
+  readonly table_id: string;
+  readonly index: number;
+}
+
+export interface ComputerCommandTargetPoint {
+  readonly x: number;
+  readonly y: number;
+  readonly display?: number;
+  readonly space?: "points" | "norm1000" | "pixels";
+}
+
+export interface ComputerCommandItem {
+  readonly line: string;
+  readonly verb: string;
+  readonly args: readonly (string | number)[];
+  readonly element?: ComputerCommandElementRef;
+  readonly target?: ComputerCommandTargetPoint;
+}
+
+export interface ComputerCommandsData {
+  readonly cmd_id: string;
+  readonly mode: SkydiveMode;
+  readonly frame_seq: number;
+  readonly frame_gen: number;
+  readonly cmds: readonly ComputerCommandItem[];
+}
+
+export interface ComputerSafetyEventData {
+  readonly cmd_id: string;
+  readonly outcome: SkydiveSafetyOutcome;
+  readonly risk?: number;
+  readonly reason?: string;
+}
+
+export interface ConfirmRequestData {
+  readonly confirm_id: string;
+  readonly cmd_id: string;
+  readonly summary: string;
+  readonly countdown_s: number;
+}
+
+export interface SayData {
+  readonly text: string;
+  readonly speak: boolean;
+}
+
+export interface InkDrawData {
+  readonly shape: SkydiveInkShape;
+  readonly rect: readonly [number, number, number, number];
+  readonly end?: readonly [number, number];
+  readonly color?: string;
+  readonly text?: string;
+  readonly ttl_ms: number;
+  readonly clip?: readonly [number, number, number, number];
+}
+
+export interface InkClearData {
+  readonly target?: string;
+}
+
+export interface UiVisibilityData {
+  readonly visible: boolean;
+  readonly open_composer?: boolean;
+  readonly anchor?: SkydiveAnchor;
+}
+
+export interface SettingsResponseData {
+  readonly request_id: string;
+  readonly sections?: readonly SkydiveSettingsSection[];
+  readonly error?: string;
+}
+
+export interface PermissionsCommandData {
+  readonly permission?: SkydivePermissionName;
+  readonly action?: SkydivePermissionAction;
+}
+
+export interface SessionStopData {
+  readonly reason: SkydiveStopReason;
+}
+
+export interface AuthData {
+  readonly token: string;
+  readonly protocol_version: number;
+  readonly app_version: string;
+  readonly pid: number;
+}
+
+export interface InputTextData {
+  readonly text: string;
+  readonly mode?: SkydiveMode;
+  readonly target_bundle_id?: string;
+}
+
+export interface InputAudioData {
+  readonly sample_rate: number;
+  readonly commit: boolean;
+}
+
+export interface DisplayInfo {
+  readonly display_id: number;
+  readonly rect?: readonly [number, number, number, number];
+  readonly x?: number;
+  readonly y?: number;
+  readonly width?: number;
+  readonly height?: number;
+  readonly scale: number;
+  readonly is_active?: boolean;
+  readonly is_primary?: boolean;
+}
+
+export interface CursorPoint {
+  readonly x: number;
+  readonly y: number;
+}
+
+export interface MediaFrameMetaData {
+  readonly seq: number;
+  readonly frame_gen: number;
+  readonly display_id: number;
+  readonly width: number;
+  readonly height: number;
+  readonly scale: number;
+  readonly active_display_rect: readonly [number, number, number, number];
+  readonly displays: readonly DisplayInfo[];
+  readonly frontmost_bundle_id?: string;
+  readonly frontmost_app?: string;
+  readonly cursor: CursorPoint;
+  readonly secure_input?: boolean;
+}
+
+export interface AxElementEntry {
+  readonly n: number;
+  readonly role: string;
+  readonly name: string;
+  readonly value?: string;
+  readonly bounds: readonly [number, number, number, number];
+  readonly actions: readonly string[];
+}
+
+export interface AxElementsData {
+  readonly table_id: string;
+  readonly frame_seq: number;
+  readonly target_bundle_id: string;
+  readonly target_pid: number;
+  readonly truncated: boolean;
+  readonly elements: readonly AxElementEntry[];
+}
+
+export interface ComputerCommandResultsData {
+  readonly cmd_id: string;
+  readonly ok: boolean;
+  readonly error?: string;
+  readonly applied_at?: number;
+}
+
+export interface ComputerInputNackData {
+  readonly reason: SkydiveNackReason;
+  readonly held_released: readonly string[];
+}
+
+export interface ConfirmResponseData {
+  readonly confirm_id: string;
+  readonly approved: boolean;
+}
+
+export interface LauncherStateData {
+  readonly visible: boolean;
+  readonly working: boolean;
+  readonly state: SkydiveBuddyState;
+  readonly settings_ready: boolean;
+}
+
+export interface UiActionData {
+  readonly action: "open_settings" | "toggle_mode" | "stop";
+  readonly payload?: Record<string, unknown>;
+}
+
+export interface SettingsRequestData {
+  readonly request_id: string;
+  readonly id?: string;
+  readonly value?: string;
+}
+
+export type HostToCompanionMessage =
+  | SkydiveEnvelope<"session.created", SessionCreatedData>
+  | SkydiveEnvelope<"computer.label.updated", ComputerLabelUpdatedData>
+  | SkydiveEnvelope<"computer.commands", ComputerCommandsData>
+  | SkydiveEnvelope<"computer.safety.started", ComputerSafetyEventData>
+  | SkydiveEnvelope<"computer.safety.finished", ComputerSafetyEventData>
+  | SkydiveEnvelope<"confirm.request", ConfirmRequestData>
+  | SkydiveEnvelope<"say", SayData>
+  | SkydiveEnvelope<"ink.draw", InkDrawData>
+  | SkydiveEnvelope<"ink.clear", InkClearData>
+  | SkydiveEnvelope<"ui.visibility", UiVisibilityData>
+  | SkydiveEnvelope<"settings.response", SettingsResponseData>
+  | SkydiveEnvelope<"permissions.get", PermissionsCommandData>
+  | SkydiveEnvelope<"permissions.prompt", PermissionsCommandData>
+  | SkydiveEnvelope<"permissions.relaunch", PermissionsCommandData>
+  | SkydiveEnvelope<"session.stop", SessionStopData>;
+
+export type CompanionToHostMessage =
+  | SkydiveEnvelope<"auth", AuthData>
+  | SkydiveEnvelope<"input.text", InputTextData>
+  | SkydiveEnvelope<"input.audio.start", InputAudioData>
+  | SkydiveEnvelope<"input.audio.end", InputAudioData>
+  | SkydiveEnvelope<"media.frame.meta", MediaFrameMetaData>
+  | SkydiveEnvelope<"ax.elements", AxElementsData>
+  | SkydiveEnvelope<"computer.command.results", ComputerCommandResultsData>
+  | SkydiveEnvelope<"computer.input.nack", ComputerInputNackData>
+  | SkydiveEnvelope<"confirm.response", ConfirmResponseData>
+  | SkydiveEnvelope<"launcher.state", LauncherStateData>
+  | SkydiveEnvelope<"ui.action", UiActionData>
+  | SkydiveEnvelope<"permissions.status", SkydivePermissionsStatus>
+  | SkydiveEnvelope<"permissions.request", SkydivePermissionsStatus>
+  | SkydiveEnvelope<"settings.get", SettingsRequestData>
+  | SkydiveEnvelope<"settings.set", SettingsRequestData>;

@@ -1,0 +1,76 @@
+import { runDemo, runDoctor, runServe } from "./commands.js";
+
+function printUsage(): void {
+  process.stdout.write(
+    [
+      "Usage: open-skydive <command> [options]",
+      "",
+      "Commands:",
+      "  demo                 Run headless fake-brain UDS + safety verification",
+      "  doctor               Verify Node runtime, 0700 UDS dir, and companion path",
+      "  serve [options]      Start Skydive control socket server",
+      "",
+      "Serve options:",
+      "  --socket <path>      Custom UDS socket path (<104 bytes)",
+      "  --token <hex>        Custom auth token (default: random 32-byte hex)",
+      "  --provider <name>    fake | openai | anthropic | gemini | openai-compatible | codex-cli",
+      "  --model <name>       Model identifier",
+      "  --base-url <url>     Custom endpoint base URL",
+      "  --mode <mode>        dry-run | background | drive | guide",
+      "  --vision / --no-vision",
+      "  --print-token        Print generated token to stdout (dev only)",
+      "",
+    ].join("\n"),
+  );
+}
+
+export async function main(
+  argv: readonly string[] = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<number> {
+  const command = argv[0];
+  const rest = argv.slice(1);
+
+  if (!command || command === "--help" || command === "-h") {
+    printUsage();
+    return 0;
+  }
+
+  if (command === "demo") {
+    const verbose = rest.includes("--verbose");
+    const report = await runDemo({ verbose });
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return report.ok ? 0 : 1;
+  }
+
+  if (command === "doctor") {
+    const report = runDoctor(env);
+    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    return report.ok ? 0 : 1;
+  }
+
+  if (command === "serve") {
+    await runServe(rest, env);
+    return 0;
+  }
+
+  process.stderr.write(`Unknown command: ${command}\n`);
+  printUsage();
+  return 1;
+}
+
+const isMain =
+  process.argv[1]?.endsWith("cli.js") || process.argv[1]?.endsWith("cli.ts");
+if (isMain) {
+  main().then(
+    (code) => {
+      process.exitCode = code;
+    },
+    (error) => {
+      process.stderr.write(
+        `${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exitCode = 1;
+    },
+  );
+}

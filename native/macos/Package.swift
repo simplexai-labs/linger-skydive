@@ -1,0 +1,45 @@
+// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "OpenSkydiveMacOS",
+    platforms: [
+        .macOS(.v14),
+    ],
+    products: [
+        .library(
+            name: "SkydiveKit",
+            targets: ["SkydiveKit"]
+        ),
+        .executable(
+            name: "OpenSkydiveOverlay",
+            targets: ["SkydiveApp"]
+        ),
+        .executable(
+            name: "FixtureApp",
+            targets: ["FixtureApp"]
+        ),
+    ],
+    targets: [
+        .target(
+            name: "SkydiveKit",
+            dependencies: [],
+            path: "Sources/SkydiveKit"
+        ),
+        .executableTarget(
+            name: "SkydiveApp",
+            dependencies: ["SkydiveKit"],
+            path: "Sources/SkydiveApp"
+        ),
+        .executableTarget(
+            name: "FixtureApp",
+            dependencies: [],
+            path: "Sources/FixtureApp"
+        ),
+        .testTarget(
+            name: "SkydiveKitTests",
+            dependencies: ["SkydiveKit"],
+            path: "Tests/SkydiveKitTests"
+        ),
+    ]
+)

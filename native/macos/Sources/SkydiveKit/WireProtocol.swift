@@ -1,0 +1,460 @@
+import Darwin
+import Foundation
+
+public enum SkydiveProtocolConstants {
+    public static let protocolVersion = 1
+    public static let maxScreenFrameBytes = 8 * 1024 * 1024
+    public static let mediaHeaderSize = 13
+    public static let syntheticEventMagic: Int64 = 0x534B5944 // "SKYD"
+    public static let validNackReasons: Set<String> = [
+        "user_takeover",
+        "escape_killswitch",
+        "stale_display_frame",
+        "protected_app",
+        "secure_input",
+        "tcc_denied",
+    ]
+}
+
+public enum SkydiveMode: String, Codable, Sendable, CaseIterable {
+    case dryRun = "dry-run"
+    case background = "background"
+    case drive = "drive"
+    case guide = "guide"
+}
+
+public enum BuddyState: String, Codable, Sendable {
+    case idle
+    case listening
+    case thinking
+    case working
+    case waiting
+    case paused
+    case error
+    case done
+}
+
+public enum MediaFrameKind: UInt8, Sendable {
+    case screenJPEG = 1
+    case micPCM16 = 2
+    case ttsPCM16 = 3
+}
+
+public struct MediaFrame: Sendable, Equatable {
+    public let kind: MediaFrameKind
+    public let timestamp: Double
+    public let seq: UInt32
+    public let payload: Data
+
+    public init(kind: MediaFrameKind, timestamp: Double, seq: UInt32, payload: Data) {
+        self.kind = kind
+        self.timestamp = timestamp
+        self.seq = seq
+        self.payload = payload
+    }
+}
+
+public enum MediaFrameCodecError: Error, Equatable {
+    case truncatedHeader
+    case unknownKind(UInt8)
+    case payloadTooLarge(Int)
+}
+
+public enum MediaFrameCodec {
+    /// Encodes a 13-byte big-endian `>BdI` header followed by raw payload bytes.
+    public static func encode(_ frame: MediaFrame) throws -> Data {
+        if frame.kind == .screenJPEG && frame.payload.count > SkydiveProtocolConstants.maxScreenFrameBytes {
+            throw MediaFrameCodecError.payloadTooLarge(frame.payload.count)
+        }
+        var data = Data(capacity: SkydiveProtocolConstants.mediaHeaderSize + frame.payload.count)
+        data.append(frame.kind.rawValue)
+
+        var tsBits = frame.timestamp.bitPattern.bigEndian
+        withUnsafeBytes(of: &tsBits) { data.append(contentsOf: $0) }
+
+        var seqBE = frame.seq.bigEndian
+        withUnsafeBytes(of: &seqBE) { data.append(contentsOf: $0) }
+
+        data.append(frame.payload)
+        return data
+    }
+
+    /// Decodes a 13-byte big-endian `>BdI` header and raw payload.
+    public static func decode(_ data: Data) throws -> MediaFrame {
+        guard data.count >= SkydiveProtocolConstants.mediaHeaderSize else {
+            throw MediaFrameCodecError.truncatedHeader
+        }
+        let start = data.startIndex
+        let rawKind = data[start]
+        guard let kind = MediaFrameKind(rawValue: rawKind) else {
+            throw MediaFrameCodecError.unknownKind(rawKind)
+        }
+
+        var tsBitsBE: UInt64 = 0
+        _ = withUnsafeMutableBytes(of: &tsBitsBE) { dst in
+            data.copyBytes(to: dst, from: data.index(start, offsetBy: 1)..<data.index(start, offsetBy: 9))
+        }
+        let timestamp = Double(bitPattern: UInt64(bigEndian: tsBitsBE))
+
+        var seqBE: UInt32 = 0
+        _ = withUnsafeMutableBytes(of: &seqBE) { dst in
+            data.copyBytes(to: dst, from: data.index(start, offsetBy: 9)..<data.index(start, offsetBy: 13))
+        }
+        let seq = UInt32(bigEndian: seqBE)
+
+        let payload = data.subdata(in: data.index(start, offsetBy: 13)..<data.endIndex)
+        return MediaFrame(kind: kind, timestamp: timestamp, seq: seq, payload: payload)
+    }
+}
+
+public enum ControlTokenError: Error, Equatable {
+    case missingToken
+    case unreadableFD(Int32, Int32)
+    case unreadableFile(String)
+}
+
+public enum ControlTokenLoader {
+    /// Reads the control socket auth token in priority order:
+    /// 1. `SKYDIVE_CONTROL_TOKEN_FD` (inherited pipe FD, read to EOF and closed)
+    /// 2. `SKYDIVE_CONTROL_TOKEN_FILE` (`0600` file, unlinked immediately after reading)
+    /// 3. `SKYDIVE_CONTROL_TOKEN` environment fallback
+    public static func load(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> String {
+        if let rawFD = environment["SKYDIVE_CONTROL_TOKEN_FD"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawFD.isEmpty,
+           let fd = Int32(rawFD), fd >= 0 {
+            let token = try readAndCloseFD(fd)
+            if !token.isEmpty {
+                return token
+            }
+        }
+
+        if let filePath = environment["SKYDIVE_CONTROL_TOKEN_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !filePath.isEmpty {
+            let token = try readAndUnlinkFile(atPath: filePath)
+            if !token.isEmpty {
+                return token
+            }
+        }
+
+        if let envToken = environment["SKYDIVE_CONTROL_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envToken.isEmpty {
+            return envToken
+        }
+
+        throw ControlTokenError.missingToken
+    }
+
+    private static func readAndCloseFD(_ fd: Int32) throws -> String {
+        defer { _ = Darwin.close(fd) }
+        var collected = Data()
+        var buffer = [UInt8](repeating: 0, count: 1024)
+        while true {
+            let n = buffer.withUnsafeMutableBytes { ptr in
+                Darwin.read(fd, ptr.baseAddress, ptr.count)
+            }
+            if n > 0 {
+                collected.append(contentsOf: buffer[0..<n])
+            } else if n == 0 {
+                break
+            } else {
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                throw ControlTokenError.unreadableFD(fd, err)
+            }
+        }
+        return String(data: collected, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    private static func readAndUnlinkFile(atPath path: String) throws -> String {
+        defer { _ = Darwin.unlink(path) }
+        guard let data = FileManager.default.contents(atPath: path),
+              let raw = String(data: data, encoding: .utf8) else {
+            throw ControlTokenError.unreadableFile(path)
+        }
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// JSON-compatible dynamic value for wire payloads.
+public enum JSONValue: Codable, Equatable, Sendable {
+    case null
+    case bool(Bool)
+    case int(Int64)
+    case double(Double)
+    case string(String)
+    case array([JSONValue])
+    case object([String: JSONValue])
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        if container.decodeNil() {
+            self = .null
+        } else if let b = try? container.decode(Bool.self) {
+            self = .bool(b)
+        } else if let i = try? container.decode(Int64.self) {
+            self = .int(i)
+        } else if let d = try? container.decode(Double.self) {
+            self = .double(d)
+        } else if let s = try? container.decode(String.self) {
+            self = .string(s)
+        } else if let arr = try? container.decode([JSONValue].self) {
+            self = .array(arr)
+        } else if let obj = try? container.decode([String: JSONValue].self) {
+            self = .object(obj)
+        } else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unsupported JSON value")
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        switch self {
+        case .null:
+            try container.encodeNil()
+        case .bool(let b):
+            try container.encode(b)
+        case .int(let i):
+            try container.encode(i)
+        case .double(let d):
+            try container.encode(d)
+        case .string(let s):
+            try container.encode(s)
+        case .array(let arr):
+            try container.encode(arr)
+        case .object(let obj):
+            try container.encode(obj)
+        }
+    }
+
+    public var stringValue: String? {
+        if case .string(let s) = self { return s }
+        return nil
+    }
+
+    public var boolValue: Bool? {
+        if case .bool(let b) = self { return b }
+        return nil
+    }
+
+    public var intValue: Int? {
+        switch self {
+        case .int(let i): return Int(exactly: i)
+        case .double(let d): return Int(exactly: d)
+        default: return nil
+        }
+    }
+
+    public var doubleValue: Double? {
+        switch self {
+        case .double(let d): return d
+        case .int(let i): return Double(i)
+        default: return nil
+        }
+    }
+
+    public var arrayValue: [JSONValue]? {
+        if case .array(let arr) = self { return arr }
+        return nil
+    }
+
+    public var objectValue: [String: JSONValue]? {
+        if case .object(let obj) = self { return obj }
+        return nil
+    }
+
+    public subscript(key: String) -> JSONValue? {
+        objectValue?[key]
+    }
+}
+
+public struct WireEnvelope: Codable, Equatable, Sendable {
+    public let type: String
+    public let id: String
+    public let seq: UInt64
+    public let ts: Double
+    public let data: [String: JSONValue]
+
+    public init(type: String, id: String, seq: UInt64, ts: Double, data: [String: JSONValue]) {
+        self.type = type
+        self.id = id
+        self.seq = seq
+        self.ts = ts
+        self.data = data
+    }
+
+    public static func encode(_ envelope: WireEnvelope) throws -> Data {
+        let encoder = JSONEncoder()
+        return try encoder.encode(envelope)
+    }
+
+    public static func decode(_ data: Data) throws -> WireEnvelope {
+        let decoder = JSONDecoder()
+        return try decoder.decode(WireEnvelope.self, from: data)
+    }
+}
+
+public struct SkydiveAnchor: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let diameter: Double?
+
+    public init(x: Double, y: Double, diameter: Double? = nil) {
+        self.x = x
+        self.y = y
+        self.diameter = diameter
+    }
+}
+
+public struct ElementRef: Codable, Equatable, Sendable {
+    public let tableId: String
+    public let index: Int
+
+    enum CodingKeys: String, CodingKey {
+        case tableId = "table_id"
+        case index
+    }
+}
+
+public struct CommandTargetPoint: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+    public let display: UInt32?
+    public let space: String?
+}
+
+public struct ComputerCommand: Codable, Equatable, Sendable {
+    public let line: String
+    public let verb: String
+    public let args: [JSONValue]
+    public let element: ElementRef?
+    public let target: CommandTargetPoint?
+
+    public init(
+        line: String,
+        verb: String,
+        args: [JSONValue] = [],
+        element: ElementRef? = nil,
+        target: CommandTargetPoint? = nil
+    ) {
+        self.line = line
+        self.verb = verb
+        self.args = args
+        self.element = element
+        self.target = target
+    }
+}
+
+public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
+    public let cmdId: String
+    public let mode: SkydiveMode
+    public let frameSeq: UInt64
+    public let frameGen: UInt64
+    public let cmds: [ComputerCommand]
+
+    enum CodingKeys: String, CodingKey {
+        case cmdId = "cmd_id"
+        case mode
+        case frameSeq = "frame_seq"
+        case frameGen = "frame_gen"
+        case cmds
+    }
+}
+
+public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
+    public let confirmId: String
+    public let cmdId: String
+    public let summary: String
+    public let countdownS: Double
+
+    enum CodingKeys: String, CodingKey {
+        case confirmId = "confirm_id"
+        case cmdId = "cmd_id"
+        case summary
+        case countdownS = "countdown_s"
+    }
+}
+
+public struct InkDrawPayload: Codable, Equatable, Sendable {
+    public let shape: String
+    public let rect: [Double]
+    public let end: [Double]?
+    public let color: String?
+    public let text: String?
+    public let ttlMs: Int
+    public let clip: [Double]?
+
+    enum CodingKeys: String, CodingKey {
+        case shape
+        case rect
+        case end
+        case color
+        case text
+        case ttlMs = "ttl_ms"
+        case clip
+    }
+}
+
+public struct DisplayDescriptor: Codable, Equatable, Sendable {
+    public let displayId: UInt32
+    public let rect: [Double]
+    public let scale: Double
+    public let isActive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case displayId = "display_id"
+        case rect
+        case scale
+        case isActive = "is_active"
+    }
+
+    public init(displayId: UInt32, rect: [Double], scale: Double, isActive: Bool) {
+        self.displayId = displayId
+        self.rect = rect
+        self.scale = scale
+        self.isActive = isActive
+    }
+}
+
+public struct AXElementEntry: Codable, Equatable, Sendable {
+    public let n: Int
+    public let role: String
+    public let name: String
+    public let value: String?
+    public let bounds: [Double]
+    public let actions: [String]
+
+    public init(n: Int, role: String, name: String, value: String? = nil, bounds: [Double], actions: [String]) {
+        self.n = n
+        self.role = role
+        self.name = name
+        self.value = value
+        self.bounds = bounds
+        self.actions = actions
+    }
+}
+
+public struct PermissionsSnapshot: Codable, Equatable, Sendable {
+    public let screenRecording: String
+    public let accessibility: String
+    public let microphone: String
+    public let relaunchRequired: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case screenRecording = "screen_recording"
+        case accessibility
+        case microphone
+        case relaunchRequired = "relaunch_required"
+    }
+
+    public func toJSONObject() -> [String: JSONValue] {
+        [
+            "screen_recording": .string(screenRecording),
+            "accessibility": .string(accessibility),
+            "microphone": .string(microphone),
+            "relaunch_required": .bool(relaunchRequired),
+        ]
+    }
+}

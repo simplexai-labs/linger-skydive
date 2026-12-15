@@ -1,0 +1,121 @@
+import AVFoundation
+import AppKit
+import ApplicationServices
+import CoreGraphics
+import Foundation
+
+public enum SkydivePermissionKind: String, Codable, Sendable {
+    case screenRecording = "screen_recording"
+    case accessibility
+    case microphone
+}
+
+public enum SkydivePermissionAction: String, Codable, Sendable {
+    case prompt
+    case openSettings = "open_settings"
+    case relaunch
+}
+
+public final class PermissionsManager: @unchecked Sendable {
+    private let initialScreenRecordingGranted: Bool
+
+    public init() {
+        self.initialScreenRecordingGranted = CGPreflightScreenCaptureAccess()
+    }
+
+    public func currentStatus() -> PermissionsSnapshot {
+        let screenOK = CGPreflightScreenCaptureAccess()
+        let axOK = AXIsProcessTrusted()
+        let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+
+        let screenState = screenOK ? "granted" : "denied"
+        let axState = axOK ? "granted" : "denied"
+        let micState: String
+        switch micStatus {
+        case .authorized:
+            micState = "granted"
+        case .notDetermined:
+            micState = "not_determined"
+        case .denied, .restricted:
+            micState = "denied"
+        @unknown default:
+            micState = "denied"
+        }
+
+        // macOS requires an app restart when Screen Recording is granted after launch.
+        let relaunchRequired = (!initialScreenRecordingGranted && screenOK)
+
+        return PermissionsSnapshot(
+            screenRecording: screenState,
+            accessibility: axState,
+            microphone: micState,
+            relaunchRequired: relaunchRequired
+        )
+    }
+
+    public func handlePrompt(
+        permission: SkydivePermissionKind,
+        action: SkydivePermissionAction,
+        completion: @escaping @Sendable (PermissionsSnapshot) -> Void
+    ) {
+        switch action {
+        case .openSettings:
+            openSystemSettings(for: permission)
+            completion(currentStatus())
+
+        case .relaunch:
+            completion(currentStatus())
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                self.relaunchSelf()
+            }
+
+        case .prompt:
+            switch permission {
+            case .screenRecording:
+                _ = CGRequestScreenCaptureAccess()
+                completion(currentStatus())
+            case .accessibility:
+                let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+                let opts = [key: true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(opts)
+                completion(currentStatus())
+            case .microphone:
+                AVCaptureDevice.requestAccess(for: .audio) { _ in
+                    completion(self.currentStatus())
+                }
+            }
+        }
+    }
+
+    public func openSystemSettings(for permission: SkydivePermissionKind) {
+        let urlString: String
+        switch permission {
+        case .screenRecording:
+            urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        case .accessibility:
+            urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        case .microphone:
+            urlString = "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        }
+        guard let url = URL(string: urlString) else { return }
+        DispatchQueue.main.async {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    public func relaunchSelf() {
+        let bundleURL = Bundle.main.bundleURL
+        if bundleURL.pathExtension == "app" {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+            proc.arguments = ["-n", bundleURL.path]
+            try? proc.run()
+        } else if let exePath = CommandLine.arguments.first {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: exePath)
+            proc.arguments = Array(CommandLine.arguments.dropFirst())
+            try? proc.run()
+        }
+        NSApplication.shared.terminate(nil)
+    }
+}
