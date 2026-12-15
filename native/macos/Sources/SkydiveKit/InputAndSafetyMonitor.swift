@@ -568,7 +568,7 @@ public final class CommandExecutor: @unchecked Sendable {
             }
 
             let verb = cmd.verb.lowercased()
-            if ModePolicy.actingVerbs.contains(verb) && verb != "inspect" {
+            if ModePolicy.actingVerbs.contains(verb) {
                 let effectiveBundle = payload.mode == .background
                     ? (payload.targetBundleId ?? frontBundle)
                     : frontBundle
@@ -873,8 +873,13 @@ public final class CommandExecutor: @unchecked Sendable {
                 if isPIDProtected(pid) {
                     return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
                 }
-                if !combo.contains("+"), let via = axBuilder.performAXKeyConfirmCancel(pid: pid, key: combo) {
+                switch axBuilder.performAXKeyConfirmCancel(pid: pid, key: combo) {
+                case .handled(let via):
                     return CommandExecutionOutcome(ok: true, observed: ["via": via, "pid": String(pid)])
+                case .secureElement:
+                    return CommandExecutionOutcome(ok: false, error: "secure_input", nackReason: "secure_input")
+                case .unsupported:
+                    break
                 }
                 return postKeyCombo(combo, targetPID: pid)
                     ? CommandExecutionOutcome(ok: true, observed: ["via": "pid-events", "pid": String(pid)])
@@ -940,8 +945,13 @@ public final class CommandExecutor: @unchecked Sendable {
                 if isPIDProtected(pid) {
                     return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
                 }
-                if let via = axBuilder.performAXTypeFocused(pid: pid, text: text) {
+                switch axBuilder.performAXTypeFocused(pid: pid, text: text) {
+                case .handled(let via):
                     return CommandExecutionOutcome(ok: true, observed: ["via": via, "pid": String(pid)])
+                case .secureElement:
+                    return CommandExecutionOutcome(ok: false, error: "secure_input", nackReason: "secure_input")
+                case .unsupported:
+                    break
                 }
                 postUnicodeText(text, targetPID: pid)
                 return CommandExecutionOutcome(ok: true, observed: ["via": "pid-events", "pid": String(pid)])
@@ -969,13 +979,24 @@ public final class CommandExecutor: @unchecked Sendable {
 
         case "hold":
             if mode == .dryRun { return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"]) }
-            guard AXIsProcessTrusted() else {
-                return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
-            }
             guard let key = cmd.args.first?.stringValue else {
                 return CommandExecutionOutcome(ok: false, error: "missing_key")
             }
-            let targetPID = mode == .background ? resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId) : nil
+            let targetPID: pid_t?
+            if mode == .background {
+                guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId) else {
+                    return CommandExecutionOutcome(ok: false, error: "no_target_app")
+                }
+                if isPIDProtected(pid) {
+                    return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+                }
+                targetPID = pid
+            } else {
+                targetPID = nil
+            }
+            guard AXIsProcessTrusted() else {
+                return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
+            }
             if key.lowercased() == "mouse" {
                 let btn = (cmd.args.count >= 2 ? cmd.args[1].stringValue : nil) ?? "left"
                 postMouseButton(down: true, at: currentCursor, button: btn, targetPID: targetPID)
@@ -991,15 +1012,39 @@ public final class CommandExecutor: @unchecked Sendable {
 
         case "release":
             if mode == .dryRun { return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"]) }
-            guard AXIsProcessTrusted() else {
-                return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
-            }
             guard let key = cmd.args.first?.stringValue else {
                 return CommandExecutionOutcome(ok: false, error: "missing_key")
             }
-            let targetPID = mode == .background ? resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId) : nil
+            let targetPID: pid_t?
+            if mode == .background {
+                let resolvedPID = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId)
+                if key.lowercased() == "all" {
+                    if let pid = resolvedPID, isPIDProtected(pid) {
+                        _ = modifierTracker.releaseAllHeld(postEvents: false)
+                        return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+                    }
+                    _ = modifierTracker.releaseAllHeld(
+                        postEvents: resolvedPID != nil && AXIsProcessTrusted(),
+                        cursorPoint: currentCursor,
+                        targetPID: resolvedPID
+                    )
+                    return CommandExecutionOutcome(ok: true, observed: ["via": "release_all"])
+                }
+                guard let pid = resolvedPID else {
+                    return CommandExecutionOutcome(ok: false, error: "no_target_app")
+                }
+                if isPIDProtected(pid) {
+                    return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+                }
+                targetPID = pid
+            } else {
+                targetPID = nil
+            }
+            guard AXIsProcessTrusted() else {
+                return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
+            }
             if key.lowercased() == "all" {
-                _ = modifierTracker.releaseAllHeld(postEvents: true, cursorPoint: currentCursor, targetPID: targetPID)
+                _ = modifierTracker.releaseAllHeld(postEvents: true, cursorPoint: currentCursor, targetPID: nil)
                 return CommandExecutionOutcome(ok: true, observed: ["via": "release_all"])
             }
             if key.lowercased() == "mouse" {
@@ -1052,8 +1097,15 @@ public final class CommandExecutor: @unchecked Sendable {
                 return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
             }
             stateLock.withLock { lastTargetPID = pid }
-            if button == "left" && clickCount == 1, let via = axBuilder.performAXClick(pid: pid, at: pt) {
-                return CommandExecutionOutcome(ok: true, observed: ["via": via, "pid": String(pid)])
+            if button == "left" && clickCount == 1 {
+                switch axBuilder.performAXClick(pid: pid, at: pt) {
+                case .handled(let via):
+                    return CommandExecutionOutcome(ok: true, observed: ["via": via, "pid": String(pid)])
+                case .secureElement:
+                    return CommandExecutionOutcome(ok: false, error: "secure_input", nackReason: "secure_input")
+                case .unsupported:
+                    break
+                }
             }
             postMouseClick(at: pt, button: button, clickCount: clickCount, targetPID: pid)
             return CommandExecutionOutcome(ok: true, observed: ["via": "pid-events", "pid": String(pid)])

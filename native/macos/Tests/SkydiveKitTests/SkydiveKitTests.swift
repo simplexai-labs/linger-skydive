@@ -523,6 +523,84 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertFalse(secureOutcome.ok)
         XCTAssertEqual(secureOutcome.error, "secure_input")
         XCTAssertEqual(secureOutcome.nackReason, "secure_input")
+
+        // inspect must ALSO fail closed under protected app or SecureInput without calling cropProvider
+        final class CropCounter: @unchecked Sendable {
+            let lock = NSLock()
+            var calls = 0
+        }
+        let cropCounter = CropCounter()
+        let inspectCmd = ComputerCommand(
+            line: "inspect 10 10 100 100",
+            verb: "inspect",
+            args: [.int(10), .int(10), .int(100), .int(100)]
+        )
+        protectedExecutor.setCropProvider { _ in
+            cropCounter.lock.lock()
+            cropCounter.calls += 1
+            cropCounter.lock.unlock()
+            return Data([0xFF, 0xD8, 0xFF, 0xD9])
+        }
+        let protectedInspect = protectedExecutor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-protected-inspect",
+            mode: .drive,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [inspectCmd]
+        ))
+        XCTAssertFalse(protectedInspect.ok)
+        XCTAssertEqual(protectedInspect.error, "protected_app")
+        XCTAssertNil(protectedInspect.cropJpegBase64)
+
+        secureExecutor.setCropProvider { _ in
+            cropCounter.lock.lock()
+            cropCounter.calls += 1
+            cropCounter.lock.unlock()
+            return Data([0xFF, 0xD8, 0xFF, 0xD9])
+        }
+        let secureInspect = secureExecutor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-secure-inspect",
+            mode: .guide,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [inspectCmd]
+        ))
+        XCTAssertFalse(secureInspect.ok)
+        XCTAssertEqual(secureInspect.error, "secure_input")
+        XCTAssertNil(secureInspect.cropJpegBase64)
+        XCTAssertEqual(cropCounter.calls, 0)
+
+        // hold / release in background mode without a resolved target PID must fail closed (never global HID)
+        let bgNoTargetExecutor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.example.FixtureApp" },
+            secureInputChecker: { false }
+        )
+        let holdRes = bgNoTargetExecutor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-bg-hold",
+            mode: .background,
+            frameSeq: 1,
+            frameGen: 1,
+            targetBundleId: "com.nonexistent.bundle.id",
+            cmds: [ComputerCommand(line: "hold shift", verb: "hold", args: [.string("shift")])]
+        ))
+        XCTAssertFalse(holdRes.ok)
+        XCTAssertEqual(holdRes.error, "no_target_app")
+
+        let releaseRes = bgNoTargetExecutor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-bg-release",
+            mode: .background,
+            frameSeq: 1,
+            frameGen: 1,
+            targetBundleId: "com.nonexistent.bundle.id",
+            cmds: [ComputerCommand(line: "release shift", verb: "release", args: [.string("shift")])]
+        ))
+        XCTAssertFalse(releaseRes.ok)
+        XCTAssertEqual(releaseRes.error, "no_target_app")
     }
 
     func testKillswitchIgnoresStalePausedLabelAndLabelUpdateDoesNotEchoLauncherState() throws {

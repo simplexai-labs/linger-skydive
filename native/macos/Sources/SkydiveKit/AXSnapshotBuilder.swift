@@ -132,6 +132,12 @@ public enum AXExecutionError: Error, Equatable {
     case axFailure(Int32)
 }
 
+public enum AXBackgroundActionResult: Equatable, Sendable {
+    case handled(String)
+    case unsupported
+    case secureElement
+}
+
 public final class AXSnapshotBuilder: @unchecked Sendable {
     private static let textRoles: Set<String> = [
         "AXTextField", "AXTextArea", "AXSearchField", "AXComboBox",
@@ -470,38 +476,38 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
 
     /// Background-mode helper: hit-test an application at a global point and
     /// press a button or focus a text field via AX without moving the real cursor.
-    public func performAXClick(pid: pid_t, at point: CGPoint) -> String? {
-        guard AXIsProcessTrusted() else { return nil }
+    public func performAXClick(pid: pid_t, at point: CGPoint) -> AXBackgroundActionResult {
+        guard AXIsProcessTrusted() else { return .unsupported }
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.35)
-        guard let hit = deepestElement(in: appEl, at: point) else { return nil }
+        guard let hit = deepestElement(in: appEl, at: point) else { return .unsupported }
         var current: AXUIElement? = hit
         for _ in 0..<5 {
             guard let el = current else { break }
-            if isSecureElement(el) { return nil }
+            if isSecureElement(el) { return .secureElement }
             let role = copyStringAttribute(el, kAXRoleAttribute as CFString) ?? ""
             if Self.textRoles.contains(role) {
                 if AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success {
                     lock.withLock { lastFocusedByPID[pid] = el }
-                    return "ax-focus"
+                    return .handled("ax-focus")
                 }
-                return nil
+                return .unsupported
             }
             let actions = copyActionNames(el)
             if Self.pressRoles.contains(role) || (actions.contains(kAXPressAction as String) && role != "AXWindow") {
                 if actions.contains(kAXPressAction as String),
                    AXUIElementPerformAction(el, kAXPressAction as CFString) == .success {
-                    return "ax-press"
+                    return .handled("ax-press")
                 }
             }
             current = copyElementAttribute(el, kAXParentAttribute as CFString)
         }
-        return nil
+        return .unsupported
     }
 
     /// Background-mode helper: insert text into the app's focused AX text element.
-    public func performAXTypeFocused(pid: pid_t, text: String) -> String? {
-        guard AXIsProcessTrusted(), !text.isEmpty else { return nil }
+    public func performAXTypeFocused(pid: pid_t, text: String) -> AXBackgroundActionResult {
+        guard AXIsProcessTrusted(), !text.isEmpty else { return .unsupported }
         let appEl = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appEl, 0.35)
         var candidates: [AXUIElement] = []
@@ -512,37 +518,37 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             candidates.append(remembered)
         }
         for el in candidates {
-            if isSecureElement(el) { return nil }
+            if isSecureElement(el) { return .secureElement }
             let role = copyStringAttribute(el, kAXRoleAttribute as CFString) ?? ""
             guard Self.textRoles.contains(role) else { continue }
             if insertTextIntoAXElement(el, text: text) {
-                return "ax-insert"
+                return .handled("ax-insert")
             }
         }
-        return nil
+        return .unsupported
     }
 
     /// Background-mode helper: handle Return/Escape via AXConfirm/AXCancel when supported.
-    public func performAXKeyConfirmCancel(pid: pid_t, key: String) -> String? {
-        guard AXIsProcessTrusted() else { return nil }
+    public func performAXKeyConfirmCancel(pid: pid_t, key: String) -> AXBackgroundActionResult {
+        guard AXIsProcessTrusted() else { return .unsupported }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.3)
+        guard let focused = copyElementAttribute(appEl, kAXFocusedUIElementAttribute as CFString) else {
+            return .unsupported
+        }
+        if isSecureElement(focused) { return .secureElement }
         let action: CFString
         switch key.lowercased() {
         case "return", "enter": action = kAXConfirmAction as CFString
         case "escape", "esc": action = kAXCancelAction as CFString
-        default: return nil
+        default: return .unsupported
         }
-        let appEl = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appEl, 0.3)
-        guard let focused = copyElementAttribute(appEl, kAXFocusedUIElementAttribute as CFString) else {
-            return nil
-        }
-        if isSecureElement(focused) { return nil }
         let actions = copyActionNames(focused)
-        guard actions.contains(action as String) else { return nil }
+        guard actions.contains(action as String) else { return .unsupported }
         if AXUIElementPerformAction(focused, action) == .success {
-            return "ax-confirm"
+            return .handled("ax-confirm")
         }
-        return nil
+        return .unsupported
     }
 
     private func insertTextIntoAXElement(_ element: AXUIElement, text: String) -> Bool {

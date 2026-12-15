@@ -238,6 +238,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public func cropLatestFrameJPEG(globalRect: CGRect, quality: Double = 0.82) -> Data? {
+        let frontInfo = readFrontmostAndCursor()
+        if case .suppressed = privacyPolicy.evaluate(frontmostBundleID: frontInfo.bundleID) {
+            stateLock.withLock {
+                latestCGImage = nil
+                latestSnapshot = nil
+            }
+            return nil
+        }
         let (img, snap) = stateLock.withLock { (latestCGImage, latestSnapshot) }
         guard let img, let snap, snap.displayRect.width > 0, snap.displayRect.height > 0 else {
             return nil
@@ -294,6 +302,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         activeDisplayID = 0
         lastSuppressedReason = nil
         lastSuppressedBundleID = nil
+        latestCGImage = nil
+        latestSnapshot = nil
         stateLock.unlock()
 
         if let existing {
@@ -453,6 +463,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 let changed = lastSuppressedReason != reason || lastSuppressedBundleID != frontInfo.bundleID
                 lastSuppressedReason = reason
                 lastSuppressedBundleID = frontInfo.bundleID
+                latestCGImage = nil
+                latestSnapshot = nil
                 return changed
             }
             if shouldEmit {
