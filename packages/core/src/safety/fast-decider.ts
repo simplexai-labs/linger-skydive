@@ -59,20 +59,6 @@ const ORDINARY_TEXT_FIELD_ROLES = new Set([
   "axsearchfield",
 ]);
 
-const MODIFIER_OR_MOUSE_HOLD_KEYS = new Set([
-  "cmd",
-  "command",
-  "meta",
-  "super",
-  "ctrl",
-  "control",
-  "option",
-  "opt",
-  "alt",
-  "shift",
-  "fn",
-]);
-
 const DANGEROUS_HELD_MODIFIERS = new Set([
   "cmd",
   "command",
@@ -108,12 +94,11 @@ function hasDangerousHeldModifier(heldModifiers?: readonly string[]): boolean {
   );
 }
 
-function isPlainNonModifierKey(rawKey: string | undefined): boolean {
+function isBenignNavigationOrAlphaKey(rawKey: string | undefined): boolean {
   if (!rawKey) return false;
   const k = rawKey.trim().toLowerCase();
-  if (k.length === 0 || k.startsWith("mouse:")) return false;
-  if (MODIFIER_OR_MOUSE_HOLD_KEYS.has(k)) return false;
-  return true;
+  if (BENIGN_SINGLE_PRESS_KEYS.has(k)) return true;
+  return /^[a-z0-9]$/.test(k);
 }
 
 /**
@@ -132,16 +117,14 @@ export function isBenignNavigationOrTimingFastPath(
   }
   if (cmd.verb === "hold") {
     const key = cmd.keys?.[0];
-    return cmd.keys?.length === 1 && isPlainNonModifierKey(key);
+    return cmd.keys?.length === 1 && isBenignNavigationOrAlphaKey(key);
   }
   if (
     cmd.verb === "press" &&
     cmd.elementIndex === undefined &&
     cmd.keys?.length === 1
   ) {
-    const key = cmd.keys[0]!.trim().toLowerCase();
-    if (BENIGN_SINGLE_PRESS_KEYS.has(key)) return true;
-    if (/^[a-z0-9]$/.test(key)) return true;
+    return isBenignNavigationOrAlphaKey(cmd.keys[0]);
   }
   return false;
 }
@@ -214,7 +197,7 @@ export class HeuristicFastDecider implements FastDecider {
           const heldKey = command.keys?.[0];
           if (
             command.keys?.length === 1 &&
-            isPlainNonModifierKey(heldKey) &&
+            isBenignNavigationOrAlphaKey(heldKey) &&
             !hasDangerousHeldModifier(request.heldModifiers)
           ) {
             score = 1;

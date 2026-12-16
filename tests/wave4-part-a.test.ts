@@ -559,12 +559,34 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
     }
     expect(scorerCalls).toBe(0);
 
-    // Modifier hold ("hold cmd") stays cautious (not fast-pathed) and requires confirm under heuristic
+    // Modifier and destructive key holds stay cautious (never fast-pathed, require confirm under heuristic)
     const heuristicGate = new SafetyGate();
-    const cmdHold = await heuristicGate.assess(parseOne("hold cmd"), {
+    for (const riskyHold of [
+      "hold cmd",
+      "hold backspace",
+      "hold delete",
+      "hold forwarddelete",
+      "hold return",
+      "hold enter",
+    ]) {
+      const verdict = await heuristicGate.assess(parseOne(riskyHold), {
+        mode: "drive",
+      });
+      expect(verdict.outcome).toBe("confirm");
+      expect(verdict.risk).toBeGreaterThanOrEqual(0.75);
+    }
+
+    // Verify ModelFastDecider does NOT fast-path hold backspace / hold return (scorer MUST be called)
+    const beforeRiskyCalls = scorerCalls;
+    await decider.decide({
+      command: parseOne("hold backspace"),
       mode: "drive",
     });
-    expect(cmdHold.outcome).toBe("confirm");
+    await decider.decide({
+      command: parseOne("hold return"),
+      mode: "drive",
+    });
+    expect(scorerCalls).toBe(beforeRiskyCalls + 2);
 
     // Post-action wait uses sleep_mode: "fixed" (not elapsed_credit), and unreleased hold auto-releases on turn exit
     const engine = new SkydiveEngine({
