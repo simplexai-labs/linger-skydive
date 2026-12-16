@@ -1179,6 +1179,99 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertEqual(deltasCount, 3)
         XCTAssertEqual(finalized, ["ink-1"])
         XCTAssertEqual(cancelled, ["ink-2"])
+
+        // 3. Background LiveTyping must fail closed on AXSecureTextField in both begin and delta
+        //    even when global IsSecureEventInputEnabled() is false.
+        final class BoolBox: @unchecked Sendable {
+            let lock = NSLock()
+            var flag = false
+            var typed: [String] = []
+        }
+        let secBox = BoolBox()
+        let bgExecutor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.example.OtherApp" },
+            secureInputChecker: { false },
+            liveTypingSink: { chunk, _ in
+                secBox.lock.lock()
+                secBox.typed.append(chunk)
+                secBox.lock.unlock()
+            },
+            backgroundSecureFieldChecker: { _ in
+                secBox.lock.lock()
+                defer { secBox.lock.unlock() }
+                return secBox.flag
+            }
+        )
+        // Bind a running non-protected PID (Finder or current process's parent PID=1 launchd is non-protected)
+        let runningTargetPID = NSWorkspace.shared.runningApplications.first(where: {
+            $0.processIdentifier != ProcessInfo.processInfo.processIdentifier &&
+            !policy.isProtectedBundleID($0.bundleIdentifier) &&
+            !policy.isProtectedAppName($0.localizedName) &&
+            !$0.isTerminated
+        })?.processIdentifier ?? 1
+        bgExecutor.setBoundTarget(bundleID: nil, pid: runningTargetPID)
+
+        // (a) Secure field active at .begin -> fail closed before acquiring activeTypingID
+        secBox.lock.lock()
+        secBox.flag = true
+        secBox.lock.unlock()
+        let bgBeginBlocked = bgExecutor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-bg-sec-begin",
+            mode: .background,
+            frameSeq: 1,
+            frameGen: 1,
+            streamUpdates: [
+                StreamingCommandUpdate(op: .begin, commandId: "lt-bg-1", commandType: "type"),
+            ]
+        ))
+        XCTAssertFalse(bgBeginBlocked.ok)
+        XCTAssertEqual(bgBeginBlocked.error, "secure_input")
+        XCTAssertEqual(bgBeginBlocked.nackReason, "secure_input")
+        XCTAssertEqual(bgBeginBlocked.code, .secureInput)
+        XCTAssertNil(bgExecutor.currentActiveTypingID())
+
+        // (b) Secure field becomes focused mid-stream before .delta -> fail closed, clear activeTypingID, 0 typed
+        secBox.lock.lock()
+        secBox.flag = false
+        secBox.lock.unlock()
+        let bgBeginOK = bgExecutor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-bg-sec-begin-ok",
+            mode: .background,
+            frameSeq: 1,
+            frameGen: 1,
+            streamUpdates: [
+                StreamingCommandUpdate(op: .begin, commandId: "lt-bg-2", commandType: "type"),
+            ]
+        ))
+        XCTAssertTrue(bgBeginOK.ok)
+        XCTAssertEqual(bgExecutor.currentActiveTypingID(), "lt-bg-2")
+
+        secBox.lock.lock()
+        secBox.flag = true
+        secBox.lock.unlock()
+        let bgDeltaBlocked = bgExecutor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-bg-sec-delta",
+            mode: .background,
+            frameSeq: 1,
+            frameGen: 1,
+            streamUpdates: [
+                StreamingCommandUpdate(op: .delta, commandId: "lt-bg-2", commandType: "type", append: "secret"),
+            ]
+        ))
+        XCTAssertFalse(bgDeltaBlocked.ok)
+        XCTAssertEqual(bgDeltaBlocked.error, "secure_input")
+        XCTAssertEqual(bgDeltaBlocked.nackReason, "secure_input")
+        XCTAssertEqual(bgDeltaBlocked.code, .secureInput)
+        XCTAssertNil(bgExecutor.currentActiveTypingID())
+        secBox.lock.lock()
+        let bgTyped = secBox.typed
+        secBox.lock.unlock()
+        XCTAssertTrue(bgTyped.isEmpty)
     }
 
     func testWave4ElapsedCreditSleepAndStaleContextGuard() {

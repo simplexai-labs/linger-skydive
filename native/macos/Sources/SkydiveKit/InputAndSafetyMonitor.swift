@@ -865,6 +865,7 @@ public final class CommandExecutor: @unchecked Sendable {
     private var lastTargetPID: pid_t?
     private var lastTargetBundleID: String?
     private var liveTypingSink: (@Sendable (_ chunk: String, _ targetPID: pid_t?) -> Void)?
+    private let backgroundSecureFieldChecker: @Sendable (pid_t) -> Bool
 
     public init(
         privacyPolicy: PrivacyPolicy,
@@ -876,7 +877,8 @@ public final class CommandExecutor: @unchecked Sendable {
         frontmostBundleIDProvider: (@Sendable () -> String?)? = nil,
         secureInputChecker: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() },
         cropProvider: (@Sendable (CGRect) -> Data?)? = nil,
-        liveTypingSink: (@Sendable (_ chunk: String, _ targetPID: pid_t?) -> Void)? = nil
+        liveTypingSink: (@Sendable (_ chunk: String, _ targetPID: pid_t?) -> Void)? = nil,
+        backgroundSecureFieldChecker: (@Sendable (pid_t) -> Bool)? = nil
     ) {
         self.privacyPolicy = privacyPolicy
         self.frameFence = frameFence
@@ -888,6 +890,9 @@ public final class CommandExecutor: @unchecked Sendable {
         self.secureInputChecker = secureInputChecker
         self.cropProvider = cropProvider
         self.liveTypingSink = liveTypingSink
+        self.backgroundSecureFieldChecker = backgroundSecureFieldChecker ?? { [axBuilder] pid in
+            axBuilder.isFocusedElementSecure(pid: pid)
+        }
     }
 
     public func setVisuals(_ visuals: OverlayCommandVisuals?) {
@@ -1210,6 +1215,29 @@ public final class CommandExecutor: @unchecked Sendable {
                         heldModifiers: modifierTracker.snapshotAIHeldModifiers()
                     )
                 }
+                if payload.mode == .background,
+                   let pid = resolveBackgroundPID(at: nil, preferredBundleID: payload.targetBundleId) {
+                    if isPIDProtected(pid) {
+                        return CommandExecutionOutcome(
+                            ok: false,
+                            error: "protected_app",
+                            nackReason: "protected_app",
+                            status: .error,
+                            code: .protectedApp,
+                            heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                        )
+                    }
+                    if backgroundSecureFieldChecker(pid) {
+                        return CommandExecutionOutcome(
+                            ok: false,
+                            error: "secure_input",
+                            nackReason: "secure_input",
+                            status: .error,
+                            code: .secureInput,
+                            heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                        )
+                    }
+                }
                 let acquired: Bool = stateLock.withLock {
                     if let current = activeTypingID, current != update.commandId {
                         return false
@@ -1310,10 +1338,36 @@ public final class CommandExecutor: @unchecked Sendable {
                     let targetPID: pid_t?
                     if payload.mode == .background {
                         guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: payload.targetBundleId) else {
+                            stateLock.withLock {
+                                if activeTypingID == update.commandId { activeTypingID = nil }
+                            }
                             return CommandExecutionOutcome(ok: false, error: "no_target_app")
                         }
                         if isPIDProtected(pid) {
-                            return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+                            stateLock.withLock {
+                                if activeTypingID == update.commandId { activeTypingID = nil }
+                            }
+                            return CommandExecutionOutcome(
+                                ok: false,
+                                error: "protected_app",
+                                nackReason: "protected_app",
+                                status: .error,
+                                code: .protectedApp,
+                                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                            )
+                        }
+                        if backgroundSecureFieldChecker(pid) {
+                            stateLock.withLock {
+                                if activeTypingID == update.commandId { activeTypingID = nil }
+                            }
+                            return CommandExecutionOutcome(
+                                ok: false,
+                                error: "secure_input",
+                                nackReason: "secure_input",
+                                status: .error,
+                                code: .secureInput,
+                                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                            )
                         }
                         targetPID = pid
                     } else {

@@ -532,6 +532,24 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return .unsupported
     }
 
+    /// Returns true if the target process's currently focused or last-focused AX element
+    /// is an `AXSecureTextField` (fail-closed guard for background-mode LiveTyping where
+    /// global `IsSecureEventInputEnabled()` may be false).
+    public func isFocusedElementSecure(pid: pid_t) -> Bool {
+        guard AXIsProcessTrusted(), pid > 0 else { return false }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.25)
+        if let focused = copyElementAttribute(appEl, kAXFocusedUIElementAttribute as CFString),
+           isSecureElement(focused) {
+            return true
+        }
+        if let remembered = lock.withLock({ lastFocusedByPID[pid] }),
+           isSecureElement(remembered) {
+            return true
+        }
+        return false
+    }
+
     /// Background-mode helper: insert text into the app's focused AX text element.
     public func performAXTypeFocused(pid: pid_t, text: String) -> AXBackgroundActionResult {
         guard AXIsProcessTrusted(), !text.isEmpty else { return .unsupported }
