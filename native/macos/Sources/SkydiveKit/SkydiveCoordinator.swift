@@ -21,6 +21,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private let stateLock = NSLock()
 
     private var sessionId: String?
+    private var sessionMode: SkydiveMode = .dryRun
     private var currentMode: SkydiveMode = .dryRun
     private var currentState: BuddyState = .idle
     private var lastKillswitchAt: TimeInterval?
@@ -230,8 +231,26 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.overlayController.updateAudioLevel(level, micActive: active)
         }
 
+        micCapture.onStateChanged = { [weak self] state in
+            self?.socketClient.sendText(
+                type: "mic.state",
+                data: ["state": .string(state.rawValue)]
+            )
+        }
+
         speechManager.onSpeakingStateChanged = { [weak self] speaking in
             self?.inputTap.setTTSSpeaking(speaking)
+        }
+
+        speechManager.onPlaybackProgressChanged = { [weak self] speaking, playedMs, gen in
+            self?.socketClient.sendText(
+                type: "audio.playback.state",
+                data: [
+                    "speaking": .bool(speaking),
+                    "played_ms": .double(max(0.0, playedMs)),
+                    "playback_gen": .int(Int64(bitPattern: gen & 0x7fff_ffff_ffff_ffff)),
+                ]
+            )
         }
 
         inputTap.onSingleEscape = { [weak self] in
@@ -395,11 +414,20 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 return true
             }
             if shouldApply {
-                let modeNow = stateLock.withLock { currentMode }
-                inputTap.setDrivingTurn(modeNow == .drive && (state == .thinking || state == .working))
+                let (activeMode, baseSessionMode) = stateLock.withLock { () -> (SkydiveMode, SkydiveMode) in
+                    if Self.isTerminalTurnState(state) {
+                        let prev = currentMode
+                        currentMode = sessionMode
+                        return (prev, sessionMode)
+                    }
+                    return (currentMode, sessionMode)
+                }
+                inputTap.setDrivingTurn(activeMode == .drive && (state == .thinking || state == .working))
                 overlayController.updateState(state, label: label, detail: detail)
                 if Self.isTerminalTurnState(state) {
-                    releaseHeldInputsAtTurnBoundary(mode: modeNow)
+                    inputTap.setMode(baseSessionMode)
+                    overlayController.updateMode(baseSessionMode)
+                    releaseHeldInputsAtTurnBoundary(mode: activeMode)
                 }
             }
 
@@ -411,6 +439,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         case "audio.clear":
             speechManager.clearAudio()
+            let clearReason = envelope.data["reason"]?.stringValue ?? "stop"
+            if clearReason == "user_barge_in" || clearReason == "escape" || clearReason == "stop" || clearReason == "voice_reconfigure" {
+                cancelActiveExecutionFromHost()
+            }
+
+        case "turn.cancel":
+            cancelActiveExecutionFromHost()
+
+        case "mic.control":
+            handleMicControl(envelope.data)
 
         case "computer.safety.started":
             overlayController.updateState(.thinking, label: "Checking safety...", detail: nil)
@@ -459,6 +497,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         guard let ctrlId = ctrl["id"]?.stringValue,
                               let valStr = ctrl["value"]?.stringValue else { continue }
                         switch ctrlId {
+                        case "mode", "skydive.mode":
+                            if let parsedMode = SkydiveMode(rawValue: valStr) {
+                                stateLock.withLock {
+                                    sessionMode = parsedMode
+                                    currentMode = parsedMode
+                                }
+                                inputTap.setMode(parsedMode)
+                                overlayController.updateMode(parsedMode)
+                            }
                         case "launcherShortcut", "skydive.launcherShortcut":
                             if let spec = HotKeySpec.parse(valStr) {
                                 _ = hotKeyManager.register(spec: spec)
@@ -552,6 +599,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         captureManager.forceNextKeyframe()
         stateLock.withLock {
             sessionId = sid
+            sessionMode = mode
             currentMode = mode
             lastAXFingerprint = nil
         }
@@ -754,6 +802,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         speechManager.currentClearGeneration
     }
 
+    func currentCancelGenerationForTesting() -> UInt64 {
+        commandExecutor.currentCancellationGeneration()
+    }
+
+    func currentModesForTesting() -> (session: SkydiveMode, current: SkydiveMode) {
+        stateLock.withLock { (sessionMode, currentMode) }
+    }
+
     func connectSocketOnlyForTesting() {
         socketClient.connect()
     }
@@ -819,6 +875,63 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         emitLauncherState()
     }
 
+    private func cancelActiveExecutionFromHost() {
+        let monoMs = SkydiveProtocolConstants.monotonicNowMs()
+        let ntpMs = SkydiveProtocolConstants.ntpNowMs()
+        commandExecutor.recordInterruption(monotonicMs: monoMs, ntpMs: ntpMs)
+        inputTap.setDrivingTurn(false)
+        let (activeMode, baseSessionMode) = stateLock.withLock { () -> (SkydiveMode, SkydiveMode) in
+            let prev = currentMode
+            currentMode = sessionMode
+            return (prev, sessionMode)
+        }
+        inputTap.setMode(baseSessionMode)
+        overlayController.updateMode(baseSessionMode)
+        releaseHeldInputsAtTurnBoundary(mode: activeMode)
+        cancelPendingConfirmIfAny()
+        overlayController.clearInk()
+    }
+
+    private func handleMicControl(_ data: [String: JSONValue]) {
+        let action = data["action"]?.stringValue ?? ""
+        switch action {
+        case "start":
+            let alreadyStreaming = stateLock.withLock { isMicStreaming }
+            guard !alreadyStreaming else {
+                socketClient.sendText(type: "mic.state", data: ["state": .string(micCapture.state.rawValue)])
+                return
+            }
+            if micCapture.start() {
+                stateLock.withLock { isMicStreaming = true }
+                overlayController.updateAudioLevel(0.1, micActive: true)
+                socketClient.sendText(
+                    type: "input.audio.start",
+                    data: [
+                        "sample_rate": .int(24_000),
+                        "commit": .bool(true),
+                    ]
+                )
+            } else {
+                socketClient.sendText(
+                    type: "mic.state",
+                    data: [
+                        "state": .string(MicAudioState.unavailable.rawValue),
+                        "reason": .string("microphone_permission_denied"),
+                    ]
+                )
+            }
+        case "stop":
+            let commit = data["commit"]?.boolValue ?? false
+            stopMicIfNeeded(commit: commit)
+        case "mute":
+            micCapture.setMuted(true)
+        case "unmute":
+            micCapture.setMuted(false)
+        default:
+            break
+        }
+    }
+
     private func toggleMic() {
         let currentlyStreaming = stateLock.withLock { isMicStreaming }
         if currentlyStreaming {
@@ -852,7 +965,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             return prev
         }
         guard wasStreaming else { return }
-        micCapture.stop()
+        micCapture.stop(flushRemainder: commit)
         overlayController.updateAudioLevel(0.0, micActive: false)
         socketClient.sendText(
             type: "input.audio.end",

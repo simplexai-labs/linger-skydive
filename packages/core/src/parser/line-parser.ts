@@ -213,7 +213,9 @@ function parseQuotedString(token: Token | undefined, label: string): string {
   return token.value;
 }
 
-function parseMouseButton(token: Token | undefined): "left" | "right" | "middle" {
+function parseMouseButton(
+  token: Token | undefined,
+): "left" | "right" | "middle" {
   if (!token || token.quoted) {
     throw new Error("Expected mouse button (left|right|middle)");
   }
@@ -495,9 +497,7 @@ export class LineParser {
         }
 
         if (args.length < 2 || args.length > 4) {
-          throw new Error(
-            `click expects 2 to 4 arguments, got ${args.length}`,
-          );
+          throw new Error(`click expects 2 to 4 arguments, got ${args.length}`);
         }
         const x = this.#assertX(parseFiniteNumber(args[0], "x"));
         const y = this.#assertY(parseFiniteNumber(args[1], "y"));
@@ -871,7 +871,9 @@ export class LineParser {
             );
           }
           const elementIndex = parseElementRef(args[0]);
-          const label = args[1] ? parseQuotedString(args[1], "label") : undefined;
+          const label = args[1]
+            ? parseQuotedString(args[1], "label")
+            : undefined;
           return {
             line,
             verb,
@@ -933,7 +935,9 @@ export class LineParser {
             );
           }
           const elementIndex = parseElementRef(args[0]);
-          const label = args[1] ? parseQuotedString(args[1], "label") : undefined;
+          const label = args[1]
+            ? parseQuotedString(args[1], "label")
+            : undefined;
           return {
             line,
             verb,

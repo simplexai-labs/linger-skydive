@@ -206,14 +206,21 @@ public final class MicAudioCapture: @unchecked Sendable {
         }
     }
 
-    public func stop() {
+    public func stop(flushRemainder: Bool = false) {
         lock.lock()
         let active = (micState == .starting || micState == .listening || micState == .muted || micState == .paused)
+        let wasListening = (micState == .listening)
         micState = .off
         converter = nil
         lock.unlock()
 
-        chunker.reset()
+        if flushRemainder && wasListening, let remainder = chunker.flush(), !remainder.isEmpty {
+            let level = PCMChunker.normalizedRmsLevel(pcm16: remainder)
+            onLevelChanged?(level)
+            onAudioChunk?(remainder)
+        } else {
+            chunker.reset()
+        }
         if active {
             engine.inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -282,6 +289,7 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
     private var speaking = false
     private var clearGeneration: UInt64 = 0
     private var pendingPCMCount: Int = 0
+    private var playedPCMSamples: Int = 0
     private let playbackEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private var playbackStarted = false
@@ -293,6 +301,7 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
     )!
 
     public var onSpeakingStateChanged: (@Sendable (Bool) -> Void)?
+    public var onPlaybackProgressChanged: (@Sendable (Bool, Double, UInt64) -> Void)?
 
     public override init() {
         super.init()
@@ -315,8 +324,26 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        let expectedGen: UInt64 = {
+            lock.lock()
+            defer { lock.unlock() }
+            pendingPCMCount = 0
+            playedPCMSamples = 0
+            return clearGeneration
+        }()
+
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            let stillValid: Bool = {
+                self.lock.lock()
+                defer { self.lock.unlock() }
+                return self.clearGeneration == expectedGen
+            }()
+            guard stillValid else { return }
+            if self.playbackStarted {
+                self.playerNode.stop()
+                self.playerNode.reset()
+            }
             if self.synthesizer.isSpeaking {
                 self.synthesizer.stopSpeaking(at: .immediate)
             }
@@ -344,26 +371,42 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
         }
 
         ensurePlaybackStarted()
-        let gen: UInt64 = {
+        let (gen, wasFirstBuffer): (UInt64, Bool) = {
             lock.lock()
             defer { lock.unlock() }
+            let first = (pendingPCMCount == 0 && playedPCMSamples == 0)
             pendingPCMCount += 1
-            return clearGeneration
+            return (clearGeneration, first)
         }()
+        if wasFirstBuffer {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.synthesizer.isSpeaking else { return }
+                self.synthesizer.stopSpeaking(at: .immediate)
+            }
+        }
         setSpeaking(true)
         playerNode.scheduleBuffer(buffer) { [weak self] in
             guard let self else { return }
             var shouldClearSpeaking = false
+            var reportProgress: (Bool, Double, UInt64)?
             self.lock.lock()
             if self.clearGeneration == gen {
+                self.playedPCMSamples += sampleCount
                 self.pendingPCMCount = max(0, self.pendingPCMCount - 1)
+                let playedMs = (Double(self.playedPCMSamples) / 24_000.0) * 1000.0
                 if self.pendingPCMCount == 0 && !self.synthesizer.isSpeaking {
                     shouldClearSpeaking = true
+                    reportProgress = (false, playedMs, gen)
+                } else {
+                    reportProgress = (true, playedMs, gen)
                 }
             }
             self.lock.unlock()
             if shouldClearSpeaking {
                 self.setSpeaking(false)
+            }
+            if let (spk, ms, g) = reportProgress {
+                self.onPlaybackProgressChanged?(spk, ms, g)
             }
         }
         if !playerNode.isPlaying {
@@ -374,17 +417,22 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
     /// Immediately stops TTS speech synthesis and flushes all queued `AVAudioPlayerNode`
     /// playout buffers (called on `audio.clear`, Escape, or barge-in).
     public func clearAudio() {
-        lock.lock()
-        clearGeneration &+= 1
-        pendingPCMCount = 0
-        let started = playbackStarted
-        lock.unlock()
+        let (started, playedMs, nextGen): (Bool, Double, UInt64) = {
+            lock.lock()
+            defer { lock.unlock() }
+            let ms = (Double(playedPCMSamples) / 24_000.0) * 1000.0
+            clearGeneration &+= 1
+            pendingPCMCount = 0
+            playedPCMSamples = 0
+            return (playbackStarted, ms, clearGeneration)
+        }()
 
         if started {
             playerNode.stop()
             playerNode.reset()
         }
         setSpeaking(false)
+        onPlaybackProgressChanged?(false, playedMs, nextGen)
 
         let stopSynth = { [weak self] in
             guard let self else { return }

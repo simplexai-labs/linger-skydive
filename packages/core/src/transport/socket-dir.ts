@@ -80,9 +80,7 @@ export function createSecureSocketDir(
       );
     }
     if (!baseStat.isDirectory()) {
-      throw new Error(
-        `Socket baseDir is not a directory: ${options.baseDir}`,
-      );
+      throw new Error(`Socket baseDir is not a directory: ${options.baseDir}`);
     }
   }
   const baseDir = options.baseDir ?? "/tmp";

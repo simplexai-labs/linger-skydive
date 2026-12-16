@@ -159,7 +159,10 @@ const cachedLaunchSpecs = new Map<string, CodexLaunchSpec>();
 
 export function resolveCodexAppServerLaunchSpec(
   binaryPath: string,
-  probeFn: (bin: string, args: readonly string[]) => string | undefined = runCodexProbeSync,
+  probeFn: (
+    bin: string,
+    args: readonly string[],
+  ) => string | undefined = runCodexProbeSync,
 ): CodexLaunchSpec {
   const cached = cachedLaunchSpecs.get(binaryPath);
   if (cached && probeFn === runCodexProbeSync) {
@@ -289,7 +292,11 @@ class StdioProcessTransport implements CodexRpcTransport {
         if (line.length > 0) {
           try {
             const parsed = JSON.parse(line) as unknown;
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              !Array.isArray(parsed)
+            ) {
               this.#messageHandler?.(parsed);
             }
           } catch {
@@ -379,7 +386,10 @@ class AsyncMessageQueue {
     }
   }
 
-  async next(timeoutMs: number, signal?: AbortSignal): Promise<JsonRpcMessage | null> {
+  async next(
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<JsonRpcMessage | null> {
     if (this.#items.length > 0) {
       return this.#items.shift()!;
     }
@@ -404,14 +414,21 @@ class AsyncMessageQueue {
         if (idx >= 0) this.#waiters.splice(idx, 1);
         reject(new Error("Codex turn aborted"));
       };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        signal?.removeEventListener("abort", onAbort);
-        const idx = this.#waiters.indexOf(onMessage);
-        if (idx >= 0) this.#waiters.splice(idx, 1);
-        reject(new Error(`Codex turn timed out after ${Math.round(timeoutMs / 1000)}s`));
-      }, Math.max(100, timeoutMs));
+      const timer = setTimeout(
+        () => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          const idx = this.#waiters.indexOf(onMessage);
+          if (idx >= 0) this.#waiters.splice(idx, 1);
+          reject(
+            new Error(
+              `Codex turn timed out after ${Math.round(timeoutMs / 1000)}s`,
+            ),
+          );
+        },
+        Math.max(100, timeoutMs),
+      );
       timer.unref?.();
       signal?.addEventListener("abort", onAbort, { once: true });
       this.#waiters.push(onMessage);
@@ -498,12 +515,11 @@ export class CodexAppServerClient {
             : undefined;
         const name = typeof obj?.name === "string" ? obj.name : undefined;
         const tools = obj?.tools;
-        const hasTools =
-          Array.isArray(tools)
-            ? tools.length > 0
-            : tools && typeof tools === "object"
-              ? Object.keys(tools).length > 0
-              : false;
+        const hasTools = Array.isArray(tools)
+          ? tools.length > 0
+          : tools && typeof tools === "object"
+            ? Object.keys(tools).length > 0
+            : false;
         if (!name || !this.#disabledMcpServers.has(name) || hasTools) {
           throw new Error(
             `Codex MCP server ${JSON.stringify(name ?? "unknown")} remained active; refusing to run`,
@@ -517,7 +533,9 @@ export class CodexAppServerClient {
         return;
       }
     }
-    throw new Error("Could not verify Codex MCP servers are disabled (too many pages)");
+    throw new Error(
+      "Could not verify Codex MCP servers are disabled (too many pages)",
+    );
   }
 
   request(
@@ -657,9 +675,11 @@ export class CodexAppServerClient {
       threadParams.model = params.model;
     }
 
-    const started = (await this.request("thread/start", threadParams, 30_000)) as
-      | Record<string, unknown>
-      | undefined;
+    const started = (await this.request(
+      "thread/start",
+      threadParams,
+      30_000,
+    )) as Record<string, unknown> | undefined;
     const threadObj =
       started?.thread && typeof started.thread === "object"
         ? (started.thread as Record<string, unknown>)

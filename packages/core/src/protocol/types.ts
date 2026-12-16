@@ -17,6 +17,19 @@ export type SkydiveBinaryKind =
   | typeof BINARY_KIND_TTS_PCM16;
 
 export type SkydiveMode = "dry-run" | "background" | "drive" | "guide";
+export type SkydiveVoiceMode =
+  | "off"
+  | "local-live"
+  | "xai-live"
+  | "push-to-talk";
+export type SkydiveMicState =
+  | "off"
+  | "starting"
+  | "listening"
+  | "muted"
+  | "paused"
+  | "unavailable";
+export type SkydiveMicControlAction = "start" | "stop" | "mute" | "unmute";
 export type SkydiveLauncherState = "closed" | "visible" | "working";
 export type SkydiveBuddyState =
   | "idle"
@@ -90,7 +103,8 @@ export type SkydiveAudioClearReason =
   | "user_barge_in"
   | "escape"
   | "stop"
-  | "watchdog_timeout";
+  | "watchdog_timeout"
+  | "voice_reconfigure";
 
 export interface SkydiveQuietPeriods {
   readonly pointer_ms: number;
@@ -337,11 +351,35 @@ export interface SessionStopData {
   readonly reason: SkydiveStopReason;
 }
 
+export interface TurnCancelData {
+  readonly turn_id?: string;
+  readonly reason: string;
+  readonly interrupt_monotonic_ms?: number;
+  readonly interrupt_ntp_ms?: number;
+}
+
+export interface MicControlData {
+  readonly action: SkydiveMicControlAction;
+  readonly commit?: boolean;
+}
+
+export interface MicStateData {
+  readonly state: SkydiveMicState;
+  readonly reason?: string;
+}
+
+export interface AudioPlaybackStateData {
+  readonly speaking: boolean;
+  readonly played_ms: number;
+  readonly playback_gen: number;
+}
+
 export interface AuthData {
   readonly token: string;
   readonly protocol_version: number;
   readonly app_version: string;
   readonly pid: number;
+  readonly capabilities?: readonly string[];
 }
 
 export interface InputTextData {
@@ -471,6 +509,8 @@ export type HostToCompanionMessage =
   | SkydiveEnvelope<"permissions.get", PermissionsCommandData>
   | SkydiveEnvelope<"permissions.prompt", PermissionsCommandData>
   | SkydiveEnvelope<"permissions.relaunch", PermissionsCommandData>
+  | SkydiveEnvelope<"turn.cancel", TurnCancelData>
+  | SkydiveEnvelope<"mic.control", MicControlData>
   | SkydiveEnvelope<"session.stop", SessionStopData>;
 
 export type CompanionToHostMessage =
@@ -479,6 +519,8 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"input.audio.start", InputAudioData>
   | SkydiveEnvelope<"input.audio.end", InputAudioData>
   | SkydiveEnvelope<"audio.clear", AudioClearData>
+  | SkydiveEnvelope<"audio.playback.state", AudioPlaybackStateData>
+  | SkydiveEnvelope<"mic.state", MicStateData>
   | SkydiveEnvelope<"media.frame.meta", MediaFrameMetaData>
   | SkydiveEnvelope<"ax.elements", AxElementsData>
   | SkydiveEnvelope<"computer.command.results", ComputerCommandResultsData>

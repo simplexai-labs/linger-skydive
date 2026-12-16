@@ -4,6 +4,7 @@ import type {
   SkydiveMode,
   SkydivePointerSpeedMode,
   SkydiveSettingsSection,
+  SkydiveVoiceMode,
 } from "../protocol/types.js";
 
 export interface SkydiveSettingsState {
@@ -17,6 +18,8 @@ export interface SkydiveSettingsState {
   readonly opensWithVoice: boolean;
   readonly sendSystemAudio: boolean;
   readonly voiceSttEnabled: boolean;
+  readonly voiceMode: SkydiveVoiceMode;
+  readonly xaiVoice: string;
   readonly instantCommandsEnabled: boolean;
   readonly displayFrameRate: number;
   readonly singleDisplay: boolean;
@@ -41,6 +44,8 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
   opensWithVoice: false,
   sendSystemAudio: false,
   voiceSttEnabled: false,
+  voiceMode: "off",
+  xaiVoice: "Carina",
   instantCommandsEnabled: true,
   displayFrameRate: 4,
   singleDisplay: true,
@@ -246,6 +251,46 @@ export function buildSkydiveSettingsSections(
       title: "Voice & Audio",
       controls: [
         {
+          id: "voiceMode",
+          label: "Live Voice Mode",
+          kind: "choice",
+          value: state.voiceMode,
+          enabled: true,
+          hint: "Local Live keeps all speech recognition and synthesis strictly on-device (127.0.0.1 sidecars) and never falls back to cloud voice. Pair with a local Vision model for 100% on-device data flow.",
+          choices: [
+            {
+              value: "off",
+              label: "Off",
+              caption: "Text commands and native system speech only",
+            },
+            {
+              value: "local-live",
+              label: "Local Live (On-Device ASR + TTS)",
+              caption:
+                "Reuses Linger local Speech & streaming TTS sidecars; zero cloud audio",
+            },
+            {
+              value: "xai-live",
+              label: "xAI Grok Live (Cloud Realtime)",
+              caption:
+                "Full-duplex 24 kHz Grok speech-to-speech delegating screen actions to Vision Planner",
+            },
+            {
+              value: "push-to-talk",
+              label: "Push-to-Talk (STT)",
+              caption: "Hold or toggle mic to transcribe single commands",
+            },
+          ],
+        },
+        {
+          id: "xaiVoice",
+          label: "xAI Realtime Voice",
+          kind: "text",
+          value: state.xaiVoice,
+          enabled: state.voiceMode === "xai-live",
+          hint: "Voice persona for xAI Grok Live (default: Carina).",
+        },
+        {
           id: "opensWithVoice",
           label: "Open With Voice Listening",
           kind: "toggle",
@@ -450,6 +495,39 @@ export function applySkydiveSettingUpdate(
         };
       }
       return { ok: true, nextState: { ...state, pointerSpeedMode: value } };
+    }
+    case "voiceMode": {
+      if (
+        value !== "off" &&
+        value !== "local-live" &&
+        value !== "xai-live" &&
+        value !== "push-to-talk"
+      ) {
+        return {
+          ok: false,
+          nextState: state,
+          error: `Invalid voiceMode: ${value}`,
+        };
+      }
+      return {
+        ok: true,
+        nextState: {
+          ...state,
+          voiceMode: value,
+          voiceSttEnabled: value !== "off" ? true : state.voiceSttEnabled,
+        },
+      };
+    }
+    case "xaiVoice": {
+      const trimmed = value.trim();
+      if (trimmed.length === 0) {
+        return {
+          ok: false,
+          nextState: state,
+          error: "xaiVoice must not be empty",
+        };
+      }
+      return { ok: true, nextState: { ...state, xaiVoice: trimmed } };
     }
     case "provider": {
       if (

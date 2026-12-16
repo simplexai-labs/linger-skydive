@@ -164,6 +164,7 @@ export function encodeCloseFrame(
 
 export interface WebSocketFrameDecoderOptions {
   readonly requireMasked: boolean;
+  readonly rejectMasked?: boolean;
   readonly maxPayloadBytes?: number;
 }
 
@@ -175,10 +176,12 @@ export class WebSocketFrameDecoder {
   #fragments: Buffer[] = [];
   #fragmentBytes = 0;
   readonly #requireMasked: boolean;
+  readonly #rejectMasked: boolean;
   readonly #maxPayloadBytes: number;
 
   constructor(options: WebSocketFrameDecoderOptions) {
     this.#requireMasked = options.requireMasked;
+    this.#rejectMasked = options.rejectMasked ?? false;
     this.#maxPayloadBytes =
       options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
   }
@@ -211,6 +214,12 @@ export class WebSocketFrameDecoder {
         throw new WebSocketProtocolError(
           1002,
           "Client WebSocket frames must be masked",
+        );
+      }
+      if (this.#rejectMasked && masked) {
+        throw new WebSocketProtocolError(
+          1002,
+          "Server WebSocket frames must not be masked",
         );
       }
 

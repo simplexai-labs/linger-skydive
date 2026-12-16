@@ -407,6 +407,11 @@ public final class ControlSocketClient: @unchecked Sendable {
                 "protocol_version": .int(Int64(SkydiveProtocolConstants.protocolVersion)),
                 "app_version": .string(appVersion),
                 "pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
+                "capabilities": .array([
+                    .string("mic_control"),
+                    .string("playback_state"),
+                    .string("turn_cancel"),
+                ]),
             ]
         )
     }

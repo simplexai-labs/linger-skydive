@@ -556,7 +556,8 @@ export class PlannerLoop {
           systemPrompt: params.systemPrompt,
           turnNumber: maxTurns > 1 ? step : undefined,
           maxTurns: maxTurns > 1 ? maxTurns : undefined,
-          heldModifiers: heldModifiers.size > 0 ? [...heldModifiers] : undefined,
+          heldModifiers:
+            heldModifiers.size > 0 ? [...heldModifiers] : undefined,
           confirmedCommands: confirmed.length > 0 ? [...confirmed] : undefined,
           feedback: feedback.length > 0 ? [...feedback] : undefined,
           notes: notes.length > 0 ? [...notes] : undefined,
@@ -589,9 +590,7 @@ export class PlannerLoop {
         const parser = new LineParser({
           coordinateSpace: effectiveSpace,
           maxWidth:
-            effectiveSpace === "norm1000"
-              ? 1000
-              : this.#composition.pixelWidth,
+            effectiveSpace === "norm1000" ? 1000 : this.#composition.pixelWidth,
           maxHeight:
             effectiveSpace === "norm1000"
               ? 1000
@@ -763,9 +762,13 @@ export class PlannerLoop {
                     }
                   }
 
-                  if (cmdResult && (!cmdResult.ok || cmdResult.status === "skipped")) {
+                  if (
+                    cmdResult &&
+                    (!cmdResult.ok || cmdResult.status === "skipped")
+                  ) {
                     stepBatchHalted = true;
-                    const errCode = cmdResult.code ?? cmdResult.error ?? "unknown_error";
+                    const errCode =
+                      cmdResult.code ?? cmdResult.error ?? "unknown_error";
                     const errMsg =
                       errCode === "stale_context"
                         ? "Command skipped (stale_context): user input or display changed after observation; re-plan from latest screen."
@@ -788,7 +791,12 @@ export class PlannerLoop {
                         cmd.rect[3],
                         effectiveSpace,
                       );
-                      pendingInspectGlobalRect = [gr.x, gr.y, gr.width, gr.height];
+                      pendingInspectGlobalRect = [
+                        gr.x,
+                        gr.y,
+                        gr.width,
+                        gr.height,
+                      ];
                       pendingInspectRect = cmd.rect;
                     }
                     if (cmdResult?.crop_jpeg_base64) {
@@ -934,7 +942,10 @@ export class PlannerLoop {
         }
 
         if (step < maxTurns) {
-          if (params.mode !== "dry-run" && (stepActingExecuted > 0 || stepHadOpen)) {
+          if (
+            params.mode !== "dry-run" &&
+            (stepActingExecuted > 0 || stepHadOpen)
+          ) {
             await this.#waitForSettle(
               frameVersionBefore,
               axVersionBefore,
@@ -1348,7 +1359,11 @@ export class PlannerLoop {
           params.inputCaptureNtpMs,
           useElapsedCredit,
         );
-        if (command.verb === "hold" && command.keys && command.keys.length > 0) {
+        if (
+          command.verb === "hold" &&
+          command.keys &&
+          command.keys.length > 0
+        ) {
           callbacks.onHoldDispatched?.(command.keys);
         }
         const cmdResult = await this.#dispatchCommand(
@@ -1408,8 +1423,10 @@ export class PlannerLoop {
     } else if (command.elementIndex !== undefined) {
       const axEl = this.#frameRing.findAxElement(command.elementIndex);
       if (axEl) {
-        const cx = Math.round((axEl.bounds[0] + axEl.bounds[2] / 2) * 100) / 100;
-        const cy = Math.round((axEl.bounds[1] + axEl.bounds[3] / 2) * 100) / 100;
+        const cx =
+          Math.round((axEl.bounds[0] + axEl.bounds[2] / 2) * 100) / 100;
+        const cy =
+          Math.round((axEl.bounds[1] + axEl.bounds[3] / 2) * 100) / 100;
         target = {
           x: cx,
           y: cy,
@@ -1445,7 +1462,9 @@ export class PlannerLoop {
       // TS-side fallback elapsed_credit deduction when companion has not sent monotonic timestamps.
       const remaining = Math.max(
         0,
-        Math.round(command.waitMs - Math.max(0, Date.now() - inputCaptureNtpMs)),
+        Math.round(
+          command.waitMs - Math.max(0, Date.now() - inputCaptureNtpMs),
+        ),
       );
       args = [remaining];
     }
@@ -1457,12 +1476,7 @@ export class PlannerLoop {
         command.rect[3],
         space,
       );
-      args = [
-        globalRect.x,
-        globalRect.y,
-        globalRect.width,
-        globalRect.height,
-      ];
+      args = [globalRect.x, globalRect.y, globalRect.width, globalRect.height];
     }
 
     return {

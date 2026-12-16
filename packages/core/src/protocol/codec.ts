@@ -112,7 +112,19 @@ const VALID_AUDIO_CLEAR_REASONS = new Set([
   "escape",
   "stop",
   "watchdog_timeout",
+  "voice_reconfigure",
 ]);
+
+const VALID_MIC_STATES = new Set([
+  "off",
+  "starting",
+  "listening",
+  "muted",
+  "paused",
+  "unavailable",
+]);
+
+const VALID_MIC_CONTROL_ACTIONS = new Set(["start", "stop", "mute", "unmute"]);
 
 const VALID_PERMISSION_VALUES = new Set<SkydivePermissionValue>([
   "granted",
@@ -313,7 +325,10 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
         isNonEmptyString(d.token) &&
           isFiniteNumber(d.protocol_version) &&
           typeof d.app_version === "string" &&
-          isFiniteNumber(d.pid),
+          isFiniteNumber(d.pid) &&
+          (d.capabilities === undefined ||
+            (Array.isArray(d.capabilities) &&
+              d.capabilities.every((c) => typeof c === "string"))),
         env.type,
         "requires token, protocol_version, app_version, pid",
       );
@@ -346,6 +361,28 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
         typeof d.reason === "string" && VALID_AUDIO_CLEAR_REASONS.has(d.reason),
         env.type,
         "requires valid audio.clear reason",
+      );
+      return env as unknown as CompanionToHostMessage;
+
+    case "audio.playback.state":
+      assertFields(
+        isBoolean(d.speaking) &&
+          isFiniteNumber(d.played_ms) &&
+          d.played_ms >= 0 &&
+          isFiniteNumber(d.playback_gen) &&
+          d.playback_gen >= 0,
+        env.type,
+        "requires speaking, played_ms >= 0, playback_gen >= 0",
+      );
+      return env as unknown as CompanionToHostMessage;
+
+    case "mic.state":
+      assertFields(
+        typeof d.state === "string" &&
+          VALID_MIC_STATES.has(d.state) &&
+          (d.reason === undefined || typeof d.reason === "string"),
+        env.type,
+        "requires valid mic.state",
       );
       return env as unknown as CompanionToHostMessage;
 
@@ -597,6 +634,25 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "permissions.get":
     case "permissions.prompt":
     case "permissions.relaunch":
+      return env as unknown as HostToCompanionMessage;
+
+    case "turn.cancel":
+      assertFields(
+        isNonEmptyString(d.reason) &&
+          (d.turn_id === undefined || typeof d.turn_id === "string"),
+        env.type,
+        "requires non-empty reason",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "mic.control":
+      assertFields(
+        typeof d.action === "string" &&
+          VALID_MIC_CONTROL_ACTIONS.has(d.action) &&
+          (d.commit === undefined || isBoolean(d.commit)),
+        env.type,
+        "requires action in {start, stop, mute, unmute}",
+      );
       return env as unknown as HostToCompanionMessage;
 
     case "session.stop":

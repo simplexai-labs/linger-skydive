@@ -1,7 +1,4 @@
-import type {
-  SkydiveMode,
-  StreamingCommandUpdate,
-} from "../protocol/types.js";
+import type { SkydiveMode, StreamingCommandUpdate } from "../protocol/types.js";
 import { normalizeShellObfuscation } from "../safety/safety-gate.js";
 
 const LIVE_TYPING_LOOKBEHIND_CHARS = 24;
@@ -245,9 +242,10 @@ export class StreamingCommandEmitter {
     }
 
     // 2. Guide / ink preview streaming (`point`, `label`, `circle`, `arrow`)
-    const inkMatch = /^(point|label|circle|arrow)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/i.exec(
-      trimmed,
-    );
+    const inkMatch =
+      /^(point|label|circle|arrow)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/i.exec(
+        trimmed,
+      );
     if (inkMatch && inkMatch[1] && inkMatch[2] && inkMatch[3]) {
       const verb = inkMatch[1].toLowerCase();
       const x = Number(inkMatch[2]);
@@ -276,7 +274,9 @@ export class StreamingCommandEmitter {
       }
       const quoteStart = trimmed.indexOf('"');
       if (quoteStart >= 0 && !this.#active.cancelled) {
-        const decoded = this.#decodePartialQuoted(trimmed.slice(quoteStart + 1));
+        const decoded = this.#decodePartialQuoted(
+          trimmed.slice(quoteStart + 1),
+        );
         if (decoded.text.length > this.#active.emittedRawChars) {
           const append = decoded.text.slice(this.#active.emittedRawChars);
           this.#active.emittedRawChars = decoded.text.length;
@@ -294,7 +294,9 @@ export class StreamingCommandEmitter {
     }
   }
 
-  #finalizeLine(ctx: StreamingEmitterContext): StreamingLineOutcome | undefined {
+  #finalizeLine(
+    ctx: StreamingEmitterContext,
+  ): StreamingLineOutcome | undefined {
     const active = this.#active;
     this.#active = undefined;
     if (!active) return undefined;
@@ -378,7 +380,10 @@ export class StreamingCommandEmitter {
     };
   }
 
-  #decodePartialQuoted(raw: string): { readonly text: string; readonly closed: boolean } {
+  #decodePartialQuoted(raw: string): {
+    readonly text: string;
+    readonly closed: boolean;
+  } {
     let out = "";
     for (let i = 0; i < raw.length; i += 1) {
       const ch = raw[i]!;

@@ -86,7 +86,8 @@ export class ContextCompactor {
 
     const needsCompact =
       history.length > this.#maxVerbatimTurns ||
-      (totalChars > this.#charWatermark && history.length > this.#keepRecentTurns);
+      (totalChars > this.#charWatermark &&
+        history.length > this.#keepRecentTurns);
 
     if (!needsCompact) {
       return {
@@ -135,7 +136,9 @@ export class ContextCompactor {
       parts.push(`Key Notes: ${notes.slice(-5).join(" | ")}`);
     }
     if (this.#resolvedErrors.length > 0) {
-      parts.push(`Errors Resolved: ${this.#resolvedErrors.slice(-3).join(" | ")}`);
+      parts.push(
+        `Errors Resolved: ${this.#resolvedErrors.slice(-3).join(" | ")}`,
+      );
     }
     this.#compactedSummary = `${parts.join(" | ")}]`;
 

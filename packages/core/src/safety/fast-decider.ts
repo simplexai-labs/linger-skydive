@@ -54,10 +54,7 @@ const PRIVILEGED_APPS = new Set([
 const SENSITIVE_FIELD_STEM_RE =
   /\b(?:password|passphrase|token|secret|card|cvv|cvc|otp|pin|ssn|login|email|credit|bank|iban|routing)\b/i;
 
-const ORDINARY_TEXT_FIELD_ROLES = new Set([
-  "axtextfield",
-  "axsearchfield",
-]);
+const ORDINARY_TEXT_FIELD_ROLES = new Set(["axtextfield", "axsearchfield"]);
 
 const DANGEROUS_HELD_MODIFIERS = new Set([
   "cmd",
@@ -133,7 +130,9 @@ export function isBenignNavigationOrTimingFastPath(
  * Zero-latency fast path for benign plain text entry or focus on ordinary named
  * search/text fields without sensitive stems or held modifiers.
  */
-export function isBenignSafeFieldFastPath(request: FastDeciderRequest): boolean {
+export function isBenignSafeFieldFastPath(
+  request: FastDeciderRequest,
+): boolean {
   if (request.heldModifiers && request.heldModifiers.length > 0) return false;
   const el = request.targetElement;
   if (!el) return false;
@@ -146,7 +145,11 @@ export function isBenignSafeFieldFastPath(request: FastDeciderRequest): boolean 
   if (cmd.verb === "press" && cmd.elementIndex !== undefined) {
     return true;
   }
-  if (cmd.verb === "type" && cmd.elementIndex !== undefined && cmd.text !== undefined) {
+  if (
+    cmd.verb === "type" &&
+    cmd.elementIndex !== undefined &&
+    cmd.text !== undefined
+  ) {
     if (cmd.text.includes("\n") || cmd.text.includes("\r")) return false;
     const lower = cmd.text.toLowerCase();
     if (ELEVATED_TYPE_KEYWORDS.some((kw) => lower.includes(kw))) return false;

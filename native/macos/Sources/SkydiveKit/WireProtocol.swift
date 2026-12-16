@@ -69,6 +69,7 @@ public enum AudioClearReason: String, Codable, Sendable, Equatable {
     case escape
     case stop
     case watchdogTimeout = "watchdog_timeout"
+    case voiceReconfigure = "voice_reconfigure"
 }
 
 public enum PointerSpeedMode: String, Codable, Sendable, Equatable, CaseIterable {

@@ -259,10 +259,7 @@ export class SafetyGate {
     }
 
     if (command.verb === "press" && command.keys && command.keys.length > 0) {
-      const combinedKeys = [
-        ...(ctx.heldModifiers ?? []),
-        ...command.keys,
-      ];
+      const combinedKeys = [...(ctx.heldModifiers ?? []), ...command.keys];
       const normalizedCombo = normalizeShortcutCombo(combinedKeys);
       if (ALWAYS_CONFIRM_SHORTCUTS.has(normalizedCombo)) {
         return {

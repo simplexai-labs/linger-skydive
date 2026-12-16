@@ -310,9 +310,7 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       if (inkMsg?.type === "ink.draw") {
         expect(inkMsg.data.rect).toEqual([140, 220, 1, 1]);
       }
-      const blockedSecure = res1.records.find(
-        (r) => r.command.verb === "type",
-      );
+      const blockedSecure = res1.records.find((r) => r.command.verb === "type");
       expect(blockedSecure?.verdict.outcome).toBe("block");
       expect(blockedSecure?.verdict.reason).toBe("secure_input");
 
@@ -574,12 +572,15 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       expect(result.ok).toBe(true);
       expect(result.doneSummary).toBe("Multi-turn complete");
       expect(result.telemetry?.turnsUsed).toBe(3);
-      expect(seenInputs[1]?.feedback?.some((f) => f.includes("stale_target"))).toBe(true);
+      expect(
+        seenInputs[1]?.feedback?.some((f) => f.includes("stale_target")),
+      ).toBe(true);
       expect(seenInputs[2]?.hasInspect).toBe(true);
 
       // Verify drag end_target was mapped to global points (800/1000 * 1440 = 1152, 600/1000 * 900 = 540)
       const dragMsg = dispatchedCmds.find(
-        (m) => m.type === "computer.commands" && m.data.cmds[0]?.verb === "drag",
+        (m) =>
+          m.type === "computer.commands" && m.data.cmds[0]?.verb === "drag",
       );
       expect(dragMsg?.type).toBe("computer.commands");
       if (dragMsg?.type === "computer.commands") {

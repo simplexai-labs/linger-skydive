@@ -88,7 +88,12 @@ export interface InstantMatchResult {
 function resolveAnchor(
   frameMeta: MediaFrameMetaData | undefined,
   space: "pixels" | "norm1000",
-): { readonly x: number; readonly y: number; readonly inFrame: boolean; readonly pageHeight: number } {
+): {
+  readonly x: number;
+  readonly y: number;
+  readonly inFrame: boolean;
+  readonly pageHeight: number;
+} {
   if (!frameMeta) {
     return {
       x: space === "norm1000" ? 500 : 640,
@@ -165,10 +170,7 @@ export class InstantCommandMatcher {
     this.#lastScroll = undefined;
   }
 
-  match(
-    rawInput: string,
-    ctx: InstantMatchContext,
-  ): InstantMatchResult | null {
+  match(rawInput: string, ctx: InstantMatchContext): InstantMatchResult | null {
     if (rawInput.includes("\n") || rawInput.includes("\r")) return null;
     if (rawInput.length > MAX_INSTANT_CHARS) return null;
 
@@ -176,9 +178,10 @@ export class InstantCommandMatcher {
     if (trimmed.length === 0) return null;
 
     // Exact quoted type fast-path (`type "hello world"`), checked before punctuation guard.
-    const quotedType = /^(?:(?:please|hey\s+skydive)\s+)?type\s+"([^"\r\n]+)"\s*\.?$/i.exec(
-      trimmed,
-    );
+    const quotedType =
+      /^(?:(?:please|hey\s+skydive)\s+)?type\s+"([^"\r\n]+)"\s*\.?$/i.exec(
+        trimmed,
+      );
     if (quotedType?.[1]) {
       const payload = quotedType[1];
       return {
@@ -241,16 +244,24 @@ export class InstantCommandMatcher {
         this.#lastScroll = { dy, atMs: nowMs };
         return {
           kind: "scroll",
-          lines: [`scroll ${anchor.x} ${anchor.y} 0 ${dy}`, 'done "Scrolled again"'],
+          lines: [
+            `scroll ${anchor.x} ${anchor.y} 0 ${dy}`,
+            'done "Scrolled again"',
+          ],
           summary: "Scrolled again",
         };
       }
       if (lower === "a little more" || lower === "a bit more") {
-        const dy = Math.round(this.#lastScroll.dy * 0.5) || Math.sign(this.#lastScroll.dy) * NOTCH_PX;
+        const dy =
+          Math.round(this.#lastScroll.dy * 0.5) ||
+          Math.sign(this.#lastScroll.dy) * NOTCH_PX;
         this.#lastScroll = { dy, atMs: nowMs };
         return {
           kind: "scroll",
-          lines: [`scroll ${anchor.x} ${anchor.y} 0 ${dy}`, 'done "Scrolled a bit more"'],
+          lines: [
+            `scroll ${anchor.x} ${anchor.y} 0 ${dy}`,
+            'done "Scrolled a bit more"',
+          ],
           summary: "Scrolled a bit more",
         };
       }
@@ -260,7 +271,10 @@ export class InstantCommandMatcher {
         this.#lastScroll = { dy, atMs: nowMs };
         return {
           kind: "scroll",
-          lines: [`scroll ${anchor.x} ${anchor.y} 0 ${dy}`, 'done "Scrolled another page"'],
+          lines: [
+            `scroll ${anchor.x} ${anchor.y} 0 ${dy}`,
+            'done "Scrolled another page"',
+          ],
           summary: "Scrolled another page",
         };
       }
@@ -274,7 +288,10 @@ export class InstantCommandMatcher {
       this.#lastScroll = { dy, atMs: nowMs };
       return {
         kind: "scroll",
-        lines: [`scroll ${anchor.x} ${anchor.y} 0 ${dy}`, `done "Paged ${pageMatch[1]}"`],
+        lines: [
+          `scroll ${anchor.x} ${anchor.y} 0 ${dy}`,
+          `done "Paged ${pageMatch[1]}"`,
+        ],
         summary: `Paged ${pageMatch[1]}`,
       };
     }
@@ -304,7 +321,10 @@ export class InstantCommandMatcher {
       this.#lastScroll = { dy, atMs: nowMs };
       return {
         kind: "scroll",
-        lines: [`scroll ${anchor.x} ${anchor.y} 0 ${dy}`, `done "Scrolled ${scrollMatch[1]}"`],
+        lines: [
+          `scroll ${anchor.x} ${anchor.y} 0 ${dy}`,
+          `done "Scrolled ${scrollMatch[1]}"`,
+        ],
         summary: `Scrolled ${scrollMatch[1]}`,
       };
     }
@@ -353,7 +373,10 @@ export class InstantCommandMatcher {
       ) {
         return {
           kind: "open",
-          lines: [`open ${JSON.stringify(rawTarget)}`, `done "Opened ${rawTarget}"`],
+          lines: [
+            `open ${JSON.stringify(rawTarget)}`,
+            `done "Opened ${rawTarget}"`,
+          ],
           summary: `Opened ${rawTarget}`,
         };
       }

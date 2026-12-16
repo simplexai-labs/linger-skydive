@@ -52,15 +52,15 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     });
 
     for (const adapter of [textOnlyCompat, textOnlyCodex]) {
-      const iter = adapter
-        .planStream({
-          turnId: "t1",
-          userText: "click submit",
-          mode: "dry-run",
-          coordinateSpace: "norm1000",
-          requiresVision: true,
-          frameJpeg: new Uint8Array([0xff, 0xd8]),
-        })[Symbol.asyncIterator]();
+      const stream = adapter.planStream({
+        turnId: "t1",
+        userText: "click submit",
+        mode: "dry-run",
+        coordinateSpace: "norm1000",
+        requiresVision: true,
+        frameJpeg: new Uint8Array([0xff, 0xd8]),
+      });
+      const iter = stream[Symbol.asyncIterator]();
 
       await expect(iter.next()).rejects.toMatchObject({
         name: "SkydiveModelError",
@@ -205,12 +205,12 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
       code: "MODEL_REQUEST_FAILED",
     });
 
-    expect(() =>
-      parseServeOptions(["--provider", "bogus"], {}),
-    ).toThrow(/Unsupported provider/);
-    expect(() =>
-      parseServeOptions(["--mode", "yolo"], {}),
-    ).toThrow(/Unsupported mode/);
+    expect(() => parseServeOptions(["--provider", "bogus"], {})).toThrow(
+      /Unsupported provider/,
+    );
+    expect(() => parseServeOptions(["--mode", "yolo"], {})).toThrow(
+      /Unsupported mode/,
+    );
   });
 
   it("includes AX values and projected coordinates in prompt, resolves auto space, attaches codex-cli images cleanly, and captures usage", async () => {
@@ -403,15 +403,18 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
 
   it("locks down codex app-server launch spec, streams skydive_commands over JSON-RPC, and fails closed on disallowed tools", async () => {
     // 1. Launch spec disables available features & every configured MCP server
-    const spec = resolveCodexAppServerLaunchSpec("/usr/local/bin/codex", (_bin, args) => {
-      if (args[0] === "features") {
-        return "shell_tool stable true\nplugins stable true\napps stable true\n";
-      }
-      if (args.includes("mcp")) {
-        return JSON.stringify([{ name: "github" }, { name: "linear" }]);
-      }
-      return undefined;
-    });
+    const spec = resolveCodexAppServerLaunchSpec(
+      "/usr/local/bin/codex",
+      (_bin, args) => {
+        if (args[0] === "features") {
+          return "shell_tool stable true\nplugins stable true\napps stable true\n";
+        }
+        if (args.includes("mcp")) {
+          return JSON.stringify([{ name: "github" }, { name: "linear" }]);
+        }
+        return undefined;
+      },
+    );
     expect(spec.argv).toContain("app-server");
     expect(spec.argv).toContain("--disable");
     expect(spec.argv).toContain("shell_tool");
@@ -423,13 +426,15 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
 
     // Missing shell_tool feature fails closed
     expect(() =>
-      resolveCodexAppServerLaunchSpec("/usr/local/bin/codex", () => "plugins stable true\n"),
+      resolveCodexAppServerLaunchSpec(
+        "/usr/local/bin/codex",
+        () => "plugins stable true\n",
+      ),
     ).toThrow(/shell_tool/);
 
-    expect(splitCodexToolLines({ lines: ["click 10 20\ntype \"hi\"", "  "] })).toEqual([
-      "click 10 20",
-      'type "hi"',
-    ]);
+    expect(
+      splitCodexToolLines({ lines: ['click 10 20\ntype "hi"', "  "] }),
+    ).toEqual(["click 10 20", 'type "hi"']);
 
     // 2. Fake JSON-RPC transport testing handshake + skydive_commands + token usage
     const sent: Array<Record<string, unknown>> = [];
@@ -469,7 +474,10 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
             });
             msgHandler?.({
               method: "turn/completed",
-              params: { threadId: "thr-1", turn: { id: "turn-1", status: "completed" } },
+              params: {
+                threadId: "thr-1",
+                turn: { id: "turn-1", status: "completed" },
+              },
             });
           }
         });
@@ -514,7 +522,9 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(usage?.inputTokens).toBe(321);
     expect(usage?.outputTokens).toBe(19);
     const turnStartReq = sent.find((m) => m.method === "turn/start");
-    expect((turnStartReq?.params as Record<string, unknown>)?.effort).toBe("low");
+    expect((turnStartReq?.params as Record<string, unknown>)?.effort).toBe(
+      "low",
+    );
     const inputItems = (turnStartReq?.params as Record<string, unknown>)
       ?.input as Array<Record<string, unknown>>;
     expect(inputItems[0]?.type).toBe("image");
@@ -545,9 +555,7 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
         }
         return new Response(
           JSON.stringify({
-            choices: [
-              { message: { content: '{"score": 2, "reason": "ok"}' } },
-            ],
+            choices: [{ message: { content: '{"score": 2, "reason": "ok"}' } }],
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
@@ -624,7 +632,11 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
       close() {},
     };
 
-    const client = new CodexAppServerClient(fakeTransport, new Set(), "/tmp/codex-empty");
+    const client = new CodexAppServerClient(
+      fakeTransport,
+      new Set(),
+      "/tmp/codex-empty",
+    );
     await client.start();
 
     const adapter = new CodexCliModelAdapter({
