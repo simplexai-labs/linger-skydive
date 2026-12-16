@@ -4,6 +4,7 @@ import {
   DisplayFrameFence,
   FrameRing,
   MultiDisplayComposition,
+  resolveEffectiveCoordinateSpace,
 } from "../display/composition.js";
 import {
   FakeModelAdapter,
@@ -28,15 +29,18 @@ import {
   type SkydivePermissionAction,
   type SkydivePermissionName,
   type SkydivePermissionsStatus,
+  type SkydiveQuietPeriods,
   type SkydiveSettingsSection,
   type SkydiveStatus,
   type SkydiveStopReason,
 } from "../protocol/index.js";
 import {
   HeuristicFastDecider,
+  ModelFastDecider,
   type FastDecider,
 } from "../safety/fast-decider.js";
 import { SafetyGate } from "../safety/safety-gate.js";
+import { AppNotesStore } from "../settings/app-notes.js";
 import {
   applySkydiveSettingUpdate,
   buildSkydiveSettingsSections,
@@ -44,6 +48,11 @@ import {
   type SkydiveSettingsState,
 } from "../settings/schema.js";
 import { SkydiveControlServer } from "../transport/uds-server.js";
+import {
+  VoiceSessionController,
+  type SttAdapter,
+} from "../voice/index.js";
+import { InstantCommandMatcher } from "./instant-commands.js";
 import {
   PlannerLoop,
   type PlannerDispatchSink,
@@ -63,6 +72,10 @@ export interface SkydiveEngineOptions {
     settings: SkydiveSettingsState,
   ) => ModelAdapterConfig;
   readonly fastDecider?: FastDecider;
+  readonly enableModelFastDecider?: boolean;
+  readonly enableLiveTyping?: boolean;
+  readonly sttAdapter?: SttAdapter;
+  readonly appNotesStore?: AppNotesStore;
   readonly awaitCommandResults?: boolean;
   readonly turnTimeoutMs?: number;
   readonly maxTurns?: number;
@@ -75,7 +88,13 @@ export class SkydiveEngine extends EventEmitter {
   readonly #composition = new MultiDisplayComposition();
   readonly #fence = new DisplayFrameFence(this.#composition);
   readonly #frameRing = new FrameRing(12);
-  readonly #safetyGate: SafetyGate;
+  readonly #appNotes: AppNotesStore;
+  readonly #instantMatcher = new InstantCommandMatcher();
+  readonly #voice: VoiceSessionController;
+  readonly #explicitFastDecider: FastDecider | undefined;
+  readonly #enableModelFastDecider: boolean;
+  readonly #enableLiveTyping: boolean;
+  #safetyGate: SafetyGate;
   readonly #planner: PlannerLoop;
   readonly #modelConfigResolver:
     | ((settings: SkydiveSettingsState) => ModelAdapterConfig)
@@ -106,6 +125,10 @@ export class SkydiveEngine extends EventEmitter {
     this.#enabled = options.enabled ?? true;
     this.#settings = createSkydiveSettingsState(options.settings);
     this.#modelConfigResolver = options.modelConfigResolver;
+    this.#appNotes = options.appNotesStore ?? new AppNotesStore();
+    this.#explicitFastDecider = options.fastDecider;
+    this.#enableModelFastDecider = options.enableModelFastDecider ?? true;
+    this.#enableLiveTyping = options.enableLiveTyping ?? false;
 
     this.#server = new SkydiveControlServer({
       socketPath: options.socketPath,
@@ -115,11 +138,9 @@ export class SkydiveEngine extends EventEmitter {
       logger: this.#logger,
     });
 
-    const fastDecider = options.fastDecider ?? new HeuristicFastDecider();
-    this.#safetyGate = new SafetyGate({ fastDecider });
-
     const initialModel =
       options.modelAdapter ?? this.#buildModelFromSettings(this.#settings);
+    this.#safetyGate = this.#buildSafetyGateForModel(initialModel);
 
     const sink: PlannerDispatchSink = {
       sendLabelUpdated: (state, label, detail) => {
@@ -148,6 +169,8 @@ export class SkydiveEngine extends EventEmitter {
         });
       },
       sendCommands: (data) => this.#server.sendJson("computer.commands", data),
+      sendInspectRequest: (data) =>
+        this.#server.sendJson("computer.inspect.request", data),
       sendConfirmRequest: (confirmId, cmdId, summary, countdownS) => {
         this.#server.sendJson("confirm.request", {
           confirm_id: confirmId,
@@ -175,10 +198,40 @@ export class SkydiveEngine extends EventEmitter {
       frameRing: this.#frameRing,
       sink,
       logger: this.#logger,
+      appNotes: this.#appNotes,
       awaitCommandResults: options.awaitCommandResults ?? false,
       turnTimeoutMs: options.turnTimeoutMs,
       maxTurns: options.maxTurns,
       settleTimeoutMs: options.settleTimeoutMs,
+    });
+
+    this.#voice = new VoiceSessionController({
+      sttAdapter: options.sttAdapter,
+      logger: this.#logger,
+      isAgentBusy: () =>
+        this.#planner.isRunning ||
+        this.#buddyState === "thinking" ||
+        this.#buddyState === "working",
+      onSendAudioClear: (reason, clearedBeforeSeq) => {
+        this.#server.sendJson("audio.clear", {
+          reason,
+          cleared_before_seq: clearedBeforeSeq,
+        });
+      },
+      onTranscript: (text) => {
+        this.emit("voiceTranscript", text);
+        void this.runTurn(text).then((result) => {
+          this.emit("turnCompleted", result);
+        });
+      },
+      onStopRequested: (reason) => {
+        this.stopSession(reason);
+      },
+      onBargeIn: () => {
+        if (this.#planner.isRunning) {
+          this.#planner.cancelActiveTurn("user_barge_in");
+        }
+      },
     });
 
     this.#wireServerEvents();
@@ -208,6 +261,18 @@ export class SkydiveEngine extends EventEmitter {
     return this.#planner;
   }
 
+  get appNotes(): AppNotesStore {
+    return this.#appNotes;
+  }
+
+  get voice(): VoiceSessionController {
+    return this.#voice;
+  }
+
+  setSttAdapter(adapter: SttAdapter | undefined): void {
+    this.#voice.setSttAdapter(adapter);
+  }
+
   async start(): Promise<string> {
     const socketPath = await this.#server.start();
     this.#emitStatus();
@@ -215,8 +280,10 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   async stop(reason: SkydiveStopReason = "shutdown"): Promise<void> {
+    this.#voice.dispose();
     this.#planner.cancelActiveTurn(reason);
     if (this.#server.isClientConnected) {
+      this.#server.sendJson("audio.clear", { reason: "stop" });
       this.#server.sendJson("session.stop", { reason });
     }
     this.#companionConnected = false;
@@ -268,9 +335,13 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   stopSession(reason: SkydiveStopReason = "user_stop"): void {
+    this.#voice.dispose();
     this.#planner.cancelActiveTurn(reason);
     this.#buddyState = "idle";
     this.#launcherState = this.#companionConnected ? "visible" : "closed";
+    this.#server.sendJson("audio.clear", {
+      reason: reason === "escape_killswitch" ? "escape" : "stop",
+    });
     this.#server.sendJson("session.stop", { reason });
     this.#emitStatus();
   }
@@ -309,9 +380,10 @@ export class SkydiveEngine extends EventEmitter {
       id === "supportsVision"
     ) {
       try {
-        this.#planner.setModelAdapter(
-          this.#buildModelFromSettings(this.#settings),
-        );
+        const nextModel = this.#buildModelFromSettings(this.#settings);
+        this.#planner.setModelAdapter(nextModel);
+        this.#safetyGate = this.#buildSafetyGateForModel(nextModel);
+        this.#planner.setSafetyGate(this.#safetyGate);
         this.#lastError = undefined;
       } catch (error) {
         this.#lastError =
@@ -328,6 +400,8 @@ export class SkydiveEngine extends EventEmitter {
   setModelAdapter(adapter: ModelAdapter): void {
     this.#lastError = undefined;
     this.#planner.setModelAdapter(adapter);
+    this.#safetyGate = this.#buildSafetyGateForModel(adapter);
+    this.#planner.setSafetyGate(this.#safetyGate);
     this.#emitStatus();
   }
 
@@ -374,8 +448,27 @@ export class SkydiveEngine extends EventEmitter {
       readonly targetBundleId?: string;
       readonly maxTurns?: number;
       readonly settleTimeoutMs?: number;
+      readonly enableLiveTyping?: boolean;
     } = {},
   ): Promise<TurnRunResult> {
+    let scriptedInstantLines: readonly string[] | undefined;
+    if (
+      this.#settings.instantCommandsEnabled &&
+      this.#settings.mode !== "guide"
+    ) {
+      const effectiveSpace = resolveEffectiveCoordinateSpace(
+        this.#settings.coordinateSpace,
+        this.#planner.getModelAdapter().provider,
+      );
+      const instant = this.#instantMatcher.match(prompt, {
+        frameMeta: this.#frameRing.latestFrame?.meta,
+        coordinateSpace: effectiveSpace,
+      });
+      if (instant) {
+        scriptedInstantLines = instant.lines;
+      }
+    }
+
     const result = await this.#planner.runTurn({
       userText: prompt,
       mode: this.#settings.mode,
@@ -385,6 +478,8 @@ export class SkydiveEngine extends EventEmitter {
       targetBundleId: options.targetBundleId,
       maxTurns: options.maxTurns,
       settleTimeoutMs: options.settleTimeoutMs,
+      enableLiveTyping: options.enableLiveTyping ?? this.#enableLiveTyping,
+      scriptedInstantLines,
     });
     if (!result.ok && result.error) {
       this.#lastError = result.error;
@@ -431,6 +526,29 @@ export class SkydiveEngine extends EventEmitter {
     }
   }
 
+  #buildSafetyGateForModel(model: ModelAdapter): SafetyGate {
+    if (this.#explicitFastDecider) {
+      return new SafetyGate({ fastDecider: this.#explicitFastDecider });
+    }
+    if (this.#enableModelFastDecider && typeof model.decide === "function") {
+      const boundDecide = model.decide.bind(model);
+      return new SafetyGate({
+        fastDecider: new ModelFastDecider({
+          scorer: (req, signal) => boundDecide(req, signal),
+        }),
+      });
+    }
+    return new SafetyGate({ fastDecider: new HeuristicFastDecider() });
+  }
+
+  #currentQuietPeriods(): SkydiveQuietPeriods {
+    return {
+      pointer_ms: this.#settings.pointerQuietPeriodMs,
+      keyboard_ms: this.#settings.keyboardQuietPeriodMs,
+      click_ms: this.#settings.clickQuietPeriodMs,
+    };
+  }
+
   #buildModelFromSettings(settings: SkydiveSettingsState): ModelAdapter {
     if (this.#modelConfigResolver) {
       return createModelAdapter(this.#modelConfigResolver(settings));
@@ -471,6 +589,8 @@ export class SkydiveEngine extends EventEmitter {
         protected_bundle_ids: PROTECTED_MAC_BUNDLE_IDS,
         frame_rate: this.#settings.displayFrameRate,
         shows_cursor: this.#settings.compositeVideoCursor,
+        quiet_periods: this.#currentQuietPeriods(),
+        pointer_speed_mode: this.#settings.pointerSpeedMode,
       });
       this.#server.sendJson("permissions.get", {});
       this.emit("companionAuthenticated", auth);
@@ -510,6 +630,7 @@ export class SkydiveEngine extends EventEmitter {
       );
       this.emit("frame", frame);
     } else if (frame.kind === BINARY_KIND_MIC_PCM16) {
+      this.#voice.handleMicPcm16(frame.payload, frame.seq);
       this.emit("micAudio", frame);
     }
   }
@@ -562,8 +683,13 @@ export class SkydiveEngine extends EventEmitter {
       case "computer.input.nack": {
         this.#logger.warn("skydive.engine.input_nack", {
           reason: msg.data.reason,
+          scope: msg.data.scope,
           held_count: msg.data.held_released.length,
         });
+        this.#planner.recordPhysicalInterrupt(
+          msg.data.interrupt_monotonic_ms,
+          msg.data.interrupt_ntp_ms,
+        );
         this.#planner.cancelActiveTurn(msg.data.reason);
         if (msg.data.reason === "escape_killswitch") {
           this.#buddyState = "idle";
@@ -610,6 +736,8 @@ export class SkydiveEngine extends EventEmitter {
         this.#server.sendJson("settings.response", {
           request_id: msg.data.request_id,
           sections: this.getSettings(),
+          quiet_periods: this.#currentQuietPeriods(),
+          pointer_speed_mode: this.#settings.pointerSpeedMode,
         });
         break;
       }
@@ -627,7 +755,25 @@ export class SkydiveEngine extends EventEmitter {
           request_id: msg.data.request_id,
           sections: update.sections,
           error: update.error,
+          quiet_periods: this.#currentQuietPeriods(),
+          pointer_speed_mode: this.#settings.pointerSpeedMode,
         });
+        break;
+      }
+
+      case "input.audio.start": {
+        this.#voice.handleAudioStart(msg.data.sample_rate);
+        break;
+      }
+
+      case "input.audio.end": {
+        void this.#voice.handleAudioEnd(msg.data.commit);
+        break;
+      }
+
+      case "audio.clear": {
+        this.#voice.handleAudioClear(msg.data.reason);
+        this.emit("audioClear", msg.data);
         break;
       }
 

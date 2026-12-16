@@ -5,4 +5,5 @@ export * from "./display/index.js";
 export * from "./safety/index.js";
 export * from "./models/index.js";
 export * from "./settings/index.js";
+export * from "./voice/index.js";
 export * from "./engine/index.js";

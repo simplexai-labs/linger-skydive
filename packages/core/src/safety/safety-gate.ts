@@ -310,6 +310,7 @@ export class SafetyGate {
         frontmostBundleId: ctx.frontmostBundleId,
         frontmostApp: ctx.frontmostApp,
         targetElement: ctx.targetElement,
+        heldModifiers: ctx.heldModifiers,
       },
       signal,
     );

@@ -1,0 +1,389 @@
+import type {
+  SkydiveMode,
+  StreamingCommandUpdate,
+} from "../protocol/types.js";
+import { normalizeShellObfuscation } from "../safety/safety-gate.js";
+
+const LIVE_TYPING_LOOKBEHIND_CHARS = 24;
+
+const STREAM_DANGEROUS_PREFIX_RE =
+  /\b(?:rm|sudo|mkfs|dd|curl|wget|diskutil|csrutil|shutdown|reboot|halt|format|powershell|reg)\b/i;
+
+export interface StreamingEmitterContext {
+  readonly mode: SkydiveMode;
+  readonly allowLiveTyping: boolean;
+  readonly protectedApp: boolean;
+  readonly secureInput: boolean;
+  readonly hasHeldModifiers: boolean;
+  readonly batchSeq: number;
+  readonly inputCaptureMonotonicMs?: number;
+  readonly inputCaptureNtpMs?: number;
+}
+
+export interface StreamingLineOutcome {
+  readonly commandId: string;
+  readonly streamedTypeHandled: boolean;
+  readonly cancelled: boolean;
+  readonly updates: readonly StreamingCommandUpdate[];
+}
+
+interface ActiveStreamState {
+  readonly commandId: string;
+  readonly commandType: "type" | "ink" | "label";
+  emittedRawChars: number;
+  pendingSafeText: string;
+  fullText: string;
+  cancelled: boolean;
+}
+
+/**
+ * Emits incremental `begin` / `delta` / `ready` / `cancelled` streaming updates
+ * while strictly enforcing safety lookbehind screening on LiveTyping (`type "..."`).
+ */
+export class StreamingCommandEmitter {
+  #lineBuffer = "";
+  #active: ActiveStreamState | undefined;
+  #idCounter = 0;
+
+  reset(): void {
+    this.#lineBuffer = "";
+    this.#active = undefined;
+  }
+
+  get hasActiveStream(): boolean {
+    return this.#active !== undefined && !this.#active.cancelled;
+  }
+
+  cancelActive(ctx: StreamingEmitterContext): StreamingCommandUpdate[] {
+    if (!this.#active || this.#active.cancelled) {
+      this.#active = undefined;
+      return [];
+    }
+    const id = this.#active.commandId;
+    const commandType = this.#active.commandType;
+    this.#active.cancelled = true;
+    this.#active = undefined;
+    return [
+      {
+        op: "cancelled",
+        command_id: id,
+        command_type: commandType,
+        batch_seq: ctx.batchSeq,
+        input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+        input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+      },
+    ];
+  }
+
+  pushChunk(
+    chunk: string,
+    ctx: StreamingEmitterContext,
+  ): {
+    readonly updates: readonly StreamingCommandUpdate[];
+    readonly completedLines: readonly StreamingLineOutcome[];
+  } {
+    const updates: StreamingCommandUpdate[] = [];
+    const completedLines: StreamingLineOutcome[] = [];
+
+    for (let i = 0; i < chunk.length; i += 1) {
+      const ch = chunk[i]!;
+      if (ch === "\n") {
+        const outcome = this.#finalizeLine(ctx);
+        if (outcome) {
+          updates.push(...outcome.updates);
+          completedLines.push(outcome);
+        }
+        this.#lineBuffer = "";
+        continue;
+      }
+      if (ch === "\r") continue;
+      this.#lineBuffer += ch;
+      this.#inspectPartialLine(ctx, updates);
+    }
+
+    return { updates, completedLines };
+  }
+
+  flush(ctx: StreamingEmitterContext): {
+    readonly updates: readonly StreamingCommandUpdate[];
+    readonly completedLines: readonly StreamingLineOutcome[];
+  } {
+    const updates: StreamingCommandUpdate[] = [];
+    const completedLines: StreamingLineOutcome[] = [];
+    if (this.#lineBuffer.length > 0 || this.#active) {
+      const outcome = this.#finalizeLine(ctx);
+      if (outcome) {
+        updates.push(...outcome.updates);
+        completedLines.push(outcome);
+      }
+      this.#lineBuffer = "";
+    }
+    return { updates, completedLines };
+  }
+
+  #nextCommandId(): string {
+    this.#idCounter += 1;
+    return `stream-${this.#idCounter}`;
+  }
+
+  #inspectPartialLine(
+    ctx: StreamingEmitterContext,
+    updates: StreamingCommandUpdate[],
+  ): void {
+    const trimmed = this.#lineBuffer.trimStart();
+
+    // 1. LiveTyping candidate (`type "..."`) — strictly safety-gated.
+    const liveTypingEligible =
+      ctx.allowLiveTyping &&
+      (ctx.mode === "drive" || ctx.mode === "background") &&
+      !ctx.protectedApp &&
+      !ctx.secureInput &&
+      !ctx.hasHeldModifiers;
+
+    if (liveTypingEligible && /^type\s+"/i.test(trimmed)) {
+      const quoteStart = trimmed.indexOf('"');
+      const rawInside = trimmed.slice(quoteStart + 1);
+
+      if (!this.#active) {
+        const commandId = this.#nextCommandId();
+        this.#active = {
+          commandId,
+          commandType: "type",
+          emittedRawChars: 0,
+          pendingSafeText: "",
+          fullText: "",
+          cancelled: false,
+        };
+        updates.push({
+          op: "begin",
+          command_id: commandId,
+          command_type: "type",
+          batch_seq: ctx.batchSeq,
+          input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+          input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+        });
+      }
+
+      if (this.#active.commandType !== "type" || this.#active.cancelled) return;
+
+      // Cancel immediately if an escape newline (\n or \r) or dangerous shell stem appears.
+      if (/\\[nr]/.test(rawInside)) {
+        this.#active.cancelled = true;
+        updates.push({
+          op: "cancelled",
+          command_id: this.#active.commandId,
+          command_type: "type",
+          batch_seq: ctx.batchSeq,
+          input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+          input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+        });
+        return;
+      }
+
+      // Stop streaming once closing unescaped quote arrives.
+      const decoded = this.#decodePartialQuoted(rawInside);
+      if (decoded.closed) return;
+
+      this.#active.fullText = decoded.text;
+      const normalized = normalizeShellObfuscation(this.#active.fullText);
+      if (STREAM_DANGEROUS_PREFIX_RE.test(normalized)) {
+        this.#active.cancelled = true;
+        updates.push({
+          op: "cancelled",
+          command_id: this.#active.commandId,
+          command_type: "type",
+          batch_seq: ctx.batchSeq,
+          input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+          input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+        });
+        return;
+      }
+
+      // Hold back the trailing 24-character lookbehind window before emitting deltas.
+      const safeLimit = Math.max(
+        0,
+        this.#active.fullText.length - LIVE_TYPING_LOOKBEHIND_CHARS,
+      );
+      if (safeLimit > this.#active.emittedRawChars) {
+        const delta = this.#active.fullText.slice(
+          this.#active.emittedRawChars,
+          safeLimit,
+        );
+        this.#active.emittedRawChars = safeLimit;
+        updates.push({
+          op: "delta",
+          command_id: this.#active.commandId,
+          command_type: "type",
+          batch_seq: ctx.batchSeq,
+          input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+          input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+          append: delta,
+        });
+      }
+      return;
+    }
+
+    // 2. Guide / ink preview streaming (`point`, `label`, `circle`, `arrow`)
+    const inkMatch = /^(point|label|circle|arrow)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/i.exec(
+      trimmed,
+    );
+    if (inkMatch && inkMatch[1] && inkMatch[2] && inkMatch[3]) {
+      const verb = inkMatch[1].toLowerCase();
+      const x = Number(inkMatch[2]);
+      const y = Number(inkMatch[3]);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const commandType = verb === "label" ? "label" : "ink";
+      if (!this.#active) {
+        const commandId = this.#nextCommandId();
+        this.#active = {
+          commandId,
+          commandType,
+          emittedRawChars: 0,
+          pendingSafeText: "",
+          fullText: "",
+          cancelled: false,
+        };
+        updates.push({
+          op: "begin",
+          command_id: commandId,
+          command_type: commandType,
+          batch_seq: ctx.batchSeq,
+          input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+          input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+          points: [[x, y]],
+        });
+      }
+      const quoteStart = trimmed.indexOf('"');
+      if (quoteStart >= 0 && !this.#active.cancelled) {
+        const decoded = this.#decodePartialQuoted(trimmed.slice(quoteStart + 1));
+        if (decoded.text.length > this.#active.emittedRawChars) {
+          const append = decoded.text.slice(this.#active.emittedRawChars);
+          this.#active.emittedRawChars = decoded.text.length;
+          updates.push({
+            op: "delta",
+            command_id: this.#active.commandId,
+            command_type: this.#active.commandType,
+            batch_seq: ctx.batchSeq,
+            input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+            input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+            append,
+          });
+        }
+      }
+    }
+  }
+
+  #finalizeLine(ctx: StreamingEmitterContext): StreamingLineOutcome | undefined {
+    const active = this.#active;
+    this.#active = undefined;
+    if (!active) return undefined;
+
+    if (active.cancelled) {
+      return {
+        commandId: active.commandId,
+        streamedTypeHandled: false,
+        cancelled: true,
+        updates: [],
+      };
+    }
+
+    const updates: StreamingCommandUpdate[] = [];
+    if (active.commandType === "type") {
+      const trimmed = this.#lineBuffer.trim();
+      const quoteStart = trimmed.indexOf('"');
+      const decoded =
+        quoteStart >= 0
+          ? this.#decodePartialQuoted(trimmed.slice(quoteStart + 1))
+          : { text: "", closed: false };
+
+      const normalized = normalizeShellObfuscation(decoded.text);
+      if (
+        !decoded.closed ||
+        decoded.text.includes("\n") ||
+        decoded.text.includes("\r") ||
+        STREAM_DANGEROUS_PREFIX_RE.test(normalized)
+      ) {
+        updates.push({
+          op: "cancelled",
+          command_id: active.commandId,
+          command_type: "type",
+          batch_seq: ctx.batchSeq,
+          input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+          input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+        });
+        return {
+          commandId: active.commandId,
+          streamedTypeHandled: false,
+          cancelled: true,
+          updates,
+        };
+      }
+
+      if (decoded.text.length > active.emittedRawChars) {
+        updates.push({
+          op: "delta",
+          command_id: active.commandId,
+          command_type: "type",
+          batch_seq: ctx.batchSeq,
+          input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+          input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+          append: decoded.text.slice(active.emittedRawChars),
+        });
+      }
+      updates.push({
+        op: "ready",
+        command_id: active.commandId,
+        command_type: "type",
+        batch_seq: ctx.batchSeq,
+        input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+        input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+      });
+      return {
+        commandId: active.commandId,
+        streamedTypeHandled: true,
+        cancelled: false,
+        updates,
+      };
+    }
+
+    updates.push({
+      op: "ready",
+      command_id: active.commandId,
+      command_type: active.commandType,
+      batch_seq: ctx.batchSeq,
+      input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+      input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+    });
+    return {
+      commandId: active.commandId,
+      streamedTypeHandled: false,
+      cancelled: false,
+      updates,
+    };
+  }
+
+  #decodePartialQuoted(raw: string): { readonly text: string; readonly closed: boolean } {
+    let out = "";
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i]!;
+      if (ch === "\\") {
+        if (i + 1 >= raw.length) break;
+        const next = raw[i + 1]!;
+        if (next === '"') out += '"';
+        else if (next === "\\") out += "\\";
+        else if (next === "n") out += "\n";
+        else if (next === "r") out += "\r";
+        else if (next === "t") out += "\t";
+        else if (next === "'") out += "'";
+        else out += next;
+        i += 1;
+        continue;
+      }
+      if (ch === '"') {
+        return { text: out, closed: true };
+      }
+      out += ch;
+    }
+    return { text: out, closed: false };
+  }
+}

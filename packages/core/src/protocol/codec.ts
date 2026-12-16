@@ -107,6 +107,13 @@ const VALID_NACK_REASONS = new Set<SkydiveNackReason>([
   "update_if_idle",
 ]);
 
+const VALID_AUDIO_CLEAR_REASONS = new Set([
+  "user_barge_in",
+  "escape",
+  "stop",
+  "watchdog_timeout",
+]);
+
 const VALID_PERMISSION_VALUES = new Set<SkydivePermissionValue>([
   "granted",
   "denied",
@@ -334,6 +341,14 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "audio.clear":
+      assertFields(
+        typeof d.reason === "string" && VALID_AUDIO_CLEAR_REASONS.has(d.reason),
+        env.type,
+        "requires valid audio.clear reason",
+      );
+      return env as unknown as CompanionToHostMessage;
+
     case "media.frame.meta":
       assertFields(
         isFiniteNumber(d.seq) &&
@@ -497,6 +512,24 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           Array.isArray(d.cmds),
         env.type,
         "requires cmd_id, mode, frame_seq, frame_gen, cmds[]",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "computer.inspect.request":
+      assertFields(
+        isNonEmptyString(d.request_id) &&
+          d.tier === "inspect" &&
+          (d.rect === undefined || isTuple4Numbers(d.rect)),
+        env.type,
+        "requires request_id, tier=inspect, and optional rect[4]",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "audio.clear":
+      assertFields(
+        typeof d.reason === "string" && VALID_AUDIO_CLEAR_REASONS.has(d.reason),
+        env.type,
+        "requires valid audio.clear reason",
       );
       return env as unknown as HostToCompanionMessage;
 

@@ -2,6 +2,7 @@ import type { SkydiveModelProvider } from "../models/adapters.js";
 import type {
   SkydiveCoordinateSpace,
   SkydiveMode,
+  SkydivePointerSpeedMode,
   SkydiveSettingsSection,
 } from "../protocol/types.js";
 
@@ -15,12 +16,16 @@ export interface SkydiveSettingsState {
   readonly stopShortcut: string;
   readonly opensWithVoice: boolean;
   readonly sendSystemAudio: boolean;
+  readonly voiceSttEnabled: boolean;
+  readonly instantCommandsEnabled: boolean;
   readonly displayFrameRate: number;
   readonly singleDisplay: boolean;
   readonly compositeVideoCursor: boolean;
   readonly showInputStatusHUD: boolean;
+  readonly pointerQuietPeriodMs: number;
   readonly clickQuietPeriodMs: number;
   readonly keyboardQuietPeriodMs: number;
+  readonly pointerSpeedMode: SkydivePointerSpeedMode;
   readonly coordinateSpace: SkydiveCoordinateSpace;
   readonly systemPrompt: string;
 }
@@ -35,12 +40,16 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
   stopShortcut: "Esc x 2",
   opensWithVoice: false,
   sendSystemAudio: false,
+  voiceSttEnabled: false,
+  instantCommandsEnabled: true,
   displayFrameRate: 4,
   singleDisplay: true,
   compositeVideoCursor: true,
   showInputStatusHUD: true,
+  pointerQuietPeriodMs: 150,
   clickQuietPeriodMs: 120,
   keyboardQuietPeriodMs: 80,
+  pointerSpeedMode: "balanced",
   coordinateSpace: "auto",
   systemPrompt: "",
 };
@@ -182,6 +191,16 @@ export function buildSkydiveSettingsSections(
           enabled: true,
         },
         {
+          id: "pointerQuietPeriodMs",
+          label: "Pointer Quiet Period (ms)",
+          kind: "slider",
+          value: String(state.pointerQuietPeriodMs),
+          enabled: true,
+          minimum: 0,
+          maximum: 1000,
+          step: 20,
+        },
+        {
           id: "clickQuietPeriodMs",
           label: "Click Quiet Period (ms)",
           kind: "slider",
@@ -201,6 +220,26 @@ export function buildSkydiveSettingsSections(
           maximum: 1000,
           step: 20,
         },
+        {
+          id: "pointerSpeedMode",
+          label: "Pointer Speed Mode",
+          kind: "choice",
+          value: state.pointerSpeedMode,
+          enabled: true,
+          choices: [
+            { value: "balanced", label: "Balanced (5200 pt/s)" },
+            { value: "deliberate", label: "Deliberate (2600 pt/s)" },
+            { value: "fast", label: "Fast (Instant)" },
+          ],
+        },
+        {
+          id: "instantCommandsEnabled",
+          label: "Instant Command Fast Path",
+          kind: "toggle",
+          value: String(state.instantCommandsEnabled),
+          enabled: true,
+          hint: "Executes unambiguous single-step commands (scroll, zoom, tabs, open) with zero LLM latency.",
+        },
       ],
     },
     {
@@ -218,6 +257,13 @@ export function buildSkydiveSettingsSections(
           label: "Include System Audio",
           kind: "toggle",
           value: String(state.sendSystemAudio),
+          enabled: true,
+        },
+        {
+          id: "voiceSttEnabled",
+          label: "Enable Voice Transcription (STT)",
+          kind: "toggle",
+          value: String(state.voiceSttEnabled),
           enabled: true,
         },
       ],
@@ -352,6 +398,8 @@ export function applySkydiveSettingUpdate(
     case "compositeVideoCursor":
     case "opensWithVoice":
     case "sendSystemAudio":
+    case "voiceSttEnabled":
+    case "instantCommandsEnabled":
     case "supportsVision": {
       const parsed = parseBooleanValue(value);
       if (parsed === undefined) {
@@ -377,6 +425,7 @@ export function applySkydiveSettingUpdate(
         nextState: { ...state, displayFrameRate: Math.round(parsed) },
       };
     }
+    case "pointerQuietPeriodMs":
     case "clickQuietPeriodMs":
     case "keyboardQuietPeriodMs": {
       const parsed = parseRangeNumber(value, 0, 1000);
@@ -391,6 +440,16 @@ export function applySkydiveSettingUpdate(
         ok: true,
         nextState: { ...state, [id]: Math.round(parsed) },
       };
+    }
+    case "pointerSpeedMode": {
+      if (value !== "balanced" && value !== "deliberate" && value !== "fast") {
+        return {
+          ok: false,
+          nextState: state,
+          error: `Invalid pointerSpeedMode: ${value}`,
+        };
+      }
+      return { ok: true, nextState: { ...state, pointerSpeedMode: value } };
     }
     case "provider": {
       if (

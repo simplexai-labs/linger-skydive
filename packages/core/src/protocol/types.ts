@@ -69,6 +69,34 @@ export type SkydiveInkShape =
   | "answer";
 
 export type SkydiveCoordinateSpace = "auto" | "pixels" | "norm1000";
+export type SkydivePointerSpeedMode = "balanced" | "deliberate" | "fast";
+export type SkydiveTileBudgetTier = "standard" | "inspect";
+export type StreamCommandOp = "begin" | "delta" | "ready" | "cancelled";
+export type SkydiveSleepMode = "fixed" | "elapsed_credit";
+export type SkydiveInterruptScope = "pointer" | "keyboard" | "click" | "all";
+export type SkydiveCommandResultStatus = "succeeded" | "skipped" | "error";
+export type SkydiveCommandResultCode =
+  | "ok"
+  | "stale_context"
+  | "stale_display_frame"
+  | "overlapping_live_typing"
+  | "review_cancelled"
+  | "cancelled"
+  | "tcc_denied"
+  | "protected_app"
+  | "secure_input"
+  | "execution_failed";
+export type SkydiveAudioClearReason =
+  | "user_barge_in"
+  | "escape"
+  | "stop"
+  | "watchdog_timeout";
+
+export interface SkydiveQuietPeriods {
+  readonly pointer_ms: number;
+  readonly keyboard_ms: number;
+  readonly click_ms: number;
+}
 
 export const PROTECTED_MAC_BUNDLE_IDS: readonly string[] = [
   "com.apple.systempreferences",
@@ -182,6 +210,8 @@ export interface SessionCreatedData {
   readonly frame_rate?: number;
   readonly shows_cursor?: boolean;
   readonly target_bundle_id?: string;
+  readonly quiet_periods?: SkydiveQuietPeriods;
+  readonly pointer_speed_mode?: SkydivePointerSpeedMode;
 }
 
 export interface ComputerLabelUpdatedData {
@@ -212,6 +242,19 @@ export interface ComputerCommandItem {
   readonly click_count?: number;
 }
 
+export interface StreamingCommandUpdate {
+  readonly op: StreamCommandOp;
+  readonly command_id: string;
+  readonly command_type?: "type" | "ink" | "label" | "command";
+  readonly batch_seq?: number;
+  readonly input_capture_monotonic_ms?: number;
+  readonly input_capture_ntp_ms?: number;
+  readonly append?: string;
+  readonly points?: readonly (readonly [number, number])[];
+  readonly command?: ComputerCommandItem;
+  readonly sleep_mode?: SkydiveSleepMode;
+}
+
 export interface ComputerCommandsData {
   readonly cmd_id: string;
   readonly mode: SkydiveMode;
@@ -219,6 +262,23 @@ export interface ComputerCommandsData {
   readonly frame_gen: number;
   readonly target_bundle_id?: string;
   readonly cmds: readonly ComputerCommandItem[];
+  readonly batch_seq?: number;
+  readonly input_capture_monotonic_ms?: number;
+  readonly input_capture_ntp_ms?: number;
+  readonly sleep_mode?: SkydiveSleepMode;
+  readonly stream_updates?: readonly StreamingCommandUpdate[];
+}
+
+export interface ComputerInspectRequestData {
+  readonly request_id: string;
+  readonly tier: "inspect";
+  readonly rect?: readonly [number, number, number, number];
+  readonly capture_monotonic_ms?: number;
+}
+
+export interface AudioClearData {
+  readonly reason: SkydiveAudioClearReason;
+  readonly cleared_before_seq?: number;
 }
 
 export interface ComputerSafetyEventData {
@@ -264,6 +324,8 @@ export interface SettingsResponseData {
   readonly request_id: string;
   readonly sections?: readonly SkydiveSettingsSection[];
   readonly error?: string;
+  readonly quiet_periods?: SkydiveQuietPeriods;
+  readonly pointer_speed_mode?: SkydivePointerSpeedMode;
 }
 
 export interface PermissionsCommandData {
@@ -323,6 +385,10 @@ export interface MediaFrameMetaData {
   readonly frontmost_app?: string;
   readonly cursor: CursorPoint;
   readonly secure_input?: boolean;
+  readonly capture_monotonic_ms?: number;
+  readonly capture_ntp_ms?: number;
+  readonly tile_budget_tier?: SkydiveTileBudgetTier;
+  readonly tile_count?: number;
 }
 
 export interface AxElementEntry {
@@ -351,11 +417,18 @@ export interface ComputerCommandResultsData {
   readonly applied_at?: number;
   readonly observed?: Readonly<Record<string, string>>;
   readonly crop_jpeg_base64?: string;
+  readonly status?: SkydiveCommandResultStatus;
+  readonly code?: SkydiveCommandResultCode;
+  readonly held_modifiers?: readonly string[];
+  readonly completed_monotonic_ms?: number;
 }
 
 export interface ComputerInputNackData {
   readonly reason: SkydiveNackReason;
   readonly held_released: readonly string[];
+  readonly scope?: SkydiveInterruptScope;
+  readonly interrupt_monotonic_ms?: number;
+  readonly interrupt_ntp_ms?: number;
 }
 
 export interface ConfirmResponseData {
@@ -385,10 +458,12 @@ export type HostToCompanionMessage =
   | SkydiveEnvelope<"session.created", SessionCreatedData>
   | SkydiveEnvelope<"computer.label.updated", ComputerLabelUpdatedData>
   | SkydiveEnvelope<"computer.commands", ComputerCommandsData>
+  | SkydiveEnvelope<"computer.inspect.request", ComputerInspectRequestData>
   | SkydiveEnvelope<"computer.safety.started", ComputerSafetyEventData>
   | SkydiveEnvelope<"computer.safety.finished", ComputerSafetyEventData>
   | SkydiveEnvelope<"confirm.request", ConfirmRequestData>
   | SkydiveEnvelope<"say", SayData>
+  | SkydiveEnvelope<"audio.clear", AudioClearData>
   | SkydiveEnvelope<"ink.draw", InkDrawData>
   | SkydiveEnvelope<"ink.clear", InkClearData>
   | SkydiveEnvelope<"ui.visibility", UiVisibilityData>
@@ -403,6 +478,7 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"input.text", InputTextData>
   | SkydiveEnvelope<"input.audio.start", InputAudioData>
   | SkydiveEnvelope<"input.audio.end", InputAudioData>
+  | SkydiveEnvelope<"audio.clear", AudioClearData>
   | SkydiveEnvelope<"media.frame.meta", MediaFrameMetaData>
   | SkydiveEnvelope<"ax.elements", AxElementsData>
   | SkydiveEnvelope<"computer.command.results", ComputerCommandResultsData>

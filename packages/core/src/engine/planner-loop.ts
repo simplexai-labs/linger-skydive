@@ -16,15 +16,18 @@ import { LineParser, type ParsedCommand } from "../parser/line-parser.js";
 import {
   CONFIRM_COUNTDOWN_SECONDS,
   createNoopLogger,
+  isProtectedBundleId,
   type ComputerCommandItem,
   type ComputerCommandsData,
   type ComputerCommandResultsData,
+  type ComputerInspectRequestData,
   type ConfirmResponseData,
   type InkDrawData,
   type SkydiveBuddyState,
   type SkydiveCoordinateSpace,
   type SkydiveLogger,
   type SkydiveMode,
+  type StreamingCommandUpdate,
 } from "../protocol/index.js";
 import {
   SafetyGate,
@@ -32,6 +35,9 @@ import {
   type ConfirmPromptOutcome,
   type SafetyVerdict,
 } from "../safety/safety-gate.js";
+import type { AppNotesStore } from "../settings/app-notes.js";
+import { ContextCompactor } from "./context-compactor.js";
+import { StreamingCommandEmitter } from "./streaming-emitter.js";
 
 export interface PlannerDispatchSink {
   sendLabelUpdated(
@@ -42,6 +48,7 @@ export interface PlannerDispatchSink {
   sendSafetyStarted(cmdId: string): void;
   sendSafetyFinished(cmdId: string, verdict: SafetyVerdict): void;
   sendCommands(data: ComputerCommandsData): boolean | void;
+  sendInspectRequest?(data: ComputerInspectRequestData): boolean | void;
   sendConfirmRequest(
     confirmId: string,
     cmdId: string,
@@ -70,6 +77,8 @@ export interface TurnTelemetry {
   readonly inputTokens: number;
   readonly outputTokens: number;
   readonly parseErrorCount: number;
+  readonly compactionWindowIndex?: number;
+  readonly instantFastPath?: boolean;
 }
 
 export interface TurnRunResult {
@@ -96,6 +105,7 @@ export interface PlannerLoopOptions {
   readonly frameRing: FrameRing;
   readonly sink: PlannerDispatchSink;
   readonly logger?: SkydiveLogger;
+  readonly appNotes?: AppNotesStore;
   readonly turnTimeoutMs?: number;
   readonly awaitCommandResults?: boolean;
   readonly commandResultTimeoutMs?: number;
@@ -201,12 +211,13 @@ function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
 
 export class PlannerLoop {
   #model: ModelAdapter;
-  readonly #safetyGate: SafetyGate;
+  #safetyGate: SafetyGate;
   readonly #composition: MultiDisplayComposition;
   readonly #fence: DisplayFrameFence;
   readonly #frameRing: FrameRing;
   readonly #sink: PlannerDispatchSink;
   readonly #logger: SkydiveLogger;
+  readonly #appNotes?: AppNotesStore;
   readonly #turnTimeoutMs: number;
   readonly #awaitCommandResults: boolean;
   readonly #commandResultTimeoutMs: number;
@@ -216,7 +227,11 @@ export class PlannerLoop {
 
   #turnCounter = 0;
   #cmdCounter = 0;
+  #batchSeq = 0;
+  #inspectCounter = 0;
   #confirmCounter = 0;
+  #lastInterruptMonotonicMs = 0;
+  #lastInterruptNtpMs = 0;
   #activeTurn: ActiveTurnState | undefined;
   #pendingConfirm: PendingConfirm | undefined;
   #pendingResults = new Map<string, PendingCommandResult>();
@@ -229,6 +244,7 @@ export class PlannerLoop {
     this.#frameRing = options.frameRing;
     this.#sink = options.sink;
     this.#logger = options.logger ?? createNoopLogger();
+    this.#appNotes = options.appNotes;
     this.#turnTimeoutMs = options.turnTimeoutMs ?? 60_000;
     this.#awaitCommandResults = options.awaitCommandResults ?? false;
     this.#commandResultTimeoutMs = options.commandResultTimeoutMs ?? 10_000;
@@ -254,6 +270,22 @@ export class PlannerLoop {
 
   setModelAdapter(model: ModelAdapter): void {
     this.#model = model;
+  }
+
+  setSafetyGate(gate: SafetyGate): void {
+    this.#safetyGate = gate;
+  }
+
+  recordPhysicalInterrupt(monotonicMs?: number, ntpMs?: number): void {
+    if (monotonicMs !== undefined && Number.isFinite(monotonicMs)) {
+      this.#lastInterruptMonotonicMs = Math.max(
+        this.#lastInterruptMonotonicMs,
+        monotonicMs,
+      );
+    }
+    const effectiveNtp =
+      ntpMs !== undefined && Number.isFinite(ntpMs) ? ntpMs : Date.now();
+    this.#lastInterruptNtpMs = Math.max(this.#lastInterruptNtpMs, effectiveNtp);
   }
 
   handleConfirmResponse(data: ConfirmResponseData): boolean {
@@ -337,6 +369,8 @@ export class PlannerLoop {
     readonly maxTurns?: number;
     readonly settleTimeoutMs?: number;
     readonly awaitCommandResults?: boolean;
+    readonly enableLiveTyping?: boolean;
+    readonly scriptedInstantLines?: readonly string[];
   }): Promise<TurnRunResult> {
     if (this.#activeTurn) {
       this.cancelActiveTurn("superseded_by_new_turn");
@@ -349,16 +383,22 @@ export class PlannerLoop {
     const turnBundleId =
       params.targetBundleId ?? this.#composition.frontmostBundleId;
 
+    const isInstantFastPath =
+      params.scriptedInstantLines !== undefined &&
+      params.scriptedInstantLines.length > 0;
+
     const effectiveSpace = resolveEffectiveCoordinateSpace(
       params.coordinateSpace,
       this.#model.provider,
     );
-    const maxTurns = Math.max(
-      1,
-      params.maxTurns ??
-        this.#defaultMaxTurns ??
-        (this.#model.provider === "fake" ? 1 : 8),
-    );
+    const maxTurns = isInstantFastPath
+      ? 1
+      : Math.max(
+          1,
+          params.maxTurns ??
+            this.#defaultMaxTurns ??
+            (this.#model.provider === "fake" ? 1 : 8),
+        );
     const settleTimeoutMs = params.settleTimeoutMs ?? this.#settleTimeoutMs;
 
     const records: ExecutedCommandRecord[] = [];
@@ -369,35 +409,37 @@ export class PlannerLoop {
     }> = [];
 
     const initialFrame = this.#frameRing.latestFrame;
-    const probeInput: PlannerTurnInput = {
-      turnId,
-      userText: params.userText,
-      mode: params.mode,
-      coordinateSpace: effectiveSpace,
-      requiresVision: params.requiresVision,
-      frameJpeg: initialFrame?.jpeg,
-      frameMeta: initialFrame?.meta,
-      axElements: this.#frameRing.latestAx,
-      systemPrompt: params.systemPrompt,
-    };
-
-    try {
-      assertVisionSupport(this.#model, probeInput);
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      const code =
-        error instanceof Error && "code" in error
-          ? String((error as { code: unknown }).code)
-          : "MODEL_VISION_UNSUPPORTED";
-      this.#sink.sendLabelUpdated("error", "Vision unsupported", msg);
-      return {
+    if (!isInstantFastPath) {
+      const probeInput: PlannerTurnInput = {
         turnId,
-        ok: false,
-        error: msg,
-        errorCode: code,
-        records,
-        parseErrors,
+        userText: params.userText,
+        mode: params.mode,
+        coordinateSpace: effectiveSpace,
+        requiresVision: params.requiresVision,
+        frameJpeg: initialFrame?.jpeg,
+        frameMeta: initialFrame?.meta,
+        axElements: this.#frameRing.latestAx,
+        systemPrompt: params.systemPrompt,
       };
+
+      try {
+        assertVisionSupport(this.#model, probeInput);
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        const code =
+          error instanceof Error && "code" in error
+            ? String((error as { code: unknown }).code)
+            : "MODEL_VISION_UNSUPPORTED";
+        this.#sink.sendLabelUpdated("error", "Vision unsupported", msg);
+        return {
+          turnId,
+          ok: false,
+          error: msg,
+          errorCode: code,
+          records,
+          parseErrors,
+        };
+      }
     }
 
     const turnAbort = new AbortController();
@@ -420,6 +462,7 @@ export class PlannerLoop {
     const feedback: string[] = [];
     const notes: string[] = [];
     const history: TurnHistoryEntry[] = [];
+    const compactor = new ContextCompactor();
     const heldModifiers = new Set<string>();
     let pendingInspectJpeg: Uint8Array | undefined;
     let pendingInspectRect:
@@ -447,6 +490,8 @@ export class PlannerLoop {
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
       parseErrorCount: parseErrors.length,
+      compactionWindowIndex: compactor.windowIndex,
+      instantFastPath: isInstantFastPath ? true : undefined,
     });
 
     try {
@@ -456,12 +501,44 @@ export class PlannerLoop {
         turnsUsed = step;
         this.#sink.sendLabelUpdated(
           "thinking",
-          maxTurns > 1 ? `Planning (${step}/${maxTurns})` : "Planning",
+          isInstantFastPath
+            ? "Executing"
+            : maxTurns > 1
+              ? `Planning (${step}/${maxTurns})`
+              : "Planning",
         );
 
         const frameVersionBefore = this.#frameRing.frameVersion;
         const axVersionBefore = this.#frameRing.axVersion;
         const latestFrame = this.#frameRing.latestFrame;
+        const stepCaptureMonotonicMs = latestFrame?.meta?.capture_monotonic_ms;
+        const stepCaptureNtpMs = latestFrame?.meta?.capture_ntp_ms;
+
+        const activeAppName =
+          params.mode === "background"
+            ? (params.targetBundleId ??
+              this.#frameRing.latestAx?.target_bundle_id ??
+              latestFrame?.meta?.frontmost_app)
+            : (latestFrame?.meta?.frontmost_app ??
+              latestFrame?.meta?.frontmost_bundle_id);
+
+        const compacted = compactor.compactIfNeeded(
+          history,
+          notes,
+          activeAppName,
+        );
+        if (compacted.didCompact) {
+          this.#logger.info("skydive.planner.context_compacted", {
+            turn_id: turnId,
+            step,
+            window_index: compacted.windowIndex,
+          });
+        }
+
+        const matchedAppNotes =
+          this.#appNotes && activeAppName
+            ? this.#appNotes.getNotesForApp(activeAppName)
+            : [];
 
         const stepInput: PlannerTurnInput = {
           turnId: maxTurns > 1 ? `${turnId}-s${step}` : turnId,
@@ -479,7 +556,15 @@ export class PlannerLoop {
           confirmedCommands: confirmed.length > 0 ? [...confirmed] : undefined,
           feedback: feedback.length > 0 ? [...feedback] : undefined,
           notes: notes.length > 0 ? [...notes] : undefined,
-          history: history.length > 0 ? [...history] : undefined,
+          history:
+            compacted.recentHistory.length > 0
+              ? compacted.recentHistory
+              : undefined,
+          compactedSummary: compacted.compactedSummary,
+          appNotes:
+            activeAppName && matchedAppNotes.length > 0
+              ? { appName: activeAppName, notes: matchedAppNotes }
+              : undefined,
           inspectJpeg: pendingInspectJpeg,
           inspectRect: pendingInspectRect,
           onUsage: (usage: ModelTurnUsage) => {
@@ -508,6 +593,26 @@ export class PlannerLoop {
               ? 1000
               : this.#composition.pixelHeight,
         });
+        const streamEmitter = new StreamingCommandEmitter();
+        const emitStreamUpdates = (
+          updates: readonly StreamingCommandUpdate[],
+        ): void => {
+          if (updates.length === 0) return;
+          this.#cmdCounter += 1;
+          this.#batchSeq += 1;
+          this.#sink.sendCommands({
+            cmd_id: `cmd-stream-${this.#cmdCounter}`,
+            mode: params.mode,
+            frame_seq: this.#composition.frameSeq,
+            frame_gen: turn.frameGen,
+            target_bundle_id: params.targetBundleId,
+            cmds: [],
+            batch_seq: this.#batchSeq,
+            input_capture_monotonic_ms: stepCaptureMonotonicMs,
+            input_capture_ntp_ms: stepCaptureNtpMs,
+            stream_updates: updates,
+          });
+        };
 
         let stepSawDone = false;
         let stepHadInspect = false;
@@ -519,11 +624,16 @@ export class PlannerLoop {
         const stepParsedLines: string[] = [];
         const stepActionLines: string[] = [];
         const stepErrors: string[] = [];
+        let pendingInspectGlobalRect:
+          | readonly [number, number, number, number]
+          | undefined;
+        let preInspectFrameSeq = this.#composition.frameSeq;
 
         const queuedTasks: Array<Promise<boolean>> = [];
 
         const enqueueOutcomes = (
           outcomes: ReturnType<LineParser["push"]>,
+          streamedTypeCompleted = false,
         ): void => {
           for (const outcome of outcomes) {
             if (
@@ -555,6 +665,14 @@ export class PlannerLoop {
             if (cmd.verb === "done") {
               stepSawDone = true;
             }
+            // If LiveTyping already streamed this safe single-line `type` via begin/delta/ready,
+            // record it as executed without double-typing the text.
+            if (streamedTypeCompleted && cmd.verb === "type" && cmd.elementIndex === undefined) {
+              stepActingExecuted += 1;
+              stepActionLines.push(cmd.line);
+              confirmed.push(cmd.line);
+              continue;
+            }
 
             const task = this.#enqueueParsedCommand(
               turn,
@@ -565,6 +683,8 @@ export class PlannerLoop {
                 targetBundleId: params.targetBundleId,
                 awaitCommandResults:
                   params.awaitCommandResults ?? this.#awaitCommandResults,
+                inputCaptureMonotonicMs: stepCaptureMonotonicMs,
+                inputCaptureNtpMs: stepCaptureNtpMs,
               },
               records,
               {
@@ -607,9 +727,13 @@ export class PlannerLoop {
                     }
                   }
 
-                  if (cmdResult && !cmdResult.ok) {
+                  if (cmdResult && (!cmdResult.ok || cmdResult.status === "skipped")) {
                     stepBatchHalted = true;
-                    const errMsg = `Command failed (${cmdResult.error ?? "unknown_error"}): ${cmd.line}`;
+                    const errCode = cmdResult.code ?? cmdResult.error ?? "unknown_error";
+                    const errMsg =
+                      errCode === "stale_context"
+                        ? "Command skipped (stale_context): user input or display changed after observation; re-plan from latest screen."
+                        : `Command failed (${errCode}): ${cmd.line}`;
                     feedback.push(errMsg);
                     stepErrors.push(errMsg);
                     return;
@@ -619,13 +743,24 @@ export class PlannerLoop {
 
                   if (cmd.verb === "inspect") {
                     stepHadInspect = true;
+                    preInspectFrameSeq = this.#composition.frameSeq;
+                    if (cmd.rect) {
+                      const gr = this.#composition.toGlobalRect(
+                        cmd.rect[0],
+                        cmd.rect[1],
+                        cmd.rect[2],
+                        cmd.rect[3],
+                        effectiveSpace,
+                      );
+                      pendingInspectGlobalRect = [gr.x, gr.y, gr.width, gr.height];
+                      pendingInspectRect = cmd.rect;
+                    }
                     if (cmdResult?.crop_jpeg_base64) {
                       try {
                         pendingInspectJpeg = Buffer.from(
                           cmdResult.crop_jpeg_base64,
                           "base64",
                         );
-                        pendingInspectRect = cmd.rect;
                       } catch {
                         // Ignore malformed crop base64.
                       }
@@ -638,15 +773,46 @@ export class PlannerLoop {
           }
         };
 
-        for await (const chunk of this.#model.planStream(
-          stepInput,
-          turnAbort.signal,
-        )) {
-          if (turnAbort.signal.aborted || turn.cancelledReason) break;
-          enqueueOutcomes(parser.push(chunk));
+        const streamCtx = () => ({
+          mode: params.mode,
+          allowLiveTyping: params.enableLiveTyping === true,
+          protectedApp:
+            isProtectedBundleId(this.#composition.frontmostBundleId) ||
+            isProtectedBundleId(params.targetBundleId),
+          secureInput: this.#composition.secureInput,
+          hasHeldModifiers: heldModifiers.size > 0,
+          batchSeq: this.#batchSeq + 1,
+          inputCaptureMonotonicMs: stepCaptureMonotonicMs,
+          inputCaptureNtpMs: stepCaptureNtpMs,
+        });
+
+        const sourceChunks: AsyncIterable<string> = isInstantFastPath
+          ? (async function* () {
+              yield `${params.scriptedInstantLines!.join("\n")}\n`;
+            })()
+          : this.#model.planStream(stepInput, turnAbort.signal);
+
+        for await (const chunk of sourceChunks) {
+          if (turnAbort.signal.aborted || turn.cancelledReason) {
+            emitStreamUpdates(streamEmitter.cancelActive(streamCtx()));
+            break;
+          }
+          const streamed = streamEmitter.pushChunk(chunk, streamCtx());
+          emitStreamUpdates(streamed.updates);
+          const handledType = streamed.completedLines.some(
+            (l) => l.streamedTypeHandled,
+          );
+          enqueueOutcomes(parser.push(chunk), handledType);
         }
         if (!turnAbort.signal.aborted && !turn.cancelledReason) {
-          enqueueOutcomes(parser.flush());
+          const flushedStream = streamEmitter.flush(streamCtx());
+          emitStreamUpdates(flushedStream.updates);
+          const handledType = flushedStream.completedLines.some(
+            (l) => l.streamedTypeHandled,
+          );
+          enqueueOutcomes(parser.flush(), handledType);
+        } else {
+          emitStreamUpdates(streamEmitter.cancelActive(streamCtx()));
         }
         await Promise.all(queuedTasks);
         if (!turnAbort.signal.aborted && !turn.cancelledReason) {
@@ -655,6 +821,27 @@ export class PlannerLoop {
 
         if (turn.cancelledReason || turnAbort.signal.aborted) {
           break;
+        }
+
+        // On-demand high-resolution inspect escalation (<=2048 tiles) with graceful crop fallback.
+        if (stepHadInspect && this.#sink.sendInspectRequest) {
+          this.#inspectCounter += 1;
+          const sentInspect = this.#sink.sendInspectRequest({
+            request_id: `inspect-${this.#inspectCounter}`,
+            tier: "inspect",
+            rect: pendingInspectGlobalRect,
+            capture_monotonic_ms: stepCaptureMonotonicMs,
+          });
+          if (sentInspect !== false) {
+            const inspectFrame = await this.#waitForInspectFrame(
+              preInspectFrameSeq,
+              1_200,
+              turnAbort.signal,
+            );
+            if (inspectFrame?.jpeg && !pendingInspectJpeg) {
+              pendingInspectJpeg = inspectFrame.jpeg;
+            }
+          }
         }
 
         if (doneSummary !== undefined) {
@@ -787,6 +974,27 @@ export class PlannerLoop {
     }
   }
 
+  async #waitForInspectFrame(
+    prevSeq: number,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ) {
+    const deadline = Date.now() + timeoutMs;
+    while (!signal.aborted && Date.now() < deadline) {
+      const latest = this.#frameRing.latestFrame;
+      if (
+        latest &&
+        latest.seq > prevSeq &&
+        latest.meta?.tile_budget_tier === "inspect" &&
+        latest.jpeg
+      ) {
+        return latest;
+      }
+      await abortableSleep(40, signal);
+    }
+    return undefined;
+  }
+
   async #waitForSettle(
     frameVersionBefore: number,
     axVersionBefore: number,
@@ -825,6 +1033,8 @@ export class PlannerLoop {
       readonly coordinateSpace: ResolvedCoordinateSpace;
       readonly targetBundleId?: string;
       readonly awaitCommandResults: boolean;
+      readonly inputCaptureMonotonicMs?: number;
+      readonly inputCaptureNtpMs?: number;
     },
     records: ExecutedCommandRecord[],
     callbacks: {
@@ -985,7 +1195,43 @@ export class PlannerLoop {
           return;
         }
 
-        const item = this.#buildCommandItem(command, params.coordinateSpace);
+        // Observation-timestamp freshness guard (pre-dispatch stale_context rejection).
+        if (command.category === "acting") {
+          const isStaleMono =
+            params.inputCaptureMonotonicMs !== undefined &&
+            this.#lastInterruptMonotonicMs > 0 &&
+            params.inputCaptureMonotonicMs < this.#lastInterruptMonotonicMs;
+          const isStaleNtp =
+            params.inputCaptureMonotonicMs === undefined &&
+            params.inputCaptureNtpMs !== undefined &&
+            this.#lastInterruptNtpMs > 0 &&
+            params.inputCaptureNtpMs < this.#lastInterruptNtpMs;
+          if (isStaleMono || isStaleNtp) {
+            const skippedResult: ComputerCommandResultsData = {
+              cmd_id: cmdId,
+              ok: false,
+              status: "skipped",
+              code: "stale_context",
+              error: "stale_context",
+            };
+            records.push({
+              cmdId,
+              command,
+              verdict,
+              executed: false,
+              commandResult: skippedResult,
+            });
+            callbacks.onCommandExecuted(skippedResult);
+            return;
+          }
+        }
+
+        const item = this.#buildCommandItem(
+          command,
+          params.coordinateSpace,
+          params.inputCaptureMonotonicMs,
+          params.inputCaptureNtpMs,
+        );
         const cmdResult = await this.#dispatchCommand(
           cmdId,
           command,
@@ -995,6 +1241,8 @@ export class PlannerLoop {
           turnFrameGen,
           params.targetBundleId,
           params.awaitCommandResults,
+          params.inputCaptureMonotonicMs,
+          params.inputCaptureNtpMs,
         );
         records.push({
           cmdId,
@@ -1012,6 +1260,8 @@ export class PlannerLoop {
   #buildCommandItem(
     command: ParsedCommand,
     space: ResolvedCoordinateSpace,
+    inputCaptureMonotonicMs?: number,
+    inputCaptureNtpMs?: number,
   ): ComputerCommandItem {
     const element =
       command.elementIndex !== undefined && this.#frameRing.latestAx
@@ -1064,6 +1314,19 @@ export class PlannerLoop {
     }
 
     let args = command.args;
+    if (
+      command.verb === "wait" &&
+      command.waitMs !== undefined &&
+      inputCaptureMonotonicMs === undefined &&
+      inputCaptureNtpMs !== undefined
+    ) {
+      // TS-side fallback elapsed_credit deduction when companion has not sent monotonic timestamps.
+      const remaining = Math.max(
+        0,
+        Math.round(command.waitMs - Math.max(0, Date.now() - inputCaptureNtpMs)),
+      );
+      args = [remaining];
+    }
     if (command.verb === "inspect" && command.rect) {
       const globalRect = this.#composition.toGlobalRect(
         command.rect[0],
@@ -1100,6 +1363,8 @@ export class PlannerLoop {
     frameGen: number,
     targetBundleId: string | undefined,
     awaitCommandResults: boolean,
+    inputCaptureMonotonicMs?: number,
+    inputCaptureNtpMs?: number,
   ): Promise<ComputerCommandResultsData | undefined> {
     switch (command.verb) {
       case "say":
@@ -1233,6 +1498,7 @@ export class PlannerLoop {
       }
       default: {
         this.#sink.sendLabelUpdated("working", command.verb);
+        this.#batchSeq += 1;
         const payload: ComputerCommandsData = {
           cmd_id: cmdId,
           mode,
@@ -1240,6 +1506,10 @@ export class PlannerLoop {
           frame_gen: frameGen,
           target_bundle_id: targetBundleId,
           cmds: [item],
+          batch_seq: this.#batchSeq,
+          input_capture_monotonic_ms: inputCaptureMonotonicMs,
+          input_capture_ntp_ms: inputCaptureNtpMs,
+          sleep_mode: command.verb === "wait" ? "elapsed_credit" : undefined,
         };
         if (awaitCommandResults) {
           const waitPromise = new Promise<ComputerCommandResultsData>(

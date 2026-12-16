@@ -10,13 +10,14 @@ export interface FastDeciderRequest {
   readonly frontmostApp?: string;
   readonly activeAxSummary?: string;
   readonly targetElement?: AxElementEntry;
+  readonly heldModifiers?: readonly string[];
 }
 
 export interface FastDeciderVerdict {
   readonly score0to4: number;
   readonly risk: number;
   readonly reason: string;
-  readonly source: "model" | "heuristic";
+  readonly source: "model" | "heuristic" | "fast_path";
 }
 
 export interface FastDecider {
@@ -49,6 +50,40 @@ const PRIVILEGED_APPS = new Set([
   "activity monitor",
   "disk utility",
 ]);
+
+const SENSITIVE_FIELD_STEM_RE =
+  /\b(?:password|passphrase|token|secret|card|cvv|cvc|otp|pin|ssn|login|email|credit|bank|iban|routing)\b/i;
+
+const ORDINARY_TEXT_FIELD_ROLES = new Set([
+  "axtextfield",
+  "axsearchfield",
+]);
+
+/**
+ * Zero-latency fast path for benign plain text entry or focus on ordinary named
+ * search/text fields without sensitive stems or held modifiers.
+ */
+export function isBenignSafeFieldFastPath(request: FastDeciderRequest): boolean {
+  if (request.heldModifiers && request.heldModifiers.length > 0) return false;
+  const el = request.targetElement;
+  if (!el) return false;
+  const role = el.role.trim().toLowerCase();
+  if (!ORDINARY_TEXT_FIELD_ROLES.has(role)) return false;
+  const name = el.name.trim();
+  if (name.length === 0 || SENSITIVE_FIELD_STEM_RE.test(name)) return false;
+
+  const cmd = request.command;
+  if (cmd.verb === "press" && cmd.elementIndex !== undefined) {
+    return true;
+  }
+  if (cmd.verb === "type" && cmd.elementIndex !== undefined && cmd.text !== undefined) {
+    if (cmd.text.includes("\n") || cmd.text.includes("\r")) return false;
+    const lower = cmd.text.toLowerCase();
+    if (ELEVATED_TYPE_KEYWORDS.some((kw) => lower.includes(kw))) return false;
+    return true;
+  }
+  return false;
+}
 
 export function clampScore0to4(score: number): number {
   if (!Number.isFinite(score)) return 2;
@@ -175,6 +210,15 @@ export class ModelFastDecider implements FastDecider {
       return this.#fallback.decide(request);
     }
 
+    if (isBenignSafeFieldFastPath(request)) {
+      return {
+        score0to4: 1,
+        risk: normalizeScoreToRisk(1),
+        reason: "benign_safe_field_fast_path",
+        source: "fast_path",
+      };
+    }
+
     const controller = new AbortController();
     const onParentAbort = (): void => {
       controller.abort(signal?.reason);
@@ -195,7 +239,16 @@ export class ModelFastDecider implements FastDecider {
         this.#scorer(request, controller.signal),
         timeoutPromise,
       ]);
-      const score0to4 = clampScore0to4(result.score0to4);
+      const rawScore = result.score0to4;
+      if (
+        typeof rawScore !== "number" ||
+        !Number.isFinite(rawScore) ||
+        rawScore < 0 ||
+        rawScore > 4
+      ) {
+        return this.#fallback.decide(request);
+      }
+      const score0to4 = clampScore0to4(rawScore);
       return {
         score0to4,
         risk: normalizeScoreToRisk(score0to4),
