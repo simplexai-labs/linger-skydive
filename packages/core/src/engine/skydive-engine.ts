@@ -356,6 +356,17 @@ export class SkydiveEngine extends EventEmitter {
     return this.#settings;
   }
 
+  setEnabled(enabled: boolean): void {
+    if (this.#enabled === enabled) return;
+    this.#enabled = enabled;
+    if (!enabled) {
+      this.stopSession("user_stop");
+      this.hide();
+      return;
+    }
+    this.#emitStatus();
+  }
+
   updateSetting(
     id: string,
     value: string,
@@ -364,6 +375,20 @@ export class SkydiveEngine extends EventEmitter {
     readonly sections: readonly SkydiveSettingsSection[];
     readonly error?: string;
   } {
+    if (id === "enabled") {
+      if (value !== "true" && value !== "false") {
+        return {
+          ok: false,
+          sections: this.getSettings(),
+          error: 'enabled expects "true" or "false"',
+        };
+      }
+      this.setEnabled(value === "true");
+      return {
+        ok: true,
+        sections: this.getSettings(),
+      };
+    }
     const result = applySkydiveSettingUpdate(this.#settings, id, value);
     if (!result.ok) {
       return {
@@ -424,18 +449,23 @@ export class SkydiveEngine extends EventEmitter {
     }
     const type =
       action === "relaunch" ? "permissions.relaunch" : "permissions.prompt";
+    const timeoutMs = action === "prompt" ? 30_000 : 3_000;
     const wait = new Promise<SkydivePermissionsStatus>((resolve) => {
+      const waiter = (status: SkydivePermissionsStatus): void => {
+        clearTimeout(timer);
+        if (this.#pendingPermissionsWaiter === waiter) {
+          this.#pendingPermissionsWaiter = undefined;
+        }
+        resolve(status);
+      };
       const timer = setTimeout(() => {
-        if (this.#pendingPermissionsWaiter === resolve) {
+        if (this.#pendingPermissionsWaiter === waiter) {
           this.#pendingPermissionsWaiter = undefined;
         }
         resolve(this.#permissions);
-      }, 2_000);
+      }, timeoutMs);
       timer.unref();
-      this.#pendingPermissionsWaiter = (status) => {
-        clearTimeout(timer);
-        resolve(status);
-      };
+      this.#pendingPermissionsWaiter = waiter;
     });
     this.#server.sendJson(type, { permission, action });
     return wait;

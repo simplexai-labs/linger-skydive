@@ -646,4 +646,54 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       await engine.stop("shutdown");
     }
   });
+
+  it("toggles enabled via updateSetting and resolves delayed permission prompts", async () => {
+    const engine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settings: { mode: "drive", provider: "fake" },
+    });
+
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "permissions.prompt") {
+        setTimeout(() => {
+          client.sendJson("permissions.status", {
+            screen_recording: "granted",
+            accessibility: "granted",
+            microphone: "granted",
+            relaunch_required: false,
+          });
+        }, 60);
+      }
+    });
+
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(engine.getStatus().enabled).toBe(true);
+
+      const disabled = engine.updateSetting("enabled", "false");
+      expect(disabled.ok).toBe(true);
+      expect(engine.getStatus().enabled).toBe(false);
+      expect(engine.getStatus().state).toBe("closed");
+
+      const invalid = engine.updateSetting("enabled", "maybe");
+      expect(invalid.ok).toBe(false);
+
+      const reenabled = engine.updateSetting("enabled", "true");
+      expect(reenabled.ok).toBe(true);
+      expect(engine.getStatus().enabled).toBe(true);
+
+      const perms = await engine.requestPermission("microphone", "prompt");
+      expect(perms.microphone).toBe("granted");
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
 });
