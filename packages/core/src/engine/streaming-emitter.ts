@@ -9,6 +9,19 @@ const LIVE_TYPING_LOOKBEHIND_CHARS = 24;
 const STREAM_DANGEROUS_PREFIX_RE =
   /\b(?:rm|sudo|mkfs|dd|curl|wget|diskutil|csrutil|shutdown|reboot|halt|format|powershell|reg)\b/i;
 
+const STREAM_ELEVATED_KEYWORD_RE =
+  /\b(?:password|passphrase|token|secret|api_key|apikey|transfer|payment|delete|remove|confirm)\b/i;
+
+function isUnsafeForLiveTyping(text: string): boolean {
+  if (text.includes("\n") || text.includes("\r")) return true;
+  if (STREAM_ELEVATED_KEYWORD_RE.test(text)) return true;
+  const normalized = normalizeShellObfuscation(text);
+  return (
+    STREAM_DANGEROUS_PREFIX_RE.test(normalized) ||
+    STREAM_ELEVATED_KEYWORD_RE.test(normalized)
+  );
+}
+
 export interface StreamingEmitterContext {
   readonly mode: SkydiveMode;
   readonly allowLiveTyping: boolean;
@@ -23,6 +36,7 @@ export interface StreamingEmitterContext {
 export interface StreamingLineOutcome {
   readonly commandId: string;
   readonly streamedTypeHandled: boolean;
+  readonly streamedText?: string;
   readonly cancelled: boolean;
   readonly updates: readonly StreamingCommandUpdate[];
 }
@@ -44,10 +58,12 @@ export class StreamingCommandEmitter {
   #lineBuffer = "";
   #active: ActiveStreamState | undefined;
   #idCounter = 0;
+  #completedLineCount = 0;
 
   reset(): void {
     this.#lineBuffer = "";
     this.#active = undefined;
+    this.#completedLineCount = 0;
   }
 
   get hasActiveStream(): boolean {
@@ -88,10 +104,14 @@ export class StreamingCommandEmitter {
     for (let i = 0; i < chunk.length; i += 1) {
       const ch = chunk[i]!;
       if (ch === "\n") {
+        const hadNonEmptyLine = this.#lineBuffer.trim().length > 0;
         const outcome = this.#finalizeLine(ctx);
         if (outcome) {
           updates.push(...outcome.updates);
           completedLines.push(outcome);
+        }
+        if (hadNonEmptyLine) {
+          this.#completedLineCount += 1;
         }
         this.#lineBuffer = "";
         continue;
@@ -132,9 +152,11 @@ export class StreamingCommandEmitter {
   ): void {
     const trimmed = this.#lineBuffer.trimStart();
 
-    // 1. LiveTyping candidate (`type "..."`) — strictly safety-gated.
+    // 1. LiveTyping candidate (`type "..."`) — strictly safety-gated and restricted
+    // to the first command line of an idle step so FIFO & confirm ordering can never be bypassed.
     const liveTypingEligible =
       ctx.allowLiveTyping &&
+      this.#completedLineCount === 0 &&
       (ctx.mode === "drive" || ctx.mode === "background") &&
       !ctx.protectedApp &&
       !ctx.secureInput &&
@@ -185,8 +207,7 @@ export class StreamingCommandEmitter {
       if (decoded.closed) return;
 
       this.#active.fullText = decoded.text;
-      const normalized = normalizeShellObfuscation(this.#active.fullText);
-      if (STREAM_DANGEROUS_PREFIX_RE.test(normalized)) {
+      if (isUnsafeForLiveTyping(this.#active.fullText)) {
         this.#active.cancelled = true;
         updates.push({
           op: "cancelled",
@@ -296,13 +317,7 @@ export class StreamingCommandEmitter {
           ? this.#decodePartialQuoted(trimmed.slice(quoteStart + 1))
           : { text: "", closed: false };
 
-      const normalized = normalizeShellObfuscation(decoded.text);
-      if (
-        !decoded.closed ||
-        decoded.text.includes("\n") ||
-        decoded.text.includes("\r") ||
-        STREAM_DANGEROUS_PREFIX_RE.test(normalized)
-      ) {
+      if (!decoded.closed || isUnsafeForLiveTyping(decoded.text)) {
         updates.push({
           op: "cancelled",
           command_id: active.commandId,
@@ -341,6 +356,7 @@ export class StreamingCommandEmitter {
       return {
         commandId: active.commandId,
         streamedTypeHandled: true,
+        streamedText: decoded.text,
         cancelled: false,
         updates,
       };

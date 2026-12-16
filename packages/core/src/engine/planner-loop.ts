@@ -633,7 +633,10 @@ export class PlannerLoop {
 
         const enqueueOutcomes = (
           outcomes: ReturnType<LineParser["push"]>,
-          streamedTypeCompleted = false,
+          handledStreamedTypes: Array<{
+            readonly commandId: string;
+            readonly text: string;
+          }> = [],
         ): void => {
           for (const outcome of outcomes) {
             if (
@@ -665,12 +668,31 @@ export class PlannerLoop {
             if (cmd.verb === "done") {
               stepSawDone = true;
             }
-            // If LiveTyping already streamed this safe single-line `type` via begin/delta/ready,
-            // record it as executed without double-typing the text.
-            if (streamedTypeCompleted && cmd.verb === "type" && cmd.elementIndex === undefined) {
+            // Match LiveTyping completion strictly per-line (never across subsequent lines in the same chunk).
+            if (
+              cmd.verb === "type" &&
+              cmd.elementIndex === undefined &&
+              handledStreamedTypes.length > 0 &&
+              handledStreamedTypes[0]!.text === cmd.text
+            ) {
+              const matched = handledStreamedTypes.shift()!;
+              if (firstActionAtMs === undefined) {
+                firstActionAtMs = Date.now();
+              }
               stepActingExecuted += 1;
               stepActionLines.push(cmd.line);
               confirmed.push(cmd.line);
+              records.push({
+                cmdId: matched.commandId,
+                command: cmd,
+                verdict: {
+                  outcome: "allow",
+                  risk: 0.25,
+                  reason: "live_typing_screened",
+                  rule: "rule4_fast_decider",
+                },
+                executed: true,
+              });
               continue;
             }
 
@@ -775,7 +797,14 @@ export class PlannerLoop {
 
         const streamCtx = () => ({
           mode: params.mode,
-          allowLiveTyping: params.enableLiveTyping === true,
+          // Enforce strict FIFO & confirm-gate ordering: LiveTyping is ONLY allowed when no prior
+          // commands are queued/executing and no confirmation pill is pending in this step.
+          allowLiveTyping:
+            params.enableLiveTyping === true &&
+            !this.#queue.isBusy &&
+            !this.#pendingConfirm &&
+            stepParsedLines.length === 0 &&
+            !stepBatchHalted,
           protectedApp:
             isProtectedBundleId(this.#composition.frontmostBundleId) ||
             isProtectedBundleId(params.targetBundleId),
@@ -799,18 +828,30 @@ export class PlannerLoop {
           }
           const streamed = streamEmitter.pushChunk(chunk, streamCtx());
           emitStreamUpdates(streamed.updates);
-          const handledType = streamed.completedLines.some(
-            (l) => l.streamedTypeHandled,
-          );
-          enqueueOutcomes(parser.push(chunk), handledType);
+          const handledStreamedTypes = streamed.completedLines
+            .filter(
+              (l): l is typeof l & { readonly streamedText: string } =>
+                l.streamedTypeHandled && l.streamedText !== undefined,
+            )
+            .map((l) => ({
+              commandId: l.commandId,
+              text: l.streamedText,
+            }));
+          enqueueOutcomes(parser.push(chunk), handledStreamedTypes);
         }
         if (!turnAbort.signal.aborted && !turn.cancelledReason) {
           const flushedStream = streamEmitter.flush(streamCtx());
           emitStreamUpdates(flushedStream.updates);
-          const handledType = flushedStream.completedLines.some(
-            (l) => l.streamedTypeHandled,
-          );
-          enqueueOutcomes(parser.flush(), handledType);
+          const handledStreamedTypes = flushedStream.completedLines
+            .filter(
+              (l): l is typeof l & { readonly streamedText: string } =>
+                l.streamedTypeHandled && l.streamedText !== undefined,
+            )
+            .map((l) => ({
+              commandId: l.commandId,
+              text: l.streamedText,
+            }));
+          enqueueOutcomes(parser.flush(), handledStreamedTypes);
         } else {
           emitStreamUpdates(streamEmitter.cancelActive(streamCtx()));
         }

@@ -192,6 +192,39 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
     const nlUpdates = emitterNl.pushChunk('type "line1\\nline2"\n', baseCtx).updates;
     expect(nlUpdates.some((u) => u.op === "cancelled")).toBe(true);
 
+    // Elevated sensitive keywords (e.g. "password", "token") cancel LiveTyping so SafetyGate runs
+    const emitterSensitive = new StreamingCommandEmitter();
+    const sensitiveUpdates = emitterSensitive.pushChunk(
+      'type "my password is 123"\n',
+      baseCtx,
+    ).updates;
+    expect(sensitiveUpdates.some((u) => u.op === "cancelled")).toBe(true);
+    expect(sensitiveUpdates.some((u) => u.op === "delta")).toBe(false);
+
+    // Multi-line chunk FIFO guard: prior command or second line in same chunk MUST NOT use LiveTyping
+    // and MUST NOT bypass SafetyGate on line 2 (`type "rm -rf /"` must still be blocked!)
+    const multiLineEngine = new SkydiveEngine({
+      awaitCommandResults: false,
+      enableLiveTyping: true,
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        chunkSize: 200,
+        scriptedLines: ['type "safe hello"', 'type "rm -rf /"'],
+      }),
+    });
+    const multiRes = await multiLineEngine.runTurn("multi-line live typing check", {
+      requiresVision: false,
+    });
+    expect(multiRes.records.length).toBe(2);
+    expect(multiRes.records[0]?.verdict.reason).toBe("live_typing_screened");
+    expect(multiRes.records[1]?.verdict.outcome).toBe("block");
+    expect(multiRes.records[1]?.verdict.rule).toBe("rule1_hard_deny");
+
+    // FIFO guard: click followed by type in same chunk must NOT stream LiveTyping ahead of click
+    const emitterFifo = new StreamingCommandEmitter();
+    const fifoOut = emitterFifo.pushChunk('click 400 300\ntype "hello"\n', baseCtx);
+    expect(fifoOut.updates.some((u) => u.command_type === "type")).toBe(false);
+
     // Pre-dispatch stale_context check rejects commands from frames older than last physical interrupt
     const engine = new SkydiveEngine({
       awaitCommandResults: false,
