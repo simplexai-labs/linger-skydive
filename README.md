@@ -85,6 +85,13 @@ the first output, the streaming adapter can abandon that observation and
 replan from fresh pixels once per task. The retry counts toward the turn
 limit. Text-only changes outside the controls do not trigger it.
 
+Before foreground pointer input the companion checks whether the capsule
+covers the target. It moves the capsule aside temporarily, preserving its
+anchor. It stays displaced during takeover and after completion until
+the next submission, drag, new anchor or dismissal. An open composer,
+confirmation or user drag takes precedence.
+Background commands leave the capsule in place.
+
 A visual task in drive or background mode needs a later observation to
 confirm completion. After the last native receipt the planner waits for a
 fresh frame, asks for a refresh on timeout, and stops if none arrives.

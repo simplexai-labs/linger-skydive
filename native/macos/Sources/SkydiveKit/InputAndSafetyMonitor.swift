@@ -822,6 +822,8 @@ public final class UserInputTap: @unchecked Sendable {
 }
 
 public protocol OverlayCommandVisuals: AnyObject {
+    /// Return false when the user's overlay interaction takes priority over foreground input.
+    func prepareForPointerInput(at point: CGPoint) -> Bool
     func animateCursorMove(to point: CGPoint, duration: TimeInterval)
     func animateCursorClick(at point: CGPoint)
     func drawInk(payload: InkDrawPayload)
@@ -833,6 +835,7 @@ public protocol OverlayCommandVisuals: AnyObject {
 }
 
 public extension OverlayCommandVisuals {
+    func prepareForPointerInput(at point: CGPoint) -> Bool { true }
     func applyStreamingDelta(commandId: String, commandType: String, append: String?, points: [[Double]]?) {}
     func cancelStreamingAnnotation(commandId: String) {}
     func finalizeStreamingAnnotation(commandId: String) {}
@@ -1884,6 +1887,7 @@ public final class CommandExecutor: @unchecked Sendable {
             guard AXIsProcessTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
             }
+            if let blocked = preparePointer(at: pt, targetPID: nil, inputPID: inputPID, generation: generation) { return blocked }
             postMouseMove(to: pt, targetPID: nil)
             return CommandExecutionOutcome(ok: true, observed: ["via": "hid-events"])
 
@@ -2004,6 +2008,7 @@ public final class CommandExecutor: @unchecked Sendable {
             } else {
                 targetPID = nil
             }
+            if let blocked = preparePointer(at: start, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
             let dragCompleted = postMouseDrag(from: start, to: end, duration: dragDur, generation: generation, targetPID: targetPID)
             return dragCompleted
                 ? CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
@@ -2042,6 +2047,7 @@ public final class CommandExecutor: @unchecked Sendable {
             } else {
                 targetPID = nil
             }
+            if let blocked = preparePointer(at: pt, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
             guard postScroll(at: pt, dx: dx, dy: dy, targetPID: targetPID, generation: generation) else {
                 return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
@@ -2247,6 +2253,7 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             if key.lowercased() == "mouse" {
                 let btn = (cmd.args.count >= 2 ? cmd.args[1].stringValue : nil) ?? "left"
+                if let blocked = preparePointer(at: currentCursor, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
                 postMouseButton(down: true, at: currentCursor, button: btn, targetPID: targetPID)
                 return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
             }
@@ -2369,6 +2376,7 @@ public final class CommandExecutor: @unchecked Sendable {
         } else {
             targetPID = nil
         }
+        if let blocked = preparePointer(at: pt, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
         guard postMouseClick(at: pt, button: button, clickCount: clickCount,
                              targetPID: targetPID, inputPID: inputPID, generation: generation) else {
             return isCancelled(generation) ? cancelledInput() : staleInput()
@@ -2775,6 +2783,16 @@ public final class CommandExecutor: @unchecked Sendable {
         }
     }
 
+    func preparePointer(
+        at point: CGPoint, targetPID: pid_t?, inputPID: pid_t?, generation: UInt64
+    ) -> CommandExecutionOutcome? {
+        guard !isCancelled(generation) else { return cancelledInput() }
+        guard targetPID == nil else { return nil }
+        guard visuals?.prepareForPointerInput(at: point) != false else { return staleInput() }
+        if let inputPID, frontmostPIDProvider() != inputPID { return staleInput() }
+        return isCancelled(generation) ? cancelledInput() : nil
+    }
+
     private func postMouseMove(to point: CGPoint, targetPID: pid_t?) {
         if targetPID == nil {
             inputTap.noteSyntheticCursor(point)
@@ -2811,7 +2829,6 @@ public final class CommandExecutor: @unchecked Sendable {
         inputPID: pid_t?, generation: UInt64
     ) -> Bool {
         guard !isCancelled(generation) else { return false }
-        if targetPID == nil, let inputPID, frontmostPIDProvider() != inputPID { return false }
         if targetPID == nil {
             inputTap.noteSyntheticCursor(point)
         }

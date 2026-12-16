@@ -4,6 +4,56 @@ import XCTest
 @testable import SkydiveKit
 
 final class InputOwnershipTests: XCTestCase {
+    func testForegroundPointerRespectsOverlayInteractionAndOwnership() {
+        final class Overlay: OverlayCommandVisuals {
+            var prepared: [CGPoint] = []
+            func prepareForPointerInput(at point: CGPoint) -> Bool {
+                prepared.append(point)
+                return false
+            }
+            func animateCursorMove(to point: CGPoint, duration: TimeInterval) {}
+            func animateCursorClick(at point: CGPoint) {}
+            func drawInk(payload: InkDrawPayload) {}
+            func clearInk() {}
+            func speakText(_ text: String) {}
+        }
+        let policy = PrivacyPolicy()
+        let overlay = Overlay()
+        let executor = CommandExecutor(
+            privacyPolicy: policy, frameFence: DisplayFrameFence(),
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(), inputTap: UserInputTap(),
+            visuals: overlay, frontmostPIDProvider: { 51 }
+        )
+        let gen = executor.currentCancellationGeneration()
+        let point = CGPoint(x: 18, y: 43)
+        XCTAssertEqual(executor.preparePointer(at: point, targetPID: nil, inputPID: 51, generation: gen)?.code, .staleContext)
+        XCTAssertNil(executor.preparePointer(at: point, targetPID: 32, inputPID: 32, generation: gen))
+        XCTAssertEqual(executor.preparePointer(at: point, targetPID: nil, inputPID: 51, generation: gen + 1)?.code, .cancelled)
+        XCTAssertEqual(overlay.prepared, [point])
+        executor.setVisuals(nil)
+        XCTAssertEqual(executor.preparePointer(at: point, targetPID: nil, inputPID: 32, generation: gen)?.code, .staleContext)
+        XCTAssertNil(executor.preparePointer(at: point, targetPID: nil, inputPID: 51, generation: gen))
+    }
+
+    func testCoveredPointerTargetDisplacesOnlyTheCapsuleThatWouldCatchIt() {
+        for screen in [CGRect(x: 0, y: 24, width: 1512, height: 880),
+                       CGRect(x: -1920, y: -300, width: 1920, height: 1080)] {
+            for y in [screen.minY + 24, screen.maxY - 58] {
+                let anchor = CGRect(x: screen.midX - 132, y: y, width: 264, height: 42)
+                let point = CGPoint(x: anchor.midX, y: anchor.midY)
+                let displaced = OverlayWindowController.capsuleFrame(anchor, avoidingY: point.y, in: screen)
+                XCTAssertTrue(screen.contains(displaced))
+                XCTAssertFalse(displaced.contains(point))
+                let idle = anchor.insetBy(dx: 22, dy: 0)
+                let compact = OverlayWindowController.capsuleFrame(idle, avoidingY: point.y, in: screen)
+                XCTAssertEqual(compact.midY, displaced.midY)
+                let next = CGPoint(x: displaced.midX, y: displaced.midY)
+                XCTAssertEqual(OverlayWindowController.capsuleFrame(anchor, avoidingY: next.y, in: screen), anchor)
+            }
+        }
+    }
+
     func testTypeRejectsActionControlsWithoutLosingTextAndEditableWebFields() {
         for role in ["AXButton", "AXCheckBox", "AXLink", "AXMenuItem"] {
             XCTAssertEqual(
