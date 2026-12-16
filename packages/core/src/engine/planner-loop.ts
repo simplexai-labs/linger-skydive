@@ -711,7 +711,8 @@ export class PlannerLoop {
                   params.awaitCommandResults ?? this.#awaitCommandResults,
                 inputCaptureMonotonicMs: stepCaptureMonotonicMs,
                 inputCaptureNtpMs: stepCaptureNtpMs,
-                useElapsedCreditForWait: !hasPriorActingInStep,
+                useElapsedCreditForWait:
+                  !hasPriorActingInStep && heldModifiers.size === 0,
               },
               records,
               {
