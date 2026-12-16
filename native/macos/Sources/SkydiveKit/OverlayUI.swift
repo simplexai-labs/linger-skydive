@@ -537,6 +537,61 @@ public final class InkLayerView: NSView {
 }
 
 @available(macOS 14.0, *)
+private final class DraggableCapsuleView: NSVisualEffectView {
+    var onDragBegan: ((CGPoint) -> Void)?
+    var onDragMoved: ((CGPoint) -> Void)?
+    var onDragEnded: ((CGPoint, Bool) -> Void)?
+    var isInteractiveSubview: ((NSView) -> Bool)?
+
+    private var dragStartScreen: CGPoint?
+    private var didDrag = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        true
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard bounds.contains(point) else { return nil }
+        if let hit = super.hitTest(point), hit !== self {
+            var cursor: NSView? = hit
+            while let view = cursor, view !== self {
+                if isInteractiveSubview?(view) == true {
+                    return hit
+                }
+                cursor = view.superview
+            }
+        }
+        return self
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = NSEvent.mouseLocation
+        dragStartScreen = pt
+        didDrag = false
+        onDragBegan?(pt)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStartScreen else { return }
+        let current = NSEvent.mouseLocation
+        if !didDrag && OverlayWindowController.isDragDistance(start: start, current: current) {
+            didDrag = true
+        }
+        if didDrag {
+            onDragMoved?(current)
+        }
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        let current = NSEvent.mouseLocation
+        let dragged = didDrag
+        dragStartScreen = nil
+        didDrag = false
+        onDragEnded?(current, dragged)
+    }
+}
+
+@available(macOS 14.0, *)
 public final class OverlayWindowController: NSObject, NSTextFieldDelegate, OverlayCommandVisuals {
     public var onSubmitText: ((String) -> Void)?
     public var onToggleMic: (() -> Void)?
@@ -546,6 +601,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     public var onConfirmResponse: ((String, Bool) -> Void)?
     public var onSpeakText: ((String) -> Void)?
     public var onComposerCaptureStateChanged: ((Bool) -> Void)?
+    public var onRequestDismissCapsule: (() -> Void)?
     public var canUseVirtualComposerInput: (() -> Bool)?
 
     private var panel: OverlayPanel?
@@ -555,22 +611,25 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     // Unified Minimal Floating Capsule HUD
     private var capsuleShadowView: NSView?
-    private var capsuleView: NSVisualEffectView?
+    private var capsuleView: DraggableCapsuleView?
     private var dotContainerView: NSView?
     private var statusDot: NSView?
     private var audioRingLayer: CAShapeLayer?
-    private var stateTriggerButton: NSButton?
     private var stateLabel: NSTextField?
     private var composerField: NSTextField?
     private var sendButton: NSButton?
     private var micButton: NSButton?
-    private var modeButton: NSButton?
     private var stopButton: NSButton?
     private var isComposerOpen = false
     private var isComposerVirtualMode = false
     private var virtualComposerBuffer = VirtualComposerBuffer()
     private var lastRawLabel: String = ""
     private var lastRawDetail: String?
+    private var customCapsuleScreenOrigin: CGPoint?
+    private var customCapsuleAnchorMidX: CGFloat?
+    private var dragStartCapsuleScreenOrigin: CGPoint?
+    private var dragStartMouseScreenPoint: CGPoint?
+    private var isDraggingCapsule = false
 
     // Confirm Pill
     private var confirmShadowView: NSView?
@@ -597,12 +656,62 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private let allowDemoCapture: Bool
 
     public static let capsuleHeight: CGFloat = 42.0
-    public static let compactIdleWidth: CGFloat = 248.0
-    public static let compactActiveWidth: CGFloat = 308.0
-    public static let expandedComposerWidth: CGFloat = 436.0
+    public static let compactIdleWidth: CGFloat = 220.0
+    public static let compactActiveWidth: CGFloat = 264.0
+    public static let expandedComposerWidth: CGFloat = 396.0
+    public static let showsModeChip: Bool = false
+    public static let dragThresholdPt: CGFloat = 3.5
 
     public static func resolveSharingType(allowDemoCapture: Bool) -> NSWindow.SharingType {
         allowDemoCapture ? .readOnly : .none
+    }
+
+    /// Distinguishes a capsule drag gesture from a tap-to-open click.
+    public static func isDragDistance(
+        start: CGPoint,
+        current: CGPoint,
+        threshold: CGFloat = dragThresholdPt
+    ) -> Bool {
+        hypot(current.x - start.x, current.y - start.y) > threshold
+    }
+
+    /// Clamps a capsule origin so the entire floating pill remains inside the
+    /// visible desktop frame with consistent edge padding.
+    public static func clampedCapsuleOrigin(
+        origin: CGPoint,
+        capsuleSize: CGSize,
+        visibleBounds: CGRect,
+        margin: CGFloat = 16.0
+    ) -> CGPoint {
+        let minX = visibleBounds.minX + margin
+        let maxX = max(minX, visibleBounds.maxX - capsuleSize.width - margin)
+        let minY = visibleBounds.minY + margin
+        let maxY = max(minY, visibleBounds.maxY - capsuleSize.height - margin)
+        return CGPoint(
+            x: max(minX, min(maxX, origin.x)),
+            y: max(minY, min(maxY, origin.y))
+        )
+    }
+
+    /// Computes the next clamped capsule origin during a mouse drag.
+    public static func draggedCapsuleOrigin(
+        startOrigin: CGPoint,
+        dragStart: CGPoint,
+        currentPoint: CGPoint,
+        capsuleSize: CGSize,
+        visibleBounds: CGRect,
+        margin: CGFloat = 16.0
+    ) -> CGPoint {
+        let raw = CGPoint(
+            x: startOrigin.x + (currentPoint.x - dragStart.x),
+            y: startOrigin.y + (currentPoint.y - dragStart.y)
+        )
+        return clampedCapsuleOrigin(
+            origin: raw,
+            capsuleSize: capsuleSize,
+            visibleBounds: visibleBounds,
+            margin: margin
+        )
     }
 
     /// Stop icon is shown ONLY while an operation or mic turn is active/paused;
@@ -725,6 +834,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 }
                 self.panel?.orderFrontRegardless()
             } else {
+                self.isDraggingCapsule = false
+                self.dragStartCapsuleScreenOrigin = nil
+                self.dragStartMouseScreenPoint = nil
                 self.setComposerOpen(false)
                 self.capsuleShadowView?.isHidden = true
                 self.inkView?.clearAll()
@@ -743,11 +855,18 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             if !self.isVisible {
                 self.isVisible = true
                 self.capsuleShadowView?.isHidden = false
-                self.panel?.orderFrontRegardless()
                 self.setComposerOpen(true)
+                self.panel?.orderFrontRegardless()
             } else {
-                self.setComposerOpen(!self.isComposerOpen)
+                self.setComposerOpen(false)
+                self.isVisible = false
+                self.capsuleShadowView?.isHidden = true
+                self.inkView?.clearAll()
+                self.cursorView?.hideCursor()
+                self.dismissConfirmPill(sendResponse: false)
+                self.panel?.orderOut(nil)
             }
+            self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
         }
     }
 
@@ -781,8 +900,6 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             guard let self else { return }
             self.buildPanelIfNeeded()
             self.currentMode = mode
-            self.modeButton?.title = Self.modeChipTitle(for: mode)
-            self.layoutCapsuleContents(animated: false)
         }
     }
 
@@ -984,7 +1101,11 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 self.setComposerOpen(false)
                 self.onSubmitText?(text)
             case .close:
-                self.setComposerOpen(false)
+                if !Self.shouldShowStopButton(for: self.currentState), let dismiss = self.onRequestDismissCapsule {
+                    dismiss()
+                } else {
+                    self.setComposerOpen(false)
+                }
             case .copy(let text):
                 if !text.isEmpty {
                     NSPasteboard.general.clearContents()
@@ -1085,7 +1206,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         shadowWrapper.layer?.shadowRadius = 18
         shadowWrapper.layer?.shadowOffset = CGSize(width: 0, height: -4)
 
-        let capsule = NSVisualEffectView(frame: shadowWrapper.bounds)
+        let capsule = DraggableCapsuleView(frame: shadowWrapper.bounds)
         capsule.autoresizingMask = [.width, .height]
         capsule.blendingMode = .behindWindow
         capsule.material = .hudWindow
@@ -1111,18 +1232,18 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4.5
         dot.layer?.backgroundColor = colorForState(.idle).cgColor
+        dot.layer?.shadowColor = colorForState(.idle).cgColor
+        dot.layer?.shadowOpacity = 0.55
+        dot.layer?.shadowRadius = 4.0
+        dot.layer?.shadowOffset = .zero
         dotContainer.addSubview(dot)
 
-        // Compact clickable center slot (expands inline composer on click)
+        // Compact center status slot (tap opens inline composer; drag moves capsule anywhere on screen)
         let label = NSTextField(labelWithString: "Ask Skydive…")
         label.font = NSFont.systemFont(ofSize: 13, weight: .regular)
         label.textColor = .tertiaryLabelColor
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
-
-        let trigger = NSButton(title: "", target: self, action: #selector(onComposerClicked))
-        trigger.isBordered = false
-        trigger.isTransparent = true
 
         // Borderless inline composer field (shares the exact same center slot when expanded)
         let field = NSTextField(frame: .zero)
@@ -1161,15 +1282,6 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         micBtn.wantsLayer = true
         micBtn.layer?.cornerRadius = 13
 
-        // Subtle borderless mode chip
-        let modeBtn = NSButton(title: Self.modeChipTitle(for: currentMode), target: self, action: #selector(onModeClicked))
-        modeBtn.isBordered = false
-        modeBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        modeBtn.contentTintColor = .secondaryLabelColor
-        modeBtn.wantsLayer = true
-        modeBtn.layer?.cornerRadius = 11
-        modeBtn.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
-
         // Crisp icon-only stop button (ONLY visible while working/thinking/listening/paused)
         let stopBtn = makeSymbolIconButton(
             symbolName: "stop.fill",
@@ -1184,13 +1296,67 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         stopBtn.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.16).cgColor
         stopBtn.isHidden = true
 
+        capsule.isInteractiveSubview = { [weak self] view in
+            guard let self else { return false }
+            if view === self.micButton || view === self.stopButton || view === self.sendButton {
+                return !view.isHidden
+            }
+            if view === self.composerField {
+                return self.isComposerOpen && !self.isComposerVirtualMode && !view.isHidden
+            }
+            return false
+        }
+        capsule.onDragBegan = { [weak self] mouseScreenPt in
+            guard let self, let panel = self.panel, let shadow = self.capsuleShadowView else { return }
+            self.isDraggingCapsule = true
+            self.dragStartMouseScreenPoint = mouseScreenPt
+            self.dragStartCapsuleScreenOrigin = CGPoint(
+                x: panel.frame.origin.x + shadow.frame.origin.x,
+                y: panel.frame.origin.y + shadow.frame.origin.y
+            )
+            panel.ignoresMouseEvents = false
+        }
+        capsule.onDragMoved = { [weak self] currentScreenPt in
+            guard let self,
+                  let panel = self.panel,
+                  let shadow = self.capsuleShadowView,
+                  let startOrigin = self.dragStartCapsuleScreenOrigin,
+                  let dragStart = self.dragStartMouseScreenPoint else { return }
+            let visibleBounds = self.screenVisibleFrame(for: currentScreenPt)
+            let clamped = Self.draggedCapsuleOrigin(
+                startOrigin: startOrigin,
+                dragStart: dragStart,
+                currentPoint: currentScreenPt,
+                capsuleSize: shadow.frame.size,
+                visibleBounds: visibleBounds
+            )
+            self.customCapsuleScreenOrigin = clamped
+            self.customCapsuleAnchorMidX = clamped.x + shadow.frame.width / 2.0
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            shadow.setFrameOrigin(NSPoint(
+                x: clamped.x - panel.frame.origin.x,
+                y: clamped.y - panel.frame.origin.y
+            ))
+            CATransaction.commit()
+            self.repositionConfirmPill()
+        }
+        capsule.onDragEnded = { [weak self] _, didDrag in
+            guard let self else { return }
+            self.isDraggingCapsule = false
+            self.dragStartCapsuleScreenOrigin = nil
+            self.dragStartMouseScreenPoint = nil
+            if !didDrag && !self.isComposerOpen {
+                self.setComposerOpen(true)
+            }
+            self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
+        }
+
         capsule.addSubview(dotContainer)
         capsule.addSubview(label)
-        capsule.addSubview(trigger)
         capsule.addSubview(field)
         capsule.addSubview(sendBtn)
         capsule.addSubview(micBtn)
-        capsule.addSubview(modeBtn)
         capsule.addSubview(stopBtn)
         shadowWrapper.addSubview(capsule)
 
@@ -1199,11 +1365,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         self.statusDot = dot
         self.audioRingLayer = ring
         self.stateLabel = label
-        self.stateTriggerButton = trigger
         self.composerField = field
         self.sendButton = sendBtn
         self.micButton = micBtn
-        self.modeButton = modeBtn
         self.stopButton = stopBtn
 
         return shadowWrapper
@@ -1320,7 +1484,6 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         isComposerOpen = open
         composerField?.isHidden = !open
         stateLabel?.isHidden = open
-        stateTriggerButton?.isHidden = open
 
         let confirmVisible = (confirmShadowView?.isHidden == false)
         if open {
@@ -1371,6 +1534,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
         let dotColor = colorForState(currentState)
         statusDot?.layer?.backgroundColor = dotColor.cgColor
+        statusDot?.layer?.shadowColor = dotColor.cgColor
 
         let shouldPulse = (currentState == .thinking || currentState == .working || currentState == .listening)
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -1404,26 +1568,49 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         }
     }
 
+    private func screenVisibleFrame(for screenPoint: CGPoint?) -> CGRect {
+        if let pt = screenPoint,
+           let screen = NSScreen.screens.first(where: { $0.frame.contains(pt) }) {
+            return screen.visibleFrame
+        }
+        return (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+
     private func layoutCapsuleContents(animated: Bool) {
         guard let panel, let shadowWrapper = capsuleShadowView else { return }
 
         let targetWidth = Self.capsuleWidth(isComposerOpen: isComposerOpen, state: currentState)
         let height = Self.capsuleHeight
-        let screenVisible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let capsuleSize = CGSize(width: targetWidth, height: height)
 
-        var screenOrigin = NSPoint(
-            x: screenVisible.midX - targetWidth / 2.0,
-            y: screenVisible.minY + 24.0
-        )
-        if let anchor = currentAnchor, let primaryH = NSScreen.screens.first?.frame.height {
+        let screenOrigin: CGPoint
+        if let customOrigin = customCapsuleScreenOrigin {
+            let anchorMidX = customCapsuleAnchorMidX ?? (customOrigin.x + targetWidth / 2.0)
+            let targetVisible = screenVisibleFrame(for: CGPoint(x: anchorMidX, y: customOrigin.y + height / 2.0))
+            screenOrigin = Self.clampedCapsuleOrigin(
+                origin: CGPoint(x: anchorMidX - targetWidth / 2.0, y: customOrigin.y),
+                capsuleSize: capsuleSize,
+                visibleBounds: targetVisible
+            )
+            customCapsuleScreenOrigin = screenOrigin
+        } else if let anchor = currentAnchor, let primaryH = NSScreen.screens.first?.frame.height {
             let appAnchor = OverlayCoordinateHelper.cgPointToAppKitScreen(
                 CGPoint(x: anchor.x, y: anchor.y),
                 primaryScreenHeight: primaryH
             )
-            let clampedX = max(screenVisible.minX + 16.0, min(screenVisible.maxX - targetWidth - 16.0, appAnchor.x - targetWidth / 2.0))
-            let clampedY = max(screenVisible.minY + 16.0, min(screenVisible.maxY - height - 16.0, appAnchor.y + 12.0))
-            screenOrigin = NSPoint(x: clampedX, y: clampedY)
+            let targetVisible = screenVisibleFrame(for: appAnchor)
+            screenOrigin = Self.clampedCapsuleOrigin(
+                origin: CGPoint(x: appAnchor.x - targetWidth / 2.0, y: appAnchor.y + 12.0),
+                capsuleSize: capsuleSize,
+                visibleBounds: targetVisible
+            )
+        } else {
+            let screenVisible = screenVisibleFrame(for: nil)
+            screenOrigin = CGPoint(
+                x: screenVisible.midX - targetWidth / 2.0,
+                y: screenVisible.minY + 24.0
+            )
         }
 
         let targetFrame = NSRect(
@@ -1437,7 +1624,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             shadowWrapper.frame = targetFrame
             self.capsuleView?.frame = shadowWrapper.bounds
 
-            // Right-to-left cluster layout inside the single 42pt capsule
+            // Right-to-left cluster inside the single 42pt Codex-style capsule (no mode chip)
             var rightCursor = targetWidth - 9.0
             let showStop = Self.shouldShowStopButton(for: self.currentState)
             self.stopButton?.isHidden = !showStop
@@ -1446,13 +1633,6 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 self.stopButton?.frame = NSRect(x: rightCursor, y: 8.0, width: 26.0, height: 26.0)
                 rightCursor -= 6.0
             }
-
-            let modeTitle = Self.modeChipTitle(for: self.currentMode)
-            self.modeButton?.title = modeTitle
-            let chipWidth = max(44.0, min(68.0, CGFloat(modeTitle.count) * 6.8 + 18.0))
-            rightCursor -= chipWidth
-            self.modeButton?.frame = NSRect(x: rightCursor, y: 10.0, width: chipWidth, height: 22.0)
-            rightCursor -= 5.0
 
             rightCursor -= 26.0
             self.micButton?.frame = NSRect(x: rightCursor, y: 8.0, width: 26.0, height: 26.0)
@@ -1472,7 +1652,6 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             let centerX: CGFloat = 36.0
             let centerWidth = max(60.0, rightCursor - centerX)
             self.stateLabel?.frame = NSRect(x: centerX, y: 12.0, width: centerWidth, height: 18.0)
-            self.stateTriggerButton?.frame = NSRect(x: centerX - 4.0, y: 4.0, width: centerWidth + 6.0, height: height - 8.0)
             self.composerField?.frame = NSRect(x: centerX, y: 11.0, width: centerWidth, height: 20.0)
         }
 
@@ -1492,8 +1671,11 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     private func repositionConfirmPill() {
         guard let panel, let capsule = capsuleShadowView, let confirm = confirmShadowView else { return }
-        let screenVisible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
-            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let capsuleMidScreen = CGPoint(
+            x: panel.frame.origin.x + capsule.frame.midX,
+            y: panel.frame.origin.y + capsule.frame.midY
+        )
+        let screenVisible = screenVisibleFrame(for: capsuleMidScreen)
         let localVisible = CGRect(
             x: screenVisible.origin.x - panel.frame.origin.x,
             y: screenVisible.origin.y - panel.frame.origin.y,
@@ -1535,6 +1717,10 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     private func refreshMousePassthrough(screenPoint: NSPoint) {
         guard let panel else { return }
+        if isDraggingCapsule {
+            panel.ignoresMouseEvents = false
+            return
+        }
         let localPt = NSPoint(
             x: screenPoint.x - panel.frame.origin.x,
             y: screenPoint.y - panel.frame.origin.y
@@ -1593,16 +1779,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     // MARK: - Actions
 
-    @objc private func onModeClicked() {
-        onToggleMode?()
-    }
-
     @objc private func onMicClicked() {
         onToggleMic?()
-    }
-
-    @objc private func onComposerClicked() {
-        setComposerOpen(!isComposerOpen)
     }
 
     @objc private func onStopClicked() {
@@ -1631,7 +1809,11 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             return true
         }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            setComposerOpen(false)
+            if !Self.shouldShowStopButton(for: currentState), let dismiss = onRequestDismissCapsule {
+                dismiss()
+            } else {
+                setComposerOpen(false)
+            }
             return true
         }
         return false

@@ -1801,6 +1801,275 @@ final class SkydiveKitTests: XCTestCase {
         )
         XCTAssertEqual(topOrigin.y, 890 - 72 - 10, accuracy: 0.01)
         XCTAssertLessThanOrEqual(topOrigin.y + confirmSize.height, visible.maxY - 16)
+
+        // Codex-style floating capsule omits the mode chip completely
+        XCTAssertFalse(OverlayWindowController.showsModeChip)
+    }
+
+    func testCapsuleDragThresholdClampingAndLauncherToggleOpenClose() {
+        // Drag vs click threshold distinguishes <= 3.5pt taps from > 3.5pt drags
+        XCTAssertFalse(OverlayWindowController.isDragDistance(
+            start: CGPoint(x: 500, y: 100),
+            current: CGPoint(x: 502, y: 102)
+        ))
+        XCTAssertTrue(OverlayWindowController.isDragDistance(
+            start: CGPoint(x: 500, y: 100),
+            current: CGPoint(x: 505, y: 100)
+        ))
+
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 950)
+        let size = CGSize(width: OverlayWindowController.compactIdleWidth, height: OverlayWindowController.capsuleHeight)
+
+        // Dragging past left/bottom edge clamps cleanly inside visible bounds with 16pt margin
+        let clampedBottomLeft = OverlayWindowController.draggedCapsuleOrigin(
+            startOrigin: CGPoint(x: 100, y: 80),
+            dragStart: CGPoint(x: 150, y: 100),
+            currentPoint: CGPoint(x: -400, y: -200),
+            capsuleSize: size,
+            visibleBounds: visible
+        )
+        XCTAssertEqual(clampedBottomLeft.x, 16, accuracy: 0.01)
+        XCTAssertEqual(clampedBottomLeft.y, 16, accuracy: 0.01)
+
+        // Dragging past right/top edge clamps cleanly inside visible bounds
+        let clampedTopRight = OverlayWindowController.draggedCapsuleOrigin(
+            startOrigin: CGPoint(x: 900, y: 700),
+            dragStart: CGPoint(x: 950, y: 720),
+            currentPoint: CGPoint(x: 2400, y: 1800),
+            capsuleSize: size,
+            visibleBounds: visible
+        )
+        XCTAssertEqual(clampedTopRight.x, visible.maxX - size.width - 16, accuracy: 0.01)
+        XCTAssertEqual(clampedTopRight.y, visible.maxY - size.height - 16, accuracy: 0.01)
+
+        // Normal mid-screen drag preserves exact offset
+        let midDrag = OverlayWindowController.draggedCapsuleOrigin(
+            startOrigin: CGPoint(x: 400, y: 200),
+            dragStart: CGPoint(x: 450, y: 220),
+            currentPoint: CGPoint(x: 610, y: 470),
+            capsuleSize: size,
+            visibleBounds: visible
+        )
+        XCTAssertEqual(midDrag.x, 560, accuracy: 0.01)
+        XCTAssertEqual(midDrag.y, 450, accuracy: 0.01)
+
+        // Deterministic Ctrl+Space toggle open/close transition
+        let openStep = SkydiveCoordinator.nextLauncherVisibility(currentlyVisible: false)
+        XCTAssertTrue(openStep.visible)
+        XCTAssertTrue(openStep.openComposer)
+        let closeStep = SkydiveCoordinator.nextLauncherVisibility(currentlyVisible: true)
+        XCTAssertFalse(closeStep.visible)
+        XCTAssertFalse(closeStep.openComposer)
+
+        // Single Esc dismisses visible capsule when idle/done/error, NOT when actively working
+        XCTAssertTrue(SkydiveCoordinator.shouldDismissCapsuleOnEscape(isVisible: true, state: .idle))
+        XCTAssertTrue(SkydiveCoordinator.shouldDismissCapsuleOnEscape(isVisible: true, state: .done))
+        XCTAssertTrue(SkydiveCoordinator.shouldDismissCapsuleOnEscape(isVisible: true, state: .error))
+        XCTAssertFalse(SkydiveCoordinator.shouldDismissCapsuleOnEscape(isVisible: false, state: .idle))
+        XCTAssertFalse(SkydiveCoordinator.shouldDismissCapsuleOnEscape(isVisible: true, state: .working))
+        XCTAssertFalse(SkydiveCoordinator.shouldDismissCapsuleOnEscape(isVisible: true, state: .thinking))
+        XCTAssertFalse(SkydiveCoordinator.shouldDismissCapsuleOnEscape(isVisible: true, state: .listening))
+
+        // Live SkydiveCoordinator state transitions for Ctrl+Space toggle & idle Esc dismiss
+        let coord = SkydiveCoordinator(
+            socketPath: "/tmp/unused-skydive-toggle.sock",
+            authToken: "tok",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        XCTAssertFalse(coord.isOverlayVisibleForTesting())
+        coord.toggleLauncherVisibility()
+        XCTAssertTrue(coord.isOverlayVisibleForTesting())
+        coord.toggleLauncherVisibility()
+        XCTAssertFalse(coord.isOverlayVisibleForTesting())
+        coord.toggleLauncherVisibility()
+        XCTAssertTrue(coord.isOverlayVisibleForTesting())
+        // Idle Esc closes the visible capsule
+        coord.handleEscapeDismiss(fromComposer: true)
+        XCTAssertFalse(coord.isOverlayVisibleForTesting())
+
+        // While actively working, single Esc keeps the capsule visible (so Esc x2 remains killswitch)
+        coord.toggleLauncherVisibility()
+        XCTAssertTrue(coord.isOverlayVisibleForTesting())
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.label.updated",
+            id: "lbl-active",
+            seq: 1,
+            ts: 100.0,
+            data: ["state": .string("working"), "label": .string("Working")]
+        ))
+        coord.handleEscapeDismiss(fromComposer: true)
+        XCTAssertTrue(coord.isOverlayVisibleForTesting())
+        // Ctrl+Space can still explicitly hide the capsule on demand
+        coord.toggleLauncherVisibility()
+        XCTAssertFalse(coord.isOverlayVisibleForTesting())
+    }
+
+    func testDragTrajectoryPostActionRelativeWaitRegularKeyHoldAndAXGeometryGuard() {
+        // 1. Ease-in-out drag trajectory ends at exact destination with lossless integer deltas
+        let start = CGPoint(x: 320.2, y: 640.4)
+        let end = CGPoint(x: 482.7, y: 410.1)
+        let trajectory = CommandExecutor.buildDragTrajectory(from: start, to: end, steps: 18)
+        XCTAssertEqual(trajectory.count, 18)
+        XCTAssertEqual(trajectory.last!.point.x, end.x, accuracy: 0.001)
+        XCTAssertEqual(trajectory.last!.point.y, end.y, accuracy: 0.001)
+        let sumDX = trajectory.reduce(Int64(0)) { $0 + $1.deltaX }
+        let sumDY = trajectory.reduce(Int64(0)) { $0 + $1.deltaY }
+        XCTAssertEqual(sumDX, Int64(end.x.rounded()) - Int64(start.x.rounded()))
+        XCTAssertEqual(sumDY, Int64(end.y.rounded()) - Int64(start.y.rounded()))
+        // Ease-in-out: middle step displacement exceeds first step displacement
+        let firstStepDist = hypot(trajectory[0].point.x - start.x, trajectory[0].point.y - start.y)
+        let midStepDist = hypot(
+            trajectory[9].point.x - trajectory[8].point.x,
+            trajectory[9].point.y - trajectory[8].point.y
+        )
+        XCTAssertGreaterThan(midStepDist, firstStepDist)
+
+        // 2. ModifierTracker regular-key hold/release, alias eviction by hardware keyCode, and AI-only release order
+        let tracker = ModifierTracker()
+        let wStroke = KeyboardLayout.shared.resolveStroke("w")!
+        let upStroke = KeyboardLayout.shared.resolveStroke("arrowup")!
+        tracker.markModifierDown("shift")
+        tracker.markKeyDown("w", code: wStroke.code)
+        tracker.markKeyDown("arrowup", code: upStroke.code)
+        XCTAssertEqual(tracker.snapshotAIHeldKeys(), ["arrowup", "w"])
+        XCTAssertTrue(tracker.activeModifierFlags().contains(.maskShift))
+        // Releasing alias "up" with the same hardware CGKeyCode evicts "arrowup"
+        let removedUp = tracker.markKeyUp("up", code: KeyboardLayout.shared.resolveStroke("up")?.code)
+        XCTAssertEqual(removedUp, upStroke.code)
+        XCTAssertEqual(tracker.snapshotAIHeldKeys(), ["w"])
+
+        var releaseEvents: [String] = []
+        let released = tracker.releaseAIHeldOnly(postEvents: false) { name, _ in
+            releaseEvents.append(name)
+        }
+        XCTAssertEqual(Set(released), Set(["key:w", "shift"]))
+        XCTAssertEqual(releaseEvents.first, "keyUp:key:w")
+        XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+
+        // 3. Relative wait protection after acting commands (same batch OR split payloads on same frame) and while keys held
+        XCTAssertEqual(
+            CommandExecutor.computeRemainingSleepMs(
+                requestedMs: 500,
+                sleepMode: "elapsed_credit",
+                captureMonotonicMs: 1_000,
+                nowMonotonicMs: 1_900,
+                relativeOnly: true
+            ),
+            500,
+            accuracy: 0.001
+        )
+
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(
+            displayID: 1,
+            displayRect: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            frameWidth: 1440,
+            frameHeight: 900,
+            scale: 2.0
+        )
+        let execTracker = ModifierTracker()
+        let executor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: execTracker,
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.example.TestApp" },
+            secureInputChecker: { false }
+        )
+        let oldMono = SkydiveProtocolConstants.monotonicNowMs() - 900.0
+
+        // Split payload: acting drag on frameSeq 10, then follow-up wait on the SAME frameSeq 10 with elapsed_credit
+        let dragRes = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-split-drag",
+            mode: .dryRun,
+            frameSeq: 10,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "drag 300 400 500 400", verb: "drag", args: [.int(300), .int(400), .int(500), .int(400)])],
+            inputCaptureMonotonicMs: oldMono
+        ))
+        XCTAssertTrue(dragRes.ok)
+
+        let splitWaitRes = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-split-wait",
+            mode: .dryRun,
+            frameSeq: 10,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "wait 450", verb: "wait", args: [.int(450)])],
+            inputCaptureMonotonicMs: oldMono,
+            sleepMode: "elapsed_credit"
+        ))
+        XCTAssertTrue(splitWaitRes.ok)
+        XCTAssertEqual(splitWaitRes.observed["remaining_ms"], "450")
+
+        // Held regular key forces full relative wait even on a brand-new frameSeq 11
+        execTracker.markKeyDown("d", code: KeyboardLayout.shared.resolveStroke("d")!.code)
+        let heldWaitRes = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-held-wait",
+            mode: .dryRun,
+            frameSeq: 11,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "wait 300", verb: "wait", args: [.int(300)])],
+            inputCaptureMonotonicMs: oldMono,
+            sleepMode: "elapsed_credit"
+        ))
+        XCTAssertTrue(heldWaitRes.ok)
+        XCTAssertEqual(heldWaitRes.observed["remaining_ms"], "300")
+        _ = execTracker.markKeyUp("d")
+
+        // Standalone wait on a fresh frameSeq 12 with no prior acting command and no held keys still uses elapsed_credit
+        let standaloneWaitRes = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-standalone-wait",
+            mode: .dryRun,
+            frameSeq: 12,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "wait 300", verb: "wait", args: [.int(300)])],
+            inputCaptureMonotonicMs: oldMono - 500.0,
+            sleepMode: "elapsed_credit"
+        ))
+        XCTAssertTrue(standaloneWaitRes.ok)
+        XCTAssertEqual(standaloneWaitRes.observed["remaining_ms"], "0")
+
+        // 4. General AX geometry validation (window bounds & hit-test inversion guard, zero app hardcoding)
+        let win = CGRect(x: 200, y: 120, width: 600, height: 600)
+        XCTAssertTrue(AXSecurityFilter.isElementBoundsConsistentWithWindow(
+            elementBounds: [250, 200, 60, 60],
+            windowBounds: win,
+            role: "AXButton"
+        ))
+        // Non-menu child completely outside owning window is rejected
+        XCTAssertFalse(AXSecurityFilter.isElementBoundsConsistentWithWindow(
+            elementBounds: [1200, 900, 60, 60],
+            windowBounds: win,
+            role: "AXCell"
+        ))
+        // Menu/popover roles outside window remain exempt
+        XCTAssertTrue(AXSecurityFilter.isElementBoundsConsistentWithWindow(
+            elementBounds: [1200, 900, 180, 24],
+            windowBounds: win,
+            role: "AXMenuItem"
+        ))
+        // Vertically inverted same-role hit-test is flagged; aligned or different-role hit-test passes
+        XCTAssertTrue(AXSecurityFilter.isHitTestMisaligned(
+            reportedBounds: [300, 220, 64, 64],
+            hitBounds: [300, 580, 64, 64],
+            reportedRole: "AXCell",
+            hitRole: "AXCell"
+        ))
+        XCTAssertFalse(AXSecurityFilter.isHitTestMisaligned(
+            reportedBounds: [300, 220, 64, 64],
+            hitBounds: [302, 218, 64, 64],
+            reportedRole: "AXCell",
+            hitRole: "AXCell"
+        ))
+        XCTAssertFalse(AXSecurityFilter.isHitTestMisaligned(
+            reportedBounds: [300, 220, 64, 64],
+            hitBounds: [300, 580, 64, 64],
+            reportedRole: "AXCell",
+            hitRole: "AXWindow"
+        ))
     }
 
     private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {

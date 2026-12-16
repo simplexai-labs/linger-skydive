@@ -257,7 +257,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
 
         inputTap.onComposerEscape = { [weak self] in
-            self?.overlayController.closeComposerFromVirtualEscape()
+            self?.handleEscapeDismiss(fromComposer: true)
+        }
+
+        inputTap.onIdleEscape = { [weak self] in
+            self?.handleEscapeDismiss(fromComposer: false)
         }
 
         overlayController.canUseVirtualComposerInput = { [weak self] in
@@ -268,9 +272,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self?.inputTap.setComposerCapturingText(capturing)
         }
 
+        overlayController.onRequestDismissCapsule = { [weak self] in
+            self?.handleEscapeDismiss(fromComposer: true)
+        }
+
         hotKeyManager.onPressed = { [weak self] in
-            guard let self else { return }
-            self.overlayController.toggleComposer()
+            self?.toggleLauncherVisibility()
         }
 
         overlayController.onSubmitText = { [weak self] text in
@@ -851,6 +858,55 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 "commit": .bool(commit),
             ]
         )
+    }
+
+    /// Deterministic toggle transition for the global launcher shortcut (`Ctrl+Space`):
+    /// hides the capsule when already visible, or shows it with the inline composer open when hidden.
+    public static func nextLauncherVisibility(currentlyVisible: Bool) -> (visible: Bool, openComposer: Bool) {
+        if currentlyVisible {
+            return (visible: false, openComposer: false)
+        }
+        return (visible: true, openComposer: true)
+    }
+
+    /// Single `Esc` dismisses a visible capsule only when no active turn is running;
+    /// active turns keep the capsule visible so `Esc × 2` remains the emergency killswitch.
+    public static func shouldDismissCapsuleOnEscape(isVisible: Bool, state: BuddyState) -> Bool {
+        isVisible && !OverlayWindowController.shouldShowStopButton(for: state)
+    }
+
+    public func toggleLauncherVisibility() {
+        let next = stateLock.withLock { () -> (visible: Bool, openComposer: Bool) in
+            let transition = Self.nextLauncherVisibility(currentlyVisible: isVisible)
+            isVisible = transition.visible
+            return transition
+        }
+        if !next.visible {
+            inputTap.setComposerCapturingText(false)
+        }
+        overlayController.setVisibility(visible: next.visible, openComposer: next.openComposer)
+        emitLauncherState()
+    }
+
+    public func handleEscapeDismiss(fromComposer: Bool) {
+        let shouldDismiss = stateLock.withLock { () -> Bool in
+            let dismiss = Self.shouldDismissCapsuleOnEscape(isVisible: isVisible, state: currentState)
+            if dismiss {
+                isVisible = false
+            }
+            return dismiss
+        }
+        if shouldDismiss {
+            inputTap.setComposerCapturingText(false)
+            overlayController.setVisibility(visible: false, openComposer: false)
+            emitLauncherState()
+        } else if fromComposer {
+            overlayController.closeComposerFromVirtualEscape()
+        }
+    }
+
+    public func isOverlayVisibleForTesting() -> Bool {
+        stateLock.withLock { isVisible }
     }
 
     private func emitLauncherState() {

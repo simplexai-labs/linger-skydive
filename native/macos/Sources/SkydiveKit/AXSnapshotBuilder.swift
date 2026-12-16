@@ -41,6 +41,78 @@ public enum AXSecurityFilter {
         return false
     }
 
+    public static let windowExemptRoles: Set<String> = [
+        "AXWindow", "AXApplication", "AXMenuBar", "AXMenuBarItem",
+        "AXMenu", "AXMenuItem", "AXSheet", "AXPopover",
+    ]
+
+    /// Validates that a non-menu child element's reported Quartz frame intersects
+    /// its owning window bounds so out-of-window or coordinate-corrupted custom AX
+    /// elements never poison VLM element tables.
+    public static func isElementBoundsConsistentWithWindow(
+        elementBounds: [Double],
+        windowBounds: CGRect?,
+        role: String,
+        tolerance: CGFloat = 16.0
+    ) -> Bool {
+        if windowExemptRoles.contains(role) {
+            return true
+        }
+        guard let win = windowBounds, win.width > 0, win.height > 0 else {
+            return true
+        }
+        guard elementBounds.count == 4,
+              elementBounds.allSatisfy(\.isFinite),
+              elementBounds[2] > 0,
+              elementBounds[3] > 0 else {
+            return true
+        }
+        let rect = CGRect(
+            x: elementBounds[0],
+            y: elementBounds[1],
+            width: elementBounds[2],
+            height: elementBounds[3]
+        )
+        let allowed = win.insetBy(dx: -tolerance, dy: -tolerance)
+        guard rect.intersects(allowed) else {
+            return false
+        }
+        let maxW = max(win.width, 100.0) * 2.5
+        let maxH = max(win.height, 100.0) * 2.5
+        return rect.width <= maxW && rect.height <= maxH
+    }
+
+    /// Detects vertically inverted or coordinate-misaligned custom AX child groups
+    /// by comparing a sampled element's reported frame against `AXUIElementCopyElementAtPosition`.
+    public static func isHitTestMisaligned(
+        reportedBounds: [Double],
+        hitBounds: [Double]?,
+        reportedRole: String,
+        hitRole: String?
+    ) -> Bool {
+        guard reportedBounds.count == 4,
+              reportedBounds[2] > 0,
+              reportedBounds[3] > 0,
+              let hb = hitBounds,
+              hb.count == 4,
+              hb[2] > 0,
+              hb[3] > 0,
+              let hRole = hitRole,
+              hRole == reportedRole else {
+            return false
+        }
+        let repCenter = CGPoint(
+            x: reportedBounds[0] + reportedBounds[2] / 2.0,
+            y: reportedBounds[1] + reportedBounds[3] / 2.0
+        )
+        let hitRect = CGRect(x: hb[0], y: hb[1], width: hb[2], height: hb[3]).insetBy(dx: -8.0, dy: -8.0)
+        if !hitRect.contains(repCenter) {
+            return true
+        }
+        let hitCenterY = hb[1] + hb[3] / 2.0
+        return abs(hitCenterY - Double(repCenter.y)) > max(40.0, reportedBounds[3] * 1.25)
+    }
+
     /// Pure deterministic tree flattener used both for unit tests and to enforce
     /// identical `AXSecureTextField` fail-closed subtree stripping.
     public static func flatten(root: AXRawNode, maxElements: Int = 200) -> (entries: [AXElementEntry], truncated: Bool) {
@@ -235,13 +307,13 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
 
         var candidates: [CandidateNode] = []
         var truncated = false
-        var stack: [(element: AXUIElement, depth: Int)] = rootElements.reversed().map { ($0, 0) }
+        var stack: [(element: AXUIElement, depth: Int, windowBounds: CGRect?)] = rootElements.reversed().map { ($0, 0, nil) }
         var visited = 0
         let maxVisited = 3000
         let maxDepth = 18
         let maxCandidates = maxElements * 3
 
-        while let (el, depth) = stack.popLast() {
+        while let (el, depth, inheritedWindowBounds) = stack.popLast() {
             if visited >= maxVisited || candidates.count >= maxCandidates {
                 truncated = true
                 break
@@ -259,6 +331,12 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
 
             let bounds = elementBounds(el)
             let hasValidBounds = bounds.count == 4 && bounds[2] > 0 && bounds[3] > 0
+            let effectiveWindowBounds: CGRect?
+            if role == "AXWindow" && hasValidBounds {
+                effectiveWindowBounds = CGRect(x: bounds[0], y: bounds[1], width: bounds[2], height: bounds[3])
+            } else {
+                effectiveWindowBounds = inheritedWindowBounds
+            }
             let actions = copyActionNames(el)
             let name = bestLabel(for: el)
             let enabled = copyBoolAttribute(el, kAXEnabledAttribute as CFString) ?? true
@@ -284,7 +362,13 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 role == "AXWindow"
             )
 
-            if isInteresting && (hasValidBounds || role == "AXWindow" || isActionable) {
+            let boundsConsistent = !hasValidBounds || AXSecurityFilter.isElementBoundsConsistentWithWindow(
+                elementBounds: bounds,
+                windowBounds: effectiveWindowBounds,
+                role: role
+            )
+
+            if isInteresting && boundsConsistent && (hasValidBounds || role == "AXWindow" || isActionable) {
                 candidates.append(
                     CandidateNode(
                         element: el,
@@ -302,13 +386,52 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             if depth < maxDepth, let children = copyElementArrayAttribute(el, kAXChildrenAttribute as CFString) {
                 for child in children.prefix(96).reversed() {
                     if stack.count + visited < maxVisited * 2 {
-                        stack.append((child, depth + 1))
+                        stack.append((child, depth + 1, effectiveWindowBounds))
                     } else {
                         truncated = true
                         break
                     }
                 }
             }
+        }
+
+        // O(1) single-probe guard: if a custom/grid child role group (>= 8 elements)
+        // reports coordinates that disagree with Quartz hit-testing (e.g. legacy bottom-up
+        // AppKit/OpenGL AX elements), drop that misaligned group so VLM falls back to visual pixels.
+        let customGridRoles: Set<String> = [
+            "AXCell", "AXLayoutItem", "AXUnknown", "AXImage", "AXGenericElement", "AXGroup",
+        ]
+        var roleCounts: [String: Int] = [:]
+        for c in candidates where customGridRoles.contains(c.role) && c.bounds.count == 4 && c.bounds[2] > 0 && c.bounds[3] > 0 {
+            roleCounts[c.role, default: 0] += 1
+        }
+        var misalignedRoles: Set<String> = []
+        for (roleName, count) in roleCounts where count >= 8 {
+            guard let sample = candidates.first(where: {
+                $0.role == roleName && $0.bounds.count == 4 && $0.bounds[2] > 0 && $0.bounds[3] > 0
+            }) else {
+                continue
+            }
+            let cx = Float(sample.bounds[0] + sample.bounds[2] / 2.0)
+            let cy = Float(sample.bounds[1] + sample.bounds[3] / 2.0)
+            var hitRef: AXUIElement?
+            if AXUIElementCopyElementAtPosition(appElement, cx, cy, &hitRef) == .success,
+               let hit = hitRef,
+               !CFEqual(hit, sample.element) {
+                let hitRole = copyStringAttribute(hit, kAXRoleAttribute as CFString)
+                let hitBounds = elementBounds(hit)
+                if AXSecurityFilter.isHitTestMisaligned(
+                    reportedBounds: sample.bounds,
+                    hitBounds: hitBounds,
+                    reportedRole: roleName,
+                    hitRole: hitRole
+                ) {
+                    misalignedRoles.insert(roleName)
+                }
+            }
+        }
+        if !misalignedRoles.isEmpty {
+            candidates.removeAll { misalignedRoles.contains($0.role) }
         }
 
         // Actionable + enabled controls first, then reading order (y-bucket 8pt, then x).
