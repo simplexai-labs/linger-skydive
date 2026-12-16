@@ -14,6 +14,184 @@ public struct FrameDiffResult: Equatable, Sendable {
     public let diffBox: [Double]? // Normalized [x, y, w, h] in 0..1
 }
 
+/// Deterministic dual-tier 32x32 ViT tile-budget scaler for standard cruising
+/// frames (`<= 768` tiles) and on-demand high-resolution `inspect` frames (`<= 2,048` tiles).
+public enum TileBudgetScaler {
+    public static let patch: Int = 32
+    public static let hardCap: Int = 4_096
+    public static let maxAxisTiles: Int = 255
+    public static let cruiseCap: Int = 768
+    public static let inspectCap: Int = 2_048
+    public static let standardRefRatio: Double = 0.41
+    public static let inspectRefRatio: Double = 0.78
+
+    public static func tileCount(width: Int, height: Int, patch: Int = TileBudgetScaler.patch) -> Int {
+        let p = max(1, patch)
+        let tx = (max(1, width) + p - 1) / p
+        let ty = (max(1, height) + p - 1) / p
+        return tx * ty
+    }
+
+    public static func isValidFrameSize(
+        width: Int,
+        height: Int,
+        patch: Int = TileBudgetScaler.patch,
+        hardCap: Int = TileBudgetScaler.hardCap
+    ) -> Bool {
+        guard width >= 2, height >= 2, width % 2 == 0, height % 2 == 0 else {
+            return false
+        }
+        let p = max(1, patch)
+        let tx = (width + p - 1) / p
+        let ty = (height + p - 1) / p
+        return tx <= maxAxisTiles && ty <= maxAxisTiles && (tx * ty) <= hardCap
+    }
+
+    public static func scaleToBudget(
+        maxTiles: Int,
+        patch: Int = TileBudgetScaler.patch,
+        srcW: Double,
+        srcH: Double,
+        padW: Double = 0.0,
+        padH: Double = 0.0
+    ) -> CGSize {
+        guard srcW > 0, srcH > 0, maxTiles > 0 else {
+            return CGSize(width: 2, height: 2)
+        }
+        let p = max(1, patch)
+        let budget = min(maxTiles, hardCap)
+        var bestScale = 0.0
+        let maxX = min(budget, maxAxisTiles)
+        for tx in 1...maxX {
+            let ty = min(budget / tx, maxAxisTiles)
+            if ty < 1 { continue }
+            let availW = Double(p * tx) - padW
+            let availH = Double(p * ty) - padH
+            if availW <= 0 || availH <= 0 { continue }
+            let sx = availW / srcW
+            let sy = availH / srcH
+            bestScale = max(bestScale, min(sx, sy))
+        }
+        let maxEvenW = max(2.0, 2.0 * floor(srcW * 0.5))
+        let maxEvenH = max(2.0, 2.0 * floor(srcH * 0.5))
+        var outW = max(2.0, min(maxEvenW, 2.0 * (srcW * bestScale * 0.5).rounded(.awayFromZero)))
+        var outH = max(2.0, min(maxEvenH, 2.0 * (srcH * bestScale * 0.5).rounded(.awayFromZero)))
+
+        // Guard against fractional padding crossing a tile boundary.
+        while tileCount(
+            width: Int((outW + padW).rounded(.up)),
+            height: Int((outH + padH).rounded(.up)),
+            patch: p
+        ) > budget && (outW > 2.0 || outH > 2.0) {
+            if outW >= outH && outW > 2.0 {
+                outW -= 2.0
+            } else if outH > 2.0 {
+                outH -= 2.0
+            } else {
+                break
+            }
+        }
+        return CGSize(width: outW, height: outH)
+    }
+
+    public static func standardSize(
+        cur: CGSize,
+        ref: CGSize,
+        src: CGSize,
+        pad: CGSize = .zero,
+        patch: Int = TileBudgetScaler.patch,
+        cruiseCap: Int = TileBudgetScaler.cruiseCap
+    ) -> CGSize {
+        let p = max(1, patch)
+        let budgeted = scaleToBudget(
+            maxTiles: cruiseCap,
+            patch: p,
+            srcW: Double(src.width),
+            srcH: Double(src.height),
+            padW: Double(pad.width),
+            padH: Double(pad.height)
+        )
+        let curTotalW = Int((Double(cur.width) + Double(pad.width)).rounded(.up))
+        let curTotalH = Int((Double(cur.height) + Double(pad.height)).rounded(.up))
+        if tileCount(width: curTotalW, height: curTotalH, patch: p) > cruiseCap {
+            return budgeted
+        }
+        let minRefW = Double(ref.width) * standardRefRatio
+        let minRefH = Double(ref.height) * standardRefRatio
+        if Double(cur.width) >= minRefW && Double(cur.height) >= minRefH {
+            let evenW = max(2.0, min(2.0 * floor(Double(src.width) * 0.5), 2.0 * floor(Double(cur.width) * 0.5)))
+            let evenH = max(2.0, min(2.0 * floor(Double(src.height) * 0.5), 2.0 * floor(Double(cur.height) * 0.5)))
+            return CGSize(width: evenW, height: evenH)
+        }
+        guard src.width > 0, src.height > 0 else { return budgeted }
+        let targetScale = min(
+            1.0,
+            max(minRefW / Double(src.width), minRefH / Double(src.height))
+        )
+        let raisedW = max(2.0, 2.0 * (Double(src.width) * targetScale * 0.5).rounded(.awayFromZero))
+        let raisedH = max(2.0, 2.0 * (Double(src.height) * targetScale * 0.5).rounded(.awayFromZero))
+        let raisedTiles = tileCount(
+            width: Int((raisedW + Double(pad.width)).rounded(.up)),
+            height: Int((raisedH + Double(pad.height)).rounded(.up)),
+            patch: p
+        )
+        if raisedTiles <= cruiseCap && raisedW <= Double(src.width) && raisedH <= Double(src.height) {
+            return CGSize(width: raisedW, height: raisedH)
+        }
+        return budgeted
+    }
+
+    public static func inspectSize(
+        std: CGSize,
+        ref: CGSize,
+        src: CGSize,
+        strip: Double = 0.0,
+        portrait: Bool = false,
+        patch: Int = TileBudgetScaler.patch,
+        inspectCap: Int = TileBudgetScaler.inspectCap
+    ) -> CGSize? {
+        guard src.width >= 2, src.height >= 2 else { return nil }
+        let p = max(1, patch)
+        let padW = portrait ? 0.0 : max(0.0, strip)
+        let padH = portrait ? max(0.0, strip) : 0.0
+        let budgetCap = min(inspectCap, hardCap)
+        let maxBudgetSize = scaleToBudget(
+            maxTiles: budgetCap,
+            patch: p,
+            srcW: Double(src.width),
+            srcH: Double(src.height),
+            padW: padW,
+            padH: padH
+        )
+
+        let targetW = Double(ref.width) * inspectRefRatio
+        let targetH = Double(ref.height) * inspectRefRatio
+        let refScale = min(
+            1.0,
+            min(targetW / Double(src.width), targetH / Double(src.height))
+        )
+        let refCandidateW = max(2.0, min(Double(maxBudgetSize.width), 2.0 * (Double(src.width) * refScale * 0.5).rounded(.awayFromZero)))
+        let refCandidateH = max(2.0, min(Double(maxBudgetSize.height), 2.0 * (Double(src.height) * refScale * 0.5).rounded(.awayFromZero)))
+
+        let candidate: CGSize
+        if refCandidateW > Double(std.width) || refCandidateH > Double(std.height) {
+            candidate = CGSize(width: refCandidateW, height: refCandidateH)
+        } else {
+            candidate = maxBudgetSize
+        }
+
+        let candW = Int(candidate.width)
+        let candH = Int(candidate.height)
+        guard isValidFrameSize(width: candW, height: candH, patch: p, hardCap: budgetCap) else {
+            return nil
+        }
+        guard candidate.width > std.width || candidate.height > std.height else {
+            return nil
+        }
+        return candidate
+    }
+}
+
 /// Computes change-gating over a downsampled grayscale grid so identical frames
 /// are skipped without copying full 4K buffers.
 public final class FrameChangeDetector: @unchecked Sendable {
@@ -620,6 +798,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         for display: SCDisplay,
         cropRect: CGRect?,
         fps: Int32,
+        tier: TileBudgetTier = .standard,
         showsCursorOverride: Bool? = nil
     ) -> SCStreamConfiguration {
         let cfg = SCStreamConfiguration()
@@ -644,15 +823,198 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             sourceW = Double(display.width) * scale
             sourceH = Double(display.height) * scale
         }
-        let maxLongEdge = 1280.0
-        let longEdge = max(sourceW, sourceH)
-        let ratio = longEdge > maxLongEdge ? (maxLongEdge / longEdge) : 1.0
-        let minEdge = (cropRect != nil) ? 64 : 200
-        let outW = max(minEdge, (Int((sourceW * ratio).rounded()) / 2) * 2)
-        let outH = max(minEdge, (Int((sourceH * ratio).rounded()) / 2) * 2)
-        cfg.width = outW
-        cfg.height = outH
+        let maxTiles = (tier == .inspect) ? TileBudgetScaler.inspectCap : TileBudgetScaler.cruiseCap
+        let scaled = TileBudgetScaler.scaleToBudget(
+            maxTiles: maxTiles,
+            srcW: sourceW,
+            srcH: sourceH
+        )
+        cfg.width = max(2, Int(scaled.width))
+        cfg.height = max(2, Int(scaled.height))
         return cfg
+    }
+
+    /// Captures a one-shot high-resolution `inspect` frame (`<= 2,048` tiles) using
+    /// `SCScreenshotManager` without interrupting the live cruising `SCStream`.
+    public func requestInspectFrame(requestId: String, rect: CGRect? = nil) {
+        Task { [weak self] in
+            await self?.captureInspectFrameAsync(requestId: requestId, rect: rect)
+        }
+    }
+
+    private func captureInspectFrameAsync(requestId: String, rect: CGRect?) async {
+        guard CGPreflightScreenCaptureAccess() else {
+            onError?("tcc_screen_recording_denied")
+            return
+        }
+        let captureMonoMs = SkydiveProtocolConstants.monotonicNowMs()
+        let captureNtpMs = SkydiveProtocolConstants.ntpNowMs()
+        let frontInfo = readFrontmostAndCursor()
+
+        let (mode, bgBundle, bgPID, activeBgBundle, preferredDisplayID, baseShowsCursor) = stateLock.withLock {
+            (captureMode, backgroundTargetBundleID, backgroundTargetPID, activeTargetAppBundleID, activeDisplayID, showsCursor)
+        }
+        let frontDecision = privacyPolicy.evaluate(frontmostBundleID: frontInfo.bundleID)
+        let targetDecision: PrivacyGateDecision = activeBgBundle.map {
+            privacyPolicy.evaluate(frontmostBundleID: $0)
+        } ?? .allowed
+        if case .suppressed(let reason) = frontDecision {
+            onPrivacySuppressed?(reason, frontInfo.bundleID)
+            return
+        }
+        if case .suppressed(let reason) = targetDecision {
+            onPrivacySuppressed?(reason, activeBgBundle)
+            return
+        }
+
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            let displays = content.displays
+            guard !displays.isEmpty else { return }
+
+            let targetDisplay: SCDisplay
+            if preferredDisplayID != 0,
+               let match = displays.first(where: { $0.displayID == preferredDisplayID }) {
+                targetDisplay = match
+            } else {
+                let mainID = CGMainDisplayID()
+                targetDisplay = displays.first(where: { $0.displayID == mainID }) ?? displays[0]
+            }
+
+            let filter: SCContentFilter
+            var effectiveCrop = stateLock.withLock { activeCaptureRect }
+            if mode == .background,
+               let targetApp = resolveBackgroundSCApp(
+                   in: content.applications,
+                   preferredPID: bgPID,
+                   preferredBundleID: bgBundle
+               ),
+               !privacyPolicy.isProtectedBundleID(targetApp.bundleIdentifier),
+               !privacyPolicy.isProtectedAppName(targetApp.applicationName) {
+                filter = SCContentFilter(
+                    display: targetDisplay,
+                    including: [targetApp],
+                    exceptingWindows: []
+                )
+            } else {
+                let excludedApps = SelfExclusionHelper.matchingSelfApplications(in: content.applications)
+                filter = SCContentFilter(
+                    display: targetDisplay,
+                    excludingApplications: excludedApps,
+                    exceptingWindows: []
+                )
+            }
+
+            // If an explicit ROI was requested and intersects the display, capture the full
+            // display (or active background crop) at inspect resolution so coordinate mapping
+            // stays consistent and cropLatestFrameJPEG benefits from the crisp inspect buffer.
+            _ = rect
+            let scale = displayBackingScale(displayID: targetDisplay.displayID)
+            let srcW = Double(effectiveCrop?.width ?? targetDisplay.frame.width) * scale
+            let srcH = Double(effectiveCrop?.height ?? targetDisplay.frame.height) * scale
+            let stdSize = TileBudgetScaler.scaleToBudget(
+                maxTiles: TileBudgetScaler.cruiseCap,
+                srcW: srcW,
+                srcH: srcH
+            )
+            let refSize = CGSize(width: srcW, height: srcH)
+            let inspectSize = TileBudgetScaler.inspectSize(
+                std: stdSize,
+                ref: refSize,
+                src: refSize
+            ) ?? TileBudgetScaler.scaleToBudget(
+                maxTiles: TileBudgetScaler.inspectCap,
+                srcW: srcW,
+                srcH: srcH
+            )
+
+            let cfg = SCStreamConfiguration()
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            cfg.showsCursor = (mode == .background) ? false : baseShowsCursor
+            if let cropRect = effectiveCrop, cropRect.width >= 32, cropRect.height >= 32 {
+                cfg.sourceRect = CGRect(
+                    x: cropRect.origin.x - targetDisplay.frame.origin.x,
+                    y: cropRect.origin.y - targetDisplay.frame.origin.y,
+                    width: cropRect.width,
+                    height: cropRect.height
+                )
+            } else {
+                effectiveCrop = nil
+            }
+            cfg.width = max(2, Int(inspectSize.width))
+            cfg.height = max(2, Int(inspectSize.height))
+
+            let cgImage = try await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: cfg
+            )
+            guard let jpegData = encodeJPEG(cgImage: cgImage, quality: min(0.9, max(jpegQuality, 0.82))),
+                  jpegData.count <= SkydiveProtocolConstants.maxScreenFrameBytes else {
+                return
+            }
+
+            let displayRect = effectiveCrop ?? targetDisplay.frame
+            let descriptors = buildDisplayDescriptors(from: displays, activeID: targetDisplay.displayID)
+            let (fenceSnap, _) = frameFence.recordFrame(
+                displayID: targetDisplay.displayID,
+                displayRect: displayRect,
+                frameWidth: cgImage.width,
+                frameHeight: cgImage.height,
+                scale: scale
+            )
+            let seq = stateLock.withLock { () -> UInt32 in
+                latestCGImage = cgImage
+                latestSnapshot = fenceSnap
+                cachedDisplays = descriptors
+                frameSeq &+= 1
+                if frameSeq == 0 { frameSeq = 1 }
+                return frameSeq
+            }
+
+            let tiles = TileBudgetScaler.tileCount(width: cgImage.width, height: cgImage.height)
+            let displayJSON: [JSONValue] = descriptors.map { d in
+                .object([
+                    "display_id": .int(Int64(d.displayId)),
+                    "rect": .array(d.rect.map { .double($0) }),
+                    "scale": .double(d.scale),
+                    "is_active": .bool(d.displayId == targetDisplay.displayID),
+                ])
+            }
+            var meta: [String: JSONValue] = [
+                "seq": .int(Int64(seq)),
+                "frame_gen": .int(Int64(fenceSnap.frameGen)),
+                "display_id": .int(Int64(targetDisplay.displayID)),
+                "width": .int(Int64(cgImage.width)),
+                "height": .int(Int64(cgImage.height)),
+                "scale": .double(scale),
+                "active_display_rect": .array([
+                    .double(Double(displayRect.origin.x)),
+                    .double(Double(displayRect.origin.y)),
+                    .double(Double(displayRect.width)),
+                    .double(Double(displayRect.height)),
+                ]),
+                "displays": .array(displayJSON),
+                "cursor": .object([
+                    "x": .double(Double(frontInfo.cursor.x)),
+                    "y": .double(Double(frontInfo.cursor.y)),
+                ]),
+                "secure_input": .bool(false),
+                "capture_monotonic_ms": .double(captureMonoMs),
+                "capture_ntp_ms": .double(captureNtpMs),
+                "tile_budget_tier": .string(TileBudgetTier.inspect.rawValue),
+                "tile_count": .int(Int64(tiles)),
+                "request_id": .string(requestId),
+            ]
+            if let bundleID = frontInfo.bundleID {
+                meta["frontmost_bundle_id"] = .string(bundleID)
+            }
+            if let appName = frontInfo.appName {
+                meta["frontmost_app"] = .string(appName)
+            }
+            onFrameReady?(jpegData, meta, seq)
+        } catch {
+            onError?(error.localizedDescription)
+        }
     }
 
     private func displayBackingScale(displayID: CGDirectDisplayID) -> Double {
@@ -699,6 +1061,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return
         }
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+        // Stamp capture timestamps at entry before privacy checks or JPEG encoding.
+        let captureMonoMs = SkydiveProtocolConstants.monotonicNowMs()
+        let captureNtpMs = SkydiveProtocolConstants.ntpNowMs()
 
         // Gather frontmost app & cursor on main thread synchronously or safely.
         let frontInfo = readFrontmostAndCursor()
@@ -844,6 +1210,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             ])
         }
 
+        let tiles = TileBudgetScaler.tileCount(width: width, height: height)
         var meta: [String: JSONValue] = [
             "seq": .int(Int64(seq)),
             "frame_gen": .int(Int64(fenceSnap.frameGen)),
@@ -863,6 +1230,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 "y": .double(Double(frontInfo.cursor.y)),
             ]),
             "secure_input": .bool(false),
+            "capture_monotonic_ms": .double(captureMonoMs),
+            "capture_ntp_ms": .double(captureNtpMs),
+            "tile_budget_tier": .string(TileBudgetTier.standard.rawValue),
+            "tile_count": .int(Int64(tiles)),
         ]
         if let bundleID = frontInfo.bundleID {
             meta["frontmost_bundle_id"] = .string(bundleID)
@@ -942,12 +1313,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         return nil
     }
 
-    private func encodeJPEGAndImage(pixelBuffer: CVPixelBuffer, quality: Double) -> (data: Data, image: CGImage)? {
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent, format: .RGBA8, colorSpace: colorSpace) else {
-            return nil
-        }
+    private func encodeJPEG(cgImage: CGImage, quality: Double) -> Data? {
         let mutableData = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(mutableData, UTType.jpeg.identifier as CFString, 1, nil) else {
             return nil
@@ -959,7 +1325,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         guard CGImageDestinationFinalize(dest) else {
             return nil
         }
-        return (mutableData as Data, cgImage)
+        return mutableData as Data
+    }
+
+    private func encodeJPEGAndImage(pixelBuffer: CVPixelBuffer, quality: Double) -> (data: Data, image: CGImage)? {
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent, format: .RGBA8, colorSpace: colorSpace) else {
+            return nil
+        }
+        guard let data = encodeJPEG(cgImage: cgImage, quality: quality) else {
+            return nil
+        }
+        return (data, cgImage)
     }
 }
 

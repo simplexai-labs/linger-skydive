@@ -1,4 +1,6 @@
+import Carbon
 import CommonCrypto
+import CoreGraphics
 import Darwin
 import Foundation
 import XCTest
@@ -989,6 +991,634 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertTrue(tap.evaluatePointerMove(at: CGPoint(x: 460, y: 400), isDrag: false, now: 101.0))
         // Drag outside 12pt triggers immediately
         XCTAssertTrue(tap.evaluatePointerMove(at: CGPoint(x: 415, y: 400), isDrag: true, now: 101.5))
+    }
+
+    func testWave4TileBudgetScalerDualTierAndValidation() {
+        // Basic validity checks
+        XCTAssertTrue(TileBudgetScaler.isValidFrameSize(width: 1024, height: 672))
+        XCTAssertFalse(TileBudgetScaler.isValidFrameSize(width: 1023, height: 672))
+        XCTAssertFalse(TileBudgetScaler.isValidFrameSize(width: 0, height: 64))
+        XCTAssertFalse(TileBudgetScaler.isValidFrameSize(width: 32 * 256, height: 64))
+        XCTAssertFalse(TileBudgetScaler.isValidFrameSize(width: 32 * 65, height: 32 * 64))
+
+        // M5 Retina 3024x1964 cruising tier <= 768 tiles
+        let stdM5 = TileBudgetScaler.scaleToBudget(
+            maxTiles: TileBudgetScaler.cruiseCap,
+            srcW: 3024,
+            srcH: 1964
+        )
+        XCTAssertEqual(Int(stdM5.width) % 2, 0)
+        XCTAssertEqual(Int(stdM5.height) % 2, 0)
+        XCTAssertTrue(TileBudgetScaler.isValidFrameSize(width: Int(stdM5.width), height: Int(stdM5.height)))
+        let stdM5Tiles = TileBudgetScaler.tileCount(width: Int(stdM5.width), height: Int(stdM5.height))
+        XCTAssertLessThanOrEqual(stdM5Tiles, 768)
+        XCTAssertGreaterThan(stdM5Tiles, 650)
+
+        // 4K 3840x2160 cruising tier <= 768 tiles
+        let std4K = TileBudgetScaler.scaleToBudget(
+            maxTiles: TileBudgetScaler.cruiseCap,
+            srcW: 3840,
+            srcH: 2160
+        )
+        XCTAssertEqual(Int(std4K.width) % 2, 0)
+        XCTAssertEqual(Int(std4K.height) % 2, 0)
+        XCTAssertLessThanOrEqual(TileBudgetScaler.tileCount(width: Int(std4K.width), height: Int(std4K.height)), 768)
+
+        // Inspect tier <= 2,048 tiles is strictly larger than standard on 3024x1964
+        let refM5 = CGSize(width: 3024, height: 1964)
+        let inspectM5 = TileBudgetScaler.inspectSize(std: stdM5, ref: refM5, src: refM5)
+        XCTAssertNotNil(inspectM5)
+        if let ins = inspectM5 {
+            XCTAssertTrue(TileBudgetScaler.isValidFrameSize(width: Int(ins.width), height: Int(ins.height)))
+            XCTAssertGreaterThan(ins.width, stdM5.width)
+            XCTAssertGreaterThan(ins.height, stdM5.height)
+            let insTiles = TileBudgetScaler.tileCount(width: Int(ins.width), height: Int(ins.height))
+            XCTAssertLessThanOrEqual(insTiles, 2048)
+            XCTAssertGreaterThan(insTiles, stdM5Tiles)
+        }
+
+        // Source that already fits standard budget returns nil for inspectSize
+        let smallSrc = CGSize(width: 800, height: 600)
+        let smallStd = TileBudgetScaler.scaleToBudget(maxTiles: 768, srcW: 800, srcH: 600)
+        XCTAssertEqual(smallStd, smallSrc)
+        XCTAssertNil(TileBudgetScaler.inspectSize(std: smallStd, ref: smallSrc, src: smallSrc))
+
+        // standardSize shrinks oversized cur and preserves valid cur >= 0.41*ref
+        let shrunk = TileBudgetScaler.standardSize(
+            cur: CGSize(width: 3024, height: 1964),
+            ref: refM5,
+            src: refM5
+        )
+        XCTAssertLessThanOrEqual(TileBudgetScaler.tileCount(width: Int(shrunk.width), height: Int(shrunk.height)), 768)
+    }
+
+    func testWave4StreamingLiveTypingOverlapCancelAndStreamingInk() {
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(
+            displayID: 1,
+            displayRect: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            frameWidth: 1084,
+            frameHeight: 704,
+            scale: 2.0
+        )
+
+        final class StreamRecorder: OverlayCommandVisuals, @unchecked Sendable {
+            let lock = NSLock()
+            var typedChunks: [String] = []
+            var inkDeltas: [(id: String, type: String, append: String?, pointCount: Int)] = []
+            var cancelledIDs: [String] = []
+            var finalizedIDs: [String] = []
+            func animateCursorMove(to point: CGPoint, duration: TimeInterval) {}
+            func animateCursorClick(at point: CGPoint) {}
+            func drawInk(payload: InkDrawPayload) {}
+            func clearInk() {}
+            func speakText(_ text: String) {}
+            func applyStreamingDelta(commandId: String, commandType: String, append: String?, points: [[Double]]?) {
+                lock.lock()
+                inkDeltas.append((commandId, commandType, append, points?.count ?? 0))
+                lock.unlock()
+            }
+            func cancelStreamingAnnotation(commandId: String) {
+                lock.lock()
+                cancelledIDs.append(commandId)
+                lock.unlock()
+            }
+            func finalizeStreamingAnnotation(commandId: String) {
+                lock.lock()
+                finalizedIDs.append(commandId)
+                lock.unlock()
+            }
+        }
+
+        let recorder = StreamRecorder()
+        let executor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            visuals: recorder,
+            frontmostBundleIDProvider: { "com.example.FixtureApp" },
+            secureInputChecker: { false },
+            liveTypingSink: { chunk, _ in
+                recorder.lock.lock()
+                recorder.typedChunks.append(chunk)
+                recorder.lock.unlock()
+            }
+        )
+
+        // 1. LiveTyping begin -> delta -> overlap rejected -> delta -> ready
+        let beginRes = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-s1",
+            mode: .drive,
+            frameSeq: 1,
+            frameGen: 1,
+            streamUpdates: [
+                StreamingCommandUpdate(op: .begin, commandId: "lt-1", commandType: "type"),
+                StreamingCommandUpdate(op: .delta, commandId: "lt-1", commandType: "type", append: "hel"),
+            ]
+        ))
+        XCTAssertTrue(beginRes.ok)
+        XCTAssertEqual(beginRes.status, .succeeded)
+        XCTAssertEqual(beginRes.code, .ok)
+        XCTAssertEqual(executor.currentActiveTypingID(), "lt-1")
+
+        // Overlapping LiveTyping with a different command_id must fail with overlapping_live_typing
+        let overlapRes = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-s2",
+            mode: .drive,
+            frameSeq: 1,
+            frameGen: 1,
+            streamUpdates: [
+                StreamingCommandUpdate(op: .begin, commandId: "lt-2", commandType: "type"),
+            ]
+        ))
+        XCTAssertFalse(overlapRes.ok)
+        XCTAssertEqual(overlapRes.error, "overlapping_live_typing")
+        XCTAssertEqual(overlapRes.code, .overlappingLiveTyping)
+
+        // Complete lt-1
+        let readyRes = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-s3",
+            mode: .drive,
+            frameSeq: 1,
+            frameGen: 1,
+            streamUpdates: [
+                StreamingCommandUpdate(op: .delta, commandId: "lt-1", commandType: "type", append: "lo"),
+                StreamingCommandUpdate(op: .ready, commandId: "lt-1", commandType: "type"),
+            ]
+        ))
+        XCTAssertTrue(readyRes.ok)
+        XCTAssertNil(executor.currentActiveTypingID())
+        recorder.lock.lock()
+        let chunks = recorder.typedChunks
+        recorder.lock.unlock()
+        XCTAssertEqual(chunks, ["hel", "lo"])
+
+        // 2. Streaming ink begin -> delta -> cancelled & finalize
+        let inkRes = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-ink-1",
+            mode: .guide,
+            frameSeq: 1,
+            frameGen: 1,
+            streamUpdates: [
+                StreamingCommandUpdate(op: .begin, commandId: "ink-1", commandType: "ink", points: [[100, 100]]),
+                StreamingCommandUpdate(op: .delta, commandId: "ink-1", commandType: "ink", append: "Click here", points: [[150, 120]]),
+                StreamingCommandUpdate(op: .ready, commandId: "ink-1", commandType: "ink"),
+                StreamingCommandUpdate(op: .begin, commandId: "ink-2", commandType: "label", append: "Draft"),
+                StreamingCommandUpdate(op: .cancelled, commandId: "ink-2", commandType: "label"),
+            ]
+        ))
+        XCTAssertTrue(inkRes.ok)
+        recorder.lock.lock()
+        let deltasCount = recorder.inkDeltas.count
+        let finalized = recorder.finalizedIDs
+        let cancelled = recorder.cancelledIDs
+        recorder.lock.unlock()
+        XCTAssertEqual(deltasCount, 3)
+        XCTAssertEqual(finalized, ["ink-1"])
+        XCTAssertEqual(cancelled, ["ink-2"])
+    }
+
+    func testWave4ElapsedCreditSleepAndStaleContextGuard() {
+        // Pure elapsed_credit math
+        XCTAssertEqual(
+            CommandExecutor.computeRemainingSleepMs(
+                requestedMs: 500,
+                sleepMode: "elapsed_credit",
+                captureMonotonicMs: 1000.0,
+                nowMonotonicMs: 1350.0
+            ),
+            150.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            CommandExecutor.computeRemainingSleepMs(
+                requestedMs: 500,
+                sleepMode: "elapsed_credit",
+                captureMonotonicMs: 1000.0,
+                nowMonotonicMs: 1800.0
+            ),
+            0.0,
+            accuracy: 0.001
+        )
+        XCTAssertEqual(
+            CommandExecutor.computeRemainingSleepMs(
+                requestedMs: 500,
+                sleepMode: "fixed",
+                captureMonotonicMs: 1000.0,
+                nowMonotonicMs: 1800.0
+            ),
+            500.0,
+            accuracy: 0.001
+        )
+        // NTP fallback when monotonic timestamp is absent
+        XCTAssertEqual(
+            CommandExecutor.computeRemainingSleepMs(
+                requestedMs: 600,
+                sleepMode: "elapsed_credit",
+                captureMonotonicMs: nil,
+                captureNtpMs: 5000.0,
+                nowNtpMs: 5400.0
+            ),
+            200.0,
+            accuracy: 0.001
+        )
+
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(
+            displayID: 1,
+            displayRect: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            frameWidth: 1084,
+            frameHeight: 704,
+            scale: 2.0
+        )
+        final class TypedCounter: @unchecked Sendable {
+            let lock = NSLock()
+            var count = 0
+        }
+        let counter = TypedCounter()
+        let executor = CommandExecutor(
+            privacyPolicy: policy,
+            frameFence: fence,
+            axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(),
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.example.FixtureApp" },
+            secureInputChecker: { false },
+            liveTypingSink: { _, _ in
+                counter.lock.lock()
+                counter.count += 1
+                counter.lock.unlock()
+            }
+        )
+
+        // Elapsed credit sleep executes promptly when capture timestamp is already 350ms old
+        let monoNow = SkydiveProtocolConstants.monotonicNowMs()
+        let start = Date()
+        let sleepRes = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-sleep-credit",
+            mode: .background,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "sleep 400", verb: "sleep", args: [.int(400)])],
+            inputCaptureMonotonicMs: monoNow - 360.0,
+            sleepMode: "elapsed_credit"
+        ))
+        XCTAssertTrue(sleepRes.ok)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.25)
+
+        // Record user interruption boundary at mono=2000 -> stale command (1500) skipped with 0 OS events
+        executor.recordInterruption(monotonicMs: 2000.0, ntpMs: 1_700_000_002_000.0)
+        let staleCmd = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-stale-ctx",
+            mode: .dryRun,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "click 100 100", verb: "click", args: [.int(100), .int(100)])],
+            inputCaptureMonotonicMs: 1500.0
+        ))
+        XCTAssertFalse(staleCmd.ok)
+        XCTAssertEqual(staleCmd.status, .skipped)
+        XCTAssertEqual(staleCmd.code, .staleContext)
+        XCTAssertEqual(staleCmd.error, "stale_context")
+
+        // Stale streaming LiveTyping update also skipped with 0 typed chunks
+        let staleStream = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-stale-stream",
+            mode: .drive,
+            frameSeq: 1,
+            frameGen: 1,
+            inputCaptureMonotonicMs: 1999.0,
+            streamUpdates: [
+                StreamingCommandUpdate(op: .begin, commandId: "lt-stale", commandType: "type"),
+                StreamingCommandUpdate(op: .delta, commandId: "lt-stale", commandType: "type", append: "nope"),
+            ]
+        ))
+        XCTAssertFalse(staleStream.ok)
+        XCTAssertEqual(staleStream.code, .staleContext)
+        XCTAssertEqual(counter.count, 0)
+
+        // Fresh command captured AFTER interruption (2100 > 2000) succeeds
+        let freshCmd = executor.execute(payload: ComputerCommandsPayload(
+            cmdId: "cmd-fresh-ctx",
+            mode: .dryRun,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "click 100 100", verb: "click", args: [.int(100), .int(100)])],
+            inputCaptureMonotonicMs: 2100.0
+        ))
+        XCTAssertTrue(freshCmd.ok)
+        XCTAssertEqual(freshCmd.code, .ok)
+    }
+
+    func testWave4ChannelQuietTrackerAndSelectiveAIModifierRelease() {
+        // 3 independent channels: pointer (150ms), keyboard (80ms), click (120ms)
+        let tracker = ChannelQuietTracker(pointerMs: 150, keyboardMs: 80, clickMs: 120)
+        tracker.recordHumanEvent(channel: .pointer, nowMs: 1000.0)
+        XCTAssertEqual(tracker.remainingQuietMs(for: .pointer, nowMs: 1050.0), 100.0, accuracy: 0.001)
+        XCTAssertFalse(tracker.isQuiet(for: .pointer, nowMs: 1050.0))
+        // Keyboard and click remain completely unblocked!
+        XCTAssertEqual(tracker.remainingQuietMs(for: .keyboard, nowMs: 1050.0), 0.0, accuracy: 0.001)
+        XCTAssertTrue(tracker.isQuiet(for: .keyboard, nowMs: 1050.0))
+        XCTAssertEqual(tracker.remainingQuietMs(for: .click, nowMs: 1050.0), 0.0, accuracy: 0.001)
+        XCTAssertTrue(tracker.isQuiet(for: .click, nowMs: 1050.0))
+        // Expires cleanly after 150ms
+        XCTAssertTrue(tracker.isQuiet(for: .pointer, nowMs: 1150.0))
+
+        tracker.recordHumanEvent(channel: .keyboard, nowMs: 2000.0)
+        XCTAssertEqual(tracker.remainingQuietMs(for: .keyboard, nowMs: 2030.0), 50.0, accuracy: 0.001)
+        XCTAssertTrue(tracker.isQuiet(for: .pointer, nowMs: 2030.0))
+        XCTAssertTrue(tracker.isQuiet(for: .click, nowMs: 2030.0))
+
+        tracker.updateQuietPeriods(pointerMs: 220, keyboardMs: 60, clickMs: 180)
+        let updated = tracker.currentPeriods()
+        XCTAssertEqual(updated.pointerMs, 220.0, accuracy: 0.001)
+        XCTAssertEqual(updated.keyboardMs, 60.0, accuracy: 0.001)
+        XCTAssertEqual(updated.clickMs, 180.0, accuracy: 0.001)
+
+        // Selective AI-only modifier release + drag rollback to pressedAt point
+        let modTracker = ModifierTracker()
+        modTracker.markModifierDown("shift")
+        modTracker.markMouseDown("left", at: CGPoint(x: 120, y: 240))
+        XCTAssertEqual(modTracker.snapshotAIHeldModifiers(), ["shift"])
+
+        var observedEvents: [(String, CGPoint?)] = []
+        let released = modTracker.releaseAIHeldOnly(
+            postEvents: false,
+            cursorPoint: CGPoint(x: 500, y: 500),
+            eventObserver: { kind, pt in
+                observedEvents.append((kind, pt))
+            }
+        )
+        XCTAssertEqual(Set(released), Set(["shift", "mouse:left"]))
+        XCTAssertTrue(modTracker.snapshotHeld().isEmpty)
+        // Must ONLY release AI-held shift (never human-held cmd/option) and roll back drag to (120, 240)
+        XCTAssertEqual(observedEvents.map(\.0), ["keyUp:shift", "dragRollback:left", "mouseUp:left"])
+        XCTAssertEqual(observedEvents[1].1, CGPoint(x: 120, y: 240))
+        XCTAssertEqual(observedEvents[2].1, CGPoint(x: 120, y: 240))
+    }
+
+    func testWave4ReverseVirtualFocusRoutingAndComposerBuffer() {
+        // Synthetic AI events must NEVER be swallowed even when composer is capturing
+        XCTAssertEqual(
+            UserInputTap.evaluateVirtualComposerKeyEvent(
+                type: .keyDown,
+                keyCode: CGKeyCode(kVK_ANSI_A),
+                flags: [],
+                isSynthetic: true,
+                composerCapturing: true,
+                secureInput: false,
+                activeTap: true
+            ),
+            .passThrough
+        )
+
+        // System-level shortcuts pass through untouched
+        for (code, flags) in [
+            (CGKeyCode(kVK_Tab), CGEventFlags.maskCommand),
+            (CGKeyCode(kVK_Space), CGEventFlags.maskCommand),
+            (CGKeyCode(kVK_ANSI_Q), CGEventFlags.maskCommand),
+            (CGKeyCode(kVK_Escape), CGEventFlags([.maskCommand, .maskAlternate])),
+            (CGKeyCode(kVK_LeftArrow), CGEventFlags.maskControl),
+        ] {
+            XCTAssertEqual(
+                UserInputTap.evaluateVirtualComposerKeyEvent(
+                    type: .keyDown,
+                    keyCode: code,
+                    flags: flags,
+                    isSynthetic: false,
+                    composerCapturing: true,
+                    secureInput: false,
+                    activeTap: true
+                ),
+                .passThrough
+            )
+        }
+
+        // Physical typing while composer is open routes virtually and swallows keyUp
+        XCTAssertEqual(
+            UserInputTap.evaluateVirtualComposerKeyEvent(
+                type: .keyDown,
+                keyCode: CGKeyCode(kVK_ANSI_H),
+                flags: [],
+                isSynthetic: false,
+                composerCapturing: true,
+                secureInput: false,
+                activeTap: true
+            ),
+            .routeToComposer
+        )
+        XCTAssertEqual(
+            UserInputTap.evaluateVirtualComposerKeyEvent(
+                type: .keyUp,
+                keyCode: CGKeyCode(kVK_ANSI_H),
+                flags: [],
+                isSynthetic: false,
+                composerCapturing: true,
+                secureInput: false,
+                activeTap: true
+            ),
+            .swallowOnly
+        )
+        XCTAssertEqual(
+            UserInputTap.evaluateVirtualComposerKeyEvent(
+                type: .keyDown,
+                keyCode: CGKeyCode(kVK_Escape),
+                flags: [],
+                isSynthetic: false,
+                composerCapturing: true,
+                secureInput: false,
+                activeTap: true
+            ),
+            .closeComposer
+        )
+        // SecureInput disables virtual routing so focus-borrow fallback takes over
+        XCTAssertEqual(
+            UserInputTap.evaluateVirtualComposerKeyEvent(
+                type: .keyDown,
+                keyCode: CGKeyCode(kVK_ANSI_H),
+                flags: [],
+                isSynthetic: false,
+                composerCapturing: true,
+                secureInput: true,
+                activeTap: true
+            ),
+            .passThrough
+        )
+
+        // VirtualComposerBuffer editing, clipboard, submit, and escape
+        var buf = VirtualComposerBuffer()
+        XCTAssertEqual(buf.handleKey(keyCode: CGKeyCode(kVK_ANSI_H), characters: "h", flags: []), .updated("h"))
+        XCTAssertEqual(buf.handleKey(keyCode: CGKeyCode(kVK_ANSI_I), characters: "i", flags: []), .updated("hi"))
+        XCTAssertEqual(buf.handleKey(keyCode: CGKeyCode(kVK_Delete), characters: nil, flags: []), .updated("h"))
+        XCTAssertEqual(buf.handleKey(keyCode: CGKeyCode(kVK_ANSI_A), characters: "a", flags: .maskCommand), .updated("h"))
+        XCTAssertTrue(buf.allSelected)
+        XCTAssertEqual(buf.handleKey(keyCode: CGKeyCode(kVK_ANSI_V), characters: "v", flags: .maskCommand, clipboardText: "open\nFinder"), .updated("open Finder"))
+        XCTAssertEqual(buf.handleKey(keyCode: CGKeyCode(kVK_ANSI_C), characters: "c", flags: .maskCommand), .copy("open Finder"))
+        XCTAssertEqual(buf.handleKey(keyCode: CGKeyCode(kVK_Return), characters: "\r", flags: []), .submit("open Finder"))
+        XCTAssertEqual(buf.text, "")
+        XCTAssertEqual(buf.handleKey(keyCode: CGKeyCode(kVK_Escape), characters: nil, flags: []), .close)
+    }
+
+    func testWave4KeyboardLayoutAndPointerKinematics() {
+        // Dynamic KeyboardLayout table + ASCII fallback + reverse UCKeyTranslate
+        KeyboardLayout.shared.warmUp()
+        XCTAssertEqual(KeyboardLayout.shared.resolveStroke("return")?.code, CGKeyCode(kVK_Return))
+        XCTAssertEqual(KeyboardLayout.shared.resolveStroke("f20")?.code, CGKeyCode(kVK_F20))
+        XCTAssertNotNil(KeyboardLayout.shared.resolveStroke("c"))
+        XCTAssertNotNil(KeyboardLayout.shared.resolveStroke("v"))
+        XCTAssertNotNil(KeyboardLayout.shared.resolveStroke("="))
+        XCTAssertNotNil(KeyboardLayout.shared.resolveStroke("+"))
+        XCTAssertNotNil(KeyboardLayout.shared.resolveStroke("_"))
+
+        if let asciiData = KeyboardLayout.copyCurrentLayoutData(asciiCapableOnly: true) {
+            let table = KeyboardLayout.buildTable(from: asciiData, fallbackASCIIData: asciiData)
+            XCTAssertNotNil(table["a"])
+            XCTAssertNotNil(table["c"])
+            XCTAssertNotNil(table["+"])
+            XCTAssertEqual(table["+"]?.flags.contains(.maskShift), true)
+            XCTAssertEqual(
+                KeyboardLayout.translateKeyCode(CGKeyCode(kVK_ANSI_A), flags: [], layoutData: asciiData),
+                "a"
+            )
+            XCTAssertEqual(
+                KeyboardLayout.translateKeyCode(CGKeyCode(kVK_ANSI_A), flags: .maskShift, layoutData: asciiData),
+                "A"
+            )
+        }
+
+        // Log-distance calibrated pointer kinematics (5200 / 2600 pt/s, ref = 600pt)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 150, mode: .balanced), 0.045, accuracy: 0.005)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .balanced), 0.1154, accuracy: 0.005)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: .balanced), 0.1829, accuracy: 0.005)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1800, mode: .balanced), 0.2308, accuracy: 0.005)
+
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 150, mode: .deliberate), 0.0743, accuracy: 0.005)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .deliberate), 0.2308, accuracy: 0.005)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: .deliberate), 0.3658, accuracy: 0.005)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1800, mode: .deliberate), 0.4500, accuracy: 0.005)
+
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .fast), 0.0)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .balanced, reduceMotion: true), 0.0)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1.5, mode: .balanced), 0.0)
+    }
+
+    func testWave4AudioChunkerVoiceProcessingSafetyAndCoordinatorWire() throws {
+        // PCMChunker produces exact 40ms (960 samples = 1920 bytes) frames
+        let chunker = PCMChunker()
+        XCTAssertEqual(chunker.chunkBytes, 1920)
+        let part1 = Data(repeating: 0x01, count: 1000)
+        let part2 = Data(repeating: 0x02, count: 3000)
+        XCTAssertTrue(chunker.append(part1).isEmpty)
+        let emitted = chunker.append(part2)
+        XCTAssertEqual(emitted.count, 2)
+        XCTAssertEqual(emitted[0].count, 1920)
+        XCTAssertEqual(emitted[1].count, 1920)
+        XCTAssertEqual(chunker.flush()?.count, 160)
+        XCTAssertNil(chunker.flush())
+
+        // RMS dBFS level normalization
+        let silence = Data(repeating: 0, count: 1920)
+        XCTAssertEqual(PCMChunker.normalizedRmsLevel(pcm16: silence), 0.0, accuracy: 0.001)
+        var loudSamples = [Int16](repeating: 30_000, count: 960)
+        let loudData = Data(bytes: &loudSamples, count: loudSamples.count * MemoryLayout<Int16>.size)
+        XCTAssertGreaterThan(PCMChunker.normalizedRmsLevel(pcm16: loudData), 0.9)
+
+        // MicAudioCapture keeps VoiceProcessingIO disabled (Bluetooth HFP safety)
+        let mic = MicAudioCapture()
+        XCTAssertEqual(mic.state, .off)
+        XCTAssertTrue(mic.isVoiceProcessingDisabled)
+
+        // Wire decoding for stream_updates without cmds, inspect request, audio.clear
+        let streamJSON = """
+        {"cmd_id":"c-1","mode":"drive","frame_seq":4,"frame_gen":2,"batch_seq":9,"input_capture_monotonic_ms":1234.5,"sleep_mode":"elapsed_credit","stream_updates":[{"op":"delta","command_id":"lt-9","command_type":"type","append":"abc"}]}
+        """
+        let decodedCmds = try JSONDecoder().decode(ComputerCommandsPayload.self, from: Data(streamJSON.utf8))
+        XCTAssertEqual(decodedCmds.cmds.count, 0)
+        XCTAssertEqual(decodedCmds.batchSeq, 9)
+        XCTAssertEqual(decodedCmds.sleepMode, "elapsed_credit")
+        XCTAssertEqual(decodedCmds.streamUpdates?.first?.op, .delta)
+        XCTAssertEqual(decodedCmds.streamUpdates?.first?.append, "abc")
+
+        let inspectJSON = """
+        {"request_id":"req-1","tier":"inspect","rect":[10,20,300,200]}
+        """
+        let decodedInspect = try JSONDecoder().decode(ComputerInspectRequestPayload.self, from: Data(inspectJSON.utf8))
+        XCTAssertEqual(decodedInspect.requestId, "req-1")
+        XCTAssertEqual(decodedInspect.tier, .inspect)
+        XCTAssertEqual(decodedInspect.rect, [10, 20, 300, 200])
+
+        let audioClearJSON = """
+        {"reason":"user_barge_in","cleared_before_seq":12}
+        """
+        let decodedClear = try JSONDecoder().decode(AudioClearPayload.self, from: Data(audioClearJSON.utf8))
+        XCTAssertEqual(decodedClear.reason, .userBargeIn)
+        XCTAssertEqual(decodedClear.clearedBeforeSeq, 12)
+
+        // Coordinator applies session.created / settings.response quiet periods + pointer speed + audio.clear
+        let coord = SkydiveCoordinator(
+            socketPath: "/tmp/unused-skydive-test.sock",
+            authToken: "tok",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "session.created",
+            id: "s-1",
+            seq: 1,
+            ts: 100.0,
+            data: [
+                "session_id": .string("sess-1"),
+                "mode": .string("dry-run"),
+                "capabilities": .array([]),
+                "protected_bundle_ids": .array([]),
+                "quiet_periods": .object([
+                    "pointer_ms": .double(240),
+                    "keyboard_ms": .double(95),
+                    "click_ms": .double(160),
+                ]),
+                "pointer_speed_mode": .string("deliberate"),
+            ]
+        ))
+        let qp1 = coord.currentQuietPeriodsForTesting()
+        XCTAssertEqual(qp1.pointerMs, 240, accuracy: 0.001)
+        XCTAssertEqual(qp1.keyboardMs, 95, accuracy: 0.001)
+        XCTAssertEqual(qp1.clickMs, 160, accuracy: 0.001)
+        XCTAssertEqual(coord.currentPointerSpeedModeForTesting(), .deliberate)
+
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "settings.response",
+            id: "set-1",
+            seq: 2,
+            ts: 101.0,
+            data: [
+                "request_id": .string("r-1"),
+                "sections": .array([
+                    .object([
+                        "title": .string("Capture & Pacing"),
+                        "controls": .array([
+                            .object(["id": .string("pointerQuietPeriodMs"), "value": .string("180")]),
+                            .object(["id": .string("pointerSpeedMode"), "value": .string("fast")]),
+                        ]),
+                    ]),
+                ]),
+            ]
+        ))
+        XCTAssertEqual(coord.currentQuietPeriodsForTesting().pointerMs, 180, accuracy: 0.001)
+        XCTAssertEqual(coord.currentPointerSpeedModeForTesting(), .fast)
+
+        let genBefore = coord.currentSpeechClearGenerationForTesting()
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "audio.clear",
+            id: "ac-1",
+            seq: 3,
+            ts: 102.0,
+            data: ["reason": .string("user_barge_in")]
+        ))
+        XCTAssertEqual(coord.currentSpeechClearGenerationForTesting(), genBefore + 1)
     }
 
     private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {

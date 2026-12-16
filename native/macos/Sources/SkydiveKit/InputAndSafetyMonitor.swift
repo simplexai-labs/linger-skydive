@@ -36,6 +36,100 @@ public final class EscKillswitchDetector: @unchecked Sendable {
     }
 }
 
+public enum InputChannel: String, Codable, Sendable, CaseIterable {
+    case pointer
+    case keyboard
+    case click
+
+    public var nackScope: InputNackScope {
+        switch self {
+        case .pointer: return .pointer
+        case .keyboard: return .keyboard
+        case .click: return .click
+        }
+    }
+}
+
+/// Tracks independent per-channel human activity timestamps and quiet periods
+/// so pointer, keyboard, and click channels do not unnecessarily block each other.
+public final class ChannelQuietTracker: @unchecked Sendable {
+    public static let defaultPointerMs: Double = 150.0
+    public static let defaultKeyboardMs: Double = 80.0
+    public static let defaultClickMs: Double = 120.0
+
+    private let lock = NSLock()
+    private var quietPeriodMs: [InputChannel: Double]
+    private var lastHumanEventMs: [InputChannel: Double] = [:]
+
+    public init(
+        pointerMs: Double = ChannelQuietTracker.defaultPointerMs,
+        keyboardMs: Double = ChannelQuietTracker.defaultKeyboardMs,
+        clickMs: Double = ChannelQuietTracker.defaultClickMs
+    ) {
+        self.quietPeriodMs = [
+            .pointer: max(0.0, min(1_000.0, pointerMs)),
+            .keyboard: max(0.0, min(1_000.0, keyboardMs)),
+            .click: max(0.0, min(1_000.0, clickMs)),
+        ]
+    }
+
+    public func updateQuietPeriods(pointerMs: Double? = nil, keyboardMs: Double? = nil, clickMs: Double? = nil) {
+        lock.lock()
+        if let p = pointerMs { quietPeriodMs[.pointer] = max(0.0, min(1_000.0, p)) }
+        if let k = keyboardMs { quietPeriodMs[.keyboard] = max(0.0, min(1_000.0, k)) }
+        if let c = clickMs { quietPeriodMs[.click] = max(0.0, min(1_000.0, c)) }
+        lock.unlock()
+    }
+
+    public func currentPeriods() -> (pointerMs: Double, keyboardMs: Double, clickMs: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (
+            quietPeriodMs[.pointer] ?? Self.defaultPointerMs,
+            quietPeriodMs[.keyboard] ?? Self.defaultKeyboardMs,
+            quietPeriodMs[.click] ?? Self.defaultClickMs
+        )
+    }
+
+    public func recordHumanEvent(
+        channel: InputChannel,
+        nowMs: Double = SkydiveProtocolConstants.monotonicNowMs()
+    ) {
+        lock.lock()
+        lastHumanEventMs[channel] = nowMs
+        lock.unlock()
+    }
+
+    public func remainingQuietMs(
+        for channel: InputChannel,
+        nowMs: Double = SkydiveProtocolConstants.monotonicNowMs()
+    ) -> Double {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let last = lastHumanEventMs[channel] else { return 0.0 }
+        let period = quietPeriodMs[channel] ?? 0.0
+        guard period > 0 else { return 0.0 }
+        let elapsed = nowMs - last
+        if elapsed < 0 {
+            return period
+        }
+        return max(0.0, period - elapsed)
+    }
+
+    public func isQuiet(
+        for channel: InputChannel,
+        nowMs: Double = SkydiveProtocolConstants.monotonicNowMs()
+    ) -> Bool {
+        remainingQuietMs(for: channel, nowMs: nowMs) <= 0.0
+    }
+
+    public func reset() {
+        lock.lock()
+        lastHumanEventMs.removeAll()
+        lock.unlock()
+    }
+}
+
 public enum HeldInputKind: Hashable, Sendable {
     case modifier(String)
     case mouseButton(String)
@@ -48,11 +142,13 @@ public enum HeldInputKind: Hashable, Sendable {
     }
 }
 
+/// Tracks exclusively modifiers and mouse buttons pressed by the AI so
+/// emergency release never disturbs keys physically held by the human user.
 public final class ModifierTracker: @unchecked Sendable {
     private let lock = NSLock()
-    private var heldModifiers: Set<String> = []
-    private var heldMouseButtons: Set<String> = []
-    private var pressedAtPoint: CGPoint?
+    private var aiHeldModifiers: Set<String> = []
+    private var aiHeldMouseButtons: Set<String> = []
+    private var aiMousePressedAt: CGPoint?
 
     public init() {}
 
@@ -87,23 +183,23 @@ public final class ModifierTracker: @unchecked Sendable {
     public func markModifierDown(_ raw: String) {
         guard let canonical = Self.normalizeModifier(raw) else { return }
         lock.lock()
-        heldModifiers.insert(canonical)
+        aiHeldModifiers.insert(canonical)
         lock.unlock()
     }
 
     public func markModifierUp(_ raw: String) {
         guard let canonical = Self.normalizeModifier(raw) else { return }
         lock.lock()
-        heldModifiers.remove(canonical)
+        aiHeldModifiers.remove(canonical)
         lock.unlock()
     }
 
     public func markMouseDown(_ button: String, at point: CGPoint? = nil) {
         let normalized = button.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         lock.lock()
-        heldMouseButtons.insert(normalized)
+        aiHeldMouseButtons.insert(normalized)
         if let point {
-            pressedAtPoint = point
+            aiMousePressedAt = point
         }
         lock.unlock()
     }
@@ -111,9 +207,9 @@ public final class ModifierTracker: @unchecked Sendable {
     public func markMouseUp(_ button: String) {
         let normalized = button.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         lock.lock()
-        heldMouseButtons.remove(normalized)
-        if heldMouseButtons.isEmpty {
-            pressedAtPoint = nil
+        aiHeldMouseButtons.remove(normalized)
+        if aiHeldMouseButtons.isEmpty {
+            aiMousePressedAt = nil
         }
         lock.unlock()
     }
@@ -121,22 +217,35 @@ public final class ModifierTracker: @unchecked Sendable {
     public func snapshotHeld() -> [String] {
         lock.lock()
         defer { lock.unlock() }
-        return (heldModifiers + heldMouseButtons.map { "mouse:\($0)" }).sorted()
+        return (aiHeldModifiers + aiHeldMouseButtons.map { "mouse:\($0)" }).sorted()
+    }
+
+    public func snapshotAIHeldModifiers() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return Array(aiHeldModifiers).sorted()
+    }
+
+    public func currentMousePressedAt() -> CGPoint? {
+        lock.lock()
+        defer { lock.unlock() }
+        return aiMousePressedAt
     }
 
     @discardableResult
-    public func releaseAllHeld(
+    public func releaseAIHeldOnly(
         postEvents: Bool = true,
         cursorPoint: CGPoint = .zero,
-        targetPID: pid_t? = nil
+        targetPID: pid_t? = nil,
+        eventObserver: ((_ kind: String, _ point: CGPoint?) -> Void)? = nil
     ) -> [String] {
         lock.lock()
-        let mods = Array(heldModifiers).sorted()
-        let buttons = Array(heldMouseButtons).sorted()
-        let releasePoint = pressedAtPoint ?? cursorPoint
-        heldModifiers.removeAll()
-        heldMouseButtons.removeAll()
-        pressedAtPoint = nil
+        let mods = Array(aiHeldModifiers).sorted()
+        let buttons = Array(aiHeldMouseButtons).sorted()
+        let releasePoint = aiMousePressedAt ?? cursorPoint
+        aiHeldModifiers.removeAll()
+        aiHeldMouseButtons.removeAll()
+        aiMousePressedAt = nil
         lock.unlock()
 
         var released: [String] = []
@@ -153,6 +262,7 @@ public final class ModifierTracker: @unchecked Sendable {
                         ev.post(tap: .cghidEventTap)
                     }
                 }
+                eventObserver?("keyUp:\(mod)", nil)
                 released.append(mod)
             }
             for btn in buttons {
@@ -169,12 +279,13 @@ public final class ModifierTracker: @unchecked Sendable {
                     type = .leftMouseUp
                     cgButton = .left
                 }
-                // Safe drag-abort: move pointer back to where the button went down before releasing.
+                // Safe drag-abort: move pointer back to where the AI button went down before releasing.
                 if targetPID == nil,
                    let moveBack = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: releasePoint, mouseButton: .left) {
                     moveBack.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
                     moveBack.post(tap: .cghidEventTap)
                 }
+                eventObserver?("dragRollback:\(btn)", releasePoint)
                 if let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: releasePoint, mouseButton: cgButton) {
                     ev.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
                     if let pid = targetPID {
@@ -183,14 +294,31 @@ public final class ModifierTracker: @unchecked Sendable {
                         ev.post(tap: .cghidEventTap)
                     }
                 }
+                eventObserver?("mouseUp:\(btn)", releasePoint)
                 released.append("mouse:\(btn)")
             }
         } else {
-            released.append(contentsOf: mods)
-            released.append(contentsOf: buttons.map { "mouse:\($0)" })
+            for mod in mods {
+                eventObserver?("keyUp:\(mod)", nil)
+                released.append(mod)
+            }
+            for btn in buttons {
+                eventObserver?("dragRollback:\(btn)", releasePoint)
+                eventObserver?("mouseUp:\(btn)", releasePoint)
+                released.append("mouse:\(btn)")
+            }
         }
 
         return released
+    }
+
+    @discardableResult
+    public func releaseAllHeld(
+        postEvents: Bool = true,
+        cursorPoint: CGPoint = .zero,
+        targetPID: pid_t? = nil
+    ) -> [String] {
+        releaseAIHeldOnly(postEvents: postEvents, cursorPoint: cursorPoint, targetPID: targetPID)
     }
 }
 
@@ -200,7 +328,7 @@ public enum ModePolicy {
     ]
 
     public static let actingVerbs: Set<String> = [
-        "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "open", "focus", "inspect",
+        "move", "click", "double", "drag", "scroll", "type", "press", "hold", "release", "wait", "sleep", "open", "focus", "inspect",
     ]
 
     private static let backgroundBlockedCombos: Set<String> = [
@@ -253,29 +381,69 @@ public enum ModePolicy {
     }
 }
 
+public enum VirtualKeyRoutingDecision: Equatable, Sendable {
+    case passThrough
+    case swallowOnly
+    case routeToComposer
+    case closeComposer
+}
+
 public final class UserInputTap: @unchecked Sendable {
     private let killswitch: EscKillswitchDetector
+    public let quietTracker: ChannelQuietTracker
+    private let secureInputChecker: @Sendable () -> Bool
     private let lock = NSLock()
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var activeTapEnabled = false
     private var activeMode: SkydiveMode = .dryRun
     private var isDrivingTurn = false
     private var isTTSSpeaking = false
+    private var composerCapturingText = false
     private var lastSyntheticCursor: CGPoint?
+    private var lastHumanPointerPoint: CGPoint?
     private var ignoreSyntheticMoveUntil: TimeInterval = 0
     private var recentMoves: [(time: TimeInterval, point: CGPoint)] = []
     private let pointerMoveTolerancePx: CGFloat = 12.0
     private let pointerMoveImmediatePx: CGFloat = 28.0
+    private let pointerQuietThresholdPx: CGFloat = 10.0
     private let pointerMoveWindowSeconds: TimeInterval = 0.25
     private let pointerMoveMinEvents: Int = 2
 
     public var onEscapeKillswitch: (@Sendable () -> Void)?
     public var onSingleEscape: (@Sendable () -> Void)?
     public var onUserTakeover: (@Sendable () -> Void)?
+    public var onScopedUserTakeover: (@Sendable (_ scope: InputNackScope, _ monoMs: Double, _ ntpMs: Double) -> Void)?
+    public var onComposerVirtualKey: (@Sendable (_ keyCode: CGKeyCode, _ characters: String?, _ flags: CGEventFlags) -> Void)?
+    public var onComposerEscape: (@Sendable () -> Void)?
 
-    public init(killswitch: EscKillswitchDetector = EscKillswitchDetector()) {
+    public init(
+        killswitch: EscKillswitchDetector = EscKillswitchDetector(),
+        quietTracker: ChannelQuietTracker = ChannelQuietTracker(),
+        secureInputChecker: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() }
+    ) {
         self.killswitch = killswitch
+        self.quietTracker = quietTracker
+        self.secureInputChecker = secureInputChecker
+    }
+
+    public var isActiveTap: Bool {
+        lock.withLock { activeTapEnabled }
+    }
+
+    public var isComposerCapturingText: Bool {
+        lock.withLock { composerCapturingText }
+    }
+
+    public func setComposerCapturingText(_ capturing: Bool) {
+        lock.withLock {
+            composerCapturingText = capturing
+        }
+    }
+
+    public func canUseReverseVirtualFocus() -> Bool {
+        lock.withLock({ activeTapEnabled }) && !secureInputChecker()
     }
 
     public func setMode(_ mode: SkydiveMode) {
@@ -312,6 +480,58 @@ public final class UserInputTap: @unchecked Sendable {
         ignoreSyntheticMoveUntil = Date().timeIntervalSinceReferenceDate + 0.18
         recentMoves.removeAll()
         lock.unlock()
+    }
+
+    public static func isSystemLevelShortcut(keyCode: CGKeyCode, flags: CGEventFlags) -> Bool {
+        let hasCmd = flags.contains(.maskCommand)
+        let hasOpt = flags.contains(.maskAlternate)
+        let hasCtrl = flags.contains(.maskControl)
+        if hasCmd {
+            if keyCode == CGKeyCode(kVK_Tab) ||
+                keyCode == CGKeyCode(kVK_Space) ||
+                keyCode == CGKeyCode(kVK_ANSI_Q) {
+                return true
+            }
+            if hasOpt && keyCode == CGKeyCode(kVK_Escape) {
+                return true
+            }
+        }
+        if hasCtrl && (
+            keyCode == CGKeyCode(kVK_LeftArrow) ||
+            keyCode == CGKeyCode(kVK_RightArrow) ||
+            keyCode == CGKeyCode(kVK_UpArrow) ||
+            keyCode == CGKeyCode(kVK_DownArrow) ||
+            keyCode == CGKeyCode(kVK_Space)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /// Pure decision helper for Reverse Virtual Focus Routing: determines whether
+    /// a keyboard event should be swallowed and routed to the non-activating overlay composer.
+    public static func evaluateVirtualComposerKeyEvent(
+        type: CGEventType,
+        keyCode: CGKeyCode,
+        flags: CGEventFlags,
+        isSynthetic: Bool,
+        composerCapturing: Bool,
+        secureInput: Bool,
+        activeTap: Bool = true
+    ) -> VirtualKeyRoutingDecision {
+        guard !isSynthetic, composerCapturing, !secureInput, activeTap else {
+            return .passThrough
+        }
+        guard type == .keyDown || type == .keyUp else {
+            return .passThrough
+        }
+        if isSystemLevelShortcut(keyCode: keyCode, flags: flags) {
+            return .passThrough
+        }
+        if keyCode == CGKeyCode(kVK_Escape) {
+            return type == .keyDown ? .closeComposer : .swallowOnly
+        }
+        return type == .keyDown ? .routeToComposer : .swallowOnly
     }
 
     public func evaluatePointerMove(
@@ -359,24 +579,41 @@ public final class UserInputTap: @unchecked Sendable {
             (1 << CGEventType.leftMouseDragged.rawValue) |
             (1 << CGEventType.rightMouseDragged.rawValue) |
             (1 << CGEventType.keyDown.rawValue) |
+            (1 << CGEventType.keyUp.rawValue) |
             (1 << CGEventType.flagsChanged.rawValue) |
             (1 << CGEventType.scrollWheel.rawValue)
         )
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        guard let tap = CGEvent.tapCreate(
+        let callback: CGEventTapCallBack = { _, type, event, userInfo in
+            guard let userInfo else { return Unmanaged.passUnretained(event) }
+            let monitor = Unmanaged<UserInputTap>.fromOpaque(userInfo).takeUnretainedValue()
+            return monitor.handleTapEvent(type: type, event: event)
+        }
+
+        // Prefer active `.defaultTap` so Reverse Virtual Focus Routing can swallow
+        // physical keystrokes while composer is open; gracefully fall back to `.listenOnly`.
+        var usedActiveTap = true
+        var createdTap = CGEvent.tapCreate(
             tap: .cgSessionEventTap,
             place: .headInsertEventTap,
-            options: .listenOnly,
+            options: .defaultTap,
             eventsOfInterest: mask,
-            callback: { _, type, event, userInfo in
-                guard let userInfo else { return Unmanaged.passUnretained(event) }
-                let monitor = Unmanaged<UserInputTap>.fromOpaque(userInfo).takeUnretainedValue()
-                monitor.handleTapEvent(type: type, event: event)
-                return Unmanaged.passUnretained(event)
-            },
+            callback: callback,
             userInfo: selfPtr
-        ) else {
+        )
+        if createdTap == nil {
+            usedActiveTap = false
+            createdTap = CGEvent.tapCreate(
+                tap: .cgSessionEventTap,
+                place: .headInsertEventTap,
+                options: .listenOnly,
+                eventsOfInterest: mask,
+                callback: callback,
+                userInfo: selfPtr
+            )
+        }
+        guard let tap = createdTap else {
             return false
         }
 
@@ -387,6 +624,7 @@ public final class UserInputTap: @unchecked Sendable {
         lock.lock()
         eventTap = tap
         runLoopSource = source
+        activeTapEnabled = usedActiveTap
         lock.unlock()
         return true
     }
@@ -397,6 +635,8 @@ public final class UserInputTap: @unchecked Sendable {
         let source = runLoopSource
         eventTap = nil
         runLoopSource = nil
+        activeTapEnabled = false
+        composerCapturingText = false
         lock.unlock()
 
         if let tap {
@@ -407,53 +647,122 @@ public final class UserInputTap: @unchecked Sendable {
         }
     }
 
-    private func handleTapEvent(type: CGEventType, event: CGEvent) {
+    private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             let tap = lock.withLock { eventTap }
             if let tap {
                 CGEvent.tapEnable(tap: tap, enable: true)
             }
-            return
+            return Unmanaged.passUnretained(event)
         }
 
-        if event.getIntegerValueField(.eventSourceUserData) == SkydiveProtocolConstants.syntheticEventMagic {
-            return
+        let isSynthetic = event.getIntegerValueField(.eventSourceUserData) == SkydiveProtocolConstants.syntheticEventMagic
+        if isSynthetic {
+            return Unmanaged.passUnretained(event)
         }
 
-        if type == .keyDown {
-            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
-            if keyCode == Int64(kVK_Escape) {
-                let speaking = lock.withLock { isTTSSpeaking }
-                let action = killswitch.recordEscape(at: Date().timeIntervalSinceReferenceDate, ttsSpeaking: speaking)
-                switch action {
-                case .doubleEscapeKillswitch:
-                    onEscapeKillswitch?()
-                    return
-                case .singleEscapeInterrupt:
-                    onSingleEscape?()
-                    return
-                case .none:
-                    break
+        let (capturing, activeTap) = lock.withLock { (composerCapturingText, activeTapEnabled) }
+        let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+
+        if type == .keyDown && keyCode == CGKeyCode(kVK_Escape) && !Self.isSystemLevelShortcut(keyCode: keyCode, flags: event.flags) {
+            let speaking = lock.withLock { isTTSSpeaking }
+            let action = killswitch.recordEscape(at: Date().timeIntervalSinceReferenceDate, ttsSpeaking: speaking)
+            switch action {
+            case .doubleEscapeKillswitch:
+                onEscapeKillswitch?()
+                return (capturing && activeTap) ? nil : Unmanaged.passUnretained(event)
+            case .singleEscapeInterrupt:
+                if capturing && activeTap && !secureInputChecker() {
+                    onComposerEscape?()
+                    return nil
+                }
+                onSingleEscape?()
+                return Unmanaged.passUnretained(event)
+            case .none:
+                if capturing && activeTap && !secureInputChecker() {
+                    onComposerEscape?()
+                    return nil
                 }
             }
+        }
+
+        let routing = Self.evaluateVirtualComposerKeyEvent(
+            type: type,
+            keyCode: keyCode,
+            flags: event.flags,
+            isSynthetic: false,
+            composerCapturing: capturing,
+            secureInput: secureInputChecker(),
+            activeTap: activeTap
+        )
+        switch routing {
+        case .routeToComposer:
+            let chars = KeyboardLayout.shared.translate(keyCode: keyCode, flags: event.flags)
+            onComposerVirtualKey?(keyCode, chars, event.flags)
+            return nil
+        case .closeComposer:
+            onComposerEscape?()
+            return nil
+        case .swallowOnly:
+            return nil
+        case .passThrough:
+            break
+        }
+
+        let monoMs = SkydiveProtocolConstants.monotonicNowMs()
+        let ntpMs = SkydiveProtocolConstants.ntpNowMs()
+
+        // Record non-composer human input into 3-channel quiet tracker.
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            quietTracker.recordHumanEvent(channel: .click, nowMs: monoMs)
+        case .keyDown:
+            quietTracker.recordHumanEvent(channel: .keyboard, nowMs: monoMs)
+        case .scrollWheel:
+            quietTracker.recordHumanEvent(channel: .pointer, nowMs: monoMs)
+        case .leftMouseDragged, .rightMouseDragged:
+            quietTracker.recordHumanEvent(channel: .pointer, nowMs: monoMs)
+            lock.withLock { lastHumanPointerPoint = event.location }
+        case .mouseMoved:
+            let movedEnough = lock.withLock { () -> Bool in
+                let pt = event.location
+                defer { lastHumanPointerPoint = pt }
+                guard let prev = lastHumanPointerPoint else { return true }
+                return hypot(pt.x - prev.x, pt.y - prev.y) > pointerQuietThresholdPx
+            }
+            if movedEnough {
+                quietTracker.recordHumanEvent(channel: .pointer, nowMs: monoMs)
+            }
+        default:
+            break
         }
 
         let (mode, driving) = lock.withLock {
             (activeMode, isDrivingTurn)
         }
-        guard mode == .drive && driving else { return }
+        guard mode == .drive && driving else { return Unmanaged.passUnretained(event) }
 
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
             let isDrag = (type == .leftMouseDragged || type == .rightMouseDragged)
             if evaluatePointerMove(at: event.location, isDrag: isDrag) {
+                onScopedUserTakeover?(.pointer, monoMs, ntpMs)
                 onUserTakeover?()
             }
-        case .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel:
+        case .scrollWheel:
+            onScopedUserTakeover?(.pointer, monoMs, ntpMs)
+            onUserTakeover?()
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            onScopedUserTakeover?(.click, monoMs, ntpMs)
+            onUserTakeover?()
+        case .keyDown:
+            onScopedUserTakeover?(.keyboard, monoMs, ntpMs)
             onUserTakeover?()
         default:
             break
         }
+
+        return Unmanaged.passUnretained(event)
     }
 }
 
@@ -463,6 +772,15 @@ public protocol OverlayCommandVisuals: AnyObject {
     func drawInk(payload: InkDrawPayload)
     func clearInk()
     func speakText(_ text: String)
+    func applyStreamingDelta(commandId: String, commandType: String, append: String?, points: [[Double]]?)
+    func cancelStreamingAnnotation(commandId: String)
+    func finalizeStreamingAnnotation(commandId: String)
+}
+
+public extension OverlayCommandVisuals {
+    func applyStreamingDelta(commandId: String, commandType: String, append: String?, points: [[Double]]?) {}
+    func cancelStreamingAnnotation(commandId: String) {}
+    func finalizeStreamingAnnotation(commandId: String) {}
 }
 
 public struct CommandExecutionOutcome: Sendable {
@@ -471,19 +789,47 @@ public struct CommandExecutionOutcome: Sendable {
     public let nackReason: String?
     public let observed: [String: String]
     public let cropJpegBase64: String?
+    public let status: CommandResultStatus
+    public let code: CommandResultCode
+    public let heldModifiers: [String]
+    public let completedMonotonicMs: Double
 
     public init(
         ok: Bool,
         error: String? = nil,
         nackReason: String? = nil,
         observed: [String: String] = [:],
-        cropJpegBase64: String? = nil
+        cropJpegBase64: String? = nil,
+        status: CommandResultStatus? = nil,
+        code: CommandResultCode? = nil,
+        heldModifiers: [String] = [],
+        completedMonotonicMs: Double = SkydiveProtocolConstants.monotonicNowMs()
     ) {
         self.ok = ok
         self.error = error
         self.nackReason = nackReason
         self.observed = observed
         self.cropJpegBase64 = cropJpegBase64
+        self.status = status ?? (ok ? .succeeded : .error)
+        self.code = code ?? Self.inferCode(ok: ok, error: error, nackReason: nackReason)
+        self.heldModifiers = heldModifiers
+        self.completedMonotonicMs = completedMonotonicMs
+    }
+
+    private static func inferCode(ok: Bool, error: String?, nackReason: String?) -> CommandResultCode {
+        if ok { return .ok }
+        let key = error ?? nackReason ?? ""
+        switch key {
+        case "stale_context": return .staleContext
+        case "stale_display_frame": return .staleDisplayFrame
+        case "overlapping_live_typing": return .overlappingLiveTyping
+        case "review_cancelled": return .reviewCancelled
+        case "cancelled": return .cancelled
+        case "tcc_denied": return .tccDenied
+        case "protected_app": return .protectedApp
+        case "secure_input": return .secureInput
+        default: return .executionFailed
+        }
     }
 }
 
@@ -510,8 +856,15 @@ public final class CommandExecutor: @unchecked Sendable {
     private var currentCursor: CGPoint = CGPoint(x: 400, y: 400)
     private let stateLock = NSLock()
     private var cancelGeneration: UInt64 = 0
+    private var interruptionRev: UInt64 = 0
+    private var lastInterruptMonotonicMs: Double = 0
+    private var lastInterruptNtpMs: Double = 0
+    private var activeTypingID: String?
+    private var activeTypingRev: UInt64 = 0
+    private var pointerSpeedMode: PointerSpeedMode = .balanced
     private var lastTargetPID: pid_t?
     private var lastTargetBundleID: String?
+    private var liveTypingSink: (@Sendable (_ chunk: String, _ targetPID: pid_t?) -> Void)?
 
     public init(
         privacyPolicy: PrivacyPolicy,
@@ -522,7 +875,8 @@ public final class CommandExecutor: @unchecked Sendable {
         visuals: OverlayCommandVisuals? = nil,
         frontmostBundleIDProvider: (@Sendable () -> String?)? = nil,
         secureInputChecker: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() },
-        cropProvider: (@Sendable (CGRect) -> Data?)? = nil
+        cropProvider: (@Sendable (CGRect) -> Data?)? = nil,
+        liveTypingSink: (@Sendable (_ chunk: String, _ targetPID: pid_t?) -> Void)? = nil
     ) {
         self.privacyPolicy = privacyPolicy
         self.frameFence = frameFence
@@ -533,6 +887,7 @@ public final class CommandExecutor: @unchecked Sendable {
         self.frontmostBundleIDProvider = frontmostBundleIDProvider ?? { Self.defaultFrontmostBundleID() }
         self.secureInputChecker = secureInputChecker
         self.cropProvider = cropProvider
+        self.liveTypingSink = liveTypingSink
     }
 
     public func setVisuals(_ visuals: OverlayCommandVisuals?) {
@@ -541,6 +896,14 @@ public final class CommandExecutor: @unchecked Sendable {
 
     public func setCropProvider(_ provider: (@Sendable (CGRect) -> Data?)?) {
         stateLock.withLock { cropProvider = provider }
+    }
+
+    public func setPointerSpeedMode(_ mode: PointerSpeedMode) {
+        stateLock.withLock { pointerSpeedMode = mode }
+    }
+
+    public func currentPointerSpeedMode() -> PointerSpeedMode {
+        stateLock.withLock { pointerSpeedMode }
     }
 
     public func setBoundTarget(bundleID: String?, pid: pid_t? = nil) {
@@ -562,9 +925,55 @@ public final class CommandExecutor: @unchecked Sendable {
         stateLock.withLock { cancelGeneration }
     }
 
+    public func currentInterruptionRevision() -> UInt64 {
+        stateLock.withLock { interruptionRev }
+    }
+
+    public func currentActiveTypingID() -> String? {
+        stateLock.withLock { activeTypingID }
+    }
+
+    /// Records a physical user interruption or display fence boundary so any
+    /// in-flight commands captured before this timestamp are rejected as `stale_context`.
+    @discardableResult
+    public func recordInterruption(
+        monotonicMs: Double = SkydiveProtocolConstants.monotonicNowMs(),
+        ntpMs: Double = SkydiveProtocolConstants.ntpNowMs()
+    ) -> UInt64 {
+        stateLock.withLock {
+            interruptionRev &+= 1
+            if monotonicMs > lastInterruptMonotonicMs {
+                lastInterruptMonotonicMs = monotonicMs
+            }
+            if ntpMs > lastInterruptNtpMs {
+                lastInterruptNtpMs = ntpMs
+            }
+            activeTypingID = nil
+            cancelGeneration &+= 1
+            return interruptionRev
+        }
+    }
+
+    public func isStaleContext(
+        captureMonotonicMs: Double?,
+        captureNtpMs: Double?
+    ) -> Bool {
+        let (lastMono, lastNtp) = stateLock.withLock {
+            (lastInterruptMonotonicMs, lastInterruptNtpMs)
+        }
+        if let mono = captureMonotonicMs, lastMono > 0 {
+            return mono < lastMono
+        }
+        if let ntp = captureNtpMs, lastNtp > 0 {
+            return ntp < lastNtp
+        }
+        return false
+    }
+
     @discardableResult
     public func cancelCurrentExecution() -> UInt64 {
         stateLock.withLock {
+            activeTypingID = nil
             cancelGeneration &+= 1
             return cancelGeneration
         }
@@ -574,16 +983,66 @@ public final class CommandExecutor: @unchecked Sendable {
         stateLock.withLock { cancelGeneration != expectedGeneration }
     }
 
+    public static func computeRemainingSleepMs(
+        requestedMs: Int,
+        sleepMode: String?,
+        captureMonotonicMs: Double?,
+        nowMonotonicMs: Double = SkydiveProtocolConstants.monotonicNowMs(),
+        captureNtpMs: Double? = nil,
+        nowNtpMs: Double = SkydiveProtocolConstants.ntpNowMs()
+    ) -> Double {
+        let clampedRequested = Double(max(0, min(10_000, requestedMs)))
+        guard sleepMode?.lowercased() == "elapsed_credit" else {
+            return clampedRequested
+        }
+        if let captureMono = captureMonotonicMs {
+            let elapsed = max(0.0, nowMonotonicMs - captureMono)
+            return max(0.0, clampedRequested - elapsed)
+        }
+        if let captureNtp = captureNtpMs {
+            let elapsed = max(0.0, nowNtpMs - captureNtp)
+            return max(0.0, clampedRequested - elapsed)
+        }
+        return clampedRequested
+    }
+
+    private func waitForChannelQuiet(_ channel: InputChannel, generation: UInt64) -> Bool {
+        while true {
+            if isCancelled(generation) {
+                return false
+            }
+            let remainingMs = inputTap.quietTracker.remainingQuietMs(for: channel)
+            if remainingMs <= 0.5 {
+                return true
+            }
+            let sliceSec = min(remainingMs / 1000.0, 0.025)
+            Thread.sleep(forTimeInterval: sliceSec)
+        }
+    }
+
     public func execute(
         payload: ComputerCommandsPayload,
         turnGeneration: UInt64? = nil
     ) -> CommandExecutionOutcome {
         let activeGen = turnGeneration ?? currentCancellationGeneration()
         if isCancelled(activeGen) {
-            return CommandExecutionOutcome(ok: false, error: "cancelled")
+            return CommandExecutionOutcome(
+                ok: false,
+                error: "cancelled",
+                status: .skipped,
+                code: .cancelled,
+                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+            )
         }
         if !frameFence.validate(commandFrameGen: payload.frameGen) {
-            return CommandExecutionOutcome(ok: false, error: "stale_display_frame", nackReason: "stale_display_frame")
+            return CommandExecutionOutcome(
+                ok: false,
+                error: "stale_display_frame",
+                nackReason: "stale_display_frame",
+                status: .skipped,
+                code: .staleDisplayFrame,
+                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+            )
         }
 
         if let tb = payload.targetBundleId, !tb.isEmpty {
@@ -592,18 +1051,81 @@ public final class CommandExecutor: @unchecked Sendable {
 
         let frontBundle = frontmostBundleIDProvider()
         let fenceSnapshot = frameFence.currentSnapshot()
-        var lastOutcome = CommandExecutionOutcome(ok: true)
+        var lastOutcome = CommandExecutionOutcome(
+            ok: true,
+            heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+        )
+
+        // Process streaming command updates (`begin / delta / ready / cancelled`) first.
+        if let updates = payload.streamUpdates, !updates.isEmpty {
+            for update in updates {
+                let effMono = update.inputCaptureMonotonicMs ?? payload.inputCaptureMonotonicMs
+                let effNtp = update.inputCaptureNtpMs ?? payload.inputCaptureNtpMs
+                if update.op != .cancelled && isStaleContext(captureMonotonicMs: effMono, captureNtpMs: effNtp) {
+                    stateLock.withLock {
+                        if activeTypingID == update.commandId {
+                            activeTypingID = nil
+                        }
+                    }
+                    visuals?.cancelStreamingAnnotation(commandId: update.commandId)
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: "stale_context",
+                        observed: ["via": "stale_context"],
+                        status: .skipped,
+                        code: .staleContext,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                    )
+                }
+                let streamOutcome = executeStreamUpdate(
+                    update,
+                    payload: payload,
+                    frontBundle: frontBundle,
+                    snapshot: fenceSnapshot,
+                    generation: activeGen
+                )
+                if !streamOutcome.ok {
+                    return streamOutcome
+                }
+                lastOutcome = streamOutcome
+            }
+        }
 
         for cmd in payload.cmds {
             if isCancelled(activeGen) {
-                return CommandExecutionOutcome(ok: false, error: "cancelled")
+                return CommandExecutionOutcome(
+                    ok: false,
+                    error: "cancelled",
+                    status: .skipped,
+                    code: .cancelled,
+                    heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                )
             }
             if let policyError = ModePolicy.validate(mode: payload.mode, command: cmd) {
-                return CommandExecutionOutcome(ok: false, error: policyError)
+                return CommandExecutionOutcome(
+                    ok: false,
+                    error: policyError,
+                    status: .error,
+                    code: .executionFailed,
+                    heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                )
             }
 
             let verb = cmd.verb.lowercased()
             if ModePolicy.actingVerbs.contains(verb) {
+                if isStaleContext(
+                    captureMonotonicMs: payload.inputCaptureMonotonicMs,
+                    captureNtpMs: payload.inputCaptureNtpMs
+                ) {
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: "stale_context",
+                        observed: ["via": "stale_context"],
+                        status: .skipped,
+                        code: .staleContext,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                    )
+                }
                 let effectiveBundle = payload.mode == .background
                     ? (payload.targetBundleId ?? frontBundle)
                     : frontBundle
@@ -611,7 +1133,14 @@ public final class CommandExecutor: @unchecked Sendable {
                     frontmostBundleID: effectiveBundle,
                     secureInputChecker: secureInputChecker
                 ) {
-                    return CommandExecutionOutcome(ok: false, error: reason.rawValue, nackReason: reason.rawValue)
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: reason.rawValue,
+                        nackReason: reason.rawValue,
+                        status: .error,
+                        code: reason == .protectedApp ? .protectedApp : .secureInput,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                    )
                 }
             }
 
@@ -620,7 +1149,10 @@ public final class CommandExecutor: @unchecked Sendable {
                 mode: payload.mode,
                 targetBundleId: payload.targetBundleId,
                 snapshot: fenceSnapshot,
-                generation: activeGen
+                generation: activeGen,
+                sleepMode: payload.sleepMode,
+                captureMonotonicMs: payload.inputCaptureMonotonicMs,
+                captureNtpMs: payload.inputCaptureNtpMs
             )
             if !stepResult.ok {
                 return stepResult
@@ -628,7 +1160,297 @@ public final class CommandExecutor: @unchecked Sendable {
             lastOutcome = stepResult
         }
 
-        return lastOutcome
+        return CommandExecutionOutcome(
+            ok: lastOutcome.ok,
+            error: lastOutcome.error,
+            nackReason: lastOutcome.nackReason,
+            observed: lastOutcome.observed,
+            cropJpegBase64: lastOutcome.cropJpegBase64,
+            status: lastOutcome.status,
+            code: lastOutcome.code,
+            heldModifiers: modifierTracker.snapshotAIHeldModifiers(),
+            completedMonotonicMs: SkydiveProtocolConstants.monotonicNowMs()
+        )
+    }
+
+    private func executeStreamUpdate(
+        _ update: StreamingCommandUpdate,
+        payload: ComputerCommandsPayload,
+        frontBundle: String?,
+        snapshot: DisplayFrameSnapshot,
+        generation: UInt64
+    ) -> CommandExecutionOutcome {
+        let cmdType = (update.commandType ?? "command").lowercased()
+        let effectiveBundle = payload.mode == .background
+            ? (payload.targetBundleId ?? frontBundle)
+            : frontBundle
+
+        switch update.op {
+        case .begin:
+            if cmdType == "type" {
+                if payload.mode == .guide {
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: "guide_mode_acting_denied",
+                        status: .error,
+                        code: .executionFailed,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                    )
+                }
+                if case .suppressed(let reason) = privacyPolicy.evaluate(
+                    frontmostBundleID: effectiveBundle,
+                    secureInputChecker: secureInputChecker
+                ) {
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: reason.rawValue,
+                        nackReason: reason.rawValue,
+                        status: .error,
+                        code: reason == .protectedApp ? .protectedApp : .secureInput,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                    )
+                }
+                let acquired: Bool = stateLock.withLock {
+                    if let current = activeTypingID, current != update.commandId {
+                        return false
+                    }
+                    activeTypingID = update.commandId
+                    activeTypingRev = interruptionRev
+                    return true
+                }
+                guard acquired else {
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: "overlapping_live_typing",
+                        status: .error,
+                        code: .overlappingLiveTyping,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                    )
+                }
+                return CommandExecutionOutcome(
+                    ok: true,
+                    observed: ["via": "live_typing_begin", "command_id": update.commandId],
+                    status: .succeeded,
+                    code: .ok,
+                    heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                )
+            }
+            if cmdType == "ink" || cmdType == "label" {
+                visuals?.applyStreamingDelta(
+                    commandId: update.commandId,
+                    commandType: cmdType,
+                    append: update.append,
+                    points: update.points
+                )
+            }
+            return CommandExecutionOutcome(
+                ok: true,
+                observed: ["via": "stream_begin", "command_id": update.commandId],
+                status: .succeeded,
+                code: .ok,
+                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+            )
+
+        case .delta:
+            let (isActiveTyping, expectedRev) = stateLock.withLock {
+                (activeTypingID == update.commandId, activeTypingRev)
+            }
+            if isActiveTyping || cmdType == "type" {
+                guard isActiveTyping else {
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: "live_typing_not_active",
+                        status: .error,
+                        code: .executionFailed,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                    )
+                }
+                if currentInterruptionRevision() != expectedRev || isCancelled(generation) {
+                    stateLock.withLock {
+                        if activeTypingID == update.commandId { activeTypingID = nil }
+                    }
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: "stale_context",
+                        status: .skipped,
+                        code: .staleContext,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                    )
+                }
+                if case .suppressed(let reason) = privacyPolicy.evaluate(
+                    frontmostBundleID: effectiveBundle,
+                    secureInputChecker: secureInputChecker
+                ) {
+                    stateLock.withLock {
+                        if activeTypingID == update.commandId { activeTypingID = nil }
+                    }
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: reason.rawValue,
+                        nackReason: reason.rawValue,
+                        status: .error,
+                        code: reason == .protectedApp ? .protectedApp : .secureInput,
+                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                    )
+                }
+                let chunk = update.append ?? ""
+                if !chunk.isEmpty && payload.mode != .dryRun {
+                    if !waitForChannelQuiet(.keyboard, generation: generation) {
+                        stateLock.withLock {
+                            if activeTypingID == update.commandId { activeTypingID = nil }
+                        }
+                        return CommandExecutionOutcome(
+                            ok: false,
+                            error: "cancelled",
+                            status: .skipped,
+                            code: .cancelled,
+                            heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                        )
+                    }
+                    let targetPID: pid_t?
+                    if payload.mode == .background {
+                        guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: payload.targetBundleId) else {
+                            return CommandExecutionOutcome(ok: false, error: "no_target_app")
+                        }
+                        if isPIDProtected(pid) {
+                            return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+                        }
+                        targetPID = pid
+                    } else {
+                        targetPID = nil
+                    }
+                    let sink = stateLock.withLock { liveTypingSink }
+                    if let sink {
+                        if currentInterruptionRevision() != expectedRev {
+                            stateLock.withLock {
+                                if activeTypingID == update.commandId { activeTypingID = nil }
+                            }
+                            return CommandExecutionOutcome(
+                                ok: false,
+                                error: "stale_context",
+                                status: .skipped,
+                                code: .staleContext,
+                                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                            )
+                        }
+                        sink(chunk, targetPID)
+                    } else {
+                        guard AXIsProcessTrusted() else {
+                            return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
+                        }
+                        let typedOK = postLiveTypingChunk(chunk, targetPID: targetPID, expectedRev: expectedRev)
+                        if !typedOK {
+                            stateLock.withLock {
+                                if activeTypingID == update.commandId { activeTypingID = nil }
+                            }
+                            return CommandExecutionOutcome(
+                                ok: false,
+                                error: "stale_context",
+                                status: .skipped,
+                                code: .staleContext,
+                                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                            )
+                        }
+                    }
+                }
+                return CommandExecutionOutcome(
+                    ok: true,
+                    observed: ["via": "live_typing_delta", "chars": String(chunk.count)],
+                    status: .succeeded,
+                    code: .ok,
+                    heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                )
+            }
+            if cmdType == "ink" || cmdType == "label" {
+                visuals?.applyStreamingDelta(
+                    commandId: update.commandId,
+                    commandType: cmdType,
+                    append: update.append,
+                    points: update.points
+                )
+            }
+            return CommandExecutionOutcome(
+                ok: true,
+                observed: ["via": "stream_delta", "command_id": update.commandId],
+                status: .succeeded,
+                code: .ok,
+                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+            )
+
+        case .cancelled:
+            stateLock.withLock {
+                if activeTypingID == update.commandId {
+                    activeTypingID = nil
+                }
+            }
+            visuals?.cancelStreamingAnnotation(commandId: update.commandId)
+            return CommandExecutionOutcome(
+                ok: true,
+                observed: ["via": "stream_cancelled", "command_id": update.commandId],
+                status: .skipped,
+                code: .cancelled,
+                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+            )
+
+        case .ready:
+            let wasTyping = stateLock.withLock { () -> Bool in
+                if activeTypingID == update.commandId {
+                    activeTypingID = nil
+                    return true
+                }
+                return false
+            }
+            if wasTyping {
+                return CommandExecutionOutcome(
+                    ok: true,
+                    observed: ["via": "live_typing_ready", "command_id": update.commandId],
+                    status: .succeeded,
+                    code: .ok,
+                    heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                )
+            }
+            if cmdType == "ink" || cmdType == "label" {
+                visuals?.finalizeStreamingAnnotation(commandId: update.commandId)
+            }
+            if let cmd = update.command {
+                if let policyError = ModePolicy.validate(mode: payload.mode, command: cmd) {
+                    return CommandExecutionOutcome(ok: false, error: policyError)
+                }
+                let verb = cmd.verb.lowercased()
+                if ModePolicy.actingVerbs.contains(verb) {
+                    if case .suppressed(let reason) = privacyPolicy.evaluate(
+                        frontmostBundleID: effectiveBundle,
+                        secureInputChecker: secureInputChecker
+                    ) {
+                        return CommandExecutionOutcome(
+                            ok: false,
+                            error: reason.rawValue,
+                            nackReason: reason.rawValue,
+                            status: .error,
+                            code: reason == .protectedApp ? .protectedApp : .secureInput,
+                            heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                        )
+                    }
+                }
+                return executeSingle(
+                    cmd,
+                    mode: payload.mode,
+                    targetBundleId: payload.targetBundleId,
+                    snapshot: snapshot,
+                    generation: generation,
+                    sleepMode: update.sleepMode ?? payload.sleepMode,
+                    captureMonotonicMs: update.inputCaptureMonotonicMs ?? payload.inputCaptureMonotonicMs,
+                    captureNtpMs: update.inputCaptureNtpMs ?? payload.inputCaptureNtpMs
+                )
+            }
+            return CommandExecutionOutcome(
+                ok: true,
+                observed: ["via": "stream_ready", "command_id": update.commandId],
+                status: .succeeded,
+                code: .ok,
+                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+            )
+        }
     }
 
     private func executeSingle(
@@ -636,10 +1458,13 @@ public final class CommandExecutor: @unchecked Sendable {
         mode: SkydiveMode,
         targetBundleId: String?,
         snapshot: DisplayFrameSnapshot,
-        generation: UInt64
+        generation: UInt64,
+        sleepMode: String? = nil,
+        captureMonotonicMs: Double? = nil,
+        captureNtpMs: Double? = nil
     ) -> CommandExecutionOutcome {
         if isCancelled(generation) {
-            return CommandExecutionOutcome(ok: false, error: "cancelled")
+            return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
         }
         let verb = cmd.verb.lowercased()
 
@@ -664,23 +1489,35 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             return CommandExecutionOutcome(ok: true, observed: ["via": "overlay"])
 
-        case "wait":
-            let ms = max(0, min(10_000, cmd.args.first?.intValue ?? 250))
+        case "wait", "sleep":
+            let requestedMs = max(0, min(10_000, cmd.args.first?.intValue ?? 250))
+            let remainingMs = Self.computeRemainingSleepMs(
+                requestedMs: requestedMs,
+                sleepMode: sleepMode,
+                captureMonotonicMs: captureMonotonicMs,
+                captureNtpMs: captureNtpMs
+            )
             if mode != .dryRun {
-                var remaining = Double(ms) / 1000.0
+                var remaining = remainingMs / 1000.0
                 while remaining > 0 {
                     if isCancelled(generation) {
-                        return CommandExecutionOutcome(ok: false, error: "cancelled")
+                        return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
                     }
                     let slice = min(remaining, 0.025)
                     Thread.sleep(forTimeInterval: slice)
                     remaining -= slice
                 }
                 if isCancelled(generation) {
-                    return CommandExecutionOutcome(ok: false, error: "cancelled")
+                    return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
                 }
             }
-            return CommandExecutionOutcome(ok: true, observed: ["via": "wait"])
+            return CommandExecutionOutcome(
+                ok: true,
+                observed: [
+                    "via": verb,
+                    "remaining_ms": String(Int(remainingMs.rounded())),
+                ]
+            )
 
         case "inspect":
             guard cmd.args.count >= 4,
@@ -737,10 +1574,16 @@ public final class CommandExecutor: @unchecked Sendable {
             guard let pt = resolvePoint(cmd: cmd, snapshot: snapshot) else {
                 return CommandExecutionOutcome(ok: false, error: "missing_target_point")
             }
+            let dist = PointerKinematics.distance(currentCursor, pt)
+            let speedMode = currentPointerSpeedMode()
+            let moveDur = PointerKinematics.durationSeconds(distancePt: dist, mode: speedMode)
             currentCursor = pt
-            visuals?.animateCursorMove(to: pt, duration: 0.16)
+            visuals?.animateCursorMove(to: pt, duration: moveDur)
             if mode == .dryRun {
                 return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+            }
+            if !waitForChannelQuiet(.pointer, generation: generation) {
+                return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
             if mode == .background {
                 guard let pid = resolveBackgroundPID(at: pt, preferredBundleID: targetBundleId) else {
@@ -770,12 +1613,19 @@ public final class CommandExecutor: @unchecked Sendable {
                 let elInfo = axBuilder.elementTargetInfo(tableId: elRef.tableId, index: elRef.index)
                 let pt = elInfo?.center ?? resolvePoint(cmd: cmd, snapshot: snapshot)
                 if let pt {
+                    let moveDur = PointerKinematics.durationSeconds(
+                        distancePt: PointerKinematics.distance(currentCursor, pt),
+                        mode: currentPointerSpeedMode()
+                    )
                     currentCursor = pt
-                    visuals?.animateCursorMove(to: pt, duration: 0.16)
+                    visuals?.animateCursorMove(to: pt, duration: moveDur)
                     visuals?.animateCursorClick(at: pt)
                 }
                 if mode == .dryRun {
                     return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+                }
+                if !waitForChannelQuiet(.click, generation: generation) {
+                    return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
                 }
                 if mode == .drive {
                     switch axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index) {
@@ -813,11 +1663,18 @@ public final class CommandExecutor: @unchecked Sendable {
             guard let pt = resolvePoint(cmd: cmd, snapshot: snapshot) else {
                 return CommandExecutionOutcome(ok: false, error: "missing_target_point")
             }
+            let clickMoveDur = PointerKinematics.durationSeconds(
+                distancePt: PointerKinematics.distance(currentCursor, pt),
+                mode: currentPointerSpeedMode()
+            )
             currentCursor = pt
-            visuals?.animateCursorMove(to: pt, duration: 0.16)
+            visuals?.animateCursorMove(to: pt, duration: clickMoveDur)
             visuals?.animateCursorClick(at: pt)
             if mode == .dryRun {
                 return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+            }
+            if !waitForChannelQuiet(.click, generation: generation) {
+                return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
             return performCoordinateClick(at: pt, button: button, clickCount: clickCount, mode: mode, targetBundleId: targetBundleId, preferredPID: nil)
 
@@ -826,11 +1683,23 @@ public final class CommandExecutor: @unchecked Sendable {
                   let end = resolveEndPoint(cmd: cmd, snapshot: snapshot) else {
                 return CommandExecutionOutcome(ok: false, error: "missing_drag_points")
             }
+            let speedMode = currentPointerSpeedMode()
+            let approachDur = PointerKinematics.durationSeconds(
+                distancePt: PointerKinematics.distance(currentCursor, start),
+                mode: speedMode
+            )
+            let dragDur = PointerKinematics.durationSeconds(
+                distancePt: PointerKinematics.distance(start, end),
+                mode: speedMode
+            )
             currentCursor = end
-            visuals?.animateCursorMove(to: start, duration: 0.14)
-            visuals?.animateCursorMove(to: end, duration: 0.28)
+            visuals?.animateCursorMove(to: start, duration: approachDur)
+            visuals?.animateCursorMove(to: end, duration: max(0.08, dragDur))
             if mode == .dryRun {
                 return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+            }
+            if !waitForChannelQuiet(.pointer, generation: generation) || !waitForChannelQuiet(.click, generation: generation) {
+                return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
             guard AXIsProcessTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
@@ -847,10 +1716,10 @@ public final class CommandExecutor: @unchecked Sendable {
             } else {
                 targetPID = nil
             }
-            let dragCompleted = postMouseDrag(from: start, to: end, generation: generation, targetPID: targetPID)
+            let dragCompleted = postMouseDrag(from: start, to: end, duration: dragDur, generation: generation, targetPID: targetPID)
             return dragCompleted
                 ? CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
-                : CommandExecutionOutcome(ok: false, error: "cancelled")
+                : CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
 
         case "scroll":
             guard let pt = resolvePoint(cmd: cmd, snapshot: snapshot) else {
@@ -858,9 +1727,17 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             let dx = Int32(cmd.args.count >= 3 ? (cmd.args[2].intValue ?? 0) : 0)
             let dy = Int32(cmd.args.count >= 4 ? (cmd.args[3].intValue ?? 0) : 0)
-            visuals?.animateCursorMove(to: pt, duration: 0.10)
+            let scrollMoveDur = PointerKinematics.durationSeconds(
+                distancePt: PointerKinematics.distance(currentCursor, pt),
+                mode: currentPointerSpeedMode()
+            )
+            currentCursor = pt
+            visuals?.animateCursorMove(to: pt, duration: scrollMoveDur)
             if mode == .dryRun {
                 return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+            }
+            if !waitForChannelQuiet(.pointer, generation: generation) {
+                return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
             guard AXIsProcessTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
@@ -888,6 +1765,9 @@ public final class CommandExecutor: @unchecked Sendable {
                 }
                 if mode == .dryRun {
                     return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+                }
+                if !waitForChannelQuiet(.click, generation: generation) {
+                    return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
                 }
                 if mode == .drive {
                     switch axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index) {
@@ -917,6 +1797,9 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             if mode == .dryRun {
                 return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+            }
+            if !waitForChannelQuiet(.keyboard, generation: generation) {
+                return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
             guard AXIsProcessTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
@@ -991,6 +1874,9 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             if mode == .dryRun {
                 return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+            }
+            if !waitForChannelQuiet(.keyboard, generation: generation) {
+                return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
             guard AXIsProcessTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
@@ -1609,7 +2495,13 @@ public final class CommandExecutor: @unchecked Sendable {
         }
     }
 
-    private func postMouseDrag(from start: CGPoint, to end: CGPoint, generation: UInt64, targetPID: pid_t?) -> Bool {
+    private func postMouseDrag(
+        from start: CGPoint,
+        to end: CGPoint,
+        duration: TimeInterval = 0.16,
+        generation: UInt64,
+        targetPID: pid_t?
+    ) -> Bool {
         let src = makeEventSource()
         if targetPID == nil {
             inputTap.noteSyntheticCursor(start)
@@ -1622,7 +2514,8 @@ public final class CommandExecutor: @unchecked Sendable {
             modifierTracker.markMouseDown("left", at: start)
             deliver(down, to: targetPID, at: start)
         }
-        let steps = 14
+        let steps = max(6, min(24, Int((max(0.06, duration) / 0.012).rounded())))
+        let stepInterval = max(0.004, duration / Double(steps))
         for i in 1...steps {
             if isCancelled(generation) {
                 // Safe drag-abort: return to start before releasing.
@@ -1643,7 +2536,7 @@ public final class CommandExecutor: @unchecked Sendable {
             if let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged, mouseCursorPosition: p, mouseButton: .left) {
                 deliver(drag, to: targetPID, at: p)
             }
-            Thread.sleep(forTimeInterval: 0.012)
+            Thread.sleep(forTimeInterval: stepInterval)
         }
         if targetPID == nil {
             inputTap.noteSyntheticCursor(end)
@@ -1691,6 +2584,44 @@ public final class CommandExecutor: @unchecked Sendable {
         }
     }
 
+    private func postLiveTypingChunk(_ text: String, targetPID: pid_t?, expectedRev: UInt64) -> Bool {
+        let src = makeEventSource()
+        for ch in text {
+            if currentInterruptionRevision() != expectedRev {
+                return false
+            }
+            if ch == "\n" || ch == "\r" {
+                postKey(code: CGKeyCode(kVK_Return), keyDown: true, flags: [], targetPID: targetPID)
+                usleep(250)
+                postKey(code: CGKeyCode(kVK_Return), keyDown: false, flags: [], targetPID: targetPID)
+                usleep(250)
+                continue
+            }
+            if ch == "\t" {
+                postKey(code: CGKeyCode(kVK_Tab), keyDown: true, flags: [], targetPID: targetPID)
+                usleep(250)
+                postKey(code: CGKeyCode(kVK_Tab), keyDown: false, flags: [], targetPID: targetPID)
+                usleep(250)
+                continue
+            }
+            let units = Array(String(ch).utf16)
+            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
+                units.withUnsafeBufferPointer { buf in
+                    down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                }
+                deliver(down, to: targetPID)
+            }
+            if let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
+                units.withUnsafeBufferPointer { buf in
+                    up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                }
+                deliver(up, to: targetPID)
+            }
+            usleep(250)
+        }
+        return true
+    }
+
     private func postUnicodeText(_ text: String, targetPID: pid_t?) {
         let src = makeEventSource()
         for ch in text {
@@ -1734,11 +2665,11 @@ public final class CommandExecutor: @unchecked Sendable {
     }
 
     private func postKeyCombo(_ combo: String, targetPID: pid_t?) -> Bool {
-        let parts = combo.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-        guard let mainKey = parts.last, let resolved = keyStrokeLookup(mainKey) else {
+        let parts = combo.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let mainKey = parts.last, let resolved = KeyboardLayout.shared.resolveStroke(mainKey) else {
             return false
         }
-        var flags: CGEventFlags = resolved.extraFlags
+        var flags: CGEventFlags = resolved.flags
         var modList: [String] = []
         for mod in parts.dropLast() {
             if let canonical = ModifierTracker.normalizeModifier(mod) {
@@ -1769,87 +2700,6 @@ public final class CommandExecutor: @unchecked Sendable {
             modifierTracker.markModifierUp(mod)
         }
         return true
-    }
-
-    private func keyStrokeLookup(_ key: String) -> (code: CGKeyCode, extraFlags: CGEventFlags)? {
-        switch key {
-        case "return", "enter": return (CGKeyCode(kVK_Return), [])
-        case "tab": return (CGKeyCode(kVK_Tab), [])
-        case "space": return (CGKeyCode(kVK_Space), [])
-        case "delete", "backspace": return (CGKeyCode(kVK_Delete), [])
-        case "forwarddelete", "del": return (CGKeyCode(kVK_ForwardDelete), [])
-        case "escape", "esc": return (CGKeyCode(kVK_Escape), [])
-        case "left", "leftarrow": return (CGKeyCode(kVK_LeftArrow), [])
-        case "right", "rightarrow": return (CGKeyCode(kVK_RightArrow), [])
-        case "up", "uparrow": return (CGKeyCode(kVK_UpArrow), [])
-        case "down", "downarrow": return (CGKeyCode(kVK_DownArrow), [])
-        case "home": return (CGKeyCode(kVK_Home), [])
-        case "end": return (CGKeyCode(kVK_End), [])
-        case "pageup", "pgup": return (CGKeyCode(kVK_PageUp), [])
-        case "pagedown", "pgdn": return (CGKeyCode(kVK_PageDown), [])
-        case "f1": return (CGKeyCode(kVK_F1), [])
-        case "f2": return (CGKeyCode(kVK_F2), [])
-        case "f3": return (CGKeyCode(kVK_F3), [])
-        case "f4": return (CGKeyCode(kVK_F4), [])
-        case "f5": return (CGKeyCode(kVK_F5), [])
-        case "f6": return (CGKeyCode(kVK_F6), [])
-        case "f7": return (CGKeyCode(kVK_F7), [])
-        case "f8": return (CGKeyCode(kVK_F8), [])
-        case "f9": return (CGKeyCode(kVK_F9), [])
-        case "f10": return (CGKeyCode(kVK_F10), [])
-        case "f11": return (CGKeyCode(kVK_F11), [])
-        case "f12": return (CGKeyCode(kVK_F12), [])
-        case "-", "minus": return (CGKeyCode(kVK_ANSI_Minus), [])
-        case "_", "underscore": return (CGKeyCode(kVK_ANSI_Minus), .maskShift)
-        case "=", "equal", "equals": return (CGKeyCode(kVK_ANSI_Equal), [])
-        case "+", "plus": return (CGKeyCode(kVK_ANSI_Equal), .maskShift)
-        case "[", "leftbracket": return (CGKeyCode(kVK_ANSI_LeftBracket), [])
-        case "]", "rightbracket": return (CGKeyCode(kVK_ANSI_RightBracket), [])
-        case "\\", "backslash": return (CGKeyCode(kVK_ANSI_Backslash), [])
-        case ";", "semicolon": return (CGKeyCode(kVK_ANSI_Semicolon), [])
-        case "'", "quote": return (CGKeyCode(kVK_ANSI_Quote), [])
-        case ",", "comma": return (CGKeyCode(kVK_ANSI_Comma), [])
-        case ".", "period": return (CGKeyCode(kVK_ANSI_Period), [])
-        case "/", "slash": return (CGKeyCode(kVK_ANSI_Slash), [])
-        case "`", "grave", "backtick": return (CGKeyCode(kVK_ANSI_Grave), [])
-        case "a": return (CGKeyCode(kVK_ANSI_A), [])
-        case "b": return (CGKeyCode(kVK_ANSI_B), [])
-        case "c": return (CGKeyCode(kVK_ANSI_C), [])
-        case "d": return (CGKeyCode(kVK_ANSI_D), [])
-        case "e": return (CGKeyCode(kVK_ANSI_E), [])
-        case "f": return (CGKeyCode(kVK_ANSI_F), [])
-        case "g": return (CGKeyCode(kVK_ANSI_G), [])
-        case "h": return (CGKeyCode(kVK_ANSI_H), [])
-        case "i": return (CGKeyCode(kVK_ANSI_I), [])
-        case "j": return (CGKeyCode(kVK_ANSI_J), [])
-        case "k": return (CGKeyCode(kVK_ANSI_K), [])
-        case "l": return (CGKeyCode(kVK_ANSI_L), [])
-        case "m": return (CGKeyCode(kVK_ANSI_M), [])
-        case "n": return (CGKeyCode(kVK_ANSI_N), [])
-        case "o": return (CGKeyCode(kVK_ANSI_O), [])
-        case "p": return (CGKeyCode(kVK_ANSI_P), [])
-        case "q": return (CGKeyCode(kVK_ANSI_Q), [])
-        case "r": return (CGKeyCode(kVK_ANSI_R), [])
-        case "s": return (CGKeyCode(kVK_ANSI_S), [])
-        case "t": return (CGKeyCode(kVK_ANSI_T), [])
-        case "u": return (CGKeyCode(kVK_ANSI_U), [])
-        case "v": return (CGKeyCode(kVK_ANSI_V), [])
-        case "w": return (CGKeyCode(kVK_ANSI_W), [])
-        case "x": return (CGKeyCode(kVK_ANSI_X), [])
-        case "y": return (CGKeyCode(kVK_ANSI_Y), [])
-        case "z": return (CGKeyCode(kVK_ANSI_Z), [])
-        case "0": return (CGKeyCode(kVK_ANSI_0), [])
-        case "1": return (CGKeyCode(kVK_ANSI_1), [])
-        case "2": return (CGKeyCode(kVK_ANSI_2), [])
-        case "3": return (CGKeyCode(kVK_ANSI_3), [])
-        case "4": return (CGKeyCode(kVK_ANSI_4), [])
-        case "5": return (CGKeyCode(kVK_ANSI_5), [])
-        case "6": return (CGKeyCode(kVK_ANSI_6), [])
-        case "7": return (CGKeyCode(kVK_ANSI_7), [])
-        case "8": return (CGKeyCode(kVK_ANSI_8), [])
-        case "9": return (CGKeyCode(kVK_ANSI_9), [])
-        default: return nil
-        }
     }
 }
 

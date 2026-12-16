@@ -14,6 +14,67 @@ public enum SkydiveProtocolConstants {
         "secure_input",
         "tcc_denied",
     ]
+
+    /// Monotonic uptime in milliseconds for cross-component freshness checks.
+    public static func monotonicNowMs() -> Double {
+        Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000.0
+    }
+
+    /// Wall-clock Unix epoch in milliseconds.
+    public static func ntpNowMs() -> Double {
+        Date().timeIntervalSince1970 * 1000.0
+    }
+}
+
+public enum TileBudgetTier: String, Codable, Sendable, Equatable {
+    case standard
+    case inspect
+}
+
+public enum StreamCommandOp: String, Codable, Sendable, Equatable {
+    case begin
+    case delta
+    case ready
+    case cancelled
+}
+
+public enum CommandResultStatus: String, Codable, Sendable, Equatable {
+    case succeeded
+    case skipped
+    case error
+}
+
+public enum CommandResultCode: String, Codable, Sendable, Equatable {
+    case ok
+    case staleContext = "stale_context"
+    case staleDisplayFrame = "stale_display_frame"
+    case overlappingLiveTyping = "overlapping_live_typing"
+    case reviewCancelled = "review_cancelled"
+    case cancelled
+    case tccDenied = "tcc_denied"
+    case protectedApp = "protected_app"
+    case secureInput = "secure_input"
+    case executionFailed = "execution_failed"
+}
+
+public enum InputNackScope: String, Codable, Sendable, Equatable {
+    case pointer
+    case keyboard
+    case click
+    case all
+}
+
+public enum AudioClearReason: String, Codable, Sendable, Equatable {
+    case userBargeIn = "user_barge_in"
+    case escape
+    case stop
+    case watchdogTimeout = "watchdog_timeout"
+}
+
+public enum PointerSpeedMode: String, Codable, Sendable, Equatable, CaseIterable {
+    case balanced
+    case deliberate
+    case fast
 }
 
 public enum SkydiveMode: String, Codable, Sendable, CaseIterable {
@@ -363,6 +424,56 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
     }
 }
 
+public struct StreamingCommandUpdate: Codable, Equatable, Sendable {
+    public let op: StreamCommandOp
+    public let commandId: String
+    public let commandType: String?
+    public let batchSeq: UInt64?
+    public let inputCaptureMonotonicMs: Double?
+    public let inputCaptureNtpMs: Double?
+    public let append: String?
+    public let points: [[Double]]?
+    public let command: ComputerCommand?
+    public let sleepMode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case op
+        case commandId = "command_id"
+        case commandType = "command_type"
+        case batchSeq = "batch_seq"
+        case inputCaptureMonotonicMs = "input_capture_monotonic_ms"
+        case inputCaptureNtpMs = "input_capture_ntp_ms"
+        case append
+        case points
+        case command
+        case sleepMode = "sleep_mode"
+    }
+
+    public init(
+        op: StreamCommandOp,
+        commandId: String,
+        commandType: String? = nil,
+        batchSeq: UInt64? = nil,
+        inputCaptureMonotonicMs: Double? = nil,
+        inputCaptureNtpMs: Double? = nil,
+        append: String? = nil,
+        points: [[Double]]? = nil,
+        command: ComputerCommand? = nil,
+        sleepMode: String? = nil
+    ) {
+        self.op = op
+        self.commandId = commandId
+        self.commandType = commandType
+        self.batchSeq = batchSeq
+        self.inputCaptureMonotonicMs = inputCaptureMonotonicMs
+        self.inputCaptureNtpMs = inputCaptureNtpMs
+        self.append = append
+        self.points = points
+        self.command = command
+        self.sleepMode = sleepMode
+    }
+}
+
 public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
     public let cmdId: String
     public let mode: SkydiveMode
@@ -370,6 +481,11 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
     public let frameGen: UInt64
     public let targetBundleId: String?
     public let cmds: [ComputerCommand]
+    public let batchSeq: UInt64?
+    public let inputCaptureMonotonicMs: Double?
+    public let inputCaptureNtpMs: Double?
+    public let sleepMode: String?
+    public let streamUpdates: [StreamingCommandUpdate]?
 
     enum CodingKeys: String, CodingKey {
         case cmdId = "cmd_id"
@@ -378,6 +494,26 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         case frameGen = "frame_gen"
         case targetBundleId = "target_bundle_id"
         case cmds
+        case batchSeq = "batch_seq"
+        case inputCaptureMonotonicMs = "input_capture_monotonic_ms"
+        case inputCaptureNtpMs = "input_capture_ntp_ms"
+        case sleepMode = "sleep_mode"
+        case streamUpdates = "stream_updates"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.cmdId = try c.decode(String.self, forKey: .cmdId)
+        self.mode = try c.decode(SkydiveMode.self, forKey: .mode)
+        self.frameSeq = try c.decodeIfPresent(UInt64.self, forKey: .frameSeq) ?? 0
+        self.frameGen = try c.decodeIfPresent(UInt64.self, forKey: .frameGen) ?? 0
+        self.targetBundleId = try c.decodeIfPresent(String.self, forKey: .targetBundleId)
+        self.cmds = try c.decodeIfPresent([ComputerCommand].self, forKey: .cmds) ?? []
+        self.batchSeq = try c.decodeIfPresent(UInt64.self, forKey: .batchSeq)
+        self.inputCaptureMonotonicMs = try c.decodeIfPresent(Double.self, forKey: .inputCaptureMonotonicMs)
+        self.inputCaptureNtpMs = try c.decodeIfPresent(Double.self, forKey: .inputCaptureNtpMs)
+        self.sleepMode = try c.decodeIfPresent(String.self, forKey: .sleepMode)
+        self.streamUpdates = try c.decodeIfPresent([StreamingCommandUpdate].self, forKey: .streamUpdates)
     }
 
     public init(
@@ -386,7 +522,12 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         frameSeq: UInt64,
         frameGen: UInt64,
         targetBundleId: String? = nil,
-        cmds: [ComputerCommand]
+        cmds: [ComputerCommand] = [],
+        batchSeq: UInt64? = nil,
+        inputCaptureMonotonicMs: Double? = nil,
+        inputCaptureNtpMs: Double? = nil,
+        sleepMode: String? = nil,
+        streamUpdates: [StreamingCommandUpdate]? = nil
     ) {
         self.cmdId = cmdId
         self.mode = mode
@@ -394,6 +535,52 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.frameGen = frameGen
         self.targetBundleId = targetBundleId
         self.cmds = cmds
+        self.batchSeq = batchSeq
+        self.inputCaptureMonotonicMs = inputCaptureMonotonicMs
+        self.inputCaptureNtpMs = inputCaptureNtpMs
+        self.sleepMode = sleepMode
+        self.streamUpdates = streamUpdates
+    }
+}
+
+public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
+    public let requestId: String
+    public let tier: TileBudgetTier
+    public let rect: [Double]?
+    public let captureMonotonicMs: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case requestId = "request_id"
+        case tier
+        case rect
+        case captureMonotonicMs = "capture_monotonic_ms"
+    }
+
+    public init(
+        requestId: String,
+        tier: TileBudgetTier = .inspect,
+        rect: [Double]? = nil,
+        captureMonotonicMs: Double? = nil
+    ) {
+        self.requestId = requestId
+        self.tier = tier
+        self.rect = rect
+        self.captureMonotonicMs = captureMonotonicMs
+    }
+}
+
+public struct AudioClearPayload: Codable, Equatable, Sendable {
+    public let reason: AudioClearReason
+    public let clearedBeforeSeq: UInt32?
+
+    enum CodingKeys: String, CodingKey {
+        case reason
+        case clearedBeforeSeq = "cleared_before_seq"
+    }
+
+    public init(reason: AudioClearReason, clearedBeforeSeq: UInt32? = nil) {
+        self.reason = reason
+        self.clearedBeforeSeq = clearedBeforeSeq
     }
 }
 

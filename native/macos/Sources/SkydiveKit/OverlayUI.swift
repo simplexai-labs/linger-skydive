@@ -1,6 +1,120 @@
 import AppKit
+import Carbon
 import Foundation
 import QuartzCore
+
+public enum VirtualComposerAction: Equatable, Sendable {
+    case updated(String)
+    case submit(String)
+    case close
+    case copy(String)
+    case cut(String)
+    case ignored
+}
+
+/// Pure text buffer for Reverse Virtual Focus Routing so physical keystrokes
+/// swallowed by `CGEventTap` can edit and submit the overlay composer without
+/// ever making `OverlayPanel` the OS key window.
+public struct VirtualComposerBuffer: Equatable, Sendable {
+    public private(set) var text: String
+    public private(set) var allSelected: Bool
+
+    public init(text: String = "") {
+        self.text = text
+        self.allSelected = false
+    }
+
+    public mutating func setText(_ value: String) {
+        text = value
+        allSelected = false
+    }
+
+    public mutating func clear() {
+        text = ""
+        allSelected = false
+    }
+
+    public mutating func handleKey(
+        keyCode: CGKeyCode,
+        characters: String?,
+        flags: CGEventFlags,
+        clipboardText: String? = nil
+    ) -> VirtualComposerAction {
+        let hasCmd = flags.contains(.maskCommand)
+        let hasCtrl = flags.contains(.maskControl)
+
+        if keyCode == CGKeyCode(kVK_Escape) {
+            allSelected = false
+            return .close
+        }
+        if keyCode == CGKeyCode(kVK_Return) || keyCode == CGKeyCode(kVK_ANSI_KeypadEnter) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                allSelected = false
+                return .ignored
+            }
+            text = ""
+            allSelected = false
+            return .submit(trimmed)
+        }
+        if keyCode == CGKeyCode(kVK_Delete) || keyCode == CGKeyCode(kVK_ForwardDelete) {
+            if allSelected {
+                text = ""
+                allSelected = false
+            } else if !text.isEmpty {
+                text.removeLast()
+            }
+            return .updated(text)
+        }
+
+        if hasCmd && !hasCtrl {
+            let lower = characters?.lowercased()
+            if keyCode == CGKeyCode(kVK_ANSI_A) || lower == "a" {
+                allSelected = !text.isEmpty
+                return .updated(text)
+            }
+            if keyCode == CGKeyCode(kVK_ANSI_C) || lower == "c" {
+                return .copy(text)
+            }
+            if keyCode == CGKeyCode(kVK_ANSI_X) || lower == "x" {
+                let prev = text
+                text = ""
+                allSelected = false
+                return .cut(prev)
+            }
+            if keyCode == CGKeyCode(kVK_ANSI_V) || lower == "v" {
+                let pasted = (clipboardText ?? "")
+                    .replacingOccurrences(of: "\r\n", with: " ")
+                    .replacingOccurrences(of: "\n", with: " ")
+                    .replacingOccurrences(of: "\r", with: " ")
+                if allSelected {
+                    text = pasted
+                    allSelected = false
+                } else {
+                    text.append(pasted)
+                }
+                return .updated(text)
+            }
+            return .ignored
+        }
+
+        guard !hasCtrl, let chars = characters, !chars.isEmpty else {
+            return .ignored
+        }
+        let printable = chars.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F }
+        guard !printable.isEmpty else {
+            return .ignored
+        }
+        let clean = String(String.UnicodeScalarView(printable))
+        if allSelected {
+            text = clean
+            allSelected = false
+        } else {
+            text.append(clean)
+        }
+        return .updated(text)
+    }
+}
 
 public enum OverlayCoordinateHelper {
     public static func cgPointToAppKitScreen(_ cgPoint: CGPoint, primaryScreenHeight: CGFloat) -> CGPoint {
@@ -200,7 +314,16 @@ public final class InkLayerView: NSView {
         let container: CALayer
     }
 
+    private struct StreamingAnnotation {
+        let container: CALayer
+        let shapeLayer: CAShapeLayer
+        let textLayer: CATextLayer
+        var points: [CGPoint]
+        var text: String
+    }
+
     private var active: [ActiveAnnotation] = []
+    private var streaming: [String: StreamingAnnotation] = [:]
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -286,6 +409,95 @@ public final class InkLayerView: NSView {
             item.container.removeFromSuperlayer()
         }
         active.removeAll()
+        for (_, item) in streaming {
+            item.container.removeFromSuperlayer()
+        }
+        streaming.removeAll()
+    }
+
+    public func upsertStreamingAnnotation(
+        commandId: String,
+        commandType: String,
+        append: String?,
+        viewPoints: [CGPoint]?
+    ) {
+        var entry = streaming[commandId]
+        if entry == nil {
+            let container = CALayer()
+            container.frame = bounds
+            let shape = CAShapeLayer()
+            shape.strokeColor = NSColor.systemPurple.cgColor
+            shape.fillColor = NSColor.clear.cgColor
+            shape.lineWidth = 3.0
+            shape.lineCap = .round
+            shape.lineJoin = .round
+            container.addSublayer(shape)
+
+            let textLayer = CATextLayer()
+            textLayer.fontSize = 12
+            textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+            textLayer.foregroundColor = NSColor.white.cgColor
+            textLayer.backgroundColor = NSColor.systemPurple.withAlphaComponent(0.92).cgColor
+            textLayer.cornerRadius = 6
+            textLayer.alignmentMode = .center
+            textLayer.isHidden = true
+            container.addSublayer(textLayer)
+
+            layer?.addSublayer(container)
+            entry = StreamingAnnotation(
+                container: container,
+                shapeLayer: shape,
+                textLayer: textLayer,
+                points: [],
+                text: ""
+            )
+        }
+        guard var current = entry else { return }
+
+        if let pts = viewPoints, !pts.isEmpty {
+            current.points.append(contentsOf: pts)
+            let path = CGMutablePath()
+            if current.points.count == 1 {
+                let p = current.points[0]
+                path.addEllipse(in: CGRect(x: p.x - 14, y: p.y - 14, width: 28, height: 28))
+            } else {
+                path.move(to: current.points[0])
+                for p in current.points.dropFirst() {
+                    path.addLine(to: p)
+                }
+            }
+            current.shapeLayer.path = path
+        }
+
+        if let delta = append, !delta.isEmpty {
+            current.text.append(delta)
+            current.textLayer.string = current.text
+            current.textLayer.isHidden = false
+            let anchor = current.points.last ?? CGPoint(x: bounds.midX, y: bounds.midY)
+            let labelW = min(300, max(72, CGFloat(current.text.count) * 7.5 + 16))
+            let lx = max(8, min(bounds.width - labelW - 8, anchor.x - labelW / 2))
+            let ly = max(8, min(bounds.height - 28, anchor.y + 10))
+            current.textLayer.frame = CGRect(x: lx, y: ly, width: labelW, height: 22)
+        } else if commandType == "label" && !current.text.isEmpty {
+            current.textLayer.isHidden = false
+        }
+
+        streaming[commandId] = current
+    }
+
+    public func cancelStreamingAnnotation(commandId: String) {
+        if let entry = streaming.removeValue(forKey: commandId) {
+            entry.container.removeFromSuperlayer()
+        }
+    }
+
+    public func finalizeStreamingAnnotation(commandId: String, ttlSeconds: TimeInterval = 3.5) {
+        guard let entry = streaming.removeValue(forKey: commandId) else { return }
+        let id = UUID()
+        active.append(ActiveAnnotation(id: id, container: entry.container))
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.3, ttlSeconds)) { [weak self] in
+            self?.removeAnnotation(id: id)
+        }
     }
 
     private func removeAnnotation(id: UUID) {
@@ -333,6 +545,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     public var onStop: (() -> Void)?
     public var onConfirmResponse: ((String, Bool) -> Void)?
     public var onSpeakText: ((String) -> Void)?
+    public var onComposerCaptureStateChanged: ((Bool) -> Void)?
+    public var canUseVirtualComposerInput: (() -> Bool)?
 
     private var panel: OverlayPanel?
     private var rootView: NSView?
@@ -354,6 +568,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private var composerView: NSVisualEffectView?
     private var composerField: NSTextField?
     private var isComposerOpen = false
+    private var isComposerVirtualMode = false
+    private var virtualComposerBuffer = VirtualComposerBuffer()
 
     // Confirm Pill
     private var confirmView: NSVisualEffectView?
@@ -606,6 +822,86 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         onSpeakText?(text)
     }
 
+    public func applyStreamingDelta(
+        commandId: String,
+        commandType: String,
+        append: String?,
+        points: [[Double]]?
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.buildPanelIfNeeded()
+            let viewPoints: [CGPoint]? = points?.compactMap { pair -> CGPoint? in
+                guard pair.count >= 2 else { return nil }
+                return self.cgPointToOverlayView(CGPoint(x: pair[0], y: pair[1]))
+            }
+            self.panel?.orderFrontRegardless()
+            self.inkView?.upsertStreamingAnnotation(
+                commandId: commandId,
+                commandType: commandType,
+                append: append,
+                viewPoints: viewPoints
+            )
+        }
+    }
+
+    public func cancelStreamingAnnotation(commandId: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.inkView?.cancelStreamingAnnotation(commandId: commandId)
+        }
+    }
+
+    public func finalizeStreamingAnnotation(commandId: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.inkView?.finalizeStreamingAnnotation(commandId: commandId)
+        }
+    }
+
+    /// Receives a physical keystroke swallowed by `UserInputTap` under Reverse Virtual Focus Routing
+    /// and applies it directly to the non-activating overlay composer without stealing OS focus.
+    public func receiveVirtualKey(keyCode: CGKeyCode, characters: String?, flags: CGEventFlags) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isComposerOpen else { return }
+            let pasteboardStr = NSPasteboard.general.string(forType: .string)
+            let action = self.virtualComposerBuffer.handleKey(
+                keyCode: keyCode,
+                characters: characters,
+                flags: flags,
+                clipboardText: pasteboardStr
+            )
+            switch action {
+            case .updated(let text):
+                self.composerField?.stringValue = text
+            case .submit(let text):
+                self.composerField?.stringValue = ""
+                self.setComposerOpen(false)
+                self.onSubmitText?(text)
+            case .close:
+                self.setComposerOpen(false)
+            case .copy(let text):
+                if !text.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+            case .cut(let text):
+                if !text.isEmpty {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+                self.composerField?.stringValue = ""
+            case .ignored:
+                break
+            }
+        }
+    }
+
+    public func closeComposerFromVirtualEscape() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isComposerOpen else { return }
+            self.setComposerOpen(false)
+        }
+    }
+
     // MARK: - Private Construction
 
     private func buildPanelIfNeeded() {
@@ -840,16 +1136,40 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         isComposerOpen = open
         composerView?.isHidden = !open
         repositionComposer()
-        let allowKey = open || (confirmView?.isHidden == false)
-        panel?.allowsKeyWindow = allowKey
+
+        let confirmVisible = (confirmView?.isHidden == false)
         if open {
-            panel?.makeKeyAndOrderFront(nil)
-            if let field = composerField {
-                panel?.makeFirstResponder(field)
+            virtualComposerBuffer.setText(composerField?.stringValue ?? "")
+            let useVirtual = canUseVirtualComposerInput?() ?? false
+            isComposerVirtualMode = useVirtual
+            if useVirtual {
+                // Reverse Virtual Focus Routing: keep OverlayPanel non-activating so OS focus
+                // remains permanently on the foreground target application.
+                panel?.allowsKeyWindow = confirmVisible
+                if !confirmVisible {
+                    panel?.makeFirstResponder(nil)
+                    panel?.resignKey()
+                }
+                composerView?.layer?.borderColor = NSColor.systemPurple.withAlphaComponent(0.75).cgColor
+                panel?.orderFrontRegardless()
+                onComposerCaptureStateChanged?(true)
+            } else {
+                // SecureInput or listen-only fallback: borrow key window cleanly until submit/cancel.
+                panel?.allowsKeyWindow = true
+                composerView?.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+                panel?.makeKeyAndOrderFront(nil)
+                if let field = composerField {
+                    panel?.makeFirstResponder(field)
+                }
+                onComposerCaptureStateChanged?(false)
             }
         } else {
+            isComposerVirtualMode = false
+            onComposerCaptureStateChanged?(false)
+            composerView?.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            panel?.allowsKeyWindow = confirmVisible
             panel?.makeFirstResponder(nil)
-            if !allowKey {
+            if !confirmVisible {
                 panel?.resignKey()
             }
         }
@@ -959,7 +1279,11 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         confirmView?.isHidden = true
         let id = activeConfirmId
         activeConfirmId = nil
-        panel?.allowsKeyWindow = isComposerOpen
+        panel?.allowsKeyWindow = (isComposerOpen && !isComposerVirtualMode)
+        if !isComposerOpen || isComposerVirtualMode {
+            panel?.makeFirstResponder(nil)
+            panel?.resignKey()
+        }
         refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
         if sendResponse, let id {
             onConfirmResponse?(id, approved)
@@ -1025,6 +1349,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         field.stringValue = ""
+        virtualComposerBuffer.clear()
         setComposerOpen(false)
         onSubmitText?(text)
     }
