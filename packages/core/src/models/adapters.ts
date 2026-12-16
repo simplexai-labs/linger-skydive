@@ -194,7 +194,7 @@ function buildSystemPrompt(
       "scroll X Y DX DY          (DY > 0 scrolls down, DY < 0 scrolls up; e.g. 300-600 per page step)",
       'type "text"               (types single-line text into the focused field; for newlines, emit press return between separate type lines)',
       "press KEY[+KEY]           (e.g. press cmd+l, press cmd+s, press return, press cmd+shift+g)",
-      "hold KEY | release KEY    (modifiers: cmd, shift, ctrl, option; or hold/release mouse, release all)",
+      "hold KEY | release KEY    (modifiers: cmd, shift, ctrl, option; movement/action keys like w, a, s, d, up, down, left, right, space; or hold/release mouse, release all)",
       'open "Name"               (open an app like "Calculator", "TextEdit", "Finder", or a folder path like "/tmp/dir")',
       "wait MS                   (max 10000)",
       "inspect X Y W H           (zoom into a region; you receive the cropped image next turn)",
@@ -594,6 +594,8 @@ export interface HttpModelAdapterOptions {
   readonly baseUrl?: string;
   readonly supportsVision?: boolean;
   readonly maxTokens?: number;
+  readonly enableThinking?: boolean;
+  readonly reasoningEffort?: string;
   readonly fetchFn?: FetchLike;
 }
 
@@ -605,6 +607,8 @@ export class OpenAIModelAdapter implements ModelAdapter {
   readonly #apiKey: string;
   readonly #baseUrl: string;
   readonly #maxTokens: number;
+  readonly #enableThinking: boolean | undefined;
+  readonly #reasoningEffort: string | undefined;
   readonly #fetchFn: FetchLike;
 
   constructor(
@@ -628,6 +632,8 @@ export class OpenAIModelAdapter implements ModelAdapter {
     );
     this.#maxTokens =
       options.maxTokens ?? (provider === "openai-compatible" ? 2048 : 1024);
+    this.#enableThinking = options.enableThinking;
+    this.#reasoningEffort = options.reasoningEffort;
     this.#fetchFn = options.fetchFn ?? fetch;
   }
 
@@ -713,6 +719,15 @@ export class OpenAIModelAdapter implements ModelAdapter {
       stream_options: { include_usage: true },
       messages,
     };
+    if (
+      this.provider === "openai-compatible" &&
+      this.#enableThinking !== undefined
+    ) {
+      body.chat_template_kwargs = { enable_thinking: this.#enableThinking };
+    }
+    if (this.#reasoningEffort !== undefined) {
+      body.reasoning_effort = this.#reasoningEffort;
+    }
 
     const response = await this.#fetchFn(`${this.#baseUrl}/chat/completions`, {
       method: "POST",
@@ -776,17 +791,19 @@ export class OpenAIModelAdapter implements ModelAdapter {
     if (this.#apiKey.length > 0) {
       headers.authorization = `Bearer ${this.#apiKey}`;
     }
+    const decideBody: Record<string, unknown> = {
+      model: this.model,
+      temperature: 0,
+      max_tokens: 96,
+      messages: [{ role: "user", content: buildRiskDecisionPrompt(request) }],
+    };
+    if (this.provider === "openai-compatible") {
+      decideBody.chat_template_kwargs = { enable_thinking: false };
+    }
     const response = await this.#fetchFn(`${this.#baseUrl}/chat/completions`, {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        model: this.model,
-        temperature: 0,
-        max_tokens: 96,
-        messages: [
-          { role: "user", content: buildRiskDecisionPrompt(request) },
-        ],
-      }),
+      body: JSON.stringify(decideBody),
       signal,
     });
     if (!response.ok) {
@@ -1405,6 +1422,7 @@ export interface ModelAdapterConfig {
   readonly baseUrl?: string;
   readonly supportsVision?: boolean;
   readonly maxTokens?: number;
+  readonly enableThinking?: boolean;
   readonly binaryPath?: string;
   readonly reasoningEffort?: string;
   readonly fetchFn?: FetchLike;
@@ -1428,6 +1446,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         baseUrl: config.baseUrl,
         supportsVision: config.supportsVision ?? true,
         maxTokens: config.maxTokens,
+        reasoningEffort: config.reasoningEffort,
         fetchFn: config.fetchFn,
       });
     case "anthropic":
@@ -1455,6 +1474,8 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         baseUrl: config.baseUrl,
         supportsVision: config.supportsVision ?? false,
         maxTokens: config.maxTokens,
+        enableThinking: config.enableThinking,
+        reasoningEffort: config.reasoningEffort,
         fetchFn: config.fetchFn,
       });
     case "codex-cli":

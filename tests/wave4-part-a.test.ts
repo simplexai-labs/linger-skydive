@@ -526,4 +526,108 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
     expect(sendBtnVerdict.outcome).toBe("confirm");
     expect(sendBtnVerdict.rule).toBe("rule3_always_confirm");
   });
+
+  it("A7: fast-paths benign navigation holds/waits, preserves fixed post-action waits, and auto-releases held keys on turn exit", async () => {
+    const parser = new LineParser();
+    const parseOne = (line: string) => {
+      const [out] = parser.push(`${line}\n`);
+      if (!out?.ok) throw new Error(`Bad line: ${line}`);
+      return out.command;
+    };
+
+    let scorerCalls = 0;
+    const decider = new ModelFastDecider({
+      scorer: async () => {
+        scorerCalls += 1;
+        return { score0to4: 2, reason: "model_scored" };
+      },
+    });
+    const gate = new SafetyGate({ fastDecider: decider });
+
+    // Benign movement holds/presses/waits/releases skip remote scorer (0 HTTP calls) and allow directly
+    for (const line of [
+      "hold w",
+      "hold d",
+      "wait 400",
+      "release w",
+      "release d",
+      "press up",
+      "press space",
+    ]) {
+      const verdict = await gate.assess(parseOne(line), { mode: "drive" });
+      expect(verdict.outcome).toBe("allow");
+    }
+    expect(scorerCalls).toBe(0);
+
+    // Modifier hold ("hold cmd") stays cautious (not fast-pathed) and requires confirm under heuristic
+    const heuristicGate = new SafetyGate();
+    const cmdHold = await heuristicGate.assess(parseOne("hold cmd"), {
+      mode: "drive",
+    });
+    expect(cmdHold.outcome).toBe("confirm");
+
+    // Post-action wait uses sleep_mode: "fixed" (not elapsed_credit), and unreleased hold auto-releases on turn exit
+    const engine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settleTimeoutMs: 20,
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ["hold w", "hold d", "wait 350", "release w"],
+      }),
+    });
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    const dispatched: HostToCompanionMessage[] = [];
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") dispatched.push(msg);
+    });
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+      client.sendJson("media.frame.meta", {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1024,
+        height: 672,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        frontmost_bundle_id: "com.google.Chrome",
+        cursor: { x: 500, y: 400 },
+        capture_monotonic_ms: 1000,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const res = await engine.runTurn("kite northeast", {
+        requiresVision: false,
+        maxTurns: 1,
+      });
+      expect(res.ok).toBe(true);
+      await new Promise((r) => setTimeout(r, 30));
+
+      const waitCmd = dispatched.find(
+        (m) => m.type === "computer.commands" && m.data.cmds[0]?.verb === "wait",
+      );
+      expect(waitCmd?.type).toBe("computer.commands");
+      if (waitCmd?.type === "computer.commands") {
+        expect(waitCmd.data.sleep_mode).toBe("fixed");
+      }
+
+      // `d` was still held when maxTurns ended -> PlannerLoop must dispatch `release all`
+      const releaseAllCmd = dispatched.find(
+        (m) =>
+          m.type === "computer.commands" &&
+          m.data.cmds[0]?.verb === "release" &&
+          m.data.cmds[0]?.args[0] === "all",
+      );
+      expect(releaseAllCmd).toBeDefined();
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
 });

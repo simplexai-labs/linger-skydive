@@ -696,6 +696,10 @@ export class PlannerLoop {
               continue;
             }
 
+            const hasPriorActingInStep =
+              stepActingExecuted > 0 ||
+              queuedTasks.length > 0 ||
+              stepParsedLines.length > 1;
             const task = this.#enqueueParsedCommand(
               turn,
               cmd,
@@ -707,6 +711,7 @@ export class PlannerLoop {
                   params.awaitCommandResults ?? this.#awaitCommandResults,
                 inputCaptureMonotonicMs: stepCaptureMonotonicMs,
                 inputCaptureNtpMs: stepCaptureNtpMs,
+                useElapsedCreditForWait: !hasPriorActingInStep,
               },
               records,
               {
@@ -1008,6 +1013,26 @@ export class PlannerLoop {
         parseErrors,
       };
     } finally {
+      if (heldModifiers.size > 0 && params.mode !== "dry-run") {
+        heldModifiers.clear();
+        this.#cmdCounter += 1;
+        this.#batchSeq += 1;
+        this.#sink.sendCommands({
+          cmd_id: `cmd-${this.#cmdCounter}`,
+          mode: params.mode,
+          frame_seq: this.#composition.frameSeq,
+          frame_gen: turn.frameGen,
+          target_bundle_id: params.targetBundleId,
+          batch_seq: this.#batchSeq,
+          cmds: [
+            {
+              line: "release all",
+              verb: "release",
+              args: ["all"],
+            },
+          ],
+        });
+      }
       turnTimeout.clear();
       if (this.#activeTurn === turn) {
         this.#activeTurn = undefined;
@@ -1043,8 +1068,11 @@ export class PlannerLoop {
     timeoutMs: number,
     signal: AbortSignal,
   ): Promise<void> {
-    const minWaitMs = hadOpen ? 350 : 80;
-    const maxWaitMs = Math.max(minWaitMs, hadOpen ? Math.max(timeoutMs, 1_500) : timeoutMs);
+    const minWaitMs = hadOpen ? 350 : Math.min(80, Math.max(0, timeoutMs));
+    const maxWaitMs = Math.max(
+      minWaitMs,
+      hadOpen ? Math.max(timeoutMs, 1_500) : Math.max(0, timeoutMs),
+    );
     const deadline = Date.now() + maxWaitMs;
     await abortableSleep(minWaitMs, signal);
 
@@ -1057,12 +1085,15 @@ export class PlannerLoop {
         sawUpdate = true;
         break;
       }
-      await abortableSleep(40, signal);
+      await abortableSleep(Math.min(40, Math.max(10, maxWaitMs)), signal);
     }
 
     if (sawUpdate && !signal.aborted) {
       // Brief debounce so both the fresh frame and fresh AX snapshot arrive together.
-      await abortableSleep(120, signal);
+      const debounceMs = hadOpen
+        ? 120
+        : Math.min(120, Math.round(Math.max(0, timeoutMs) / 2));
+      await abortableSleep(debounceMs, signal);
     }
   }
 
@@ -1076,6 +1107,7 @@ export class PlannerLoop {
       readonly awaitCommandResults: boolean;
       readonly inputCaptureMonotonicMs?: number;
       readonly inputCaptureNtpMs?: number;
+      readonly useElapsedCreditForWait?: boolean;
     },
     records: ExecutedCommandRecord[],
     callbacks: {
@@ -1267,11 +1299,13 @@ export class PlannerLoop {
           }
         }
 
+        const useElapsedCredit = params.useElapsedCreditForWait === true;
         const item = this.#buildCommandItem(
           command,
           params.coordinateSpace,
           params.inputCaptureMonotonicMs,
           params.inputCaptureNtpMs,
+          useElapsedCredit,
         );
         const cmdResult = await this.#dispatchCommand(
           cmdId,
@@ -1284,6 +1318,7 @@ export class PlannerLoop {
           params.awaitCommandResults,
           params.inputCaptureMonotonicMs,
           params.inputCaptureNtpMs,
+          useElapsedCredit,
         );
         records.push({
           cmdId,
@@ -1303,6 +1338,7 @@ export class PlannerLoop {
     space: ResolvedCoordinateSpace,
     inputCaptureMonotonicMs?: number,
     inputCaptureNtpMs?: number,
+    useElapsedCreditForWait = true,
   ): ComputerCommandItem {
     const element =
       command.elementIndex !== undefined && this.#frameRing.latestAx
@@ -1357,6 +1393,7 @@ export class PlannerLoop {
     let args = command.args;
     if (
       command.verb === "wait" &&
+      useElapsedCreditForWait &&
       command.waitMs !== undefined &&
       inputCaptureMonotonicMs === undefined &&
       inputCaptureNtpMs !== undefined
@@ -1406,6 +1443,7 @@ export class PlannerLoop {
     awaitCommandResults: boolean,
     inputCaptureMonotonicMs?: number,
     inputCaptureNtpMs?: number,
+    useElapsedCreditForWait = true,
   ): Promise<ComputerCommandResultsData | undefined> {
     switch (command.verb) {
       case "say":
@@ -1550,7 +1588,12 @@ export class PlannerLoop {
           batch_seq: this.#batchSeq,
           input_capture_monotonic_ms: inputCaptureMonotonicMs,
           input_capture_ntp_ms: inputCaptureNtpMs,
-          sleep_mode: command.verb === "wait" ? "elapsed_credit" : undefined,
+          sleep_mode:
+            command.verb === "wait"
+              ? useElapsedCreditForWait
+                ? "elapsed_credit"
+                : "fixed"
+              : undefined,
         };
         if (awaitCommandResults) {
           const waitPromise = new Promise<ComputerCommandResultsData>(

@@ -59,6 +59,93 @@ const ORDINARY_TEXT_FIELD_ROLES = new Set([
   "axsearchfield",
 ]);
 
+const MODIFIER_OR_MOUSE_HOLD_KEYS = new Set([
+  "cmd",
+  "command",
+  "meta",
+  "super",
+  "ctrl",
+  "control",
+  "option",
+  "opt",
+  "alt",
+  "shift",
+  "fn",
+]);
+
+const DANGEROUS_HELD_MODIFIERS = new Set([
+  "cmd",
+  "command",
+  "meta",
+  "super",
+  "ctrl",
+  "control",
+  "option",
+  "opt",
+  "alt",
+]);
+
+const BENIGN_SINGLE_PRESS_KEYS = new Set([
+  "up",
+  "down",
+  "left",
+  "right",
+  "arrowup",
+  "arrowdown",
+  "arrowleft",
+  "arrowright",
+  "pageup",
+  "pagedown",
+  "home",
+  "end",
+  "space",
+]);
+
+function hasDangerousHeldModifier(heldModifiers?: readonly string[]): boolean {
+  if (!heldModifiers || heldModifiers.length === 0) return false;
+  return heldModifiers.some((k) =>
+    DANGEROUS_HELD_MODIFIERS.has(k.trim().toLowerCase()),
+  );
+}
+
+function isPlainNonModifierKey(rawKey: string | undefined): boolean {
+  if (!rawKey) return false;
+  const k = rawKey.trim().toLowerCase();
+  if (k.length === 0 || k.startsWith("mouse:")) return false;
+  if (MODIFIER_OR_MOUSE_HOLD_KEYS.has(k)) return false;
+  return true;
+}
+
+/**
+ * Zero-latency fast path for passive timing/observation and benign navigation
+ * key actions after deterministic SafetyGate Rules 1-3 have already passed.
+ */
+export function isBenignNavigationOrTimingFastPath(
+  request: FastDeciderRequest,
+): boolean {
+  const cmd = request.command;
+  if (cmd.verb === "wait" || cmd.verb === "inspect" || cmd.verb === "release") {
+    return true;
+  }
+  if (hasDangerousHeldModifier(request.heldModifiers)) {
+    return false;
+  }
+  if (cmd.verb === "hold") {
+    const key = cmd.keys?.[0];
+    return cmd.keys?.length === 1 && isPlainNonModifierKey(key);
+  }
+  if (
+    cmd.verb === "press" &&
+    cmd.elementIndex === undefined &&
+    cmd.keys?.length === 1
+  ) {
+    const key = cmd.keys[0]!.trim().toLowerCase();
+    if (BENIGN_SINGLE_PRESS_KEYS.has(key)) return true;
+    if (/^[a-z0-9]$/.test(key)) return true;
+  }
+  return false;
+}
+
 /**
  * Zero-latency fast path for benign plain text entry or focus on ordinary named
  * search/text fields without sensitive stems or held modifiers.
@@ -123,10 +210,21 @@ export class HeuristicFastDecider implements FastDecider {
           score = 2;
           reason = "pointer_drag";
           break;
-        case "hold":
-          score = 3;
-          reason = "persistent_key_hold";
+        case "hold": {
+          const heldKey = command.keys?.[0];
+          if (
+            command.keys?.length === 1 &&
+            isPlainNonModifierKey(heldKey) &&
+            !hasDangerousHeldModifier(request.heldModifiers)
+          ) {
+            score = 1;
+            reason = "low_impact_key_hold";
+          } else {
+            score = 3;
+            reason = "persistent_key_hold";
+          }
           break;
+        }
         case "press": {
           const keys = command.keys ?? [];
           if (
@@ -208,6 +306,15 @@ export class ModelFastDecider implements FastDecider {
   ): Promise<FastDeciderVerdict> {
     if (request.command.category !== "acting") {
       return this.#fallback.decide(request);
+    }
+
+    if (isBenignNavigationOrTimingFastPath(request)) {
+      return {
+        score0to4: 1,
+        risk: normalizeScoreToRisk(1),
+        reason: "benign_navigation_or_timing_fast_path",
+        source: "fast_path",
+      };
     }
 
     if (isBenignSafeFieldFastPath(request)) {

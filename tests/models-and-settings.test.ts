@@ -13,6 +13,7 @@ import {
   applySkydiveSettingUpdate,
   buildFencedPlannerPrompt,
   buildSkydiveSettingsSections,
+  createModelAdapter,
   createSkydiveSettingsState,
   resolveCodexAppServerLaunchSpec,
   resolveEffectiveCoordinateSpace,
@@ -519,5 +520,67 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(inputItems[0]?.type).toBe("image");
     expect(String(inputItems[0]?.url)).toMatch(/^data:image\/jpeg;base64,/);
     client.close();
+  });
+
+  it("forwards opt-in enableThinking=false on openai-compatible planStream and always disables thinking on decide", async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const adapter = createModelAdapter({
+      provider: "openai-compatible",
+      model: "qwen4-test",
+      baseUrl: "http://127.0.0.1:9999/v1",
+      supportsVision: true,
+      enableThinking: false,
+      fetchFn: async (_url, init) => {
+        const body = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as Record<string, unknown>;
+        capturedBodies.push(body);
+        if (body.stream === true) {
+          const sse =
+            'data: {"choices":[{"delta":{"content":"hold w\\n"}}]}\n\ndata: [DONE]\n\n';
+          return new Response(sse, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              { message: { content: '{"score": 2, "reason": "ok"}' } },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    const out: string[] = [];
+    for await (const chunk of adapter.planStream({
+      turnId: "t-nothink",
+      userText: "move up",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      requiresVision: false,
+    })) {
+      out.push(chunk);
+    }
+    expect(out.join("")).toBe("hold w\n");
+    expect(capturedBodies[0]?.chat_template_kwargs).toEqual({
+      enable_thinking: false,
+    });
+
+    const risk = await adapter.decide?.({
+      command: {
+        line: "click 500 500",
+        verb: "click",
+        category: "acting",
+        args: [500, 500],
+      },
+      mode: "drive",
+    });
+    expect(risk?.score0to4).toBe(2);
+    expect(capturedBodies[1]?.chat_template_kwargs).toEqual({
+      enable_thinking: false,
+    });
   });
 });
