@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -10,6 +9,11 @@ import type {
   SkydiveMode,
 } from "../protocol/types.js";
 import type { FastDeciderRequest } from "../safety/fast-decider.js";
+import {
+  getSharedCodexAppServer,
+  SKYDIVE_CODEX_TOOL_PREAMBLE,
+  type CodexAppServerClient,
+} from "./codex-app-server.js";
 
 export type SkydiveModelProvider =
   | "openai"
@@ -183,7 +187,7 @@ function buildSystemPrompt(
       "double X Y",
       "drag X1 Y1 X2 Y2",
       "scroll X Y DX DY          (DY > 0 scrolls down, DY < 0 scrolls up; e.g. 300-600 per page step)",
-      'type "text"               (types into the focused field; use \\n for Return, \\t for Tab)',
+      'type "text"               (types single-line text into the focused field; for newlines, emit press return between separate type lines)',
       "press KEY[+KEY]           (e.g. press cmd+l, press cmd+s, press return, press cmd+shift+g)",
       "hold KEY | release KEY    (modifiers: cmd, shift, ctrl, option; or hold/release mouse, release all)",
       'open "Name"               (open an app like "Calculator", "TextEdit", "Finder", or a folder path like "/tmp/dir")',
@@ -1167,82 +1171,7 @@ export interface CodexCliModelAdapterOptions {
   readonly reasoningEffort?: string;
   readonly supportsVision?: boolean;
   readonly runner?: CodexCliRunner;
-}
-
-async function* defaultCodexRunner(
-  prompt: string,
-  options: {
-    readonly binaryPath: string;
-    readonly model?: string;
-    readonly reasoningEffort?: string;
-    readonly imagePaths?: readonly string[];
-  },
-  signal?: AbortSignal,
-): AsyncIterable<string> {
-  const workDir = mkdtempSync(path.join(os.tmpdir(), "skydive-codex-cwd-"));
-  const effort = options.reasoningEffort ?? "low";
-  const args = [
-    "exec",
-    "--skip-git-repo-check",
-    "--ephemeral",
-    "-s",
-    "read-only",
-    "-C",
-    workDir,
-    "-c",
-    'approval_policy="never"',
-    "-c",
-    "mcp_servers={}",
-    "-c",
-    `model_reasoning_effort=${JSON.stringify(effort)}`,
-  ];
-  if (options.model && options.model !== "codex-cli") {
-    args.push("--model", options.model);
-  }
-  if (options.imagePaths && options.imagePaths.length > 0) {
-    for (const imgPath of options.imagePaths) {
-      args.push("-i", imgPath);
-    }
-  }
-  args.push("-");
-
-  try {
-    const child = spawn(options.binaryPath, args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      signal,
-    });
-
-    const stderrChunks: Buffer[] = [];
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderrChunks.push(chunk);
-    });
-
-    const exitPromise = new Promise<number>((resolve, reject) => {
-      child.once("error", reject);
-      child.once("close", (code) => resolve(code ?? 0));
-    });
-    exitPromise.catch(() => {});
-
-    child.stdin.on("error", () => {
-      // Ignore EPIPE if child exits early.
-    });
-    child.stdin.end(prompt);
-
-    for await (const chunk of child.stdout) {
-      yield (chunk as Buffer).toString("utf8");
-    }
-
-    const exitCode = await exitPromise;
-    if (exitCode !== 0) {
-      const errText = Buffer.concat(stderrChunks).toString("utf8").trim();
-      throw new SkydiveModelError(
-        "MODEL_REQUEST_FAILED",
-        `codex-cli exited with code ${exitCode}${errText ? `: ${errText}` : ""}`,
-      );
-    }
-  } finally {
-    rmSync(workDir, { recursive: true, force: true });
-  }
+  readonly appServerClient?: CodexAppServerClient;
 }
 
 export class CodexCliModelAdapter implements ModelAdapter {
@@ -1252,7 +1181,8 @@ export class CodexCliModelAdapter implements ModelAdapter {
   readonly supportsVision: boolean;
   readonly #binaryPath: string;
   readonly #reasoningEffort: string;
-  readonly #runner: CodexCliRunner;
+  readonly #runner?: CodexCliRunner;
+  readonly #appServerClient?: CodexAppServerClient;
 
   constructor(options: CodexCliModelAdapterOptions = {}) {
     this.id = options.id ?? "codex-cli";
@@ -1260,7 +1190,8 @@ export class CodexCliModelAdapter implements ModelAdapter {
     this.supportsVision = options.supportsVision ?? true;
     this.#binaryPath = options.binaryPath ?? "codex";
     this.#reasoningEffort = options.reasoningEffort ?? "low";
-    this.#runner = options.runner ?? defaultCodexRunner;
+    this.#runner = options.runner;
+    this.#appServerClient = options.appServerClient;
   }
 
   async *planStream(
@@ -1270,18 +1201,103 @@ export class CodexCliModelAdapter implements ModelAdapter {
     assertVisionSupport(this, input);
     const { system, user } = buildFencedPlannerPrompt(input);
     const startedAt = Date.now();
+
+    const recentHistory =
+      input.history && input.history.length > 0 ? input.history.slice(-4) : [];
+    const historyBlock =
+      recentHistory.length > 0
+        ? [
+            "Previous turns:",
+            ...recentHistory.map(
+              (entry, idx) =>
+                `Prior turn ${idx + 1}:\n${entry.assistantLines}\nResult: ${entry.outcome}`,
+            ),
+            "",
+          ].join("\n")
+        : "";
+
+    // Persistent locked-down `codex app-server` JSON-RPC path (default when no custom runner is injected).
+    if (!this.#runner) {
+      let client: CodexAppServerClient;
+      try {
+        client =
+          this.#appServerClient ??
+          (await getSharedCodexAppServer(this.#binaryPath));
+      } catch (err) {
+        throw new SkydiveModelError(
+          "MODEL_REQUEST_FAILED",
+          `codex app-server startup failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+
+      const inputItems: Array<Record<string, unknown>> = [];
+      if (input.frameJpeg) {
+        const b64 = Buffer.from(input.frameJpeg).toString("base64");
+        inputItems.push({
+          type: "image",
+          url: `data:image/jpeg;base64,${b64}`,
+        });
+      }
+      if (input.inspectJpeg) {
+        const b64 = Buffer.from(input.inspectJpeg).toString("base64");
+        inputItems.push({
+          type: "image",
+          url: `data:image/jpeg;base64,${b64}`,
+        });
+      }
+      inputItems.push({
+        type: "text",
+        text: `${historyBlock}${user}`,
+        text_elements: [],
+      });
+
+      let ttftMs: number | undefined;
+      let inputTokens: number | undefined;
+      let outputTokens: number | undefined;
+
+      try {
+        for await (const chunk of client.runTurn(
+          {
+            instructions: `${SKYDIVE_CODEX_TOOL_PREAMBLE}${system}`,
+            inputItems,
+            model: this.model,
+            effort: this.#reasoningEffort,
+            onUsage: (u) => {
+              if (u.inputTokens !== undefined) inputTokens = u.inputTokens;
+              if (u.outputTokens !== undefined) outputTokens = u.outputTokens;
+            },
+          },
+          signal,
+        )) {
+          if (chunk.length > 0) {
+            if (ttftMs === undefined) ttftMs = Date.now() - startedAt;
+            yield chunk;
+          }
+        }
+      } catch (err) {
+        if (err instanceof SkydiveModelError) throw err;
+        throw new SkydiveModelError(
+          "MODEL_REQUEST_FAILED",
+          err instanceof Error ? err.message : String(err),
+        );
+      }
+
+      input.onUsage?.({
+        ttftMs,
+        totalMs: Date.now() - startedAt,
+        inputTokens,
+        outputTokens,
+      });
+      return;
+    }
+
+    // Custom injected runner path (used by tests / bespoke wrappers).
     const promptParts = [
       system,
       "IMPORTANT: Do NOT call any shell, file, browser, or MCP tools. Reply directly with Skydive DSL command lines ONLY.",
     ];
-    if (input.history && input.history.length > 0) {
-      const historyLines = input.history
-        .slice(-4)
-        .map(
-          (entry, idx) =>
-            `Prior turn ${idx + 1}:\n${entry.assistantLines}\nResult: ${entry.outcome}`,
-        );
-      promptParts.push("", "Previous turns:", ...historyLines);
+    if (historyBlock.length > 0) {
+      promptParts.push("", historyBlock.trimEnd());
     }
     promptParts.push("", user);
     const combinedPrompt = promptParts.join("\n");

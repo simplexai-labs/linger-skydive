@@ -762,7 +762,10 @@ public final class CommandExecutor: @unchecked Sendable {
             let button = resolveClickButton(cmd)
             let clickCount = cmd.clickCount ?? (verb == "double" ? 2 : 1)
 
-            // Element-targeted click (`click #N` / `double #N`): try AX first for left single-click, else click element center.
+            // Element-targeted click (`click #N` / `double #N`):
+            // In drive mode, prefer real HID click at validated element center so Chromium/Electron/web
+            // controls receive genuine pointer coordinates; in background mode, keep AXPress first to
+            // preserve zero cursor movement and zero focus steal.
             if let elRef = cmd.element {
                 let elInfo = axBuilder.elementTargetInfo(tableId: elRef.tableId, index: elRef.index)
                 let pt = elInfo?.center ?? resolvePoint(cmd: cmd, snapshot: snapshot)
@@ -773,6 +776,16 @@ public final class CommandExecutor: @unchecked Sendable {
                 }
                 if mode == .dryRun {
                     return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+                }
+                if mode == .drive {
+                    switch axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index) {
+                    case .success(let validated):
+                        if let clickPt = validated.center ?? pt {
+                            return performCoordinateClick(at: clickPt, button: button, clickCount: clickCount, mode: mode, targetBundleId: targetBundleId, preferredPID: validated.pid)
+                        }
+                    case .failure(let err):
+                        return mapAXError(err)
+                    }
                 }
                 if clickCount == 1 && button == "left" {
                     switch axBuilder.performPress(tableId: elRef.tableId, index: elRef.index) {
@@ -875,6 +888,16 @@ public final class CommandExecutor: @unchecked Sendable {
                 }
                 if mode == .dryRun {
                     return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
+                }
+                if mode == .drive {
+                    switch axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index) {
+                    case .success(let validated):
+                        if let clickPt = validated.center {
+                            return performCoordinateClick(at: clickPt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: validated.pid)
+                        }
+                    case .failure(let err):
+                        return mapAXError(err)
+                    }
                 }
                 switch axBuilder.performPress(tableId: elRef.tableId, index: elRef.index) {
                 case .success:

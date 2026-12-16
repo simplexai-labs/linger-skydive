@@ -204,6 +204,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var activeTargetAppBundleID: String?
     private var lastTargetRectCheckAt: TimeInterval = 0
     private var isSwitchingStream = false
+    private var pendingStreamSwitch = false
 
     public var onFrameReady: FrameHandler?
     public var onPrivacySuppressed: PrivacySuppressionHandler?
@@ -244,7 +245,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 backgroundTargetBundleID = nil
                 backgroundTargetPID = nil
             }
-            return isRunning && (modeChanged || targetChanged)
+            if isRunning && (modeChanged || targetChanged) {
+                if isSwitchingStream {
+                    pendingStreamSwitch = true
+                    return false
+                }
+                return true
+            }
+            return false
         }
         if shouldRestart {
             Task { [weak self] in
@@ -376,6 +384,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         activeTargetAppPID = nil
         activeTargetAppBundleID = nil
         isSwitchingStream = false
+        pendingStreamSwitch = false
         stateLock.unlock()
 
         if let existing {
@@ -396,12 +405,30 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
 
         let acquired = stateLock.withLock { () -> Bool in
-            if isSwitchingStream { return false }
+            if isSwitchingStream {
+                pendingStreamSwitch = true
+                return false
+            }
             isSwitchingStream = true
+            pendingStreamSwitch = false
             return true
         }
         guard acquired else { return }
-        defer { stateLock.withLock { isSwitchingStream = false } }
+        defer {
+            let shouldRetry = stateLock.withLock { () -> Bool in
+                isSwitchingStream = false
+                if pendingStreamSwitch && isRunning {
+                    pendingStreamSwitch = false
+                    return true
+                }
+                return false
+            }
+            if shouldRetry {
+                Task { [weak self] in
+                    await self?.startOrSwitchStream(preferredDisplayID: nil)
+                }
+            }
+        }
 
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)

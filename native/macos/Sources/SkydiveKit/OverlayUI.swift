@@ -440,6 +440,19 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             guard let self else { return }
             self.buildPanelIfNeeded()
             self.currentState = state
+            if state == .thinking || state == .working {
+                if self.isComposerOpen {
+                    self.setComposerOpen(false)
+                } else {
+                    let confirmVisible = (self.confirmView?.isHidden == false)
+                    self.panel?.allowsKeyWindow = confirmVisible
+                    if !confirmVisible {
+                        self.panel?.makeFirstResponder(nil)
+                        self.panel?.resignKey()
+                    }
+                    self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
+                }
+            }
             let displayText = (detail?.isEmpty == false) ? "\(label) · \(detail!)" : label
             self.stateLabel?.stringValue = displayText.isEmpty ? state.rawValue.capitalized : displayText
             self.statusDot?.layer?.backgroundColor = self.colorForState(state).cgColor
@@ -827,11 +840,17 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         isComposerOpen = open
         composerView?.isHidden = !open
         repositionComposer()
-        panel?.allowsKeyWindow = open || (confirmView?.isHidden == false)
+        let allowKey = open || (confirmView?.isHidden == false)
+        panel?.allowsKeyWindow = allowKey
         if open {
             panel?.makeKeyAndOrderFront(nil)
             if let field = composerField {
                 panel?.makeFirstResponder(field)
+            }
+        } else {
+            panel?.makeFirstResponder(nil)
+            if !allowKey {
+                panel?.resignKey()
             }
         }
         refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
@@ -1006,6 +1025,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         field.stringValue = ""
+        setComposerOpen(false)
         onSubmitText?(text)
     }
 }

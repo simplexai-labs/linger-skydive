@@ -381,6 +381,33 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return (pid, bundleID, CGPoint(x: b[0] + b[2] / 2.0, y: b[1] + b[3] / 2.0))
     }
 
+    public func validateElementTarget(
+        tableId: String,
+        index: Int
+    ) -> Result<(pid: pid_t, bundleID: String, role: String, center: CGPoint?), AXExecutionError> {
+        guard AXIsProcessTrusted() else {
+            return .failure(.accessibilityDenied)
+        }
+        guard let (pid, bundleID, stored) = lookupElement(tableId: tableId, index: index) else {
+            return .failure(.unknownElementRef)
+        }
+        if case .suppressed = privacyPolicy.evaluate(frontmostBundleID: bundleID) {
+            return .failure(.protectedApp)
+        }
+        if isSecureElement(stored.element) {
+            return .failure(.protectedApp)
+        }
+        if let staleReason = checkStale(stored) {
+            return .failure(.staleTarget(staleReason))
+        }
+        let liveBounds = elementBounds(stored.element)
+        let b = (liveBounds[2] > 0 && liveBounds[3] > 0) ? liveBounds : stored.bounds
+        let center: CGPoint? = (b.count >= 4 && b[2] > 0 && b[3] > 0)
+            ? CGPoint(x: b[0] + b[2] / 2.0, y: b[1] + b[3] / 2.0)
+            : nil
+        return .success((pid, bundleID, stored.role, center))
+    }
+
     public func performPress(tableId: String, index: Int) -> Result<Void, AXExecutionError> {
         guard AXIsProcessTrusted() else {
             return .failure(.accessibilityDenied)

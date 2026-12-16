@@ -2,17 +2,23 @@ import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   AnthropicModelAdapter,
+  CodexAppServerClient,
   CodexCliModelAdapter,
   FakeModelAdapter,
   GeminiModelAdapter,
   OpenAICompatibleModelAdapter,
   OpenAIModelAdapter,
+  SKYDIVE_CODEX_TOOL_NAME,
   SkydiveModelError,
   applySkydiveSettingUpdate,
   buildFencedPlannerPrompt,
   buildSkydiveSettingsSections,
   createSkydiveSettingsState,
+  resolveCodexAppServerLaunchSpec,
   resolveEffectiveCoordinateSpace,
+  splitCodexToolLines,
+  type CodexRpcTransport,
+  type JsonRpcMessage,
   type ModelTurnUsage,
 } from "../packages/core/src/index.js";
 import { parseServeOptions } from "../packages/cli/src/commands.js";
@@ -392,5 +398,126 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(capturedEffort).toBe("low");
     expect(capturedPrompt).toContain("Previous turns:");
     expect(capturedPrompt).toContain('open "Calculator"');
+  });
+
+  it("locks down codex app-server launch spec, streams skydive_commands over JSON-RPC, and fails closed on disallowed tools", async () => {
+    // 1. Launch spec disables available features & every configured MCP server
+    const spec = resolveCodexAppServerLaunchSpec("/usr/local/bin/codex", (_bin, args) => {
+      if (args[0] === "features") {
+        return "shell_tool stable true\nplugins stable true\napps stable true\n";
+      }
+      if (args.includes("mcp")) {
+        return JSON.stringify([{ name: "github" }, { name: "linear" }]);
+      }
+      return undefined;
+    });
+    expect(spec.argv).toContain("app-server");
+    expect(spec.argv).toContain("--disable");
+    expect(spec.argv).toContain("shell_tool");
+    expect(spec.argv).toContain("plugins");
+    expect(spec.argv).toContain('web_search="disabled"');
+    expect(spec.argv).toContain("mcp_servers.github.enabled=false");
+    expect(spec.argv).toContain("mcp_servers.linear.enabled=false");
+    expect(spec.disabledMcpServers.has("github")).toBe(true);
+
+    // Missing shell_tool feature fails closed
+    expect(() =>
+      resolveCodexAppServerLaunchSpec("/usr/local/bin/codex", () => "plugins stable true\n"),
+    ).toThrow(/shell_tool/);
+
+    expect(splitCodexToolLines({ lines: ["click 10 20\ntype \"hi\"", "  "] })).toEqual([
+      "click 10 20",
+      'type "hi"',
+    ]);
+
+    // 2. Fake JSON-RPC transport testing handshake + skydive_commands + token usage
+    const sent: Array<Record<string, unknown>> = [];
+    let msgHandler: ((msg: JsonRpcMessage) => void) | undefined;
+    const fakeTransport: CodexRpcTransport = {
+      send(msg) {
+        sent.push(msg);
+        const method = typeof msg.method === "string" ? msg.method : undefined;
+        const id = msg.id as number | undefined;
+        queueMicrotask(() => {
+          if (method === "initialize" && id !== undefined) {
+            msgHandler?.({ id, result: { ok: true } });
+          } else if (method === "mcpServerStatus/list" && id !== undefined) {
+            msgHandler?.({
+              id,
+              result: { data: [{ name: "github", tools: [] }] },
+            });
+          } else if (method === "thread/start" && id !== undefined) {
+            msgHandler?.({ id, result: { thread: { id: "thr-1" } } });
+          } else if (method === "turn/start" && id !== undefined) {
+            msgHandler?.({ id, result: { turn: { id: "turn-1" } } });
+            msgHandler?.({
+              method: "thread/tokenUsage/updated",
+              params: {
+                threadId: "thr-1",
+                tokenUsage: { last: { inputTokens: 321, outputTokens: 19 } },
+              },
+            });
+            msgHandler?.({
+              id: 901,
+              method: "item/tool/call",
+              params: {
+                threadId: "thr-1",
+                tool: SKYDIVE_CODEX_TOOL_NAME,
+                arguments: { lines: ['open "Calculator"', 'done "ok"'] },
+              },
+            });
+            msgHandler?.({
+              method: "turn/completed",
+              params: { threadId: "thr-1", turn: { id: "turn-1", status: "completed" } },
+            });
+          }
+        });
+      },
+      onMessage(h) {
+        msgHandler = h;
+      },
+      onClose() {},
+      stderrTail() {
+        return "";
+      },
+      close() {},
+    };
+
+    const client = new CodexAppServerClient(
+      fakeTransport,
+      new Set(["github"]),
+      "/tmp/codex-empty",
+    );
+    await client.start();
+
+    let usage: ModelTurnUsage | undefined;
+    const adapter = new CodexCliModelAdapter({
+      model: "gpt-6.2-sol",
+      appServerClient: client,
+    });
+    const chunks: string[] = [];
+    for await (const chunk of adapter.planStream({
+      turnId: "t-app-server",
+      userText: "open calculator",
+      mode: "drive",
+      coordinateSpace: "pixels",
+      frameJpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      onUsage: (u) => {
+        usage = u;
+      },
+    })) {
+      chunks.push(chunk);
+    }
+
+    expect(chunks.join("")).toBe('open "Calculator"\ndone "ok"\n');
+    expect(usage?.inputTokens).toBe(321);
+    expect(usage?.outputTokens).toBe(19);
+    const turnStartReq = sent.find((m) => m.method === "turn/start");
+    expect((turnStartReq?.params as Record<string, unknown>)?.effort).toBe("low");
+    const inputItems = (turnStartReq?.params as Record<string, unknown>)
+      ?.input as Array<Record<string, unknown>>;
+    expect(inputItems[0]?.type).toBe("image");
+    expect(String(inputItems[0]?.url)).toMatch(/^data:image\/jpeg;base64,/);
+    client.close();
   });
 });
