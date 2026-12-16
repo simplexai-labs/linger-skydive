@@ -6,5 +6,6 @@ coverage/
 *.log
 .env
 .env.*
+.build/
 native/macos/.build/
 .cache/
