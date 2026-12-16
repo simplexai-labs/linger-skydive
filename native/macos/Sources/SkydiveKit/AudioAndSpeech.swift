@@ -385,7 +385,7 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             }
         }
         setSpeaking(true)
-        playerNode.scheduleBuffer(buffer) { [weak self] in
+        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
             guard let self else { return }
             var shouldClearSpeaking = false
             var reportProgress: (Bool, Double, UInt64)?
@@ -395,6 +395,7 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
                 self.pendingPCMCount = max(0, self.pendingPCMCount - 1)
                 let playedMs = (Double(self.playedPCMSamples) / 24_000.0) * 1000.0
                 if self.pendingPCMCount == 0 && !self.synthesizer.isSpeaking {
+                    self.playedPCMSamples = 0
                     shouldClearSpeaking = true
                     reportProgress = (false, playedMs, gen)
                 } else {

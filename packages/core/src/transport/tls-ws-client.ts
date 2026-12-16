@@ -151,7 +151,13 @@ async function openConnectTunnel(params: {
         fail(new TlsWebSocketError("ws_proxy_failed", false));
         return;
       }
-      const parsed = parseHttpUpgradeResponse(headBuf);
+      let parsed;
+      try {
+        parsed = parseHttpUpgradeResponse(headBuf);
+      } catch {
+        fail(new TlsWebSocketError("ws_proxy_failed", false));
+        return;
+      }
       if (!parsed) return;
       sock.off("data", onData);
       sock.off("error", onError);

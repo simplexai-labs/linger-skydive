@@ -898,6 +898,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         case "start":
             let alreadyStreaming = stateLock.withLock { isMicStreaming }
             guard !alreadyStreaming else {
+                socketClient.sendText(
+                    type: "input.audio.start",
+                    data: [
+                        "sample_rate": .int(24_000),
+                        "commit": .bool(true),
+                    ]
+                )
                 socketClient.sendText(type: "mic.state", data: ["state": .string(micCapture.state.rawValue)])
                 return
             }

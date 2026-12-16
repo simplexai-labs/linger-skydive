@@ -62,14 +62,37 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
 export interface SkydiveSettingsExtraInfo {
   readonly activeDisplayLabel?: string;
   readonly availableProviders?: readonly SkydiveModelProvider[];
+  readonly resolvedPlannerIsRemote?: boolean;
 }
 
 export function createSkydiveSettingsState(
   overrides: Partial<SkydiveSettingsState> = {},
 ): SkydiveSettingsState {
-  return {
+  const hasExplicitVoiceModeKey = Object.prototype.hasOwnProperty.call(
+    overrides,
+    "voiceMode",
+  );
+  const definedEntries = Object.entries(overrides).filter(
+    ([, value]) => value !== undefined,
+  );
+  const merged = {
     ...DEFAULT_SKYDIVE_SETTINGS,
-    ...overrides,
+    ...(Object.fromEntries(definedEntries) as Partial<SkydiveSettingsState>),
+  };
+
+  // Migrate pre-`voiceMode` configs (`voiceSttEnabled: true` without any
+  // `voiceMode` key) to `push-to-talk`, while preserving `"off"` whenever
+  // `voiceMode` was explicitly `"off"` OR downgraded from an unknown enum to
+  // `undefined` (`R2-P0-05`).
+  const effectiveVoiceMode =
+    !hasExplicitVoiceModeKey && overrides.voiceSttEnabled === true
+      ? "push-to-talk"
+      : merged.voiceMode;
+
+  return {
+    ...merged,
+    voiceMode: effectiveVoiceMode,
+    voiceSttEnabled: effectiveVoiceMode !== "off",
   };
 }
 
@@ -256,7 +279,10 @@ export function buildSkydiveSettingsSections(
           kind: "choice",
           value: state.voiceMode,
           enabled: true,
-          hint: "Local Live keeps all speech recognition and synthesis strictly on-device (127.0.0.1 sidecars) and never falls back to cloud voice. Pair with a local Vision model for 100% on-device data flow.",
+          hint:
+            extras.resolvedPlannerIsRemote && state.voiceMode === "local-live"
+              ? "[Remote Planner Active] Local Live keeps all speech recognition and synthesis strictly on-device (127.0.0.1 sidecars), while text transcripts and screen frames go to your active remote planner."
+              : "Local Live keeps all speech recognition and synthesis strictly on-device (127.0.0.1 sidecars) and never falls back to cloud voice. Pair with a local Vision model for 100% on-device data flow.",
           choices: [
             {
               value: "off",
@@ -443,7 +469,6 @@ export function applySkydiveSettingUpdate(
     case "compositeVideoCursor":
     case "opensWithVoice":
     case "sendSystemAudio":
-    case "voiceSttEnabled":
     case "instantCommandsEnabled":
     case "supportsVision": {
       const parsed = parseBooleanValue(value);
@@ -455,6 +480,31 @@ export function applySkydiveSettingUpdate(
         };
       }
       return { ok: true, nextState: { ...state, [id]: parsed } };
+    }
+    case "voiceSttEnabled": {
+      const parsed = parseBooleanValue(value);
+      if (parsed === undefined) {
+        return {
+          ok: false,
+          nextState: state,
+          error: 'voiceSttEnabled expects "true" or "false"',
+        };
+      }
+      const nextVoiceMode = parsed
+        ? state.voiceMode === "off"
+          ? "push-to-talk"
+          : state.voiceMode
+        : state.voiceMode === "push-to-talk"
+          ? "off"
+          : state.voiceMode;
+      return {
+        ok: true,
+        nextState: {
+          ...state,
+          voiceMode: nextVoiceMode,
+          voiceSttEnabled: nextVoiceMode !== "off",
+        },
+      };
     }
     case "displayFrameRate": {
       const parsed = parseRangeNumber(value, 1, 15);
@@ -514,7 +564,7 @@ export function applySkydiveSettingUpdate(
         nextState: {
           ...state,
           voiceMode: value,
-          voiceSttEnabled: value !== "off" ? true : state.voiceSttEnabled,
+          voiceSttEnabled: value !== "off",
         },
       };
     }

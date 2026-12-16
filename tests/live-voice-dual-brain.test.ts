@@ -18,8 +18,11 @@ import {
   SkydiveEngine,
   StreamingPcm16Resampler,
   StreamingWavPcmDecoder,
+  TlsWebSocketClient,
   WebSocketFrameDecoder,
+  XaiRealtimeVoiceSession,
   computeAcceptKey,
+  createSkydiveSettingsState,
   encodeCloseFrame,
   encodePcm16ToWav,
   encodeWebSocketFrame,
@@ -328,7 +331,10 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
         type: "response.function_call_arguments.done",
         call_id: "call-act-2",
         name: "skydive_act",
-        arguments: JSON.stringify({ instruction: "Move pointer" }),
+        arguments: JSON.stringify({
+          instruction: "Move pointer",
+          user_requested_action: true,
+        }),
       });
 
       await waitFor(
@@ -383,6 +389,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
         name: "skydive_act",
         arguments: JSON.stringify({
           instruction: "Try escalating to drive",
+          user_requested_action: true,
           mode: "drive",
         }),
       });
@@ -765,5 +772,494 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
         /\bprocess\.env\b/,
       );
     }
+  });
+
+  it("R2-P0-01..05 & R2-P1-01..06: blocks Escape late-transcript auth, stale response_id, small-talk acting, queued guide escalation, post-response.done barge-in, confirm-deny success spoofing, and pending handshake socket leaks", async () => {
+    const xai = await startMockXaiRealtimeServer();
+    const executed: Array<{ text: string; mode: string }> = [];
+    let activeUserMode: "drive" | "guide" | "dry-run" | "background" = "drive";
+    let gateA: (() => void) | undefined;
+    let playedMs = 0;
+    let audioFrames = 0;
+
+    const session = new XaiRealtimeVoiceSession({
+      sessionId: "sess-r2",
+      generation: 1,
+      apiKey: "xai-test-key",
+      webSocketUrl: xai.url,
+      allowInsecureLoopbackWsForTesting: true,
+      getUserMode: () => activeUserMode,
+      getPlayedMs: () => playedMs,
+      onAudioDelta: () => {
+        audioFrames += 1;
+      },
+      onExecuteTurn: async (req) => {
+        if (req.instruction === "gate-a") {
+          executed.push({ text: req.instruction, mode: req.mode });
+          await new Promise<void>((r) => {
+            gateA = r;
+          });
+          return {
+            turnId: "t-a",
+            ok: true,
+            records: [],
+            parseErrors: [],
+          };
+        }
+        if (req.instruction === "confirm-denied") {
+          return {
+            turnId: "t-denied",
+            ok: true,
+            records: [
+              {
+                cmdId: "cmd-del",
+                command: {
+                  verb: "press",
+                  combo: "cmd+delete",
+                  line: "press cmd+delete",
+                },
+                verdict: {
+                  outcome: "confirm",
+                  risk: "high",
+                  reason: "always_confirm_shortcut:cmd+delete",
+                },
+                executed: false,
+              },
+            ],
+            parseErrors: [],
+          };
+        }
+        executed.push({ text: req.instruction, mode: req.mode });
+        return {
+          turnId: `t-${req.callId}`,
+          ok: true,
+          records: [],
+          parseErrors: [],
+        };
+      },
+      onStopRequested: () => undefined,
+    });
+
+    await session.connect();
+
+    try {
+      // 1a. R2-P0-02 (RTT in-flight race): Escape called while speech_started + transcription.completed are in flight on wire -> ZERO execution!
+      xai.sendServerEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "in-esc-inflight",
+      });
+      session.handleAudioEnd(false);
+      xai.sendServerEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "in-esc-inflight",
+        transcript: "click delete",
+      });
+      xai.sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-esc-1" },
+      });
+      xai.sendServerEvent({
+        type: "response.function_call_arguments.done",
+        response_id: "resp-esc-1",
+        call_id: "call-after-esc-1",
+        name: "skydive_act",
+        arguments: JSON.stringify({
+          instruction: "should-not-run-esc-1",
+          user_requested_action: true,
+        }),
+      });
+      await waitFor(() =>
+        xai.receivedJson.some(
+          (m) =>
+            m.type === "conversation.item.create" &&
+            (m.item as { call_id?: string })?.call_id === "call-after-esc-1",
+        ),
+      );
+      expect(executed).toHaveLength(0);
+
+      // 1b. R2-P0-02 (Post-speech_started Escape): new mic audio resumes, speech_started arrives FIRST, then Escape, then late transcription.completed -> ZERO execution!
+      session.sendMicPcm16(makeSinePcm16(40));
+      let sawSpeechStarted = false;
+      xai.sendServerEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "in-esc-2",
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      sawSpeechStarted = true;
+      expect(sawSpeechStarted).toBe(true);
+      session.handleAudioEnd(false);
+      xai.sendServerEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "in-esc-2",
+        transcript: "click delete again",
+      });
+      xai.sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-esc-2" },
+      });
+      xai.sendServerEvent({
+        type: "response.function_call_arguments.done",
+        response_id: "resp-esc-2",
+        call_id: "call-after-esc-2",
+        name: "skydive_act",
+        arguments: JSON.stringify({
+          instruction: "should-not-run-esc-2",
+          user_requested_action: true,
+        }),
+      });
+      await waitFor(() =>
+        xai.receivedJson.some(
+          (m) =>
+            m.type === "conversation.item.create" &&
+            (m.item as { call_id?: string })?.call_id === "call-after-esc-2",
+        ),
+      );
+      expect(executed).toHaveLength(0);
+
+      // Resume microphone for subsequent test cases
+      session.sendMicPcm16(makeSinePcm16(40));
+
+      // 2. R2-P0-01: Casual chat ("Hello" without user_requested_action: true) AND stale response_id ("old" vs active "r") -> ZERO execution!
+      xai.sendServerEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "in-chat",
+      });
+      xai.sendServerEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "in-chat",
+        transcript: "Hello",
+      });
+      xai.sendServerEvent({
+        type: "response.created",
+        response: { id: "r" },
+      });
+      // Stale response_id event must be dropped completely
+      xai.sendServerEvent({
+        type: "response.function_call_arguments.done",
+        response_id: "old",
+        call_id: "call-stale-resp",
+        name: "skydive_act",
+        arguments: JSON.stringify({
+          instruction: "stale-resp-act",
+          user_requested_action: true,
+        }),
+      });
+      // Small-talk tool call without explicit structured user_requested_action: true must be denied
+      xai.sendServerEvent({
+        type: "response.function_call_arguments.done",
+        response_id: "r",
+        call_id: "call-smalltalk",
+        name: "skydive_act",
+        arguments: JSON.stringify({ instruction: "unrequested-act" }),
+      });
+      await waitFor(() =>
+        xai.receivedJson.some(
+          (m) =>
+            m.type === "conversation.item.create" &&
+            (m.item as { call_id?: string })?.call_id === "call-smalltalk",
+        ),
+      );
+      expect(executed).toHaveLength(0);
+
+      // 3. R2-P0-03: A starts in `drive`, B queues, user switches to `guide` before A finishes -> B MUST NOT act!
+      xai.sendServerEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "in-q1",
+      });
+      xai.sendServerEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "in-q1",
+        transcript: "Click A then B",
+      });
+      xai.sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-q1" },
+      });
+      xai.sendServerEvent({
+        type: "response.function_call_arguments.done",
+        response_id: "resp-q1",
+        call_id: "call-q1-a",
+        name: "skydive_act",
+        arguments: JSON.stringify({
+          instruction: "gate-a",
+          user_requested_action: true,
+        }),
+      });
+      xai.sendServerEvent({
+        type: "response.function_call_arguments.done",
+        response_id: "resp-q1",
+        call_id: "call-q1-b",
+        name: "skydive_act",
+        arguments: JSON.stringify({
+          instruction: "queued-b-should-block-in-guide",
+          user_requested_action: true,
+        }),
+      });
+      await waitFor(() => gateA !== undefined);
+      activeUserMode = "guide";
+      gateA?.();
+      gateA = undefined;
+      await waitFor(() =>
+        xai.receivedJson.some(
+          (m) =>
+            m.type === "conversation.item.create" &&
+            (m.item as { call_id?: string })?.call_id === "call-q1-b",
+        ),
+      );
+      expect(executed).toEqual([{ text: "gate-a", mode: "drive" }]);
+
+      // 4. R2-P0-04: A executing, B queued -> server sends `response.done` -> user barges in -> A finishes -> B MUST NOT start!
+      activeUserMode = "drive";
+      executed.length = 0;
+      xai.sendServerEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "in-q2",
+      });
+      xai.sendServerEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "in-q2",
+        transcript: "Run A and B",
+      });
+      xai.sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-q2" },
+      });
+      xai.sendServerEvent({
+        type: "response.function_call_arguments.done",
+        response_id: "resp-q2",
+        call_id: "call-q2-a",
+        name: "skydive_act",
+        arguments: JSON.stringify({
+          instruction: "gate-a",
+          user_requested_action: true,
+        }),
+      });
+      xai.sendServerEvent({
+        type: "response.function_call_arguments.done",
+        response_id: "resp-q2",
+        call_id: "call-q2-b",
+        name: "skydive_act",
+        arguments: JSON.stringify({
+          instruction: "b-after-response-done-barge",
+          user_requested_action: true,
+        }),
+      });
+      xai.sendServerEvent({
+        type: "response.done",
+        response: { id: "resp-q2", status: "completed" },
+      });
+      await waitFor(() => gateA !== undefined);
+      session.bargeIn({ localSpeech: false });
+      gateA?.();
+      gateA = undefined;
+      await new Promise((r) => setTimeout(r, 30));
+      expect(executed).toEqual([{ text: "gate-a", mode: "drive" }]);
+
+      // 5. R2-P1-01: User denies confirmation -> tool output reports ok:false, status:"denied_by_user" (NEVER "succeeded")
+      xai.sendServerEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "in-deny",
+      });
+      xai.sendServerEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "in-deny",
+        transcript: "Delete that file",
+      });
+      xai.sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-deny" },
+      });
+      xai.sendServerEvent({
+        type: "response.function_call_arguments.done",
+        response_id: "resp-deny",
+        call_id: "call-deny-1",
+        name: "skydive_act",
+        arguments: JSON.stringify({
+          instruction: "confirm-denied",
+          user_requested_action: true,
+        }),
+      });
+      await waitFor(() =>
+        xai.receivedJson.some(
+          (m) =>
+            m.type === "conversation.item.create" &&
+            (m.item as { call_id?: string })?.call_id === "call-deny-1",
+        ),
+      );
+      const denyMsg = xai.receivedJson.find(
+        (m) =>
+          m.type === "conversation.item.create" &&
+          (m.item as { call_id?: string })?.call_id === "call-deny-1",
+      );
+      const denyOutputStr =
+        (denyMsg?.item as { output?: string })?.output ?? "";
+      expect(denyOutputStr).toContain('"ok":false');
+      expect(denyOutputStr).toContain('"status":"denied_by_user"');
+
+      // 6. R2-P1-03: Consecutive replies (3,000 ms then 800 ms) truncate ONLY second reply's audio duration
+      playedMs = 0;
+      audioFrames = 0;
+      xai.sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-audio-1" },
+      });
+      xai.sendServerEvent({
+        type: "response.output_item.added",
+        response_id: "resp-audio-1",
+        item: { id: "item-audio-1", type: "message" },
+      });
+      xai.sendServerEvent({
+        type: "response.output_audio.delta",
+        response_id: "resp-audio-1",
+        delta: Buffer.alloc(24_000 * 2 * 3, 1).toString("base64"), // 3,000 ms = 75 frames
+      });
+      xai.sendServerEvent({
+        type: "response.done",
+        response: { id: "resp-audio-1", status: "completed" },
+      });
+      await waitFor(() => audioFrames >= 75);
+      playedMs = 3000;
+
+      // Second reply starts while cumulative playedMs was 3000, advances by 800 to 3800
+      xai.sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-audio-2" },
+      });
+      xai.sendServerEvent({
+        type: "response.output_item.added",
+        response_id: "resp-audio-2",
+        item: { id: "item-audio-2", type: "message" },
+      });
+      xai.sendServerEvent({
+        type: "response.output_audio.delta",
+        response_id: "resp-audio-2",
+        delta: Buffer.alloc(24_000 * 2 * 1, 1).toString("base64"), // 1,000 ms = 25 frames
+      });
+      await waitFor(() => audioFrames >= 100);
+      playedMs = 3800;
+      session.bargeIn({ localSpeech: false });
+      await waitFor(() =>
+        xai.receivedJson.some((m) => m.type === "conversation.item.truncate"),
+      );
+      const trunc = [...xai.receivedJson]
+        .reverse()
+        .find((m) => m.type === "conversation.item.truncate");
+      expect(trunc).toMatchObject({
+        item_id: "item-audio-2",
+        audio_end_ms: 800,
+      });
+    } finally {
+      await session.close(50);
+      await xai.close();
+    }
+
+    // 7. R2-P1-05: Closing while waiting for `session.updated` destroys pending socket within deadline
+    let acceptedPendingSockets = 0;
+    let closedPendingSockets = 0;
+    const stalledServer = http.createServer();
+    stalledServer.on("upgrade", (req, socket) => {
+      const key = req.headers["sec-websocket-key"];
+      if (typeof key !== "string") {
+        socket.destroy();
+        return;
+      }
+      acceptedPendingSockets += 1;
+      socket.on("error", () => undefined);
+      socket.on("end", () => socket.destroy());
+      socket.on("close", () => {
+        closedPendingSockets += 1;
+      });
+      socket.resume();
+      socket.write(
+        [
+          "HTTP/1.1 101 Switching Protocols",
+          "Upgrade: websocket",
+          "Connection: Upgrade",
+          `Sec-WebSocket-Accept: ${computeAcceptKey(key)}`,
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      // Never send `session.updated`!
+    });
+    await new Promise<void>((r) => stalledServer.listen(0, "127.0.0.1", r));
+    const stalledPort = (stalledServer.address() as net.AddressInfo).port;
+    const stalledSession = new XaiRealtimeVoiceSession({
+      sessionId: "sess-stalled",
+      generation: 1,
+      apiKey: "xai-key",
+      webSocketUrl: `ws://127.0.0.1:${stalledPort}/v1/realtime`,
+      allowInsecureLoopbackWsForTesting: true,
+      sessionTimeoutMs: 6_000,
+      getUserMode: () => "dry-run",
+      onAudioDelta: () => undefined,
+      onExecuteTurn: async () => ({
+        turnId: "noop",
+        ok: true,
+        records: [],
+        parseErrors: [],
+      }),
+      onStopRequested: () => undefined,
+    });
+    try {
+      const connectPromise = stalledSession.connect().catch((e: unknown) => e);
+      await waitFor(() => acceptedPendingSockets === 1);
+      const t0 = performance.now();
+      await stalledSession.close(50);
+      expect(performance.now() - t0).toBeLessThan(250);
+      await connectPromise;
+      await waitFor(() => closedPendingSockets === 1);
+    } finally {
+      await new Promise<void>((r) => stalledServer.close(() => r()));
+    }
+
+    // 8. R2-P1-06: Malformed proxy HTTP response & untrusted non-x.ai endpoint fail closed without uncaught errors
+    const badProxy = net.createServer((sock) => {
+      sock.once("data", () => {
+        sock.write("GARBAGE_NOT_HTTP\r\n\r\n");
+      });
+    });
+    await new Promise<void>((r) => badProxy.listen(0, "127.0.0.1", r));
+    const badProxyPort = (badProxy.address() as net.AddressInfo).port;
+    try {
+      await expect(
+        TlsWebSocketClient.connect({
+          url: "wss://api.x.ai/v1/realtime",
+          proxyUrl: `http://127.0.0.1:${badProxyPort}`,
+          handshakeTimeoutMs: 500,
+        }),
+      ).rejects.toMatchObject({ code: "ws_proxy_failed" });
+    } finally {
+      await new Promise<void>((r) => badProxy.close(() => r()));
+    }
+
+    const untrustedHostSession = new XaiRealtimeVoiceSession({
+      sessionId: "sess-bad-host",
+      generation: 1,
+      apiKey: "xai-key",
+      webSocketUrl: "wss://evil.example.com/v1/realtime",
+      getUserMode: () => "dry-run",
+      onAudioDelta: () => undefined,
+      onExecuteTurn: async () => ({
+        turnId: "noop",
+        ok: true,
+        records: [],
+        parseErrors: [],
+      }),
+      onStopRequested: () => undefined,
+    });
+    await expect(untrustedHostSession.connect()).rejects.toMatchObject({
+      code: "xai_invalid_endpoint",
+    });
+
+    // 9. R2-P0-05: Downgraded `{ voiceMode: undefined }` & `local-live -> off` keep voiceMode === "off" and voiceSttEnabled === false
+    const downgraded = createSkydiveSettingsState({
+      mode: "guide",
+      voiceMode: undefined,
+      opensWithVoice: true,
+    });
+    expect(downgraded.voiceMode).toBe("off");
+    expect(downgraded.voiceSttEnabled).toBe(false);
+    expect(downgraded.mode).toBe("guide");
   });
 });

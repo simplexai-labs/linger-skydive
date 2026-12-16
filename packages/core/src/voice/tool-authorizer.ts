@@ -8,6 +8,7 @@ export interface HumanUtteranceGrant {
   readonly inputItemId: string;
   readonly transcript: string;
   readonly grantedAtMs: number;
+  boundResponseId?: string;
 }
 
 export type ToolAuthorizationDecision =
@@ -24,6 +25,8 @@ export type ToolAuthorizationDecision =
         | "session_mismatch"
         | "background_update_unauthorized"
         | "missing_final_human_transcript"
+        | "response_grant_mismatch"
+        | "missing_explicit_action_intent"
         | "guide_mode_acting_denied"
         | "unknown_tool";
     };
@@ -61,16 +64,23 @@ export function clampVoiceToolMode(
   return "drive";
 }
 
+const MAX_CANCELLED_INPUT_IDS = 128;
+
 /**
- * Enforces that only a completed, non-empty human utterance in the active
- * `(sessionId, generation)` grants screen-acting or guide tool authorization.
- * Raw VAD `speech_started`, interim `in_progress` transcripts, and background
- * `note()`/`tell()` context updates never authorize tools (`P0-01`, `A01..A05`).
+ * Enforces that only a completed, uncancelled human utterance in the active
+ * `(sessionId, generation)` bound to the active `responseId` grants screen-acting
+ * or guide tool authorization. Raw VAD `speech_started`, interim `in_progress`
+ * transcripts, cancelled (`Escape`) inputs whose late transcription arrives
+ * afterwards, stale `response_id` events, and non-action small-talk calls never
+ * authorize screen actions (`P0-01`, `R2-P0-01`, `R2-P0-02`).
  */
 export class VoiceToolAuthorizer {
   #sessionId: string;
   #generation: number;
   #activeGrant: HumanUtteranceGrant | undefined;
+  #currentSpeechInputId: string | undefined;
+  #activeSpeechCancelled = false;
+  readonly #cancelledInputIds = new Set<string>();
   readonly #seenCallIds = new Set<string>();
 
   constructor(sessionId: string, generation: number) {
@@ -82,20 +92,47 @@ export class VoiceToolAuthorizer {
     this.#sessionId = sessionId;
     this.#generation = generation;
     this.#activeGrant = undefined;
+    this.#currentSpeechInputId = undefined;
+    this.#activeSpeechCancelled = false;
+    this.#cancelledInputIds.clear();
     this.#seenCallIds.clear();
   }
 
   /**
    * Called on raw `speech_started` (barge-in): revokes any prior turn's grant
-   * without granting new authority until a final human transcript arrives.
+   * and tracks the new input item without granting authority until its final
+   * human transcript arrives.
    */
-  onSpeechStarted(): void {
+  onSpeechStarted(inputItemId?: string): void {
     this.#activeGrant = undefined;
+    this.#activeSpeechCancelled = false;
+    const trimmed = inputItemId?.trim();
+    this.#currentSpeechInputId =
+      trimmed && trimmed.length > 0 ? trimmed : undefined;
+  }
+
+  /**
+   * Tombstones the active/specified input item on Escape or explicit abort so a
+   * late `input_audio_transcription.completed` for that cancelled utterance can
+   * NEVER recreate tool authorization (`R2-P0-02`).
+   */
+  cancelActiveInput(inputItemId?: string): void {
+    this.#activeGrant = undefined;
+    this.#activeSpeechCancelled = true;
+    for (const raw of [this.#currentSpeechInputId, inputItemId]) {
+      const id = raw?.trim();
+      if (!id) continue;
+      if (this.#cancelledInputIds.size >= MAX_CANCELLED_INPUT_IDS) {
+        const oldest = this.#cancelledInputIds.values().next().value;
+        if (oldest !== undefined) this.#cancelledInputIds.delete(oldest);
+      }
+      this.#cancelledInputIds.add(id);
+    }
   }
 
   /**
    * Called ONLY when a final (`status !== "in_progress"`) non-empty human
-   * transcript is observed for `inputItemId`.
+   * transcript is observed for an uncancelled `inputItemId`.
    */
   grantFromFinalHumanTranscript(params: {
     readonly sessionId: string;
@@ -113,17 +150,47 @@ export class VoiceToolAuthorizer {
     ) {
       return false;
     }
+    const itemId = params.inputItemId.trim();
     const normalized = params.transcript.trim();
-    if (normalized.length === 0 || params.inputItemId.trim().length === 0) {
+    if (normalized.length === 0 || itemId.length === 0) {
       return false;
     }
+    if (this.#cancelledInputIds.has(itemId)) {
+      return false;
+    }
+    if (
+      this.#activeSpeechCancelled &&
+      (!this.#currentSpeechInputId || this.#currentSpeechInputId === itemId)
+    ) {
+      this.#cancelledInputIds.add(itemId);
+      return false;
+    }
+    this.#activeSpeechCancelled = false;
     this.#activeGrant = {
       sessionId: params.sessionId,
       generation: params.generation,
-      inputItemId: params.inputItemId,
+      inputItemId: itemId,
       transcript: normalized,
       grantedAtMs: Date.now(),
     };
+    return true;
+  }
+
+  bindActiveGrantToResponse(responseId: string, inputItemId?: string): boolean {
+    const grant = this.#activeGrant;
+    const trimmedResp = responseId.trim();
+    if (!grant || !trimmedResp) return false;
+    if (
+      inputItemId &&
+      inputItemId.trim().length > 0 &&
+      grant.inputItemId !== inputItemId.trim()
+    ) {
+      return false;
+    }
+    if (grant.boundResponseId && grant.boundResponseId !== trimmedResp) {
+      return false;
+    }
+    grant.boundResponseId = trimmedResp;
     return true;
   }
 
@@ -140,10 +207,12 @@ export class VoiceToolAuthorizer {
   authorize(params: {
     readonly sessionId: string;
     readonly generation: number;
+    readonly responseId?: string;
     readonly callId: string;
     readonly toolName: string;
     readonly userMode: SkydiveMode;
     readonly requestedMode?: SkydiveMode;
+    readonly userRequestedAction?: boolean;
     readonly isBackgroundUpdate?: boolean;
     readonly inputItemId?: string;
   }): ToolAuthorizationDecision {
@@ -178,7 +247,7 @@ export class VoiceToolAuthorizer {
     }
 
     const grant = this.#activeGrant;
-    if (!grant) {
+    if (!grant || this.#cancelledInputIds.has(grant.inputItemId)) {
       return { authorized: false, reason: "missing_final_human_transcript" };
     }
     if (
@@ -187,6 +256,23 @@ export class VoiceToolAuthorizer {
       params.inputItemId !== grant.inputItemId
     ) {
       return { authorized: false, reason: "missing_final_human_transcript" };
+    }
+    if (params.responseId !== undefined) {
+      const respId = params.responseId.trim();
+      if (respId.length === 0) {
+        return { authorized: false, reason: "response_grant_mismatch" };
+      }
+      if (grant.boundResponseId && grant.boundResponseId !== respId) {
+        return { authorized: false, reason: "response_grant_mismatch" };
+      }
+      grant.boundResponseId = respId;
+    }
+
+    if (
+      params.toolName === "skydive_act" &&
+      params.userRequestedAction !== true
+    ) {
+      return { authorized: false, reason: "missing_explicit_action_intent" };
     }
 
     const effectiveMode = clampVoiceToolMode(
@@ -217,11 +303,13 @@ export interface QueuedVoiceToolTicket {
 /**
  * Strictly serializes voice-delegated `PlannerLoop` turns FIFO so multi-tool
  * responses never self-cancel with `superseded_by_new_turn`, and suppresses
- * late completions from cancelled/superseded responses (`P1-05`, `P1-06`, `A11`).
+ * late completions from cancelled/superseded responses or global barge-ins
+ * across `response.done` boundaries (`P1-05`, `P1-06`, `R2-P0-04`, `A11`).
  */
 export class VoiceToolExecutionQueue {
   #sessionId: string;
   #generation: number;
+  #cancelEpoch = 0;
   readonly #cancelledResponses = new Set<string>();
   #tail: Promise<void> = Promise.resolve();
 
@@ -233,6 +321,7 @@ export class VoiceToolExecutionQueue {
   rotateSession(sessionId: string, generation: number): void {
     this.#sessionId = sessionId;
     this.#generation = generation;
+    this.#cancelEpoch += 1;
     this.#cancelledResponses.clear();
   }
 
@@ -242,10 +331,18 @@ export class VoiceToolExecutionQueue {
     }
   }
 
-  isTicketCurrent(ticket: QueuedVoiceToolTicket): boolean {
+  cancelAllPending(): void {
+    this.#cancelEpoch += 1;
+  }
+
+  isTicketCurrent(
+    ticket: QueuedVoiceToolTicket,
+    enqueuedEpoch?: number,
+  ): boolean {
     return (
       ticket.sessionId === this.#sessionId &&
       ticket.generation === this.#generation &&
+      (enqueuedEpoch === undefined || enqueuedEpoch === this.#cancelEpoch) &&
       !this.#cancelledResponses.has(ticket.responseId)
     );
   }
@@ -256,14 +353,15 @@ export class VoiceToolExecutionQueue {
   ): Promise<
     { readonly stale: true } | { readonly stale: false; readonly value: T }
   > {
+    const enqueuedEpoch = this.#cancelEpoch;
     const run = async (): Promise<
       { readonly stale: true } | { readonly stale: false; readonly value: T }
     > => {
-      if (!this.isTicketCurrent(ticket)) {
+      if (!this.isTicketCurrent(ticket, enqueuedEpoch)) {
         return { stale: true };
       }
       const value = await work();
-      if (!this.isTicketCurrent(ticket)) {
+      if (!this.isTicketCurrent(ticket, enqueuedEpoch)) {
         return { stale: true };
       }
       return { stale: false, value };

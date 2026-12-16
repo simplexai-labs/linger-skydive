@@ -86,7 +86,10 @@ export interface SkydiveEngineOptions {
   readonly xaiConfig?: XaiLiveEndpointConfig;
   readonly voiceConfigResolver?: (
     settings: SkydiveSettingsState,
-  ) => SkydiveVoiceRuntimeConfig;
+  ) => SkydiveVoiceRuntimeConfig | Promise<SkydiveVoiceRuntimeConfig>;
+  readonly isPlannerEndpointRemote?: (
+    settings: SkydiveSettingsState,
+  ) => boolean;
   readonly appNotesStore?: AppNotesStore;
   readonly awaitCommandResults?: boolean;
   readonly turnTimeoutMs?: number;
@@ -112,7 +115,12 @@ export class SkydiveEngine extends EventEmitter {
     | ((settings: SkydiveSettingsState) => ModelAdapterConfig)
     | undefined;
   readonly #voiceConfigResolver:
-    | ((settings: SkydiveSettingsState) => SkydiveVoiceRuntimeConfig)
+    | ((
+        settings: SkydiveSettingsState,
+      ) => SkydiveVoiceRuntimeConfig | Promise<SkydiveVoiceRuntimeConfig>)
+    | undefined;
+  readonly #isPlannerEndpointRemote:
+    | ((settings: SkydiveSettingsState) => boolean)
     | undefined;
 
   #settings: SkydiveSettingsState;
@@ -150,6 +158,7 @@ export class SkydiveEngine extends EventEmitter {
     this.#settings = createSkydiveSettingsState(options.settings);
     this.#modelConfigResolver = options.modelConfigResolver;
     this.#voiceConfigResolver = options.voiceConfigResolver;
+    this.#isPlannerEndpointRemote = options.isPlannerEndpointRemote;
     this.#appNotes = options.appNotesStore ?? new AppNotesStore();
     this.#explicitFastDecider = options.fastDecider;
     this.#enableModelFastDecider = options.enableModelFastDecider ?? true;
@@ -230,9 +239,16 @@ export class SkydiveEngine extends EventEmitter {
       settleTimeoutMs: options.settleTimeoutMs,
     });
 
-    const initialVoiceCfg = this.#voiceConfigResolver
+    const rawInitialVoiceCfg = this.#voiceConfigResolver
       ? this.#voiceConfigResolver(this.#settings)
       : undefined;
+    const isPromiseVoiceCfg =
+      rawInitialVoiceCfg !== undefined &&
+      typeof (rawInitialVoiceCfg as Promise<SkydiveVoiceRuntimeConfig>).then ===
+        "function";
+    const initialVoiceCfg = isPromiseVoiceCfg
+      ? undefined
+      : (rawInitialVoiceCfg as SkydiveVoiceRuntimeConfig | undefined);
     if (initialVoiceCfg?.configError) {
       this.#lastError = initialVoiceCfg.configError;
     }
@@ -244,7 +260,7 @@ export class SkydiveEngine extends EventEmitter {
         initialVoiceCfg?.voiceMode ??
         (this.#settings.voiceMode !== "off"
           ? this.#settings.voiceMode
-          : options.sttAdapter || this.#settings.voiceSttEnabled
+          : options.sttAdapter
             ? "push-to-talk"
             : "off"),
       handsFree: initialVoiceCfg?.handsFree,
@@ -290,6 +306,13 @@ export class SkydiveEngine extends EventEmitter {
         this.#emitStatus();
       },
     });
+
+    if (isPromiseVoiceCfg) {
+      void (rawInitialVoiceCfg as Promise<SkydiveVoiceRuntimeConfig>).then(
+        (cfg) => this.reconfigureVoice(cfg),
+        () => undefined,
+      );
+    }
 
     this.#wireServerEvents();
   }
@@ -337,6 +360,8 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   async reconfigureVoice(override?: SkydiveVoiceRuntimeConfig): Promise<void> {
+    const wasMicActive =
+      this.#companionMicState === "listening" || this.#voice.isRecording;
     this.#abortStreamingTts();
     this.#cancelTurnWithCompanion("voice_reconfigure");
     if (this.#server.isClientConnected) {
@@ -345,7 +370,7 @@ export class SkydiveEngine extends EventEmitter {
     const resolved =
       override ??
       (this.#voiceConfigResolver
-        ? this.#voiceConfigResolver(this.#settings)
+        ? await this.#voiceConfigResolver(this.#settings)
         : {
             voiceMode: this.#settings.voiceMode,
             sttAdapter: undefined,
@@ -355,11 +380,21 @@ export class SkydiveEngine extends EventEmitter {
       this.#lastError = resolved.configError;
     } else if (
       this.#lastError?.startsWith("xai_") ||
-      this.#lastError?.startsWith("local_voice_")
+      this.#lastError?.startsWith("local_voice_") ||
+      this.#lastError === "ptt_stt_unconfigured"
     ) {
       this.#lastError = undefined;
     }
     await this.#voice.reconfigure(resolved);
+    if (resolved.voiceMode === "off" || resolved.configError) {
+      this.controlCompanionMic("stop", false);
+    } else if (wasMicActive) {
+      if (this.controlCompanionMic("stop", false)) {
+        this.controlCompanionMic("start");
+      } else {
+        this.#voice.handleAudioStart(24_000);
+      }
+    }
     this.#emitStatus();
   }
 
@@ -452,6 +487,7 @@ export class SkydiveEngine extends EventEmitter {
     });
     if (
       this.#settings.opensWithVoice &&
+      this.#settings.voiceMode !== "off" &&
       this.#companionCapabilities.has("mic_control")
     ) {
       this.#server.sendJson("mic.control", { action: "start" });
@@ -484,6 +520,7 @@ export class SkydiveEngine extends EventEmitter {
   getSettings(): readonly SkydiveSettingsSection[] {
     return buildSkydiveSettingsSections(this.#settings, {
       activeDisplayLabel: `Display ${this.#composition.activeDisplayId} (${this.#composition.pixelWidth}x${this.#composition.pixelHeight})`,
+      resolvedPlannerIsRemote: this.#isPlannerEndpointRemote?.(this.#settings),
     });
   }
 
@@ -979,7 +1016,7 @@ export class SkydiveEngine extends EventEmitter {
 
       case "audio.playback.state": {
         this.#companionSpeaking = msg.data.speaking;
-        this.#companionPlayedMs = msg.data.played_ms;
+        this.#companionPlayedMs = msg.data.speaking ? msg.data.played_ms : 0;
         this.emit("playbackState", msg.data);
         break;
       }
