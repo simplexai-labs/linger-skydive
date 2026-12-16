@@ -44,6 +44,7 @@ export type SkydiveNackReason =
   | "user_takeover"
   | "escape_killswitch"
   | "stale_display_frame"
+  | "background_target_unavailable"
   | "protected_app"
   | "secure_input"
   | "tcc_denied"
@@ -78,6 +79,7 @@ export type SkydiveCommandResultStatus = "succeeded" | "skipped" | "error";
 export type SkydiveCommandResultCode =
   | "ok"
   | "stale_context"
+  | "effect_unknown"
   | "stale_display_frame"
   | "overlapping_live_typing"
   | "review_cancelled"
@@ -201,6 +203,7 @@ export interface SkydiveBinaryFrame {
 }
 
 export interface SessionCreatedData {
+  readonly launcher_shortcut?: string;
   readonly session_id: string;
   readonly mode: SkydiveMode;
   readonly capabilities: readonly string[];
@@ -216,6 +219,10 @@ export interface SessionCreatedData {
 
 export interface ComputerLabelUpdatedData {
   readonly state: SkydiveBuddyState;
+  /** Keep the observed native element handles available while this step is in flight. */
+  readonly ax_table_id?: string;
+  /** Pin the observation's visual reference for coordinate-only clicks. */
+  readonly frame_seq?: number;
   readonly label: string;
   readonly detail?: string;
 }
@@ -256,6 +263,7 @@ export interface StreamingCommandUpdate {
 }
 
 export interface ComputerCommandsData {
+  readonly input_capture_pid?: number;
   readonly cmd_id: string;
   readonly mode: SkydiveMode;
   readonly frame_seq: number;
@@ -321,6 +329,9 @@ export interface UiVisibilityData {
 }
 
 export interface SettingsResponseData {
+  readonly mode?: SkydiveMode;
+  readonly frame_rate?: number;
+  readonly shows_cursor?: boolean;
   readonly request_id: string;
   readonly sections?: readonly SkydiveSettingsSection[];
   readonly error?: string;
@@ -348,6 +359,8 @@ export interface InputTextData {
   readonly text: string;
   readonly mode?: SkydiveMode;
   readonly target_bundle_id?: string;
+  readonly target_pid?: number;
+  readonly submitted_monotonic_ms?: number;
 }
 
 export interface InputAudioData {
@@ -373,6 +386,9 @@ export interface CursorPoint {
 }
 
 export interface MediaFrameMetaData {
+  readonly capture_pid?: number;
+  readonly capture_bundle_id?: string;
+  readonly request_id?: string;
   readonly seq: number;
   readonly frame_gen: number;
   readonly display_id: number;
@@ -420,6 +436,8 @@ export interface ComputerCommandResultsData {
   readonly status?: SkydiveCommandResultStatus;
   readonly code?: SkydiveCommandResultCode;
   readonly held_modifiers?: readonly string[];
+  readonly received_monotonic_ms?: number;
+  readonly started_monotonic_ms?: number;
   readonly completed_monotonic_ms?: number;
 }
 

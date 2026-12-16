@@ -99,6 +99,7 @@ const VALID_NACK_REASONS = new Set<SkydiveNackReason>([
   "user_takeover",
   "escape_killswitch",
   "stale_display_frame",
+  "background_target_unavailable",
   "protected_app",
   "secure_input",
   "tcc_denied",
@@ -324,9 +325,16 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
         typeof d.text === "string" &&
           (d.mode === undefined || VALID_MODES.has(d.mode as SkydiveMode)) &&
           (d.target_bundle_id === undefined ||
-            typeof d.target_bundle_id === "string"),
+            typeof d.target_bundle_id === "string") &&
+          (d.target_pid === undefined ||
+            (isFiniteNumber(d.target_pid) &&
+              Number.isInteger(d.target_pid) &&
+              d.target_pid > 0)) &&
+          (d.submitted_monotonic_ms === undefined ||
+            (isFiniteNumber(d.submitted_monotonic_ms) &&
+              d.submitted_monotonic_ms >= 0)),
         env.type,
-        "requires text string and valid optional mode/target_bundle_id",
+        "requires text and valid optional mode, capture target and submission time",
       );
       return env as unknown as CompanionToHostMessage;
 
@@ -361,7 +369,16 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           Array.isArray(d.displays) &&
           isRecord(d.cursor) &&
           isFiniteNumber(d.cursor.x) &&
-          isFiniteNumber(d.cursor.y),
+          isFiniteNumber(d.cursor.y) &&
+          (d.capture_pid === undefined ||
+            (isFiniteNumber(d.capture_pid) &&
+              Number.isInteger(d.capture_pid) &&
+              d.capture_pid > 0)) &&
+          (d.capture_bundle_id === undefined ||
+            typeof d.capture_bundle_id === "string") &&
+          (d.capture_monotonic_ms === undefined ||
+            isFiniteNumber(d.capture_monotonic_ms)) &&
+          (d.request_id === undefined || typeof d.request_id === "string"),
         env.type,
         "requires seq, frame_gen, display_id, dimensions, rect, displays, cursor",
       );
@@ -497,6 +514,12 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "computer.label.updated":
       assertFields(
         VALID_BUDDY_STATES.has(d.state as SkydiveBuddyState) &&
+          (d.ax_table_id === undefined || isNonEmptyString(d.ax_table_id)) &&
+          (d.frame_seq === undefined ||
+            (isFiniteNumber(d.frame_seq) &&
+              Number.isInteger(d.frame_seq) &&
+              d.frame_seq >= 0 &&
+              d.frame_seq <= 0xffffffff)) &&
           typeof d.label === "string",
         env.type,
         "requires valid state and label",

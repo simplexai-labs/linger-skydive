@@ -303,7 +303,8 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       const res1 = await engine.runTurn("point and test secure", {
         requiresVision: false,
       });
-      expect(res1.ok).toBe(true);
+      expect(res1.ok).toBe(false);
+      expect(res1.errorCode).toBe("command_failed");
       await new Promise((r) => setTimeout(r, 25));
       const inkMsg = messages.find((m) => m.type === "ink.draw");
       expect(inkMsg?.type).toBe("ink.draw");
@@ -477,6 +478,79 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
 
     const doctorReport = runDoctor({});
     expect(doctorReport.ok).toBe(true);
+  });
+
+  it("rejects a delayed submission after the user switches to guide", async () => {
+    let calls = 0;
+    const engine = new SkydiveEngine({
+      settings: { mode: "drive", provider: "fake", instantCommandsEnabled: false },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: () => {
+          calls++;
+          return ['done "stale"'];
+        },
+      }),
+    });
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({ socketPath, authToken: engine.authToken });
+    try {
+      const ready = new Promise((resolve) => engine.once("companionAuthenticated", resolve));
+      await client.connect(true);
+      await ready;
+      engine.updateSetting("mode", "guide");
+      const result = new Promise((resolve) => engine.once("turnCompleted", resolve));
+      client.sendJson("input.text", { mode: "drive", text: "Use the previous screen" });
+      expect(await result).toMatchObject({ ok: false, cancelledReason: "mode_changed" });
+      expect(engine.getStatus().mode).toBe("guide");
+      expect(calls).toBe(0);
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
+  });
+
+  it("waits for the submitted background process and its new crop before planning", async () => {
+    const seen: number[] = [];
+    const engine = new SkydiveEngine({
+      settings: { mode: "background", provider: "fake", instantCommandsEnabled: false },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: (input) => {
+          seen.push(input.frameJpeg?.[0] ?? -1);
+          return ['done "Checked the selected window"'];
+        },
+      }),
+    });
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({ socketPath, authToken: engine.authToken });
+    const bundle = "com.example.editor";
+    function image(seq: number, pid: number, ts: number) {
+      client.sendJson("media.frame.meta", {
+        seq, frame_gen: seq > 1 ? 2 : 1, display_id: 1,
+        width: 800, height: 400, scale: 1,
+        active_display_rect: [seq > 1 ? 80 : 0, 0, 800, 400],
+        displays: [], cursor: { x: 10, y: 10 },
+        capture_monotonic_ms: ts, capture_pid: pid,
+        capture_bundle_id: bundle, frontmost_bundle_id: "com.example.other",
+      });
+      client.sendBinary(BINARY_KIND_JPEG, Date.now() / 1000, seq, new Uint8Array([seq]));
+    }
+    try {
+      await client.connect(true);
+      const done = new Promise((resolve) => engine.once("turnCompleted", resolve));
+      image(1, 42, 101);
+      client.sendJson("input.text", {
+        mode: "background", text: "Check the active window", target_pid: 43,
+        target_bundle_id: bundle, submitted_monotonic_ms: 200,
+      });
+      image(2, 43, 198);
+      image(3, 42, 202);
+      image(4, 43, 205);
+      expect(await done).toMatchObject({ ok: true });
+      expect(seen).toEqual([4]);
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
   });
 
   it("runs multi-turn observe->act->feedback->inspect->done loop and maps drag end_target accurately", async () => {

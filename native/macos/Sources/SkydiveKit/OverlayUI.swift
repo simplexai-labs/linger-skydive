@@ -409,7 +409,11 @@ public final class InkLayerView: NSView {
             item.container.removeFromSuperlayer()
         }
         active.removeAll()
-        for (_, item) in streaming {
+        clearPreviews()
+    }
+
+    fileprivate func clearPreviews() {
+        for item in streaming.values {
             item.container.removeFromSuperlayer()
         }
         streaming.removeAll()
@@ -875,6 +879,10 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             guard let self else { return }
             self.buildPanelIfNeeded()
             self.currentState = state
+            // A stale display fence can drop the last preview cancellation.
+            if state == .paused || SkydiveCoordinator.isTerminalTurnState(state) {
+                self.inkView?.clearPreviews()
+            }
             self.lastRawLabel = label
             self.lastRawDetail = detail
             if state == .thinking || state == .working {
@@ -1054,6 +1062,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildPanelIfNeeded()
+            guard self.currentState != .paused,
+                  !SkydiveCoordinator.isTerminalTurnState(self.currentState) else { return }
             let viewPoints: [CGPoint]? = points?.compactMap { pair -> CGPoint? in
                 guard pair.count >= 2 else { return nil }
                 return self.cgPointToOverlayView(CGPoint(x: pair[0], y: pair[1]))

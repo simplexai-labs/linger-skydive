@@ -78,7 +78,10 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
         scriptedLines: (input) => {
           step += 1;
           if (step === 1) return ["inspect 100 100 200 200"];
-          sawInspectJpeg = input.inspectJpeg !== undefined;
+          sawInspectJpeg = input.frameJpeg !== undefined && input.frameMeta?.tile_budget_tier === "inspect";
+          expect(input.frameMeta?.width).toBe(1760);
+          expect(input.inspectJpeg).toBeUndefined();
+          expect(input.inspectRect).toBeUndefined();
           return ['done "inspected"'];
         },
       }),
@@ -212,13 +215,27 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
         scriptedLines: ['type "safe hello"', 'type "rm -rf /"'],
       }),
     });
-    const multiRes = await multiLineEngine.runTurn("multi-line live typing check", {
-      requiresVision: false,
+    const multiClient = new SkydiveControlClient({
+      socketPath: await multiLineEngine.start(),
+      authToken: multiLineEngine.authToken,
     });
-    expect(multiRes.records.length).toBe(2);
-    expect(multiRes.records[0]?.verdict.reason).toBe("live_typing_screened");
-    expect(multiRes.records[1]?.verdict.outcome).toBe("block");
-    expect(multiRes.records[1]?.verdict.rule).toBe("rule1_hard_deny");
+    try {
+      const authenticated = new Promise<void>((resolve) => {
+        multiLineEngine.once("companionAuthenticated", () => resolve());
+      });
+      await multiClient.connect(true);
+      await authenticated;
+      const multiRes = await multiLineEngine.runTurn("multi-line live typing check", {
+        requiresVision: false,
+      });
+      expect(multiRes.records.length).toBe(2);
+      expect(multiRes.records[0]?.verdict.reason).toBe("live_typing_screened");
+      expect(multiRes.records[1]?.verdict.outcome).toBe("block");
+      expect(multiRes.records[1]?.verdict.rule).toBe("rule1_hard_deny");
+    } finally {
+      await multiClient.close();
+      await multiLineEngine.stop();
+    }
 
     // FIFO guard: click followed by type in same chunk must NOT stream LiveTyping ahead of click
     const emitterFifo = new StreamingCommandEmitter();
@@ -706,7 +723,8 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
         requiresVision: false,
         maxTurns: 10,
       });
-      expect(stuckRes.ok).toBe(true);
+      expect(stuckRes.ok).toBe(false);
+      expect(stuckRes.errorCode).toBe("stuck_screen");
       // Stopped by stuck_screen_guard at step 5 (initial baseline + 4 identical post-action frames) instead of burning all 10 turns
       expect(stuckRes.telemetry?.turnsUsed).toBeLessThan(10);
       expect(stuckRes.telemetry?.turnsUsed).toBe(5);

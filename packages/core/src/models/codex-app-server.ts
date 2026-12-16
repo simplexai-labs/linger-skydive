@@ -1,4 +1,9 @@
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import {
+  execFile,
+  execFileSync,
+  spawn,
+  type ChildProcess,
+} from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -100,6 +105,8 @@ export interface CodexRpcTransport {
 }
 
 export interface CodexAppServerTurnParams {
+  /** Owned by one planner task. No dynamic tools are registered on this thread. */
+  readonly textThreadId?: string;
   readonly instructions: string;
   readonly inputItems: readonly Record<string, unknown>[];
   readonly model?: string;
@@ -109,6 +116,30 @@ export interface CodexAppServerTurnParams {
     readonly inputTokens?: number;
     readonly outputTokens?: number;
   }) => void;
+}
+
+// A caller may stop waiting for startup, but the RPC must still settle so
+// its late thread or turn id can be cleaned up by the owner.
+export function waitForCodex<T>(
+  pending: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T | undefined> {
+  if (!signal) return pending;
+  return new Promise((resolve, reject) => {
+    const abort = (): void => resolve(undefined);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    pending.then(
+      (result) => {
+        signal.removeEventListener("abort", abort);
+        resolve(result);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      },
+    );
+  });
 }
 
 export function splitCodexToolLines(raw: unknown): string[] {
@@ -134,12 +165,22 @@ export function splitCodexToolLines(raw: unknown): string[] {
   return out;
 }
 
+function launchKey(binaryPath: string, env?: NodeJS.ProcessEnv): string {
+  const home = env?.CODEX_HOME;
+  if (home !== undefined && !path.isAbsolute(home)) {
+    throw new Error("Codex profile directory must be an absolute path");
+  }
+  return JSON.stringify([binaryPath, home]);
+}
+
 function runCodexProbeSync(
   binaryPath: string,
   args: readonly string[],
+  env?: NodeJS.ProcessEnv,
 ): string | undefined {
   try {
     return execFileSync(binaryPath, [...args], {
+      env,
       encoding: "utf8",
       timeout: 15_000,
       stdio: ["ignore", "pipe", "pipe"],
@@ -159,14 +200,80 @@ const cachedLaunchSpecs = new Map<string, CodexLaunchSpec>();
 
 export function resolveCodexAppServerLaunchSpec(
   binaryPath: string,
-  probeFn: (bin: string, args: readonly string[]) => string | undefined = runCodexProbeSync,
+  probeFn: (
+    bin: string,
+    args: readonly string[],
+    env?: NodeJS.ProcessEnv,
+  ) => string | undefined = runCodexProbeSync,
+  env?: NodeJS.ProcessEnv,
 ): CodexLaunchSpec {
-  const cached = cachedLaunchSpecs.get(binaryPath);
+  const key = launchKey(binaryPath, env);
+  const cached = cachedLaunchSpecs.get(key);
   if (cached && probeFn === runCodexProbeSync) {
     return cached;
   }
 
-  const featuresOut = probeFn(binaryPath, ["features", "list"]);
+  const flags = restrictedFeatureFlags(
+    probeFn(binaryPath, ["features", "list"], env),
+  );
+  const spec = restrictedLaunchSpec(
+    flags,
+    probeFn(binaryPath, [...flags, "mcp", "list", "--json"], env),
+  );
+  if (probeFn === runCodexProbeSync) cachedLaunchSpecs.set(key, spec);
+  return spec;
+}
+
+function probeCodex(
+  binaryPath: string,
+  args: readonly string[],
+  signal: AbortSignal,
+  env: NodeJS.ProcessEnv | undefined,
+): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const probe = execFile(
+      binaryPath,
+      args,
+      {
+        env,
+        cwd: os.homedir(),
+        encoding: "utf8",
+        timeout: 15_000,
+        windowsHide: true,
+        signal,
+      },
+      (error, stdout) => resolve(error ? undefined : stdout),
+    );
+    probe.stdin?.end();
+  });
+}
+
+// Model preparation runs on the Electron main thread. Keep both child
+// processes off the UI event loop while using the same fail-closed parser.
+async function prepareLaunchSpec(
+  binaryPath: string,
+  signal: AbortSignal,
+  env: NodeJS.ProcessEnv | undefined,
+): Promise<CodexLaunchSpec> {
+  const features = await probeCodex(
+    binaryPath,
+    ["features", "list"],
+    signal,
+    env,
+  );
+  signal.throwIfAborted();
+  const flags = restrictedFeatureFlags(features);
+  const mcp = await probeCodex(
+    binaryPath,
+    [...flags, "mcp", "list", "--json"],
+    signal,
+    env,
+  );
+  signal.throwIfAborted();
+  return restrictedLaunchSpec(flags, mcp);
+}
+
+function restrictedFeatureFlags(featuresOut: string | undefined): string[] {
   const available = new Set<string>();
   if (featuresOut) {
     for (const line of featuresOut.split("\n")) {
@@ -191,12 +298,13 @@ export function resolveCodexAppServerLaunchSpec(
     }
   }
 
-  const mcpRaw = probeFn(binaryPath, [
-    ...disableFlags,
-    "mcp",
-    "list",
-    "--json",
-  ]);
+  return disableFlags;
+}
+
+function restrictedLaunchSpec(
+  disableFlags: string[],
+  mcpRaw: string | undefined,
+): CodexLaunchSpec {
   if (mcpRaw === undefined) {
     throw new Error(
       "Could not list Codex MCP servers to enforce fail-closed lockdown",
@@ -240,11 +348,7 @@ export function resolveCodexAppServerLaunchSpec(
     argv.push("-c", `mcp_servers.${name}.enabled=false`);
   }
 
-  const spec: CodexLaunchSpec = { argv, disabledMcpServers };
-  if (probeFn === runCodexProbeSync) {
-    cachedLaunchSpecs.set(binaryPath, spec);
-  }
-  return spec;
+  return { argv, disabledMcpServers };
 }
 
 class StdioProcessTransport implements CodexRpcTransport {
@@ -256,9 +360,15 @@ class StdioProcessTransport implements CodexRpcTransport {
   #buffer = "";
   #closed = false;
 
-  constructor(binaryPath: string, argv: readonly string[], workDir: string) {
+  constructor(
+    binaryPath: string,
+    argv: readonly string[],
+    workDir: string,
+    env: NodeJS.ProcessEnv | undefined,
+  ) {
     this.#workDir = workDir;
     this.#child = spawn(binaryPath, [...argv], {
+      env,
       cwd: workDir,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -280,8 +390,9 @@ class StdioProcessTransport implements CodexRpcTransport {
       }
     });
 
-    this.#child.stdout?.on("data", (chunk: Buffer) => {
-      this.#buffer += chunk.toString("utf8");
+    this.#child.stdout?.setEncoding("utf8");
+    this.#child.stdout?.on("data", (chunk: string) => {
+      this.#buffer += chunk;
       let nl = this.#buffer.indexOf("\n");
       while (nl !== -1) {
         const line = this.#buffer.slice(0, nl).trim();
@@ -289,7 +400,11 @@ class StdioProcessTransport implements CodexRpcTransport {
         if (line.length > 0) {
           try {
             const parsed = JSON.parse(line) as unknown;
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            if (
+              parsed &&
+              typeof parsed === "object" &&
+              !Array.isArray(parsed)
+            ) {
               this.#messageHandler?.(parsed);
             }
           } catch {
@@ -379,7 +494,10 @@ class AsyncMessageQueue {
     }
   }
 
-  async next(timeoutMs: number, signal?: AbortSignal): Promise<JsonRpcMessage | null> {
+  async next(
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<JsonRpcMessage | null> {
     if (this.#items.length > 0) {
       return this.#items.shift()!;
     }
@@ -404,14 +522,21 @@ class AsyncMessageQueue {
         if (idx >= 0) this.#waiters.splice(idx, 1);
         reject(new Error("Codex turn aborted"));
       };
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        signal?.removeEventListener("abort", onAbort);
-        const idx = this.#waiters.indexOf(onMessage);
-        if (idx >= 0) this.#waiters.splice(idx, 1);
-        reject(new Error(`Codex turn timed out after ${Math.round(timeoutMs / 1000)}s`));
-      }, Math.max(100, timeoutMs));
+      const timer = setTimeout(
+        () => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          const idx = this.#waiters.indexOf(onMessage);
+          if (idx >= 0) this.#waiters.splice(idx, 1);
+          reject(
+            new Error(
+              `Codex turn timed out after ${Math.round(timeoutMs / 1000)}s`,
+            ),
+          );
+        },
+        Math.max(100, timeoutMs),
+      );
       timer.unref?.();
       signal?.addEventListener("abort", onAbort, { once: true });
       this.#waiters.push(onMessage);
@@ -434,6 +559,7 @@ export class CodexAppServerClient {
   >();
   readonly #threads = new Map<string, AsyncMessageQueue>();
   #closed = false;
+  #retiring = false;
 
   constructor(
     transport: CodexRpcTransport,
@@ -454,6 +580,10 @@ export class CodexAppServerClient {
 
   get isClosed(): boolean {
     return this.#closed;
+  }
+
+  get isReusable(): boolean {
+    return !this.#closed && !this.#retiring;
   }
 
   async start(): Promise<void> {
@@ -498,12 +628,11 @@ export class CodexAppServerClient {
             : undefined;
         const name = typeof obj?.name === "string" ? obj.name : undefined;
         const tools = obj?.tools;
-        const hasTools =
-          Array.isArray(tools)
-            ? tools.length > 0
-            : tools && typeof tools === "object"
-              ? Object.keys(tools).length > 0
-              : false;
+        const hasTools = Array.isArray(tools)
+          ? tools.length > 0
+          : tools && typeof tools === "object"
+            ? Object.keys(tools).length > 0
+            : false;
         if (!name || !this.#disabledMcpServers.has(name) || hasTools) {
           throw new Error(
             `Codex MCP server ${JSON.stringify(name ?? "unknown")} remained active; refusing to run`,
@@ -517,7 +646,9 @@ export class CodexAppServerClient {
         return;
       }
     }
-    throw new Error("Could not verify Codex MCP servers are disabled (too many pages)");
+    throw new Error(
+      "Could not verify Codex MCP servers are disabled (too many pages)",
+    );
   }
 
   request(
@@ -533,6 +664,12 @@ export class CodexAppServerClient {
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.#pending.delete(id);
+        // Late startup replies no longer have an owner. Retire this server
+        // without killing another task already streaming on it.
+        if (method === "thread/start" || method === "turn/start") {
+          this.#retiring = true;
+          if (!this.#threads.size) this.close();
+        }
         reject(
           new Error(
             `codex app-server did not reply to ${method} within ${Math.round(timeoutMs / 1000)}s`,
@@ -618,6 +755,7 @@ export class CodexAppServerClient {
   #markClosed(err?: Error): void {
     if (this.#closed) return;
     this.#closed = true;
+    liveServers.delete(this);
     const tail = this.#transport.stderrTail();
     const closeErr = new Error(
       err
@@ -635,18 +773,19 @@ export class CodexAppServerClient {
     this.#threads.clear();
   }
 
-  async *runTurn(
-    params: CodexAppServerTurnParams,
-    signal?: AbortSignal,
-  ): AsyncIterable<string> {
-    if (signal?.aborted) return;
-
+  async startThread(
+    params: Pick<CodexAppServerTurnParams, "model" | "instructions">,
+    textOnly: boolean,
+  ): Promise<string> {
     const threadParams: Record<string, unknown> = {
       baseInstructions: params.instructions,
       sandbox: "read-only",
       approvalPolicy: "never",
       ephemeral: true,
-      dynamicTools: [SKYDIVE_COMMANDS_TOOL_SPEC],
+      dynamicTools: textOnly ? [] : [SKYDIVE_COMMANDS_TOOL_SPEC],
+      ...(textOnly
+        ? { environments: [], allowProviderModelFallback: false }
+        : {}),
       config: { web_search: "disabled" },
       serviceName: "open-skydive",
     };
@@ -657,9 +796,11 @@ export class CodexAppServerClient {
       threadParams.model = params.model;
     }
 
-    const started = (await this.request("thread/start", threadParams, 30_000)) as
-      | Record<string, unknown>
-      | undefined;
+    const started = (await this.request(
+      "thread/start",
+      threadParams,
+      30_000,
+    )) as Record<string, unknown> | undefined;
     const threadObj =
       started?.thread && typeof started.thread === "object"
         ? (started.thread as Record<string, unknown>)
@@ -669,16 +810,73 @@ export class CodexAppServerClient {
       throw new Error("Codex thread/start returned no thread id");
     }
 
+    if (textOnly && started?.model && started.model !== params.model) {
+      this.releaseThread(threadId);
+      throw new Error("Codex did not select the requested Skydive model");
+    }
+    return threadId;
+  }
+
+  releaseThread(threadId: string): void {
+    if (!this.#closed) {
+      void this.request("thread/unsubscribe", { threadId }, 5_000).catch(() => {
+        // Older app servers release ephemeral threads on process exit.
+      });
+    }
+  }
+
+  #interrupt(threadId: string, turnId: string): void {
+    if (this.#closed) return;
+    void this.request("turn/interrupt", { threadId, turnId }, 5_000).catch(
+      () => {
+        // The interrupted thread is retired even if the server is unresponsive.
+      },
+    );
+  }
+
+  async *runTurn(
+    params: CodexAppServerTurnParams,
+    signal?: AbortSignal,
+  ): AsyncIterable<string> {
+    if (signal?.aborted) return;
+    const textOnly = params.textThreadId !== undefined;
+    const threadId =
+      params.textThreadId ?? (await this.startThread(params, false));
+    if (this.#threads.has(threadId)) throw new Error("Codex thread is busy");
     const queue = new AsyncMessageQueue();
     this.#threads.set(threadId, queue);
     let turnId = "";
     let finished = false;
     let sentLines = 0;
     const textChunks: string[] = [];
+    let phasedFallback: string | undefined;
+    let answerId: string | undefined;
+    let answerText = "";
+    let answerComplete = false;
+    let lineCount = 0;
+    let lineLength = 0;
+    const acceptDelta = (chunk: string): void => {
+      for (const ch of chunk) {
+        if (ch === "\n") {
+          lineCount += 1;
+          lineLength = 0;
+        } else {
+          lineLength += 1;
+        }
+        if (
+          lineCount + Number(lineLength > 0) > MAX_LINES_PER_CALL ||
+          lineLength > MAX_LINE_CHARS
+        ) {
+          throw new Error("Skydive command stream exceeded its line limit");
+        }
+      }
+      answerText += chunk;
+    };
     let inputTokens: number | undefined;
     let outputTokens: number | undefined;
 
     try {
+      if (signal?.aborted) return;
       const turnParams: Record<string, unknown> = {
         threadId,
         input: params.inputItems,
@@ -686,15 +884,24 @@ export class CodexAppServerClient {
       if (params.effort) {
         turnParams.effort = params.effort;
       }
-      const turnRes = (await this.request("turn/start", turnParams, 30_000)) as
-        | Record<string, unknown>
-        | undefined;
-      const turnObj =
-        turnRes?.turn && typeof turnRes.turn === "object"
-          ? (turnRes.turn as Record<string, unknown>)
-          : undefined;
-      turnId = typeof turnObj?.id === "string" ? turnObj.id : "";
-
+      const start = this.request("turn/start", turnParams, 30_000).then(
+        (raw) => {
+          const turn = (raw as { turn?: { id?: unknown } } | undefined)?.turn;
+          if (typeof turn?.id !== "string" || !turn.id) {
+            throw new Error("Codex turn/start returned no turn id");
+          }
+          return turn.id;
+        },
+      );
+      const started = await waitForCodex(start, signal);
+      if (started === undefined) {
+        void start.then(
+          (id) => this.#interrupt(threadId, id),
+          () => {},
+        );
+        return;
+      }
+      turnId = started;
       const turnTimeoutMs = params.turnTimeoutMs ?? 90_000;
       const deadline = Date.now() + turnTimeoutMs;
 
@@ -716,9 +923,20 @@ export class CodexAppServerClient {
 
         const method = msg.method ?? "";
         const p = msg.params ?? {};
+        if (signal?.aborted) return;
+        // Only items explicitly bound to this turn may contribute text on a reused thread.
+        if (
+          (p.turnId !== undefined ||
+            (textOnly && method.startsWith("item/"))) &&
+          p.turnId !== turnId
+        ) {
+          if (msg.id !== undefined) this.#denyServerRequest(msg);
+          continue;
+        }
 
         if (msg.id !== undefined) {
           if (
+            !textOnly &&
             method === "item/tool/call" &&
             p.tool === SKYDIVE_CODEX_TOOL_NAME &&
             !p.namespace
@@ -751,24 +969,79 @@ export class CodexAppServerClient {
           );
         }
 
+        const item = p.item as Record<string, unknown> | undefined;
+        // Old servers have only unphased deltas. Once a phase is present,
+        // only a completed final answer may substitute for a missing tool call.
+        if (
+          !textOnly &&
+          (method === "item/started" || method === "item/completed") &&
+          item?.type === "agentMessage" &&
+          item.phase !== undefined &&
+          item.phase !== null
+        ) {
+          phasedFallback ??= "";
+          if (
+            method === "item/completed" &&
+            item.phase === "final_answer" &&
+            typeof item.text === "string"
+          ) {
+            phasedFallback = item.text;
+          }
+        }
         if (method === "item/started") {
-          const item =
-            p.item && typeof p.item === "object"
-              ? (p.item as Record<string, unknown>)
-              : undefined;
           const kind = typeof item?.type === "string" ? item.type : "";
           const tool = typeof item?.tool === "string" ? item.tool : "";
           if (
             !ALLOWED_ITEM_TYPES.has(kind) ||
-            (kind === "dynamicToolCall" && tool !== SKYDIVE_CODEX_TOOL_NAME)
+            (kind === "dynamicToolCall" &&
+              (textOnly || tool !== SKYDIVE_CODEX_TOOL_NAME))
           ) {
             throw new Error(
               `Codex started disallowed item ${JSON.stringify(kind)}; aborted fail-closed`,
             );
           }
+          // Only the final answer is a command channel. Commentary may quote a command.
+          if (
+            textOnly &&
+            kind === "agentMessage" &&
+            item?.phase === "final_answer"
+          ) {
+            if (
+              typeof item.id !== "string" ||
+              !item.id ||
+              answerId !== undefined
+            ) {
+              throw new Error("Invalid Skydive answer identity");
+            }
+            answerId = item.id;
+          }
         } else if (method === "item/agentMessage/delta") {
           if (typeof p.delta === "string" && p.delta.length > 0) {
-            textChunks.push(p.delta);
+            if (!textOnly && phasedFallback === undefined) {
+              textChunks.push(p.delta);
+            } else if (answerId && p.itemId === answerId && !answerComplete) {
+              acceptDelta(p.delta);
+              yield p.delta;
+            }
+          }
+        } else if (textOnly && method === "item/completed") {
+          if (item?.type === "agentMessage" && item.phase === "final_answer") {
+            if (
+              !answerId ||
+              answerId !== item.id ||
+              answerComplete ||
+              typeof item.text !== "string" ||
+              !item.text.startsWith(answerText)
+            ) {
+              throw new Error("Inconsistent Skydive answer stream");
+            }
+            const tail = item.text.slice(answerText.length);
+            if (tail) acceptDelta(tail);
+            answerComplete = true;
+            // item/completed seals the last command even when the model omits
+            // the newline. Still require turn/completed for successful reuse.
+            const finalChunk = lineLength > 0 ? tail + "\n" : tail;
+            if (finalChunk) yield finalChunk;
           }
         } else if (method === "thread/tokenUsage/updated") {
           const usage =
@@ -794,12 +1067,13 @@ export class CodexAppServerClient {
             typeof errObj?.message === "string" ? errObj.message : "unknown";
           throw new Error(`Codex error: ${errMsg.slice(0, 200)}`);
         } else if (method === "turn/completed") {
-          finished = true;
           const turnState =
             p.turn && typeof p.turn === "object"
               ? (p.turn as Record<string, unknown>)
               : undefined;
-          if (turnState?.status === "failed") {
+          if (turnState?.id !== turnId) continue;
+          finished = true;
+          if (turnState.status === "failed") {
             const errObj =
               turnState.error && typeof turnState.error === "object"
                 ? (turnState.error as Record<string, unknown>)
@@ -808,12 +1082,19 @@ export class CodexAppServerClient {
               typeof errObj?.message === "string" ? errObj.message : "unknown";
             throw new Error(`Codex turn failed: ${errMsg.slice(0, 200)}`);
           }
+          if (
+            turnState.status !== "completed" ||
+            (textOnly && !answerComplete)
+          ) {
+            throw new Error("Codex did not complete the Skydive answer");
+          }
           break;
         }
       }
 
-      if (sentLines === 0) {
-        const fallback = textChunks.join("").trim();
+      if (signal?.aborted || (!finished && !sentLines)) return;
+      if (!textOnly && sentLines === 0) {
+        const fallback = (phasedFallback ?? textChunks.join("")).trim();
         if (fallback.length > 0) {
           yield `${fallback}\n`;
         }
@@ -821,13 +1102,9 @@ export class CodexAppServerClient {
       params.onUsage?.({ inputTokens, outputTokens });
     } finally {
       this.#threads.delete(threadId);
-      if (turnId && !finished && !this.#closed) {
-        void this.request("turn/interrupt", { threadId, turnId }, 5_000).catch(
-          () => {
-            // Best-effort interrupt.
-          },
-        );
-      }
+      if (turnId && !finished) this.#interrupt(threadId, turnId);
+      if (!textOnly) this.releaseThread(threadId);
+      if (this.#retiring && !this.#threads.size) this.close();
     }
   }
 
@@ -839,6 +1116,9 @@ export class CodexAppServerClient {
 
 const sharedClients = new Map<string, CodexAppServerClient>();
 const pendingStarts = new Map<string, Promise<CodexAppServerClient>>();
+// Includes initializing and draining servers outside the reusable cache.
+const liveServers = new Set<CodexAppServerClient>();
+let launchLifetime = new AbortController();
 let exitHookRegistered = false;
 
 function registerExitHook(): void {
@@ -851,48 +1131,63 @@ function registerExitHook(): void {
 
 export async function getSharedCodexAppServer(
   binaryPath: string,
+  env?: NodeJS.ProcessEnv,
 ): Promise<CodexAppServerClient> {
-  const existing = sharedClients.get(binaryPath);
-  if (existing && !existing.isClosed) {
+  // The same executable can serve unrelated accounts and MCP configurations.
+  const key = launchKey(binaryPath, env);
+  const existing = sharedClients.get(key);
+  if (existing?.isReusable) {
     return existing;
   }
 
-  const inflight = pendingStarts.get(binaryPath);
+  const inflight = pendingStarts.get(key);
   if (inflight) {
     return inflight;
   }
 
+  const signal = launchLifetime.signal;
   const startPromise = (async (): Promise<CodexAppServerClient> => {
-    const spec = resolveCodexAppServerLaunchSpec(binaryPath);
+    const spec = await prepareLaunchSpec(binaryPath, signal, env);
+    signal.throwIfAborted();
     const workDir = mkdtempSync(path.join(os.tmpdir(), "skydive-codex-app-"));
-    const transport = new StdioProcessTransport(binaryPath, spec.argv, workDir);
-    const client = new CodexAppServerClient(
-      transport,
-      spec.disabledMcpServers,
-      workDir,
-    );
+    let client: CodexAppServerClient | undefined;
     try {
+      const transport = new StdioProcessTransport(
+        binaryPath,
+        spec.argv,
+        workDir,
+        env,
+      );
+      client = new CodexAppServerClient(
+        transport,
+        spec.disabledMcpServers,
+        workDir,
+      );
+      liveServers.add(client);
       await client.start();
+      signal.throwIfAborted();
     } catch (err) {
-      client.close();
+      if (client) client.close();
+      else rmSync(workDir, { recursive: true, force: true });
       throw err;
     }
     registerExitHook();
-    sharedClients.set(binaryPath, client);
+    sharedClients.set(key, client);
     return client;
   })();
 
-  pendingStarts.set(binaryPath, startPromise);
+  pendingStarts.set(key, startPromise);
   try {
     return await startPromise;
   } finally {
-    pendingStarts.delete(binaryPath);
+    if (pendingStarts.get(key) === startPromise) pendingStarts.delete(key);
   }
 }
 
 export function closeAllCodexAppServers(): void {
-  for (const [key, client] of sharedClients.entries()) {
-    sharedClients.delete(key);
-    client.close();
-  }
+  launchLifetime.abort();
+  launchLifetime = new AbortController();
+  pendingStarts.clear();
+  sharedClients.clear();
+  for (const client of liveServers) client.close();
 }

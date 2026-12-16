@@ -10,6 +10,7 @@ public enum SkydiveProtocolConstants {
         "user_takeover",
         "escape_killswitch",
         "stale_display_frame",
+        "background_target_unavailable",
         "protected_app",
         "secure_input",
         "tcc_denied",
@@ -47,6 +48,7 @@ public enum CommandResultStatus: String, Codable, Sendable, Equatable {
 public enum CommandResultCode: String, Codable, Sendable, Equatable {
     case ok
     case staleContext = "stale_context"
+    case effectUnknown = "effect_unknown"
     case staleDisplayFrame = "stale_display_frame"
     case overlappingLiveTyping = "overlapping_live_typing"
     case reviewCancelled = "review_cancelled"
@@ -479,6 +481,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
     public let mode: SkydiveMode
     public let frameSeq: UInt64
     public let frameGen: UInt64
+    public let inputCapturePID: Int32?
     public let targetBundleId: String?
     public let cmds: [ComputerCommand]
     public let batchSeq: UInt64?
@@ -492,6 +495,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         case mode
         case frameSeq = "frame_seq"
         case frameGen = "frame_gen"
+        case inputCapturePID = "input_capture_pid"
         case targetBundleId = "target_bundle_id"
         case cmds
         case batchSeq = "batch_seq"
@@ -507,6 +511,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.mode = try c.decode(SkydiveMode.self, forKey: .mode)
         self.frameSeq = try c.decodeIfPresent(UInt64.self, forKey: .frameSeq) ?? 0
         self.frameGen = try c.decodeIfPresent(UInt64.self, forKey: .frameGen) ?? 0
+        self.inputCapturePID = try c.decodeIfPresent(Int32.self, forKey: .inputCapturePID)
         self.targetBundleId = try c.decodeIfPresent(String.self, forKey: .targetBundleId)
         self.cmds = try c.decodeIfPresent([ComputerCommand].self, forKey: .cmds) ?? []
         self.batchSeq = try c.decodeIfPresent(UInt64.self, forKey: .batchSeq)
@@ -521,6 +526,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         mode: SkydiveMode,
         frameSeq: UInt64,
         frameGen: UInt64,
+        inputCapturePID: Int32? = nil,
         targetBundleId: String? = nil,
         cmds: [ComputerCommand] = [],
         batchSeq: UInt64? = nil,
@@ -533,6 +539,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.mode = mode
         self.frameSeq = frameSeq
         self.frameGen = frameGen
+        self.inputCapturePID = inputCapturePID
         self.targetBundleId = targetBundleId
         self.cmds = cmds
         self.batchSeq = batchSeq

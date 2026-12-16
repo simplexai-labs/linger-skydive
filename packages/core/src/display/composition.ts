@@ -8,6 +8,55 @@ import {
   type SkydiveCoordinateSpace,
 } from "../protocol/index.js";
 
+// Hidden rows can share a zero-height rectangle at a scroll boundary.
+export function isInActiveImage(
+  el: AxElementEntry,
+  meta: MediaFrameMetaData,
+): boolean {
+  const [left, top, width, height] = meta.active_display_rect;
+  const [x, y, w, h] = el.bounds;
+  const cx = x + w / 2;
+  const cy = y + h / 2;
+  return (
+    w > 0 &&
+    h > 0 &&
+    cx >= left &&
+    cy >= top &&
+    cx < left + width &&
+    cy < top + height
+  );
+}
+
+// Browsers can publish the role one scan before its action list.
+const PRESS_ROLES = new Set([
+  "AXButton",
+  "AXCheckBox",
+  "AXRadioButton",
+  "AXMenuItem",
+  "AXMenuButton",
+  "AXPopUpButton",
+  "AXLink",
+  "AXDisclosureTriangle",
+  "AXTab",
+]);
+
+export function isPressTarget(el: AxElementEntry | undefined): boolean {
+  return !!el && (PRESS_ROLES.has(el.role) || el.actions.includes("AXPress"));
+}
+
+// Table numbers and text counters may change while all buttons stay in place.
+function pressTargets(
+  table: AxElementsData,
+  meta: MediaFrameMetaData,
+): Set<string> {
+  const keys = new Set<string>();
+  for (const el of table.elements) {
+    if (el.enabled !== false && isPressTarget(el) && isInActiveImage(el, meta))
+      keys.add(JSON.stringify([el.role, el.name, el.bounds.map(Math.round)]));
+  }
+  return keys;
+}
+
 export interface GlobalPoint {
   readonly x: number;
   readonly y: number;
@@ -52,6 +101,7 @@ export class MultiDisplayComposition {
   #pixelHeight = 900;
   #scale = 1;
   #displays: readonly DisplayInfo[] = [];
+  #capturePid: number | undefined;
   #frontmostBundleId: string | undefined;
   #frontmostApp: string | undefined;
   #secureInput = false;
@@ -88,6 +138,25 @@ export class MultiDisplayComposition {
     return this.#displays;
   }
 
+  get capturePid(): number | undefined {
+    return this.#capturePid;
+  }
+
+  reset(): void {
+    this.#frameGen = 0;
+    this.#frameSeq = 0;
+    this.#capturePid = undefined;
+    this.#frontmostBundleId = undefined;
+    this.#frontmostApp = undefined;
+    this.#secureInput = false;
+    this.#displays = [];
+    this.#activeDisplayId = 0;
+    this.#activeRect = [0, 0, 1440, 900];
+    this.#pixelWidth = this.#activeRect[2];
+    this.#pixelHeight = this.#activeRect[3];
+    this.#scale = 1;
+  }
+
   get frontmostBundleId(): string | undefined {
     return this.#frontmostBundleId;
   }
@@ -120,6 +189,7 @@ export class MultiDisplayComposition {
     this.#pixelHeight = Math.max(1, meta.height);
     this.#scale = meta.scale > 0 ? meta.scale : 1;
     this.#displays = meta.displays;
+    this.#capturePid = meta.capture_pid;
     this.#frontmostBundleId = meta.frontmost_bundle_id;
     this.#frontmostApp = meta.frontmost_app;
     this.#secureInput = Boolean(meta.secure_input);
@@ -246,7 +316,14 @@ export interface BufferedFrame {
   readonly jpeg?: Uint8Array;
 }
 
+export interface CompleteFrame extends BufferedFrame {
+  readonly meta: MediaFrameMetaData;
+  readonly jpeg: Uint8Array;
+}
+
 export class FrameRing {
+  readonly #arrivals = new Set<(frame: CompleteFrame) => void>();
+  readonly #axArrivals = new Set<(ax: AxElementsData) => void>();
   readonly #capacity: number;
   readonly #frames: BufferedFrame[] = [];
   #latestAx: AxElementsData | undefined;
@@ -274,7 +351,133 @@ export class FrameRing {
   }
 
   get latestFrame(): BufferedFrame | undefined {
-    return this.#frames[this.#frames.length - 1];
+    return this.latestComplete() ?? this.#frames.at(-1);
+  }
+
+  latestComplete(
+    match?: (frame: CompleteFrame) => boolean,
+  ): CompleteFrame | undefined {
+    for (let i = this.#frames.length - 1; i >= 0; i--) {
+      const frame = this.#frames[i]!;
+      if (!frame.jpeg?.byteLength || !frame.meta) continue;
+      const complete = frame as CompleteFrame;
+      if (!match || match(complete)) return complete;
+    }
+    return undefined;
+  }
+
+  earliestComplete(
+    match: (frame: CompleteFrame) => boolean,
+  ): CompleteFrame | undefined {
+    let earliest: CompleteFrame | undefined;
+    for (const frame of this.#frames) {
+      if (
+        !frame.jpeg?.byteLength ||
+        !frame.meta ||
+        (earliest && earliest.seq <= frame.seq)
+      )
+        continue;
+      const complete = frame as CompleteFrame;
+      if (match(complete)) earliest = complete;
+    }
+    return earliest;
+  }
+
+  /** Metadata and pixels can arrive in separate socket reads, in either order. */
+  async waitForFrame(
+    match: (frame: CompleteFrame) => boolean,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<CompleteFrame | undefined> {
+    return this.#waitFor(
+      this.#arrivals,
+      this.latestComplete(match),
+      match,
+      timeoutMs,
+      signal,
+    );
+  }
+
+  async waitForAx(
+    match: (ax: AxElementsData) => boolean,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<AxElementsData | undefined> {
+    const current = this.#latestAx;
+    return this.#waitFor(
+      this.#axArrivals,
+      current && match(current) ? current : undefined,
+      match,
+      timeoutMs,
+      signal,
+    );
+  }
+
+  async waitForTargetChange(
+    previous: AxElementsData,
+    meta: MediaFrameMetaData,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<AxElementsData | undefined> {
+    const targets = pressTargets(previous, meta);
+    if (!targets.size) return undefined;
+    return this.waitForAx(
+      (next) => {
+        if (
+          next.target_pid !== previous.target_pid ||
+          next.target_bundle_id !== previous.target_bundle_id ||
+          next.frame_seq <= meta.seq
+        )
+          return false;
+        const changedFrame = this.latestComplete(
+          (f) =>
+            f.seq === next.frame_seq &&
+            f.frameGen === meta.frame_gen &&
+            f.meta.tile_budget_tier !== "inspect" &&
+            f.meta.capture_pid === next.target_pid &&
+            (f.meta.capture_monotonic_ms ?? 0) >=
+              (meta.capture_monotonic_ms ?? 0),
+        );
+        if (!changedFrame) return false;
+        const current = pressTargets(next, changedFrame.meta);
+        for (const key of targets) if (!current.has(key)) return true;
+        return false;
+      },
+      timeoutMs,
+      signal,
+    );
+  }
+
+  async #waitFor<T>(
+    listeners: Set<(item: T) => void>,
+    available: T | undefined,
+    match: (item: T) => boolean,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<T | undefined> {
+    if (signal.aborted) return undefined;
+    if (available !== undefined || timeoutMs <= 0) return available;
+    return new Promise((resolve) => {
+      const finish = (item?: T): void => {
+        clearTimeout(timer);
+        listeners.delete(onItem);
+        signal.removeEventListener("abort", onAbort);
+        resolve(item);
+      };
+      const onAbort = (): void => finish();
+      const onItem = (item: T): void => {
+        if (match(item)) finish(item);
+      };
+      const timer = setTimeout(onAbort, timeoutMs);
+      timer.unref();
+      signal.addEventListener("abort", onAbort, { once: true });
+      listeners.add(onItem);
+    });
+  }
+
+  #notify(frame: BufferedFrame): void {
+    if (!frame.meta || !frame.jpeg?.byteLength) return;
+    for (const onFrame of this.#arrivals) onFrame(frame as CompleteFrame);
   }
 
   get latestAx(): AxElementsData | undefined {
@@ -286,6 +489,7 @@ export class FrameRing {
     if (existing) {
       const idx = this.#frames.indexOf(existing);
       this.#frames[idx] = { ...existing, meta, frameGen: meta.frame_gen, ts };
+      this.#notify(this.#frames[idx]);
       return;
     }
     this.#push({
@@ -302,6 +506,7 @@ export class FrameRing {
     if (existing) {
       const idx = this.#frames.indexOf(existing);
       this.#frames[idx] = { ...existing, jpeg, ts };
+      this.#notify(this.#frames[idx]);
       return;
     }
     this.#push({
@@ -313,6 +518,8 @@ export class FrameRing {
   }
 
   setAxElements(data: AxElementsData): AxElementsData {
+    if (this.#latestAx && data.frame_seq < this.#latestAx.frame_seq)
+      return this.#latestAx;
     const preStripped = getStrippedSecureIndices(data);
     const sanitized = sanitizeAxElements(data);
     const postStripped = getStrippedSecureIndices(sanitized);
@@ -321,6 +528,7 @@ export class FrameRing {
     this.#strippedSecureIndices = combined;
     this.#latestAx = sanitized;
     this.#axVersion += 1;
+    for (const onAx of this.#axArrivals) onAx(sanitized);
     return sanitized;
   }
 
@@ -328,18 +536,29 @@ export class FrameRing {
     return this.#latestAx?.elements.find((el) => el.n === index);
   }
 
-  findAxElementAtPoint(gx: number, gy: number): AxElementEntry | undefined {
-    const elements = this.#latestAx?.elements;
+  findAxElementAtPoint(
+    gx: number,
+    gy: number,
+    table = this.#latestAx,
+  ): AxElementEntry | undefined {
+    const elements = table?.elements;
     if (!elements || elements.length === 0) return undefined;
     let best: AxElementEntry | undefined;
+    let bestPress = false;
     let bestArea = Number.POSITIVE_INFINITY;
     for (const el of elements) {
       const [x, y, w, h] = el.bounds;
       if (w <= 0 || h <= 0) continue;
       if (gx >= x && gx <= x + w && gy >= y && gy <= y + h) {
+        // Native hit-testing climbs from a static label to the control it activates.
+        const press = isPressTarget(el);
         const area = w * h;
-        if (area <= bestArea) {
+        if (
+          (press && !bestPress) ||
+          (press === bestPress && area <= bestArea)
+        ) {
           best = el;
+          bestPress = press;
           bestArea = area;
         }
       }

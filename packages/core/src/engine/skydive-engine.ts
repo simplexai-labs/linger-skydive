@@ -48,10 +48,7 @@ import {
   type SkydiveSettingsState,
 } from "../settings/schema.js";
 import { SkydiveControlServer } from "../transport/uds-server.js";
-import {
-  VoiceSessionController,
-  type SttAdapter,
-} from "../voice/index.js";
+import { VoiceSessionController, type SttAdapter } from "../voice/index.js";
 import { InstantCommandMatcher } from "./instant-commands.js";
 import {
   PlannerLoop,
@@ -143,13 +140,15 @@ export class SkydiveEngine extends EventEmitter {
     this.#safetyGate = this.#buildSafetyGateForModel(initialModel);
 
     const sink: PlannerDispatchSink = {
-      sendLabelUpdated: (state, label, detail) => {
+      sendLabelUpdated: (state, label, detail, axTableId, frameSeq) => {
         this.#buddyState = state;
         this.#updateLauncherFromBuddy(state);
         this.#server.sendJson("computer.label.updated", {
           state,
           label,
           detail,
+          ax_table_id: axTableId,
+          frame_seq: frameSeq,
         });
         this.#emitStatus();
       },
@@ -282,6 +281,7 @@ export class SkydiveEngine extends EventEmitter {
   async stop(reason: SkydiveStopReason = "shutdown"): Promise<void> {
     this.#voice.dispose();
     this.#planner.cancelActiveTurn(reason);
+    this.#planner.getModelAdapter().release?.();
     if (this.#server.isClientConnected) {
       this.#server.sendJson("audio.clear", { reason: "stop" });
       this.#server.sendJson("session.stop", { reason });
@@ -320,6 +320,7 @@ export class SkydiveEngine extends EventEmitter {
     if (this.#launcherState === "closed") {
       this.#launcherState = "visible";
     }
+    this.#prepareModel();
     this.#server.sendJson("ui.visibility", {
       visible: true,
       open_composer: openComposer,
@@ -337,6 +338,8 @@ export class SkydiveEngine extends EventEmitter {
   stopSession(reason: SkydiveStopReason = "user_stop"): void {
     this.#voice.dispose();
     this.#planner.cancelActiveTurn(reason);
+    this.#planner.getModelAdapter().release?.();
+    this.#frameRing.clearSensitive();
     this.#buddyState = "idle";
     this.#launcherState = this.#companionConnected ? "visible" : "closed";
     this.#server.sendJson("audio.clear", {
@@ -397,6 +400,10 @@ export class SkydiveEngine extends EventEmitter {
         error: result.error,
       };
     }
+    if (id === "mode" && this.#settings.mode !== result.nextState.mode) {
+      this.#planner.cancelActiveTurn("mode_changed");
+      this.#frameRing.clearSensitive();
+    }
     this.#settings = result.nextState;
     if (
       id === "provider" ||
@@ -414,6 +421,31 @@ export class SkydiveEngine extends EventEmitter {
         this.#lastError =
           error instanceof Error ? error.message : String(error);
       }
+    }
+    if (this.#companionConnected) {
+      if (
+        [
+          "mode",
+          "displayFrameRate",
+          "compositeVideoCursor",
+          "pointerQuietPeriodMs",
+          "clickQuietPeriodMs",
+          "keyboardQuietPeriodMs",
+          "pointerSpeedMode",
+          "launcherShortcut",
+        ].includes(id)
+      ) {
+        this.#server.sendJson("settings.response", {
+          request_id: randomUUID(),
+          sections: id === "launcherShortcut" ? this.getSettings() : undefined,
+          mode: this.#settings.mode,
+          frame_rate: this.#settings.displayFrameRate,
+          shows_cursor: this.#settings.compositeVideoCursor,
+          quiet_periods: this.#currentQuietPeriods(),
+          pointer_speed_mode: this.#settings.pointerSpeedMode,
+        });
+      }
+      if (!this.#lastError) this.#prepareModel();
     }
     this.#emitStatus();
     return {
@@ -476,27 +508,24 @@ export class SkydiveEngine extends EventEmitter {
     options: {
       readonly requiresVision?: boolean;
       readonly targetBundleId?: string;
+      readonly targetPid?: number;
+      readonly submittedMonotonicMs?: number;
       readonly maxTurns?: number;
       readonly settleTimeoutMs?: number;
       readonly enableLiveTyping?: boolean;
     } = {},
   ): Promise<TurnRunResult> {
-    let scriptedInstantLines: readonly string[] | undefined;
+    let instant: ReturnType<InstantCommandMatcher["prepare"]>;
     if (
       this.#settings.instantCommandsEnabled &&
-      this.#settings.mode !== "guide"
+      this.#settings.mode !== "guide" &&
+      !(this.#settings.mode === "background" && options.targetPid !== undefined)
     ) {
       const effectiveSpace = resolveEffectiveCoordinateSpace(
         this.#settings.coordinateSpace,
         this.#planner.getModelAdapter().provider,
       );
-      const instant = this.#instantMatcher.match(prompt, {
-        frameMeta: this.#frameRing.latestFrame?.meta,
-        coordinateSpace: effectiveSpace,
-      });
-      if (instant) {
-        scriptedInstantLines = instant.lines;
-      }
+      instant = this.#instantMatcher.prepare(prompt, effectiveSpace);
     }
 
     const result = await this.#planner.runTurn({
@@ -506,16 +535,63 @@ export class SkydiveEngine extends EventEmitter {
       requiresVision: options.requiresVision,
       systemPrompt: this.#settings.systemPrompt || undefined,
       targetBundleId: options.targetBundleId,
+      targetPid: options.targetPid,
+      submittedMonotonicMs: options.submittedMonotonicMs,
       maxTurns: options.maxTurns,
       settleTimeoutMs: options.settleTimeoutMs,
       enableLiveTyping: options.enableLiveTyping ?? this.#enableLiveTyping,
-      scriptedInstantLines,
+      ...instant,
     });
     if (!result.ok && result.error) {
       this.#lastError = result.error;
     } else {
       this.#lastError = undefined;
     }
+    const stats = result.telemetry;
+    this.#logger.info("skydive.turn_finished", {
+      ok: result.ok,
+      cancelled: result.cancelledReason !== undefined,
+      turns: stats?.turnsUsed,
+      first_delta_ms: stats?.firstOutputMs,
+      first_action_ms: stats?.ttfaMs,
+      total_ms: stats?.totalMs,
+      parse_errors: stats?.parseErrorCount,
+      commands: result.records.flatMap(({ commandResult: receipt }) => {
+        if (
+          !receipt ||
+          receipt.received_monotonic_ms === undefined ||
+          receipt.started_monotonic_ms === undefined ||
+          receipt.completed_monotonic_ms === undefined
+        )
+          return [];
+        return [
+          {
+            queue_ms:
+              receipt.started_monotonic_ms - receipt.received_monotonic_ms,
+            execution_ms:
+              receipt.completed_monotonic_ms - receipt.started_monotonic_ms,
+          },
+        ];
+      }),
+      steps: stats?.steps?.map((step) => ({
+        frame: step.frameSeq,
+        ax_frame: step.axFrameSeq,
+        replaced_by_frame: step.replacedByFrameSeq,
+        input_ready_ms: step.inputReadyMs,
+        delta_ms: step.firstDeltaMs,
+        delta_count: step.deltaCount,
+        max_delta_gap_ms: step.maxDeltaGapMs,
+        capture_to_queue_ms: step.captureToQueueMs,
+        line_ms: step.firstLineMs,
+        dispatch_ms: step.firstDispatchMs,
+        receipt_ms: step.firstAckMs,
+        model_ms: step.modelMs,
+        settle_ms: step.settleMs,
+        ax_wait_ms: step.axWaitMs,
+        capture_after_action_ms: step.captureAfterAckMs,
+      })),
+    });
+    if (result.ok && this.#launcherState !== "closed") this.#prepareModel();
     this.#emitStatus();
     return result;
   }
@@ -571,6 +647,20 @@ export class SkydiveEngine extends EventEmitter {
     return new SafetyGate({ fastDecider: new HeuristicFastDecider() });
   }
 
+  #prepareModel(): void {
+    if (!this.#enabled || !this.#companionConnected || this.#planner.isRunning)
+      return;
+    const model = this.#planner.getModelAdapter();
+    model.prepare?.({
+      mode: this.#settings.mode,
+      coordinateSpace: resolveEffectiveCoordinateSpace(
+        this.#settings.coordinateSpace,
+        model.provider,
+      ),
+      systemPrompt: this.#settings.systemPrompt || undefined,
+    });
+  }
+
   #currentQuietPeriods(): SkydiveQuietPeriods {
     return {
       pointer_ms: this.#settings.pointerQuietPeriodMs,
@@ -606,6 +696,7 @@ export class SkydiveEngine extends EventEmitter {
       this.#server.sendJson("session.created", {
         session_id: this.#sessionId,
         mode: this.#settings.mode,
+        launcher_shortcut: this.#settings.launcherShortcut,
         protocol_version: SKYDIVE_PROTOCOL_VERSION,
         capabilities: [
           "vision",
@@ -623,6 +714,7 @@ export class SkydiveEngine extends EventEmitter {
         pointer_speed_mode: this.#settings.pointerSpeedMode,
       });
       this.#server.sendJson("permissions.get", {});
+      this.#prepareModel();
       this.emit("companionAuthenticated", auth);
       this.#emitStatus();
     });
@@ -631,6 +723,9 @@ export class SkydiveEngine extends EventEmitter {
       this.#companionConnected = false;
       this.#launcherState = "closed";
       this.#planner.cancelActiveTurn("companion_disconnected");
+      this.#composition.reset();
+      this.#planner.getModelAdapter().release?.();
+      this.#frameRing.clearSensitive();
       this.#emitStatus();
     });
 
@@ -671,6 +766,7 @@ export class SkydiveEngine extends EventEmitter {
         const { displayChanged } = this.#composition.updateFromMeta(msg.data);
         if (
           isProtectedBundleId(msg.data.frontmost_bundle_id) ||
+          isProtectedBundleId(msg.data.capture_bundle_id) ||
           msg.data.secure_input
         ) {
           this.#frameRing.clearSensitive();
@@ -692,7 +788,13 @@ export class SkydiveEngine extends EventEmitter {
       }
 
       case "ax.elements": {
-        if (isProtectedBundleId(msg.data.target_bundle_id)) {
+        if (
+          (this.#composition.capturePid !== undefined &&
+            msg.data.target_pid !== this.#composition.capturePid) ||
+          isProtectedBundleId(msg.data.target_bundle_id) ||
+          isProtectedBundleId(this.#composition.frontmostBundleId) ||
+          this.#composition.secureInput
+        ) {
           return;
         }
         this.#frameRing.setAxElements(msg.data);
@@ -716,6 +818,14 @@ export class SkydiveEngine extends EventEmitter {
           scope: msg.data.scope,
           held_count: msg.data.held_released.length,
         });
+        if (
+          msg.data.reason === "background_target_unavailable" ||
+          msg.data.reason === "protected_app" ||
+          msg.data.reason === "secure_input" ||
+          msg.data.reason === "tcc_denied"
+        ) {
+          this.#frameRing.clearSensitive();
+        }
         this.#planner.recordPhysicalInterrupt(
           msg.data.interrupt_monotonic_ms,
           msg.data.interrupt_ntp_ms,
@@ -723,15 +833,11 @@ export class SkydiveEngine extends EventEmitter {
         this.#planner.cancelActiveTurn(msg.data.reason);
         if (msg.data.reason === "escape_killswitch") {
           this.#buddyState = "idle";
-          this.#launcherState = this.#companionConnected
-            ? "visible"
-            : "closed";
+          this.#launcherState = this.#companionConnected ? "visible" : "closed";
           this.#emitStatus();
         } else if (msg.data.reason === "user_takeover") {
           this.#buddyState = "paused";
-          this.#launcherState = this.#companionConnected
-            ? "visible"
-            : "closed";
+          this.#launcherState = this.#companionConnected ? "visible" : "closed";
           this.#emitStatus();
         }
         this.emit("inputNack", msg.data);
@@ -808,12 +914,34 @@ export class SkydiveEngine extends EventEmitter {
       }
 
       case "input.text": {
+        if (!this.#enabled) return;
         const requestedMode = msg.data.mode ?? this.#settings.mode;
         if (requestedMode !== this.#settings.mode) {
-          this.updateSetting("mode", requestedMode);
+          // A delayed submit is tied to the mode the user saw. Only an
+          // explicit setting or UI action may change the active policy.
+          this.#server.sendJson("settings.response", {
+            request_id: randomUUID(),
+            mode: this.#settings.mode,
+          });
+          if (!this.#planner.isRunning) {
+            this.#server.sendJson("computer.label.updated", {
+              state: "idle",
+              label: "Mode changed. Submit again to continue.",
+            });
+          }
+          this.emit("turnCompleted", {
+            turnId: randomUUID(),
+            ok: false,
+            cancelledReason: "mode_changed",
+            records: [],
+            parseErrors: [],
+          } satisfies TurnRunResult);
+          break;
         }
         void this.runTurn(msg.data.text, {
           targetBundleId: msg.data.target_bundle_id,
+          targetPid: msg.data.target_pid,
+          submittedMonotonicMs: msg.data.submitted_monotonic_ms,
         }).then((result) => {
           this.emit("turnCompleted", result);
         });

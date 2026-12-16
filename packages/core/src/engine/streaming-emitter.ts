@@ -1,7 +1,5 @@
-import type {
-  SkydiveMode,
-  StreamingCommandUpdate,
-} from "../protocol/types.js";
+import { LineParser } from "../parser/line-parser.js";
+import type { SkydiveMode, StreamingCommandUpdate } from "../protocol/types.js";
 import { normalizeShellObfuscation } from "../safety/safety-gate.js";
 
 const LIVE_TYPING_LOOKBEHIND_CHARS = 24;
@@ -31,6 +29,10 @@ export interface StreamingEmitterContext {
   readonly batchSeq: number;
   readonly inputCaptureMonotonicMs?: number;
   readonly inputCaptureNtpMs?: number;
+  readonly toGlobalPoint?: (
+    x: number,
+    y: number,
+  ) => { readonly x: number; readonly y: number };
 }
 
 export interface StreamingLineOutcome {
@@ -56,12 +58,19 @@ interface ActiveStreamState {
  */
 export class StreamingCommandEmitter {
   #lineBuffer = "";
+  #suppressPreview = false;
   #active: ActiveStreamState | undefined;
   #idCounter = 0;
   #completedLineCount = 0;
+  readonly #parser: LineParser;
+
+  constructor(parser = new LineParser({ coordinateSpace: "pixels" })) {
+    this.#parser = parser;
+  }
 
   reset(): void {
     this.#lineBuffer = "";
+    this.#suppressPreview = false;
     this.#active = undefined;
     this.#completedLineCount = 0;
   }
@@ -118,9 +127,13 @@ export class StreamingCommandEmitter {
       }
       if (ch === "\r") continue;
       this.#lineBuffer += ch;
-      this.#inspectPartialLine(ctx, updates);
+      if (ctx.allowLiveTyping) this.#inspectLiveTyping(ctx, updates);
     }
 
+    // Complete lines already reach ink.draw in the same chunk.
+    if (this.#lineBuffer && this.#active?.commandType !== "type") {
+      this.#previewInk(ctx, updates);
+    }
     return { updates, completedLines };
   }
 
@@ -146,13 +159,13 @@ export class StreamingCommandEmitter {
     return `stream-${this.#idCounter}`;
   }
 
-  #inspectPartialLine(
+  #inspectLiveTyping(
     ctx: StreamingEmitterContext,
     updates: StreamingCommandUpdate[],
   ): void {
     const trimmed = this.#lineBuffer.trimStart();
 
-    // 1. LiveTyping candidate (`type "..."`) — strictly safety-gated and restricted
+    // LiveTyping candidate (`type "..."`) — strictly safety-gated and restricted
     // to the first command line of an idle step so FIFO & confirm ordering can never be bypassed.
     const liveTypingEligible =
       ctx.allowLiveTyping &&
@@ -241,60 +254,83 @@ export class StreamingCommandEmitter {
           append: delta,
         });
       }
-      return;
-    }
-
-    // 2. Guide / ink preview streaming (`point`, `label`, `circle`, `arrow`)
-    const inkMatch = /^(point|label|circle|arrow)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/i.exec(
-      trimmed,
-    );
-    if (inkMatch && inkMatch[1] && inkMatch[2] && inkMatch[3]) {
-      const verb = inkMatch[1].toLowerCase();
-      const x = Number(inkMatch[2]);
-      const y = Number(inkMatch[3]);
-      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
-      const commandType = verb === "label" ? "label" : "ink";
-      if (!this.#active) {
-        const commandId = this.#nextCommandId();
-        this.#active = {
-          commandId,
-          commandType,
-          emittedRawChars: 0,
-          pendingSafeText: "",
-          fullText: "",
-          cancelled: false,
-        };
-        updates.push({
-          op: "begin",
-          command_id: commandId,
-          command_type: commandType,
-          batch_seq: ctx.batchSeq,
-          input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
-          input_capture_ntp_ms: ctx.inputCaptureNtpMs,
-          points: [[x, y]],
-        });
-      }
-      const quoteStart = trimmed.indexOf('"');
-      if (quoteStart >= 0 && !this.#active.cancelled) {
-        const decoded = this.#decodePartialQuoted(trimmed.slice(quoteStart + 1));
-        if (decoded.text.length > this.#active.emittedRawChars) {
-          const append = decoded.text.slice(this.#active.emittedRawChars);
-          this.#active.emittedRawChars = decoded.text.length;
-          updates.push({
-            op: "delta",
-            command_id: this.#active.commandId,
-            command_type: this.#active.commandType,
-            batch_seq: ctx.batchSeq,
-            input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
-            input_capture_ntp_ms: ctx.inputCaptureNtpMs,
-            append,
-          });
-        }
-      }
     }
   }
 
-  #finalizeLine(ctx: StreamingEmitterContext): StreamingLineOutcome | undefined {
+  #previewInk(
+    ctx: StreamingEmitterContext,
+    updates: StreamingCommandUpdate[],
+  ): void {
+    if (this.#suppressPreview) return;
+    if (ctx.mode === "dry-run" || ctx.protectedApp || ctx.secureInput) {
+      this.#suppressPreview = true;
+      updates.push(...this.cancelActive(ctx));
+      return;
+    }
+
+    const line = this.#lineBuffer.trimStart();
+    const quoteStart = line.indexOf('"');
+    if (!this.#active) {
+      if (!/^(point|label|circle|arrow|step)\s/i.test(line)) return;
+      const prefix = quoteStart < 0 ? line : line.slice(0, quoteStart);
+      // A chunk boundary can split a coordinate. Only a token separator
+      // closes the geometry, which must pass the final command's bounds.
+      if (!/[ \t,]$/.test(prefix)) return;
+      const parsed = this.#parser.parseLine(`${prefix}""`);
+      if (!parsed.ok || !parsed.command.targetPoint) return;
+      const { verb, targetPoint, endPoint, stepNumber } = parsed.command;
+      const points: [number, number][] = [];
+      for (const [x, y] of endPoint ? [targetPoint, endPoint] : [targetPoint]) {
+        const pt = ctx.toGlobalPoint ? ctx.toGlobalPoint(x, y) : { x, y };
+        if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return;
+        points.push([pt.x, pt.y]);
+      }
+
+      const commandType = verb === "label" ? "label" : "ink";
+      const commandId = this.#nextCommandId();
+      this.#active = {
+        commandId,
+        commandType,
+        emittedRawChars: 0,
+        pendingSafeText: "",
+        fullText: "",
+        cancelled: false,
+      };
+      updates.push({
+        op: "begin",
+        command_id: commandId,
+        command_type: commandType,
+        batch_seq: ctx.batchSeq,
+        input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+        input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+        points,
+        append: stepNumber === undefined ? undefined : `${stepNumber}. `,
+      });
+    }
+
+    if (quoteStart < 0 || this.#active.cancelled) return;
+    const decoded = this.#decodePartialQuoted(line.slice(quoteStart + 1));
+    // A split surrogate pair cannot be decoded by the native JSON reader.
+    const append = decoded.text
+      .slice(this.#active.emittedRawChars)
+      .replace(/[\uD800-\uDBFF]$/, "");
+    if (!append) return;
+    this.#active.emittedRawChars += append.length;
+    updates.push({
+      op: "delta",
+      command_id: this.#active.commandId,
+      command_type: this.#active.commandType,
+      batch_seq: ctx.batchSeq,
+      input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+      input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+      append,
+    });
+  }
+
+  #finalizeLine(
+    ctx: StreamingEmitterContext,
+  ): StreamingLineOutcome | undefined {
+    this.#suppressPreview = false;
     const active = this.#active;
     this.#active = undefined;
     if (!active) return undefined;
@@ -362,8 +398,10 @@ export class StreamingCommandEmitter {
       };
     }
 
+    // Only the checked ink.draw owns the final mark. A ready preview
+    // would leave another layer on screen and trigger a fresh capture.
     updates.push({
-      op: "ready",
+      op: "cancelled",
       command_id: active.commandId,
       command_type: active.commandType,
       batch_seq: ctx.batchSeq,
@@ -378,7 +416,10 @@ export class StreamingCommandEmitter {
     };
   }
 
-  #decodePartialQuoted(raw: string): { readonly text: string; readonly closed: boolean } {
+  #decodePartialQuoted(raw: string): {
+    readonly text: string;
+    readonly closed: boolean;
+  } {
     let out = "";
     for (let i = 0; i < raw.length; i += 1) {
       const ch = raw[i]!;

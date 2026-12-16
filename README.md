@@ -52,6 +52,56 @@ pnpm open-skydive serve \
   --print-token
 ```
 
+### Running the Astra adapter
+
+With a signed-in Codex CLI that lists the model, start the server with
+`pnpm open-skydive serve --provider codex-cli --model gpt-6.3-astra --mode drive`.
+Connect the macOS companion as in the embedding example. Authentication or
+opening the launcher prepares an empty, ephemeral thread. A task sends its
+observations only after submission. The adapter uses low effort by default.
+It forwards final-answer text deltas to the line parser, skips commentary,
+and retains context between observations within that task. Cancelling,
+changing the adapter or finishing discards that thread. Direct callers of
+`planStream` should supply one task AbortSignal and call `release(signal)`
+when finished. The planner also includes the task signal on its input so
+instrumentation that forwards just the input preserves streaming and
+cancellation. Calls without either signal retain the one-turn tool adapter.
+With vision, the streaming adapter allows up to 16 observations for a
+drive or background task, including final verification. An explicit
+`maxTurns` wins. The default 60-second deadline and interruption,
+repetition and safety checks still apply.
+
+Each action uses the image geometry and accessibility table the model saw.
+The optional `ax_table_id` on a thinking label keeps that table in the
+bounded native cache. The optional `frame_seq` on the same label pins
+a low-resolution brightness grid in memory. Before a coordinate click,
+the companion compares the target area with its latest sampled image.
+A large local contrast change or a missing pinned observation asks the
+planner to look again. This is a heuristic for canvases without native
+controls. It cannot identify every moving target or color change.
+Changing a control or its owner can also invalidate an action before input.
+If a visible button disappears or is replaced before
+the first output, the streaming adapter can abandon that observation and
+replan from fresh pixels once per task. The retry counts toward the turn
+limit. Text-only changes outside the controls do not trigger it.
+
+A visual task in drive or background mode needs a later observation to
+confirm completion. After the last native receipt the planner waits for a
+fresh frame, asks for a refresh on timeout, and stops if none arrives.
+An inspection alone can replace the next image with a higher-resolution
+capture. A mixed batch still needs a post-action image. A missing background
+target stops input and clears observations. Reactivate its window to resume.
+
+Only session creation and settings can change mode. Submit again if the
+mode changed while sending a prompt. With command receipts enabled, typing
+uses a complete command. For single-line accessibility value edits, the
+companion reads back the field before advancing. An unconfirmed write
+(`effect_unknown`), an ambiguous accessibility action or a lost receipt
+stops the task without replay. Check the field before submitting again.
+Optional `skydive.turn_finished`
+diagnostics include input preparation, output gaps, replaced frames,
+native queue and execution times, and post-action capture latency.
+
 ## Embed in Your App
 
 ```ts

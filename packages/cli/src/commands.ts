@@ -4,6 +4,7 @@ import {
   FakeModelAdapter,
   SkydiveControlClient,
   SkydiveEngine,
+  closeAllCodexAppServers,
   createSecureSocketDir,
   type HostToCompanionMessage,
   type SkydiveLogger,
@@ -219,7 +220,7 @@ export async function runDemo(
     checks.push({
       name: "drive_confirm_queue_and_hard_deny",
       ok:
-        driveResult.ok &&
+        !driveResult.ok && driveResult.errorCode === "command_failed" &&
         executedVerbs.join(",") === "move,press,click" &&
         hardDenied?.verdict.outcome === "block",
       detail: `executed=[${executedVerbs.join(",")}], type_outcome=${hardDenied?.verdict.outcome ?? "missing"}`,
@@ -477,9 +478,15 @@ export async function runServe(
     const shutdown = (): void => {
       process.off("SIGINT", shutdown);
       process.off("SIGTERM", shutdown);
-      void engine.stop("shutdown").then(() => resolve());
+      resolve();
     };
     process.on("SIGINT", shutdown);
     process.on("SIGTERM", shutdown);
   });
+  try {
+    await engine.stop("shutdown");
+  } finally {
+    // The CLI owns the process. An individual engine can share its model server.
+    closeAllCodexAppServers();
+  }
 }

@@ -742,6 +742,15 @@ final class SkydiveKitTests: XCTestCase {
         ))
         XCTAssertEqual(coordinator.currentBuddyState(), .working)
 
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.label.updated",
+            id: "new-pause",
+            seq: 3,
+            ts: 102.0,
+            data: ["state": .string("paused")]
+        ))
+        XCTAssertEqual(coordinator.currentBuddyState(), .paused)
+
         Thread.sleep(forTimeInterval: 0.15)
         serverBox.lock.lock()
         let trailing = Array(serverBox.receivedTypes.dropFirst(countBeforeLabelUpdates))

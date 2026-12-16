@@ -320,6 +320,70 @@ public final class FrameChangeDetector: @unchecked Sendable {
     }
 }
 
+/// Coordinate-only clicks have no accessibility handle to validate. Compare
+/// just the proposed target in the luma grids already sampled for frame diffs.
+struct ClickObservation {
+    private struct Sample {
+        let seq: UInt64
+        let rect: CGRect
+        let grid: [UInt8]
+    }
+    private var recent: [Sample] = []
+    private var planned: Sample?
+    private var requested: UInt64?
+    let columns: Int
+    let rows: Int
+
+    init(columns: Int, rows: Int) {
+        self.columns = columns
+        self.rows = rows
+    }
+
+    mutating func publish(seq: UInt64, rect: CGRect, grid: [UInt8]) {
+        // Allow a few frames for the round trip through the control socket.
+        if recent.count == 4 { recent.removeFirst() }
+        recent.append(Sample(seq: seq, rect: rect, grid: grid))
+    }
+
+    mutating func retain(_ seq: UInt64?) {
+        requested = seq
+        planned = recent.last { $0.seq == seq }
+    }
+
+    mutating func clear() {
+        recent.removeAll()
+        planned = nil
+    }
+
+    func matches(_ point: CGPoint, seq: UInt64) -> Bool {
+        // Older hosts do not reserve a visual observation.
+        guard let requested else { return true }
+        guard requested == seq, let planned, let live = recent.last,
+              live.rect == planned.rect, live.rect.contains(point),
+              live.grid.count == columns * rows, planned.grid.count == live.grid.count else { return false }
+        if live.seq == seq { return true }
+        let cx = Int((point.x - live.rect.minX) * CGFloat(columns) / live.rect.width)
+        let cy = Int((point.y - live.rect.minY) * CGFloat(rows) / live.rect.height)
+        var changed = 0
+        var left = columns, right = 0, top = rows, bottom = 0
+        // A cursor, caret or mild hover tint alone is not a changed target.
+        // Look for a high-contrast change spread across the local patch.
+        for y in max(0, cy - 3)...min(rows - 1, cy + 3) {
+            for x in max(0, cx - 5)...min(columns - 1, cx + 5) {
+                let i = y * columns + x
+                if abs(Int(live.grid[i]) - Int(planned.grid[i])) < 48 { continue }
+                changed += 1
+                left = min(left, x)
+                right = max(right, x)
+                top = min(top, y)
+                bottom = max(bottom, y)
+                if changed >= 7 && max(right - left, bottom - top) >= 4 { return false }
+            }
+        }
+        return true
+    }
+}
+
 @available(macOS 14.0, *)
 public enum SelfExclusionHelper {
     /// Returns applications matching the current companion process PID or bundle ID
@@ -348,6 +412,88 @@ public enum SelfExclusionHelper {
     }
 }
 
+enum StillFrameRequest: Equatable, Sendable {
+    case postAction(afterMs: Double)
+    case inspect(id: String)
+
+    var tier: TileBudgetTier {
+        if case .inspect = self { return .inspect }
+        return .standard
+    }
+}
+
+/// One standard frame satisfies the latest completed action. A late still
+/// capture must not overwrite a fresher live frame or another action's result.
+struct PostActionFrames {
+    enum Decision { case discard, changedOnly, send }
+
+    private var lastStandardMs: Double = -.infinity
+    private var lastActionMs: Double = -.infinity
+    private(set) var pendingAfterMs: Double?
+
+    mutating func request(after timeMs: Double) -> Bool {
+        guard timeMs > lastActionMs else { return false }
+        lastActionMs = timeMs
+        guard timeMs > lastStandardMs else { return false }
+        pendingAfterMs = timeMs
+        return true
+    }
+
+    func decision(at captureMs: Double, request: StillFrameRequest?) -> Decision {
+        guard captureMs >= lastActionMs else { return .discard }
+        if case .inspect = request { return .send }
+        if case .postAction(let timeMs) = request, pendingAfterMs != timeMs { return .discard }
+        guard captureMs >= lastStandardMs else { return .discard }
+        return pendingAfterMs == nil ? .changedOnly : .send
+    }
+
+    mutating func publish(at captureMs: Double, request: StillFrameRequest?) -> Bool {
+        guard decision(at: captureMs, request: request) != .discard else { return false }
+        if request?.tier != .inspect {
+            lastStandardMs = captureMs
+            pendingAfterMs = nil
+        }
+        return true
+    }
+}
+
+/// A background session waits for an application before capture. Keep the
+/// same process even while its last window is minimized.
+struct BackgroundCaptureTarget: Equatable, Sendable {
+    let bundleID: String?
+    let pid: pid_t?
+
+    static func updating(_ previous: Self?, mode: SkydiveMode, bundleID: String?, pid: pid_t?) -> Self? {
+        guard mode == .background else { return nil }
+        let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundle = trimmed?.isEmpty == false ? trimmed : nil
+        let process = pid.flatMap { $0 > 0 ? $0 : nil }
+        guard bundle != nil || process != nil else { return previous }
+        if let bundle, previous?.bundleID?.lowercased() != bundle.lowercased() {
+            return Self(bundleID: bundle, pid: process)
+        }
+        return Self(bundleID: previous?.bundleID ?? bundle, pid: process ?? previous?.pid)
+    }
+
+    func matches(pid: pid_t, bundleID: String) -> Bool {
+        guard pid > 0, !bundleID.isEmpty else { return false }
+        return (self.pid == nil || self.pid == pid) &&
+            (self.bundleID == nil || self.bundleID?.lowercased() == bundleID.lowercased())
+    }
+
+    func visibleWindowRects(in windows: [[String: Any]]) -> [CGRect] {
+        guard let pid else { return [] }
+        return windows.compactMap { window in
+            guard (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  window[kCGWindowLayer as String] as? Int == 0,
+                  let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.width >= 20, rect.height >= 20 else { return nil }
+            return rect
+        }
+    }
+}
+
 @available(macOS 14.0, *)
 public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStreamDelegate, SCStreamOutput {
     public typealias FrameHandler = @Sendable (_ jpeg: Data, _ meta: [String: JSONValue], _ seq: UInt32) -> Void
@@ -357,11 +503,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private let privacyPolicy: PrivacyPolicy
     private let frameFence: DisplayFrameFence
     private let diffDetector: FrameChangeDetector
+    private var clicks: ClickObservation
     private let captureQueue = DispatchQueue(label: "com.heylinger.skydive.capture", qos: .utility)
     private let stateLock = NSLock()
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
 
     private var stream: SCStream?
+    private var snapshotSource: (display: SCDisplay, filter: SCContentFilter)?
+    private var postActionFrames = PostActionFrames()
     private var activeDisplayID: CGDirectDisplayID = 0
     private var targetFPS: Int32 = 4
     private var showsCursor: Bool = true
@@ -374,18 +523,20 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var displayCheckCounter: Int = 0
     private var latestCGImage: CGImage?
     private var latestSnapshot: DisplayFrameSnapshot?
+    private var latestTarget: AXObservationQueue.Target?
     private var captureMode: SkydiveMode = .dryRun
-    private var backgroundTargetBundleID: String?
-    private var backgroundTargetPID: pid_t?
+    private var backgroundTarget: BackgroundCaptureTarget?
+    private var targetUnavailable = false
+    private var targetMonitor: DispatchSourceTimer?
     private var activeCaptureRect: CGRect?
     private var activeTargetAppPID: pid_t?
     private var activeTargetAppBundleID: String?
-    private var lastTargetRectCheckAt: TimeInterval = 0
     private var isSwitchingStream = false
     private var pendingStreamSwitch = false
 
     public var onFrameReady: FrameHandler?
     public var onPrivacySuppressed: PrivacySuppressionHandler?
+    public var onBackgroundTargetUnavailable: (@Sendable () -> Void)?
     public var onError: ErrorHandler?
 
     public static func computePaddedWindowCrop(
@@ -407,23 +558,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     public func setCaptureTarget(mode: SkydiveMode, bundleID: String?, pid: pid_t?) {
         let shouldRestart: Bool = stateLock.withLock {
-            let trimmed = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanBundle = (trimmed?.isEmpty == false) ? trimmed : nil
-            let cleanPID = (pid != nil && pid! > 0) ? pid : nil
-            let modeChanged = (captureMode != mode)
-            let targetChanged = (mode == .background) && (
-                (cleanBundle != nil && backgroundTargetBundleID?.lowercased() != cleanBundle?.lowercased()) ||
-                (cleanPID != nil && backgroundTargetPID != cleanPID)
-            )
+            let target = BackgroundCaptureTarget.updating(backgroundTarget, mode: mode, bundleID: bundleID, pid: pid)
+            guard captureMode != mode || backgroundTarget != target else { return false }
             captureMode = mode
-            if mode == .background {
-                if let cleanBundle { backgroundTargetBundleID = cleanBundle }
-                if let cleanPID { backgroundTargetPID = cleanPID }
-            } else {
-                backgroundTargetBundleID = nil
-                backgroundTargetPID = nil
-            }
-            if isRunning && (modeChanged || targetChanged) {
+            backgroundTarget = target
+            targetUnavailable = false
+            if isRunning {
+                updateTargetMonitorLocked()
+                clearFrameLocked()
+                snapshotSource = nil
                 if isSwitchingStream {
                     pendingStreamSwitch = true
                     return false
@@ -439,6 +582,21 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
+    func retainPlanningFrame(_ seq: UInt64?) {
+        stateLock.withLock { clicks.retain(seq) }
+    }
+
+    func matchesClick(_ point: CGPoint, seq: UInt64) -> Bool {
+        stateLock.withLock { clicks.matches(point, seq: seq) }
+    }
+
+    private func clearFrameLocked() {
+        clicks.clear()
+        latestCGImage = nil
+        latestSnapshot = nil
+        latestTarget = nil
+    }
+
     public init(
         privacyPolicy: PrivacyPolicy,
         frameFence: DisplayFrameFence,
@@ -447,6 +605,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         self.privacyPolicy = privacyPolicy
         self.frameFence = frameFence
         self.diffDetector = diffDetector
+        self.clicks = ClickObservation(columns: diffDetector.gridWidth, rows: diffDetector.gridHeight)
         super.init()
     }
 
@@ -483,25 +642,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public func cropLatestFrameJPEG(globalRect: CGRect, quality: Double = 0.82) -> Data? {
-        let frontInfo = readFrontmostAndCursor()
-        let activeTargetBundle = stateLock.withLock { activeTargetAppBundleID }
-        if case .suppressed = privacyPolicy.evaluate(frontmostBundleID: frontInfo.bundleID) {
-            stateLock.withLock {
-                latestCGImage = nil
-                latestSnapshot = nil
-            }
-            return nil
-        }
-        if let activeTargetBundle,
-           case .suppressed = privacyPolicy.evaluate(frontmostBundleID: activeTargetBundle) {
-            stateLock.withLock {
-                latestCGImage = nil
-                latestSnapshot = nil
-            }
-            return nil
-        }
-        let (img, snap) = stateLock.withLock { (latestCGImage, latestSnapshot) }
-        guard let img, let snap, snap.displayRect.width > 0, snap.displayRect.height > 0 else {
+        guard captureAllowed(frontBundle: readFrontmostAndCursor().bundleID),
+              checkBackgroundWindow() else { return nil }
+        let (img, snap, source) = stateLock.withLock { (latestCGImage, latestSnapshot, stream) }
+        guard let img, let snap, let source, snap.displayRect.width > 0, snap.displayRect.height > 0 else {
             return nil
         }
         let imgW = CGFloat(img.width)
@@ -525,7 +669,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             kCGImageDestinationLossyCompressionQuality: quality,
         ]
         CGImageDestinationAddImage(dest, cropped, options as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else {
+        guard CGImageDestinationFinalize(dest),
+              stateLock.withLock({ stream === source && snapshotSource != nil && latestSnapshot != nil }) else {
             return nil
         }
         return mutableData as Data
@@ -540,6 +685,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         isRunning = true
         lastSuppressedReason = nil
         lastSuppressedBundleID = nil
+        updateTargetMonitorLocked()
         stateLock.unlock()
         diffDetector.reset()
 
@@ -551,13 +697,17 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     public func stop() {
         stateLock.lock()
         isRunning = false
+        updateTargetMonitorLocked()
+        targetUnavailable = false
+        backgroundTarget = nil
         let existing = stream
         stream = nil
+        snapshotSource = nil
+        postActionFrames = PostActionFrames()
         activeDisplayID = 0
         lastSuppressedReason = nil
         lastSuppressedBundleID = nil
-        latestCGImage = nil
-        latestSnapshot = nil
+        clearFrameLocked()
         activeCaptureRect = nil
         activeTargetAppPID = nil
         activeTargetAppBundleID = nil
@@ -576,13 +726,35 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         diffDetector.reset()
     }
 
+    func observationTarget(for seq: UInt32) -> AXObservationQueue.Target? {
+        stateLock.withLock {
+            guard frameSeq == seq, snapshotSource != nil, latestSnapshot != nil else { return nil }
+            return latestTarget
+        }
+    }
+
+    func currentSettingsForTesting() -> (fps: Int, cursor: Bool, bundleID: String?) {
+        stateLock.withLock { (Int(targetFPS), showsCursor, backgroundTarget?.bundleID) }
+    }
+
+    func requestPostActionFrame(after timeMs: Double) {
+        guard stateLock.withLock({ isRunning && postActionFrames.request(after: timeMs) }) else { return }
+        // Allow a display refresh and coalesce adjacent commands. An idle
+        // SCStream emits no pixels, so resetting the diff alone is insufficient.
+        captureQueue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
+            self?.captureStill(.postAction(afterMs: timeMs))
+        }
+    }
+
     private func startOrSwitchStream(preferredDisplayID: CGDirectDisplayID?) async {
         guard CGPreflightScreenCaptureAccess() else {
+            if let target = stateLock.withLock({ backgroundTarget }) { markTargetUnavailable(target) }
             onError?("tcc_screen_recording_denied")
             return
         }
 
         let acquired = stateLock.withLock { () -> Bool in
+            guard isRunning else { return false }
             if isSwitchingStream {
                 pendingStreamSwitch = true
                 return false
@@ -612,14 +784,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let displays = content.displays
             guard !displays.isEmpty else {
+                if let target = stateLock.withLock({ backgroundTarget }) { markTargetUnavailable(target) }
                 onError?("no_displays_available")
                 return
             }
 
-            let (mode, bgBundle, bgPID, fps, baseShowsCursor) = stateLock.withLock {
-                (captureMode, backgroundTargetBundleID, backgroundTargetPID, targetFPS, showsCursor)
+            let (mode, target, fps, baseShowsCursor) = stateLock.withLock {
+                (captureMode, backgroundTarget, targetFPS, showsCursor)
             }
 
+            guard mode != .background || target != nil else { return }
             var targetDisplay: SCDisplay
             if let preferredDisplayID,
                let match = displays.first(where: { $0.displayID == preferredDisplayID }) {
@@ -635,68 +809,44 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             var matchedBundle: String?
             let effectiveShowsCursor = (mode == .background) ? false : baseShowsCursor
 
-            if mode == .background,
-               let targetApp = resolveBackgroundSCApp(
-                   in: content.applications,
-                   preferredPID: bgPID,
-                   preferredBundleID: bgBundle
-               ),
-               !privacyPolicy.isProtectedBundleID(targetApp.bundleIdentifier),
-               !privacyPolicy.isProtectedAppName(targetApp.applicationName) {
-                let appWindowRects = content.windows.compactMap { w -> CGRect? in
-                    guard w.owningApplication?.processID == targetApp.processID,
-                          w.windowLayer == 0,
-                          w.isOnScreen,
-                          w.frame.width >= 20,
-                          w.frame.height >= 20 else {
-                        return nil
-                    }
+            if let target {
+                let ownPID = ProcessInfo.processInfo.processIdentifier
+                guard let app = content.applications.first(where: {
+                    $0.processID != ownPID && target.matches(pid: $0.processID, bundleID: $0.bundleIdentifier)
+                }), !privacyPolicy.isProtectedBundleID(app.bundleIdentifier),
+                    !privacyPolicy.isProtectedAppName(app.applicationName) else {
+                    markTargetUnavailable(target)
+                    return
+                }
+                // Pin even a minimized app. A second process sharing its
+                // bundle must not take over while waiting for a visible window.
+                let bound = BackgroundCaptureTarget(bundleID: app.bundleIdentifier, pid: app.processID)
+                guard stateLock.withLock({
+                    guard isRunning, !pendingStreamSwitch, backgroundTarget == target else { return false }
+                    backgroundTarget = bound
+                    return true
+                }) else { return }
+                let windows = content.windows.compactMap { w -> CGRect? in
+                    guard w.owningApplication?.processID == app.processID, w.windowLayer == 0,
+                          w.isOnScreen, w.frame.width >= 20, w.frame.height >= 20 else { return nil }
                     return w.frame
                 }
-                if !appWindowRects.isEmpty {
-                    // Pick the display with largest overlap with the target app's windows.
-                    var bestDisplay = targetDisplay
-                    var bestArea: CGFloat = -1
-                    for d in displays {
-                        let area = appWindowRects.reduce(CGFloat(0)) { acc, r in
-                            let inter = r.intersection(d.frame)
-                            return acc + (inter.isNull ? 0 : inter.width * inter.height)
-                        }
-                        if area > bestArea {
-                            bestArea = area
-                            bestDisplay = d
-                        }
+                func overlap(_ display: SCDisplay) -> CGFloat {
+                    windows.reduce(0) { area, rect in
+                        let intersection = rect.intersection(display.frame)
+                        return area + (intersection.isNull ? 0 : intersection.width * intersection.height)
                     }
-                    targetDisplay = bestDisplay
-                    if let padded = Self.computePaddedWindowCrop(
-                        windowRects: appWindowRects,
-                        displayRect: targetDisplay.frame,
-                        padding: 8.0
-                    ) {
-                        filter = SCContentFilter(
-                            display: targetDisplay,
-                            including: [targetApp],
-                            exceptingWindows: []
-                        )
-                        cropRect = padded
-                        matchedPID = targetApp.processID
-                        matchedBundle = targetApp.bundleIdentifier
-                    } else {
-                        let excludedApps = SelfExclusionHelper.matchingSelfApplications(in: content.applications)
-                        filter = SCContentFilter(
-                            display: targetDisplay,
-                            excludingApplications: excludedApps,
-                            exceptingWindows: []
-                        )
-                    }
-                } else {
-                    let excludedApps = SelfExclusionHelper.matchingSelfApplications(in: content.applications)
-                    filter = SCContentFilter(
-                        display: targetDisplay,
-                        excludingApplications: excludedApps,
-                        exceptingWindows: []
-                    )
                 }
+                guard let display = displays.max(by: { overlap($0) < overlap($1) }),
+                      let crop = Self.computePaddedWindowCrop(windowRects: windows, displayRect: display.frame) else {
+                    markTargetUnavailable(bound)
+                    return
+                }
+                targetDisplay = display
+                filter = SCContentFilter(display: display, including: [app], exceptingWindows: [])
+                cropRect = crop
+                matchedPID = app.processID
+                matchedBundle = app.bundleIdentifier
             } else {
                 let excludedApps = SelfExclusionHelper.matchingSelfApplications(in: content.applications)
                 filter = SCContentFilter(
@@ -716,6 +866,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let oldStream: SCStream? = stateLock.withLock {
                 let s = stream
                 stream = nil
+                snapshotSource = nil
+                clearFrameLocked()
                 return s
             }
             if let oldStream {
@@ -726,55 +878,111 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
             let newStream = SCStream(filter: filter, configuration: config, delegate: self)
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
-            try await newStream.startCapture()
-
+            // The first complete frame may arrive before startCapture returns.
             let descriptors = buildDisplayDescriptors(from: displays, activeID: targetDisplay.displayID)
             let stillRunning = stateLock.withLock { () -> Bool in
-                guard isRunning else { return false }
+                guard isRunning, !pendingStreamSwitch else { return false }
                 stream = newStream
+                snapshotSource = (targetDisplay, filter)
                 activeDisplayID = targetDisplay.displayID
                 cachedDisplays = descriptors
                 activeCaptureRect = cropRect
                 activeTargetAppPID = matchedPID
                 activeTargetAppBundleID = matchedBundle
-                lastTargetRectCheckAt = Date().timeIntervalSinceReferenceDate
                 return true
             }
-            if !stillRunning {
-                try? await newStream.stopCapture()
-                return
-            }
-
+            guard stillRunning else { return }
             diffDetector.reset()
+            do {
+                try await newStream.startCapture()
+            } catch {
+                stateLock.withLock {
+                    if stream === newStream {
+                        stream = nil
+                        snapshotSource = nil
+                    }
+                }
+                throw error
+            }
+            if stateLock.withLock({ stream !== newStream || !isRunning }) {
+                try? await newStream.stopCapture()
+            } else if let pending = stateLock.withLock({ postActionFrames.pendingAfterMs }) {
+                // The original still request may have fired during the switch.
+                captureQueue.async { [weak self] in self?.captureStill(.postAction(afterMs: pending)) }
+            }
         } catch {
+            if let target = stateLock.withLock({ backgroundTarget }) {
+                markTargetUnavailable(target)
+            }
             onError?(error.localizedDescription)
         }
     }
 
-    private func resolveBackgroundSCApp(
-        in applications: [SCRunningApplication],
-        preferredPID: pid_t?,
-        preferredBundleID: String?
-    ) -> SCRunningApplication? {
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        if let preferredPID, preferredPID > 0, preferredPID != ownPID,
-           let byPID = applications.first(where: { $0.processID == preferredPID }) {
-            return byPID
+    private func markTargetUnavailable(_ target: BackgroundCaptureTarget, source: SCStream? = nil) {
+        let (notify, oldStream) = stateLock.withLock { () -> (Bool, SCStream?) in
+            guard isRunning, backgroundTarget == target, !pendingStreamSwitch,
+                  source == nil || (stream === source && snapshotSource != nil) else { return (false, nil) }
+            let notify = !targetUnavailable
+            targetUnavailable = true
+            let old = stream
+            stream = nil
+            snapshotSource = nil
+            clearFrameLocked()
+            return (notify, old)
         }
-        if let raw = preferredBundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            let lower = raw.lowercased()
-            if let byBundle = applications.first(where: {
-                $0.processID != ownPID && $0.bundleIdentifier.lowercased() == lower
-            }) {
-                return byBundle
+        if notify { onBackgroundTargetUnavailable?() }
+        if let oldStream { Task { try? await oldStream.stopCapture() } }
+    }
+
+    // SCStream goes idle when a window closes. Its callbacks alone cannot
+    // invalidate held pixels or notice when a minimized window returns.
+    private func updateTargetMonitorLocked() {
+        targetMonitor?.cancel()
+        targetMonitor = nil
+        guard isRunning, backgroundTarget != nil else { return }
+        let monitor = DispatchSource.makeTimerSource(queue: captureQueue)
+        monitor.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+        monitor.setEventHandler { [weak self] in
+            guard let self else { return }
+            let missing = self.stateLock.withLock {
+                self.isRunning && !self.isSwitchingStream && self.snapshotSource == nil ? self.backgroundTarget : nil
             }
-            if let byName = applications.first(where: {
-                $0.processID != ownPID && $0.applicationName.lowercased() == lower
-            }) {
-                return byName
+            if let missing {
+                if missing.pid != nil && self.backgroundWindows(for: missing).isEmpty { return }
+                Task { await self.startOrSwitchStream(preferredDisplayID: nil) }
+            } else {
+                _ = self.checkBackgroundWindow()
             }
         }
-        return nil
+        targetMonitor = monitor
+        monitor.resume()
+    }
+
+    private func checkBackgroundWindow() -> Bool {
+        let (target, source, displayID, crop) = stateLock.withLock {
+            (backgroundTarget, snapshotSource == nil ? nil : stream, activeDisplayID, activeCaptureRect)
+        }
+        guard let target else { return true }
+        guard let source, let crop else { return false }
+        let windows = backgroundWindows(for: target)
+        guard !windows.isEmpty else {
+            markTargetUnavailable(target, source: source)
+            return false
+        }
+        if let live = Self.computePaddedWindowCrop(windowRects: windows, displayRect: CGDisplayBounds(displayID)),
+           abs(crop.minX - live.minX) <= 8, abs(crop.minY - live.minY) <= 8,
+           abs(crop.width - live.width) <= 8, abs(crop.height - live.height) <= 8 {
+            return true
+        }
+        // The app is still visible but its crop or display changed.
+        let restart = stateLock.withLock {
+            guard stream === source, snapshotSource != nil, !isSwitchingStream else { return false }
+            snapshotSource = nil
+            clearFrameLocked()
+            return true
+        }
+        if restart { Task { [weak self] in await self?.startOrSwitchStream(preferredDisplayID: nil) } }
+        return false
     }
 
     private func reconfigureStream(_ currentStream: SCStream, displayID: CGDirectDisplayID, fps: Int32) async {
@@ -823,197 +1031,58 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             sourceW = Double(display.width) * scale
             sourceH = Double(display.height) * scale
         }
-        let maxTiles = (tier == .inspect) ? TileBudgetScaler.inspectCap : TileBudgetScaler.cruiseCap
-        let scaled = TileBudgetScaler.scaleToBudget(
-            maxTiles: maxTiles,
+        let standard = TileBudgetScaler.scaleToBudget(
+            maxTiles: TileBudgetScaler.cruiseCap,
             srcW: sourceW,
             srcH: sourceH
         )
+        let source = CGSize(width: sourceW, height: sourceH)
+        let scaled: CGSize
+        if tier == .inspect {
+            scaled = TileBudgetScaler.inspectSize(std: standard, ref: source, src: source)
+                ?? TileBudgetScaler.scaleToBudget(maxTiles: TileBudgetScaler.inspectCap, srcW: sourceW, srcH: sourceH)
+        } else {
+            scaled = standard
+        }
         cfg.width = max(2, Int(scaled.width))
         cfg.height = max(2, Int(scaled.height))
         return cfg
     }
 
-    /// Captures a one-shot high-resolution `inspect` frame (`<= 2,048` tiles) using
-    /// `SCScreenshotManager` without interrupting the live cruising `SCStream`.
-    public func requestInspectFrame(requestId: String, rect: CGRect? = nil) {
-        Task { [weak self] in
-            await self?.captureInspectFrameAsync(requestId: requestId, rect: rect)
+    /// Inspect preserves the active capture rectangle so all coordinates remain
+    /// relative to the same display. The command receipt carries the local crop.
+    public func requestInspectFrame(requestId: String, rect _: CGRect? = nil) {
+        captureQueue.async { [weak self] in
+            self?.captureStill(.inspect(id: requestId))
         }
     }
 
-    private func captureInspectFrameAsync(requestId: String, rect: CGRect?) async {
+    private func captureStill(_ request: StillFrameRequest) {
+        let context = stateLock.withLock { () -> (SCStream, SCContentFilter, SCDisplay, CGRect?, Int32, Bool)? in
+            guard isRunning, let stream, let source = snapshotSource else { return nil }
+            if case .postAction(let timeMs) = request, postActionFrames.pendingAfterMs != timeMs { return nil }
+            return (stream, source.filter, source.display, activeCaptureRect, targetFPS, captureMode != .background && showsCursor)
+        }
+        guard let (stream, filter, display, crop, fps, cursor) = context else { return }
         guard CGPreflightScreenCaptureAccess() else {
             onError?("tcc_screen_recording_denied")
             return
         }
-        let captureMonoMs = SkydiveProtocolConstants.monotonicNowMs()
-        let captureNtpMs = SkydiveProtocolConstants.ntpNowMs()
-        let frontInfo = readFrontmostAndCursor()
-
-        let (mode, bgBundle, bgPID, activeBgBundle, preferredDisplayID, baseShowsCursor) = stateLock.withLock {
-            (captureMode, backgroundTargetBundleID, backgroundTargetPID, activeTargetAppBundleID, activeDisplayID, showsCursor)
-        }
-        let frontDecision = privacyPolicy.evaluate(frontmostBundleID: frontInfo.bundleID)
-        let targetDecision: PrivacyGateDecision = activeBgBundle.map {
-            privacyPolicy.evaluate(frontmostBundleID: $0)
-        } ?? .allowed
-        if case .suppressed(let reason) = frontDecision {
-            onPrivacySuppressed?(reason, frontInfo.bundleID)
-            return
-        }
-        if case .suppressed(let reason) = targetDecision {
-            onPrivacySuppressed?(reason, activeBgBundle)
-            return
-        }
-
-        do {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            let displays = content.displays
-            guard !displays.isEmpty else { return }
-
-            let targetDisplay: SCDisplay
-            if preferredDisplayID != 0,
-               let match = displays.first(where: { $0.displayID == preferredDisplayID }) {
-                targetDisplay = match
-            } else {
-                let mainID = CGMainDisplayID()
-                targetDisplay = displays.first(where: { $0.displayID == mainID }) ?? displays[0]
-            }
-
-            let filter: SCContentFilter
-            var effectiveCrop = stateLock.withLock { activeCaptureRect }
-            if mode == .background,
-               let targetApp = resolveBackgroundSCApp(
-                   in: content.applications,
-                   preferredPID: bgPID,
-                   preferredBundleID: bgBundle
-               ),
-               !privacyPolicy.isProtectedBundleID(targetApp.bundleIdentifier),
-               !privacyPolicy.isProtectedAppName(targetApp.applicationName) {
-                filter = SCContentFilter(
-                    display: targetDisplay,
-                    including: [targetApp],
-                    exceptingWindows: []
-                )
-            } else {
-                let excludedApps = SelfExclusionHelper.matchingSelfApplications(in: content.applications)
-                filter = SCContentFilter(
-                    display: targetDisplay,
-                    excludingApplications: excludedApps,
-                    exceptingWindows: []
-                )
-            }
-
-            // If an explicit ROI was requested and intersects the display, capture the full
-            // display (or active background crop) at inspect resolution so coordinate mapping
-            // stays consistent and cropLatestFrameJPEG benefits from the crisp inspect buffer.
-            _ = rect
-            let scale = displayBackingScale(displayID: targetDisplay.displayID)
-            let srcW = Double(effectiveCrop?.width ?? targetDisplay.frame.width) * scale
-            let srcH = Double(effectiveCrop?.height ?? targetDisplay.frame.height) * scale
-            let stdSize = TileBudgetScaler.scaleToBudget(
-                maxTiles: TileBudgetScaler.cruiseCap,
-                srcW: srcW,
-                srcH: srcH
-            )
-            let refSize = CGSize(width: srcW, height: srcH)
-            let inspectSize = TileBudgetScaler.inspectSize(
-                std: stdSize,
-                ref: refSize,
-                src: refSize
-            ) ?? TileBudgetScaler.scaleToBudget(
-                maxTiles: TileBudgetScaler.inspectCap,
-                srcW: srcW,
-                srcH: srcH
-            )
-
-            let cfg = SCStreamConfiguration()
-            cfg.pixelFormat = kCVPixelFormatType_32BGRA
-            cfg.showsCursor = (mode == .background) ? false : baseShowsCursor
-            if let cropRect = effectiveCrop, cropRect.width >= 32, cropRect.height >= 32 {
-                cfg.sourceRect = CGRect(
-                    x: cropRect.origin.x - targetDisplay.frame.origin.x,
-                    y: cropRect.origin.y - targetDisplay.frame.origin.y,
-                    width: cropRect.width,
-                    height: cropRect.height
-                )
-            } else {
-                effectiveCrop = nil
-            }
-            cfg.width = max(2, Int(inspectSize.width))
-            cfg.height = max(2, Int(inspectSize.height))
-
-            let cgImage = try await SCScreenshotManager.captureImage(
-                contentFilter: filter,
-                configuration: cfg
-            )
-            guard let jpegData = encodeJPEG(cgImage: cgImage, quality: min(0.9, max(jpegQuality, 0.82))),
-                  jpegData.count <= SkydiveProtocolConstants.maxScreenFrameBytes else {
+        let front = readFrontmostAndCursor()
+        guard captureAllowed(frontBundle: front.bundleID) else { return }
+        let config = makeConfiguration(
+            for: display, cropRect: crop, fps: fps, tier: request.tier, showsCursorOverride: cursor
+        )
+        let requestedAt = SkydiveProtocolConstants.monotonicNowMs()
+        SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak self, weak stream] buffer, error in
+            guard let buffer else {
+                if let error { self?.onError?(error.localizedDescription) }
                 return
             }
-
-            let displayRect = effectiveCrop ?? targetDisplay.frame
-            let descriptors = buildDisplayDescriptors(from: displays, activeID: targetDisplay.displayID)
-            let (fenceSnap, _) = frameFence.recordFrame(
-                displayID: targetDisplay.displayID,
-                displayRect: displayRect,
-                frameWidth: cgImage.width,
-                frameHeight: cgImage.height,
-                scale: scale
-            )
-            let seq = stateLock.withLock { () -> UInt32 in
-                latestCGImage = cgImage
-                latestSnapshot = fenceSnap
-                cachedDisplays = descriptors
-                frameSeq &+= 1
-                if frameSeq == 0 { frameSeq = 1 }
-                return frameSeq
+            self?.captureQueue.async { [weak self, weak stream] in
+                guard let self, let stream else { return }
+                self.consumeFrame(stream, buffer, request: request, requestedAt: requestedAt, expectedFrontPID: front.pid)
             }
-
-            let tiles = TileBudgetScaler.tileCount(width: cgImage.width, height: cgImage.height)
-            let displayJSON: [JSONValue] = descriptors.map { d in
-                .object([
-                    "display_id": .int(Int64(d.displayId)),
-                    "rect": .array(d.rect.map { .double($0) }),
-                    "scale": .double(d.scale),
-                    "is_active": .bool(d.displayId == targetDisplay.displayID),
-                ])
-            }
-            var meta: [String: JSONValue] = [
-                "seq": .int(Int64(seq)),
-                "frame_gen": .int(Int64(fenceSnap.frameGen)),
-                "display_id": .int(Int64(targetDisplay.displayID)),
-                "width": .int(Int64(cgImage.width)),
-                "height": .int(Int64(cgImage.height)),
-                "scale": .double(scale),
-                "active_display_rect": .array([
-                    .double(Double(displayRect.origin.x)),
-                    .double(Double(displayRect.origin.y)),
-                    .double(Double(displayRect.width)),
-                    .double(Double(displayRect.height)),
-                ]),
-                "displays": .array(displayJSON),
-                "cursor": .object([
-                    "x": .double(Double(frontInfo.cursor.x)),
-                    "y": .double(Double(frontInfo.cursor.y)),
-                ]),
-                "secure_input": .bool(false),
-                "capture_monotonic_ms": .double(captureMonoMs),
-                "capture_ntp_ms": .double(captureNtpMs),
-                "tile_budget_tier": .string(TileBudgetTier.inspect.rawValue),
-                "tile_count": .int(Int64(tiles)),
-                "request_id": .string(requestId),
-            ]
-            if let bundleID = frontInfo.bundleID {
-                meta["frontmost_bundle_id"] = .string(bundleID)
-            }
-            if let appName = frontInfo.appName {
-                meta["frontmost_app"] = .string(appName)
-            }
-            onFrameReady?(jpegData, meta, seq)
-        } catch {
-            onError?(error.localizedDescription)
         }
     }
 
@@ -1044,6 +1113,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        if let target = stateLock.withLock({ backgroundTarget }) {
+            markTargetUnavailable(target, source: stream)
+        }
         onError?(error.localizedDescription)
     }
 
@@ -1052,26 +1124,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of type: SCStreamOutputType
     ) {
-        guard type == .screen, sampleBuffer.isValid else { return }
-        guard stateLock.withLock({ isRunning }) else { return }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let statusRaw = attachments.first?[.status] as? Int,
-           let status = SCFrameStatus(rawValue: statusRaw),
-           status != .complete {
-            return
-        }
-        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        guard type == .screen else { return }
+        consumeFrame(stream, sampleBuffer)
+    }
 
-        // Stamp capture timestamps at entry before privacy checks or JPEG encoding.
-        let captureMonoMs = SkydiveProtocolConstants.monotonicNowMs()
-        let captureNtpMs = SkydiveProtocolConstants.ntpNowMs()
-
-        // Gather frontmost app & cursor on main thread synchronously or safely.
-        let frontInfo = readFrontmostAndCursor()
-
-        // Privacy Gate BEFORE encoding or transmitting any pixels.
+    private func captureAllowed(frontBundle: String?) -> Bool {
         let activeTargetBundle = stateLock.withLock { activeTargetAppBundleID }
-        let frontDecision = privacyPolicy.evaluate(frontmostBundleID: frontInfo.bundleID)
+        let frontDecision = privacyPolicy.evaluate(frontmostBundleID: frontBundle)
         let targetDecision: PrivacyGateDecision = activeTargetBundle.map {
             privacyPolicy.evaluate(frontmostBundleID: $0)
         } ?? .allowed
@@ -1080,65 +1139,77 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return targetDecision
         }()
         let suppressedBundle: String? = {
-            if case .suppressed = frontDecision { return frontInfo.bundleID }
+            if case .suppressed = frontDecision { return frontBundle }
             return activeTargetBundle
         }()
+        return applyPrivacyDecision(decision, bundleID: suppressedBundle)
+    }
+
+    func applyPrivacyDecision(_ decision: PrivacyGateDecision, bundleID suppressedBundle: String?) -> Bool {
         switch decision {
         case .suppressed(let reason):
             let shouldEmit = stateLock.withLock { () -> Bool in
                 let changed = lastSuppressedReason != reason || lastSuppressedBundleID != suppressedBundle
                 lastSuppressedReason = reason
                 lastSuppressedBundleID = suppressedBundle
-                latestCGImage = nil
-                latestSnapshot = nil
+                clearFrameLocked()
                 return changed
             }
             if shouldEmit {
                 onPrivacySuppressed?(reason, suppressedBundle)
             }
-            return
+            return false
         case .allowed:
             stateLock.withLock {
+                if lastSuppressedReason != nil { diffDetector.reset() }
                 lastSuppressedReason = nil
                 lastSuppressedBundleID = nil
             }
+            return true
         }
+    }
 
-        let nowRef = Date().timeIntervalSinceReferenceDate
-        let (modeNow, bgBundle, bgPID, activeBgPID, activeBgRect, shouldCheckBgRect) = stateLock.withLock {
-            (
-                captureMode,
-                backgroundTargetBundleID,
-                backgroundTargetPID,
-                activeTargetAppPID,
-                activeCaptureRect,
-                (nowRef - lastTargetRectCheckAt) >= 1.0 && !isSwitchingStream
-            )
+    static func captureTimeMs(displayTime: UInt64?, receivedAt: Double, requestedAt: Double?) -> Double {
+        // A still shot samples the current screen even if its last display
+        // refresh predates the request. Queued stream buffers do not.
+        if let requestedAt { return requestedAt }
+        guard let displayTime, displayTime > 0 else { return receivedAt }
+        let displayedAt = CMClockMakeHostTimeFromSystemUnits(displayTime).seconds * 1_000
+        return min(receivedAt, displayedAt)
+    }
+
+    private func consumeFrame(
+        _ stream: SCStream,
+        _ sampleBuffer: CMSampleBuffer,
+        request: StillFrameRequest? = nil,
+        requestedAt: Double? = nil,
+        expectedFrontPID: pid_t? = nil
+    ) {
+        guard sampleBuffer.isValid, let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]]
+        if request == nil,
+           let statusRaw = attachments?.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw), status != .complete { return }
+        let receivedAt = SkydiveProtocolConstants.monotonicNowMs()
+        let captureMonoMs = Self.captureTimeMs(
+            displayTime: (attachments?.first?[.displayTime] as? NSNumber)?.uint64Value,
+            receivedAt: receivedAt,
+            requestedAt: requestedAt
+        )
+        let captureNtpMs = SkydiveProtocolConstants.ntpNowMs() - (receivedAt - captureMonoMs)
+        let decision = stateLock.withLock { () -> PostActionFrames.Decision in
+            guard isRunning, self.stream === stream, snapshotSource != nil else { return .discard }
+            return postActionFrames.decision(at: captureMonoMs, request: request)
         }
-        if modeNow == .background && shouldCheckBgRect && (bgPID != nil || bgBundle != nil) {
-            stateLock.withLock { lastTargetRectCheckAt = nowRef }
-            if let liveRect = lookupBackgroundWindowCrop(
-                preferredPID: activeBgPID ?? bgPID,
-                preferredBundleID: bgBundle
-            ) {
-                let needsReswitch: Bool = {
-                    guard activeBgPID != nil, let prev = activeBgRect else { return true }
-                    return abs(prev.origin.x - liveRect.origin.x) > 8.0 ||
-                        abs(prev.origin.y - liveRect.origin.y) > 8.0 ||
-                        abs(prev.width - liveRect.width) > 8.0 ||
-                        abs(prev.height - liveRect.height) > 8.0
-                }()
-                if needsReswitch {
-                    Task { [weak self] in
-                        await self?.startOrSwitchStream(preferredDisplayID: nil)
-                    }
-                    return
-                }
-            }
-        }
+        guard decision != .discard else { return }
+        let frontInfo = readFrontmostAndCursor()
+        guard captureAllowed(frontBundle: frontInfo.bundleID),
+              request == nil || frontInfo.pid == expectedFrontPID else { return }
+
+        if request != nil && !checkBackgroundWindow() { return }
 
         // Check multi-display active cursor switch periodically (only in full-display mode).
-        if !(modeNow == .background && activeBgPID != nil) {
+        if stateLock.withLock({ backgroundTarget == nil }) {
             let checkSwitch = stateLock.withLock { () -> Bool in
                 displayCheckCounter += 1
                 return displayCheckCounter % 5 == 0
@@ -1154,19 +1225,25 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
         }
 
+        let tier = request?.tier ?? .standard
+        var diffBox: [Double]?
         guard let lumaGrid = FrameChangeDetector.sampleBGRA(
             pixelBuffer,
             gridWidth: diffDetector.gridWidth,
             gridHeight: diffDetector.gridHeight
         ) else { return }
-        let diff = diffDetector.evaluate(lumaGrid: lumaGrid)
-        guard diff.changed else { return }
+        if tier == .standard {
+            let diff = diffDetector.evaluate(lumaGrid: lumaGrid)
+            guard diff.changed || decision == .send else { return }
+            diffBox = diff.diffBox
+        }
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
         let height = CVPixelBufferGetHeight(pixelBuffer)
         guard width > 0, height > 0 else { return }
 
-        guard let encoded = encodeJPEGAndImage(pixelBuffer: pixelBuffer, quality: jpegQuality),
+        let quality = tier == .inspect ? min(0.9, max(jpegQuality, 0.82)) : jpegQuality
+        guard let encoded = encodeJPEGAndImage(pixelBuffer: pixelBuffer, quality: quality),
               encoded.data.count <= SkydiveProtocolConstants.maxScreenFrameBytes else {
             return
         }
@@ -1183,23 +1260,31 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let displayRect = cropRect ?? fullDisplayRect
         let scale = activeDesc?.scale ?? displayBackingScale(displayID: currentDisplayID)
 
-        let (fenceSnap, _) = frameFence.recordFrame(
-            displayID: currentDisplayID,
-            displayRect: displayRect,
-            frameWidth: width,
-            frameHeight: height,
-            scale: scale
-        )
-        stateLock.withLock {
+        let publication = stateLock.withLock { () -> (DisplayFrameSnapshot, UInt32)? in
+            guard isRunning, self.stream === stream, snapshotSource != nil, lastSuppressedReason == nil,
+                  postActionFrames.publish(at: captureMonoMs, request: request) else { return nil }
+            let (fenceSnap, _) = frameFence.recordFrame(
+                displayID: currentDisplayID,
+                displayRect: displayRect,
+                frameWidth: width,
+                frameHeight: height,
+                scale: scale
+            )
             latestCGImage = encoded.image
             latestSnapshot = fenceSnap
-        }
-
-        let seq = stateLock.withLock { () -> UInt32 in
+            targetUnavailable = false
+            if let pid = activeTargetAppPID ?? frontInfo.pid,
+               let bundle = activeTargetAppBundleID ?? frontInfo.bundleID {
+                latestTarget = .init(bundleID: bundle, pid: pid, background: activeTargetAppPID != nil)
+            } else {
+                latestTarget = nil
+            }
             frameSeq &+= 1
             if frameSeq == 0 { frameSeq = 1 }
-            return frameSeq
+            clicks.publish(seq: UInt64(frameSeq), rect: displayRect, grid: lumaGrid)
+            return (fenceSnap, frameSeq)
         }
+        guard let (fenceSnap, seq) = publication else { return }
 
         let displayJSON: [JSONValue] = displays.map { d in
             .object([
@@ -1232,75 +1317,46 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             "secure_input": .bool(false),
             "capture_monotonic_ms": .double(captureMonoMs),
             "capture_ntp_ms": .double(captureNtpMs),
-            "tile_budget_tier": .string(TileBudgetTier.standard.rawValue),
+            "tile_budget_tier": .string(tier.rawValue),
             "tile_count": .int(Int64(tiles)),
         ]
+        if case .inspect(let id) = request {
+            meta["request_id"] = .string(id)
+        }
+        if let target = observationTarget(for: seq) {
+            meta["capture_pid"] = .int(Int64(target.pid))
+            meta["capture_bundle_id"] = .string(target.bundleID)
+        }
         if let bundleID = frontInfo.bundleID {
             meta["frontmost_bundle_id"] = .string(bundleID)
         }
         if let appName = frontInfo.appName {
             meta["frontmost_app"] = .string(appName)
         }
-        if let diffBox = diff.diffBox {
+        if let diffBox {
             meta["diff_box"] = .array(diffBox.map { .double($0) })
         }
 
+        guard stateLock.withLock({ self.stream === stream && snapshotSource != nil && latestSnapshot != nil }) else { return }
         onFrameReady?(jpegData, meta, seq)
     }
 
-    private func lookupBackgroundWindowCrop(
-        preferredPID: pid_t?,
-        preferredBundleID: String?
-    ) -> CGRect? {
-        var resolvedPID = preferredPID
-        if resolvedPID == nil, let raw = preferredBundleID?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-            let lower = raw.lowercased()
-            let ownPID = ProcessInfo.processInfo.processIdentifier
-            if let match = NSWorkspace.shared.runningApplications.first(where: {
-                $0.processIdentifier != ownPID && (
-                    $0.bundleIdentifier?.lowercased() == lower ||
-                    $0.localizedName?.lowercased() == lower
-                )
-            }) {
-                resolvedPID = match.processIdentifier
-            }
-        }
-        guard let pid = resolvedPID, pid > 0 else { return nil }
-        guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
-            return nil
-        }
-        var rects: [CGRect] = []
-        for w in info {
-            guard let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, owner == pid,
-                  let layer = w[kCGWindowLayer as String] as? Int, layer == 0,
-                  let b = w[kCGWindowBounds as String] as? [String: CGFloat] else {
-                continue
-            }
-            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
-            if r.width >= 20 && r.height >= 20 {
-                rects.append(r)
-            }
-        }
-        guard !rects.isEmpty else { return nil }
-        let currentDisplayID = stateLock.withLock { activeDisplayID }
-        let displayBounds = currentDisplayID != 0 ? CGDisplayBounds(currentDisplayID) : CGDisplayBounds(CGMainDisplayID())
-        return Self.computePaddedWindowCrop(windowRects: rects, displayRect: displayBounds, padding: 8.0)
+    private func backgroundWindows(for target: BackgroundCaptureTarget) -> [CGRect] {
+        guard let pid = target.pid,
+              let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+              let bundle = app.bundleIdentifier, target.matches(pid: pid, bundleID: bundle),
+              let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                   kCGNullWindowID) as? [[String: Any]] else { return [] }
+        return target.visibleWindowRects(in: info)
     }
 
-    private func readFrontmostAndCursor() -> (bundleID: String?, appName: String?, cursor: CGPoint) {
+    private func readFrontmostAndCursor() -> (bundleID: String?, appName: String?, pid: pid_t?, cursor: CGPoint) {
         let cursor = CGEvent(source: nil)?.location ?? .zero
-        if Thread.isMainThread {
+        let front = {
             let app = NSWorkspace.shared.frontmostApplication
-            return (app?.bundleIdentifier, app?.localizedName, cursor)
+            return (app?.bundleIdentifier, app?.localizedName, app?.processIdentifier, cursor)
         }
-        var bundleID: String?
-        var appName: String?
-        DispatchQueue.main.sync {
-            let app = NSWorkspace.shared.frontmostApplication
-            bundleID = app?.bundleIdentifier
-            appName = app?.localizedName
-        }
-        return (bundleID, appName, cursor)
+        return Thread.isMainThread ? front() : DispatchQueue.main.sync(execute: front)
     }
 
     private func displayIDForPoint(_ point: CGPoint) -> CGDirectDisplayID? {
