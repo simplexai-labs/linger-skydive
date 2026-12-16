@@ -651,5 +651,78 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
       await client.close();
       await engine.stop("shutdown");
     }
+
+    // Mid-flight abort during `hold` still triggers `release all` in finally, and unchanged real JPEG frames trigger stuck_screen_guard
+    let stepNum = 0;
+    const stuckEngine = new SkydiveEngine({
+      awaitCommandResults: true,
+      settleTimeoutMs: 15,
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: () => {
+          stepNum += 1;
+          return [`hold w`, `wait ${100 + stepNum * 10}`, `release w`];
+        },
+      }),
+    });
+    const stuckSock = await stuckEngine.start();
+    const stuckClient = new SkydiveControlClient({
+      socketPath: stuckSock,
+      authToken: stuckEngine.authToken,
+    });
+    const stuckDispatched: HostToCompanionMessage[] = [];
+    stuckClient.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        stuckDispatched.push(msg);
+        if (stuckClient.isConnected) {
+          stuckClient.sendJson("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+          });
+        }
+      }
+    });
+    try {
+      await stuckClient.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+      const frozenJpeg = new Uint8Array(512).fill(0xab);
+      stuckClient.sendJson("media.frame.meta", {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1024,
+        height: 672,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        frontmost_bundle_id: "com.google.Chrome",
+        cursor: { x: 500, y: 400 },
+        capture_monotonic_ms: 1000,
+      });
+      stuckClient.sendBinary(1, Date.now() / 1000, 1, frozenJpeg);
+      await new Promise((r) => setTimeout(r, 20));
+
+      const stuckRes = await stuckEngine.runTurn("keep moving", {
+        requiresVision: false,
+        maxTurns: 10,
+      });
+      expect(stuckRes.ok).toBe(true);
+      // Stopped by stuck_screen_guard at step 5 (initial baseline + 4 identical post-action frames) instead of burning all 10 turns
+      expect(stuckRes.telemetry?.turnsUsed).toBeLessThan(10);
+      expect(stuckRes.telemetry?.turnsUsed).toBe(5);
+      await new Promise((r) => setTimeout(r, 25));
+      // Even after release w, dispatchedAnyHold ensures defensive release all on exit
+      expect(
+        stuckDispatched.some(
+          (m) =>
+            m.type === "computer.commands" &&
+            m.data.cmds[0]?.verb === "release" &&
+            m.data.cmds[0]?.args[0] === "all",
+        ),
+      ).toBe(true);
+    } finally {
+      await stuckClient.close();
+      await stuckEngine.stop("shutdown");
+    }
   });
 });

@@ -737,6 +737,12 @@ export class CodexAppServerClient {
               sentLines += 1;
               yield `${line}\n`;
             }
+            if (sentLines > 0) {
+              // Exit immediately once DSL commands are delivered instead of waiting
+              // for a second trailing LLM round-trip just to produce ignored prose;
+              // `finally` sends best-effort `turn/interrupt` to cancel the trailing reply.
+              break;
+            }
             continue;
           }
           this.#denyServerRequest(msg);

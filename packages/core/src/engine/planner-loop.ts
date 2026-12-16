@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   DisplayFrameFence,
   FrameRing,
@@ -477,7 +478,10 @@ export class PlannerLoop {
     let doneSummary: string | undefined;
     let lastActionSignature = "";
     let repeatSignatureCount = 0;
+    let lastActingFrameHash: string | undefined;
+    let unchangedScreenStreak = 0;
     let consecutiveEmptyTurns = 0;
+    let dispatchedAnyHold = false;
 
     const buildTelemetry = (): TurnTelemetry => ({
       turnsUsed,
@@ -718,6 +722,10 @@ export class PlannerLoop {
               {
                 heldModifiers,
                 isStepHalted: () => stepBatchHalted,
+                onHoldDispatched: (keys) => {
+                  dispatchedAnyHold = true;
+                  for (const k of keys) heldModifiers.add(k);
+                },
                 onCommandBlocked: (verdict) => {
                   const msg = `Blocked (${verdict.reason}): ${cmd.line}`;
                   feedback.push(msg);
@@ -934,6 +942,34 @@ export class PlannerLoop {
               settleTimeoutMs,
               turnAbort.signal,
             );
+
+            const postFrame = this.#frameRing.latestFrame;
+            if (postFrame?.jpeg && postFrame.jpeg.byteLength > 256) {
+              const postHash = createHash("sha256")
+                .update(postFrame.jpeg)
+                .digest("hex");
+              if (
+                lastActingFrameHash !== undefined &&
+                postHash === lastActingFrameHash
+              ) {
+                unchangedScreenStreak += 1;
+                if (unchangedScreenStreak >= 4) {
+                  this.#logger.warn("skydive.planner.stuck_screen_guard", {
+                    step,
+                    unchangedScreenStreak,
+                  });
+                  break;
+                }
+                if (unchangedScreenStreak >= 2) {
+                  feedback.push(
+                    `Warning: the screen has not visually changed across your last ${unchangedScreenStreak} acting turns. The target app may be paused, ended, frozen, or unfocused—adapt your action or emit done "summary".`,
+                  );
+                }
+              } else {
+                lastActingFrameHash = postHash;
+                unchangedScreenStreak = 0;
+              }
+            }
           }
 
           const signature = stepActionLines.join(" | ");
@@ -1014,7 +1050,10 @@ export class PlannerLoop {
         parseErrors,
       };
     } finally {
-      if (heldModifiers.size > 0 && params.mode !== "dry-run") {
+      if (
+        (heldModifiers.size > 0 || dispatchedAnyHold) &&
+        params.mode !== "dry-run"
+      ) {
         heldModifiers.clear();
         this.#cmdCounter += 1;
         this.#batchSeq += 1;
@@ -1114,6 +1153,7 @@ export class PlannerLoop {
     callbacks: {
       readonly heldModifiers: ReadonlySet<string>;
       readonly isStepHalted: () => boolean;
+      readonly onHoldDispatched?: (keys: readonly string[]) => void;
       readonly onCommandBlocked: (verdict: SafetyVerdict) => void;
       readonly onCommandExecuted: (
         result: ComputerCommandResultsData | undefined,
@@ -1308,6 +1348,9 @@ export class PlannerLoop {
           params.inputCaptureNtpMs,
           useElapsedCredit,
         );
+        if (command.verb === "hold" && command.keys && command.keys.length > 0) {
+          callbacks.onHoldDispatched?.(command.keys);
+        }
         const cmdResult = await this.#dispatchCommand(
           cmdId,
           command,

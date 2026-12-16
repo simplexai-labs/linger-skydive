@@ -1233,6 +1233,7 @@ export interface CodexCliModelAdapterOptions {
   readonly model?: string;
   readonly binaryPath?: string;
   readonly reasoningEffort?: string;
+  readonly timeoutMs?: number;
   readonly supportsVision?: boolean;
   readonly runner?: CodexCliRunner;
   readonly appServerClient?: CodexAppServerClient;
@@ -1245,6 +1246,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
   readonly supportsVision: boolean;
   readonly #binaryPath: string;
   readonly #reasoningEffort: string;
+  readonly #timeoutMs?: number;
   readonly #runner?: CodexCliRunner;
   readonly #appServerClient?: CodexAppServerClient;
 
@@ -1254,6 +1256,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
     this.supportsVision = options.supportsVision ?? true;
     this.#binaryPath = options.binaryPath ?? "codex";
     this.#reasoningEffort = options.reasoningEffort ?? "low";
+    this.#timeoutMs = options.timeoutMs;
     this.#runner = options.runner;
     this.#appServerClient = options.appServerClient;
   }
@@ -1326,6 +1329,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
             inputItems,
             model: this.model,
             effort: this.#reasoningEffort,
+            turnTimeoutMs: this.#timeoutMs,
             onUsage: (u) => {
               if (u.inputTokens !== undefined) inputTokens = u.inputTokens;
               if (u.outputTokens !== undefined) outputTokens = u.outputTokens;
@@ -1425,6 +1429,7 @@ export interface ModelAdapterConfig {
   readonly enableThinking?: boolean;
   readonly binaryPath?: string;
   readonly reasoningEffort?: string;
+  readonly timeoutMs?: number;
   readonly fetchFn?: FetchLike;
   readonly scriptedLines?:
     | readonly string[]
@@ -1483,6 +1488,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         model: config.model,
         binaryPath: config.binaryPath,
         reasoningEffort: config.reasoningEffort,
+        timeoutMs: config.timeoutMs,
         supportsVision: config.supportsVision ?? true,
       });
   }

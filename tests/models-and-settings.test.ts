@@ -583,4 +583,69 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
       enable_thinking: false,
     });
   });
+
+  it("exits codex app-server turn immediately after skydive_commands without waiting for turn/completed and wires timeoutMs", async () => {
+    const sent: Array<Record<string, unknown>> = [];
+    let msgHandler: ((msg: JsonRpcMessage) => void) | undefined;
+    const fakeTransport: CodexRpcTransport = {
+      send(msg) {
+        sent.push(msg);
+        const method = typeof msg.method === "string" ? msg.method : undefined;
+        const id = msg.id as number | undefined;
+        queueMicrotask(() => {
+          if (method === "initialize" && id !== undefined) {
+            msgHandler?.({ id, result: { ok: true } });
+          } else if (method === "mcpServerStatus/list" && id !== undefined) {
+            msgHandler?.({ id, result: { data: [] } });
+          } else if (method === "thread/start" && id !== undefined) {
+            msgHandler?.({ id, result: { thread: { id: "thr-fast" } } });
+          } else if (method === "turn/start" && id !== undefined) {
+            msgHandler?.({ id, result: { turn: { id: "turn-fast" } } });
+            // Emit tool call ONLY (deliberately omit turn/completed to prove zero second round-trip wait)
+            msgHandler?.({
+              id: 777,
+              method: "item/tool/call",
+              params: {
+                threadId: "thr-fast",
+                tool: SKYDIVE_CODEX_TOOL_NAME,
+                arguments: { lines: ["hold d", "wait 300", "release d"] },
+              },
+            });
+          }
+        });
+      },
+      onMessage(h) {
+        msgHandler = h;
+      },
+      onClose() {},
+      stderrTail() {
+        return "";
+      },
+      close() {},
+    };
+
+    const client = new CodexAppServerClient(fakeTransport, new Set(), "/tmp/codex-empty");
+    await client.start();
+
+    const adapter = new CodexCliModelAdapter({
+      model: "gpt-6.3-astra",
+      timeoutMs: 1_500,
+      appServerClient: client,
+    });
+    const started = Date.now();
+    const out: string[] = [];
+    for await (const chunk of adapter.planStream({
+      turnId: "t-fast-exit",
+      userText: "dodge right",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      requiresVision: false,
+    })) {
+      out.push(chunk);
+    }
+    expect(out.join("")).toBe("hold d\nwait 300\nrelease d\n");
+    expect(Date.now() - started).toBeLessThan(500);
+    expect(sent.some((m) => m.method === "turn/interrupt")).toBe(true);
+    client.close();
+  });
 });
