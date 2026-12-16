@@ -302,4 +302,95 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(usage?.inputTokens).toBe(120);
     expect(usage?.outputTokens).toBe(8);
   });
+
+  it("formats openai-compatible vision before text without detail:high and alternates history roles", async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    const compat = new OpenAICompatibleModelAdapter({
+      model: "Inkling-2-Mini",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      supportsVision: true,
+      fetchFn: async (_url, init) => {
+        capturedBody = JSON.parse(
+          typeof init?.body === "string" ? init.body : "{}",
+        ) as Record<string, unknown>;
+        return sseResponse([
+          'data: {"choices":[{"delta":{"content":"done \\"ok\\"\\n"}}]}\n\n',
+          "data: [DONE]\n\n",
+        ]);
+      },
+    });
+
+    for await (const _chunk of compat.planStream({
+      turnId: "t-compat",
+      userText: "search alpha",
+      mode: "background",
+      coordinateSpace: "pixels",
+      frameJpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      history: [
+        {
+          assistantLines: 'open "FixtureApp"',
+          outcome: "Executed successfully: open FixtureApp.",
+        },
+        {
+          assistantLines: 'type #3 "Alpha"',
+          outcome: "Executed successfully: type Alpha.",
+        },
+      ],
+    })) {
+      // consume stream
+    }
+
+    expect(capturedBody?.stream_options).toEqual({ include_usage: true });
+    const messages = capturedBody?.messages as Array<{
+      role: string;
+      content: unknown;
+    }>;
+    expect(messages.map((m) => m.role)).toEqual([
+      "system",
+      "user",
+      "assistant",
+      "user",
+      "assistant",
+      "user",
+    ]);
+    const finalParts = messages[5]?.content as Array<{
+      type: string;
+      image_url?: Record<string, unknown>;
+      text?: string;
+    }>;
+    expect(finalParts[0]?.type).toBe("image_url");
+    expect(finalParts[0]?.image_url?.detail).toBeUndefined();
+    expect(finalParts[1]?.type).toBe("text");
+    expect(finalParts[1]?.text).toContain("Executed successfully: type Alpha.");
+
+    // CodexCliModelAdapter defaults reasoningEffort to "low" and includes history
+    let capturedEffort: string | undefined;
+    let capturedPrompt = "";
+    const codex = new CodexCliModelAdapter({
+      supportsVision: true,
+      runner: async function* (prompt, opts) {
+        capturedEffort = opts.reasoningEffort;
+        capturedPrompt = prompt;
+        yield 'done "fast"\n';
+      },
+    });
+    for await (const _c of codex.planStream({
+      turnId: "t-codex-hist",
+      userText: "finish task",
+      mode: "drive",
+      coordinateSpace: "pixels",
+      requiresVision: false,
+      history: [
+        {
+          assistantLines: 'open "Calculator"',
+          outcome: "Executed successfully: open Calculator.",
+        },
+      ],
+    })) {
+      // consume stream
+    }
+    expect(capturedEffort).toBe("low");
+    expect(capturedPrompt).toContain("Previous turns:");
+    expect(capturedPrompt).toContain('open "Calculator"');
+  });
 });

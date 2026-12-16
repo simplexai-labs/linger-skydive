@@ -264,7 +264,11 @@ public final class UserInputTap: @unchecked Sendable {
     private var isTTSSpeaking = false
     private var lastSyntheticCursor: CGPoint?
     private var ignoreSyntheticMoveUntil: TimeInterval = 0
+    private var recentMoves: [(time: TimeInterval, point: CGPoint)] = []
     private let pointerMoveTolerancePx: CGFloat = 12.0
+    private let pointerMoveImmediatePx: CGFloat = 28.0
+    private let pointerMoveWindowSeconds: TimeInterval = 0.25
+    private let pointerMoveMinEvents: Int = 2
 
     public var onEscapeKillswitch: (@Sendable () -> Void)?
     public var onSingleEscape: (@Sendable () -> Void)?
@@ -280,9 +284,19 @@ public final class UserInputTap: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func setDrivingTurn(_ driving: Bool) {
+    public func setDrivingTurn(_ driving: Bool, initialCursor: CGPoint? = nil) {
+        let seededCursor = driving ? (initialCursor ?? CGEvent(source: nil)?.location) : nil
         lock.lock()
         isDrivingTurn = driving
+        if driving {
+            if lastSyntheticCursor == nil {
+                lastSyntheticCursor = seededCursor
+            }
+            recentMoves.removeAll()
+        } else {
+            lastSyntheticCursor = nil
+            recentMoves.removeAll()
+        }
         lock.unlock()
     }
 
@@ -296,7 +310,36 @@ public final class UserInputTap: @unchecked Sendable {
         lock.lock()
         lastSyntheticCursor = point
         ignoreSyntheticMoveUntil = Date().timeIntervalSinceReferenceDate + 0.18
+        recentMoves.removeAll()
         lock.unlock()
+    }
+
+    public func evaluatePointerMove(
+        at point: CGPoint,
+        isDrag: Bool = false,
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate
+    ) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard activeMode == .drive && isDrivingTurn else { return false }
+        if now < ignoreSyntheticMoveUntil {
+            return false
+        }
+        if let lastPt = lastSyntheticCursor {
+            let dist = hypot(point.x - lastPt.x, point.y - lastPt.y)
+            if dist <= pointerMoveTolerancePx {
+                return false
+            }
+            if !isDrag && dist <= pointerMoveImmediatePx {
+                recentMoves = recentMoves.filter { (now - $0.time) <= pointerMoveWindowSeconds }
+                recentMoves.append((now, point))
+                if recentMoves.count < pointerMoveMinEvents {
+                    return false
+                }
+            }
+        }
+        recentMoves.removeAll()
+        return true
     }
 
     @discardableResult
@@ -395,25 +438,17 @@ public final class UserInputTap: @unchecked Sendable {
             }
         }
 
-        let (mode, driving, lastPt, graceUntil) = lock.withLock {
-            (activeMode, isDrivingTurn, lastSyntheticCursor, ignoreSyntheticMoveUntil)
+        let (mode, driving) = lock.withLock {
+            (activeMode, isDrivingTurn)
         }
         guard mode == .drive && driving else { return }
 
         switch type {
         case .mouseMoved, .leftMouseDragged, .rightMouseDragged:
-            let now = Date().timeIntervalSinceReferenceDate
-            if now < graceUntil {
-                return
+            let isDrag = (type == .leftMouseDragged || type == .rightMouseDragged)
+            if evaluatePointerMove(at: event.location, isDrag: isDrag) {
+                onUserTakeover?()
             }
-            if let lastPt {
-                let dx = event.location.x - lastPt.x
-                let dy = event.location.y - lastPt.y
-                if hypot(dx, dy) <= pointerMoveTolerancePx {
-                    return
-                }
-            }
-            onUserTakeover?()
         case .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel:
             onUserTakeover?()
         default:
@@ -873,7 +908,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 if isPIDProtected(pid) {
                     return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
                 }
-                switch axBuilder.performAXKeyConfirmCancel(pid: pid, key: combo) {
+                switch axBuilder.performAXKeyCombo(pid: pid, combo: combo) {
                 case .handled(let via):
                     return CommandExecutionOutcome(ok: true, observed: ["via": via, "pid": String(pid)])
                 case .secureElement:

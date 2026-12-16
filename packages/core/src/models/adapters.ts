@@ -41,6 +41,11 @@ export interface ModelTurnUsage {
   readonly outputTokens?: number;
 }
 
+export interface TurnHistoryEntry {
+  readonly assistantLines: string;
+  readonly outcome: string;
+}
+
 export interface PlannerTurnInput {
   readonly turnId: string;
   readonly userText: string;
@@ -57,6 +62,7 @@ export interface PlannerTurnInput {
   readonly confirmedCommands?: readonly string[];
   readonly feedback?: readonly string[];
   readonly notes?: readonly string[];
+  readonly history?: readonly TurnHistoryEntry[];
   readonly inspectJpeg?: Uint8Array;
   readonly inspectRect?: readonly [number, number, number, number];
   readonly onUsage?: (usage: ModelTurnUsage) => void;
@@ -252,11 +258,19 @@ export function buildFencedPlannerPrompt(input: PlannerTurnInput): {
       input.frameMeta,
       effectiveSpace,
     );
-    screenSummary = [
+    const screenLines = [
       `Screenshot: ${input.frameMeta.width}x${input.frameMeta.height} px (display ${input.frameMeta.display_id}, ${Math.round(rw)}x${Math.round(rh)} pt, scale ${input.frameMeta.scale}x)`,
       `Frontmost app: ${input.frameMeta.frontmost_app ?? "unknown"} (${input.frameMeta.frontmost_bundle_id ?? "unknown"})`,
       `Cursor at: ${cx} ${cy} (${effectiveSpace === "norm1000" ? "0-1000 grid" : "px"})`,
-    ].join("\n");
+    ];
+    if (input.mode === "background" && input.axElements?.target_bundle_id) {
+      screenLines.splice(
+        1,
+        0,
+        `Background target app (captured window): ${input.axElements.target_bundle_id}`,
+      );
+    }
+    screenSummary = screenLines.join("\n");
   }
 
   const userLines: string[] = [
@@ -273,7 +287,7 @@ export function buildFencedPlannerPrompt(input: PlannerTurnInput): {
   }
   if (input.confirmedCommands && input.confirmedCommands.length > 0) {
     userLines.push(
-      `Confirmed commands: ${input.confirmedCommands.slice(-12).join("; ")}`,
+      `ALREADY EXECUTED (DO NOT REPEAT): ${input.confirmedCommands.slice(-12).join("; ")}`,
     );
   }
   if (input.feedback && input.feedback.length > 0) {
@@ -574,23 +588,42 @@ export class OpenAIModelAdapter implements ModelAdapter {
     const { system, user } = buildFencedPlannerPrompt(input);
     const startedAt = Date.now();
 
-    const userContent: Array<Record<string, unknown>> = [
-      { type: "text", text: user },
-    ];
+    const recentHistory =
+      input.history && input.history.length > 0 ? input.history.slice(-4) : [];
+    const lastOutcomePrefix =
+      recentHistory.length > 0
+        ? `${recentHistory[recentHistory.length - 1]!.outcome}\n\n`
+        : "";
+    const currentUserText = `${lastOutcomePrefix}${user}`;
+
+    const userContent: Array<Record<string, unknown>> = [];
     if (input.frameJpeg) {
       const b64 = Buffer.from(input.frameJpeg).toString("base64");
+      const imageUrl: Record<string, unknown> = {
+        url: `data:image/jpeg;base64,${b64}`,
+      };
+      if (this.provider === "openai") {
+        imageUrl.detail = "high";
+      }
       userContent.push({
         type: "image_url",
-        image_url: { url: `data:image/jpeg;base64,${b64}`, detail: "high" },
+        image_url: imageUrl,
       });
     }
     if (input.inspectJpeg) {
       const b64 = Buffer.from(input.inspectJpeg).toString("base64");
+      const imageUrl: Record<string, unknown> = {
+        url: `data:image/jpeg;base64,${b64}`,
+      };
+      if (this.provider === "openai") {
+        imageUrl.detail = "high";
+      }
       userContent.push({
         type: "image_url",
-        image_url: { url: `data:image/jpeg;base64,${b64}`, detail: "high" },
+        image_url: imageUrl,
       });
     }
+    userContent.push({ type: "text", text: currentUserText });
 
     const headers: Record<string, string> = {
       "content-type": "application/json",
@@ -599,23 +632,36 @@ export class OpenAIModelAdapter implements ModelAdapter {
       headers.authorization = `Bearer ${this.#apiKey}`;
     }
 
+    const messages: Array<Record<string, unknown>> = [
+      { role: "system", content: system },
+    ];
+    if (recentHistory.length > 0) {
+      messages.push({
+        role: "user",
+        content: `Task: ${input.userText}`,
+      });
+      for (let i = 0; i < recentHistory.length; i += 1) {
+        const entry = recentHistory[i]!;
+        messages.push({ role: "assistant", content: entry.assistantLines });
+        if (i < recentHistory.length - 1) {
+          messages.push({ role: "user", content: entry.outcome });
+        }
+      }
+    }
+    messages.push({
+      role: "user",
+      content:
+        input.frameJpeg || input.inspectJpeg ? userContent : currentUserText,
+    });
+
     const body: Record<string, unknown> = {
       model: this.model,
       stream: true,
       temperature: 0.2,
       max_tokens: this.#maxTokens,
-      messages: [
-        { role: "system", content: system },
-        {
-          role: "user",
-          content:
-            input.frameJpeg || input.inspectJpeg ? userContent : user,
-        },
-      ],
+      stream_options: { include_usage: true },
+      messages,
     };
-    if (this.provider === "openai") {
-      body.stream_options = { include_usage: true };
-    }
 
     const response = await this.#fetchFn(`${this.#baseUrl}/chat/completions`, {
       method: "POST",
@@ -759,6 +805,12 @@ export class AnthropicModelAdapter implements ModelAdapter {
     assertVisionSupport(this, input);
     const { system, user } = buildFencedPlannerPrompt(input);
     const startedAt = Date.now();
+    const recentHistory =
+      input.history && input.history.length > 0 ? input.history.slice(-4) : [];
+    const lastOutcomePrefix =
+      recentHistory.length > 0
+        ? `${recentHistory[recentHistory.length - 1]!.outcome}\n\n`
+        : "";
     const content: Array<Record<string, unknown>> = [];
     if (input.frameJpeg) {
       content.push({
@@ -780,7 +832,20 @@ export class AnthropicModelAdapter implements ModelAdapter {
         },
       });
     }
-    content.push({ type: "text", text: user });
+    content.push({ type: "text", text: `${lastOutcomePrefix}${user}` });
+
+    const messages: Array<Record<string, unknown>> = [];
+    if (recentHistory.length > 0) {
+      messages.push({ role: "user", content: `Task: ${input.userText}` });
+      for (let i = 0; i < recentHistory.length; i += 1) {
+        const entry = recentHistory[i]!;
+        messages.push({ role: "assistant", content: entry.assistantLines });
+        if (i < recentHistory.length - 1) {
+          messages.push({ role: "user", content: entry.outcome });
+        }
+      }
+    }
+    messages.push({ role: "user", content });
 
     const response = await this.#fetchFn(`${this.#baseUrl}/messages`, {
       method: "POST",
@@ -795,7 +860,7 @@ export class AnthropicModelAdapter implements ModelAdapter {
         temperature: 0.2,
         stream: true,
         system,
-        messages: [{ role: "user", content }],
+        messages,
       }),
       signal,
     });
@@ -939,7 +1004,15 @@ export class GeminiModelAdapter implements ModelAdapter {
     assertVisionSupport(this, input);
     const { system, user } = buildFencedPlannerPrompt(input);
     const startedAt = Date.now();
-    const parts: Array<Record<string, unknown>> = [{ text: user }];
+    const recentHistory =
+      input.history && input.history.length > 0 ? input.history.slice(-4) : [];
+    const lastOutcomePrefix =
+      recentHistory.length > 0
+        ? `${recentHistory[recentHistory.length - 1]!.outcome}\n\n`
+        : "";
+    const parts: Array<Record<string, unknown>> = [
+      { text: `${lastOutcomePrefix}${user}` },
+    ];
     if (input.frameJpeg) {
       parts.push({
         inlineData: {
@@ -957,13 +1030,35 @@ export class GeminiModelAdapter implements ModelAdapter {
       });
     }
 
+    const contents: Array<Record<string, unknown>> = [];
+    if (recentHistory.length > 0) {
+      contents.push({
+        role: "user",
+        parts: [{ text: `Task: ${input.userText}` }],
+      });
+      for (let i = 0; i < recentHistory.length; i += 1) {
+        const entry = recentHistory[i]!;
+        contents.push({
+          role: "model",
+          parts: [{ text: entry.assistantLines }],
+        });
+        if (i < recentHistory.length - 1) {
+          contents.push({
+            role: "user",
+            parts: [{ text: entry.outcome }],
+          });
+        }
+      }
+    }
+    contents.push({ role: "user", parts });
+
     const url = `${this.#baseUrl}/models/${encodeURIComponent(this.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.#apiKey)}`;
     const response = await this.#fetchFn(url, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: "user", parts }],
+        contents,
         generationConfig: buildGeminiGenerationConfig(
           this.model,
           this.#maxTokens,
@@ -1059,6 +1154,7 @@ export type CodexCliRunner = (
   options: {
     readonly binaryPath: string;
     readonly model?: string;
+    readonly reasoningEffort?: string;
     readonly imagePaths?: readonly string[];
   },
   signal?: AbortSignal,
@@ -1068,6 +1164,7 @@ export interface CodexCliModelAdapterOptions {
   readonly id?: string;
   readonly model?: string;
   readonly binaryPath?: string;
+  readonly reasoningEffort?: string;
   readonly supportsVision?: boolean;
   readonly runner?: CodexCliRunner;
 }
@@ -1077,11 +1174,13 @@ async function* defaultCodexRunner(
   options: {
     readonly binaryPath: string;
     readonly model?: string;
+    readonly reasoningEffort?: string;
     readonly imagePaths?: readonly string[];
   },
   signal?: AbortSignal,
 ): AsyncIterable<string> {
   const workDir = mkdtempSync(path.join(os.tmpdir(), "skydive-codex-cwd-"));
+  const effort = options.reasoningEffort ?? "low";
   const args = [
     "exec",
     "--skip-git-repo-check",
@@ -1094,6 +1193,8 @@ async function* defaultCodexRunner(
     'approval_policy="never"',
     "-c",
     "mcp_servers={}",
+    "-c",
+    `model_reasoning_effort=${JSON.stringify(effort)}`,
   ];
   if (options.model && options.model !== "codex-cli") {
     args.push("--model", options.model);
@@ -1150,6 +1251,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
   readonly model: string;
   readonly supportsVision: boolean;
   readonly #binaryPath: string;
+  readonly #reasoningEffort: string;
   readonly #runner: CodexCliRunner;
 
   constructor(options: CodexCliModelAdapterOptions = {}) {
@@ -1157,6 +1259,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
     this.model = options.model ?? "codex-cli";
     this.supportsVision = options.supportsVision ?? true;
     this.#binaryPath = options.binaryPath ?? "codex";
+    this.#reasoningEffort = options.reasoningEffort ?? "low";
     this.#runner = options.runner ?? defaultCodexRunner;
   }
 
@@ -1167,12 +1270,21 @@ export class CodexCliModelAdapter implements ModelAdapter {
     assertVisionSupport(this, input);
     const { system, user } = buildFencedPlannerPrompt(input);
     const startedAt = Date.now();
-    const combinedPrompt = [
+    const promptParts = [
       system,
       "IMPORTANT: Do NOT call any shell, file, browser, or MCP tools. Reply directly with Skydive DSL command lines ONLY.",
-      "",
-      user,
-    ].join("\n");
+    ];
+    if (input.history && input.history.length > 0) {
+      const historyLines = input.history
+        .slice(-4)
+        .map(
+          (entry, idx) =>
+            `Prior turn ${idx + 1}:\n${entry.assistantLines}\nResult: ${entry.outcome}`,
+        );
+      promptParts.push("", "Previous turns:", ...historyLines);
+    }
+    promptParts.push("", user);
+    const combinedPrompt = promptParts.join("\n");
 
     let imgTempDir: string | undefined;
     const imagePaths: string[] = [];
@@ -1198,6 +1310,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
         {
           binaryPath: this.#binaryPath,
           model: this.model,
+          reasoningEffort: this.#reasoningEffort,
           imagePaths: imagePaths.length > 0 ? imagePaths : undefined,
         },
         signal,
@@ -1230,6 +1343,7 @@ export interface ModelAdapterConfig {
   readonly supportsVision?: boolean;
   readonly maxTokens?: number;
   readonly binaryPath?: string;
+  readonly reasoningEffort?: string;
   readonly fetchFn?: FetchLike;
   readonly scriptedLines?:
     | readonly string[]
@@ -1284,6 +1398,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
       return new CodexCliModelAdapter({
         model: config.model,
         binaryPath: config.binaryPath,
+        reasoningEffort: config.reasoningEffort,
         supportsVision: config.supportsVision ?? true,
       });
   }

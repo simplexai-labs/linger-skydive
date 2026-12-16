@@ -441,9 +441,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let showsCursor = data["shows_cursor"]?.boolValue {
             captureManager.setShowsCursor(showsCursor)
         }
-        if let targetBundle = data["target_bundle_id"]?.stringValue, !targetBundle.isEmpty {
+        let targetBundle = data["target_bundle_id"]?.stringValue
+        if let targetBundle, !targetBundle.isEmpty {
             commandExecutor.setBoundTarget(bundleID: targetBundle)
         }
+        captureManager.setCaptureTarget(mode: mode, bundleID: targetBundle, pid: nil)
         captureManager.forceNextKeyframe()
         stateLock.withLock {
             sessionId = sid
@@ -470,6 +472,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         stateLock.withLock { currentMode = payload.mode }
         inputTap.setMode(payload.mode)
         overlayController.updateMode(payload.mode)
+        let preTarget = commandExecutor.currentBackgroundTarget()
+        captureManager.setCaptureTarget(
+            mode: payload.mode,
+            bundleID: payload.targetBundleId ?? preTarget.bundleID,
+            pid: preTarget.pid
+        )
         let enqueueGen = commandExecutor.currentCancellationGeneration()
 
         commandQueue.async { [weak self] in
@@ -513,6 +521,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.socketClient.sendText(type: "computer.command.results", data: resultObj)
 
             if outcome.ok && payload.mode != .dryRun {
+                if payload.mode == .background {
+                    let postTarget = self.commandExecutor.currentBackgroundTarget()
+                    self.captureManager.setCaptureTarget(
+                        mode: .background,
+                        bundleID: postTarget.bundleID ?? payload.targetBundleId,
+                        pid: postTarget.pid
+                    )
+                }
                 self.captureManager.forceNextKeyframe()
                 let seqNow = payload.frameSeq
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.06) { [weak self] in

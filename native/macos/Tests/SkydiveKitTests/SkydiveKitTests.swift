@@ -919,6 +919,78 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertEqual(receivedTTSBytes, 240)
     }
 
+    func testWave2FrameDiffCursorNoiseRejectionAndWindowCropFence() {
+        // 256x160 grid ignores 1-3 cell blinking cursor noise while catching 6-cell small edits.
+        let detector = FrameChangeDetector(gridWidth: 256, gridHeight: 160, deltaThreshold: 2.5, maxKeepaliveInterval: 5.0)
+        let base = [UInt8](repeating: 240, count: 256 * 160)
+        XCTAssertTrue(detector.evaluate(lumaGrid: base, now: 100.0).changed)
+
+        var cursorBlink = base
+        cursorBlink[1000] = 20
+        cursorBlink[1256] = 20
+        XCTAssertFalse(detector.evaluate(lumaGrid: cursorBlink, now: 101.0).changed)
+
+        var smallTextEdit = base
+        for i in 0..<6 {
+            smallTextEdit[2000 + i] = 30
+        }
+        let editRes = detector.evaluate(lumaGrid: smallTextEdit, now: 101.25)
+        XCTAssertTrue(editRes.changed)
+        XCTAssertNotNil(editRes.diffBox)
+
+        // Keepalive fires at 5.0s
+        XCTAssertFalse(detector.evaluate(lumaGrid: smallTextEdit, now: 105.5).changed)
+        XCTAssertTrue(detector.evaluate(lumaGrid: smallTextEdit, now: 106.5).changed)
+
+        // Padded background window crop clamps inside display bounds and bumps DisplayFrameFence frameGen.
+        let displayRect = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let crop = ScreenCaptureManager.computePaddedWindowCrop(
+            windowRects: [CGRect(x: 4, y: 50, width: 400, height: 500)],
+            displayRect: displayRect,
+            padding: 8.0
+        )
+        XCTAssertEqual(crop, CGRect(x: 0, y: 42, width: 412, height: 516))
+        XCTAssertNil(ScreenCaptureManager.computePaddedWindowCrop(
+            windowRects: [CGRect(x: 0, y: 0, width: 10, height: 10)],
+            displayRect: displayRect
+        ))
+
+        let fence = DisplayFrameFence()
+        let (fullSnap, _) = fence.recordFrame(
+            displayID: 1,
+            displayRect: displayRect,
+            frameWidth: 1280,
+            frameHeight: 800,
+            scale: 2.0
+        )
+        let (cropSnap, switched) = fence.recordFrame(
+            displayID: 1,
+            displayRect: crop!,
+            frameWidth: 824,
+            frameHeight: 1032,
+            scale: 2.0
+        )
+        XCTAssertTrue(switched)
+        XCTAssertEqual(cropSnap.frameGen, fullSnap.frameGen + 1)
+        XCTAssertFalse(fence.validate(commandFrameGen: fullSnap.frameGen))
+        XCTAssertTrue(fence.validate(commandFrameGen: cropSnap.frameGen))
+
+        // UserInputTap seeded cursor ignores WindowServer 0-12pt jitter on keyboard-only turns
+        // while still triggering immediately on large user takeover (>28pt) or drag.
+        let tap = UserInputTap()
+        tap.setMode(.drive)
+        tap.setDrivingTurn(true, initialCursor: CGPoint(x: 400, y: 400))
+        XCTAssertFalse(tap.evaluatePointerMove(at: CGPoint(x: 400.5, y: 400.5), isDrag: false, now: 100.0))
+        XCTAssertFalse(tap.evaluatePointerMove(at: CGPoint(x: 410, y: 400), isDrag: false, now: 100.05))
+        // Medium nudge (18pt) requires 2 consecutive moves within 0.25s
+        XCTAssertFalse(tap.evaluatePointerMove(at: CGPoint(x: 418, y: 400), isDrag: false, now: 100.10))
+        XCTAssertTrue(tap.evaluatePointerMove(at: CGPoint(x: 420, y: 400), isDrag: false, now: 100.15))
+        // Single large jump (>28pt) triggers immediately (S04 parity)
+        XCTAssertTrue(tap.evaluatePointerMove(at: CGPoint(x: 460, y: 400), isDrag: false, now: 101.0))
+        // Drag outside 12pt triggers immediately
+        XCTAssertTrue(tap.evaluatePointerMove(at: CGPoint(x: 415, y: 400), isDrag: true, now: 101.5))
+    }
+
     private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {
         var out = Data([0x80 | opcode])
         if payload.count < 126 {

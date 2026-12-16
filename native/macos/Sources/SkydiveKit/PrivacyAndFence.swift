@@ -124,7 +124,13 @@ public final class DisplayFrameFence: @unchecked Sendable {
     ) -> (snapshot: DisplayFrameSnapshot, switchedDisplay: Bool) {
         lock.lock()
         defer { lock.unlock() }
-        let switched = (activeDisplayID != 0 && activeDisplayID != displayID) || currentGen == 0
+        let rectChanged = activeDisplayRect.width > 0 && (
+            abs(activeDisplayRect.origin.x - displayRect.origin.x) > 4.0 ||
+            abs(activeDisplayRect.origin.y - displayRect.origin.y) > 4.0 ||
+            abs(activeDisplayRect.width - displayRect.width) > 4.0 ||
+            abs(activeDisplayRect.height - displayRect.height) > 4.0
+        )
+        let switched = (activeDisplayID != 0 && activeDisplayID != displayID) || rectChanged || currentGen == 0
         if switched {
             currentGen += 1
         }

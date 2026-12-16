@@ -10,6 +10,7 @@ import {
   type ModelAdapter,
   type ModelTurnUsage,
   type PlannerTurnInput,
+  type TurnHistoryEntry,
 } from "../models/adapters.js";
 import { LineParser, type ParsedCommand } from "../parser/line-parser.js";
 import {
@@ -418,6 +419,7 @@ export class PlannerLoop {
     const confirmed: string[] = [];
     const feedback: string[] = [];
     const notes: string[] = [];
+    const history: TurnHistoryEntry[] = [];
     const heldModifiers = new Set<string>();
     let pendingInspectJpeg: Uint8Array | undefined;
     let pendingInspectRect:
@@ -432,6 +434,7 @@ export class PlannerLoop {
     let doneSummary: string | undefined;
     let lastActionSignature = "";
     let repeatSignatureCount = 0;
+    let consecutiveEmptyTurns = 0;
 
     const buildTelemetry = (): TurnTelemetry => ({
       turnsUsed,
@@ -476,6 +479,7 @@ export class PlannerLoop {
           confirmedCommands: confirmed.length > 0 ? [...confirmed] : undefined,
           feedback: feedback.length > 0 ? [...feedback] : undefined,
           notes: notes.length > 0 ? [...notes] : undefined,
+          history: history.length > 0 ? [...history] : undefined,
           inspectJpeg: pendingInspectJpeg,
           inspectRect: pendingInspectRect,
           onUsage: (usage: ModelTurnUsage) => {
@@ -508,12 +512,13 @@ export class PlannerLoop {
         let stepSawDone = false;
         let stepHadInspect = false;
         let stepHadOpen = false;
-        let stepHadError = false;
         let stepBatchHalted = false;
         let stepParseErrors = 0;
         let stepActingExecuted = 0;
         let stepGuideExecuted = 0;
+        const stepParsedLines: string[] = [];
         const stepActionLines: string[] = [];
+        const stepErrors: string[] = [];
 
         const queuedTasks: Array<Promise<boolean>> = [];
 
@@ -546,6 +551,7 @@ export class PlannerLoop {
             }
 
             const cmd = outcome.command;
+            stepParsedLines.push(cmd.line);
             if (cmd.verb === "done") {
               stepSawDone = true;
             }
@@ -565,7 +571,9 @@ export class PlannerLoop {
                 heldModifiers,
                 isStepHalted: () => stepBatchHalted,
                 onCommandBlocked: (verdict) => {
-                  feedback.push(`Blocked (${verdict.reason}): ${cmd.line}`);
+                  const msg = `Blocked (${verdict.reason}): ${cmd.line}`;
+                  feedback.push(msg);
+                  stepErrors.push(msg);
                 },
                 onCommandExecuted: (cmdResult) => {
                   if (cmd.category === "acting") {
@@ -600,11 +608,10 @@ export class PlannerLoop {
                   }
 
                   if (cmdResult && !cmdResult.ok) {
-                    stepHadError = true;
                     stepBatchHalted = true;
-                    feedback.push(
-                      `Command failed (${cmdResult.error ?? "unknown_error"}): ${cmd.line}`,
-                    );
+                    const errMsg = `Command failed (${cmdResult.error ?? "unknown_error"}): ${cmd.line}`;
+                    feedback.push(errMsg);
+                    stepErrors.push(errMsg);
                     return;
                   }
 
@@ -654,19 +661,34 @@ export class PlannerLoop {
           break;
         }
 
-        if (params.mode === "guide" && !stepHadInspect) {
-          if (stepGuideExecuted > 0 || stepParseErrors === 0) {
+        // Record multi-turn history so the model advances rather than repeating Turn 1.
+        if (stepParsedLines.length > 0) {
+          consecutiveEmptyTurns = 0;
+          const outcomeNote =
+            stepErrors.length > 0
+              ? `Executed with issues: ${stepErrors.join("; ")}. Check the new screenshot and continue with the next step.`
+              : `Executed successfully: ${stepParsedLines.join("; ")}. Do NOT repeat these commands; inspect the new screenshot and perform the next step (or emit done "summary" if complete).`;
+          history.push({
+            assistantLines: stepParsedLines.join("\n"),
+            outcome: outcomeNote,
+          });
+        } else if (stepParseErrors === 0) {
+          consecutiveEmptyTurns += 1;
+          feedback.push(
+            'No DSL commands were emitted. Reply immediately with 1-6 valid DSL command lines (no prose, no empty output), or done "summary" if complete.',
+          );
+          if (consecutiveEmptyTurns >= 3 || step >= maxTurns) {
             break;
           }
+          continue;
+        } else {
+          consecutiveEmptyTurns = 0;
         }
 
-        if (
-          stepActingExecuted === 0 &&
-          !stepHadInspect &&
-          !stepHadError &&
-          stepParseErrors === 0
-        ) {
-          break;
+        if (params.mode === "guide" && !stepHadInspect) {
+          if (stepGuideExecuted > 0) {
+            break;
+          }
         }
 
         if (step < maxTurns) {
@@ -681,13 +703,10 @@ export class PlannerLoop {
           }
 
           const signature = stepActionLines.join(" | ");
-          const screenOrAxChanged =
-            this.#frameRing.frameVersion > frameVersionBefore ||
-            this.#frameRing.axVersion > axVersionBefore;
-          if (signature.length > 0 && signature === lastActionSignature && !screenOrAxChanged) {
+          if (signature.length > 0 && signature === lastActionSignature) {
             repeatSignatureCount += 1;
             feedback.push(
-              `Warning: repeated the same commands (${signature}) with no visible change; try a different approach or element.`,
+              `Warning: you already executed (${signature}). Do NOT repeat the same commands; move to the next step or try a different element/shortcut.`,
             );
             if (repeatSignatureCount >= 2) {
               this.#logger.warn("skydive.planner.stuck_loop_guard", {
@@ -696,7 +715,7 @@ export class PlannerLoop {
               });
               break;
             }
-          } else {
+          } else if (signature.length > 0) {
             lastActionSignature = signature;
             repeatSignatureCount = 0;
           }

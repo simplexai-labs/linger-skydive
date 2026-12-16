@@ -528,31 +528,115 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return .unsupported
     }
 
-    /// Background-mode helper: handle Return/Escape via AXConfirm/AXCancel when supported.
-    public func performAXKeyConfirmCancel(pid: pid_t, key: String) -> AXBackgroundActionResult {
+    /// Background-mode helper: handle Return/Escape/Cmd+A/Delete via AX when supported.
+    public func performAXKeyCombo(pid: pid_t, combo: String) -> AXBackgroundActionResult {
         guard AXIsProcessTrusted() else { return .unsupported }
+        let normalized = normalizeAXKeyCombo(combo)
         let appEl = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(appEl, 0.3)
-        guard let focused = copyElementAttribute(appEl, kAXFocusedUIElementAttribute as CFString) else {
-            return .unsupported
+        AXUIElementSetMessagingTimeout(appEl, 0.35)
+        var candidates: [AXUIElement] = []
+        if let focused = copyElementAttribute(appEl, kAXFocusedUIElementAttribute as CFString) {
+            candidates.append(focused)
         }
-        if isSecureElement(focused) { return .secureElement }
-        let action: CFString
-        switch key.lowercased() {
-        case "return", "enter": action = kAXConfirmAction as CFString
-        case "escape", "esc": action = kAXCancelAction as CFString
-        default: return .unsupported
+        if let remembered = lock.withLock({ lastFocusedByPID[pid] }) {
+            if !candidates.contains(where: { CFEqual($0, remembered) }) {
+                candidates.append(remembered)
+            }
         }
-        let actions = copyActionNames(focused)
-        guard actions.contains(action as String) else { return .unsupported }
-        if AXUIElementPerformAction(focused, action) == .success {
-            return .handled("ax-confirm")
+        for el in candidates {
+            if isSecureElement(el) { return .secureElement }
+            let role = copyStringAttribute(el, kAXRoleAttribute as CFString) ?? ""
+            switch normalized {
+            case "return", "enter":
+                let actions = copyActionNames(el)
+                if actions.contains(kAXConfirmAction as String),
+                   AXUIElementPerformAction(el, kAXConfirmAction as CFString) == .success {
+                    return .handled("ax-confirm")
+                }
+            case "escape", "esc":
+                let actions = copyActionNames(el)
+                if actions.contains(kAXCancelAction as String),
+                   AXUIElementPerformAction(el, kAXCancelAction as CFString) == .success {
+                    return .handled("ax-cancel")
+                }
+            case "cmd+a":
+                guard Self.textRoles.contains(role) else { continue }
+                guard isAttributeSettable(el, kAXSelectedTextRangeAttribute as CFString) else { continue }
+                let value = copyTruncatedValue(el, maxLength: 65_536) ?? ""
+                var range = CFRange(location: 0, length: value.utf16.count)
+                if let axRange = AXValueCreate(.cfRange, &range),
+                   AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, axRange) == .success {
+                    return .handled("ax-select-all")
+                }
+            case "delete", "backspace", "forwarddelete", "del":
+                guard Self.textRoles.contains(role) else { continue }
+                let before = copyTruncatedValue(el, maxLength: 65_536) ?? ""
+                guard !before.isEmpty else { return .handled("ax-delete") }
+                if let sel = copySelectedTextRange(el), sel.length > 0 {
+                    if isAttributeSettable(el, kAXSelectedTextAttribute as CFString),
+                       AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, "" as CFTypeRef) == .success {
+                        usleep(15_000)
+                        let after = copyTruncatedValue(el, maxLength: 65_536) ?? ""
+                        if after != before {
+                            return .handled("ax-delete")
+                        }
+                    }
+                    if sel.location == 0 && sel.length >= before.utf16.count,
+                       isAttributeSettable(el, kAXValueAttribute as CFString),
+                       AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, "" as CFTypeRef) == .success {
+                        return .handled("ax-delete")
+                    }
+                } else if (normalized == "delete" || normalized == "backspace"),
+                          let sel = copySelectedTextRange(el),
+                          sel.location > 0,
+                          isAttributeSettable(el, kAXSelectedTextRangeAttribute as CFString),
+                          isAttributeSettable(el, kAXSelectedTextAttribute as CFString) {
+                    var delRange = CFRange(location: sel.location - 1, length: 1)
+                    if let axRange = AXValueCreate(.cfRange, &delRange),
+                       AXUIElementSetAttributeValue(el, kAXSelectedTextRangeAttribute as CFString, axRange) == .success,
+                       AXUIElementSetAttributeValue(el, kAXSelectedTextAttribute as CFString, "" as CFTypeRef) == .success {
+                        return .handled("ax-delete")
+                    }
+                }
+            default:
+                return .unsupported
+            }
         }
         return .unsupported
     }
 
+    private func normalizeAXKeyCombo(_ raw: String) -> String {
+        let parts = raw.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        var mods: [String] = []
+        var keys: [String] = []
+        for p in parts {
+            if let m = ModifierTracker.normalizeModifier(p) {
+                if !mods.contains(m) { mods.append(m) }
+            } else if !p.isEmpty {
+                keys.append(p)
+            }
+        }
+        let order = ["cmd", "ctrl", "option", "shift", "fn"]
+        mods.sort { (order.firstIndex(of: $0) ?? 99) < (order.firstIndex(of: $1) ?? 99) }
+        return (mods + keys).joined(separator: "+")
+    }
+
+    private func copySelectedTextRange(_ element: AXUIElement) -> CFRange? {
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
+              let raw,
+              CFGetTypeID(raw) == AXValueGetTypeID() else {
+            return nil
+        }
+        let axVal = raw as! AXValue
+        guard AXValueGetType(axVal) == .cfRange else { return nil }
+        var range = CFRange(location: 0, length: 0)
+        return AXValueGetValue(axVal, .cfRange, &range) ? range : nil
+    }
+
     private func insertTextIntoAXElement(_ element: AXUIElement, text: String) -> Bool {
         let before = copyTruncatedValue(element, maxLength: 4096) ?? ""
+        let selBefore = copySelectedTextRange(element)
         // 1. Try AXSelectedText (inserts at caret / replaces selection cleanly).
         if isAttributeSettable(element, kAXSelectedTextAttribute as CFString),
            AXUIElementSetAttributeValue(element, kAXSelectedTextAttribute as CFString, text as CFTypeRef) == .success {
@@ -560,13 +644,27 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 return true
             }
         }
-        // 2. Fallback to AXValue (handle empty contenteditable "\n" sentinel).
-        let nextValue = (before == "\n" || before == "\r\n") && !text.hasPrefix("\n")
-            ? text
-            : (before + text)
+        // 2. Fallback to AXValue (replace active selection if present, else append; handle empty "\n" sentinel).
+        let nextValue: String
+        let replacedSelection: Bool
+        if let sel = selBefore, sel.length > 0, sel.location >= 0,
+           let nsBefore = before as NSString?,
+           sel.location + sel.length <= nsBefore.length {
+            nextValue = nsBefore.replacingCharacters(
+                in: NSRange(location: sel.location, length: sel.length),
+                with: text
+            )
+            replacedSelection = true
+        } else if (before == "\n" || before == "\r\n") && !text.hasPrefix("\n") {
+            nextValue = text
+            replacedSelection = false
+        } else {
+            nextValue = before + text
+            replacedSelection = false
+        }
         if isAttributeSettable(element, kAXValueAttribute as CFString),
            AXUIElementSetAttributeValue(element, kAXValueAttribute as CFString, nextValue as CFTypeRef) == .success {
-            if waitForAXTextSettle(element, inserted: text, before: before, requireIncrease: true) {
+            if waitForAXTextSettle(element, inserted: text, before: before, requireIncrease: !replacedSelection) {
                 return true
             }
         }

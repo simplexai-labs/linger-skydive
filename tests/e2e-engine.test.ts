@@ -593,4 +593,57 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       await engine.stop("shutdown");
     }
   });
+
+  it("retries empty model output instead of exiting on turn 1 and forwards multi-turn history", async () => {
+    const observedHistoryLengths: number[] = [];
+    const observedFeedback: Array<readonly string[] | undefined> = [];
+    let callCount = 0;
+
+    const engine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settleTimeoutMs: 20,
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: (input) => {
+          callCount += 1;
+          observedHistoryLengths.push(input.history?.length ?? 0);
+          observedFeedback.push(input.feedback);
+          if (callCount === 1) {
+            return [""];
+          }
+          if (callCount === 2) {
+            return ["click 400 300 left"];
+          }
+          return ['done "Recovered after empty turn"'];
+        },
+      }),
+    });
+
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+      const result = await engine.runTurn("Test empty turn retry", {
+        requiresVision: false,
+        maxTurns: 5,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(result.doneSummary).toBe("Recovered after empty turn");
+      expect(callCount).toBe(3);
+      expect(observedHistoryLengths).toEqual([0, 0, 1]);
+      expect(
+        observedFeedback[1]?.some((msg) =>
+          msg.includes("No DSL commands were emitted"),
+        ),
+      ).toBe(true);
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
 });
