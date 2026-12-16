@@ -1903,6 +1903,39 @@ final class SkydiveKitTests: XCTestCase {
         // Ctrl+Space can still explicitly hide the capsule on demand
         coord.toggleLauncherVisibility()
         XCTAssertFalse(coord.isOverlayVisibleForTesting())
+
+        // Defensive turn-boundary held-key release on terminal label transitions (.idle / .done / .error)
+        XCTAssertTrue(SkydiveCoordinator.isTerminalTurnState(.idle))
+        XCTAssertTrue(SkydiveCoordinator.isTerminalTurnState(.done))
+        XCTAssertTrue(SkydiveCoordinator.isTerminalTurnState(.error))
+        XCTAssertFalse(SkydiveCoordinator.isTerminalTurnState(.working))
+        XCTAssertFalse(SkydiveCoordinator.isTerminalTurnState(.thinking))
+
+        let dCode = KeyboardLayout.shared.resolveStroke("d")!.code
+        coord.markKeyDownForTesting("d", code: dCode)
+        // Non-terminal working state preserves held key during an active turn
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.label.updated",
+            id: "lbl-keep-hold",
+            seq: 2,
+            ts: 101.0,
+            data: ["state": .string("working"), "label": .string("Moving")]
+        ))
+        XCTAssertEqual(coord.snapshotHeldInputsForTesting(), ["key:d"])
+
+        // Terminal states (.done, .idle, .error) defensively release any AI-held key
+        for (idx, terminal) in ["done", "idle", "error"].enumerated() {
+            coord.markKeyDownForTesting("d", code: dCode)
+            XCTAssertEqual(coord.snapshotHeldInputsForTesting(), ["key:d"])
+            coord.handleEnvelopeForTesting(WireEnvelope(
+                type: "computer.label.updated",
+                id: "lbl-term-\(idx)",
+                seq: UInt64(10 + idx),
+                ts: 102.0 + Double(idx),
+                data: ["state": .string(terminal), "label": .string(terminal.capitalized)]
+            ))
+            XCTAssertTrue(coord.snapshotHeldInputsForTesting().isEmpty, "Held key leaked across terminal state \(terminal)")
+        }
     }
 
     func testDragTrajectoryPostActionRelativeWaitRegularKeyHoldAndAXGeometryGuard() {

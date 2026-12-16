@@ -398,6 +398,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 let modeNow = stateLock.withLock { currentMode }
                 inputTap.setDrivingTurn(modeNow == .drive && (state == .thinking || state == .working))
                 overlayController.updateState(state, label: label, detail: detail)
+                if Self.isTerminalTurnState(state) {
+                    releaseHeldInputsAtTurnBoundary(mode: modeNow)
+                }
             }
 
         case "computer.commands":
@@ -905,8 +908,49 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
+    /// Terminal turn states where no AI-held key, modifier, or mouse button may remain pressed.
+    public static func isTerminalTurnState(_ state: BuddyState) -> Bool {
+        switch state {
+        case .idle, .done, .error:
+            return true
+        case .listening, .thinking, .working, .waiting, .paused:
+            return false
+        }
+    }
+
+    private func releaseHeldInputsAtTurnBoundary(mode: SkydiveMode) {
+        let releasePID = (mode == .background) ? commandExecutor.currentBackgroundTarget().pid : nil
+        if !modifierTracker.snapshotHeld().isEmpty {
+            _ = modifierTracker.releaseAIHeldOnly(
+                postEvents: AXIsProcessTrusted(),
+                targetPID: releasePID
+            )
+        }
+        // Barrier check on commandQueue in case an in-flight `hold` finished right as the terminal label arrived.
+        commandQueue.async { [weak self] in
+            guard let self else { return }
+            let (isTerminal, modeAfter) = self.stateLock.withLock {
+                (Self.isTerminalTurnState(self.currentState), self.currentMode)
+            }
+            guard isTerminal, !self.modifierTracker.snapshotHeld().isEmpty else { return }
+            let pidAfter = (modeAfter == .background) ? self.commandExecutor.currentBackgroundTarget().pid : nil
+            _ = self.modifierTracker.releaseAIHeldOnly(
+                postEvents: AXIsProcessTrusted(),
+                targetPID: pidAfter
+            )
+        }
+    }
+
     public func isOverlayVisibleForTesting() -> Bool {
         stateLock.withLock { isVisible }
+    }
+
+    public func markKeyDownForTesting(_ key: String, code: CGKeyCode) {
+        modifierTracker.markKeyDown(key, code: code)
+    }
+
+    public func snapshotHeldInputsForTesting() -> [String] {
+        modifierTracker.snapshotHeld()
     }
 
     private func emitLauncherState() {
