@@ -1714,6 +1714,18 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertEqual(coord.currentSpeechClearGenerationForTesting(), genBefore + 1)
     }
 
+    func testDemoCaptureFlagDefaultsToNoneAndRequiresExplicitOptIn() {
+        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: [:]))
+        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_ALLOW_DEMO_CAPTURE": "0"]))
+        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_ALLOW_DEMO_CAPTURE": "false"]))
+        XCTAssertTrue(SkydiveAppMain.parseAllowDemoCapture(args: ["--allow-demo-capture"], environment: [:]))
+        XCTAssertTrue(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_ALLOW_DEMO_CAPTURE": "1"]))
+        XCTAssertTrue(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_ALLOW_DEMO_CAPTURE": "true"]))
+
+        XCTAssertEqual(OverlayWindowController.resolveSharingType(allowDemoCapture: false), .none)
+        XCTAssertEqual(OverlayWindowController.resolveSharingType(allowDemoCapture: true), .readOnly)
+    }
+
     private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {
         var out = Data([0x80 | opcode])
         if payload.count < 126 {

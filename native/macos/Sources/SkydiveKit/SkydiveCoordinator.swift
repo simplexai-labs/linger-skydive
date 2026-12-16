@@ -39,7 +39,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         socketPath: String,
         authToken: String,
         appVersion: String = "0.1.0",
-        shouldExitOnStop: Bool = true
+        shouldExitOnStop: Bool = true,
+        allowDemoCapture: Bool = false
     ) {
         self.shouldExitOnStop = shouldExitOnStop
         self.socketClient = ControlSocketClient(
@@ -53,7 +54,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         self.axBuilder = AXSnapshotBuilder(privacyPolicy: privacyPolicy)
         self.modifierTracker = ModifierTracker()
         self.inputTap = UserInputTap()
-        self.overlayController = OverlayWindowController()
+        self.overlayController = OverlayWindowController(allowDemoCapture: allowDemoCapture)
         self.commandExecutor = CommandExecutor(
             privacyPolicy: privacyPolicy,
             frameFence: frameFence,
@@ -885,16 +886,31 @@ public enum SkydiveAppMain {
         }
 
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let allowDemoCapture = parseAllowDemoCapture(args: args, environment: env)
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
 
         let coordinator = SkydiveCoordinator(
             socketPath: socketPath,
             authToken: token,
-            appVersion: appVersion
+            appVersion: appVersion,
+            allowDemoCapture: allowDemoCapture
         )
         coordinator.start()
         app.run()
+    }
+
+    public static func parseAllowDemoCapture(
+        args: [String],
+        environment: [String: String]
+    ) -> Bool {
+        if args.contains("--allow-demo-capture") {
+            return true
+        }
+        let raw = environment["SKYDIVE_ALLOW_DEMO_CAPTURE"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return raw == "1" || raw == "true" || raw == "yes"
     }
 
     private static func argValue(_ flag: String, in args: [String]) -> String? {

@@ -592,8 +592,14 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private var currentAnchor: SkydiveAnchor?
     private var isVisible = false
     private var isMicActive = false
+    private let allowDemoCapture: Bool
 
-    public override init() {
+    public static func resolveSharingType(allowDemoCapture: Bool) -> NSWindow.SharingType {
+        allowDemoCapture ? .readOnly : .none
+    }
+
+    public init(allowDemoCapture: Bool = false) {
+        self.allowDemoCapture = allowDemoCapture
         super.init()
     }
 
@@ -920,7 +926,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         )
         p.level = .screenSaver
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        p.sharingType = .none
+        p.sharingType = Self.resolveSharingType(allowDemoCapture: allowDemoCapture)
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = false
