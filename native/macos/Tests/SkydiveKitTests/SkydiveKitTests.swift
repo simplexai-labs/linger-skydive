@@ -1771,6 +1771,36 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertTrue(PermissionsManager.shouldOpenSettingsFallback(for: .restricted))
         XCTAssertFalse(PermissionsManager.shouldOpenSettingsFallback(for: .notDetermined))
         XCTAssertFalse(PermissionsManager.shouldOpenSettingsFallback(for: .authorized))
+
+        // Confirm Pill clamps horizontally at left/right screen edges and flips below capsule near top edge
+        let visible = CGRect(x: 0, y: 0, width: 1512, height: 950)
+        let confirmSize = CGSize(width: 372, height: 72)
+
+        // Lower-left sidebar anchor (capsule x=16, w=248 -> centeredX would be -46 without clamping)
+        let leftOrigin = OverlayWindowController.clampedConfirmOrigin(
+            capsuleFrame: CGRect(x: 16, y: 24, width: 248, height: 42),
+            confirmSize: confirmSize,
+            visibleBounds: visible
+        )
+        XCTAssertEqual(leftOrigin.x, 16, accuracy: 0.01)
+        XCTAssertEqual(leftOrigin.y, 76, accuracy: 0.01)
+
+        // Right-edge anchor clamps to visible.maxX - confirmWidth - 16
+        let rightOrigin = OverlayWindowController.clampedConfirmOrigin(
+            capsuleFrame: CGRect(x: 1248, y: 24, width: 248, height: 42),
+            confirmSize: confirmSize,
+            visibleBounds: visible
+        )
+        XCTAssertEqual(rightOrigin.x, 1512 - 372 - 16, accuracy: 0.01)
+
+        // Top-edge anchor flips Confirm Pill below the capsule instead of clipping off the top
+        let topOrigin = OverlayWindowController.clampedConfirmOrigin(
+            capsuleFrame: CGRect(x: 600, y: 890, width: 308, height: 42),
+            confirmSize: confirmSize,
+            visibleBounds: visible
+        )
+        XCTAssertEqual(topOrigin.y, 890 - 72 - 10, accuracy: 0.01)
+        XCTAssertLessThanOrEqual(topOrigin.y + confirmSize.height, visible.maxY - 16)
     }
 
     private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {

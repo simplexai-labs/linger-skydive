@@ -623,6 +623,34 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         return shouldShowStopButton(for: state) ? compactActiveWidth : compactIdleWidth
     }
 
+    /// Computes a clamped panel-local origin for the Confirm Pill so it never clips
+    /// past horizontal screen edges (e.g. lower-left sidebar anchor) and flips below
+    /// the capsule when anchored near the top edge of the screen.
+    public static func clampedConfirmOrigin(
+        capsuleFrame: CGRect,
+        confirmSize: CGSize,
+        visibleBounds: CGRect,
+        margin: CGFloat = 16.0,
+        gap: CGFloat = 10.0
+    ) -> CGPoint {
+        let minX = visibleBounds.minX + margin
+        let maxX = max(minX, visibleBounds.maxX - confirmSize.width - margin)
+        let centeredX = capsuleFrame.midX - confirmSize.width / 2.0
+        let clampedX = max(minX, min(maxX, centeredX))
+
+        let minY = visibleBounds.minY + margin
+        let maxY = max(minY, visibleBounds.maxY - confirmSize.height - margin)
+        let aboveY = capsuleFrame.maxY + gap
+        let chosenY: CGFloat
+        if aboveY + confirmSize.height <= visibleBounds.maxY - margin {
+            chosenY = aboveY
+        } else {
+            chosenY = capsuleFrame.minY - confirmSize.height - gap
+        }
+        let clampedY = max(minY, min(maxY, chosenY))
+        return CGPoint(x: clampedX, y: clampedY)
+    }
+
     public static func shouldShowSendButton(composerOpen: Bool, text: String) -> Bool {
         composerOpen && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
@@ -1463,12 +1491,21 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     }
 
     private func repositionConfirmPill() {
-        guard let capsule = capsuleShadowView, let confirm = confirmShadowView else { return }
-        let centeredX = capsule.frame.midX - confirm.frame.width / 2.0
-        confirm.setFrameOrigin(NSPoint(
-            x: centeredX,
-            y: capsule.frame.maxY + 10.0
-        ))
+        guard let panel, let capsule = capsuleShadowView, let confirm = confirmShadowView else { return }
+        let screenVisible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let localVisible = CGRect(
+            x: screenVisible.origin.x - panel.frame.origin.x,
+            y: screenVisible.origin.y - panel.frame.origin.y,
+            width: screenVisible.width,
+            height: screenVisible.height
+        )
+        let origin = Self.clampedConfirmOrigin(
+            capsuleFrame: capsule.frame,
+            confirmSize: confirm.frame.size,
+            visibleBounds: localVisible
+        )
+        confirm.setFrameOrigin(origin)
     }
 
     private func repositionBanner() {
