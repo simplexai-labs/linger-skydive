@@ -53,6 +53,12 @@ public final class PermissionsManager: @unchecked Sendable {
         )
     }
 
+    /// Returns true when macOS will silently no-op `AVCaptureDevice.requestAccess(for: .audio)`
+    /// because authorization was already denied or restricted, requiring System Settings.
+    public static func shouldOpenSettingsFallback(for micStatus: AVAuthorizationStatus) -> Bool {
+        micStatus == .denied || micStatus == .restricted
+    }
+
     public func handlePrompt(
         permission: SkydivePermissionKind,
         action: SkydivePermissionAction,
@@ -72,7 +78,10 @@ public final class PermissionsManager: @unchecked Sendable {
         case .prompt:
             switch permission {
             case .screenRecording:
-                _ = CGRequestScreenCaptureAccess()
+                let granted = CGRequestScreenCaptureAccess()
+                if !granted && !CGPreflightScreenCaptureAccess() {
+                    openSystemSettings(for: .screenRecording)
+                }
                 completion(currentStatus())
             case .accessibility:
                 let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
@@ -80,8 +89,19 @@ public final class PermissionsManager: @unchecked Sendable {
                 _ = AXIsProcessTrustedWithOptions(opts)
                 completion(currentStatus())
             case .microphone:
+                let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+                if micStatus == .authorized {
+                    completion(currentStatus())
+                    return
+                }
+                if Self.shouldOpenSettingsFallback(for: micStatus) {
+                    openSystemSettings(for: .microphone)
+                    completion(currentStatus())
+                    return
+                }
                 AVCaptureDevice.requestAccess(for: .audio) { _ in
-                    completion(self.currentStatus())
+                    let updated = self.currentStatus()
+                    completion(updated)
                 }
             }
         }

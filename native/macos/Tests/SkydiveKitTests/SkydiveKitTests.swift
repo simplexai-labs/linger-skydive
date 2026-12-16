@@ -1,3 +1,4 @@
+import AVFoundation
 import Carbon
 import CommonCrypto
 import CoreGraphics
@@ -1724,6 +1725,52 @@ final class SkydiveKitTests: XCTestCase {
 
         XCTAssertEqual(OverlayWindowController.resolveSharingType(allowDemoCapture: false), .none)
         XCTAssertEqual(OverlayWindowController.resolveSharingType(allowDemoCapture: true), .readOnly)
+    }
+
+    func testMinimalSingleCapsuleHUDAndMicPermissionFallback() {
+        // Stop icon hidden when idle/done/error; visible when active/paused
+        XCTAssertFalse(OverlayWindowController.shouldShowStopButton(for: .idle))
+        XCTAssertFalse(OverlayWindowController.shouldShowStopButton(for: .done))
+        XCTAssertFalse(OverlayWindowController.shouldShowStopButton(for: .error))
+        XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .listening))
+        XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .thinking))
+        XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .working))
+        XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .waiting))
+        XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .paused))
+
+        // Unified capsule widths: idle compact < active compact < expanded inline composer
+        let idleW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .idle)
+        let activeW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .working)
+        let expandedW = OverlayWindowController.capsuleWidth(isComposerOpen: true, state: .idle)
+        XCTAssertLessThan(idleW, activeW)
+        XCTAssertLessThan(activeW, expandedW)
+
+        // Send arrow icon hidden when composer closed or empty; visible only when non-empty
+        XCTAssertFalse(OverlayWindowController.shouldShowSendButton(composerOpen: false, text: "hello"))
+        XCTAssertFalse(OverlayWindowController.shouldShowSendButton(composerOpen: true, text: ""))
+        XCTAssertFalse(OverlayWindowController.shouldShowSendButton(composerOpen: true, text: "   "))
+        XCTAssertTrue(OverlayWindowController.shouldShowSendButton(composerOpen: true, text: "open Safari"))
+
+        // Idle state shows clean placeholder rather than "Skydive Ready"
+        let idleDisplay = OverlayWindowController.compactStatusDisplay(for: .idle, label: "Skydive Ready", detail: nil)
+        XCTAssertTrue(idleDisplay.isPlaceholder)
+        XCTAssertEqual(idleDisplay.text, "Ask Skydive…")
+
+        let workingDisplay = OverlayWindowController.compactStatusDisplay(for: .working, label: "Clicking", detail: nil)
+        XCTAssertFalse(workingDisplay.isPlaceholder)
+        XCTAssertEqual(workingDisplay.text, "Clicking")
+
+        // Compact mode chip titles
+        XCTAssertEqual(OverlayWindowController.modeChipTitle(for: .drive), "Drive")
+        XCTAssertEqual(OverlayWindowController.modeChipTitle(for: .guide), "Guide")
+        XCTAssertEqual(OverlayWindowController.modeChipTitle(for: .background), "BG")
+        XCTAssertEqual(OverlayWindowController.modeChipTitle(for: .dryRun), "Dry-run")
+
+        // Microphone permission fallback opens System Settings only when already denied/restricted
+        XCTAssertTrue(PermissionsManager.shouldOpenSettingsFallback(for: .denied))
+        XCTAssertTrue(PermissionsManager.shouldOpenSettingsFallback(for: .restricted))
+        XCTAssertFalse(PermissionsManager.shouldOpenSettingsFallback(for: .notDetermined))
+        XCTAssertFalse(PermissionsManager.shouldOpenSettingsFallback(for: .authorized))
     }
 
     private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {

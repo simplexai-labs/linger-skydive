@@ -553,25 +553,27 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private var cursorView: AgentCursorView?
     private var inkView: InkLayerView?
 
-    // Floating Capsule HUD
+    // Unified Minimal Floating Capsule HUD
+    private var capsuleShadowView: NSView?
     private var capsuleView: NSVisualEffectView?
+    private var dotContainerView: NSView?
     private var statusDot: NSView?
     private var audioRingLayer: CAShapeLayer?
+    private var stateTriggerButton: NSButton?
     private var stateLabel: NSTextField?
-    private var modeButton: NSButton?
-    private var micButton: NSButton?
-    private var composerButton: NSButton?
-    private var settingsButton: NSButton?
-    private var stopButton: NSButton?
-
-    // Composer drawer
-    private var composerView: NSVisualEffectView?
     private var composerField: NSTextField?
+    private var sendButton: NSButton?
+    private var micButton: NSButton?
+    private var modeButton: NSButton?
+    private var stopButton: NSButton?
     private var isComposerOpen = false
     private var isComposerVirtualMode = false
     private var virtualComposerBuffer = VirtualComposerBuffer()
+    private var lastRawLabel: String = ""
+    private var lastRawDetail: String?
 
     // Confirm Pill
+    private var confirmShadowView: NSView?
     private var confirmView: NSVisualEffectView?
     private var confirmTitleLabel: NSTextField?
     private var confirmCountdownLabel: NSTextField?
@@ -594,8 +596,72 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private var isMicActive = false
     private let allowDemoCapture: Bool
 
+    public static let capsuleHeight: CGFloat = 42.0
+    public static let compactIdleWidth: CGFloat = 248.0
+    public static let compactActiveWidth: CGFloat = 308.0
+    public static let expandedComposerWidth: CGFloat = 436.0
+
     public static func resolveSharingType(allowDemoCapture: Bool) -> NSWindow.SharingType {
         allowDemoCapture ? .readOnly : .none
+    }
+
+    /// Stop icon is shown ONLY while an operation or mic turn is active/paused;
+    /// hidden completely when idle, done, or error.
+    public static func shouldShowStopButton(for state: BuddyState) -> Bool {
+        switch state {
+        case .listening, .thinking, .working, .waiting, .paused:
+            return true
+        case .idle, .done, .error:
+            return false
+        }
+    }
+
+    public static func capsuleWidth(isComposerOpen: Bool, state: BuddyState) -> CGFloat {
+        if isComposerOpen {
+            return expandedComposerWidth
+        }
+        return shouldShowStopButton(for: state) ? compactActiveWidth : compactIdleWidth
+    }
+
+    public static func shouldShowSendButton(composerOpen: Bool, text: String) -> Bool {
+        composerOpen && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public static func modeChipTitle(for mode: SkydiveMode) -> String {
+        switch mode {
+        case .drive: return "Drive"
+        case .guide: return "Guide"
+        case .background: return "BG"
+        case .dryRun: return "Dry-run"
+        }
+    }
+
+    public static func compactStatusDisplay(
+        for state: BuddyState,
+        label: String,
+        detail: String?
+    ) -> (text: String, isPlaceholder: Bool) {
+        if state == .idle {
+            return ("Ask Skydive…", true)
+        }
+        let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !cleanLabel.isEmpty {
+            if !cleanDetail.isEmpty && cleanLabel.count <= 14 {
+                return ("\(cleanLabel) · \(cleanDetail)", false)
+            }
+            return (cleanLabel, false)
+        }
+        switch state {
+        case .listening: return ("Listening…", false)
+        case .thinking: return ("Thinking…", false)
+        case .working: return ("Working…", false)
+        case .waiting: return ("Waiting…", false)
+        case .paused: return ("Paused", false)
+        case .error: return ("Error", false)
+        case .done: return ("Done", false)
+        case .idle: return ("Ask Skydive…", true)
+        }
     }
 
     public init(allowDemoCapture: Bool = false) {
@@ -623,15 +689,16 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             }
             self.isVisible = visible
             if visible {
-                self.repositionCapsule()
-                self.capsuleView?.isHidden = false
+                self.capsuleShadowView?.isHidden = false
                 if openComposer {
                     self.setComposerOpen(true)
+                } else {
+                    self.layoutCapsuleContents(animated: false)
                 }
                 self.panel?.orderFrontRegardless()
             } else {
                 self.setComposerOpen(false)
-                self.capsuleView?.isHidden = true
+                self.capsuleShadowView?.isHidden = true
                 self.inkView?.clearAll()
                 self.cursorView?.hideCursor()
                 self.dismissConfirmPill(sendResponse: false)
@@ -647,8 +714,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             self.buildPanelIfNeeded()
             if !self.isVisible {
                 self.isVisible = true
-                self.repositionCapsule()
-                self.capsuleView?.isHidden = false
+                self.capsuleShadowView?.isHidden = false
                 self.panel?.orderFrontRegardless()
                 self.setComposerOpen(true)
             } else {
@@ -662,11 +728,13 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             guard let self else { return }
             self.buildPanelIfNeeded()
             self.currentState = state
+            self.lastRawLabel = label
+            self.lastRawDetail = detail
             if state == .thinking || state == .working {
                 if self.isComposerOpen {
                     self.setComposerOpen(false)
                 } else {
-                    let confirmVisible = (self.confirmView?.isHidden == false)
+                    let confirmVisible = (self.confirmShadowView?.isHidden == false)
                     self.panel?.allowsKeyWindow = confirmVisible
                     if !confirmVisible {
                         self.panel?.makeFirstResponder(nil)
@@ -675,9 +743,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                     self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
                 }
             }
-            let displayText = (detail?.isEmpty == false) ? "\(label) · \(detail!)" : label
-            self.stateLabel?.stringValue = displayText.isEmpty ? state.rawValue.capitalized : displayText
-            self.statusDot?.layer?.backgroundColor = self.colorForState(state).cgColor
+            self.refreshStatusAppearance()
+            self.layoutCapsuleContents(animated: self.isVisible)
         }
     }
 
@@ -686,7 +753,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             guard let self else { return }
             self.buildPanelIfNeeded()
             self.currentMode = mode
-            self.modeButton?.title = mode.rawValue.capitalized
+            self.modeButton?.title = Self.modeChipTitle(for: mode)
+            self.layoutCapsuleContents(animated: false)
         }
     }
 
@@ -694,10 +762,14 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.isMicActive = micActive
-            self.micButton?.contentTintColor = micActive ? .systemRed : .labelColor
+            self.micButton?.contentTintColor = micActive ? .systemRed : .secondaryLabelColor
+            self.micButton?.layer?.backgroundColor = micActive
+                ? NSColor.systemRed.withAlphaComponent(0.18).cgColor
+                : NSColor.clear.cgColor
             let clamped = CGFloat(max(0.0, min(1.0, level)))
             CATransaction.begin()
             CATransaction.setDisableActions(true)
+            self.audioRingLayer?.strokeColor = (micActive ? NSColor.systemRed : self.colorForState(self.currentState)).cgColor
             self.audioRingLayer?.transform = CATransform3DMakeScale(1.0 + clamped * 0.65, 1.0 + clamped * 0.65, 1.0)
             self.audioRingLayer?.opacity = micActive ? Float(0.35 + clamped * 0.65) : 0.0
             CATransaction.commit()
@@ -715,7 +787,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             self.confirmTitleLabel?.stringValue = payload.summary
             self.confirmCountdownLabel?.stringValue = "\(self.confirmRemainingSeconds)s"
             self.repositionConfirmPill()
-            self.confirmView?.isHidden = false
+            self.confirmShadowView?.isHidden = false
             self.panel?.allowsKeyWindow = true
             self.panel?.orderFrontRegardless()
             self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
@@ -864,7 +936,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     }
 
     /// Receives a physical keystroke swallowed by `UserInputTap` under Reverse Virtual Focus Routing
-    /// and applies it directly to the non-activating overlay composer without stealing OS focus.
+    /// and applies it directly to the non-activating inline overlay composer without stealing OS focus.
     public func receiveVirtualKey(keyCode: CGKeyCode, characters: String?, flags: CGEventFlags) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isComposerOpen else { return }
@@ -878,6 +950,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             switch action {
             case .updated(let text):
                 self.composerField?.stringValue = text
+                self.updateSendButtonVisibility()
             case .submit(let text):
                 self.composerField?.stringValue = ""
                 self.setComposerOpen(false)
@@ -895,6 +968,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                     NSPasteboard.general.setString(text, forType: .string)
                 }
                 self.composerField?.stringValue = ""
+                self.updateSendButtonVisibility()
             case .ignored:
                 break
             }
@@ -945,17 +1019,13 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         root.addSubview(ink)
         root.addSubview(cursor)
 
-        let capsule = buildCapsuleHUD()
-        capsule.isHidden = true
-        root.addSubview(capsule)
+        let capsuleContainer = buildUnifiedCapsuleHUD()
+        capsuleContainer.isHidden = true
+        root.addSubview(capsuleContainer)
 
-        let composer = buildComposerView()
-        composer.isHidden = true
-        root.addSubview(composer)
-
-        let confirm = buildConfirmPill()
-        confirm.isHidden = true
-        root.addSubview(confirm)
+        let confirmContainer = buildConfirmPill()
+        confirmContainer.isHidden = true
+        root.addSubview(confirmContainer)
 
         let banner = buildBannerView()
         banner.isHidden = true
@@ -966,172 +1036,252 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         self.rootView = root
         self.inkView = ink
         self.cursorView = cursor
-        self.capsuleView = capsule
-        self.composerView = composer
-        self.confirmView = confirm
+        self.capsuleShadowView = capsuleContainer
+        self.confirmShadowView = confirmContainer
         self.bannerView = banner
 
         installMouseMonitors()
-        repositionCapsule()
+        refreshStatusAppearance()
+        layoutCapsuleContents(animated: false)
     }
 
-    private func buildCapsuleHUD() -> NSVisualEffectView {
-        let capsule = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 390, height: 42))
+    private func buildUnifiedCapsuleHUD() -> NSView {
+        let initialWidth = Self.compactIdleWidth
+        let height = Self.capsuleHeight
+
+        let shadowWrapper = NSView(frame: NSRect(x: 0, y: 0, width: initialWidth, height: height))
+        shadowWrapper.wantsLayer = true
+        shadowWrapper.layer?.masksToBounds = false
+        shadowWrapper.layer?.shadowColor = NSColor.black.cgColor
+        shadowWrapper.layer?.shadowOpacity = 0.28
+        shadowWrapper.layer?.shadowRadius = 18
+        shadowWrapper.layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+        let capsule = NSVisualEffectView(frame: shadowWrapper.bounds)
+        capsule.autoresizingMask = [.width, .height]
         capsule.blendingMode = .behindWindow
         capsule.material = .hudWindow
         capsule.state = .active
         capsule.wantsLayer = true
-        capsule.layer?.cornerRadius = 21
+        capsule.layer?.cornerRadius = height / 2.0
         capsule.layer?.masksToBounds = true
-        capsule.layer?.borderWidth = 1
-        capsule.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        capsule.layer?.borderWidth = 1.0
+        capsule.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
 
-        let dotContainer = NSView(frame: NSRect(x: 12, y: 12, width: 18, height: 18))
+        let dotContainer = NSView(frame: NSRect(x: 13, y: 12, width: 18, height: 18))
         dotContainer.wantsLayer = true
         let ring = CAShapeLayer()
         ring.path = CGPath(ellipseIn: CGRect(x: 1, y: 1, width: 16, height: 16), transform: nil)
         ring.fillColor = NSColor.clear.cgColor
         ring.strokeColor = NSColor.systemPurple.cgColor
-        ring.lineWidth = 2
+        ring.lineWidth = 1.75
         ring.opacity = 0
         ring.frame = dotContainer.bounds
         dotContainer.layer?.addSublayer(ring)
 
-        let dot = NSView(frame: NSRect(x: 4, y: 4, width: 10, height: 10))
+        let dot = NSView(frame: NSRect(x: 4.5, y: 4.5, width: 9, height: 9))
         dot.wantsLayer = true
-        dot.layer?.cornerRadius = 5
+        dot.layer?.cornerRadius = 4.5
         dot.layer?.backgroundColor = colorForState(.idle).cgColor
         dotContainer.addSubview(dot)
 
-        let label = NSTextField(labelWithString: "Skydive Ready")
-        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        label.textColor = .labelColor
+        // Compact clickable center slot (expands inline composer on click)
+        let label = NSTextField(labelWithString: "Ask Skydive…")
+        label.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        label.textColor = .tertiaryLabelColor
         label.lineBreakMode = .byTruncatingTail
-        label.frame = NSRect(x: 36, y: 12, width: 140, height: 18)
+        label.maximumNumberOfLines = 1
 
-        let modeBtn = NSButton(title: "Dry-run", target: self, action: #selector(onModeClicked))
-        modeBtn.bezelStyle = .recessed
-        modeBtn.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        modeBtn.frame = NSRect(x: 182, y: 9, width: 82, height: 24)
+        let trigger = NSButton(title: "", target: self, action: #selector(onComposerClicked))
+        trigger.isBordered = false
+        trigger.isTransparent = true
 
-        let micBtn = NSButton(title: "Mic", target: self, action: #selector(onMicClicked))
-        micBtn.bezelStyle = .recessed
-        micBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        micBtn.frame = NSRect(x: 268, y: 9, width: 38, height: 24)
+        // Borderless inline composer field (shares the exact same center slot when expanded)
+        let field = NSTextField(frame: .zero)
+        field.placeholderString = "Ask Skydive…"
+        field.isBezeled = false
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.font = NSFont.systemFont(ofSize: 13, weight: .regular)
+        field.textColor = .labelColor
+        field.lineBreakMode = .byClipping
+        field.usesSingleLineMode = true
+        field.delegate = self
+        field.isHidden = true
 
-        let typeBtn = NSButton(title: "Ask", target: self, action: #selector(onComposerClicked))
-        typeBtn.bezelStyle = .recessed
-        typeBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        typeBtn.frame = NSRect(x: 308, y: 9, width: 36, height: 24)
+        // Subtle arrow.up.circle.fill send icon (visible ONLY when inline text is non-empty)
+        let sendBtn = makeSymbolIconButton(
+            symbolName: "arrow.up.circle.fill",
+            accessibilityTitle: "Send",
+            pointSize: 17,
+            weight: .medium,
+            tint: .systemPurple,
+            action: #selector(onComposerSubmitClicked)
+        )
+        sendBtn.isHidden = true
 
-        let stopBtn = NSButton(title: "Stop", target: self, action: #selector(onStopClicked))
-        stopBtn.bezelStyle = .recessed
-        stopBtn.contentTintColor = .systemRed
-        stopBtn.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        stopBtn.frame = NSRect(x: 346, y: 9, width: 38, height: 24)
+        // Minimal icon-only mic button
+        let micBtn = makeSymbolIconButton(
+            symbolName: "mic.fill",
+            accessibilityTitle: "Microphone",
+            pointSize: 13,
+            weight: .medium,
+            tint: .secondaryLabelColor,
+            action: #selector(onMicClicked)
+        )
+        micBtn.wantsLayer = true
+        micBtn.layer?.cornerRadius = 13
+
+        // Subtle borderless mode chip
+        let modeBtn = NSButton(title: Self.modeChipTitle(for: currentMode), target: self, action: #selector(onModeClicked))
+        modeBtn.isBordered = false
+        modeBtn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        modeBtn.contentTintColor = .secondaryLabelColor
+        modeBtn.wantsLayer = true
+        modeBtn.layer?.cornerRadius = 11
+        modeBtn.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+
+        // Crisp icon-only stop button (ONLY visible while working/thinking/listening/paused)
+        let stopBtn = makeSymbolIconButton(
+            symbolName: "stop.fill",
+            accessibilityTitle: "Stop",
+            pointSize: 10,
+            weight: .semibold,
+            tint: .systemRed,
+            action: #selector(onStopClicked)
+        )
+        stopBtn.wantsLayer = true
+        stopBtn.layer?.cornerRadius = 13
+        stopBtn.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.16).cgColor
+        stopBtn.isHidden = true
 
         capsule.addSubview(dotContainer)
         capsule.addSubview(label)
-        capsule.addSubview(modeBtn)
+        capsule.addSubview(trigger)
+        capsule.addSubview(field)
+        capsule.addSubview(sendBtn)
         capsule.addSubview(micBtn)
-        capsule.addSubview(typeBtn)
+        capsule.addSubview(modeBtn)
         capsule.addSubview(stopBtn)
+        shadowWrapper.addSubview(capsule)
 
+        self.capsuleView = capsule
+        self.dotContainerView = dotContainer
         self.statusDot = dot
         self.audioRingLayer = ring
         self.stateLabel = label
-        self.modeButton = modeBtn
+        self.stateTriggerButton = trigger
+        self.composerField = field
+        self.sendButton = sendBtn
         self.micButton = micBtn
-        self.composerButton = typeBtn
+        self.modeButton = modeBtn
         self.stopButton = stopBtn
 
-        return capsule
+        return shadowWrapper
     }
 
-    private func buildComposerView() -> NSVisualEffectView {
-        let box = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 390, height: 46))
-        box.blendingMode = .behindWindow
-        box.material = .hudWindow
-        box.state = .active
-        box.wantsLayer = true
-        box.layer?.cornerRadius = 14
-        box.layer?.masksToBounds = true
-        box.layer?.borderWidth = 1
-        box.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
-
-        let field = NSTextField(frame: NSRect(x: 12, y: 10, width: 316, height: 26))
-        field.placeholderString = "Tell Skydive what to do..."
-        field.isBezeled = true
-        field.bezelStyle = .roundedBezel
-        field.font = NSFont.systemFont(ofSize: 13)
-        field.delegate = self
-
-        let sendBtn = NSButton(title: "Go", target: self, action: #selector(onComposerSubmitClicked))
-        sendBtn.bezelStyle = .rounded
-        sendBtn.frame = NSRect(x: 334, y: 9, width: 46, height: 28)
-
-        box.addSubview(field)
-        box.addSubview(sendBtn)
-        self.composerField = field
-        return box
+    private func makeSymbolIconButton(
+        symbolName: String,
+        accessibilityTitle: String,
+        pointSize: CGFloat,
+        weight: NSFont.Weight,
+        tint: NSColor,
+        action: Selector
+    ) -> NSButton {
+        let btn = NSButton(title: "", target: self, action: action)
+        btn.isBordered = false
+        btn.imagePosition = .imageOnly
+        btn.setAccessibilityLabel(accessibilityTitle)
+        let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+        if let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: accessibilityTitle)?
+            .withSymbolConfiguration(cfg) {
+            btn.image = img
+        } else {
+            btn.title = accessibilityTitle
+        }
+        btn.contentTintColor = tint
+        return btn
     }
 
-    private func buildConfirmPill() -> NSVisualEffectView {
-        let pill = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 390, height: 74))
+    private func buildConfirmPill() -> NSView {
+        let shadowWrapper = NSView(frame: NSRect(x: 0, y: 0, width: 372, height: 72))
+        shadowWrapper.wantsLayer = true
+        shadowWrapper.layer?.masksToBounds = false
+        shadowWrapper.layer?.shadowColor = NSColor.black.cgColor
+        shadowWrapper.layer?.shadowOpacity = 0.28
+        shadowWrapper.layer?.shadowRadius = 16
+        shadowWrapper.layer?.shadowOffset = CGSize(width: 0, height: -4)
+
+        let pill = NSVisualEffectView(frame: shadowWrapper.bounds)
+        pill.autoresizingMask = [.width, .height]
         pill.blendingMode = .behindWindow
         pill.material = .hudWindow
         pill.state = .active
         pill.wantsLayer = true
-        pill.layer?.cornerRadius = 14
+        pill.layer?.cornerRadius = 16
         pill.layer?.masksToBounds = true
-        pill.layer?.borderWidth = 1.5
-        pill.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.7).cgColor
+        pill.layer?.borderWidth = 1.0
+        pill.layer?.borderColor = NSColor.systemOrange.withAlphaComponent(0.55).cgColor
 
         let title = NSTextField(labelWithString: "Confirm action")
-        title.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        title.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         title.lineBreakMode = .byTruncatingTail
-        title.frame = NSRect(x: 14, y: 44, width: 300, height: 18)
+        title.frame = NSRect(x: 16, y: 42, width: 288, height: 18)
 
         let countdown = NSTextField(labelWithString: "30s")
-        countdown.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .bold)
+        countdown.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
         countdown.textColor = .systemOrange
         countdown.alignment = .right
-        countdown.frame = NSRect(x: 320, y: 44, width: 56, height: 18)
+        countdown.frame = NSRect(x: 310, y: 42, width: 46, height: 18)
 
-        let cancelBtn = NSButton(title: "Cancel (Esc)", target: self, action: #selector(onConfirmCancel))
-        cancelBtn.bezelStyle = .rounded
-        cancelBtn.frame = NSRect(x: 170, y: 10, width: 104, height: 26)
+        let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(onConfirmCancel))
+        cancelBtn.isBordered = false
+        cancelBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        cancelBtn.contentTintColor = .secondaryLabelColor
+        cancelBtn.wantsLayer = true
+        cancelBtn.layer?.cornerRadius = 12
+        cancelBtn.layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.08).cgColor
+        cancelBtn.frame = NSRect(x: 204, y: 10, width: 72, height: 24)
 
-        let nowBtn = NSButton(title: "Now (Return)", target: self, action: #selector(onConfirmNow))
-        nowBtn.bezelStyle = .rounded
+        let nowBtn = NSButton(title: "Allow", target: self, action: #selector(onConfirmNow))
+        nowBtn.isBordered = false
+        nowBtn.font = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
+        nowBtn.contentTintColor = .white
         nowBtn.keyEquivalent = "\r"
-        nowBtn.frame = NSRect(x: 280, y: 10, width: 98, height: 26)
+        nowBtn.wantsLayer = true
+        nowBtn.layer?.cornerRadius = 12
+        nowBtn.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.88).cgColor
+        nowBtn.frame = NSRect(x: 284, y: 10, width: 72, height: 24)
 
         pill.addSubview(title)
         pill.addSubview(countdown)
         pill.addSubview(cancelBtn)
         pill.addSubview(nowBtn)
+        shadowWrapper.addSubview(pill)
 
+        self.confirmView = pill
         self.confirmTitleLabel = title
         self.confirmCountdownLabel = countdown
-        return pill
+        return shadowWrapper
     }
 
     private func buildBannerView() -> NSVisualEffectView {
-        let banner = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 300, height: 32))
+        let banner = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: 280, height: 30))
         banner.blendingMode = .behindWindow
         banner.material = .hudWindow
         banner.state = .active
         banner.wantsLayer = true
-        banner.layer?.cornerRadius = 16
+        banner.layer?.cornerRadius = 15
         banner.layer?.masksToBounds = true
-        banner.layer?.borderWidth = 1
-        banner.layer?.borderColor = NSColor.systemYellow.withAlphaComponent(0.6).cgColor
+        banner.layer?.borderWidth = 1.0
+        banner.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
 
         let label = NSTextField(labelWithString: "")
-        label.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+        label.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        label.textColor = .secondaryLabelColor
         label.alignment = .center
-        label.frame = NSRect(x: 12, y: 7, width: 276, height: 18)
+        label.frame = NSRect(x: 14, y: 6, width: 252, height: 18)
 
         banner.addSubview(label)
         self.bannerLabel = label
@@ -1140,14 +1290,17 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     private func setComposerOpen(_ open: Bool) {
         isComposerOpen = open
-        composerView?.isHidden = !open
-        repositionComposer()
+        composerField?.isHidden = !open
+        stateLabel?.isHidden = open
+        stateTriggerButton?.isHidden = open
 
-        let confirmVisible = (confirmView?.isHidden == false)
+        let confirmVisible = (confirmShadowView?.isHidden == false)
         if open {
             virtualComposerBuffer.setText(composerField?.stringValue ?? "")
             let useVirtual = canUseVirtualComposerInput?() ?? false
             isComposerVirtualMode = useVirtual
+            // Subtle frosted-glass focus brightening (no harsh bright magenta border).
+            capsuleView?.layer?.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
             if useVirtual {
                 // Reverse Virtual Focus Routing: keep OverlayPanel non-activating so OS focus
                 // remains permanently on the foreground target application.
@@ -1156,13 +1309,11 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                     panel?.makeFirstResponder(nil)
                     panel?.resignKey()
                 }
-                composerView?.layer?.borderColor = NSColor.systemPurple.withAlphaComponent(0.75).cgColor
                 panel?.orderFrontRegardless()
                 onComposerCaptureStateChanged?(true)
             } else {
                 // SecureInput or listen-only fallback: borrow key window cleanly until submit/cancel.
                 panel?.allowsKeyWindow = true
-                composerView?.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
                 panel?.makeKeyAndOrderFront(nil)
                 if let field = composerField {
                     panel?.makeFirstResponder(field)
@@ -1172,56 +1323,151 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         } else {
             isComposerVirtualMode = false
             onComposerCaptureStateChanged?(false)
-            composerView?.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+            capsuleView?.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
             panel?.allowsKeyWindow = confirmVisible
             panel?.makeFirstResponder(nil)
             if !confirmVisible {
                 panel?.resignKey()
             }
         }
+        updateSendButtonVisibility()
+        layoutCapsuleContents(animated: isVisible)
         refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
     }
 
-    private func repositionCapsule() {
-        guard let panel, let capsule = capsuleView else { return }
+    private func refreshStatusAppearance() {
+        let display = Self.compactStatusDisplay(for: currentState, label: lastRawLabel, detail: lastRawDetail)
+        stateLabel?.stringValue = display.text
+        stateLabel?.font = NSFont.systemFont(ofSize: display.isPlaceholder ? 13 : 12.5, weight: display.isPlaceholder ? .regular : .medium)
+        stateLabel?.textColor = display.isPlaceholder ? .tertiaryLabelColor : .labelColor
+
+        let dotColor = colorForState(currentState)
+        statusDot?.layer?.backgroundColor = dotColor.cgColor
+
+        let shouldPulse = (currentState == .thinking || currentState == .working || currentState == .listening)
+            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if shouldPulse {
+            if statusDot?.layer?.animation(forKey: "skydiveOrbPulse") == nil {
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 1.0
+                pulse.toValue = 0.42
+                pulse.duration = 0.85
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                statusDot?.layer?.add(pulse, forKey: "skydiveOrbPulse")
+            }
+        } else {
+            statusDot?.layer?.removeAnimation(forKey: "skydiveOrbPulse")
+            statusDot?.layer?.opacity = 1.0
+        }
+
+        let showStop = Self.shouldShowStopButton(for: currentState)
+        stopButton?.isHidden = !showStop
+    }
+
+    private func updateSendButtonVisibility() {
+        let text = composerField?.stringValue ?? ""
+        let showSend = Self.shouldShowSendButton(composerOpen: isComposerOpen, text: text)
+        let wasHidden = sendButton?.isHidden ?? true
+        sendButton?.isHidden = !showSend
+        if wasHidden != !showSend {
+            layoutCapsuleContents(animated: false)
+        }
+    }
+
+    private func layoutCapsuleContents(animated: Bool) {
+        guard let panel, let shadowWrapper = capsuleShadowView else { return }
+
+        let targetWidth = Self.capsuleWidth(isComposerOpen: isComposerOpen, state: currentState)
+        let height = Self.capsuleHeight
         let screenVisible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+
         var screenOrigin = NSPoint(
-            x: screenVisible.midX - capsule.frame.width / 2,
-            y: screenVisible.minY + 24
+            x: screenVisible.midX - targetWidth / 2.0,
+            y: screenVisible.minY + 24.0
         )
         if let anchor = currentAnchor, let primaryH = NSScreen.screens.first?.frame.height {
             let appAnchor = OverlayCoordinateHelper.cgPointToAppKitScreen(
                 CGPoint(x: anchor.x, y: anchor.y),
                 primaryScreenHeight: primaryH
             )
-            let clampedX = max(screenVisible.minX + 12, min(screenVisible.maxX - capsule.frame.width - 12, appAnchor.x - capsule.frame.width / 2))
-            let clampedY = max(screenVisible.minY + 12, min(screenVisible.maxY - capsule.frame.height - 12, appAnchor.y + 12))
+            let clampedX = max(screenVisible.minX + 16.0, min(screenVisible.maxX - targetWidth - 16.0, appAnchor.x - targetWidth / 2.0))
+            let clampedY = max(screenVisible.minY + 16.0, min(screenVisible.maxY - height - 16.0, appAnchor.y + 12.0))
             screenOrigin = NSPoint(x: clampedX, y: clampedY)
         }
-        capsule.setFrameOrigin(NSPoint(
+
+        let targetFrame = NSRect(
             x: screenOrigin.x - panel.frame.origin.x,
-            y: screenOrigin.y - panel.frame.origin.y
-        ))
-        repositionComposer()
+            y: screenOrigin.y - panel.frame.origin.y,
+            width: targetWidth,
+            height: height
+        )
+
+        let applyFrames = {
+            shadowWrapper.frame = targetFrame
+            self.capsuleView?.frame = shadowWrapper.bounds
+
+            // Right-to-left cluster layout inside the single 42pt capsule
+            var rightCursor = targetWidth - 9.0
+            let showStop = Self.shouldShowStopButton(for: self.currentState)
+            self.stopButton?.isHidden = !showStop
+            if showStop {
+                rightCursor -= 26.0
+                self.stopButton?.frame = NSRect(x: rightCursor, y: 8.0, width: 26.0, height: 26.0)
+                rightCursor -= 6.0
+            }
+
+            let modeTitle = Self.modeChipTitle(for: self.currentMode)
+            self.modeButton?.title = modeTitle
+            let chipWidth = max(44.0, min(68.0, CGFloat(modeTitle.count) * 6.8 + 18.0))
+            rightCursor -= chipWidth
+            self.modeButton?.frame = NSRect(x: rightCursor, y: 10.0, width: chipWidth, height: 22.0)
+            rightCursor -= 5.0
+
+            rightCursor -= 26.0
+            self.micButton?.frame = NSRect(x: rightCursor, y: 8.0, width: 26.0, height: 26.0)
+            rightCursor -= 5.0
+
+            let showSend = Self.shouldShowSendButton(
+                composerOpen: self.isComposerOpen,
+                text: self.composerField?.stringValue ?? ""
+            )
+            self.sendButton?.isHidden = !showSend
+            if showSend {
+                rightCursor -= 22.0
+                self.sendButton?.frame = NSRect(x: rightCursor, y: 10.0, width: 22.0, height: 22.0)
+                rightCursor -= 6.0
+            }
+
+            let centerX: CGFloat = 36.0
+            let centerWidth = max(60.0, rightCursor - centerX)
+            self.stateLabel?.frame = NSRect(x: centerX, y: 12.0, width: centerWidth, height: 18.0)
+            self.stateTriggerButton?.frame = NSRect(x: centerX - 4.0, y: 4.0, width: centerWidth + 6.0, height: height - 8.0)
+            self.composerField?.frame = NSRect(x: centerX, y: 11.0, width: centerWidth, height: 20.0)
+        }
+
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.16
+                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                applyFrames()
+            }
+        } else {
+            applyFrames()
+        }
+
         repositionConfirmPill()
         repositionBanner()
     }
 
-    private func repositionComposer() {
-        guard let capsule = capsuleView, let composer = composerView else { return }
-        composer.setFrameOrigin(NSPoint(
-            x: capsule.frame.origin.x,
-            y: capsule.frame.maxY + 8
-        ))
-    }
-
     private func repositionConfirmPill() {
-        guard let capsule = capsuleView, let confirm = confirmView else { return }
-        let baseY = isComposerOpen ? (composerView?.frame.maxY ?? capsule.frame.maxY) : capsule.frame.maxY
+        guard let capsule = capsuleShadowView, let confirm = confirmShadowView else { return }
+        let centeredX = capsule.frame.midX - confirm.frame.width / 2.0
         confirm.setFrameOrigin(NSPoint(
-            x: capsule.frame.origin.x,
-            y: baseY + 10
+            x: centeredX,
+            y: capsule.frame.maxY + 10.0
         ))
     }
 
@@ -1257,14 +1503,14 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             y: screenPoint.y - panel.frame.origin.y
         )
         var interactive = false
-        for view in [capsuleView, composerView, confirmView] {
+        for view in [capsuleShadowView, confirmShadowView] {
             if let view, !view.isHidden, view.frame.contains(localPt) {
                 interactive = true
                 break
             }
         }
-        if let confirmView, !confirmView.isHidden {
-            isConfirmHovered = confirmView.frame.contains(localPt)
+        if let confirmShadowView, !confirmShadowView.isHidden {
+            isConfirmHovered = confirmShadowView.frame.contains(localPt)
         }
         panel.ignoresMouseEvents = !interactive
     }
@@ -1282,7 +1528,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private func dismissConfirmPill(sendResponse: Bool, approved: Bool = false) {
         confirmTimer?.invalidate()
         confirmTimer = nil
-        confirmView?.isHidden = true
+        confirmShadowView?.isHidden = true
         let id = activeConfirmId
         activeConfirmId = nil
         panel?.allowsKeyWindow = (isComposerOpen && !isComposerVirtualMode)
@@ -1298,7 +1544,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     private func colorForState(_ state: BuddyState) -> NSColor {
         switch state {
-        case .idle: return .systemGray
+        case .idle: return NSColor.systemPurple.withAlphaComponent(0.75)
         case .listening: return .systemBlue
         case .thinking: return .systemPurple
         case .working: return .systemGreen
@@ -1336,6 +1582,10 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     @objc private func onConfirmNow() {
         dismissConfirmPill(sendResponse: true, approved: true)
+    }
+
+    public func controlTextDidChange(_ obj: Notification) {
+        updateSendButtonVisibility()
     }
 
     public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {

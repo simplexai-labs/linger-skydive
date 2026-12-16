@@ -32,6 +32,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var audioSeq: UInt32 = 0
     private var lastObservedFrameGen: UInt64 = 0
     private var lastAXFingerprint: String?
+    private var lastSentPermissions: PermissionsSnapshot?
     private var workspaceObserver: NSObjectProtocol?
     private var shouldExitOnStop = true
 
@@ -132,6 +133,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if connected {
                 self.emitLauncherState()
                 let perms = self.permissionsManager.currentStatus()
+                self.stateLock.withLock { self.lastSentPermissions = perms }
                 self.socketClient.sendText(type: "permissions.status", data: perms.toJSONObject())
             } else {
                 // Unconditional AI-only modifier release on disconnect.
@@ -347,7 +349,20 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if shouldCancelConfirm {
                 self.cancelPendingConfirmIfAny()
             }
+            self.pushPermissionsIfChanged()
             self.captureManager.forceNextKeyframe()
+        }
+    }
+
+    private func pushPermissionsIfChanged() {
+        let current = permissionsManager.currentStatus()
+        let changed = stateLock.withLock { () -> Bool in
+            guard lastSentPermissions != current else { return false }
+            lastSentPermissions = current
+            return true
+        }
+        if changed {
+            socketClient.sendText(type: "permissions.status", data: current.toJSONObject())
         }
     }
 
@@ -463,6 +478,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         case "permissions.get":
             let status = permissionsManager.currentStatus()
+            stateLock.withLock { lastSentPermissions = status }
             socketClient.sendText(type: "permissions.status", id: envelope.id, data: status.toJSONObject())
 
         case "permissions.prompt":
@@ -471,11 +487,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let perm = SkydivePermissionKind(rawValue: rawPerm) ?? .screenRecording
             let action = SkydivePermissionAction(rawValue: rawAction) ?? .prompt
             permissionsManager.handlePrompt(permission: perm, action: action) { [weak self] status in
-                self?.socketClient.sendText(type: "permissions.status", id: envelope.id, data: status.toJSONObject())
+                guard let self else { return }
+                self.stateLock.withLock { self.lastSentPermissions = status }
+                self.socketClient.sendText(type: "permissions.status", id: envelope.id, data: status.toJSONObject())
             }
 
         case "permissions.relaunch":
             let status = permissionsManager.currentStatus()
+            stateLock.withLock { lastSentPermissions = status }
             socketClient.sendText(type: "permissions.status", id: envelope.id, data: status.toJSONObject())
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
                 self?.permissionsManager.relaunchSelf()
@@ -807,6 +826,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 )
             } else {
                 overlayController.showBanner("Microphone permission required")
+                permissionsManager.handlePrompt(permission: .microphone, action: .prompt) { [weak self] status in
+                    guard let self else { return }
+                    self.stateLock.withLock { self.lastSentPermissions = status }
+                    self.socketClient.sendText(type: "permissions.status", data: status.toJSONObject())
+                }
             }
         }
     }
