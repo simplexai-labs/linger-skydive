@@ -273,11 +273,13 @@ export function buildFencedPlannerPrompt(input: PlannerTurnInput): {
     const ptPer100PxY = Math.round(
       (100 * rh) / Math.max(1, input.frameMeta.height),
     );
-    const tier = input.frameMeta.tile_budget_tier ?? "standard";
     const tileCount =
       input.frameMeta.tile_count ??
       Math.ceil(input.frameMeta.width / 32) *
         Math.ceil(input.frameMeta.height / 32);
+    const tier =
+      input.frameMeta.tile_budget_tier ??
+      (tileCount > 768 ? "inspect" : "standard");
     const scaleHint =
       effectiveSpace === "pixels"
         ? `Coordinate scale: 100 picture pixels span ${ptPer100PxX}x${ptPer100PxY} desktop points.`
@@ -285,7 +287,9 @@ export function buildFencedPlannerPrompt(input: PlannerTurnInput): {
     const tierHint =
       tier === "inspect"
         ? `Resolution tier: inspect high-res (${tileCount} 32x32 tiles, <=2048).`
-        : `Current frame is standard cruising resolution (${tileCount} 32x32 tiles, <=768). If text or small icons are unreadable, emit inspect X Y W H to receive a high-resolution frame (<=2048 tiles) next turn.`;
+        : input.maxTurns === 1
+          ? `Resolution tier: standard (${tileCount} 32x32 tiles).`
+          : `Current frame is standard cruising resolution (${tileCount} 32x32 tiles, <=768). If text or small icons are unreadable, emit inspect X Y W H to receive a high-resolution frame (<=2048 tiles) next turn.`;
 
     const screenLines = [
       `Screenshot: ${input.frameMeta.width}x${input.frameMeta.height} px (display ${input.frameMeta.display_id}, ${Math.round(rw)}x${Math.round(rh)} pt, scale ${input.frameMeta.scale}x)`,
