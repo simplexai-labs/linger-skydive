@@ -923,7 +923,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func applyLiveMode(_ mode: SkydiveMode) {
         let previous = stateLock.withLock { () -> SkydiveMode? in
-            guard currentMode != mode else { return nil }
+            let changed = currentMode != mode || sessionMode != mode
+            sessionMode = mode
+            guard changed else { return nil }
             let previous = currentMode
             commandExecutor.recordInterruption()
             currentMode = mode

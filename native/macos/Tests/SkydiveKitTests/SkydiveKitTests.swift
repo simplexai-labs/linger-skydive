@@ -2170,6 +2170,27 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertEqual(coord.currentModesForTesting().session, .drive)
         XCTAssertEqual(coord.currentModesForTesting().current, .drive)
 
+        // Live settings.response mode change updates both sessionMode and currentMode
+        // so terminal turn states never revert back to the startup sessionMode.
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "settings.response",
+            id: "sr-guide",
+            seq: 5,
+            ts: 5.0,
+            data: ["mode": .string("guide")]
+        ))
+        XCTAssertEqual(coord.currentModesForTesting().session, .guide)
+        XCTAssertEqual(coord.currentModesForTesting().current, .guide)
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.label.updated",
+            id: "lbl-idle",
+            seq: 6,
+            ts: 6.0,
+            data: ["state": .string("idle"), "label": .string("Done")]
+        ))
+        XCTAssertEqual(coord.currentModesForTesting().session, .guide)
+        XCTAssertEqual(coord.currentModesForTesting().current, .guide)
+
         // Voice barge-in audio.clear also invalidates active executor generation and bumps speech clearGeneration
         let cancelBeforeClear = coord.currentCancelGenerationForTesting()
         let speechGenBefore = coord.currentSpeechClearGenerationForTesting()
