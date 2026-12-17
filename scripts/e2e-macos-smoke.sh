@@ -385,6 +385,11 @@ try:
             "target": {"x": 500, "y": 500, "space": "norm1000"},
         }],
     }))
+    # Switch session to guide mode before testing guide acting denial & annotation
+    send_ws_text(conn, make_env("settings.response", {
+        "request_id": "smoke-mode-guide",
+        "mode": "guide",
+    }))
     # Guide acting command must be denied fail-closed
     send_ws_text(conn, make_env("computer.commands", {
         "cmd_id": "smoke-guide-1",
@@ -410,6 +415,11 @@ try:
             "args": [cx, cy, 32],
             "target": {"x": cx, "y": cy},
         }],
+    }))
+    # Switch session to background mode before testing background AX-only refusal
+    send_ws_text(conn, make_env("settings.response", {
+        "request_id": "smoke-mode-bg",
+        "mode": "background",
     }))
     # Background global CGEvent without AX ref must be denied fail-closed
     send_ws_text(conn, make_env("computer.commands", {
