@@ -9,6 +9,7 @@ import {
 import {
   FakeModelAdapter,
   createModelAdapter,
+  supportsCodexCommandStream,
   type ModelAdapter,
   type ModelAdapterConfig,
 } from "../models/adapters.js";
@@ -140,7 +141,14 @@ export class SkydiveEngine extends EventEmitter {
     this.#safetyGate = this.#buildSafetyGateForModel(initialModel);
 
     const sink: PlannerDispatchSink = {
-      sendLabelUpdated: (state, label, detail, axTableId, frameSeq) => {
+      sendLabelUpdated: (
+        state,
+        label,
+        detail,
+        axTableId,
+        frameSeq,
+        prepareLabels,
+      ) => {
         this.#buddyState = state;
         this.#updateLauncherFromBuddy(state);
         this.#server.sendJson("computer.label.updated", {
@@ -149,6 +157,7 @@ export class SkydiveEngine extends EventEmitter {
           detail,
           ax_table_id: axTableId,
           frame_seq: frameSeq,
+          prepare_labels: prepareLabels,
         });
         this.#emitStatus();
       },
@@ -275,10 +284,10 @@ export class SkydiveEngine extends EventEmitter {
   async start(): Promise<string> {
     const socketPath = await this.#server.start();
     // Overlap the empty transport handshake with companion startup. Only an
-    // explicitly configured Astra session with stock instructions may start early.
+    // explicitly configured streaming session with stock instructions may start early.
     if (
       this.#settings.provider === "codex-cli" &&
-      this.#settings.modelName === "gpt-6.3-astra" &&
+      supportsCodexCommandStream(this.#settings.modelName) &&
       !this.#settings.systemPrompt
     )
       this.#prepareModel();

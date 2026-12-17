@@ -332,6 +332,8 @@ struct ClickObservation {
     private var recent: [Sample] = []
     private var planned: Sample?
     private var requested: UInt64?
+    private var surface: CGRect?
+    private(set) var replaced: UInt64?
     let columns: Int
     let rows: Int
 
@@ -344,21 +346,68 @@ struct ClickObservation {
         // Allow a few frames for the round trip through the control socket.
         if recent.count == 4 { recent.removeFirst() }
         recent.append(Sample(seq: seq, rect: rect, grid: grid, labelArea: labelArea))
+        if replaced == nil, labelArea == nil {
+            replaced = replacedSurface(rect: rect, grid: grid)
+        }
     }
 
-    mutating func retain(_ seq: UInt64?) {
+    mutating func retain(_ seq: UInt64?, surface: CGRect? = nil) {
         requested = seq
+        self.surface = surface
         planned = recent.last { $0.seq == seq }
+        replaced = nil
+        if let latest = recent.last, latest.seq != seq {
+            replaced = replacedSurface(rect: latest.rect, grid: latest.grid)
+        }
     }
 
     mutating func clear() {
         recent.removeAll()
+        replaced = nil
+        surface = nil
         planned = nil
     }
 
     func labelArea(for seq: UInt64) -> CGRect? {
         guard requested == seq, planned?.seq == seq else { return nil }
         return planned?.labelArea
+    }
+
+    /// A sparse change with separated lightening and darkening can replace
+    /// a canvas target. The host gets only the invalidated frame number.
+    func replacedSurface(rect: CGRect, grid: [UInt8]) -> UInt64? {
+        guard let planned, let surface, planned.rect == rect, rect.contains(surface),
+              !surface.isEmpty, grid.count == columns * rows, planned.grid.count == grid.count else { return nil }
+        let sx = CGFloat(columns) / rect.width, sy = CGFloat(rows) / rect.height
+        let x0 = max(0, Int(ceil((surface.minX - rect.minX) * sx)))
+        let y0 = max(0, Int(ceil((surface.minY - rect.minY) * sy)))
+        let x1 = min(columns, Int((surface.maxX - rect.minX) * sx))
+        let y1 = min(rows, Int((surface.maxY - rect.minY) * sy))
+        guard x1 > x0, y1 > y0 else { return nil }
+
+        var lighter = 0, darker = 0, xLight = 0, yLight = 0, xDark = 0, yDark = 0
+        let limit = (x1 - x0) * (y1 - y0) / 8
+        for y in y0..<y1 {
+            for x in x0..<x1 {
+                let index = y * columns + x
+                let d = Int(grid[index]) - Int(planned.grid[index])
+                if d >= 48 {
+                    lighter += 1
+                    xLight += x
+                    yLight += y
+                } else if d <= -48 {
+                    darker += 1
+                    xDark += x
+                    yDark += y
+                }
+            }
+            if lighter + darker > limit { return nil }
+        }
+        // Ignore small carets, a single highlight, and local text changes.
+        guard min(lighter, darker) >= 24 else { return nil }
+        let dx = Double(xLight) / Double(lighter) - Double(xDark) / Double(darker)
+        let dy = Double(yLight) / Double(lighter) - Double(yDark) / Double(darker)
+        return hypot(dx, dy) > Double(max(x1 - x0, y1 - y0)) / 8 ? planned.seq : nil
     }
 
     func matches(_ point: CGPoint, seq: UInt64) -> Bool {
@@ -373,6 +422,7 @@ struct ClickObservation {
             return live.seq == seq && area.contains(point)
         }
         if live.seq == seq { return true }
+        if replaced == seq, surface?.contains(point) == true { return false }
         let cx = Int((point.x - live.rect.minX) * CGFloat(columns) / live.rect.width)
         let cy = Int((point.y - live.rect.minY) * CGFloat(rows) / live.rect.height)
         var changed = 0
@@ -553,6 +603,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var displayCheckCounter: Int = 0
     private var latestCGImage: CGImage?
     private var labelAnchor: LabelAnchor?
+    private var preparationID: UUID?
+    private var preparedLabels: (LabelFingerprint, VisualLabels)?
     private var latestSnapshot: DisplayFrameSnapshot?
     private var latestTarget: AXObservationQueue.Target?
     private var captureMode: SkydiveMode = .dryRun
@@ -614,8 +666,30 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
-    func retainPlanningFrame(_ seq: UInt64?) {
-        stateLock.withLock { clicks.retain(seq) }
+    func retainPlanningFrame(_ seq: UInt64?, prepareLabelsIn area: CGRect? = nil) {
+        var refreshOwner: pid_t?
+        let ticket = stateLock.withLock { () -> UUID? in
+            clicks.retain(seq, surface: area)
+            preparationID = nil
+            preparedLabels = nil
+            guard let area, let seq, isRunning, captureMode == .drive, let owner = latestTarget?.pid,
+                  latestSnapshot?.displayRect.contains(area) == true else { return nil }
+            guard seq == UInt64(frameSeq) else {
+                // The changed frame may have arrived before the planning message.
+                if clicks.replaced == seq { refreshOwner = owner }
+                return nil
+            }
+            let id = UUID()
+            preparationID = id
+            return id
+        }
+        if let refreshOwner {
+            requestPostActionFrame(after: SkydiveProtocolConstants.monotonicNowMs(), owner: refreshOwner)
+        } else if let ticket, let area {
+            captureQueue.async { [weak self] in
+                self?.captureStill(.inspect(id: ticket.uuidString, tier: .standard, labelsIn: area), preparing: ticket)
+            }
+        }
     }
 
     func matchesClick(_ point: CGPoint, seq: UInt64) -> Bool {
@@ -626,6 +700,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         clicks.clear()
         latestCGImage = nil
         labelAnchor = nil
+        preparationID = nil
+        preparedLabels = nil
         latestSnapshot = nil
         latestTarget = nil
     }
@@ -1127,7 +1203,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
-    private func captureStill(_ request: StillFrameRequest) {
+    private func captureStill(_ request: StillFrameRequest, preparing ticket: UUID? = nil) {
         let context = stateLock.withLock { () -> (SCStream, SCContentFilter, SCDisplay, CGRect?, Int32, Bool)? in
             guard isRunning, let stream, let source = snapshotSource else { return nil }
             if case .postAction(let timeMs, _, _) = request, postActionFrames.pendingAfterMs != timeMs { return nil }
@@ -1141,6 +1217,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let front = readFrontmostAndCursor()
         guard captureAllowed(frontBundle: front.bundleID) else { return }
         if case .postAction(_, _, let owner?) = request, front.pid != owner { return }
+        if let ticket, !stateLock.withLock({ preparationID == ticket && latestTarget?.pid == front.pid }) { return }
         let config = makeConfiguration(
             for: display, cropRect: crop, fps: fps, tier: request.tier, showsCursorOverride: cursor
         )
@@ -1148,13 +1225,47 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let requestedAt = SkydiveProtocolConstants.monotonicNowMs()
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak self, weak stream] buffer, error in
             guard let buffer else {
-                if let error { self?.onError?(error.localizedDescription) }
+                if ticket == nil, let error { self?.onError?(error.localizedDescription) }
+                return
+            }
+            if let ticket {
+                // A speculative read never publishes a frame or advances the
+                // display fence. Keep it off the live capture queue.
+                guard let self, let stream, let area = request.labelArea, let pid = front.pid,
+                      let pixels = CMSampleBufferGetImageBuffer(buffer), CGPreflightScreenCaptureAccess(),
+                      let rect = self.stateLock.withLock({ () -> CGRect? in
+                          guard self.preparationID == ticket, self.stream === stream,
+                                self.latestTarget?.pid == pid else { return nil }
+                          return self.latestSnapshot?.displayRect
+                      }), let image = self.frameImage(pixels) else { return }
+                self.prepareLabels(ticket, image: image, displayID: display.displayID, pid: pid, display: rect, area: area)
                 return
             }
             self?.captureQueue.async { [weak self, weak stream] in
                 guard let self, let stream else { return }
                 self.consumeFrame(stream, buffer, request: request, requestedAt: requestedAt, expectedFrontPID: front.pid)
             }
+        }
+    }
+
+    private func prepareLabels(_ ticket: UUID, image: CGImage, displayID: CGDirectDisplayID,
+                               pid: pid_t, display: CGRect, area: CGRect) {
+        func stillAllowed() -> Bool {
+            let front = readFrontmostAndCursor()
+            guard front.pid == pid, CGPreflightScreenCaptureAccess(),
+                  case .allowed = privacyPolicy.evaluate(frontmostBundleID: front.bundleID) else { return false }
+            return stateLock.withLock {
+                isRunning && captureMode == .drive && preparationID == ticket &&
+                    latestTarget?.pid == pid && lastSuppressedReason == nil
+            }
+        }
+        guard let key = LabelFingerprint(image, displayID: displayID, pid: pid, display: display, area: area),
+              stillAllowed() else { return }
+        let result = VisualLabels.read(image, display: display, area: area)
+        guard !result.entries.isEmpty, stillAllowed() else { return }
+        stateLock.withLock {
+            guard preparationID == ticket else { return }
+            preparedLabels = (key, result)
         }
     }
 
@@ -1352,13 +1463,25 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         var labels: VisualLabels?
         if let area {
             guard stateLock.withLock({ captureMode == .drive }) else { return }
-            labels = VisualLabels.read(encoded.image, display: displayRect, area: area)
+            let prepared = stateLock.withLock {
+                defer {
+                    preparationID = nil
+                    preparedLabels = nil
+                }
+                return preparedLabels
+            }
+            if let (key, result) = prepared, let pid = frontInfo.pid,
+               key == LabelFingerprint(encoded.image, displayID: currentDisplayID, pid: pid, display: displayRect, area: area) {
+                labels = result
+            } else {
+                labels = VisualLabels.read(encoded.image, display: displayRect, area: area)
+            }
             // A text pass can outlast a focus or permission change.
             let front = readFrontmostAndCursor()
             guard front.pid == frontInfo.pid, captureAllowed(frontBundle: front.bundleID),
                   CGPreflightScreenCaptureAccess() else { return }
         }
-        let publication = stateLock.withLock { () -> (DisplayFrameSnapshot, UInt32)? in
+        let publication = stateLock.withLock { () -> (DisplayFrameSnapshot, UInt32, UInt64?)? in
             guard isRunning, self.stream === stream, snapshotSource != nil, lastSuppressedReason == nil,
                   postActionFrames.publish(at: captureMonoMs, request: request) else { return nil }
             let (fenceSnap, _) = frameFence.recordFrame(
@@ -1386,9 +1509,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             frameSeq &+= 1
             if frameSeq == 0 { frameSeq = 1 }
             clicks.publish(seq: UInt64(frameSeq), rect: displayRect, grid: lumaGrid, labelArea: area)
-            return (fenceSnap, frameSeq)
+            return (fenceSnap, frameSeq, clicks.replaced)
         }
-        guard let (fenceSnap, seq) = publication else { return }
+        guard let (fenceSnap, seq, replaced) = publication else { return }
 
         let displayJSON: [JSONValue] = displays.map { d in
             .object([
@@ -1424,6 +1547,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             "tile_budget_tier": .string(tier.rawValue),
             "tile_count": .int(Int64(tiles)),
         ]
+        if let replaced { meta["replaced_surface_seq"] = .int(Int64(replaced)) }
         meta["can_read_labels"] = .bool(true)
         meta["can_verify_choice"] = .bool(true)
         if let labels { meta["visual_labels"] = .array(labels.entries) }
@@ -1493,15 +1617,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         return mutableData as Data
     }
 
+    private func frameImage(_ pixelBuffer: CVPixelBuffer) -> CGImage? {
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        return ciContext.createCGImage(image, from: image.extent, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB())
+    }
+
     private func encodeJPEGAndImage(pixelBuffer: CVPixelBuffer, quality: Double) -> (data: Data, image: CGImage)? {
-        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        guard let cgImage = ciContext.createCGImage(ciImage, from: ciImage.extent, format: .RGBA8, colorSpace: colorSpace) else {
-            return nil
-        }
-        guard let data = encodeJPEG(cgImage: cgImage, quality: quality) else {
-            return nil
-        }
+        guard let cgImage = frameImage(pixelBuffer),
+              let data = encodeJPEG(cgImage: cgImage, quality: quality) else { return nil }
         return (data, cgImage)
     }
 }

@@ -104,9 +104,15 @@ export interface CodexRpcTransport {
   close(): void;
 }
 
+/** A rejected image-only update never produced an executable command. */
+export class CodexUpdateUnavailable extends Error {}
+
 export interface CodexAppServerTurnParams {
   /** Owned by one planner task. No dynamic tools are registered on this thread. */
   readonly textThreadId?: string;
+  /** Continue the exact unanswered call with one newer screen. */
+  readonly updateTurnId?: string;
+  readonly retainUnanswered?: (turnId: string) => boolean;
   readonly instructions: string;
   readonly inputItems: readonly Record<string, unknown>[];
   readonly model?: string;
@@ -479,6 +485,8 @@ class StdioProcessTransport implements CodexRpcTransport {
 }
 
 class AsyncMessageQueue {
+  receivedRequest = false;
+  constructor(readonly textOnly: boolean) {}
   readonly #items: Array<JsonRpcMessage | null> = [];
   readonly #waiters: Array<(val: JsonRpcMessage | null) => void> = [];
   #closed = false;
@@ -729,6 +737,12 @@ export class CodexAppServerClient {
           : undefined;
       const queue = threadId ? this.#threads.get(threadId) : undefined;
       if (queue) {
+        if (queue.textOnly && msg.id !== undefined) {
+          // A cancellation can preempt the awaiting reader in this tick.
+          // Deny the request now and prevent reuse of the interrupted turn.
+          queue.receivedRequest = true;
+          this.#denyServerRequest(msg);
+        }
         queue.push(msg);
       } else if (msg.id !== undefined) {
         this.#denyServerRequest(msg);
@@ -829,8 +843,9 @@ export class CodexAppServerClient {
     return threadId;
   }
 
-  releaseThread(threadId: string): void {
+  releaseThread(threadId: string, unanswered?: string): void {
     if (!this.#closed) {
+      if (unanswered) this.#interrupt(threadId, unanswered);
       void this.request("thread/unsubscribe", { threadId }, 5_000).catch(() => {
         // Older app servers release ephemeral threads on process exit.
       });
@@ -852,12 +867,21 @@ export class CodexAppServerClient {
   ): AsyncIterable<string> {
     if (signal?.aborted) return;
     const textOnly = params.textThreadId !== undefined;
+    const image = params.updateTurnId ? params.inputItems[0] : undefined;
+    if (
+      params.updateTurnId &&
+      (!textOnly || image?.type !== "image" || typeof image.url !== "string")
+    ) {
+      throw new Error("An update requires a text thread and an image");
+    }
+    let waitingForImage = !!image;
+    const discarded = new Set<string>();
     const threadId =
       params.textThreadId ?? (await this.startThread(params, false));
     if (this.#threads.has(threadId)) throw new Error("Codex thread is busy");
-    const queue = new AsyncMessageQueue();
+    const queue = new AsyncMessageQueue(textOnly);
     this.#threads.set(threadId, queue);
-    let turnId = "";
+    let turnId = params.updateTurnId ?? "";
     let finished = false;
     let sentLines = 0;
     const textChunks: string[] = [];
@@ -896,17 +920,36 @@ export class CodexAppServerClient {
       if (params.effort) {
         turnParams.effort = params.effort;
       }
-      const start = this.request("turn/start", turnParams, 30_000).then(
-        (raw) => {
-          const turn = (raw as { turn?: { id?: unknown } } | undefined)?.turn;
-          if (typeof turn?.id !== "string" || !turn.id) {
-            throw new Error("Codex turn/start returned no turn id");
-          }
-          return turn.id;
-        },
-      );
+      const start = params.updateTurnId
+        ? this.request(
+            "turn/steer",
+            { threadId, expectedTurnId: params.updateTurnId, input: [image] },
+            5000,
+          ).then(
+            (raw) => {
+              if (
+                (raw as { turnId?: unknown } | undefined)?.turnId !==
+                params.updateTurnId
+              )
+                throw new Error("Codex did not retain the original turn");
+              return params.updateTurnId!;
+            },
+            () => {
+              throw new CodexUpdateUnavailable(
+                "Codex could not update the active turn",
+              );
+            },
+          )
+        : this.request("turn/start", turnParams, 30_000).then((raw) => {
+            const turn = (raw as { turn?: { id?: unknown } } | undefined)?.turn;
+            if (typeof turn?.id !== "string" || !turn.id) {
+              throw new Error("Codex turn/start returned no turn id");
+            }
+            return turn.id;
+          });
       const started = await waitForCodex(start, signal);
       if (started === undefined) {
+        if (turnId) return;
         void start.then(
           (id) => this.#interrupt(threadId, id),
           () => {},
@@ -942,7 +985,7 @@ export class CodexAppServerClient {
             (textOnly && method.startsWith("item/"))) &&
           p.turnId !== turnId
         ) {
-          if (msg.id !== undefined) this.#denyServerRequest(msg);
+          if (msg.id !== undefined && !textOnly) this.#denyServerRequest(msg);
           continue;
         }
 
@@ -975,13 +1018,39 @@ export class CodexAppServerClient {
             }
             continue;
           }
-          this.#denyServerRequest(msg);
+          if (!textOnly) this.#denyServerRequest(msg);
           throw new Error(
             `Codex requested disallowed action ${JSON.stringify(method || "tool")}; aborted fail-closed`,
           );
         }
 
         const item = p.item as Record<string, unknown> | undefined;
+        // The RPC can acknowledge while a final answer for the old screen
+        // is already in flight. Wait for the exact image in the user item,
+        // then require a new final item. Never forward the previous answer.
+        if (
+          waitingForImage &&
+          method === "item/completed" &&
+          item?.type === "userMessage"
+        ) {
+          if (
+            Array.isArray(item.content) &&
+            item.content.length === 1 &&
+            item.content[0]?.type === "image" &&
+            item.content[0].url === image?.url
+          )
+            waitingForImage = false;
+          continue;
+        }
+        if (waitingForImage) {
+          if (item?.type === "agentMessage" && typeof item.id === "string")
+            discarded.add(item.id);
+          if (
+            method === "item/agentMessage/delta" &&
+            typeof p.itemId === "string"
+          )
+            discarded.add(p.itemId);
+        }
         // Old servers have only unphased deltas. Once a phase is present,
         // only a completed final answer may substitute for a missing tool call.
         if (
@@ -1018,9 +1087,11 @@ export class CodexAppServerClient {
             kind === "agentMessage" &&
             item?.phase === "final_answer"
           ) {
+            if (waitingForImage) continue;
             if (
               typeof item.id !== "string" ||
               !item.id ||
+              discarded.has(item.id) ||
               answerId !== undefined
             ) {
               throw new Error("Invalid Skydive answer identity");
@@ -1038,6 +1109,11 @@ export class CodexAppServerClient {
           }
         } else if (textOnly && method === "item/completed") {
           if (item?.type === "agentMessage" && item.phase === "final_answer") {
+            if (
+              waitingForImage ||
+              (typeof item.id === "string" && discarded.has(item.id))
+            )
+              continue;
             if (
               !answerId ||
               answerId !== item.id ||
@@ -1095,6 +1171,15 @@ export class CodexAppServerClient {
             throw new Error(`Codex turn failed: ${errMsg.slice(0, 200)}`);
           }
           if (
+            params.updateTurnId &&
+            turnState.status === "completed" &&
+            !waitingForImage &&
+            !answerId
+          )
+            throw new CodexUpdateUnavailable(
+              "Turn ended before the revised answer",
+            );
+          if (
             turnState.status !== "completed" ||
             (textOnly && !answerComplete)
           ) {
@@ -1114,7 +1199,19 @@ export class CodexAppServerClient {
       params.onUsage?.({ inputTokens, outputTokens });
     } finally {
       this.#threads.delete(threadId);
-      if (turnId && !finished) this.#interrupt(threadId, turnId);
+      if (
+        turnId &&
+        !finished &&
+        !(
+          textOnly &&
+          !params.updateTurnId &&
+          !queue.receivedRequest &&
+          signal?.aborted &&
+          !answerId &&
+          params.retainUnanswered?.(turnId)
+        )
+      )
+        this.#interrupt(threadId, turnId);
       if (!textOnly) this.releaseThread(threadId);
       if (this.#retiring && !this.#threads.size) this.close();
     }

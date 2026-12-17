@@ -52,13 +52,16 @@ pnpm open-skydive serve \
   --print-token
 ```
 
-### Running the Astra adapter
+### Running the streamed Codex adapter
 
 With a signed-in Codex CLI that lists the model, start the server with
 `pnpm open-skydive serve --provider codex-cli --model gpt-6.3-astra --mode drive`.
+Select `gpt-6.2-sol` explicitly to use the same path with Sol.
+The app server must return the requested model. The adapter keeps the
+configured service tier and never requests priority.
 Connect the macOS companion as in the embedding example. Authentication or
 opening the launcher prepares an empty, ephemeral thread. If the engine
-starts with Astra explicitly enabled and no custom instructions, it can
+starts with one of these models explicitly enabled and no custom instructions, it can
 begin this handshake at server startup. The command-only thread skips skill
 instructions and uses the selected reasoning effort during preparation.
 A task sends its observations only after submission. The adapter uses low
@@ -75,10 +78,10 @@ drive or background task, including final verification. An explicit
 `maxTurns` wins. The default 60-second deadline and interruption,
 repetition and safety checks still apply.
 
-Astra receives a measured scroll distance per row for uniform columns in
+The model receives a measured scroll distance per row for uniform columns in
 drive mode. It selects the distance and checks the new screen before acting.
 For an explicit, bounded request to match successive choices to a changing
-heading, Astra may delegate one sequence in drive mode with receipts.
+heading, the model may delegate one sequence in drive mode with receipts.
 A named menu path can also use this mechanism. The companion must advertise
 `can_verify_choice` on the frame. Older companions keep ordinary single-turn
 planning.
@@ -92,6 +95,10 @@ and reserves a final model check. At most 12 presses can be requested.
 - `follow X Y "heading" "tile" N` binds the exact text and screenshot
   position on a web drawing surface with no exposed controls. The companion
   uses Apple Vision to read that area locally without cursor pixels.
+  During the first decision it can prepare text locally. An explicit
+  read still captures the surface again and reuses the result only for
+  an identical owner, display, geometry, pixel format and full crop hash.
+  A new planning frame or privacy suppression clears the prepared result.
   Recognized text stays out of the model prompt and telemetry.
 - `path #B "next label" "last label"` follows up to five user-named
   destinations in order. Every label, including the first button, must be
@@ -119,6 +126,25 @@ If a visible button disappears or is replaced before
 the first output, the streaming adapter can abandon that observation and
 replan from fresh pixels once per task. The retry counts toward the turn
 limit. Text-only changes outside the controls do not trigger it.
+
+On a single web drawing surface with no exposed controls, the first
+planning notice can include `prepare_labels`. It also scopes a comparison
+of the live brightness grid with the pinned observation. Sparse, separated
+brightening and darkening can mark `replaced_surface_seq`. This signal
+only invalidates the old observation. It supplies no click coordinates.
+It can miss subtle changes and may react to unrelated animation.
+
+Before any output, one such change may continue the same Codex turn via
+`turn/steer`. This requires the same canvas, a fresh accessibility scan
+and enough steps for recovery and verification. The update contains one
+image. The host waits for that exact image in a completed user item and
+a distinct final answer. Acknowledgement alone never enables input.
+Only one plain coordinate click inside the canvas is eligible. The host
+checks the owner again before dispatch. A rejected update or unsuitable
+command returns to planning with the latest frame. Missing evidence,
+inconsistent identities and failed turns stop the task. A later change
+still goes through the ordinary click checks. Older companions omit this
+signal and keep the ordinary observation path.
 
 Before foreground pointer input the companion checks whether the capsule
 covers the target. It moves the capsule aside temporarily, preserving its

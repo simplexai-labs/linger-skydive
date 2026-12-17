@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import Vision
 
@@ -7,14 +8,22 @@ struct VisualLabels {
     var entries: [JSONValue] = []
     var pixels = CGRect.null
 
-    static func read(_ image: CGImage, display: CGRect, area: CGRect) -> Self {
+    static func crop(_ image: CGImage, display: CGRect, area: CGRect) -> CGRect? {
         guard display.width > 0, display.height > 0, area.width > 0, area.height > 0,
-              display.contains(area) else { return Self() }
+              display.contains(area) else { return nil }
         let sx = CGFloat(image.width) / display.width
         let sy = CGFloat(image.height) / display.height
-        let crop = CGRect(x: (area.minX - display.minX) * sx, y: (area.minY - display.minY) * sy,
+        let rect = CGRect(x: (area.minX - display.minX) * sx, y: (area.minY - display.minY) * sy,
                           width: area.width * sx, height: area.height * sy).integral
-        guard let pixels = image.cropping(to: crop) else { return Self() }
+        guard CGRect(x: 0, y: 0, width: image.width, height: image.height).contains(rect) else { return nil }
+        return rect
+    }
+
+    static func read(_ image: CGImage, display: CGRect, area: CGRect) -> Self {
+        guard let crop = crop(image, display: display, area: area),
+              let pixels = image.cropping(to: crop) else { return Self() }
+        let sx = CGFloat(image.width) / display.width
+        let sy = CGFloat(image.height) / display.height
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.automaticallyDetectsLanguage = true
@@ -49,6 +58,40 @@ struct VisualLabels {
         }
         labels.pixels = labels.pixels.insetBy(dx: -margin, dy: -margin).integral.intersection(crop)
         return labels
+    }
+}
+
+/// Identity of the complete, cursor-free drawing surface. Keep no screenshot
+/// from preparation. A later explicit read must capture and match every row.
+struct LabelFingerprint: Equatable {
+    private let displayID: CGDirectDisplayID
+    private let pid: pid_t
+    private let display: CGRect
+    private let area: CGRect
+    private let width: Int
+    private let height: Int
+    private let format: CGBitmapInfo
+    private let digest: SHA256.Digest
+
+    init?(_ image: CGImage, displayID: CGDirectDisplayID, pid: pid_t, display: CGRect, area: CGRect) {
+        guard image.bitsPerPixel == 32, image.bitsPerComponent == 8,
+              let rect = VisualLabels.crop(image, display: display, area: area),
+              image.bytesPerRow >= image.width * 4,
+              let data = image.dataProvider?.data, CFDataGetLength(data) >= image.bytesPerRow * image.height,
+              let bytes = CFDataGetBytePtr(data) else { return nil }
+        self.displayID = displayID
+        self.pid = pid
+        self.display = display
+        self.area = area
+        width = image.width
+        height = image.height
+        format = image.bitmapInfo
+        var hash = SHA256()
+        for row in Int(rect.minY)..<Int(rect.maxY) {
+            let start = row * image.bytesPerRow + Int(rect.minX) * 4
+            hash.update(bufferPointer: UnsafeRawBufferPointer(start: bytes.advanced(by: start), count: Int(rect.width) * 4))
+        }
+        digest = hash.finalize()
     }
 }
 

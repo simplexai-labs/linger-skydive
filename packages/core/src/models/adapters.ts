@@ -11,6 +11,7 @@ import type {
 import { isInActiveImage } from "../display/composition.js";
 import type { FastDeciderRequest } from "../safety/fast-decider.js";
 import {
+  CodexUpdateUnavailable,
   getSharedCodexAppServer,
   waitForCodex,
   SKYDIVE_CODEX_TOOL_PREAMBLE,
@@ -58,6 +59,8 @@ export interface PlannerTurnInput {
   readonly taskSignal?: AbortSignal;
   /** Stop this observation's generation without cancelling its accepted actions. */
   readonly generationSignal?: AbortSignal;
+  /** A replacement may be resumed only after the planner confirms its owner. */
+  readonly canvasReplacement?: CanvasReplacement;
   readonly userText: string;
   readonly mode: SkydiveMode;
   readonly coordinateSpace: SkydiveCoordinateSpace;
@@ -1280,7 +1283,17 @@ export interface CodexCliModelAdapterOptions {
   readonly appServerClient?: CodexAppServerClient;
 }
 
+/** The planner transfers only a specific, already observed replacement. */
+export class CanvasReplacement {
+  constructor(
+    readonly frame: MediaFrameMetaData,
+    readonly area: AxElementEntry["bounds"],
+    readonly owner: string,
+  ) {}
+}
+
 interface AstraThread {
+  pending?: { turnId: string; replacement: CanvasReplacement };
   readonly instructions: string;
   readonly client: CodexAppServerClient;
   readonly id: Promise<string>;
@@ -1383,6 +1396,10 @@ function astraInstructions(context: PlanningContext): string {
   ].join("\n");
 }
 
+export function supportsCodexCommandStream(model: string): boolean {
+  return model === "gpt-6.3-astra" || model === "gpt-6.2-sol";
+}
+
 export class CodexCliModelAdapter implements ModelAdapter {
   readonly id: string;
   readonly provider = "codex-cli" as const;
@@ -1411,7 +1428,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
     this.#timeoutMs = options.timeoutMs;
     this.#runner = options.runner;
     this.#appServerClient = options.appServerClient;
-    this.#streamText = !this.#runner && this.model === "gpt-6.3-astra";
+    this.#streamText = !this.#runner && supportsCodexCommandStream(this.model);
     // A changing target can require one model turn per action plus verification.
     // Keep the same wall-clock deadline and all existing early-stop guards.
     this.canRefreshObservation = this.#streamText && this.supportsVision;
@@ -1444,7 +1461,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
     this.#thread = undefined;
     if (thread) {
       void thread.id.then(
-        (id) => thread.client.releaseThread(id),
+        (id) => thread.client.releaseThread(id, thread.pending?.turnId),
         () => {},
       );
     }
@@ -1527,6 +1544,15 @@ export class CodexCliModelAdapter implements ModelAdapter {
       if (!client || generation?.aborted) return;
       // Only the task signal identifies a reusable thread. Each observation
       // can stop its own generation without cancelling the rest of the task.
+      if (
+        this.#thread?.pending &&
+        (this.#thread.pending.replacement !== input.canvasReplacement ||
+          this.#thread.pending.replacement.frame !== input.frameMeta ||
+          !input.frameJpeg ||
+          input.inspectJpeg ||
+          input.turnNumber !== 2)
+      )
+        this.release();
       const textThread = task
         ? this.#textThread(client, astraInstructions(input), task)
         : undefined;
@@ -1561,9 +1587,28 @@ export class CodexCliModelAdapter implements ModelAdapter {
           ? await waitForCodex(textThread.id, generation)
           : undefined;
         if (generation?.aborted) return;
+        const pending = textThread?.pending;
+        if (textThread) textThread.pending = undefined;
+        let revised = "";
         for await (const chunk of client.runTurn(
           {
             textThreadId,
+            updateTurnId: pending?.turnId,
+            retainUnanswered: (turnId) => {
+              const reason = input.generationSignal?.reason;
+              if (
+                !(reason instanceof CanvasReplacement) ||
+                !input.visualFollow ||
+                input.turnNumber !== 1 ||
+                !textThread ||
+                task?.aborted ||
+                this.#thread !== textThread ||
+                reason.frame.replaced_surface_seq !== input.frameMeta?.seq
+              )
+                return false;
+              textThread.pending = { turnId, replacement: reason };
+              return true;
+            },
             instructions: `${SKYDIVE_CODEX_TOOL_PREAMBLE}${system}`,
             inputItems,
             model: this.model,
@@ -1578,12 +1623,34 @@ export class CodexCliModelAdapter implements ModelAdapter {
         )) {
           if (chunk.length > 0) {
             if (ttftMs === undefined) ttftMs = Date.now() - startedAt;
-            yield chunk;
+            if (pending) revised += chunk;
+            else yield chunk;
           }
+        }
+        if (pending && !generation?.aborted) {
+          // An image update has no new element table. Accept one coordinate
+          // click on the original canvas, or plan again in a clean thread.
+          const click =
+            /^click[ \t]+(\d{1,5})[ \t]+(\d{1,5})(?:[ \t]+left)?$/.exec(
+              revised.trim(),
+            );
+          const {
+            frame,
+            area: [x, y, w, h],
+          } = pending.replacement;
+          const [ox, oy, sw, sh] = frame.active_display_rect;
+          const px = ox + (Number(click?.[1]) * sw) / frame.width,
+            py = oy + (Number(click?.[2]) * sh) / frame.height;
+          if (!click || !(px >= x && px < x + w && py >= y && py < y + h))
+            throw new CodexUpdateUnavailable(
+              "Updated answer needs a full observation",
+            );
+          yield click[0] + "\n";
         }
         completed = !generation?.aborted;
       } catch (err) {
         if (generation?.aborted) return;
+        if (err instanceof CodexUpdateUnavailable) throw err;
         if (err instanceof SkydiveModelError) throw err;
         throw new SkydiveModelError(
           "MODEL_REQUEST_FAILED",
@@ -1592,7 +1659,12 @@ export class CodexCliModelAdapter implements ModelAdapter {
       } finally {
         // An interrupted turn may still be running server-side. Replanning
         // must not race it or consume the unfinished answer as context.
-        if (!completed && textThread && this.#thread === textThread)
+        if (
+          !completed &&
+          textThread &&
+          !textThread.pending &&
+          this.#thread === textThread
+        )
           this.release(task);
       }
 

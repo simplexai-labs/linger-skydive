@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  CanvasReplacement,
   CodexAppServerClient,
   CodexCliModelAdapter,
   DisplayFrameFence,
@@ -57,7 +58,9 @@ function connected(defer?: string, model = "gpt-6.3-astra") {
             ? { thread: { id: "t" + ++thread }, model }
             : request.method === "turn/start"
               ? { turn: { id: "a" + ++turn } }
-              : {};
+              : request.method === "turn/steer"
+                ? { turnId: "a" + turn }
+                : {};
         const reply = { id: request.id, result };
         if (request.method === defer && !delayed) delayed = reply;
         else receive(reply);
@@ -263,81 +266,91 @@ describe("Astra command transport", () => {
     },
   );
 
-  it("prepares no user data and delivers only identified final deltas before completion", async () => {
-    const { adapter, sent, emit, item, begin, finish } = connected();
-    adapter.prepare(input);
-    await nextTick();
-    expect(sent.map((m) => m.method)).toEqual(["thread/start"]);
-    expect(sent[0]?.params).toMatchObject({
-      dynamicTools: [],
-      environments: [],
-      ephemeral: true,
-      allowProviderModelFallback: false,
-      sandbox: "read-only",
-      approvalPolicy: "never",
-      config: {
-        web_search: "disabled",
-        skills: { include_instructions: false },
-        model_reasoning_effort: "low",
-      },
-    });
-    expect(JSON.stringify(sent)).not.toContain(input.userText);
-    const task = new AbortController();
-    const { first, stream } = await begin(task.signal);
-    emit("item/started", {
-      item: { ...item, phase: "commentary", id: "note" },
-    });
-    emit("item/agentMessage/delta", {
-      itemId: "note",
-      delta: "click 999 999\n",
-    });
-    emit("item/started", { item });
-    emit("item/agentMessage/delta", {
-      itemId: "answer",
-      turnId: "old",
-      delta: "click 40 40\n",
-    });
-    emit("item/agentMessage/delta", {
-      itemId: "answer",
-      turnId: undefined,
-      delta: "click 50 50\n",
-    });
-    emit("item/agentMessage/delta", {
-      itemId: "answer",
-      delta: "click 42 37\n",
-    });
-    expect(await first).toEqual({ value: "click 42 37\n", done: false });
-    finish("click 42 37\npress tab");
-    expect(await stream.next()).toEqual({ value: "press tab\n", done: false });
-    expect((await stream.next()).done).toBe(true);
-    const next = await begin(task.signal);
-    emit("item/started", { item });
-    emit("turn/completed", { turn: { id: "a1", status: "completed" } });
-    finish('done "Selected"');
-    expect((await next.first).value).toBe('done "Selected"\n');
-    expect((await next.stream.next()).done).toBe(true);
-    adapter.release(task.signal);
-    const other = new AbortController();
-    const last = await begin(other.signal);
-    other.abort();
-    expect((await last.first).done).toBe(true);
-    adapter.release(other.signal);
-    await Promise.resolve();
-    expect(
-      sent
-        .filter((m) => m.method === "turn/start")
-        .map((m) => m.params?.threadId),
-    ).toEqual(["t1", "t1", "t2"]);
-    expect(
-      sent
-        .filter((m) => m.method === "thread/unsubscribe")
-        .map((m) => m.params?.threadId),
-    ).toEqual(["t1", "t2"]);
-    expect(sent.find((m) => m.method === "turn/interrupt")?.params).toEqual({
-      threadId: "t2",
-      turnId: "a3",
-    });
-  });
+  it.each(["gpt-6.3-astra", "gpt-6.2-sol"])(
+    "prepares %s with no user data and delivers only identified final deltas before completion",
+    async (model) => {
+      const { adapter, sent, emit, item, begin, finish } = connected(
+        undefined,
+        model,
+      );
+      adapter.prepare(input);
+      await nextTick();
+      expect(sent.map((m) => m.method)).toEqual(["thread/start"]);
+      expect(sent[0]?.params).toMatchObject({
+        model,
+        dynamicTools: [],
+        environments: [],
+        ephemeral: true,
+        allowProviderModelFallback: false,
+        sandbox: "read-only",
+        approvalPolicy: "never",
+        config: {
+          web_search: "disabled",
+          skills: { include_instructions: false },
+          model_reasoning_effort: "low",
+        },
+      });
+      expect(JSON.stringify(sent)).not.toContain(input.userText);
+      const task = new AbortController();
+      const { first, stream } = await begin(task.signal);
+      emit("item/started", {
+        item: { ...item, phase: "commentary", id: "note" },
+      });
+      emit("item/agentMessage/delta", {
+        itemId: "note",
+        delta: "click 999 999\n",
+      });
+      emit("item/started", { item });
+      emit("item/agentMessage/delta", {
+        itemId: "answer",
+        turnId: "old",
+        delta: "click 40 40\n",
+      });
+      emit("item/agentMessage/delta", {
+        itemId: "answer",
+        turnId: undefined,
+        delta: "click 50 50\n",
+      });
+      emit("item/agentMessage/delta", {
+        itemId: "answer",
+        delta: "click 42 37\n",
+      });
+      expect(await first).toEqual({ value: "click 42 37\n", done: false });
+      finish("click 42 37\npress tab");
+      expect(await stream.next()).toEqual({
+        value: "press tab\n",
+        done: false,
+      });
+      expect((await stream.next()).done).toBe(true);
+      const next = await begin(task.signal);
+      emit("item/started", { item });
+      emit("turn/completed", { turn: { id: "a1", status: "completed" } });
+      finish('done "Selected"');
+      expect((await next.first).value).toBe('done "Selected"\n');
+      expect((await next.stream.next()).done).toBe(true);
+      adapter.release(task.signal);
+      const other = new AbortController();
+      const last = await begin(other.signal);
+      other.abort();
+      expect((await last.first).done).toBe(true);
+      adapter.release(other.signal);
+      await Promise.resolve();
+      expect(
+        sent
+          .filter((m) => m.method === "turn/start")
+          .map((m) => m.params?.threadId),
+      ).toEqual(["t1", "t1", "t2"]);
+      expect(
+        sent
+          .filter((m) => m.method === "thread/unsubscribe")
+          .map((m) => m.params?.threadId),
+      ).toEqual(["t1", "t2"]);
+      expect(sent.find((m) => m.method === "turn/interrupt")?.params).toEqual({
+        threadId: "t2",
+        turnId: "a3",
+      });
+    },
+  );
 
   it.each(["thread/start", "turn/start"])(
     "stops during %s and cleans up its late reply without touching the next task",
@@ -472,6 +485,155 @@ describe("Astra command transport", () => {
       expect(finished.records[0]?.executed).toBe(validPrefix);
       expect(finished.parseErrors).toHaveLength(validPrefix ? 1 : 0);
       expect(commands).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    "valid",
+    "no echo",
+    "outside",
+    "extra command",
+    "line break",
+    "old id",
+    "empty update",
+    "new task",
+    "next frame",
+    "takeover",
+  ] as const)(
+    "separates the stale answer from a single canvas correction (%s)",
+    async (condition) => {
+      const { adapter, sent, emit, item, finish } = connected(
+        undefined,
+        "gpt-6.2-sol",
+      );
+      const task = new AbortController(),
+        generation = new AbortController();
+      const frame = {
+        seq: 1,
+        display_id: 5,
+        width: 800,
+        height: 400,
+        scale: 2,
+        frame_gen: 9,
+        active_display_rect: [-400, 0, 400, 200] as const,
+        cursor: { x: 0, y: 0 },
+        displays: [],
+      };
+      const next = { ...frame, seq: 2, replaced_surface_seq: 1 };
+      const initialStream = adapter.planStream(
+        {
+          ...input,
+          frameMeta: frame,
+          visualFollow: true,
+          turnNumber: 1,
+          generationSignal: generation.signal,
+        },
+        task.signal,
+      );
+      const initial = initialStream[Symbol.asyncIterator]();
+      const old = initial.next();
+      await nextTick();
+      const replacementFrame = new CanvasReplacement(
+        next,
+        [-350, 25, 300, 150],
+        "canvas",
+      );
+      generation.abort(replacementFrame);
+      expect((await old).done).toBe(true);
+      expect(sent.some((s) => s.method === "turn/interrupt")).toBe(false);
+      if (condition === "new task") {
+        adapter.release(task.signal);
+        await nextTick();
+        expect(sent.find((s) => s.method === "turn/interrupt")?.params).toEqual(
+          { threadId: "t1", turnId: "a1" },
+        );
+        return;
+      }
+      const updateStream = adapter.planStream(
+        {
+          ...input,
+          frameMeta: condition === "next frame" ? { ...next, seq: 3 } : next,
+          frameJpeg: new Uint8Array([4, 5, 6]),
+          canvasReplacement: replacementFrame,
+          turnNumber: 2,
+        },
+        task.signal,
+      );
+      const update = updateStream[Symbol.asyncIterator]();
+      const first = update.next();
+      await nextTick();
+      const replacement = sent.find((s) => s.method === "turn/steer");
+      const image = { type: "image", url: "data:image/jpeg;base64,BAUG" };
+      if (condition === "next frame") {
+        expect(replacement).toBeUndefined();
+        expect(sent.filter((s) => s.method === "turn/start")).toHaveLength(2);
+        task.abort();
+        expect((await first).done).toBe(true);
+        return;
+      }
+      expect(replacement?.params).toEqual({
+        threadId: "t1",
+        expectedTurnId: "a1",
+        input: [image],
+      });
+      // An acknowledged update can still be followed by an old final answer.
+      const stale = { ...item, id: "obsolete" };
+      emit("item/completed", {
+        item: { type: "userMessage", content: [{ ...image, url: "old" }] },
+      });
+      emit("item/started", { item: stale });
+      emit("item/agentMessage/delta", {
+        itemId: stale.id,
+        delta: "click 140 130\n",
+      });
+      emit("item/completed", { item: { ...stale, text: "click 140 130\n" } });
+      await nextTick();
+      expect(await Promise.race([first, nextTick()])).toBeUndefined();
+      if (condition === "takeover") {
+        task.abort();
+        expect((await first).done).toBe(true);
+        expect(sent.some((s) => s.method === "turn/interrupt")).toBe(true);
+        return;
+      }
+      emit("item/completed", {
+        item: { ...stale, id: "obsolete-2", text: "click 80 80" },
+      });
+      if (condition !== "no echo")
+        emit("item/completed", {
+          item: { type: "userMessage", id: "fresh", content: [image] },
+        });
+      if (condition === "old id") {
+        emit("item/started", { item: stale });
+        await expect(first).rejects.toThrow(/identity/);
+        return;
+      }
+      if (condition === "empty update") {
+        emit("turn/completed", { turn: { id: "a1", status: "completed" } });
+      } else {
+        emit("item/started", { item });
+        finish(
+          condition === "line break"
+            ? "click 300 200\nleft"
+            : condition === "outside"
+              ? "click 50 50"
+              : condition === "extra command"
+                ? "click 300 200\npress tab"
+                : "click 300 200",
+        );
+      }
+      if (condition === "no echo") {
+        await expect(first).rejects.toThrow(/did not complete/);
+        return;
+      }
+      if (condition !== "valid") {
+        await expect(first).rejects.toThrow(/Updated answer|Turn ended/);
+        expect(sent.filter((s) => s.method === "turn/start")).toHaveLength(1);
+        return;
+      }
+      expect((await first).value).toBe("click 300 200\n");
+      expect(sent.filter((s) => s.method === "turn/start")).toHaveLength(1);
+      expect((await update.next()).done).toBe(true);
+      adapter.release(task.signal);
     },
   );
 

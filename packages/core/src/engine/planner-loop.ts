@@ -10,12 +10,14 @@ import {
 } from "../display/composition.js";
 import {
   assertVisionSupport,
+  CanvasReplacement,
   MAX_PROMPT_AX_ELEMENTS,
   type ModelAdapter,
   type ModelTurnUsage,
   type PlannerTurnInput,
   type TurnHistoryEntry,
 } from "../models/adapters.js";
+import { CodexUpdateUnavailable } from "../models/codex-app-server.js";
 import { LineParser, type ParsedCommand } from "../parser/line-parser.js";
 import {
   CONFIRM_COUNTDOWN_SECONDS,
@@ -71,6 +73,7 @@ export interface PlannerDispatchSink {
     detail?: string,
     axTableId?: string,
     frameSeq?: number,
+    prepareLabels?: DrawingSurface["area"],
   ): void;
   sendSafetyStarted(cmdId: string): void;
   sendSafetyFinished(cmdId: string, verdict: SafetyVerdict): void;
@@ -120,6 +123,7 @@ export interface StepTiming {
 }
 
 interface StepObservation {
+  readonly canvasOwner?: string;
   readonly composition: MultiDisplayComposition;
   readonly ax?: AxElementsData;
 }
@@ -571,6 +575,7 @@ export class PlannerLoop {
     let unchangedScreenStreak = 0;
     let consecutiveEmptyTurns = 0;
     let refreshedBeforeOutput = false;
+    let pendingCanvas: CanvasReplacement | undefined;
 
     const buildTelemetry = (): TurnTelemetry => ({
       steps,
@@ -643,6 +648,12 @@ export class PlannerLoop {
             55,
             turnAbort.signal,
           );
+          if (turnAbort.signal.aborted) break;
+          latestFrame =
+            this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
+        }
+        if (pendingCanvas && !this.#hasCurrentScan()) {
+          await this.#rescan(turnAbort.signal);
           if (turnAbort.signal.aborted) break;
           latestFrame =
             this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
@@ -775,8 +786,18 @@ export class PlannerLoop {
           undefined,
           stepAx?.table_id,
           frame?.seq,
+          step === 1 && offer?.visual ? surface?.area : undefined,
         );
+        const canvasReplacement =
+          pendingCanvas &&
+          pendingCanvas.frame === frame?.meta &&
+          stepAx?.frame_seq === frame.seq &&
+          drawingSurface(stepAx, frame.meta)?.owner === pendingCanvas.owner
+            ? pendingCanvas
+            : undefined;
+        pendingCanvas = undefined;
         const observation: StepObservation = {
+          canvasOwner: canvasReplacement?.owner,
           composition: stepComposition,
           ax: stepAx,
         };
@@ -828,6 +849,7 @@ export class PlannerLoop {
         const stepInput: PlannerTurnInput = {
           taskSignal: turnAbort.signal,
           generationSignal: generation.signal,
+          canvasReplacement,
           turnId: maxTurns > 1 ? `${turnId}-s${step}` : turnId,
           userText: params.userText,
           mode: params.mode,
@@ -1367,6 +1389,13 @@ export class PlannerLoop {
           frame.meta.tile_budget_tier !== "inspect"
         ) {
           const signal = AbortSignal.any([turnAbort.signal, watch.signal]);
+          const replace = (seq?: number, reason?: CanvasReplacement) => {
+            if (seq === undefined || signal.aborted) return;
+            watch.abort();
+            timing.replacedByFrameSeq = seq;
+            pendingCanvas = reason;
+            generation.abort(reason);
+          };
           void this.#frameRing
             .waitForTargetChange(
               stepAx,
@@ -1374,11 +1403,42 @@ export class PlannerLoop {
               this.#turnTimeoutMs,
               signal,
             )
-            .then((newer) => {
-              if (!newer || signal.aborted) return;
-              timing.replacedByFrameSeq = newer.frame_seq;
-              generation.abort();
-            });
+            .then((newer) => replace(newer?.frame_seq));
+          if (step === 1 && offer?.visual && surface) {
+            const prior = frame.meta;
+            void this.#frameRing
+              .waitForFrame(
+                ({ meta }) =>
+                  meta.replaced_surface_seq === prior.seq &&
+                  meta.seq > prior.seq &&
+                  meta.frame_gen === prior.frame_gen &&
+                  meta.display_id === prior.display_id &&
+                  meta.capture_pid === prior.capture_pid &&
+                  meta.capture_bundle_id === prior.capture_bundle_id &&
+                  meta.frontmost_bundle_id === prior.frontmost_bundle_id &&
+                  !meta.secure_input &&
+                  !meta.request_id &&
+                  meta.tile_budget_tier !== "inspect" &&
+                  (meta.capture_monotonic_ms ?? -1) >
+                    (prior.capture_monotonic_ms ?? 0),
+                this.#turnTimeoutMs,
+                signal,
+              )
+              .then((newer) => {
+                if (newer)
+                  replace(
+                    newer.seq,
+                    // Reserve a clean replan and its verification on update failure.
+                    step + 3 <= maxTurns
+                      ? new CanvasReplacement(
+                          newer.meta,
+                          surface.area,
+                          surface.owner,
+                        )
+                      : undefined,
+                  );
+              });
+          }
         }
 
         timing.inputReadyMs = Date.now() - stepStarted;
@@ -1456,6 +1516,18 @@ export class PlannerLoop {
               }));
             await enqueueOutcomes(parser.flush(), handledStreamedTypes);
           }
+        } catch (error) {
+          // No command was yielded. Re-enter through the frame ring so that
+          // a newer observation cannot be lost during a failed update.
+          if (
+            !(error instanceof CodexUpdateUnavailable) ||
+            !canvasReplacement ||
+            timing.firstDeltaMs !== undefined
+          )
+            throw error;
+          timing.replacedByFrameSeq =
+            this.#frameRing.latestComplete(matchesFrame)?.seq ??
+            canvasReplacement.frame.seq;
         } finally {
           watch.abort();
           if (!localLines)
@@ -2105,7 +2177,8 @@ export class PlannerLoop {
       },
       execute: async (verdict) => {
         if (
-          params.binding?.kind === "element" &&
+          (params.binding?.kind === "element" ||
+            params.observation.canvasOwner !== undefined) &&
           !this.#hasCurrentScan() &&
           !turn.abort.signal.aborted
         ) {
@@ -2172,8 +2245,18 @@ export class PlannerLoop {
                   prior.name !== live.name ||
                   live.enabled === false),
             );
+          const expectedOwner = params.observation.canvasOwner;
+          const liveFrame = this.#frameRing.latestComplete();
+          const liveAx = this.#frameRing.latestAx;
+          const changedCanvas =
+            expectedOwner !== undefined &&
+            (!liveFrame ||
+              !liveAx ||
+              liveAx.frame_seq !== liveFrame.seq ||
+              drawingSurface(liveAx, liveFrame.meta)?.owner !== expectedOwner);
           if (
             replaced ||
+            changedCanvas ||
             (params.binding && !this.#bindingIsCurrent(params.binding)) ||
             isStaleMono ||
             isStaleNtp ||

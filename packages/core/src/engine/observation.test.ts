@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   CodexCliModelAdapter,
+  CodexUpdateUnavailable,
   DisplayFrameFence,
   FrameRing,
   MultiDisplayComposition,
@@ -1593,6 +1594,135 @@ function drawing(seq: number, change = false): AxElementsData {
 
 describe("On-device text observations", () => {
   it.each([
+    "unavailable",
+    "short budget",
+    "shrunk",
+    "overlap",
+    "late resize",
+  ] as const)(
+    "binds a revised answer only to an unchanged canvas and keeps a verification step (%s)",
+    async (condition) => {
+      const model = new CodexCliModelAdapter({ model: "gpt-6.2-sol" });
+      const seen: number[] = [];
+      const { planner, ring, add, commands } = fixture(model.planStream);
+      planner.setModelAdapter(model);
+      function panel(seq: number, shrink = false) {
+        const base = drawing(seq, shrink);
+        ring.setAxElements({
+          ...base,
+          elements: [
+            ...base.elements,
+            {
+              n: 4,
+              role: "AXWindow",
+              name: "Controls",
+              actions: [],
+              bounds: [
+                106,
+                condition === "overlap" ? 130 : 100,
+                65,
+                15,
+              ] as const,
+            },
+          ],
+        });
+      }
+      add(meta(2, { can_read_labels: true }));
+      panel(2);
+      model.planStream = async function* (input) {
+        const seq = input.frameMeta!.seq;
+        seen.push(seq);
+        if (seq === 2) {
+          expect(input.visualFollow).toBe(
+            condition === "overlap" ? undefined : true,
+          );
+          add(meta(3, { can_read_labels: true, replaced_surface_seq: 2 }));
+          panel(3, condition === "shrunk");
+          await new Promise<void>((r) => setImmediate(r));
+          if (!input.generationSignal?.aborted) yield 'done "no update"';
+          return;
+        }
+        if (seq === 3) {
+          if (condition === "short budget" || condition === "shrunk") {
+            expect(input.canvasReplacement).toBeUndefined();
+            yield 'done "fresh"';
+            return;
+          }
+          expect(input.canvasReplacement?.frame).toBe(input.frameMeta);
+          add(meta(4, { can_read_labels: true }));
+          panel(4, true);
+          if (condition === "unavailable") throw new CodexUpdateUnavailable();
+          yield "click 1486 230";
+          return;
+        }
+        expect(seq).toBe(4);
+        expect(input.canvasReplacement).toBeUndefined();
+        yield 'done "rechecked"';
+      };
+      const result = await planner.runTurn({
+        ...params,
+        maxTurns: condition === "short budget" ? 3 : 5,
+      });
+      expect(commands).toEqual([]);
+      expect(seen).toEqual(
+        condition === "overlap"
+          ? [2]
+          : condition === "late resize" || condition === "unavailable"
+            ? [2, 3, 4]
+            : [2, 3],
+      );
+      expect(result.ok).toBe(true);
+    },
+  );
+
+  it.each([
+    "replacement",
+    "partial",
+    "started",
+    "different owner",
+    "inspection",
+    "unrelated",
+  ] as const)(
+    "only abandons an untouched answer on verified canvas replacement (%s)",
+    async (condition) => {
+      const model = new CodexCliModelAdapter({ model: "gpt-6.2-sol" });
+      const seen: number[] = [];
+      const { planner, ring, add, commands } = fixture(model.planStream);
+      planner.setModelAdapter(model);
+      add(meta(2, { can_read_labels: true }));
+      ring.setAxElements(drawing(2));
+      model.planStream = async function* (input) {
+        const seq = input.frameMeta!.seq;
+        seen.push(seq);
+        if (seq === 2) {
+          expect(input.visualFollow).toBe(true);
+          if (condition === "started") yield "done ";
+          add(
+            meta(3, {
+              replaced_surface_seq: condition === "unrelated" ? 1 : 2,
+              capture_pid: condition === "different owner" ? 11 : 10,
+              request_id: condition === "inspection" ? "scan" : undefined,
+            }),
+            condition !== "partial",
+          );
+          await new Promise<void>((r) => setImmediate(r));
+          if (input.generationSignal?.aborted) return;
+          yield condition === "started" ? '"complete"' : 'done "unchanged"';
+          return;
+        }
+        expect(input.axElements).toBeUndefined();
+        add(meta(4, { replaced_surface_seq: 3 }));
+        await new Promise<void>((r) => setImmediate(r));
+        yield 'done "new"';
+      };
+      const result = await planner.runTurn({ ...params, maxTurns: 5 });
+      expect(result.ok).toBe(true);
+      expect(seen).toEqual(condition === "replacement" ? [2, 3] : [2]);
+      expect(commands).toEqual([]);
+    },
+  );
+
+  it.each([
     "matched",
     "combined",
     "tall word",
@@ -1628,7 +1758,14 @@ describe("On-device text observations", () => {
         sent: ComputerCommandsData[] = [];
       let seq = 2,
         scans = 0;
+      const previews: number[] = [];
       const { planner, ring, add } = fixture(adapter.planStream, {
+        sendLabelUpdated(state, _title, _detail, _table, frame, area) {
+          if (!area) return;
+          expect(state).toBe("thinking");
+          expect(area).toEqual([120, 122, 740, 380]);
+          previews.push(frame!);
+        },
         sendInspectRequest(d) {
           expect(d.read_labels).toBe(true);
           expect(d.rect).toEqual([120, 122, 740, 380]);
@@ -1751,6 +1888,7 @@ describe("On-device text observations", () => {
       planner.setModelAdapter(adapter);
       adapter.planStream = async function* (input) {
         frames.push(input.frameMeta!.seq);
+        expect(previews).toEqual(scenario === "other controls" ? [] : [2]);
         if (frames.length > 1) {
           expect(input.followLimit).toBeUndefined();
           expect(input.frameMeta!.seq).toBe(seq);

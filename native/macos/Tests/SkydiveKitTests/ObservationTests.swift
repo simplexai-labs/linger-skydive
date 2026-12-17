@@ -42,6 +42,20 @@ final class ObservationTests: XCTestCase {
         let anchor = LabelAnchor(atMs: 100, pixels: CGRect(x: 4, y: 2, width: 8, height: 12),
                                  display: display, displayID: 11, pid: 8)
         let before = try frame(changedAt: 1)
+        let area = CGRect(x: -92, y: 4, width: 16, height: 24)
+        func fingerprint(_ pixel: Int, pid: pid_t = 8, displayID: UInt32 = 11,
+                         region: CGRect? = nil) throws -> LabelFingerprint? {
+            LabelFingerprint(try frame(changedAt: pixel), displayID: displayID, pid: pid,
+                             display: display, area: region ?? area)
+        }
+        let prepared = try XCTUnwrap(fingerprint(1))
+        XCTAssertEqual(try fingerprint(2), prepared)
+        XCTAssertNotEqual(try fingerprint(16 * 2 + 4), prepared)
+        XCTAssertNotEqual(try fingerprint(16 * 13 + 11), prepared)
+        XCTAssertNotEqual(try fingerprint(1, pid: 9), prepared)
+        XCTAssertNotEqual(try fingerprint(1, displayID: 12), prepared)
+        XCTAssertNotEqual(try fingerprint(1, region: area.offsetBy(dx: 2, dy: 0)), prepared)
+        XCTAssertNil(try fingerprint(1, region: area.offsetBy(dx: 10, dy: 0)))
         func unchanged(_ pixel: Int, ms: Double = 102, id: UInt32 = 11, pid: pid_t = 8) throws -> Bool {
             anchor.unchanged(from: before, to: try frame(changedAt: pixel), at: ms, display: display, displayID: id, pid: pid)
         }
@@ -65,6 +79,44 @@ final class ObservationTests: XCTestCase {
         grid[3 * 32 + 8] = 0
         clicks.publish(seq: 6, rect: screen, grid: grid)
         XCTAssertFalse(clicks.matches(point, seq: 5))
+    }
+
+    func testCanvasReplacementIsScopedToOnePlanningFrameAndSkipsSmallOrDenseChanges() {
+        let display = CGRect(x: -800, y: 20, width: 800, height: 600)
+        let surface = display.insetBy(dx: 60, dy: 60)
+        var observation = ClickObservation(columns: 80, rows: 60)
+        var grid = [UInt8](repeating: 30, count: 80 * 60)
+        func tile(_ x: Int, _ y: Int, _ value: UInt8) {
+            for row in y..<(y + 6) {
+                for col in x..<(x + 6) { grid[row * 80 + col] = value }
+            }
+        }
+        tile(20, 20, 200)
+        observation.publish(seq: 9, rect: display, grid: grid)
+        observation.retain(9, surface: surface)
+        tile(20, 20, 30)
+        tile(0, 0, 200)
+        XCTAssertNil(observation.replacedSurface(rect: display, grid: grid))
+        tile(22, 21, 200)
+        XCTAssertNil(observation.replacedSurface(rect: display, grid: grid))
+        tile(22, 21, 30)
+        tile(50, 38, 200)
+        XCTAssertEqual(observation.replacedSurface(rect: display, grid: grid), 9)
+        XCTAssertNil(observation.replacedSurface(rect: .zero, grid: grid))
+        XCTAssertNil(observation.replacedSurface(rect: display, grid: Array(repeating: 255, count: grid.count)))
+        observation.retain(9)
+        XCTAssertNil(observation.replacedSurface(rect: display, grid: grid))
+        observation.publish(seq: 10, rect: display, grid: grid)
+        // A planning request can trail the new frame. Even an unaffected
+        // button is unsafe if the visible cue elsewhere was replaced.
+        let point = CGPoint(x: -130, y: 300)
+        XCTAssertTrue(observation.matches(point, seq: 9))
+        observation.retain(9, surface: surface)
+        XCTAssertEqual(observation.replaced, 9)
+        XCTAssertFalse(observation.matches(point, seq: 9))
+        observation.retain(10, surface: surface)
+        XCTAssertNil(observation.replaced)
+        XCTAssertTrue(observation.matches(point, seq: 10))
     }
 
     func testCoordinateOnlyClicksIgnoreUnrelatedAnimationButRejectLocalReplacement() {

@@ -449,7 +449,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if shouldApply {
                 if state == .thinking {
                     axBuilder.retainPlanningTable(envelope.data["ax_table_id"]?.stringValue)
-                    captureManager.retainPlanningFrame(envelope.data["frame_seq"]?.intValue.flatMap(UInt64.init(exactly:)))
+                    let seq = envelope.data["frame_seq"]?.intValue.flatMap(UInt64.init(exactly:))
+                    let coords = envelope.data["prepare_labels"]?.arrayValue
+                    var area: CGRect?
+                    if let coords, coords.count == 4 {
+                        let box = coords.compactMap(\.doubleValue)
+                        if box.count == 4, box.allSatisfy(\.isFinite), box[2] > 0, box[3] > 0 {
+                            area = CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
+                        }
+                    }
+                    captureManager.retainPlanningFrame(seq, prepareLabelsIn: area)
                 } else if Self.isTerminalTurnState(state) || state == .paused {
                     axBuilder.retainPlanningTable(nil)
                     captureManager.retainPlanningFrame(nil)

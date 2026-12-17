@@ -273,6 +273,7 @@ export function currentBinding(
 function visibleWindow(
   table: AxElementsData,
   meta: MediaFrameMetaData,
+  region?: Box,
 ): AxElementEntry | undefined {
   if (
     table.truncated ||
@@ -290,7 +291,11 @@ function visibleWindow(
   )
     return;
 
-  const windows = table.elements.filter((e) => e.role === "AXWindow");
+  // macOS can list the traffic-light controls as a separate window.
+  // For a single drawing surface, every intersecting window must count.
+  const windows = table.elements.filter(
+    (e) => e.role === "AXWindow" && (!region || overlaps(e, region)),
+  );
   return windows.length === 1 ? windows[0] : undefined;
 }
 
@@ -492,13 +497,13 @@ export function drawingSurface(
   meta: MediaFrameMetaData,
 ): DrawingSurface | undefined {
   if (!meta.can_read_labels) return;
-  const window = visibleWindow(table, meta);
-  if (!window) return;
   const areas = table.elements.filter(
     (e) => e.role === "AXWebArea" && isInActiveImage(e, meta),
   );
   const surface = areas[0];
+  const window = visibleWindow(table, meta, surface);
   if (
+    !window ||
     areas.length !== 1 ||
     !surface ||
     !contains(window, surface) ||

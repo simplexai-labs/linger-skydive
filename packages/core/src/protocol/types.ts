@@ -221,6 +221,8 @@ export interface ComputerLabelUpdatedData {
   readonly state: SkydiveBuddyState;
   /** Keep the observed native element handles available while this step is in flight. */
   readonly ax_table_id?: string;
+  /** Prepare local text recognition for a possible drawing-surface match. */
+  readonly prepare_labels?: readonly [number, number, number, number];
   /** Pin the observation's visual reference for coordinate-only clicks. */
   readonly frame_seq?: number;
   readonly label: string;
@@ -400,6 +402,8 @@ export interface VisualLabel {
 export interface MediaFrameMetaData {
   readonly can_read_labels?: boolean;
   readonly can_verify_choice?: boolean;
+  /** A live frame superseded a pinned, initially unlabelled surface. */
+  readonly replaced_surface_seq?: number;
   readonly visual_labels?: readonly VisualLabel[];
   readonly capture_pid?: number;
   readonly capture_bundle_id?: string;

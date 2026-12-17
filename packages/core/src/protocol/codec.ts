@@ -365,6 +365,11 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           isFiniteNumber(d.width) &&
           isFiniteNumber(d.height) &&
           isFiniteNumber(d.scale) &&
+          (d.replaced_surface_seq === undefined ||
+            (isFiniteNumber(d.replaced_surface_seq) &&
+              Number.isSafeInteger(d.replaced_surface_seq) &&
+              d.replaced_surface_seq > 0 &&
+              d.replaced_surface_seq < d.seq)) &&
           (d.can_verify_choice === undefined ||
             typeof d.can_verify_choice === "boolean") &&
           (d.can_read_labels === undefined ||
@@ -529,6 +534,10 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
       assertFields(
         VALID_BUDDY_STATES.has(d.state as SkydiveBuddyState) &&
           (d.ax_table_id === undefined || isNonEmptyString(d.ax_table_id)) &&
+          (d.prepare_labels === undefined ||
+            (d.state === "thinking" &&
+              d.frame_seq !== undefined &&
+              isTuple4Numbers(d.prepare_labels))) &&
           (d.frame_seq === undefined ||
             (isFiniteNumber(d.frame_seq) &&
               Number.isInteger(d.frame_seq) &&
