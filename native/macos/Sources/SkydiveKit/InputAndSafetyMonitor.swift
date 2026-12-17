@@ -625,18 +625,21 @@ public final class UserInputTap: @unchecked Sendable {
         }
         lock.unlock()
 
-        let mask: CGEventMask = (
-            (1 << CGEventType.leftMouseDown.rawValue) |
-            (1 << CGEventType.rightMouseDown.rawValue) |
-            (1 << CGEventType.otherMouseDown.rawValue) |
-            (1 << CGEventType.mouseMoved.rawValue) |
-            (1 << CGEventType.leftMouseDragged.rawValue) |
-            (1 << CGEventType.rightMouseDragged.rawValue) |
-            (1 << CGEventType.keyDown.rawValue) |
-            (1 << CGEventType.keyUp.rawValue) |
-            (1 << CGEventType.flagsChanged.rawValue) |
-            (1 << CGEventType.scrollWheel.rawValue)
-        )
+        let eventTypes: [CGEventType] = [
+            .leftMouseDown,
+            .rightMouseDown,
+            .otherMouseDown,
+            .mouseMoved,
+            .leftMouseDragged,
+            .rightMouseDragged,
+            .keyDown,
+            .keyUp,
+            .flagsChanged,
+            .scrollWheel,
+        ]
+        let mask: CGEventMask = eventTypes.reduce(0) { acc, type in
+            acc | (CGEventMask(1) << type.rawValue)
+        }
 
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
