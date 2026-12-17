@@ -14,6 +14,11 @@ export interface ElementMatch {
   readonly kind: "element";
   readonly source: number;
   readonly button: number;
+  readonly choices: ReadonlySet<string>;
+  readonly path?: {
+    readonly heading: string;
+    readonly remaining: readonly string[];
+  };
   readonly bounds: AxElementEntry["bounds"];
   readonly name: string;
   readonly scope: string;
@@ -81,6 +86,187 @@ function connected(
     }
   }
   return found.size === buttons.length;
+}
+
+interface ButtonPanel {
+  readonly heading: AxElementEntry;
+  readonly buttons: readonly AxElementEntry[];
+  readonly scope: string;
+}
+
+/** A single list of navigation choices, never a form, toolbar, or dialog. */
+export function buttonPanel(
+  table: AxElementsData,
+  meta: MediaFrameMetaData,
+): ButtonPanel | undefined {
+  const window = visibleWindow(table, meta);
+  if (!window || meta.tile_budget_tier === "inspect") return;
+  const areas = table.elements.filter((e) => e.role === "AXWebArea");
+  const area = areas[0];
+  if (!area || areas.length !== 1 || !contains(window, area)) return;
+  const inside = table.elements.filter(
+    (e) => e !== window && e !== area && overlaps(area, e),
+  );
+  const headings = inside.filter((e) => e.role === "AXHeading");
+  const heading = headings[0];
+  if (
+    !heading ||
+    headings.length !== 1 ||
+    !heading.name ||
+    !contains(area, heading) ||
+    !isInActiveImage(heading, meta) ||
+    isPressTarget(heading)
+  )
+    return;
+  if (
+    inside.some(
+      (e) =>
+        ![
+          "AXHeading",
+          "AXGroup",
+          "AXStaticText",
+          "AXButton",
+          "AXImage",
+        ].includes(e.role) ||
+        (e.role !== "AXButton" && isPressTarget(e)),
+    )
+  )
+    return;
+  const buttons = inside
+    .filter((e) => e.role === "AXButton")
+    .sort((a, b) => a.bounds[1] - b.bounds[1]);
+  const first = buttons[0];
+  if (
+    !first ||
+    buttons.length < 2 ||
+    new Set(buttons.map((b) => b.name)).size !== buttons.length
+  )
+    return;
+  // A warning, explanation or illustration in the menu column changes
+  // the decision. Static copies of the heading and button captions do not.
+  const column: Box = {
+    bounds: [first.bounds[0], area.bounds[1], first.bounds[2], area.bounds[3]],
+  };
+  const rows = [heading, ...buttons];
+  if (
+    inside.some(
+      (e) =>
+        (e.role === "AXStaticText" || e.role === "AXImage") &&
+        (e.name || overlaps(column, e)) &&
+        !rows.some(
+          (row) =>
+            (!e.name || e.name === row.name) &&
+            row.bounds[0] - 2 <= e.bounds[0] &&
+            row.bounds[1] - 2 <= e.bounds[1] &&
+            row.bounds[0] + row.bounds[2] + 2 >= e.bounds[0] + e.bounds[2] &&
+            row.bounds[1] + row.bounds[3] + 2 >= e.bounds[1] + e.bounds[3],
+        ),
+    )
+  )
+    return;
+  for (const [i, b] of buttons.entries()) {
+    const [x, y, w, h] = b.bounds;
+    const prev = buttons[i - 1] ?? heading;
+    // Accessibility coordinates round to whole points at touching edges.
+    if (
+      !b.enabled ||
+      !b.name ||
+      b.name.length > 80 ||
+      isHighRiskActionElement(b) ||
+      !contains(area, b) ||
+      !isInActiveImage(b, meta) ||
+      Math.abs(x - first.bounds[0]) > 2 ||
+      Math.abs(w - first.bounds[2]) > 2 ||
+      Math.abs(h - first.bounds[3]) > 2 ||
+      y < prev.bounds[1] + prev.bounds[3] - 1
+    )
+      return;
+  }
+  return {
+    heading,
+    buttons,
+    scope: JSON.stringify([
+      "path",
+      meta.frame_gen,
+      meta.display_id,
+      meta.active_display_rect,
+      table.target_pid,
+      table.target_bundle_id,
+      window.name,
+      window.bounds,
+      area.name,
+      area.bounds,
+    ]),
+  };
+}
+
+/** Validate the provenance of structured label data, without inferring intent. */
+export function hasPathLabels(
+  request: string,
+  labels: readonly string[],
+): boolean {
+  const segments = new Intl.Segmenter(undefined, {
+    granularity: "word",
+  }).segment(request);
+  let offset = 0;
+  for (const label of labels) {
+    const start = request.indexOf(label, offset);
+    if (start < 0 || segments.containing(start)?.index !== start) return false;
+    offset = start + label.length;
+    if (
+      offset < request.length &&
+      segments.containing(offset)?.index !== offset
+    )
+      return false;
+  }
+  return true;
+}
+
+export function bindPath(
+  table: AxElementsData,
+  meta: MediaFrameMetaData,
+  button: number | string,
+  remaining: readonly string[],
+): ElementMatch | undefined {
+  const panel = buttonPanel(table, meta);
+  if (!panel) return;
+  const selected = panel.buttons.find((b) =>
+    typeof button === "number" ? b.n === button : b.name === button,
+  );
+  if (!selected) return;
+  const choices = new Set(panel.buttons.map((b) => b.name));
+  if (
+    selected.name === panel.heading.name ||
+    remaining.some(
+      (name) =>
+        choices.has(name) ||
+        name === panel.heading.name ||
+        isHighRiskActionElement({ ...selected, name }),
+    )
+  )
+    return;
+  return {
+    kind: "element",
+    source: panel.heading.n,
+    button: selected.n,
+    choices,
+    bounds: selected.bounds,
+    name: selected.name,
+    scope: panel.scope,
+    tableId: table.table_id,
+    frameSeq: table.frame_seq,
+    path: { heading: panel.heading.name, remaining },
+  };
+}
+
+export function currentBinding(
+  prior: ElementMatch,
+  table: AxElementsData,
+  meta: MediaFrameMetaData,
+): ElementMatch | undefined {
+  return prior.path
+    ? bindPath(table, meta, prior.name, prior.path.remaining)
+    : findFollowMatch(table, meta);
 }
 
 /** Only offer a single, unambiguous binding that the model can see in full. */
@@ -173,6 +359,7 @@ export function findFollowMatch(
       kind: "element",
       source: source.n,
       button: hit.n,
+      choices: new Set(names),
       bounds: hit.bounds,
       name: hit.name,
       tableId: table.table_id,
@@ -214,7 +401,13 @@ export function advancesFollow(
   )
     return false;
   if (prior.kind === "element") {
-    return next.kind === "element" && next.tableId !== prior.tableId;
+    if (next.kind !== "element" || next.tableId === prior.tableId) return false;
+    if (prior.path)
+      return (
+        next.path?.heading === prior.name &&
+        prior.path.remaining[0] === next.name
+      );
+    return !next.path;
   }
   if (next.kind !== "visual") return false;
   const [x, y, w] = prior.cue;
@@ -230,6 +423,46 @@ export function advancesFollow(
   );
 }
 
+// Browsers can replace the rows before the old heading or remove one
+// button mid-scan. Incomplete evidence permits a read, never a click.
+export function hasMixedChoices(
+  prior: ElementMatch,
+  table: AxElementsData,
+  meta: MediaFrameMetaData,
+): boolean {
+  const window = visibleWindow(table, meta);
+  if (!window || table.frame_seq <= prior.frameSeq) return false;
+  if (prior.path) {
+    const headings = table.elements.filter(
+      (e) => e.role === "AXHeading" && contains(window, e),
+    );
+    if (headings.length !== 1) return false;
+    const title = headings[0]?.name;
+    if (title === prior.path.heading) return true;
+    if (title !== prior.name) return false;
+    // The new heading may appear before the old choices disappear.
+    const rows = table.elements.filter(
+      (e) => e.role === "AXButton" && contains(window, e),
+    );
+    return (
+      rows.some((e) => e.name === prior.name) &&
+      !rows.some((e) => e.name === prior.path?.remaining[0])
+    );
+  }
+  const group = table.elements.filter(
+    (e) =>
+      e.role === "AXButton" &&
+      contains(window, e) &&
+      Math.abs(e.bounds[2] - prior.bounds[2]) <= 2 &&
+      Math.abs(e.bounds[3] - prior.bounds[3]) <= 2,
+  );
+  return (
+    group.length === prior.choices.size &&
+    group.every((e) => e.enabled && prior.choices.has(e.name)) &&
+    new Set(group.map((e) => e.name)).size !== group.length
+  );
+}
+
 export function sameFollowTarget(
   prior: ElementMatch,
   live: ElementMatch | undefined,
@@ -238,6 +471,10 @@ export function sameFollowTarget(
     !!live &&
     live.scope === prior.scope &&
     live.name === prior.name &&
+    live.path?.heading === prior.path?.heading &&
+    (!prior.path ||
+      (live.choices.size === prior.choices.size &&
+        [...live.choices].every((name) => prior.choices.has(name)))) &&
     live.bounds.every((value, i) => value === prior.bounds[i])
   );
 }

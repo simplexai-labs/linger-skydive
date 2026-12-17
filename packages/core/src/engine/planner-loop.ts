@@ -46,8 +46,13 @@ import {
 import type { AppNotesStore } from "../settings/app-notes.js";
 import {
   advancesFollow,
+  bindPath,
+  buttonPanel,
+  currentBinding,
   drawingSurface,
   findVisualMatch,
+  hasMixedChoices,
+  hasPathLabels,
   type DrawingSurface,
   type ElementMatch,
   type VisualMatch,
@@ -715,18 +720,31 @@ export class PlannerLoop {
           !heldModifiers.size &&
           !recoveryInspectOnly &&
           !pendingInspectJpeg &&
-          frame?.meta &&
+          frame?.meta?.can_verify_choice &&
           stepAx &&
           stepAx.elements.length <= MAX_PROMPT_AX_ELEMENTS;
         const surface =
           allowFollow && effectiveSpace === "pixels"
             ? drawingSurface(stepAx, frame.meta)
             : undefined;
-        let match: FollowMatch | undefined = allowFollow
-          ? visual?.frameSeq === frame.seq && visual.owner === surface?.owner
-            ? visual
-            : findFollowMatch(stepAx, frame.meta)
-          : undefined;
+        const path =
+          follow?.match.kind === "element" ? follow.match.path : undefined;
+        let match: FollowMatch | undefined;
+        if (allowFollow) {
+          if (path?.remaining.length)
+            match = bindPath(
+              stepAx,
+              frame.meta,
+              path.remaining[0]!,
+              path.remaining.slice(1),
+            );
+          else if (
+            visual?.frameSeq === frame.seq &&
+            visual.owner === surface?.owner
+          )
+            match = visual;
+          else match = findFollowMatch(stepAx, frame.meta);
+        }
         if (
           follow &&
           (!match || !advancesFollow(follow.match, match, follow.recheck))
@@ -743,7 +761,9 @@ export class PlannerLoop {
             ? { source: match.source, button: match.button, limit }
             : surface
               ? { visual: true as const, limit }
-              : undefined;
+              : allowFollow && buttonPanel(stepAx, frame.meta)
+                ? { path: true as const, limit: Math.min(limit, 5) }
+                : undefined;
         // Preserve the model's exact references while newer frames arrive.
         this.#sink.sendLabelUpdated(
           "thinking",
@@ -818,6 +838,7 @@ export class PlannerLoop {
           axElements: stepAx,
           followLimit: offer?.limit,
           visualFollow: offer?.visual,
+          pathFollow: offer?.path,
           systemPrompt: params.systemPrompt,
           turnNumber: maxTurns > 1 ? step : undefined,
           maxTurns: maxTurns > 1 ? maxTurns : undefined,
@@ -973,6 +994,31 @@ export class PlannerLoop {
             if (cmd.followCount !== undefined) {
               stepSawDone = true;
               followUsed = true;
+              if (
+                cmd.followPath &&
+                cmd.elementIndex !== undefined &&
+                stepAx &&
+                frame?.meta
+              ) {
+                match = bindPath(
+                  stepAx,
+                  frame.meta,
+                  cmd.elementIndex,
+                  cmd.followPath,
+                );
+                if (
+                  !match ||
+                  !hasPathLabels(params.userText, [
+                    match.name,
+                    ...cmd.followPath,
+                  ])
+                ) {
+                  feedback.push(
+                    "Menu navigation requires exact, ordered labels from the user and one unambiguous menu. Check the screen and use ordinary steps.",
+                  );
+                  break;
+                }
+              }
               if (
                 surface &&
                 cmd.followCue &&
@@ -2300,10 +2346,10 @@ export class PlannerLoop {
   ): Promise<void> {
     const changed = (ax: AxElementsData): boolean => {
       const frame = this.#frameRing.latestComplete();
-      return (
-        frame?.seq === ax.frame_seq &&
-        !sameFollowTarget(binding, findFollowMatch(ax, frame.meta))
-      );
+      if (frame?.seq !== ax.frame_seq) return false;
+      const match = currentBinding(binding, ax, frame.meta);
+      if (!match && hasMixedChoices(binding, ax, frame.meta)) return false;
+      return !sameFollowTarget(binding, match);
     };
     if (observed && changed(observed)) return;
     for (let retry = 0; retry < 3 && !signal.aborted; retry++) {
@@ -2328,7 +2374,7 @@ export class PlannerLoop {
       (binding.kind === "visual"
         ? frame.seq === binding.frameSeq &&
           drawingSurface(ax, frame.meta)?.owner === binding.owner
-        : sameFollowTarget(binding, findFollowMatch(ax, frame.meta)))
+        : sameFollowTarget(binding, currentBinding(binding, ax, frame.meta)))
     );
   }
 

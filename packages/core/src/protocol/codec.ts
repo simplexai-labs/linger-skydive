@@ -365,6 +365,8 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           isFiniteNumber(d.width) &&
           isFiniteNumber(d.height) &&
           isFiniteNumber(d.scale) &&
+          (d.can_verify_choice === undefined ||
+            typeof d.can_verify_choice === "boolean") &&
           (d.can_read_labels === undefined ||
             typeof d.can_read_labels === "boolean") &&
           (d.visual_labels === undefined ||

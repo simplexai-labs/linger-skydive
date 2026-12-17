@@ -79,6 +79,9 @@ Astra receives a measured scroll distance per row for uniform columns in
 drive mode. It selects the distance and checks the new screen before acting.
 For an explicit, bounded request to match successive choices to a changing
 heading, Astra may delegate one sequence in drive mode with receipts.
+A named menu path can also use this mechanism. The companion must advertise
+`can_verify_choice` on the frame. Older companions keep ordinary single-turn
+planning.
 This lets the Mac re-read the screen between actions without another model
 request for each choice. The sequence counts toward the observation limit
 and reserves a final model check. At most 12 presses can be requested.
@@ -90,8 +93,16 @@ and reserves a final model check. At most 12 presses can be requested.
   position on a web drawing surface with no exposed controls. The companion
   uses Apple Vision to read that area locally without cursor pixels.
   Recognized text stays out of the model prompt and telemetry.
-- Each press requires new evidence from the same window and group, with a
-  different, unambiguous match. An unexpected change returns control to
+- `path #B "next label" "last label"` follows up to five user-named
+  destinations in order. Every label, including the first button, must be
+  present verbatim in the request. A single-column menu must have one
+  heading, no form, no separate message in the menu and unique enabled
+  buttons. On each subsequent screen the heading must equal the last
+  selection and the next destination must be newly visible.
+- Each press requires fresh evidence from the same window, with a
+  different, unambiguous match. Repeated choices require a stable group.
+  A stale heading or partial button update can trigger a bounded rescan,
+  never an input on that evidence. An unexpected change returns control to
   the model. Only an explicit rejection of superseded pixels before mouse-down
   allows one fresh check of the same choice. An uncertain receipt stops execution.
 

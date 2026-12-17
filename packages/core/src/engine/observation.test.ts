@@ -22,6 +22,7 @@ function meta(
     seq,
     frame_gen: 1,
     display_id: 2,
+    can_verify_choice: true,
     width: 1600,
     height: 900,
     scale: 2,
@@ -1139,45 +1140,247 @@ function choices(
   };
 }
 
-describe("Model-authorized matching", () => {
-  it("pairs delayed browser controls with the latest post-action pixels without a second capture", async () => {
+function menu(seq: number): AxElementsData {
+  const [heading, top, bottom] = [
+    ["Home", "Settings", "History"],
+    ["Settings", "General", "Fonts"],
+    ["Fonts", "Spacing", "Style"],
+    ["Spacing", "Short", "Tall"],
+  ][seq - 1]!;
+  const base = { actions: [], enabled: true };
+  const press = { role: "AXButton", actions: ["AXPress"], enabled: true };
+  return {
+    ...table(seq),
+    elements: [
+      {
+        ...base,
+        n: 1,
+        role: "AXWindow",
+        name: "Test",
+        bounds: [100, 100, 800, 450],
+      },
+      {
+        ...base,
+        n: 2,
+        role: "AXWebArea",
+        name: "Navigation",
+        bounds: [100, 140, 800, 390],
+      },
+      {
+        ...base,
+        n: 4,
+        role: "AXHeading",
+        name: heading!,
+        bounds: [200, 175, 440, 44],
+      },
+      { ...press, n: 7, name: top!, bounds: [200, 240, 440, 44] },
+      { ...press, n: 8, name: bottom!, bounds: [200, 290, 440, 44] },
+    ],
+  };
+}
+
+describe("Bounded menu navigation", () => {
+  async function navigate(
+    change: (next: AxElementsData) => AxElementsData = (next) => next,
+    line = 'path #7 "Fonts" "Spacing"',
+    legacy = false,
+    userText = "Settings > Fonts > Spacing",
+  ) {
     const adapter = new CodexCliModelAdapter({ model: "gpt-6.3-astra" });
-    const sends: number[] = [],
-      refreshed: number[] = [];
+    const sent: ComputerCommandsData[] = [];
+    const planned: number[] = [];
+    const scans: number[] = [];
     const { planner, add, ring } = fixture(adapter.planStream, {
       sendCommands(d) {
-        sends.push(d.frame_seq);
+        sent.push(d);
         planner.handleCommandResult({
           cmd_id: d.cmd_id,
           ok: true,
           status: "succeeded",
           completed_monotonic_ms: d.frame_seq * 100 + 10,
         });
-        add(meta(d.frame_seq + 1));
-        ring.setAxElements({
-          ...choices(d.frame_seq, "Leaf"),
-          frame_seq: d.frame_seq + 1,
-          table_id: "post-" + d.frame_seq,
-        });
+        const next = d.frame_seq + 1;
+        add(meta(next));
+        ring.setAxElements(next === 2 ? change(menu(next)) : menu(next));
         return true;
       },
       sendInspectRequest(d) {
-        expect(d.ax_frame_seq).toBe(2);
-        refreshed.push(d.ax_frame_seq!);
-        ring.setAxElements({ ...choices(2, "Pine"), table_id: "late" });
+        if (d.ax_frame_seq !== 2) return false;
+        scans.push(d.ax_frame_seq);
+        ring.setAxElements({ ...menu(2), table_id: "late" });
         return true;
       },
     });
     planner.setModelAdapter(adapter);
-    ring.setAxElements(choices(1));
+    if (legacy) add(meta(2, { can_verify_choice: undefined }));
+    ring.setAxElements(menu(legacy ? 2 : 1));
     adapter.planStream = async function* (input) {
-      yield input.turnNumber === 1 ? "follow #21 #2 2" : 'done "checked"';
+      planned.push(input.frameMeta!.seq);
+      if (planned.length === 1)
+        expect(input.pathFollow).toBe(legacy ? undefined : true);
+      yield planned.length === 1 ? line : 'done "checked"';
     };
-    const result = await planner.runTurn({ ...params, maxTurns: 3 });
+    const result = await planner.runTurn({
+      ...params,
+      userText,
+      maxTurns: 4,
+    });
+    return { sent, planned, scans, result };
+  }
+
+  it("resolves each label in a new menu and leaves verification to the model", async () => {
+    const { result, sent, planned } = await navigate();
     expect(result.ok).toBe(true);
-    expect(sends).toEqual([1, 2]);
-    expect(refreshed).toEqual([2]);
+    expect(planned).toEqual([1, 4]);
+    expect(sent.map((d) => d.cmds.map((cmd) => cmd.element))).toEqual(
+      [7, 8, 7].map((index, i) => [
+        { index, table_id: "table-" + (i + 1), cue_index: 4 },
+      ]),
+    );
   });
+
+  it("reads again when a row disappears before the heading updates", async () => {
+    const { sent, scans } = await navigate((page) => ({
+      ...page,
+      elements: menu(1).elements.slice(0, -1),
+    }));
+    expect(scans).toEqual([2]);
+    expect(sent.map((d) => d.frame_seq)).toEqual([1, 2, 3]);
+    expect(sent[1]?.cmds[0]?.element?.table_id).toBe("late");
+  });
+
+  it("also refreshes when the new heading precedes the new rows", async () => {
+    const { sent, scans } = await navigate((page) => ({
+      ...page,
+      elements: [...page.elements.slice(0, 3), ...menu(1).elements.slice(3)],
+    }));
+    expect(scans).toEqual([2]);
+    expect(sent.map((d) => d.frame_seq)).toEqual([1, 2, 3]);
+  });
+
+  it.each(["", "This change is permanent"])(
+    "stops on a separate message, including unnamed text",
+    async (name) => {
+      const { sent, planned } = await navigate((page) => ({
+        ...page,
+        elements: [
+          ...page.elements,
+          {
+            n: 10,
+            role: "AXStaticText",
+            name,
+            bounds: [220, 360, 300, 40],
+            actions: [],
+          },
+        ],
+      }));
+      expect(sent).toHaveLength(1);
+      expect(planned).toEqual([1, 2]);
+    },
+  );
+
+  it.each([
+    "Open Settings only",
+    "Fonts > Spacing",
+    "Settings > Spacing > Fonts",
+    "Settings > Fonts > Spacings",
+  ])(
+    "rejects destinations added or reordered by the model: %s",
+    async (request) => {
+      const { sent } = await navigate(undefined, undefined, false, request);
+      expect(sent).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ["wrong heading", 4, { name: "Help" }],
+    ["duplicate", 7, { name: "Fonts" }],
+    ["missing", 8, { name: "Font" }],
+    ["disabled", 8, { enabled: false }],
+    ["sensitive", 7, { name: "Delete" }],
+    ["another window", 1, { name: "Other" }],
+    ["new web area", 2, { name: "Other" }],
+    ["another heading", 7, { role: "AXHeading", actions: [] }],
+    ["form", 7, { role: "AXTextField", actions: [] }],
+    ["dialog", 7, { role: "AXSheet", actions: [] }],
+  ] as const)("stops before clicking on %s", async (_, n, changes) => {
+    const { sent, planned } = await navigate((page) => ({
+      ...page,
+      elements: page.elements.map((e) =>
+        e.n === n ? { ...e, ...changes } : e,
+      ),
+    }));
+    expect(sent).toHaveLength(1);
+    expect(planned).toEqual([1, 2]);
+  });
+
+  it.each([
+    "path #7 Fonts",
+    'path #7 "Fonts" "Fonts"',
+    'path #7 "History"',
+    'path #7 "Delete"',
+    'path #7 "Fonts" "Spacing" "Tall"',
+    'path #2 "Fonts"',
+  ])("rejects invalid paths without partial input: %s", async (line) => {
+    const { sent } = await navigate(undefined, line);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("requires a companion that validates the cue at mouse down", async () => {
+    const { sent } = await navigate(undefined, 'path #8 "Spacing"', true);
+    expect(sent).toHaveLength(0);
+  });
+});
+
+describe("Model-authorized matching", () => {
+  it.each(["late", "mixed"] as const)(
+    "pairs %s browser controls with post-action pixels without a second capture",
+    async (kind) => {
+      const adapter = new CodexCliModelAdapter({ model: "gpt-6.3-astra" });
+      const sends: number[] = [],
+        refreshed: number[] = [];
+      const { planner, add, ring } = fixture(adapter.planStream, {
+        sendCommands(d) {
+          sends.push(d.frame_seq);
+          planner.handleCommandResult({
+            cmd_id: d.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: d.frame_seq * 100 + 10,
+          });
+          add(meta(d.frame_seq + 1));
+          const page = choices(d.frame_seq, "Leaf");
+          ring.setAxElements({
+            ...page,
+            elements:
+              kind === "mixed" && sends.length === 1
+                ? page.elements.map((e) =>
+                    e.role === "AXButton" ? { ...e, name: "Pine" } : e,
+                  )
+                : page.elements,
+            frame_seq: d.frame_seq + 1,
+            table_id: "post-" + d.frame_seq,
+          });
+          return true;
+        },
+        sendInspectRequest(d) {
+          expect(d.ax_frame_seq).toBe(2);
+          refreshed.push(d.ax_frame_seq!);
+          ring.setAxElements({ ...choices(2, "Pine"), table_id: "late" });
+          return true;
+        },
+      });
+      planner.setModelAdapter(adapter);
+      ring.setAxElements(choices(1));
+      adapter.planStream = async function* (input) {
+        yield input.turnNumber === 1 ? "follow #21 #2 2" : 'done "checked"';
+      };
+      const result = await planner.runTurn({ ...params, maxTurns: 3 });
+      expect(result.ok).toBe(true);
+      expect(sends).toEqual([1, 2]);
+      expect(refreshed).toEqual([2]);
+    },
+  );
 
   it("dispatches one fresh, checked click per changing cue, then returns to Astra for verification", async () => {
     const adapter = new CodexCliModelAdapter({ model: "gpt-6.3-astra" });

@@ -48,6 +48,7 @@ export interface ParsedCommand {
   readonly followCount?: number;
   readonly followCue?: string;
   readonly followLabel?: string;
+  readonly followPath?: readonly string[];
 }
 
 export interface LineParseSuccess {
@@ -74,7 +75,8 @@ export interface LineParserOptions {
         readonly button: number;
         readonly limit: number;
       }
-    | { readonly visual: true; readonly limit: number };
+    | { readonly visual: true; readonly limit: number }
+    | { readonly path: true; readonly limit: number };
 }
 
 interface Token {
@@ -625,9 +627,34 @@ export class LineParser {
         throw new Error(`type expects 1 or 2 arguments, got ${args.length}`);
       }
 
+      case "path": {
+        const offer = this.#follow;
+        if (
+          !offer ||
+          !("path" in offer) ||
+          args.length < 2 ||
+          args.length > offer.limit
+        )
+          throw new Error("Expected a bounded navigation path");
+        const button = parseElementRef(args[0]);
+        const names = args
+          .slice(1)
+          .map((token) => parseQuotedString(token, "destination"));
+        if (
+          names.some((name) => !name.trim() || name.length > 80) ||
+          new Set(names).size !== names.length
+        )
+          throw new Error("Expected distinct destination names");
+        return {
+          ...this.#parseCommand(`click #${button}`, "click", [args[0]!]),
+          followCount: args.length,
+          followPath: names,
+        };
+      }
       case "follow": {
         const offer = this.#follow;
-        if (!offer) throw new Error("Follow unavailable on this observation");
+        if (!offer || "path" in offer)
+          throw new Error("Follow unavailable on this observation");
         this.#assertArity(args, "visual" in offer ? 5 : 3, verb);
         const count = parseFiniteNumber(args.at(-1), "press count");
         if (!Number.isSafeInteger(count) || count < 2 || count > offer.limit)

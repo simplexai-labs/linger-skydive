@@ -399,6 +399,7 @@ export interface VisualLabel {
 
 export interface MediaFrameMetaData {
   readonly can_read_labels?: boolean;
+  readonly can_verify_choice?: boolean;
   readonly visual_labels?: readonly VisualLabel[];
   readonly capture_pid?: number;
   readonly capture_bundle_id?: string;

@@ -1425,6 +1425,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             "tile_count": .int(Int64(tiles)),
         ]
         meta["can_read_labels"] = .bool(true)
+        meta["can_verify_choice"] = .bool(true)
         if let labels { meta["visual_labels"] = .array(labels.entries) }
         if case .inspect(let id, _, _) = request {
             meta["request_id"] = .string(id)
