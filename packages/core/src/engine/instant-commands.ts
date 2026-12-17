@@ -85,6 +85,13 @@ export interface InstantMatchResult {
   readonly summary: string;
 }
 
+interface InstantPlan {
+  readonly scriptedInstantLines?: readonly string[];
+  readonly resolveInstantLines?: (
+    frameMeta: MediaFrameMetaData | undefined,
+  ) => readonly string[] | undefined;
+}
+
 function resolveAnchor(
   frameMeta: MediaFrameMetaData | undefined,
   space: "pixels" | "norm1000",
@@ -107,22 +114,17 @@ function resolveAnchor(
   const safeH = Math.max(1, rh);
   const cx = frameMeta.cursor.x;
   const cy = frameMeta.cursor.y;
-  const inFrame = cx >= rx && cx <= rx + safeW && cy >= ry && cy <= ry + safeH;
+  const inFrame = cx >= rx && cx < rx + safeW && cy >= ry && cy < ry + safeH;
 
   const normX = inFrame ? (cx - rx) / safeW : 0.5;
   const normY = inFrame ? (cy - ry) / safeH : 0.5;
 
-  if (space === "norm1000") {
-    return {
-      x: Math.round(normX * 1000),
-      y: Math.round(normY * 1000),
-      inFrame,
-      pageHeight: Math.max(200, Math.round(frameMeta.height)),
-    };
-  }
+  // Rounding the final pixel up to the extent would hit the next display.
+  const width = space === "norm1000" ? 1000 : frameMeta.width;
+  const height = space === "norm1000" ? 1000 : frameMeta.height;
   return {
-    x: Math.round(normX * frameMeta.width),
-    y: Math.round(normY * frameMeta.height),
+    x: Math.min(width - 1, Math.round(normX * width)),
+    y: Math.min(height - 1, Math.round(normY * height)),
     inFrame,
     pageHeight: Math.max(200, Math.round(frameMeta.height)),
   };
@@ -170,7 +172,36 @@ export class InstantCommandMatcher {
     this.#lastScroll = undefined;
   }
 
+  prepare(
+    rawInput: string,
+    coordinateSpace: InstantMatchContext["coordinateSpace"],
+  ): InstantPlan | undefined {
+    const context = { coordinateSpace, nowMs: Date.now() };
+    const candidate = this.#match(rawInput, context, true);
+    if (!candidate) return undefined;
+    if (candidate.kind !== "click" && candidate.kind !== "scroll") {
+      return { scriptedInstantLines: candidate.lines };
+    }
+    // Input submission can precede its screen frame. Previewing must neither
+    // reuse the previous cursor nor advance the repeat-scroll history.
+    return {
+      resolveInstantLines: (frameMeta) => {
+        if (!frameMeta || !resolveAnchor(frameMeta, coordinateSpace).inFrame)
+          return undefined;
+        return this.match(rawInput, { ...context, frameMeta })?.lines;
+      },
+    };
+  }
+
   match(rawInput: string, ctx: InstantMatchContext): InstantMatchResult | null {
+    return this.#match(rawInput, ctx, false);
+  }
+
+  #match(
+    rawInput: string,
+    ctx: InstantMatchContext,
+    preview: boolean,
+  ): InstantMatchResult | null {
     if (rawInput.includes("\n") || rawInput.includes("\r")) return null;
     if (rawInput.length > MAX_INSTANT_CHARS) return null;
 
@@ -200,6 +231,9 @@ export class InstantCommandMatcher {
     const lower = stripped.toLowerCase();
     const nowMs = ctx.nowMs ?? Date.now();
     const anchor = resolveAnchor(ctx.frameMeta, ctx.coordinateSpace);
+    const rememberScroll = (dy: number): void => {
+      if (!preview) this.#lastScroll = { dy, atMs: nowMs };
+    };
 
     // Exact fixed single-step phrases (checked before the general conjunction filter,
     // because phrases like "zoom in" contain the preposition "in").
@@ -241,7 +275,7 @@ export class InstantCommandMatcher {
     ) {
       if (lower === "again" || lower === "more") {
         const dy = this.#lastScroll.dy;
-        this.#lastScroll = { dy, atMs: nowMs };
+        rememberScroll(dy);
         return {
           kind: "scroll",
           lines: [
@@ -255,7 +289,7 @@ export class InstantCommandMatcher {
         const dy =
           Math.round(this.#lastScroll.dy * 0.5) ||
           Math.sign(this.#lastScroll.dy) * NOTCH_PX;
-        this.#lastScroll = { dy, atMs: nowMs };
+        rememberScroll(dy);
         return {
           kind: "scroll",
           lines: [
@@ -268,7 +302,7 @@ export class InstantCommandMatcher {
       if (lower === "another page") {
         const dir = Math.sign(this.#lastScroll.dy) || 1;
         const dy = dir * Math.round(anchor.pageHeight * PAGE_FRACTION);
-        this.#lastScroll = { dy, atMs: nowMs };
+        rememberScroll(dy);
         return {
           kind: "scroll",
           lines: [
@@ -285,7 +319,7 @@ export class InstantCommandMatcher {
     if (pageMatch?.[1]) {
       const dir = pageMatch[1] === "down" ? 1 : -1;
       const dy = dir * Math.round(anchor.pageHeight * PAGE_FRACTION);
-      this.#lastScroll = { dy, atMs: nowMs };
+      rememberScroll(dy);
       return {
         kind: "scroll",
         lines: [
@@ -318,7 +352,7 @@ export class InstantCommandMatcher {
         magnitude = notches * NOTCH_PX;
       }
       const dy = dir * Math.min(4500, magnitude);
-      this.#lastScroll = { dy, atMs: nowMs };
+      rememberScroll(dy);
       return {
         kind: "scroll",
         lines: [
@@ -331,7 +365,7 @@ export class InstantCommandMatcher {
 
     // 3. Click at cursor (requires cursor inside active frame)
     if (
-      anchor.inFrame &&
+      (preview || anchor.inFrame) &&
       (lower === "click" || lower === "double click" || lower === "right click")
     ) {
       const cmdLine =

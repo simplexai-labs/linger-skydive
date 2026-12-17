@@ -148,12 +148,36 @@ public enum HeldInputKind: Hashable, Sendable {
 /// emergency release never disturbs keys physically held by the human user.
 public final class ModifierTracker: @unchecked Sendable {
     private let lock = NSLock()
-    private var aiHeldModifiers: Set<String> = []
-    private var aiHeldKeys: [String: CGKeyCode] = [:]
-    private var aiHeldMouseButtons: Set<String> = []
-    private var aiMousePressedAt: CGPoint?
+    // A nil PID means this press was sent to HID. Never infer its destination
+    // from the current mode or from the app that happens to be active at stop.
+    struct Press {
+        let kind: HeldInputKind
+        let targetPID: pid_t?
+        let code: CGKeyCode?
+        let point: CGPoint?
 
-    public init() {}
+        var releaseOrder: Int {
+            switch kind {
+            case .key: return 0
+            case .modifier: return 1
+            case .mouseButton: return 2
+            }
+        }
+    }
+
+    private var held: [Press] = []
+    private let releaseSink: (CGEvent, pid_t?) -> Void
+
+    public convenience init() {
+        self.init { event, pid in
+            if let pid { event.postToPid(pid) }
+            else { event.post(tap: .cghidEventTap) }
+        }
+    }
+
+    init(releaseSink: @escaping (CGEvent, pid_t?) -> Void) {
+        self.releaseSink = releaseSink
+    }
 
     public static func normalizeModifier(_ raw: String) -> String? {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -183,89 +207,98 @@ public final class ModifierTracker: @unchecked Sendable {
         }
     }
 
-    public func markModifierDown(_ raw: String) {
-        guard let canonical = Self.normalizeModifier(raw) else { return }
-        lock.lock()
-        aiHeldModifiers.insert(canonical)
-        lock.unlock()
+    private func markDown(_ kind: HeldInputKind, targetPID: pid_t?, code: CGKeyCode? = nil, point: CGPoint? = nil) {
+        lock.withLock {
+            held.removeAll { $0.kind == kind && $0.targetPID == targetPID }
+            held.append(Press(kind: kind, targetPID: targetPID, code: code, point: point))
+        }
     }
 
-    public func markModifierUp(_ raw: String) {
-        guard let canonical = Self.normalizeModifier(raw) else { return }
-        lock.lock()
-        aiHeldModifiers.remove(canonical)
-        lock.unlock()
+    // A named release can arrive after the target changed. Prefer its matching
+    // receiver when several apps hold the same key, otherwise use the original.
+    func takePress(
+        _ kind: HeldInputKind, code: CGKeyCode? = nil, preferredPID: pid_t? = nil,
+        exactPID: Bool = false, consume: Bool = true
+    ) -> Press? {
+        lock.withLock {
+            func matches(_ press: Press) -> Bool {
+                if press.kind == kind { return true }
+                if case .key = kind, case .key = press.kind, let code { return press.code == code }
+                return false
+            }
+            let index = held.lastIndex { $0.targetPID == preferredPID && matches($0) }
+                ?? (exactPID ? nil : held.lastIndex(where: matches))
+            guard let index else { return nil }
+            return consume ? held.remove(at: index) : held[index]
+        }
     }
 
-    public func markKeyDown(_ rawKey: String, code: CGKeyCode) {
+    public func markModifierDown(_ raw: String, targetPID: pid_t? = nil) {
+        guard let canonical = Self.normalizeModifier(raw) else { return }
+        markDown(.modifier(canonical), targetPID: targetPID, code: Self.keyCodeForModifier(canonical))
+    }
+
+    public func markModifierUp(_ raw: String, targetPID: pid_t? = nil) {
+        guard let canonical = Self.normalizeModifier(raw) else { return }
+        _ = takePress(.modifier(canonical), preferredPID: targetPID, exactPID: true)
+    }
+
+    public func markKeyDown(_ rawKey: String, code: CGKeyCode, targetPID: pid_t? = nil) {
         let canonical = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !canonical.isEmpty else { return }
-        lock.lock()
-        aiHeldKeys[canonical] = code
-        lock.unlock()
+        markDown(.key(canonical), targetPID: targetPID, code: code)
     }
 
     @discardableResult
     public func markKeyUp(_ rawKey: String, code: CGKeyCode? = nil) -> CGKeyCode? {
         let canonical = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !canonical.isEmpty else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        if let removed = aiHeldKeys.removeValue(forKey: canonical) {
-            return removed
-        }
-        if let code, let alias = aiHeldKeys.first(where: { $0.value == code })?.key {
-            return aiHeldKeys.removeValue(forKey: alias)
-        }
-        return nil
+        return takePress(.key(canonical), code: code)?.code
     }
 
-    public func markMouseDown(_ button: String, at point: CGPoint? = nil) {
+    public func markMouseDown(_ button: String, at point: CGPoint? = nil, targetPID: pid_t? = nil) {
         let normalized = button.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        lock.lock()
-        aiHeldMouseButtons.insert(normalized)
-        if let point {
-            aiMousePressedAt = point
-        }
-        lock.unlock()
+        markDown(.mouseButton(normalized), targetPID: targetPID, point: point)
     }
 
-    public func markMouseUp(_ button: String) {
+    public func markMouseUp(_ button: String, targetPID: pid_t? = nil) {
         let normalized = button.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        lock.lock()
-        aiHeldMouseButtons.remove(normalized)
-        if aiHeldMouseButtons.isEmpty {
-            aiMousePressedAt = nil
-        }
-        lock.unlock()
+        _ = takePress(.mouseButton(normalized), preferredPID: targetPID, exactPID: true)
     }
 
     public func snapshotHeld() -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return (
-            Array(aiHeldModifiers) +
-            aiHeldKeys.keys.map { "key:\($0)" } +
-            aiHeldMouseButtons.map { "mouse:\($0)" }
-        ).sorted()
+        lock.withLock { held.map { $0.kind.label }.sorted() }
     }
 
     public func snapshotAIHeldModifiers() -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return Array(aiHeldModifiers).sorted()
+        lock.withLock {
+            held.compactMap { press -> String? in
+                if case .modifier(let name) = press.kind { return name }
+                return nil
+            }.sorted()
+        }
     }
 
     public func snapshotAIHeldKeys() -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return Array(aiHeldKeys.keys).sorted()
+        lock.withLock {
+            held.compactMap { press -> String? in
+                if case .key(let name) = press.kind { return name }
+                return nil
+            }.sorted()
+        }
     }
 
-    public func activeModifierFlags() -> CGEventFlags {
-        lock.lock()
-        let mods = aiHeldModifiers
-        lock.unlock()
+    func activeModifiers(targetPID: pid_t?) -> [String] {
+        lock.withLock {
+            held.compactMap { press -> String? in
+                if case .modifier(let name) = press.kind, press.targetPID == targetPID { return name }
+                return nil
+            }
+        }
+    }
+
+    public func activeModifierFlags(targetPID: pid_t? = nil) -> CGEventFlags {
+        let mods = activeModifiers(targetPID: targetPID)
         var flags: CGEventFlags = []
         if mods.contains("cmd") { flags.insert(.maskCommand) }
         if mods.contains("shift") { flags.insert(.maskShift) }
@@ -276,108 +309,62 @@ public final class ModifierTracker: @unchecked Sendable {
     }
 
     public func currentMousePressedAt() -> CGPoint? {
-        lock.lock()
-        defer { lock.unlock() }
-        return aiMousePressedAt
+        lock.withLock { held.last(where: { $0.point != nil })?.point }
     }
 
     @discardableResult
     public func releaseAIHeldOnly(
         postEvents: Bool = true,
         cursorPoint: CGPoint = .zero,
-        targetPID: pid_t? = nil,
+        targetPID _: pid_t? = nil,
         eventObserver: ((_ kind: String, _ point: CGPoint?) -> Void)? = nil
     ) -> [String] {
-        lock.lock()
-        let mods = Array(aiHeldModifiers).sorted()
-        let keys = aiHeldKeys.sorted { $0.key < $1.key }
-        let buttons = Array(aiHeldMouseButtons).sorted()
-        let releasePoint = aiMousePressedAt ?? cursorPoint
-        aiHeldModifiers.removeAll()
-        aiHeldKeys.removeAll()
-        aiHeldMouseButtons.removeAll()
-        aiMousePressedAt = nil
-        lock.unlock()
+        // Drain once under the lock. A simultaneous disconnect and Escape
+        // cannot send duplicate releases or substitute the new target PID.
+        let presses = lock.withLock {
+            let pending = held
+            held.removeAll()
+            return pending
+        }.sorted { ($0.releaseOrder, $0.kind.label) < ($1.releaseOrder, $1.kind.label) }
 
-        var released: [String] = []
-        if postEvents {
-            let source = CGEventSource(stateID: .privateState)
-            source?.localEventsSuppressionInterval = 0
-            // Release regular held keys (e.g. WASD/Arrows/Space) first before releasing modifiers.
-            for (keyName, code) in keys {
-                if let ev = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
-                    ev.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
-                    if let pid = targetPID {
-                        ev.postToPid(pid)
-                    } else {
-                        ev.post(tap: .cghidEventTap)
-                    }
+        let source = postEvents ? CGEventSource(stateID: .privateState) : nil
+        source?.localEventsSuppressionInterval = 0
+        func post(_ event: CGEvent?, to pid: pid_t?) {
+            guard let event else { return }
+            event.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
+            releaseSink(event, pid)
+        }
+        for press in presses {
+            switch press.kind {
+            case .key, .modifier:
+                if postEvents, let code = press.code {
+                    post(CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false), to: press.targetPID)
                 }
-                eventObserver?("keyUp:key:\(keyName)", nil)
-                released.append("key:\(keyName)")
-            }
-            for mod in mods {
-                if let code = Self.keyCodeForModifier(mod),
-                   let ev = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) {
-                    ev.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
-                    if let pid = targetPID {
-                        ev.postToPid(pid)
-                    } else {
-                        ev.post(tap: .cghidEventTap)
-                    }
-                }
-                eventObserver?("keyUp:\(mod)", nil)
-                released.append(mod)
-            }
-            for btn in buttons {
+                eventObserver?("keyUp:\(press.kind.label)", nil)
+            case .mouseButton(let button):
+                let releasePoint = press.point ?? cursorPoint
                 let type: CGEventType
                 let cgButton: CGMouseButton
-                switch btn {
-                case "right":
-                    type = .rightMouseUp
-                    cgButton = .right
-                case "middle":
-                    type = .otherMouseUp
-                    cgButton = .center
-                default:
-                    type = .leftMouseUp
-                    cgButton = .left
+                switch button {
+                case "right": type = .rightMouseUp; cgButton = .right
+                case "middle": type = .otherMouseUp; cgButton = .center
+                default: type = .leftMouseUp; cgButton = .left
                 }
-                // Safe drag-abort: move pointer back to where the AI button went down before releasing.
-                if targetPID == nil,
-                   let moveBack = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: releasePoint, mouseButton: .left) {
-                    moveBack.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
-                    moveBack.post(tap: .cghidEventTap)
-                }
-                eventObserver?("dragRollback:\(btn)", releasePoint)
-                if let ev = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: releasePoint, mouseButton: cgButton) {
-                    ev.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
-                    if let pid = targetPID {
-                        ev.postToPid(pid)
-                    } else {
-                        ev.post(tap: .cghidEventTap)
+                if press.targetPID == nil {
+                    if postEvents {
+                        post(CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
+                                     mouseCursorPosition: releasePoint, mouseButton: .left), to: nil)
                     }
+                    eventObserver?("dragRollback:\(button)", releasePoint)
                 }
-                eventObserver?("mouseUp:\(btn)", releasePoint)
-                released.append("mouse:\(btn)")
-            }
-        } else {
-            for (keyName, _) in keys {
-                eventObserver?("keyUp:key:\(keyName)", nil)
-                released.append("key:\(keyName)")
-            }
-            for mod in mods {
-                eventObserver?("keyUp:\(mod)", nil)
-                released.append(mod)
-            }
-            for btn in buttons {
-                eventObserver?("dragRollback:\(btn)", releasePoint)
-                eventObserver?("mouseUp:\(btn)", releasePoint)
-                released.append("mouse:\(btn)")
+                if postEvents {
+                    post(CGEvent(mouseEventSource: source, mouseType: type,
+                                 mouseCursorPosition: releasePoint, mouseButton: cgButton), to: press.targetPID)
+                }
+                eventObserver?("mouseUp:\(button)", releasePoint)
             }
         }
-
-        return released
+        return presses.map { $0.kind.label }
     }
 
     @discardableResult
@@ -421,10 +408,7 @@ public enum ModePolicy {
             return nil
         case .background:
             if verb == "press", command.element == nil, let raw = command.args.first?.stringValue {
-                let normalized = normalizeComboForPolicy(raw)
-                if backgroundBlockedCombos.contains(normalized) {
-                    return "background_mode_global_shortcut_denied"
-                }
+                return backgroundShortcutError(raw)
             }
             return nil
         case .dryRun, .drive:
@@ -432,7 +416,7 @@ public enum ModePolicy {
         }
     }
 
-    private static func normalizeComboForPolicy(_ raw: String) -> String {
+    static func backgroundShortcutError(_ raw: String) -> String? {
         let parts = raw.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
         var mods: [String] = []
         var keys: [String] = []
@@ -445,7 +429,8 @@ public enum ModePolicy {
         }
         let order = ["cmd", "ctrl", "option", "shift", "fn"]
         mods.sort { (order.firstIndex(of: $0) ?? 99) < (order.firstIndex(of: $1) ?? 99) }
-        return (mods + keys).joined(separator: "+")
+        let combo = (mods + keys).joined(separator: "+")
+        return backgroundBlockedCombos.contains(combo) ? "background_mode_global_shortcut_denied" : nil
     }
 }
 
@@ -837,6 +822,8 @@ public final class UserInputTap: @unchecked Sendable {
 }
 
 public protocol OverlayCommandVisuals: AnyObject {
+    /// Return false when the user's overlay interaction takes priority over foreground input.
+    func prepareForPointerInput(at point: CGPoint) -> Bool
     func animateCursorMove(to point: CGPoint, duration: TimeInterval)
     func animateCursorClick(at point: CGPoint)
     func drawInk(payload: InkDrawPayload)
@@ -848,6 +835,7 @@ public protocol OverlayCommandVisuals: AnyObject {
 }
 
 public extension OverlayCommandVisuals {
+    func prepareForPointerInput(at point: CGPoint) -> Bool { true }
     func applyStreamingDelta(commandId: String, commandType: String, append: String?, points: [[Double]]?) {}
     func cancelStreamingAnnotation(commandId: String) {}
     func finalizeStreamingAnnotation(commandId: String) {}
@@ -918,9 +906,12 @@ public final class CommandExecutor: @unchecked Sendable {
     private let modifierTracker: ModifierTracker
     private let inputTap: UserInputTap
     private let frontmostBundleIDProvider: @Sendable () -> String?
+    private let frontmostPIDProvider: @Sendable () -> pid_t?
     private let secureInputChecker: @Sendable () -> Bool
     private let ownPID: pid_t = ProcessInfo.processInfo.processIdentifier
     private weak var visuals: OverlayCommandVisuals?
+    private let clickMatches: @Sendable (CGPoint, UInt64) -> Bool
+    private let checkBeforeDown: @Sendable (CGPoint, UInt64) -> Bool
     private var cropProvider: (@Sendable (CGRect) -> Data?)?
 
     private var currentCursor: CGPoint = CGPoint(x: 400, y: 400)
@@ -947,7 +938,10 @@ public final class CommandExecutor: @unchecked Sendable {
         inputTap: UserInputTap,
         visuals: OverlayCommandVisuals? = nil,
         frontmostBundleIDProvider: (@Sendable () -> String?)? = nil,
+        frontmostPIDProvider: (@Sendable () -> pid_t?)? = nil,
         secureInputChecker: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() },
+        clickMatches: @escaping @Sendable (CGPoint, UInt64) -> Bool = { _, _ in true },
+        checkBeforeDown: (@Sendable (CGPoint, UInt64) -> Bool)? = nil,
         cropProvider: (@Sendable (CGRect) -> Data?)? = nil,
         liveTypingSink: (@Sendable (_ chunk: String, _ targetPID: pid_t?) -> Void)? = nil,
         backgroundSecureFieldChecker: (@Sendable (pid_t) -> Bool)? = nil
@@ -958,8 +952,11 @@ public final class CommandExecutor: @unchecked Sendable {
         self.modifierTracker = modifierTracker
         self.inputTap = inputTap
         self.visuals = visuals
-        self.frontmostBundleIDProvider = frontmostBundleIDProvider ?? { Self.defaultFrontmostBundleID() }
+        self.frontmostBundleIDProvider = frontmostBundleIDProvider ?? { Self.frontApplication()?.bundleIdentifier }
+        self.frontmostPIDProvider = frontmostPIDProvider ?? { Self.frontApplication()?.processIdentifier }
         self.secureInputChecker = secureInputChecker
+        self.clickMatches = clickMatches
+        self.checkBeforeDown = checkBeforeDown ?? clickMatches
         self.cropProvider = cropProvider
         self.liveTypingSink = liveTypingSink
         self.backgroundSecureFieldChecker = backgroundSecureFieldChecker ?? { [axBuilder] pid in
@@ -986,6 +983,7 @@ public final class CommandExecutor: @unchecked Sendable {
     public func setBoundTarget(bundleID: String?, pid: pid_t? = nil) {
         stateLock.withLock {
             if let bundleID, !bundleID.isEmpty {
+                if bundleID != lastTargetBundleID { lastTargetPID = nil }
                 lastTargetBundleID = bundleID
             }
             if let pid, pid > 0 {
@@ -1178,8 +1176,41 @@ public final class CommandExecutor: @unchecked Sendable {
             )
         }
 
-        if let tb = payload.targetBundleId, !tb.isEmpty {
-            stateLock.withLock { lastTargetBundleID = tb }
+        // A second process can own the same bundle. Check at dispatch, even when
+        // no new screen pixels arrived during planning or user confirmation.
+        let typingUpdate = payload.streamUpdates?.contains {
+            $0.op != .cancelled && ($0.commandType == "type" || $0.commandId == currentActiveTypingID())
+        } == true
+        if let pid = payload.inputCapturePID, payload.needsPostActionFrame || typingUpdate {
+            let valid: Bool
+            if payload.mode == .background {
+                if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+                   let bundle = app.bundleIdentifier, pid != ownPID,
+                   payload.targetBundleId == nil || bundle == payload.targetBundleId {
+                    valid = stateLock.withLock {
+                        guard lastTargetPID == nil || lastTargetPID == pid,
+                              lastTargetBundleID == nil || lastTargetBundleID == bundle else { return false }
+                        lastTargetPID = pid
+                        lastTargetBundleID = bundle
+                        return true
+                    }
+                } else {
+                    valid = false
+                }
+            } else {
+                valid = frontmostPIDProvider() == pid
+            }
+            if !valid {
+                return CommandExecutionOutcome(
+                    ok: false, error: "stale_context", status: .skipped, code: .staleContext,
+                    heldModifiers: modifierTracker.snapshotAIHeldModifiers()
+                )
+            }
+        }
+
+        if payload.mode == .background, !payload.isCleanupOnly,
+           payload.inputCapturePID == nil, let tb = payload.targetBundleId, !tb.isEmpty {
+            setBoundTarget(bundleID: tb)
         }
 
         let frontBundle = frontmostBundleIDProvider()
@@ -1288,6 +1319,8 @@ public final class CommandExecutor: @unchecked Sendable {
                 cmd,
                 mode: payload.mode,
                 targetBundleId: payload.targetBundleId,
+                inputPID: payload.inputCapturePID,
+                frameSeq: payload.frameSeq,
                 snapshot: fenceSnapshot,
                 generation: activeGen,
                 sleepMode: forceRelativeWait ? "fixed" : payload.sleepMode,
@@ -1358,7 +1391,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     )
                 }
                 if payload.mode == .background,
-                   let pid = resolveBackgroundPID(at: nil, preferredBundleID: payload.targetBundleId) {
+                   let pid = resolveBackgroundPID(at: nil, preferredBundleID: payload.targetBundleId, capturePID: payload.inputCapturePID) {
                     if isPIDProtected(pid) {
                         return CommandExecutionOutcome(
                             ok: false,
@@ -1479,7 +1512,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     }
                     let targetPID: pid_t?
                     if payload.mode == .background {
-                        guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: payload.targetBundleId) else {
+                        guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: payload.targetBundleId, capturePID: payload.inputCapturePID) else {
                             stateLock.withLock {
                                 if activeTypingID == update.commandId { activeTypingID = nil }
                             }
@@ -1517,7 +1550,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     }
                     let sink = stateLock.withLock { liveTypingSink }
                     if let sink {
-                        if currentInterruptionRevision() != expectedRev {
+                        if !canType(targetPID: targetPID, inputPID: payload.inputCapturePID, generation: generation, expectedRev: expectedRev) {
                             stateLock.withLock {
                                 if activeTypingID == update.commandId { activeTypingID = nil }
                             }
@@ -1534,7 +1567,7 @@ public final class CommandExecutor: @unchecked Sendable {
                         guard AXIsProcessTrusted() else {
                             return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
                         }
-                        let typedOK = postLiveTypingChunk(chunk, targetPID: targetPID, expectedRev: expectedRev)
+                        let typedOK = postUnicodeText(chunk, targetPID: targetPID, inputPID: payload.inputCapturePID, generation: generation, expectedRev: expectedRev)
                         if !typedOK {
                             stateLock.withLock {
                                 if activeTypingID == update.commandId { activeTypingID = nil }
@@ -1638,6 +1671,8 @@ public final class CommandExecutor: @unchecked Sendable {
                     cmd,
                     mode: payload.mode,
                     targetBundleId: payload.targetBundleId,
+                    inputPID: payload.inputCapturePID,
+                    frameSeq: payload.frameSeq,
                     snapshot: snapshot,
                     generation: generation,
                     sleepMode: forceRelativeWait ? "fixed" : (update.sleepMode ?? payload.sleepMode),
@@ -1707,6 +1742,8 @@ public final class CommandExecutor: @unchecked Sendable {
         _ cmd: ComputerCommand,
         mode: SkydiveMode,
         targetBundleId: String?,
+        inputPID: pid_t?,
+        frameSeq: UInt64,
         snapshot: DisplayFrameSnapshot,
         generation: UInt64,
         sleepMode: String? = nil,
@@ -1716,7 +1753,12 @@ public final class CommandExecutor: @unchecked Sendable {
         if isCancelled(generation) {
             return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
         }
+        func canAct() -> Bool { !isCancelled(generation) }
         let verb = cmd.verb.lowercased()
+        if mode == .drive || mode == .background, let inputPID, let ref = cmd.element,
+           !axBuilder.ownsElement(tableId: ref.tableId, index: ref.index, pid: inputPID) {
+            return staleInput()
+        }
 
         switch verb {
         case "say":
@@ -1836,8 +1878,8 @@ public final class CommandExecutor: @unchecked Sendable {
                 return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
             if mode == .background {
-                guard let pid = resolveBackgroundPID(at: pt, preferredBundleID: targetBundleId) else {
-                    return CommandExecutionOutcome(ok: false, error: "no_target_app")
+                guard let pid = resolveBackgroundPID(at: pt, preferredBundleID: targetBundleId, capturePID: inputPID) else {
+                    return missingBackgroundTarget(inputPID)
                 }
                 if isPIDProtected(pid) {
                     return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
@@ -1848,6 +1890,7 @@ public final class CommandExecutor: @unchecked Sendable {
             guard AXIsProcessTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
             }
+            if let blocked = preparePointer(at: pt, targetPID: nil, inputPID: inputPID, generation: generation) { return blocked }
             postMouseMove(to: pt, targetPID: nil)
             return CommandExecutionOutcome(ok: true, observed: ["via": "hid-events"])
 
@@ -1881,37 +1924,47 @@ public final class CommandExecutor: @unchecked Sendable {
                     switch axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index) {
                     case .success(let validated):
                         if let clickPt = validated.center ?? pt {
-                            return performCoordinateClick(at: clickPt, button: button, clickCount: clickCount, mode: mode, targetBundleId: targetBundleId, preferredPID: validated.pid)
+                            return performCoordinateClick(
+                                at: clickPt, button: button, clickCount: clickCount, mode: mode,
+                                targetBundleId: targetBundleId, preferredPID: validated.pid, inputPID: inputPID, generation: generation
+                            ) {
+                                self.axBuilder.validatesChoice(elRef, at: clickPt)
+                            }
                         }
                     case .failure(let err):
                         return mapAXError(err)
                     }
                 }
                 if clickCount == 1 && button == "left" {
-                    switch axBuilder.performPress(tableId: elRef.tableId, index: elRef.index) {
+                    let result = axBuilder.performPress(tableId: elRef.tableId, index: elRef.index, canAct: canAct)
+                    guard canAct() else { return cancelledInput() }
+                    switch result {
                     case .success:
                         if let elInfo {
                             setBoundTarget(bundleID: elInfo.bundleID, pid: elInfo.pid)
                         }
                         return CommandExecutionOutcome(ok: true, observed: ["via": "ax-press"])
-                    case .failure(.protectedApp):
-                        return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
-                    case .failure(.accessibilityDenied):
-                        return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
-                    case .failure(.staleTarget(let reason)):
-                        return CommandExecutionOutcome(ok: false, error: "stale_target:\(reason)")
-                    case .failure:
-                        break // Fall through to coordinate click at element center.
+                    case .failure(.actionUnsupported), .failure(.axFailure):
+                        break
+                    case .failure(let error):
+                        return mapAXError(error)
                     }
+                }
+                if case .failure(let error) = axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index) {
+                    return mapAXError(error)
                 }
                 guard let clickPt = pt else {
                     return CommandExecutionOutcome(ok: false, error: "unknown_element_ref")
                 }
-                return performCoordinateClick(at: clickPt, button: button, clickCount: clickCount, mode: mode, targetBundleId: targetBundleId, preferredPID: elInfo?.pid)
+                return performCoordinateClick(at: clickPt, button: button, clickCount: clickCount, mode: mode, targetBundleId: targetBundleId, preferredPID: elInfo?.pid, inputPID: inputPID, generation: generation)
             }
 
             guard let pt = resolvePoint(cmd: cmd, snapshot: snapshot) else {
                 return CommandExecutionOutcome(ok: false, error: "missing_target_point")
+            }
+            if mode != .dryRun {
+                guard waitForChannelQuiet(.click, generation: generation) else { return cancelledInput() }
+                guard clickMatches(pt, frameSeq) else { return supersededImage() }
             }
             let clickMoveDur = PointerKinematics.durationSeconds(
                 distancePt: PointerKinematics.distance(currentCursor, pt),
@@ -1923,10 +1976,15 @@ public final class CommandExecutor: @unchecked Sendable {
             if mode == .dryRun {
                 return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
             }
-            if !waitForChannelQuiet(.click, generation: generation) {
-                return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
+            var superseded = false
+            let outcome = performCoordinateClick(
+                at: pt, button: button, clickCount: clickCount, mode: mode,
+                targetBundleId: targetBundleId, preferredPID: nil, inputPID: inputPID, generation: generation
+            ) {
+                superseded = !self.checkBeforeDown(pt, frameSeq)
+                return !superseded
             }
-            return performCoordinateClick(at: pt, button: button, clickCount: clickCount, mode: mode, targetBundleId: targetBundleId, preferredPID: nil)
+            return superseded && !isCancelled(generation) ? supersededImage() : outcome
 
         case "drag":
             guard let start = resolvePoint(cmd: cmd, snapshot: snapshot, argOffset: 0),
@@ -1956,8 +2014,8 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             let targetPID: pid_t?
             if mode == .background {
-                guard let pid = resolveBackgroundPID(at: start, preferredBundleID: targetBundleId) else {
-                    return CommandExecutionOutcome(ok: false, error: "no_target_app")
+                guard let pid = resolveBackgroundPID(at: start, preferredBundleID: targetBundleId, capturePID: inputPID) else {
+                    return missingBackgroundTarget(inputPID)
                 }
                 if isPIDProtected(pid) {
                     return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
@@ -1966,6 +2024,7 @@ public final class CommandExecutor: @unchecked Sendable {
             } else {
                 targetPID = nil
             }
+            if let blocked = preparePointer(at: start, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
             let dragCompleted = postMouseDrag(from: start, to: end, duration: dragDur, generation: generation, targetPID: targetPID)
             return dragCompleted
                 ? CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
@@ -1992,18 +2051,25 @@ public final class CommandExecutor: @unchecked Sendable {
             guard AXIsProcessTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
             }
+            let targetPID: pid_t?
             if mode == .background {
-                guard let pid = resolveBackgroundPID(at: pt, preferredBundleID: targetBundleId) else {
-                    return CommandExecutionOutcome(ok: false, error: "no_target_app")
+                guard let pid = resolveBackgroundPID(at: pt, preferredBundleID: targetBundleId, capturePID: inputPID) else {
+                    return missingBackgroundTarget(inputPID)
                 }
                 if isPIDProtected(pid) {
                     return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
                 }
-                postScroll(at: pt, dx: dx, dy: dy, targetPID: pid)
-                return CommandExecutionOutcome(ok: true, observed: ["via": "pid-events", "pid": String(pid)])
+                targetPID = pid
+            } else {
+                targetPID = nil
             }
-            postScroll(at: pt, dx: dx, dy: dy, targetPID: nil)
-            return CommandExecutionOutcome(ok: true, observed: ["via": "hid-events"])
+            if let blocked = preparePointer(at: pt, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
+            guard postScroll(at: pt, dx: dx, dy: dy, targetPID: targetPID, generation: generation) else {
+                return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
+            }
+            var observed = ["via": targetPID == nil ? "hid-events" : "pid-events"]
+            if let targetPID { observed["pid"] = String(targetPID) }
+            return CommandExecutionOutcome(ok: true, observed: observed)
 
         case "press":
             if let elRef = cmd.element {
@@ -2023,13 +2089,15 @@ public final class CommandExecutor: @unchecked Sendable {
                     switch axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index) {
                     case .success(let validated):
                         if let clickPt = validated.center {
-                            return performCoordinateClick(at: clickPt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: validated.pid)
+                            return performCoordinateClick(at: clickPt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: validated.pid, inputPID: inputPID, generation: generation)
                         }
                     case .failure(let err):
                         return mapAXError(err)
                     }
                 }
-                switch axBuilder.performPress(tableId: elRef.tableId, index: elRef.index) {
+                let result = axBuilder.performPress(tableId: elRef.tableId, index: elRef.index, canAct: canAct)
+                guard canAct() else { return cancelledInput() }
+                switch result {
                 case .success:
                     if let elInfo {
                         setBoundTarget(bundleID: elInfo.bundleID, pid: elInfo.pid)
@@ -2038,7 +2106,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 case .failure(.actionUnsupported), .failure(.axFailure):
                     // Fallback to center click on non-AXPress controls (preserves background isolation via postToPid).
                     if let pt = elInfo?.center {
-                        return performCoordinateClick(at: pt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: elInfo?.pid)
+                        return performCoordinateClick(at: pt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: elInfo?.pid, inputPID: inputPID, generation: generation)
                     }
                     return CommandExecutionOutcome(ok: false, error: "ax_action_unsupported_AXPress")
                 case .failure(let err):
@@ -2057,28 +2125,32 @@ public final class CommandExecutor: @unchecked Sendable {
             guard let combo = cmd.args.first?.stringValue, !combo.isEmpty else {
                 return CommandExecutionOutcome(ok: false, error: "missing_key_combo")
             }
+            let targetPID: pid_t?
             if mode == .background {
-                guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId) else {
-                    return CommandExecutionOutcome(ok: false, error: "no_target_app")
+                guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId, capturePID: inputPID) else {
+                    return missingBackgroundTarget(inputPID)
                 }
                 if isPIDProtected(pid) {
                     return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
                 }
-                switch axBuilder.performAXKeyCombo(pid: pid, combo: combo) {
-                case .handled(let via):
-                    return CommandExecutionOutcome(ok: true, observed: ["via": via, "pid": String(pid)])
-                case .secureElement:
-                    return CommandExecutionOutcome(ok: false, error: "secure_input", nackReason: "secure_input")
-                case .unsupported:
-                    break
+                let effective = (modifierTracker.activeModifiers(targetPID: pid) + [combo]).joined(separator: "+")
+                if let error = ModePolicy.backgroundShortcutError(effective) {
+                    return CommandExecutionOutcome(ok: false, error: error)
                 }
-                return postKeyCombo(combo, targetPID: pid)
-                    ? CommandExecutionOutcome(ok: true, observed: ["via": "pid-events", "pid": String(pid)])
-                    : CommandExecutionOutcome(ok: false, error: "unknown_key_combo")
+                let result = axBuilder.performAXKeyCombo(pid: pid, combo: effective, canAct: canAct)
+                if let outcome = backgroundAXOutcome(result, pid: pid, generation: generation) { return outcome }
+                targetPID = pid
+            } else {
+                if let inputPID, frontmostPIDProvider() != inputPID { return staleInput() }
+                targetPID = nil
             }
-            return postKeyCombo(combo, targetPID: nil)
-                ? CommandExecutionOutcome(ok: true, observed: ["via": "hid-events"])
-                : CommandExecutionOutcome(ok: false, error: "unknown_key_combo")
+            let posted = postKeyCombo(combo, targetPID: targetPID, generation: generation, send: postKey)
+            guard canAct() else { return cancelledInput() }
+            guard posted else { return CommandExecutionOutcome(ok: false, error: "unknown_key_combo") }
+            if let targetPID {
+                return CommandExecutionOutcome(ok: true, observed: ["via": "pid-events", "pid": String(targetPID)])
+            }
+            return CommandExecutionOutcome(ok: true, observed: ["via": "hid-events"])
 
         case "type":
             if let elRef = cmd.element {
@@ -2097,29 +2169,33 @@ public final class CommandExecutor: @unchecked Sendable {
                 if mode == .dryRun {
                     return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
                 }
-                switch axBuilder.performType(tableId: elRef.tableId, index: elRef.index, text: text) {
+                let result = axBuilder.performType(tableId: elRef.tableId, index: elRef.index, text: text, canAct: canAct)
+                guard canAct() else { return cancelledInput() }
+                switch result {
                 case .success:
                     if let elInfo {
                         setBoundTarget(bundleID: elInfo.bundleID, pid: elInfo.pid)
                     }
                     return CommandExecutionOutcome(ok: true, observed: ["via": "ax-insert"])
-                case .failure(.protectedApp):
-                    return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
-                case .failure(.accessibilityDenied):
-                    return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
-                case .failure(.staleTarget(let reason)):
-                    return CommandExecutionOutcome(ok: false, error: "stale_target:\(reason)")
-                case .failure:
-                    // Fallback: click element center (via pid-events in background or HID in drive) then type.
-                    if let pt = elInfo?.center {
-                        let clickRes = performCoordinateClick(at: pt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: elInfo?.pid)
+                case .failure(.actionUnsupported), .failure(.axFailure):
+                    // Never send text to whichever control inherited focus after a UI change.
+                    guard let elInfo else { return staleInput() }
+                    if !axBuilder.isFocusedTextTarget(tableId: elRef.tableId, index: elRef.index) {
+                        guard case .success(let target) = axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index),
+                              target.pid == elInfo.pid, let pt = target.center else { return staleInput() }
+                        let clickRes = performCoordinateClick(at: pt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: target.pid, inputPID: inputPID, generation: generation)
                         guard clickRes.ok else { return clickRes }
-                        Thread.sleep(forTimeInterval: 0.04)
-                        let targetPID = mode == .background ? (elInfo?.pid ?? resolveBackgroundPID(at: pt, preferredBundleID: targetBundleId)) : nil
-                        postUnicodeText(text, targetPID: targetPID)
-                        return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
+                        guard sleepInterruptible(0.04, generation: generation) else { return cancelledInput() }
+                        guard axBuilder.isFocusedTextTarget(tableId: elRef.tableId, index: elRef.index) else { return staleInput() }
                     }
-                    return CommandExecutionOutcome(ok: false, error: "ax_type_failed")
+                    let targetPID = mode == .background ? elInfo.pid : nil
+                    guard canAct() else { return cancelledInput() }
+                    guard postUnicodeText(text, targetPID: targetPID, inputPID: inputPID ?? elInfo.pid, generation: generation) else {
+                        return canAct() ? staleInput() : cancelledInput()
+                    }
+                    return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
+                case .failure(let error):
+                    return mapAXError(error)
                 }
             }
             if mode == .dryRun {
@@ -2133,24 +2209,22 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             let text = cmd.args.first?.stringValue ?? ""
             if mode == .background {
-                guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId) else {
-                    return CommandExecutionOutcome(ok: false, error: "no_target_app")
+                guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId, capturePID: inputPID) else {
+                    return missingBackgroundTarget(inputPID)
                 }
                 if isPIDProtected(pid) {
                     return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
                 }
-                switch axBuilder.performAXTypeFocused(pid: pid, text: text) {
-                case .handled(let via):
-                    return CommandExecutionOutcome(ok: true, observed: ["via": via, "pid": String(pid)])
-                case .secureElement:
-                    return CommandExecutionOutcome(ok: false, error: "secure_input", nackReason: "secure_input")
-                case .unsupported:
-                    break
+                let result = axBuilder.performAXTypeFocused(pid: pid, text: text, canAct: canAct)
+                if let outcome = backgroundAXOutcome(result, pid: pid, generation: generation) { return outcome }
+                guard postUnicodeText(text, targetPID: pid, inputPID: inputPID, generation: generation) else {
+                    return CommandExecutionOutcome(ok: false, error: "stale_context", status: .skipped, code: .staleContext)
                 }
-                postUnicodeText(text, targetPID: pid)
                 return CommandExecutionOutcome(ok: true, observed: ["via": "pid-events", "pid": String(pid)])
             }
-            postUnicodeText(text, targetPID: nil)
+            guard postUnicodeText(text, targetPID: nil, inputPID: inputPID, generation: generation) else {
+                return CommandExecutionOutcome(ok: false, error: "stale_context", status: .skipped, code: .staleContext)
+            }
             return CommandExecutionOutcome(ok: true, observed: ["via": "hid-events"])
 
         case "focus":
@@ -2161,7 +2235,9 @@ public final class CommandExecutor: @unchecked Sendable {
                 return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
             }
             let elInfo = axBuilder.elementTargetInfo(tableId: elRef.tableId, index: elRef.index)
-            switch axBuilder.performFocus(tableId: elRef.tableId, index: elRef.index, activateApp: mode == .drive) {
+            let result = axBuilder.performFocus(tableId: elRef.tableId, index: elRef.index, activateApp: mode == .drive, canAct: canAct)
+            guard canAct() else { return cancelledInput() }
+            switch result {
             case .success:
                 if let elInfo {
                     setBoundTarget(bundleID: elInfo.bundleID, pid: elInfo.pid)
@@ -2178,8 +2254,8 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             let targetPID: pid_t?
             if mode == .background {
-                guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId) else {
-                    return CommandExecutionOutcome(ok: false, error: "no_target_app")
+                guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId, capturePID: inputPID) else {
+                    return missingBackgroundTarget(inputPID)
                 }
                 if isPIDProtected(pid) {
                     return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
@@ -2193,6 +2269,7 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             if key.lowercased() == "mouse" {
                 let btn = (cmd.args.count >= 2 ? cmd.args[1].stringValue : nil) ?? "left"
+                if let blocked = preparePointer(at: currentCursor, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
                 postMouseButton(down: true, at: currentCursor, button: btn, targetPID: targetPID)
                 return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
             }
@@ -2201,14 +2278,14 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             if let canonical = ModifierTracker.normalizeModifier(key),
                let code = ModifierTracker.keyCodeForModifier(canonical) {
-                modifierTracker.markModifierDown(canonical)
-                postKey(code: code, keyDown: true, flags: modifierTracker.activeModifierFlags(), targetPID: targetPID)
+                modifierTracker.markModifierDown(canonical, targetPID: targetPID)
+                postKey(code: code, keyDown: true, flags: modifierTracker.activeModifierFlags(targetPID: targetPID), targetPID: targetPID)
                 return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
             }
             let normalizedKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if let resolved = KeyboardLayout.shared.resolveStroke(normalizedKey) ?? KeyboardLayout.shared.resolveStroke(key) {
-                modifierTracker.markKeyDown(normalizedKey, code: resolved.code)
-                let flags = modifierTracker.activeModifierFlags().union(resolved.flags)
+                modifierTracker.markKeyDown(normalizedKey, code: resolved.code, targetPID: targetPID)
+                let flags = modifierTracker.activeModifierFlags(targetPID: targetPID).union(resolved.flags)
                 postKey(code: resolved.code, keyDown: true, flags: flags, targetPID: targetPID)
                 return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events", "key": normalizedKey])
             }
@@ -2219,58 +2296,52 @@ public final class CommandExecutor: @unchecked Sendable {
             guard let key = cmd.args.first?.stringValue else {
                 return CommandExecutionOutcome(ok: false, error: "missing_key")
             }
-            let targetPID: pid_t?
-            if mode == .background {
-                let resolvedPID = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId)
-                if key.lowercased() == "all" {
-                    if let pid = resolvedPID, isPIDProtected(pid) {
-                        _ = modifierTracker.releaseAllHeld(postEvents: false)
-                        return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
-                    }
-                    _ = modifierTracker.releaseAllHeld(
-                        postEvents: resolvedPID != nil && AXIsProcessTrusted(),
-                        cursorPoint: currentCursor,
-                        targetPID: resolvedPID
-                    )
-                    return CommandExecutionOutcome(ok: true, observed: ["via": "release_all"])
-                }
-                guard let pid = resolvedPID else {
-                    return CommandExecutionOutcome(ok: false, error: "no_target_app")
-                }
-                if isPIDProtected(pid) {
-                    return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
-                }
-                targetPID = pid
-            } else {
-                targetPID = nil
-            }
-            guard AXIsProcessTrusted() else {
-                return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
-            }
             if key.lowercased() == "all" {
-                _ = modifierTracker.releaseAllHeld(postEvents: true, cursorPoint: currentCursor, targetPID: nil)
+                _ = modifierTracker.releaseAllHeld(postEvents: AXIsProcessTrusted(), cursorPoint: currentCursor)
                 return CommandExecutionOutcome(ok: true, observed: ["via": "release_all"])
             }
+            let preferredPID = mode == .background
+                ? inputPID ?? resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId, capturePID: inputPID)
+                : nil
+            let kind: HeldInputKind
+            var resolvedCode: CGKeyCode?
             if key.lowercased() == "mouse" {
                 let btn = (cmd.args.count >= 2 ? cmd.args[1].stringValue : nil) ?? "left"
-                postMouseButton(down: false, at: currentCursor, button: btn, targetPID: targetPID)
-                return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
+                kind = .mouseButton(btn.lowercased())
+            } else if let canonical = ModifierTracker.normalizeModifier(key) {
+                kind = .modifier(canonical)
+            } else {
+                let normalizedKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                kind = .key(normalizedKey)
+                resolvedCode = KeyboardLayout.shared.resolveStroke(normalizedKey)?.code
+                    ?? KeyboardLayout.shared.resolveStroke(key)?.code
             }
-            if let canonical = ModifierTracker.normalizeModifier(key),
-               let code = ModifierTracker.keyCodeForModifier(canonical) {
-                modifierTracker.markModifierUp(canonical)
-                postKey(code: code, keyDown: false, flags: modifierTracker.activeModifierFlags(), targetPID: targetPID)
-                return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
+            // Never post an unpaired up event. Keep a press tracked if permission
+            // is unavailable so a later cleanup can still release its original owner.
+            let trusted = AXIsProcessTrusted()
+            guard let press = modifierTracker.takePress(
+                kind, code: resolvedCode, preferredPID: preferredPID, consume: trusted
+            ) else {
+                if mode == .background, preferredPID == nil {
+                    return missingBackgroundTarget(inputPID)
+                }
+                if case .key = kind, resolvedCode == nil {
+                    return CommandExecutionOutcome(ok: false, error: "unsupported_release_key")
+                }
+                return CommandExecutionOutcome(ok: false, error: "input_not_held")
             }
-            let normalizedKey = key.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            let resolvedCode = KeyboardLayout.shared.resolveStroke(normalizedKey)?.code
-                ?? KeyboardLayout.shared.resolveStroke(key)?.code
-            let trackedCode = modifierTracker.markKeyUp(normalizedKey, code: resolvedCode)
-            if let code = trackedCode ?? resolvedCode {
-                postKey(code: code, keyDown: false, flags: modifierTracker.activeModifierFlags(), targetPID: targetPID)
-                return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events", "key": normalizedKey])
+            guard trusted else {
+                return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
             }
-            return CommandExecutionOutcome(ok: false, error: "unsupported_release_key")
+            var observed = ["via": press.targetPID == nil ? "hid-events" : "pid-events"]
+            if case .mouseButton(let button) = press.kind {
+                let point = preferredPID == press.targetPID ? currentCursor : press.point ?? currentCursor
+                postMouseButton(down: false, at: point, button: button, targetPID: press.targetPID)
+            } else if let code = press.code {
+                if case .key(let name) = press.kind { observed["key"] = name }
+                postKey(code: code, keyDown: false, flags: modifierTracker.activeModifierFlags(targetPID: press.targetPID), targetPID: press.targetPID)
+            }
+            return CommandExecutionOutcome(ok: true, observed: observed)
 
         default:
             return CommandExecutionOutcome(ok: false, error: "unknown_verb_\(verb)")
@@ -2296,57 +2367,82 @@ public final class CommandExecutor: @unchecked Sendable {
         clickCount: Int,
         mode: SkydiveMode,
         targetBundleId: String?,
-        preferredPID: pid_t?
+        preferredPID: pid_t?,
+        inputPID: pid_t?,
+        generation: UInt64,
+        validate: () -> Bool = { true }
     ) -> CommandExecutionOutcome {
+        guard !isCancelled(generation) else { return cancelledInput() }
         guard AXIsProcessTrusted() else {
             return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
         }
+        let targetPID: pid_t?
         if mode == .background {
-            guard let pid = preferredPID ?? resolveBackgroundPID(at: pt, preferredBundleID: targetBundleId) else {
-                return CommandExecutionOutcome(ok: false, error: "no_target_app")
+            guard let pid = resolveBackgroundPID(at: pt, preferredBundleID: targetBundleId, capturePID: inputPID ?? preferredPID) else {
+                return missingBackgroundTarget(inputPID)
             }
             if isPIDProtected(pid) {
                 return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
             }
             stateLock.withLock { lastTargetPID = pid }
             if button == "left" && clickCount == 1 {
-                switch axBuilder.performAXClick(pid: pid, at: pt) {
-                case .handled(let via):
-                    return CommandExecutionOutcome(ok: true, observed: ["via": via, "pid": String(pid)])
-                case .secureElement:
-                    return CommandExecutionOutcome(ok: false, error: "secure_input", nackReason: "secure_input")
-                case .unsupported:
-                    break
-                }
+                let result = axBuilder.performAXClick(pid: pid, at: pt, canAct: { !self.isCancelled(generation) })
+                if let outcome = backgroundAXOutcome(result, pid: pid, generation: generation) { return outcome }
             }
-            postMouseClick(at: pt, button: button, clickCount: clickCount, targetPID: pid)
-            return CommandExecutionOutcome(ok: true, observed: ["via": "pid-events", "pid": String(pid)])
+            targetPID = pid
+        } else {
+            targetPID = nil
         }
-        postMouseClick(at: pt, button: button, clickCount: clickCount, targetPID: nil)
+        if let blocked = preparePointer(at: pt, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
+        guard postMouseClick(at: pt, button: button, clickCount: clickCount,
+                             targetPID: targetPID, inputPID: inputPID, generation: generation, validate: validate) else {
+            return isCancelled(generation) ? cancelledInput() : staleInput()
+        }
+        if let targetPID {
+            return CommandExecutionOutcome(ok: true, observed: ["via": "pid-events", "pid": String(targetPID)])
+        }
         return CommandExecutionOutcome(ok: true, observed: ["via": "hid-events"])
     }
 
-    private func resolveBackgroundPID(at point: CGPoint?, preferredBundleID: String?) -> pid_t? {
-        if let bid = preferredBundleID, !bid.isEmpty, let pid = runningPIDForNameOrBundle(bid) {
-            stateLock.withLock {
-                lastTargetPID = pid
-                lastTargetBundleID = bid
-            }
+    private func cancelledInput() -> CommandExecutionOutcome {
+        CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
+    }
+
+    // Only issue this receipt before the first mouse-down. A generic
+    // stale-context error cannot prove that a click never took effect.
+    private func supersededImage() -> CommandExecutionOutcome {
+        CommandExecutionOutcome(
+            ok: false, error: "stale_context", observed: ["skipped_before_down": "image_superseded"],
+            status: .skipped, code: .staleContext
+        )
+    }
+
+    private func staleInput() -> CommandExecutionOutcome {
+        CommandExecutionOutcome(ok: false, error: "stale_context", status: .skipped, code: .staleContext)
+    }
+
+    private func missingBackgroundTarget(_ inputPID: pid_t?) -> CommandExecutionOutcome {
+        inputPID == nil ? CommandExecutionOutcome(ok: false, error: "no_target_app") : staleInput()
+    }
+
+    func resolveBackgroundPID(at point: CGPoint?, preferredBundleID: String?, capturePID: pid_t?) -> pid_t? {
+        let (boundPID, boundBundle) = currentBackgroundTarget()
+        let bundle = preferredBundleID ?? boundBundle
+        if let pid = capturePID ?? boundPID {
+            // Never substitute a different instance or the owner of an overlapping window.
+            guard pid != ownPID, boundPID == nil || boundPID == pid,
+                  let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+                  bundle == nil || app.bundleIdentifier == bundle else { return nil }
             return pid
         }
-        if let p = point, let pid = windowOwnerPID(at: p) {
-            stateLock.withLock { lastTargetPID = pid }
+        if let bundle, !bundle.isEmpty {
+            guard let pid = runningPIDForNameOrBundle(bundle) else { return nil }
+            setBoundTarget(bundleID: bundle, pid: pid)
             return pid
         }
-        let (cachedPID, cachedBid) = stateLock.withLock { (lastTargetPID, lastTargetBundleID) }
-        if let cachedPID, let app = NSRunningApplication(processIdentifier: cachedPID), !app.isTerminated {
-            return cachedPID
-        }
-        if let cachedBid, let pid = runningPIDForNameOrBundle(cachedBid) {
-            stateLock.withLock { lastTargetPID = pid }
-            return pid
-        }
-        return nil
+        guard let point, let pid = windowOwnerPID(at: point) else { return nil }
+        setBoundTarget(bundleID: nil, pid: pid)
+        return pid
     }
 
     private func isPIDProtected(_ pid: pid_t) -> Bool {
@@ -2407,16 +2503,38 @@ public final class CommandExecutor: @unchecked Sendable {
         return fallback
     }
 
+    // An unsupported AX request can finish after a stop. Only an active
+    // generation may fall back to synthetic input.
+    func backgroundAXOutcome(
+        _ result: AXBackgroundActionResult, pid: pid_t, generation: UInt64
+    ) -> CommandExecutionOutcome? {
+        guard !isCancelled(generation) else { return cancelledInput() }
+        switch result {
+        case .handled(let via):
+            return CommandExecutionOutcome(ok: true, observed: ["via": via, "pid": String(pid)])
+        case .secureElement:
+            return CommandExecutionOutcome(ok: false, error: "secure_input", nackReason: "secure_input")
+        case .failed(let error):
+            return mapAXError(error)
+        case .unsupported:
+            return nil
+        }
+    }
+
     private func mapAXError(_ err: AXExecutionError) -> CommandExecutionOutcome {
         switch err {
+        case .cancelled:
+            return cancelledInput()
         case .accessibilityDenied:
             return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
         case .protectedApp:
             return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
         case .unknownElementRef:
-            return CommandExecutionOutcome(ok: false, error: "unknown_element_ref")
+            return CommandExecutionOutcome(ok: false, error: "unknown_element_ref", status: .skipped, code: .staleContext)
+        case .effectUnknown:
+            return CommandExecutionOutcome(ok: false, error: "effect_unknown", status: .error, code: .effectUnknown)
         case .staleTarget(let reason):
-            return CommandExecutionOutcome(ok: false, error: "stale_target:\(reason)")
+            return CommandExecutionOutcome(ok: false, error: "stale_target:\(reason)", status: .skipped, code: .staleContext)
         case .actionUnsupported(let name):
             return CommandExecutionOutcome(ok: false, error: "ax_action_unsupported_\(name)")
         case .axFailure(let code):
@@ -2424,15 +2542,13 @@ public final class CommandExecutor: @unchecked Sendable {
         }
     }
 
-    private static func defaultFrontmostBundleID() -> String? {
+    private static func frontApplication() -> NSRunningApplication? {
         if Thread.isMainThread {
-            return NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            return NSWorkspace.shared.frontmostApplication
         }
-        var id: String?
-        DispatchQueue.main.sync {
-            id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        return DispatchQueue.main.sync {
+            NSWorkspace.shared.frontmostApplication
         }
-        return id
     }
 
     public func resolvePoint(
@@ -2693,6 +2809,16 @@ public final class CommandExecutor: @unchecked Sendable {
         }
     }
 
+    func preparePointer(
+        at point: CGPoint, targetPID: pid_t?, inputPID: pid_t?, generation: UInt64
+    ) -> CommandExecutionOutcome? {
+        guard !isCancelled(generation) else { return cancelledInput() }
+        guard targetPID == nil else { return nil }
+        guard visuals?.prepareForPointerInput(at: point) != false else { return staleInput() }
+        if let inputPID, frontmostPIDProvider() != inputPID { return staleInput() }
+        return isCancelled(generation) ? cancelledInput() : nil
+    }
+
     private func postMouseMove(to point: CGPoint, targetPID: pid_t?) {
         if targetPID == nil {
             inputTap.noteSyntheticCursor(point)
@@ -2718,15 +2844,17 @@ public final class CommandExecutor: @unchecked Sendable {
         let type = down ? downType : upType
         if let ev = CGEvent(mouseEventSource: src, mouseType: type, mouseCursorPosition: point, mouseButton: cgBtn) {
             if down {
-                modifierTracker.markMouseDown(button, at: point)
-            } else {
-                modifierTracker.markMouseUp(button)
+                modifierTracker.markMouseDown(button, at: point, targetPID: targetPID)
             }
             deliver(ev, to: targetPID, at: point)
         }
     }
 
-    private func postMouseClick(at point: CGPoint, button: String, clickCount: Int, targetPID: pid_t?) {
+    private func postMouseClick(
+        at point: CGPoint, button: String, clickCount: Int, targetPID: pid_t?,
+        inputPID: pid_t?, generation: UInt64, validate: () -> Bool
+    ) -> Bool {
+        guard !isCancelled(generation) else { return false }
         if targetPID == nil {
             inputTap.noteSyntheticCursor(point)
         }
@@ -2742,25 +2870,36 @@ public final class CommandExecutor: @unchecked Sendable {
         // Move pointer to target before clicking for reliable hover/hit-test state.
         if let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
             deliver(move, to: targetPID, at: point)
-            usleep(8_000)
+            guard sleepInterruptible(0.008, generation: generation) else { return false }
         }
 
-        for clickIdx in 1...max(1, clickCount) {
-            if let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: point, mouseButton: cgBtn) {
-                down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
-                modifierTracker.markMouseDown(button, at: point)
-                deliver(down, to: targetPID, at: point)
-            }
+        return sendClickSteps(count: clickCount, generation: generation) { clickIdx in
+            // Moving the pointer can reveal a different control before mouse-down.
+            guard clickIdx != 1 || validate() else { return false }
+            if let targetPID {
+                guard resolveBackgroundPID(at: point, preferredBundleID: nil, capturePID: targetPID) == targetPID else { return false }
+            } else if let inputPID, frontmostPIDProvider() != inputPID { return false }
+            guard let down = CGEvent(mouseEventSource: src, mouseType: downType, mouseCursorPosition: point, mouseButton: cgBtn),
+                  let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: point, mouseButton: cgBtn),
+                  !isCancelled(generation) else { return false }
+            down.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+            up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
+            modifierTracker.markMouseDown(button, at: point, targetPID: targetPID)
+            deliver(down, to: targetPID, at: point)
+            // Finish the matching release even if the user takes over mid-click.
             usleep(12_000)
-            if let up = CGEvent(mouseEventSource: src, mouseType: upType, mouseCursorPosition: point, mouseButton: cgBtn) {
-                up.setIntegerValueField(.mouseEventClickState, value: Int64(clickIdx))
-                deliver(up, to: targetPID, at: point)
-                modifierTracker.markMouseUp(button)
-            }
-            if clickIdx < clickCount {
-                usleep(28_000)
-            }
+            deliver(up, to: targetPID, at: point)
+            modifierTracker.markMouseUp(button, targetPID: targetPID)
+            return true
         }
+    }
+
+    func sendClickSteps(count: Int, generation: UInt64, send: (Int) -> Bool) -> Bool {
+        for index in 1...max(1, count) {
+            guard !isCancelled(generation), send(index) else { return false }
+            if index < count && !sleepInterruptible(0.028, generation: generation) { return false }
+        }
+        return !isCancelled(generation)
     }
 
     private func sleepInterruptible(_ duration: TimeInterval, generation: UInt64) -> Bool {
@@ -2826,7 +2965,7 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         if let down = CGEvent(mouseEventSource: src, mouseType: .leftMouseDown, mouseCursorPosition: start, mouseButton: .left) {
             down.setIntegerValueField(.mouseEventClickState, value: 1)
-            modifierTracker.markMouseDown("left", at: start)
+            modifierTracker.markMouseDown("left", at: start, targetPID: targetPID)
             deliver(down, to: targetPID, at: start)
         }
         // Pickup dwell so AppKit/OpenGL/SceneKit/WebGL drag recognizers register the grab before motion.
@@ -2835,7 +2974,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 up.setIntegerValueField(.mouseEventClickState, value: 1)
                 deliver(up, to: targetPID, at: start)
             }
-            modifierTracker.markMouseUp("left")
+            modifierTracker.markMouseUp("left", targetPID: targetPID)
             return false
         }
 
@@ -2855,7 +2994,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     up.setIntegerValueField(.mouseEventClickState, value: 1)
                     deliver(up, to: targetPID, at: start)
                 }
-                modifierTracker.markMouseUp("left")
+                modifierTracker.markMouseUp("left", targetPID: targetPID)
                 return false
             }
             let p = step.point
@@ -2880,7 +3019,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 up.setIntegerValueField(.mouseEventClickState, value: 1)
                 deliver(up, to: targetPID, at: start)
             }
-            modifierTracker.markMouseUp("left")
+            modifierTracker.markMouseUp("left", targetPID: targetPID)
             return false
         }
         if targetPID == nil {
@@ -2889,12 +3028,13 @@ public final class CommandExecutor: @unchecked Sendable {
         if let up = CGEvent(mouseEventSource: src, mouseType: .leftMouseUp, mouseCursorPosition: end, mouseButton: .left) {
             up.setIntegerValueField(.mouseEventClickState, value: 1)
             deliver(up, to: targetPID, at: end)
-            modifierTracker.markMouseUp("left")
+            modifierTracker.markMouseUp("left", targetPID: targetPID)
         }
         return true
     }
 
-    private func postScroll(at point: CGPoint, dx: Int32, dy: Int32, targetPID: pid_t?) {
+    private func postScroll(at point: CGPoint, dx: Int32, dy: Int32, targetPID: pid_t?, generation: UInt64) -> Bool {
+        guard !isCancelled(generation) else { return false }
         if targetPID == nil {
             inputTap.noteSyntheticCursor(point)
         }
@@ -2902,9 +3042,17 @@ public final class CommandExecutor: @unchecked Sendable {
         if targetPID == nil,
            let move = CGEvent(mouseEventSource: src, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left) {
             deliver(move, to: nil, at: point)
-            usleep(10_000)
+            guard sleepInterruptible(0.010, generation: generation) else { return false }
         }
+        return sendScrollSteps(dx: dx, dy: dy, generation: generation) { stepX, stepY in
+            if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: stepY, wheel2: stepX, wheel3: 0) {
+                ev.location = point
+                deliver(ev, to: targetPID, at: point)
+            }
+        }
+    }
 
+    func sendScrollSteps(dx: Int32, dy: Int32, generation: UInt64, send: (Int32, Int32) -> Void) -> Bool {
         // Prompt & DSL convention: DY > 0 scrolls down, DY < 0 scrolls up.
         // macOS Quartz positive wheel1 scrolls UP, so negate dy and dx.
         let totalY = -Int(dy)
@@ -2915,91 +3063,63 @@ public final class CommandExecutor: @unchecked Sendable {
         var remX = totalX
 
         for i in 0..<chunks {
+            guard !isCancelled(generation) else { return false }
             let remainingChunks = chunks - i
             let stepY = Int32(remY / remainingChunks)
             let stepX = Int32(remX / remainingChunks)
             remY -= Int(stepY)
             remX -= Int(stepX)
-            if let ev = CGEvent(scrollWheelEvent2Source: src, units: .pixel, wheelCount: 2, wheel1: stepY, wheel2: stepX, wheel3: 0) {
-                ev.location = point
-                deliver(ev, to: targetPID, at: point)
-            }
-            if i + 1 < chunks {
-                usleep(10_000)
-            }
-        }
-    }
-
-    private func postLiveTypingChunk(_ text: String, targetPID: pid_t?, expectedRev: UInt64) -> Bool {
-        let src = makeEventSource()
-        for ch in text {
-            if currentInterruptionRevision() != expectedRev {
+            send(stepX, stepY)
+            if i + 1 < chunks && !sleepInterruptible(0.010, generation: generation) {
                 return false
             }
-            if ch == "\n" || ch == "\r" {
-                postKey(code: CGKeyCode(kVK_Return), keyDown: true, flags: [], targetPID: targetPID)
-                usleep(250)
-                postKey(code: CGKeyCode(kVK_Return), keyDown: false, flags: [], targetPID: targetPID)
-                usleep(250)
-                continue
-            }
-            if ch == "\t" {
-                postKey(code: CGKeyCode(kVK_Tab), keyDown: true, flags: [], targetPID: targetPID)
-                usleep(250)
-                postKey(code: CGKeyCode(kVK_Tab), keyDown: false, flags: [], targetPID: targetPID)
-                usleep(250)
-                continue
-            }
-            let units = Array(String(ch).utf16)
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
-                units.withUnsafeBufferPointer { buf in
-                    down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-                }
-                deliver(down, to: targetPID)
-            }
-            if let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                units.withUnsafeBufferPointer { buf in
-                    up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-                }
-                deliver(up, to: targetPID)
-            }
-            usleep(250)
         }
-        return true
+        return !isCancelled(generation)
     }
 
-    private func postUnicodeText(_ text: String, targetPID: pid_t?) {
+    private func canType(
+        targetPID: pid_t?, inputPID: pid_t?, generation: UInt64, expectedRev: UInt64?
+    ) -> Bool {
+        guard !isCancelled(generation), !secureInputChecker() else { return false }
+        if let expectedRev, expectedRev != currentInterruptionRevision() { return false }
+        if let targetPID {
+            guard inputPID == nil || targetPID == inputPID else { return false }
+            return !isPIDProtected(targetPID) && !backgroundSecureFieldChecker(targetPID) && !isCancelled(generation)
+        }
+        if let inputPID, frontmostPIDProvider() != inputPID { return false }
+        return !privacyPolicy.isProtectedBundleID(frontmostBundleIDProvider()) && !isCancelled(generation)
+    }
+
+    private func postUnicodeText(
+        _ text: String, targetPID: pid_t?, inputPID: pid_t?, generation: UInt64, expectedRev: UInt64? = nil
+    ) -> Bool {
         let src = makeEventSource()
         for ch in text {
-            if ch == "\n" || ch == "\r" {
-                postKey(code: CGKeyCode(kVK_Return), keyDown: true, flags: [], targetPID: targetPID)
-                usleep(6_000)
-                postKey(code: CGKeyCode(kVK_Return), keyDown: false, flags: [], targetPID: targetPID)
-                usleep(8_000)
-                continue
+            // Never split a down/up pair. Re-check ownership between characters,
+            // including the first one after a quiet period or AX fallback click.
+            guard canType(targetPID: targetPID, inputPID: inputPID, generation: generation, expectedRev: expectedRev) else {
+                return false
             }
-            if ch == "\t" {
-                postKey(code: CGKeyCode(kVK_Tab), keyDown: true, flags: [], targetPID: targetPID)
-                usleep(6_000)
-                postKey(code: CGKeyCode(kVK_Tab), keyDown: false, flags: [], targetPID: targetPID)
-                usleep(8_000)
+            if ch == "\n" || ch == "\r" || ch == "\t" {
+                let code = CGKeyCode(ch == "\t" ? kVK_Tab : kVK_Return)
+                postKey(code: code, keyDown: true, flags: [], targetPID: targetPID)
+                usleep(expectedRev == nil ? 6_000 : 250)
+                postKey(code: code, keyDown: false, flags: [], targetPID: targetPID)
+                usleep(expectedRev == nil ? 8_000 : 250)
                 continue
             }
             let units = Array(String(ch).utf16)
-            if let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true) {
-                units.withUnsafeBufferPointer { buf in
-                    down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-                }
-                deliver(down, to: targetPID)
+            guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { return false }
+            units.withUnsafeBufferPointer { buf in
+                down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
             }
-            if let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) {
-                units.withUnsafeBufferPointer { buf in
-                    up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-                }
-                deliver(up, to: targetPID)
-            }
-            usleep(4_000)
+            deliver(down, to: targetPID)
+            deliver(up, to: targetPID)
+            usleep(expectedRev == nil ? 4_000 : 250)
         }
+        return true
     }
 
     private func postKey(code: CGKeyCode, keyDown: Bool, flags: CGEventFlags, targetPID: pid_t?) {
@@ -3010,42 +3130,39 @@ public final class CommandExecutor: @unchecked Sendable {
         }
     }
 
-    private func postKeyCombo(_ combo: String, targetPID: pid_t?) -> Bool {
+    func postKeyCombo(
+        _ combo: String, targetPID: pid_t?, generation: UInt64,
+        send: (CGKeyCode, Bool, CGEventFlags, pid_t?) -> Void
+    ) -> Bool {
         let parts = combo.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         guard let mainKey = parts.last, let resolved = KeyboardLayout.shared.resolveStroke(mainKey) else {
             return false
         }
-        var flags: CGEventFlags = resolved.flags
-        var modList: [String] = []
-        for mod in parts.dropLast() {
-            if let canonical = ModifierTracker.normalizeModifier(mod) {
-                modList.append(canonical)
-                switch canonical {
-                case "cmd": flags.insert(.maskCommand)
-                case "shift": flags.insert(.maskShift)
-                case "ctrl": flags.insert(.maskControl)
-                case "option": flags.insert(.maskAlternate)
-                case "fn": flags.insert(.maskSecondaryFn)
-                default: break
-                }
+        var temporary: [String] = []
+        defer {
+            // An emergency drain may already have released a temporary key.
+            for mod in temporary.reversed() {
+                guard let press = modifierTracker.takePress(.modifier(mod), preferredPID: targetPID, exactPID: true),
+                      let code = press.code else { continue }
+                send(code, false, modifierTracker.activeModifierFlags(targetPID: targetPID), targetPID)
             }
         }
-        for mod in modList {
-            modifierTracker.markModifierDown(mod)
-            if let modCode = ModifierTracker.keyCodeForModifier(mod) {
-                postKey(code: modCode, keyDown: true, flags: flags, targetPID: targetPID)
-            }
+        for raw in parts.dropLast() {
+            guard !isCancelled(generation), let mod = ModifierTracker.normalizeModifier(raw),
+                  let code = ModifierTracker.keyCodeForModifier(mod) else { return false }
+            if modifierTracker.activeModifiers(targetPID: targetPID).contains(mod) { continue }
+            modifierTracker.markModifierDown(mod, targetPID: targetPID)
+            temporary.append(mod)
+            let flags = modifierTracker.activeModifierFlags(targetPID: targetPID)
+            guard !isCancelled(generation) else { return false }
+            send(code, true, flags, targetPID)
         }
-        postKey(code: resolved.code, keyDown: true, flags: flags, targetPID: targetPID)
-        usleep(10_000)
-        postKey(code: resolved.code, keyDown: false, flags: flags, targetPID: targetPID)
-        for mod in modList.reversed() {
-            if let modCode = ModifierTracker.keyCodeForModifier(mod) {
-                postKey(code: modCode, keyDown: false, flags: [], targetPID: targetPID)
-            }
-            modifierTracker.markModifierUp(mod)
-        }
-        return true
+        let flags = modifierTracker.activeModifierFlags(targetPID: targetPID).union(resolved.flags)
+        guard !isCancelled(generation) else { return false }
+        send(resolved.code, true, flags, targetPID)
+        let completed = sleepInterruptible(0.010, generation: generation)
+        send(resolved.code, false, completed ? flags : modifierTracker.activeModifierFlags(targetPID: targetPID), targetPID)
+        return completed
     }
 }
 

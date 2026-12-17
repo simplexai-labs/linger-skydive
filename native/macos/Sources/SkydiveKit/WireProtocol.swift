@@ -10,6 +10,7 @@ public enum SkydiveProtocolConstants {
         "user_takeover",
         "escape_killswitch",
         "stale_display_frame",
+        "background_target_unavailable",
         "protected_app",
         "secure_input",
         "tcc_denied",
@@ -47,6 +48,7 @@ public enum CommandResultStatus: String, Codable, Sendable, Equatable {
 public enum CommandResultCode: String, Codable, Sendable, Equatable {
     case ok
     case staleContext = "stale_context"
+    case effectUnknown = "effect_unknown"
     case staleDisplayFrame = "stale_display_frame"
     case overlappingLiveTyping = "overlapping_live_typing"
     case reviewCancelled = "review_cancelled"
@@ -373,10 +375,18 @@ public struct SkydiveAnchor: Codable, Equatable, Sendable {
 public struct ElementRef: Codable, Equatable, Sendable {
     public let tableId: String
     public let index: Int
+    public let cueIndex: Int?
+
+    public init(tableId: String, index: Int, cueIndex: Int? = nil) {
+        self.tableId = tableId
+        self.index = index
+        self.cueIndex = cueIndex
+    }
 
     enum CodingKeys: String, CodingKey {
         case tableId = "table_id"
         case index
+        case cueIndex = "cue_index"
     }
 }
 
@@ -395,6 +405,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
     public let target: CommandTargetPoint?
     public let endTarget: CommandTargetPoint?
     public let clickCount: Int?
+    public let readLabelsAfter: Bool?
 
     enum CodingKeys: String, CodingKey {
         case line
@@ -404,6 +415,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         case target
         case endTarget = "end_target"
         case clickCount = "click_count"
+        case readLabelsAfter = "read_labels_after"
     }
 
     public init(
@@ -413,7 +425,8 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         element: ElementRef? = nil,
         target: CommandTargetPoint? = nil,
         endTarget: CommandTargetPoint? = nil,
-        clickCount: Int? = nil
+        clickCount: Int? = nil,
+        readLabelsAfter: Bool? = nil
     ) {
         self.line = line
         self.verb = verb
@@ -422,6 +435,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         self.target = target
         self.endTarget = endTarget
         self.clickCount = clickCount
+        self.readLabelsAfter = readLabelsAfter
     }
 }
 
@@ -480,6 +494,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
     public let mode: SkydiveMode
     public let frameSeq: UInt64
     public let frameGen: UInt64
+    public let inputCapturePID: Int32?
     public let targetBundleId: String?
     public let cmds: [ComputerCommand]
     public let batchSeq: UInt64?
@@ -493,6 +508,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         case mode
         case frameSeq = "frame_seq"
         case frameGen = "frame_gen"
+        case inputCapturePID = "input_capture_pid"
         case targetBundleId = "target_bundle_id"
         case cmds
         case batchSeq = "batch_seq"
@@ -508,6 +524,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.mode = try c.decode(SkydiveMode.self, forKey: .mode)
         self.frameSeq = try c.decodeIfPresent(UInt64.self, forKey: .frameSeq) ?? 0
         self.frameGen = try c.decodeIfPresent(UInt64.self, forKey: .frameGen) ?? 0
+        self.inputCapturePID = try c.decodeIfPresent(Int32.self, forKey: .inputCapturePID)
         self.targetBundleId = try c.decodeIfPresent(String.self, forKey: .targetBundleId)
         self.cmds = try c.decodeIfPresent([ComputerCommand].self, forKey: .cmds) ?? []
         self.batchSeq = try c.decodeIfPresent(UInt64.self, forKey: .batchSeq)
@@ -522,6 +539,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         mode: SkydiveMode,
         frameSeq: UInt64,
         frameGen: UInt64,
+        inputCapturePID: Int32? = nil,
         targetBundleId: String? = nil,
         cmds: [ComputerCommand] = [],
         batchSeq: UInt64? = nil,
@@ -534,6 +552,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.mode = mode
         self.frameSeq = frameSeq
         self.frameGen = frameGen
+        self.inputCapturePID = inputCapturePID
         self.targetBundleId = targetBundleId
         self.cmds = cmds
         self.batchSeq = batchSeq
@@ -547,12 +566,16 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
 public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
     public let requestId: String
     public let tier: TileBudgetTier
+    public let readLabels: Bool?
+    public let axFrameSeq: UInt64?
     public let rect: [Double]?
     public let captureMonotonicMs: Double?
 
     enum CodingKeys: String, CodingKey {
         case requestId = "request_id"
         case tier
+        case readLabels = "read_labels"
+        case axFrameSeq = "ax_frame_seq"
         case rect
         case captureMonotonicMs = "capture_monotonic_ms"
     }
@@ -561,11 +584,15 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         requestId: String,
         tier: TileBudgetTier = .inspect,
         rect: [Double]? = nil,
+        readLabels: Bool? = nil,
+        axFrameSeq: UInt64? = nil,
         captureMonotonicMs: Double? = nil
     ) {
         self.requestId = requestId
         self.tier = tier
         self.rect = rect
+        self.readLabels = readLabels
+        self.axFrameSeq = axFrameSeq
         self.captureMonotonicMs = captureMonotonicMs
     }
 }

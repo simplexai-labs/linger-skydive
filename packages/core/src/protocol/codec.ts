@@ -99,6 +99,7 @@ const VALID_NACK_REASONS = new Set<SkydiveNackReason>([
   "user_takeover",
   "escape_killswitch",
   "stale_display_frame",
+  "background_target_unavailable",
   "protected_app",
   "secure_input",
   "tcc_denied",
@@ -339,9 +340,16 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
         typeof d.text === "string" &&
           (d.mode === undefined || VALID_MODES.has(d.mode as SkydiveMode)) &&
           (d.target_bundle_id === undefined ||
-            typeof d.target_bundle_id === "string"),
+            typeof d.target_bundle_id === "string") &&
+          (d.target_pid === undefined ||
+            (isFiniteNumber(d.target_pid) &&
+              Number.isInteger(d.target_pid) &&
+              d.target_pid > 0)) &&
+          (d.submitted_monotonic_ms === undefined ||
+            (isFiniteNumber(d.submitted_monotonic_ms) &&
+              d.submitted_monotonic_ms >= 0)),
         env.type,
-        "requires text string and valid optional mode/target_bundle_id",
+        "requires text and valid optional mode, capture target and submission time",
       );
       return env as unknown as CompanionToHostMessage;
 
@@ -394,11 +402,39 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           isFiniteNumber(d.width) &&
           isFiniteNumber(d.height) &&
           isFiniteNumber(d.scale) &&
+          (d.replaced_surface_seq === undefined ||
+            (isFiniteNumber(d.replaced_surface_seq) &&
+              Number.isSafeInteger(d.replaced_surface_seq) &&
+              d.replaced_surface_seq > 0 &&
+              d.replaced_surface_seq < d.seq)) &&
+          (d.can_verify_choice === undefined ||
+            typeof d.can_verify_choice === "boolean") &&
+          (d.can_read_labels === undefined ||
+            typeof d.can_read_labels === "boolean") &&
+          (d.visual_labels === undefined ||
+            (Array.isArray(d.visual_labels) &&
+              d.visual_labels.length <= 80 &&
+              d.visual_labels.every(
+                (item) =>
+                  isRecord(item) &&
+                  isNonEmptyString(item.text) &&
+                  item.text.length <= 160 &&
+                  isTuple4Numbers(item.bounds),
+              ))) &&
           isTuple4Numbers(d.active_display_rect) &&
           Array.isArray(d.displays) &&
           isRecord(d.cursor) &&
           isFiniteNumber(d.cursor.x) &&
-          isFiniteNumber(d.cursor.y),
+          isFiniteNumber(d.cursor.y) &&
+          (d.capture_pid === undefined ||
+            (isFiniteNumber(d.capture_pid) &&
+              Number.isInteger(d.capture_pid) &&
+              d.capture_pid > 0)) &&
+          (d.capture_bundle_id === undefined ||
+            typeof d.capture_bundle_id === "string") &&
+          (d.capture_monotonic_ms === undefined ||
+            isFiniteNumber(d.capture_monotonic_ms)) &&
+          (d.request_id === undefined || typeof d.request_id === "string"),
         env.type,
         "requires seq, frame_gen, display_id, dimensions, rect, displays, cursor",
       );
@@ -534,6 +570,16 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "computer.label.updated":
       assertFields(
         VALID_BUDDY_STATES.has(d.state as SkydiveBuddyState) &&
+          (d.ax_table_id === undefined || isNonEmptyString(d.ax_table_id)) &&
+          (d.prepare_labels === undefined ||
+            (d.state === "thinking" &&
+              d.frame_seq !== undefined &&
+              isTuple4Numbers(d.prepare_labels))) &&
+          (d.frame_seq === undefined ||
+            (isFiniteNumber(d.frame_seq) &&
+              Number.isInteger(d.frame_seq) &&
+              d.frame_seq >= 0 &&
+              d.frame_seq <= 0xffffffff)) &&
           typeof d.label === "string",
         env.type,
         "requires valid state and label",
@@ -555,10 +601,20 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "computer.inspect.request":
       assertFields(
         isNonEmptyString(d.request_id) &&
-          d.tier === "inspect" &&
+          (d.tier === "inspect" || d.tier === "standard") &&
+          (d.ax_frame_seq === undefined ||
+            (d.tier === "standard" &&
+              !d.read_labels &&
+              isFiniteNumber(d.ax_frame_seq) &&
+              Number.isInteger(d.ax_frame_seq) &&
+              d.ax_frame_seq > 0 &&
+              d.ax_frame_seq <= 0xffffffff)) &&
+          (d.read_labels === undefined ||
+            d.read_labels === false ||
+            (d.read_labels === true && isTuple4Numbers(d.rect))) &&
           (d.rect === undefined || isTuple4Numbers(d.rect)),
         env.type,
-        "requires request_id, tier=inspect, and optional rect[4]",
+        "requires request_id, a capture tier, and optional rect[4]",
       );
       return env as unknown as HostToCompanionMessage;
 

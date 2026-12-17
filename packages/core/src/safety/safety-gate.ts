@@ -88,7 +88,7 @@ function normalizeElementLabel(raw: string): string {
     .trim();
 }
 
-function isHighRiskActionElement(
+export function isHighRiskActionElement(
   element: AxElementEntry | undefined,
 ): string | undefined {
   if (!element) return undefined;
@@ -146,6 +146,7 @@ export interface SafetyContext {
   readonly secureInput?: boolean;
   readonly targetIsSecureElement?: boolean;
   readonly targetElement?: AxElementEntry;
+  readonly observedTargetElement?: AxElementEntry;
   readonly heldModifiers?: readonly string[];
 }
 
@@ -224,7 +225,9 @@ export class SafetyGate {
     if (
       ctx.secureInput === true ||
       ctx.targetIsSecureElement === true ||
-      ctx.targetElement?.role.trim().toLowerCase() === "axsecuretextfield"
+      ctx.targetElement?.role.trim().toLowerCase() === "axsecuretextfield" ||
+      ctx.observedTargetElement?.role.trim().toLowerCase() ===
+        "axsecuretextfield"
     ) {
       return {
         outcome: "block",
@@ -276,7 +279,9 @@ export class SafetyGate {
       command.verb === "double" ||
       (command.verb === "press" && command.elementIndex !== undefined)
     ) {
-      const riskWord = isHighRiskActionElement(ctx.targetElement);
+      const riskWord =
+        isHighRiskActionElement(ctx.targetElement) ??
+        isHighRiskActionElement(ctx.observedTargetElement);
       if (riskWord) {
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
@@ -338,6 +343,7 @@ export interface ConfirmPromptOutcome {
 export interface QueuedTurnItem<TResult = void> {
   readonly cmdId: string;
   readonly command: ParsedCommand;
+  readonly isCancelled?: () => boolean;
   readonly assess: (signal: AbortSignal) => Promise<SafetyVerdict>;
   readonly onSafetyStarted?: (cmdId: string) => void;
   readonly onSafetyFinished?: (cmdId: string, verdict: SafetyVerdict) => void;
@@ -354,7 +360,6 @@ export interface QueuedTurnItem<TResult = void> {
 interface InternalQueueEntry {
   readonly cmdId: string;
   readonly item: QueuedTurnItem<unknown>;
-  readonly assessmentPromise: Promise<SafetyVerdict>;
   readonly resolve: (executed: boolean) => void;
   readonly reject: (error: unknown) => void;
 }
@@ -378,8 +383,6 @@ export class TurnExecutionQueue {
   enqueue(item: QueuedTurnItem<unknown>): Promise<boolean> {
     const epoch = this.#epoch;
     const signal = this.#abortController.signal;
-    item.onSafetyStarted?.(item.cmdId);
-    const assessmentPromise = item.assess(signal);
 
     return new Promise<boolean>((resolve, reject) => {
       if (epoch !== this.#epoch || signal.aborted) {
@@ -389,7 +392,6 @@ export class TurnExecutionQueue {
       this.#entries.push({
         cmdId: item.cmdId,
         item,
-        assessmentPromise,
         resolve,
         reject,
       });
@@ -432,9 +434,16 @@ export class TurnExecutionQueue {
     try {
       while (this.#entries.length > 0 && epoch === this.#epoch) {
         const entry = this.#entries[0]!;
+        if (entry.item.isCancelled?.()) {
+          this.#entries.shift();
+          entry.resolve(false);
+          continue;
+        }
         let verdict: SafetyVerdict;
         try {
-          verdict = await entry.assessmentPromise;
+          // Earlier commands can change the active app, focus, or held modifiers.
+          entry.item.onSafetyStarted?.(entry.cmdId);
+          verdict = await entry.item.assess(this.#abortController.signal);
         } catch (error) {
           if (epoch !== this.#epoch) {
             entry.resolve(false);
@@ -442,7 +451,8 @@ export class TurnExecutionQueue {
           }
           this.#entries.shift();
           entry.reject(error);
-          continue;
+          this.cancelAll("assessment_failed");
+          break;
         }
 
         if (epoch !== this.#epoch) {
@@ -499,10 +509,11 @@ export class TurnExecutionQueue {
           }
 
           if (!confirmOutcome.approved) {
-            entry.item.onRejected?.(verdict, confirmOutcome.cancelReason);
             this.#entries.shift();
             entry.resolve(false);
-            this.cancelAll(confirmOutcome.cancelReason ?? "confirm_denied");
+            entry.item.onRejected?.(verdict, confirmOutcome.cancelReason);
+            if (epoch === this.#epoch)
+              this.cancelAll(confirmOutcome.cancelReason ?? "confirm_denied");
             break;
           }
         }
@@ -527,6 +538,8 @@ export class TurnExecutionQueue {
           }
           this.#entries.shift();
           entry.reject(error);
+          this.cancelAll("execution_failed");
+          break;
         }
       }
     } finally {

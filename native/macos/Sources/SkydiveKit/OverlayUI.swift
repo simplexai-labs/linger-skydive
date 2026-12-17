@@ -409,7 +409,11 @@ public final class InkLayerView: NSView {
             item.container.removeFromSuperlayer()
         }
         active.removeAll()
-        for (_, item) in streaming {
+        clearPreviews()
+    }
+
+    fileprivate func clearPreviews() {
+        for item in streaming.values {
             item.container.removeFromSuperlayer()
         }
         streaming.removeAll()
@@ -652,6 +656,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private var currentMode: SkydiveMode = .dryRun
     private var currentAnchor: SkydiveAnchor?
     private var isVisible = false
+    // Keep the displaced position through pause and completion. The user may be
+    // reaching for Stop or taking over at the last target.
+    private var capsuleAvoidanceY: CGFloat?
     private var isMicActive = false
     private let allowDemoCapture: Bool
 
@@ -823,6 +830,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             self.buildPanelIfNeeded()
             if let anchor {
                 self.currentAnchor = anchor
+                self.capsuleAvoidanceY = nil
             }
             self.isVisible = visible
             if visible {
@@ -834,6 +842,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 }
                 self.panel?.orderFrontRegardless()
             } else {
+                self.capsuleAvoidanceY = nil
                 self.isDraggingCapsule = false
                 self.dragStartCapsuleScreenOrigin = nil
                 self.dragStartMouseScreenPoint = nil
@@ -858,6 +867,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 self.setComposerOpen(true)
                 self.panel?.orderFrontRegardless()
             } else {
+                self.capsuleAvoidanceY = nil
                 self.setComposerOpen(false)
                 self.isVisible = false
                 self.capsuleShadowView?.isHidden = true
@@ -875,6 +885,10 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             guard let self else { return }
             self.buildPanelIfNeeded()
             self.currentState = state
+            // A stale display fence can drop the last preview cancellation.
+            if state == .paused || SkydiveCoordinator.isTerminalTurnState(state) {
+                self.inkView?.clearPreviews()
+            }
             self.lastRawLabel = label
             self.lastRawDetail = detail
             if state == .thinking || state == .working {
@@ -969,6 +983,25 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     // MARK: - OverlayCommandVisuals
 
+    public func prepareForPointerInput(at point: CGPoint) -> Bool {
+        // The move event and the next mouse down can arrive before AppKit's hover monitor.
+        // Finish hit testing on the main thread before posting either event.
+        if !Thread.isMainThread {
+            return DispatchQueue.main.sync { self.prepareForPointerInput(at: point) }
+        }
+        guard !isDraggingCapsule, !isComposerOpen, activeConfirmId == nil else { return false }
+        guard let panel, panel.isVisible else { return true }
+        guard let height = NSScreen.screens.first?.frame.height else { return false }
+        let target = OverlayCoordinateHelper.cgPointToAppKitScreen(point, primaryScreenHeight: height)
+        if let capsule = capsuleShadowView, !capsule.isHidden,
+           panel.convertToScreen(capsule.frame).insetBy(dx: -4, dy: -4).contains(target) {
+            capsuleAvoidanceY = target.y
+            layoutCapsuleContents(animated: false)
+        }
+        refreshMousePassthrough(screenPoint: target)
+        return panel.ignoresMouseEvents
+    }
+
     public func animateCursorMove(to point: CGPoint, duration: TimeInterval) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -1054,6 +1087,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildPanelIfNeeded()
+            guard self.currentState != .paused,
+                  !SkydiveCoordinator.isTerminalTurnState(self.currentState) else { return }
             let viewPoints: [CGPoint]? = points?.compactMap { pair -> CGPoint? in
                 guard pair.count >= 2 else { return nil }
                 return self.cgPointToOverlayView(CGPoint(x: pair[0], y: pair[1]))
@@ -1098,6 +1133,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 self.updateSendButtonVisibility()
             case .submit(let text):
                 self.composerField?.stringValue = ""
+                self.capsuleAvoidanceY = nil
                 self.setComposerOpen(false)
                 self.onSubmitText?(text)
             case .close:
@@ -1330,6 +1366,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 capsuleSize: shadow.frame.size,
                 visibleBounds: visibleBounds
             )
+            self.capsuleAvoidanceY = nil
             self.customCapsuleScreenOrigin = clamped
             self.customCapsuleAnchorMidX = clamped.x + shadow.frame.width / 2.0
             CATransaction.begin()
@@ -1577,6 +1614,18 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
+    // Keep the user's anchor intact. On a later click at the displaced position,
+    // the original position is available again.
+    static func capsuleFrame(_ original: CGRect, avoidingY y: CGFloat, in visible: CGRect) -> CGRect {
+        guard y >= original.minY - 4, y <= original.maxY + 4 else { return original }
+        let step = original.height + 16
+        for offset in [step, -step] {
+            let candidate = original.offsetBy(dx: 0, dy: offset)
+            if visible.contains(candidate) { return candidate }
+        }
+        return original
+    }
+
     private func layoutCapsuleContents(animated: Bool) {
         guard let panel, let shadowWrapper = capsuleShadowView else { return }
 
@@ -1613,12 +1662,11 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             )
         }
 
-        let targetFrame = NSRect(
-            x: screenOrigin.x - panel.frame.origin.x,
-            y: screenOrigin.y - panel.frame.origin.y,
-            width: targetWidth,
-            height: height
-        )
+        var frame = CGRect(origin: screenOrigin, size: capsuleSize)
+        if let y = capsuleAvoidanceY {
+            frame = Self.capsuleFrame(frame, avoidingY: y, in: screenVisibleFrame(for: screenOrigin))
+        }
+        let targetFrame = panel.convertFromScreen(frame)
 
         let applyFrames = {
             shadowWrapper.frame = targetFrame
@@ -1667,6 +1715,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
         repositionConfirmPill()
         repositionBanner()
+        refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
     }
 
     private func repositionConfirmPill() {
@@ -1825,6 +1874,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         guard !text.isEmpty else { return }
         field.stringValue = ""
         virtualComposerBuffer.clear()
+        capsuleAvoidanceY = nil
         setComposerOpen(false)
         onSubmitText?(text)
     }

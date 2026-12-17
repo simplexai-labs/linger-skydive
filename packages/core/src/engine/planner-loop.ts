@@ -2,28 +2,37 @@ import { createHash } from "node:crypto";
 import {
   DisplayFrameFence,
   FrameRing,
+  isPressTarget,
   MultiDisplayComposition,
   resolveEffectiveCoordinateSpace,
+  type CompleteFrame,
   type ResolvedCoordinateSpace,
 } from "../display/composition.js";
 import {
   assertVisionSupport,
+  CanvasReplacement,
+  MAX_PROMPT_AX_ELEMENTS,
   type ModelAdapter,
   type ModelTurnUsage,
   type PlannerTurnInput,
   type TurnHistoryEntry,
 } from "../models/adapters.js";
+import { CodexUpdateUnavailable } from "../models/codex-app-server.js";
 import { LineParser, type ParsedCommand } from "../parser/line-parser.js";
 import {
   CONFIRM_COUNTDOWN_SECONDS,
   createNoopLogger,
   isProtectedBundleId,
+  getStrippedSecureIndices,
+  type AxElementEntry,
+  type AxElementsData,
   type ComputerCommandItem,
   type ComputerCommandsData,
   type ComputerCommandResultsData,
   type ComputerInspectRequestData,
   type ConfirmResponseData,
   type InkDrawData,
+  type MediaFrameMetaData,
   type SkydiveBuddyState,
   type SkydiveCoordinateSpace,
   type SkydiveLogger,
@@ -37,6 +46,23 @@ import {
   type SafetyVerdict,
 } from "../safety/safety-gate.js";
 import type { AppNotesStore } from "../settings/app-notes.js";
+import {
+  advancesFollow,
+  bindPath,
+  buttonPanel,
+  currentBinding,
+  drawingSurface,
+  findVisualMatch,
+  hasMixedChoices,
+  hasPathLabels,
+  type DrawingSurface,
+  type ElementMatch,
+  type VisualMatch,
+  findFollowMatch,
+  sameFollowTarget,
+  type ActiveFollow,
+  type FollowMatch,
+} from "./follow.js";
 import { ContextCompactor } from "./context-compactor.js";
 import { StreamingCommandEmitter } from "./streaming-emitter.js";
 
@@ -45,6 +71,9 @@ export interface PlannerDispatchSink {
     state: SkydiveBuddyState,
     label: string,
     detail?: string,
+    axTableId?: string,
+    frameSeq?: number,
+    prepareLabels?: DrawingSurface["area"],
   ): void;
   sendSafetyStarted(cmdId: string): void;
   sendSafetyFinished(cmdId: string, verdict: SafetyVerdict): void;
@@ -70,9 +99,40 @@ export interface ExecutedCommandRecord {
   readonly commandResult?: ComputerCommandResultsData;
 }
 
+export interface StepTiming {
+  source?: "model" | "instant" | "follow";
+  followLimit?: number;
+  labelReadMs?: number;
+  actionFrameSeq?: number;
+  readonly frameSeq: number;
+  inputReadyMs?: number;
+  firstDeltaMs?: number;
+  deltaCount?: number;
+  maxDeltaGapMs?: number;
+  captureToQueueMs?: number;
+  firstLineMs?: number;
+  firstDispatchMs?: number;
+  firstAckMs?: number;
+  modelMs?: number;
+  settleMs?: number;
+  postFrameSeq?: number;
+  captureAfterAckMs?: number;
+  axWaitMs?: number;
+  axFrameSeq?: number;
+  replacedByFrameSeq?: number;
+}
+
+interface StepObservation {
+  readonly canvasOwner?: string;
+  readonly composition: MultiDisplayComposition;
+  readonly ax?: AxElementsData;
+}
+
 export interface TurnTelemetry {
+  readonly steps?: readonly StepTiming[];
   readonly turnsUsed: number;
   readonly ttftMs?: number;
+  readonly firstOutputMs?: number;
   readonly ttfaMs?: number;
   readonly totalMs: number;
   readonly inputTokens: number;
@@ -131,9 +191,18 @@ interface ActiveTurnState {
   readonly turnId: string;
   readonly abort: AbortController;
   readonly timeout: PausableTimeout;
-  readonly frameGen: number;
-  readonly bundleId: string | undefined;
+  frameGen: number;
+  bundleId: string | undefined;
   cancelledReason: string | undefined;
+  held?: {
+    readonly mode: SkydiveMode;
+    readonly targetBundleId?: string;
+    readonly awaitCommandResults: boolean;
+  };
+}
+
+function commandSucceeded(result: ComputerCommandResultsData): boolean {
+  return result.ok && result.status !== "skipped" && result.status !== "error";
 }
 
 class PausableTimeout {
@@ -194,22 +263,6 @@ class PausableTimeout {
   }
 }
 
-function abortableSleep(ms: number, signal: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal.aborted) return Promise.resolve();
-  return new Promise<void>((resolve) => {
-    const onAbort = (): void => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    timer.unref();
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
 export class PlannerLoop {
   #model: ModelAdapter;
   #safetyGate: SafetyGate;
@@ -236,6 +289,9 @@ export class PlannerLoop {
   #activeTurn: ActiveTurnState | undefined;
   #pendingConfirm: PendingConfirm | undefined;
   #pendingResults = new Map<string, PendingCommandResult>();
+  #pendingRelease:
+    | { cmdId: string; receipt: Promise<ComputerCommandResultsData> }
+    | undefined;
 
   constructor(options: PlannerLoopOptions) {
     this.#model = options.model;
@@ -270,7 +326,11 @@ export class PlannerLoop {
   }
 
   setModelAdapter(model: ModelAdapter): void {
-    this.#model = model;
+    if (this.#model !== model) {
+      this.cancelActiveTurn("model_changed");
+      this.#model.release?.();
+      this.#model = model;
+    }
   }
 
   setSafetyGate(gate: SafetyGate): void {
@@ -328,14 +388,16 @@ export class PlannerLoop {
     }
 
     for (const [cmdId, entry] of this.#pendingResults.entries()) {
+      if (cmdId === this.#pendingRelease?.cmdId) continue;
       clearTimeout(entry.timer);
+      this.#pendingResults.delete(cmdId);
       entry.resolve({ cmd_id: cmdId, ok: false, error: reason });
     }
-    this.#pendingResults.clear();
 
     this.#queue.cancelAll(reason);
     if (turn) {
       turn.timeout.clear();
+      this.#releaseHeldInputs(turn);
       turn.abort.abort(new Error(reason));
     }
   }
@@ -346,7 +408,7 @@ export class PlannerLoop {
   ): void {
     const turn = this.#activeTurn;
     if (!turn) return;
-    if (newFrameGen > turn.frameGen) {
+    if (turn.frameGen > 0 && newFrameGen > turn.frameGen) {
       this.cancelActiveTurn("stale_display_frame");
       return;
     }
@@ -367,11 +429,16 @@ export class PlannerLoop {
     readonly requiresVision?: boolean;
     readonly systemPrompt?: string;
     readonly targetBundleId?: string;
+    readonly targetPid?: number;
+    readonly submittedMonotonicMs?: number;
     readonly maxTurns?: number;
     readonly settleTimeoutMs?: number;
     readonly awaitCommandResults?: boolean;
     readonly enableLiveTyping?: boolean;
     readonly scriptedInstantLines?: readonly string[];
+    readonly resolveInstantLines?: (
+      frameMeta: MediaFrameMetaData | undefined,
+    ) => readonly string[] | undefined;
   }): Promise<TurnRunResult> {
     if (this.#activeTurn) {
       this.cancelActiveTurn("superseded_by_new_turn");
@@ -380,25 +447,43 @@ export class PlannerLoop {
     const startedAtMs = Date.now();
     this.#turnCounter += 1;
     const turnId = `turn-${this.#turnCounter}`;
-    const turnFrameGen = this.#composition.frameGen;
+    // The first observation can switch from a desktop to an app crop.
+    // Establish its display fence only once that capture is complete.
+    const awaitSubmission =
+      params.submittedMonotonicMs !== undefined ||
+      params.targetPid !== undefined;
+    const turnFrameGen = awaitSubmission ? 0 : this.#composition.frameGen;
     const turnBundleId =
       params.targetBundleId ?? this.#composition.frontmostBundleId;
 
     const isInstantFastPath =
-      params.scriptedInstantLines !== undefined &&
-      params.scriptedInstantLines.length > 0;
+      params.resolveInstantLines !== undefined ||
+      (params.scriptedInstantLines?.length ?? 0) > 0;
+    const awaitCommandResults =
+      params.awaitCommandResults ?? this.#awaitCommandResults;
 
     const effectiveSpace = resolveEffectiveCoordinateSpace(
       params.coordinateSpace,
       this.#model.provider,
     );
+    const model = this.#model;
+    const needsFrame =
+      !isInstantFastPath &&
+      params.requiresVision !== false &&
+      (params.requiresVision ||
+        (model.provider === "codex-cli" && model.supportsVision));
+    const actionTurns =
+      needsFrame && (params.mode === "drive" || params.mode === "background")
+        ? model.defaultActionTurns
+        : undefined;
     const maxTurns = isInstantFastPath
       ? 1
       : Math.max(
           1,
           params.maxTurns ??
             this.#defaultMaxTurns ??
-            (this.#model.provider === "fake" ? 1 : 8),
+            actionTurns ??
+            (model.provider === "fake" ? 1 : 8),
         );
     const settleTimeoutMs = params.settleTimeoutMs ?? this.#settleTimeoutMs;
 
@@ -462,6 +547,13 @@ export class PlannerLoop {
     const confirmed: string[] = [];
     const feedback: string[] = [];
     const notes: string[] = [];
+    const steps: StepTiming[] = [];
+    let pendingInspectFrame: CompleteFrame | undefined;
+    let recoveryInspectOnly = false;
+    let minAxFrame = 0;
+    let follow: ActiveFollow | undefined;
+    let followUsed = false;
+    let incompleteReason: string | undefined;
     const history: TurnHistoryEntry[] = [];
     const compactor = new ContextCompactor();
     const heldModifiers = new Set<string>();
@@ -472,6 +564,7 @@ export class PlannerLoop {
 
     let turnsUsed = 0;
     let firstTtftMs: number | undefined;
+    let firstOutputAtMs: number | undefined;
     let firstActionAtMs: number | undefined;
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
@@ -481,11 +574,17 @@ export class PlannerLoop {
     let lastActingFrameHash: string | undefined;
     let unchangedScreenStreak = 0;
     let consecutiveEmptyTurns = 0;
-    let dispatchedAnyHold = false;
+    let refreshedBeforeOutput = false;
+    let pendingCanvas: CanvasReplacement | undefined;
 
     const buildTelemetry = (): TurnTelemetry => ({
+      steps,
       turnsUsed,
       ttftMs: firstTtftMs,
+      firstOutputMs:
+        firstOutputAtMs === undefined
+          ? undefined
+          : Math.max(0, firstOutputAtMs - startedAtMs),
       ttfaMs:
         firstActionAtMs !== undefined
           ? Math.max(0, firstActionAtMs - startedAtMs)
@@ -499,32 +598,234 @@ export class PlannerLoop {
     });
 
     try {
+      if (this.#pendingRelease) {
+        const released = await this.#waitForRelease(
+          this.#pendingRelease,
+          turnAbort.signal,
+        );
+        if (!released && !turnAbort.signal.aborted && this.#activeTurn === turn)
+          this.cancelActiveTurn("input_release_failed");
+      }
       for (let step = 1; step <= maxTurns; step += 1) {
         if (turnAbort.signal.aborted || turn.cancelledReason) break;
 
         turnsUsed = step;
+        const stepStarted = Date.now();
+        const firstSubmission = step === 1 && awaitSubmission;
+        const matchesFrame = (f: CompleteFrame): boolean =>
+          f.meta.tile_budget_tier !== "inspect" &&
+          f.frameGen === this.#composition.frameGen &&
+          (!firstSubmission ||
+            ((params.targetPid === undefined ||
+              f.meta.capture_pid === params.targetPid) &&
+              (params.submittedMonotonicMs === undefined ||
+                (f.meta.capture_monotonic_ms ?? -1) >=
+                  params.submittedMonotonicMs)));
+        let latestFrame =
+          pendingInspectFrame ?? this.#frameRing.latestComplete(matchesFrame);
+        pendingInspectFrame = undefined;
+        if ((needsFrame || firstSubmission) && !latestFrame) {
+          this.#sink.sendLabelUpdated("thinking", "Waiting for screen");
+          latestFrame = await this.#frameRing.waitForFrame(
+            matchesFrame,
+            2_000,
+            turnAbort.signal,
+          );
+          if (!latestFrame) {
+            if (turnAbort.signal.aborted) break;
+            throw new Error("No complete screen frame available");
+          }
+        }
+        if (step === 1 && turn.frameGen === 0)
+          turn.frameGen = this.#composition.frameGen;
+        if (firstSubmission && latestFrame && params.targetPid !== undefined) {
+          const seq =
+            this.#frameRing.earliestComplete(matchesFrame)?.seq ??
+            latestFrame.seq;
+          minAxFrame = seq;
+          await this.#frameRing.waitForAx(
+            (ax) => ax.target_pid === params.targetPid && ax.frame_seq >= seq,
+            55,
+            turnAbort.signal,
+          );
+          if (turnAbort.signal.aborted) break;
+          latestFrame =
+            this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
+        }
+        if (pendingCanvas && !this.#hasCurrentScan()) {
+          await this.#rescan(turnAbort.signal);
+          if (turnAbort.signal.aborted) break;
+          latestFrame =
+            this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
+        }
+        // Resolve a continuation before freezing the step. If it no longer
+        // matches, the model must see the newest pixels, not the old cue.
+        let visual: VisualMatch | undefined;
+        let labelReadMs: number | undefined;
+        if (follow?.match.kind === "visual" && latestFrame) {
+          const ax = this.#frameRing.latestAx;
+          const area =
+            ax && ax.frame_seq >= minAxFrame
+              ? drawingSurface(ax, latestFrame.meta)
+              : undefined;
+          if (area && area.owner === follow.match.owner) {
+            const began = Date.now();
+            visual = await this.#readSurface(
+              area,
+              turnAbort.signal,
+              follow.match,
+              follow.recheck,
+            );
+            labelReadMs = Date.now() - began;
+            if (turnAbort.signal.aborted) break;
+            latestFrame =
+              this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
+          }
+        }
+        const frame = latestFrame ?? this.#frameRing.latestFrame;
+        const instantLines = params.resolveInstantLines
+          ? params.resolveInstantLines(frame?.meta)
+          : params.scriptedInstantLines;
+        if (isInstantFastPath && !instantLines?.length) {
+          incompleteReason = "instant_target_unavailable";
+          break;
+        }
+        const stepComposition = new MultiDisplayComposition();
+        if (frame?.meta) stepComposition.updateFromMeta(frame.meta);
+        const latestAx = this.#frameRing.latestAx;
+        const expectedApp =
+          params.mode === "background"
+            ? (params.targetBundleId ?? frame?.meta?.capture_bundle_id)
+            : frame?.meta?.frontmost_bundle_id;
+        if (
+          (expectedApp &&
+            frame?.meta?.capture_bundle_id &&
+            expectedApp !== frame.meta.capture_bundle_id) ||
+          (params.mode === "background" &&
+            params.targetPid !== undefined &&
+            frame?.meta?.capture_pid !== params.targetPid)
+        ) {
+          incompleteReason = "capture_target_changed";
+          break;
+        }
+        const stepAx =
+          latestAx &&
+          (!expectedApp || latestAx.target_bundle_id === expectedApp) &&
+          (frame?.meta?.capture_pid === undefined ||
+            latestAx.target_pid === frame.meta.capture_pid) &&
+          latestAx.frame_seq >= minAxFrame &&
+          (follow?.match.kind !== "element" ||
+            latestAx.frame_seq === frame?.seq) &&
+          (!frame?.meta || latestAx.frame_seq <= frame.seq)
+            ? latestAx
+            : undefined;
+        // Leave one observation for the model to verify the result.
+        const limit = Math.min(12, maxTurns - step);
+        const allowFollow =
+          needsFrame &&
+          awaitCommandResults &&
+          params.mode === "drive" &&
+          model.canFollow &&
+          !instantLines &&
+          (follow || (!followUsed && limit >= 2)) &&
+          !heldModifiers.size &&
+          !recoveryInspectOnly &&
+          !pendingInspectJpeg &&
+          frame?.meta?.can_verify_choice &&
+          stepAx &&
+          stepAx.elements.length <= MAX_PROMPT_AX_ELEMENTS;
+        const surface =
+          allowFollow && effectiveSpace === "pixels"
+            ? drawingSurface(stepAx, frame.meta)
+            : undefined;
+        const path =
+          follow?.match.kind === "element" ? follow.match.path : undefined;
+        let match: FollowMatch | undefined;
+        if (allowFollow) {
+          if (path?.remaining.length)
+            match = bindPath(
+              stepAx,
+              frame.meta,
+              path.remaining[0]!,
+              path.remaining.slice(1),
+            );
+          else if (
+            visual?.frameSeq === frame.seq &&
+            visual.owner === surface?.owner
+          )
+            match = visual;
+          else match = findFollowMatch(stepAx, frame.meta);
+        }
+        if (
+          follow &&
+          (!match || !advancesFollow(follow.match, match, follow.recheck))
+        ) {
+          feedback.push(
+            `Follow stopped after ${follow.acknowledged} acknowledged presses. The cue or button group changed or is unavailable. Follow is now disabled. Verify the latest screen before continuing.`,
+          );
+          follow = undefined;
+        }
+        const continuation = follow && match ? match : undefined;
+        const offer = followUsed
+          ? undefined
+          : match?.kind === "element"
+            ? { source: match.source, button: match.button, limit }
+            : surface
+              ? { visual: true as const, limit }
+              : allowFollow && buttonPanel(stepAx, frame.meta)
+                ? { path: true as const, limit: Math.min(limit, 5) }
+                : undefined;
+        // Preserve the model's exact references while newer frames arrive.
         this.#sink.sendLabelUpdated(
           "thinking",
-          isInstantFastPath
+          isInstantFastPath || continuation
             ? "Executing"
             : maxTurns > 1
               ? `Planning (${step}/${maxTurns})`
               : "Planning",
+          undefined,
+          stepAx?.table_id,
+          frame?.seq,
+          step === 1 && offer?.visual ? surface?.area : undefined,
         );
-
-        const frameVersionBefore = this.#frameRing.frameVersion;
-        const axVersionBefore = this.#frameRing.axVersion;
-        const latestFrame = this.#frameRing.latestFrame;
-        const stepCaptureMonotonicMs = latestFrame?.meta?.capture_monotonic_ms;
-        const stepCaptureNtpMs = latestFrame?.meta?.capture_ntp_ms;
+        const canvasReplacement =
+          pendingCanvas &&
+          pendingCanvas.frame === frame?.meta &&
+          stepAx?.frame_seq === frame.seq &&
+          drawingSurface(stepAx, frame.meta)?.owner === pendingCanvas.owner
+            ? pendingCanvas
+            : undefined;
+        pendingCanvas = undefined;
+        const observation: StepObservation = {
+          canvasOwner: canvasReplacement?.owner,
+          composition: stepComposition,
+          ax: stepAx,
+        };
+        turn.bundleId =
+          stepComposition.frontmostBundleId ??
+          this.#composition.frontmostBundleId;
+        const timing: StepTiming = {
+          source: continuation
+            ? "follow"
+            : isInstantFastPath
+              ? "instant"
+              : "model",
+          frameSeq: stepComposition.frameSeq,
+          labelReadMs,
+          axFrameSeq: stepAx?.frame_seq,
+        };
+        steps.push(timing);
+        let completedAt: number | undefined;
+        let lastDispatchSeq = this.#composition.frameSeq;
+        const stepCaptureMonotonicMs = frame?.meta?.capture_monotonic_ms;
+        const stepCaptureNtpMs = frame?.meta?.capture_ntp_ms;
 
         const activeAppName =
           params.mode === "background"
             ? (params.targetBundleId ??
-              this.#frameRing.latestAx?.target_bundle_id ??
-              latestFrame?.meta?.frontmost_app)
-            : (latestFrame?.meta?.frontmost_app ??
-              latestFrame?.meta?.frontmost_bundle_id);
+              stepAx?.target_bundle_id ??
+              frame?.meta?.frontmost_app)
+            : (frame?.meta?.frontmost_app ?? frame?.meta?.frontmost_bundle_id);
 
         const compacted = compactor.compactIfNeeded(
           history,
@@ -544,15 +845,22 @@ export class PlannerLoop {
             ? this.#appNotes.getNotesForApp(activeAppName)
             : [];
 
+        const generation = new AbortController();
         const stepInput: PlannerTurnInput = {
+          taskSignal: turnAbort.signal,
+          generationSignal: generation.signal,
+          canvasReplacement,
           turnId: maxTurns > 1 ? `${turnId}-s${step}` : turnId,
           userText: params.userText,
           mode: params.mode,
           coordinateSpace: effectiveSpace,
           requiresVision: params.requiresVision,
-          frameJpeg: latestFrame?.jpeg,
-          frameMeta: latestFrame?.meta,
-          axElements: this.#frameRing.latestAx,
+          frameJpeg: frame?.jpeg,
+          frameMeta: frame?.meta,
+          axElements: stepAx,
+          followLimit: offer?.limit,
+          visualFollow: offer?.visual,
+          pathFollow: offer?.path,
           systemPrompt: params.systemPrompt,
           turnNumber: maxTurns > 1 ? step : undefined,
           maxTurns: maxTurns > 1 ? maxTurns : undefined,
@@ -588,26 +896,26 @@ export class PlannerLoop {
         pendingInspectRect = undefined;
 
         const parser = new LineParser({
+          follow: offer,
           coordinateSpace: effectiveSpace,
           maxWidth:
-            effectiveSpace === "norm1000" ? 1000 : this.#composition.pixelWidth,
+            effectiveSpace === "norm1000" ? 1000 : stepComposition.pixelWidth,
           maxHeight:
-            effectiveSpace === "norm1000"
-              ? 1000
-              : this.#composition.pixelHeight,
+            effectiveSpace === "norm1000" ? 1000 : stepComposition.pixelHeight,
         });
-        const streamEmitter = new StreamingCommandEmitter();
+        const streamEmitter = new StreamingCommandEmitter(parser);
         const emitStreamUpdates = (
           updates: readonly StreamingCommandUpdate[],
         ): void => {
           if (updates.length === 0) return;
           this.#cmdCounter += 1;
           this.#batchSeq += 1;
-          this.#sink.sendCommands({
+          const sent = this.#sink.sendCommands({
             cmd_id: `cmd-stream-${this.#cmdCounter}`,
             mode: params.mode,
-            frame_seq: this.#composition.frameSeq,
+            frame_seq: stepComposition.frameSeq,
             frame_gen: turn.frameGen,
+            input_capture_pid: stepComposition.capturePid,
             target_bundle_id: params.targetBundleId,
             cmds: [],
             batch_seq: this.#batchSeq,
@@ -615,12 +923,26 @@ export class PlannerLoop {
             input_capture_ntp_ms: stepCaptureNtpMs,
             stream_updates: updates,
           });
+          if (
+            sent === false &&
+            updates.some(
+              (u) => u.command_type === "type" && u.op !== "cancelled",
+            )
+          ) {
+            throw new Error("command_not_sent");
+          }
         };
 
         let stepSawDone = false;
+        let stepHasActingLine = false;
         let stepHadInspect = false;
         let stepHadOpen = false;
         let stepBatchHalted = false;
+        let unknownEffect:
+          | "command_result_timeout"
+          | "effect_unknown"
+          | undefined;
+        let guideActionDenied = false;
         let stepParseErrors = 0;
         let stepActingExecuted = 0;
         let stepGuideExecuted = 0;
@@ -634,19 +956,19 @@ export class PlannerLoop {
 
         const queuedTasks: Array<Promise<boolean>> = [];
 
-        const enqueueOutcomes = (
+        const enqueueOutcomes = async (
           outcomes: ReturnType<LineParser["push"]>,
           handledStreamedTypes: Array<{
             readonly commandId: string;
             readonly text: string;
           }> = [],
-        ): void => {
+        ): Promise<void> => {
           for (const outcome of outcomes) {
             if (
               turn.abort.signal.aborted ||
               turn.cancelledReason ||
               stepSawDone ||
-              stepBatchHalted
+              generation.signal.aborted
             ) {
               break;
             }
@@ -663,10 +985,153 @@ export class PlannerLoop {
               this.#logger.warn("skydive.parser.rejected_line", {
                 code: outcome.code,
               });
-              continue;
+              stepErrors.push(
+                "Invalid command line. Observe the current screen before continuing.",
+              );
+              // Preserve the valid prefix already accepted by the queue. A
+              // malformed suffix must never run or discard a pending receipt.
+              generation.abort();
+              break;
             }
 
-            const cmd = outcome.command;
+            let cmd = outcome.command;
+            timing.firstLineMs ??= Date.now() - stepStarted;
+            if (recoveryInspectOnly && cmd.verb !== "inspect") {
+              generation.abort();
+              break;
+            }
+            if (
+              cmd.verb === "done" &&
+              needsFrame &&
+              params.mode !== "dry-run" &&
+              stepHasActingLine
+            ) {
+              // A wait or inspection also needs its result shown to the model.
+              feedback.push(
+                "Verify the last action on the new screen before finishing.",
+              );
+              stepSawDone = true;
+              break;
+            }
+            if (cmd.followCount !== undefined) {
+              stepSawDone = true;
+              followUsed = true;
+              if (
+                cmd.followPath &&
+                cmd.elementIndex !== undefined &&
+                stepAx &&
+                frame?.meta
+              ) {
+                match = bindPath(
+                  stepAx,
+                  frame.meta,
+                  cmd.elementIndex,
+                  cmd.followPath,
+                );
+                if (
+                  !match ||
+                  !hasPathLabels(params.userText, [
+                    match.name,
+                    ...cmd.followPath,
+                  ])
+                ) {
+                  feedback.push(
+                    "Menu navigation requires exact, ordered labels from the user and one unambiguous menu. Check the screen and use ordinary steps.",
+                  );
+                  break;
+                }
+              }
+              if (
+                surface &&
+                cmd.followCue &&
+                cmd.targetPoint &&
+                !stepParsedLines.length
+              ) {
+                const began = Date.now();
+                const read = await this.#readSurface(surface, turnAbort.signal);
+                timing.labelReadMs = Date.now() - began;
+                if (turnAbort.signal.aborted) break;
+                const pointsAt = (
+                  point: readonly [number, number],
+                  [x, y, w, h]: AxElementEntry["bounds"],
+                ) => {
+                  const p = stepComposition.toGlobalPoint(
+                    ...point,
+                    effectiveSpace,
+                  );
+                  return (
+                    p.x >= x - 4 &&
+                    p.x <= x + w + 4 &&
+                    p.y >= y - 4 &&
+                    p.y <= y + h + 4
+                  );
+                };
+                if (
+                  !read ||
+                  cmd.followCue !== read.cueText ||
+                  cmd.followLabel !== read.name ||
+                  !pointsAt(cmd.targetPoint, read.bounds)
+                ) {
+                  feedback.push(
+                    "The visible text could not verify this match. Use a single ordinary action after observing the current screen.",
+                  );
+                  break;
+                }
+                match = read;
+              }
+              if (!match || stepParsedLines.length) {
+                feedback.push(
+                  "Follow must be the only action on a fresh observation.",
+                );
+                break;
+              }
+              timing.followLimit = cmd.followCount;
+            }
+            const binding = cmd.followCount ? match : continuation;
+            let actionObservation = observation;
+            let actionMeta = frame?.meta;
+            if (binding?.kind === "visual") {
+              // Use the pixels that established the match for both native
+              // stale-target detection and the coordinate conversion.
+              const image = this.#frameRing.latestComplete();
+              const scan = this.#frameRing.latestAx;
+              if (
+                image?.seq !== binding.frameSeq ||
+                scan?.frame_seq !== image.seq
+              ) {
+                feedback.push(
+                  "The visible choice changed before dispatch. Recheck the screen.",
+                );
+                break;
+              }
+              const composition = new MultiDisplayComposition();
+              composition.updateFromMeta(image.meta);
+              actionObservation = { composition, ax: scan };
+              actionMeta = image.meta;
+              this.#sink.sendLabelUpdated(
+                "thinking",
+                "Executing",
+                undefined,
+                scan.table_id,
+                image.seq,
+              );
+              const [x, y, w, h] = binding.bounds;
+              const point = composition.fromGlobalPoint(
+                x + w / 2,
+                y + h / 2,
+                effectiveSpace,
+              );
+              cmd = {
+                ...cmd,
+                line: `click ${point.join(" ")}`,
+                args: [...point, "left"],
+                targetPoint: point,
+              };
+            }
+            if (cmd.category === "acting") {
+              stepHasActingLine = true;
+              timing.actionFrameSeq ??= actionMeta?.seq;
+            }
             stepParsedLines.push(cmd.line);
             if (cmd.verb === "done") {
               stepSawDone = true;
@@ -708,12 +1173,17 @@ export class PlannerLoop {
               cmd,
               {
                 mode: params.mode,
+                observation: actionObservation,
+                binding,
+                readLabelsAfter:
+                  binding?.kind === "visual" &&
+                  (follow?.acknowledged ?? 0) + 1 <
+                    (cmd.followCount ?? follow?.limit ?? 0),
                 coordinateSpace: effectiveSpace,
                 targetBundleId: params.targetBundleId,
-                awaitCommandResults:
-                  params.awaitCommandResults ?? this.#awaitCommandResults,
-                inputCaptureMonotonicMs: stepCaptureMonotonicMs,
-                inputCaptureNtpMs: stepCaptureNtpMs,
+                awaitCommandResults,
+                inputCaptureMonotonicMs: actionMeta?.capture_monotonic_ms,
+                inputCaptureNtpMs: actionMeta?.capture_ntp_ms,
                 useElapsedCreditForWait:
                   !hasPriorActingInStep && heldModifiers.size === 0,
               },
@@ -722,18 +1192,82 @@ export class PlannerLoop {
                 heldModifiers,
                 isStepHalted: () => stepBatchHalted,
                 onHoldDispatched: (keys) => {
-                  dispatchedAnyHold = true;
+                  if (params.mode !== "dry-run") {
+                    turn.held = {
+                      mode: params.mode,
+                      targetBundleId: params.targetBundleId,
+                      awaitCommandResults,
+                    };
+                  }
                   for (const k of keys) heldModifiers.add(k);
                 },
+                onDispatch: () => {
+                  if (
+                    cmd.category !== "acting" ||
+                    cmd.verb === "inspect" ||
+                    params.mode === "dry-run"
+                  )
+                    return;
+                  lastDispatchSeq = this.#composition.frameSeq;
+                  if (cmd.verb !== "wait") {
+                    timing.firstDispatchMs ??= Date.now() - stepStarted;
+                  }
+                },
+                onResultTimeout: () => {
+                  unknownEffect = "command_result_timeout";
+                },
                 onCommandBlocked: (verdict) => {
+                  stepBatchHalted = true;
+                  guideActionDenied = verdict.rule === "guide_mode";
+                  generation.abort();
                   const msg = `Blocked (${verdict.reason}): ${cmd.line}`;
                   feedback.push(msg);
                   stepErrors.push(msg);
                 },
                 onCommandExecuted: (cmdResult) => {
-                  if (cmd.category === "acting") {
-                    if (firstActionAtMs === undefined) {
-                      firstActionAtMs = Date.now();
+                  if (cmdResult?.completed_monotonic_ms !== undefined)
+                    completedAt = cmdResult.completed_monotonic_ms;
+                  if (cmdResult && !commandSucceeded(cmdResult)) {
+                    stepBatchHalted = true;
+                    generation.abort();
+                    if (cmdResult.code === "effect_unknown")
+                      unknownEffect = cmdResult.code;
+                    // Older companions can finish a cancelled command before
+                    // sending the input interruption. Never re-plan that action.
+                    if (
+                      cmdResult.code === "cancelled" &&
+                      this.#activeTurn === turn &&
+                      !turn.cancelledReason
+                    ) {
+                      this.cancelActiveTurn("command_cancelled");
+                    }
+                    const errCode =
+                      cmdResult.code ?? cmdResult.error ?? "unknown_error";
+                    const errMsg =
+                      errCode === "stale_context"
+                        ? "Command skipped (stale_context): user input or display changed after observation; re-plan from latest screen."
+                        : `Command failed (${errCode}): ${cmd.line}`;
+                    feedback.push(errMsg);
+                    stepErrors.push(errMsg);
+                    return;
+                  }
+
+                  if (cmd.category === "acting" && cmd.verb !== "inspect") {
+                    if (cmd.verb !== "wait" && params.mode !== "dry-run") {
+                      firstActionAtMs ??= Date.now();
+                      if (cmdResult) {
+                        timing.firstAckMs ??= Date.now() - stepStarted;
+                        // Only subtract timestamps produced by the companion clock.
+                        const queued = cmdResult.received_monotonic_ms;
+                        if (
+                          queued !== undefined &&
+                          actionMeta?.capture_monotonic_ms !== undefined &&
+                          queued >= actionMeta.capture_monotonic_ms
+                        ) {
+                          timing.captureToQueueMs ??=
+                            queued - actionMeta.capture_monotonic_ms;
+                        }
+                      }
                     }
                     stepActingExecuted += 1;
                     stepActionLines.push(cmd.line);
@@ -762,29 +1296,13 @@ export class PlannerLoop {
                     }
                   }
 
-                  if (
-                    cmdResult &&
-                    (!cmdResult.ok || cmdResult.status === "skipped")
-                  ) {
-                    stepBatchHalted = true;
-                    const errCode =
-                      cmdResult.code ?? cmdResult.error ?? "unknown_error";
-                    const errMsg =
-                      errCode === "stale_context"
-                        ? "Command skipped (stale_context): user input or display changed after observation; re-plan from latest screen."
-                        : `Command failed (${errCode}): ${cmd.line}`;
-                    feedback.push(errMsg);
-                    stepErrors.push(errMsg);
-                    return;
-                  }
-
                   confirmed.push(cmd.line);
 
                   if (cmd.verb === "inspect") {
                     stepHadInspect = true;
                     preInspectFrameSeq = this.#composition.frameSeq;
                     if (cmd.rect) {
-                      const gr = this.#composition.toGlobalRect(
+                      const gr = stepComposition.toGlobalRect(
                         cmd.rect[0],
                         cmd.rect[1],
                         cmd.rect[2],
@@ -801,10 +1319,11 @@ export class PlannerLoop {
                     }
                     if (cmdResult?.crop_jpeg_base64) {
                       try {
-                        pendingInspectJpeg = Buffer.from(
+                        const crop = Buffer.from(
                           cmdResult.crop_jpeg_base64,
                           "base64",
                         );
+                        if (crop.byteLength) pendingInspectJpeg = crop;
                       } catch {
                         // Ignore malformed crop base64.
                       }
@@ -813,16 +1332,31 @@ export class PlannerLoop {
                 },
               },
             );
-            queuedTasks.push(task);
+            // A receipt can fail before the model has finished sending the next line.
+            queuedTasks.push(
+              task.catch((error: unknown) => {
+                if (this.#activeTurn === turn)
+                  this.cancelActiveTurn("command_execution_failed");
+                this.#logger.warn("skydive.planner.command_execution_failed", {
+                  name: error instanceof Error ? error.name : "unknown",
+                });
+                return false;
+              }),
+            );
           }
         };
 
         const streamCtx = () => ({
           mode: params.mode,
+          toGlobalPoint: (x: number, y: number) =>
+            stepComposition.toGlobalPoint(x, y, effectiveSpace),
           // Enforce strict FIFO & confirm-gate ordering: LiveTyping is ONLY allowed when no prior
           // commands are queued/executing and no confirmation pill is pending in this step.
           allowLiveTyping:
+            // A receipt covers one complete command. Partial typing cannot provide that guarantee.
             params.enableLiveTyping === true &&
+            !awaitCommandResults &&
+            !recoveryInspectOnly &&
             !this.#queue.isBusy &&
             !this.#pendingConfirm &&
             stepParsedLines.length === 0 &&
@@ -837,44 +1371,170 @@ export class PlannerLoop {
           inputCaptureNtpMs: stepCaptureNtpMs,
         });
 
-        const sourceChunks: AsyncIterable<string> = isInstantFastPath
-          ? (async function* () {
-              yield `${params.scriptedInstantLines!.join("\n")}\n`;
-            })()
-          : this.#model.planStream(stepInput, turnAbort.signal);
-
-        for await (const chunk of sourceChunks) {
-          if (turnAbort.signal.aborted || turn.cancelledReason) {
-            emitStreamUpdates(streamEmitter.cancelActive(streamCtx()));
-            break;
+        // A control can disappear while the model is still deciding. Stop
+        // only an untouched answer, once per task, leaving room to verify.
+        const watch = new AbortController();
+        if (
+          !continuation &&
+          model.canRefreshObservation &&
+          needsFrame &&
+          (params.mode === "drive" || params.mode === "background") &&
+          !refreshedBeforeOutput &&
+          step + 2 <= maxTurns &&
+          !recoveryInspectOnly &&
+          !heldModifiers.size &&
+          stepAx &&
+          frame?.meta &&
+          !stepInput.inspectJpeg &&
+          frame.meta.tile_budget_tier !== "inspect"
+        ) {
+          const signal = AbortSignal.any([turnAbort.signal, watch.signal]);
+          const replace = (seq?: number, reason?: CanvasReplacement) => {
+            if (seq === undefined || signal.aborted) return;
+            watch.abort();
+            timing.replacedByFrameSeq = seq;
+            pendingCanvas = reason;
+            generation.abort(reason);
+          };
+          void this.#frameRing
+            .waitForTargetChange(
+              stepAx,
+              frame.meta,
+              this.#turnTimeoutMs,
+              signal,
+            )
+            .then((newer) => replace(newer?.frame_seq));
+          if (step === 1 && offer?.visual && surface) {
+            const prior = frame.meta;
+            void this.#frameRing
+              .waitForFrame(
+                ({ meta }) =>
+                  meta.replaced_surface_seq === prior.seq &&
+                  meta.seq > prior.seq &&
+                  meta.frame_gen === prior.frame_gen &&
+                  meta.display_id === prior.display_id &&
+                  meta.capture_pid === prior.capture_pid &&
+                  meta.capture_bundle_id === prior.capture_bundle_id &&
+                  meta.frontmost_bundle_id === prior.frontmost_bundle_id &&
+                  !meta.secure_input &&
+                  !meta.request_id &&
+                  meta.tile_budget_tier !== "inspect" &&
+                  (meta.capture_monotonic_ms ?? -1) >
+                    (prior.capture_monotonic_ms ?? 0),
+                this.#turnTimeoutMs,
+                signal,
+              )
+              .then((newer) => {
+                if (newer)
+                  replace(
+                    newer.seq,
+                    // Reserve a clean replan and its verification on update failure.
+                    step + 3 <= maxTurns
+                      ? new CanvasReplacement(
+                          newer.meta,
+                          surface.area,
+                          surface.owner,
+                        )
+                      : undefined,
+                  );
+              });
           }
-          const streamed = streamEmitter.pushChunk(chunk, streamCtx());
-          emitStreamUpdates(streamed.updates);
-          const handledStreamedTypes = streamed.completedLines
-            .filter(
-              (l): l is typeof l & { readonly streamedText: string } =>
-                l.streamedTypeHandled && l.streamedText !== undefined,
-            )
-            .map((l) => ({
-              commandId: l.commandId,
-              text: l.streamedText,
-            }));
-          enqueueOutcomes(parser.push(chunk), handledStreamedTypes);
         }
-        if (!turnAbort.signal.aborted && !turn.cancelledReason) {
-          const flushedStream = streamEmitter.flush(streamCtx());
-          emitStreamUpdates(flushedStream.updates);
-          const handledStreamedTypes = flushedStream.completedLines
-            .filter(
-              (l): l is typeof l & { readonly streamedText: string } =>
-                l.streamedTypeHandled && l.streamedText !== undefined,
+
+        timing.inputReadyMs = Date.now() - stepStarted;
+        let previousDeltaMs: number | undefined;
+        let localLines = instantLines;
+        if (continuation?.kind === "element")
+          localLines = [`click #${continuation.button}`];
+        if (continuation?.kind === "visual") {
+          const [x, y, w, h] = continuation.bounds;
+          const point = stepComposition.fromGlobalPoint(
+            x + w / 2,
+            y + h / 2,
+            effectiveSpace,
+          );
+          localLines = [`click ${point.join(" ")}`];
+        }
+        const sourceChunks: AsyncIterable<string> = localLines
+          ? (async function* () {
+              yield `${localLines.join("\n")}\n`;
+            })()
+          : model.planStream(stepInput, turnAbort.signal);
+
+        try {
+          for await (const chunk of sourceChunks) {
+            if (
+              turnAbort.signal.aborted ||
+              turn.cancelledReason ||
+              generation.signal.aborted
             )
-            .map((l) => ({
-              commandId: l.commandId,
-              text: l.streamedText,
-            }));
-          enqueueOutcomes(parser.flush(), handledStreamedTypes);
-        } else {
+              break;
+            if (chunk.length && !localLines) {
+              const now = Date.now();
+              if (previousDeltaMs === undefined) {
+                watch.abort();
+                firstOutputAtMs ??= now;
+                timing.firstDeltaMs = now - stepStarted;
+              } else {
+                timing.maxDeltaGapMs = Math.max(
+                  timing.maxDeltaGapMs ?? 0,
+                  now - previousDeltaMs,
+                );
+              }
+              previousDeltaMs = now;
+              timing.deltaCount = (timing.deltaCount ?? 0) + 1;
+            }
+            const streamed = streamEmitter.pushChunk(chunk, streamCtx());
+            emitStreamUpdates(streamed.updates);
+            const handledStreamedTypes = streamed.completedLines
+              .filter(
+                (l): l is typeof l & { readonly streamedText: string } =>
+                  l.streamedTypeHandled && l.streamedText !== undefined,
+              )
+              .map((l) => ({
+                commandId: l.commandId,
+                text: l.streamedText,
+              }));
+            await enqueueOutcomes(parser.push(chunk), handledStreamedTypes);
+            if (generation.signal.aborted) break;
+          }
+          if (
+            !turnAbort.signal.aborted &&
+            !turn.cancelledReason &&
+            !generation.signal.aborted
+          ) {
+            const flushedStream = streamEmitter.flush(streamCtx());
+            emitStreamUpdates(flushedStream.updates);
+            const handledStreamedTypes = flushedStream.completedLines
+              .filter(
+                (l): l is typeof l & { readonly streamedText: string } =>
+                  l.streamedTypeHandled && l.streamedText !== undefined,
+              )
+              .map((l) => ({
+                commandId: l.commandId,
+                text: l.streamedText,
+              }));
+            await enqueueOutcomes(parser.flush(), handledStreamedTypes);
+          }
+        } catch (error) {
+          // No command was yielded. Re-enter through the frame ring so that
+          // a newer observation cannot be lost during a failed update.
+          if (
+            !(error instanceof CodexUpdateUnavailable) ||
+            !canvasReplacement ||
+            timing.firstDeltaMs !== undefined
+          )
+            throw error;
+          timing.replacedByFrameSeq =
+            this.#frameRing.latestComplete(matchesFrame)?.seq ??
+            canvasReplacement.frame.seq;
+        } finally {
+          watch.abort();
+          if (!localLines)
+            timing.modelMs = Math.max(
+              0,
+              Date.now() - stepStarted - (timing.labelReadMs ?? 0),
+            );
           emitStreamUpdates(streamEmitter.cancelActive(streamCtx()));
         }
         await Promise.all(queuedTasks);
@@ -886,27 +1546,125 @@ export class PlannerLoop {
           break;
         }
 
+        if (timing.replacedByFrameSeq !== undefined) {
+          refreshedBeforeOutput = true;
+          minAxFrame = timing.replacedByFrameSeq;
+          continue;
+        }
+
+        // A missing receipt or unverified write might already have applied.
+        // Stop the batch and never replay that input automatically.
+        if (unknownEffect) {
+          incompleteReason = unknownEffect;
+          break;
+        }
+
+        const followLimit = timing.followLimit ?? follow?.limit;
+        if (match && followLimit !== undefined) {
+          const acknowledged = (follow?.acknowledged ?? 0) + stepActingExecuted;
+          const receipt = records.at(-1)?.commandResult;
+          // A new image before mouse-down permits one fresh lookup of the
+          // exact same choice. Never repeat an input with an unknown effect.
+          const recheck =
+            match.kind === "visual" &&
+            !follow?.recheck &&
+            stepActingExecuted === 0 &&
+            stepBatchHalted &&
+            receipt?.status === "skipped" &&
+            receipt.code === "stale_context" &&
+            receipt.observed?.skipped_before_down === "image_superseded" &&
+            maxTurns - step > followLimit - acknowledged;
+          if (
+            ((stepActingExecuted === 1 && !stepBatchHalted) || recheck) &&
+            completedAt !== undefined &&
+            records.at(-1)?.verdict.outcome === "allow" &&
+            acknowledged < followLimit
+          ) {
+            const original = follow?.match;
+            const pinned =
+              original?.kind === "visual" && match.kind === "visual"
+                ? { ...match, slots: original.slots, cue: original.cue }
+                : match;
+            follow = {
+              match: pinned,
+              acknowledged,
+              limit: followLimit,
+              recheck,
+            };
+          } else {
+            follow = undefined;
+            feedback.push(
+              `Follow ended with ${acknowledged} of ${followLimit} presses acknowledged. Follow is now disabled. Check the new screen before deciding whether the task is complete.`,
+            );
+          }
+        }
+        // A crop taken in the same batch can predate an input. Verify the
+        // resulting screen before allowing another inspection or completion.
+        if (stepActingExecuted > 0 && stepHadInspect) {
+          pendingInspectJpeg = undefined;
+          pendingInspectRect = undefined;
+        }
+
         // On-demand high-resolution inspect escalation (<=2048 tiles) with graceful crop fallback.
-        if (stepHadInspect && this.#sink.sendInspectRequest) {
-          this.#inspectCounter += 1;
+        if (
+          !stepBatchHalted &&
+          stepHadInspect &&
+          stepActingExecuted === 0 &&
+          this.#sink.sendInspectRequest &&
+          step < maxTurns
+        ) {
+          const requestId = "inspect-" + ++this.#inspectCounter;
           const sentInspect = this.#sink.sendInspectRequest({
-            request_id: `inspect-${this.#inspectCounter}`,
+            request_id: requestId,
             tier: "inspect",
             rect: pendingInspectGlobalRect,
             capture_monotonic_ms: stepCaptureMonotonicMs,
           });
           if (sentInspect !== false) {
-            const inspectFrame = await this.#waitForInspectFrame(
-              preInspectFrameSeq,
+            pendingInspectFrame = await this.#frameRing.waitForFrame(
+              (f) =>
+                f.seq > preInspectFrameSeq &&
+                f.frameGen === turn.frameGen &&
+                f.meta.tile_budget_tier === "inspect" &&
+                (f.meta.request_id === requestId ||
+                  f.meta.request_id === undefined),
               1_200,
               turnAbort.signal,
             );
-            if (inspectFrame?.jpeg && !pendingInspectJpeg) {
-              pendingInspectJpeg = inspectFrame.jpeg;
+            if (pendingInspectFrame) {
+              // Swift sends a full-resolution display, not a region. It owns the next coordinate space.
+              pendingInspectJpeg = undefined;
+              pendingInspectRect = undefined;
+              timing.postFrameSeq = pendingInspectFrame.seq;
+            } else if (!pendingInspectJpeg) {
+              pendingInspectRect = undefined;
+              feedback.push("No higher-resolution view was received.");
             }
           }
         }
 
+        if (turnAbort.signal.aborted) break;
+        if (
+          recoveryInspectOnly &&
+          (!stepHadInspect || (!pendingInspectFrame && !pendingInspectJpeg))
+        ) {
+          incompleteReason = "command_failed";
+          break;
+        }
+        recoveryInspectOnly = false;
+        if (
+          needsFrame &&
+          params.mode !== "dry-run" &&
+          stepHadInspect &&
+          stepActingExecuted === 0 &&
+          !stepBatchHalted &&
+          !pendingInspectFrame &&
+          !pendingInspectJpeg
+        ) {
+          incompleteReason = "no_inspect_frame";
+          break;
+        }
+        incompleteReason = stepErrors.length ? "command_failed" : undefined;
         if (doneSummary !== undefined) {
           break;
         }
@@ -928,6 +1686,7 @@ export class PlannerLoop {
             'No DSL commands were emitted. Reply immediately with 1-6 valid DSL command lines (no prose, no empty output), or done "summary" if complete.',
           );
           if (consecutiveEmptyTurns >= 3 || step >= maxTurns) {
+            incompleteReason = "empty_response";
             break;
           }
           continue;
@@ -936,28 +1695,130 @@ export class PlannerLoop {
         }
 
         if (params.mode === "guide" && !stepHadInspect) {
-          if (stepGuideExecuted > 0) {
+          if (
+            stepGuideExecuted > 0 &&
+            (!stepBatchHalted || guideActionDenied)
+          ) {
+            // Guide output is complete when rendered. A refused click cannot invalidate the annotation.
+            incompleteReason = undefined;
             break;
           }
         }
 
         if (step < maxTurns) {
+          if (stepBatchHalted && params.mode === "dry-run") break;
           if (
             params.mode !== "dry-run" &&
-            (stepActingExecuted > 0 || stepHadOpen)
+            (stepBatchHalted || stepActingExecuted > 0)
           ) {
-            await this.#waitForSettle(
-              frameVersionBefore,
-              axVersionBefore,
-              stepHadOpen,
-              settleTimeoutMs,
+            if (stepBatchHalted) {
+              pendingInspectJpeg = undefined;
+              pendingInspectRect = undefined;
+            }
+            const waitStart = Date.now();
+            const afterDispatch = (f: CompleteFrame) =>
+              f.frameGen === turn.frameGen &&
+              f.seq > lastDispatchSeq &&
+              (completedAt === undefined ||
+                f.meta.capture_monotonic_ms === undefined ||
+                f.meta.capture_monotonic_ms >= completedAt);
+            const regularFrame = (f: CompleteFrame) =>
+              f.meta.tile_budget_tier !== "inspect" && afterDispatch(f);
+            let postFrame = await this.#frameRing.waitForFrame(
+              regularFrame,
+              stepHadOpen ? Math.max(settleTimeoutMs, 1_500) : settleTimeoutMs,
               turnAbort.signal,
             );
-
-            const postFrame = this.#frameRing.latestFrame;
-            if (postFrame?.jpeg && postFrame.jpeg.byteLength > 256) {
+            if (turnAbort.signal.aborted) break;
+            if (!postFrame && needsFrame) {
+              // Older companions may suppress an unchanged screen. Request a real refresh.
+              const requestId = "refresh-" + ++this.#inspectCounter;
+              if (
+                this.#sink.sendInspectRequest &&
+                this.#sink.sendInspectRequest({
+                  request_id: requestId,
+                  tier: "inspect",
+                  capture_monotonic_ms: completedAt,
+                }) !== false
+              ) {
+                postFrame = await this.#frameRing.waitForFrame(
+                  (f) =>
+                    afterDispatch(f) &&
+                    (f.meta.request_id === requestId ||
+                      f.meta.request_id === undefined),
+                  1_200,
+                  turnAbort.signal,
+                );
+                if (postFrame?.meta.tile_budget_tier === "inspect")
+                  pendingInspectFrame = postFrame;
+              }
+              if (!postFrame) {
+                incompleteReason = "no_post_action_frame";
+                break;
+              }
+            }
+            if (!postFrame && stepBatchHalted) {
+              // A planner without a regular video feed can request a fresh crop,
+              // but it cannot dispatch another input or claim completion first.
+              recoveryInspectOnly = true;
+              minAxFrame = lastDispatchSeq + 1;
+              feedback.push(
+                "Request a fresh crop with inspect before continuing.",
+              );
+            }
+            if (postFrame) {
+              const { capture_pid: pid, capture_bundle_id: bundleId } =
+                postFrame.meta;
+              const postSeq = postFrame.seq;
+              // The companion can send duplicate pixels without repeating the AX scan.
+              // Use the latest image but accept scans from the first eligible frame.
+              minAxFrame =
+                this.#frameRing.earliestComplete(
+                  (f) =>
+                    regularFrame(f) &&
+                    f.seq <= postSeq &&
+                    f.meta.capture_pid === pid &&
+                    f.meta.capture_bundle_id === bundleId,
+                )?.seq ?? postSeq;
+              if (stepAx && pid !== undefined) {
+                // A short AX scan often lands just after the JPEG. Never carry a
+                // pre-action table into the next decision if the scan is slow.
+                const axStart = Date.now();
+                const latest = await this.#frameRing.waitForAx(
+                  (ax) => ax.target_pid === pid && ax.frame_seq >= minAxFrame,
+                  follow ? 120 : 55,
+                  turnAbort.signal,
+                );
+                if (
+                  match?.kind === "element" &&
+                  stepActingExecuted === 1 &&
+                  (continuation || timing.followLimit !== undefined)
+                ) {
+                  // A browser can draw new pixels before updating its AX tree.
+                  // Poll for new evidence only while the cue is still identical.
+                  await this.#refreshUnchangedMatch(
+                    match,
+                    latest,
+                    turnAbort.signal,
+                  );
+                }
+                timing.axWaitMs = Date.now() - axStart;
+              }
+            }
+            timing.settleMs = Date.now() - waitStart;
+            timing.postFrameSeq = postFrame?.seq;
+            if (
+              completedAt !== undefined &&
+              postFrame?.meta.capture_monotonic_ms !== undefined
+            ) {
+              timing.captureAfterAckMs =
+                postFrame.meta.capture_monotonic_ms - completedAt;
+            }
+            const observedJpeg =
+              postFrame?.jpeg ?? this.#frameRing.latestComplete()?.jpeg;
+            if (observedJpeg && observedJpeg.byteLength > 256) {
               const postHash = createHash("sha256")
-                .update(postFrame.jpeg)
+                .update(observedJpeg)
                 .digest("hex");
               if (
                 lastActingFrameHash !== undefined &&
@@ -965,6 +1826,7 @@ export class PlannerLoop {
               ) {
                 unchangedScreenStreak += 1;
                 if (unchangedScreenStreak >= 4) {
+                  incompleteReason = "stuck_screen";
                   this.#logger.warn("skydive.planner.stuck_screen_guard", {
                     step,
                     unchangedScreenStreak,
@@ -983,17 +1845,18 @@ export class PlannerLoop {
             }
           }
 
-          const signature = stepActionLines.join(" | ");
+          // An AX number may refer to a different choice on the next frame.
+          const signature = continuation
+            ? JSON.stringify(["follow", continuation.name])
+            : stepActionLines.join(" | ");
           if (signature.length > 0 && signature === lastActionSignature) {
             repeatSignatureCount += 1;
             feedback.push(
               `Warning: you already executed (${signature}). Do NOT repeat the same commands; move to the next step or try a different element/shortcut.`,
             );
             if (repeatSignatureCount >= 2) {
-              this.#logger.warn("skydive.planner.stuck_loop_guard", {
-                step,
-                signature,
-              });
+              incompleteReason = "stuck_loop";
+              this.#logger.warn("skydive.planner.stuck_loop_guard", { step });
               break;
             }
           } else if (signature.length > 0) {
@@ -1025,8 +1888,30 @@ export class PlannerLoop {
       const hadDone = records.some(
         (r) => r.command.verb === "done" && r.executed,
       );
-      if (!hadDone && this.#activeTurn === turn) {
-        this.#sink.sendLabelUpdated("idle", "Ready");
+      const needsVerification =
+        needsFrame && (params.mode === "drive" || params.mode === "background");
+      if (!hadDone && needsVerification)
+        incompleteReason ??= "unverified_result";
+      if (incompleteReason && !hadDone) {
+        if (this.#activeTurn === turn)
+          this.#sink.sendLabelUpdated(
+            "error",
+            "Task incomplete",
+            incompleteReason,
+          );
+        return {
+          turnId,
+          ok: false,
+          error: incompleteReason,
+          errorCode: incompleteReason,
+          telemetry: buildTelemetry(),
+          records,
+          parseErrors,
+        };
+      }
+      if (this.#activeTurn === turn) {
+        if (hadDone) this.#sink.sendLabelUpdated("done", doneSummary ?? "Done");
+        else this.#sink.sendLabelUpdated("idle", "Ready");
       }
       return {
         turnId,
@@ -1061,29 +1946,8 @@ export class PlannerLoop {
         parseErrors,
       };
     } finally {
-      if (
-        (heldModifiers.size > 0 || dispatchedAnyHold) &&
-        params.mode !== "dry-run"
-      ) {
-        heldModifiers.clear();
-        this.#cmdCounter += 1;
-        this.#batchSeq += 1;
-        this.#sink.sendCommands({
-          cmd_id: `cmd-${this.#cmdCounter}`,
-          mode: params.mode,
-          frame_seq: this.#composition.frameSeq,
-          frame_gen: turn.frameGen,
-          target_bundle_id: params.targetBundleId,
-          batch_seq: this.#batchSeq,
-          cmds: [
-            {
-              line: "release all",
-              verb: "release",
-              args: ["all"],
-            },
-          ],
-        });
-      }
+      this.#releaseHeldInputs(turn);
+      model.release?.(turnAbort.signal);
       turnTimeout.clear();
       if (this.#activeTurn === turn) {
         this.#activeTurn = undefined;
@@ -1091,61 +1955,43 @@ export class PlannerLoop {
     }
   }
 
-  async #waitForInspectFrame(
-    prevSeq: number,
-    timeoutMs: number,
-    signal: AbortSignal,
-  ) {
-    const deadline = Date.now() + timeoutMs;
-    while (!signal.aborted && Date.now() < deadline) {
-      const latest = this.#frameRing.latestFrame;
-      if (
-        latest &&
-        latest.seq > prevSeq &&
-        latest.meta?.tile_budget_tier === "inspect" &&
-        latest.jpeg
-      ) {
-        return latest;
-      }
-      await abortableSleep(40, signal);
+  #releaseHeldInputs(turn: ActiveTurnState): void {
+    // The streaming provider may still be unwinding after a task is replaced.
+    // Queue this release before its successor and consume ownership only once.
+    const held = turn.held;
+    if (!held) return;
+    turn.held = undefined;
+    const cmdId = "cmd-" + ++this.#cmdCounter;
+    const payload: ComputerCommandsData = {
+      cmd_id: cmdId,
+      mode: held.mode,
+      frame_seq: this.#composition.frameSeq,
+      frame_gen: turn.frameGen,
+      target_bundle_id: held.targetBundleId,
+      batch_seq: ++this.#batchSeq,
+      cmds: [{ line: "release all", verb: "release", args: ["all"] }],
+    };
+    if (held.awaitCommandResults) {
+      this.#pendingRelease = { cmdId, receipt: this.#sendWithReceipt(payload) };
+    } else {
+      this.#sink.sendCommands(payload);
     }
-    return undefined;
   }
 
-  async #waitForSettle(
-    frameVersionBefore: number,
-    axVersionBefore: number,
-    hadOpen: boolean,
-    timeoutMs: number,
+  #waitForRelease(
+    pending: { receipt: Promise<ComputerCommandResultsData> },
     signal: AbortSignal,
-  ): Promise<void> {
-    const minWaitMs = hadOpen ? 350 : Math.min(80, Math.max(0, timeoutMs));
-    const maxWaitMs = Math.max(
-      minWaitMs,
-      hadOpen ? Math.max(timeoutMs, 1_500) : Math.max(0, timeoutMs),
-    );
-    const deadline = Date.now() + maxWaitMs;
-    await abortableSleep(minWaitMs, signal);
-
-    let sawUpdate = false;
-    while (!signal.aborted && Date.now() < deadline) {
-      if (
-        this.#frameRing.frameVersion > frameVersionBefore ||
-        this.#frameRing.axVersion > axVersionBefore
-      ) {
-        sawUpdate = true;
-        break;
-      }
-      await abortableSleep(Math.min(40, Math.max(10, maxWaitMs)), signal);
-    }
-
-    if (sawUpdate && !signal.aborted) {
-      // Brief debounce so both the fresh frame and fresh AX snapshot arrive together.
-      const debounceMs = hadOpen
-        ? 120
-        : Math.min(120, Math.round(Math.max(0, timeoutMs) / 2));
-      await abortableSleep(debounceMs, signal);
-    }
+  ): Promise<boolean> {
+    return new Promise((resolve) => {
+      const onAbort = () => resolve(false);
+      signal.addEventListener("abort", onAbort, { once: true });
+      void pending.receipt.then((result) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) return;
+        if (this.#pendingRelease === pending) this.#pendingRelease = undefined;
+        resolve(commandSucceeded(result));
+      });
+    });
   }
 
   #enqueueParsedCommand(
@@ -1154,6 +2000,9 @@ export class PlannerLoop {
     params: {
       readonly mode: SkydiveMode;
       readonly coordinateSpace: ResolvedCoordinateSpace;
+      readonly observation: StepObservation;
+      readonly binding?: FollowMatch;
+      readonly readLabelsAfter?: boolean;
       readonly targetBundleId?: string;
       readonly awaitCommandResults: boolean;
       readonly inputCaptureMonotonicMs?: number;
@@ -1164,6 +2013,8 @@ export class PlannerLoop {
     callbacks: {
       readonly heldModifiers: ReadonlySet<string>;
       readonly isStepHalted: () => boolean;
+      readonly onDispatch: () => void;
+      readonly onResultTimeout: () => void;
       readonly onHoldDispatched?: (keys: readonly string[]) => void;
       readonly onCommandBlocked: (verdict: SafetyVerdict) => void;
       readonly onCommandExecuted: (
@@ -1174,48 +2025,70 @@ export class PlannerLoop {
     this.#cmdCounter += 1;
     const cmdId = `cmd-${this.#cmdCounter}`;
     const turnFrameGen = turn.frameGen;
+    const { composition, ax } = params.observation;
+    const indexedTarget =
+      command.elementIndex === undefined
+        ? undefined
+        : ax?.elements.find((el) => el.n === command.elementIndex);
+    let click: { readonly x: number; readonly y: number } | undefined;
+    if (
+      command.verb === "click" ||
+      command.verb === "double" ||
+      command.verb === "press"
+    ) {
+      if (command.targetPoint) {
+        click = composition.toGlobalPoint(
+          ...command.targetPoint,
+          params.coordinateSpace,
+        );
+      } else if (indexedTarget && !isPressTarget(indexedTarget)) {
+        // A numbered static child can also fall back to a native center click.
+        const [x, y, w, h] = indexedTarget.bounds;
+        if (w > 0 && h > 0) click = { x: x + w / 2, y: y + h / 2 };
+      }
+    }
+    const observedTargetElement =
+      click && ax
+        ? this.#frameRing.findAxElementAtPoint(click.x, click.y, ax)
+        : undefined;
+    const liveClickTarget = () => {
+      const current = this.#frameRing.latestAx;
+      if (
+        !click ||
+        !current ||
+        (composition.capturePid !== undefined &&
+          current.target_pid !== composition.capturePid)
+      )
+        return observedTargetElement;
+      return this.#frameRing.findAxElementAtPoint(click.x, click.y, current);
+    };
+    let assessedClickTarget: AxElementEntry | undefined;
 
     return this.#queue.enqueue({
+      isCancelled: callbacks.isStepHalted,
       cmdId,
       command,
       onSafetyStarted: (id) => {
         this.#sink.sendSafetyStarted(id);
       },
       assess: (signal) => {
-        let targetElement =
-          command.elementIndex !== undefined
-            ? this.#frameRing.findAxElement(command.elementIndex)
-            : undefined;
-        if (
-          !targetElement &&
-          command.targetPoint !== undefined &&
-          (command.verb === "click" || command.verb === "double")
-        ) {
-          const globalPt = this.#composition.toGlobalPoint(
-            command.targetPoint[0],
-            command.targetPoint[1],
-            params.coordinateSpace,
-          );
-          targetElement = this.#frameRing.findAxElementAtPoint(
-            globalPt.x,
-            globalPt.y,
-          );
-        }
+        assessedClickTarget = liveClickTarget();
+        const targetElement = assessedClickTarget ?? indexedTarget;
         const targetIsSecureElement =
           command.elementIndex !== undefined &&
-          this.#frameRing.isStrippedSecureElement(command.elementIndex);
+          ax !== undefined &&
+          getStrippedSecureIndices(ax).has(command.elementIndex);
         return this.#safetyGate.assess(
           command,
           {
             mode: params.mode,
             frontmostBundleId: this.#composition.frontmostBundleId,
             frontmostApp: this.#composition.frontmostApp,
-            targetBundleId:
-              params.targetBundleId ??
-              this.#frameRing.latestAx?.target_bundle_id,
+            targetBundleId: params.targetBundleId ?? ax?.target_bundle_id,
             secureInput: this.#composition.secureInput,
             targetIsSecureElement,
-            targetElement,
+            targetElement: targetElement ?? observedTargetElement,
+            observedTargetElement,
             heldModifiers: [...callbacks.heldModifiers],
           },
           signal,
@@ -1233,7 +2106,9 @@ export class PlannerLoop {
           callbacks.onCommandBlocked(verdict);
         }
       },
-      onRejected: (verdict) => {
+      onRejected: (verdict, reason) => {
+        if (turn === this.#activeTurn)
+          this.cancelActiveTurn(reason ?? "confirm_denied");
         records.push({
           cmdId,
           command,
@@ -1302,6 +2177,16 @@ export class PlannerLoop {
       },
       execute: async (verdict) => {
         if (
+          (params.binding?.kind === "element" ||
+            params.observation.canvasOwner !== undefined) &&
+          !this.#hasCurrentScan() &&
+          !turn.abort.signal.aborted
+        ) {
+          for (let n = 0; n < 2 && !this.#hasCurrentScan(); n++) {
+            await this.#rescan(turn.abort.signal);
+          }
+        }
+        if (
           turn.cancelledReason ||
           turn.abort.signal.aborted ||
           callbacks.isStepHalted()
@@ -1321,7 +2206,10 @@ export class PlannerLoop {
         }
 
         // Observation-timestamp freshness guard (pre-dispatch stale_context rejection).
-        if (command.category === "acting") {
+        if (
+          command.category === "acting" ||
+          command.elementIndex !== undefined
+        ) {
           const isStaleMono =
             params.inputCaptureMonotonicMs !== undefined &&
             this.#lastInterruptMonotonicMs > 0 &&
@@ -1331,7 +2219,53 @@ export class PlannerLoop {
             params.inputCaptureNtpMs !== undefined &&
             this.#lastInterruptNtpMs > 0 &&
             params.inputCaptureNtpMs < this.#lastInterruptNtpMs;
-          if (isStaleMono || isStaleNtp) {
+          const appChanged =
+            params.mode === "drive" &&
+            composition.frontmostBundleId &&
+            this.#composition.frontmostBundleId &&
+            composition.frontmostBundleId !==
+              this.#composition.frontmostBundleId;
+          const processChanged =
+            composition.capturePid !== undefined &&
+            this.#composition.capturePid !== undefined &&
+            composition.capturePid !== this.#composition.capturePid;
+          const unknownElement =
+            command.elementIndex !== undefined &&
+            !ax?.elements.some((el) => el.n === command.elementIndex);
+          // A control may be replaced without moving while inference or
+          // confirmation is in flight. A coordinate is not an identity.
+          const live = liveClickTarget();
+          const replaced =
+            (isPressTarget(live) && !assessedClickTarget) ||
+            [observedTargetElement, assessedClickTarget].some(
+              (prior) =>
+                prior &&
+                (isPressTarget(prior) || isPressTarget(live)) &&
+                (prior.role !== live?.role ||
+                  prior.name !== live.name ||
+                  live.enabled === false),
+            );
+          const expectedOwner = params.observation.canvasOwner;
+          const liveFrame = this.#frameRing.latestComplete();
+          const liveAx = this.#frameRing.latestAx;
+          const changedCanvas =
+            expectedOwner !== undefined &&
+            (!liveFrame ||
+              !liveAx ||
+              liveAx.frame_seq !== liveFrame.seq ||
+              drawingSurface(liveAx, liveFrame.meta)?.owner !== expectedOwner);
+          if (
+            replaced ||
+            changedCanvas ||
+            (params.binding && !this.#bindingIsCurrent(params.binding)) ||
+            isStaleMono ||
+            isStaleNtp ||
+            appChanged ||
+            processChanged ||
+            unknownElement ||
+            this.#composition.secureInput ||
+            isProtectedBundleId(this.#composition.frontmostBundleId)
+          ) {
             const skippedResult: ComputerCommandResultsData = {
               cmd_id: cmdId,
               ok: false,
@@ -1353,11 +2287,15 @@ export class PlannerLoop {
 
         const useElapsedCredit = params.useElapsedCreditForWait === true;
         const item = this.#buildCommandItem(
+          params.observation,
           command,
           params.coordinateSpace,
           params.inputCaptureMonotonicMs,
           params.inputCaptureNtpMs,
           useElapsedCredit,
+          params.binding?.kind === "element"
+            ? params.binding.source
+            : undefined,
         );
         if (
           command.verb === "hold" &&
@@ -1366,15 +2304,18 @@ export class PlannerLoop {
         ) {
           callbacks.onHoldDispatched?.(command.keys);
         }
+        callbacks.onDispatch();
         const cmdResult = await this.#dispatchCommand(
+          params.observation,
           cmdId,
           command,
-          item,
+          params.readLabelsAfter ? { ...item, read_labels_after: true } : item,
           params.mode,
           params.coordinateSpace,
           turnFrameGen,
           params.targetBundleId,
           params.awaitCommandResults,
+          callbacks.onResultTimeout,
           params.inputCaptureMonotonicMs,
           params.inputCaptureNtpMs,
           useElapsedCredit,
@@ -1383,7 +2324,7 @@ export class PlannerLoop {
           cmdId,
           command,
           verdict,
-          executed: cmdResult ? cmdResult.ok : true,
+          executed: !cmdResult || commandSucceeded(cmdResult),
           globalCommand: item,
           commandResult: cmdResult,
         });
@@ -1392,24 +2333,155 @@ export class PlannerLoop {
     });
   }
 
+  async #readSurface(
+    surface: DrawingSurface,
+    signal: AbortSignal,
+    previous?: VisualMatch,
+    recheck = false,
+  ): Promise<VisualMatch | undefined> {
+    // A companion may coalesce the label read with the post-action still.
+    const current = this.#frameRing.latestComplete();
+    if (
+      previous &&
+      current &&
+      current.seq > previous.frameSeq &&
+      current.meta.visual_labels?.length &&
+      this.#hasCurrentScan()
+    ) {
+      const next = findVisualMatch(surface, current.meta, previous);
+      if (next && (recheck || next.name !== previous.name)) return next;
+    }
+    if (!this.#sink.sendInspectRequest) return;
+    for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
+      const id = "labels-" + ++this.#inspectCounter;
+      if (
+        this.#sink.sendInspectRequest({
+          request_id: id,
+          tier: "standard",
+          rect: surface.area,
+          read_labels: true,
+        }) === false
+      )
+        return;
+      const frame = await this.#frameRing.waitForFrame(
+        (f) => f.meta.request_id === id,
+        550,
+        signal,
+      );
+      if (!frame) continue;
+      if (!frame.meta.visual_labels) return;
+      const ax = await this.#frameRing.waitForAx(
+        (a) => a.frame_seq === frame.seq,
+        95,
+        signal,
+      );
+      if (!ax || this.#frameRing.latestComplete()?.seq !== frame.seq) continue;
+      const current = drawingSurface(ax, frame.meta);
+      if (current?.owner !== surface.owner) return;
+      const found = findVisualMatch(surface, frame.meta, previous);
+      if (
+        previous &&
+        attempt === 0 &&
+        (!found || (!recheck && found.name === previous.name))
+      )
+        continue;
+      return found;
+    }
+    return;
+  }
+
+  #hasCurrentScan(): boolean {
+    const latest = this.#frameRing.latestAx;
+    return (
+      !!latest && latest.frame_seq === this.#frameRing.latestComplete()?.seq
+    );
+  }
+
+  async #rescan(
+    signal: AbortSignal,
+    quick = true,
+  ): Promise<AxElementsData | undefined> {
+    const previous = this.#frameRing.latestAx;
+    const frame = quick ? this.#frameRing.latestComplete()?.seq : undefined;
+    if (
+      signal.aborted ||
+      !this.#sink.sendInspectRequest ||
+      this.#sink.sendInspectRequest({
+        request_id: "rescan-" + ++this.#inspectCounter,
+        tier: "standard",
+        ax_frame_seq: frame,
+      }) === false
+    )
+      return;
+    return this.#frameRing.waitForAx(
+      (ax) =>
+        ax.table_id !== previous?.table_id &&
+        this.#frameRing.latestComplete()?.seq === ax.frame_seq,
+      quick ? 65 : 185,
+      signal,
+    );
+  }
+
+  async #refreshUnchangedMatch(
+    binding: ElementMatch,
+    observed: AxElementsData | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const changed = (ax: AxElementsData): boolean => {
+      const frame = this.#frameRing.latestComplete();
+      if (frame?.seq !== ax.frame_seq) return false;
+      const match = currentBinding(binding, ax, frame.meta);
+      if (!match && hasMixedChoices(binding, ax, frame.meta)) return false;
+      return !sameFollowTarget(binding, match);
+    };
+    if (observed && changed(observed)) return;
+    for (let retry = 0; retry < 3 && !signal.aborted; retry++) {
+      // Use a new pixel capture only if the browser still has not caught up.
+      const fast = retry < 2;
+      const scan = await this.#rescan(signal, fast);
+      if (scan && changed(scan)) return;
+      if (fast && (await this.#frameRing.waitForAx(changed, 38, signal)))
+        return;
+    }
+  }
+
+  #bindingIsCurrent(binding: FollowMatch): boolean {
+    const ax = this.#frameRing.latestAx;
+    const frame = this.#frameRing.latestComplete();
+    // A new table may have different numbers. The observed button, cue,
+    // and a complete frame must agree at dispatch, even for a pinned ID.
+    return (
+      !!ax &&
+      !!frame &&
+      frame.seq === ax.frame_seq &&
+      (binding.kind === "visual"
+        ? frame.seq === binding.frameSeq &&
+          drawingSurface(ax, frame.meta)?.owner === binding.owner
+        : sameFollowTarget(binding, currentBinding(binding, ax, frame.meta)))
+    );
+  }
+
   #buildCommandItem(
+    { composition, ax }: StepObservation,
     command: ParsedCommand,
     space: ResolvedCoordinateSpace,
     inputCaptureMonotonicMs?: number,
     inputCaptureNtpMs?: number,
     useElapsedCreditForWait = true,
+    cueIndex?: number,
   ): ComputerCommandItem {
     const element =
-      command.elementIndex !== undefined && this.#frameRing.latestAx
+      command.elementIndex !== undefined && ax
         ? {
-            table_id: this.#frameRing.latestAx.table_id,
+            table_id: ax.table_id,
             index: command.elementIndex,
+            ...(cueIndex === undefined ? {} : { cue_index: cueIndex }),
           }
         : undefined;
 
     let target: ComputerCommandItem["target"];
     if (command.targetPoint) {
-      const global = this.#composition.toGlobalPoint(
+      const global = composition.toGlobalPoint(
         command.targetPoint[0],
         command.targetPoint[1],
         space,
@@ -1421,7 +2493,7 @@ export class PlannerLoop {
         space: "points",
       };
     } else if (command.elementIndex !== undefined) {
-      const axEl = this.#frameRing.findAxElement(command.elementIndex);
+      const axEl = ax?.elements.find((el) => el.n === command.elementIndex);
       if (axEl) {
         const cx =
           Math.round((axEl.bounds[0] + axEl.bounds[2] / 2) * 100) / 100;
@@ -1430,7 +2502,7 @@ export class PlannerLoop {
         target = {
           x: cx,
           y: cy,
-          display: this.#composition.activeDisplayId,
+          display: composition.activeDisplayId,
           space: "points",
         };
       }
@@ -1438,7 +2510,7 @@ export class PlannerLoop {
 
     let endTarget: ComputerCommandItem["end_target"];
     if (command.endPoint) {
-      const globalEnd = this.#composition.toGlobalPoint(
+      const globalEnd = composition.toGlobalPoint(
         command.endPoint[0],
         command.endPoint[1],
         space,
@@ -1469,7 +2541,7 @@ export class PlannerLoop {
       args = [remaining];
     }
     if (command.verb === "inspect" && command.rect) {
-      const globalRect = this.#composition.toGlobalRect(
+      const globalRect = composition.toGlobalRect(
         command.rect[0],
         command.rect[1],
         command.rect[2],
@@ -1490,7 +2562,41 @@ export class PlannerLoop {
     };
   }
 
+  #sendWithReceipt(
+    payload: ComputerCommandsData,
+    waitMs = 0,
+    onResultTimeout?: () => void,
+  ): Promise<ComputerCommandResultsData> {
+    const cmdId = payload.cmd_id;
+    return new Promise((resolve) => {
+      // Native sleep consumes its own budget. The task deadline still applies.
+      const timer = setTimeout(() => {
+        this.#pendingResults.delete(cmdId);
+        onResultTimeout?.();
+        resolve({ cmd_id: cmdId, ok: false, error: "command_result_timeout" });
+      }, this.#commandResultTimeoutMs + waitMs);
+      timer.unref();
+      this.#pendingResults.set(cmdId, { cmdId, resolve, timer });
+      try {
+        if (this.#sink.sendCommands(payload) === false) {
+          this.handleCommandResult({
+            cmd_id: cmdId,
+            ok: false,
+            error: "command_not_sent",
+          });
+        }
+      } catch {
+        this.handleCommandResult({
+          cmd_id: cmdId,
+          ok: false,
+          code: "effect_unknown",
+        });
+      }
+    });
+  }
+
   async #dispatchCommand(
+    { composition, ax }: StepObservation,
     cmdId: string,
     command: ParsedCommand,
     item: ComputerCommandItem,
@@ -1499,6 +2605,7 @@ export class PlannerLoop {
     frameGen: number,
     targetBundleId: string | undefined,
     awaitCommandResults: boolean,
+    onResultTimeout: () => void,
     inputCaptureMonotonicMs?: number,
     inputCaptureNtpMs?: number,
     useElapsedCreditForWait = true,
@@ -1520,7 +2627,7 @@ export class PlannerLoop {
         this.#sink.sendLabelUpdated("working", command.text ?? "");
         return undefined;
       case "done":
-        this.#sink.sendLabelUpdated("done", command.text ?? "Done");
+        // Publish only after the provider completes and the command queue drains.
         return undefined;
       case "clear":
         this.#sink.sendInkClear();
@@ -1552,7 +2659,7 @@ export class PlannerLoop {
           : String(command.stepNumber ?? 1);
         this.#sink.sendInkDraw({
           shape: "step",
-          rect: [pt.x, pt.y, 28, 28],
+          rect: [pt.x - 14, pt.y - 14, 28, 28],
           text: badge,
           ttl_ms: 5_000,
         });
@@ -1560,7 +2667,7 @@ export class PlannerLoop {
       }
       case "circle": {
         if (command.elementIndex !== undefined) {
-          const axEl = this.#frameRing.findAxElement(command.elementIndex);
+          const axEl = ax?.elements.find((el) => el.n === command.elementIndex);
           if (axEl) {
             const [x, y, w, h] = axEl.bounds;
             const r = Math.max(16, Math.hypot(w, h) / 2);
@@ -1576,7 +2683,7 @@ export class PlannerLoop {
           }
         }
         const raw = command.rect ?? [0, 0, 40, 40];
-        const global = this.#composition.toGlobalRect(
+        const global = composition.toGlobalRect(
           raw[0],
           raw[1],
           raw[2],
@@ -1605,7 +2712,7 @@ export class PlannerLoop {
       }
       case "highlight": {
         if (command.elementIndex !== undefined) {
-          const axEl = this.#frameRing.findAxElement(command.elementIndex);
+          const axEl = ax?.elements.find((el) => el.n === command.elementIndex);
           if (axEl) {
             const [x, y, w, h] = axEl.bounds;
             this.#sink.sendInkDraw({
@@ -1618,7 +2725,7 @@ export class PlannerLoop {
           }
         }
         const raw = command.rect ?? [0, 0, 100, 40];
-        const global = this.#composition.toGlobalRect(
+        const global = composition.toGlobalRect(
           raw[0],
           raw[1],
           raw[2],
@@ -1639,8 +2746,9 @@ export class PlannerLoop {
         const payload: ComputerCommandsData = {
           cmd_id: cmdId,
           mode,
-          frame_seq: this.#composition.frameSeq,
+          frame_seq: composition.frameSeq,
           frame_gen: frameGen,
+          input_capture_pid: composition.capturePid,
           target_bundle_id: targetBundleId,
           cmds: [item],
           batch_seq: this.#batchSeq,
@@ -1653,33 +2761,18 @@ export class PlannerLoop {
                 : "fixed"
               : undefined,
         };
+        // The offline settings diagnostic has no companion. A connected dry run still requests receipts.
+        if (mode === "dry-run" && !awaitCommandResults) return undefined;
         if (awaitCommandResults) {
-          const waitPromise = new Promise<ComputerCommandResultsData>(
-            (resolve) => {
-              const timer = setTimeout(() => {
-                this.#pendingResults.delete(cmdId);
-                resolve({
-                  cmd_id: cmdId,
-                  ok: false,
-                  error: "command_result_timeout",
-                });
-              }, this.#commandResultTimeoutMs);
-              timer.unref();
-              this.#pendingResults.set(cmdId, { cmdId, resolve, timer });
-            },
+          return this.#sendWithReceipt(
+            payload,
+            mode === "dry-run" ? 0 : command.waitMs,
+            onResultTimeout,
           );
-          const sent = this.#sink.sendCommands(payload);
-          if (sent === false) {
-            const pending = this.#pendingResults.get(cmdId);
-            if (pending) {
-              clearTimeout(pending.timer);
-              this.#pendingResults.delete(cmdId);
-            }
-            return undefined;
-          }
-          return await waitPromise;
         }
-        this.#sink.sendCommands(payload);
+        if (this.#sink.sendCommands(payload) === false) {
+          return { cmd_id: cmdId, ok: false, error: "command_not_sent" };
+        }
         return undefined;
       }
     }

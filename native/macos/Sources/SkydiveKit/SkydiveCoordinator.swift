@@ -1,6 +1,27 @@
 import AppKit
 import Foundation
 
+extension ComputerCommandsPayload {
+    // Turn-final release and cancelled previews refer to the old observation.
+    // They must not select a new target or launch another capture.
+    var isCleanupOnly: Bool {
+        (cmds.isEmpty || inputCaptureMonotonicMs == nil) &&
+        cmds.allSatisfy { $0.verb.lowercased() == "release" && $0.args.first?.stringValue == "all" } &&
+        (streamUpdates ?? []).allSatisfy { $0.op == .cancelled }
+    }
+
+    var needsPostActionFrame: Bool {
+        guard !isCleanupOnly, mode == .drive || mode == .background else { return false }
+        func acts(_ command: ComputerCommand) -> Bool {
+            let verb = command.verb.lowercased()
+            return verb != "inspect" && ModePolicy.actingVerbs.contains(verb)
+        }
+        return cmds.contains(where: acts) || streamUpdates?.contains {
+            $0.op == .ready && ($0.commandType == "type" || $0.command.map(acts) == true)
+        } == true
+    }
+}
+
 @available(macOS 14.0, *)
 public final class SkydiveCoordinator: @unchecked Sendable {
     private let socketClient: ControlSocketClient
@@ -18,13 +39,17 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private let overlayController: OverlayWindowController
 
     private let commandQueue = DispatchQueue(label: "com.heylinger.skydive.commands", qos: .userInitiated)
+    private let axQueue = DispatchQueue(label: "com.heylinger.skydive.ax", qos: .utility)
     private let stateLock = NSLock()
+    // The executor can return as soon as its generation changes. Publish the
+    // interruption before the corresponding receipt, even on a busy UI thread.
+    private let interruptionLock = NSLock()
 
     private var sessionId: String?
     private var sessionMode: SkydiveMode = .dryRun
     private var currentMode: SkydiveMode = .dryRun
     private var currentState: BuddyState = .idle
-    private var lastKillswitchAt: TimeInterval?
+    private var stoppedByKillswitch = false
     private var isVisible = false
     private var isMicStreaming = false
     private var pendingConfirmId: String?
@@ -32,7 +57,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var pendingConfirmFrameGen: UInt64 = 0
     private var audioSeq: UInt32 = 0
     private var lastObservedFrameGen: UInt64 = 0
-    private var lastAXFingerprint: String?
+    private var axObservations = AXObservationQueue()
     private var lastSentPermissions: PermissionsSnapshot?
     private var workspaceObserver: NSObjectProtocol?
     private var shouldExitOnStop = true
@@ -64,6 +89,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             modifierTracker: modifierTracker,
             inputTap: inputTap,
             visuals: overlayController,
+            clickMatches: { [captureManager] point, seq in
+                captureManager.matchesClick(point, seq: seq)
+            },
+            checkBeforeDown: { [captureManager] point, seq in
+                captureManager.checkBeforeDown(point, seq: seq)
+            },
             cropProvider: { [captureManager] rect in
                 captureManager.cropLatestFrameJPEG(globalRect: rect)
             }
@@ -86,7 +117,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         KeyboardLayout.shared.warmUp()
         overlayController.ensureCreated()
         _ = inputTap.start()
-        _ = hotKeyManager.register(spec: .defaultLauncher)
         observeWorkspaceActivation()
         socketClient.connect()
     }
@@ -117,6 +147,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         stopMicIfNeeded(commit: false)
         captureManager.stop()
+        stateLock.withLock { axObservations.reset() }
         inputTap.stop()
         hotKeyManager.unregister()
         overlayController.setVisibility(visible: false)
@@ -137,11 +168,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.stateLock.withLock { self.lastSentPermissions = perms }
                 self.socketClient.sendText(type: "permissions.status", data: perms.toJSONObject())
             } else {
-                // Unconditional AI-only modifier release on disconnect.
+                self.commandExecutor.cancelCurrentExecution()
                 _ = self.modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
                 self.speechManager.clearAudio()
                 self.stopMicIfNeeded(commit: false)
                 self.captureManager.stop()
+                self.stateLock.withLock { self.axObservations.reset() }
+                self.axBuilder.clearTables()
                 self.cancelPendingConfirmIfAny()
                 if self.shouldExitOnStop {
                     DispatchQueue.main.async {
@@ -174,7 +207,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 return (stale, bumped)
             }
             if genBumped {
-                self.commandExecutor.recordInterruption()
+                // The first image of the new display is valid. Encoding finished later.
+                self.commandExecutor.recordInterruption(
+                    monotonicMs: meta["capture_monotonic_ms"]?.doubleValue ?? SkydiveProtocolConstants.monotonicNowMs(),
+                    ntpMs: meta["capture_ntp_ms"]?.doubleValue ?? SkydiveProtocolConstants.ntpNowMs()
+                )
             }
             if staleConfirm {
                 self.cancelPendingConfirmIfAny()
@@ -188,24 +225,21 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     payload: jpeg
                 )
             )
-            // Send fresh AX element snapshot on frame update when Accessibility is granted.
-            let frameSeq = UInt64(seq)
-            let frontBundle = meta["frontmost_bundle_id"]?.stringValue
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                guard let self else { return }
-                self.captureAndEmitAX(frameSeq: frameSeq, fallbackBundleID: frontBundle, force: false)
+            if let target = self.captureManager.observationTarget(for: seq),
+               let captureMs = meta["capture_monotonic_ms"]?.doubleValue {
+                let rescan = meta["visual_labels"] != nil ||
+                    (meta["request_id"] != nil && meta["tile_budget_tier"]?.stringValue == "standard")
+                self.scheduleAX(frameSeq: UInt64(seq), captureMs: captureMs, target: target, force: rescan)
+            } else {
+                self.stateLock.withLock { self.axObservations.reset() }
             }
         }
 
         captureManager.onPrivacySuppressed = { [weak self] reason, _ in
-            guard let self else { return }
-            self.socketClient.sendText(
-                type: "computer.input.nack",
-                data: [
-                    "reason": .string(reason.rawValue),
-                    "held_released": .array([]),
-                ]
-            )
+            self?.invalidateObservation(reason: reason.rawValue)
+        }
+        captureManager.onBackgroundTargetUnavailable = { [weak self] in
+            self?.invalidateObservation(reason: "background_target_unavailable")
         }
 
         micCapture.onAudioChunk = { [weak self] pcmData in
@@ -302,13 +336,28 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         overlayController.onSubmitText = { [weak self] text in
             guard let self else { return }
             let mode = self.stateLock.withLock { self.currentMode }
-            let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+            let front = NSWorkspace.shared.frontmostApplication
+            if mode == .background && !self.bindFrontmost(front) {
+                self.overlayController.showBanner("Activate the target window and try again")
+                return
+            }
             var data: [String: JSONValue] = [
                 "text": .string(text),
                 "mode": .string(mode.rawValue),
             ]
-            if let frontBundle {
-                data["target_bundle_id"] = .string(frontBundle)
+            if let bundle = front?.bundleIdentifier {
+                data["target_bundle_id"] = .string(bundle)
+            }
+            // The display may be stationary after a stop or a switch to another
+            // process with the same bundle. Require a new image of this target.
+            if mode != .dryRun, let front, front.processIdentifier != getpid(),
+               front.bundleIdentifier != nil, CGPreflightScreenCaptureAccess() {
+                let submitted = SkydiveProtocolConstants.monotonicNowMs()
+                self.stateLock.withLock { self.axObservations.reset(after: submitted) }
+                data["target_pid"] = .int(Int64(front.processIdentifier))
+                data["submitted_monotonic_ms"] = .double(submitted)
+                self.captureManager.setReadingLabels(false)
+                self.captureManager.requestPostActionFrame(after: submitted)
             }
             self.socketClient.sendText(type: "input.text", data: data)
         }
@@ -327,12 +376,17 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         overlayController.onStop = { [weak self] in
             guard let self else { return }
+            self.interruptionLock.withLock {
+                self.commandExecutor.recordInterruption()
+                _ = self.modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
+                self.socketClient.sendText(type: "ui.action", data: ["action": .string("stop")])
+            }
+            self.cancelPendingConfirmIfAny()
             if self.stateLock.withLock({ self.isMicStreaming }) {
                 self.emitAudioClear(reason: .stop)
                 self.stopMicIfNeeded(commit: false)
             }
             self.speechManager.clearAudio()
-            self.socketClient.sendText(type: "ui.action", data: ["action": .string("stop")])
         }
 
         overlayController.onConfirmResponse = { [weak self] confirmId, approved in
@@ -365,10 +419,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             queue: .main
         ) { [weak self] notification in
             guard let self else { return }
+            let activatedAt = SkydiveProtocolConstants.monotonicNowMs()
+            self.captureManager.foregroundChanged(at: activatedAt)
             let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             let bundleID = app?.bundleIdentifier
 
             let shouldCancelConfirm = self.stateLock.withLock { () -> Bool in
+                if self.currentMode != .background { self.axObservations.reset(after: activatedAt) }
                 guard self.pendingConfirmId != nil else { return false }
                 return self.pendingConfirmFrontmost != bundleID
             }
@@ -376,7 +433,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.cancelPendingConfirmIfAny()
             }
             self.pushPermissionsIfChanged()
-            self.captureManager.forceNextKeyframe()
         }
     }
 
@@ -402,18 +458,34 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let state = BuddyState(rawValue: rawState) ?? .idle
             let label = envelope.data["label"]?.stringValue ?? rawState.capitalized
             let detail = envelope.data["detail"]?.stringValue
-            let now = Date().timeIntervalSinceReferenceDate
             let shouldApply = stateLock.withLock { () -> Bool in
-                if state == .paused, let killedAt = lastKillswitchAt, (now - killedAt) < 0.5 {
-                    return false
-                }
-                if state != .paused && state != .idle {
-                    lastKillswitchAt = nil
+                // A queued pause can arrive arbitrarily late after a local stop.
+                // Only a new active state makes a remote pause meaningful again.
+                if state == .paused && stoppedByKillswitch { return false }
+                if !Self.isTerminalTurnState(state) && state != .paused {
+                    stoppedByKillswitch = false
                 }
                 currentState = state
                 return true
             }
             if shouldApply {
+                if state == .thinking {
+                    axBuilder.retainPlanningTable(envelope.data["ax_table_id"]?.stringValue)
+                    let seq = envelope.data["frame_seq"]?.intValue.flatMap(UInt64.init(exactly:))
+                    let coords = envelope.data["prepare_labels"]?.arrayValue
+                    var area: CGRect?
+                    if let coords, coords.count == 4 {
+                        let box = coords.compactMap(\.doubleValue)
+                        if box.count == 4, box.allSatisfy(\.isFinite), box[2] > 0, box[3] > 0 {
+                            area = CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
+                        }
+                    }
+                    captureManager.retainPlanningFrame(seq, prepareLabelsIn: area)
+                } else if Self.isTerminalTurnState(state) || state == .paused {
+                    axBuilder.retainPlanningTable(nil)
+                    captureManager.retainPlanningFrame(nil)
+                    captureManager.setReadingLabels(false)
+                }
                 let (activeMode, baseSessionMode) = stateLock.withLock { () -> (SkydiveMode, SkydiveMode) in
                     if Self.isTerminalTurnState(state) {
                         let prev = currentMode
@@ -490,6 +562,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         case "settings.response":
             applyRuntimeSettings(from: envelope.data)
+            if let raw = envelope.data["mode"]?.stringValue, let mode = SkydiveMode(rawValue: raw) {
+                applyLiveMode(mode)
+            }
             if let sections = envelope.data["sections"]?.arrayValue {
                 for section in sections {
                     guard let controls = section["controls"]?.arrayValue else { continue }
@@ -566,6 +641,21 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    private func bindFrontmost(_ app: NSRunningApplication?) -> Bool {
+        guard let app, !app.isTerminated, app.processIdentifier > 0, app.processIdentifier != getpid(),
+              let bundle = app.bundleIdentifier, !bundle.isEmpty,
+              !privacyPolicy.isProtectedBundleID(bundle),
+              !privacyPolicy.isProtectedAppName(app.localizedName ?? "") else { return false }
+        if let previous = commandExecutor.currentBackgroundTarget().pid, previous != app.processIdentifier {
+            commandExecutor.recordInterruption()
+            axBuilder.clearTables()
+        }
+        commandExecutor.setBoundTarget(bundleID: bundle, pid: app.processIdentifier)
+        captureManager.setCaptureTarget(mode: .background, bundleID: bundle, pid: app.processIdentifier)
+        return true
+    }
+
     private func handleSessionCreated(_ data: [String: JSONValue]) {
         let sid = data["session_id"]?.stringValue ?? UUID().uuidString
         let rawMode = data["mode"]?.stringValue ?? "dry-run"
@@ -583,25 +673,27 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             return true
         }()
 
+        axBuilder.clearTables()
+        captureManager.retainPlanningFrame(nil)
+        captureManager.setReadingLabels(false)
         privacyPolicy.updateProtectedBundleIDs(protectedIDs)
+        let launcher = data["launcher_shortcut"]?.stringValue.flatMap(HotKeySpec.parse)
+        _ = hotKeyManager.register(spec: launcher ?? .defaultLauncher)
         applyRuntimeSettings(from: data)
-        if let fps = data["frame_rate"]?.intValue {
-            captureManager.setFrameRate(fps)
-        }
-        if let showsCursor = data["shows_cursor"]?.boolValue {
-            captureManager.setShowsCursor(showsCursor)
-        }
         let targetBundle = data["target_bundle_id"]?.stringValue
         if let targetBundle, !targetBundle.isEmpty {
             commandExecutor.setBoundTarget(bundleID: targetBundle)
         }
-        captureManager.setCaptureTarget(mode: mode, bundleID: targetBundle, pid: nil)
+        if mode != .background || targetBundle?.isEmpty == false ||
+            !bindFrontmost(NSWorkspace.shared.frontmostApplication) {
+            captureManager.setCaptureTarget(mode: mode, bundleID: targetBundle, pid: nil)
+        }
         captureManager.forceNextKeyframe()
         stateLock.withLock {
             sessionId = sid
             sessionMode = mode
             currentMode = mode
-            lastAXFingerprint = nil
+            axObservations.reset()
         }
         inputTap.setMode(mode)
         overlayController.updateMode(mode)
@@ -616,25 +708,49 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func handleComputerCommands(_ data: [String: JSONValue]) {
+        let received = SkydiveProtocolConstants.monotonicNowMs()
         guard let payload = decodeDictionary(data, as: ComputerCommandsPayload.self) else {
             return
         }
 
-        stateLock.withLock { currentMode = payload.mode }
-        inputTap.setMode(payload.mode)
-        overlayController.updateMode(payload.mode)
-        let preTarget = commandExecutor.currentBackgroundTarget()
-        captureManager.setCaptureTarget(
-            mode: payload.mode,
-            bundleID: payload.targetBundleId ?? preTarget.bundleID,
-            pid: preTarget.pid
-        )
-        let enqueueGen = commandExecutor.currentCancellationGeneration()
+        // Only session and settings events can escalate execution mode or change
+        // the capture target; a per-turn guide downgrade from drive/background is
+        // permitted and restored on turn completion or cancellation.
+        let modeAllowed: Bool = stateLock.withLock {
+            if currentMode == payload.mode || payload.mode == .dryRun {
+                return true
+            }
+            if payload.mode == .guide && (sessionMode == .drive || sessionMode == .background) {
+                currentMode = .guide
+                return true
+            }
+            return false
+        }
+        if modeAllowed && payload.mode == .guide {
+            inputTap.setMode(.guide)
+            overlayController.updateMode(.guide)
+        }
 
+        let enqueueGen = commandExecutor.currentCancellationGeneration()
         commandQueue.async { [weak self] in
             guard let self else { return }
-            self.inputTap.setDrivingTurn(payload.mode == .drive)
-            let outcome = self.commandExecutor.execute(payload: payload, turnGeneration: enqueueGen)
+            let started = SkydiveProtocolConstants.monotonicNowMs()
+            let modeStillAllowed = self.stateLock.withLock {
+                self.currentMode == payload.mode ||
+                    payload.mode == .dryRun ||
+                    (payload.mode == .guide && (self.sessionMode == .drive || self.sessionMode == .background))
+            }
+            let outcome: CommandExecutionOutcome
+            if modeAllowed && modeStillAllowed &&
+                self.commandExecutor.currentCancellationGeneration() == enqueueGen {
+                if payload.mode == .drive && !payload.isCleanupOnly { self.inputTap.setDrivingTurn(true) }
+                outcome = self.commandExecutor.execute(payload: payload, turnGeneration: enqueueGen)
+            } else {
+                outcome = CommandExecutionOutcome(
+                    ok: false, error: "cancelled", status: .skipped, code: .cancelled,
+                    heldModifiers: self.modifierTracker.snapshotAIHeldModifiers()
+                )
+            }
             let keepDriving = self.stateLock.withLock {
                 self.currentMode == .drive && (self.currentState == .thinking || self.currentState == .working)
             }
@@ -663,6 +779,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 "status": .string(outcome.status.rawValue),
                 "code": .string(outcome.code.rawValue),
                 "held_modifiers": .array(outcome.heldModifiers.map { .string($0) }),
+                "received_monotonic_ms": .double(received),
+                "started_monotonic_ms": .double(started),
                 "completed_monotonic_ms": .double(outcome.completedMonotonicMs),
             ]
             if let err = outcome.error {
@@ -678,12 +796,17 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if let crop = outcome.cropJpegBase64 {
                 resultObj["crop_jpeg_base64"] = .string(crop)
             }
-            self.socketClient.sendText(type: "computer.command.results", data: resultObj)
+            if outcome.code == .cancelled || outcome.code == .staleContext {
+                self.interruptionLock.withLock {
+                    self.socketClient.sendText(type: "computer.command.results", data: resultObj)
+                }
+            } else {
+                self.socketClient.sendText(type: "computer.command.results", data: resultObj)
+            }
 
-            let hasTerminalWork = !payload.cmds.isEmpty ||
-                (payload.streamUpdates?.contains(where: { $0.op == .ready }) == true)
-            if outcome.ok && payload.mode != .dryRun && hasTerminalWork {
-                if payload.mode == .background {
+            if payload.needsPostActionFrame && (outcome.ok || outcome.code == .staleContext) &&
+                self.commandExecutor.currentCancellationGeneration() == enqueueGen {
+                if outcome.ok && payload.mode == .background {
                     let postTarget = self.commandExecutor.currentBackgroundTarget()
                     self.captureManager.setCaptureTarget(
                         mode: .background,
@@ -691,39 +814,68 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         pid: postTarget.pid
                     )
                 }
-                self.captureManager.forceNextKeyframe()
-                let seqNow = payload.frameSeq
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.06) { [weak self] in
-                    self?.captureAndEmitAX(frameSeq: seqNow, fallbackBundleID: payload.targetBundleId, force: true)
-                }
+                self.stateLock.withLock { self.axObservations.didAct(at: outcome.completedMonotonicMs) }
+                let readNext = outcome.ok && payload.mode == .drive && payload.cmds.count == 1 &&
+                    payload.cmds.first?.verb == "click" && payload.cmds.first?.readLabelsAfter == true
+                if !readNext { self.captureManager.setReadingLabels(false) }
+                self.captureManager.requestPostActionFrame(
+                    after: outcome.completedMonotonicMs,
+                    readingFrom: readNext ? payload.frameSeq : nil, owner: payload.inputCapturePID
+                )
             }
         }
     }
 
-    private func captureAndEmitAX(frameSeq: UInt64, fallbackBundleID: String?, force: Bool) {
-        let mode = stateLock.withLock { currentMode }
-        let bgTarget = commandExecutor.currentBackgroundTarget()
-        let preferredPID: pid_t? = (mode == .background) ? bgTarget.pid : nil
-        let preferredBundle: String? = (mode == .background)
-            ? (bgTarget.bundleID ?? fallbackBundleID)
-            : fallbackBundleID
-        guard let axSnap = axBuilder.captureFrontmostSnapshot(
-            frameSeq: frameSeq,
-            preferredBundleID: preferredBundle,
-            preferredPID: preferredPID
-        ) else {
-            return
+    private func interruptAndNotify(
+        reason: String, scope: InputNackScope = .all,
+        mono: Double = SkydiveProtocolConstants.monotonicNowMs(),
+        ntp: Double = SkydiveProtocolConstants.ntpNowMs()
+    ) {
+        interruptionLock.withLock {
+            commandExecutor.recordInterruption(monotonicMs: mono, ntpMs: ntp)
+            inputTap.setDrivingTurn(false)
+            let released = modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
+            socketClient.sendText(type: "computer.input.nack", data: [
+                "reason": .string(reason),
+                "held_released": .array(released.map { .string($0) }),
+                "scope": .string(scope.rawValue),
+                "interrupt_monotonic_ms": .double(mono),
+                "interrupt_ntp_ms": .double(ntp),
+            ])
         }
-        let fp = axSnap.contentFingerprint()
-        let shouldSend = stateLock.withLock { () -> Bool in
-            if !force && lastAXFingerprint == fp {
-                return false
+    }
+
+    private func invalidateObservation(reason: String) {
+        stateLock.withLock { axObservations.reset() }
+        interruptAndNotify(reason: reason)
+        axBuilder.clearTables()
+        cancelPendingConfirmIfAny()
+    }
+
+    private func scheduleAX(frameSeq: UInt64, captureMs: Double, target: AXObservationQueue.Target, force: Bool) {
+        let request = stateLock.withLock {
+            axObservations.enqueue(frameSeq: frameSeq, captureMs: captureMs, target: target)
+        }
+        guard let request else { return }
+        scanAX(request, force: force)
+    }
+
+    private func scanAX(_ request: AXObservationQueue.Request, force: Bool) {
+        let target = request.target
+        axQueue.async { [weak self] in
+            guard let self, self.stateLock.withLock({ self.axObservations.shouldScan(request) }) else { return }
+            // Foreground scans follow the actual active process, never an app
+            // remembered from the input that triggered this observation.
+            let snapshot = self.axBuilder.captureFrontmostSnapshot(
+                frameSeq: request.frameSeq,
+                preferredPID: target.background ? target.pid : nil,
+                shouldPublish: { observation in
+                    self.stateLock.withLock { self.axObservations.accept(observation, for: request, force: force) }
+                }
+            )
+            if let snapshot {
+                self.socketClient.sendText(type: "ax.elements", data: snapshot.toJSONObject())
             }
-            lastAXFingerprint = fp
-            return true
-        }
-        if shouldSend {
-            socketClient.sendText(type: "ax.elements", data: axSnap.toJSONObject())
         }
     }
 
@@ -752,16 +904,53 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         guard let payload = decodeDictionary(data, as: ComputerInspectRequestPayload.self) else {
             return
         }
+        if let seq = payload.axFrameSeq, payload.tier == .standard, payload.readLabels != true,
+           let request = stateLock.withLock({ currentMode == .drive ? axObservations.rescan(frameSeq: seq) : nil }),
+           let id = UInt32(exactly: seq), captureManager.observationTarget(for: id) == request.target {
+            scanAX(request, force: true)
+            return
+        }
         let rect: CGRect?
         if let arr = payload.rect, arr.count >= 4 {
             rect = CGRect(x: arr[0], y: arr[1], width: arr[2], height: arr[3])
         } else {
             rect = nil
         }
-        captureManager.requestInspectFrame(requestId: payload.requestId, rect: rect)
+        captureManager.requestInspectFrame(
+            requestId: payload.requestId, rect: rect, tier: payload.tier, readLabels: payload.readLabels == true
+        )
+    }
+
+    private func applyLiveMode(_ mode: SkydiveMode) {
+        let previous = stateLock.withLock { () -> SkydiveMode? in
+            guard currentMode != mode else { return nil }
+            let previous = currentMode
+            commandExecutor.recordInterruption()
+            currentMode = mode
+            axObservations.reset()
+            return previous
+        }
+        guard let previous else { return }
+        cancelPendingConfirmIfAny()
+        releaseHeldInputsAtTurnBoundary(mode: previous)
+        overlayController.clearInk()
+        axBuilder.clearTables()
+        if mode != .background || !bindFrontmost(NSWorkspace.shared.frontmostApplication) {
+            captureManager.setCaptureTarget(mode: mode, bundleID: nil, pid: nil)
+        }
+        inputTap.setMode(mode)
+        let active = stateLock.withLock { currentState == .thinking || currentState == .working }
+        inputTap.setDrivingTurn(mode == .drive && active)
+        overlayController.updateMode(mode)
     }
 
     private func applyRuntimeSettings(from data: [String: JSONValue]) {
+        if let fps = data["frame_rate"]?.intValue {
+            captureManager.setFrameRate(fps)
+        }
+        if let showsCursor = data["shows_cursor"]?.boolValue {
+            captureManager.setShowsCursor(showsCursor)
+        }
         if let quiet = data["quiet_periods"]?.objectValue {
             inputTap.quietTracker.updateQuietPeriods(
                 pointerMs: quiet["pointer_ms"]?.doubleValue,
@@ -788,6 +977,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     func currentBuddyState() -> BuddyState {
         stateLock.withLock { currentState }
+    }
+
+    func currentCaptureSettingsForTesting() -> (mode: SkydiveMode, fps: Int, cursor: Bool, bundleID: String?) {
+        let settings = captureManager.currentSettingsForTesting()
+        return (stateLock.withLock { currentMode }, settings.fps, settings.cursor, settings.bundleID)
     }
 
     func currentQuietPeriodsForTesting() -> (pointerMs: Double, keyboardMs: Double, clickMs: Double) {
@@ -819,11 +1013,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     func triggerKillswitch() {
-        let monoMs = SkydiveProtocolConstants.monotonicNowMs()
-        let ntpMs = SkydiveProtocolConstants.ntpNowMs()
-        commandExecutor.recordInterruption(monotonicMs: monoMs, ntpMs: ntpMs)
-        inputTap.setDrivingTurn(false)
-        let released = modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
+        interruptAndNotify(reason: "escape_killswitch")
         if stateLock.withLock({ isMicStreaming }) {
             emitAudioClear(reason: .escape)
             stopMicIfNeeded(commit: false)
@@ -833,20 +1023,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         cancelPendingConfirmIfAny()
         stateLock.withLock {
             currentState = .idle
-            lastKillswitchAt = Date().timeIntervalSinceReferenceDate
+            stoppedByKillswitch = true
         }
         overlayController.updateState(.idle, label: "Stopped (Esc × 2)", detail: nil)
         overlayController.showBanner("Emergency stop (Esc × 2)")
-        socketClient.sendText(
-            type: "computer.input.nack",
-            data: [
-                "reason": .string("escape_killswitch"),
-                "held_released": .array(released.map { .string($0) }),
-                "scope": .string(InputNackScope.all.rawValue),
-                "interrupt_monotonic_ms": .double(monoMs),
-                "interrupt_ntp_ms": .double(ntpMs),
-            ]
-        )
         emitLauncherState()
     }
 
@@ -855,23 +1035,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         interruptMonoMs: Double = SkydiveProtocolConstants.monotonicNowMs(),
         interruptNtpMs: Double = SkydiveProtocolConstants.ntpNowMs()
     ) {
-        commandExecutor.recordInterruption(monotonicMs: interruptMonoMs, ntpMs: interruptNtpMs)
-        inputTap.setDrivingTurn(false)
-        let released = modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
+        interruptAndNotify(reason: "user_takeover", scope: scope, mono: interruptMonoMs, ntp: interruptNtpMs)
         cancelPendingConfirmIfAny()
         stateLock.withLock { currentState = .paused }
         overlayController.updateState(.paused, label: "Paused", detail: "You took control")
         overlayController.showBanner("Paused — you took control")
-        socketClient.sendText(
-            type: "computer.input.nack",
-            data: [
-                "reason": .string("user_takeover"),
-                "held_released": .array(released.map { .string($0) }),
-                "scope": .string(scope.rawValue),
-                "interrupt_monotonic_ms": .double(interruptMonoMs),
-                "interrupt_ntp_ms": .double(interruptNtpMs),
-            ]
-        )
         emitLauncherState()
     }
 
@@ -944,6 +1112,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if currentlyStreaming {
             stopMicIfNeeded(commit: true)
         } else {
+            if stateLock.withLock({ currentMode == .background }) &&
+                !bindFrontmost(NSWorkspace.shared.frontmostApplication) {
+                overlayController.showBanner("Activate the target window and try again")
+                return
+            }
             if micCapture.start() {
                 stateLock.withLock { isMicStreaming = true }
                 overlayController.updateAudioLevel(0.1, micActive: true)
