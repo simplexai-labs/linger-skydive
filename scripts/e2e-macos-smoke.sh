@@ -439,17 +439,16 @@ try:
         "request_id": "smoke-mode-bg",
         "mode": "background",
     }))
-    # Background global CGEvent without AX ref must be denied fail-closed
+    # Background global shortcut without focus must be denied fail-closed
     send_ws_text(conn, make_env("computer.commands", {
         "cmd_id": "smoke-bg-1",
         "mode": "background",
         "frame_seq": 1,
         "frame_gen": 1,
         "cmds": [{
-            "line": f"click {int(cx)} {int(cy)}",
-            "verb": "click",
-            "args": [cx, cy],
-            "target": {"x": cx, "y": cy},
+            "line": "press cmd+space",
+            "verb": "press",
+            "args": ["cmd+space"],
         }],
     }))
     await_results(["smoke-bg-1"])
@@ -459,8 +458,8 @@ try:
     assert results.get("smoke-guide-1", {}).get("ok") is False, f"Guide click must fail: {results}"
     assert results["smoke-guide-1"].get("error") == "guide_mode_acting_denied"
     assert results.get("smoke-guide-2", {}).get("ok") is True, f"Guide circle failed: {results}"
-    assert results.get("smoke-bg-1", {}).get("ok") is False, f"Background global click must fail: {results}"
-    assert results["smoke-bg-1"].get("error") == "background_mode_requires_ax_target"
+    assert results.get("smoke-bg-1", {}).get("ok") is False, f"Background global shortcut must fail: {results}"
+    assert results["smoke-bg-1"].get("error") == "background_mode_global_shortcut_denied"
 
     with open(fixture_log, "r", encoding="utf-8") as fh:
         clicks = [json.loads(l) for l in fh if '"clicked"' in l]
