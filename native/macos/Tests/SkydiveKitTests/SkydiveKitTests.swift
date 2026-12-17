@@ -742,6 +742,15 @@ final class SkydiveKitTests: XCTestCase {
         ))
         XCTAssertEqual(coordinator.currentBuddyState(), .working)
 
+        coordinator.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.label.updated",
+            id: "new-pause",
+            seq: 3,
+            ts: 102.0,
+            data: ["state": .string("paused")]
+        ))
+        XCTAssertEqual(coordinator.currentBuddyState(), .paused)
+
         Thread.sleep(forTimeInterval: 0.15)
         serverBox.lock.lock()
         let trailing = Array(serverBox.receivedTypes.dropFirst(countBeforeLabelUpdates))
@@ -2103,6 +2112,113 @@ final class SkydiveKitTests: XCTestCase {
             reportedRole: "AXCell",
             hitRole: "AXWindow"
         ))
+    }
+
+    func testTurnCancelAndVoiceBargeInInvalidateExecutorReleaseHeldKeysAndRestoreSessionMode() {
+        let coord = SkydiveCoordinator(
+            socketPath: "/tmp/nonexistent-skydive-voice-cancel.sock",
+            authToken: "token",
+            shouldExitOnStop: false
+        )
+
+        // Establish sessionMode = .drive
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "session.created",
+            id: "s-1",
+            seq: 1,
+            ts: 1.0,
+            data: [
+                "session_id": .string("sess-voice"),
+                "mode": .string("drive"),
+                "capabilities": .array([.string("mic_control"), .string("turn_cancel")]),
+                "protected_bundle_ids": .array([]),
+            ]
+        ))
+        XCTAssertEqual(coord.currentModesForTesting().session, .drive)
+        XCTAssertEqual(coord.currentModesForTesting().current, .drive)
+
+        // Simulate a per-turn `guide` override batch + held AI key
+        let initialCancelGen = coord.currentCancelGenerationForTesting()
+        coord.markKeyDownForTesting("shift", code: 56)
+        XCTAssertEqual(coord.snapshotHeldInputsForTesting(), ["key:shift"])
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.commands",
+            id: "c-guide",
+            seq: 2,
+            ts: 2.0,
+            data: [
+                "cmd_id": .string("cmd-guide-1"),
+                "mode": .string("guide"),
+                "frame_seq": .int(1),
+                "frame_gen": .int(1),
+                "cmds": .array([]),
+            ]
+        ))
+        XCTAssertEqual(coord.currentModesForTesting().session, .drive)
+        XCTAssertEqual(coord.currentModesForTesting().current, .guide)
+
+        // Host turn.cancel (A09/A10/P0-06) bumps cancelGeneration, releases AI-held keys, and restores sessionMode
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "turn.cancel",
+            id: "tc-1",
+            seq: 3,
+            ts: 3.0,
+            data: ["reason": .string("user_barge_in")]
+        ))
+        XCTAssertGreaterThan(coord.currentCancelGenerationForTesting(), initialCancelGen)
+        XCTAssertTrue(coord.snapshotHeldInputsForTesting().isEmpty)
+        XCTAssertEqual(coord.currentModesForTesting().session, .drive)
+        XCTAssertEqual(coord.currentModesForTesting().current, .drive)
+
+        // Live settings.response mode change updates both sessionMode and currentMode
+        // so terminal turn states never revert back to the startup sessionMode.
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "settings.response",
+            id: "sr-guide",
+            seq: 5,
+            ts: 5.0,
+            data: ["mode": .string("guide")]
+        ))
+        XCTAssertEqual(coord.currentModesForTesting().session, .guide)
+        XCTAssertEqual(coord.currentModesForTesting().current, .guide)
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "computer.label.updated",
+            id: "lbl-idle",
+            seq: 6,
+            ts: 6.0,
+            data: ["state": .string("idle"), "label": .string("Done")]
+        ))
+        XCTAssertEqual(coord.currentModesForTesting().session, .guide)
+        XCTAssertEqual(coord.currentModesForTesting().current, .guide)
+
+        // Voice barge-in audio.clear also invalidates active executor generation and bumps speech clearGeneration
+        let cancelBeforeClear = coord.currentCancelGenerationForTesting()
+        let speechGenBefore = coord.currentSpeechClearGenerationForTesting()
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "audio.clear",
+            id: "ac-1",
+            seq: 4,
+            ts: 4.0,
+            data: ["reason": .string("user_barge_in")]
+        ))
+        XCTAssertGreaterThan(coord.currentCancelGenerationForTesting(), cancelBeforeClear)
+        XCTAssertGreaterThan(coord.currentSpeechClearGenerationForTesting(), speechGenBefore)
+    }
+
+    func testSpeechManagerAsyncSpeakRespectsClearGeneration() {
+        let manager = SpeechManager()
+        let genBefore = manager.currentClearGeneration
+        manager.speak("First utterance superseded before main queue drains")
+        manager.clearAudio()
+        XCTAssertEqual(manager.currentClearGeneration, genBefore + 1)
+
+        let drainExp = expectation(description: "Main queue async speak drained")
+        DispatchQueue.main.async {
+            drainExp.fulfill()
+        }
+        wait(for: [drainExp], timeout: 2.0)
+        // Stale speak() captured pre-clear generation and must not start speaking after clearAudio()
+        XCTAssertFalse(manager.isSpeaking)
     }
 
     private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {

@@ -1,4 +1,8 @@
 import type { FetchLike } from "../models/adapters.js";
+import {
+  loopbackFetch,
+  normalizeLoopbackApiV1BaseUrl,
+} from "../transport/loopback-http.js";
 
 export interface SttTranscribeOptions {
   readonly language?: string;
@@ -12,6 +16,8 @@ export interface SttTranscribeResult {
 
 export interface SttAdapter {
   readonly id: string;
+  readonly preferredSampleRate?: number;
+  readonly isLocalOnly?: boolean;
   transcribe(
     wav: Uint8Array,
     options?: SttTranscribeOptions,
@@ -26,7 +32,7 @@ export function encodePcm16ToWav(
   sampleRate = 24_000,
   channels = 1,
 ): Uint8Array {
-  const byteLength = pcm16.byteLength;
+  const byteLength = pcm16.byteLength & ~1;
   const wav = new Uint8Array(44 + byteLength);
   const view = new DataView(wav.buffer);
   const bitsPerSample = 16;
@@ -50,7 +56,7 @@ export function encodePcm16ToWav(
   // "data"
   wav.set([0x64, 0x61, 0x74, 0x61], 36);
   view.setUint32(40, byteLength, true);
-  wav.set(pcm16, 44);
+  wav.set(pcm16.subarray(0, byteLength), 44);
   return wav;
 }
 
@@ -59,25 +65,43 @@ export interface OpenAiCompatibleSttAdapterOptions {
   readonly baseUrl?: string;
   readonly apiKey?: string;
   readonly model?: string;
+  readonly loopbackOnly?: boolean;
+  readonly preferredSampleRate?: number;
   readonly fetchFn?: FetchLike;
 }
 
 export class OpenAiCompatibleSttAdapter implements SttAdapter {
   readonly id: string;
+  readonly preferredSampleRate: number;
+  readonly isLocalOnly: boolean;
   readonly #baseUrl: string;
   readonly #apiKey: string;
   readonly #model: string;
   readonly #fetchFn: FetchLike;
 
   constructor(options: OpenAiCompatibleSttAdapterOptions = {}) {
-    this.id = options.id ?? `stt:${options.model ?? "gpt-4o-mini-transcribe"}`;
-    this.#baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(
-      /\/+$/,
-      "",
-    );
+    this.isLocalOnly = options.loopbackOnly === true;
+    if (this.isLocalOnly) {
+      if (!options.baseUrl) {
+        throw new Error(
+          "Local loopback STT adapter requires an explicit baseUrl",
+        );
+      }
+      this.#baseUrl = normalizeLoopbackApiV1BaseUrl(options.baseUrl);
+      this.#model = options.model ?? "default";
+      this.preferredSampleRate = options.preferredSampleRate ?? 16_000;
+      this.#fetchFn = options.fetchFn ?? loopbackFetch;
+    } else {
+      this.#baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(
+        /\/+$/,
+        "",
+      );
+      this.#model = options.model ?? "gpt-4o-mini-transcribe";
+      this.preferredSampleRate = options.preferredSampleRate ?? 24_000;
+      this.#fetchFn = options.fetchFn ?? fetch;
+    }
+    this.id = options.id ?? `stt:${this.#model}`;
     this.#apiKey = options.apiKey ?? "";
-    this.#model = options.model ?? "gpt-4o-mini-transcribe";
-    this.#fetchFn = options.fetchFn ?? fetch;
   }
 
   async transcribe(
@@ -93,6 +117,9 @@ export class OpenAiCompatibleSttAdapter implements SttAdapter {
     form.append("model", this.#model);
     if (options.language) {
       form.append("language", options.language);
+    }
+    if (this.isLocalOnly) {
+      form.append("response_format", "json");
     }
 
     const headers: Record<string, string> = {};
@@ -110,7 +137,7 @@ export class OpenAiCompatibleSttAdapter implements SttAdapter {
       },
     );
     if (!response.ok) {
-      throw new Error(`STT transcription failed with status ${response.status}`);
+      throw new Error(`stt_http_${response.status}`);
     }
 
     const contentType = response.headers.get("content-type") ?? "";
@@ -131,15 +158,22 @@ export class OpenAiCompatibleSttAdapter implements SttAdapter {
 
 export class FakeSttAdapter implements SttAdapter {
   readonly id: string;
+  readonly preferredSampleRate?: number;
+  readonly isLocalOnly?: boolean;
   readonly #resolver: (wav: Uint8Array) => string;
 
   constructor(
     scripted: string | ((wav: Uint8Array) => string) = "open calculator",
     id = "fake-stt",
+    options?: {
+      readonly preferredSampleRate?: number;
+      readonly isLocalOnly?: boolean;
+    },
   ) {
     this.id = id;
-    this.#resolver =
-      typeof scripted === "function" ? scripted : () => scripted;
+    this.preferredSampleRate = options?.preferredSampleRate;
+    this.isLocalOnly = options?.isLocalOnly;
+    this.#resolver = typeof scripted === "function" ? scripted : () => scripted;
   }
 
   async transcribe(
@@ -147,7 +181,7 @@ export class FakeSttAdapter implements SttAdapter {
     options: SttTranscribeOptions = {},
   ): Promise<SttTranscribeResult> {
     if (options.signal?.aborted) {
-      throw new Error("STT aborted");
+      throw new Error("stt_aborted");
     }
     return {
       text: this.#resolver(wav).trim(),

@@ -357,6 +357,20 @@ try:
     assert got_ax, "Expected >= 1 AX element in ax.elements"
     print("  [ok] Real SCStream JPEG frame, media.frame.meta & AX snapshot (AXSecureTextField omitted) verified")
 
+    results = {}
+
+    def await_results(expected_ids, timeout_s=4.0):
+        deadline = time.time() + timeout_s
+        while time.time() < deadline and not all(cid in results for cid in expected_ids):
+            r, _, _ = select.select([conn], [], [], 0.25)
+            if not r:
+                continue
+            op, payload = read_ws_frame(conn)
+            if op == 0x1:
+                msg = json.loads(payload.decode("utf-8"))
+                if msg["type"] == "computer.command.results":
+                    results[msg["data"]["cmd_id"]] = msg["data"]
+
     # Dry-run click with omitted target.space (defaults to global points) must succeed with 0 clicks on FixtureApp
     cx = btn_frame[0] + btn_frame[2] / 2.0
     cy = btn_frame[1] + btn_frame[3] / 2.0
@@ -385,6 +399,13 @@ try:
             "target": {"x": 500, "y": 500, "space": "norm1000"},
         }],
     }))
+    await_results(["smoke-dry-1", "smoke-dry-norm"])
+
+    # Switch session to guide mode before testing guide acting denial & annotation
+    send_ws_text(conn, make_env("settings.response", {
+        "request_id": "smoke-mode-guide",
+        "mode": "guide",
+    }))
     # Guide acting command must be denied fail-closed
     send_ws_text(conn, make_env("computer.commands", {
         "cmd_id": "smoke-guide-1",
@@ -411,39 +432,34 @@ try:
             "target": {"x": cx, "y": cy},
         }],
     }))
-    # Background global CGEvent without AX ref must be denied fail-closed
+    await_results(["smoke-guide-1", "smoke-guide-2"])
+
+    # Switch session to background mode before testing background AX-only refusal
+    send_ws_text(conn, make_env("settings.response", {
+        "request_id": "smoke-mode-bg",
+        "mode": "background",
+    }))
+    # Background global shortcut without focus must be denied fail-closed
     send_ws_text(conn, make_env("computer.commands", {
         "cmd_id": "smoke-bg-1",
         "mode": "background",
         "frame_seq": 1,
         "frame_gen": 1,
         "cmds": [{
-            "line": f"click {int(cx)} {int(cy)}",
-            "verb": "click",
-            "args": [cx, cy],
-            "target": {"x": cx, "y": cy},
+            "line": "press cmd+space",
+            "verb": "press",
+            "args": ["cmd+space"],
         }],
     }))
-
-    results = {}
-    deadline = time.time() + 4.0
-    while time.time() < deadline and len(results) < 5:
-        r, _, _ = select.select([conn], [], [], 0.5)
-        if not r:
-            continue
-        op, payload = read_ws_frame(conn)
-        if op == 0x1:
-            msg = json.loads(payload.decode("utf-8"))
-            if msg["type"] == "computer.command.results":
-                results[msg["data"]["cmd_id"]] = msg["data"]
+    await_results(["smoke-bg-1"])
 
     assert results.get("smoke-dry-1", {}).get("ok") is True, f"Dry-run failed: {results}"
     assert results.get("smoke-dry-norm", {}).get("ok") is True, f"Dry-run norm1000 failed: {results}"
     assert results.get("smoke-guide-1", {}).get("ok") is False, f"Guide click must fail: {results}"
     assert results["smoke-guide-1"].get("error") == "guide_mode_acting_denied"
     assert results.get("smoke-guide-2", {}).get("ok") is True, f"Guide circle failed: {results}"
-    assert results.get("smoke-bg-1", {}).get("ok") is False, f"Background global click must fail: {results}"
-    assert results["smoke-bg-1"].get("error") == "background_mode_requires_ax_target"
+    assert results.get("smoke-bg-1", {}).get("ok") is False, f"Background global shortcut must fail: {results}"
+    assert results["smoke-bg-1"].get("error") == "background_mode_global_shortcut_denied"
 
     with open(fixture_log, "r", encoding="utf-8") as fh:
         clicks = [json.loads(l) for l in fh if '"clicked"' in l]

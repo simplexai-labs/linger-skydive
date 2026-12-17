@@ -99,6 +99,7 @@ const VALID_NACK_REASONS = new Set<SkydiveNackReason>([
   "user_takeover",
   "escape_killswitch",
   "stale_display_frame",
+  "background_target_unavailable",
   "protected_app",
   "secure_input",
   "tcc_denied",
@@ -112,7 +113,19 @@ const VALID_AUDIO_CLEAR_REASONS = new Set([
   "escape",
   "stop",
   "watchdog_timeout",
+  "voice_reconfigure",
 ]);
+
+const VALID_MIC_STATES = new Set([
+  "off",
+  "starting",
+  "listening",
+  "muted",
+  "paused",
+  "unavailable",
+]);
+
+const VALID_MIC_CONTROL_ACTIONS = new Set(["start", "stop", "mute", "unmute"]);
 
 const VALID_PERMISSION_VALUES = new Set<SkydivePermissionValue>([
   "granted",
@@ -313,7 +326,10 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
         isNonEmptyString(d.token) &&
           isFiniteNumber(d.protocol_version) &&
           typeof d.app_version === "string" &&
-          isFiniteNumber(d.pid),
+          isFiniteNumber(d.pid) &&
+          (d.capabilities === undefined ||
+            (Array.isArray(d.capabilities) &&
+              d.capabilities.every((c) => typeof c === "string"))),
         env.type,
         "requires token, protocol_version, app_version, pid",
       );
@@ -324,9 +340,16 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
         typeof d.text === "string" &&
           (d.mode === undefined || VALID_MODES.has(d.mode as SkydiveMode)) &&
           (d.target_bundle_id === undefined ||
-            typeof d.target_bundle_id === "string"),
+            typeof d.target_bundle_id === "string") &&
+          (d.target_pid === undefined ||
+            (isFiniteNumber(d.target_pid) &&
+              Number.isInteger(d.target_pid) &&
+              d.target_pid > 0)) &&
+          (d.submitted_monotonic_ms === undefined ||
+            (isFiniteNumber(d.submitted_monotonic_ms) &&
+              d.submitted_monotonic_ms >= 0)),
         env.type,
-        "requires text string and valid optional mode/target_bundle_id",
+        "requires text and valid optional mode, capture target and submission time",
       );
       return env as unknown as CompanionToHostMessage;
 
@@ -349,6 +372,28 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "audio.playback.state":
+      assertFields(
+        isBoolean(d.speaking) &&
+          isFiniteNumber(d.played_ms) &&
+          d.played_ms >= 0 &&
+          isFiniteNumber(d.playback_gen) &&
+          d.playback_gen >= 0,
+        env.type,
+        "requires speaking, played_ms >= 0, playback_gen >= 0",
+      );
+      return env as unknown as CompanionToHostMessage;
+
+    case "mic.state":
+      assertFields(
+        typeof d.state === "string" &&
+          VALID_MIC_STATES.has(d.state) &&
+          (d.reason === undefined || typeof d.reason === "string"),
+        env.type,
+        "requires valid mic.state",
+      );
+      return env as unknown as CompanionToHostMessage;
+
     case "media.frame.meta":
       assertFields(
         isFiniteNumber(d.seq) &&
@@ -357,11 +402,39 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           isFiniteNumber(d.width) &&
           isFiniteNumber(d.height) &&
           isFiniteNumber(d.scale) &&
+          (d.replaced_surface_seq === undefined ||
+            (isFiniteNumber(d.replaced_surface_seq) &&
+              Number.isSafeInteger(d.replaced_surface_seq) &&
+              d.replaced_surface_seq > 0 &&
+              d.replaced_surface_seq < d.seq)) &&
+          (d.can_verify_choice === undefined ||
+            typeof d.can_verify_choice === "boolean") &&
+          (d.can_read_labels === undefined ||
+            typeof d.can_read_labels === "boolean") &&
+          (d.visual_labels === undefined ||
+            (Array.isArray(d.visual_labels) &&
+              d.visual_labels.length <= 80 &&
+              d.visual_labels.every(
+                (item) =>
+                  isRecord(item) &&
+                  isNonEmptyString(item.text) &&
+                  item.text.length <= 160 &&
+                  isTuple4Numbers(item.bounds),
+              ))) &&
           isTuple4Numbers(d.active_display_rect) &&
           Array.isArray(d.displays) &&
           isRecord(d.cursor) &&
           isFiniteNumber(d.cursor.x) &&
-          isFiniteNumber(d.cursor.y),
+          isFiniteNumber(d.cursor.y) &&
+          (d.capture_pid === undefined ||
+            (isFiniteNumber(d.capture_pid) &&
+              Number.isInteger(d.capture_pid) &&
+              d.capture_pid > 0)) &&
+          (d.capture_bundle_id === undefined ||
+            typeof d.capture_bundle_id === "string") &&
+          (d.capture_monotonic_ms === undefined ||
+            isFiniteNumber(d.capture_monotonic_ms)) &&
+          (d.request_id === undefined || typeof d.request_id === "string"),
         env.type,
         "requires seq, frame_gen, display_id, dimensions, rect, displays, cursor",
       );
@@ -497,6 +570,16 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "computer.label.updated":
       assertFields(
         VALID_BUDDY_STATES.has(d.state as SkydiveBuddyState) &&
+          (d.ax_table_id === undefined || isNonEmptyString(d.ax_table_id)) &&
+          (d.prepare_labels === undefined ||
+            (d.state === "thinking" &&
+              d.frame_seq !== undefined &&
+              isTuple4Numbers(d.prepare_labels))) &&
+          (d.frame_seq === undefined ||
+            (isFiniteNumber(d.frame_seq) &&
+              Number.isInteger(d.frame_seq) &&
+              d.frame_seq >= 0 &&
+              d.frame_seq <= 0xffffffff)) &&
           typeof d.label === "string",
         env.type,
         "requires valid state and label",
@@ -518,10 +601,20 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "computer.inspect.request":
       assertFields(
         isNonEmptyString(d.request_id) &&
-          d.tier === "inspect" &&
+          (d.tier === "inspect" || d.tier === "standard") &&
+          (d.ax_frame_seq === undefined ||
+            (d.tier === "standard" &&
+              !d.read_labels &&
+              isFiniteNumber(d.ax_frame_seq) &&
+              Number.isInteger(d.ax_frame_seq) &&
+              d.ax_frame_seq > 0 &&
+              d.ax_frame_seq <= 0xffffffff)) &&
+          (d.read_labels === undefined ||
+            d.read_labels === false ||
+            (d.read_labels === true && isTuple4Numbers(d.rect))) &&
           (d.rect === undefined || isTuple4Numbers(d.rect)),
         env.type,
-        "requires request_id, tier=inspect, and optional rect[4]",
+        "requires request_id, a capture tier, and optional rect[4]",
       );
       return env as unknown as HostToCompanionMessage;
 
@@ -597,6 +690,25 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "permissions.get":
     case "permissions.prompt":
     case "permissions.relaunch":
+      return env as unknown as HostToCompanionMessage;
+
+    case "turn.cancel":
+      assertFields(
+        isNonEmptyString(d.reason) &&
+          (d.turn_id === undefined || typeof d.turn_id === "string"),
+        env.type,
+        "requires non-empty reason",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "mic.control":
+      assertFields(
+        typeof d.action === "string" &&
+          VALID_MIC_CONTROL_ACTIONS.has(d.action) &&
+          (d.commit === undefined || isBoolean(d.commit)),
+        env.type,
+        "requires action in {start, stop, mute, unmute}",
+      );
       return env as unknown as HostToCompanionMessage;
 
     case "session.stop":

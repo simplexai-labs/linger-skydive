@@ -102,7 +102,7 @@ describe("LineParser streaming DSL", () => {
       "- click(120, 240)",
       "1. `double_click 300, 400`",
       "2) right_click #3",
-      'write #4 \u201Chello world\u201D',
+      "write #4 \u201Chello world\u201D",
       "hotkey cmd+shift+g",
       "hold mouse left",
       "release mouse",

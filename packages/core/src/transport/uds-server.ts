@@ -199,16 +199,19 @@ export class SkydiveControlServer extends EventEmitter {
     return true;
   }
 
-  async close(): Promise<void> {
+  async close(timeoutMs = 250): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
 
+    const trackedSockets: net.Socket[] = [];
     for (const pending of this.#pendingClients) {
+      trackedSockets.push(pending.socket);
       this.#closeConnection(pending, 1001, "server_shutdown");
     }
     this.#pendingClients.clear();
 
     if (this.#activeClient) {
+      trackedSockets.push(this.#activeClient.socket);
       this.#closeConnection(this.#activeClient, 1001, "server_shutdown");
       this.#activeClient = undefined;
     }
@@ -217,8 +220,33 @@ export class SkydiveControlServer extends EventEmitter {
     this.#server = undefined;
     if (server) {
       await new Promise<void>((resolve) => {
-        server.close(() => resolve());
+        let settled = false;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(forceTimer);
+          resolve();
+        };
+        const forceTimer = setTimeout(
+          () => {
+            for (const sock of trackedSockets) {
+              if (!sock.destroyed) {
+                sock.destroy();
+              }
+            }
+            finish();
+          },
+          Math.max(20, timeoutMs),
+        );
+        forceTimer.unref?.();
+        server.close(() => finish());
       });
+    } else {
+      for (const sock of trackedSockets) {
+        if (!sock.destroyed) {
+          sock.destroy();
+        }
+      }
     }
 
     if (this.#location) {

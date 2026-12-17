@@ -121,13 +121,17 @@ export class EnergyVAD {
         this.#active = true;
         this.#silenceMs = 0;
         this.#utteranceMs = this.#preRoll.reduce(
-          (acc, c) => acc + (Math.floor(c.byteLength / 2) / this.#sampleRate) * 1000,
+          (acc, c) =>
+            acc + (Math.floor(c.byteLength / 2) / this.#sampleRate) * 1000,
           0,
         );
         this.#utteranceChunks = [...this.#preRoll];
         this.#preRoll = [];
         events.push({ kind: "start" });
-        events.push({ kind: "speech", pcm: concatChunks(this.#utteranceChunks) });
+        events.push({
+          kind: "speech",
+          pcm: concatChunks(this.#utteranceChunks),
+        });
       }
       return events;
     }

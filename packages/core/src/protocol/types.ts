@@ -17,6 +17,19 @@ export type SkydiveBinaryKind =
   | typeof BINARY_KIND_TTS_PCM16;
 
 export type SkydiveMode = "dry-run" | "background" | "drive" | "guide";
+export type SkydiveVoiceMode =
+  | "off"
+  | "local-live"
+  | "xai-live"
+  | "push-to-talk";
+export type SkydiveMicState =
+  | "off"
+  | "starting"
+  | "listening"
+  | "muted"
+  | "paused"
+  | "unavailable";
+export type SkydiveMicControlAction = "start" | "stop" | "mute" | "unmute";
 export type SkydiveLauncherState = "closed" | "visible" | "working";
 export type SkydiveBuddyState =
   | "idle"
@@ -44,6 +57,7 @@ export type SkydiveNackReason =
   | "user_takeover"
   | "escape_killswitch"
   | "stale_display_frame"
+  | "background_target_unavailable"
   | "protected_app"
   | "secure_input"
   | "tcc_denied"
@@ -78,6 +92,7 @@ export type SkydiveCommandResultStatus = "succeeded" | "skipped" | "error";
 export type SkydiveCommandResultCode =
   | "ok"
   | "stale_context"
+  | "effect_unknown"
   | "stale_display_frame"
   | "overlapping_live_typing"
   | "review_cancelled"
@@ -90,7 +105,8 @@ export type SkydiveAudioClearReason =
   | "user_barge_in"
   | "escape"
   | "stop"
-  | "watchdog_timeout";
+  | "watchdog_timeout"
+  | "voice_reconfigure";
 
 export interface SkydiveQuietPeriods {
   readonly pointer_ms: number;
@@ -201,6 +217,7 @@ export interface SkydiveBinaryFrame {
 }
 
 export interface SessionCreatedData {
+  readonly launcher_shortcut?: string;
   readonly session_id: string;
   readonly mode: SkydiveMode;
   readonly capabilities: readonly string[];
@@ -216,11 +233,19 @@ export interface SessionCreatedData {
 
 export interface ComputerLabelUpdatedData {
   readonly state: SkydiveBuddyState;
+  /** Keep the observed native element handles available while this step is in flight. */
+  readonly ax_table_id?: string;
+  /** Prepare local text recognition for a possible drawing-surface match. */
+  readonly prepare_labels?: readonly [number, number, number, number];
+  /** Pin the observation's visual reference for coordinate-only clicks. */
+  readonly frame_seq?: number;
   readonly label: string;
   readonly detail?: string;
 }
 
 export interface ComputerCommandElementRef {
+  /** Revalidate a model-selected text cue just before a dependent click. */
+  readonly cue_index?: number;
   readonly table_id: string;
   readonly index: number;
 }
@@ -240,6 +265,8 @@ export interface ComputerCommandItem {
   readonly target?: ComputerCommandTargetPoint;
   readonly end_target?: ComputerCommandTargetPoint;
   readonly click_count?: number;
+  /** Request local labels on the next post-click image of this surface. */
+  readonly read_labels_after?: boolean;
 }
 
 export interface StreamingCommandUpdate {
@@ -256,6 +283,7 @@ export interface StreamingCommandUpdate {
 }
 
 export interface ComputerCommandsData {
+  readonly input_capture_pid?: number;
   readonly cmd_id: string;
   readonly mode: SkydiveMode;
   readonly frame_seq: number;
@@ -271,7 +299,10 @@ export interface ComputerCommandsData {
 
 export interface ComputerInspectRequestData {
   readonly request_id: string;
-  readonly tier: "inspect";
+  readonly tier: SkydiveTileBudgetTier;
+  readonly read_labels?: boolean;
+  /** Repeat the accessibility scan only while this frame is still current. */
+  readonly ax_frame_seq?: number;
   readonly rect?: readonly [number, number, number, number];
   readonly capture_monotonic_ms?: number;
 }
@@ -321,6 +352,9 @@ export interface UiVisibilityData {
 }
 
 export interface SettingsResponseData {
+  readonly mode?: SkydiveMode;
+  readonly frame_rate?: number;
+  readonly shows_cursor?: boolean;
   readonly request_id: string;
   readonly sections?: readonly SkydiveSettingsSection[];
   readonly error?: string;
@@ -337,17 +371,43 @@ export interface SessionStopData {
   readonly reason: SkydiveStopReason;
 }
 
+export interface TurnCancelData {
+  readonly turn_id?: string;
+  readonly reason: string;
+  readonly interrupt_monotonic_ms?: number;
+  readonly interrupt_ntp_ms?: number;
+}
+
+export interface MicControlData {
+  readonly action: SkydiveMicControlAction;
+  readonly commit?: boolean;
+}
+
+export interface MicStateData {
+  readonly state: SkydiveMicState;
+  readonly reason?: string;
+}
+
+export interface AudioPlaybackStateData {
+  readonly speaking: boolean;
+  readonly played_ms: number;
+  readonly playback_gen: number;
+}
+
 export interface AuthData {
   readonly token: string;
   readonly protocol_version: number;
   readonly app_version: string;
   readonly pid: number;
+  readonly capabilities?: readonly string[];
 }
 
 export interface InputTextData {
   readonly text: string;
   readonly mode?: SkydiveMode;
   readonly target_bundle_id?: string;
+  readonly target_pid?: number;
+  readonly submitted_monotonic_ms?: number;
 }
 
 export interface InputAudioData {
@@ -372,7 +432,20 @@ export interface CursorPoint {
   readonly y: number;
 }
 
+export interface VisualLabel {
+  readonly text: string;
+  readonly bounds: readonly [number, number, number, number];
+}
+
 export interface MediaFrameMetaData {
+  readonly can_read_labels?: boolean;
+  readonly can_verify_choice?: boolean;
+  /** A live frame superseded a pinned, initially unlabelled surface. */
+  readonly replaced_surface_seq?: number;
+  readonly visual_labels?: readonly VisualLabel[];
+  readonly capture_pid?: number;
+  readonly capture_bundle_id?: string;
+  readonly request_id?: string;
   readonly seq: number;
   readonly frame_gen: number;
   readonly display_id: number;
@@ -420,6 +493,8 @@ export interface ComputerCommandResultsData {
   readonly status?: SkydiveCommandResultStatus;
   readonly code?: SkydiveCommandResultCode;
   readonly held_modifiers?: readonly string[];
+  readonly received_monotonic_ms?: number;
+  readonly started_monotonic_ms?: number;
   readonly completed_monotonic_ms?: number;
 }
 
@@ -471,6 +546,8 @@ export type HostToCompanionMessage =
   | SkydiveEnvelope<"permissions.get", PermissionsCommandData>
   | SkydiveEnvelope<"permissions.prompt", PermissionsCommandData>
   | SkydiveEnvelope<"permissions.relaunch", PermissionsCommandData>
+  | SkydiveEnvelope<"turn.cancel", TurnCancelData>
+  | SkydiveEnvelope<"mic.control", MicControlData>
   | SkydiveEnvelope<"session.stop", SessionStopData>;
 
 export type CompanionToHostMessage =
@@ -479,6 +556,8 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"input.audio.start", InputAudioData>
   | SkydiveEnvelope<"input.audio.end", InputAudioData>
   | SkydiveEnvelope<"audio.clear", AudioClearData>
+  | SkydiveEnvelope<"audio.playback.state", AudioPlaybackStateData>
+  | SkydiveEnvelope<"mic.state", MicStateData>
   | SkydiveEnvelope<"media.frame.meta", MediaFrameMetaData>
   | SkydiveEnvelope<"ax.elements", AxElementsData>
   | SkydiveEnvelope<"computer.command.results", ComputerCommandResultsData>

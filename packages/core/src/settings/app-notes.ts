@@ -1,9 +1,4 @@
-import {
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 export const APP_NOTES_MAX_APPS = 10;
@@ -18,9 +13,15 @@ const NOTE_INJECTION_RE =
  * delimiters, chat-template tags, code fences, and control characters.
  */
 export function plainNote(raw: string): string {
-  let out = raw.replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+  let out = raw
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   for (let pass = 0; pass < 4; pass += 1) {
-    const cleaned = out.replace(NOTE_INJECTION_RE, " ").replace(/\s+/g, " ").trim();
+    const cleaned = out
+      .replace(NOTE_INJECTION_RE, " ")
+      .replace(/\s+/g, " ")
+      .trim();
     if (cleaned === out) break;
     out = cleaned;
   }
@@ -46,7 +47,10 @@ export interface AppNotesStoreOptions {
 
 export class AppNotesStore {
   readonly #filePath?: string;
-  readonly #entries = new Map<string, { displayName: string; notes: string[] }>();
+  readonly #entries = new Map<
+    string,
+    { displayName: string; notes: string[] }
+  >();
 
   constructor(options: AppNotesStoreOptions = {}) {
     this.#filePath = options.filePath;
@@ -114,7 +118,8 @@ export class AppNotesStore {
     try {
       const raw = readFileSync(this.#filePath, "utf8");
       const parsed = JSON.parse(raw) as unknown;
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed))
+        return;
       for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
         if (!v || typeof v !== "object" || Array.isArray(v)) continue;
         const obj = v as Record<string, unknown>;
@@ -125,13 +130,20 @@ export class AppNotesStore {
         for (const item of notesArr) {
           if (typeof item === "string") {
             const c = plainNote(item);
-            if (c.length > 0 && cleanNotes.length < APP_NOTES_MAX_LINES_PER_APP) {
+            if (
+              c.length > 0 &&
+              cleanNotes.length < APP_NOTES_MAX_LINES_PER_APP
+            ) {
               cleanNotes.push(c);
             }
           }
         }
         const normKey = normalizeAppKey(k);
-        if (normKey && cleanNotes.length > 0 && this.#entries.size < APP_NOTES_MAX_APPS) {
+        if (
+          normKey &&
+          cleanNotes.length > 0 &&
+          this.#entries.size < APP_NOTES_MAX_APPS
+        ) {
           this.#entries.set(normKey, {
             displayName: displayName || normKey,
             notes: cleanNotes,
@@ -148,7 +160,8 @@ export class AppNotesStore {
     try {
       const dir = path.dirname(this.#filePath);
       mkdirSync(dir, { recursive: true, mode: 0o700 });
-      const payload: Record<string, { displayName: string; notes: string[] }> = {};
+      const payload: Record<string, { displayName: string; notes: string[] }> =
+        {};
       for (const [k, v] of this.#entries.entries()) {
         payload[k] = v;
       }

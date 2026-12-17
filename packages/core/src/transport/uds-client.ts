@@ -33,6 +33,7 @@ export interface SkydiveControlClientOptions {
   readonly appVersion?: string;
   readonly pid?: number;
   readonly protocolVersion?: number;
+  readonly capabilities?: readonly string[];
 }
 
 export class SkydiveControlClient extends EventEmitter {
@@ -41,6 +42,7 @@ export class SkydiveControlClient extends EventEmitter {
   readonly #appVersion: string;
   readonly #pid: number;
   readonly #protocolVersion: number;
+  readonly #capabilities: readonly string[] | undefined;
 
   #socket: net.Socket | undefined;
   #decoder = new WebSocketFrameDecoder({ requireMasked: false });
@@ -57,11 +59,15 @@ export class SkydiveControlClient extends EventEmitter {
     this.#appVersion = options.appVersion ?? "0.1.0";
     this.#pid = options.pid ?? process.pid;
     this.#protocolVersion = options.protocolVersion ?? SKYDIVE_PROTOCOL_VERSION;
+    this.#capabilities = options.capabilities;
   }
 
   get isConnected(): boolean {
     return Boolean(
-      this.#socket && !this.#socket.destroyed && this.#upgraded && !this.#closing,
+      this.#socket &&
+      !this.#socket.destroyed &&
+      this.#upgraded &&
+      !this.#closing,
     );
   }
 
@@ -152,6 +158,7 @@ export class SkydiveControlClient extends EventEmitter {
       protocol_version: protocolVersion,
       app_version: this.#appVersion,
       pid: this.#pid,
+      ...(this.#capabilities ? { capabilities: this.#capabilities } : {}),
     });
   }
 
