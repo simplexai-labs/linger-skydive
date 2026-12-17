@@ -17,6 +17,56 @@ final class ObservationTests: XCTestCase {
         )
     }
 
+    func testOnDemandLabelsUseStandardFreshnessButNoCursor() {
+        var frames = PostActionFrames()
+        let read = StillFrameRequest.inspect(id: "read", tier: .standard, labelsIn: CGRect(x: 5, y: 6, width: 72, height: 55))
+        XCTAssertNotNil(read.labelArea)
+        XCTAssertNil(StillFrameRequest.inspect(id: "scan", tier: .standard).labelArea)
+        XCTAssertNil(StillFrameRequest.postAction(afterMs: 8).labelArea)
+        XCTAssertTrue(frames.publish(at: 10, request: nil))
+        XCTAssertFalse(frames.publish(at: 9, request: read))
+        XCTAssertTrue(frames.publish(at: 11, request: read))
+        XCTAssertFalse(frames.publish(at: 10.5, request: nil))
+    }
+
+    func testOnlyUnrelatedAnimationCanCoalesceWithinTheSameOwnerAndDisplay() throws {
+        func frame(changedAt pixel: Int) throws -> CGImage {
+            var bytes = [UInt8](repeating: 255, count: 1024)
+            bytes[4 * pixel] = 0
+            let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
+            return try XCTUnwrap(CGImage(width: 16, height: 16, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 64,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+        }
+        let display = CGRect(x: -100, y: 0, width: 32, height: 32)
+        let anchor = LabelAnchor(atMs: 100, pixels: CGRect(x: 4, y: 2, width: 8, height: 12),
+                                 display: display, displayID: 11, pid: 8)
+        let before = try frame(changedAt: 1)
+        func unchanged(_ pixel: Int, ms: Double = 102, id: UInt32 = 11, pid: pid_t = 8) throws -> Bool {
+            anchor.unchanged(from: before, to: try frame(changedAt: pixel), at: ms, display: display, displayID: id, pid: pid)
+        }
+        XCTAssertTrue(try unchanged(2))
+        XCTAssertFalse(try unchanged(16 * 2 + 4))
+        XCTAssertFalse(try unchanged(16 * 13 + 11))
+        XCTAssertFalse(try unchanged(2, ms: 400))
+        XCTAssertFalse(try unchanged(2, id: 12))
+        XCTAssertFalse(try unchanged(2, pid: 9))
+    }
+
+    func testLabelClickRefusesAnotherFrameEvenIfOnlyTheHeadingChanged() {
+        let screen = CGRect(x: 0, y: 0, width: 320, height: 160)
+        let point = CGPoint(x: 175, y: 121)
+        var clicks = ClickObservation(columns: 32, rows: 16)
+        var grid = [UInt8](repeating: 210, count: 32 * 16)
+        clicks.publish(seq: 5, rect: screen, grid: grid, labelArea: screen.insetBy(dx: 15, dy: 15))
+        clicks.retain(5)
+        XCTAssertFalse(clicks.matches(.zero, seq: 5))
+        XCTAssertTrue(clicks.matches(point, seq: 5))
+        grid[3 * 32 + 8] = 0
+        clicks.publish(seq: 6, rect: screen, grid: grid)
+        XCTAssertFalse(clicks.matches(point, seq: 5))
+    }
+
     func testCoordinateOnlyClicksIgnoreUnrelatedAnimationButRejectLocalReplacement() {
         let rect = CGRect(x: -400, y: 80, width: 320, height: 160)
         let target = CGPoint(x: -240, y: 160)
@@ -183,6 +233,78 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(observations.accept(snapshot(13, bundle: "other", pid: 22), for: other))
     }
 
+    func testOnlyAnExplicitRefreshCanReplaceALateTableForTheCurrentImage() throws {
+        var observations = AXObservationQueue()
+        let first = try XCTUnwrap(observations.enqueue(frameSeq: 4, captureMs: 50, target: foreground))
+        XCTAssertTrue(observations.accept(snapshot(4), for: first))
+        let refresh = try XCTUnwrap(observations.rescan(frameSeq: 4))
+        let updated = AXSnapshotResult(tableId: "new", frameSeq: 4, targetBundleID: "app", targetPID: 21,
+                                       truncated: false, elements: snapshot(4, label: "Changed").elements)
+        XCTAssertFalse(observations.accept(updated, for: refresh))
+        XCTAssertTrue(observations.accept(updated, for: refresh, force: true))
+        XCTAssertFalse(observations.accept(updated, for: refresh, force: true))
+        _ = observations.enqueue(frameSeq: 5, captureMs: 72, target: foreground)
+        XCTAssertNil(observations.rescan(frameSeq: 4))
+        XCTAssertFalse(observations.accept(snapshot(4), for: first, force: true))
+        observations.didAct(at: 88)
+        XCTAssertNil(observations.rescan(frameSeq: 5))
+    }
+
+    func testRequestedRescanPairsIdenticalControlsWithANewFrame() throws {
+        var observations = AXObservationQueue()
+        let first = try XCTUnwrap(observations.enqueue(frameSeq: 1, captureMs: 10, target: foreground))
+        XCTAssertTrue(observations.accept(snapshot(1), for: first))
+        let regular = try XCTUnwrap(observations.enqueue(frameSeq: 2, captureMs: 20, target: foreground))
+        XCTAssertFalse(observations.accept(snapshot(2), for: regular))
+        let refresh = try XCTUnwrap(observations.enqueue(frameSeq: 3, captureMs: 30, target: foreground))
+        XCTAssertTrue(observations.accept(snapshot(3), for: refresh, force: true))
+        XCTAssertFalse(observations.accept(snapshot(2), for: regular, force: true))
+        observations.didAct(at: 40)
+        XCTAssertFalse(observations.accept(snapshot(3), for: refresh, force: true))
+    }
+
+    func testLiveLabelReadIsLimitedToTheRequestOwnerAndConsumedOnce() {
+        var frames = PostActionFrames()
+        let area = CGRect(x: 11, y: 32, width: 94, height: 108)
+        XCTAssertTrue(frames.request(after: 100, labelsIn: area, owner: 21))
+        XCTAssertNil(frames.liveLabelArea(at: 112, pid: 21))
+        XCTAssertNil(frames.liveLabelArea(at: 122, pid: 22))
+        XCTAssertEqual(frames.liveLabelArea(at: 122, pid: 21), area)
+        XCTAssertTrue(frames.publish(at: 122, request: nil))
+        XCTAssertNil(frames.liveLabelArea(at: 132, pid: 21))
+    }
+
+    func testCursorPreferenceSurvivesAReadAndAModeSwitch() {
+        let capture = ScreenCaptureManager(privacyPolicy: PrivacyPolicy(), frameFence: DisplayFrameFence())
+        capture.setCaptureTarget(mode: .drive, bundleID: nil, pid: nil)
+        capture.setReadingLabels(true)
+        XCTAssertFalse(capture.currentSettingsForTesting().cursor)
+        capture.setCaptureTarget(mode: .guide, bundleID: nil, pid: nil)
+        XCTAssertTrue(capture.currentSettingsForTesting().cursor)
+        capture.setCaptureTarget(mode: .drive, bundleID: nil, pid: nil)
+        capture.setReadingLabels(true)
+        capture.setShowsCursor(false)
+        capture.setReadingLabels(false)
+        XCTAssertFalse(capture.currentSettingsForTesting().cursor)
+    }
+
+    func testQueuedLabelsAndStillFramesCannotCrossTwoAppSwitches() {
+        var frames = PostActionFrames()
+        let area = CGRect(x: 10, y: 30, width: 400, height: 310)
+        XCTAssertTrue(frames.request(after: 100, labelsIn: area, owner: 5))
+        let old = frames.pending
+        XCTAssertEqual(frames.liveLabelArea(at: 125, pid: 5), area)
+        // A frame entered Vision at 125. Another app then took focus and lost it.
+        XCTAssertTrue(frames.request(after: 140))
+        XCTAssertTrue(frames.request(after: 160))
+        XCTAssertFalse(frames.publish(at: 125, request: old))
+        XCTAssertFalse(frames.publish(at: 149, request: nil))
+        XCTAssertFalse(frames.publish(at: 150, request: .inspect(id: "queued")))
+        XCTAssertNil(frames.liveLabelArea(at: 205, pid: 5))
+        XCTAssertEqual(frames.decision(at: 205, request: nil), .send)
+        XCTAssertTrue(frames.publish(at: 205, request: nil))
+    }
+
     func testPostActionFrameUsesLiveStreamWhenFreshAndDropsLateStill() {
         var frames = PostActionFrames()
         XCTAssertTrue(frames.request(after: 200))
@@ -209,6 +331,20 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(frames.publish(at: 25, request: .inspect(id: "inspect-old")))
         XCTAssertEqual(frames.decision(at: 64, request: nil), .discard)
         XCTAssertEqual(frames.decision(at: 66, request: nil), .changedOnly)
+    }
+
+    func testStandardRefreshCanResampleAnIdleScreenButCannotReplaceANewerFrame() {
+        var frames = PostActionFrames()
+        let refresh = StillFrameRequest.inspect(id: "rescan", tier: .standard)
+        XCTAssertEqual(refresh.tier, .standard)
+        XCTAssertTrue(frames.request(after: 200))
+        XCTAssertTrue(frames.publish(at: 220, request: nil))
+        XCTAssertEqual(frames.decision(at: 230, request: refresh), .send)
+        XCTAssertTrue(frames.publish(at: 230, request: refresh))
+        XCTAssertFalse(frames.publish(at: 225, request: refresh))
+        XCTAssertTrue(frames.request(after: 240))
+        XCTAssertFalse(frames.publish(at: 235, request: refresh))
+        XCTAssertEqual(frames.pendingAfterMs, 240)
     }
 
     func testCaptureClockUsesDisplayTimeForQueuedFramesAndRequestTimeForStillImages() {

@@ -274,6 +274,14 @@ export class SkydiveEngine extends EventEmitter {
 
   async start(): Promise<string> {
     const socketPath = await this.#server.start();
+    // Overlap the empty transport handshake with companion startup. Only an
+    // explicitly configured Astra session with stock instructions may start early.
+    if (
+      this.#settings.provider === "codex-cli" &&
+      this.#settings.modelName === "gpt-6.3-astra" &&
+      !this.#settings.systemPrompt
+    )
+      this.#prepareModel();
     this.#emitStatus();
     return socketPath;
   }
@@ -320,7 +328,7 @@ export class SkydiveEngine extends EventEmitter {
     if (this.#launcherState === "closed") {
       this.#launcherState = "visible";
     }
-    this.#prepareModel();
+    if (this.#companionConnected) this.#prepareModel();
     this.#server.sendJson("ui.visibility", {
       visible: true,
       open_composer: openComposer,
@@ -574,6 +582,10 @@ export class SkydiveEngine extends EventEmitter {
         ];
       }),
       steps: stats?.steps?.map((step) => ({
+        source: step.source,
+        follow_limit: step.followLimit,
+        label_read_ms: step.labelReadMs,
+        action_frame: step.actionFrameSeq,
         frame: step.frameSeq,
         ax_frame: step.axFrameSeq,
         replaced_by_frame: step.replacedByFrameSeq,
@@ -648,8 +660,7 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   #prepareModel(): void {
-    if (!this.#enabled || !this.#companionConnected || this.#planner.isRunning)
-      return;
+    if (!this.#enabled || this.#planner.isRunning) return;
     const model = this.#planner.getModelAdapter();
     model.prepare?.({
       mode: this.#settings.mode,

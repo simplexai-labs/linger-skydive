@@ -1056,6 +1056,44 @@ describe("Command observations and receipts", () => {
     },
   );
 
+  it.each([
+    [true, "", 1],
+    [false, "", 0],
+    [true, "Private instructions", 0],
+  ] as const)(
+    "prepares only enabled stock Astra before a companion connects (%s, %s)",
+    async (enabled, systemPrompt, calls) => {
+      const model = new CodexCliModelAdapter({
+        model: "gpt-6.3-astra",
+        supportsVision: true,
+      });
+      const prepare = vi.spyOn(model, "prepare").mockImplementation(() => {});
+      const engine = new SkydiveEngine({
+        enabled,
+        settings: {
+          provider: model.provider,
+          modelName: model.model,
+          systemPrompt,
+          mode: "drive",
+        },
+        modelAdapter: model,
+      });
+      vi.spyOn(engine.server, "start").mockResolvedValue("test");
+      try {
+        await engine.start();
+        expect(prepare).toHaveBeenCalledTimes(calls);
+        if (calls)
+          expect(prepare).toHaveBeenCalledWith({
+            mode: "drive",
+            coordinateSpace: "pixels",
+            systemPrompt: undefined,
+          });
+      } finally {
+        await engine.stop();
+      }
+    },
+  );
+
   it("still supports offline dry-run diagnostics", async () => {
     const engine = new SkydiveEngine({
       settings: { provider: "fake", mode: "guide" },
@@ -1063,4 +1101,533 @@ describe("Command observations and receipts", () => {
     expect((await engine.runDryRunCheck()).ok).toBe(true);
     await engine.stop("shutdown");
   });
+});
+
+function choices(
+  seq: number,
+  label = seq % 2 ? "Leaf" : "Pine",
+): AxElementsData {
+  const options = seq % 2 ? ["Leaf", "Pine"] : ["Pine", "Leaf"];
+  return {
+    ...table(seq),
+    elements: [
+      {
+        n: 21,
+        role: "AXHeading",
+        name: "Pick " + label,
+        enabled: true,
+        bounds: [200, 160, 240, 48],
+        actions: [],
+      },
+      {
+        n: 25,
+        role: "AXWindow",
+        name: "Panel",
+        bounds: [100, 100, 680, 440],
+        actions: [],
+      },
+      ...options.map((name, i) => ({
+        // Chrome can expose a named button without AXPress on its first scan.
+        n: seq * 2 + i,
+        role: "AXButton",
+        name,
+        enabled: true,
+        bounds: [200 + i * 120, 240, 100, 44] as const,
+        actions: ["AXShowMenu"],
+      })),
+    ],
+  };
+}
+
+describe("Model-authorized matching", () => {
+  it("pairs delayed browser controls with the latest post-action pixels without a second capture", async () => {
+    const adapter = new CodexCliModelAdapter({ model: "gpt-6.3-astra" });
+    const sends: number[] = [],
+      refreshed: number[] = [];
+    const { planner, add, ring } = fixture(adapter.planStream, {
+      sendCommands(d) {
+        sends.push(d.frame_seq);
+        planner.handleCommandResult({
+          cmd_id: d.cmd_id,
+          ok: true,
+          status: "succeeded",
+          completed_monotonic_ms: d.frame_seq * 100 + 10,
+        });
+        add(meta(d.frame_seq + 1));
+        ring.setAxElements({
+          ...choices(d.frame_seq, "Leaf"),
+          frame_seq: d.frame_seq + 1,
+          table_id: "post-" + d.frame_seq,
+        });
+        return true;
+      },
+      sendInspectRequest(d) {
+        expect(d.ax_frame_seq).toBe(2);
+        refreshed.push(d.ax_frame_seq!);
+        ring.setAxElements({ ...choices(2, "Pine"), table_id: "late" });
+        return true;
+      },
+    });
+    planner.setModelAdapter(adapter);
+    ring.setAxElements(choices(1));
+    adapter.planStream = async function* (input) {
+      yield input.turnNumber === 1 ? "follow #21 #2 2" : 'done "checked"';
+    };
+    const result = await planner.runTurn({ ...params, maxTurns: 3 });
+    expect(result.ok).toBe(true);
+    expect(sends).toEqual([1, 2]);
+    expect(refreshed).toEqual([2]);
+  });
+
+  it("dispatches one fresh, checked click per changing cue, then returns to Astra for verification", async () => {
+    const adapter = new CodexCliModelAdapter({ model: "gpt-6.3-astra" });
+    const modelFrames: number[] = [];
+    const sent: ComputerCommandsData[] = [];
+    const { planner, add, ring } = fixture(adapter.planStream, {
+      sendCommands(d) {
+        sent.push(d);
+        const next = sent.length + 1;
+        planner.handleCommandResult({
+          cmd_id: d.cmd_id,
+          ok: true,
+          status: "succeeded",
+          completed_monotonic_ms: next * 100 - 5,
+        });
+        add(meta(next));
+        ring.setAxElements(choices(next));
+        return true;
+      },
+    });
+    planner.setModelAdapter(adapter);
+    ring.setAxElements(choices(1));
+    adapter.planStream = async function* (input) {
+      modelFrames.push(input.frameMeta!.seq);
+      if (modelFrames.length === 1) {
+        expect(input.followLimit).toBe(3);
+        yield "fol";
+        yield 'low #21 #2 3\nclick 20 20\ndone "early"';
+      } else {
+        expect(input.followLimit).toBeUndefined();
+        expect(input.feedback?.at(-1)).toContain("3 of 3");
+        yield 'done "observed"';
+      }
+    };
+    const result = await planner.runTurn({ ...params, maxTurns: 4 });
+    expect(result.ok).toBe(true);
+    expect(modelFrames).toEqual([1, 4]);
+    expect(sent.map((d) => d.cmds[0]?.element)).toEqual([
+      { table_id: "table-1", index: 2, cue_index: 21 },
+      { table_id: "table-2", index: 4, cue_index: 21 },
+      { table_id: "table-3", index: 6, cue_index: 21 },
+    ]);
+    expect(result.telemetry?.steps?.map((s) => s.source)).toEqual([
+      "model",
+      "follow",
+      "follow",
+      "model",
+    ]);
+    expect(result.telemetry?.steps?.[1]?.modelMs).toBeUndefined();
+  });
+
+  it.each([
+    "unseen",
+    "duplicate",
+    "different cue",
+    "unchanged",
+    "old scan",
+    "stale",
+    "timeout",
+    "takeover",
+    "sensitive",
+    "over budget",
+    "invalid binding",
+    "incomplete",
+    "no receipt clock",
+    "unpaired frame",
+    "overlay",
+    "other window",
+    "disconnected group",
+  ] as const)("does not continue on %s", async (scenario) => {
+    const adapter = new CodexCliModelAdapter({ model: "gpt-6.3-astra" });
+    let calls = 0,
+      actions = 0;
+    const { planner, add, ring } = fixture(adapter.planStream, {
+      sendCommands(d) {
+        actions++;
+        if (scenario === "takeover") {
+          planner.cancelActiveTurn("user_takeover");
+          return true;
+        }
+        if (scenario !== "timeout")
+          planner.handleCommandResult({
+            cmd_id: d.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms:
+              scenario === "no receipt clock" ? undefined : 160,
+          });
+        add(meta(2));
+        let next = choices(2, scenario === "unchanged" ? "Leaf" : "Pine");
+        if (scenario === "unseen")
+          next = {
+            ...next,
+            elements: next.elements.map((e) =>
+              e.name === "Leaf" ? { ...e, name: "New" } : e,
+            ),
+          };
+        if (scenario === "duplicate")
+          next = {
+            ...next,
+            elements: [...next.elements, { ...next.elements[1]!, n: 12 }],
+          };
+        if (scenario === "different cue")
+          next = {
+            ...next,
+            elements: next.elements.map((e) =>
+              e.n === 21 ? { ...e, name: "Skip Pine" } : e,
+            ),
+          };
+        if (scenario === "sensitive")
+          next = {
+            ...next,
+            elements: next.elements.map((e) =>
+              e.name === "Leaf" ? { ...e, name: "Delete" } : e,
+            ),
+          };
+        if (scenario === "unpaired frame") add(meta(3));
+        if (scenario === "overlay")
+          next = {
+            ...next,
+            elements: [
+              ...next.elements,
+              {
+                n: 84,
+                role: "AXLink",
+                name: "Delete",
+                enabled: true,
+                bounds: [220, 240, 50, 40],
+                actions: ["AXPress"],
+              },
+            ],
+          };
+        if (scenario === "other window")
+          next = {
+            ...next,
+            elements: [
+              ...next.elements,
+              {
+                n: 85,
+                role: "AXWindow",
+                name: "Other",
+                bounds: [110, 110, 300, 300],
+                actions: [],
+              },
+            ],
+          };
+        if (scenario === "disconnected group")
+          next = {
+            ...next,
+            elements: next.elements.map((e) =>
+              e.name === "Pine" ? { ...e, bounds: [500, 300, 100, 44] } : e,
+            ),
+          };
+        if (scenario === "incomplete") next = { ...next, truncated: true };
+        if (scenario !== "old scan") ring.setAxElements(next);
+        return true;
+      },
+    });
+    planner.setModelAdapter(adapter);
+    ring.setAxElements(choices(1));
+    adapter.planStream = async function* () {
+      if (++calls > 1) {
+        yield 'done "stopped"';
+        return;
+      }
+      if (scenario === "stale") {
+        yield "follow ";
+        add(meta(2));
+        ring.setAxElements(choices(2));
+        yield "#21 #2 3";
+      } else {
+        yield scenario === "over budget"
+          ? "follow #21 #2 4"
+          : scenario === "invalid binding"
+            ? "follow #21 #3 2"
+            : "follow #21 #2 3";
+      }
+    };
+    const result = await planner.runTurn({ ...params, maxTurns: 4 });
+    expect(actions).toBe(
+      ["stale", "invalid binding", "over budget"].includes(scenario) ? 0 : 1,
+    );
+    if (scenario === "timeout" || scenario === "takeover")
+      expect(result.ok).toBe(false);
+    else expect(calls).toBe(2);
+  });
+});
+
+function drawing(seq: number, change = false): AxElementsData {
+  return {
+    ...table(seq),
+    elements: [
+      {
+        n: 1,
+        role: "AXWindow",
+        name: "Window",
+        bounds: [100, 100, 800, 450],
+        actions: [],
+      },
+      {
+        n: 2,
+        role: "AXWebArea",
+        name: "Panel",
+        bounds: [120, 122, change ? 700 : 740, 380],
+        actions: [],
+      },
+    ],
+  };
+}
+
+describe("On-device text observations", () => {
+  it.each([
+    "matched",
+    "combined",
+    "tall word",
+    "new image",
+    "image moved",
+    "second refusal",
+    "unspecified stale",
+    "ambiguous",
+    "new label",
+    "new surface",
+    "old cue",
+    "no labels",
+    "one request",
+    "unexpected heading",
+    "wrong name",
+    "wrong tile",
+    "takeover",
+    "changed layout",
+    "changed text",
+    "overlap",
+    "other controls",
+    "changed app",
+    "sensitive",
+    "out of bounds",
+    "new neighbor",
+    "missing receipt",
+    "late image",
+  ] as const)(
+    "checks each visual choice against the current observation: %s",
+    async (scenario) => {
+      const adapter = new CodexCliModelAdapter({ model: "gpt-6.3-astra" });
+      const frames: number[] = [],
+        sent: ComputerCommandsData[] = [];
+      let seq = 2,
+        scans = 0;
+      const { planner, ring, add } = fixture(adapter.planStream, {
+        sendInspectRequest(d) {
+          expect(d.read_labels).toBe(true);
+          expect(d.rect).toEqual([120, 122, 740, 380]);
+          const first =
+            scans++ === 0 ||
+            (scans === 2 &&
+              ["new image", "second refusal", "unspecified stale"].includes(
+                scenario,
+              ));
+          if (!first && scenario === "takeover") {
+            planner.cancelActiveTurn("user_takeover");
+            return true;
+          }
+          const cue = first || scenario === "old cue" ? "Leaf" : "Pine";
+          const names = first
+            ? ["Leaf", "Pine", "Rose"]
+            : ["Rose", "Leaf", "Pine"];
+          if (!first && scenario === "new label") names[1] = "Cloud";
+          if (scenario === "sensitive") names[1] = "Delete";
+          const labels: NonNullable<
+            MediaFrameMetaData["visual_labels"]
+          >[number][] = [
+            {
+              text:
+                (!first && scenario === "changed text" ? "Skip " : "Pick ") +
+                cue,
+              bounds: [200, 161, 150, 36],
+            },
+            ...names.map((text, i) => ({
+              text,
+              bounds: [200 + 125 * i, 252, 60, 20] as const,
+            })),
+          ];
+          if (!first && scenario === "tall word")
+            labels[3] = { text: "Pine", bounds: [450, 246, 60, 32] };
+          if (!first && scenario === "ambiguous")
+            labels.push({ text: "Pine", bounds: [600, 252, 60, 20] });
+          if (!first && scenario === "overlap")
+            labels.push({ text: "X", bounds: [460, 255, 15, 12] });
+          if (!first && scenario === "new neighbor")
+            labels.push({ text: "Delete", bounds: [575, 252, 60, 20] });
+          if (!first && scenario === "out of bounds")
+            labels[1] = { text: "Rose", bounds: [201, 252, -60, 20] };
+          if (!first && scenario === "changed layout")
+            labels[3] = { text: "Pine", bounds: [478, 252, 60, 20] };
+          const version = ++seq;
+          add(
+            meta(version, {
+              can_read_labels: true,
+              request_id: d.request_id,
+              visual_labels: scenario === "no labels" ? undefined : labels,
+              capture_pid: !first && scenario === "changed app" ? 11 : 10,
+            }),
+          );
+          ring.setAxElements(
+            drawing(version, !first && scenario === "new surface"),
+          );
+          if (!first && scenario === "late image")
+            add(meta(++seq, { can_read_labels: true }));
+          return true;
+        },
+        sendCommands(d) {
+          sent.push(d);
+          const refuse =
+            (sent.length === 1 &&
+              ["new image", "image moved", "unspecified stale"].includes(
+                scenario,
+              )) ||
+            scenario === "second refusal";
+          if (scenario !== "missing receipt")
+            planner.handleCommandResult({
+              cmd_id: d.cmd_id,
+              ok: !refuse,
+              status: refuse ? "skipped" : "succeeded",
+              code: refuse ? "stale_context" : "ok",
+              observed:
+                refuse && scenario !== "unspecified stale"
+                  ? { skipped_before_down: "image_superseded" }
+                  : undefined,
+              received_monotonic_ms: seq * 100 + 15,
+              completed_monotonic_ms: seq * 100 + 20,
+            });
+          const inline = scenario === "combined" && sent.length === 1;
+          add(
+            meta(++seq, {
+              can_read_labels: true,
+              visual_labels: inline
+                ? [
+                    { text: "Pick Pine", bounds: [200, 161, 150, 36] },
+                    { text: "Rose", bounds: [200, 252, 60, 20] },
+                    { text: "Leaf", bounds: [325, 252, 60, 20] },
+                    { text: "Pine", bounds: [450, 252, 60, 20] },
+                  ]
+                : undefined,
+            }),
+          );
+          ring.setAxElements(drawing(seq));
+          return true;
+        },
+      });
+      add(meta(seq, { can_read_labels: true }));
+      const initial = drawing(seq);
+      ring.setAxElements(
+        scenario === "other controls"
+          ? {
+              ...initial,
+              elements: [
+                ...initial.elements,
+                {
+                  n: 3,
+                  role: "AXLink",
+                  actions: ["AXPress"],
+                  name: "Link",
+                  bounds: [200, 252, 20, 20],
+                },
+              ],
+            }
+          : initial,
+      );
+      planner.setModelAdapter(adapter);
+      adapter.planStream = async function* (input) {
+        frames.push(input.frameMeta!.seq);
+        if (frames.length > 1) {
+          expect(input.followLimit).toBeUndefined();
+          expect(input.frameMeta!.seq).toBe(seq);
+          yield 'done "checked"';
+          return;
+        }
+        if (scenario === "other controls") {
+          expect(input.visualFollow).toBeUndefined();
+          yield 'done "no choice"';
+          return;
+        }
+        expect(input.visualFollow).toBe(true);
+        if (scenario === "one request") {
+          yield 'done "observed"';
+          return;
+        }
+        const heading =
+          scenario === "unexpected heading"
+            ? "Skip Leaf"
+            : scenario === "wrong name"
+              ? "Pick Pine"
+              : "Pick Leaf";
+        const name = scenario === "wrong name" ? "Pine" : "Leaf";
+        const target = scenario === "wrong tile" ? 520 : 260;
+        yield "follow " +
+          target +
+          ' 324 "' +
+          heading +
+          '" "' +
+          name +
+          '" 2\nclick 40 40\ndone "wrong"';
+      };
+      const result = await planner.runTurn({ ...params, maxTurns: 4 });
+      if (scenario === "new image" || scenario === "second refusal") {
+        expect(frames).toHaveLength(2);
+        expect(sent.map((d) => d.cmds[0]?.target?.x)).toEqual(
+          scenario === "new image" ? [230, 230, 480] : [230, 230],
+        );
+        expect(sent.map((d) => d.frame_seq)).toEqual(
+          scenario === "new image" ? [3, 5, 7] : [3, 5],
+        );
+      } else if (
+        scenario === "matched" ||
+        scenario === "combined" ||
+        scenario === "tall word"
+      ) {
+        const combined = scenario === "combined";
+        expect(scans).toBe(combined ? 1 : 2);
+        expect(result.ok).toBe(true);
+        expect(frames).toEqual([2, combined ? 5 : 6]);
+        expect(sent.map((d) => d.frame_seq)).toEqual([3, combined ? 4 : 5]);
+        expect(sent.map((d) => d.cmds[0]?.read_labels_after)).toEqual([
+          true,
+          undefined,
+        ]);
+        expect(sent.map((d) => d.cmds[0]?.target?.x)).toEqual([230, 480]);
+        expect(result.telemetry?.steps?.map((s) => s.source)).toEqual([
+          "model",
+          "follow",
+          "model",
+        ]);
+        expect(result.telemetry?.steps?.[0]?.actionFrameSeq).toBe(3);
+        expect(result.telemetry?.steps?.[0]?.captureToQueueMs).toBe(15);
+        expect(result.telemetry?.steps?.[1]?.modelMs).toBeUndefined();
+      } else {
+        const skip = [
+          "sensitive",
+          "unexpected heading",
+          "wrong name",
+          "wrong tile",
+          "one request",
+          "other controls",
+          "no labels",
+        ].includes(scenario);
+        expect(sent).toHaveLength(skip ? 0 : 1);
+        if (["one request", "other controls"].includes(scenario))
+          expect(scans).toBe(0);
+        if (["takeover", "missing receipt"].includes(scenario))
+          expect(result.ok).toBe(false);
+      }
+    },
+  );
 });

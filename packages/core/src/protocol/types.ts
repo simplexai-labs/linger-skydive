@@ -228,6 +228,8 @@ export interface ComputerLabelUpdatedData {
 }
 
 export interface ComputerCommandElementRef {
+  /** Revalidate a model-selected text cue just before a dependent click. */
+  readonly cue_index?: number;
   readonly table_id: string;
   readonly index: number;
 }
@@ -247,6 +249,8 @@ export interface ComputerCommandItem {
   readonly target?: ComputerCommandTargetPoint;
   readonly end_target?: ComputerCommandTargetPoint;
   readonly click_count?: number;
+  /** Request local labels on the next post-click image of this surface. */
+  readonly read_labels_after?: boolean;
 }
 
 export interface StreamingCommandUpdate {
@@ -279,7 +283,10 @@ export interface ComputerCommandsData {
 
 export interface ComputerInspectRequestData {
   readonly request_id: string;
-  readonly tier: "inspect";
+  readonly tier: SkydiveTileBudgetTier;
+  readonly read_labels?: boolean;
+  /** Repeat the accessibility scan only while this frame is still current. */
+  readonly ax_frame_seq?: number;
   readonly rect?: readonly [number, number, number, number];
   readonly capture_monotonic_ms?: number;
 }
@@ -385,7 +392,14 @@ export interface CursorPoint {
   readonly y: number;
 }
 
+export interface VisualLabel {
+  readonly text: string;
+  readonly bounds: readonly [number, number, number, number];
+}
+
 export interface MediaFrameMetaData {
+  readonly can_read_labels?: boolean;
+  readonly visual_labels?: readonly VisualLabel[];
   readonly capture_pid?: number;
   readonly capture_bundle_id?: string;
   readonly request_id?: string;

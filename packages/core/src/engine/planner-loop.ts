@@ -10,6 +10,7 @@ import {
 } from "../display/composition.js";
 import {
   assertVisionSupport,
+  MAX_PROMPT_AX_ELEMENTS,
   type ModelAdapter,
   type ModelTurnUsage,
   type PlannerTurnInput,
@@ -43,6 +44,18 @@ import {
   type SafetyVerdict,
 } from "../safety/safety-gate.js";
 import type { AppNotesStore } from "../settings/app-notes.js";
+import {
+  advancesFollow,
+  drawingSurface,
+  findVisualMatch,
+  type DrawingSurface,
+  type ElementMatch,
+  type VisualMatch,
+  findFollowMatch,
+  sameFollowTarget,
+  type ActiveFollow,
+  type FollowMatch,
+} from "./follow.js";
 import { ContextCompactor } from "./context-compactor.js";
 import { StreamingCommandEmitter } from "./streaming-emitter.js";
 
@@ -79,6 +92,10 @@ export interface ExecutedCommandRecord {
 }
 
 export interface StepTiming {
+  source?: "model" | "instant" | "follow";
+  followLimit?: number;
+  labelReadMs?: number;
+  actionFrameSeq?: number;
   readonly frameSeq: number;
   inputReadyMs?: number;
   firstDeltaMs?: number;
@@ -525,6 +542,8 @@ export class PlannerLoop {
     let pendingInspectFrame: CompleteFrame | undefined;
     let recoveryInspectOnly = false;
     let minAxFrame = 0;
+    let follow: ActiveFollow | undefined;
+    let followUsed = false;
     let incompleteReason: string | undefined;
     const history: TurnHistoryEntry[] = [];
     const compactor = new ContextCompactor();
@@ -623,6 +642,30 @@ export class PlannerLoop {
           latestFrame =
             this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
         }
+        // Resolve a continuation before freezing the step. If it no longer
+        // matches, the model must see the newest pixels, not the old cue.
+        let visual: VisualMatch | undefined;
+        let labelReadMs: number | undefined;
+        if (follow?.match.kind === "visual" && latestFrame) {
+          const ax = this.#frameRing.latestAx;
+          const area =
+            ax && ax.frame_seq >= minAxFrame
+              ? drawingSurface(ax, latestFrame.meta)
+              : undefined;
+          if (area && area.owner === follow.match.owner) {
+            const began = Date.now();
+            visual = await this.#readSurface(
+              area,
+              turnAbort.signal,
+              follow.match,
+              follow.recheck,
+            );
+            labelReadMs = Date.now() - began;
+            if (turnAbort.signal.aborted) break;
+            latestFrame =
+              this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
+          }
+        }
         const frame = latestFrame ?? this.#frameRing.latestFrame;
         const instantLines = params.resolveInstantLines
           ? params.resolveInstantLines(frame?.meta)
@@ -655,13 +698,56 @@ export class PlannerLoop {
           (frame?.meta?.capture_pid === undefined ||
             latestAx.target_pid === frame.meta.capture_pid) &&
           latestAx.frame_seq >= minAxFrame &&
+          (follow?.match.kind !== "element" ||
+            latestAx.frame_seq === frame?.seq) &&
           (!frame?.meta || latestAx.frame_seq <= frame.seq)
             ? latestAx
             : undefined;
+        // Leave one observation for the model to verify the result.
+        const limit = Math.min(12, maxTurns - step);
+        const allowFollow =
+          needsFrame &&
+          awaitCommandResults &&
+          params.mode === "drive" &&
+          model.canFollow &&
+          !instantLines &&
+          (follow || (!followUsed && limit >= 2)) &&
+          !heldModifiers.size &&
+          !recoveryInspectOnly &&
+          !pendingInspectJpeg &&
+          frame?.meta &&
+          stepAx &&
+          stepAx.elements.length <= MAX_PROMPT_AX_ELEMENTS;
+        const surface =
+          allowFollow && effectiveSpace === "pixels"
+            ? drawingSurface(stepAx, frame.meta)
+            : undefined;
+        let match: FollowMatch | undefined = allowFollow
+          ? visual?.frameSeq === frame.seq && visual.owner === surface?.owner
+            ? visual
+            : findFollowMatch(stepAx, frame.meta)
+          : undefined;
+        if (
+          follow &&
+          (!match || !advancesFollow(follow.match, match, follow.recheck))
+        ) {
+          feedback.push(
+            `Follow stopped after ${follow.acknowledged} acknowledged presses. The cue or button group changed or is unavailable. Follow is now disabled. Verify the latest screen before continuing.`,
+          );
+          follow = undefined;
+        }
+        const continuation = follow && match ? match : undefined;
+        const offer = followUsed
+          ? undefined
+          : match?.kind === "element"
+            ? { source: match.source, button: match.button, limit }
+            : surface
+              ? { visual: true as const, limit }
+              : undefined;
         // Preserve the model's exact references while newer frames arrive.
         this.#sink.sendLabelUpdated(
           "thinking",
-          isInstantFastPath
+          isInstantFastPath || continuation
             ? "Executing"
             : maxTurns > 1
               ? `Planning (${step}/${maxTurns})`
@@ -678,7 +764,13 @@ export class PlannerLoop {
           stepComposition.frontmostBundleId ??
           this.#composition.frontmostBundleId;
         const timing: StepTiming = {
+          source: continuation
+            ? "follow"
+            : isInstantFastPath
+              ? "instant"
+              : "model",
           frameSeq: stepComposition.frameSeq,
+          labelReadMs,
           axFrameSeq: stepAx?.frame_seq,
         };
         steps.push(timing);
@@ -724,6 +816,8 @@ export class PlannerLoop {
           frameJpeg: frame?.jpeg,
           frameMeta: frame?.meta,
           axElements: stepAx,
+          followLimit: offer?.limit,
+          visualFollow: offer?.visual,
           systemPrompt: params.systemPrompt,
           turnNumber: maxTurns > 1 ? step : undefined,
           maxTurns: maxTurns > 1 ? maxTurns : undefined,
@@ -759,6 +853,7 @@ export class PlannerLoop {
         pendingInspectRect = undefined;
 
         const parser = new LineParser({
+          follow: offer,
           coordinateSpace: effectiveSpace,
           maxWidth:
             effectiveSpace === "norm1000" ? 1000 : stepComposition.pixelWidth,
@@ -818,13 +913,13 @@ export class PlannerLoop {
 
         const queuedTasks: Array<Promise<boolean>> = [];
 
-        const enqueueOutcomes = (
+        const enqueueOutcomes = async (
           outcomes: ReturnType<LineParser["push"]>,
           handledStreamedTypes: Array<{
             readonly commandId: string;
             readonly text: string;
           }> = [],
-        ): void => {
+        ): Promise<void> => {
           for (const outcome of outcomes) {
             if (
               turn.abort.signal.aborted ||
@@ -856,7 +951,7 @@ export class PlannerLoop {
               break;
             }
 
-            const cmd = outcome.command;
+            let cmd = outcome.command;
             timing.firstLineMs ??= Date.now() - stepStarted;
             if (recoveryInspectOnly && cmd.verb !== "inspect") {
               generation.abort();
@@ -875,7 +970,100 @@ export class PlannerLoop {
               stepSawDone = true;
               break;
             }
-            if (cmd.category === "acting") stepHasActingLine = true;
+            if (cmd.followCount !== undefined) {
+              stepSawDone = true;
+              followUsed = true;
+              if (
+                surface &&
+                cmd.followCue &&
+                cmd.targetPoint &&
+                !stepParsedLines.length
+              ) {
+                const began = Date.now();
+                const read = await this.#readSurface(surface, turnAbort.signal);
+                timing.labelReadMs = Date.now() - began;
+                if (turnAbort.signal.aborted) break;
+                const pointsAt = (
+                  point: readonly [number, number],
+                  [x, y, w, h]: AxElementEntry["bounds"],
+                ) => {
+                  const p = stepComposition.toGlobalPoint(
+                    ...point,
+                    effectiveSpace,
+                  );
+                  return (
+                    p.x >= x - 4 &&
+                    p.x <= x + w + 4 &&
+                    p.y >= y - 4 &&
+                    p.y <= y + h + 4
+                  );
+                };
+                if (
+                  !read ||
+                  cmd.followCue !== read.cueText ||
+                  cmd.followLabel !== read.name ||
+                  !pointsAt(cmd.targetPoint, read.bounds)
+                ) {
+                  feedback.push(
+                    "The visible text could not verify this match. Use a single ordinary action after observing the current screen.",
+                  );
+                  break;
+                }
+                match = read;
+              }
+              if (!match || stepParsedLines.length) {
+                feedback.push(
+                  "Follow must be the only action on a fresh observation.",
+                );
+                break;
+              }
+              timing.followLimit = cmd.followCount;
+            }
+            const binding = cmd.followCount ? match : continuation;
+            let actionObservation = observation;
+            let actionMeta = frame?.meta;
+            if (binding?.kind === "visual") {
+              // Use the pixels that established the match for both native
+              // stale-target detection and the coordinate conversion.
+              const image = this.#frameRing.latestComplete();
+              const scan = this.#frameRing.latestAx;
+              if (
+                image?.seq !== binding.frameSeq ||
+                scan?.frame_seq !== image.seq
+              ) {
+                feedback.push(
+                  "The visible choice changed before dispatch. Recheck the screen.",
+                );
+                break;
+              }
+              const composition = new MultiDisplayComposition();
+              composition.updateFromMeta(image.meta);
+              actionObservation = { composition, ax: scan };
+              actionMeta = image.meta;
+              this.#sink.sendLabelUpdated(
+                "thinking",
+                "Executing",
+                undefined,
+                scan.table_id,
+                image.seq,
+              );
+              const [x, y, w, h] = binding.bounds;
+              const point = composition.fromGlobalPoint(
+                x + w / 2,
+                y + h / 2,
+                effectiveSpace,
+              );
+              cmd = {
+                ...cmd,
+                line: `click ${point.join(" ")}`,
+                args: [...point, "left"],
+                targetPoint: point,
+              };
+            }
+            if (cmd.category === "acting") {
+              stepHasActingLine = true;
+              timing.actionFrameSeq ??= actionMeta?.seq;
+            }
             stepParsedLines.push(cmd.line);
             if (cmd.verb === "done") {
               stepSawDone = true;
@@ -917,12 +1105,17 @@ export class PlannerLoop {
               cmd,
               {
                 mode: params.mode,
-                observation,
+                observation: actionObservation,
+                binding,
+                readLabelsAfter:
+                  binding?.kind === "visual" &&
+                  (follow?.acknowledged ?? 0) + 1 <
+                    (cmd.followCount ?? follow?.limit ?? 0),
                 coordinateSpace: effectiveSpace,
                 targetBundleId: params.targetBundleId,
                 awaitCommandResults,
-                inputCaptureMonotonicMs: stepCaptureMonotonicMs,
-                inputCaptureNtpMs: stepCaptureNtpMs,
+                inputCaptureMonotonicMs: actionMeta?.capture_monotonic_ms,
+                inputCaptureNtpMs: actionMeta?.capture_ntp_ms,
                 useElapsedCreditForWait:
                   !hasPriorActingInStep && heldModifiers.size === 0,
               },
@@ -1000,11 +1193,11 @@ export class PlannerLoop {
                         const queued = cmdResult.received_monotonic_ms;
                         if (
                           queued !== undefined &&
-                          stepCaptureMonotonicMs !== undefined &&
-                          queued >= stepCaptureMonotonicMs
+                          actionMeta?.capture_monotonic_ms !== undefined &&
+                          queued >= actionMeta.capture_monotonic_ms
                         ) {
                           timing.captureToQueueMs ??=
-                            queued - stepCaptureMonotonicMs;
+                            queued - actionMeta.capture_monotonic_ms;
                         }
                       }
                     }
@@ -1114,6 +1307,7 @@ export class PlannerLoop {
         // only an untouched answer, once per task, leaving room to verify.
         const watch = new AbortController();
         if (
+          !continuation &&
           model.canRefreshObservation &&
           needsFrame &&
           (params.mode === "drive" || params.mode === "background") &&
@@ -1143,9 +1337,21 @@ export class PlannerLoop {
 
         timing.inputReadyMs = Date.now() - stepStarted;
         let previousDeltaMs: number | undefined;
-        const sourceChunks: AsyncIterable<string> = isInstantFastPath
+        let localLines = instantLines;
+        if (continuation?.kind === "element")
+          localLines = [`click #${continuation.button}`];
+        if (continuation?.kind === "visual") {
+          const [x, y, w, h] = continuation.bounds;
+          const point = stepComposition.fromGlobalPoint(
+            x + w / 2,
+            y + h / 2,
+            effectiveSpace,
+          );
+          localLines = [`click ${point.join(" ")}`];
+        }
+        const sourceChunks: AsyncIterable<string> = localLines
           ? (async function* () {
-              yield `${instantLines!.join("\n")}\n`;
+              yield `${localLines.join("\n")}\n`;
             })()
           : model.planStream(stepInput, turnAbort.signal);
 
@@ -1157,7 +1363,7 @@ export class PlannerLoop {
               generation.signal.aborted
             )
               break;
-            if (chunk.length) {
+            if (chunk.length && !localLines) {
               const now = Date.now();
               if (previousDeltaMs === undefined) {
                 watch.abort();
@@ -1183,7 +1389,7 @@ export class PlannerLoop {
                 commandId: l.commandId,
                 text: l.streamedText,
               }));
-            enqueueOutcomes(parser.push(chunk), handledStreamedTypes);
+            await enqueueOutcomes(parser.push(chunk), handledStreamedTypes);
             if (generation.signal.aborted) break;
           }
           if (
@@ -1202,11 +1408,15 @@ export class PlannerLoop {
                 commandId: l.commandId,
                 text: l.streamedText,
               }));
-            enqueueOutcomes(parser.flush(), handledStreamedTypes);
+            await enqueueOutcomes(parser.flush(), handledStreamedTypes);
           }
         } finally {
           watch.abort();
-          timing.modelMs = Date.now() - stepStarted;
+          if (!localLines)
+            timing.modelMs = Math.max(
+              0,
+              Date.now() - stepStarted - (timing.labelReadMs ?? 0),
+            );
           emitStreamUpdates(streamEmitter.cancelActive(streamCtx()));
         }
         await Promise.all(queuedTasks);
@@ -1231,6 +1441,45 @@ export class PlannerLoop {
           break;
         }
 
+        const followLimit = timing.followLimit ?? follow?.limit;
+        if (match && followLimit !== undefined) {
+          const acknowledged = (follow?.acknowledged ?? 0) + stepActingExecuted;
+          const receipt = records.at(-1)?.commandResult;
+          // A new image before mouse-down permits one fresh lookup of the
+          // exact same choice. Never repeat an input with an unknown effect.
+          const recheck =
+            match.kind === "visual" &&
+            !follow?.recheck &&
+            stepActingExecuted === 0 &&
+            stepBatchHalted &&
+            receipt?.status === "skipped" &&
+            receipt.code === "stale_context" &&
+            receipt.observed?.skipped_before_down === "image_superseded" &&
+            maxTurns - step > followLimit - acknowledged;
+          if (
+            ((stepActingExecuted === 1 && !stepBatchHalted) || recheck) &&
+            completedAt !== undefined &&
+            records.at(-1)?.verdict.outcome === "allow" &&
+            acknowledged < followLimit
+          ) {
+            const original = follow?.match;
+            const pinned =
+              original?.kind === "visual" && match.kind === "visual"
+                ? { ...match, slots: original.slots, cue: original.cue }
+                : match;
+            follow = {
+              match: pinned,
+              acknowledged,
+              limit: followLimit,
+              recheck,
+            };
+          } else {
+            follow = undefined;
+            feedback.push(
+              `Follow ended with ${acknowledged} of ${followLimit} presses acknowledged. Follow is now disabled. Check the new screen before deciding whether the task is complete.`,
+            );
+          }
+        }
         // A crop taken in the same batch can predate an input. Verify the
         // resulting screen before allowing another inspection or completion.
         if (stepActingExecuted > 0 && stepHadInspect) {
@@ -1417,11 +1666,24 @@ export class PlannerLoop {
                 // A short AX scan often lands just after the JPEG. Never carry a
                 // pre-action table into the next decision if the scan is slow.
                 const axStart = Date.now();
-                await this.#frameRing.waitForAx(
+                const latest = await this.#frameRing.waitForAx(
                   (ax) => ax.target_pid === pid && ax.frame_seq >= minAxFrame,
-                  55,
+                  follow ? 120 : 55,
                   turnAbort.signal,
                 );
+                if (
+                  match?.kind === "element" &&
+                  stepActingExecuted === 1 &&
+                  (continuation || timing.followLimit !== undefined)
+                ) {
+                  // A browser can draw new pixels before updating its AX tree.
+                  // Poll for new evidence only while the cue is still identical.
+                  await this.#refreshUnchangedMatch(
+                    match,
+                    latest,
+                    turnAbort.signal,
+                  );
+                }
                 timing.axWaitMs = Date.now() - axStart;
               }
             }
@@ -1465,7 +1727,10 @@ export class PlannerLoop {
             }
           }
 
-          const signature = stepActionLines.join(" | ");
+          // An AX number may refer to a different choice on the next frame.
+          const signature = continuation
+            ? JSON.stringify(["follow", continuation.name])
+            : stepActionLines.join(" | ");
           if (signature.length > 0 && signature === lastActionSignature) {
             repeatSignatureCount += 1;
             feedback.push(
@@ -1618,6 +1883,8 @@ export class PlannerLoop {
       readonly mode: SkydiveMode;
       readonly coordinateSpace: ResolvedCoordinateSpace;
       readonly observation: StepObservation;
+      readonly binding?: FollowMatch;
+      readonly readLabelsAfter?: boolean;
       readonly targetBundleId?: string;
       readonly awaitCommandResults: boolean;
       readonly inputCaptureMonotonicMs?: number;
@@ -1792,6 +2059,15 @@ export class PlannerLoop {
       },
       execute: async (verdict) => {
         if (
+          params.binding?.kind === "element" &&
+          !this.#hasCurrentScan() &&
+          !turn.abort.signal.aborted
+        ) {
+          for (let n = 0; n < 2 && !this.#hasCurrentScan(); n++) {
+            await this.#rescan(turn.abort.signal);
+          }
+        }
+        if (
           turn.cancelledReason ||
           turn.abort.signal.aborted ||
           callbacks.isStepHalted()
@@ -1852,6 +2128,7 @@ export class PlannerLoop {
             );
           if (
             replaced ||
+            (params.binding && !this.#bindingIsCurrent(params.binding)) ||
             isStaleMono ||
             isStaleNtp ||
             appChanged ||
@@ -1887,6 +2164,9 @@ export class PlannerLoop {
           params.inputCaptureMonotonicMs,
           params.inputCaptureNtpMs,
           useElapsedCredit,
+          params.binding?.kind === "element"
+            ? params.binding.source
+            : undefined,
         );
         if (
           command.verb === "hold" &&
@@ -1900,7 +2180,7 @@ export class PlannerLoop {
           params.observation,
           cmdId,
           command,
-          item,
+          params.readLabelsAfter ? { ...item, read_labels_after: true } : item,
           params.mode,
           params.coordinateSpace,
           turnFrameGen,
@@ -1924,6 +2204,134 @@ export class PlannerLoop {
     });
   }
 
+  async #readSurface(
+    surface: DrawingSurface,
+    signal: AbortSignal,
+    previous?: VisualMatch,
+    recheck = false,
+  ): Promise<VisualMatch | undefined> {
+    // A companion may coalesce the label read with the post-action still.
+    const current = this.#frameRing.latestComplete();
+    if (
+      previous &&
+      current &&
+      current.seq > previous.frameSeq &&
+      current.meta.visual_labels?.length &&
+      this.#hasCurrentScan()
+    ) {
+      const next = findVisualMatch(surface, current.meta, previous);
+      if (next && (recheck || next.name !== previous.name)) return next;
+    }
+    if (!this.#sink.sendInspectRequest) return;
+    for (let attempt = 0; attempt < 3 && !signal.aborted; attempt++) {
+      const id = "labels-" + ++this.#inspectCounter;
+      if (
+        this.#sink.sendInspectRequest({
+          request_id: id,
+          tier: "standard",
+          rect: surface.area,
+          read_labels: true,
+        }) === false
+      )
+        return;
+      const frame = await this.#frameRing.waitForFrame(
+        (f) => f.meta.request_id === id,
+        550,
+        signal,
+      );
+      if (!frame) continue;
+      if (!frame.meta.visual_labels) return;
+      const ax = await this.#frameRing.waitForAx(
+        (a) => a.frame_seq === frame.seq,
+        95,
+        signal,
+      );
+      if (!ax || this.#frameRing.latestComplete()?.seq !== frame.seq) continue;
+      const current = drawingSurface(ax, frame.meta);
+      if (current?.owner !== surface.owner) return;
+      const found = findVisualMatch(surface, frame.meta, previous);
+      if (
+        previous &&
+        attempt === 0 &&
+        (!found || (!recheck && found.name === previous.name))
+      )
+        continue;
+      return found;
+    }
+    return;
+  }
+
+  #hasCurrentScan(): boolean {
+    const latest = this.#frameRing.latestAx;
+    return (
+      !!latest && latest.frame_seq === this.#frameRing.latestComplete()?.seq
+    );
+  }
+
+  async #rescan(
+    signal: AbortSignal,
+    quick = true,
+  ): Promise<AxElementsData | undefined> {
+    const previous = this.#frameRing.latestAx;
+    const frame = quick ? this.#frameRing.latestComplete()?.seq : undefined;
+    if (
+      signal.aborted ||
+      !this.#sink.sendInspectRequest ||
+      this.#sink.sendInspectRequest({
+        request_id: "rescan-" + ++this.#inspectCounter,
+        tier: "standard",
+        ax_frame_seq: frame,
+      }) === false
+    )
+      return;
+    return this.#frameRing.waitForAx(
+      (ax) =>
+        ax.table_id !== previous?.table_id &&
+        this.#frameRing.latestComplete()?.seq === ax.frame_seq,
+      quick ? 65 : 185,
+      signal,
+    );
+  }
+
+  async #refreshUnchangedMatch(
+    binding: ElementMatch,
+    observed: AxElementsData | undefined,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const changed = (ax: AxElementsData): boolean => {
+      const frame = this.#frameRing.latestComplete();
+      return (
+        frame?.seq === ax.frame_seq &&
+        !sameFollowTarget(binding, findFollowMatch(ax, frame.meta))
+      );
+    };
+    if (observed && changed(observed)) return;
+    for (let retry = 0; retry < 3 && !signal.aborted; retry++) {
+      // Use a new pixel capture only if the browser still has not caught up.
+      const fast = retry < 2;
+      const scan = await this.#rescan(signal, fast);
+      if (scan && changed(scan)) return;
+      if (fast && (await this.#frameRing.waitForAx(changed, 38, signal)))
+        return;
+    }
+  }
+
+  #bindingIsCurrent(binding: FollowMatch): boolean {
+    const ax = this.#frameRing.latestAx;
+    const frame = this.#frameRing.latestComplete();
+    // A new table may have different numbers. The observed button, cue,
+    // and a complete frame must agree at dispatch, even for a pinned ID.
+    return (
+      !!ax &&
+      !!frame &&
+      frame.seq === ax.frame_seq &&
+      (binding.kind === "visual"
+        ? frame.seq === binding.frameSeq &&
+          drawingSurface(ax, frame.meta)?.owner === binding.owner
+        : sameFollowTarget(binding, findFollowMatch(ax, frame.meta)))
+    );
+  }
+
   #buildCommandItem(
     { composition, ax }: StepObservation,
     command: ParsedCommand,
@@ -1931,12 +2339,14 @@ export class PlannerLoop {
     inputCaptureMonotonicMs?: number,
     inputCaptureNtpMs?: number,
     useElapsedCreditForWait = true,
+    cueIndex?: number,
   ): ComputerCommandItem {
     const element =
       command.elementIndex !== undefined && ax
         ? {
             table_id: ax.table_id,
             index: command.elementIndex,
+            ...(cueIndex === undefined ? {} : { cue_index: cueIndex }),
           }
         : undefined;
 

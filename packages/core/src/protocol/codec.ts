@@ -365,6 +365,18 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           isFiniteNumber(d.width) &&
           isFiniteNumber(d.height) &&
           isFiniteNumber(d.scale) &&
+          (d.can_read_labels === undefined ||
+            typeof d.can_read_labels === "boolean") &&
+          (d.visual_labels === undefined ||
+            (Array.isArray(d.visual_labels) &&
+              d.visual_labels.length <= 80 &&
+              d.visual_labels.every(
+                (item) =>
+                  isRecord(item) &&
+                  isNonEmptyString(item.text) &&
+                  item.text.length <= 160 &&
+                  isTuple4Numbers(item.bounds),
+              ))) &&
           isTuple4Numbers(d.active_display_rect) &&
           Array.isArray(d.displays) &&
           isRecord(d.cursor) &&
@@ -541,10 +553,20 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "computer.inspect.request":
       assertFields(
         isNonEmptyString(d.request_id) &&
-          d.tier === "inspect" &&
+          (d.tier === "inspect" || d.tier === "standard") &&
+          (d.ax_frame_seq === undefined ||
+            (d.tier === "standard" &&
+              !d.read_labels &&
+              isFiniteNumber(d.ax_frame_seq) &&
+              Number.isInteger(d.ax_frame_seq) &&
+              d.ax_frame_seq > 0 &&
+              d.ax_frame_seq <= 0xffffffff)) &&
+          (d.read_labels === undefined ||
+            d.read_labels === false ||
+            (d.read_labels === true && isTuple4Numbers(d.rect))) &&
           (d.rect === undefined || isTuple4Numbers(d.rect)),
         env.type,
-        "requires request_id, tier=inspect, and optional rect[4]",
+        "requires request_id, a capture tier, and optional rect[4]",
       );
       return env as unknown as HostToCompanionMessage;
 

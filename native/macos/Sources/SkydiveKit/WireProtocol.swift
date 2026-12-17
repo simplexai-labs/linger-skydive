@@ -374,10 +374,18 @@ public struct SkydiveAnchor: Codable, Equatable, Sendable {
 public struct ElementRef: Codable, Equatable, Sendable {
     public let tableId: String
     public let index: Int
+    public let cueIndex: Int?
+
+    public init(tableId: String, index: Int, cueIndex: Int? = nil) {
+        self.tableId = tableId
+        self.index = index
+        self.cueIndex = cueIndex
+    }
 
     enum CodingKeys: String, CodingKey {
         case tableId = "table_id"
         case index
+        case cueIndex = "cue_index"
     }
 }
 
@@ -396,6 +404,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
     public let target: CommandTargetPoint?
     public let endTarget: CommandTargetPoint?
     public let clickCount: Int?
+    public let readLabelsAfter: Bool?
 
     enum CodingKeys: String, CodingKey {
         case line
@@ -405,6 +414,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         case target
         case endTarget = "end_target"
         case clickCount = "click_count"
+        case readLabelsAfter = "read_labels_after"
     }
 
     public init(
@@ -414,7 +424,8 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         element: ElementRef? = nil,
         target: CommandTargetPoint? = nil,
         endTarget: CommandTargetPoint? = nil,
-        clickCount: Int? = nil
+        clickCount: Int? = nil,
+        readLabelsAfter: Bool? = nil
     ) {
         self.line = line
         self.verb = verb
@@ -423,6 +434,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         self.target = target
         self.endTarget = endTarget
         self.clickCount = clickCount
+        self.readLabelsAfter = readLabelsAfter
     }
 }
 
@@ -553,12 +565,16 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
 public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
     public let requestId: String
     public let tier: TileBudgetTier
+    public let readLabels: Bool?
+    public let axFrameSeq: UInt64?
     public let rect: [Double]?
     public let captureMonotonicMs: Double?
 
     enum CodingKeys: String, CodingKey {
         case requestId = "request_id"
         case tier
+        case readLabels = "read_labels"
+        case axFrameSeq = "ax_frame_seq"
         case rect
         case captureMonotonicMs = "capture_monotonic_ms"
     }
@@ -567,11 +583,15 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         requestId: String,
         tier: TileBudgetTier = .inspect,
         rect: [Double]? = nil,
+        readLabels: Bool? = nil,
+        axFrameSeq: UInt64? = nil,
         captureMonotonicMs: Double? = nil
     ) {
         self.requestId = requestId
         self.tier = tier
         self.rect = rect
+        self.readLabels = readLabels
+        self.axFrameSeq = axFrameSeq
         self.captureMonotonicMs = captureMonotonicMs
     }
 }

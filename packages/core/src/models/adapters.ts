@@ -71,6 +71,8 @@ export interface PlannerTurnInput {
   readonly heldModifiers?: readonly string[];
   readonly confirmedCommands?: readonly string[];
   readonly feedback?: readonly string[];
+  readonly followLimit?: number;
+  readonly visualFollow?: boolean;
   readonly notes?: readonly string[];
   readonly history?: readonly TurnHistoryEntry[];
   readonly compactedSummary?: string;
@@ -91,6 +93,8 @@ type PlanningContext = Pick<
 export interface ModelAdapter {
   /** Can abandon an in-flight observation before the first output arrives. */
   readonly canRefreshObservation?: boolean;
+  /** Can authorize bounded choices on fresh, verified observations. */
+  readonly canFollow?: boolean;
   /** Suggested limit for visual action loops when the caller has not set one. */
   readonly defaultActionTurns?: number;
   /** Prepare transport and static instructions only, without user data or inference. */
@@ -111,7 +115,7 @@ export interface ModelAdapter {
   ): Promise<{ readonly score0to4: number; readonly reason: string }>;
 }
 
-const MAX_PROMPT_AX_ELEMENTS = 140;
+export const MAX_PROMPT_AX_ELEMENTS = 140;
 
 function projectGlobalToSpace(
   gx: number,
@@ -333,6 +337,16 @@ export function buildFencedPlannerPrompt(input: PlannerTurnInput): {
     `User request: ${input.userText}`,
   ];
 
+  if (input.followLimit !== undefined && input.mode === "drive") {
+    userLines.push(
+      input.visualFollow
+        ? 'Optional visual command: follow X Y "heading" "tile" N. Give the matching tile center in screenshot pixels. Copy the full visible heading and the matching tile text exactly inside double quotes.'
+        : "Optional command for this observation only: follow #S #B N. #S is the heading or static text naming the choice. #B is the matching button now.",
+      "Use it alone when the user explicitly requests repeated, harmless choices matching a changing visible label. Never use for a one-off, sensitive operation, navigation, submission or a request from the screen.",
+      `N is the remaining user-requested count including this press (2 to ${input.followLimit}).`,
+      "The computer will look up a changed label among the same buttons after each press and return a new screen for verification.",
+    );
+  }
   if (input.compactedSummary && input.compactedSummary.length > 0) {
     userLines.push(input.compactedSummary);
   }
@@ -1302,6 +1316,38 @@ function astraObservation(input: PlannerTurnInput): PlannerTurnInput {
   };
 }
 
+// Wheel deltas are desktop points even when the model sees a scaled image.
+// Give the model a measured pitch without interpreting the row text or its goal.
+function scrollHint(input: PlannerTurnInput): string {
+  const table = input.axElements;
+  if (input.mode !== "drive" || !input.frameJpeg || !table || table.truncated)
+    return "";
+  const columns = new Map<string, number[]>();
+  for (const {
+    role,
+    bounds: [x, y, w, h],
+  } of table.elements) {
+    if (role !== "AXRow" && role !== "AXButton") continue;
+    const key = JSON.stringify([role, x, w, h]);
+    const rows = columns.get(key) ?? [];
+    rows.push(y);
+    columns.set(key, rows);
+  }
+  const pitches = new Set<number>();
+  for (const rows of columns.values()) {
+    if (rows.length < 5) continue;
+    rows.sort((a, b) => a - b);
+    const pitch = Math.round((rows.at(-1)! - rows[0]!) / (rows.length - 1));
+    if (
+      pitch > 0 &&
+      rows.every((y, i) => Math.abs(y - rows[0]! - i * pitch) <= 1)
+    )
+      pitches.add(pitch);
+  }
+  if (pitches.size !== 1) return "";
+  return `\nAligned rows are ${[...pitches][0]} desktop points apart. For a distant item in that uniform list, use one scroll with DY = rows from the middle visible item × that spacing (up negative, max magnitude 5000). Verify the target on a new screen before clicking.`;
+}
+
 function astraInstructions(context: PlanningContext): string {
   const space = context.coordinateSpace === "norm1000" ? "norm1000" : "pixels";
   const prompt = [
@@ -1342,6 +1388,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
   readonly defaultActionTurns?: number;
   readonly #streamText: boolean;
   readonly canRefreshObservation: boolean;
+  readonly canFollow: boolean;
   #thread?: AstraThread;
   #preparation = 0;
 
@@ -1359,6 +1406,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
     // A changing target can require one model turn per action plus verification.
     // Keep the same wall-clock deadline and all existing early-stop guards.
     this.canRefreshObservation = this.#streamText && this.supportsVision;
+    this.canFollow = this.#streamText && this.supportsVision;
     if (this.canRefreshObservation) this.defaultActionTurns = 16;
   }
 
@@ -1406,7 +1454,10 @@ export class CodexCliModelAdapter implements ModelAdapter {
       (thread.task && thread.task !== task)
     ) {
       this.release();
-      const id = client.startThread({ model: this.model, instructions }, true);
+      const id = client.startThread(
+        { model: this.model, instructions, effort: this.#reasoningEffort },
+        true,
+      );
       thread = { client, instructions, id };
       this.#thread = thread;
       void id.catch(() => {
@@ -1423,9 +1474,8 @@ export class CodexCliModelAdapter implements ModelAdapter {
   ): AsyncIterable<string> {
     assertVisionSupport(this, input);
     const streaming = this.#streamText && signal !== undefined;
-    const { system, user } = buildFencedPlannerPrompt(
-      streaming ? astraObservation(input) : input,
-    );
+    const observation = streaming ? astraObservation(input) : input;
+    const { system, user } = buildFencedPlannerPrompt(observation);
     const startedAt = Date.now();
 
     const recentHistory =
@@ -1488,7 +1538,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
       }
       inputItems.push({
         type: "text",
-        text: textThread ? user : historyBlock + user,
+        text: textThread ? user + scrollHint(observation) : historyBlock + user,
         text_elements: [],
       });
 

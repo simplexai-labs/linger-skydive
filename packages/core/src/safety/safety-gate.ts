@@ -88,7 +88,7 @@ function normalizeElementLabel(raw: string): string {
     .trim();
 }
 
-function isHighRiskActionElement(
+export function isHighRiskActionElement(
   element: AxElementEntry | undefined,
 ): string | undefined {
   if (!element) return undefined;

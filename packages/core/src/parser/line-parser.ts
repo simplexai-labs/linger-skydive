@@ -44,6 +44,10 @@ export interface ParsedCommand {
   readonly waitMs?: number;
   readonly clickCount?: number;
   readonly stepNumber?: number;
+  /** Total acknowledged presses requested, including this first press. */
+  readonly followCount?: number;
+  readonly followCue?: string;
+  readonly followLabel?: string;
 }
 
 export interface LineParseSuccess {
@@ -64,6 +68,13 @@ export interface LineParserOptions {
   readonly coordinateSpace?: SkydiveCoordinateSpace;
   readonly maxWidth?: number;
   readonly maxHeight?: number;
+  readonly follow?:
+    | {
+        readonly source: number;
+        readonly button: number;
+        readonly limit: number;
+      }
+    | { readonly visual: true; readonly limit: number };
 }
 
 interface Token {
@@ -213,7 +224,9 @@ function parseQuotedString(token: Token | undefined, label: string): string {
   return token.value;
 }
 
-function parseMouseButton(token: Token | undefined): "left" | "right" | "middle" {
+function parseMouseButton(
+  token: Token | undefined,
+): "left" | "right" | "middle" {
   if (!token || token.quoted) {
     throw new Error("Expected mouse button (left|right|middle)");
   }
@@ -281,8 +294,10 @@ export class LineParser {
   readonly #coordinateSpace: SkydiveCoordinateSpace;
   readonly #maxWidth: number;
   readonly #maxHeight: number;
+  readonly #follow: LineParserOptions["follow"];
 
   constructor(options: LineParserOptions = {}) {
+    this.#follow = options.follow;
     this.#coordinateSpace = options.coordinateSpace ?? "norm1000";
     this.#maxWidth =
       options.maxWidth ?? (this.#coordinateSpace === "norm1000" ? 1000 : 16384);
@@ -495,9 +510,7 @@ export class LineParser {
         }
 
         if (args.length < 2 || args.length > 4) {
-          throw new Error(
-            `click expects 2 to 4 arguments, got ${args.length}`,
-          );
+          throw new Error(`click expects 2 to 4 arguments, got ${args.length}`);
         }
         const x = this.#assertX(parseFiniteNumber(args[0], "x"));
         const y = this.#assertY(parseFiniteNumber(args[1], "y"));
@@ -610,6 +623,38 @@ export class LineParser {
           };
         }
         throw new Error(`type expects 1 or 2 arguments, got ${args.length}`);
+      }
+
+      case "follow": {
+        const offer = this.#follow;
+        if (!offer) throw new Error("Follow unavailable on this observation");
+        this.#assertArity(args, "visual" in offer ? 5 : 3, verb);
+        const count = parseFiniteNumber(args.at(-1), "press count");
+        if (!Number.isSafeInteger(count) || count < 2 || count > offer.limit)
+          throw new Error("Invalid follow count");
+        if ("visual" in offer) {
+          const cue = parseQuotedString(args[2], "visible heading");
+          const label = parseQuotedString(args[3], "visible choice");
+          if (!label || !cue.includes(label) || cue.length > 160)
+            throw new Error("Expected an exact label from the heading");
+          const click = this.#parseCommand(line, "click", args.slice(0, 2));
+          if (!click.targetPoint) throw new Error("Expected a visible choice");
+          return {
+            ...click,
+            line: `click ${click.targetPoint.join(" ")}`,
+            followCue: cue,
+            followLabel: label,
+            followCount: count,
+          };
+        }
+        const source = parseElementRef(args[0]);
+        const button = parseElementRef(args[1]);
+        if (source !== offer.source || button !== offer.button)
+          throw new Error("Invalid follow binding or press count");
+        return {
+          ...this.#parseCommand(`click #${button}`, "click", [args[1]!]),
+          followCount: count,
+        };
       }
 
       case "press": {
@@ -871,7 +916,9 @@ export class LineParser {
             );
           }
           const elementIndex = parseElementRef(args[0]);
-          const label = args[1] ? parseQuotedString(args[1], "label") : undefined;
+          const label = args[1]
+            ? parseQuotedString(args[1], "label")
+            : undefined;
           return {
             line,
             verb,
@@ -933,7 +980,9 @@ export class LineParser {
             );
           }
           const elementIndex = parseElementRef(args[0]);
-          const label = args[1] ? parseQuotedString(args[1], "label") : undefined;
+          const label = args[1]
+            ? parseQuotedString(args[1], "label")
+            : undefined;
           return {
             line,
             verb,

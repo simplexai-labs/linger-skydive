@@ -223,7 +223,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             )
             if let target = self.captureManager.observationTarget(for: seq),
                let captureMs = meta["capture_monotonic_ms"]?.doubleValue {
-                self.scheduleAX(frameSeq: UInt64(seq), captureMs: captureMs, target: target)
+                let rescan = meta["visual_labels"] != nil ||
+                    (meta["request_id"] != nil && meta["tile_budget_tier"]?.stringValue == "standard")
+                self.scheduleAX(frameSeq: UInt64(seq), captureMs: captureMs, target: target, force: rescan)
             } else {
                 self.stateLock.withLock { self.axObservations.reset() }
             }
@@ -332,6 +334,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.stateLock.withLock { self.axObservations.reset(after: submitted) }
                 data["target_pid"] = .int(Int64(front.processIdentifier))
                 data["submitted_monotonic_ms"] = .double(submitted)
+                self.captureManager.setReadingLabels(false)
                 self.captureManager.requestPostActionFrame(after: submitted)
             }
             self.socketClient.sendText(type: "input.text", data: data)
@@ -394,10 +397,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             queue: .main
         ) { [weak self] notification in
             guard let self else { return }
+            let activatedAt = SkydiveProtocolConstants.monotonicNowMs()
+            self.captureManager.foregroundChanged(at: activatedAt)
             let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             let bundleID = app?.bundleIdentifier
 
             let shouldCancelConfirm = self.stateLock.withLock { () -> Bool in
+                if self.currentMode != .background { self.axObservations.reset(after: activatedAt) }
                 guard self.pendingConfirmId != nil else { return false }
                 return self.pendingConfirmFrontmost != bundleID
             }
@@ -405,7 +411,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.cancelPendingConfirmIfAny()
             }
             self.pushPermissionsIfChanged()
-            self.captureManager.forceNextKeyframe()
         }
     }
 
@@ -448,6 +453,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 } else if Self.isTerminalTurnState(state) || state == .paused {
                     axBuilder.retainPlanningTable(nil)
                     captureManager.retainPlanningFrame(nil)
+                    captureManager.setReadingLabels(false)
                 }
                 let modeNow = stateLock.withLock { currentMode }
                 inputTap.setDrivingTurn(modeNow == .drive && (state == .thinking || state == .working))
@@ -610,6 +616,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         axBuilder.clearTables()
         captureManager.retainPlanningFrame(nil)
+        captureManager.setReadingLabels(false)
         privacyPolicy.updateProtectedBundleIDs(protectedIDs)
         let launcher = data["launcher_shortcut"]?.stringValue.flatMap(HotKeySpec.parse)
         _ = hotKeyManager.register(spec: launcher ?? .defaultLauncher)
@@ -727,7 +734,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     )
                 }
                 self.stateLock.withLock { self.axObservations.didAct(at: outcome.completedMonotonicMs) }
-                self.captureManager.requestPostActionFrame(after: outcome.completedMonotonicMs)
+                let readNext = outcome.ok && payload.mode == .drive && payload.cmds.count == 1 &&
+                    payload.cmds.first?.verb == "click" && payload.cmds.first?.readLabelsAfter == true
+                if !readNext { self.captureManager.setReadingLabels(false) }
+                self.captureManager.requestPostActionFrame(
+                    after: outcome.completedMonotonicMs,
+                    readingFrom: readNext ? payload.frameSeq : nil, owner: payload.inputCapturePID
+                )
             }
         }
     }
@@ -758,11 +771,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         cancelPendingConfirmIfAny()
     }
 
-    private func scheduleAX(frameSeq: UInt64, captureMs: Double, target: AXObservationQueue.Target) {
+    private func scheduleAX(frameSeq: UInt64, captureMs: Double, target: AXObservationQueue.Target, force: Bool) {
         let request = stateLock.withLock {
             axObservations.enqueue(frameSeq: frameSeq, captureMs: captureMs, target: target)
         }
         guard let request else { return }
+        scanAX(request, force: force)
+    }
+
+    private func scanAX(_ request: AXObservationQueue.Request, force: Bool) {
+        let target = request.target
         axQueue.async { [weak self] in
             guard let self, self.stateLock.withLock({ self.axObservations.shouldScan(request) }) else { return }
             // Foreground scans follow the actual active process, never an app
@@ -771,7 +789,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 frameSeq: request.frameSeq,
                 preferredPID: target.background ? target.pid : nil,
                 shouldPublish: { observation in
-                    self.stateLock.withLock { self.axObservations.accept(observation, for: request) }
+                    self.stateLock.withLock { self.axObservations.accept(observation, for: request, force: force) }
                 }
             )
             if let snapshot {
@@ -805,13 +823,21 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         guard let payload = decodeDictionary(data, as: ComputerInspectRequestPayload.self) else {
             return
         }
+        if let seq = payload.axFrameSeq, payload.tier == .standard, payload.readLabels != true,
+           let request = stateLock.withLock({ currentMode == .drive ? axObservations.rescan(frameSeq: seq) : nil }),
+           let id = UInt32(exactly: seq), captureManager.observationTarget(for: id) == request.target {
+            scanAX(request, force: true)
+            return
+        }
         let rect: CGRect?
         if let arr = payload.rect, arr.count >= 4 {
             rect = CGRect(x: arr[0], y: arr[1], width: arr[2], height: arr[3])
         } else {
             rect = nil
         }
-        captureManager.requestInspectFrame(requestId: payload.requestId, rect: rect)
+        captureManager.requestInspectFrame(
+            requestId: payload.requestId, rect: rect, tier: payload.tier, readLabels: payload.readLabels == true
+        )
     }
 
     private func applyLiveMode(_ mode: SkydiveMode) {

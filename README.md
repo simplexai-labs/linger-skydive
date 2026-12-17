@@ -57,8 +57,12 @@ pnpm open-skydive serve \
 With a signed-in Codex CLI that lists the model, start the server with
 `pnpm open-skydive serve --provider codex-cli --model gpt-6.3-astra --mode drive`.
 Connect the macOS companion as in the embedding example. Authentication or
-opening the launcher prepares an empty, ephemeral thread. A task sends its
-observations only after submission. The adapter uses low effort by default.
+opening the launcher prepares an empty, ephemeral thread. If the engine
+starts with Astra explicitly enabled and no custom instructions, it can
+begin this handshake at server startup. The command-only thread skips skill
+instructions and uses the selected reasoning effort during preparation.
+A task sends its observations only after submission. The adapter uses low
+effort by default.
 It forwards final-answer text deltas to the line parser, skips commentary,
 and retains context between observations within that task. Cancelling,
 changing the adapter or finishing discards that thread. Direct callers of
@@ -71,7 +75,27 @@ drive or background task, including final verification. An explicit
 `maxTurns` wins. The default 60-second deadline and interruption,
 repetition and safety checks still apply.
 
-Each action uses the image geometry and accessibility table the model saw.
+Astra receives a measured scroll distance per row for uniform columns in
+drive mode. It selects the distance and checks the new screen before acting.
+For an explicit, bounded request to match successive choices to a changing
+heading, Astra may delegate one sequence in drive mode with receipts.
+This lets the Mac re-read the screen between actions without another model
+request for each choice. The sequence counts toward the observation limit
+and reserves a final model check. At most 12 presses can be requested.
+
+- `follow #S #B N` binds a visible heading or static label `#S` to the
+  button `#B` it names. The companion checks the live label, button and
+  hit target again after moving the pointer.
+- `follow X Y "heading" "tile" N` binds the exact text and screenshot
+  position on a web drawing surface with no exposed controls. The companion
+  uses Apple Vision to read that area locally without cursor pixels.
+  Recognized text stays out of the model prompt and telemetry.
+- Each press requires new evidence from the same window and group, with a
+  different, unambiguous match. An unexpected change returns control to
+  the model. Only an explicit rejection of superseded pixels before mouse-down
+  allows one fresh check of the same choice. An uncertain receipt stops execution.
+
+Ordinary actions use the image geometry and accessibility table the model saw.
 The optional `ax_table_id` on a thinking label keeps that table in the
 bounded native cache. The optional `frame_seq` on the same label pins
 a low-resolution brightness grid in memory. Before a coordinate click,
@@ -107,7 +131,10 @@ companion reads back the field before advancing. An unconfirmed write
 stops the task without replay. Check the field before submitting again.
 Optional `skydive.turn_finished`
 diagnostics include input preparation, output gaps, replaced frames,
-native queue and execution times, and post-action capture latency.
+native queue and execution times, and post-action capture latency. Each
+step identifies its `source` as `model`, `instant` or `follow`. Count
+the latter as local decisions. A label read included in a post-action frame
+contributes to the previous step's `settle_ms`.
 
 ## Embed in Your App
 

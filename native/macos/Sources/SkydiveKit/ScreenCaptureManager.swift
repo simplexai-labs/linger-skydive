@@ -327,6 +327,7 @@ struct ClickObservation {
         let seq: UInt64
         let rect: CGRect
         let grid: [UInt8]
+        let labelArea: CGRect?
     }
     private var recent: [Sample] = []
     private var planned: Sample?
@@ -339,10 +340,10 @@ struct ClickObservation {
         self.rows = rows
     }
 
-    mutating func publish(seq: UInt64, rect: CGRect, grid: [UInt8]) {
+    mutating func publish(seq: UInt64, rect: CGRect, grid: [UInt8], labelArea: CGRect? = nil) {
         // Allow a few frames for the round trip through the control socket.
         if recent.count == 4 { recent.removeFirst() }
-        recent.append(Sample(seq: seq, rect: rect, grid: grid))
+        recent.append(Sample(seq: seq, rect: rect, grid: grid, labelArea: labelArea))
     }
 
     mutating func retain(_ seq: UInt64?) {
@@ -355,12 +356,22 @@ struct ClickObservation {
         planned = nil
     }
 
+    func labelArea(for seq: UInt64) -> CGRect? {
+        guard requested == seq, planned?.seq == seq else { return nil }
+        return planned?.labelArea
+    }
+
     func matches(_ point: CGPoint, seq: UInt64) -> Bool {
         // Older hosts do not reserve a visual observation.
         guard let requested else { return true }
         guard requested == seq, let planned, let live = recent.last,
               live.rect == planned.rect, live.rect.contains(point),
               live.grid.count == columns * rows, planned.grid.count == live.grid.count else { return false }
+        if let area = planned.labelArea {
+            // A visual choice depends on the cue as well as the click point.
+            // Never act on a superseded text read, even if the tile is unchanged.
+            return live.seq == seq && area.contains(point)
+        }
         if live.seq == seq { return true }
         let cx = Int((point.x - live.rect.minX) * CGFloat(columns) / live.rect.width)
         let cy = Int((point.y - live.rect.minY) * CGFloat(rows) / live.rect.height)
@@ -413,11 +424,17 @@ public enum SelfExclusionHelper {
 }
 
 enum StillFrameRequest: Equatable, Sendable {
-    case postAction(afterMs: Double)
-    case inspect(id: String)
+    case postAction(afterMs: Double, labelsIn: CGRect? = nil, owner: pid_t? = nil)
+    case inspect(id: String, tier: TileBudgetTier = .inspect, labelsIn: CGRect? = nil)
+
+    var labelArea: CGRect? {
+        switch self {
+        case .inspect(_, _, let area), .postAction(_, let area, _): return area
+        }
+    }
 
     var tier: TileBudgetTier {
-        if case .inspect = self { return .inspect }
+        if case .inspect(_, let tier, _) = self { return tier }
         return .standard
     }
 }
@@ -429,21 +446,32 @@ struct PostActionFrames {
 
     private var lastStandardMs: Double = -.infinity
     private var lastActionMs: Double = -.infinity
-    private(set) var pendingAfterMs: Double?
+    private(set) var pending: StillFrameRequest?
+    var pendingAfterMs: Double? {
+        if case .postAction(let ms, _, _) = pending { return ms }
+        return nil
+    }
 
-    mutating func request(after timeMs: Double) -> Bool {
+    func liveLabelArea(at captureMs: Double, pid: pid_t?) -> CGRect? {
+        guard case .postAction(let time, let area?, let owner?) = pending,
+              owner == pid, captureMs >= time + 20 else { return nil }
+        return area
+    }
+
+    mutating func request(after timeMs: Double, labelsIn area: CGRect? = nil, owner: pid_t? = nil) -> Bool {
         guard timeMs > lastActionMs else { return false }
         lastActionMs = timeMs
         guard timeMs > lastStandardMs else { return false }
-        pendingAfterMs = timeMs
+        pending = .postAction(afterMs: timeMs, labelsIn: area, owner: owner)
         return true
     }
 
     func decision(at captureMs: Double, request: StillFrameRequest?) -> Decision {
         guard captureMs >= lastActionMs else { return .discard }
-        if case .inspect = request { return .send }
-        if case .postAction(let timeMs) = request, pendingAfterMs != timeMs { return .discard }
+        if request?.tier == .inspect { return .send }
+        if case .postAction(let timeMs, _, _) = request, pendingAfterMs != timeMs { return .discard }
         guard captureMs >= lastStandardMs else { return .discard }
+        if case .inspect = request { return .send }
         return pendingAfterMs == nil ? .changedOnly : .send
     }
 
@@ -451,7 +479,7 @@ struct PostActionFrames {
         guard decision(at: captureMs, request: request) != .discard else { return false }
         if request?.tier != .inspect {
             lastStandardMs = captureMs
-            pendingAfterMs = nil
+            pending = nil
         }
         return true
     }
@@ -513,7 +541,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var postActionFrames = PostActionFrames()
     private var activeDisplayID: CGDirectDisplayID = 0
     private var targetFPS: Int32 = 4
-    private var showsCursor: Bool = true
+    private var cursorPreference = true
+    private var readingLabels = false
+    private var showsCursor: Bool { cursorPreference && !readingLabels }
     private var jpegQuality: Double = 0.72
     private var isRunning = false
     private var frameSeq: UInt32 = 0
@@ -522,6 +552,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var cachedDisplays: [DisplayDescriptor] = []
     private var displayCheckCounter: Int = 0
     private var latestCGImage: CGImage?
+    private var labelAnchor: LabelAnchor?
     private var latestSnapshot: DisplayFrameSnapshot?
     private var latestTarget: AXObservationQueue.Target?
     private var captureMode: SkydiveMode = .dryRun
@@ -561,6 +592,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let target = BackgroundCaptureTarget.updating(backgroundTarget, mode: mode, bundleID: bundleID, pid: pid)
             guard captureMode != mode || backgroundTarget != target else { return false }
             captureMode = mode
+            readingLabels = false
             backgroundTarget = target
             targetUnavailable = false
             if isRunning {
@@ -593,6 +625,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private func clearFrameLocked() {
         clicks.clear()
         latestCGImage = nil
+        labelAnchor = nil
         latestSnapshot = nil
         latestTarget = nil
     }
@@ -626,9 +659,20 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public func setShowsCursor(_ show: Bool) {
+        updateCursor(preference: show)
+    }
+
+    /// Cursor pixels can cover text. Only suppress them in capture, never on the desktop.
+    func setReadingLabels(_ reading: Bool) {
+        updateCursor(reading: reading)
+    }
+
+    private func updateCursor(preference: Bool? = nil, reading: Bool? = nil) {
         stateLock.lock()
-        let changed = showsCursor != show
-        showsCursor = show
+        let before = showsCursor
+        if let preference { cursorPreference = preference }
+        if let reading { readingLabels = reading && captureMode == .drive }
+        let changed = before != showsCursor
         let currentStream = stream
         let currentDisplay = activeDisplayID
         let fps = targetFPS
@@ -697,6 +741,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     public func stop() {
         stateLock.lock()
         isRunning = false
+        readingLabels = false
         updateTargetMonitorLocked()
         targetUnavailable = false
         backgroundTarget = nil
@@ -722,6 +767,17 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
+    // Vision can still be reading a frame when the frontmost app changes.
+    // Use the same time fence at receipt and publication, including A → B → A.
+    func foregroundChanged(at timeMs: Double) {
+        stateLock.withLock {
+            guard isRunning, backgroundTarget == nil else { return }
+            clearFrameLocked()
+            _ = postActionFrames.request(after: timeMs)
+        }
+        forceNextKeyframe()
+    }
+
     public func forceNextKeyframe() {
         diffDetector.reset()
     }
@@ -737,12 +793,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         stateLock.withLock { (Int(targetFPS), showsCursor, backgroundTarget?.bundleID) }
     }
 
-    func requestPostActionFrame(after timeMs: Double) {
-        guard stateLock.withLock({ isRunning && postActionFrames.request(after: timeMs) }) else { return }
+    func requestPostActionFrame(after timeMs: Double, readingFrom frame: UInt64? = nil, owner: pid_t? = nil) {
+        let request = stateLock.withLock { () -> StillFrameRequest? in
+            guard isRunning else { return nil }
+            let area = frame.flatMap { clicks.labelArea(for: $0) }
+            let read = captureMode == .drive && owner != nil && latestTarget?.pid == owner
+            guard postActionFrames.request(after: timeMs, labelsIn: read ? area : nil, owner: owner) else { return nil }
+            return postActionFrames.pending
+        }
+        guard let request else { return }
         // Allow a display refresh and coalesce adjacent commands. An idle
         // SCStream emits no pixels, so resetting the diff alone is insufficient.
         captureQueue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
-            self?.captureStill(.postAction(afterMs: timeMs))
+            self?.captureStill(request)
         }
     }
 
@@ -848,7 +911,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 matchedPID = app.processID
                 matchedBundle = app.bundleIdentifier
             } else {
-                let excludedApps = SelfExclusionHelper.matchingSelfApplications(in: content.applications)
+                let own = SelfExclusionHelper.matchingSelfApplications(in: content.applications)
+                let excludedApps = content.applications.filter { app in
+                    privacyPolicy.isProtectedBundleID(app.bundleIdentifier) ||
+                        own.contains { $0.processID == app.processID }
+                }
                 filter = SCContentFilter(
                     display: targetDisplay,
                     excludingApplications: excludedApps,
@@ -1051,16 +1118,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     /// Inspect preserves the active capture rectangle so all coordinates remain
     /// relative to the same display. The command receipt carries the local crop.
-    public func requestInspectFrame(requestId: String, rect _: CGRect? = nil) {
+    public func requestInspectFrame(
+        requestId: String, rect: CGRect? = nil, tier: TileBudgetTier = .inspect, readLabels: Bool = false
+    ) {
+        if readLabels && rect != nil { setReadingLabels(true) }
         captureQueue.async { [weak self] in
-            self?.captureStill(.inspect(id: requestId))
+            self?.captureStill(.inspect(id: requestId, tier: tier, labelsIn: readLabels ? rect : nil))
         }
     }
 
     private func captureStill(_ request: StillFrameRequest) {
         let context = stateLock.withLock { () -> (SCStream, SCContentFilter, SCDisplay, CGRect?, Int32, Bool)? in
             guard isRunning, let stream, let source = snapshotSource else { return nil }
-            if case .postAction(let timeMs) = request, postActionFrames.pendingAfterMs != timeMs { return nil }
+            if case .postAction(let timeMs, _, _) = request, postActionFrames.pendingAfterMs != timeMs { return nil }
             return (stream, source.filter, source.display, activeCaptureRect, targetFPS, captureMode != .background && showsCursor)
         }
         guard let (stream, filter, display, crop, fps, cursor) = context else { return }
@@ -1070,9 +1140,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
         let front = readFrontmostAndCursor()
         guard captureAllowed(frontBundle: front.bundleID) else { return }
+        if case .postAction(_, _, let owner?) = request, front.pid != owner { return }
         let config = makeConfiguration(
             for: display, cropRect: crop, fps: fps, tier: request.tier, showsCursorOverride: cursor
         )
+        if request.labelArea != nil { config.showsCursor = false }
         let requestedAt = SkydiveProtocolConstants.monotonicNowMs()
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak self, weak stream] buffer, error in
             guard let buffer else {
@@ -1232,9 +1304,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             gridWidth: diffDetector.gridWidth,
             gridHeight: diffDetector.gridHeight
         ) else { return }
+        // A changed digit can fit between luma samples. While a label click
+        // is pending only an exact comparison can suppress a live frame.
+        let compareLabels = stateLock.withLock { () -> (LabelAnchor, CGImage)? in
+            guard request == nil, decision == .changedOnly, readingLabels,
+                  let anchor = labelAnchor, let original = latestCGImage else { return nil }
+            return (anchor, original)
+        }
         if tier == .standard {
             let diff = diffDetector.evaluate(lumaGrid: lumaGrid)
-            guard diff.changed || decision == .send else { return }
+            guard diff.changed || decision == .send || compareLabels != nil else { return }
             diffBox = diff.diffBox
         }
 
@@ -1260,6 +1339,25 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let displayRect = cropRect ?? fullDisplayRect
         let scale = activeDesc?.scale ?? displayBackingScale(displayID: currentDisplayID)
 
+        // The first live image can win the race against the fallback still.
+        // Read it in place rather than capturing the same screen twice.
+        let area = request == nil ? stateLock.withLock {
+            postActionFrames.liveLabelArea(at: captureMonoMs, pid: frontInfo.pid)
+        } : request?.labelArea
+        if let (anchor, original) = compareLabels,
+           anchor.unchanged(from: original, to: encoded.image, at: captureMonoMs,
+                            display: displayRect, displayID: currentDisplayID, pid: frontInfo.pid) {
+            return
+        }
+        var labels: VisualLabels?
+        if let area {
+            guard stateLock.withLock({ captureMode == .drive }) else { return }
+            labels = VisualLabels.read(encoded.image, display: displayRect, area: area)
+            // A text pass can outlast a focus or permission change.
+            let front = readFrontmostAndCursor()
+            guard front.pid == frontInfo.pid, captureAllowed(frontBundle: front.bundleID),
+                  CGPreflightScreenCaptureAccess() else { return }
+        }
         let publication = stateLock.withLock { () -> (DisplayFrameSnapshot, UInt32)? in
             guard isRunning, self.stream === stream, snapshotSource != nil, lastSuppressedReason == nil,
                   postActionFrames.publish(at: captureMonoMs, request: request) else { return nil }
@@ -1271,6 +1369,12 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 scale: scale
             )
             latestCGImage = encoded.image
+            if let labels, !labels.entries.isEmpty, let pid = frontInfo.pid {
+                labelAnchor = LabelAnchor(atMs: captureMonoMs, pixels: labels.pixels, display: displayRect,
+                                          displayID: currentDisplayID, pid: pid)
+            } else {
+                labelAnchor = nil
+            }
             latestSnapshot = fenceSnap
             targetUnavailable = false
             if let pid = activeTargetAppPID ?? frontInfo.pid,
@@ -1281,7 +1385,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
             frameSeq &+= 1
             if frameSeq == 0 { frameSeq = 1 }
-            clicks.publish(seq: UInt64(frameSeq), rect: displayRect, grid: lumaGrid)
+            clicks.publish(seq: UInt64(frameSeq), rect: displayRect, grid: lumaGrid, labelArea: area)
             return (fenceSnap, frameSeq)
         }
         guard let (fenceSnap, seq) = publication else { return }
@@ -1320,7 +1424,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             "tile_budget_tier": .string(tier.rawValue),
             "tile_count": .int(Int64(tiles)),
         ]
-        if case .inspect(let id) = request {
+        meta["can_read_labels"] = .bool(true)
+        if let labels { meta["visual_labels"] = .array(labels.entries) }
+        if case .inspect(let id, _, _) = request {
             meta["request_id"] = .string(id)
         }
         if let target = observationTarget(for: seq) {
@@ -1337,7 +1443,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             meta["diff_box"] = .array(diffBox.map { .double($0) })
         }
 
-        guard stateLock.withLock({ self.stream === stream && snapshotSource != nil && latestSnapshot != nil }) else { return }
+        guard stateLock.withLock({
+            self.stream === stream && snapshotSource != nil && latestSnapshot != nil && frameSeq == seq
+        }) else { return }
         onFrameReady?(jpegData, meta, seq)
     }
 

@@ -774,7 +774,7 @@ export class CodexAppServerClient {
   }
 
   async startThread(
-    params: Pick<CodexAppServerTurnParams, "model" | "instructions">,
+    params: Pick<CodexAppServerTurnParams, "model" | "instructions" | "effort">,
     textOnly: boolean,
   ): Promise<string> {
     const threadParams: Record<string, unknown> = {
@@ -786,7 +786,19 @@ export class CodexAppServerClient {
       ...(textOnly
         ? { environments: [], allowProviderModelFallback: false }
         : {}),
-      config: { web_search: "disabled" },
+      // Match the first real turn during prewarm. The command-only session
+      // has no tools that could use a local skills catalog.
+      config: {
+        web_search: "disabled",
+        ...(textOnly
+          ? {
+              skills: { include_instructions: false },
+              ...(params.effort
+                ? { model_reasoning_effort: params.effort }
+                : {}),
+            }
+          : {}),
+      },
       serviceName: "open-skydive",
     };
     if (this.#workDir) {

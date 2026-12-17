@@ -246,18 +246,27 @@ struct AXObservationQueue {
         return request
     }
 
+    func rescan(frameSeq: UInt64) -> Request? {
+        guard let latest, latest.frameSeq == frameSeq, !latest.target.background else { return nil }
+        return latest
+    }
+
     func shouldScan(_ request: Request) -> Bool {
         request == latest
     }
 
-    mutating func accept(_ snapshot: AXSnapshotResult, for request: Request) -> Bool {
+    mutating func accept(_ snapshot: AXSnapshotResult, for request: Request, force: Bool = false) -> Bool {
         guard request.generation == generation,
               request.frameSeq == snapshot.frameSeq,
               request.target.bundleID == snapshot.targetBundleID,
               request.target.pid == snapshot.targetPID else { return false }
         if let published {
-            guard snapshot.frameSeq > published.frameSeq else { return false }
-            if published.targetPID == snapshot.targetPID && published.truncated == snapshot.truncated &&
+            // The browser can update its controls after painting. A fresh scan
+            // may replace the table only on the still-current observation.
+            let refresh = force && request == latest && snapshot.tableId != published.tableId
+            guard snapshot.frameSeq > published.frameSeq ||
+                  (snapshot.frameSeq == published.frameSeq && refresh) else { return false }
+            if !force && published.targetPID == snapshot.targetPID && published.truncated == snapshot.truncated &&
                 published.elements == snapshot.elements {
                 return false
             }
@@ -650,6 +659,31 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             ? CGPoint(x: bounds[0] + bounds[2] / 2, y: bounds[1] + bounds[3] / 2)
             : nil
         return .success(ValidatedElement(pid: pid, bundleID: bundleID, stored: stored, center: center))
+    }
+
+    // Reading a button name alone cannot verify the changing cue above it.
+    // The cue and the actual control must still belong to the pinned table.
+    func validatesChoice(_ ref: ElementRef, at point: CGPoint) -> Bool {
+        guard let cueIndex = ref.cueIndex else { return true }
+        guard case .success(let cue) = validatedElement(tableId: ref.tableId, index: cueIndex),
+              cue.stored.role == "AXHeading" || cue.stored.role == "AXStaticText",
+              case .success(let button) = validatedElement(tableId: ref.tableId, index: ref.index),
+              button.pid == cue.pid, button.stored.role == "AXButton" else { return false }
+        let app = AXUIElementCreateApplication(button.pid)
+        AXUIElementSetMessagingTimeout(app, 0.12)
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success else {
+            return false
+        }
+        // A button's text can be the deepest child under the pointer.
+        for _ in 0..<5 {
+            guard let item = hit else { return false }
+            if CFEqual(item, button.stored.element) { return true }
+            guard let role = copyStringAttribute(item, kAXRoleAttribute as CFString),
+                  !Self.pressRoles.contains(role) else { return false }
+            hit = copyElementAttribute(item, kAXParentAttribute as CFString)
+        }
+        return false
     }
 
     public func validateElementTarget(
@@ -1091,7 +1125,8 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     ) -> String? {
         if enabled == false { return "element_disabled" }
         if identifier != liveIdentifier { return "identity_changed" }
-        if name != liveName && (pressRoles.contains(role) || role == "AXRow" || role == "AXCell") {
+        if name != liveName && (pressRoles.contains(role) || role == "AXRow" || role == "AXCell" ||
+                                role == "AXHeading" || role == "AXStaticText") {
             return "action_changed"
         }
         guard bounds[2] > 0 && bounds[3] > 0 else { return nil }

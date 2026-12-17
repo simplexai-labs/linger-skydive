@@ -1921,7 +1921,12 @@ public final class CommandExecutor: @unchecked Sendable {
                     switch axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index) {
                     case .success(let validated):
                         if let clickPt = validated.center ?? pt {
-                            return performCoordinateClick(at: clickPt, button: button, clickCount: clickCount, mode: mode, targetBundleId: targetBundleId, preferredPID: validated.pid, inputPID: inputPID, generation: generation)
+                            return performCoordinateClick(
+                                at: clickPt, button: button, clickCount: clickCount, mode: mode,
+                                targetBundleId: targetBundleId, preferredPID: validated.pid, inputPID: inputPID, generation: generation
+                            ) {
+                                self.axBuilder.validatesChoice(elRef, at: clickPt)
+                            }
                         }
                     case .failure(let err):
                         return mapAXError(err)
@@ -1956,7 +1961,7 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             if mode != .dryRun {
                 guard waitForChannelQuiet(.click, generation: generation) else { return cancelledInput() }
-                guard clickMatches(pt, frameSeq) else { return staleInput() }
+                guard clickMatches(pt, frameSeq) else { return supersededImage() }
             }
             let clickMoveDur = PointerKinematics.durationSeconds(
                 distancePt: PointerKinematics.distance(currentCursor, pt),
@@ -1968,7 +1973,15 @@ public final class CommandExecutor: @unchecked Sendable {
             if mode == .dryRun {
                 return CommandExecutionOutcome(ok: true, observed: ["via": "dry-run"])
             }
-            return performCoordinateClick(at: pt, button: button, clickCount: clickCount, mode: mode, targetBundleId: targetBundleId, preferredPID: nil, inputPID: inputPID, generation: generation)
+            var superseded = false
+            let outcome = performCoordinateClick(
+                at: pt, button: button, clickCount: clickCount, mode: mode,
+                targetBundleId: targetBundleId, preferredPID: nil, inputPID: inputPID, generation: generation
+            ) {
+                superseded = !self.clickMatches(pt, frameSeq)
+                return !superseded
+            }
+            return superseded && !isCancelled(generation) ? supersededImage() : outcome
 
         case "drag":
             guard let start = resolvePoint(cmd: cmd, snapshot: snapshot, argOffset: 0),
@@ -2353,7 +2366,8 @@ public final class CommandExecutor: @unchecked Sendable {
         targetBundleId: String?,
         preferredPID: pid_t?,
         inputPID: pid_t?,
-        generation: UInt64
+        generation: UInt64,
+        validate: () -> Bool = { true }
     ) -> CommandExecutionOutcome {
         guard !isCancelled(generation) else { return cancelledInput() }
         guard AXIsProcessTrusted() else {
@@ -2378,7 +2392,7 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         if let blocked = preparePointer(at: pt, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
         guard postMouseClick(at: pt, button: button, clickCount: clickCount,
-                             targetPID: targetPID, inputPID: inputPID, generation: generation) else {
+                             targetPID: targetPID, inputPID: inputPID, generation: generation, validate: validate) else {
             return isCancelled(generation) ? cancelledInput() : staleInput()
         }
         if let targetPID {
@@ -2389,6 +2403,15 @@ public final class CommandExecutor: @unchecked Sendable {
 
     private func cancelledInput() -> CommandExecutionOutcome {
         CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
+    }
+
+    // Only issue this receipt before the first mouse-down. A generic
+    // stale-context error cannot prove that a click never took effect.
+    private func supersededImage() -> CommandExecutionOutcome {
+        CommandExecutionOutcome(
+            ok: false, error: "stale_context", observed: ["skipped_before_down": "image_superseded"],
+            status: .skipped, code: .staleContext
+        )
     }
 
     private func staleInput() -> CommandExecutionOutcome {
@@ -2826,7 +2849,7 @@ public final class CommandExecutor: @unchecked Sendable {
 
     private func postMouseClick(
         at point: CGPoint, button: String, clickCount: Int, targetPID: pid_t?,
-        inputPID: pid_t?, generation: UInt64
+        inputPID: pid_t?, generation: UInt64, validate: () -> Bool
     ) -> Bool {
         guard !isCancelled(generation) else { return false }
         if targetPID == nil {
@@ -2848,6 +2871,8 @@ public final class CommandExecutor: @unchecked Sendable {
         }
 
         return sendClickSteps(count: clickCount, generation: generation) { clickIdx in
+            // Moving the pointer can reveal a different control before mouse-down.
+            guard clickIdx != 1 || validate() else { return false }
             if let targetPID {
                 guard resolveBackgroundPID(at: point, preferredBundleID: nil, capturePID: targetPID) == targetPID else { return false }
             } else if let inputPID, frontmostPIDProvider() != inputPID { return false }

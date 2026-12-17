@@ -204,6 +204,65 @@ describe("Astra command transport", () => {
     adapter.release(task.signal);
   });
 
+  it.each([
+    [0, true],
+    [6, false],
+  ] as const)(
+    "measures uniform row spacing in desktop points (shift=%i)",
+    async (shift, uniform) => {
+      const { adapter, sent, emit, item, finish } = connected();
+      const task = new AbortController();
+      const pending = adapter.planStream(
+        {
+          ...input,
+          frameMeta: {
+            seq: 1,
+            frame_gen: 1,
+            display_id: 1,
+            width: 200,
+            height: 170,
+            scale: 2,
+            active_display_rect: [0, 0, 400, 340],
+            displays: [],
+            cursor: { x: 60, y: 45 },
+          },
+          axElements: {
+            target_bundle_id: "test",
+            target_pid: 1,
+            table_id: "first",
+            frame_seq: 1,
+            truncated: false,
+            elements: Array.from({ length: 6 }, (_, i) => ({
+              n: i + 1,
+              role: "AXButton",
+              name: "Item",
+              bounds: [
+                120,
+                10 + i * 53 + (i === 2 ? shift : 0),
+                90,
+                22,
+              ] as const,
+              actions: ["AXPress"],
+            })),
+          },
+        },
+        task.signal,
+      );
+      const stream = pending[Symbol.asyncIterator]();
+      const first = stream.next();
+      await nextTick();
+      const payload = JSON.stringify(
+        sent.find((m) => m.method === "turn/start")?.params,
+      );
+      expect(payload.includes("53 desktop points apart")).toBe(uniform);
+      emit("item/started", { item });
+      finish('done "Checked"');
+      await first;
+      await stream.next();
+      adapter.release(task.signal);
+    },
+  );
+
   it("prepares no user data and delivers only identified final deltas before completion", async () => {
     const { adapter, sent, emit, item, begin, finish } = connected();
     adapter.prepare(input);
@@ -216,7 +275,11 @@ describe("Astra command transport", () => {
       allowProviderModelFallback: false,
       sandbox: "read-only",
       approvalPolicy: "never",
-      config: { web_search: "disabled" },
+      config: {
+        web_search: "disabled",
+        skills: { include_instructions: false },
+        model_reasoning_effort: "low",
+      },
     });
     expect(JSON.stringify(sent)).not.toContain(input.userText);
     const task = new AbortController();
