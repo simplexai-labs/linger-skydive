@@ -765,6 +765,7 @@ export class SkydiveEngine extends EventEmitter {
     this.#planner.getModelAdapter().release?.();
     this.#frameRing.clearSensitive();
     this.#buddyState = "idle";
+    this.#lastError = undefined;
     this.#launcherState =
       this.#companionConnected && this.#launcherState !== "closed"
         ? "visible"
