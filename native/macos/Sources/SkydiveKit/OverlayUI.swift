@@ -703,6 +703,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     private let overlayRectsLock = NSLock()
     private var cachedVisibleOverlayRects: [CGRect] = []
+    private var cachedCapsuleCGRect: CGRect?
+    private var workspaceActivateObserver: NSObjectProtocol?
 
     // Shared control status banner
     private var bannerView: NSVisualEffectView?
@@ -956,6 +958,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     deinit {
         if let g = globalMouseMonitor { NSEvent.removeMonitor(g) }
         if let l = localMouseMonitor { NSEvent.removeMonitor(l) }
+        if let w = workspaceActivateObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(w)
+        }
     }
 
     public func ensureCreated() {
@@ -1210,9 +1215,26 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         return cachedVisibleOverlayRects
     }
 
+    /// Thread-safe hit-test (Quartz top-down coordinates) used by `CGEventTap` to
+    /// immediately release virtual keyboard capture on clicks outside the capsule.
+    public func containsCapsulePoint(cgPoint: CGPoint) -> Bool {
+        overlayRectsLock.lock()
+        let rect = cachedCapsuleCGRect
+        overlayRectsLock.unlock()
+        return rect?.contains(cgPoint) ?? false
+    }
+
+    public func blurComposer() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isComposerOpen else { return }
+            self.setComposerOpen(false)
+        }
+    }
+
     @discardableResult
     private func refreshCachedOverlayRectsOnMain() -> [CGRect] {
         var rects: [CGRect] = []
+        var capsuleCG: CGRect?
         if let panel = self.panel, panel.isVisible,
            let primaryH = NSScreen.screens.first?.frame.height {
             let candidates: [NSView?] = [
@@ -1226,11 +1248,16 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                       view.frame.width > 1, view.frame.height > 1 else { continue }
                 let appRect = panel.convertToScreen(view.frame)
                 let cgY = primaryH - appRect.origin.y - appRect.height
-                rects.append(CGRect(x: appRect.origin.x, y: cgY, width: appRect.width, height: appRect.height))
+                let cgRect = CGRect(x: appRect.origin.x, y: cgY, width: appRect.width, height: appRect.height)
+                rects.append(cgRect)
+                if view === self.capsuleShadowView {
+                    capsuleCG = cgRect
+                }
             }
         }
         overlayRectsLock.lock()
         cachedVisibleOverlayRects = rects
+        cachedCapsuleCGRect = capsuleCG
         overlayRectsLock.unlock()
         return rects
     }
@@ -2129,12 +2156,34 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     }
 
     private func installMouseMonitors() {
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved]) { [weak self] _ in
-            self?.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.mouseMoved, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] event in
+            guard let self else { return }
+            let pt = NSEvent.mouseLocation
+            self.refreshMousePassthrough(screenPoint: pt)
+            if event.type != .mouseMoved && self.isComposerOpen {
+                if let panel = self.panel, let capsule = self.capsuleShadowView, !capsule.isHidden {
+                    let localPt = NSPoint(x: pt.x - panel.frame.origin.x, y: pt.y - panel.frame.origin.y)
+                    if !capsule.frame.contains(localPt) {
+                        self.setComposerOpen(false)
+                    }
+                } else {
+                    self.setComposerOpen(false)
+                }
+            }
         }
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDown]) { [weak self] event in
             self?.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
             return event
+        }
+        workspaceActivateObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isComposerOpen else { return }
+            self.setComposerOpen(false)
         }
     }
 

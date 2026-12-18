@@ -446,6 +446,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self?.handleEscapeDismiss(fromComposer: true)
         }
 
+        inputTap.isPointInsideComposer = { [weak self] cgPoint in
+            self?.overlayController.containsCapsulePoint(cgPoint: cgPoint) ?? false
+        }
+
+        inputTap.onComposerBlur = { [weak self] in
+            self?.overlayController.blurComposer()
+        }
+
         inputTap.onIdleEscape = { [weak self] in
             self?.handleEscapeDismiss(fromComposer: false)
         }

@@ -478,6 +478,8 @@ public final class UserInputTap: @unchecked Sendable {
     public var onScopedUserTakeover: (@Sendable (_ scope: InputNackScope, _ monoMs: Double, _ ntpMs: Double) -> Void)?
     public var onComposerVirtualKey: (@Sendable (_ keyCode: CGKeyCode, _ characters: String?, _ flags: CGEventFlags) -> Void)?
     public var onComposerEscape: (@Sendable () -> Void)?
+    public var onComposerBlur: (@Sendable () -> Void)?
+    public var isPointInsideComposer: (@Sendable (_ cgPoint: CGPoint) -> Bool)?
     public var onIdleEscape: (@Sendable () -> Void)?
 
     public init(
@@ -601,6 +603,29 @@ public final class UserInputTap: @unchecked Sendable {
             return type == .keyDown ? .closeComposer : .swallowOnly
         }
         return type == .keyDown ? .routeToComposer : .swallowOnly
+    }
+
+    /// Returns `true` when a human click outside the capsule or an app-switching
+    /// system shortcut should immediately release virtual composer keyboard capture
+    /// so subsequent keystrokes go straight to the user's focused app.
+    public static func shouldBlurVirtualComposer(
+        type: CGEventType,
+        point: CGPoint,
+        keyCode: CGKeyCode,
+        flags: CGEventFlags,
+        isSynthetic: Bool,
+        composerCapturing: Bool,
+        isPointInsideComposer: ((CGPoint) -> Bool)?
+    ) -> Bool {
+        guard !isSynthetic, composerCapturing else { return false }
+        switch type {
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            return !(isPointInsideComposer?(point) ?? false)
+        case .keyDown:
+            return isSystemLevelShortcut(keyCode: keyCode, flags: flags)
+        default:
+            return false
+        }
     }
 
     /// P1.8 mouse-jitter filter: uses `CGEventCopyIOHIDEvent` ONLY to ignore small
@@ -772,6 +797,20 @@ public final class UserInputTap: @unchecked Sendable {
 
         let (capturing, activeTap) = lock.withLock { (composerCapturingText, activeTapEnabled) }
         let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+
+        if Self.shouldBlurVirtualComposer(
+            type: type,
+            point: event.location,
+            keyCode: keyCode,
+            flags: event.flags,
+            isSynthetic: false,
+            composerCapturing: capturing,
+            isPointInsideComposer: isPointInsideComposer
+        ) {
+            lock.withLock { composerCapturingText = false }
+            onComposerBlur?()
+            return Unmanaged.passUnretained(event)
+        }
 
         if type == .keyDown && keyCode == CGKeyCode(kVK_Escape) && !Self.isSystemLevelShortcut(keyCode: keyCode, flags: event.flags) {
             let speaking = lock.withLock { isTTSSpeaking }

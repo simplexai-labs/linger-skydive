@@ -1784,6 +1784,53 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertTrue(listeningDisplay.isPlaceholder)
         XCTAssertEqual(listeningDisplay.text, "Talk or type")
 
+        // Clicking outside the capsule or pressing Cmd+Tab immediately releases virtual keyboard capture
+        let capsuleRect = CGRect(x: 600, y: 800, width: 320, height: 42)
+        XCTAssertTrue(
+            UserInputTap.shouldBlurVirtualComposer(
+                type: .leftMouseDown,
+                point: CGPoint(x: 100, y: 100),
+                keyCode: 0,
+                flags: [],
+                isSynthetic: false,
+                composerCapturing: true,
+                isPointInsideComposer: { capsuleRect.contains($0) }
+            )
+        )
+        XCTAssertFalse(
+            UserInputTap.shouldBlurVirtualComposer(
+                type: .leftMouseDown,
+                point: CGPoint(x: 700, y: 820),
+                keyCode: 0,
+                flags: [],
+                isSynthetic: false,
+                composerCapturing: true,
+                isPointInsideComposer: { capsuleRect.contains($0) }
+            )
+        )
+        XCTAssertTrue(
+            UserInputTap.shouldBlurVirtualComposer(
+                type: .keyDown,
+                point: .zero,
+                keyCode: CGKeyCode(kVK_Tab),
+                flags: .maskCommand,
+                isSynthetic: false,
+                composerCapturing: true,
+                isPointInsideComposer: { capsuleRect.contains($0) }
+            )
+        )
+        XCTAssertFalse(
+            UserInputTap.shouldBlurVirtualComposer(
+                type: .keyDown,
+                point: .zero,
+                keyCode: CGKeyCode(kVK_ANSI_A),
+                flags: [],
+                isSynthetic: false,
+                composerCapturing: true,
+                isPointInsideComposer: { capsuleRect.contains($0) }
+            )
+        )
+
         let workingDisplay = OverlayWindowController.compactStatusDisplay(for: .working, label: "Clicking", detail: nil)
         XCTAssertFalse(workingDisplay.isPlaceholder)
         XCTAssertEqual(workingDisplay.text, "Clicking")
