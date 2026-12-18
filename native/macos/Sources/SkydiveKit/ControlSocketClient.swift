@@ -411,6 +411,14 @@ public final class ControlSocketClient: @unchecked Sendable {
                     .string("mic_control"),
                     .string("playback_state"),
                     .string("turn_cancel"),
+                    .string("post_state"),
+                    .string("ax_delta_stable_ids"),
+                    .string("roi_frame"),
+                    .string("menu"),
+                    .string("set_value"),
+                    .string("select"),
+                    .string("scroll_to"),
+                    .string("hold_epoch"),
                 ]),
             ]
         )

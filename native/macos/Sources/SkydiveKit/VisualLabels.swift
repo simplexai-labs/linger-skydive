@@ -19,7 +19,16 @@ struct VisualLabels {
         return rect
     }
 
-    static func read(_ image: CGImage, display: CGRect, area: CGRect) -> Self {
+    /// Reads local-only OCR labels inside `area`, masking out any hit overlapping
+    /// `excludedWindowRects` (our own overlay windows per P0.1) and optionally annotating
+    /// `ax_actionable` via `axActionableChecker` (per P0.6).
+    static func read(
+        _ image: CGImage,
+        display: CGRect,
+        area: CGRect,
+        excludedWindowRects: [CGRect] = [],
+        axActionableChecker: ((CGPoint, CGRect) -> Bool)? = nil
+    ) -> Self {
         guard let crop = crop(image, display: display, area: area),
               let pixels = image.cropping(to: crop) else { return Self() }
         let sx = CGFloat(image.width) / display.width
@@ -47,17 +56,35 @@ struct VisualLabels {
                 width: box.width * crop.width / sx, height: box.height * crop.height / sy
             )
             guard area.contains(rect), rect.width > 0, rect.height > 0 else { continue }
+            if Self.overlapsExcludedWindows(rect, excludedWindowRects: excludedWindowRects) {
+                continue
+            }
             let pixelBox = CGRect(x: (rect.minX - display.minX) * sx, y: (rect.minY - display.minY) * sy,
                                   width: rect.width * sx, height: rect.height * sy)
             labels.pixels = labels.pixels.union(pixelBox)
             margin = max(margin, pixelBox.height * 2)
-            labels.entries.append(.object([
+            var entry: [String: JSONValue] = [
                 "text": .string(result.string),
-                "bounds": .array([rect.minX, rect.minY, rect.width, rect.height].map { .double(Double($0)) })
-            ]))
+                "bounds": .array([rect.minX, rect.minY, rect.width, rect.height].map { .double(Double($0)) }),
+            ]
+            if let checker = axActionableChecker {
+                let center = CGPoint(x: rect.midX, y: rect.midY)
+                entry["ax_actionable"] = .bool(checker(center, rect))
+            }
+            labels.entries.append(.object(entry))
         }
         labels.pixels = labels.pixels.insetBy(dx: -margin, dy: -margin).integral.intersection(crop)
         return labels
+    }
+
+    /// Returns true if an OCR text box overlaps any of our own overlay windows (P0.1).
+    static func overlapsExcludedWindows(_ rect: CGRect, excludedWindowRects: [CGRect]) -> Bool {
+        for excluded in excludedWindowRects where excluded.width > 0 && excluded.height > 0 {
+            if rect.intersects(excluded.insetBy(dx: -2.0, dy: -2.0)) {
+                return true
+            }
+        }
+        return false
     }
 }
 

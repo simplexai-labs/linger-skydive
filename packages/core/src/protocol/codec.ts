@@ -2,6 +2,7 @@ import {
   BINARY_HEADER_BYTES,
   BINARY_KIND_JPEG,
   BINARY_KIND_MIC_PCM16,
+  BINARY_KIND_ROI_JPEG,
   BINARY_KIND_TTS_PCM16,
   MAX_JPEG_BYTES,
   type AxElementEntry,
@@ -137,7 +138,8 @@ export function isBinaryKind(value: number): value is SkydiveBinaryKind {
   return (
     value === BINARY_KIND_JPEG ||
     value === BINARY_KIND_MIC_PCM16 ||
-    value === BINARY_KIND_TTS_PCM16
+    value === BINARY_KIND_TTS_PCM16 ||
+    value === BINARY_KIND_ROI_JPEG
   );
 }
 
@@ -169,7 +171,10 @@ export function encodeBinaryFrame(
       "Binary frame seq must be an unsigned 32-bit integer",
     );
   }
-  if (kind === BINARY_KIND_JPEG && payload.byteLength > MAX_JPEG_BYTES) {
+  if (
+    (kind === BINARY_KIND_JPEG || kind === BINARY_KIND_ROI_JPEG) &&
+    payload.byteLength > MAX_JPEG_BYTES
+  ) {
     throw new ProtocolValidationError(
       "JPEG_TOO_LARGE",
       `JPEG frame exceeds ${MAX_JPEG_BYTES} byte limit`,
@@ -208,7 +213,10 @@ export function decodeBinaryFrame(raw: Uint8Array): SkydiveBinaryFrame {
   }
   const seq = view.readUInt32BE(9);
   const payload = raw.subarray(BINARY_HEADER_BYTES);
-  if (kind === BINARY_KIND_JPEG && payload.byteLength > MAX_JPEG_BYTES) {
+  if (
+    (kind === BINARY_KIND_JPEG || kind === BINARY_KIND_ROI_JPEG) &&
+    payload.byteLength > MAX_JPEG_BYTES
+  ) {
     throw new ProtocolValidationError(
       "JPEG_TOO_LARGE",
       `JPEG frame exceeds ${MAX_JPEG_BYTES} byte limit`,
@@ -338,6 +346,9 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
     case "input.text":
       assertFields(
         typeof d.text === "string" &&
+          (d.source === undefined ||
+            d.source === "typed" ||
+            d.source === "voice") &&
           (d.mode === undefined || VALID_MODES.has(d.mode as SkydiveMode)) &&
           (d.target_bundle_id === undefined ||
             typeof d.target_bundle_id === "string") &&
@@ -364,6 +375,42 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "voice.speech_onset":
+      assertFields(
+        isFiniteNumber(d.seq) &&
+          d.seq >= 0 &&
+          (d.monotonic_ms === undefined ||
+            (isFiniteNumber(d.monotonic_ms) && d.monotonic_ms >= 0)),
+        env.type,
+        "requires non-negative seq and optional monotonic_ms",
+      );
+      return env as unknown as CompanionToHostMessage;
+
+    case "voice.speculative_pause":
+      assertFields(
+        isFiniteNumber(d.seq) &&
+          d.seq >= 0 &&
+          isFiniteNumber(d.pause_ms) &&
+          d.pause_ms >= 0 &&
+          (d.monotonic_ms === undefined ||
+            (isFiniteNumber(d.monotonic_ms) && d.monotonic_ms >= 0)) &&
+          (d.partial_text === undefined || typeof d.partial_text === "string"),
+        env.type,
+        "requires seq, pause_ms >= 0, optional monotonic_ms and partial_text",
+      );
+      return env as unknown as CompanionToHostMessage;
+
+    case "voice.speech_resumed":
+      assertFields(
+        isFiniteNumber(d.seq) &&
+          d.seq >= 0 &&
+          (d.monotonic_ms === undefined ||
+            (isFiniteNumber(d.monotonic_ms) && d.monotonic_ms >= 0)),
+        env.type,
+        "requires non-negative seq and optional monotonic_ms",
+      );
+      return env as unknown as CompanionToHostMessage;
+
     case "audio.clear":
       assertFields(
         typeof d.reason === "string" && VALID_AUDIO_CLEAR_REASONS.has(d.reason),
@@ -378,9 +425,27 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           isFiniteNumber(d.played_ms) &&
           d.played_ms >= 0 &&
           isFiniteNumber(d.playback_gen) &&
-          d.playback_gen >= 0,
+          d.playback_gen >= 0 &&
+          (d.route === undefined ||
+            d.route === "speaker" ||
+            d.route === "headphones") &&
+          (d.tail_ms === undefined ||
+            (isFiniteNumber(d.tail_ms) && d.tail_ms >= 0)),
         env.type,
         "requires speaking, played_ms >= 0, playback_gen >= 0",
+      );
+      return env as unknown as CompanionToHostMessage;
+
+    case "audio.playback_state":
+      assertFields(
+        isBoolean(d.playing) &&
+          (d.route === undefined ||
+            d.route === "speaker" ||
+            d.route === "headphones") &&
+          (d.tail_ms === undefined ||
+            (isFiniteNumber(d.tail_ms) && d.tail_ms >= 0)),
+        env.type,
+        "requires playing boolean and optional route/tail_ms",
       );
       return env as unknown as CompanionToHostMessage;
 
@@ -419,8 +484,13 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
                   isRecord(item) &&
                   isNonEmptyString(item.text) &&
                   item.text.length <= 160 &&
-                  isTuple4Numbers(item.bounds),
+                  isTuple4Numbers(item.bounds) &&
+                  (item.ax_actionable === undefined ||
+                    isBoolean(item.ax_actionable)),
               ))) &&
+          (d.roi_rect === undefined || isTuple4Numbers(d.roi_rect)) &&
+          (d.last_pointer_marker === undefined ||
+            isTuple2Numbers(d.last_pointer_marker)) &&
           isTuple4Numbers(d.active_display_rect) &&
           Array.isArray(d.displays) &&
           isRecord(d.cursor) &&
@@ -443,6 +513,8 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
     case "ax.elements": {
       assertFields(
         typeof d.table_id === "string" &&
+          (d.chain_id === undefined || typeof d.chain_id === "string") &&
+          (d.is_keyframe === undefined || isBoolean(d.is_keyframe)) &&
           isFiniteNumber(d.frame_seq) &&
           typeof d.target_bundle_id === "string" &&
           isFiniteNumber(d.target_pid) &&
@@ -459,7 +531,13 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
             typeof el.role === "string" &&
             typeof el.name === "string" &&
             isTuple4Numbers(el.bounds) &&
-            Array.isArray(el.actions),
+            Array.isArray(el.actions) &&
+            (el.ax_identifier === undefined ||
+              typeof el.ax_identifier === "string") &&
+            (el.is_default === undefined || isBoolean(el.is_default)) &&
+            (el.is_cancel === undefined || isBoolean(el.is_cancel)) &&
+            (el.in_dialog === undefined || isBoolean(el.in_dialog)) &&
+            (el.shortcut === undefined || typeof el.shortcut === "string"),
           env.type,
           "each element requires n, role, name, bounds[4], actions[]",
         );
@@ -474,7 +552,13 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
 
     case "computer.command.results":
       assertFields(
-        isNonEmptyString(d.cmd_id) && isBoolean(d.ok),
+        isNonEmptyString(d.cmd_id) &&
+          isBoolean(d.ok) &&
+          (d.aborted_at === undefined ||
+            (isFiniteNumber(d.aborted_at) &&
+              Number.isInteger(d.aborted_at) &&
+              d.aborted_at >= 0)) &&
+          (d.post_state === undefined || isRecord(d.post_state)),
         env.type,
         "requires cmd_id and ok",
       );
@@ -561,7 +645,11 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
         isNonEmptyString(d.session_id) &&
           VALID_MODES.has(d.mode as SkydiveMode) &&
           Array.isArray(d.capabilities) &&
-          Array.isArray(d.protected_bundle_ids),
+          Array.isArray(d.protected_bundle_ids) &&
+          (d.visible === undefined || isBoolean(d.visible)) &&
+          (d.voice_stt_mode === undefined ||
+            d.voice_stt_mode === "native" ||
+            d.voice_stt_mode === "server"),
         env.type,
         "requires session_id, mode, capabilities, protected_bundle_ids",
       );
@@ -595,6 +683,17 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           Array.isArray(d.cmds),
         env.type,
         "requires cmd_id, mode, frame_seq, frame_gen, cmds[]",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "computer.hold":
+      assertFields(
+        isFiniteNumber(d.hold_epoch) &&
+          Number.isInteger(d.hold_epoch) &&
+          d.hold_epoch >= 0 &&
+          isBoolean(d.held),
+        env.type,
+        "requires non-negative integer hold_epoch and held boolean",
       );
       return env as unknown as HostToCompanionMessage;
 
@@ -681,7 +780,10 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
 
     case "settings.response":
       assertFields(
-        isNonEmptyString(d.request_id),
+        isNonEmptyString(d.request_id) &&
+          (d.voice_stt_mode === undefined ||
+            d.voice_stt_mode === "native" ||
+            d.voice_stt_mode === "server"),
         env.type,
         "requires request_id",
       );

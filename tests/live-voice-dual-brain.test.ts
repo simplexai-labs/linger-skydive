@@ -1262,4 +1262,213 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     expect(downgraded.voiceSttEnabled).toBe(false);
     expect(downgraded.mode).toBe("guide");
   });
+
+  it("route-aware acoustic echo gating: suppresses xai-live mic uplink & spurious barge-in on speaker + 450ms tail, resumes after tail, preserves full-duplex on headphones, and honors manual interrupts", async () => {
+    const xai = await startMockXaiRealtimeServer();
+    let virtualNowMs = 10_000;
+
+    const engine = new SkydiveEngine({
+      modelAdapter: new FakeModelAdapter({ scriptedLines: ['done "Typed ok"'] }),
+      settings: { mode: "dry-run", voiceMode: "xai-live" },
+      nowMs: () => virtualNowMs,
+      xaiConfig: {
+        apiKey: "xai-test-key",
+        webSocketUrl: xai.url,
+        allowInsecureLoopbackWsForTesting: true,
+      },
+    });
+
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+      capabilities: ["mic_control", "playback_state", "turn_cancel"],
+    });
+    const hostMessages: SkydiveEnvelope[] = [];
+    const ttsFrames: SkydiveBinaryFrame[] = [];
+    client.on("message", (m: SkydiveEnvelope) => hostMessages.push(m));
+    client.on("binary", (b: SkydiveBinaryFrame) => {
+      if (b.kind === BINARY_KIND_TTS_PCM16) ttsFrames.push(b);
+    });
+    await client.connect();
+
+    try {
+      // Duplicate back-to-back input.audio.start during handshake MUST NOT spawn two xAI sessions.
+      client.sendJson("input.audio.start", {
+        sample_rate: 24_000,
+        commit: true,
+      });
+      client.sendJson("input.audio.start", {
+        sample_rate: 24_000,
+        commit: true,
+      });
+      await waitFor(() =>
+        xai.receivedJson.some((m) => m.type === "session.update"),
+      );
+      await new Promise((r) => setTimeout(r, 25));
+      expect(
+        xai.receivedJson.filter((m) => m.type === "session.update"),
+      ).toHaveLength(1);
+
+      // 1. Companion reports speaker playback active -> echo mic frames,
+      // voice.speech_onset, and spurious server speech_started MUST be suppressed.
+      xai.sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-speaker-1" },
+      });
+      const pcmOut = makeSinePcm16(200, 24_000, 12_000);
+      xai.sendServerEvent({
+        type: "response.output_audio.delta",
+        response_id: "resp-speaker-1",
+        delta: Buffer.from(pcmOut).toString("base64"),
+      });
+      await waitFor(() => ttsFrames.length > 0);
+
+      client.sendJson("audio.playback_state", {
+        playing: true,
+        route: "speaker",
+        tail_ms: 0,
+      });
+      await waitFor(() => true);
+      await new Promise((r) => setTimeout(r, 20));
+
+      const bytesBeforeSpeaker = xai.receivedBinaryBytes();
+      const clearsBeforeSpeaker = hostMessages.filter(
+        (m) => m.type === "audio.clear",
+      ).length;
+      const cancelsBeforeSpeaker = xai.receivedJson.filter(
+        (m) => m.type === "response.cancel",
+      ).length;
+
+      let micSeq = 1;
+      for (const chunk of sliceFrames(makeSinePcm16(240, 24_000, 24_000))) {
+        client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), micSeq++, chunk);
+      }
+      client.sendJson("voice.speech_onset", { seq: micSeq, monotonic_ms: 100 });
+      xai.sendServerEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "spurious-echo-1",
+      });
+      await new Promise((r) => setTimeout(r, 40));
+
+      expect(xai.receivedBinaryBytes()).toBe(bytesBeforeSpeaker);
+      expect(
+        hostMessages.filter((m) => m.type === "audio.clear").length,
+      ).toBe(clearsBeforeSpeaker);
+      expect(
+        xai.receivedJson.filter((m) => m.type === "response.cancel").length,
+      ).toBe(cancelsBeforeSpeaker);
+
+      // 2. Playout finishes on speaker with 450ms acoustic tail:
+      // still gated at +200ms, resumes cleanly at +451ms!
+      client.sendJson("audio.playback_state", {
+        playing: false,
+        route: "speaker",
+        tail_ms: 450,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      virtualNowMs += 200;
+      for (const chunk of sliceFrames(makeSinePcm16(160, 24_000, 24_000))) {
+        client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), micSeq++, chunk);
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      expect(xai.receivedBinaryBytes()).toBe(bytesBeforeSpeaker);
+
+      // Advance past the 450ms tail -> mic uplink resumes immediately!
+      virtualNowMs += 260;
+      for (const chunk of sliceFrames(makeSinePcm16(80, 24_000, 18_000))) {
+        client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), micSeq++, chunk);
+      }
+      await waitFor(() => xai.receivedBinaryBytes() > bytesBeforeSpeaker);
+
+      // 3. Defensive TS-side guard (even without companion audio.playback_state):
+      // streaming output audio gates speaker echo for audio duration + 450ms tail.
+      const prevTtsCount = ttsFrames.length;
+      const bytesBeforeDef = xai.receivedBinaryBytes();
+      xai.sendServerEvent({
+        type: "response.output_audio.delta",
+        response_id: "resp-speaker-1",
+        delta: Buffer.from(makeSinePcm16(160, 24_000, 10_000)).toString(
+          "base64",
+        ),
+      });
+      await waitFor(() => ttsFrames.length > prevTtsCount);
+      for (const chunk of sliceFrames(makeSinePcm16(160, 24_000, 24_000))) {
+        client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), micSeq++, chunk);
+      }
+      await new Promise((r) => setTimeout(r, 30));
+      expect(xai.receivedBinaryBytes()).toBe(bytesBeforeDef);
+
+      // Advance past estimated 160ms playout + 450ms tail -> resumes cleanly.
+      virtualNowMs += 700;
+      for (const chunk of sliceFrames(makeSinePcm16(80, 24_000, 18_000))) {
+        client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), micSeq++, chunk);
+      }
+      await waitFor(() => xai.receivedBinaryBytes() > bytesBeforeDef);
+
+      // 4. Manual typed text submission while speaker is playing MUST still
+      // immediately send audio.clear + response.cancel!
+      client.sendJson("audio.playback_state", {
+        playing: true,
+        route: "speaker",
+        tail_ms: 0,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const clearsBeforeTyped = hostMessages.filter(
+        (m) => m.type === "audio.clear",
+      ).length;
+      const cancelsBeforeTyped = xai.receivedJson.filter(
+        (m) => m.type === "response.cancel",
+      ).length;
+      client.sendJson("input.text", {
+        text: "Typed interrupt",
+        source: "typed",
+        mode: "dry-run",
+      });
+      await waitFor(
+        () =>
+          hostMessages.filter((m) => m.type === "audio.clear").length >
+            clearsBeforeTyped &&
+          xai.receivedJson.filter((m) => m.type === "response.cancel").length >
+            cancelsBeforeTyped,
+      );
+
+      // 5. Headphones route keeps full-duplex instant barge-in wide open!
+      xai.sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-headphones-1" },
+      });
+      client.sendJson("audio.playback_state", {
+        playing: true,
+        route: "headphones",
+        tail_ms: 0,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+
+      const bytesBeforeHeadphones = xai.receivedBinaryBytes();
+      const clearsBeforeHeadphones = hostMessages.filter(
+        (m) => m.type === "audio.clear",
+      ).length;
+      const cancelsBeforeHeadphones = xai.receivedJson.filter(
+        (m) => m.type === "response.cancel",
+      ).length;
+
+      for (const chunk of sliceFrames(makeSinePcm16(200, 24_000, 24_000))) {
+        client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), micSeq++, chunk);
+      }
+      await waitFor(
+        () =>
+          xai.receivedBinaryBytes() > bytesBeforeHeadphones &&
+          hostMessages.filter((m) => m.type === "audio.clear").length >
+            clearsBeforeHeadphones &&
+          xai.receivedJson.filter((m) => m.type === "response.cancel").length >
+            cancelsBeforeHeadphones,
+      );
+    } finally {
+      await client.close();
+      await engine.stop();
+      await xai.close();
+    }
+  });
 });

@@ -102,6 +102,7 @@ public enum MediaFrameKind: UInt8, Sendable {
     case screenJPEG = 1
     case micPCM16 = 2
     case ttsPCM16 = 3
+    case roiJPEG = 4
 }
 
 public struct MediaFrame: Sendable, Equatable {
@@ -127,7 +128,8 @@ public enum MediaFrameCodecError: Error, Equatable {
 public enum MediaFrameCodec {
     /// Encodes a 13-byte big-endian `>BdI` header followed by raw payload bytes.
     public static func encode(_ frame: MediaFrame) throws -> Data {
-        if frame.kind == .screenJPEG && frame.payload.count > SkydiveProtocolConstants.maxScreenFrameBytes {
+        if (frame.kind == .screenJPEG || frame.kind == .roiJPEG) &&
+            frame.payload.count > SkydiveProtocolConstants.maxScreenFrameBytes {
             throw MediaFrameCodecError.payloadTooLarge(frame.payload.count)
         }
         var data = Data(capacity: SkydiveProtocolConstants.mediaHeaderSize + frame.payload.count)
@@ -667,6 +669,78 @@ public struct DisplayDescriptor: Codable, Equatable, Sendable {
     }
 }
 
+public struct CommandPostState: Codable, Equatable, Sendable {
+    public var appActivated: String?
+    public var focusChanged: Bool?
+    public var valueChanged: Bool?
+    public var valueReadback: String?
+    public var windowOpened: Bool?
+    public var menuInvoked: Bool?
+    public var settledFrameSeq: UInt64?
+    public var settleMs: Double?
+    public var settleReason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case appActivated = "app_activated"
+        case focusChanged = "focus_changed"
+        case valueChanged = "value_changed"
+        case valueReadback = "value_readback"
+        case windowOpened = "window_opened"
+        case menuInvoked = "menu_invoked"
+        case settledFrameSeq = "settled_frame_seq"
+        case settleMs = "settle_ms"
+        case settleReason = "settle_reason"
+    }
+
+    public init(
+        appActivated: String? = nil,
+        focusChanged: Bool? = nil,
+        valueChanged: Bool? = nil,
+        valueReadback: String? = nil,
+        windowOpened: Bool? = nil,
+        menuInvoked: Bool? = nil,
+        settledFrameSeq: UInt64? = nil,
+        settleMs: Double? = nil,
+        settleReason: String? = nil
+    ) {
+        self.appActivated = appActivated
+        self.focusChanged = focusChanged
+        self.valueChanged = valueChanged
+        self.valueReadback = valueReadback
+        self.windowOpened = windowOpened
+        self.menuInvoked = menuInvoked
+        self.settledFrameSeq = settledFrameSeq
+        self.settleMs = settleMs
+        self.settleReason = settleReason
+    }
+
+    public var isEmpty: Bool {
+        appActivated == nil &&
+        focusChanged == nil &&
+        valueChanged == nil &&
+        valueReadback == nil &&
+        windowOpened == nil &&
+        menuInvoked == nil &&
+        settledFrameSeq == nil &&
+        settleMs == nil &&
+        settleReason == nil
+    }
+
+    public func toJSONObject() -> [String: JSONValue] {
+        var obj: [String: JSONValue] = [:]
+        if let appActivated { obj["app_activated"] = .string(appActivated) }
+        if let focusChanged { obj["focus_changed"] = .bool(focusChanged) }
+        if let valueChanged { obj["value_changed"] = .bool(valueChanged) }
+        if let valueReadback { obj["value_readback"] = .string(valueReadback) }
+        if let windowOpened { obj["window_opened"] = .bool(windowOpened) }
+        if let menuInvoked { obj["menu_invoked"] = .bool(menuInvoked) }
+        if let settledFrameSeq { obj["settled_frame_seq"] = .int(Int64(settledFrameSeq)) }
+        if let settleMs { obj["settle_ms"] = .double(settleMs) }
+        if let settleReason { obj["settle_reason"] = .string(settleReason) }
+        return obj
+    }
+}
+
 public struct AXElementEntry: Codable, Equatable, Sendable {
     public let n: Int
     public let role: String
@@ -675,6 +749,20 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
     public let enabled: Bool?
     public let bounds: [Double]
     public let actions: [String]
+    public let axIdentifier: String?
+    public let isDefault: Bool?
+    public let isCancel: Bool?
+    public let inDialog: Bool?
+    public let shortcut: String?
+
+    enum CodingKeys: String, CodingKey {
+        case n, role, name, value, enabled, bounds, actions
+        case axIdentifier = "ax_identifier"
+        case isDefault = "is_default"
+        case isCancel = "is_cancel"
+        case inDialog = "in_dialog"
+        case shortcut
+    }
 
     public init(
         n: Int,
@@ -683,7 +771,12 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         value: String? = nil,
         enabled: Bool? = nil,
         bounds: [Double],
-        actions: [String]
+        actions: [String],
+        axIdentifier: String? = nil,
+        isDefault: Bool? = nil,
+        isCancel: Bool? = nil,
+        inDialog: Bool? = nil,
+        shortcut: String? = nil
     ) {
         self.n = n
         self.role = role
@@ -692,6 +785,11 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         self.enabled = enabled
         self.bounds = bounds
         self.actions = actions
+        self.axIdentifier = axIdentifier
+        self.isDefault = isDefault
+        self.isCancel = isCancel
+        self.inDialog = inDialog
+        self.shortcut = shortcut
     }
 }
 

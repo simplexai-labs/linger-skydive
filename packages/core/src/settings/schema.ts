@@ -20,6 +20,8 @@ export interface SkydiveSettingsState {
   readonly voiceSttEnabled: boolean;
   readonly voiceMode: SkydiveVoiceMode;
   readonly xaiVoice: string;
+  readonly speculativeVoicePrefetch: boolean;
+  readonly enablePrivateSPI: boolean;
   readonly instantCommandsEnabled: boolean;
   readonly displayFrameRate: number;
   readonly singleDisplay: boolean;
@@ -39,13 +41,15 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
   modelName: "fake-v1",
   baseUrl: "",
   supportsVision: true,
-  launcherShortcut: "Ctrl+Space",
+  launcherShortcut: "Option+Space",
   stopShortcut: "Esc x 2",
   opensWithVoice: false,
   sendSystemAudio: false,
   voiceSttEnabled: false,
   voiceMode: "off",
   xaiVoice: "Carina",
+  speculativeVoicePrefetch: true,
+  enablePrivateSPI: true,
   instantCommandsEnabled: true,
   displayFrameRate: 4,
   singleDisplay: true,
@@ -63,6 +67,8 @@ export interface SkydiveSettingsExtraInfo {
   readonly activeDisplayLabel?: string;
   readonly availableProviders?: readonly SkydiveModelProvider[];
   readonly resolvedPlannerIsRemote?: boolean;
+  readonly reusedVoiceKeyProvider?: "xai" | "openai";
+  readonly reusedByokSummary?: string;
 }
 
 export function createSkydiveSettingsState(
@@ -282,7 +288,10 @@ export function buildSkydiveSettingsSections(
           hint:
             extras.resolvedPlannerIsRemote && state.voiceMode === "local-live"
               ? "[Remote Planner Active] Local Live keeps all speech recognition and synthesis strictly on-device (127.0.0.1 sidecars), while text transcripts and screen frames go to your active remote planner."
-              : "Local Live keeps all speech recognition and synthesis strictly on-device (127.0.0.1 sidecars) and never falls back to cloud voice. Pair with a local Vision model for 100% on-device data flow.",
+              : state.voiceMode === "xai-live" &&
+                  extras.reusedVoiceKeyProvider === "xai"
+                ? "[Reusing Linger Voice Key] Using the xAI API key already configured in Linger Settings -> Voice for low-latency Grok Live voice."
+                : "Local Live keeps all speech recognition and synthesis strictly on-device (127.0.0.1 sidecars) and never falls back to cloud voice. Pair with a local Vision model for 100% on-device data flow.",
           choices: [
             {
               value: "off",
@@ -337,6 +346,14 @@ export function buildSkydiveSettingsSections(
           value: String(state.voiceSttEnabled),
           enabled: true,
         },
+        {
+          id: "speculativeVoicePrefetch",
+          label: "Speculative Voice Prefetch",
+          kind: "toggle",
+          value: String(state.speculativeVoicePrefetch),
+          enabled: true,
+          hint: "Pre-runs zero-action transcription and text intent routing on short speech pauses (~380 ms) for lower latency.",
+        },
       ],
     },
     {
@@ -348,6 +365,9 @@ export function buildSkydiveSettingsSections(
           kind: "choice",
           value: state.provider,
           enabled: true,
+          ...(extras.reusedByokSummary
+            ? { hint: `[Reusing Linger BYOK] ${extras.reusedByokSummary}` }
+            : {}),
           choices: providers.map((value) => ({
             value,
             label: providerLabels[value],
@@ -368,7 +388,10 @@ export function buildSkydiveSettingsSections(
           enabled:
             state.provider === "openai-compatible" ||
             state.provider === "openai",
-          hint: "Used for OpenAI-compatible or custom endpoints.",
+          hint:
+            extras.reusedByokSummary && !state.baseUrl.trim()
+              ? `Reusing Linger BYOK (${extras.reusedByokSummary}). Leave blank to follow Linger BYOK automatically.`
+              : "Used for OpenAI-compatible or custom endpoints.",
         },
         {
           id: "supportsVision",
@@ -469,6 +492,8 @@ export function applySkydiveSettingUpdate(
     case "compositeVideoCursor":
     case "opensWithVoice":
     case "sendSystemAudio":
+    case "speculativeVoicePrefetch":
+    case "enablePrivateSPI":
     case "instantCommandsEnabled":
     case "supportsVision": {
       const parsed = parseBooleanValue(value);

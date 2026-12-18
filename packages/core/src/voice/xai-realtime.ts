@@ -356,7 +356,10 @@ export class XaiRealtimeVoiceSession {
   readonly #completedInputs = new Set<string>();
   readonly #pendingCallsByResponse = new Map<string, Set<string>>();
   readonly #writtenCalls = new Set<string>();
+  readonly #respondedCallIds = new Set<string>();
   #textCallSeq = 0;
+  #pendingFollowUpResponse = false;
+  #responseEpoch = 0;
   #pendingInputEdit:
     | {
         responseId?: string;
@@ -383,6 +386,14 @@ export class XaiRealtimeVoiceSession {
 
   get isConnected(): boolean {
     return Boolean(this.#client?.isOpen) && !this.#closed;
+  }
+
+  get isConnecting(): boolean {
+    return this.#connecting !== undefined && !this.#closed;
+  }
+
+  get hasActiveResponse(): boolean {
+    return this.#response !== undefined && !this.#response.canceled;
   }
 
   async connect(): Promise<void> {
@@ -482,6 +493,8 @@ export class XaiRealtimeVoiceSession {
     this.#audioCarry = Buffer.alloc(0);
 
     // Always cancel ALL queued/pending tools across `response.done` boundaries (`R2-P0-04`).
+    this.#responseEpoch += 1;
+    this.#pendingFollowUpResponse = false;
     this.#toolQueue.cancelAllPending();
     this.#pendingCallsByResponse.clear();
 
@@ -569,6 +582,8 @@ export class XaiRealtimeVoiceSession {
 
   abort(): void {
     this.#closed = true;
+    this.#responseEpoch += 1;
+    this.#pendingFollowUpResponse = false;
     this.#pendingInputEdit = undefined;
     this.#authorizer.rotateSession("", -1);
     this.#toolQueue.rotateSession("", -1);
@@ -584,6 +599,8 @@ export class XaiRealtimeVoiceSession {
   async close(timeoutMs = 200): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#responseEpoch += 1;
+    this.#pendingFollowUpResponse = false;
     this.#pendingInputEdit = undefined;
     this.#authorizer.rotateSession("", -1);
     this.#toolQueue.rotateSession("", -1);
@@ -1034,6 +1051,12 @@ export class XaiRealtimeVoiceSession {
             (this.#pendingCallsByResponse.get(resp.id)?.size ?? 0) > 0;
           this.#authorizer.onReplyCompleted(hasPendingTools);
         }
+        if (this.#pendingFollowUpResponse) {
+          this.#pendingFollowUpResponse = false;
+          if (!canceled && !this.#closed && this.#client?.isOpen) {
+            this.#requestFollowUpResponse();
+          }
+        }
         return;
       }
 
@@ -1274,6 +1297,7 @@ export class XaiRealtimeVoiceSession {
     };
 
     const authorizedToolName = decision.toolName;
+    const dispatchedEpoch = this.#responseEpoch;
     void this.#toolQueue
       .enqueue(ticket, async () => {
         // Re-evaluate live userMode at actual dequeue/execution time (`R2-P0-03`).
@@ -1317,7 +1341,7 @@ export class XaiRealtimeVoiceSession {
         );
         if (!set || set.size === 0) {
           this.#authorizer.revokeAll();
-          this.#requestFollowUpResponse();
+          this.#requestFollowUpResponse(dispatchedEpoch);
         }
       })
       .catch(() => {
@@ -1375,6 +1399,10 @@ export class XaiRealtimeVoiceSession {
       });
       return;
     }
+    if (!wasWrittenMarkup) {
+      if (this.#respondedCallIds.has(callId)) return;
+      this.#respondedCallIds.add(callId);
+    }
     this.#client.sendJson({
       type: "conversation.item.create",
       item: {
@@ -1385,8 +1413,18 @@ export class XaiRealtimeVoiceSession {
     });
   }
 
-  #requestFollowUpResponse(): void {
+  #requestFollowUpResponse(expectedEpoch?: number): void {
     if (this.#closed || !this.#client?.isOpen) return;
+    if (expectedEpoch !== undefined && expectedEpoch !== this.#responseEpoch) {
+      return;
+    }
+    // Wait until the currently active response finishes (`response.done`)
+    // before sending `response.create` to avoid `conversation_already_has_active_response` (P1.4).
+    if (this.#response && !this.#response.canceled) {
+      this.#pendingFollowUpResponse = true;
+      return;
+    }
+    this.#pendingFollowUpResponse = false;
     this.#client.sendJson({
       type: "response.create",
       response: {

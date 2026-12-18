@@ -193,6 +193,87 @@ public enum TileBudgetScaler {
     }
 }
 
+/// Zero-dependency in-memory CoreGraphics renderer that composites a high-contrast
+/// white-haloed red landing crosshair onto a copy of a post-action VLM frame so the
+/// model can visually self-calibrate clicks/drags on canvas/game UIs without ever
+/// showing a marker on the user's actual desktop (MiniSkydive Borrowing B1).
+public enum PointerCrosshairRenderer {
+    public static let ringRadius: CGFloat = 14.0
+    public static let armLength: CGFloat = 20.0
+    public static let centerDotRadius: CGFloat = 3.0
+
+    /// Composites a red crosshair at top-down pixel coordinate `point` (`(0,0)` = top-left)
+    /// onto a fresh RGBA8 `CGImage` copy. Returns `nil` if `point` lies outside the image.
+    public static func composite(onto image: CGImage, point: CGPoint) -> CGImage? {
+        let w = image.width
+        let h = image.height
+        guard w >= 4, h >= 4,
+              point.x.isFinite, point.y.isFinite,
+              point.x >= 0, point.x < CGFloat(w),
+              point.y >= 0, point.y < CGFloat(h) else {
+            return nil
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            return nil
+        }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        // Convert top-down image pixel y into CGContext bottom-up y.
+        let cx = point.x
+        let cy = CGFloat(h) - point.y
+        let ringRect = CGRect(
+            x: cx - ringRadius,
+            y: cy - ringRadius,
+            width: ringRadius * 2.0,
+            height: ringRadius * 2.0
+        )
+
+        func drawShape(strokeWidth: CGFloat, color: CGColor, dotRadius: CGFloat) {
+            ctx.saveGState()
+            ctx.setStrokeColor(color)
+            ctx.setFillColor(color)
+            ctx.setLineWidth(strokeWidth)
+            ctx.setLineCap(.round)
+            ctx.strokeEllipse(in: ringRect)
+            ctx.beginPath()
+            ctx.move(to: CGPoint(x: cx - armLength, y: cy))
+            ctx.addLine(to: CGPoint(x: cx - 5.0, y: cy))
+            ctx.move(to: CGPoint(x: cx + 5.0, y: cy))
+            ctx.addLine(to: CGPoint(x: cx + armLength, y: cy))
+            ctx.move(to: CGPoint(x: cx, y: cy - armLength))
+            ctx.addLine(to: CGPoint(x: cx, y: cy - 5.0))
+            ctx.move(to: CGPoint(x: cx, y: cy + 5.0))
+            ctx.addLine(to: CGPoint(x: cx, y: cy + armLength))
+            ctx.strokePath()
+            ctx.fillEllipse(in: CGRect(
+                x: cx - dotRadius,
+                y: cy - dotRadius,
+                width: dotRadius * 2.0,
+                height: dotRadius * 2.0
+            ))
+            ctx.restoreGState()
+        }
+
+        // Outer white halo for contrast on dark surfaces, followed by crisp opaque red crosshair.
+        let whiteHalo = CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.95)
+        let redCore = CGColor(red: 1.0, green: 32.0 / 255.0, blue: 32.0 / 255.0, alpha: 1.0)
+        drawShape(strokeWidth: 4.0, color: whiteHalo, dotRadius: centerDotRadius + 1.5)
+        drawShape(strokeWidth: 2.0, color: redCore, dotRadius: centerDotRadius)
+
+        return ctx.makeImage()
+    }
+}
+
 /// Computes change-gating over a downsampled grayscale grid so identical frames
 /// are skipped without copying full 4K buffers.
 public final class FrameChangeDetector: @unchecked Sendable {
@@ -202,6 +283,7 @@ public final class FrameChangeDetector: @unchecked Sendable {
     public let maxKeepaliveInterval: TimeInterval
     public let cellDeltaCutoff: Int
     public let minChangedCells: Int
+    public let skipMenuBarRows: Bool
 
     private let lock = NSLock()
     private var previousGrid: [UInt8]?
@@ -213,7 +295,8 @@ public final class FrameChangeDetector: @unchecked Sendable {
         deltaThreshold: Double = 2.5,
         maxKeepaliveInterval: TimeInterval = 5.0,
         cellDeltaCutoff: Int = 8,
-        minChangedCells: Int? = nil
+        minChangedCells: Int? = nil,
+        skipMenuBarRows: Bool = true
     ) {
         self.gridWidth = max(4, gridWidth)
         self.gridHeight = max(4, gridHeight)
@@ -221,6 +304,12 @@ public final class FrameChangeDetector: @unchecked Sendable {
         self.maxKeepaliveInterval = maxKeepaliveInterval
         self.cellDeltaCutoff = max(1, cellDeltaCutoff)
         self.minChangedCells = max(1, minChangedCells ?? ((self.gridWidth * self.gridHeight <= 64) ? 1 : 4))
+        self.skipMenuBarRows = skipMenuBarRows
+    }
+
+    /// Number of top rows skipped to ignore macOS menu-bar clock / status-item ticks (B2).
+    public var menuBarExcludedRows: Int {
+        (skipMenuBarRows && gridHeight >= 40) ? max(1, Int(ceil(Double(gridHeight) * 0.025))) : 0
     }
 
     public func reset() {
@@ -230,7 +319,11 @@ public final class FrameChangeDetector: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func evaluate(lumaGrid: [UInt8], now: TimeInterval = Date().timeIntervalSinceReferenceDate) -> FrameDiffResult {
+    public func evaluate(
+        lumaGrid: [UInt8],
+        now: TimeInterval = Date().timeIntervalSinceReferenceDate,
+        ignoreNormalizedRects: [CGRect] = []
+    ) -> FrameDiffResult {
         guard lumaGrid.count == gridWidth * gridHeight else {
             return FrameDiffResult(changed: true, meanDelta: 255.0, diffBox: nil)
         }
@@ -243,16 +336,28 @@ public final class FrameChangeDetector: @unchecked Sendable {
             return FrameDiffResult(changed: true, meanDelta: 255.0, diffBox: [0, 0, 1, 1])
         }
 
+        let startY = menuBarExcludedRows
+        let validIgnoreRects = ignoreNormalizedRects.filter { $0.width > 0 && $0.height > 0 }
         var sumDelta: Int = 0
+        var evaluatedCells: Int = 0
         var changedCells: Int = 0
         var minX = gridWidth
         var minY = gridHeight
         var maxX = -1
         var maxY = -1
 
-        for y in 0..<gridHeight {
+        for y in startY..<gridHeight {
             let rowOffset = y * gridWidth
+            let normY = (Double(y) + 0.5) / Double(gridHeight)
             for x in 0..<gridWidth {
+                if !validIgnoreRects.isEmpty {
+                    let normX = (Double(x) + 0.5) / Double(gridWidth)
+                    let pt = CGPoint(x: normX, y: normY)
+                    if validIgnoreRects.contains(where: { $0.contains(pt) }) {
+                        continue
+                    }
+                }
+                evaluatedCells += 1
                 let idx = rowOffset + x
                 let d = abs(Int(lumaGrid[idx]) - Int(prev[idx]))
                 sumDelta += d
@@ -266,7 +371,7 @@ public final class FrameChangeDetector: @unchecked Sendable {
             }
         }
 
-        let mean = Double(sumDelta) / Double(lumaGrid.count)
+        let mean = Double(sumDelta) / Double(max(1, evaluatedCells))
         let keepaliveDue = (now - lastSentAt) >= maxKeepaliveInterval
         let changed = mean >= deltaThreshold || changedCells >= minChangedCells || keepaliveDue
         if changed {
@@ -629,16 +734,27 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var backgroundTarget: BackgroundCaptureTarget?
     private var targetUnavailable = false
     private var targetMonitor: DispatchSourceTimer?
+    private var suppressionRecoveryTimer: DispatchSourceTimer?
     private var activeCaptureRect: CGRect?
     private var activeTargetAppPID: pid_t?
     private var activeTargetAppBundleID: String?
     private var isSwitchingStream = false
     private var pendingStreamSwitch = false
+    private var pendingPointerMarker: (point: CGPoint, recordedAtMs: Double)?
+
+    public static let streamQueueDepth: Int = 6
+    public static let pointerMarkerTTLMs: Double = 3_000.0
+    public static let roiTileBudgetCap: Int = 256
+    public static let roiJpegQuality: Double = 0.85
 
     public var onFrameReady: FrameHandler?
+    public var onROIFeatureReady: (@Sendable (_ jpeg: Data, _ seq: UInt32, _ roiRect: [Double]) -> Void)?
+    public var onLumaGridSampled: (@Sendable (_ grid: [UInt8], _ seq: UInt64, _ monotonicMs: Double) -> Void)?
     public var onPrivacySuppressed: PrivacySuppressionHandler?
     public var onBackgroundTargetUnavailable: (@Sendable () -> Void)?
     public var onError: ErrorHandler?
+    public var excludedOverlayRectsProvider: (@Sendable () -> [CGRect])?
+    public var axActionableChecker: (@Sendable (_ pid: pid_t, _ point: CGPoint, _ box: CGRect) -> Bool)?
 
     public static func computePaddedWindowCrop(
         windowRects: [CGRect],
@@ -662,6 +778,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let target = BackgroundCaptureTarget.updating(backgroundTarget, mode: mode, bundleID: bundleID, pid: pid)
             guard captureMode != mode || backgroundTarget != target else { return false }
             captureMode = mode
+            if mode != .drive { pendingPointerMarker = nil }
             readingLabels = false
             backgroundTarget = target
             targetUnavailable = false
@@ -758,6 +875,58 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         preparedLabels = nil
         latestSnapshot = nil
         latestTarget = nil
+        pendingPointerMarker = nil
+    }
+
+    /// Records a one-shot landing point for a `drive`-mode click/double/drag so the
+    /// next post-action VLM frame gets an in-memory red crosshair for calibration (B1).
+    /// Strictly ignored outside `.drive` mode or while privacy suppression is active.
+    public func recordPendingPointerMarker(
+        globalPoint: CGPoint,
+        recordedAtMs: Double = SkydiveProtocolConstants.monotonicNowMs()
+    ) {
+        guard globalPoint.x.isFinite, globalPoint.y.isFinite else { return }
+        stateLock.withLock {
+            guard captureMode == .drive, lastSuppressedReason == nil else {
+                pendingPointerMarker = nil
+                return
+            }
+            pendingPointerMarker = (point: globalPoint, recordedAtMs: recordedAtMs)
+        }
+    }
+
+    public func clearPendingPointerMarker() {
+        stateLock.withLock { pendingPointerMarker = nil }
+    }
+
+    /// Consumes the pending pointer marker once if active, in `.drive` mode, non-suppressed,
+    /// and within TTL, projecting it into frame pixel coordinates `(px, py)`.
+    func consumePendingPointerMarkerForFrame(
+        captureMonoMs: Double,
+        displayRect: CGRect,
+        imageWidth: Int,
+        imageHeight: Int
+    ) -> CGPoint? {
+        guard displayRect.width > 0, displayRect.height > 0, imageWidth > 0, imageHeight > 0 else {
+            return nil
+        }
+        let marker: (point: CGPoint, recordedAtMs: Double)? = stateLock.withLock {
+            guard captureMode == .drive, lastSuppressedReason == nil, let pending = pendingPointerMarker else {
+                pendingPointerMarker = nil
+                return nil
+            }
+            pendingPointerMarker = nil
+            return pending
+        }
+        guard let marker else { return nil }
+        let ageMs = captureMonoMs - marker.recordedAtMs
+        guard ageMs >= -150.0, ageMs <= Self.pointerMarkerTTLMs else { return nil }
+        guard displayRect.contains(marker.point) else { return nil }
+        let px = ((marker.point.x - displayRect.origin.x) / displayRect.width) * CGFloat(imageWidth)
+        let py = ((marker.point.y - displayRect.origin.y) / displayRect.height) * CGFloat(imageHeight)
+        let clampedX = max(0.0, min(CGFloat(imageWidth - 1), px.rounded()))
+        let clampedY = max(0.0, min(CGFloat(imageHeight - 1), py.rounded()))
+        return CGPoint(x: clampedX, y: clampedY)
     }
 
     public init(
@@ -773,7 +942,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public func setFrameRate(_ fps: Int) {
-        let clamped = Int32(max(1, min(15, fps)))
+        let clamped = Int32(max(1, min(20, fps)))
         stateLock.lock()
         let changed = targetFPS != clamped
         targetFPS = clamped
@@ -873,6 +1042,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         isRunning = false
         readingLabels = false
         updateTargetMonitorLocked()
+        cancelSuppressionRecoveryLocked()
         targetUnavailable = false
         backgroundTarget = nil
         let existing = stream
@@ -900,12 +1070,20 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     // Vision can still be reading a frame when the frontmost app changes.
     // Use the same time fence at receipt and publication, including A → B → A.
     func foregroundChanged(at timeMs: Double) {
-        stateLock.withLock {
-            guard isRunning, backgroundTarget == nil else { return }
+        let pending: StillFrameRequest? = stateLock.withLock {
+            guard isRunning, backgroundTarget == nil else { return nil }
             clearFrameLocked()
-            _ = postActionFrames.request(after: timeMs)
+            guard postActionFrames.request(after: timeMs) else { return nil }
+            return postActionFrames.pending
         }
         forceNextKeyframe()
+        if let pending {
+            // An idle SCStream emits no frames on a stationary window after switching
+            // away from a protected app; trigger a fresh still capture immediately.
+            captureQueue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
+                self?.captureStill(pending)
+            }
+        }
     }
 
     public func forceNextKeyframe() {
@@ -922,6 +1100,72 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     func currentSettingsForTesting() -> (fps: Int, cursor: Bool, bundleID: String?) {
         stateLock.withLock { (Int(targetFPS), showsCursor, backgroundTarget?.bundleID) }
     }
+
+    /// Warmup pre-capture (`PictureMode.warmup`) invoked on launcher open / speech onset
+    /// so a fresh frame is ready before the user submits, without pinning `SCStream`'s surface pool (P0.2).
+    public func requestWarmupFrame() {
+        let nowMs = SkydiveProtocolConstants.monotonicNowMs()
+        requestPostActionFrame(after: nowMs)
+    }
+
+    /// Captures a safe 1:1 native-Retina ROI JPEG using `SCScreenshotManager` with the
+    /// exact same `SelfExclusionHelper`-filtered `SCContentFilter` and ONLY after
+    /// `captureAllowed(frontBundle:)` succeeds (P0.1). Never uses SLSHW or pins SCStream surfaces.
+    public func captureRetinaROI(
+        globalRect: CGRect,
+        frameSeq: UInt32,
+        completion: @escaping @Sendable (_ jpeg: Data, _ roiRect: [Double]) -> Void
+    ) {
+        captureQueue.async { [weak self] in
+            guard let self else { return }
+            let context = self.stateLock.withLock { () -> (SCContentFilter, SCDisplay, Bool)? in
+                guard self.isRunning, let source = self.snapshotSource else { return nil }
+                return (source.filter, source.display, self.captureMode != .background && self.showsCursor)
+            }
+            guard let (filter, display, cursor) = context else { return }
+            guard CGPreflightScreenCaptureAccess() else { return }
+            let front = self.readFrontmostAndCursor()
+            guard self.captureAllowed(frontBundle: front.bundleID) else { return }
+
+            let clamped = globalRect.intersection(display.frame).integral
+            guard !clamped.isNull, !clamped.isEmpty, clamped.width >= 32, clamped.height >= 32 else { return }
+            let scale = self.displayBackingScale(displayID: display.displayID)
+            let nativeW = Double(clamped.width) * scale
+            let nativeH = Double(clamped.height) * scale
+            let sized = TileBudgetScaler.scaleToBudget(
+                maxTiles: Self.roiTileBudgetCap,
+                srcW: nativeW,
+                srcH: nativeH
+            )
+            let cfg = SCStreamConfiguration()
+            cfg.pixelFormat = kCVPixelFormatType_32BGRA
+            cfg.showsCursor = cursor
+            cfg.sourceRect = CGRect(
+                x: clamped.origin.x - display.frame.origin.x,
+                y: clamped.origin.y - display.frame.origin.y,
+                width: clamped.width,
+                height: clamped.height
+            )
+            cfg.width = max(2, Int(sized.width))
+            cfg.height = max(2, Int(sized.height))
+
+            SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { [weak self] buffer, _ in
+                guard let self, let buffer, buffer.isValid,
+                      let pixels = CMSampleBufferGetImageBuffer(buffer),
+                      let image = self.frameImage(pixels),
+                      let jpeg = self.encodeJPEG(cgImage: image, quality: Self.roiJpegQuality) else { return }
+                let rectArr = [Double(clamped.origin.x), Double(clamped.origin.y), Double(clamped.width), Double(clamped.height)]
+                completion(jpeg, rectArr)
+                self.onROIFeatureReady?(jpeg, frameSeq, rectArr)
+            }
+        }
+    }
+
+    public func latestLumaGrid() -> [UInt8]? {
+        stateLock.withLock { latestLumaGridBuffer }
+    }
+
+    private var latestLumaGridBuffer: [UInt8]?
 
     func requestPostActionFrame(after timeMs: Double, readingFrom frame: UInt64? = nil, owner: pid_t? = nil) {
         let request = stateLock.withLock { () -> StillFrameRequest? in
@@ -1209,7 +1453,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let cfg = SCStreamConfiguration()
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = showsCursorOverride ?? stateLock.withLock { showsCursor }
-        cfg.queueDepth = 3
+        // Depth 6 prevents IOSurface pool starvation at 20 fps when warmup/still frames overlap (P0.2).
+        cfg.queueDepth = Self.streamQueueDepth
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: max(1, fps))
 
         let scale = displayBackingScale(displayID: display.displayID)
@@ -1315,7 +1560,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
         guard let key = LabelFingerprint(image, displayID: displayID, pid: pid, display: display, area: area),
               stillAllowed() else { return }
-        let result = VisualLabels.read(image, display: display, area: area)
+        let excludedRects = excludedOverlayRectsProvider?() ?? []
+        let checker = axActionableChecker
+        let result = VisualLabels.read(
+            image,
+            display: display,
+            area: area,
+            excludedWindowRects: excludedRects,
+            axActionableChecker: checker.map { fn in { pt, box in fn(pid, pt, box) } }
+        )
         guard !result.entries.isEmpty, stillAllowed() else { return }
         stateLock.withLock {
             guard preparationID == ticket else { return }
@@ -1382,6 +1635,29 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         return applyPrivacyDecision(decision, bundleID: suppressedBundle)
     }
 
+    private func startSuppressionRecoveryLocked() {
+        guard isRunning, backgroundTarget == nil, suppressionRecoveryTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: captureQueue)
+        timer.schedule(deadline: .now() + .milliseconds(400), repeating: .milliseconds(400), leeway: .milliseconds(80))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            let stillSuppressed = self.stateLock.withLock { self.isRunning && self.lastSuppressedReason != nil }
+            guard stillSuppressed else {
+                self.stateLock.withLock { self.cancelSuppressionRecoveryLocked() }
+                return
+            }
+            let front = self.readFrontmostAndCursor()
+            _ = self.captureAllowed(frontBundle: front.bundleID)
+        }
+        suppressionRecoveryTimer = timer
+        timer.resume()
+    }
+
+    private func cancelSuppressionRecoveryLocked() {
+        suppressionRecoveryTimer?.cancel()
+        suppressionRecoveryTimer = nil
+    }
+
     func applyPrivacyDecision(_ decision: PrivacyGateDecision, bundleID suppressedBundle: String?) -> Bool {
         switch decision {
         case .suppressed(let reason):
@@ -1390,6 +1666,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 lastSuppressedReason = reason
                 lastSuppressedBundleID = suppressedBundle
                 clearFrameLocked()
+                startSuppressionRecoveryLocked()
                 return changed
             }
             if shouldEmit {
@@ -1397,10 +1674,22 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
             return false
         case .allowed:
-            stateLock.withLock {
-                if lastSuppressedReason != nil { diffDetector.reset() }
+            let recoveredRequest: StillFrameRequest? = stateLock.withLock { () -> StillFrameRequest? in
+                let wasSuppressed = lastSuppressedReason != nil
+                cancelSuppressionRecoveryLocked()
                 lastSuppressedReason = nil
                 lastSuppressedBundleID = nil
+                guard wasSuppressed else { return nil }
+                diffDetector.reset()
+                guard isRunning, backgroundTarget == nil else { return nil }
+                let nowMs = SkydiveProtocolConstants.monotonicNowMs()
+                guard postActionFrames.request(after: nowMs) else { return nil }
+                return postActionFrames.pending
+            }
+            if let recoveredRequest {
+                captureQueue.asyncAfter(deadline: .now() + .milliseconds(35)) { [weak self] in
+                    self?.captureStill(recoveredRequest)
+                }
             }
             return true
         }
@@ -1462,6 +1751,17 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
         }
 
+        let (currentDisplayID, displays, cropRect) = stateLock.withLock {
+            (activeDisplayID, cachedDisplays, activeCaptureRect)
+        }
+        let activeDesc = displays.first(where: { $0.displayId == currentDisplayID })
+        let fullDisplayRect = activeDesc.flatMap { d -> CGRect? in
+            guard d.rect.count >= 4 else { return nil }
+            return CGRect(x: d.rect[0], y: d.rect[1], width: d.rect[2], height: d.rect[3])
+        } ?? CGDisplayBounds(currentDisplayID)
+        let displayRect = cropRect ?? fullDisplayRect
+        let scale = activeDesc?.scale ?? displayBackingScale(displayID: currentDisplayID)
+
         let tier = request?.tier ?? .standard
         var diffBox: [Double]?
         guard let lumaGrid = FrameChangeDetector.sampleBGRA(
@@ -1476,8 +1776,24 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                   let anchor = labelAnchor, let original = latestCGImage else { return nil }
             return (anchor, original)
         }
+        let excludedOverlayRects = excludedOverlayRectsProvider?() ?? []
         if tier == .standard {
-            let diff = diffDetector.evaluate(lumaGrid: lumaGrid)
+            let normalizedExcluded: [CGRect] = {
+                guard displayRect.width > 0, displayRect.height > 0, !excludedOverlayRects.isEmpty else {
+                    return []
+                }
+                return excludedOverlayRects.compactMap { r -> CGRect? in
+                    let clipped = r.intersection(displayRect)
+                    guard !clipped.isNull, clipped.width > 1, clipped.height > 1 else { return nil }
+                    return CGRect(
+                        x: (clipped.minX - displayRect.minX) / displayRect.width,
+                        y: (clipped.minY - displayRect.minY) / displayRect.height,
+                        width: clipped.width / displayRect.width,
+                        height: clipped.height / displayRect.height
+                    )
+                }
+            }()
+            let diff = diffDetector.evaluate(lumaGrid: lumaGrid, ignoreNormalizedRects: normalizedExcluded)
             guard diff.changed || decision == .send || compareLabels != nil else { return }
             diffBox = diff.diffBox
         }
@@ -1487,22 +1803,30 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         guard width > 0, height > 0 else { return }
 
         let quality = tier == .inspect ? min(0.9, max(jpegQuality, 0.82)) : jpegQuality
-        guard let encoded = encodeJPEGAndImage(pixelBuffer: pixelBuffer, quality: quality),
-              encoded.data.count <= SkydiveProtocolConstants.maxScreenFrameBytes else {
+        guard let rawImage = frameImage(pixelBuffer) else { return }
+
+        // B1: Optional one-shot in-memory red crosshair on post-action VLM JPEG copy
+        // (never shown on desktop, never baked into `latestCGImage` used by OCR/inspect).
+        var pointerMarkerPixels: [Int]?
+        let imageForJPEG: CGImage
+        if request?.labelArea == nil,
+           let markerPt = consumePendingPointerMarkerForFrame(
+               captureMonoMs: captureMonoMs,
+               displayRect: displayRect,
+               imageWidth: rawImage.width,
+               imageHeight: rawImage.height
+           ),
+           let marked = PointerCrosshairRenderer.composite(onto: rawImage, point: markerPt) {
+            imageForJPEG = marked
+            pointerMarkerPixels = [Int(markerPt.x.rounded()), Int(markerPt.y.rounded())]
+        } else {
+            imageForJPEG = rawImage
+        }
+        guard let jpegData = encodeJPEG(cgImage: imageForJPEG, quality: quality),
+              jpegData.count <= SkydiveProtocolConstants.maxScreenFrameBytes else {
             return
         }
-        let jpegData = encoded.data
-
-        let (currentDisplayID, displays, cropRect) = stateLock.withLock {
-            (activeDisplayID, cachedDisplays, activeCaptureRect)
-        }
-        let activeDesc = displays.first(where: { $0.displayId == currentDisplayID })
-        let fullDisplayRect = activeDesc.flatMap { d -> CGRect? in
-            guard d.rect.count >= 4 else { return nil }
-            return CGRect(x: d.rect[0], y: d.rect[1], width: d.rect[2], height: d.rect[3])
-        } ?? CGDisplayBounds(currentDisplayID)
-        let displayRect = cropRect ?? fullDisplayRect
-        let scale = activeDesc?.scale ?? displayBackingScale(displayID: currentDisplayID)
+        let encoded = (data: jpegData, image: rawImage)
 
         // The first live image can win the race against the fallback still.
         // Read it in place rather than capturing the same screen twice.
@@ -1528,7 +1852,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                key == LabelFingerprint(encoded.image, displayID: currentDisplayID, pid: pid, display: displayRect, area: area) {
                 labels = result
             } else {
-                labels = VisualLabels.read(encoded.image, display: displayRect, area: area)
+                let checker = axActionableChecker
+                let frontPID = frontInfo.pid
+                labels = VisualLabels.read(
+                    encoded.image,
+                    display: displayRect,
+                    area: area,
+                    excludedWindowRects: excludedOverlayRects,
+                    axActionableChecker: (checker != nil && frontPID != nil) ? { pt, box in checker!(frontPID!, pt, box) } : nil
+                )
             }
             // A text pass can outlast a focus or permission change.
             let front = readFrontmostAndCursor()
@@ -1562,10 +1894,12 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
             frameSeq &+= 1
             if frameSeq == 0 { frameSeq = 1 }
+            latestLumaGridBuffer = lumaGrid
             clicks.publish(seq: UInt64(frameSeq), rect: displayRect, grid: lumaGrid, labelArea: area)
             return (fenceSnap, frameSeq, clicks.replaced)
         }
         guard let (fenceSnap, seq, replaced) = publication else { return }
+        onLumaGridSampled?(lumaGrid, UInt64(seq), captureMonoMs)
 
         let displayJSON: [JSONValue] = displays.map { d in
             .object([
@@ -1620,6 +1954,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
         if let diffBox {
             meta["diff_box"] = .array(diffBox.map { .double($0) })
+        }
+        if let marker = pointerMarkerPixels, marker.count == 2 {
+            meta["last_pointer_marker"] = .array([.int(Int64(marker[0])), .int(Int64(marker[1]))])
         }
 
         guard stateLock.withLock({
