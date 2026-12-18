@@ -1199,7 +1199,10 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         let cleanDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hasExternal = externalReplyText(for: state, label: label, detail: detail) != nil
         let genericActive: Set<String> = [
-            "", "working", "working…", "thinking", "thinking…", "waiting", "waiting…", "listening", "listening…",
+            "", "working", "working…", "working...",
+            "thinking", "thinking…", "thinking...",
+            "waiting", "waiting…", "waiting...",
+            "listening", "listening…", "listening...",
         ]
         if state != .listening && !hasExternal && !cleanLabel.isEmpty && cleanLabel.count <= 28 && !cleanLabel.contains("\n") {
             if !genericActive.contains(cleanLabel.lowercased()) {

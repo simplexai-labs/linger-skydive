@@ -328,7 +328,9 @@ final class HyperHarnessTests: XCTestCase {
             frameFence: fence,
             axBuilder: AXSnapshotBuilder(privacyPolicy: PrivacyPolicy()),
             modifierTracker: ModifierTracker(),
-            inputTap: UserInputTap()
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.apple.Safari" },
+            secureInputChecker: { false }
         )
 
         // Native verbs allowed in actingVerbs and return structured post_state in dry-run.
@@ -392,7 +394,9 @@ final class HyperHarnessTests: XCTestCase {
             frameFence: fence,
             axBuilder: AXSnapshotBuilder(privacyPolicy: PrivacyPolicy()),
             modifierTracker: ModifierTracker(),
-            inputTap: UserInputTap()
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.apple.Safari" },
+            secureInputChecker: { false }
         )
 
         let payload = ComputerCommandsPayload(
@@ -677,7 +681,9 @@ final class HyperHarnessTests: XCTestCase {
             frameFence: fence,
             axBuilder: AXSnapshotBuilder(privacyPolicy: PrivacyPolicy()),
             modifierTracker: ModifierTracker(),
-            inputTap: UserInputTap()
+            inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.apple.Safari" },
+            secureInputChecker: { false }
         )
 
         // Valid http and https URLs resolve to .webURL(url).
@@ -823,10 +829,13 @@ final class HyperHarnessTests: XCTestCase {
         XCTAssertEqual(anim.keyPath, "opacity")
         XCTAssertGreaterThan(anim.duration, 0.0)
 
-        // Generic "Working" label promotes concise detail step into the capsule slot.
+        // Generic "Working…" / "Working..." labels promote concise detail step into the capsule slot.
         let acting = OverlayWindowController.compactStatusDisplay(for: .working, label: "Working…", detail: "Opening Safari")
         XCTAssertEqual(acting.text, "Opening Safari")
         XCTAssertFalse(acting.isPlaceholder)
+        let actingAscii = OverlayWindowController.compactStatusDisplay(for: .working, label: "Working...", detail: "Verifying page")
+        XCTAssertEqual(actingAscii.text, "Verifying page")
+        XCTAssertFalse(actingAscii.isPlaceholder)
 
         // Idle & Done keep clean "Talk or type" placeholder.
         let idle = OverlayWindowController.compactStatusDisplay(for: .idle, label: "", detail: nil)
