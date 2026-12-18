@@ -355,7 +355,7 @@ export function buildFencedPlannerPrompt(
     const scaleHint =
       effectiveSpace === "pixels"
         ? `Coordinate scale: 100 picture pixels span ${ptPer100PxX}x${ptPer100PxY} desktop points.`
-        : `Coordinate scale: 0-1000 grid spans ${Math.round(rw)}x${Math.round(rh)} desktop points.`;
+        : "Coordinate grid: normalized 0-1000 (0 0 top-left to 1000 1000 bottom-right).";
     const tierHint =
       tier === "inspect"
         ? `Resolution tier: inspect high-res (${tileCount} 32x32 tiles, <=2048).`
@@ -363,8 +363,15 @@ export function buildFencedPlannerPrompt(
           ? `Resolution tier: standard (${tileCount} 32x32 tiles).`
           : `Current frame is standard cruising resolution (${tileCount} 32x32 tiles, <=768). If text or small icons are unreadable, emit inspect X Y W H to receive a high-resolution frame (<=2048 tiles) next turn.`;
 
+    // Omit raw pixel/point dimensions in norm1000 mode so VLMs (such as Qwen)
+    // do not mix pixel coordinates with their native 0-1000 normalized grid.
+    const screenshotHeader =
+      effectiveSpace === "pixels"
+        ? `Screenshot: ${input.frameMeta.width}x${input.frameMeta.height} px (display ${input.frameMeta.display_id}, ${Math.round(rw)}x${Math.round(rh)} pt, scale ${input.frameMeta.scale}x)`
+        : `Screenshot: display ${input.frameMeta.display_id} (normalized 0-1000 grid)`;
+
     const screenLines = [
-      `Screenshot: ${input.frameMeta.width}x${input.frameMeta.height} px (display ${input.frameMeta.display_id}, ${Math.round(rw)}x${Math.round(rh)} pt, scale ${input.frameMeta.scale}x)`,
+      screenshotHeader,
       scaleHint,
       tierHint,
       `Frontmost app: ${input.frameMeta.frontmost_app ?? "unknown"} (${input.frameMeta.frontmost_bundle_id ?? "unknown"})`,
@@ -1042,6 +1049,145 @@ export class OpenAIModelAdapter implements ModelAdapter {
     const text = json.choices?.[0]?.message?.content ?? "";
     return parseRiskDecisionJson(text);
   }
+
+  /**
+   * High-precision normalized 0-1000 visual target grounding using native
+   * `{"point_2d": [x, y]}` / `{"refusal": true}` structured JSON without
+   * leaking raw pixel dimensions into the prompt.
+   */
+  async groundTarget(options: GroundTargetOptions): Promise<GroundTargetResult> {
+    if (!this.supportsVision) {
+      throw new SkydiveModelError(
+        "MODEL_VISION_UNSUPPORTED",
+        `Model ${this.model} does not support vision`,
+      );
+    }
+    const t0 = Date.now();
+    const b64 = Buffer.from(options.frameJpeg).toString("base64");
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+    };
+    if (this.#apiKey.length > 0) {
+      headers.authorization = `Bearer ${this.#apiKey}`;
+    }
+    const imageUrl: Record<string, unknown> = {
+      url: `data:image/jpeg;base64,${b64}`,
+    };
+    if (this.provider === "openai") {
+      imageUrl.detail = "high";
+    }
+    const body: Record<string, unknown> = {
+      model: this.model,
+      stream: false,
+      temperature: 0.0,
+      max_tokens: options.maxTokens ?? 4096,
+      messages: [
+        { role: "system", content: NATIVE_GROUNDING_SYSTEM_PROMPT },
+        {
+          role: "user",
+          content: [
+            { type: "image_url", image_url: imageUrl },
+            {
+              type: "text",
+              text: `Target UI element: ${options.instruction}`,
+            },
+          ],
+        },
+      ],
+    };
+    const enableThinking = options.enableThinking ?? true;
+    if (this.provider === "openai-compatible") {
+      body.chat_template_kwargs = { enable_thinking: enableThinking };
+    }
+    if (this.#reasoningEffort !== undefined) {
+      body.reasoning_effort = this.#reasoningEffort;
+    }
+    const response = await this.#fetchFn(`${this.#baseUrl}/chat/completions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: options.signal,
+    });
+    if (!response.ok) {
+      throw new SkydiveModelError(
+        "MODEL_REQUEST_FAILED",
+        `OpenAI groundTarget failed with status ${response.status}`,
+      );
+    }
+    const json = (await response.json()) as {
+      readonly choices?: ReadonlyArray<{
+        readonly message?: { readonly content?: string };
+      }>;
+    };
+    const raw = (json.choices?.[0]?.message?.content ?? "").trim();
+    const parsed = parseGroundedPointJson(raw);
+    return {
+      point: parsed.point,
+      refused: parsed.refused,
+      raw,
+      elapsedMs: Date.now() - t0,
+    };
+  }
+}
+
+export interface GroundTargetOptions {
+  readonly instruction: string;
+  readonly frameJpeg: Uint8Array;
+  readonly enableThinking?: boolean;
+  readonly maxTokens?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface GroundTargetResult {
+  readonly point: readonly [number, number] | null;
+  readonly refused: boolean;
+  readonly raw: string;
+  readonly elapsedMs: number;
+}
+
+const NATIVE_GROUNDING_SYSTEM_PROMPT = [
+  "You are a precise GUI element grounding assistant.",
+  "Given a desktop screenshot and a user instruction, determine whether the requested target UI element actually exists on the current screen.",
+  "Use normalized 0-1000 coordinates (x from 0 to 1000 left-to-right, y from 0 to 1000 top-to-bottom).",
+  "Reply ONLY with a single JSON object (no other text):",
+  '- If the target exists on screen: {"point_2d": [x, y]}',
+  '- If the target genuinely does not exist anywhere on the current screen: {"refusal": true}',
+].join("\n");
+
+export function parseGroundedPointJson(text: string): {
+  readonly point: readonly [number, number] | null;
+  readonly refused: boolean;
+} {
+  const trimmed = text.trim();
+  if (!trimmed) return { point: null, refused: false };
+  if (/"refusal"\s*:\s*true/i.test(trimmed)) {
+    return { point: null, refused: true };
+  }
+  const ptMatch = trimmed.match(
+    /"point_2d"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]/,
+  );
+  if (ptMatch) {
+    const x = Number(ptMatch[1]);
+    const y = Number(ptMatch[2]);
+    if (x >= 0 && x <= 1000 && y >= 0 && y <= 1000) {
+      return { point: [x, y], refused: false };
+    }
+  }
+  const boxMatch = trimmed.match(
+    /"bbox_2d"\s*:\s*\[\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\]/,
+  );
+  if (boxMatch) {
+    const x1 = Number(boxMatch[1]);
+    const y1 = Number(boxMatch[2]);
+    const x2 = Number(boxMatch[3]);
+    const y2 = Number(boxMatch[4]);
+    const cx = (x1 + x2) / 2;
+    const cy = (y1 + y2) / 2;
+    if (cx >= 0 && cx <= 1000 && cy >= 0 && cy <= 1000) {
+      return { point: [cx, cy], refused: false };
+    }
+  }
+  return { point: null, refused: false };
 }
 
 export class OpenAICompatibleModelAdapter extends OpenAIModelAdapter {

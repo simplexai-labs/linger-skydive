@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   AnthropicModelAdapter,
+  buildFencedPlannerPrompt,
   createModelAdapter,
   DisplayFrameFence,
   FakeModelAdapter,
   FrameRing,
   LineParser,
   MultiDisplayComposition,
+  parseGroundedPointJson,
   PlannerLoop,
   SafetyGate,
   SkydiveControlClient,
@@ -459,5 +461,43 @@ describe("SkydiveEngine silent say suppression", () => {
       await client.close();
       await engine.stop("shutdown");
     }
+  });
+
+  it("omits raw pixel dimensions from norm1000 prompts and parses native point_2d JSON", () => {
+    const normPrompt = buildFencedPlannerPrompt({
+      turnId: "t-norm",
+      userText: "Click filter icon",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      requiresVision: true,
+      frameMeta: makeFrameMeta(1, { width: 1920, height: 1080 }),
+    });
+    expect(normPrompt.user).not.toContain("1920x1080 px");
+    expect(normPrompt.user).toContain("normalized 0-1000 grid");
+
+    const pxPrompt = buildFencedPlannerPrompt({
+      turnId: "t-px",
+      userText: "Click filter icon",
+      mode: "drive",
+      coordinateSpace: "pixels",
+      requiresVision: true,
+      frameMeta: makeFrameMeta(1, { width: 1920, height: 1080 }),
+    });
+    expect(pxPrompt.user).toContain("1920x1080 px");
+
+    expect(parseGroundedPointJson('{"point_2d": [748, 318]}')).toEqual({
+      point: [748, 318],
+      refused: false,
+    });
+    expect(parseGroundedPointJson('{"refusal": true}')).toEqual({
+      point: null,
+      refused: true,
+    });
+    expect(parseGroundedPointJson('{"bbox_2d": [100, 200, 300, 400]}')).toEqual(
+      {
+        point: [200, 300],
+        refused: false,
+      },
+    );
   });
 });
