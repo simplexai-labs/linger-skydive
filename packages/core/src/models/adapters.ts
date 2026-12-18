@@ -241,6 +241,7 @@ function buildSystemPrompt(
       "wait MS                   (max 10000)",
       "inspect X Y W H           (request a higher-resolution view for the next turn)",
       'say "short reply"         (brief HUD/spoken reply ONLY for final answers, blockers, or task completion; NEVER narrate routine clicks, typing, scrolling, or movement steps)',
+      'point X Y "label" | box X Y W H "label" | circle X Y R ["label"] | arrow X1 Y1 X2 Y2 ["lbl"] | step 1 X Y ["lbl"] | label X Y "text" | clear (non-acting screen annotation overlays when asked to point out, circle, highlight, or annotate UI; also accepts #N element refs)',
       'note "text"               (remember a fact for later turns)',
       'done "summary"            (the whole task is complete and verified)',
     );
