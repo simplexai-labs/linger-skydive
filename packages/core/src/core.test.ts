@@ -10,6 +10,7 @@ import {
   SkydiveControlServer,
   applySkydiveSettingUpdate,
   assertVisionSupport,
+  buildFencedPlannerPrompt,
   createModelAdapter,
   createSkydiveSettingsState,
   decodeBinaryFrame,
@@ -130,5 +131,21 @@ describe("@open-skydive/core self-check", () => {
         requiresVision: true,
       }),
     ).toThrow(/does not support vision frames/);
+  });
+
+  it("includes first-class screen annotation rules, silent action done rule, and sessionContext in drive prompts", () => {
+    const prompt = buildFencedPlannerPrompt({
+      turnId: "t-session-ctx",
+      userText: "continue",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      sessionContext:
+        'Recent session context:\n- Previous task (PAUSED when user took over mouse/keyboard): "open calculator and compute 6*7" | executed: open "Calculator"',
+    });
+    expect(prompt.system).toContain("Screen annotations");
+    expect(prompt.system).toContain("You CAN draw directly on the user's screen");
+    expect(prompt.system).toContain("finish pure action/annotation tasks with bare done");
+    expect(prompt.user).toContain("Recent session context:");
+    expect(prompt.user).toContain("PAUSED when user took over mouse/keyboard");
   });
 });

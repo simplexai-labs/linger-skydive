@@ -1160,12 +1160,13 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let genericStatuses: Set<String> = [
-            "", "idle", "done", "error", "working", "working…", "thinking", "thinking…",
+            "", "idle", "done", "ready", "error", "working", "working…", "thinking", "thinking…",
+            "planning", "executing",
             "listening", "listening…", "listening...", "waiting", "waiting…", "paused", "stopped",
             "skydive ready", "ask skydive…", "talk or type", "checking safety...", "stopped (esc × 2)",
         ]
         let lowerLabel = cleanLabel.lowercased()
-        let labelIsGeneric = genericStatuses.contains(lowerLabel)
+        let labelIsGeneric = genericStatuses.contains(lowerLabel) || lowerLabel.hasPrefix("planning (")
 
         switch state {
         case .done, .error:
@@ -1199,17 +1200,22 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         let cleanDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hasExternal = externalReplyText(for: state, label: label, detail: detail) != nil
         let genericActive: Set<String> = [
-            "", "working", "working…", "working...",
+            "", "ready", "working", "working…", "working...",
             "thinking", "thinking…", "thinking...",
+            "planning", "executing",
             "waiting", "waiting…", "waiting...",
             "listening", "listening…", "listening...",
         ]
+        let lowerCleanLabel = cleanLabel.lowercased()
         if state != .listening && !hasExternal && !cleanLabel.isEmpty && cleanLabel.count <= 28 && !cleanLabel.contains("\n") {
-            if !genericActive.contains(cleanLabel.lowercased()) {
+            if !genericActive.contains(lowerCleanLabel) && !lowerCleanLabel.hasPrefix("planning (") {
                 return (cleanLabel, false)
             }
             if !cleanDetail.isEmpty && cleanDetail.count <= 28 && !cleanDetail.contains("\n") {
                 return (cleanDetail, false)
+            }
+            if lowerCleanLabel.hasPrefix("planning (") || lowerCleanLabel == "planning" || lowerCleanLabel == "executing" {
+                return ("Talk or type", true)
             }
             return (cleanLabel, false)
         }
@@ -1434,6 +1440,12 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             self.isSpeaking = speaking
             self.refreshStatusAppearance()
             self.layoutCapsuleContents(animated: self.isVisible)
+        }
+    }
+
+    public func hideReplyBubble() {
+        DispatchQueue.main.async { [weak self] in
+            self?.hideReplyBubbleImmediate()
         }
     }
 

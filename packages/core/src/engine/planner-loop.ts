@@ -592,6 +592,7 @@ export class PlannerLoop {
     readonly coordinateSpace: SkydiveCoordinateSpace;
     readonly requiresVision?: boolean;
     readonly systemPrompt?: string;
+    readonly sessionContext?: string;
     readonly targetBundleId?: string;
     readonly targetPid?: number;
     readonly submittedMonotonicMs?: number;
@@ -962,11 +963,7 @@ export class PlannerLoop {
         // Preserve the model's exact references while newer frames arrive.
         this.#sink.sendLabelUpdated(
           "thinking",
-          isInstantFastPath || continuation
-            ? "Executing"
-            : maxTurns > 1
-              ? `Planning (${step}/${maxTurns})`
-              : "Planning",
+          "Thinking",
           undefined,
           stepAx?.table_id,
           frame?.seq,
@@ -1067,6 +1064,7 @@ export class PlannerLoop {
           visualFollow: offer?.visual,
           pathFollow: offer?.path,
           systemPrompt: params.systemPrompt,
+          sessionContext: params.sessionContext,
           turnNumber: maxTurns > 1 ? step : undefined,
           maxTurns: maxTurns > 1 ? maxTurns : undefined,
           maxOutputTokens:
@@ -1371,7 +1369,7 @@ export class PlannerLoop {
               actionMeta = image.meta;
               this.#sink.sendLabelUpdated(
                 "thinking",
-                "Executing",
+                "Thinking",
                 undefined,
                 scan.table_id,
                 image.seq,
@@ -3176,7 +3174,7 @@ export class PlannerLoop {
           shape: "label",
           rect: [pt.x, pt.y, 1, 1],
           text: command.text,
-          ttl_ms: 4_000,
+          ttl_ms: 8_000,
         });
         return undefined;
       }
@@ -3186,7 +3184,7 @@ export class PlannerLoop {
           shape: "label",
           rect: [pt.x, pt.y, 1, 1],
           text: command.text,
-          ttl_ms: 4_000,
+          ttl_ms: 8_000,
         });
         return undefined;
       }
@@ -3199,7 +3197,7 @@ export class PlannerLoop {
           shape: "step",
           rect: [pt.x - 14, pt.y - 14, 28, 28],
           text: badge,
-          ttl_ms: 5_000,
+          ttl_ms: 8_000,
         });
         return undefined;
       }
@@ -3215,7 +3213,7 @@ export class PlannerLoop {
               shape: "circle",
               rect: [cx - r, cy - r, r * 2, r * 2],
               text: command.text,
-              ttl_ms: 4_000,
+              ttl_ms: 8_000,
             });
             return undefined;
           }
@@ -3232,7 +3230,7 @@ export class PlannerLoop {
           shape: "circle",
           rect: [global.x, global.y, global.width, global.height],
           text: command.text,
-          ttl_ms: 4_000,
+          ttl_ms: 8_000,
         });
         return undefined;
       }
@@ -3244,7 +3242,7 @@ export class PlannerLoop {
           rect: [start.x, start.y, 1, 1],
           end: [end.x, end.y],
           text: command.text,
-          ttl_ms: 4_000,
+          ttl_ms: 8_000,
         });
         return undefined;
       }
@@ -3257,7 +3255,7 @@ export class PlannerLoop {
               shape: "highlight",
               rect: [x, y, Math.max(4, w), Math.max(4, h)],
               text: command.text,
-              ttl_ms: 4_000,
+              ttl_ms: 8_000,
             });
             return undefined;
           }

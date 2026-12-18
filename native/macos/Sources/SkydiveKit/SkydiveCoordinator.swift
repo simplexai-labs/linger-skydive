@@ -494,6 +494,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         overlayController.onStop = { [weak self] in
             guard let self else { return }
+            let baseSessionMode = self.stateLock.withLock { () -> SkydiveMode in
+                self.currentState = .idle
+                self.stoppedByKillswitch = true
+                self.currentMode = self.sessionMode
+                return self.sessionMode
+            }
+            self.inputTap.setDrivingTurn(false)
+            self.inputTap.setMode(baseSessionMode)
             self.interruptionLock.withLock {
                 self.commandExecutor.recordInterruption()
                 _ = self.modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
@@ -505,6 +513,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.stopMicIfNeeded(commit: false)
             }
             self.speechManager.clearAudio()
+            self.overlayController.clearInk()
+            self.overlayController.hideReplyBubble()
+            self.overlayController.updateMode(baseSessionMode)
+            self.overlayController.updateState(.idle, label: "Ready", detail: nil)
         }
 
         overlayController.onConfirmResponse = { [weak self] confirmId, approved in

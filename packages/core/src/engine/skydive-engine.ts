@@ -173,6 +173,13 @@ export class SkydiveEngine extends EventEmitter {
   #settings: SkydiveSettingsState;
   #enabled: boolean;
   #sessionId = randomUUID();
+  #sessionHistory: {
+    readonly userText: string;
+    readonly outcome: "completed" | "paused_by_user" | "stopped" | "incomplete";
+    readonly executedCommands: readonly string[];
+    readonly summary?: string;
+    readonly timestampMs: number;
+  }[] = [];
   #launcherState: SkydiveLauncherState = "closed";
   #buddyState: SkydiveBuddyState = "idle";
   #settingsReady = true;
@@ -479,6 +486,80 @@ export class SkydiveEngine extends EventEmitter {
     return this.#appNotes;
   }
 
+  clearSessionHistory(): void {
+    this.#sessionHistory = [];
+  }
+
+  #buildSessionContext(): string | undefined {
+    const now = this.#nowMs();
+    const ttlMs = 15 * 60 * 1000;
+    this.#sessionHistory = this.#sessionHistory.filter(
+      (entry) => now - entry.timestampMs <= ttlMs,
+    );
+    if (this.#sessionHistory.length === 0) return undefined;
+
+    const lines: string[] = ["Recent session context:"];
+    for (const entry of this.#sessionHistory.slice(-4)) {
+      const cmds =
+        entry.executedCommands.length > 0
+          ? ` | executed: ${entry.executedCommands.slice(-8).join("; ")}`
+          : "";
+      const summary =
+        entry.summary && entry.summary.trim().length > 0 && entry.summary !== "Done"
+          ? ` | result: ${entry.summary.trim()}`
+          : "";
+      if (entry.outcome === "paused_by_user") {
+        lines.push(
+          `- Previous task (PAUSED when user took over mouse/keyboard): "${entry.userText}"${cmds}`,
+        );
+      } else {
+        lines.push(
+          `- Earlier task (${entry.outcome}): "${entry.userText}"${cmds}${summary}`,
+        );
+      }
+    }
+    const latest = this.#sessionHistory[this.#sessionHistory.length - 1];
+    if (latest?.outcome === "paused_by_user") {
+      lines.push(
+        "If the user is asking to continue or follow up on the paused task, resume it directly from the current screen state without repeating steps that are already complete.",
+      );
+    }
+    return lines.join("\n");
+  }
+
+  #recordSessionTurn(userText: string, result: TurnRunResult): void {
+    const trimmed = userText.trim();
+    if (!trimmed) return;
+    const executedCommands = result.records
+      .filter(
+        (r) =>
+          r.executed &&
+          r.command.verb !== "done" &&
+          r.command.verb !== "say" &&
+          r.command.verb !== "note",
+      )
+      .map((r) => r.command.line)
+      .slice(-10);
+    const outcome: "completed" | "paused_by_user" | "stopped" | "incomplete" =
+      result.cancelledReason === "user_takeover"
+        ? "paused_by_user"
+        : result.cancelledReason
+          ? "stopped"
+          : result.ok
+            ? "completed"
+            : "incomplete";
+    this.#sessionHistory.push({
+      userText: trimmed,
+      outcome,
+      executedCommands,
+      summary: result.doneSummary,
+      timestampMs: this.#nowMs(),
+    });
+    if (this.#sessionHistory.length > 6) {
+      this.#sessionHistory = this.#sessionHistory.slice(-6);
+    }
+  }
+
   get voice(): VoiceSessionController {
     return this.#voice;
   }
@@ -694,6 +775,12 @@ export class SkydiveEngine extends EventEmitter {
     this.#server.sendJson("audio.clear", {
       reason: reason === "escape_killswitch" ? "escape" : "stop",
     });
+    if (reason !== "shutdown") {
+      this.#server.sendJson("computer.label.updated", {
+        state: "idle",
+        label: "Ready",
+      });
+    }
     if (reason === "shutdown") {
       this.#server.sendJson("session.stop", { reason });
     }
@@ -971,12 +1058,14 @@ export class SkydiveEngine extends EventEmitter {
           .join("\n\n")
       : this.#settings.systemPrompt || undefined;
 
+    const sessionContext = this.#buildSessionContext();
     const result = await this.#planner.runTurn({
       userText: prompt,
       mode: effectiveMode,
       coordinateSpace: this.#settings.coordinateSpace,
       requiresVision: textOnlyFallback ? false : options.requiresVision,
       systemPrompt: effectiveSystemPrompt,
+      sessionContext,
       targetBundleId: textOnlyFallback ? undefined : options.targetBundleId,
       targetPid: textOnlyFallback ? undefined : options.targetPid,
       submittedMonotonicMs: textOnlyFallback
@@ -993,6 +1082,7 @@ export class SkydiveEngine extends EventEmitter {
     } else {
       this.#lastError = undefined;
     }
+    this.#recordSessionTurn(prompt, result);
     const stats = result.telemetry;
     this.#logger.info("skydive.turn_finished", {
       ok: result.ok,
