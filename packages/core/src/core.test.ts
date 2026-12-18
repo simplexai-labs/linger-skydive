@@ -149,6 +149,15 @@ describe("@open-skydive/core self-check", () => {
     expect(prompt.system).toContain("finish pure action/annotation tasks with bare done");
     expect(prompt.user).toContain("Recent session context:");
     expect(prompt.user).toContain("PAUSED when user took over mouse/keyboard");
+
+    // Leaked Qwen control tags (`<tool_call>`, `<|im_end|>`) must be stripped before tokenizing.
+    const parser = new LineParser({ coordinateSpace: "norm1000" });
+    const stripped = parser.parseLine("click 560 450 left<tool_call>");
+    expect(stripped.ok).toBe(true);
+    if (stripped.ok) {
+      expect(stripped.command.verb).toBe("click");
+      expect(stripped.command.targetPoint).toEqual([560, 450]);
+    }
   });
 
   it("yields cooperatively on notifyUserInteraction and resumes on the next step without cancelling", async () => {

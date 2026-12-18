@@ -1612,7 +1612,17 @@ export class PlannerLoop {
                       }
                     }
 
-                    confirmed.push(execCmd.line);
+                    const axLabel =
+                      execCmd.elementIndex !== undefined
+                        ? actionObservation.ax?.elements.find(
+                            (e) => e.n === execCmd.elementIndex,
+                          )?.name
+                        : undefined;
+                    const labeledLine =
+                      axLabel && axLabel.trim().length > 0
+                        ? `${execCmd.line} ("${axLabel.trim().slice(0, 32)}")`
+                        : execCmd.line;
+                    confirmed.push(labeledLine);
 
                     if (execCmd.verb === "inspect") {
                       stepHadInspect = true;

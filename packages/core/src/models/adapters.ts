@@ -887,6 +887,9 @@ export class OpenAIModelAdapter implements ModelAdapter {
     ) {
       body.chat_template_kwargs = { enable_thinking: effectiveEnableThinking };
     }
+    if (this.provider === "openai-compatible") {
+      body.stop = ["<tool_call>", "<|im_end|>"];
+    }
     if (this.#reasoningEffort !== undefined) {
       body.reasoning_effort = this.#reasoningEffort;
     }

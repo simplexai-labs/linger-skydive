@@ -156,6 +156,10 @@ function isIgnorableLine(trimmed: string): boolean {
 
 function preprocessLine(rawLine: string): string {
   let line = stripDsmlTags(rawLine);
+  // Strip leaked LLM tool/stop control tags (e.g., Qwen `<tool_call>` or `<|im_end|>`).
+  line = line
+    .replace(/<\/?(?:tool_call|tool_response)>|<\|(?:im_end|im_start|endoftext)\|>/gi, "")
+    .trim();
   // Strip leading list markers like "- ", "* ", "1. ", "2) ".
   line = line.replace(/^(?:[-*•]\s+|\d+[.)]\s+)/, "").trim();
   // Strip wrapping inline code backticks when the entire line is wrapped.
