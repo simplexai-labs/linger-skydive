@@ -10,11 +10,13 @@ export const SKYDIVE_EVENT_SOURCE_USER_DATA = 0x534b5944;
 export const BINARY_KIND_JPEG = 1 as const;
 export const BINARY_KIND_MIC_PCM16 = 2 as const;
 export const BINARY_KIND_TTS_PCM16 = 3 as const;
+export const BINARY_KIND_ROI_JPEG = 4 as const;
 
 export type SkydiveBinaryKind =
   | typeof BINARY_KIND_JPEG
   | typeof BINARY_KIND_MIC_PCM16
-  | typeof BINARY_KIND_TTS_PCM16;
+  | typeof BINARY_KIND_TTS_PCM16
+  | typeof BINARY_KIND_ROI_JPEG;
 
 export type SkydiveMode = "dry-run" | "background" | "drive" | "guide";
 export type SkydiveVoiceMode =
@@ -22,6 +24,7 @@ export type SkydiveVoiceMode =
   | "local-live"
   | "xai-live"
   | "push-to-talk";
+export type SkydiveVoiceSttMode = "native" | "server";
 export type SkydiveMicState =
   | "off"
   | "starting"
@@ -223,12 +226,15 @@ export interface SessionCreatedData {
   readonly capabilities: readonly string[];
   readonly protected_bundle_ids: readonly string[];
   readonly protocol_version?: number;
+  readonly visible?: boolean;
+  readonly voice_stt_mode?: SkydiveVoiceSttMode;
   readonly anchor?: SkydiveAnchor;
   readonly frame_rate?: number;
   readonly shows_cursor?: boolean;
   readonly target_bundle_id?: string;
   readonly quiet_periods?: SkydiveQuietPeriods;
   readonly pointer_speed_mode?: SkydivePointerSpeedMode;
+  readonly enable_private_spi?: boolean;
 }
 
 export interface ComputerLabelUpdatedData {
@@ -297,6 +303,11 @@ export interface ComputerCommandsData {
   readonly stream_updates?: readonly StreamingCommandUpdate[];
 }
 
+export interface ComputerHoldData {
+  readonly hold_epoch: number;
+  readonly held: boolean;
+}
+
 export interface ComputerInspectRequestData {
   readonly request_id: string;
   readonly tier: SkydiveTileBudgetTier;
@@ -358,8 +369,10 @@ export interface SettingsResponseData {
   readonly request_id: string;
   readonly sections?: readonly SkydiveSettingsSection[];
   readonly error?: string;
+  readonly voice_stt_mode?: SkydiveVoiceSttMode;
   readonly quiet_periods?: SkydiveQuietPeriods;
   readonly pointer_speed_mode?: SkydivePointerSpeedMode;
+  readonly enable_private_spi?: boolean;
 }
 
 export interface PermissionsCommandData {
@@ -388,10 +401,20 @@ export interface MicStateData {
   readonly reason?: string;
 }
 
+export type SkydiveAudioOutputRoute = "speaker" | "headphones";
+
 export interface AudioPlaybackStateData {
   readonly speaking: boolean;
   readonly played_ms: number;
   readonly playback_gen: number;
+  readonly route?: SkydiveAudioOutputRoute;
+  readonly tail_ms?: number;
+}
+
+export interface AudioPlaybackRouteStateData {
+  readonly playing: boolean;
+  readonly route?: SkydiveAudioOutputRoute;
+  readonly tail_ms?: number;
 }
 
 export interface AuthData {
@@ -404,6 +427,7 @@ export interface AuthData {
 
 export interface InputTextData {
   readonly text: string;
+  readonly source?: "typed" | "voice";
   readonly mode?: SkydiveMode;
   readonly target_bundle_id?: string;
   readonly target_pid?: number;
@@ -413,6 +437,23 @@ export interface InputTextData {
 export interface InputAudioData {
   readonly sample_rate: number;
   readonly commit: boolean;
+}
+
+export interface VoiceSpeechOnsetData {
+  readonly seq: number;
+  readonly monotonic_ms?: number;
+}
+
+export interface VoiceSpeculativePauseData {
+  readonly seq: number;
+  readonly pause_ms: number;
+  readonly monotonic_ms?: number;
+  readonly partial_text?: string;
+}
+
+export interface VoiceSpeechResumedData {
+  readonly seq: number;
+  readonly monotonic_ms?: number;
 }
 
 export interface DisplayInfo {
@@ -435,6 +476,7 @@ export interface CursorPoint {
 export interface VisualLabel {
   readonly text: string;
   readonly bounds: readonly [number, number, number, number];
+  readonly ax_actionable?: boolean;
 }
 
 export interface MediaFrameMetaData {
@@ -443,6 +485,9 @@ export interface MediaFrameMetaData {
   /** A live frame superseded a pinned, initially unlabelled surface. */
   readonly replaced_surface_seq?: number;
   readonly visual_labels?: readonly VisualLabel[];
+  readonly roi_rect?: readonly [number, number, number, number];
+  /** Frame-pixel coordinates where the companion drew an in-memory post-action crosshair. */
+  readonly last_pointer_marker?: readonly [number, number];
   readonly capture_pid?: number;
   readonly capture_bundle_id?: string;
   readonly request_id?: string;
@@ -472,15 +517,34 @@ export interface AxElementEntry {
   readonly enabled?: boolean;
   readonly bounds: readonly [number, number, number, number];
   readonly actions: readonly string[];
+  readonly ax_identifier?: string;
+  readonly is_default?: boolean;
+  readonly is_cancel?: boolean;
+  readonly in_dialog?: boolean;
+  readonly shortcut?: string;
 }
 
 export interface AxElementsData {
   readonly table_id: string;
+  readonly chain_id?: string;
+  readonly is_keyframe?: boolean;
   readonly frame_seq: number;
   readonly target_bundle_id: string;
   readonly target_pid: number;
   readonly truncated: boolean;
   readonly elements: readonly AxElementEntry[];
+}
+
+export interface CommandPostState {
+  readonly app_activated?: string;
+  readonly focus_changed?: boolean;
+  readonly value_changed?: boolean;
+  readonly value_readback?: string;
+  readonly window_opened?: boolean;
+  readonly menu_invoked?: boolean;
+  readonly settled_frame_seq?: number;
+  readonly settle_ms?: number;
+  readonly settle_reason?: "ax_and_frames" | "frames_stable" | "timeout";
 }
 
 export interface ComputerCommandResultsData {
@@ -493,6 +557,8 @@ export interface ComputerCommandResultsData {
   readonly status?: SkydiveCommandResultStatus;
   readonly code?: SkydiveCommandResultCode;
   readonly held_modifiers?: readonly string[];
+  readonly aborted_at?: number;
+  readonly post_state?: CommandPostState;
   readonly received_monotonic_ms?: number;
   readonly started_monotonic_ms?: number;
   readonly completed_monotonic_ms?: number;
@@ -533,6 +599,7 @@ export type HostToCompanionMessage =
   | SkydiveEnvelope<"session.created", SessionCreatedData>
   | SkydiveEnvelope<"computer.label.updated", ComputerLabelUpdatedData>
   | SkydiveEnvelope<"computer.commands", ComputerCommandsData>
+  | SkydiveEnvelope<"computer.hold", ComputerHoldData>
   | SkydiveEnvelope<"computer.inspect.request", ComputerInspectRequestData>
   | SkydiveEnvelope<"computer.safety.started", ComputerSafetyEventData>
   | SkydiveEnvelope<"computer.safety.finished", ComputerSafetyEventData>
@@ -555,8 +622,12 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"input.text", InputTextData>
   | SkydiveEnvelope<"input.audio.start", InputAudioData>
   | SkydiveEnvelope<"input.audio.end", InputAudioData>
+  | SkydiveEnvelope<"voice.speech_onset", VoiceSpeechOnsetData>
+  | SkydiveEnvelope<"voice.speculative_pause", VoiceSpeculativePauseData>
+  | SkydiveEnvelope<"voice.speech_resumed", VoiceSpeechResumedData>
   | SkydiveEnvelope<"audio.clear", AudioClearData>
   | SkydiveEnvelope<"audio.playback.state", AudioPlaybackStateData>
+  | SkydiveEnvelope<"audio.playback_state", AudioPlaybackRouteStateData>
   | SkydiveEnvelope<"mic.state", MicStateData>
   | SkydiveEnvelope<"media.frame.meta", MediaFrameMetaData>
   | SkydiveEnvelope<"ax.elements", AxElementsData>

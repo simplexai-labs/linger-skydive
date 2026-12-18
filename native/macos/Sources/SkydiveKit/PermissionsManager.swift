@@ -86,7 +86,10 @@ public final class PermissionsManager: @unchecked Sendable {
             case .accessibility:
                 let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
                 let opts = [key: true] as CFDictionary
-                _ = AXIsProcessTrustedWithOptions(opts)
+                let trusted = AXIsProcessTrustedWithOptions(opts)
+                if !trusted && !AXIsProcessTrusted() {
+                    openSystemSettings(for: .accessibility)
+                }
                 completion(currentStatus())
             case .microphone:
                 let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
@@ -124,17 +127,25 @@ public final class PermissionsManager: @unchecked Sendable {
     }
 
     public func relaunchSelf() {
-        let bundleURL = Bundle.main.bundleURL
-        if bundleURL.pathExtension == "app" {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-            proc.arguments = ["-n", bundleURL.path]
-            try? proc.run()
-        } else if let exePath = CommandLine.arguments.first {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: exePath)
-            proc.arguments = Array(CommandLine.arguments.dropFirst())
-            try? proc.run()
+        // When launched by a supervising host (e.g., Electron Desktop via --control-socket),
+        // let the parent host relaunch the app cleanly instead of spawning an orphaned
+        // argument-less bundle that exits immediately.
+        let args = CommandLine.arguments
+        let managedByControlSocket = args.contains("--control-socket")
+            || ProcessInfo.processInfo.environment["SKYDIVE_CONTROL_SOCKET"]?.isEmpty == false
+        if !managedByControlSocket {
+            let bundleURL = Bundle.main.bundleURL
+            if bundleURL.pathExtension == "app" {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+                proc.arguments = ["-n", bundleURL.path]
+                try? proc.run()
+            } else if let exePath = args.first {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: exePath)
+                proc.arguments = Array(args.dropFirst())
+                try? proc.run()
+            }
         }
         NSApplication.shared.terminate(nil)
     }

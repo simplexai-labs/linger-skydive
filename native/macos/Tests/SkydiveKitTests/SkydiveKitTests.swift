@@ -1,6 +1,7 @@
 import AVFoundation
 import Carbon
 import CommonCrypto
+import CoreAudio
 import CoreGraphics
 import Darwin
 import Foundation
@@ -780,9 +781,15 @@ final class SkydiveKitTests: XCTestCase {
     }
 
     func testHotKeyParsingAndOverlayCoordinateHelper() {
-        let spec = HotKeySpec.parse("ctrl+space")
-        XCTAssertEqual(spec, .defaultLauncher)
+        let defaultSpec = HotKeySpec.parse("opt+space")
+        XCTAssertEqual(defaultSpec, .defaultLauncher)
+        XCTAssertEqual(HotKeySpec.parse("Option+Space"), .defaultLauncher)
+        XCTAssertNotNil(HotKeySpec.parse("ctrl+space"))
+        XCTAssertNotNil(HotKeySpec.parse("cmd+shift+j"))
+        XCTAssertNotNil(HotKeySpec.parse("opt+f8"))
         XCTAssertNil(HotKeySpec.parse(""))
+        // Option+Space passes through Reverse Virtual Focus Routing so launcher hotkey always toggles closed
+        XCTAssertTrue(UserInputTap.isSystemLevelShortcut(keyCode: CGKeyCode(kVK_Space), flags: .maskAlternate))
 
         let pt = OverlayCoordinateHelper.cgPointToAppKitScreen(CGPoint(x: 100, y: 200), primaryScreenHeight: 900)
         XCTAssertEqual(pt, CGPoint(x: 100, y: 700))
@@ -1724,13 +1731,18 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertEqual(coord.currentSpeechClearGenerationForTesting(), genBefore + 1)
     }
 
-    func testDemoCaptureFlagDefaultsToNoneAndRequiresExplicitOptIn() {
-        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: [:]))
-        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_ALLOW_DEMO_CAPTURE": "0"]))
-        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_ALLOW_DEMO_CAPTURE": "false"]))
+    func testDemoCaptureFlagDefaultsToVisibleAndSupportsOptInHiding() {
+        // Default visible (.readOnly) so UU Remote / Screen Sharing see the capsule
+        // while ScreenCaptureManager excludes LingerSkydive.app from VLM frames via SCContentFilter.
+        XCTAssertTrue(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: [:]))
         XCTAssertTrue(SkydiveAppMain.parseAllowDemoCapture(args: ["--allow-demo-capture"], environment: [:]))
         XCTAssertTrue(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_ALLOW_DEMO_CAPTURE": "1"]))
         XCTAssertTrue(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_ALLOW_DEMO_CAPTURE": "true"]))
+        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_ALLOW_DEMO_CAPTURE": "0"]))
+        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_ALLOW_DEMO_CAPTURE": "false"]))
+        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: ["--hide-from-screen-sharing"], environment: [:]))
+        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: ["--hide-from-capture"], environment: [:]))
+        XCTAssertFalse(SkydiveAppMain.parseAllowDemoCapture(args: [], environment: ["SKYDIVE_HIDE_FROM_SCREEN_SHARING": "1"]))
 
         XCTAssertEqual(OverlayWindowController.resolveSharingType(allowDemoCapture: false), .none)
         XCTAssertEqual(OverlayWindowController.resolveSharingType(allowDemoCapture: true), .readOnly)
@@ -2219,6 +2231,459 @@ final class SkydiveKitTests: XCTestCase {
         wait(for: [drainExp], timeout: 2.0)
         // Stale speak() captured pre-clear generation and must not start speaking after clearAudio()
         XCTAssertFalse(manager.isSpeaking)
+    }
+
+    func testVADEndpointingNativeSTTGuardVisibilitySyncAndUnionFrame() {
+        // 1. VoiceActivityEndpointDetector detects speech onset, speculative pause (~360-400ms),
+        // speech resumption cancellation, trailing silence commit (~1.2s), max utterance, and idle reset
+        var vad = VoiceActivityEndpointDetector(
+            speechStartThreshold: 0.16,
+            speechContinueThreshold: 0.10,
+            minSpeechChunks: 3,
+            speculativePauseChunks: 2,
+            silenceCommitChunks: 4,
+            maxUtteranceChunks: 20,
+            idleWatchdogChunks: 10
+        )
+        XCTAssertEqual(vad.processLevel(0.25), .none)
+        XCTAssertEqual(vad.processLevel(0.25), .none)
+        XCTAssertEqual(vad.processLevel(0.25), .speechStarted)
+        XCTAssertTrue(vad.inSpeech)
+        // Early short pause triggers speculativePause once, then speech continuation emits speechResumed once
+        XCTAssertEqual(vad.processLevel(0.05), .none)
+        XCTAssertEqual(vad.processLevel(0.05), .speculativePause(pauseMs: 80.0))
+        XCTAssertEqual(vad.processLevel(0.05), .none) // No duplicate speculativePause
+        XCTAssertEqual(vad.processLevel(0.30), .speechResumed)
+        XCTAssertEqual(vad.processLevel(0.30), .none) // No duplicate speechResumed
+        // Second pause triggers fresh speculativePause once, then final silence commit at chunk 4
+        XCTAssertEqual(vad.processLevel(0.05), .none)
+        XCTAssertEqual(vad.processLevel(0.05), .speculativePause(pauseMs: 80.0))
+        XCTAssertEqual(vad.processLevel(0.05), .none)
+        XCTAssertEqual(vad.processLevel(0.05), .utteranceEnded(reason: "silence"))
+        XCTAssertFalse(vad.inSpeech)
+
+        // Default timing check: ~400ms speculative pause (chunk 10) strictly before 1200ms silence commit (chunk 30)
+        var defaultVad = VoiceActivityEndpointDetector()
+        XCTAssertEqual(defaultVad.processLevel(0.35), .none)
+        XCTAssertEqual(defaultVad.processLevel(0.35), .none)
+        XCTAssertEqual(defaultVad.processLevel(0.35), .speechStarted)
+        var defaultEvents: [VADEvent] = []
+        for _ in 0..<30 {
+            let ev = defaultVad.processLevel(0.02)
+            if ev != .none { defaultEvents.append(ev) }
+        }
+        XCTAssertEqual(defaultEvents, [.speculativePause(pauseMs: 400.0), .utteranceEnded(reason: "silence")])
+
+        // Max utterance cap prevents runaway audio streams
+        for _ in 0..<2 { _ = vad.processLevel(0.30) }
+        XCTAssertEqual(vad.processLevel(0.30), .speechStarted)
+        var endedReason: String?
+        for _ in 0..<25 {
+            if case .utteranceEnded(let reason) = vad.processLevel(0.30) {
+                endedReason = reason
+                break
+            }
+        }
+        XCTAssertEqual(endedReason, "max_utterance")
+
+        // Prolonged pure silence triggers idleReset instead of stalling forever
+        var sawIdleReset = false
+        for _ in 0..<10 {
+            if vad.processLevel(0.02) == .idleReset {
+                sawIdleReset = true
+            }
+        }
+        XCTAssertTrue(sawIdleReset)
+
+        // Adaptive ambient noise-floor VAD commits cleanly even with elevated room noise (0.24 ambient)
+        var noisyVad = VoiceActivityEndpointDetector(
+            speechStartThreshold: 0.16,
+            speechContinueThreshold: 0.10,
+            minSpeechChunks: 3,
+            speculativePauseChunks: 2,
+            silenceCommitChunks: 4,
+            maxUtteranceChunks: 40,
+            idleWatchdogChunks: 200,
+            initialNoiseFloor: 0.24
+        )
+        // Ambient room noise (0.24) remains idle and does not falsely trigger speech
+        for _ in 0..<10 {
+            XCTAssertEqual(noisyVad.processLevel(0.24), .none)
+        }
+        XCTAssertGreaterThan(noisyVad.noiseFloor, 0.20)
+        // Speech well above noise floor (0.55) starts utterance
+        XCTAssertEqual(noisyVad.processLevel(0.55), .none)
+        XCTAssertEqual(noisyVad.processLevel(0.55), .none)
+        XCTAssertEqual(noisyVad.processLevel(0.55), .speechStarted)
+        // Dropping back to 0.24 ambient noise emits speculativePause at chunk 2 and commits cleanly at chunk 4!
+        XCTAssertEqual(noisyVad.processLevel(0.24), .none)
+        XCTAssertEqual(noisyVad.processLevel(0.24), .speculativePause(pauseMs: 80.0))
+        XCTAssertEqual(noisyVad.processLevel(0.24), .none)
+        XCTAssertEqual(noisyVad.processLevel(0.24), .utteranceEnded(reason: "silence"))
+
+        // 1b. Codex-style Reply Bubble stays OUTSIDE the capsule (zero overlap) and keeps capsule label uncluttered
+        let replyText = "I opened Calculator and computed the total for you."
+        XCTAssertEqual(
+            OverlayWindowController.externalReplyText(for: .done, label: replyText, detail: nil),
+            replyText
+        )
+        let compactDone = OverlayWindowController.compactStatusDisplay(for: .done, label: replyText, detail: nil)
+        XCTAssertEqual(compactDone.text, "Done")
+        XCTAssertFalse(compactDone.isPlaceholder)
+        // Short 1-2 word active labels remain inside the capsule
+        XCTAssertNil(OverlayWindowController.externalReplyText(for: .working, label: "Clicking", detail: nil))
+        XCTAssertEqual(
+            OverlayWindowController.compactStatusDisplay(for: .working, label: "Clicking", detail: nil).text,
+            "Clicking"
+        )
+        let visibleBounds = CGRect(x: 0, y: 0, width: 1512, height: 950)
+        let replySize = OverlayWindowController.replyBubbleSize(for: replyText)
+        let bottomCapsule = CGRect(x: 640, y: 24, width: 220, height: 42)
+        let aboveReplyOrigin = OverlayWindowController.clampedReplyOrigin(
+            capsuleFrame: bottomCapsule,
+            replySize: replySize,
+            visibleBounds: visibleBounds
+        )
+        let aboveReplyFrame = CGRect(origin: aboveReplyOrigin, size: replySize)
+        XCTAssertFalse(aboveReplyFrame.intersects(bottomCapsule))
+        XCTAssertGreaterThanOrEqual(aboveReplyFrame.minY, bottomCapsule.maxY + 9.9)
+        XCTAssertTrue(visibleBounds.insetBy(dx: 15.9, dy: 15.9).contains(aboveReplyFrame))
+
+        // Near top screen edge, Reply Bubble flips cleanly BELOW the capsule with zero overlap
+        let topCapsule = CGRect(x: 640, y: 890, width: 220, height: 42)
+        let belowReplyOrigin = OverlayWindowController.clampedReplyOrigin(
+            capsuleFrame: topCapsule,
+            replySize: replySize,
+            visibleBounds: visibleBounds
+        )
+        let belowReplyFrame = CGRect(origin: belowReplyOrigin, size: replySize)
+        XCTAssertFalse(belowReplyFrame.intersects(topCapsule))
+        XCTAssertLessThanOrEqual(belowReplyFrame.maxY, topCapsule.minY - 9.9)
+        XCTAssertTrue(visibleBounds.insetBy(dx: 15.9, dy: 15.9).contains(belowReplyFrame))
+
+        // 2. NativeSpeechTranscriber TCC guard + on-device fallback & bounded retry cap
+        var recovery = SpeechErrorRecoveryPolicy(maxConsecutiveImmediateErrors: 4)
+        XCTAssertTrue(recovery.preferOnDevice)
+        // First immediate error while using on-device flips preferOnDevice = false and retries without forcing on-device
+        XCTAssertEqual(
+            recovery.evaluateError(hadTranscriptInTask: false, usedOnDevice: true),
+            .retry(useOnDevice: false, delaySeconds: 0.15)
+        )
+        XCTAssertFalse(recovery.preferOnDevice)
+        // Subsequent consecutive empty errors back off and stop cleanly at maxConsecutiveImmediateErrors (4)
+        XCTAssertEqual(
+            recovery.evaluateError(hadTranscriptInTask: false, usedOnDevice: false),
+            .retry(useOnDevice: false, delaySeconds: 0.50)
+        )
+        XCTAssertEqual(
+            recovery.evaluateError(hadTranscriptInTask: false, usedOnDevice: false),
+            .retry(useOnDevice: false, delaySeconds: 0.75)
+        )
+        XCTAssertEqual(
+            recovery.evaluateError(hadTranscriptInTask: false, usedOnDevice: false),
+            .stopUnavailable("speech_recognition_error")
+        )
+        // Any non-empty transcript resets the consecutive error counter; reset() restores preferOnDevice
+        recovery.noteTranscriptReceived()
+        XCTAssertEqual(recovery.consecutiveImmediateErrors, 0)
+        XCTAssertEqual(
+            recovery.evaluateError(hadTranscriptInTask: true, usedOnDevice: false),
+            .retry(useOnDevice: false, delaySeconds: 0.25)
+        )
+        recovery.reset()
+        XCTAssertTrue(recovery.preferOnDevice)
+        XCTAssertEqual(recovery.consecutiveImmediateErrors, 0)
+
+        XCTAssertFalse(NativeSpeechTranscriber.hasSpeechUsageDescription())
+        XCTAssertFalse(NativeSpeechTranscriber.hasSpeechUsageDescription(bundleExtension: "app", usageDescription: nil))
+        XCTAssertFalse(NativeSpeechTranscriber.hasSpeechUsageDescription(bundleExtension: "app", usageDescription: "   "))
+        XCTAssertFalse(NativeSpeechTranscriber.hasSpeechUsageDescription(bundleExtension: "", usageDescription: "Dictate commands"))
+        XCTAssertTrue(NativeSpeechTranscriber.hasSpeechUsageDescription(bundleExtension: "app", usageDescription: "Skydive uses speech recognition to understand spoken commands."))
+        let transcriber = NativeSpeechTranscriber()
+        let unavailExp = expectation(description: "Graceful unavailable callback without TCC crash")
+        transcriber.onUnavailable = { reason in
+            XCTAssertEqual(reason, "missing_speech_usage_description")
+            unavailExp.fulfill()
+        }
+        transcriber.startListening()
+        wait(for: [unavailExp], timeout: 1.0)
+        transcriber.stopListening(commitPending: false)
+
+        // 3. Overlay union frame handles multi-monitor & empty-screen fallback
+        XCTAssertEqual(
+            OverlayWindowController.resolvedUnionFrame(screens: []),
+            CGRect(x: 0, y: 0, width: 1440, height: 900)
+        )
+        XCTAssertEqual(
+            OverlayWindowController.resolvedUnionFrame(screens: [
+                CGRect(x: 0, y: 0, width: 1512, height: 982),
+                CGRect(x: 1512, y: 0, width: 1920, height: 1080),
+            ]),
+            CGRect(x: 0, y: 0, width: 3432, height: 1080)
+        )
+
+        // 4. Coordinator respects session.created visible + voice_stt_mode (and live settings.response switch)
+        let coord = SkydiveCoordinator(
+            socketPath: "/tmp/unused-skydive-stt-vis.sock",
+            authToken: "tok",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        XCTAssertEqual(coord.currentVoiceSttModeForTesting(), .native)
+        XCTAssertFalse(coord.isOverlayVisibleForTesting())
+
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "session.created",
+            id: "sess-vis-false",
+            seq: 1,
+            ts: 1.0,
+            data: [
+                "session_id": .string("s-1"),
+                "mode": .string("drive"),
+                "visible": .bool(false),
+                "voice_stt_mode": .string("server"),
+            ]
+        ))
+        XCTAssertFalse(coord.isOverlayVisibleForTesting())
+        XCTAssertEqual(coord.currentVoiceSttModeForTesting(), .server)
+
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "settings.response",
+            id: "set-stt-native",
+            seq: 2,
+            ts: 2.0,
+            data: [
+                "request_id": .string("r-1"),
+                "voice_stt_mode": .string("native"),
+                "sections": .array([]),
+            ]
+        ))
+        XCTAssertEqual(coord.currentVoiceSttModeForTesting(), .native)
+
+        coord.handleEnvelopeForTesting(WireEnvelope(
+            type: "session.created",
+            id: "sess-vis-true",
+            seq: 3,
+            ts: 3.0,
+            data: [
+                "session_id": .string("s-2"),
+                "mode": .string("drive"),
+                "visible": .bool(true),
+            ]
+        ))
+        XCTAssertTrue(coord.isOverlayVisibleForTesting())
+    }
+
+    func testCoordinatorEmitsVoiceVADWireEventsOverUDS() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("sd-vad-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let sockPath = dir.appendingPathComponent("c.sock").path
+
+        let listenFD = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        XCTAssertGreaterThanOrEqual(listenFD, 0)
+        defer { Darwin.close(listenFD) }
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let pathBytes = Array(sockPath.utf8CString)
+        withUnsafeMutablePointer(to: &addr.sun_path) { ptr in
+            ptr.withMemoryRebound(to: CChar.self, capacity: pathBytes.count) { dst in
+                for i in 0..<pathBytes.count { dst[i] = pathBytes[i] }
+            }
+        }
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(listenFD, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        XCTAssertEqual(bindRes, 0)
+        XCTAssertEqual(Darwin.listen(listenFD, 2), 0)
+
+        final class VADBox: @unchecked Sendable {
+            let lock = NSLock()
+            var voiceEvents: [(type: String, seq: Int, pauseMs: Double?)] = []
+        }
+        let box = VADBox()
+        let allReceived = expectation(description: "Received onset, speculative_pause, and speech_resumed over UDS")
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let clientFD = Darwin.accept(listenFD, nil, nil)
+            guard clientFD >= 0 else { return }
+            defer { Darwin.close(clientFD) }
+
+            var reqBuf = [UInt8](repeating: 0, count: 4096)
+            let n = Darwin.read(clientFD, &reqBuf, reqBuf.count)
+            guard n > 0, let req = String(bytes: reqBuf[0..<n], encoding: .utf8),
+                  let keyLine = req.split(separator: "\r\n").first(where: { $0.lowercased().hasPrefix("sec-websocket-key:") }) else {
+                return
+            }
+            let key = keyLine.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)
+            let accept = Self.wsAcceptKey(for: key)
+            let response = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(accept)\r\n\r\n"
+            _ = response.utf8CString.withUnsafeBufferPointer { ptr in
+                Darwin.write(clientFD, ptr.baseAddress, ptr.count - 1)
+            }
+
+            var pending = Data()
+            var fulfilled = false
+            while true {
+                var buf = [UInt8](repeating: 0, count: 4096)
+                let rn = Darwin.read(clientFD, &buf, buf.count)
+                if rn <= 0 { break }
+                pending.append(contentsOf: buf[0..<rn])
+                while pending.count >= 6 {
+                    let b1 = pending[1]
+                    var offset = 2
+                    var len = Int(b1 & 0x7F)
+                    if len == 126 {
+                        guard pending.count >= 8 else { break }
+                        len = (Int(pending[2]) << 8) | Int(pending[3])
+                        offset = 4
+                    }
+                    let masked = (b1 & 0x80) != 0
+                    let maskLen = masked ? 4 : 0
+                    let total = offset + maskLen + len
+                    guard pending.count >= total else { break }
+                    var payload = pending.subdata(in: (offset + maskLen)..<total)
+                    if masked {
+                        let mask = Array(pending[offset..<(offset + 4)])
+                        for i in 0..<payload.count { payload[i] ^= mask[i % 4] }
+                    }
+                    pending.removeSubrange(0..<total)
+                    if let env = try? WireEnvelope.decode(payload), env.type.hasPrefix("voice.") {
+                        let seq = env.data["seq"]?.intValue ?? 0
+                        let pauseMs = env.data["pause_ms"]?.doubleValue
+                        box.lock.lock()
+                        box.voiceEvents.append((env.type, seq, pauseMs))
+                        let done = box.voiceEvents.count >= 3
+                        box.lock.unlock()
+                        if done && !fulfilled {
+                            fulfilled = true
+                            allReceived.fulfill()
+                        }
+                    }
+                }
+            }
+        }
+
+        let coordinator = SkydiveCoordinator(
+            socketPath: sockPath,
+            authToken: "tok-vad",
+            appVersion: "0.1.0",
+            shouldExitOnStop: false
+        )
+        coordinator.connectSocketOnlyForTesting()
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.15) {
+            // 3 loud chunks -> voice.speech_onset
+            for _ in 0..<3 { coordinator.feedMicLevelForTesting(0.45) }
+            // 12 quiet chunks -> single voice.speculative_pause at 400ms (chunk 10), no duplicate on 11-12
+            for _ in 0..<12 { coordinator.feedMicLevelForTesting(0.02) }
+            // 2 loud chunks -> single voice.speech_resumed
+            for _ in 0..<2 { coordinator.feedMicLevelForTesting(0.45) }
+        }
+
+        wait(for: [allReceived], timeout: 5.0)
+        Thread.sleep(forTimeInterval: 0.05)
+
+        box.lock.lock()
+        let events = box.voiceEvents
+        box.lock.unlock()
+
+        XCTAssertEqual(events.map(\.type), ["voice.speech_onset", "voice.speculative_pause", "voice.speech_resumed"])
+        XCTAssertEqual(events.map(\.seq), [1, 2, 3])
+        XCTAssertEqual(events[1].pauseMs ?? 0, 400.0, accuracy: 0.01)
+
+        coordinator.stop(reason: "user_stop")
+    }
+
+    func testAcousticEchoGateRouteClassificationPendingBuffersTailAndClearRelease() {
+        // 1. CoreAudio output route classifier: built-in speaker -> .speaker; Bluetooth & wired headphones -> .headphones
+        XCTAssertEqual(
+            AudioRouteDetector.classify(
+                transportType: kAudioDeviceTransportTypeBuiltIn,
+                dataSource: AudioRouteDetector.internalSpeakerDataSourceFourCC
+            ),
+            .speaker
+        )
+        XCTAssertEqual(
+            AudioRouteDetector.classify(
+                transportType: kAudioDeviceTransportTypeBuiltIn,
+                dataSource: AudioRouteDetector.headphoneDataSourceFourCC
+            ),
+            .headphones
+        )
+        XCTAssertEqual(
+            AudioRouteDetector.classify(transportType: kAudioDeviceTransportTypeBluetooth),
+            .headphones
+        )
+        XCTAssertEqual(
+            AudioRouteDetector.classify(transportType: kAudioDeviceTransportTypeBluetoothLE),
+            .headphones
+        )
+        XCTAssertEqual(
+            AudioRouteDetector.classify(transportType: kAudioDeviceTransportTypeHDMI),
+            .speaker
+        )
+
+        // 2. AcousticEchoGate: .dataPlayedBack pending-buffer count + 450ms acoustic tail holdoff
+        var gate = AcousticEchoGate(tailMs: 450.0)
+        XCTAssertFalse(gate.isPlaying)
+        XCTAssertFalse(gate.shouldGateMicInput(route: .speaker, nowMs: 1_000.0))
+
+        gate.bufferScheduled()
+        gate.bufferScheduled()
+        XCTAssertEqual(gate.pendingBuffers, 2)
+        XCTAssertTrue(gate.shouldGateMicInput(route: .speaker, nowMs: 1_100.0))
+        // Headphones / Bluetooth A2DP never gate mic input (full-duplex barge-in preserved)
+        XCTAssertFalse(gate.shouldGateMicInput(route: .headphones, nowMs: 1_100.0))
+
+        // First buffer finishes -> still 1 buffer pending, still playing
+        XCTAssertFalse(gate.bufferPlayedBack(nowMs: 1_200.0))
+        XCTAssertEqual(gate.pendingBuffers, 1)
+        XCTAssertTrue(gate.isPlaying)
+        XCTAssertTrue(gate.shouldGateMicInput(route: .speaker, nowMs: 1_250.0))
+
+        // Final buffer finishes at t=1500 -> enters 450ms acoustic tail [1500, 1950)
+        XCTAssertTrue(gate.bufferPlayedBack(nowMs: 1_500.0))
+        XCTAssertFalse(gate.isPlaying)
+        XCTAssertEqual(gate.lastPlayoutEndedMonotonicMs, 1_500.0)
+        XCTAssertTrue(gate.shouldGateMicInput(route: .speaker, nowMs: 1_700.0))
+        XCTAssertTrue(gate.shouldGateMicInput(route: .speaker, nowMs: 1_949.0))
+        XCTAssertFalse(gate.shouldGateMicInput(route: .headphones, nowMs: 1_700.0))
+        // At t=1950 (450ms elapsed) -> gate cleanly opens!
+        XCTAssertFalse(gate.shouldGateMicInput(route: .speaker, nowMs: 1_950.0))
+
+        // 3. Immediate gate release on audio.clear / Esc / Stop (zero 450ms delay)
+        gate.setSynthSpeaking(true, nowMs: 2_000.0)
+        XCTAssertTrue(gate.shouldGateMicInput(route: .speaker, nowMs: 2_010.0))
+        gate.resetImmediate()
+        XCTAssertFalse(gate.isPlaying)
+        XCTAssertNil(gate.lastPlayoutEndedMonotonicMs)
+        XCTAssertFalse(gate.shouldGateMicInput(route: .speaker, nowMs: 2_011.0))
+
+        // 4. SpeechManager integrates route provider + emits audio.playback_state on clearAudio()
+        final class RouteStateBox: @unchecked Sendable {
+            let lock = NSLock()
+            var events: [(Bool, AudioOutputRoute, Int)] = []
+        }
+        let routeBox = RouteStateBox()
+        let speakerManager = SpeechManager(tailMs: 450.0, outputRouteProvider: { .speaker })
+        speakerManager.onPlaybackRouteStateChanged = { playing, route, tailMs in
+            routeBox.lock.lock()
+            routeBox.events.append((playing, route, tailMs))
+            routeBox.lock.unlock()
+        }
+        speakerManager.clearAudio()
+        XCTAssertFalse(speakerManager.isEchoGated(route: .speaker))
+        routeBox.lock.lock()
+        let emitted = routeBox.events
+        routeBox.lock.unlock()
+        XCTAssertEqual(emitted.last?.0, false)
+        XCTAssertEqual(emitted.last?.1, .speaker)
+        XCTAssertEqual(emitted.last?.2, 0)
     }
 
     private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {

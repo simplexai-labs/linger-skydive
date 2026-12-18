@@ -14,10 +14,13 @@ export interface CompactedHistoryView {
   readonly didCompact: boolean;
 }
 
-const DEFAULT_MAX_VERBATIM_TURNS = 5;
-const DEFAULT_KEEP_RECENT_TURNS = 3;
-const DEFAULT_CHAR_BUDGET = 10_000;
-const DEFAULT_WATERMARK_RATIO = 0.8;
+// Hysteresis block compaction: remain strictly append-only up to the high
+// watermark (12 turns / 85% char budget), then evict one block down to 6 turns
+// so vLLM/llama.cpp/Anthropic KV prefix caches stay intact across bursts.
+const DEFAULT_MAX_VERBATIM_TURNS = 12;
+const DEFAULT_KEEP_RECENT_TURNS = 6;
+const DEFAULT_CHAR_BUDGET = 16_000;
+const DEFAULT_WATERMARK_RATIO = 0.85;
 
 export class ContextCompactor {
   readonly #maxVerbatimTurns: number;

@@ -812,4 +812,195 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       await engine.stop("shutdown");
     }
   });
+
+  it("keeps launcher state closed on connect, defaults to Option+Space & native voice_stt_mode, keeps companion alive on user_stop, ignores mic PCM when voiceMode is off, and falls back to text-only when screen recording is denied", async () => {
+    let sawFallbackNotice = false;
+    const engine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settings: { mode: "drive", provider: "fake", opensWithVoice: true, voiceMode: "off" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: (input) => {
+          if (input.systemPrompt?.includes("Screen Recording permission is currently not granted")) {
+            sawFallbackNotice = true;
+          }
+          return ['say "Hello! Grant Screen Recording to let me see your screen."', 'done "Replied without screen"'];
+        },
+      }),
+    });
+
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+      capabilities: ["mic_control", "turn_cancel"],
+    });
+    const hostMsgs: HostToCompanionMessage[] = [];
+    client.on("message", (msg: HostToCompanionMessage) => {
+      hostMsgs.push(msg);
+    });
+
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Truthful initial state: closed on connect (not lying "visible"), Option+Space & voice_stt_mode: "native"
+      expect(engine.getStatus().state).toBe("closed");
+      const created = hostMsgs.find((m) => m.type === "session.created");
+      expect(created?.type).toBe("session.created");
+      if (created?.type === "session.created") {
+        expect(created.data.visible).toBe(false);
+        expect(created.data.voice_stt_mode).toBe("native");
+        expect(created.data.launcher_shortcut).toBe("Option+Space");
+      }
+      // Must NOT auto-start mic while hidden when voiceMode is "off"
+      expect(hostMsgs.some((m) => m.type === "mic.control")).toBe(false);
+
+      // VoiceSessionController drops PCM cleanly when voiceMode is "off" (zero buffering/cap spam)
+      engine.voice.handleAudioStart(24_000);
+      engine.voice.handleMicPcm16(new Uint8Array(1920).fill(0x20), 1);
+      expect(engine.voice.bufferedBytes).toBe(0);
+
+      // Explicit open() starts mic for native SFSpeechRecognizer when opensWithVoice=true
+      engine.open({ x: 100, y: 200 }, true);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(engine.getStatus().state).toBe("visible");
+      expect(
+        hostMsgs.some(
+          (m) => m.type === "mic.control" && m.data.action === "start",
+        ),
+      ).toBe(true);
+
+      // stopSession("user_stop") cancels without sending session.stop (keeps companion & hotkey alive)
+      engine.stopSession("user_stop");
+      await new Promise((r) => setTimeout(r, 25));
+      expect(hostMsgs.some((m) => m.type === "session.stop")).toBe(false);
+
+      // Text input while screen_recording is denied falls back to text-only reply (no "No complete screen frame available" crash)
+      client.sendJson("permissions.status", {
+        screen_recording: "denied",
+        accessibility: "denied",
+        microphone: "granted",
+        relaunch_required: false,
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      const res = await engine.runTurn("Hello Skydive", {
+        targetPid: 1234,
+        submittedMonotonicMs: 999_999,
+      });
+      expect(res.ok).toBe(true);
+      expect(sawFallbackNotice).toBe(true);
+      expect(res.doneSummary).toBe("Replied without screen");
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("falls back to text-only reply during secure_input/protected_app suppression, exposes reused Linger xAI key hint, and surfaces voice errors to the HUD", async () => {
+    const observedSystemPrompts: string[] = [];
+    const engine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settings: { mode: "drive", provider: "fake", voiceMode: "xai-live" },
+      getReusedVoiceKeyProvider: () => "xai",
+      voiceConfigResolver: () => ({
+        voiceMode: "xai-live",
+        handsFree: true,
+        configError: "xai_missing_api_key",
+      }),
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: (input) => {
+          observedSystemPrompts.push(input.systemPrompt ?? "");
+          return ['say "Click outside the password field to continue."', 'done "Privacy pause explained"'];
+        },
+      }),
+    });
+
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+      capabilities: ["mic_control", "turn_cancel"],
+    });
+    const hostMsgs: HostToCompanionMessage[] = [];
+    client.on("message", (msg: HostToCompanionMessage) => {
+      hostMsgs.push(msg);
+    });
+
+    try {
+      await client.connect(true);
+      await new Promise((r) => setTimeout(r, 25));
+
+      // Verify reused Linger Voice xAI key hint is surfaced on voiceMode setting.
+      const voiceModeControl = engine
+        .getSettings()
+        .flatMap((s) => s.controls)
+        .find((c) => c.id === "voiceMode");
+      expect(voiceModeControl?.hint).toContain("[Reusing Linger Voice Key]");
+
+      // Verify voice config error surfaces an explicit error label on the HUD.
+      await engine.reconfigureVoice();
+      await new Promise((r) => setTimeout(r, 20));
+      expect(
+        hostMsgs.some(
+          (m) =>
+            m.type === "computer.label.updated" &&
+            m.data.state === "error" &&
+            m.data.label.includes("xAI"),
+        ),
+      ).toBe(true);
+
+      // Grant screen recording, then simulate secure_input privacy suppression (password field focused).
+      client.sendJson("permissions.status", {
+        screen_recording: "granted",
+        accessibility: "granted",
+        microphone: "granted",
+        relaunch_required: false,
+      });
+      client.sendJson("media.frame.meta", {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1440,
+        height: 900,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        frontmost_bundle_id: "com.google.Chrome",
+        secure_input: true,
+        cursor: { x: 10, y: 10 },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+
+      const secureRes = await engine.runTurn("Help me play", {
+        targetPid: 4321,
+        submittedMonotonicMs: 999_999,
+      });
+      expect(secureRes.ok).toBe(true);
+      expect(secureRes.doneSummary).toBe("Privacy pause explained");
+      expect(observedSystemPrompts[0]).toContain("password or secure text field");
+
+      // Simulate protected_app suppression (System Settings frontmost).
+      client.sendJson("media.frame.meta", {
+        seq: 2,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1440,
+        height: 900,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [],
+        frontmost_bundle_id: "com.apple.systempreferences",
+        secure_input: false,
+        cursor: { x: 10, y: 10 },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+
+      const protectedRes = await engine.runTurn("Can you see my screen?");
+      expect(protectedRes.ok).toBe(true);
+      expect(observedSystemPrompts[1]).toContain("protected system window");
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
 });

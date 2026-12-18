@@ -314,11 +314,13 @@ export interface BufferedFrame {
   readonly ts: number;
   readonly meta?: MediaFrameMetaData;
   readonly jpeg?: Uint8Array;
+  readonly roiJpeg?: Uint8Array;
 }
 
 export interface CompleteFrame extends BufferedFrame {
   readonly meta: MediaFrameMetaData;
   readonly jpeg: Uint8Array;
+  readonly roiJpeg?: Uint8Array;
 }
 
 export class FrameRing {
@@ -514,6 +516,26 @@ export class FrameRing {
       frameGen,
       ts,
       jpeg,
+    });
+  }
+
+  pushRoiJpeg(
+    seq: number,
+    ts: number,
+    roiJpeg: Uint8Array,
+    frameGen = 0,
+  ): void {
+    const existing = this.#frames.find((entry) => entry.seq === seq);
+    if (existing) {
+      const idx = this.#frames.indexOf(existing);
+      this.#frames[idx] = { ...existing, roiJpeg, ts };
+      return;
+    }
+    this.#push({
+      seq,
+      frameGen,
+      ts,
+      roiJpeg,
     });
   }
 

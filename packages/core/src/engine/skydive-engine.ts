@@ -16,6 +16,7 @@ import {
 import {
   BINARY_KIND_JPEG,
   BINARY_KIND_MIC_PCM16,
+  BINARY_KIND_ROI_JPEG,
   BINARY_KIND_TTS_PCM16,
   PROTECTED_MAC_BUNDLE_IDS,
   SKYDIVE_PROTOCOL_VERSION,
@@ -24,6 +25,7 @@ import {
   type AuthData,
   type CompanionToHostMessage,
   type SkydiveAnchor,
+  type SkydiveAudioOutputRoute,
   type SkydiveBinaryFrame,
   type SkydiveBuddyState,
   type SkydiveLauncherState,
@@ -38,6 +40,7 @@ import {
   type SkydiveSettingsSection,
   type SkydiveStatus,
   type SkydiveStopReason,
+  type SkydiveVoiceSttMode,
 } from "../protocol/index.js";
 import {
   HeuristicFastDecider,
@@ -54,18 +57,27 @@ import {
 } from "../settings/schema.js";
 import { SkydiveControlServer } from "../transport/uds-server.js";
 import {
+  VoiceIntentRouter,
   VoiceSessionController,
+  normalizeTranscriptForRouteCache,
+  routeDecisionToScriptedLines,
   type SkydiveVoiceRuntimeConfig,
   type SttAdapter,
   type TtsAdapter,
+  type VoiceRouteDecision,
+  type VoiceRouterModel,
   type XaiLiveEndpointConfig,
 } from "../voice/index.js";
 import { InstantCommandMatcher } from "./instant-commands.js";
+import { resolveTier0Command } from "./tier0-resolver.js";
 import {
   PlannerLoop,
   type PlannerDispatchSink,
   type TurnRunResult,
 } from "./planner-loop.js";
+
+const DEFAULT_SPEAKER_ECHO_TAIL_MS = 450;
+const PCM16_24K_BYTES_PER_MS = 48;
 
 export interface SkydiveEngineOptions {
   readonly enabled?: boolean;
@@ -85,27 +97,38 @@ export interface SkydiveEngineOptions {
   readonly sttAdapter?: SttAdapter;
   readonly ttsAdapter?: TtsAdapter;
   readonly xaiConfig?: XaiLiveEndpointConfig;
+  readonly voiceRouterModel?: VoiceRouterModel;
+  readonly voiceRouterTimeoutMs?: number;
+  readonly speechHoldTimeoutMs?: number;
   readonly voiceConfigResolver?: (
     settings: SkydiveSettingsState,
   ) => SkydiveVoiceRuntimeConfig | Promise<SkydiveVoiceRuntimeConfig>;
   readonly isPlannerEndpointRemote?: (
     settings: SkydiveSettingsState,
   ) => boolean;
+  readonly getReusedVoiceKeyProvider?: () => "xai" | "openai" | undefined;
+  readonly getReusedByokSummary?: (
+    settings: SkydiveSettingsState,
+  ) => string | undefined;
   readonly appNotesStore?: AppNotesStore;
   readonly awaitCommandResults?: boolean;
   readonly turnTimeoutMs?: number;
   readonly maxTurns?: number;
   readonly settleTimeoutMs?: number;
+  readonly nowMs?: () => number;
 }
 
 export class SkydiveEngine extends EventEmitter {
   readonly #logger: SkydiveLogger;
+  readonly #nowMs: () => number;
   readonly #server: SkydiveControlServer;
   readonly #composition = new MultiDisplayComposition();
   readonly #fence = new DisplayFrameFence(this.#composition);
   readonly #frameRing = new FrameRing(12);
   readonly #appNotes: AppNotesStore;
   readonly #instantMatcher = new InstantCommandMatcher();
+  readonly #voiceRouter: VoiceIntentRouter;
+  readonly #speechHoldTimeoutMs: number;
   readonly #voice: VoiceSessionController;
   readonly #explicitFastDecider: FastDecider | undefined;
   readonly #enableModelFastDecider: boolean;
@@ -123,6 +146,12 @@ export class SkydiveEngine extends EventEmitter {
   readonly #isPlannerEndpointRemote:
     | ((settings: SkydiveSettingsState) => boolean)
     | undefined;
+  readonly #getReusedVoiceKeyProvider:
+    | (() => "xai" | "openai" | undefined)
+    | undefined;
+  readonly #getReusedByokSummary:
+    | ((settings: SkydiveSettingsState) => string | undefined)
+    | undefined;
 
   #settings: SkydiveSettingsState;
   #enabled: boolean;
@@ -135,11 +164,23 @@ export class SkydiveEngine extends EventEmitter {
   #companionMicState: SkydiveMicState = "off";
   #companionSpeaking = false;
   #companionPlayedMs = 0;
+  #audioOutputRoute: SkydiveAudioOutputRoute = "speaker";
+  #agentPlaybackTailUntilMs = 0;
+  #estimatedPcmPlayoutEndMs = 0;
   #ttsSeq = 0;
   #ttsStreaming = false;
   #ttsGeneration = 0;
   #ttsAbort: AbortController | undefined;
   #ttsQueueTail: Promise<void> = Promise.resolve();
+  #speechHoldTimer: ReturnType<typeof setTimeout> | undefined;
+  #speculativeRoute:
+    | {
+        readonly gen: number;
+        readonly normalizedText: string;
+        readonly abort: AbortController;
+        readonly promise: Promise<VoiceRouteDecision>;
+      }
+    | undefined;
   #lastError: string | undefined;
   #permissions: SkydivePermissionsStatus = {
     screen_recording: "not_determined",
@@ -155,11 +196,14 @@ export class SkydiveEngine extends EventEmitter {
   constructor(options: SkydiveEngineOptions = {}) {
     super();
     this.#logger = options.logger ?? createNoopLogger();
+    this.#nowMs = options.nowMs ?? (() => performance.now());
     this.#enabled = options.enabled ?? true;
     this.#settings = createSkydiveSettingsState(options.settings);
     this.#modelConfigResolver = options.modelConfigResolver;
     this.#voiceConfigResolver = options.voiceConfigResolver;
     this.#isPlannerEndpointRemote = options.isPlannerEndpointRemote;
+    this.#getReusedVoiceKeyProvider = options.getReusedVoiceKeyProvider;
+    this.#getReusedByokSummary = options.getReusedByokSummary;
     this.#appNotes = options.appNotesStore ?? new AppNotesStore();
     this.#explicitFastDecider = options.fastDecider;
     this.#enableModelFastDecider = options.enableModelFastDecider ?? true;
@@ -214,9 +258,18 @@ export class SkydiveEngine extends EventEmitter {
         });
       },
       sendCommands: (data) => this.#server.sendJson("computer.commands", data),
+      sendHold: (data) => {
+        if (!this.#companionCapabilities.has("hold_epoch")) return false;
+        return this.#server.sendJson("computer.hold", data);
+      },
       sendInspectRequest: (data) =>
         this.#server.sendJson("computer.inspect.request", data),
       sendConfirmRequest: (confirmId, cmdId, summary, countdownS) => {
+        // Inject confirmation state silently as a system note (no mid-turn
+        // `response.create` to avoid speaker echo-gate stop blackouts, P1.3).
+        this.#voice.noteContext(
+          `On-screen confirmation requested (${confirmId}): ${summary}`,
+        );
         this.#server.sendJson("confirm.request", {
           confirm_id: confirmId,
           cmd_id: cmdId,
@@ -248,6 +301,19 @@ export class SkydiveEngine extends EventEmitter {
       turnTimeoutMs: options.turnTimeoutMs,
       maxTurns: options.maxTurns,
       settleTimeoutMs: options.settleTimeoutMs,
+      getCompanionCapabilities: () => this.#companionCapabilities,
+      nowMs: this.#nowMs,
+    });
+
+    this.#speechHoldTimeoutMs = Math.max(
+      1_000,
+      options.speechHoldTimeoutMs ?? 15_000,
+    );
+    this.#voiceRouter = new VoiceIntentRouter({
+      model: options.voiceRouterModel,
+      getFallbackAdapter: () => this.#planner.getModelAdapter(),
+      timeoutMs: options.voiceRouterTimeoutMs,
+      logger: this.#logger,
     });
 
     const rawInitialVoiceCfg = this.#voiceConfigResolver
@@ -275,6 +341,7 @@ export class SkydiveEngine extends EventEmitter {
             ? "push-to-talk"
             : "off"),
       handsFree: initialVoiceCfg?.handsFree,
+      speculativePrefetchEnabled: this.#settings.speculativeVoicePrefetch,
       xaiConfig: initialVoiceCfg?.xaiConfig ?? options.xaiConfig,
       logger: this.#logger,
       getUserMode: () => this.#settings.mode,
@@ -287,7 +354,9 @@ export class SkydiveEngine extends EventEmitter {
         this.#buddyState === "thinking" ||
         this.#buddyState === "working",
       isAgentSpeaking: () => this.#companionSpeaking || this.#ttsStreaming,
+      isSpeakerEchoGated: () => this.#isSpeakerEchoGated(),
       onSendAudioClear: (reason, clearedBeforeSeq) => {
+        this.#clearPlaybackEchoState();
         this.#abortStreamingTts();
         this.#server.sendJson("audio.clear", {
           reason,
@@ -299,9 +368,29 @@ export class SkydiveEngine extends EventEmitter {
       },
       onTranscript: (text) => {
         this.emit("voiceTranscript", text);
-        void this.runTurn(text).then((result) => {
-          this.emit("turnCompleted", result);
-        });
+        void this.#handleVoiceUtterance(text);
+      },
+      onRealtimeTranscript: (text, isFinal) => {
+        const trimmed = text.trim();
+        if (!trimmed) return;
+        if (isFinal) {
+          this.emit("voiceTranscript", trimmed);
+        }
+        if (this.#server.isClientConnected && !this.#planner.isRunning) {
+          this.#server.sendJson("computer.label.updated", {
+            state: "listening",
+            label: trimmed.slice(0, 120),
+          });
+        }
+      },
+      onSpeechOnset: (seq) => {
+        this.#handleVoiceSpeechOnset(seq);
+      },
+      onSpeculativeTranscript: (text, gen) => {
+        this.#startSpeculativeRoute(text, gen);
+      },
+      onSpeculativeCancelled: () => {
+        this.#cancelSpeculativeRoute();
       },
       onExecuteDelegatedTurn: (req) =>
         this.runTurn(req.instruction, { mode: req.mode }),
@@ -313,7 +402,14 @@ export class SkydiveEngine extends EventEmitter {
         this.#cancelTurnWithCompanion("user_barge_in");
       },
       onVoiceError: (code) => {
+        this.#logger.warn("skydive.voice.error", { code });
         this.#lastError = code;
+        if (this.#server.isClientConnected) {
+          this.#server.sendJson("computer.label.updated", {
+            state: "error",
+            label: this.#formatVoiceErrorLabel(code),
+          });
+        }
         this.#emitStatus();
       },
     });
@@ -360,6 +456,10 @@ export class SkydiveEngine extends EventEmitter {
     return this.#voice;
   }
 
+  get voiceRouter(): VoiceIntentRouter {
+    return this.#voiceRouter;
+  }
+
   setSttAdapter(adapter: SttAdapter | undefined): void {
     this.#abortStreamingTts();
     this.#voice.setSttAdapter(adapter);
@@ -373,6 +473,9 @@ export class SkydiveEngine extends EventEmitter {
   async reconfigureVoice(override?: SkydiveVoiceRuntimeConfig): Promise<void> {
     const wasMicActive =
       this.#companionMicState === "listening" || this.#voice.isRecording;
+    this.#cancelSpeculativeRoute();
+    this.#releaseSpeechHold();
+    this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
     this.#cancelTurnWithCompanion("voice_reconfigure");
     if (this.#server.isClientConnected) {
@@ -397,6 +500,12 @@ export class SkydiveEngine extends EventEmitter {
       this.#lastError = undefined;
     }
     await this.#voice.reconfigure(resolved);
+    if (this.#server.isClientConnected) {
+      this.#server.sendJson("settings.response", {
+        request_id: randomUUID(),
+        voice_stt_mode: this.#resolvedVoiceSttMode(),
+      });
+    }
     if (resolved.voiceMode === "off" || resolved.configError) {
       this.controlCompanionMic("stop", false);
     } else if (wasMicActive) {
@@ -407,6 +516,16 @@ export class SkydiveEngine extends EventEmitter {
       }
     }
     this.#emitStatus();
+  }
+
+  #resolvedVoiceSttMode(): SkydiveVoiceSttMode {
+    if (
+      this.#voice.voiceMode === "xai-live" ||
+      (this.#voice.voiceMode !== "off" && this.#voice.hasSttAdapter)
+    ) {
+      return "server";
+    }
+    return "native";
   }
 
   controlCompanionMic(
@@ -448,6 +567,10 @@ export class SkydiveEngine extends EventEmitter {
     timeoutMs = 450,
   ): Promise<void> {
     const deadline = performance.now() + Math.max(60, timeoutMs);
+    this.#cancelSpeculativeRoute();
+    this.#releaseSpeechHold();
+    this.#voiceRouter.reset();
+    this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
     this.#planner.cancelActiveTurn(reason);
     this.#planner.getModelAdapter().release?.();
@@ -459,8 +582,8 @@ export class SkydiveEngine extends EventEmitter {
     this.#companionConnected = false;
     this.#companionCapabilities.clear();
     this.#companionMicState = "off";
-    this.#companionSpeaking = false;
-    this.#companionPlayedMs = 0;
+    this.#clearPlaybackEchoState();
+    this.#audioOutputRoute = "speaker";
     this.#launcherState = "closed";
     this.#buddyState = "idle";
     const voiceBudget = Math.max(
@@ -508,8 +631,9 @@ export class SkydiveEngine extends EventEmitter {
     });
     if (
       this.#settings.opensWithVoice &&
-      this.#settings.voiceMode !== "off" &&
-      this.#companionCapabilities.has("mic_control")
+      this.#companionCapabilities.has("mic_control") &&
+      this.#companionMicState !== "listening" &&
+      this.#companionMicState !== "starting"
     ) {
       this.#server.sendJson("mic.control", { action: "start" });
     }
@@ -523,20 +647,29 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   stopSession(reason: SkydiveStopReason = "user_stop"): void {
+    this.#cancelSpeculativeRoute();
+    this.#releaseSpeechHold();
+    this.#voiceRouter.reset();
+    this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
     this.#voice.resetSession();
     this.#cancelTurnWithCompanion(reason);
     this.#planner.getModelAdapter().release?.();
     this.#frameRing.clearSensitive();
     this.#buddyState = "idle";
-    this.#launcherState = this.#companionConnected ? "visible" : "closed";
+    this.#launcherState =
+      this.#companionConnected && this.#launcherState !== "closed"
+        ? "visible"
+        : "closed";
     if (this.#companionCapabilities.has("mic_control")) {
       this.#server.sendJson("mic.control", { action: "stop", commit: false });
     }
     this.#server.sendJson("audio.clear", {
       reason: reason === "escape_killswitch" ? "escape" : "stop",
     });
-    this.#server.sendJson("session.stop", { reason });
+    if (reason === "shutdown") {
+      this.#server.sendJson("session.stop", { reason });
+    }
     this.#emitStatus();
   }
 
@@ -544,6 +677,8 @@ export class SkydiveEngine extends EventEmitter {
     return buildSkydiveSettingsSections(this.#settings, {
       activeDisplayLabel: `Display ${this.#composition.activeDisplayId} (${this.#composition.pixelWidth}x${this.#composition.pixelHeight})`,
       resolvedPlannerIsRemote: this.#isPlannerEndpointRemote?.(this.#settings),
+      reusedVoiceKeyProvider: this.#getReusedVoiceKeyProvider?.(),
+      reusedByokSummary: this.#getReusedByokSummary?.(this.#settings),
     });
   }
 
@@ -614,6 +749,14 @@ export class SkydiveEngine extends EventEmitter {
           error instanceof Error ? error.message : String(error);
       }
     }
+    if (id === "speculativeVoicePrefetch") {
+      this.#voice.setSpeculativePrefetchEnabled(
+        this.#settings.speculativeVoicePrefetch,
+      );
+      if (!this.#settings.speculativeVoicePrefetch) {
+        this.#cancelSpeculativeRoute();
+      }
+    }
     if (
       id === "voiceMode" ||
       id === "xaiVoice" ||
@@ -644,6 +787,7 @@ export class SkydiveEngine extends EventEmitter {
           "keyboardQuietPeriodMs",
           "pointerSpeedMode",
           "launcherShortcut",
+          "enablePrivateSPI",
         ].includes(id)
       ) {
         this.#server.sendJson("settings.response", {
@@ -654,6 +798,7 @@ export class SkydiveEngine extends EventEmitter {
           shows_cursor: this.#settings.compositeVideoCursor,
           quiet_periods: this.#currentQuietPeriods(),
           pointer_speed_mode: this.#settings.pointerSpeedMode,
+          enable_private_spi: this.#settings.enablePrivateSPI,
         });
       }
       if (!this.#lastError) this.#prepareModel();
@@ -725,34 +870,89 @@ export class SkydiveEngine extends EventEmitter {
       readonly maxTurns?: number;
       readonly settleTimeoutMs?: number;
       readonly enableLiveTyping?: boolean;
+      readonly singleActionConfirmed?: boolean;
+      readonly scriptedInstantLines?: readonly string[];
     } = {},
   ): Promise<TurnRunResult> {
     const effectiveMode = options.mode ?? this.#settings.mode;
-    let instant: ReturnType<InstantCommandMatcher["prepare"]>;
+    let instant:
+      | ReturnType<InstantCommandMatcher["prepare"]>
+      | { readonly scriptedInstantLines: readonly string[] };
+    let singleActionConfirmed = options.singleActionConfirmed === true;
     if (
+      options.scriptedInstantLines &&
+      options.scriptedInstantLines.length > 0
+    ) {
+      instant = { scriptedInstantLines: options.scriptedInstantLines };
+    } else if (
       this.#settings.instantCommandsEnabled &&
-      effectiveMode !== "guide" &&
       !(effectiveMode === "background" && options.targetPid !== undefined)
     ) {
       const effectiveSpace = resolveEffectiveCoordinateSpace(
         this.#settings.coordinateSpace,
         this.#planner.getModelAdapter().provider,
       );
-      instant = this.#instantMatcher.prepare(prompt, effectiveSpace);
+      if (effectiveMode !== "guide") {
+        instant = this.#instantMatcher.prepare(prompt, effectiveSpace);
+      }
+      if (!instant && options.requiresVision !== false) {
+        const tier0 = resolveTier0Command({
+          userText: prompt,
+          mode: effectiveMode,
+          coordinateSpace: effectiveSpace,
+          frameMeta: this.#frameRing.latestComplete()?.meta,
+          axElements: this.#frameRing.latestAx,
+          isElementRiskyInMemory: (el, bundle) =>
+            this.#safetyGate.isElementRiskyInMemory(el, bundle),
+        });
+        if (tier0) {
+          instant = { scriptedInstantLines: tier0.lines };
+          singleActionConfirmed = true;
+        }
+      }
     }
+
+    const noCompleteFrame = this.#frameRing.latestComplete() === undefined;
+    const screenPermissionDenied =
+      this.#permissions.screen_recording !== "granted" && noCompleteFrame;
+    const privacySuppressedReason =
+      !screenPermissionDenied && noCompleteFrame
+        ? this.#composition.secureInput
+          ? "secure_input"
+          : isProtectedBundleId(this.#composition.frontmostBundleId)
+            ? "protected_app"
+            : undefined
+        : undefined;
+    const textOnlyFallback =
+      options.requiresVision === undefined &&
+      (screenPermissionDenied || privacySuppressedReason !== undefined) &&
+      !instant;
+    const fallbackNotice = screenPermissionDenied
+      ? "Screen Recording permission is currently not granted, so no screenshot is attached. Answer conversational questions naturally using say and done. If the user asks to see or control the screen, briefly ask them to grant Screen Recording in Linger Settings -> Skydive and relaunch Linger, using say and done without issuing acting commands."
+      : privacySuppressedReason === "secure_input"
+        ? "A password or secure text field is currently focused on screen, so screen capture and input control are paused for privacy. Answer conversational questions naturally using say and done, or briefly ask the user to click outside the password field before continuing, using say and done without issuing acting commands."
+        : "A protected system window (such as System Settings or Keychain) is currently frontmost, so screen capture and input control are paused for privacy. Answer conversational questions naturally using say and done, or briefly ask the user to switch to the app they want help with, using say and done without issuing acting commands.";
+    const effectiveSystemPrompt = textOnlyFallback
+      ? [this.#settings.systemPrompt.trim(), fallbackNotice]
+          .filter((part) => part.length > 0)
+          .join("\n\n")
+      : this.#settings.systemPrompt || undefined;
 
     const result = await this.#planner.runTurn({
       userText: prompt,
       mode: effectiveMode,
       coordinateSpace: this.#settings.coordinateSpace,
-      requiresVision: options.requiresVision,
-      systemPrompt: this.#settings.systemPrompt || undefined,
-      targetBundleId: options.targetBundleId,
-      targetPid: options.targetPid,
-      submittedMonotonicMs: options.submittedMonotonicMs,
-      maxTurns: options.maxTurns,
+      requiresVision: textOnlyFallback ? false : options.requiresVision,
+      systemPrompt: effectiveSystemPrompt,
+      targetBundleId: textOnlyFallback ? undefined : options.targetBundleId,
+      targetPid: textOnlyFallback ? undefined : options.targetPid,
+      submittedMonotonicMs: textOnlyFallback
+        ? undefined
+        : options.submittedMonotonicMs,
+      maxTurns: textOnlyFallback ? 1 : options.maxTurns,
       settleTimeoutMs: options.settleTimeoutMs,
       enableLiveTyping: options.enableLiveTyping ?? this.#enableLiveTyping,
+      singleActionConfirmed,
       ...instant,
     });
     if (!result.ok && result.error) {
@@ -849,6 +1049,26 @@ export class SkydiveEngine extends EventEmitter {
     }
   }
 
+  #formatVoiceErrorLabel(code: string): string {
+    switch (code) {
+      case "xai_missing_api_key":
+        return "Add an xAI API key in Linger Voice settings";
+      case "xai_http_401":
+      case "xai_http_403":
+        return "xAI voice key was rejected";
+      case "xai_connect_timeout":
+      case "xai_connect_failed":
+      case "xai_session_timeout":
+        return "Could not reach xAI Live Voice";
+      case "local_voice_sidecar_unavailable":
+        return "Local voice sidecar is not running";
+      case "ptt_stt_unconfigured":
+        return "Configure a speech provider in Voice settings";
+      default:
+        return "Voice connection error";
+    }
+  }
+
   #buildSafetyGateForModel(model: ModelAdapter): SafetyGate {
     if (this.#explicitFastDecider) {
       return new SafetyGate({ fastDecider: this.#explicitFastDecider });
@@ -908,16 +1128,18 @@ export class SkydiveEngine extends EventEmitter {
       this.#companionConnected = true;
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
       this.#companionMicState = "off";
-      this.#companionSpeaking = false;
-      this.#companionPlayedMs = 0;
+      this.#clearPlaybackEchoState();
+      this.#audioOutputRoute = "speaker";
       this.#sessionId = randomUUID();
-      this.#launcherState = "visible";
+      this.#launcherState = "closed";
       this.#lastError = undefined;
       this.#server.sendJson("session.created", {
         session_id: this.#sessionId,
         mode: this.#settings.mode,
         launcher_shortcut: this.#settings.launcherShortcut,
         protocol_version: SKYDIVE_PROTOCOL_VERSION,
+        visible: false,
+        voice_stt_mode: this.#resolvedVoiceSttMode(),
         capabilities: [
           "vision",
           "ax",
@@ -934,10 +1156,13 @@ export class SkydiveEngine extends EventEmitter {
         shows_cursor: this.#settings.compositeVideoCursor,
         quiet_periods: this.#currentQuietPeriods(),
         pointer_speed_mode: this.#settings.pointerSpeedMode,
+        enable_private_spi: this.#settings.enablePrivateSPI,
       });
       this.#server.sendJson("permissions.get", {});
       if (
         this.#settings.opensWithVoice &&
+        (this.#settings.voiceMode === "local-live" ||
+          this.#settings.voiceMode === "xai-live") &&
         this.#companionCapabilities.has("mic_control")
       ) {
         this.#server.sendJson("mic.control", { action: "start" });
@@ -951,9 +1176,11 @@ export class SkydiveEngine extends EventEmitter {
       this.#companionConnected = false;
       this.#companionCapabilities.clear();
       this.#companionMicState = "off";
-      this.#companionSpeaking = false;
-      this.#companionPlayedMs = 0;
+      this.#clearPlaybackEchoState();
+      this.#audioOutputRoute = "speaker";
       this.#launcherState = "closed";
+      this.#cancelSpeculativeRoute();
+      this.#releaseSpeechHold();
       this.#abortStreamingTts();
       this.#voice.resetSession();
       this.#planner.cancelActiveTurn("companion_disconnected");
@@ -988,6 +1215,20 @@ export class SkydiveEngine extends EventEmitter {
         this.#composition.frameGen,
       );
       this.emit("frame", frame);
+    } else if (frame.kind === BINARY_KIND_ROI_JPEG) {
+      if (
+        isProtectedBundleId(this.#composition.frontmostBundleId) ||
+        this.#composition.secureInput
+      ) {
+        this.#frameRing.clearSensitive();
+        return;
+      }
+      this.#frameRing.pushRoiJpeg(
+        frame.seq,
+        frame.ts,
+        frame.payload,
+        this.#composition.frameGen,
+      );
     } else if (frame.kind === BINARY_KIND_MIC_PCM16) {
       this.#voice.handleMicPcm16(frame.payload, frame.seq);
       this.emit("micAudio", frame);
@@ -1072,6 +1313,10 @@ export class SkydiveEngine extends EventEmitter {
         } else if (msg.data.reason === "user_takeover") {
           this.#buddyState = "paused";
           this.#launcherState = this.#companionConnected ? "visible" : "closed";
+          // Silent system note only (no mid-turn response.create, P1.3).
+          this.#voice.noteContext(
+            "User took over mouse or keyboard; active desktop action paused.",
+          );
           this.#emitStatus();
         }
         this.emit("inputNack", msg.data);
@@ -1141,7 +1386,30 @@ export class SkydiveEngine extends EventEmitter {
         break;
       }
 
+      case "voice.speech_onset": {
+        this.#handleVoiceSpeechOnset(msg.data.seq);
+        break;
+      }
+
+      case "voice.speculative_pause": {
+        if (this.#isSpeakerEchoGated()) {
+          break;
+        }
+        this.#voice.handleSpeculativePause(
+          msg.data.seq,
+          msg.data.pause_ms,
+          msg.data.partial_text,
+        );
+        break;
+      }
+
+      case "voice.speech_resumed": {
+        this.#voice.handleSpeechResumed(msg.data.seq);
+        break;
+      }
+
       case "audio.clear": {
+        this.#clearPlaybackEchoState();
         this.#abortStreamingTts();
         if (msg.data.reason === "escape" || msg.data.reason === "stop") {
           this.#cancelTurnWithCompanion(msg.data.reason);
@@ -1151,9 +1419,48 @@ export class SkydiveEngine extends EventEmitter {
         break;
       }
 
+      case "audio.playback_state": {
+        const route = msg.data.route;
+        if (route === "speaker" || route === "headphones") {
+          this.#audioOutputRoute = route;
+        }
+        if (msg.data.playing) {
+          this.#companionSpeaking = true;
+          this.#agentPlaybackTailUntilMs = 0;
+        } else {
+          this.#companionSpeaking = false;
+          this.#companionPlayedMs = 0;
+          this.#estimatedPcmPlayoutEndMs = 0;
+          const tailMs =
+            this.#audioOutputRoute === "headphones"
+              ? 0
+              : Math.max(0, msg.data.tail_ms ?? 0);
+          this.#agentPlaybackTailUntilMs =
+            tailMs > 0 ? this.#nowMs() + tailMs : 0;
+        }
+        this.emit("playbackState", msg.data);
+        break;
+      }
+
       case "audio.playback.state": {
+        const wasSpeaking = this.#companionSpeaking;
+        const route = msg.data.route;
+        if (route === "speaker" || route === "headphones") {
+          this.#audioOutputRoute = route;
+        }
         this.#companionSpeaking = msg.data.speaking;
         this.#companionPlayedMs = msg.data.speaking ? msg.data.played_ms : 0;
+        if (msg.data.speaking) {
+          this.#agentPlaybackTailUntilMs = 0;
+        } else if (wasSpeaking) {
+          this.#estimatedPcmPlayoutEndMs = 0;
+          const tailMs =
+            this.#audioOutputRoute === "headphones"
+              ? 0
+              : Math.max(0, msg.data.tail_ms ?? DEFAULT_SPEAKER_ECHO_TAIL_MS);
+          this.#agentPlaybackTailUntilMs =
+            tailMs > 0 ? this.#nowMs() + tailMs : 0;
+        }
         this.emit("playbackState", msg.data);
         break;
       }
@@ -1189,6 +1496,26 @@ export class SkydiveEngine extends EventEmitter {
           } satisfies TurnRunResult);
           break;
         }
+        if (msg.data.source === "voice") {
+          this.emit("voiceTranscript", msg.data.text);
+          void this.#handleVoiceUtterance(msg.data.text, {
+            targetBundleId: msg.data.target_bundle_id,
+            targetPid: msg.data.target_pid,
+            submittedMonotonicMs: msg.data.submitted_monotonic_ms,
+          });
+          break;
+        }
+        if (
+          this.#companionSpeaking ||
+          this.#ttsStreaming ||
+          this.#isSpeakerEchoGated() ||
+          this.#voice.hasActiveXaiResponse
+        ) {
+          this.#clearPlaybackEchoState();
+          this.#abortStreamingTts();
+          this.#voice.cancelActiveSpeech();
+          this.#server.sendJson("audio.clear", { reason: "user_barge_in" });
+        }
         void this.runTurn(msg.data.text, {
           targetBundleId: msg.data.target_bundle_id,
           targetPid: msg.data.target_pid,
@@ -1222,6 +1549,240 @@ export class SkydiveEngine extends EventEmitter {
     }
   }
 
+  #clearPlaybackEchoState(): void {
+    this.#companionSpeaking = false;
+    this.#companionPlayedMs = 0;
+    this.#agentPlaybackTailUntilMs = 0;
+    this.#estimatedPcmPlayoutEndMs = 0;
+  }
+
+  #isSpeakerEchoGated(): boolean {
+    if (this.#audioOutputRoute === "headphones") {
+      return false;
+    }
+    if (this.#companionSpeaking || this.#ttsStreaming) {
+      return true;
+    }
+    const now = this.#nowMs();
+    if (now < this.#agentPlaybackTailUntilMs) {
+      return true;
+    }
+    if (
+      this.#estimatedPcmPlayoutEndMs > 0 &&
+      (this.#voice.voiceMode === "xai-live" ||
+        !this.#companionCapabilities.has("playback_state"))
+    ) {
+      return now < this.#estimatedPcmPlayoutEndMs + DEFAULT_SPEAKER_ECHO_TAIL_MS;
+    }
+    return false;
+  }
+
+  #handleVoiceSpeechOnset(seq?: number): void {
+    if (this.#isSpeakerEchoGated()) {
+      this.#logger.info("skydive.voice.echo_speech_onset_suppressed", {
+        seq,
+        route: this.#audioOutputRoute,
+      });
+      return;
+    }
+    if (this.#companionSpeaking || this.#ttsStreaming) {
+      this.#clearPlaybackEchoState();
+      this.#abortStreamingTts();
+      this.#server.sendJson("audio.clear", {
+        reason: "user_barge_in",
+        cleared_before_seq: seq,
+      });
+    }
+    if (this.#planner.hasPendingConfirm) {
+      // Never hold an unresolved high-risk confirmation prompt silently open.
+      this.#cancelTurnWithCompanion("user_barge_in");
+      return;
+    }
+    if (this.#planner.isRunning) {
+      const held = this.#planner.holdExecution("speech_onset");
+      if (held) {
+        this.#armSpeechHoldTimeout();
+        if (this.#server.isClientConnected) {
+          this.#server.sendJson("computer.label.updated", {
+            state: "listening",
+            label: "Listening...",
+          });
+        }
+      }
+    }
+  }
+
+  #armSpeechHoldTimeout(): void {
+    this.#clearSpeechHoldTimeout();
+    this.#speechHoldTimer = setTimeout(() => {
+      this.#speechHoldTimer = undefined;
+      if (this.#planner.isHeld) {
+        this.#logger.info("skydive.voice.speech_hold_timeout", {});
+        this.#planner.releaseHold();
+      }
+    }, this.#speechHoldTimeoutMs);
+    this.#speechHoldTimer.unref?.();
+  }
+
+  #clearSpeechHoldTimeout(): void {
+    if (this.#speechHoldTimer) {
+      clearTimeout(this.#speechHoldTimer);
+      this.#speechHoldTimer = undefined;
+    }
+  }
+
+  #releaseSpeechHold(): void {
+    this.#clearSpeechHoldTimeout();
+    this.#planner.releaseHold();
+  }
+
+  #startSpeculativeRoute(text: string, gen: number): void {
+    if (
+      !this.#settings.speculativeVoicePrefetch ||
+      !this.#voiceRouter.isConfigured
+    ) {
+      return;
+    }
+    const normalizedText = normalizeTranscriptForRouteCache(text);
+    if (!normalizedText) return;
+
+    this.#cancelSpeculativeRoute();
+    const abort = new AbortController();
+    // Strictly zero OS actions: only pre-classifies the text intent in background.
+    const promise = this.#voiceRouter.classify(
+      text,
+      {
+        activeTaskRunning: this.#planner.isRunning,
+        frontmostApp: this.#composition.frontmostApp,
+      },
+      abort.signal,
+    );
+    this.#speculativeRoute = { gen, normalizedText, abort, promise };
+  }
+
+  #cancelSpeculativeRoute(): void {
+    const prev = this.#speculativeRoute;
+    this.#speculativeRoute = undefined;
+    if (prev) {
+      prev.abort.abort(new Error("speculative_route_cancelled"));
+    }
+  }
+
+  async #handleVoiceUtterance(
+    text: string,
+    options: {
+      readonly targetBundleId?: string;
+      readonly targetPid?: number;
+      readonly submittedMonotonicMs?: number;
+    } = {},
+  ): Promise<void> {
+    if (!this.#enabled) {
+      this.#releaseSpeechHold();
+      this.#cancelSpeculativeRoute();
+      return;
+    }
+
+    const trimmed = text.trim();
+    if (!trimmed) {
+      this.#releaseSpeechHold();
+      this.#cancelSpeculativeRoute();
+      return;
+    }
+
+    this.#clearSpeechHoldTimeout();
+
+    // Stage 1: Zero-LLM InstantCommandMatcher fast path.
+    if (
+      this.#settings.instantCommandsEnabled &&
+      this.#settings.mode !== "guide" &&
+      !(this.#settings.mode === "background" && options.targetPid !== undefined)
+    ) {
+      const effectiveSpace = resolveEffectiveCoordinateSpace(
+        this.#settings.coordinateSpace,
+        this.#planner.getModelAdapter().provider,
+      );
+      const instant = this.#instantMatcher.prepare(trimmed, effectiveSpace);
+      if (instant) {
+        this.#cancelSpeculativeRoute();
+        this.#voiceRouter.setDictationActive(false);
+        this.#releaseSpeechHold();
+        if (this.#planner.isRunning) {
+          this.#cancelTurnWithCompanion("voice_correction");
+        }
+        const result = await this.runTurn(trimmed, options);
+        this.emit("turnCompleted", result);
+        return;
+      }
+    }
+
+    // Stage 2: Language-agnostic text-only VoiceIntentRouter (reusing
+    // generation-fenced speculative route prefetch when matching).
+    if (this.#voiceRouter.isConfigured) {
+      const normalized = normalizeTranscriptForRouteCache(trimmed);
+      let decision: VoiceRouteDecision;
+      const spec = this.#speculativeRoute;
+      if (
+        spec &&
+        !spec.abort.signal.aborted &&
+        spec.normalizedText === normalized
+      ) {
+        this.#speculativeRoute = undefined;
+        decision = this.#voiceRouter.commitDecision(await spec.promise);
+        this.#logger.info("skydive.voice.speculative_route_hit", {
+          intent: decision.intent,
+          gen: spec.gen,
+        });
+      } else {
+        this.#cancelSpeculativeRoute();
+        decision = await this.#voiceRouter.routeAndCommit(trimmed, {
+          activeTaskRunning: this.#planner.isRunning,
+          frontmostApp: this.#composition.frontmostApp,
+        });
+      }
+      this.emit("voiceRouteDecision", decision);
+
+      if (decision.intent === "ignore") {
+        // Backchannel / off-mic chatter: release Speech Hold seamlessly so
+        // any paused turn continues with zero VLM turns.
+        this.#releaseSpeechHold();
+        return;
+      }
+
+      if (decision.intent === "stop") {
+        // Hard stop: cancel active/held turn immediately and release all keys.
+        this.stopSession("user_stop");
+        return;
+      }
+
+      const scriptedLines = routeDecisionToScriptedLines(decision);
+      if (scriptedLines && scriptedLines.length > 0) {
+        this.#releaseSpeechHold();
+        if (this.#planner.isRunning) {
+          this.#cancelTurnWithCompanion("voice_correction");
+        }
+        const result = await this.runTurn(trimmed, {
+          ...options,
+          requiresVision: false,
+          maxTurns: 1,
+          singleActionConfirmed: true,
+          scriptedInstantLines: scriptedLines,
+        });
+        this.emit("turnCompleted", result);
+        return;
+      }
+    } else {
+      this.#cancelSpeculativeRoute();
+    }
+
+    // Stage 3: Full vision PlannerLoop (`look` or unconfigured router).
+    this.#releaseSpeechHold();
+    if (this.#planner.isRunning) {
+      this.#cancelTurnWithCompanion("voice_correction");
+    }
+    const result = await this.runTurn(trimmed, options);
+    this.emit("turnCompleted", result);
+  }
+
   #cancelTurnWithCompanion(reason: string): void {
     const wasRunning = this.#planner.isRunning;
     this.#planner.cancelActiveTurn(reason);
@@ -1238,12 +1799,19 @@ export class SkydiveEngine extends EventEmitter {
       return false;
     }
     this.#ttsSeq = (this.#ttsSeq + 1) >>> 0;
-    return this.#server.sendBinary(
+    const sent = this.#server.sendBinary(
       BINARY_KIND_TTS_PCM16,
       Date.now(),
       this.#ttsSeq,
       pcm24k,
     );
+    if (sent) {
+      const now = this.#nowMs();
+      const durationMs = pcm24k.byteLength / PCM16_24K_BYTES_PER_MS;
+      this.#estimatedPcmPlayoutEndMs =
+        Math.max(now, this.#estimatedPcmPlayoutEndMs) + durationMs;
+    }
+    return sent;
   }
 
   #abortStreamingTts(): void {
@@ -1265,6 +1833,12 @@ export class SkydiveEngine extends EventEmitter {
     }
     const ttsAdapter = this.#voice.ttsAdapter;
     if (!ttsAdapter) {
+      if (!this.#companionCapabilities.has("playback_state")) {
+        const now = this.#nowMs();
+        const estimatedMs = Math.min(4_000, Math.max(600, trimmed.length * 45));
+        this.#estimatedPcmPlayoutEndMs =
+          Math.max(now, this.#estimatedPcmPlayoutEndMs) + estimatedMs;
+      }
       this.#server.sendJson("say", { text: trimmed, speak: true });
       return;
     }
@@ -1330,7 +1904,7 @@ export class SkydiveEngine extends EventEmitter {
   #updateLauncherFromBuddy(state: SkydiveBuddyState): void {
     if (state === "thinking" || state === "working" || state === "listening") {
       this.#launcherState = "working";
-    } else if (this.#companionConnected) {
+    } else if (this.#companionConnected && this.#launcherState !== "closed") {
       this.#launcherState = "visible";
     }
   }

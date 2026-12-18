@@ -3,6 +3,7 @@ export interface EnergyVadOptions {
   readonly marginDb?: number;
   readonly minDb?: number;
   readonly startMs?: number;
+  readonly speculativePauseMs?: number;
   readonly hangoverMs?: number;
   readonly maxUtteranceS?: number;
   readonly preRollChunks?: number;
@@ -12,6 +13,12 @@ export interface EnergyVadOptions {
 export type VadEvent =
   | { readonly kind: "start" }
   | { readonly kind: "speech"; readonly pcm: Uint8Array }
+  | {
+      readonly kind: "speculative_pause";
+      readonly pcm: Uint8Array;
+      readonly pauseMs: number;
+    }
+  | { readonly kind: "speech_resumed" }
   | { readonly kind: "end"; readonly pcm: Uint8Array };
 
 /**
@@ -52,6 +59,7 @@ export class EnergyVAD {
   readonly #marginDb: number;
   readonly #minDb: number;
   readonly #startMs: number;
+  readonly #speculativePauseMs: number;
   readonly #hangoverMs: number;
   readonly #maxUtteranceMs: number;
   readonly #preRollLimit: number;
@@ -59,6 +67,7 @@ export class EnergyVAD {
 
   #noiseDb: number;
   #active = false;
+  #speculativeEmitted = false;
   #voicedMs = 0;
   #silenceMs = 0;
   #utteranceMs = 0;
@@ -71,6 +80,9 @@ export class EnergyVAD {
     this.#minDb = options.minDb ?? -45.0;
     this.#startMs = options.startMs ?? 90;
     this.#hangoverMs = options.hangoverMs ?? 500;
+    const rawSpec = options.speculativePauseMs ?? 380;
+    this.#speculativePauseMs =
+      rawSpec > 0 && rawSpec < this.#hangoverMs ? rawSpec : 0;
     this.#maxUtteranceMs = (options.maxUtteranceS ?? 20.0) * 1000;
     this.#preRollLimit = Math.max(1, options.preRollChunks ?? 10);
     this.#initialNoiseDb = options.initialNoiseDb ?? -60.0;
@@ -88,6 +100,7 @@ export class EnergyVAD {
   reset(): void {
     this.#noiseDb = this.#initialNoiseDb;
     this.#active = false;
+    this.#speculativeEmitted = false;
     this.#voicedMs = 0;
     this.#silenceMs = 0;
     this.#utteranceMs = 0;
@@ -119,6 +132,7 @@ export class EnergyVAD {
       this.#voicedMs += chunkMs;
       if (this.#voicedMs >= this.#startMs) {
         this.#active = true;
+        this.#speculativeEmitted = false;
         this.#silenceMs = 0;
         this.#utteranceMs = this.#preRoll.reduce(
           (acc, c) =>
@@ -141,9 +155,26 @@ export class EnergyVAD {
     events.push({ kind: "speech", pcm: copy });
 
     if (voiced) {
+      if (this.#speculativeEmitted) {
+        this.#speculativeEmitted = false;
+        events.push({ kind: "speech_resumed" });
+      }
       this.#silenceMs = 0;
     } else {
       this.#silenceMs += chunkMs;
+      if (
+        this.#speculativePauseMs > 0 &&
+        !this.#speculativeEmitted &&
+        this.#silenceMs >= this.#speculativePauseMs &&
+        this.#silenceMs < this.#hangoverMs
+      ) {
+        this.#speculativeEmitted = true;
+        events.push({
+          kind: "speculative_pause",
+          pcm: concatChunks(this.#utteranceChunks),
+          pauseMs: Math.round(this.#silenceMs),
+        });
+      }
     }
 
     if (
@@ -152,6 +183,7 @@ export class EnergyVAD {
     ) {
       const finished = concatChunks(this.#utteranceChunks);
       this.#active = false;
+      this.#speculativeEmitted = false;
       this.#voicedMs = 0;
       this.#silenceMs = 0;
       this.#utteranceMs = 0;
@@ -171,6 +203,7 @@ export class EnergyVAD {
     }
     const finished = concatChunks(this.#utteranceChunks);
     this.#active = false;
+    this.#speculativeEmitted = false;
     this.#voicedMs = 0;
     this.#silenceMs = 0;
     this.#utteranceMs = 0;

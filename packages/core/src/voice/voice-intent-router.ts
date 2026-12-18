@@ -1,0 +1,416 @@
+import { randomUUID } from "node:crypto";
+
+import type { ModelAdapter } from "../models/adapters.js";
+import {
+  createNoopLogger,
+  type SkydiveLogger,
+} from "../protocol/types.js";
+
+const DEFAULT_ROUTER_TIMEOUT_MS = 1_800;
+const MAX_APP_NAME_CHARS = 120;
+const MAX_DICTATE_CHARS = 4_000;
+
+const MODIFIER_ALIASES: Readonly<Record<string, string>> = {
+  cmd: "cmd",
+  command: "cmd",
+  meta: "cmd",
+  super: "cmd",
+  ctrl: "ctrl",
+  control: "ctrl",
+  opt: "option",
+  option: "option",
+  alt: "option",
+  shift: "shift",
+};
+
+const KEY_ALIASES: Readonly<Record<string, string>> = {
+  enter: "return",
+  return: "return",
+  esc: "escape",
+  escape: "escape",
+  space: "space",
+  spacebar: "space",
+  tab: "tab",
+  backspace: "delete",
+  delete: "delete",
+  del: "forwarddelete",
+  forwarddelete: "forwarddelete",
+  up: "up",
+  down: "down",
+  left: "left",
+  right: "right",
+  pageup: "pageup",
+  pagedown: "pagedown",
+  home: "home",
+  end: "end",
+  plus: "=",
+  minus: "-",
+};
+
+export type VoiceRouteIntent =
+  | "open_app"
+  | "dictate"
+  | "press_key"
+  | "stop"
+  | "ignore"
+  | "look";
+
+export type VoiceRouteDecision =
+  | { readonly intent: "open_app"; readonly app: string }
+  | { readonly intent: "dictate"; readonly text: string }
+  | { readonly intent: "press_key"; readonly key: string }
+  | { readonly intent: "stop" }
+  | { readonly intent: "ignore" }
+  | { readonly intent: "look" };
+
+export interface VoiceRouteContext {
+  readonly dictationActive?: boolean;
+  readonly activeTaskRunning?: boolean;
+  readonly frontmostApp?: string;
+}
+
+export interface VoiceRouterModel {
+  readonly id?: string;
+  classify(
+    userPrompt: string,
+    systemPrompt: string,
+    signal?: AbortSignal,
+  ): Promise<string>;
+}
+
+export interface VoiceIntentRouterOptions {
+  readonly model?: VoiceRouterModel;
+  readonly getFallbackAdapter?: () => ModelAdapter | undefined;
+  readonly timeoutMs?: number;
+  readonly logger?: SkydiveLogger;
+}
+
+const VOICE_ROUTER_SYSTEM_PROMPT = `You are an ultra-fast, language-agnostic voice intent router for a macOS desktop assistant.
+The user may speak in ANY language. Classify the spoken transcript into EXACTLY ONE JSON object and output ONLY raw JSON (no markdown, no explanation).
+
+Allowed JSON schemas:
+1. {"intent":"open_app","app":"<macOS application name>"}
+   Use when the user asks to launch or switch to a specific application by name without needing to see the screen first.
+2. {"intent":"dictate","text":"<exact text to type>","skip_prefix":"<optional spoken trigger phrase to strip>"}
+   Use when the user asks to type/dictate text, or when dictation_active is true and the user continues dictating content. Preserve the user's exact wording and language; if the user started with a dictation trigger phrase, put that exact prefix in skip_prefix or omit it from text.
+3. {"intent":"press_key","key":"<normalized key chord>"}
+   Use when the user asks to press a single key or macOS keyboard shortcut (modifiers: cmd, ctrl, option, shift; keys: a-z, 0-9, f1-f12, return, escape, space, tab, delete, forwarddelete, up, down, left, right, pageup, pagedown, home, end, =, -; joined with "+").
+4. {"intent":"stop"}
+   Use when the user tells the assistant to stop, cancel, abort, or halt the current action.
+5. {"intent":"ignore"}
+   Use for unintentional noise, coughs, filler sounds, brief acknowledgments, or off-mic side chatter not directed at controlling the computer.
+6. {"intent":"look"}
+   Use for EVERYTHING else that requires seeing the screen, clicking UI elements, answering questions, multi-step tasks, or whenever you are uncertain.
+
+When unsure, ALWAYS return {"intent":"look"}.`;
+
+export function normalizeRouterKeyChord(raw: string): string | undefined {
+  const parts = raw
+    .trim()
+    .toLowerCase()
+    .split(/\s*\+\s*|\s+/)
+    .filter((p) => p.length > 0);
+  if (parts.length === 0 || parts.length > 4) return undefined;
+
+  const mods: string[] = [];
+  let mainKey: string | undefined;
+
+  for (let i = 0; i < parts.length; i += 1) {
+    const token = parts[i]!;
+    const mod = MODIFIER_ALIASES[token];
+    if (mod && i < parts.length - 1) {
+      if (!mods.includes(mod)) mods.push(mod);
+      continue;
+    }
+    if (i !== parts.length - 1) {
+      return undefined;
+    }
+    const mapped = KEY_ALIASES[token];
+    if (mapped) {
+      mainKey = mapped;
+    } else if (/^[a-z0-9]$/.test(token) || /^f(?:1[0-2]|[1-9])$/.test(token)) {
+      mainKey = token;
+    } else {
+      return undefined;
+    }
+  }
+
+  if (!mainKey) return undefined;
+  return [...mods, mainKey].join("+");
+}
+
+function sanitizeAppName(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_APP_NAME_CHARS) {
+    return undefined;
+  }
+  if (/[\r\n\0]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function sanitizeDictatedText(
+  rawText: unknown,
+  rawSkipPrefix: unknown,
+): string | undefined {
+  if (typeof rawText !== "string") return undefined;
+  let text = rawText.replace(/[\r\n\0]+/g, " ").trim();
+  if (typeof rawSkipPrefix === "string") {
+    const prefix = rawSkipPrefix.trim();
+    if (
+      prefix.length > 0 &&
+      text.toLowerCase().startsWith(prefix.toLowerCase())
+    ) {
+      text = text.slice(prefix.length).replace(/^[\s:,-]+/, "").trim();
+    }
+  }
+  if (text.length === 0 || text.length > MAX_DICTATE_CHARS) {
+    return undefined;
+  }
+  return text;
+}
+
+function extractFirstJsonObject(raw: string): Record<string, unknown> | undefined {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  const start = cleaned.indexOf("{");
+  const end = cleaned.lastIndexOf("}");
+  if (start === -1 || end <= start) return undefined;
+  try {
+    const parsed = JSON.parse(cleaned.slice(start, end + 1)) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+export function parseVoiceRouteResponse(raw: string): VoiceRouteDecision {
+  const obj = extractFirstJsonObject(raw);
+  if (!obj || typeof obj.intent !== "string") {
+    return { intent: "look" };
+  }
+
+  switch (obj.intent.trim().toLowerCase()) {
+    case "open_app": {
+      const app = sanitizeAppName(obj.app);
+      return app ? { intent: "open_app", app } : { intent: "look" };
+    }
+    case "dictate": {
+      const text = sanitizeDictatedText(obj.text, obj.skip_prefix);
+      return text ? { intent: "dictate", text } : { intent: "ignore" };
+    }
+    case "press_key": {
+      const key =
+        typeof obj.key === "string"
+          ? normalizeRouterKeyChord(obj.key)
+          : undefined;
+      return key ? { intent: "press_key", key } : { intent: "look" };
+    }
+    case "stop":
+      return { intent: "stop" };
+    case "ignore":
+      return { intent: "ignore" };
+    case "look":
+    default:
+      return { intent: "look" };
+  }
+}
+
+export function routeDecisionToScriptedLines(
+  decision: VoiceRouteDecision,
+): readonly string[] | undefined {
+  switch (decision.intent) {
+    case "open_app":
+      return [
+        `open ${JSON.stringify(decision.app)}`,
+        `done ${JSON.stringify(`Opened ${decision.app}`)}`,
+      ];
+    case "dictate":
+      return [
+        `type ${JSON.stringify(decision.text)}`,
+        'done "Dictated text"',
+      ];
+    case "press_key":
+      return [
+        `press ${decision.key}`,
+        `done ${JSON.stringify(`Pressed ${decision.key}`)}`,
+      ];
+    case "stop":
+    case "ignore":
+    case "look":
+      return undefined;
+  }
+}
+
+export function normalizeTranscriptForRouteCache(text: string): string {
+  return text.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+export function createVoiceRouterFromModelAdapter(
+  adapter: ModelAdapter,
+): VoiceRouterModel {
+  return {
+    id: adapter.id,
+    async classify(
+      userPrompt: string,
+      systemPrompt: string,
+      signal?: AbortSignal,
+    ): Promise<string> {
+      let out = "";
+      for await (const chunk of adapter.planStream(
+        {
+          turnId: `route-${randomUUID()}`,
+          userText: userPrompt,
+          mode: "dry-run",
+          coordinateSpace: "norm1000",
+          requiresVision: false,
+          systemPrompt,
+        },
+        signal,
+      )) {
+        out += chunk;
+      }
+      return out;
+    },
+  };
+}
+
+/**
+ * Text-only language-agnostic pre-router sitting after `InstantCommandMatcher`
+ * and before vision `PlannerLoop`. Tracks continuous dictation mode and fails
+ * safe to `{ intent: "look" }` on any timeout, error, or malformed output.
+ */
+export class VoiceIntentRouter {
+  #model: VoiceRouterModel | undefined;
+  readonly #getFallbackAdapter: (() => ModelAdapter | undefined) | undefined;
+  readonly #timeoutMs: number;
+  readonly #logger: SkydiveLogger;
+  #dictationActive = false;
+
+  constructor(options: VoiceIntentRouterOptions = {}) {
+    this.#model = options.model;
+    this.#getFallbackAdapter = options.getFallbackAdapter;
+    this.#timeoutMs = Math.max(150, options.timeoutMs ?? DEFAULT_ROUTER_TIMEOUT_MS);
+    this.#logger = options.logger ?? createNoopLogger();
+  }
+
+  get isDictationActive(): boolean {
+    return this.#dictationActive;
+  }
+
+  get isConfigured(): boolean {
+    if (this.#model) return true;
+    const fallback = this.#getFallbackAdapter?.();
+    return Boolean(fallback && fallback.provider !== "fake");
+  }
+
+  setModel(model: VoiceRouterModel | undefined): void {
+    this.#model = model;
+  }
+
+  setDictationActive(active: boolean): void {
+    this.#dictationActive = active;
+  }
+
+  reset(): void {
+    this.#dictationActive = false;
+  }
+
+  /**
+   * Classifies a transcript without mutating dictation state (safe for
+   * speculative background prefetch that may be discarded on speech resume).
+   */
+  async classify(
+    transcript: string,
+    context: VoiceRouteContext = {},
+    signal?: AbortSignal,
+  ): Promise<VoiceRouteDecision> {
+    const trimmed = transcript.trim();
+    if (trimmed.length === 0) {
+      return { intent: "ignore" };
+    }
+    const routerModel = this.#resolveRouterModel();
+    if (!routerModel) {
+      return { intent: "look" };
+    }
+
+    const payload = JSON.stringify({
+      transcript: trimmed,
+      dictation_active: context.dictationActive ?? this.#dictationActive,
+      active_task_running: Boolean(context.activeTaskRunning),
+      ...(context.frontmostApp ? { frontmost_app: context.frontmostApp } : {}),
+    });
+
+    const timeoutAbort = new AbortController();
+    const timer = setTimeout(() => {
+      timeoutAbort.abort(new Error("voice_router_timeout"));
+    }, this.#timeoutMs);
+    timer.unref?.();
+
+    const onExternalAbort = (): void => {
+      timeoutAbort.abort(signal?.reason ?? new Error("voice_router_aborted"));
+    };
+    if (signal?.aborted) {
+      clearTimeout(timer);
+      return { intent: "look" };
+    }
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
+
+    try {
+      const raw = await routerModel.classify(
+        payload,
+        VOICE_ROUTER_SYSTEM_PROMPT,
+        timeoutAbort.signal,
+      );
+      if (timeoutAbort.signal.aborted) {
+        return { intent: "look" };
+      }
+      return parseVoiceRouteResponse(raw);
+    } catch (error) {
+      this.#logger.warn("skydive.voice.router_fallback", {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      return { intent: "look" };
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onExternalAbort);
+    }
+  }
+
+  /**
+   * Commits a confirmed route decision, updating continuous dictation state:
+   * - `dictate` activates/maintains continuous dictation
+   * - `ignore` leaves dictation state unchanged
+   * - all other intents exit continuous dictation
+   */
+  commitDecision(decision: VoiceRouteDecision): VoiceRouteDecision {
+    if (decision.intent === "dictate") {
+      this.#dictationActive = true;
+    } else if (decision.intent !== "ignore") {
+      this.#dictationActive = false;
+    }
+    return decision;
+  }
+
+  async routeAndCommit(
+    transcript: string,
+    context: VoiceRouteContext = {},
+    signal?: AbortSignal,
+  ): Promise<VoiceRouteDecision> {
+    const decision = await this.classify(transcript, context, signal);
+    return this.commitDecision(decision);
+  }
+
+  #resolveRouterModel(): VoiceRouterModel | undefined {
+    if (this.#model) return this.#model;
+    const adapter = this.#getFallbackAdapter?.();
+    if (!adapter || adapter.provider === "fake") return undefined;
+    return createVoiceRouterFromModelAdapter(adapter);
+  }
+}

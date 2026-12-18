@@ -188,9 +188,15 @@ export class HeuristicFastDecider implements FastDecider {
         case "click":
         case "double":
         case "focus":
+        case "select":
+        case "menu":
         case "release":
           score = 2;
           reason = "standard_ui_interaction";
+          break;
+        case "scroll_to":
+          score = 1;
+          reason = "low_impact_navigation";
           break;
         case "drag":
           score = 2;
@@ -227,7 +233,8 @@ export class HeuristicFastDecider implements FastDecider {
           }
           break;
         }
-        case "type": {
+        case "type":
+        case "set_value": {
           const lower = (command.text ?? "").toLowerCase();
           if (ELEVATED_TYPE_KEYWORDS.some((kw) => lower.includes(kw))) {
             score = 3;

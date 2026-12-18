@@ -20,6 +20,27 @@ const PROTECTED_APP_NAMES = new Set([
   "com.apple.passwords",
 ]);
 
+function isDisallowedOpenUriScheme(rawTarget: string): string | undefined {
+  const trimmed = rawTarget.trim();
+  if (trimmed.length === 0) return undefined;
+  // Detect URI scheme syntax (`scheme:...`), ignoring single-letter Windows drives (`C:\...`).
+  const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]+):/.exec(trimmed);
+  if (!schemeMatch?.[1]) return undefined;
+  const scheme = schemeMatch[1].toLowerCase();
+  if (scheme !== "http" && scheme !== "https") {
+    return `disallowed_open_scheme:${scheme}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (!parsed.hostname || parsed.hostname.trim().length === 0) {
+      return "invalid_open_url";
+    }
+    return undefined;
+  } catch {
+    return "invalid_open_url";
+  }
+}
+
 function isProtectedOpenTarget(rawTarget: string): boolean {
   const trimmed = rawTarget.trim();
   if (trimmed.length === 0) return false;
@@ -169,14 +190,87 @@ export interface SafetyGateOptions {
   readonly riskConfirmThreshold?: number;
 }
 
+export function isAlwaysConfirmShortcut(raw: string): boolean {
+  const parts = raw
+    .trim()
+    .split(/\s*\+\s*|\s+/)
+    .filter((p) => p.length > 0);
+  if (parts.length === 0) return false;
+  return ALWAYS_CONFIRM_SHORTCUTS.has(normalizeShortcutCombo(parts));
+}
+
+const MAX_RISKY_MEMORY_ENTRIES = 256;
+
+function riskyElementKey(
+  el: AxElementEntry,
+  bundleId?: string,
+): string | undefined {
+  const label = normalizeElementLabel(el.name).toLowerCase();
+  const ident = el.ax_identifier?.trim().toLowerCase() ?? "";
+  if (label.length === 0 && ident.length === 0) return undefined;
+  const bundle = bundleId?.trim().toLowerCase() ?? "";
+  const role = el.role.trim().toLowerCase();
+  return `${bundle}|${role}|${ident}|${label}`;
+}
+
 export class SafetyGate {
   readonly #fastDecider: FastDecider;
   readonly #riskConfirmThreshold: number;
+  readonly #riskyMemory = new Map<string, string>();
+  readonly #pinnedTurnKeys = new Set<string>();
 
   constructor(options: SafetyGateOptions = {}) {
     this.#fastDecider = options.fastDecider ?? new HeuristicFastDecider();
     this.#riskConfirmThreshold =
       options.riskConfirmThreshold ?? RISK_CONFIRM_THRESHOLD;
+  }
+
+  /** Unpins previous turn entries when starting a new turn. */
+  beginTurn(): void {
+    this.#pinnedTurnKeys.clear();
+  }
+
+  /**
+   * Monotonically records a risky element identity across tree renumberings
+   * (P0.6): entries can only raise risk and are pinned for the active turn.
+   */
+  rememberRiskyElement(
+    el: AxElementEntry | undefined,
+    bundleId: string | undefined,
+    reason: string,
+  ): void {
+    if (!el) return;
+    const key = riskyElementKey(el, bundleId);
+    if (!key) return;
+    this.#riskyMemory.delete(key);
+    this.#riskyMemory.set(key, reason);
+    this.#pinnedTurnKeys.add(key);
+    while (this.#riskyMemory.size > MAX_RISKY_MEMORY_ENTRIES) {
+      let evicted = false;
+      for (const candidate of this.#riskyMemory.keys()) {
+        if (!this.#pinnedTurnKeys.has(candidate)) {
+          this.#riskyMemory.delete(candidate);
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
+    }
+  }
+
+  isElementRiskyInMemory(
+    el: AxElementEntry | undefined,
+    bundleId?: string,
+  ): boolean {
+    if (!el) return false;
+    const key = riskyElementKey(el, bundleId);
+    if (!key) return false;
+    const existing = this.#riskyMemory.get(key);
+    if (existing === undefined) return false;
+    // Refresh LRU recency.
+    this.#riskyMemory.delete(key);
+    this.#riskyMemory.set(key, existing);
+    return true;
   }
 
   async assess(
@@ -197,9 +291,15 @@ export class SafetyGate {
       };
     }
 
+    // Verbal reply and turn completion (`say` / `done`) never inject OS input or
+    // draw over protected windows, so allow Skydive to explain a privacy pause.
+    const isVerbalReplyOnly =
+      command.verb === "say" || command.verb === "done";
+
     if (
-      isProtectedBundleId(ctx.frontmostBundleId) ||
-      isProtectedBundleId(ctx.targetBundleId)
+      !isVerbalReplyOnly &&
+      (isProtectedBundleId(ctx.frontmostBundleId) ||
+        isProtectedBundleId(ctx.targetBundleId))
     ) {
       return {
         outcome: "block",
@@ -211,23 +311,34 @@ export class SafetyGate {
 
     if (
       command.verb === "open" &&
-      command.text !== undefined &&
-      isProtectedOpenTarget(command.text)
+      command.text !== undefined
     ) {
-      return {
-        outcome: "block",
-        risk: 1,
-        reason: "protected_app",
-        rule: "rule2_protected_app",
-      };
+      const schemeDeny = isDisallowedOpenUriScheme(command.text);
+      if (schemeDeny) {
+        return {
+          outcome: "block",
+          risk: 1,
+          reason: schemeDeny,
+          rule: "rule1_hard_deny",
+        };
+      }
+      if (isProtectedOpenTarget(command.text)) {
+        return {
+          outcome: "block",
+          risk: 1,
+          reason: "protected_app",
+          rule: "rule2_protected_app",
+        };
+      }
     }
 
     if (
-      ctx.secureInput === true ||
-      ctx.targetIsSecureElement === true ||
-      ctx.targetElement?.role.trim().toLowerCase() === "axsecuretextfield" ||
-      ctx.observedTargetElement?.role.trim().toLowerCase() ===
-        "axsecuretextfield"
+      !isVerbalReplyOnly &&
+      (ctx.secureInput === true ||
+        ctx.targetIsSecureElement === true ||
+        ctx.targetElement?.role.trim().toLowerCase() === "axsecuretextfield" ||
+        ctx.observedTargetElement?.role.trim().toLowerCase() ===
+          "axsecuretextfield")
     ) {
       return {
         outcome: "block",
@@ -237,7 +348,11 @@ export class SafetyGate {
       };
     }
 
-    if (command.verb === "type" || command.verb === "open") {
+    if (
+      command.verb === "type" ||
+      command.verb === "open" ||
+      command.verb === "set_value"
+    ) {
       const candidate = command.text ?? "";
       const normalized = normalizeShellObfuscation(candidate);
       for (const pattern of HARD_DENY_PATTERNS) {
@@ -274,26 +389,58 @@ export class SafetyGate {
       }
     }
 
+    const bundleId = ctx.targetBundleId ?? ctx.frontmostBundleId;
+
     if (
       command.verb === "click" ||
       command.verb === "double" ||
+      command.verb === "select" ||
       (command.verb === "press" && command.elementIndex !== undefined)
     ) {
       const riskWord =
         isHighRiskActionElement(ctx.targetElement) ??
         isHighRiskActionElement(ctx.observedTargetElement);
       if (riskWord) {
+        const reason = `high_risk_ui_element:${riskWord}`;
+        this.rememberRiskyElement(ctx.targetElement, bundleId, reason);
+        this.rememberRiskyElement(ctx.observedTargetElement, bundleId, reason);
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
           risk: 0.85,
-          reason: `high_risk_ui_element:${riskWord}`,
+          reason,
+          rule: "rule3_always_confirm",
+        };
+      }
+      if (
+        this.isElementRiskyInMemory(ctx.targetElement, bundleId) ||
+        this.isElementRiskyInMemory(ctx.observedTargetElement, bundleId)
+      ) {
+        return {
+          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+          risk: 0.85,
+          reason: "high_risk_element_memory",
+          rule: "rule3_always_confirm",
+        };
+      }
+    }
+
+    if (command.verb === "menu" && command.text !== undefined) {
+      const leaf = command.text.split(">").at(-1)?.trim() ?? command.text;
+      const riskMatch = HIGH_RISK_ELEMENT_PATTERN.exec(
+        normalizeElementLabel(leaf),
+      );
+      if (riskMatch?.[0]) {
+        return {
+          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+          risk: 0.85,
+          reason: `high_risk_menu_item:${riskMatch[0].toLowerCase()}`,
           rule: "rule3_always_confirm",
         };
       }
     }
 
     if (
-      command.verb === "type" &&
+      (command.verb === "type" || command.verb === "set_value") &&
       command.text !== undefined &&
       (command.text.includes("\n") || command.text.includes("\r"))
     ) {
@@ -318,6 +465,12 @@ export class SafetyGate {
     );
 
     if (decision.risk >= this.#riskConfirmThreshold) {
+      this.rememberRiskyElement(ctx.targetElement, bundleId, decision.reason);
+      this.rememberRiskyElement(
+        ctx.observedTargetElement,
+        bundleId,
+        decision.reason,
+      );
       return {
         outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
         risk: decision.risk,
@@ -367,6 +520,8 @@ interface InternalQueueEntry {
 export class TurnExecutionQueue {
   #entries: InternalQueueEntry[] = [];
   #draining = false;
+  #held = false;
+  #holdResolvers: Array<() => void> = [];
   #epoch = 0;
   #abortController = new AbortController();
   #pendingCancelHook: ((reason: string) => void) | undefined;
@@ -378,6 +533,43 @@ export class TurnExecutionQueue {
 
   get isBusy(): boolean {
     return this.#draining || this.#entries.length > 0;
+  }
+
+  get isHeld(): boolean {
+    return this.#held;
+  }
+
+  /**
+   * Pauses dispatch of queued commands (e.g. while user speech is being
+   * classified) without discarding them. Commands resume cleanly on
+   * `releaseHold()` or drop with `false` on `cancelAll()`.
+   */
+  hold(): void {
+    this.#held = true;
+  }
+
+  releaseHold(): void {
+    if (!this.#held) return;
+    this.#held = false;
+    const resolvers = this.#holdResolvers;
+    this.#holdResolvers = [];
+    for (const r of resolvers) r();
+  }
+
+  /**
+   * Discards queued undispatched entries (e.g. after a stale Speech Hold >800ms
+   * or screen change) without aborting the turn epoch so replanning can proceed.
+   */
+  discardPending(): number {
+    const dropped = this.#entries.splice(0);
+    for (const entry of dropped) {
+      entry.resolve(false);
+    }
+    if (!this.#draining && this.#entries.length === 0) {
+      const waiters = this.#idleResolvers.splice(0);
+      for (const w of waiters) w();
+    }
+    return dropped.length;
   }
 
   enqueue(item: QueuedTurnItem<unknown>): Promise<boolean> {
@@ -404,6 +596,7 @@ export class TurnExecutionQueue {
   cancelAll(reason: string): number {
     const dropped = this.#entries.length;
     this.#epoch += 1;
+    this.releaseHold();
     this.#abortController.abort(new Error(reason));
     this.#abortController = new AbortController();
 
@@ -433,6 +626,10 @@ export class TurnExecutionQueue {
     this.#draining = true;
     try {
       while (this.#entries.length > 0 && epoch === this.#epoch) {
+        if (this.#held) {
+          await this.#waitWhileHeld(epoch);
+          if (epoch !== this.#epoch || this.#entries.length === 0) break;
+        }
         const entry = this.#entries[0]!;
         if (entry.item.isCancelled?.()) {
           this.#entries.shift();
@@ -518,6 +715,10 @@ export class TurnExecutionQueue {
           }
         }
 
+        if (this.#held) {
+          await this.#waitWhileHeld(epoch);
+        }
+
         if (epoch !== this.#epoch) {
           entry.resolve(false);
           break;
@@ -549,6 +750,14 @@ export class TurnExecutionQueue {
       } else {
         this.#notifyIdle();
       }
+    }
+  }
+
+  async #waitWhileHeld(epoch: number): Promise<void> {
+    while (this.#held && epoch === this.#epoch) {
+      await new Promise<void>((resolve) => {
+        this.#holdResolvers.push(resolve);
+      });
     }
   }
 
