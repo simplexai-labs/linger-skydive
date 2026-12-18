@@ -1,5 +1,6 @@
 import type { SkydiveModelProvider } from "../models/adapters.js";
 import type {
+  SkydiveControlOption,
   SkydiveCoordinateSpace,
   SkydiveMode,
   SkydivePointerSpeedMode,
@@ -68,6 +69,8 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
 export interface SkydiveSettingsExtraInfo {
   readonly activeDisplayLabel?: string;
   readonly availableProviders?: readonly SkydiveModelProvider[];
+  readonly providerChoices?: readonly SkydiveControlOption[];
+  readonly modelChoices?: readonly SkydiveControlOption[];
   readonly resolvedPlannerIsRemote?: boolean;
   readonly reusedVoiceKeyProvider?: "xai" | "openai";
   readonly reusedByokSummary?: string;
@@ -378,10 +381,13 @@ export function buildSkydiveSettingsSections(
           ...(extras.reusedByokSummary
             ? { hint: `[Reusing Linger BYOK] ${extras.reusedByokSummary}` }
             : {}),
-          choices: providers.map((value) => ({
-            value,
-            label: providerLabels[value],
-          })),
+          choices:
+            extras.providerChoices && extras.providerChoices.length > 0
+              ? extras.providerChoices
+              : providers.map((value) => ({
+                  value,
+                  label: providerLabels[value],
+                })),
         },
         {
           id: "modelName",
@@ -389,6 +395,9 @@ export function buildSkydiveSettingsSections(
           kind: "text",
           value: state.modelName,
           enabled: true,
+          ...(extras.modelChoices && extras.modelChoices.length > 0
+            ? { choices: extras.modelChoices }
+            : {}),
         },
         {
           id: "baseUrl",

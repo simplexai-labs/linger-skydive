@@ -28,6 +28,7 @@ import {
   type SkydiveAudioOutputRoute,
   type SkydiveBinaryFrame,
   type SkydiveBuddyState,
+  type SkydiveControlOption,
   type SkydiveLauncherState,
   type SkydiveLogger,
   type SkydiveMicControlAction,
@@ -110,6 +111,12 @@ export interface SkydiveEngineOptions {
   readonly getReusedByokSummary?: (
     settings: SkydiveSettingsState,
   ) => string | undefined;
+  readonly getProviderChoices?: (
+    settings: SkydiveSettingsState,
+  ) => readonly SkydiveControlOption[] | undefined;
+  readonly getModelChoices?: (
+    settings: SkydiveSettingsState,
+  ) => readonly SkydiveControlOption[] | undefined;
   readonly appNotesStore?: AppNotesStore;
   readonly awaitCommandResults?: boolean;
   readonly turnTimeoutMs?: number;
@@ -151,6 +158,16 @@ export class SkydiveEngine extends EventEmitter {
     | undefined;
   readonly #getReusedByokSummary:
     | ((settings: SkydiveSettingsState) => string | undefined)
+    | undefined;
+  readonly #getProviderChoices:
+    | ((
+        settings: SkydiveSettingsState,
+      ) => readonly SkydiveControlOption[] | undefined)
+    | undefined;
+  readonly #getModelChoices:
+    | ((
+        settings: SkydiveSettingsState,
+      ) => readonly SkydiveControlOption[] | undefined)
     | undefined;
 
   #settings: SkydiveSettingsState;
@@ -205,6 +222,8 @@ export class SkydiveEngine extends EventEmitter {
     this.#isPlannerEndpointRemote = options.isPlannerEndpointRemote;
     this.#getReusedVoiceKeyProvider = options.getReusedVoiceKeyProvider;
     this.#getReusedByokSummary = options.getReusedByokSummary;
+    this.#getProviderChoices = options.getProviderChoices;
+    this.#getModelChoices = options.getModelChoices;
     this.#appNotes = options.appNotesStore ?? new AppNotesStore();
     this.#explicitFastDecider = options.fastDecider;
     this.#enableModelFastDecider = options.enableModelFastDecider ?? true;
@@ -687,6 +706,8 @@ export class SkydiveEngine extends EventEmitter {
       resolvedPlannerIsRemote: this.#isPlannerEndpointRemote?.(this.#settings),
       reusedVoiceKeyProvider: this.#getReusedVoiceKeyProvider?.(),
       reusedByokSummary: this.#getReusedByokSummary?.(this.#settings),
+      providerChoices: this.#getProviderChoices?.(this.#settings),
+      modelChoices: this.#getModelChoices?.(this.#settings),
     });
   }
 
