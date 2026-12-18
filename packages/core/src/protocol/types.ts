@@ -151,6 +151,9 @@ export interface SkydiveControlOption {
   readonly value: string;
   readonly label: string;
   readonly caption?: string;
+  readonly group?: string;
+  readonly provider?: string;
+  readonly needsApiKey?: boolean;
 }
 
 export interface SkydiveSettingControl {

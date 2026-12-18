@@ -8,6 +8,10 @@ import {
   SafetyGate,
   SkydiveControlClient,
   SkydiveControlServer,
+  applySkydiveSettingUpdate,
+  assertVisionSupport,
+  createModelAdapter,
+  createSkydiveSettingsState,
   decodeBinaryFrame,
   encodeBinaryFrame,
 } from "./index.js";
@@ -71,5 +75,60 @@ describe("@open-skydive/core self-check", () => {
       await client.close();
       await server.close();
     }
+  });
+
+  it("defaults openai-compatible models to vision-capable across provider switches while honoring explicit false", () => {
+    const start = createSkydiveSettingsState({
+      provider: "codex-cli",
+      modelName: "gpt-6.3-astra",
+    });
+    const switched = applySkydiveSettingUpdate(
+      start,
+      "provider",
+      "openai-compatible",
+    );
+    expect(switched.ok).toBe(true);
+    expect(switched.nextState.supportsVision).toBe(true);
+
+    const updatedModel = applySkydiveSettingUpdate(
+      switched.nextState,
+      "modelName",
+      "gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl",
+    );
+    expect(updatedModel.ok).toBe(true);
+    expect(updatedModel.nextState.supportsVision).toBe(true);
+
+    const adapter = createModelAdapter({
+      provider: "openai-compatible",
+      baseUrl: "http://192.168.10.118:3425/v1",
+      model: "gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl",
+    });
+    expect(adapter.supportsVision).toBe(true);
+    expect(() =>
+      assertVisionSupport(adapter, {
+        turnId: "t-vision",
+        userText: "describe screen",
+        mode: "drive",
+        coordinateSpace: "norm1000",
+        requiresVision: true,
+      }),
+    ).not.toThrow();
+
+    const textOnly = createModelAdapter({
+      provider: "openai-compatible",
+      baseUrl: "http://127.0.0.1:18081/v1",
+      model: "text-only-local",
+      supportsVision: false,
+    });
+    expect(textOnly.supportsVision).toBe(false);
+    expect(() =>
+      assertVisionSupport(textOnly, {
+        turnId: "t-text",
+        userText: "describe screen",
+        mode: "drive",
+        coordinateSpace: "norm1000",
+        requiresVision: true,
+      }),
+    ).toThrow(/does not support vision frames/);
   });
 });

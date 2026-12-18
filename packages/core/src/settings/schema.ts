@@ -639,18 +639,12 @@ export function applySkydiveSettingUpdate(
           error: `Unsupported provider: ${value}`,
         };
       }
-      const defaultVision =
-        value === "openai" ||
-        value === "anthropic" ||
-        value === "gemini" ||
-        value === "codex-cli" ||
-        value === "fake";
       return {
         ok: true,
         nextState: {
           ...state,
           provider: value,
-          supportsVision: defaultVision,
+          supportsVision: true,
         },
       };
     }

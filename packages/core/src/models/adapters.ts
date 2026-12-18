@@ -754,7 +754,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
     this.provider = provider;
     this.id = options.id ?? `${provider}:${options.model}`;
     this.model = options.model;
-    this.supportsVision = options.supportsVision ?? provider === "openai";
+    this.supportsVision = options.supportsVision ?? true;
     this.#apiKey = options.apiKey ?? "";
     this.#baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(
       /\/+$/,
@@ -1202,7 +1202,7 @@ export class OpenAICompatibleModelAdapter extends OpenAIModelAdapter {
     super(
       {
         ...options,
-        supportsVision: options.supportsVision ?? false,
+        supportsVision: options.supportsVision ?? true,
       },
       "openai-compatible",
     );
@@ -2193,7 +2193,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         model: config.model ?? "local-model",
         apiKey: config.apiKey,
         baseUrl: config.baseUrl,
-        supportsVision: config.supportsVision ?? false,
+        supportsVision: config.supportsVision ?? true,
         maxTokens: config.maxTokens,
         enableThinking: config.enableThinking,
         reasoningEffort: config.reasoningEffort,
