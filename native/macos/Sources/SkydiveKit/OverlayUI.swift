@@ -705,6 +705,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private var cachedVisibleOverlayRects: [CGRect] = []
     private var cachedCapsuleCGRect: CGRect?
     private var workspaceActivateObserver: NSObjectProtocol?
+    private var panelResignKeyObserver: NSObjectProtocol?
 
     // Shared control status banner
     private var bannerView: NSVisualEffectView?
@@ -961,6 +962,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         if let w = workspaceActivateObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(w)
         }
+        if let r = panelResignKeyObserver {
+            NotificationCenter.default.removeObserver(r)
+        }
     }
 
     public func ensureCreated() {
@@ -1061,6 +1065,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             guard let self else { return }
             self.buildPanelIfNeeded()
             self.currentState = state
+            if state == .idle || state == .error || state == .done {
+                self.isMicActive = false
+            }
             // A stale display fence can drop the last preview cancellation.
             if state == .paused || SkydiveCoordinator.isTerminalTurnState(state) {
                 self.inkView?.clearPreviews()
@@ -1445,6 +1452,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             defer: false
         )
         p.level = .screenSaver
+        p.becomesKeyOnlyIfNeeded = false
+        p.hidesOnDeactivate = false
         p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         p.sharingType = Self.resolveSharingType(allowDemoCapture: allowDemoCapture)
         p.isOpaque = false
@@ -1622,7 +1631,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 return !view.isHidden
             }
             if view === self.composerField {
-                return self.isComposerOpen && !self.isComposerVirtualMode && !view.isHidden
+                return self.isComposerOpen && !view.isHidden
             }
             return false
         }
@@ -1889,33 +1898,22 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         let confirmVisible = (confirmShadowView?.isHidden == false)
         if open {
             virtualComposerBuffer.setText(composerField?.stringValue ?? "")
-            let useVirtual = canUseVirtualComposerInput?() ?? false
-            isComposerVirtualMode = useVirtual
-            // Subtle frosted-glass focus brightening (no harsh bright magenta border).
-            capsuleView?.layer?.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
-            if useVirtual {
-                // Reverse Virtual Focus Routing: keep OverlayPanel non-activating so OS focus
-                // remains permanently on the foreground target application.
-                panel?.allowsKeyWindow = confirmVisible
-                if !confirmVisible {
-                    panel?.makeFirstResponder(nil)
-                    panel?.resignKey()
-                }
-                panel?.orderFrontRegardless()
-                onComposerCaptureStateChanged?(true)
-            } else {
-                // SecureInput or listen-only fallback: borrow key window cleanly until submit/cancel.
-                panel?.allowsKeyWindow = true
-                panel?.makeKeyAndOrderFront(nil)
-                if let field = composerField {
-                    panel?.makeFirstResponder(field)
-                }
-                onComposerCaptureStateChanged?(false)
+            // Use native AppKit key-window focus on the non-activating NSPanel so
+            // the text field shows a crisp blinking caret, supports full IME/Pinyin,
+            // and never hijacks global keyboard input when focus leaves the capsule.
+            isComposerVirtualMode = false
+            capsuleView?.layer?.borderColor = NSColor.black.withAlphaComponent(0.22).cgColor
+            panel?.ignoresMouseEvents = false
+            panel?.allowsKeyWindow = true
+            panel?.makeKeyAndOrderFront(nil)
+            if let field = composerField {
+                panel?.makeFirstResponder(field)
             }
+            onComposerCaptureStateChanged?(false)
         } else {
             isComposerVirtualMode = false
             onComposerCaptureStateChanged?(false)
-            capsuleView?.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+            capsuleView?.layer?.borderColor = NSColor.black.withAlphaComponent(0.08).cgColor
             panel?.allowsKeyWindow = confirmVisible
             panel?.makeFirstResponder(nil)
             if !confirmVisible {
@@ -2184,6 +2182,16 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         ) { [weak self] _ in
             guard let self, self.isComposerOpen else { return }
             self.setComposerOpen(false)
+        }
+        if let panel = self.panel {
+            panelResignKeyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didResignKeyNotification,
+                object: panel,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.isComposerOpen else { return }
+                self.setComposerOpen(false)
+            }
         }
     }
 
