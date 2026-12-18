@@ -338,6 +338,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         nativeTranscriber.onUnavailable = { [weak self] reason in
             guard let self else { return }
+            self.stopMicIfNeeded(commit: false)
             if reason == "speech_recognition_denied" {
                 self.overlayController.showBanner("Enable Speech Recognition in System Settings to use voice")
             } else if reason == "speech_recognition_error" || reason == "speech_recognizer_unavailable" {
