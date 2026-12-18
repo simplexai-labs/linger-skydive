@@ -116,6 +116,259 @@ public struct VirtualComposerBuffer: Equatable, Sendable {
     }
 }
 
+/// Pure reducer driving progressive word/token text reveal and seamless
+/// prefix-streaming updates on the external Reply Platter.
+public struct StreamingReplyRevealState: Equatable, Sendable {
+    public enum UpdateAction: Equatable, Sendable {
+        case clear
+        case unchanged
+        case start(displayed: String, hasMore: Bool)
+        case extend(displayed: String, hasMore: Bool)
+    }
+
+    public struct StepResult: Equatable, Sendable {
+        public let displayed: String
+        public let newlyRevealedUTF16Range: NSRange?
+        public let finished: Bool
+    }
+
+    public private(set) var targetText: String = ""
+    public private(set) var revealedUTF16Count: Int = 0
+    public private(set) var isError: Bool = false
+
+    public init() {}
+
+    public var hasMoreToReveal: Bool {
+        !targetText.isEmpty && revealedUTF16Count < (targetText as NSString).length
+    }
+
+    public var displayedText: String {
+        let ns = targetText as NSString
+        let clamped = max(0, min(ns.length, revealedUTF16Count))
+        return ns.substring(to: clamped)
+    }
+
+    public mutating func reset() {
+        targetText = ""
+        revealedUTF16Count = 0
+        isError = false
+    }
+
+    /// Updates the target reply text.
+    /// - True prefix extensions (`newText.hasPrefix(targetText)`) extend smoothly
+    ///   without resetting `revealedUTF16Count` or restarting the reveal animation.
+    /// - Fresh replies start with the first word/token revealed immediately (zero blank frame).
+    public mutating func updateTarget(_ rawText: String, isError: Bool) -> UpdateAction {
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            reset()
+            return .clear
+        }
+        if trimmed == targetText && self.isError == isError {
+            return .unchanged
+        }
+        if !targetText.isEmpty && self.isError == isError && trimmed.hasPrefix(targetText) {
+            targetText = trimmed
+            if revealedUTF16Count == 0 {
+                revealedUTF16Count = Self.nextChunkEnd(from: 0, in: trimmed)
+            }
+            return .extend(displayed: displayedText, hasMore: hasMoreToReveal)
+        }
+        targetText = trimmed
+        self.isError = isError
+        revealedUTF16Count = Self.nextChunkEnd(from: 0, in: trimmed)
+        return .start(displayed: displayedText, hasMore: hasMoreToReveal)
+    }
+
+    /// Advances the reveal by one word/token chunk (~20ms cadence), returning the
+    /// UTF-16 range of the newly revealed suffix so the platter can feather-fade it in.
+    public mutating func advanceStep() -> StepResult {
+        let total = (targetText as NSString).length
+        guard total > 0, revealedUTF16Count < total else {
+            return StepResult(displayed: displayedText, newlyRevealedUTF16Range: nil, finished: true)
+        }
+        let start = revealedUTF16Count
+        let next = Self.nextChunkEnd(from: start, in: targetText)
+        revealedUTF16Count = min(total, max(start + 1, next))
+        let range = NSRange(location: start, length: max(0, revealedUTF16Count - start))
+        return StepResult(
+            displayed: displayedText,
+            newlyRevealedUTF16Range: range.length > 0 ? range : nil,
+            finished: revealedUTF16Count >= total
+        )
+    }
+
+    public mutating func revealAllImmediately() -> String {
+        revealedUTF16Count = (targetText as NSString).length
+        return targetText
+    }
+
+    /// Adaptive chunk sizing: reveals 1 word (or 3-8 chars for unspaced scripts) per tick,
+    /// scaling smoothly on longer replies so reveal completes within ~250-850ms.
+    private static func nextChunkEnd(from utf16Offset: Int, in text: String) -> Int {
+        let ns = text as NSString
+        let total = ns.length
+        guard utf16Offset < total else { return total }
+
+        let targetStepChars = max(4, min(14, Int(ceil(Double(total) / 36.0))))
+        var idx = utf16Offset
+        var advanced = 0
+        // Consume any leading whitespace first so the newly revealed slice starts on visible glyphs.
+        while idx < total {
+            let ch = ns.character(at: idx)
+            if ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D {
+                idx += 1
+            } else {
+                break
+            }
+        }
+        // Advance through at least one word (or up to targetStepChars for unspaced scripts).
+        while idx < total {
+            let range = ns.rangeOfComposedCharacterSequence(at: idx)
+            let ch = ns.character(at: idx)
+            let isSpace = (ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D)
+            if isSpace && advanced >= 1 {
+                break
+            }
+            idx = range.location + range.length
+            advanced += 1
+            if advanced >= targetStepChars {
+                // Finish current short word if within 4 chars of whitespace so words stay whole.
+                var look = idx
+                var extra = 0
+                while look < total && extra < 4 {
+                    let c = ns.character(at: look)
+                    if c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D {
+                        idx = look
+                        break
+                    }
+                    let r = ns.rangeOfComposedCharacterSequence(at: look)
+                    look = r.location + r.length
+                    extra += 1
+                }
+                break
+            }
+        }
+        return min(total, max(utf16Offset + 1, idx))
+    }
+}
+
+/// Calm state-transition debouncer for the floating capsule HUD.
+/// Enforces a minimum dwell (~130ms) on rapid transient `thinking`/`working`/`waiting`
+/// flips so multi-step agent turns glide smoothly instead of strobing, while keeping
+/// `idle`, `listening`, `paused`, `done`, `error`, and `Stop` transitions 0ms instant.
+public struct CapsuleStateTransitionDebouncer: Equatable, Sendable {
+    public struct Snapshot: Equatable, Sendable {
+        public let state: BuddyState
+        public let label: String
+        public let detail: String?
+
+        public init(state: BuddyState, label: String, detail: String?) {
+            self.state = state
+            self.label = label
+            self.detail = detail
+        }
+    }
+
+    public enum Decision: Equatable, Sendable {
+        case applyNow(Snapshot)
+        case deferApply(afterMs: Double)
+    }
+
+    public let minTransientDwellMs: Double
+    public private(set) var displayed: Snapshot
+    public private(set) var pending: Snapshot?
+    public private(set) var lastTransientCommitMs: Double?
+
+    public init(minTransientDwellMs: Double = 130.0) {
+        self.minTransientDwellMs = max(0.0, minTransientDwellMs)
+        self.displayed = Snapshot(state: .idle, label: "", detail: nil)
+    }
+
+    public static func isTransient(_ state: BuddyState) -> Bool {
+        switch state {
+        case .thinking, .working, .waiting:
+            return true
+        case .idle, .listening, .paused, .done, .error:
+            return false
+        }
+    }
+
+    public mutating func reset() {
+        displayed = Snapshot(state: .idle, label: "", detail: nil)
+        pending = nil
+        lastTransientCommitMs = nil
+    }
+
+    public mutating func submit(
+        state: BuddyState,
+        label: String,
+        detail: String?,
+        nowMs: Double
+    ) -> Decision {
+        let next = Snapshot(state: state, label: label, detail: detail)
+        // Non-transient states (Idle, Listening, Paused, Done, Error) AND entries
+        // from non-transient states always commit at 0ms with zero perceived lag.
+        if !Self.isTransient(state) || !Self.isTransient(displayed.state) {
+            pending = nil
+            displayed = next
+            lastTransientCommitMs = Self.isTransient(state) ? nowMs : nil
+            return .applyNow(next)
+        }
+        // Transient -> transient transition (e.g. Thinking <-> Working): enforce dwell.
+        if let lastMs = lastTransientCommitMs {
+            let elapsed = max(0.0, nowMs - lastMs)
+            if elapsed < minTransientDwellMs {
+                pending = next
+                return .deferApply(afterMs: max(1.0, minTransientDwellMs - elapsed))
+            }
+        }
+        pending = nil
+        displayed = next
+        lastTransientCommitMs = nowMs
+        return .applyNow(next)
+    }
+
+    public mutating func flushPending(nowMs: Double) -> Snapshot? {
+        guard let next = pending else { return nil }
+        pending = nil
+        displayed = next
+        lastTransientCommitMs = Self.isTransient(next.state) ? nowMs : nil
+        return next
+    }
+}
+
+/// Physical spring animation helper matching SwiftUI's `(response, dampingFraction)` parameterization.
+public enum OverlaySpringAnimation {
+    public static func coefficients(response: Double, dampingFraction: Double) -> (stiffness: CGFloat, damping: CGFloat) {
+        let r = max(0.05, response)
+        let d = max(0.1, dampingFraction)
+        let stiffness = CGFloat(pow(2.0 * Double.pi / r, 2.0))
+        let damping = CGFloat(4.0 * Double.pi * d / r)
+        return (stiffness, damping)
+    }
+
+    public static func make(
+        keyPath: String,
+        from: Any,
+        to: Any,
+        response: Double = 0.28,
+        dampingFraction: Double = 0.82
+    ) -> CASpringAnimation {
+        let (stiffness, damping) = coefficients(response: response, dampingFraction: dampingFraction)
+        let anim = CASpringAnimation(keyPath: keyPath)
+        anim.mass = 1.0
+        anim.stiffness = stiffness
+        anim.damping = damping
+        anim.initialVelocity = 0.0
+        anim.fromValue = from
+        anim.toValue = to
+        anim.duration = min(0.75, anim.settlingDuration)
+        anim.fillMode = .backwards
+        return anim
+    }
+}
+
 public enum OverlayCoordinateHelper {
     public static func cgPointToAppKitScreen(_ cgPoint: CGPoint, primaryScreenHeight: CGFloat) -> CGPoint {
         CGPoint(x: cgPoint.x, y: primaryScreenHeight - cgPoint.y)
@@ -699,6 +952,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private var replyBubbleView: NSView?
     private var replyLabel: NSTextField?
     private var replyHideWorkItem: DispatchWorkItem?
+    private var replyRevealTimer: Timer?
+    private var replyRevealState = StreamingReplyRevealState()
+    private var replyIsPresented = false
     private var currentReplyText: String?
 
     private let overlayRectsLock = NSLock()
@@ -706,6 +962,14 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private var cachedCapsuleCGRect: CGRect?
     private var workspaceActivateObserver: NSObjectProtocol?
     private var panelResignKeyObserver: NSObjectProtocol?
+
+    // Calm state-transition debouncer + animation/hover/speaking state
+    private var stateDebouncer = CapsuleStateTransitionDebouncer(minTransientDwellMs: 130.0)
+    private var pendingStateWorkItem: DispatchWorkItem?
+    private var visibilityGeneration: UInt64 = 0
+    private var isCapsuleHovered = false
+    private var isSpeaking = false
+    private var smoothedAudioLevel: CGFloat = 0.0
 
     // Shared control status banner
     private var bannerView: NSVisualEffectView?
@@ -932,9 +1196,22 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             return ("Talk or type", true)
         }
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let hasExternal = externalReplyText(for: state, label: label, detail: detail) != nil
-        if state != .listening && !hasExternal && !cleanLabel.isEmpty && cleanLabel.count <= 26 {
+        let genericActive: Set<String> = [
+            "", "working", "working…", "thinking", "thinking…", "waiting", "waiting…", "listening", "listening…",
+        ]
+        if state != .listening && !hasExternal && !cleanLabel.isEmpty && cleanLabel.count <= 28 && !cleanLabel.contains("\n") {
+            if !genericActive.contains(cleanLabel.lowercased()) {
+                return (cleanLabel, false)
+            }
+            if !cleanDetail.isEmpty && cleanDetail.count <= 28 && !cleanDetail.contains("\n") {
+                return (cleanDetail, false)
+            }
             return (cleanLabel, false)
+        }
+        if (state == .working || state == .thinking) && !hasExternal && !cleanDetail.isEmpty && cleanDetail.count <= 28 && !cleanDetail.contains("\n") {
+            return (cleanDetail, false)
         }
         switch state {
         case .listening: return ("Talk or type", true)
@@ -957,6 +1234,11 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     }
 
     deinit {
+        pendingStateWorkItem?.cancel()
+        replyHideWorkItem?.cancel()
+        replyRevealTimer?.invalidate()
+        confirmTimer?.invalidate()
+        bannerHideWorkItem?.cancel()
         if let g = globalMouseMonitor { NSEvent.removeMonitor(g) }
         if let l = localMouseMonitor { NSEvent.removeMonitor(l) }
         if let w = workspaceActivateObserver {
@@ -991,6 +1273,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 self.currentAnchor = anchor
                 self.capsuleAvoidanceY = nil
             }
+            let wasVisible = self.isVisible
+            self.visibilityGeneration &+= 1
+            let gen = self.visibilityGeneration
             self.isVisible = visible
             if visible {
                 self.syncPanelFrameToScreens()
@@ -998,24 +1283,32 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 self.panel?.alphaValue = 1.0
                 NSApp?.unhideWithoutActivation()
                 self.capsuleShadowView?.isHidden = false
+                self.capsuleShadowView?.alphaValue = 1.0
                 if openComposer {
                     self.setComposerOpen(true)
                 } else {
                     self.layoutCapsuleContents(animated: false)
                 }
                 self.panel?.orderFrontRegardless()
+                if !wasVisible {
+                    self.animateCapsuleEntrance()
+                }
             } else {
+                self.pendingStateWorkItem?.cancel()
+                self.pendingStateWorkItem = nil
+                self.stateDebouncer.reset()
+                self.isCapsuleHovered = false
                 self.capsuleAvoidanceY = nil
                 self.isDraggingCapsule = false
                 self.dragStartCapsuleScreenOrigin = nil
                 self.dragStartMouseScreenPoint = nil
                 self.setComposerOpen(false)
-                self.capsuleShadowView?.isHidden = true
                 self.hideReplyBubbleImmediate()
                 self.inkView?.clearAll()
                 self.cursorView?.hideCursor()
                 self.dismissConfirmPill(sendResponse: false)
-                self.panel?.orderOut(nil)
+                self.stopActivityAnimations()
+                self.animateCapsuleExitAndOrderOut(generation: gen)
             }
             self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
             self.refreshCachedOverlayRectsOnMain()
@@ -1035,6 +1328,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildPanelIfNeeded()
+            self.visibilityGeneration &+= 1
+            let gen = self.visibilityGeneration
             if !self.isVisible {
                 self.syncPanelFrameToScreens()
                 self.capsuleAvoidanceY = nil
@@ -1042,18 +1337,24 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 NSApp?.unhideWithoutActivation()
                 self.isVisible = true
                 self.capsuleShadowView?.isHidden = false
+                self.capsuleShadowView?.alphaValue = 1.0
                 self.setComposerOpen(true)
                 self.panel?.orderFrontRegardless()
+                self.animateCapsuleEntrance()
             } else {
+                self.pendingStateWorkItem?.cancel()
+                self.pendingStateWorkItem = nil
+                self.stateDebouncer.reset()
+                self.isCapsuleHovered = false
                 self.capsuleAvoidanceY = nil
                 self.setComposerOpen(false)
                 self.isVisible = false
-                self.capsuleShadowView?.isHidden = true
                 self.hideReplyBubbleImmediate()
                 self.inkView?.clearAll()
                 self.cursorView?.hideCursor()
                 self.dismissConfirmPill(sendResponse: false)
-                self.panel?.orderOut(nil)
+                self.stopActivityAnimations()
+                self.animateCapsuleExitAndOrderOut(generation: gen)
             }
             self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
             self.refreshCachedOverlayRectsOnMain()
@@ -1064,36 +1365,72 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildPanelIfNeeded()
-            self.currentState = state
-            if state == .idle || state == .error || state == .done {
-                self.isMicActive = false
-            }
-            // A stale display fence can drop the last preview cancellation.
-            if state == .paused || SkydiveCoordinator.isTerminalTurnState(state) {
-                self.inkView?.clearPreviews()
-            }
-            self.lastRawLabel = label
-            self.lastRawDetail = detail
-            if state == .thinking || state == .working {
-                if self.isComposerOpen {
-                    self.setComposerOpen(false)
-                } else {
-                    let confirmVisible = (self.confirmShadowView?.isHidden == false)
-                    self.panel?.allowsKeyWindow = confirmVisible
-                    if !confirmVisible {
-                        self.panel?.makeFirstResponder(nil)
-                        self.panel?.resignKey()
+            let nowMs = SkydiveProtocolConstants.monotonicNowMs()
+            let decision = self.stateDebouncer.submit(state: state, label: label, detail: detail, nowMs: nowMs)
+            switch decision {
+            case .applyNow(let snap):
+                self.pendingStateWorkItem?.cancel()
+                self.pendingStateWorkItem = nil
+                self.applyStateSnapshot(snap)
+            case .deferApply(let afterMs):
+                self.pendingStateWorkItem?.cancel()
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self else { return }
+                    self.pendingStateWorkItem = nil
+                    if let flushed = self.stateDebouncer.flushPending(nowMs: SkydiveProtocolConstants.monotonicNowMs()) {
+                        self.applyStateSnapshot(flushed)
                     }
-                    self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
                 }
+                self.pendingStateWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + afterMs / 1000.0, execute: item)
             }
+        }
+    }
+
+    private func applyStateSnapshot(_ snap: CapsuleStateTransitionDebouncer.Snapshot) {
+        let state = snap.state
+        let label = snap.label
+        let detail = snap.detail
+        self.currentState = state
+        if state == .idle || state == .error || state == .done {
+            self.isMicActive = false
+            self.smoothedAudioLevel = 0.0
+        }
+        // A stale display fence can drop the last preview cancellation.
+        if state == .paused || SkydiveCoordinator.isTerminalTurnState(state) {
+            self.inkView?.clearPreviews()
+        }
+        self.lastRawLabel = label
+        self.lastRawDetail = detail
+        if state == .thinking || state == .working {
+            if self.isComposerOpen {
+                self.setComposerOpen(false)
+            } else {
+                let confirmVisible = (self.confirmShadowView?.isHidden == false)
+                self.panel?.allowsKeyWindow = confirmVisible
+                if !confirmVisible {
+                    self.panel?.makeFirstResponder(nil)
+                    self.panel?.resignKey()
+                }
+                self.refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
+            }
+        }
+        self.refreshStatusAppearance()
+        self.layoutCapsuleContents(animated: self.isVisible)
+        if let replyText = Self.externalReplyText(for: state, label: label, detail: detail) {
+            self.presentReplyBubble(replyText, isError: state == .error)
+        } else if state == .thinking {
+            self.hideReplyBubbleImmediate()
+        }
+    }
+
+    public func updateSpeakingState(_ speaking: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            guard self.isSpeaking != speaking else { return }
+            self.isSpeaking = speaking
             self.refreshStatusAppearance()
             self.layoutCapsuleContents(animated: self.isVisible)
-            if let replyText = Self.externalReplyText(for: state, label: label, detail: detail) {
-                self.presentReplyBubble(replyText, isError: state == .error)
-            } else if state == .thinking {
-                self.hideReplyBubbleImmediate()
-            }
         }
     }
 
@@ -1122,18 +1459,35 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     public func updateAudioLevel(_ level: Double, micActive: Bool) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
+            let wasMicActive = self.isMicActive
             self.isMicActive = micActive
-            self.micButton?.contentTintColor = micActive ? .systemRed : .secondaryLabelColor
+            self.micButton?.contentTintColor = micActive ? .systemRed : NSColor(calibratedWhite: 0.28, alpha: 1.0)
             self.micButton?.layer?.backgroundColor = micActive
-                ? NSColor.systemRed.withAlphaComponent(0.18).cgColor
+                ? NSColor.systemRed.withAlphaComponent(0.16).cgColor
                 : NSColor.clear.cgColor
             let clamped = CGFloat(max(0.0, min(1.0, level)))
+            // Smooth attack / gentle release envelope for organic mic waveform response.
+            if micActive {
+                let alpha: CGFloat = clamped > self.smoothedAudioLevel ? 0.52 : 0.24
+                self.smoothedAudioLevel = self.smoothedAudioLevel + (clamped - self.smoothedAudioLevel) * alpha
+            } else {
+                self.smoothedAudioLevel = 0.0
+            }
+
             CATransaction.begin()
-            CATransaction.setDisableActions(true)
+            CATransaction.setAnimationDuration(micActive ? 0.08 : 0.14)
             self.audioRingLayer?.strokeColor = (micActive ? NSColor.systemRed : self.colorForState(self.currentState)).cgColor
             self.audioRingLayer?.transform = CATransform3DMakeScale(1.0 + clamped * 0.65, 1.0 + clamped * 0.65, 1.0)
             self.audioRingLayer?.opacity = micActive ? Float(0.35 + clamped * 0.65) : 0.0
+            if micActive {
+                self.applyLiveWaveformBars(level: self.smoothedAudioLevel)
+            }
             CATransaction.commit()
+
+            if wasMicActive != micActive {
+                self.refreshStatusAppearance()
+                self.layoutCapsuleContents(animated: self.isVisible)
+            }
         }
     }
 
@@ -1551,13 +1905,14 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         dot.layer?.backgroundColor = colorForState(.idle).cgColor
         dotContainer.addSubview(dot)
 
-        // Subtle 4-dot horizontal activity/waveform indicator (`····`, Codex-style)
-        let activityView = NSView(frame: NSRect(x: 0, y: 15, width: 24, height: 12))
+        // Subtle 4-bar horizontal activity/waveform indicator (`····`, Codex-style)
+        let activityView = NSView(frame: NSRect(x: 0, y: 13, width: 22, height: 16))
         activityView.wantsLayer = true
         var dotLayers: [CALayer] = []
         for idx in 0..<4 {
             let l = CALayer()
-            l.frame = CGRect(x: CGFloat(idx) * 6.0, y: 4.5, width: 3.0, height: 3.0)
+            l.bounds = CGRect(x: 0, y: 0, width: 3.0, height: 3.0)
+            l.position = CGPoint(x: CGFloat(idx) * 6.0 + 1.5, y: 8.0)
             l.cornerRadius = 1.5
             l.backgroundColor = NSColor(calibratedWhite: 0.18, alpha: 0.78).cgColor
             activityView.layer?.addSublayer(l)
@@ -1808,9 +2163,24 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         bubble.wantsLayer = true
         bubble.layer?.cornerRadius = 18
         bubble.layer?.masksToBounds = true
-        bubble.layer?.backgroundColor = NSColor(calibratedWhite: 0.04, alpha: 0.96).cgColor
         bubble.layer?.borderWidth = 1.0
-        bubble.layer?.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        bubble.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+
+        // Place glass backdrop behind dark tint and `label` inside a plain container `NSView`
+        // so macOS 26 `NSGlassEffectView` z-order is strictly preserved (text always above glass).
+        let backdrop = OverlayGlassHelper.makeLiquidGlassBackdrop(
+            frame: bubble.bounds,
+            cornerRadius: 18,
+            showBorder: false
+        )
+        backdrop.alphaValue = 0.42
+        bubble.addSubview(backdrop)
+
+        let darkScrim = NSView(frame: bubble.bounds)
+        darkScrim.autoresizingMask = [.width, .height]
+        darkScrim.wantsLayer = true
+        darkScrim.layer?.backgroundColor = NSColor(calibratedWhite: 0.04, alpha: 0.90).cgColor
+        bubble.addSubview(darkScrim)
 
         let label = NSTextField(wrappingLabelWithString: "")
         label.font = NSFont.systemFont(ofSize: 14.5, weight: .regular)
@@ -1831,28 +2201,145 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard confirmShadowView?.isHidden != false else { return }
-        guard let shadow = replyShadowView, let bubble = replyBubbleView, let label = replyLabel else { return }
+        guard let shadow = replyShadowView, let bubble = replyBubbleView, replyLabel != nil else { return }
+
+        let action = replyRevealState.updateTarget(trimmed, isError: isError)
+        switch action {
+        case .clear:
+            hideReplyBubbleImmediate()
+            return
+        case .unchanged:
+            scheduleReplyAutoHide(forLength: trimmed.count)
+            return
+        case .start, .extend:
+            break
+        }
 
         replyHideWorkItem?.cancel()
         currentReplyText = trimmed
-        label.stringValue = trimmed
-        label.textColor = isError
-            ? NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.52, alpha: 1.0)
-            : .white
+        let wasHidden = shadow.isHidden || !replyIsPresented
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+
         bubble.layer?.borderColor = (isError
             ? NSColor.systemOrange.withAlphaComponent(0.55)
-            : NSColor.white.withAlphaComponent(0.08)).cgColor
+            : NSColor.white.withAlphaComponent(0.10)).cgColor
 
-        let size = Self.replyBubbleSize(for: trimmed)
-        shadow.setFrameSize(size)
-        bubble.frame = shadow.bounds
-        label.frame = NSRect(x: 18, y: 13, width: max(40, size.width - 36), height: max(18, size.height - 26))
-        repositionReplyBubble()
+        if reduceMotion {
+            replyRevealTimer?.invalidate()
+            replyRevealTimer = nil
+            let full = replyRevealState.revealAllImmediately()
+            applyReplyDisplayedText(full, newlyRevealedRange: nil, isError: isError, animatedResize: !wasHidden)
+            shadow.isHidden = false
+            replyIsPresented = true
+            panel?.orderFrontRegardless()
+            refreshCachedOverlayRectsOnMain()
+            scheduleReplyAutoHide(forLength: full.count)
+            return
+        }
+
+        let initialText = replyRevealState.displayedText
+        let initialRange = NSRange(location: 0, length: (initialText as NSString).length)
+        applyReplyDisplayedText(
+            initialText,
+            newlyRevealedRange: wasHidden ? nil : initialRange,
+            isError: isError,
+            animatedResize: !wasHidden
+        )
         shadow.isHidden = false
+        replyIsPresented = true
         panel?.orderFrontRegardless()
+        if wasHidden {
+            animateReplyPlatterEntrance()
+        }
         refreshCachedOverlayRectsOnMain()
 
-        let duration = max(6.5, min(14.0, Double(trimmed.count) * 0.08 + 5.0))
+        if replyRevealState.hasMoreToReveal {
+            startReplyRevealTimer()
+        } else {
+            replyRevealTimer?.invalidate()
+            replyRevealTimer = nil
+            scheduleReplyAutoHide(forLength: trimmed.count)
+        }
+    }
+
+    private func startReplyRevealTimer() {
+        if replyRevealTimer != nil { return }
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.020, repeats: true) { [weak self] _ in
+            self?.tickReplyReveal()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        replyRevealTimer = timer
+    }
+
+    private func tickReplyReveal() {
+        guard let shadow = replyShadowView, !shadow.isHidden else {
+            replyRevealTimer?.invalidate()
+            replyRevealTimer = nil
+            return
+        }
+        let step = replyRevealState.advanceStep()
+        applyReplyDisplayedText(
+            step.displayed,
+            newlyRevealedRange: step.finished ? nil : step.newlyRevealedUTF16Range,
+            isError: replyRevealState.isError,
+            animatedResize: true
+        )
+        if step.finished {
+            replyRevealTimer?.invalidate()
+            replyRevealTimer = nil
+            refreshCachedOverlayRectsOnMain()
+            scheduleReplyAutoHide(forLength: step.displayed.count)
+        }
+    }
+
+    private func applyReplyDisplayedText(
+        _ displayed: String,
+        newlyRevealedRange: NSRange?,
+        isError: Bool,
+        animatedResize: Bool
+    ) {
+        guard let shadow = replyShadowView, let bubble = replyBubbleView, let label = replyLabel else { return }
+        let baseColor: NSColor = isError
+            ? NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.52, alpha: 1.0)
+            : .white
+        let font = NSFont.systemFont(ofSize: 14.5, weight: .regular)
+        let attr = NSMutableAttributedString(
+            string: displayed,
+            attributes: [.font: font, .foregroundColor: baseColor]
+        )
+        if let range = newlyRevealedRange, range.location >= 0, range.location + range.length <= attr.length {
+            // Subtle feather alpha on newly revealed trailing token(s) for organic streaming feel.
+            attr.addAttribute(.foregroundColor, value: baseColor.withAlphaComponent(0.76), range: range)
+        }
+        label.attributedStringValue = attr
+
+        let targetSize = Self.replyBubbleSize(for: displayed)
+        let sizeChanged = abs(shadow.frame.width - targetSize.width) > 0.5 || abs(shadow.frame.height - targetSize.height) > 0.5
+        guard sizeChanged else { return }
+
+        let targetOrigin = computeReplyOrigin(forSize: targetSize) ?? shadow.frame.origin
+        let targetFrame = NSRect(origin: targetOrigin, size: targetSize)
+        let labelFrame = NSRect(x: 18, y: 13, width: max(40, targetSize.width - 36), height: max(18, targetSize.height - 26))
+
+        if animatedResize && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.22
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                ctx.allowsImplicitAnimation = true
+                shadow.animator().frame = targetFrame
+                bubble.animator().frame = NSRect(origin: .zero, size: targetSize)
+                label.animator().frame = labelFrame
+            }
+        } else {
+            shadow.frame = targetFrame
+            bubble.frame = NSRect(origin: .zero, size: targetSize)
+            label.frame = labelFrame
+        }
+    }
+
+    private func scheduleReplyAutoHide(forLength charCount: Int) {
+        replyHideWorkItem?.cancel()
+        let duration = max(6.5, min(14.0, Double(charCount) * 0.08 + 5.0))
         let item = DispatchWorkItem { [weak self] in
             self?.hideReplyBubbleImmediate()
         }
@@ -1863,9 +2350,156 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private func hideReplyBubbleImmediate() {
         replyHideWorkItem?.cancel()
         replyHideWorkItem = nil
+        replyRevealTimer?.invalidate()
+        replyRevealTimer = nil
+        replyRevealState.reset()
+        replyIsPresented = false
         currentReplyText = nil
+        replyShadowView?.layer?.removeAllAnimations()
         replyShadowView?.isHidden = true
         refreshCachedOverlayRectsOnMain()
+    }
+
+    private func animateCapsuleEntrance() {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let layer = capsuleShadowView?.layer else { return }
+        layer.removeAllAnimations()
+        let cx = layer.bounds.midX
+        let cy = layer.bounds.midY
+        var startTransform = CATransform3DIdentity
+        startTransform = CATransform3DTranslate(startTransform, cx, cy, 0)
+        startTransform = CATransform3DScale(startTransform, 0.92, 0.92, 1.0)
+        startTransform = CATransform3DTranslate(startTransform, -cx, -cy - 6.0, 0)
+
+        let springTransform = OverlaySpringAnimation.make(
+            keyPath: "transform",
+            from: NSValue(caTransform3D: startTransform),
+            to: NSValue(caTransform3D: CATransform3DIdentity),
+            response: 0.28,
+            dampingFraction: 0.82
+        )
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.16
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(springTransform, forKey: "skydiveCapsuleEnter")
+        layer.add(fade, forKey: "skydiveCapsuleEnterFade")
+    }
+
+    private func animateCapsuleExitAndOrderOut(generation: UInt64) {
+        let finalizeHide: () -> Void = { [weak self] in
+            guard let self, self.visibilityGeneration == generation, !self.isVisible else { return }
+            self.capsuleShadowView?.layer?.removeAllAnimations()
+            self.capsuleShadowView?.alphaValue = 1.0
+            self.capsuleShadowView?.isHidden = true
+            self.panel?.orderOut(nil)
+            self.refreshCachedOverlayRectsOnMain()
+        }
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let shadow = capsuleShadowView, !shadow.isHidden, let layer = shadow.layer else {
+            finalizeHide()
+            return
+        }
+        let cx = layer.bounds.midX
+        let cy = layer.bounds.midY
+        var endTransform = CATransform3DIdentity
+        endTransform = CATransform3DTranslate(endTransform, cx, cy, 0)
+        endTransform = CATransform3DScale(endTransform, 0.94, 0.94, 1.0)
+        endTransform = CATransform3DTranslate(endTransform, -cx, -cy - 4.0, 0)
+
+        let shrink = CABasicAnimation(keyPath: "transform")
+        shrink.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
+        shrink.toValue = NSValue(caTransform3D: endTransform)
+        shrink.duration = 0.14
+        shrink.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        shrink.fillMode = .forwards
+        shrink.isRemovedOnCompletion = false
+        layer.add(shrink, forKey: "skydiveCapsuleExit")
+
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.14
+            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            shadow.animator().alphaValue = 0.0
+        }, completionHandler: {
+            DispatchQueue.main.async(execute: finalizeHide)
+        })
+    }
+
+    private func animateReplyPlatterEntrance() {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+              let layer = replyShadowView?.layer else { return }
+        layer.removeAllAnimations()
+        let cx = layer.bounds.midX
+        let cy = layer.bounds.midY
+        var startTransform = CATransform3DIdentity
+        startTransform = CATransform3DTranslate(startTransform, cx, cy, 0)
+        startTransform = CATransform3DScale(startTransform, 0.94, 0.94, 1.0)
+        startTransform = CATransform3DTranslate(startTransform, -cx, -cy - 6.0, 0)
+
+        let spring = OverlaySpringAnimation.make(
+            keyPath: "transform",
+            from: NSValue(caTransform3D: startTransform),
+            to: NSValue(caTransform3D: CATransform3DIdentity),
+            response: 0.26,
+            dampingFraction: 0.84
+        )
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.0
+        fade.toValue = 1.0
+        fade.duration = 0.16
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer.add(spring, forKey: "skydiveReplyEnter")
+        layer.add(fade, forKey: "skydiveReplyEnterFade")
+    }
+
+    private func updateCapsuleElevation() {
+        guard let shadowLayer = capsuleShadowView?.layer,
+              let capsuleLayer = capsuleView?.layer else { return }
+        let (opacity, radius, borderAlpha): (Float, CGFloat, CGFloat)
+        if isComposerOpen {
+            (opacity, radius, borderAlpha) = (0.26, 24.0, 0.22)
+        } else if isCapsuleHovered {
+            (opacity, radius, borderAlpha) = (0.21, 21.0, 0.14)
+        } else {
+            (opacity, radius, borderAlpha) = (0.16, 18.0, 0.08)
+        }
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.18)
+        shadowLayer.shadowOpacity = opacity
+        shadowLayer.shadowRadius = radius
+        capsuleLayer.borderColor = NSColor.black.withAlphaComponent(borderAlpha).cgColor
+        CATransaction.commit()
+    }
+
+    private func applyLiveWaveformBars(level: CGFloat) {
+        let weights: [CGFloat] = [0.58, 1.0, 0.86, 0.64]
+        let tint = NSColor.systemRed.withAlphaComponent(0.86).cgColor
+        for (idx, bar) in activityDotLayers.enumerated() {
+            bar.removeAnimation(forKey: "skydiveDotWave")
+            bar.removeAnimation(forKey: "skydiveBarWave")
+            let w = idx < weights.count ? weights[idx] : 0.7
+            let h = max(3.0, min(14.0, 3.0 + level * 11.0 * w))
+            bar.bounds = CGRect(x: 0, y: 0, width: 3.0, height: h)
+            bar.cornerRadius = 1.5
+            bar.opacity = 0.95
+            bar.backgroundColor = tint
+        }
+    }
+
+    private func stopActivityAnimations() {
+        let defaultColor = NSColor(calibratedWhite: 0.18, alpha: 0.78).cgColor
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for bar in activityDotLayers {
+            bar.removeAnimation(forKey: "skydiveDotWave")
+            bar.removeAnimation(forKey: "skydiveBarWave")
+            bar.bounds = CGRect(x: 0, y: 0, width: 3.0, height: 3.0)
+            bar.cornerRadius = 1.5
+            bar.opacity = 0.72
+            bar.backgroundColor = defaultColor
+        }
+        CATransaction.commit()
     }
 
     private func buildBannerView() -> NSVisualEffectView {
@@ -1902,7 +2536,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             // the text field shows a crisp blinking caret, supports full IME/Pinyin,
             // and never hijacks global keyboard input when focus leaves the capsule.
             isComposerVirtualMode = false
-            capsuleView?.layer?.borderColor = NSColor.black.withAlphaComponent(0.22).cgColor
+            updateCapsuleElevation()
             panel?.ignoresMouseEvents = false
             panel?.allowsKeyWindow = true
             panel?.makeKeyAndOrderFront(nil)
@@ -1913,7 +2547,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         } else {
             isComposerVirtualMode = false
             onComposerCaptureStateChanged?(false)
-            capsuleView?.layer?.borderColor = NSColor.black.withAlphaComponent(0.08).cgColor
+            updateCapsuleElevation()
             panel?.allowsKeyWindow = confirmVisible
             panel?.makeFirstResponder(nil)
             if !confirmVisible {
@@ -1933,10 +2567,38 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             ? NSColor(calibratedWhite: 0.48, alpha: 1.0)
             : NSColor(calibratedWhite: 0.12, alpha: 1.0)
 
-        let shouldPulse = (currentState == .thinking || currentState == .working || currentState == .listening)
-            && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        for (idx, dotLayer) in activityDotLayers.enumerated() {
-            if shouldPulse {
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let isHiddenOrIdle = !isVisible || (currentState == .idle && !isMicActive && !isSpeaking)
+        if isHiddenOrIdle || reduceMotion {
+            stopActivityAnimations()
+        } else if isMicActive || currentState == .listening {
+            applyLiveWaveformBars(level: max(0.14, smoothedAudioLevel))
+        } else if isSpeaking {
+            // Organic multi-bar breathing wave while TTS is speaking.
+            let peaks: [CGFloat] = [8.0, 13.0, 10.5, 8.5]
+            let speakColor = NSColor.systemPurple.withAlphaComponent(0.82).cgColor
+            for (idx, bar) in activityDotLayers.enumerated() {
+                bar.removeAnimation(forKey: "skydiveDotWave")
+                bar.backgroundColor = speakColor
+                bar.opacity = 0.92
+                if bar.animation(forKey: "skydiveBarWave") == nil {
+                    let peak = idx < peaks.count ? peaks[idx] : 10.0
+                    let anim = CAKeyframeAnimation(keyPath: "bounds.size.height")
+                    anim.values = [3.5, peak, 4.5, peak * 0.72, 3.5]
+                    anim.duration = 0.88
+                    anim.beginTime = CACurrentMediaTime() + Double(idx) * 0.12
+                    anim.repeatCount = .infinity
+                    anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    bar.add(anim, forKey: "skydiveBarWave")
+                }
+            }
+        } else if currentState == .thinking || currentState == .working || currentState == .waiting {
+            // Calm staggered 4-dot breathing pulse while thinking/acting.
+            let neutralColor = NSColor(calibratedWhite: 0.18, alpha: 0.78).cgColor
+            for (idx, dotLayer) in activityDotLayers.enumerated() {
+                dotLayer.removeAnimation(forKey: "skydiveBarWave")
+                dotLayer.bounds = CGRect(x: 0, y: 0, width: 3.0, height: 3.0)
+                dotLayer.backgroundColor = neutralColor
                 if dotLayer.animation(forKey: "skydiveDotWave") == nil {
                     let anim = CABasicAnimation(keyPath: "opacity")
                     anim.fromValue = 0.28
@@ -1948,10 +2610,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                     anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                     dotLayer.add(anim, forKey: "skydiveDotWave")
                 }
-            } else {
-                dotLayer.removeAnimation(forKey: "skydiveDotWave")
-                dotLayer.opacity = 0.72
             }
+        } else {
+            stopActivityAnimations()
         }
 
         let showStop = Self.shouldShowStopButton(for: currentState)
@@ -2031,9 +2692,14 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         }
         let targetFrame = panel.convertFromScreen(frame)
 
-        let applyFrames = {
-            shadowWrapper.frame = targetFrame
-            self.capsuleView?.frame = shadowWrapper.bounds
+        let applyFrames: (Bool) -> Void = { useAnimator in
+            if useAnimator {
+                shadowWrapper.animator().frame = targetFrame
+                self.capsuleView?.animator().frame = NSRect(origin: .zero, size: targetFrame.size)
+            } else {
+                shadowWrapper.frame = targetFrame
+                self.capsuleView?.frame = shadowWrapper.bounds
+            }
 
             // Right-to-left cluster inside the single 42pt Codex-style capsule
             var rightCursor = targetWidth - 7.0
@@ -2065,11 +2731,11 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 rightCursor -= 6.0
             }
 
-            let showDots = showStop || self.isMicActive
+            let showDots = showStop || self.isMicActive || self.isSpeaking
             self.activityDotsView?.isHidden = !showDots
             if showDots {
                 rightCursor -= 22.0
-                self.activityDotsView?.frame = NSRect(x: rightCursor, y: 15.0, width: 22.0, height: 12.0)
+                self.activityDotsView?.frame = NSRect(x: rightCursor, y: 13.0, width: 22.0, height: 16.0)
                 rightCursor -= 8.0
             }
 
@@ -2081,12 +2747,13 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
         if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             NSAnimationContext.runAnimationGroup { ctx in
-                ctx.duration = 0.16
-                ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                applyFrames()
+                ctx.duration = 0.26
+                ctx.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                ctx.allowsImplicitAnimation = true
+                applyFrames(true)
             }
         } else {
-            applyFrames()
+            applyFrames(false)
         }
 
         repositionConfirmPill()
@@ -2096,8 +2763,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         refreshCachedOverlayRectsOnMain()
     }
 
-    private func repositionReplyBubble() {
-        guard let panel, let capsule = capsuleShadowView, let reply = replyShadowView else { return }
+    private func computeReplyOrigin(forSize replySize: CGSize) -> CGPoint? {
+        guard let panel, let capsule = capsuleShadowView else { return nil }
         let capsuleMidScreen = CGPoint(
             x: panel.frame.origin.x + capsule.frame.midX,
             y: panel.frame.origin.y + capsule.frame.midY
@@ -2109,11 +2776,16 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             width: screenVisible.width,
             height: screenVisible.height
         )
-        let origin = Self.clampedReplyOrigin(
+        return Self.clampedReplyOrigin(
             capsuleFrame: capsule.frame,
-            replySize: reply.frame.size,
+            replySize: replySize,
             visibleBounds: localVisible
         )
+    }
+
+    private func repositionReplyBubble() {
+        guard let reply = replyShadowView,
+              let origin = computeReplyOrigin(forSize: reply.frame.size) else { return }
         reply.setFrameOrigin(origin)
     }
 
@@ -2211,6 +2883,11 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 interactive = true
                 break
             }
+        }
+        let hoveredCapsule = (capsuleShadowView != nil && capsuleShadowView?.isHidden == false && capsuleShadowView!.frame.contains(localPt))
+        if hoveredCapsule != isCapsuleHovered {
+            isCapsuleHovered = hoveredCapsule
+            updateCapsuleElevation()
         }
         if let confirmShadowView, !confirmShadowView.isHidden {
             isConfirmHovered = confirmShadowView.frame.contains(localPt)

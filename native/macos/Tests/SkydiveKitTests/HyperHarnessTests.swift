@@ -725,4 +725,112 @@ final class HyperHarnessTests: XCTestCase {
         XCTAssertNil(CommandExecutor.parseAllowedWebURL("~/Downloads"))
         XCTAssertNil(CommandExecutor.parseAllowedWebURL("com.apple.TextEdit"))
     }
+
+    // MARK: - Codex-Grade Capsule & Reply Platter UI/UX Polish (#357)
+
+    func testStreamingReplyRevealReducerHandlesProgressiveWordRevealAndPrefixStreaming() {
+        var reveal = StreamingReplyRevealState()
+
+        // Single-chunk reply starts immediately with first word/chunk and progresses cleanly to full text.
+        let full = "Opened Safari and navigated to example.com for you."
+        let start = reveal.updateTarget(full, isError: false)
+        guard case .start(let firstDisplayed, let hasMore) = start else {
+            return XCTFail("Expected .start for fresh reply")
+        }
+        XCTAssertFalse(firstDisplayed.isEmpty)
+        XCTAssertTrue(full.hasPrefix(firstDisplayed))
+        XCTAssertTrue(hasMore)
+
+        var steps = 0
+        var lastDisplayed = firstDisplayed
+        while reveal.hasMoreToReveal && steps < 64 {
+            let step = reveal.advanceStep()
+            XCTAssertGreaterThan(step.displayed.count, lastDisplayed.count)
+            XCTAssertTrue(full.hasPrefix(step.displayed))
+            XCTAssertNotNil(step.newlyRevealedUTF16Range)
+            lastDisplayed = step.displayed
+            steps += 1
+        }
+        XCTAssertEqual(reveal.displayedText, full)
+        XCTAssertFalse(reveal.hasMoreToReveal)
+        XCTAssertLessThan(steps, 25, "Progressive reveal must finish within bounded cadence")
+
+        // Identical text update is a clean no-op.
+        XCTAssertEqual(reveal.updateTarget(full, isError: false), .unchanged)
+
+        // True prefix-streaming extension MUST NOT reset revealedUTF16Count!
+        let extended = full + " All tabs are ready."
+        let prevCount = reveal.revealedUTF16Count
+        let extAction = reveal.updateTarget(extended, isError: false)
+        guard case .extend(let displayedAfterExt, let extHasMore) = extAction else {
+            return XCTFail("Expected .extend on true prefix stream update")
+        }
+        XCTAssertEqual(reveal.revealedUTF16Count, prevCount)
+        XCTAssertEqual(displayedAfterExt, full)
+        XCTAssertTrue(extHasMore)
+
+        // Reveal all immediately (Reduce Motion path).
+        XCTAssertEqual(reveal.revealAllImmediately(), extended)
+        XCTAssertFalse(reveal.hasMoreToReveal)
+
+        // Empty update clears cleanly.
+        XCTAssertEqual(reveal.updateTarget("   ", isError: false), .clear)
+        XCTAssertEqual(reveal.displayedText, "")
+    }
+
+    func testCapsuleStateTransitionDebouncerCoalescesTransientFlipsAndKeepsTerminalStatesInstant() {
+        var debouncer = CapsuleStateTransitionDebouncer(minTransientDwellMs: 130.0)
+
+        // Idle -> Thinking is 0ms instant.
+        let d1 = debouncer.submit(state: .thinking, label: "Thinking", detail: nil, nowMs: 1000.0)
+        XCTAssertEqual(d1, .applyNow(.init(state: .thinking, label: "Thinking", detail: nil)))
+
+        // Rapid Thinking -> Working flip 30ms later is deferred by remaining dwell (100ms).
+        let d2 = debouncer.submit(state: .working, label: "Clicking Save", detail: nil, nowMs: 1030.0)
+        XCTAssertEqual(d2, .deferApply(afterMs: 100.0))
+        XCTAssertEqual(debouncer.displayed.state, .thinking)
+
+        // Another rapid flip at 1060ms coalesces into the pending slot without strobing.
+        let d3 = debouncer.submit(state: .working, label: "Typing query", detail: nil, nowMs: 1060.0)
+        XCTAssertEqual(d3, .deferApply(afterMs: 70.0))
+        XCTAssertEqual(debouncer.pending?.label, "Typing query")
+
+        // Flushing at 1135ms commits ONLY the latest coalesced state.
+        let flushed = debouncer.flushPending(nowMs: 1135.0)
+        XCTAssertEqual(flushed, .init(state: .working, label: "Typing query", detail: nil))
+        XCTAssertEqual(debouncer.displayed.label, "Typing query")
+        XCTAssertNil(debouncer.pending)
+
+        // Queue another transient flip, then immediately cancel/finish to Idle -> MUST bypass dwell at 0ms!
+        _ = debouncer.submit(state: .thinking, label: "Planning", detail: nil, nowMs: 1160.0)
+        XCTAssertNotNil(debouncer.pending)
+        let stopDecision = debouncer.submit(state: .idle, label: "", detail: nil, nowMs: 1170.0)
+        XCTAssertEqual(stopDecision, .applyNow(.init(state: .idle, label: "", detail: nil)))
+        XCTAssertNil(debouncer.pending)
+
+        // Listening and Done also always apply at 0ms instant.
+        let listenDecision = debouncer.submit(state: .listening, label: "Listening…", detail: nil, nowMs: 1180.0)
+        XCTAssertEqual(listenDecision, .applyNow(.init(state: .listening, label: "Listening…", detail: nil)))
+        let doneDecision = debouncer.submit(state: .done, label: "Finished", detail: nil, nowMs: 1185.0)
+        XCTAssertEqual(doneDecision, .applyNow(.init(state: .done, label: "Finished", detail: nil)))
+    }
+
+    func testOverlaySpringCoefficientsAndConciseActingStatusDisplay() {
+        let (stiffness, damping) = OverlaySpringAnimation.coefficients(response: 0.28, dampingFraction: 0.82)
+        XCTAssertGreaterThan(stiffness, 400.0)
+        XCTAssertGreaterThan(damping, 30.0)
+        let anim = OverlaySpringAnimation.make(keyPath: "opacity", from: 0.0, to: 1.0, response: 0.28, dampingFraction: 0.82)
+        XCTAssertEqual(anim.keyPath, "opacity")
+        XCTAssertGreaterThan(anim.duration, 0.0)
+
+        // Generic "Working" label promotes concise detail step into the capsule slot.
+        let acting = OverlayWindowController.compactStatusDisplay(for: .working, label: "Working…", detail: "Opening Safari")
+        XCTAssertEqual(acting.text, "Opening Safari")
+        XCTAssertFalse(acting.isPlaceholder)
+
+        // Idle & Done keep clean "Talk or type" placeholder.
+        let idle = OverlayWindowController.compactStatusDisplay(for: .idle, label: "", detail: nil)
+        XCTAssertEqual(idle.text, "Talk or type")
+        XCTAssertTrue(idle.isPlaceholder)
+    }
 }

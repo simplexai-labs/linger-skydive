@@ -2000,6 +2000,14 @@ final class SkydiveKitTests: XCTestCase {
 
         // Terminal states (.done, .idle, .error) defensively release any AI-held key
         for (idx, terminal) in ["done", "idle", "error"].enumerated() {
+            // Re-enter active turn before arming key so a prior terminal barrier cannot race.
+            coord.handleEnvelopeForTesting(WireEnvelope(
+                type: "computer.label.updated",
+                id: "lbl-act-\(idx)",
+                seq: UInt64(100 + idx),
+                ts: 101.5 + Double(idx),
+                data: ["state": .string("working"), "label": .string("Moving")]
+            ))
             coord.markKeyDownForTesting("d", code: dCode)
             XCTAssertEqual(coord.snapshotHeldInputsForTesting(), ["key:d"])
             coord.handleEnvelopeForTesting(WireEnvelope(

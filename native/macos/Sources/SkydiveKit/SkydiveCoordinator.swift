@@ -362,6 +362,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         speechManager.onSpeakingStateChanged = { [weak self] speaking in
             guard let self else { return }
             self.inputTap.setTTSSpeaking(speaking)
+            self.overlayController.updateSpeakingState(speaking)
             let route = self.speechManager.currentOutputRoute()
             let (action, clearGen) = self.stateLock.withLock { () -> (Int, UInt64) in
                 guard self.voiceSttMode == .native else { return (0, 0) }
@@ -709,7 +710,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         case "session.created":
             handleSessionCreated(envelope.data)
 
-        case "computer.label.updated":
+        case "computer.label.updated", "overlay.status":
             let rawState = envelope.data["state"]?.stringValue ?? "idle"
             let state = BuddyState(rawValue: rawState) ?? .idle
             let label = envelope.data["label"]?.stringValue ?? rawState.capitalized
