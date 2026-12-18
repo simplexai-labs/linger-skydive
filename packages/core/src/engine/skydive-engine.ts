@@ -172,6 +172,7 @@ export class SkydiveEngine extends EventEmitter {
   #ttsGeneration = 0;
   #ttsAbort: AbortController | undefined;
   #ttsQueueTail: Promise<void> = Promise.resolve();
+  #activeTurnAllowSpokenReply = false;
   #speechHoldTimer: ReturnType<typeof setTimeout> | undefined;
   #speculativeRoute:
     | {
@@ -872,8 +873,12 @@ export class SkydiveEngine extends EventEmitter {
       readonly enableLiveTyping?: boolean;
       readonly singleActionConfirmed?: boolean;
       readonly scriptedInstantLines?: readonly string[];
+      readonly allowSpokenReply?: boolean;
     } = {},
   ): Promise<TurnRunResult> {
+    this.#activeTurnAllowSpokenReply =
+      options.allowSpokenReply ??
+      (this.#voice.voiceMode !== "off" && this.#voice.voiceMode !== "xai-live");
     const effectiveMode = options.mode ?? this.#settings.mode;
     let instant:
       | ReturnType<InstantCommandMatcher["prepare"]>
@@ -1520,6 +1525,7 @@ export class SkydiveEngine extends EventEmitter {
           targetBundleId: msg.data.target_bundle_id,
           targetPid: msg.data.target_pid,
           submittedMonotonicMs: msg.data.submitted_monotonic_ms,
+          allowSpokenReply: false,
         }).then((result) => {
           this.emit("turnCompleted", result);
         });
@@ -1826,8 +1832,14 @@ export class SkydiveEngine extends EventEmitter {
   #dispatchSay(text: string, speak: boolean): void {
     const trimmed = text.trim();
     if (!trimmed) return;
-    // In xai-live mode, Grok Realtime already owns spoken responses; only display HUD caption.
-    if (!speak || this.#voice.voiceMode === "xai-live") {
+    // Display HUD caption silently when voice is off, on typed text turns, or in
+    // xai-live mode where Grok Realtime owns spoken responses.
+    if (
+      !speak ||
+      !this.#activeTurnAllowSpokenReply ||
+      this.#voice.voiceMode === "off" ||
+      this.#voice.voiceMode === "xai-live"
+    ) {
       this.#server.sendJson("say", { text: trimmed, speak: false });
       return;
     }

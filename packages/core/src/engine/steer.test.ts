@@ -3,15 +3,19 @@ import {
   AnthropicModelAdapter,
   createModelAdapter,
   DisplayFrameFence,
+  FakeModelAdapter,
   FrameRing,
   LineParser,
   MultiDisplayComposition,
   PlannerLoop,
   SafetyGate,
+  SkydiveControlClient,
+  SkydiveEngine,
   type ComputerCommandsData,
   type MediaFrameMetaData,
   type ModelAdapter,
   type PlannerDispatchSink,
+  type SkydiveEnvelope,
 } from "../index.js";
 import { isBenignNavigationOrTimingFastPath } from "../safety/fast-decider.js";
 
@@ -364,5 +368,76 @@ describe("AnthropicModelAdapter reasoningEffort", () => {
     }
 
     expect(capturedBody?.output_config).toBeUndefined();
+  });
+});
+
+describe("SkydiveEngine silent say suppression", () => {
+  it("never speaks aloud via AVSpeech when voiceMode is off or on typed input.text", async () => {
+    const engine = new SkydiveEngine({
+      modelAdapter: new FakeModelAdapter({
+        supportsVision: false,
+        scriptedLines: ['say "Opened window"', 'done "ok"'],
+      }),
+      settings: {
+        mode: "dry-run",
+        voiceMode: "off",
+        opensWithVoice: false,
+        instantCommandsEnabled: false,
+        supportsVision: false,
+      },
+    });
+    const socketPath = await engine.start();
+    const authed = new Promise<void>((resolve) =>
+      engine.once("companionAuthenticated", () => resolve()),
+    );
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    const hostMessages: SkydiveEnvelope[] = [];
+    client.on("message", (m: SkydiveEnvelope) => hostMessages.push(m));
+    await client.connect();
+    await authed;
+    try {
+      const waitSay = () =>
+        new Promise<SkydiveEnvelope>((resolve) => {
+          const onMsg = (m: SkydiveEnvelope) => {
+            if (m.type === "say") {
+              client.off("message", onMsg);
+              resolve(m);
+            }
+          };
+          client.on("message", onMsg);
+        });
+
+      const firstSay = waitSay();
+      await engine.runTurn("Open window", {
+        mode: "dry-run",
+        requiresVision: false,
+      });
+      const offSay = await firstSay;
+      expect((offSay.data as { speak?: boolean }).speak).toBe(false);
+
+      // Even in push-to-talk mode, a typed text submission must stay silent (`speak: false`).
+      await engine.reconfigureVoice({
+        voiceMode: "push-to-talk",
+        handsFree: false,
+      });
+      const secondSay = waitSay();
+      const donePromise = new Promise<void>((resolve) =>
+        engine.once("turnCompleted", () => resolve()),
+      );
+      client.sendJson("input.text", {
+        text: "Click button",
+        source: "typed",
+        mode: "dry-run",
+      });
+      await donePromise;
+      const typedSay = await secondSay;
+      expect((typedSay.data as { speak?: boolean }).speak).toBe(false);
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
   });
 });

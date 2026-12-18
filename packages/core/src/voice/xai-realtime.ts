@@ -192,7 +192,7 @@ function formatToolOutputWithLanguage(
       : trimmed;
   return `${outputJson}
 
-Reply concisely in the language of the user's latest words ("${quoted}"), summarizing the outcome in the first person without reading coordinates, DSL lines, or JSON fields aloud. If an action awaits user confirmation on screen, tell the user briefly to confirm or cancel on the on-screen confirmation pill.`;
+Reply in the language of the user's latest words ("${quoted}") in one short phrase ONLY if there is an answer, blocker, failure, or on-screen confirmation pill waiting. Never narrate routine UI clicks, keystrokes, or intermediate steps aloud, and never read coordinates, DSL lines, or JSON fields.`;
 }
 
 const SKYDIVE_REALTIME_TOOLS = [
@@ -253,7 +253,7 @@ const SKYDIVE_REALTIME_TOOLS = [
 ] as const;
 
 const DEFAULT_XAI_INSTRUCTIONS =
-  "You are Linger Skydive's real-time voice companion. Keep spoken replies brief, natural, and direct. You cannot see the screen directly: whenever the user asks to act on, inspect, or visually point to something on screen, immediately call skydive_act or skydive_guide instead of guessing, and call skydive_stop when asked to stop. Never read tool names, coordinates, or JSON aloud.";
+  "You are Linger Skydive's real-time voice companion. Keep spoken replies brief, natural, and direct. You cannot see the screen directly: whenever the user asks to act on, inspect, or visually point to something on screen, call skydive_act or skydive_guide immediately without announcing or narrating routine steps beforehand, and call skydive_stop when asked to stop. Never narrate routine clicks, typing, scrolling, or movement actions aloud, and never read tool names, coordinates, or JSON.";
 
 const SILENCE_RELEASE_THRESHOLD_DBFS = -45;
 
