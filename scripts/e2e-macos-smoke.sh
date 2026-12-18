@@ -49,6 +49,9 @@ OVERLAY_EXE="$OVERLAY_APP/Contents/MacOS/OpenSkydiveOverlay"
 mkdir -p "$OVERLAY_APP/Contents/MacOS" "$OVERLAY_APP/Contents/Resources"
 cp "$BIN_DIR/OpenSkydiveOverlay" "$OVERLAY_EXE"
 chmod 755 "$OVERLAY_EXE"
+if [[ -f "$NATIVE_DIR/Resources/linger-skydive.icns" ]]; then
+  cp "$NATIVE_DIR/Resources/linger-skydive.icns" "$OVERLAY_APP/Contents/Resources/linger-skydive.icns"
+fi
 
 cat > "$OVERLAY_APP/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -61,6 +64,8 @@ cat > "$OVERLAY_APP/Contents/Info.plist" <<'PLIST'
   <string>OpenSkydiveOverlay</string>
   <key>CFBundleExecutable</key>
   <string>OpenSkydiveOverlay</string>
+  <key>CFBundleIconFile</key>
+  <string>linger-skydive</string>
   <key>CFBundleIdentifier</key>
   <string>com.heylinger.open-skydive</string>
   <key>CFBundleInfoDictionaryVersion</key>
