@@ -1428,19 +1428,23 @@ export class SkydiveEngine extends EventEmitter {
           msg.data.interrupt_monotonic_ms,
           msg.data.interrupt_ntp_ms,
         );
-        this.#planner.cancelActiveTurn(msg.data.reason);
-        if (msg.data.reason === "escape_killswitch") {
-          this.#buddyState = "idle";
-          this.#launcherState = this.#companionConnected ? "visible" : "closed";
-          this.#emitStatus();
-        } else if (msg.data.reason === "user_takeover") {
-          this.#buddyState = "paused";
-          this.#launcherState = this.#companionConnected ? "visible" : "closed";
-          // Silent system note only (no mid-turn response.create, P1.3).
+        if (msg.data.reason === "user_takeover") {
+          // Cooperative shared control: yield the in-flight physical input batch,
+          // wait for user input to settle, then re-inspect the fresh screen and continue.
+          this.#planner.notifyUserInteraction(msg.data.scope);
           this.#voice.noteContext(
-            "User took over mouse or keyboard; active desktop action paused.",
+            "User interacted with mouse or keyboard; yielding briefly and re-inspecting before continuing.",
           );
           this.#emitStatus();
+        } else {
+          this.#planner.cancelActiveTurn(msg.data.reason);
+          if (msg.data.reason === "escape_killswitch") {
+            this.#buddyState = "idle";
+            this.#launcherState = this.#companionConnected
+              ? "visible"
+              : "closed";
+            this.#emitStatus();
+          }
         }
         this.emit("inputNack", msg.data);
         break;

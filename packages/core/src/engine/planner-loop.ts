@@ -394,6 +394,9 @@ export class PlannerLoop {
     | undefined;
   #speechHeld = false;
   #speechHoldResolvers: Array<() => void> = [];
+  #userInteractionYielded = false;
+  #lastUserInteractionAtMs = 0;
+  #lastUserInteractionScope = "all";
 
   constructor(options: PlannerLoopOptions) {
     this.#model = options.model;
@@ -512,6 +515,20 @@ export class PlannerLoop {
     this.#lastInterruptNtpMs = Math.max(this.#lastInterruptNtpMs, effectiveNtp);
   }
 
+  /**
+   * Cooperative shared-control yield when the user interacts with mouse/keyboard
+   * during a physical command batch. Aborts only the conflicting micro-batch;
+   * PlannerLoop waits for user quiet, re-inspects the screen, and continues.
+   */
+  notifyUserInteraction(scope?: string): void {
+    if (!this.#activeTurn) return;
+    this.#userInteractionYielded = true;
+    this.#lastUserInteractionAtMs = this.#nowMs();
+    if (scope && scope.trim().length > 0) {
+      this.#lastUserInteractionScope = scope;
+    }
+  }
+
   handleConfirmResponse(data: ConfirmResponseData): boolean {
     const pending = this.#pendingConfirm;
     if (!pending || pending.confirmId !== data.confirm_id) {
@@ -615,6 +632,9 @@ export class PlannerLoop {
     const turnId = `turn-${this.#turnCounter}`;
     this.#safetyGate.beginTurn();
     this.#holdStaleInvalidated = false;
+    this.#userInteractionYielded = false;
+    this.#lastUserInteractionAtMs = 0;
+    this.#lastUserInteractionScope = "all";
     const axDiffer = new AXTreeDiffer();
     let forceKeyframeNext = false;
     let lastExecutedReceipt: string | undefined;
@@ -777,6 +797,8 @@ export class PlannerLoop {
       instantFastPath: isInstantFastPath ? true : undefined,
     });
 
+    let userYieldCount = 0;
+    let effectiveMaxTurns = maxTurns;
     try {
       if (this.#pendingRelease) {
         const released = await this.#waitForRelease(
@@ -786,7 +808,7 @@ export class PlannerLoop {
         if (!released && !turnAbort.signal.aborted && this.#activeTurn === turn)
           this.cancelActiveTurn("input_release_failed");
       }
-      for (let step = 1; step <= maxTurns; step += 1) {
+      for (let step = 1; step <= effectiveMaxTurns; step += 1) {
         while (this.#speechHeld && !turnAbort.signal.aborted && !turn.cancelledReason) {
           await new Promise<void>((resolve) => {
             this.#speechHoldResolvers.push(resolve);
@@ -1947,6 +1969,51 @@ export class PlannerLoop {
             history.push({
               assistantLines: `${stepActionLines.join("\n")}\n# interrupted`,
               outcome: `Interrupted by speech hold after executing: ${stepActionLines.join("; ")}. Remaining planned lines did NOT run; inspect the new screen before continuing.`,
+            });
+          }
+          continue;
+        }
+
+        if (this.#userInteractionYielded) {
+          const scope = this.#lastUserInteractionScope;
+          const yieldStartedMs = this.#nowMs();
+          const quietWindowMs = 650;
+          const maxYieldWaitMs = 8_000;
+          turn.timeout.pause();
+          try {
+            while (!turnAbort.signal.aborted && !turn.cancelledReason) {
+              const now = this.#nowMs();
+              const sinceLast = now - this.#lastUserInteractionAtMs;
+              if (
+                sinceLast >= quietWindowMs ||
+                now - yieldStartedMs >= maxYieldWaitMs
+              ) {
+                break;
+              }
+              await new Promise<void>((resolve) => setTimeout(resolve, 50));
+            }
+          } finally {
+            turn.timeout.resume();
+          }
+          if (turnAbort.signal.aborted || turn.cancelledReason) {
+            break;
+          }
+          this.#userInteractionYielded = false;
+          forceKeyframeNext = true;
+          if (userYieldCount < 3) {
+            userYieldCount += 1;
+            effectiveMaxTurns = Math.min(maxTurns + 3, effectiveMaxTurns + 1);
+          }
+          feedback.push(
+            `The user interacted with the computer (${scope}) during the previous step. Actions before the interruption were preserved; remaining unexecuted commands in that batch were skipped to avoid interference. Re-inspect the current screen and continue the task from the current state without repeating completed actions.`,
+          );
+          if (stepParsedLines.length > 0) {
+            lastExecutedReceipt = `Execution receipt: ran ${stepActionLines.length} of ${stepParsedLines.length} planned lines (${stepActionLines.join("; ") || "none"}); remaining planned lines were yielded to user input.`;
+          }
+          if (stepActionLines.length > 0) {
+            history.push({
+              assistantLines: `${stepActionLines.join("\n")}\n# yielded_to_user`,
+              outcome: `Yielded to user interaction (${scope}) after executing: ${stepActionLines.join("; ")}. Re-inspect the updated screen and continue.`,
             });
           }
           continue;

@@ -841,5 +841,49 @@ final class HyperHarnessTests: XCTestCase {
         let idle = OverlayWindowController.compactStatusDisplay(for: .idle, label: "", detail: nil)
         XCTAssertEqual(idle.text, "Talk or type")
         XCTAssertTrue(idle.isPlaceholder)
+
+        // Internal "Planning (1/8)" step labels must never leak into capsule text or external reply bubble.
+        let planning = OverlayWindowController.compactStatusDisplay(for: .thinking, label: "Planning (2/8)", detail: nil)
+        XCTAssertEqual(planning.text, "Talk or type")
+        XCTAssertTrue(planning.isPlaceholder)
+        XCTAssertNil(OverlayWindowController.externalReplyText(for: .thinking, label: "Planning (2/8)", detail: nil))
+    }
+
+    func testPhysicalHIDClassificationExcludesAnnotationsAndOpen() {
+        let openOnly = ComputerCommandsPayload(
+            cmdId: "cmd-open",
+            mode: .drive,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "open \"Safari\"", verb: "open", args: [.string("Safari")])]
+        )
+        XCTAssertFalse(openOnly.usesPhysicalHID)
+
+        let waitOnly = ComputerCommandsPayload(
+            cmdId: "cmd-wait",
+            mode: .drive,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "wait 200", verb: "wait", args: [.int(200)])]
+        )
+        XCTAssertFalse(waitOnly.usesPhysicalHID)
+
+        let clickPayload = ComputerCommandsPayload(
+            cmdId: "cmd-click",
+            mode: .drive,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "click 100 100", verb: "click", args: [.double(100), .double(100)])]
+        )
+        XCTAssertTrue(clickPayload.usesPhysicalHID)
+
+        let guideClick = ComputerCommandsPayload(
+            cmdId: "cmd-guide",
+            mode: .guide,
+            frameSeq: 1,
+            frameGen: 1,
+            cmds: [ComputerCommand(line: "click 100 100", verb: "click", args: [.double(100), .double(100)])]
+        )
+        XCTAssertFalse(guideClick.usesPhysicalHID)
     }
 }

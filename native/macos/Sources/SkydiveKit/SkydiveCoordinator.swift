@@ -10,6 +10,21 @@ extension ComputerCommandsPayload {
         (streamUpdates ?? []).allSatisfy { $0.op == .cancelled }
     }
 
+    private static let physicalHIDVerbs: Set<String> = [
+        "move", "click", "double", "drag", "scroll",
+        "type", "press", "hold", "release", "steer",
+    ]
+
+    var usesPhysicalHID: Bool {
+        guard !isCleanupOnly, mode == .drive else { return false }
+        func usesHID(_ command: ComputerCommand) -> Bool {
+            Self.physicalHIDVerbs.contains(command.verb.lowercased())
+        }
+        return cmds.contains(where: usesHID) || streamUpdates?.contains {
+            $0.op == .ready && ($0.commandType == "type" || $0.command.map(usesHID) == true)
+        } == true
+    }
+
     var needsPostActionFrame: Bool {
         guard !isCleanupOnly, mode == .drive || mode == .background else { return false }
         func acts(_ command: ComputerCommand) -> Bool {
@@ -763,7 +778,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     }
                     return (currentMode, sessionMode)
                 }
-                inputTap.setDrivingTurn(activeMode == .drive && (state == .thinking || state == .working))
+                if Self.isTerminalTurnState(state) || state == .paused {
+                    inputTap.setDrivingTurn(false)
+                }
                 overlayController.updateState(state, label: label, detail: detail)
                 if Self.isTerminalTurnState(state) {
                     inputTap.setMode(baseSessionMode)
@@ -1039,7 +1056,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let outcome: CommandExecutionOutcome
             if modeAllowed && modeStillAllowed &&
                 self.commandExecutor.currentCancellationGeneration() == enqueueGen {
-                if payload.mode == .drive && !payload.isCleanupOnly { self.inputTap.setDrivingTurn(true) }
+                if payload.usesPhysicalHID { self.inputTap.setDrivingTurn(true) }
                 outcome = self.commandExecutor.execute(payload: payload, turnGeneration: enqueueGen)
             } else {
                 outcome = CommandExecutionOutcome(
@@ -1047,10 +1064,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     heldModifiers: self.modifierTracker.snapshotAIHeldModifiers()
                 )
             }
-            let keepDriving = self.stateLock.withLock {
-                self.currentMode == .drive && (self.currentState == .thinking || self.currentState == .working)
-            }
-            self.inputTap.setDrivingTurn(keepDriving)
+            self.inputTap.setDrivingTurn(false)
 
             if let nack = outcome.nackReason {
                 let nackMonoMs = SkydiveProtocolConstants.monotonicNowMs()
@@ -1402,12 +1416,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         interruptMonoMs: Double = SkydiveProtocolConstants.monotonicNowMs(),
         interruptNtpMs: Double = SkydiveProtocolConstants.ntpNowMs()
     ) {
+        // Cooperative shared control (matching Codex Skydive): yield the physical
+        // mouse/keyboard batch immediately and notify the planner to wait for user
+        // quiet, re-inspect the fresh screen, and continue without hard-pausing.
+        inputTap.setDrivingTurn(false)
         interruptAndNotify(reason: "user_takeover", scope: scope, mono: interruptMonoMs, ntp: interruptNtpMs)
         cancelPendingConfirmIfAny()
-        stateLock.withLock { currentState = .paused }
-        overlayController.updateState(.paused, label: "Paused", detail: "You took control")
-        overlayController.showBanner("Paused — you took control")
-        emitLauncherState()
     }
 
     private func cancelActiveExecutionFromHost() {
