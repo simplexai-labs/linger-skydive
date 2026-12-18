@@ -1,0 +1,368 @@
+import { describe, expect, it } from "vitest";
+import {
+  AnthropicModelAdapter,
+  createModelAdapter,
+  DisplayFrameFence,
+  FrameRing,
+  LineParser,
+  MultiDisplayComposition,
+  PlannerLoop,
+  SafetyGate,
+  type ComputerCommandsData,
+  type MediaFrameMetaData,
+  type ModelAdapter,
+  type PlannerDispatchSink,
+} from "../index.js";
+import { isBenignNavigationOrTimingFastPath } from "../safety/fast-decider.js";
+
+function makeFrameMeta(
+  seq: number,
+  extra: Partial<MediaFrameMetaData> = {},
+): MediaFrameMetaData {
+  return {
+    seq,
+    frame_gen: 1,
+    display_id: 2,
+    width: 1280,
+    height: 720,
+    scale: 2,
+    active_display_rect: [0, 0, 1280, 720],
+    displays: [],
+    cursor: { x: 640, y: 360 },
+    capture_pid: 42,
+    capture_bundle_id: "com.google.Chrome",
+    frontmost_bundle_id: "com.google.Chrome",
+    capture_monotonic_ms: seq * 100,
+    ...extra,
+  };
+}
+
+function makeFakeJpeg(seed: number): Uint8Array {
+  const bytes = new Uint8Array(300);
+  bytes[0] = 0xff;
+  bytes[1] = 0xd8;
+  bytes[2] = seed & 0xff;
+  bytes[3] = (seed >> 8) & 0xff;
+  bytes[298] = 0xff;
+  bytes[299] = 0xd9;
+  return bytes;
+}
+
+function createSteerFixture(
+  scriptedSteps: readonly (readonly string[])[],
+  options: { readonly freezeFrames?: boolean } = {},
+) {
+  const composition = new MultiDisplayComposition();
+  const ring = new FrameRing(12);
+  let seq = 1;
+  const pushFrame = (seed?: number): number => {
+    const currentSeq = seq++;
+    const m = makeFrameMeta(currentSeq);
+    composition.updateFromMeta(m);
+    ring.pushMeta(m);
+    ring.pushJpeg(
+      currentSeq,
+      Date.now(),
+      makeFakeJpeg(options.freezeFrames ? 1 : (seed ?? currentSeq)),
+    );
+    return currentSeq;
+  };
+  pushFrame(1);
+
+  const dispatchedLines: string[] = [];
+  const rawDispatches: ComputerCommandsData[] = [];
+  const sink: PlannerDispatchSink = {
+    sendLabelUpdated() {},
+    sendSafetyStarted() {},
+    sendSafetyFinished() {},
+    sendConfirmRequest() {},
+    sendSay() {},
+    sendInkClear() {},
+    sendInkDraw() {},
+    sendCommands(payload) {
+      rawDispatches.push(payload);
+      for (const item of payload.cmds) {
+        dispatchedLines.push(item.line);
+      }
+      const nextSeq = pushFrame();
+      planner.handleCommandResult({
+        cmd_id: payload.cmd_id,
+        ok: true,
+        status: "succeeded",
+        received_monotonic_ms: nextSeq * 100 - 10,
+        completed_monotonic_ms: nextSeq * 100,
+      });
+      return true;
+    },
+  };
+
+  let stepIdx = 0;
+  const model: ModelAdapter = {
+    id: "fake-steer",
+    provider: "fake",
+    model: "fake-steer",
+    supportsVision: true,
+    async *planStream() {
+      const lines = scriptedSteps[stepIdx] ?? ['done "finished"'];
+      stepIdx += 1;
+      for (const line of lines) {
+        yield `${line}\n`;
+      }
+    },
+  };
+
+  const planner = new PlannerLoop({
+    model,
+    composition,
+    frameRing: ring,
+    fence: new DisplayFrameFence(composition),
+    sink,
+    safetyGate: new SafetyGate(),
+    awaitCommandResults: true,
+    commandResultTimeoutMs: 250,
+    settleTimeoutMs: 120,
+    turnTimeoutMs: 5_000,
+  });
+
+  return { planner, dispatchedLines, rawDispatches };
+}
+
+describe("steer DSL parsing and safety", () => {
+  it("parses single, diagonal, plus-separated, arrow-alias, and stop forms", () => {
+    const parser = new LineParser();
+    const okLines: Array<[string, readonly string[]]> = [
+      ["steer w", ["w"]],
+      ["steer w d", ["w", "d"]],
+      ["steer d+s", ["d", "s"]],
+      ["steer arrowup arrowleft", ["up", "left"]],
+      ["steer none", []],
+      ["steer stop", []],
+      ["steer off", []],
+    ];
+    for (const [line, expectedKeys] of okLines) {
+      const outcomes = parser.push(`${line}\n`);
+      expect(outcomes).toHaveLength(1);
+      expect(outcomes[0]?.ok).toBe(true);
+      if (outcomes[0]?.ok) {
+        expect(outcomes[0].command.verb).toBe("steer");
+        expect(outcomes[0].command.keys).toEqual(expectedKeys);
+      }
+    }
+  });
+
+  it("rejects non-movement keys, opposite pairs, quoted args, and >2 keys", () => {
+    const parser = new LineParser();
+    const badLines = [
+      "steer cmd",
+      "steer delete",
+      "steer return",
+      "steer space",
+      "steer w s",
+      "steer a d",
+      "steer up down",
+      "steer left right",
+      "steer w a d",
+      'steer "w"',
+      "steer",
+    ];
+    for (const line of badLines) {
+      const outcomes = parser.push(`${line}\n`);
+      expect(outcomes).toHaveLength(1);
+      expect(outcomes[0]?.ok).toBe(false);
+    }
+  });
+
+  it("allows benign steer on fast path and blocks steer in guide mode", async () => {
+    const parser = new LineParser();
+    const parsed = parser.push("steer w d\n")[0];
+    expect(parsed?.ok).toBe(true);
+    if (!parsed?.ok) return;
+
+    expect(
+      isBenignNavigationOrTimingFastPath({
+        command: parsed.command,
+        mode: "drive",
+      }),
+    ).toBe(true);
+
+    const gate = new SafetyGate();
+    const verdict = await gate.assess(parsed.command, { mode: "guide" });
+    expect(verdict.outcome).toBe("block");
+    expect(verdict.rule).toBe("guide_mode");
+  });
+});
+
+describe("PlannerLoop continuous steering", () => {
+  it("applies differential hold/release transitions without releasing shared keys and auto-releases before press", async () => {
+    const { planner, dispatchedLines } = createSteerFixture([
+      ["steer w d"],
+      ["steer d s"],
+      ["steer d s"],
+      ["press 1"],
+      ['done "leveled up"'],
+    ]);
+
+    const result = await planner.runTurn({
+      userText: "Kite smoothly and select upgrade 1",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      requiresVision: true,
+      maxTurns: 6,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(dispatchedLines).toEqual([
+      "hold w",
+      "hold d",
+      "release w",
+      "hold s",
+      "wait 140",
+      "release d",
+      "release s",
+      "press 1",
+      "release all",
+    ]);
+  });
+
+  it("releases all held steering keys on turn completion without requiring steer none", async () => {
+    const { planner, dispatchedLines } = createSteerFixture([
+      ["steer a w"],
+      ['done "game over"'],
+    ]);
+
+    const result = await planner.runTurn({
+      userText: "Steer until done",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      requiresVision: true,
+      maxTurns: 4,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(dispatchedLines).toEqual(["hold a", "hold w", "release all"]);
+  });
+
+  it("does not trip stuck_loop during circular continuous steering on novel frames", async () => {
+    const { planner } = createSteerFixture([
+      ["steer w d"],
+      ["steer d s"],
+      ["steer s a"],
+      ["steer a w"],
+      ["steer w d"],
+      ["steer d s"],
+      ["steer s a"],
+      ["steer a w"],
+      ['done "survived"'],
+    ]);
+
+    const result = await planner.runTurn({
+      userText: "Circle kite around enemies",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      requiresVision: true,
+      maxTurns: 10,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(result.errorCode).toBeUndefined();
+  });
+
+  it("still triggers stuck_screen when steering produces identical frames", async () => {
+    const { planner } = createSteerFixture(
+      [
+        ["steer w d"],
+        ["steer d s"],
+        ["steer s a"],
+        ["steer a w"],
+        ["steer w d"],
+        ["steer d s"],
+      ],
+      { freezeFrames: true },
+    );
+
+    const result = await planner.runTurn({
+      userText: "Steer on frozen game over screen",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      requiresVision: true,
+      maxTurns: 8,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.errorCode).toBe("stuck_screen");
+  });
+});
+
+describe("AnthropicModelAdapter reasoningEffort", () => {
+  it("sends output_config.effort when reasoningEffort is configured", async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    const mockFetch: typeof fetch = async (_url, init) => {
+      capturedBody = JSON.parse(
+        typeof init?.body === "string" ? init.body : "{}",
+      ) as Record<string, unknown>;
+      const sse =
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"steer w d\\n"}}\n\n' +
+        "data: [DONE]\n\n";
+      return new Response(sse, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    const adapter = createModelAdapter({
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      apiKey: "test-key",
+      reasoningEffort: "low",
+      fetchFn: mockFetch,
+    });
+    expect(adapter).toBeInstanceOf(AnthropicModelAdapter);
+
+    const chunks: string[] = [];
+    for await (const chunk of adapter.planStream({
+      turnId: "turn-1",
+      userText: "Dodge north-east",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+    })) {
+      chunks.push(chunk);
+    }
+
+    expect(chunks.join("")).toBe("steer w d\n");
+    expect(capturedBody?.output_config).toEqual({ effort: "low" });
+  });
+
+  it("omits output_config when reasoningEffort is not set", async () => {
+    let capturedBody: Record<string, unknown> | undefined;
+    const mockFetch: typeof fetch = async (_url, init) => {
+      capturedBody = JSON.parse(
+        typeof init?.body === "string" ? init.body : "{}",
+      ) as Record<string, unknown>;
+      const sse =
+        'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"done \\"ok\\"\\n"}}\n\n' +
+        "data: [DONE]\n\n";
+      return new Response(sse, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    };
+
+    const adapter = createModelAdapter({
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      apiKey: "test-key",
+      fetchFn: mockFetch,
+    });
+
+    for await (const _chunk of adapter.planStream({
+      turnId: "turn-2",
+      userText: "Finish",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+    })) {
+      // consume stream
+    }
+
+    expect(capturedBody?.output_config).toBeUndefined();
+  });
+});

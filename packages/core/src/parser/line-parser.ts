@@ -12,6 +12,7 @@ export type ActingVerb =
   | "press"
   | "hold"
   | "release"
+  | "steer"
   | "wait"
   | "open"
   | "focus"
@@ -92,6 +93,28 @@ function stripDsmlTags(rawLine: string): string {
   // Strip leaked DeepSeek/Qwen DSML tags using unicode escapes (no literal fullwidth chars).
   return rawLine.replace(/<\/?(?:\||\uFF5C)DSML(?:\||\uFF5C)[^>]*>/gi, "").trim();
 }
+
+const STEER_KEY_ALIASES: Readonly<Record<string, string>> = {
+  w: "w",
+  a: "a",
+  s: "s",
+  d: "d",
+  up: "up",
+  down: "down",
+  left: "left",
+  right: "right",
+  arrowup: "up",
+  arrowdown: "down",
+  arrowleft: "left",
+  arrowright: "right",
+};
+
+const STEER_OPPOSITE_PAIRS: readonly (readonly [string, string])[] = [
+  ["w", "s"],
+  ["a", "d"],
+  ["up", "down"],
+  ["left", "right"],
+];
 
 function stripTrailingInlineComment(line: string): string {
   let inQuotes = false;
@@ -822,6 +845,67 @@ export class LineParser {
           category: "acting",
           args: [key],
           keys: [key],
+        };
+      }
+
+      case "steer": {
+        if (args.length < 1 || args.length > 2) {
+          throw new Error("steer expects 1-2 movement keys or none");
+        }
+        if (
+          args.length === 1 &&
+          !args[0]?.quoted &&
+          /^(?:none|stop|off)$/i.test(args[0]?.value.trim() ?? "")
+        ) {
+          return {
+            line,
+            verb,
+            category: "acting",
+            args: ["none"],
+            keys: [],
+          };
+        }
+        const rawTokens: string[] = [];
+        if (
+          args.length === 1 &&
+          !args[0]?.quoted &&
+          args[0]?.value.includes("+")
+        ) {
+          rawTokens.push(...args[0].value.split("+"));
+        } else {
+          for (const arg of args) {
+            if (arg.quoted) {
+              throw new Error("steer keys must not be quoted");
+            }
+            rawTokens.push(arg.value);
+          }
+        }
+        if (rawTokens.length < 1 || rawTokens.length > 2) {
+          throw new Error("steer expects 1-2 movement keys or none");
+        }
+        const keys: string[] = [];
+        for (const raw of rawTokens) {
+          const canonical = STEER_KEY_ALIASES[raw.trim().toLowerCase()];
+          if (!canonical) {
+            throw new Error(
+              `steer only accepts movement keys (w, a, s, d, up, down, left, right) or none: ${raw}`,
+            );
+          }
+          if (!keys.includes(canonical)) {
+            keys.push(canonical);
+          }
+        }
+        for (const [a, b] of STEER_OPPOSITE_PAIRS) {
+          if (keys.includes(a) && keys.includes(b)) {
+            throw new Error(`steer cannot combine opposite directions: ${a} and ${b}`);
+          }
+        }
+        return {
+          line,
+          verb,
+          category: "acting",
+          args: keys,
+          keys,
         };
       }
 

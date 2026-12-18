@@ -116,6 +116,9 @@ export function isBenignNavigationOrTimingFastPath(
     const key = cmd.keys?.[0];
     return cmd.keys?.length === 1 && isBenignNavigationOrAlphaKey(key);
   }
+  if (cmd.verb === "steer") {
+    return (cmd.keys ?? []).every((k) => isBenignNavigationOrAlphaKey(k));
+  }
   if (
     cmd.verb === "press" &&
     cmd.elementIndex === undefined &&
@@ -215,6 +218,11 @@ export class HeuristicFastDecider implements FastDecider {
             score = 3;
             reason = "persistent_key_hold";
           }
+          break;
+        }
+        case "steer": {
+          score = 1;
+          reason = "low_impact_continuous_steer";
           break;
         }
         case "press": {

@@ -236,6 +236,7 @@ function buildSystemPrompt(
       'type "text"               (types single-line text into the focused field; for newlines, emit press return between separate type lines)',
       "press KEY[+KEY]           (e.g. press cmd+l, press cmd+s, press return, press cmd+shift+g)",
       "hold KEY | release KEY    (modifiers: cmd, shift, ctrl, option; movement/action keys like w, a, s, d, up, down, left, right, space; or hold/release mouse, release all)",
+      "steer KEY [KEY] | steer none (continuous movement across turns without stopping; keys stay held across frames until changed, cleared with steer none, or another non-movement action runs; KEY in w,a,s,d,up,down,left,right)",
       'open "Name"               (open an app like "Calculator", "TextEdit", "Finder", a folder path like "/tmp/dir", or an http/https URL like "https://example.com")',
       "wait MS                   (max 10000)",
       "inspect X Y W H           (request a higher-resolution view for the next turn)",
@@ -1068,6 +1069,7 @@ export class AnthropicModelAdapter implements ModelAdapter {
   readonly #apiKey: string;
   readonly #baseUrl: string;
   readonly #maxTokens: number;
+  readonly #reasoningEffort?: "low" | "medium" | "high" | "max";
   readonly #fetchFn: FetchLike;
 
   constructor(options: HttpModelAdapterOptions) {
@@ -1086,6 +1088,15 @@ export class AnthropicModelAdapter implements ModelAdapter {
       "",
     );
     this.#maxTokens = options.maxTokens ?? 1024;
+    const effort = options.reasoningEffort?.trim().toLowerCase();
+    if (
+      effort === "low" ||
+      effort === "medium" ||
+      effort === "high" ||
+      effort === "max"
+    ) {
+      this.#reasoningEffort = effort;
+    }
     this.#fetchFn = options.fetchFn ?? fetch;
   }
 
@@ -1147,6 +1158,21 @@ export class AnthropicModelAdapter implements ModelAdapter {
     }
     messages.push({ role: "user", content });
 
+    const requestBody: Record<string, unknown> = {
+      model: this.model,
+      max_tokens:
+        input.maxOutputTokens !== undefined
+          ? Math.max(32, Math.min(this.#maxTokens, input.maxOutputTokens))
+          : this.#maxTokens,
+      temperature: 0.2,
+      stream: true,
+      system,
+      messages,
+    };
+    if (this.#reasoningEffort) {
+      requestBody.output_config = { effort: this.#reasoningEffort };
+    }
+
     const response = await this.#fetchFn(`${this.#baseUrl}/messages`, {
       method: "POST",
       headers: {
@@ -1154,17 +1180,7 @@ export class AnthropicModelAdapter implements ModelAdapter {
         "x-api-key": this.#apiKey,
         "anthropic-version": "2023-06-01",
       },
-      body: JSON.stringify({
-        model: this.model,
-        max_tokens:
-          input.maxOutputTokens !== undefined
-            ? Math.max(32, Math.min(this.#maxTokens, input.maxOutputTokens))
-            : this.#maxTokens,
-        temperature: 0.2,
-        stream: true,
-        system,
-        messages,
-      }),
+      body: JSON.stringify(requestBody),
       signal,
     });
 
@@ -2012,6 +2028,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         baseUrl: config.baseUrl,
         supportsVision: config.supportsVision ?? true,
         maxTokens: config.maxTokens,
+        reasoningEffort: config.reasoningEffort,
         fetchFn: config.fetchFn,
       });
     case "gemini":

@@ -727,6 +727,7 @@ export class PlannerLoop {
     const history: TurnHistoryEntry[] = [];
     const compactor = new ContextCompactor();
     const heldModifiers = new Set<string>();
+    const activeSteeringKeys = new Set<string>();
     let pendingInspectJpeg: Uint8Array | undefined;
     let pendingInspectRect:
       | readonly [number, number, number, number]
@@ -1161,9 +1162,12 @@ export class PlannerLoop {
         let deferredLocalDoneCmd: ParsedCommand | undefined;
         let stepSawAnswer = false;
         let stepHasActingLine = false;
+        let stepUsedSteer = false;
+        let stepOnlySteerActions = true;
         let stepHadInspect = false;
         let stepHadOpen = false;
         let stepBatchHalted = false;
+        const plannedSteeringKeys = new Set<string>(activeSteeringKeys);
         let settledFrameSeqFromReceipt: number | undefined;
         let unknownEffect:
           | "command_result_timeout"
@@ -1425,193 +1429,304 @@ export class PlannerLoop {
               stepActingExecuted > 0 ||
               queuedTasks.length > 0 ||
               stepParsedLines.length > 1;
-            const task = this.#enqueueParsedCommand(
-              turn,
-              cmd,
-              {
-                mode: params.mode,
-                observation: actionObservation,
-                binding,
-                readLabelsAfter:
-                  binding?.kind === "visual" &&
-                  (follow?.acknowledged ?? 0) + 1 <
-                    (cmd.followCount ?? follow?.limit ?? 0),
-                coordinateSpace: effectiveSpace,
-                targetBundleId: params.targetBundleId,
-                awaitCommandResults,
-                inputCaptureMonotonicMs: actionMeta?.capture_monotonic_ms,
-                inputCaptureNtpMs: actionMeta?.capture_ntp_ms,
-                useElapsedCreditForWait:
-                  !hasPriorActingInStep && heldModifiers.size === 0,
-              },
-              records,
-              {
-                heldModifiers,
-                isStepHalted: () => stepBatchHalted,
-                onHoldDispatched: (keys) => {
-                  if (params.mode !== "dry-run") {
-                    turn.held = {
-                      mode: params.mode,
-                      targetBundleId: params.targetBundleId,
-                      awaitCommandResults,
-                    };
-                  }
-                  for (const k of keys) heldModifiers.add(k);
-                },
-                onDispatch: () => {
-                  if (
-                    cmd.category !== "acting" ||
-                    cmd.verb === "inspect" ||
-                    params.mode === "dry-run"
-                  )
-                    return;
-                  lastDispatchSeq = this.#composition.frameSeq;
-                  if (cmd.verb !== "wait") {
-                    timing.firstDispatchMs ??= Date.now() - stepStarted;
-                  }
-                },
-                onResultTimeout: () => {
-                  unknownEffect = "command_result_timeout";
-                },
-                onCommandBlocked: (verdict) => {
-                  stepBatchHalted = true;
-                  guideActionDenied = verdict.rule === "guide_mode";
-                  generation.abort();
-                  const msg = `Blocked (${verdict.reason}): ${cmd.line}`;
-                  feedback.push(msg);
-                  stepErrors.push(msg);
-                },
-                onCommandExecuted: (cmdResult) => {
-                  if (cmdResult?.completed_monotonic_ms !== undefined)
-                    completedAt = cmdResult.completed_monotonic_ms;
-                  if (cmdResult?.post_state?.settled_frame_seq !== undefined) {
-                    settledFrameSeqFromReceipt =
-                      cmdResult.post_state.settled_frame_seq;
-                  }
-                  if (cmdResult?.aborted_at !== undefined) {
-                    stepBatchHalted = true;
-                    forceKeyframeNext = true;
-                  }
-                  if (cmdResult && !commandSucceeded(cmdResult)) {
-                    stepBatchHalted = true;
-                    generation.abort();
-                    if (cmdResult.code === "effect_unknown")
-                      unknownEffect = cmdResult.code;
-                    // Older companions can finish a cancelled command before
-                    // sending the input interruption. Never re-plan that action.
-                    if (
-                      cmdResult.code === "cancelled" &&
-                      this.#activeTurn === turn &&
-                      !turn.cancelledReason
-                    ) {
-                      this.cancelActiveTurn("command_cancelled");
-                    }
-                    const errCode =
-                      cmdResult.code ?? cmdResult.error ?? "unknown_error";
-                    const errMsg =
-                      errCode === "stale_context"
-                        ? "Command skipped (stale_context): user input or display changed after observation; re-plan from latest screen."
-                        : `Command failed (${errCode}): ${cmd.line}`;
-                    feedback.push(errMsg);
-                    stepErrors.push(errMsg);
-                    return;
-                  }
 
-                  if (cmd.category === "acting" && cmd.verb !== "inspect") {
-                    if (cmd.verb !== "wait" && params.mode !== "dry-run") {
-                      firstActionAtMs ??= Date.now();
-                      if (cmdResult) {
-                        timing.firstAckMs ??= Date.now() - stepStarted;
-                        // Only subtract timestamps produced by the companion clock.
-                        const queued = cmdResult.received_monotonic_ms;
-                        if (
-                          queued !== undefined &&
-                          actionMeta?.capture_monotonic_ms !== undefined &&
-                          queued >= actionMeta.capture_monotonic_ms
-                        ) {
-                          timing.captureToQueueMs ??=
-                            queued - actionMeta.capture_monotonic_ms;
+            const dispatchParsedCommand = (
+              execCmd: ParsedCommand,
+              opts?: {
+                readonly steerHoldKey?: string;
+                readonly isAutoRelease?: boolean;
+              },
+            ): void => {
+              const task = this.#enqueueParsedCommand(
+                turn,
+                execCmd,
+                {
+                  mode: params.mode,
+                  observation: actionObservation,
+                  binding: opts?.isAutoRelease ? undefined : binding,
+                  readLabelsAfter:
+                    !opts?.isAutoRelease &&
+                    binding?.kind === "visual" &&
+                    (follow?.acknowledged ?? 0) + 1 <
+                      (execCmd.followCount ?? follow?.limit ?? 0),
+                  coordinateSpace: effectiveSpace,
+                  targetBundleId: params.targetBundleId,
+                  awaitCommandResults,
+                  inputCaptureMonotonicMs: actionMeta?.capture_monotonic_ms,
+                  inputCaptureNtpMs: actionMeta?.capture_ntp_ms,
+                  useElapsedCreditForWait:
+                    !hasPriorActingInStep &&
+                    heldModifiers.size === 0 &&
+                    activeSteeringKeys.size === 0,
+                },
+                records,
+                {
+                  heldModifiers,
+                  isStepHalted: () => stepBatchHalted,
+                  onHoldDispatched: (keys) => {
+                    if (params.mode !== "dry-run") {
+                      turn.held = {
+                        mode: params.mode,
+                        targetBundleId: params.targetBundleId,
+                        awaitCommandResults,
+                      };
+                    }
+                    for (const k of keys) heldModifiers.add(k);
+                  },
+                  onDispatch: () => {
+                    if (
+                      execCmd.category !== "acting" ||
+                      execCmd.verb === "inspect" ||
+                      params.mode === "dry-run"
+                    )
+                      return;
+                    lastDispatchSeq = this.#composition.frameSeq;
+                    if (execCmd.verb !== "wait") {
+                      timing.firstDispatchMs ??= Date.now() - stepStarted;
+                    }
+                  },
+                  onResultTimeout: () => {
+                    unknownEffect = "command_result_timeout";
+                  },
+                  onCommandBlocked: (verdict) => {
+                    stepBatchHalted = true;
+                    guideActionDenied = verdict.rule === "guide_mode";
+                    generation.abort();
+                    const msg = `Blocked (${verdict.reason}): ${execCmd.line}`;
+                    feedback.push(msg);
+                    stepErrors.push(msg);
+                  },
+                  onCommandExecuted: (cmdResult) => {
+                    if (cmdResult?.completed_monotonic_ms !== undefined)
+                      completedAt = cmdResult.completed_monotonic_ms;
+                    if (cmdResult?.post_state?.settled_frame_seq !== undefined) {
+                      settledFrameSeqFromReceipt =
+                        cmdResult.post_state.settled_frame_seq;
+                    }
+                    if (cmdResult?.aborted_at !== undefined) {
+                      stepBatchHalted = true;
+                      forceKeyframeNext = true;
+                    }
+                    if (cmdResult && !commandSucceeded(cmdResult)) {
+                      stepBatchHalted = true;
+                      generation.abort();
+                      if (cmdResult.code === "effect_unknown")
+                        unknownEffect = cmdResult.code;
+                      // Older companions can finish a cancelled command before
+                      // sending the input interruption. Never re-plan that action.
+                      if (
+                        cmdResult.code === "cancelled" &&
+                        this.#activeTurn === turn &&
+                        !turn.cancelledReason
+                      ) {
+                        this.cancelActiveTurn("command_cancelled");
+                      }
+                      const errCode =
+                        cmdResult.code ?? cmdResult.error ?? "unknown_error";
+                      const errMsg =
+                        errCode === "stale_context"
+                          ? "Command skipped (stale_context): user input or display changed after observation; re-plan from latest screen."
+                          : `Command failed (${errCode}): ${execCmd.line}`;
+                      feedback.push(errMsg);
+                      stepErrors.push(errMsg);
+                      return;
+                    }
+
+                    if (
+                      execCmd.category === "acting" &&
+                      execCmd.verb !== "inspect"
+                    ) {
+                      if (
+                        execCmd.verb !== "wait" &&
+                        params.mode !== "dry-run"
+                      ) {
+                        firstActionAtMs ??= Date.now();
+                        if (cmdResult) {
+                          timing.firstAckMs ??= Date.now() - stepStarted;
+                          // Only subtract timestamps produced by the companion clock.
+                          const queued = cmdResult.received_monotonic_ms;
+                          if (
+                            queued !== undefined &&
+                            actionMeta?.capture_monotonic_ms !== undefined &&
+                            queued >= actionMeta.capture_monotonic_ms
+                          ) {
+                            timing.captureToQueueMs ??=
+                              queued - actionMeta.capture_monotonic_ms;
+                          }
+                        }
+                      }
+                      stepActingExecuted += 1;
+                      stepActionLines.push(execCmd.line);
+                      stepActingResults.push({
+                        command: execCmd,
+                        result: cmdResult,
+                      });
+                    } else if (execCmd.category === "guide") {
+                      stepGuideExecuted += 1;
+                    }
+
+                    if (execCmd.verb === "note" && execCmd.text) {
+                      notes.push(execCmd.text);
+                    }
+                    if (execCmd.verb === "done") {
+                      doneSummary = execCmd.text ?? "Done";
+                      activeSteeringKeys.clear();
+                    }
+                    if (execCmd.verb === "open") {
+                      stepHadOpen = true;
+                    }
+                    if (execCmd.verb === "hold" && execCmd.keys) {
+                      for (const k of execCmd.keys) heldModifiers.add(k);
+                      if (opts?.steerHoldKey) {
+                        activeSteeringKeys.add(opts.steerHoldKey);
+                      }
+                    } else if (execCmd.verb === "release" && execCmd.keys) {
+                      for (const k of execCmd.keys) {
+                        if (k === "all") {
+                          heldModifiers.clear();
+                          activeSteeringKeys.clear();
+                        } else {
+                          heldModifiers.delete(k);
+                          activeSteeringKeys.delete(k);
                         }
                       }
                     }
-                    stepActingExecuted += 1;
-                    stepActionLines.push(cmd.line);
-                    stepActingResults.push({
-                      command: cmd,
-                      result: cmdResult,
-                    });
-                  } else if (cmd.category === "guide") {
-                    stepGuideExecuted += 1;
-                  }
 
-                  if (cmd.verb === "note" && cmd.text) {
-                    notes.push(cmd.text);
-                  }
-                  if (cmd.verb === "done") {
-                    doneSummary = cmd.text ?? "Done";
-                  }
-                  if (cmd.verb === "open") {
-                    stepHadOpen = true;
-                  }
-                  if (cmd.verb === "hold" && cmd.keys) {
-                    for (const k of cmd.keys) heldModifiers.add(k);
-                  } else if (cmd.verb === "release" && cmd.keys) {
-                    for (const k of cmd.keys) {
-                      if (k === "all") {
-                        heldModifiers.clear();
-                      } else {
-                        heldModifiers.delete(k);
-                      }
-                    }
-                  }
+                    confirmed.push(execCmd.line);
 
-                  confirmed.push(cmd.line);
-
-                  if (cmd.verb === "inspect") {
-                    stepHadInspect = true;
-                    preInspectFrameSeq = this.#composition.frameSeq;
-                    if (cmd.rect) {
-                      const gr = stepComposition.toGlobalRect(
-                        cmd.rect[0],
-                        cmd.rect[1],
-                        cmd.rect[2],
-                        cmd.rect[3],
-                        effectiveSpace,
-                      );
-                      pendingInspectGlobalRect = [
-                        gr.x,
-                        gr.y,
-                        gr.width,
-                        gr.height,
-                      ];
-                      pendingInspectRect = cmd.rect;
-                    }
-                    if (cmdResult?.crop_jpeg_base64) {
-                      try {
-                        const crop = Buffer.from(
-                          cmdResult.crop_jpeg_base64,
-                          "base64",
+                    if (execCmd.verb === "inspect") {
+                      stepHadInspect = true;
+                      preInspectFrameSeq = this.#composition.frameSeq;
+                      if (execCmd.rect) {
+                        const gr = stepComposition.toGlobalRect(
+                          execCmd.rect[0],
+                          execCmd.rect[1],
+                          execCmd.rect[2],
+                          execCmd.rect[3],
+                          effectiveSpace,
                         );
-                        if (crop.byteLength) pendingInspectJpeg = crop;
-                      } catch {
-                        // Ignore malformed crop base64.
+                        pendingInspectGlobalRect = [
+                          gr.x,
+                          gr.y,
+                          gr.width,
+                          gr.height,
+                        ];
+                        pendingInspectRect = execCmd.rect;
+                      }
+                      if (cmdResult?.crop_jpeg_base64) {
+                        try {
+                          const crop = Buffer.from(
+                            cmdResult.crop_jpeg_base64,
+                            "base64",
+                          );
+                          if (crop.byteLength) pendingInspectJpeg = crop;
+                        } catch {
+                          // Ignore malformed crop base64.
+                        }
                       }
                     }
-                  }
+                  },
                 },
-              },
-            );
-            // A receipt can fail before the model has finished sending the next line.
-            queuedTasks.push(
-              task.catch((error: unknown) => {
-                if (this.#activeTurn === turn)
-                  this.cancelActiveTurn("command_execution_failed");
-                this.#logger.warn("skydive.planner.command_execution_failed", {
-                  name: error instanceof Error ? error.name : "unknown",
-                });
-                return false;
-              }),
-            );
+              );
+              // A receipt can fail before the model has finished sending the next line.
+              queuedTasks.push(
+                task.catch((error: unknown) => {
+                  if (this.#activeTurn === turn)
+                    this.cancelActiveTurn("command_execution_failed");
+                  this.#logger.warn("skydive.planner.command_execution_failed", {
+                    name: error instanceof Error ? error.name : "unknown",
+                  });
+                  return false;
+                }),
+              );
+            };
+
+            if (cmd.verb === "steer") {
+              stepUsedSteer = true;
+              if (params.mode === "guide") {
+                dispatchParsedCommand(cmd);
+              } else {
+                const desired = new Set(cmd.keys ?? []);
+                const toRelease = [...plannedSteeringKeys].filter(
+                  (k) => !desired.has(k),
+                );
+                const toHold = [...desired].filter(
+                  (k) => !plannedSteeringKeys.has(k),
+                );
+                for (const key of toRelease) {
+                  plannedSteeringKeys.delete(key);
+                  dispatchParsedCommand({
+                    line: `release ${key}`,
+                    verb: "release",
+                    category: "acting",
+                    args: [key],
+                    keys: [key],
+                  });
+                }
+                for (const key of toHold) {
+                  plannedSteeringKeys.add(key);
+                  dispatchParsedCommand(
+                    {
+                      line: `hold ${key}`,
+                      verb: "hold",
+                      category: "acting",
+                      args: [key],
+                      keys: [key],
+                    },
+                    { steerHoldKey: key },
+                  );
+                }
+                if (
+                  toRelease.length === 0 &&
+                  toHold.length === 0 &&
+                  desired.size > 0
+                ) {
+                  dispatchParsedCommand({
+                    line: "wait 140",
+                    verb: "wait",
+                    category: "acting",
+                    args: [140],
+                    waitMs: 140,
+                  });
+                }
+              }
+            } else {
+              if (
+                cmd.category === "acting" &&
+                cmd.verb !== "wait" &&
+                cmd.verb !== "hold" &&
+                cmd.verb !== "release" &&
+                cmd.verb !== "inspect"
+              ) {
+                stepOnlySteerActions = false;
+                if (plannedSteeringKeys.size > 0 && params.mode !== "guide") {
+                  for (const key of [...plannedSteeringKeys]) {
+                    plannedSteeringKeys.delete(key);
+                    dispatchParsedCommand(
+                      {
+                        line: `release ${key}`,
+                        verb: "release",
+                        category: "acting",
+                        args: [key],
+                        keys: [key],
+                      },
+                      { isAutoRelease: true },
+                    );
+                  }
+                }
+              } else if (cmd.verb === "release" && cmd.keys) {
+                for (const k of cmd.keys) {
+                  if (k === "all") plannedSteeringKeys.clear();
+                  else plannedSteeringKeys.delete(k);
+                }
+              } else if (
+                cmd.category === "acting" &&
+                cmd.verb !== "wait"
+              ) {
+                stepOnlySteerActions = false;
+              }
+              dispatchParsedCommand(cmd);
+            }
           }
         };
 
@@ -2009,10 +2124,14 @@ export class PlannerLoop {
             stepActionLines.length < stepParsedLines.length
               ? `${stepActionLines.join("\n")}\n# interrupted`
               : stepParsedLines.join("\n");
+          const steerStatusNote =
+            activeSteeringKeys.size > 0
+              ? ` Currently steering continuously: ${[...activeSteeringKeys].join(" ")}.`
+              : "";
           const outcomeNote =
             stepErrors.length > 0
-              ? `Executed with issues: ${stepErrors.join("; ")}. Check the new screenshot and continue with the next step.`
-              : `Executed successfully: ${stepParsedLines.join("; ")}. Do NOT repeat these commands; inspect the new screenshot and perform the next step (or emit done "summary" if complete).`;
+              ? `Executed with issues: ${stepErrors.join("; ")}.${steerStatusNote} Check the new screenshot and continue with the next step.`
+              : `Executed successfully: ${stepParsedLines.join("; ")}.${steerStatusNote} Do NOT repeat these commands; inspect the new screenshot and perform the next step (or emit done "summary" if complete).`;
           history.push({
             assistantLines: committedAssistantLines,
             outcome: outcomeNote,
@@ -2083,11 +2202,16 @@ export class PlannerLoop {
                       f.meta.tile_budget_tier !== "inspect",
                   )
                 : undefined;
+            const effectiveSettleTimeoutMs = stepHadOpen
+              ? Math.max(settleTimeoutMs, 1_500)
+              : activeSteeringKeys.size > 0 && !stepBatchHalted
+                ? Math.min(settleTimeoutMs, 240)
+                : settleTimeoutMs;
             let postFrame =
               preSettled ??
               (await this.#frameRing.waitForFrame(
                 regularFrame,
-                stepHadOpen ? Math.max(settleTimeoutMs, 1_500) : settleTimeoutMs,
+                effectiveSettleTimeoutMs,
                 turnAbort.signal,
               ));
             if (turnAbort.signal.aborted) break;
@@ -2141,7 +2265,15 @@ export class PlannerLoop {
                     f.meta.capture_pid === pid &&
                     f.meta.capture_bundle_id === bundleId,
                 )?.seq ?? postSeq;
-              if (stepAx && pid !== undefined) {
+              if (
+                stepAx &&
+                pid !== undefined &&
+                !(
+                  activeSteeringKeys.size > 0 &&
+                  stepUsedSteer &&
+                  stepOnlySteerActions
+                )
+              ) {
                 // A short AX scan often lands just after the JPEG. Never carry a
                 // pre-action table into the next decision if the scan is slow.
                 const axStart = Date.now();
@@ -2218,9 +2350,14 @@ export class PlannerLoop {
           const isPureWaitTurn =
             stepActionLines.length > 0 &&
             stepActionLines.every((line) => /^wait\b/i.test(line.trim()));
+          const isContinuousSteerTurn =
+            stepUsedSteer &&
+            stepOnlySteerActions &&
+            activeSteeringKeys.size > 0 &&
+            lastPostFrameWasNovel;
           const signature = continuation
             ? JSON.stringify(["follow", continuation.name])
-            : isPureWaitTurn
+            : isPureWaitTurn || isContinuousSteerTurn
               ? ""
               : stepActionLines.join(" | ");
           if (signature.length > 0) {
