@@ -1438,6 +1438,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     isMicStreaming = true
                     micPausedForTTS = false
                     vadDetector.reset()
+                    if sttMode == .native {
+                        currentState = .listening
+                    }
                 }
                 overlayController.updateAudioLevel(0.1, micActive: true)
                 if sttMode == .native {
@@ -1488,6 +1491,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     isMicStreaming = true
                     micPausedForTTS = false
                     vadDetector.reset()
+                    if sttMode == .native {
+                        currentState = .listening
+                    }
                 }
                 overlayController.updateAudioLevel(0.1, micActive: true)
                 if sttMode == .native {
@@ -1526,8 +1532,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             nativeTranscriber.stopListening(commitPending: commit)
             micCapture.stop(flushRemainder: false)
             overlayController.updateAudioLevel(0.0, micActive: false)
-            let wasListening = stateLock.withLock { currentState == .listening }
-            if wasListening {
+            let shouldResetToIdle = stateLock.withLock {
+                currentState == .listening || currentState == .idle
+            }
+            if shouldResetToIdle {
                 stateLock.withLock { currentState = .idle }
                 overlayController.updateState(.idle, label: "", detail: nil)
             }
