@@ -16,6 +16,7 @@ export interface SkydiveSettingsState {
   readonly launcherShortcut: string;
   readonly stopShortcut: string;
   readonly opensWithVoice: boolean;
+  readonly spokenRepliesEnabled: boolean;
   readonly sendSystemAudio: boolean;
   readonly voiceSttEnabled: boolean;
   readonly voiceMode: SkydiveVoiceMode;
@@ -44,6 +45,7 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
   launcherShortcut: "Option+Space",
   stopShortcut: "Esc x 2",
   opensWithVoice: false,
+  spokenRepliesEnabled: false,
   sendSystemAudio: false,
   voiceSttEnabled: false,
   voiceMode: "off",
@@ -333,6 +335,14 @@ export function buildSkydiveSettingsSections(
           enabled: true,
         },
         {
+          id: "spokenRepliesEnabled",
+          label: "Speak Assistant Replies Aloud",
+          kind: "toggle",
+          value: String(state.spokenRepliesEnabled),
+          enabled: true,
+          hint: "Off by default (silent visual reply bubble matching Codex Skydive). Turn on only when you want spoken audio replies.",
+        },
+        {
           id: "sendSystemAudio",
           label: "Include System Audio",
           kind: "toggle",
@@ -491,6 +501,7 @@ export function applySkydiveSettingUpdate(
     case "singleDisplay":
     case "compositeVideoCursor":
     case "opensWithVoice":
+    case "spokenRepliesEnabled":
     case "sendSystemAudio":
     case "speculativeVoicePrefetch":
     case "enablePrivateSPI":

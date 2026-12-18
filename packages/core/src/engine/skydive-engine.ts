@@ -377,12 +377,19 @@ export class SkydiveEngine extends EventEmitter {
         if (isFinal) {
           this.emit("voiceTranscript", trimmed);
         }
+        // Never echo user speech text into the HUD or reply bubble; only show
+        // a neutral listening state while waiting for the model's response.
         if (this.#server.isClientConnected && !this.#planner.isRunning) {
           this.#server.sendJson("computer.label.updated", {
             state: "listening",
-            label: trimmed.slice(0, 120),
+            label: "Listening...",
           });
         }
+      },
+      onAssistantText: (text) => {
+        const trimmed = text.trim();
+        if (!trimmed || !this.#server.isClientConnected) return;
+        this.#server.sendJson("say", { text: trimmed, speak: false });
       },
       onSpeechOnset: (seq) => {
         this.#handleVoiceSpeechOnset(seq);
@@ -1801,7 +1808,11 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   #sendTtsBinaryChunk(pcm24k: Uint8Array): boolean {
-    if (!this.#server.isClientConnected || pcm24k.byteLength === 0) {
+    if (
+      !this.#settings.spokenRepliesEnabled ||
+      !this.#server.isClientConnected ||
+      pcm24k.byteLength === 0
+    ) {
       return false;
     }
     this.#ttsSeq = (this.#ttsSeq + 1) >>> 0;
@@ -1832,10 +1843,11 @@ export class SkydiveEngine extends EventEmitter {
   #dispatchSay(text: string, speak: boolean): void {
     const trimmed = text.trim();
     if (!trimmed) return;
-    // Display HUD caption silently when voice is off, on typed text turns, or in
-    // xai-live mode where Grok Realtime owns spoken responses.
+    // Display HUD caption silently when spoken replies are disabled, voice is off,
+    // on typed text turns, or in xai-live mode where Grok Realtime owns spoken responses.
     if (
       !speak ||
+      !this.#settings.spokenRepliesEnabled ||
       !this.#activeTurnAllowSpokenReply ||
       this.#voice.voiceMode === "off" ||
       this.#voice.voiceMode === "xai-live"

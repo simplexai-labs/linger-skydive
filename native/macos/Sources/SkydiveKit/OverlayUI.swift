@@ -666,6 +666,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private var dotContainerView: NSView?
     private var statusDot: NSView?
     private var audioRingLayer: CAShapeLayer?
+    private var activityDotsView: NSView?
+    private var activityDotLayers: [CALayer] = []
     private var stateLabel: NSTextField?
     private var composerField: NSTextField?
     private var sendButton: NSButton?
@@ -856,20 +858,20 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         )
     }
 
-    /// Computes a clean multi-line size for the external frosted-glass Reply Bubble.
+    /// Computes a clean multi-line size for the external solid-black Codex-style Reply Bubble.
     public static func replyBubbleSize(
         for text: String,
         maxWidth: CGFloat = 396.0,
         minWidth: CGFloat = 140.0,
-        maxHeight: CGFloat = 220.0
+        maxHeight: CGFloat = 240.0
     ) -> CGSize {
-        let horizontalPad: CGFloat = 14.0
-        let verticalPad: CGFloat = 10.0
+        let horizontalPad: CGFloat = 18.0
+        let verticalPad: CGFloat = 13.0
         let clean = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
-            return CGSize(width: minWidth, height: 38.0)
+            return CGSize(width: minWidth, height: 42.0)
         }
-        let font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
+        let font = NSFont.systemFont(ofSize: 14.5, weight: .regular)
         let innerMaxWidth = max(80.0, maxWidth - horizontalPad * 2.0)
         let bounding = (clean as NSString).boundingRect(
             with: NSSize(width: innerMaxWidth, height: maxHeight - verticalPad * 2.0),
@@ -877,13 +879,12 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             attributes: [.font: font]
         )
         let width = max(minWidth, min(maxWidth, ceil(bounding.width) + horizontalPad * 2.0 + 4.0))
-        let height = max(38.0, min(maxHeight, ceil(bounding.height) + verticalPad * 2.0 + 2.0))
+        let height = max(42.0, min(maxHeight, ceil(bounding.height) + verticalPad * 2.0 + 2.0))
         return CGSize(width: width, height: height)
     }
 
-    /// Extracts an external reply sentence when a status update carries conversational
-    /// text (`done`/`error` explanations or long multi-word sentences) so the 42pt
-    /// capsule itself stays strictly uncluttered.
+    /// Extracts an external model reply sentence when a terminal status carries
+    /// conversational text (`done`/`error`), keeping user speech/input out of the HUD.
     public static func externalReplyText(
         for state: BuddyState,
         label: String,
@@ -893,8 +894,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         let cleanDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let genericStatuses: Set<String> = [
             "", "idle", "done", "error", "working", "working…", "thinking", "thinking…",
-            "listening", "listening…", "waiting", "waiting…", "paused", "stopped",
-            "skydive ready", "ask skydive…", "checking safety...", "stopped (esc × 2)",
+            "listening", "listening…", "listening...", "waiting", "waiting…", "paused", "stopped",
+            "skydive ready", "ask skydive…", "talk or type", "checking safety...", "stopped (esc × 2)",
         ]
         let lowerLabel = cleanLabel.lowercased()
         let labelIsGeneric = genericStatuses.contains(lowerLabel)
@@ -908,8 +909,10 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 return cleanLabel
             }
             return cleanDetail.isEmpty ? nil : cleanDetail
-        case .working, .thinking, .waiting, .listening, .paused, .idle:
-            // Keep short 1-2 word action states inside the capsule; move full sentences outside.
+        case .listening, .idle:
+            // Never display user speech transcripts or idle placeholders in the reply bubble.
+            return nil
+        case .working, .thinking, .waiting, .paused:
             if !labelIsGeneric && (cleanLabel.count > 26 || cleanLabel.contains("\n")) {
                 return cleanLabel
             }
@@ -923,22 +926,22 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         detail: String?
     ) -> (text: String, isPlaceholder: Bool) {
         if state == .idle {
-            return ("Ask Skydive…", true)
+            return ("Talk or type", true)
         }
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasExternal = externalReplyText(for: state, label: label, detail: detail) != nil
-        if !hasExternal && !cleanLabel.isEmpty && cleanLabel.count <= 26 {
+        if state != .listening && !hasExternal && !cleanLabel.isEmpty && cleanLabel.count <= 26 {
             return (cleanLabel, false)
         }
         switch state {
-        case .listening: return ("Listening…", false)
-        case .thinking: return ("Thinking…", false)
-        case .working: return ("Working…", false)
-        case .waiting: return ("Waiting…", false)
+        case .listening: return ("Talk or type", true)
+        case .thinking: return ("Talk or type", true)
+        case .working: return ("Talk or type", true)
+        case .waiting: return ("Talk or type", true)
         case .paused: return ("Paused", false)
         case .error: return ("Error", false)
-        case .done: return ("Done", false)
-        case .idle: return ("Ask Skydive…", true)
+        case .done: return ("Talk or type", true)
+        case .idle: return ("Talk or type", true)
         }
     }
 
@@ -1474,7 +1477,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         shadowWrapper.wantsLayer = true
         shadowWrapper.layer?.masksToBounds = false
         shadowWrapper.layer?.shadowColor = NSColor.black.cgColor
-        shadowWrapper.layer?.shadowOpacity = 0.28
+        shadowWrapper.layer?.shadowOpacity = 0.16
         shadowWrapper.layer?.shadowRadius = 18
         shadowWrapper.layer?.shadowOffset = CGSize(width: 0, height: -4)
 
@@ -1483,21 +1486,24 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         capsule.wantsLayer = true
         capsule.layer?.cornerRadius = height / 2.0
         capsule.layer?.masksToBounds = true
+        capsule.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.92).cgColor
         capsule.layer?.borderWidth = 1.0
-        capsule.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        capsule.layer?.borderColor = NSColor.black.withAlphaComponent(0.08).cgColor
         let backdrop = OverlayGlassHelper.makeLiquidGlassBackdrop(
             frame: capsule.bounds,
             cornerRadius: height / 2.0,
             showBorder: false
         )
+        backdrop.alphaValue = 0.45
         capsule.addSubview(backdrop)
 
         let dotContainer = NSView(frame: NSRect(x: 13, y: 12, width: 18, height: 18))
         dotContainer.wantsLayer = true
+        dotContainer.isHidden = true
         let ring = CAShapeLayer()
         ring.path = CGPath(ellipseIn: CGRect(x: 1, y: 1, width: 16, height: 16), transform: nil)
         ring.fillColor = NSColor.clear.cgColor
-        ring.strokeColor = NSColor.systemPurple.cgColor
+        ring.strokeColor = NSColor.labelColor.cgColor
         ring.lineWidth = 1.75
         ring.opacity = 0
         ring.frame = dotContainer.bounds
@@ -1507,42 +1513,54 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 4.5
         dot.layer?.backgroundColor = colorForState(.idle).cgColor
-        dot.layer?.shadowColor = colorForState(.idle).cgColor
-        dot.layer?.shadowOpacity = 0.55
-        dot.layer?.shadowRadius = 4.0
-        dot.layer?.shadowOffset = .zero
         dotContainer.addSubview(dot)
 
+        // Subtle 4-dot horizontal activity/waveform indicator (`····`, Codex-style)
+        let activityView = NSView(frame: NSRect(x: 0, y: 15, width: 24, height: 12))
+        activityView.wantsLayer = true
+        var dotLayers: [CALayer] = []
+        for idx in 0..<4 {
+            let l = CALayer()
+            l.frame = CGRect(x: CGFloat(idx) * 6.0, y: 4.5, width: 3.0, height: 3.0)
+            l.cornerRadius = 1.5
+            l.backgroundColor = NSColor(calibratedWhite: 0.18, alpha: 0.78).cgColor
+            activityView.layer?.addSublayer(l)
+            dotLayers.append(l)
+        }
+
         // Compact center status slot (tap opens inline composer; drag moves capsule anywhere on screen)
-        let label = NSTextField(labelWithString: "Ask Skydive…")
-        label.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-        label.textColor = .tertiaryLabelColor
+        let label = NSTextField(labelWithString: "Talk or type")
+        label.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        label.textColor = NSColor(calibratedWhite: 0.48, alpha: 1.0)
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
 
         // Borderless inline composer field (shares the exact same center slot when expanded)
         let field = NSTextField(frame: .zero)
-        field.placeholderString = "Ask Skydive…"
+        field.placeholderString = "Talk or type"
         field.isBezeled = false
         field.isBordered = false
         field.drawsBackground = false
         field.focusRingType = .none
-        field.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-        field.textColor = .labelColor
+        field.font = NSFont.systemFont(ofSize: 13.5, weight: .regular)
+        field.textColor = NSColor(calibratedWhite: 0.08, alpha: 1.0)
         field.lineBreakMode = .byClipping
         field.usesSingleLineMode = true
         field.delegate = self
         field.isHidden = true
 
-        // Subtle arrow.up.circle.fill send icon (visible ONLY when inline text is non-empty)
+        // Solid circular black send button (visible ONLY when inline text is non-empty)
         let sendBtn = makeSymbolIconButton(
-            symbolName: "arrow.up.circle.fill",
+            symbolName: "arrow.up",
             accessibilityTitle: "Send",
-            pointSize: 17,
-            weight: .medium,
-            tint: .systemPurple,
+            pointSize: 12,
+            weight: .bold,
+            tint: .white,
             action: #selector(onComposerSubmitClicked)
         )
+        sendBtn.wantsLayer = true
+        sendBtn.layer?.cornerRadius = 14
+        sendBtn.layer?.backgroundColor = NSColor(calibratedWhite: 0.04, alpha: 1.0).cgColor
         sendBtn.isHidden = true
 
         // Minimal icon-only mic button
@@ -1551,24 +1569,24 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             accessibilityTitle: "Microphone",
             pointSize: 13,
             weight: .medium,
-            tint: .secondaryLabelColor,
+            tint: NSColor(calibratedWhite: 0.28, alpha: 1.0),
             action: #selector(onMicClicked)
         )
         micBtn.wantsLayer = true
-        micBtn.layer?.cornerRadius = 13
+        micBtn.layer?.cornerRadius = 14
 
-        // Crisp icon-only stop button (ONLY visible while working/thinking/listening/paused)
+        // Solid circular black stop button with crisp white square (Codex-style)
         let stopBtn = makeSymbolIconButton(
             symbolName: "stop.fill",
             accessibilityTitle: "Stop",
             pointSize: 10,
             weight: .semibold,
-            tint: .systemRed,
+            tint: .white,
             action: #selector(onStopClicked)
         )
         stopBtn.wantsLayer = true
-        stopBtn.layer?.cornerRadius = 13
-        stopBtn.layer?.backgroundColor = NSColor.systemRed.withAlphaComponent(0.16).cgColor
+        stopBtn.layer?.cornerRadius = 14
+        stopBtn.layer?.backgroundColor = NSColor(calibratedWhite: 0.04, alpha: 1.0).cgColor
         stopBtn.isHidden = true
 
         capsule.isInteractiveSubview = { [weak self] view in
@@ -1631,6 +1649,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         }
 
         capsule.addSubview(dotContainer)
+        capsule.addSubview(activityView)
         capsule.addSubview(label)
         capsule.addSubview(field)
         capsule.addSubview(sendBtn)
@@ -1642,6 +1661,8 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         self.dotContainerView = dotContainer
         self.statusDot = dot
         self.audioRingLayer = ring
+        self.activityDotsView = activityView
+        self.activityDotLayers = dotLayers
         self.stateLabel = label
         self.composerField = field
         self.sendButton = sendBtn
@@ -1737,38 +1758,30 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     }
 
     private func buildReplyBubble() -> NSView {
-        let initialSize = CGSize(width: 280, height: 42)
+        let initialSize = CGSize(width: 280, height: 46)
         let shadowWrapper = NSView(frame: NSRect(origin: .zero, size: initialSize))
         shadowWrapper.wantsLayer = true
         shadowWrapper.layer?.masksToBounds = false
         shadowWrapper.layer?.shadowColor = NSColor.black.cgColor
         shadowWrapper.layer?.shadowOpacity = 0.24
-        shadowWrapper.layer?.shadowRadius = 16
-        shadowWrapper.layer?.shadowOffset = CGSize(width: 0, height: -4)
+        shadowWrapper.layer?.shadowRadius = 18
+        shadowWrapper.layer?.shadowOffset = CGSize(width: 0, height: -5)
 
         let bubble = NSView(frame: shadowWrapper.bounds)
         bubble.autoresizingMask = [.width, .height]
         bubble.wantsLayer = true
-        bubble.layer?.cornerRadius = 14
+        bubble.layer?.cornerRadius = 18
         bubble.layer?.masksToBounds = true
+        bubble.layer?.backgroundColor = NSColor(calibratedWhite: 0.04, alpha: 0.96).cgColor
         bubble.layer?.borderWidth = 1.0
-        bubble.layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
-
-        // Place glass backdrop behind `label` inside a plain container `NSView` so
-        // macOS 26 `NSGlassEffectView` never violates z-order for direct subviews.
-        let backdrop = OverlayGlassHelper.makeLiquidGlassBackdrop(
-            frame: bubble.bounds,
-            cornerRadius: 14,
-            showBorder: false
-        )
-        bubble.addSubview(backdrop)
+        bubble.layer?.borderColor = NSColor.white.withAlphaComponent(0.08).cgColor
 
         let label = NSTextField(wrappingLabelWithString: "")
-        label.font = NSFont.systemFont(ofSize: 13.0, weight: .regular)
-        label.textColor = .labelColor
+        label.font = NSFont.systemFont(ofSize: 14.5, weight: .regular)
+        label.textColor = .white
         label.lineBreakMode = .byWordWrapping
-        label.maximumNumberOfLines = 8
-        label.frame = NSRect(x: 14, y: 10, width: initialSize.width - 28, height: initialSize.height - 20)
+        label.maximumNumberOfLines = 10
+        label.frame = NSRect(x: 18, y: 13, width: initialSize.width - 36, height: initialSize.height - 26)
 
         bubble.addSubview(label)
         shadowWrapper.addSubview(bubble)
@@ -1787,15 +1800,17 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         replyHideWorkItem?.cancel()
         currentReplyText = trimmed
         label.stringValue = trimmed
-        label.textColor = isError ? .systemOrange : .labelColor
+        label.textColor = isError
+            ? NSColor(calibratedRed: 1.0, green: 0.80, blue: 0.52, alpha: 1.0)
+            : .white
         bubble.layer?.borderColor = (isError
-            ? NSColor.systemOrange.withAlphaComponent(0.45)
-            : NSColor.white.withAlphaComponent(0.16)).cgColor
+            ? NSColor.systemOrange.withAlphaComponent(0.55)
+            : NSColor.white.withAlphaComponent(0.08)).cgColor
 
         let size = Self.replyBubbleSize(for: trimmed)
         shadow.setFrameSize(size)
         bubble.frame = shadow.bounds
-        label.frame = NSRect(x: 14, y: 10, width: max(40, size.width - 28), height: max(18, size.height - 20))
+        label.frame = NSRect(x: 18, y: 13, width: max(40, size.width - 36), height: max(18, size.height - 26))
         repositionReplyBubble()
         shadow.isHidden = false
         panel?.orderFrontRegardless()
@@ -1888,29 +1903,30 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private func refreshStatusAppearance() {
         let display = Self.compactStatusDisplay(for: currentState, label: lastRawLabel, detail: lastRawDetail)
         stateLabel?.stringValue = display.text
-        stateLabel?.font = NSFont.systemFont(ofSize: display.isPlaceholder ? 13 : 12.5, weight: display.isPlaceholder ? .regular : .medium)
-        stateLabel?.textColor = display.isPlaceholder ? .tertiaryLabelColor : .labelColor
-
-        let dotColor = colorForState(currentState)
-        statusDot?.layer?.backgroundColor = dotColor.cgColor
-        statusDot?.layer?.shadowColor = dotColor.cgColor
+        stateLabel?.font = NSFont.systemFont(ofSize: 13.5, weight: display.isPlaceholder ? .regular : .medium)
+        stateLabel?.textColor = display.isPlaceholder
+            ? NSColor(calibratedWhite: 0.48, alpha: 1.0)
+            : NSColor(calibratedWhite: 0.12, alpha: 1.0)
 
         let shouldPulse = (currentState == .thinking || currentState == .working || currentState == .listening)
             && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if shouldPulse {
-            if statusDot?.layer?.animation(forKey: "skydiveOrbPulse") == nil {
-                let pulse = CABasicAnimation(keyPath: "opacity")
-                pulse.fromValue = 1.0
-                pulse.toValue = 0.42
-                pulse.duration = 0.85
-                pulse.autoreverses = true
-                pulse.repeatCount = .infinity
-                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                statusDot?.layer?.add(pulse, forKey: "skydiveOrbPulse")
+        for (idx, dotLayer) in activityDotLayers.enumerated() {
+            if shouldPulse {
+                if dotLayer.animation(forKey: "skydiveDotWave") == nil {
+                    let anim = CABasicAnimation(keyPath: "opacity")
+                    anim.fromValue = 0.28
+                    anim.toValue = 1.0
+                    anim.duration = 0.55
+                    anim.beginTime = CACurrentMediaTime() + Double(idx) * 0.11
+                    anim.autoreverses = true
+                    anim.repeatCount = .infinity
+                    anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    dotLayer.add(anim, forKey: "skydiveDotWave")
+                }
+            } else {
+                dotLayer.removeAnimation(forKey: "skydiveDotWave")
+                dotLayer.opacity = 0.72
             }
-        } else {
-            statusDot?.layer?.removeAnimation(forKey: "skydiveOrbPulse")
-            statusDot?.layer?.opacity = 1.0
         }
 
         let showStop = Self.shouldShowStopButton(for: currentState)
@@ -1994,32 +2010,45 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
             shadowWrapper.frame = targetFrame
             self.capsuleView?.frame = shadowWrapper.bounds
 
-            // Right-to-left cluster inside the single 42pt Codex-style capsule (no mode chip)
-            var rightCursor = targetWidth - 9.0
+            // Right-to-left cluster inside the single 42pt Codex-style capsule
+            var rightCursor = targetWidth - 7.0
             let showStop = Self.shouldShowStopButton(for: self.currentState)
-            self.stopButton?.isHidden = !showStop
-            if showStop {
-                rightCursor -= 26.0
-                self.stopButton?.frame = NSRect(x: rightCursor, y: 8.0, width: 26.0, height: 26.0)
-                rightCursor -= 6.0
-            }
-
-            rightCursor -= 26.0
-            self.micButton?.frame = NSRect(x: rightCursor, y: 8.0, width: 26.0, height: 26.0)
-            rightCursor -= 5.0
-
             let showSend = Self.shouldShowSendButton(
                 composerOpen: self.isComposerOpen,
                 text: self.composerField?.stringValue ?? ""
             )
-            self.sendButton?.isHidden = !showSend
-            if showSend {
-                rightCursor -= 22.0
-                self.sendButton?.frame = NSRect(x: rightCursor, y: 10.0, width: 22.0, height: 22.0)
+
+            self.stopButton?.isHidden = !showStop
+            if showStop {
+                rightCursor -= 28.0
+                self.stopButton?.frame = NSRect(x: rightCursor, y: 7.0, width: 28.0, height: 28.0)
+                rightCursor -= 8.0
+            }
+
+            self.sendButton?.isHidden = !showSend || showStop
+            if showSend && !showStop {
+                rightCursor -= 28.0
+                self.sendButton?.frame = NSRect(x: rightCursor, y: 7.0, width: 28.0, height: 28.0)
+                rightCursor -= 8.0
+            }
+
+            let showMic = !showStop && !showSend
+            self.micButton?.isHidden = !showMic
+            if showMic {
+                rightCursor -= 28.0
+                self.micButton?.frame = NSRect(x: rightCursor, y: 7.0, width: 28.0, height: 28.0)
                 rightCursor -= 6.0
             }
 
-            let centerX: CGFloat = 36.0
+            let showDots = showStop || self.isMicActive
+            self.activityDotsView?.isHidden = !showDots
+            if showDots {
+                rightCursor -= 22.0
+                self.activityDotsView?.frame = NSRect(x: rightCursor, y: 15.0, width: 22.0, height: 12.0)
+                rightCursor -= 8.0
+            }
+
+            let centerX: CGFloat = 18.0
             let centerWidth = max(60.0, rightCursor - centerX)
             self.stateLabel?.frame = NSRect(x: centerX, y: 12.0, width: centerWidth, height: 18.0)
             self.composerField?.frame = NSRect(x: centerX, y: 11.0, width: centerWidth, height: 20.0)

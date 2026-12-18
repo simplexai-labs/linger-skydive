@@ -194,7 +194,11 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
 
     const engine = new SkydiveEngine({
       modelAdapter: model,
-      settings: { mode: "drive", voiceMode: "xai-live" },
+      settings: {
+        mode: "drive",
+        voiceMode: "xai-live",
+        spokenRepliesEnabled: true,
+      },
       xaiConfig: {
         apiKey: "xai-test-key",
         webSocketUrl: xai.url,
@@ -596,6 +600,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
         mode: "drive",
         opensWithVoice: true,
         voiceMode: "local-live",
+        spokenRepliesEnabled: true,
       },
     });
 
@@ -1269,7 +1274,11 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
 
     const engine = new SkydiveEngine({
       modelAdapter: new FakeModelAdapter({ scriptedLines: ['done "Typed ok"'] }),
-      settings: { mode: "dry-run", voiceMode: "xai-live" },
+      settings: {
+        mode: "dry-run",
+        voiceMode: "xai-live",
+        spokenRepliesEnabled: true,
+      },
       nowMs: () => virtualNowMs,
       xaiConfig: {
         apiKey: "xai-test-key",

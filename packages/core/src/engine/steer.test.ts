@@ -435,6 +435,26 @@ describe("SkydiveEngine silent say suppression", () => {
       await donePromise;
       const typedSay = await secondSay;
       expect((typedSay.data as { speak?: boolean }).speak).toBe(false);
+
+      // Default spokenRepliesEnabled is false: even a voice-sourced turn stays silent (`speak: false`)
+      // and displays only the model reply visually in the external bubble.
+      const thirdSay = waitSay();
+      const voiceDonePromise = new Promise<void>((resolve) =>
+        engine.once("turnCompleted", () => resolve()),
+      );
+      client.sendJson("input.text", {
+        text: "Open Calculator",
+        source: "voice",
+        mode: "dry-run",
+      });
+      await voiceDonePromise;
+      const silentVoiceSay = await thirdSay;
+      const spokenControl = engine
+        .getSettings()
+        .flatMap((section) => section.controls)
+        .find((control) => control.id === "spokenRepliesEnabled");
+      expect(spokenControl?.value).toBe("false");
+      expect((silentVoiceSay.data as { speak?: boolean }).speak).toBe(false);
     } finally {
       await client.close();
       await engine.stop("shutdown");

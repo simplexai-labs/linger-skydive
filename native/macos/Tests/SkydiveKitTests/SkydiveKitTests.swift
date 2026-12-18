@@ -1772,10 +1772,17 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertFalse(OverlayWindowController.shouldShowSendButton(composerOpen: true, text: "   "))
         XCTAssertTrue(OverlayWindowController.shouldShowSendButton(composerOpen: true, text: "open Safari"))
 
-        // Idle state shows clean placeholder rather than "Skydive Ready"
+        // Idle state shows clean Codex-aligned placeholder rather than "Skydive Ready"
         let idleDisplay = OverlayWindowController.compactStatusDisplay(for: .idle, label: "Skydive Ready", detail: nil)
         XCTAssertTrue(idleDisplay.isPlaceholder)
-        XCTAssertEqual(idleDisplay.text, "Ask Skydive…")
+        XCTAssertEqual(idleDisplay.text, "Talk or type")
+
+        // Listening state never echoes user speech into the capsule or external reply bubble
+        let listeningTranscript = "Hey Skydive please open Chrome and search for weather"
+        XCTAssertNil(OverlayWindowController.externalReplyText(for: .listening, label: listeningTranscript, detail: nil))
+        let listeningDisplay = OverlayWindowController.compactStatusDisplay(for: .listening, label: listeningTranscript, detail: nil)
+        XCTAssertTrue(listeningDisplay.isPlaceholder)
+        XCTAssertEqual(listeningDisplay.text, "Talk or type")
 
         let workingDisplay = OverlayWindowController.compactStatusDisplay(for: .working, label: "Clicking", detail: nil)
         XCTAssertFalse(workingDisplay.isPlaceholder)
@@ -2328,8 +2335,8 @@ final class SkydiveKitTests: XCTestCase {
             replyText
         )
         let compactDone = OverlayWindowController.compactStatusDisplay(for: .done, label: replyText, detail: nil)
-        XCTAssertEqual(compactDone.text, "Done")
-        XCTAssertFalse(compactDone.isPlaceholder)
+        XCTAssertEqual(compactDone.text, "Talk or type")
+        XCTAssertTrue(compactDone.isPlaceholder)
         // Short 1-2 word active labels remain inside the capsule
         XCTAssertNil(OverlayWindowController.externalReplyText(for: .working, label: "Clicking", detail: nil))
         XCTAssertEqual(

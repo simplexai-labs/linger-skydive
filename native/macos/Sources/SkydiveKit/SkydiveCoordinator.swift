@@ -318,13 +318,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self?.handleMicAudioChunk(pcmData)
         }
 
-        nativeTranscriber.onPartialTranscript = { [weak self] partial in
+        nativeTranscriber.onPartialTranscript = { [weak self] _ in
             guard let self else { return }
-            let showPartial = self.stateLock.withLock {
+            let showListening = self.stateLock.withLock {
                 self.isMicStreaming && (self.currentState == .idle || self.currentState == .listening || self.currentState == .done)
             }
-            if showPartial {
-                self.overlayController.updateState(.listening, label: partial, detail: nil)
+            // Never echo the user's own spoken text into the HUD or reply bubble.
+            if showListening {
+                self.overlayController.updateState(.listening, label: "Listening…", detail: nil)
             }
         }
 

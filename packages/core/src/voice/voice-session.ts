@@ -67,6 +67,7 @@ export interface VoiceSessionControllerOptions {
   readonly onSendTtsPcmChunk?: (pcm24k: Uint8Array) => void;
   readonly onTranscript: (text: string) => void;
   readonly onRealtimeTranscript?: (text: string, isFinal: boolean) => void;
+  readonly onAssistantText?: (text: string) => void;
   readonly onSpeechOnset?: (seq: number) => void;
   readonly onSpeculativeTranscript?: (text: string, generation: number) => void;
   readonly onSpeculativeCancelled?: (generation: number) => void;
@@ -127,6 +128,7 @@ export class VoiceSessionController {
   readonly #onRealtimeTranscript:
     | ((text: string, isFinal: boolean) => void)
     | undefined;
+  readonly #onAssistantText: ((text: string) => void) | undefined;
   readonly #onSpeechOnset: ((seq: number) => void) | undefined;
   readonly #onSpeculativeTranscript:
     | ((text: string, generation: number) => void)
@@ -191,6 +193,7 @@ export class VoiceSessionController {
     this.#onSendTtsPcmChunk = options.onSendTtsPcmChunk;
     this.#onTranscript = options.onTranscript;
     this.#onRealtimeTranscript = options.onRealtimeTranscript;
+    this.#onAssistantText = options.onAssistantText;
     this.#onSpeechOnset = options.onSpeechOnset;
     this.#onSpeculativeTranscript = options.onSpeculativeTranscript;
     this.#onSpeculativeCancelled = options.onSpeculativeCancelled;
@@ -664,6 +667,10 @@ export class VoiceSessionController {
           session.bargeIn({ localSpeech: false });
           this.#onStopRequested("user_stop");
         }
+      },
+      onAssistantText: (text) => {
+        if (this.#disposed || this.#generation !== expectedGen) return;
+        this.#onAssistantText?.(text);
       },
       onExecuteTurn: async (req) => {
         if (

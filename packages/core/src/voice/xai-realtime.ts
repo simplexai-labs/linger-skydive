@@ -82,6 +82,7 @@ export interface XaiRealtimeVoiceSessionOptions {
   readonly onAudioDone?: () => void;
   readonly onSpeechStarted?: () => void;
   readonly onTranscript?: (text: string, isFinal: boolean) => void;
+  readonly onAssistantText?: (text: string) => void;
   readonly onExecuteTurn: (
     request: XaiDelegatedTurnRequest,
   ) => Promise<TurnRunResult>;
@@ -106,6 +107,7 @@ interface ActiveXaiResponse {
   markupBuf: string | undefined;
   silenced: boolean;
   repeatBuf: string | undefined;
+  assistantText: string;
 }
 
 interface ParsedTextToolCall {
@@ -932,6 +934,7 @@ export class XaiRealtimeVoiceSession {
           markupBuf: undefined,
           silenced: false,
           repeatBuf: undefined,
+          assistantText: "",
         };
         return;
       }
@@ -1143,7 +1146,22 @@ export class XaiRealtimeVoiceSession {
     const ltIdx = text.indexOf("<");
     if (ltIdx < 0) {
       this.#flushHeldAudio(resp);
+      if (text.length > 0) {
+        resp.assistantText += text;
+        const clean = resp.assistantText.trim();
+        if (clean.length > 0) {
+          this.#options.onAssistantText?.(clean);
+        }
+      }
       return;
+    }
+    if (ltIdx > 0) {
+      const prefix = text.slice(0, ltIdx);
+      resp.assistantText += prefix;
+      const clean = resp.assistantText.trim();
+      if (clean.length > 0) {
+        this.#options.onAssistantText?.(clean);
+      }
     }
     const tail = text.slice(ltIdx);
     const spokenMarkerLen = detectSpokenSegmentPrefix(tail);
