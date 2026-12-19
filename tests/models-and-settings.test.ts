@@ -156,6 +156,24 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(await collect(fake)).toBe("wait 50\n");
   });
 
+  it("defaults quiet periods to zero and keeps saved overrides", () => {
+    expect(createSkydiveSettingsState()).toMatchObject({
+      pointerQuietPeriodMs: 0,
+      keyboardQuietPeriodMs: 0,
+      clickQuietPeriodMs: 0,
+    });
+    const saved = {
+      pointerQuietPeriodMs: 600,
+      keyboardQuietPeriodMs: 800,
+      clickQuietPeriodMs: 1000,
+    };
+    const state = createSkydiveSettingsState(saved);
+    expect(state).toMatchObject(saved);
+    const update = applySkydiveSettingUpdate(state, "clickQuietPeriodMs", "0");
+    expect(update.ok).toBe(true);
+    expect(update.nextState).toMatchObject({ ...saved, clickQuietPeriodMs: 0 });
+  });
+
   it("builds dynamic sections[].controls[] and validates updates", () => {
     const initial = createSkydiveSettingsState();
     const sections = buildSkydiveSettingsSections(initial);
@@ -218,6 +236,48 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(resolveEffectiveCoordinateSpace("auto", "openai")).toBe("pixels");
     expect(resolveEffectiveCoordinateSpace("auto", "anthropic")).toBe("pixels");
     expect(resolveEffectiveCoordinateSpace("auto", "fake")).toBe("norm1000");
+    const visionModel = "gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl";
+    expect(
+      resolveEffectiveCoordinateSpace("auto", "openai-compatible", visionModel),
+    ).toBe("norm1000");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "pixels",
+        "openai-compatible",
+        visionModel,
+      ),
+    ).toBe("pixels");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "qwen4-35b-a3bx",
+      ),
+    ).toBe("pixels");
+    expect(resolveEffectiveCoordinateSpace("auto", "openai", visionModel)).toBe(
+      "pixels",
+    );
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "Ornith-1.5-9B",
+      ),
+    ).toBe("norm1000");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "pixels",
+        "openai-compatible",
+        "Ornith-1.5-9B",
+      ),
+    ).toBe("pixels");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "another-model",
+      ),
+    ).toBe("pixels");
 
     const prompt = buildFencedPlannerPrompt({
       turnId: "t-ax",

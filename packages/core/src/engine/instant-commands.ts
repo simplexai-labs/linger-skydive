@@ -1,15 +1,114 @@
-import type { MediaFrameMetaData } from "../protocol/types.js";
+import {
+  activeImageHeight,
+  projectActivePoint,
+} from "../display/composition.js";
+import type { AxElementsData, MediaFrameMetaData } from "../protocol/types.js";
 
 const NOTCH_PX = 120;
 const PAGE_FRACTION = 0.85;
 const REPEAT_SCROLL_WINDOW_MS = 15_000;
 const MAX_INSTANT_CHARS = 200;
 
+/** A direct question about a previous answer has no new visual target.
+ * Mixed requests (copy it, compare it to the screen, etc.) stay visual. */
+export function asksAboutPreviousReply(text: string): boolean {
+  const query = text.trim().toLowerCase();
+  if (
+    query.length > MAX_INSTANT_CHARS ||
+    /(?:\b(?:then|compare|now|paste|enter|click|current|type)\b|\u73b0\u5728|\u5f53\u524d|\u586b\u5165|\u8f93\u5165|\u7c98\u8d34|\u70b9\u51fb|\u6bd4\u8f83|\u5bf9\u6bd4)/u.test(
+      query,
+    )
+  )
+    return false;
+  return (
+    /^(?:what (?:did you (?:just )?(?:say|read|tell me|answer)|was (?:your |the )?(?:last|previous|earlier)\b)|(?:please )?repeat (?:your |the )?(?:last|previous) (?:reply|answer)\b)/u.test(
+      query,
+    ) ||
+    /(?:\u4f60(?:\u8bfb\u5230|\u8bf4\u8fc7|\u544a\u8bc9\u6211)\u7684).{0,32}\u53ea(?:\u56de\u7b54|\u91cd\u590d)(?:\u539f\u6765|\u4e4b\u524d|\u4e0a\u6b21)\u7684/u.test(
+      query,
+    ) ||
+    /(?:\u4e0a\u4e00(?:\u6761|\u6b21|\u8f6e|\u53e5)|\u521a\u624d|\u4e4b\u524d).{0,15}(?:\u8bf4|\u8bfb|\u56de\u7b54|\u544a\u8bc9|\u63d0\u5230).{0,30}(?:\u4ec0\u4e48|\u54ea|\u591a\u5c11|\u51e0|\uff1f|\?)/u.test(
+      query,
+    )
+  );
+}
+
 const CONJUNCTION_OR_PUNCT_RE =
   /\b(?:and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]/i;
 
 const POLITE_PREFIX_RE =
   /^(?:(?:hey\s+skydive|skydive|please|can\s+you|could\s+you|would\s+you)\s+)+/i;
+
+/** Quoted text is a literal, e.g. type "Do not click". A button name can
+ * itself be a verb in a request to describe or highlight that control. */
+function instructions(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(POLITE_PREFIX_RE, "")
+    .replace(/"[^"\r\n]*"|「[^」\r\n]*」|“[^”\r\n]*”/gu, "…")
+    .replace(
+      /\b(?:save|submit|delete|send|open|click|select|type|press)\s+(?:button|link|tab|field)\b|(?:\u4fdd\u5b58|\u63d0\u4ea4|\u5220\u9664|\u53d1\u9001|\u8f93\u5165|\u6253\u5f00|\u70b9\u51fb|\u586b\u5199)(?:\u6309\u94ae|\u94fe\u63a5|\u9009\u9879\u5361|\u6846|\u680f)/gu,
+      "…",
+    );
+}
+
+/** Keep the pixels for an explicit request to observe. A partial constraint
+ * like "fill in the name but don't click Save" can still require input. */
+function asksForReadOnlyScreen(text: string): boolean {
+  const query = instructions(text);
+  const noAction =
+    /(?:\u4e0d\u8981|\u7981\u6b62|\u65e0\u9700|\u522b|\u8bf7\u52ff)(?:\u8fdb\u884c|\u6267\u884c)?(?:\u4efb\u4f55)?\u64cd\u4f5c|\b(?:(?:do not|don['’]t|without)\s+(?:act|interact|operate|(?:do|doing) anything|(?:take|taking|perform|performing) (?:any )?actions?)|no actions?)\b/u;
+  if (noAction.test(query)) return true;
+  const followedByAction =
+    /\b(?:then|afterwards)\b|(?:\band\b|[,;.!?])\s*(?:click|type|press|open|save|send|submit|fill)\b|\u7136\u540e|\u63a5\u7740|(?:\u518d|[，。；])\s*(?:\u70b9|\u586b|\u8f93|\u6309\u4e0b|\u6253\u5f00|\u4fdd\u5b58|\u63d0\u4ea4|\u53d1\u9001)/u;
+  if (followedByAction.test(query)) return false;
+  const onlyRead =
+    /^(?:\u8bf7)?\u53ea(?:\u9700\u8981|\u9700|\u8981)?(?:\u544a\u8bc9\u6211|\u8bfb\u51fa|\u56de\u7b54|\u770b|\u8bf4\u51fa|\u63cf\u8ff0)|^(?:(?:only|just) (?:tell me|read|describe|say)|read[- ]only)\b/u;
+  const readScreen =
+    /^(?:\u8bf7)?(?:\u544a\u8bc9\u6211|\u8bfb\u51fa|\u770b\u4e00\u4e0b|\u770b\u770b).{0,20}(?:\u5c4f\u5e55|\u754c\u9762|\u9875\u9762|\u7a97\u53e3)|^(?:tell me|read|describe|what(?: is|['’]s)).{0,70}\b(?:screen|display|window)\b/u;
+  const noClick =
+    /^(?:read|tell me|show me|describe|identify|where|what)\b.*\b(?:do not|don['’]t) (?:click|tap|press)\b|(?:\u8bf7\u52ff|\u4e0d\u8981|\u522b)\u70b9\u51fb(?:\u4efb\u4f55|\u5c4f\u5e55)/u;
+  return onlyRead.test(query) || readScreen.test(query) || noClick.test(query);
+}
+
+/** Shared by voice routing and turn creation. Recall must not expose a new
+ * screen to the model. A visual question and an annotation need that screen. */
+export function observationRequest(
+  text: string,
+): "recall" | "guide" | undefined {
+  if (asksAboutPreviousReply(text)) return "recall";
+  if (asksOnlyForAnnotation(text) || asksForReadOnlyScreen(text))
+    return "guide";
+}
+
+/** A request for ink alone can use the narrower guide contract for one
+ * turn. Leave mixed instructions and explicit operating modes alone. */
+export function asksOnlyForAnnotation(text: string): boolean {
+  if (text.length > MAX_INSTANT_CHARS) return false;
+  const query = instructions(text);
+  if (
+    !/\u53ea(?:\u5708|\u6807\u51fa|\u9ad8\u4eae|\u6846\u51fa|\u6307\u51fa)./u.test(
+      query,
+    ) &&
+    !/^(?:(?:only |just )?(?:circle|highlight|box|point (?:at|out|to))\s+|(?:\u8bf7)?(?:\u5e2e\u6211)?(?:\u53ea)?(?:\u5728\u5c4f\u5e55\u4e0a)?(?:\u5708\u51fa|\u5708\u8d77|\u5708\u4f4f|\u6846\u51fa|\u6807\u51fa|\u9ad8\u4eae|\u6307\u51fa))./u.test(
+      query,
+    )
+  )
+    return false;
+  const actions = query
+    .replace(
+      /\b(?:(?:don['’]t|do not) (?:click|tap|press)|without (?:clicking|tapping|pressing))\b/gu,
+      "",
+    )
+    .replace(
+      /(?:\u4e0d\u8981|\u522b|\u7981\u6b62)(?:\u70b9\u51fb|\u64cd\u4f5c)/gu,
+      "",
+    );
+  return !/(?:\b(?:and|then|after|before|also|click|tap|drag|type|paste|open|press|scroll|fill|select|save|submit|delete|send)\b|\u7136\u540e|\u4e4b\u540e|\u63a5\u7740|\u518d|\u5e76|\u70b9\u51fb|\u70b9\u6309|\u62d6|\u6253\u5f00|\u586b|\u8f93\u5165|\u6309\u4e0b|\u7c98\u8d34|\u6eda\u52a8|\u9009\u4e2d|\u4fdd\u5b58|\u63d0\u4ea4|\u5220\u9664|\u53d1\u9001)/u.test(
+    actions,
+  );
+}
 
 const RESERVED_OPEN_NOUNS = new Set([
   "a",
@@ -89,6 +188,7 @@ interface InstantPlan {
   readonly scriptedInstantLines?: readonly string[];
   readonly resolveInstantLines?: (
     frameMeta: MediaFrameMetaData | undefined,
+    axElements?: AxElementsData,
   ) => readonly string[] | undefined;
 }
 
@@ -119,14 +219,12 @@ function resolveAnchor(
   const normX = inFrame ? (cx - rx) / safeW : 0.5;
   const normY = inFrame ? (cy - ry) / safeH : 0.5;
 
-  // Rounding the final pixel up to the extent would hit the next display.
-  const width = space === "norm1000" ? 1000 : frameMeta.width;
-  const height = space === "norm1000" ? 1000 : frameMeta.height;
+  const [x, y] = projectActivePoint(frameMeta, normX, normY, space);
   return {
-    x: Math.min(width - 1, Math.round(normX * width)),
-    y: Math.min(height - 1, Math.round(normY * height)),
+    x,
+    y,
     inFrame,
-    pageHeight: Math.max(200, Math.round(frameMeta.height)),
+    pageHeight: Math.max(200, Math.round(activeImageHeight(frameMeta))),
   };
 }
 

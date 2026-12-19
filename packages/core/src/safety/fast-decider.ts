@@ -81,8 +81,31 @@ const BENIGN_SINGLE_PRESS_KEYS = new Set([
   "pagedown",
   "home",
   "end",
-  "space",
 ]);
+
+/** Match the native key aliases. Modifier shortcuts are handled separately. */
+export function activationKey(
+  command: ParsedCommand,
+  held?: readonly string[],
+): "space" | "return" | undefined {
+  if (
+    (command.verb !== "press" && command.verb !== "hold") ||
+    command.elementIndex !== undefined ||
+    command.keys?.length !== 1 ||
+    held?.length
+  )
+    return;
+  switch (command.keys[0]?.trim().toLowerCase()) {
+    case "space":
+    case "spacebar":
+      return "space";
+    case "enter":
+    case "return":
+      return "return";
+    default:
+      return;
+  }
+}
 
 function hasDangerousHeldModifier(heldModifiers?: readonly string[]): boolean {
   if (!heldModifiers || heldModifiers.length === 0) return false;
@@ -111,6 +134,10 @@ export function isBenignNavigationOrTimingFastPath(
   }
   if (hasDangerousHeldModifier(request.heldModifiers)) {
     return false;
+  }
+  if (activationKey(cmd, request.heldModifiers) === "space") {
+    // A focused control can consume Space as an action instead of scrolling.
+    return request.targetElement === undefined;
   }
   if (cmd.verb === "hold") {
     const key = cmd.keys?.[0];
@@ -207,7 +234,12 @@ export class HeuristicFastDecider implements FastDecider {
           break;
         case "hold": {
           const heldKey = command.keys?.[0];
-          if (
+          if (activationKey(command, request.heldModifiers) === "space") {
+            score = request.targetElement ? 2 : 1;
+            reason = request.targetElement
+              ? "standard_ui_interaction"
+              : "low_impact_key_hold";
+          } else if (
             command.keys?.length === 1 &&
             isBenignNavigationOrAlphaKey(heldKey) &&
             !hasDangerousHeldModifier(request.heldModifiers)

@@ -413,12 +413,16 @@ public final class ControlSocketClient: @unchecked Sendable {
                     .string("turn_cancel"),
                     .string("post_state"),
                     .string("ax_delta_stable_ids"),
-                    .string("roi_frame"),
                     .string("menu"),
                     .string("set_value"),
                     .string("select"),
                     .string("scroll_to"),
                     .string("hold_epoch"),
+                    .string("timed_key_hold"),
+                    .string("speech_hold_v2"),
+                    .string("safety_guardian_v1"),
+                    .string("click_pacing_v1"),
+                    .string("launcher_history_v1"),
                 ]),
             ]
         )

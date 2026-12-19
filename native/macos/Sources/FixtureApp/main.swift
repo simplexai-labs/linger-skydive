@@ -41,6 +41,7 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     private var textField: NSTextField?
     private var secureField: NSSecureTextField?
     private var clickCount = 0
+    private var practice: PairedPractice?
 
     init(logger: FixtureLogger, autoCloseSeconds: Double?) {
         self.logger = logger
@@ -48,6 +49,61 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let pointer = args.contains("--pointer-practice")
+        if pointer || args.contains("--practice") {
+            // A live input test must never be launched by an offscreen session.
+            guard !pointer || !args.contains("--practice-session") else {
+                logger.emit(["event": "unsupported_pointer_session"])
+                exit(2)
+            }
+            let compact = args.contains("--compact") && argValue("--practice-session", in: args) != nil
+            let windowFrame = compact ? NSRect(x: 0, y: 0, width: 1024, height: 768)
+                : NSScreen.screens.first?.frame ?? NSRect(x: 0, y: 0, width: 1512, height: 982)
+            let win = PracticeWindow(contentRect: windowFrame, styleMask: .borderless, backing: .buffered, defer: false)
+            win.title = "Skydive Practice"
+            let record: (String) -> Void
+            let snapshot: (String) throws -> Void
+            if pointer {
+                let board = PointerPractice(size: windowFrame.size, logger: logger, alternate: args.contains("--alternate"))
+                win.contentView = board
+                win.acceptsMouseMovedEvents = true
+                record = { board.record($0) }
+                snapshot = board.snapshot
+            } else {
+                let board = PairedPractice(size: windowFrame.size, logger: logger, alternate: args.contains("--alternate"))
+                practice = board
+                win.contentView = board
+                record = { board.record($0) }
+                snapshot = board.snapshot
+            }
+            win.appearance = NSAppearance(named: .aqua)
+            window = win
+            if let practice, let path = argValue("--practice-session", in: args) {
+                // Offscreen. Only invokes controls of this one practice view.
+                practice.serve(path: path)
+                return
+            }
+            if let path = argValue("--snapshot", in: args) {
+                do {
+                    try snapshot(path)
+                    record("snapshot")
+                    NSApplication.shared.terminate(nil)
+                } catch {
+                    logger.emit(["event": "snapshot_failed"])
+                    exit(1)
+                }
+                return
+            }
+            win.makeKeyAndOrderFront(nil)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            win.makeFirstResponder(nil)
+            record("ready")
+            let duration = autoCloseSeconds ?? 600
+            if duration > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + duration) { NSApplication.shared.terminate(nil) }
+            }
+            return
+        }
         _ = CGMainDisplayID()
         let winRect = NSRect(x: 240, y: 240, width: 460, height: 300)
         let win = NSWindow(

@@ -482,7 +482,7 @@ final class HyperHarnessTests: XCTestCase {
     // MARK: - P0.2 Stream Queue Depth & vDSP RMS Sanity
 
     func testStreamQueueDepthAndVDSPAudioRMS() {
-        XCTAssertEqual(ScreenCaptureManager.streamQueueDepth, 6)
+        XCTAssertEqual(ScreenCaptureManager.streamQueueDepth, 8)
         // Silence -> 0.0
         let silence = Data(count: 960)
         XCTAssertEqual(PCMChunker.normalizedRmsLevel(pcm16: silence), 0.0, accuracy: 0.0001)

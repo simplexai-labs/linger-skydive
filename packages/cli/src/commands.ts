@@ -1,9 +1,13 @@
 import { existsSync, rmSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { basename, resolve } from "node:path";
+import { createInterface } from "node:readline/promises";
 import {
   BINARY_KIND_JPEG,
   FakeModelAdapter,
   SkydiveControlClient,
   SkydiveEngine,
+  startSettingsSocket,
   closeAllCodexAppServers,
   createSecureSocketDir,
   type HostToCompanionMessage,
@@ -54,6 +58,7 @@ export async function runDemo(
     socketPath,
     authToken: engine.authToken,
     appVersion: "0.1.0-demo",
+    capabilities: ["safety_guardian_v1"],
   });
 
   const received: HostToCompanionMessage[] = [];
@@ -63,6 +68,13 @@ export async function runDemo(
 
   try {
     await client.connect(true);
+    // The scripted companion represents an authorized desktop.
+    client.sendJson("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "denied",
+      relaunch_required: false,
+    });
     await new Promise<void>((resolve, reject) => {
       const deadline = setTimeout(() => {
         reject(new Error("Timed out waiting for session.created"));
@@ -202,7 +214,11 @@ export async function runDemo(
     const confirmListener = (msg: HostToCompanionMessage): void => {
       if (msg.type === "confirm.request") {
         client.sendJson("confirm.response", {
+          // This demo uses an in-process test client and never posts OS input.
           confirm_id: msg.data.confirm_id,
+          check_id: msg.data.check_id,
+          cmd_id: msg.data.cmd_id,
+          source: "tab",
           approved: true,
         });
       }
@@ -326,6 +342,8 @@ export function runDoctor(env: NodeJS.ProcessEnv): DoctorReport {
 
 export interface ServeCliOptions {
   readonly socketPath?: string;
+  readonly launcherShortcut?: string;
+  readonly launchApp?: string;
   readonly authToken?: string;
   readonly provider: SkydiveModelProvider;
   readonly model?: string;
@@ -362,6 +380,8 @@ export function parseServeOptions(
   let model = env.SKYDIVE_MODEL;
   let baseUrl = env.SKYDIVE_BASE_URL;
   let rawMode = env.SKYDIVE_MODE ?? "dry-run";
+  let launcherShortcut = env.SKYDIVE_LAUNCHER_SHORTCUT;
+  let launchApp: string | undefined;
   let supportsVision: boolean | undefined;
   let printToken = false;
 
@@ -385,6 +405,16 @@ export function parseServeOptions(
       i += 1;
     } else if (arg === "--mode" && next) {
       rawMode = next;
+      i += 1;
+    } else if (arg === "--launcher-shortcut") {
+      if (!next?.trim() || next.startsWith("--"))
+        throw new Error("--launcher-shortcut requires a key combination");
+      launcherShortcut = next.trim();
+      i += 1;
+    } else if (arg === "--launch") {
+      if (!next || next.startsWith("--") || !next.endsWith(".app"))
+        throw new Error("--launch requires a macOS companion .app path");
+      launchApp = next;
       i += 1;
     } else if (arg === "--vision") {
       supportsVision = true;
@@ -417,6 +447,8 @@ export function parseServeOptions(
 
   return {
     socketPath,
+    launcherShortcut,
+    launchApp,
     authToken,
     provider,
     model,
@@ -428,66 +460,218 @@ export function parseServeOptions(
   };
 }
 
+export function serveSettings(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  opts: ServeCliOptions,
+) {
+  const explicitProvider =
+    args.includes("--provider") || !!env.SKYDIVE_PROVIDER;
+  const defaults = {
+    mode: opts.mode,
+    provider: opts.provider,
+    modelName: opts.model ?? (opts.provider === "fake" ? "fake-v1" : "gpt-4.1"),
+    baseUrl: opts.baseUrl ?? "",
+    supportsVision:
+      opts.supportsVision ?? opts.provider !== "openai-compatible",
+  };
+  return {
+    settingsDefaults: defaults,
+    settings: {
+      ...(explicitProvider ? { provider: defaults.provider } : {}),
+      ...(opts.launcherShortcut
+        ? { launcherShortcut: opts.launcherShortcut }
+        : {}),
+      ...(args.includes("--mode") || env.SKYDIVE_MODE
+        ? { mode: defaults.mode }
+        : {}),
+      ...(opts.model !== undefined || explicitProvider
+        ? { modelName: defaults.modelName }
+        : {}),
+      ...(opts.baseUrl !== undefined || explicitProvider
+        ? { baseUrl: defaults.baseUrl }
+        : {}),
+      ...(opts.supportsVision !== undefined || explicitProvider
+        ? { supportsVision: defaults.supportsVision }
+        : {}),
+    },
+  };
+}
+
+export async function reviewPending(
+  engine: SkydiveEngine,
+  ask: (summary: string) => Promise<string>,
+) {
+  const memory = engine.memory;
+  if (!memory)
+    throw new Error("Set SKYDIVE_STORAGE_PATH to review pending actions");
+  for (const action of memory.pendingActions()) {
+    if (engine.planner.isRunning || memory.currentTaskId)
+      throw new Error("TASK_RUNNING");
+    const answer = (await ask(action.summary)).trim().toLowerCase();
+    if (engine.planner.isRunning || memory.currentTaskId)
+      throw new Error("TASK_RUNNING");
+    if (answer === "yes") memory.resolveAction(action.id, "executed");
+    else if (answer === "no") memory.resolveAction(action.id, "not_executed");
+  }
+}
+
 export async function runServe(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
   const opts = parseServeOptions(args, env);
+  const companion = opts.launchApp
+    ? resolve(
+        opts.launchApp,
+        "Contents",
+        "MacOS",
+        basename(opts.launchApp) === "LingerSkydive.app"
+          ? "linger-skydive"
+          : "OpenSkydiveOverlay",
+      )
+    : undefined;
+  if (companion && !existsSync(companion))
+    throw new Error("Missing macOS companion executable: " + companion);
   const logger = createStructuredLogger(true);
 
   const engine = new SkydiveEngine({
+    storagePath: env.SKYDIVE_STORAGE_PATH || undefined,
     socketPath: opts.socketPath,
     authToken: opts.authToken,
     awaitCommandResults: true,
     logger,
-    settings: {
-      mode: opts.mode,
-      provider: opts.provider,
-      modelName:
-        opts.model ?? (opts.provider === "fake" ? "fake-v1" : "gpt-4.1"),
-      baseUrl: opts.baseUrl ?? "",
-      supportsVision:
-        opts.supportsVision ??
-        (opts.provider === "fake" ||
-          opts.provider === "openai" ||
-          opts.provider === "anthropic" ||
-          opts.provider === "gemini" ||
-          opts.provider === "codex-cli"),
-    },
+    ...serveSettings(args, env, opts),
     modelConfigResolver: (settings) => ({
       provider: settings.provider,
       model: settings.modelName,
-      apiKey: opts.apiKey,
+      apiKey: settings.provider === opts.provider ? opts.apiKey : undefined,
       baseUrl: settings.baseUrl || undefined,
       supportsVision: settings.supportsVision,
     }),
   });
 
-  const socketPath = await engine.start();
-  const readyLine: Record<string, unknown> = {
-    event: "ready",
-    socket_path: socketPath,
-    mode: opts.mode,
-    provider: opts.provider,
-  };
-  if (opts.printToken) {
-    readyLine.token = engine.authToken;
+  if (args.includes("--review-pending")) {
+    const prompt = createInterface({
+      input: process.stdin,
+      output: process.stderr,
+    });
+    try {
+      await reviewPending(engine, (summary) =>
+        prompt.question(
+          "Did this action complete? " +
+            JSON.stringify(summary) +
+            " [yes/no/skip] ",
+        ),
+      );
+    } finally {
+      prompt.close();
+    }
   }
-  process.stdout.write(`${JSON.stringify(readyLine)}\n`);
-
-  await new Promise<void>((resolve) => {
-    const shutdown = (): void => {
-      process.off("SIGINT", shutdown);
-      process.off("SIGTERM", shutdown);
-      resolve();
-    };
-    process.on("SIGINT", shutdown);
-    process.on("SIGTERM", shutdown);
-  });
+  if (engine.memory?.hasPendingActions())
+    process.stderr.write(
+      "Verify unresolved actions using serve --review-pending before continuing.\n",
+    );
+  let bridge: Awaited<ReturnType<typeof startSettingsSocket>> | undefined;
+  let child: ChildProcess | undefined;
+  let ready = false;
+  let guideSent = false;
+  function showGuide() {
+    if (companion && ready && !guideSent && bridge?.connected)
+      guideSent = bridge.showGuide(true);
+  }
   try {
-    await engine.stop("shutdown");
+    const socketPath = await engine.start();
+    if (
+      env.SKYDIVE_SETTINGS_ENABLED === "1" ||
+      (companion && env.SKYDIVE_SETTINGS_ENABLED !== "0")
+    )
+      bridge = await startSettingsSocket(engine, { onReady: showGuide });
+    const announce = () => {
+      ready = true;
+      const readyLine: Record<string, unknown> = {
+        event: "ready",
+        socket_path: socketPath,
+        mode: engine.getSettingsState().mode,
+        provider: engine.getSettingsState().provider,
+      };
+      if (companion) {
+        engine.open();
+        showGuide();
+        readyLine.companion_pid = child?.pid;
+      }
+      if (opts.printToken) {
+        readyLine.token = engine.authToken;
+        if (bridge) readyLine.settings = bridge.environment;
+      }
+      process.stdout.write(JSON.stringify(readyLine) + "\n");
+    };
+    await new Promise<void>((done, fail) => {
+      const stop = (error?: Error) => {
+        clearTimeout(timer);
+        process.off("SIGINT", shutdown);
+        process.off("SIGTERM", shutdown);
+        engine.off("companionAuthenticated", connected);
+        if (error) fail(error);
+        else done();
+      };
+      const shutdown = () => stop();
+      const timer = companion
+        ? setTimeout(
+            () => stop(new Error("macOS companion did not connect")),
+            15000,
+          )
+        : undefined;
+      const connected = () => {
+        clearTimeout(timer);
+        announce();
+      };
+      process.once("SIGINT", shutdown);
+      process.once("SIGTERM", shutdown);
+      if (!companion) return announce();
+      // The control token is read to EOF from stdin. Keep the host model
+      // credentials out of the native process, arguments and ready event.
+      child = spawn(companion, [], {
+        stdio: ["pipe", "ignore", "inherit"],
+        env: {
+          HOME: env.HOME,
+          TMPDIR: env.TMPDIR,
+          USER: env.USER,
+          LANG: env.LANG,
+          PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+          SKYDIVE_CONTROL_SOCKET: socketPath,
+          SKYDIVE_CONTROL_TOKEN_FD: "0",
+          SKYDIVE_HIDE_FROM_SCREEN_SHARING:
+            env.SKYDIVE_HIDE_FROM_SCREEN_SHARING,
+          ...bridge?.environment,
+        },
+      });
+      child.once("error", stop);
+      child.once("exit", (code) =>
+        stop(
+          ready && code === 0
+            ? undefined
+            : new Error("macOS companion exited unexpectedly"),
+        ),
+      );
+      child.stdin?.once("error", stop);
+      engine.once("companionAuthenticated", connected);
+      child.stdin?.end(engine.authToken);
+    });
   } finally {
-    // The CLI owns the process. An individual engine can share its model server.
-    closeAllCodexAppServers();
+    try {
+      await bridge?.close();
+      await engine.stop("shutdown");
+    } finally {
+      // A healthy companion exits on session.stop. Bound cleanup for a
+      // child that failed before it could authenticate.
+      if (child?.pid && child.exitCode === null && child.signalCode === null) {
+        const owned = child;
+        const timer = setTimeout(() => owned.kill("SIGTERM"), 1000);
+        timer.unref();
+        owned.once("exit", () => clearTimeout(timer));
+      }
+      closeAllCodexAppServers();
+    }
   }
 }

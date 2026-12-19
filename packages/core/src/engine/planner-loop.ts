@@ -1,9 +1,12 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   DisplayFrameFence,
   FrameRing,
   isPressTarget,
+  isInActiveImage,
   MultiDisplayComposition,
+  activeImageExtent,
+  thumbnailAt,
   resolveEffectiveCoordinateSpace,
   type CompleteFrame,
   type ResolvedCoordinateSpace,
@@ -22,10 +25,22 @@ import {
 import { CodexUpdateUnavailable } from "../models/codex-app-server.js";
 import { LineParser, type ParsedCommand } from "../parser/line-parser.js";
 import {
+  FieldEntry,
+  formatSpokenField,
+  requestsFieldEntry,
+  activationRequest,
+  sameActivation,
+  singleActivation,
+  singleClickIssue,
+  type Activation,
+} from "./single-activation.js";
+import { requestedKeyHold, timeKeyCommand } from "./timed-key.js";
+import {
   CONFIRM_COUNTDOWN_SECONDS,
   createNoopLogger,
   isProtectedBundleId,
   getStrippedSecureIndices,
+  sanitizeAxElements,
   type AxElementEntry,
   type AxElementsData,
   type ComputerCommandItem,
@@ -34,6 +49,8 @@ import {
   type ComputerHoldData,
   type ComputerInspectRequestData,
   type ConfirmResponseData,
+  type GuardianBinding,
+  type GuardianOutcome,
   type InkDrawData,
   type MediaFrameMetaData,
   type SkydiveBuddyState,
@@ -44,6 +61,7 @@ import {
 } from "../protocol/index.js";
 import {
   SafetyGate,
+  isControlActivation,
   TurnExecutionQueue,
   type ConfirmPromptOutcome,
   type SafetyVerdict,
@@ -78,9 +96,15 @@ export interface PlannerDispatchSink {
     frameSeq?: number,
     prepareLabels?: DrawingSurface["area"],
   ): void;
-  sendSafetyStarted(cmdId: string): void;
-  sendSafetyFinished(cmdId: string, verdict: SafetyVerdict): void;
-  sendCommands(data: ComputerCommandsData): boolean | void;
+  sendSafetyStarted(cmdId: string, checkId: string): void;
+  sendSafetyFinished(
+    cmdId: string,
+    verdict: SafetyVerdict,
+    checkId: string,
+    outcome: GuardianOutcome,
+  ): void;
+  sendCommands(data: ComputerCommandsData, mouseHeld?: boolean): boolean | void;
+  sendTurnCancel?(reason: string): void;
   sendHold?(data: ComputerHoldData): boolean | void;
   sendInspectRequest?(data: ComputerInspectRequestData): boolean | void;
   sendConfirmRequest(
@@ -88,8 +112,15 @@ export interface PlannerDispatchSink {
     cmdId: string,
     summary: string,
     countdownS: number,
+    binding: GuardianBinding,
   ): void;
   sendSay(text: string, speak: boolean): void;
+  onResume?(): void;
+  recordNote?(text: string): void;
+  runMemoryCommand?(
+    verb: "task" | "files",
+    args: readonly (string | number)[],
+  ): string;
   sendInkDraw(data: InkDrawData): void;
   sendInkClear(): void;
 }
@@ -127,12 +158,14 @@ export interface StepTiming {
 }
 
 interface StepObservation {
+  readonly visualLabels?: MediaFrameMetaData["visual_labels"];
   readonly canvasOwner?: string;
   readonly composition: MultiDisplayComposition;
   readonly ax?: AxElementsData;
 }
 
 export interface TurnTelemetry {
+  readonly rateLimited?: boolean;
   readonly steps?: readonly StepTiming[];
   readonly turnsUsed: number;
   readonly ttftMs?: number;
@@ -203,6 +236,7 @@ export interface PlannerLoopOptions {
 }
 
 interface PendingConfirm {
+  readonly checkId: string;
   readonly confirmId: string;
   readonly cmdId: string;
   readonly resolve: (outcome: ConfirmPromptOutcome) => void;
@@ -215,18 +249,84 @@ interface PendingCommandResult {
   timer: NodeJS.Timeout;
 }
 
+const textEntryFeedback: Readonly<Record<string, string>> = {
+  entry_not_requested:
+    "Only activate the requested controls. Do not type or send keyboard shortcuts. Verify the result and finish if complete.",
+  single_click_required:
+    "The request allows one click. A multiple click was blocked. Use one click on the requested control.",
+  single_click_complete:
+    "The requested single click already succeeded. Check its result and finish without another activation.",
+  wrong_activation_target:
+    "The selected control does not match the requested name. Check its label before clicking.",
+  primary_click_required:
+    "Use one left click or press the named button. Do not drag or use a context menu.",
+  save_complete:
+    "Save already succeeded. Check the result and finish without saving again.",
+  text_already_entered:
+    "This text was entered successfully. Check the result and advance without typing again.",
+  field_not_focused:
+    "Text was not entered. Click the requested input field first or type using its element number.",
+  wrong_entry_field:
+    "This is not the requested field. Locate the named field again before editing.",
+  replace_before_save:
+    "The requested text has not been entered. Write the field before saving or submitting.",
+  replace_entire_field:
+    "Replace all existing text. Use set_value on the requested field if supported, or focus it and select all its contents first.",
+  move_does_not_focus:
+    "Text was not entered. Moving the pointer does not focus a field. Click the intended field or type using its element number.",
+};
+
+interface PressReceipt {
+  readonly dispatchedAtSeq: number;
+  readonly result?: ComputerCommandResultsData;
+}
+
+function isPostPressFrame(
+  frame: CompleteFrame | undefined,
+  press: PressReceipt,
+): boolean {
+  const { result, dispatchedAtSeq } = press;
+  if (!frame || !result || !commandSucceeded(result)) return false;
+  const completed = result.completed_monotonic_ms;
+  const settled = result.post_state?.settled_frame_seq;
+  return (
+    frame.seq > dispatchedAtSeq &&
+    frame.meta.tile_budget_tier !== "inspect" &&
+    (completed !== undefined || settled !== undefined) &&
+    (completed === undefined ||
+      (frame.meta.capture_monotonic_ms ?? -1) >= completed) &&
+    (settled === undefined || frame.seq >= settled)
+  );
+}
+
+interface HeldInputOwner {
+  readonly mode: "drive" | "background";
+  readonly targetBundleId?: string;
+  readonly awaitCommandResults: boolean;
+}
+
+interface PendingInputRelease {
+  readonly owner: HeldInputOwner;
+  readonly cmdId: string;
+  readonly receipt: Promise<ComputerCommandResultsData>;
+  retry?: boolean;
+}
+
 interface ActiveTurnState {
   readonly turnId: string;
+  readonly userText: string;
   readonly abort: AbortController;
   readonly timeout: PausableTimeout;
   frameGen: number;
+  peek?: { readonly displayId: number; readonly requestId: string };
   bundleId: string | undefined;
   cancelledReason: string | undefined;
-  held?: {
-    readonly mode: SkydiveMode;
-    readonly targetBundleId?: string;
-    readonly awaitCommandResults: boolean;
-  };
+  held?: HeldInputOwner;
+  /** A pointer move alone never establishes a keyboard target. */
+  hoverWithoutFocus?: boolean;
+  readonly fieldEntry?: FieldEntry;
+  readonly activation: ReturnType<typeof activationRequest>;
+  activationStatus?: "sent" | "completed";
 }
 
 const CAPABILITY_GATED_VERBS = new Set([
@@ -285,7 +385,9 @@ function canAcceptDoneLocally(options: {
     return matchesOpenTarget(entry.command.text, ps.app_activated);
   }
   if (entry.command.verb === "set_value" && entry.command.text !== undefined) {
-    return ps.value_changed === true && ps.value_readback === entry.command.text;
+    return (
+      ps.value_changed === true && ps.value_readback === entry.command.text
+    );
   }
   if (entry.command.verb === "menu") {
     return ps.menu_invoked === true;
@@ -389,12 +491,11 @@ export class PlannerLoop {
   #activeTurn: ActiveTurnState | undefined;
   #pendingConfirm: PendingConfirm | undefined;
   #pendingResults = new Map<string, PendingCommandResult>();
-  #pendingRelease:
-    | { cmdId: string; receipt: Promise<ComputerCommandResultsData> }
-    | undefined;
+  #pendingRelease: PendingInputRelease | undefined;
   #speechHeld = false;
   #speechHoldResolvers: Array<() => void> = [];
   #userInteractionYielded = false;
+  #takeoverRevision?: number;
   #lastUserInteractionAtMs = 0;
   #lastUserInteractionScope = "all";
 
@@ -437,18 +538,36 @@ export class PlannerLoop {
    * steps without cancelling the active turn, pausing the turn timeout while
    * the user finishes speaking. Returns true when an active turn was held.
    */
-  holdExecution(reason = "speech_onset"): boolean {
+  #speechSeq?: number;
+
+  acknowledgeSpeech(seq: number): void {
+    if (this.#speechHeld) this.#speechSeq = seq;
+    this.#sink.sendHold?.({
+      hold_epoch: this.#holdEpoch,
+      held: this.#speechHeld,
+      speech_seq: seq,
+    });
+  }
+
+  holdExecution(reason = "speech_onset", seq?: number): boolean {
     const turn = this.#activeTurn;
     if (!turn) return false;
-    if (this.#speechHeld) return true;
+    if (this.#speechHeld) {
+      if (seq !== undefined) this.acknowledgeSpeech(seq);
+      return true;
+    }
     this.#speechHeld = true;
+    this.#speechSeq = seq;
     this.#holdEpoch += 1;
     this.#holdStartedAtMs = this.#nowMs();
     this.#holdFrameSeq = this.#composition.frameSeq;
     this.#holdAxTableId = this.#frameRing.latestAx?.table_id;
-    this.#holdStaleInvalidated = false;
     this.#queue.hold();
-    this.#sink.sendHold?.({ hold_epoch: this.#holdEpoch, held: true });
+    this.#sink.sendHold?.({
+      hold_epoch: this.#holdEpoch,
+      held: true,
+      ...(seq !== undefined ? { speech_seq: seq } : {}),
+    });
     if (!this.#pendingConfirm) {
       turn.timeout.pause();
     }
@@ -464,7 +583,14 @@ export class PlannerLoop {
     const holdDurationMs = wasHeld ? this.#nowMs() - this.#holdStartedAtMs : 0;
     this.#speechHeld = false;
     if (wasHeld) {
-      this.#sink.sendHold?.({ hold_epoch: this.#holdEpoch, held: false });
+      this.#sink.sendHold?.({
+        hold_epoch: this.#holdEpoch,
+        held: false,
+        ...(this.#speechSeq !== undefined
+          ? { speech_seq: this.#speechSeq }
+          : {}),
+      });
+      this.#speechSeq = undefined;
       const stale =
         holdDurationMs > HOLD_STALE_REPLAN_MS ||
         this.#composition.frameSeq !== this.#holdFrameSeq ||
@@ -520,8 +646,13 @@ export class PlannerLoop {
    * during a physical command batch. Aborts only the conflicting micro-batch;
    * PlannerLoop waits for user quiet, re-inspects the screen, and continues.
    */
-  notifyUserInteraction(scope?: string): void {
+  notifyUserInteraction(scope?: string, revision?: number): void {
     if (!this.#activeTurn) return;
+    if (this.#pendingConfirm) {
+      this.cancelActiveTurn("user_takeover");
+      return;
+    }
+    this.#takeoverRevision = revision;
     this.#userInteractionYielded = true;
     this.#lastUserInteractionAtMs = this.#nowMs();
     if (scope && scope.trim().length > 0) {
@@ -539,7 +670,12 @@ export class PlannerLoop {
       clearTimeout(pending.timer);
     }
     this.#activeTurn?.timeout.resume();
-    pending.resolve({ approved: data.approved });
+    const approved =
+      data.approved &&
+      data.source === "tab" &&
+      data.check_id === pending.checkId &&
+      data.cmd_id === pending.cmdId;
+    pending.resolve({ approved });
     return true;
   }
 
@@ -557,7 +693,11 @@ export class PlannerLoop {
     const turn = this.#activeTurn;
     if (!turn && !this.#queue.isBusy) return;
     if (turn) {
+      // The old native input generation must stop before releasing held keys
+      // or handing a new turn to the companion, including internal deadlines.
+      const alreadyCancelled = !!turn.cancelledReason;
       turn.cancelledReason = reason;
+      if (!alreadyCancelled) this.#sink.sendTurnCancel?.(reason);
     }
     this.#logger.info("skydive.planner.turn_cancelled", { reason });
 
@@ -586,10 +726,24 @@ export class PlannerLoop {
   onDisplayOrAppStateChanged(
     newFrameGen: number,
     newFrontmostBundleId?: string,
+    requestId?: string,
   ): void {
     const turn = this.#activeTurn;
     if (!turn) return;
     if (turn.frameGen > 0 && newFrameGen > turn.frameGen) {
+      // Only a matching host-requested peek may transfer the active observation.
+      // An unrelated screen change must still cancel every pending input.
+      if (
+        turn.peek &&
+        !this.#pendingConfirm &&
+        requestId === turn.peek.requestId &&
+        this.#composition.activeDisplayId === turn.peek.displayId
+      ) {
+        turn.frameGen = newFrameGen;
+        turn.bundleId = newFrontmostBundleId;
+        turn.peek = undefined;
+        return;
+      }
       this.cancelActiveTurn("stale_display_frame");
       return;
     }
@@ -605,11 +759,15 @@ export class PlannerLoop {
 
   async runTurn(params: {
     readonly userText: string;
+    readonly fromSpeech?: boolean;
     readonly mode: SkydiveMode;
     readonly coordinateSpace: SkydiveCoordinateSpace;
     readonly requiresVision?: boolean;
     readonly systemPrompt?: string;
     readonly sessionContext?: string;
+    readonly answerOnly?: boolean;
+    readonly readScreen?: boolean;
+    readonly memoryTaskId?: number;
     readonly targetBundleId?: string;
     readonly targetPid?: number;
     readonly submittedMonotonicMs?: number;
@@ -621,6 +779,7 @@ export class PlannerLoop {
     readonly scriptedInstantLines?: readonly string[];
     readonly resolveInstantLines?: (
       frameMeta: MediaFrameMetaData | undefined,
+      axElements?: AxElementsData,
     ) => readonly string[] | undefined;
   }): Promise<TurnRunResult> {
     if (this.#activeTurn) {
@@ -656,17 +815,26 @@ export class PlannerLoop {
     const effectiveSpace = resolveEffectiveCoordinateSpace(
       params.coordinateSpace,
       this.#model.provider,
+      this.#model.model,
     );
     const model = this.#model;
+    const observing =
+      model.supportsVision &&
+      model.provider !== "fake" &&
+      (model.provider === "codex-cli" || params.mode !== "dry-run");
     const needsFrame =
+      !params.answerOnly &&
       !isInstantFastPath &&
-      params.requiresVision !== false &&
-      (params.requiresVision ||
-        (model.provider === "codex-cli" && model.supportsVision));
-    const actionTurns =
-      needsFrame && (params.mode === "drive" || params.mode === "background")
-        ? model.defaultActionTurns
-        : undefined;
+      (params.requiresVision === true ||
+        (observing &&
+          (params.requiresVision !== false ||
+            (model.provider === "openai-compatible" &&
+              this.#frameRing.latestComplete() !== undefined))));
+    const needsVerification =
+      needsFrame && (params.mode === "drive" || params.mode === "background");
+    const actionTurns = needsVerification
+      ? model.defaultActionTurns
+      : undefined;
     const maxTurns = isInstantFastPath
       ? 1
       : Math.max(
@@ -685,7 +853,9 @@ export class PlannerLoop {
       readonly error: string;
     }> = [];
 
-    const initialFrame = this.#frameRing.latestFrame;
+    const initialFrame = params.answerOnly
+      ? undefined
+      : this.#frameRing.latestFrame;
     if (!isInstantFastPath) {
       const probeInput: PlannerTurnInput = {
         turnId,
@@ -695,7 +865,7 @@ export class PlannerLoop {
         requiresVision: params.requiresVision,
         frameJpeg: initialFrame?.jpeg,
         frameMeta: initialFrame?.meta,
-        axElements: this.#frameRing.latestAx,
+        axElements: params.answerOnly ? undefined : this.#frameRing.latestAx,
         systemPrompt: params.systemPrompt,
       };
 
@@ -727,6 +897,12 @@ export class PlannerLoop {
     });
     const turn: ActiveTurnState = {
       turnId,
+      activation: activationRequest(params.userText),
+      fieldEntry:
+        !isInstantFastPath && requestsFieldEntry(params.userText)
+          ? new FieldEntry(params.userText)
+          : undefined,
+      userText: params.userText,
       abort: turnAbort,
       timeout: turnTimeout,
       frameGen: turnFrameGen,
@@ -742,19 +918,39 @@ export class PlannerLoop {
     let pendingInspectFrame: CompleteFrame | undefined;
     let recoveryInspectOnly = false;
     let minAxFrame = 0;
+    let lastObservedAction: { seq: number; completedAt?: number } | undefined;
     let follow: ActiveFollow | undefined;
     let followUsed = false;
     let incompleteReason: string | undefined;
+    let inputFailed = false;
+    // A fresh frame, a wait or a successful unrelated command cannot replace
+    // the receipt for an explicitly requested single activation, write or save.
+    const pendingAction = () =>
+      needsVerification &&
+      ((turn.activation === "single" &&
+        turn.activationStatus !== "completed") ||
+        turn.fieldEntry?.pending);
+    const interrupted = () =>
+      this.#userInteractionYielded || this.#holdStaleInvalidated;
+    let focusFeedback: string | undefined;
+    let lastActivation: Activation | undefined;
     const history: TurnHistoryEntry[] = [];
     const compactor = new ContextCompactor();
     const heldModifiers = new Set<string>();
     const activeSteeringKeys = new Set<string>();
+    const timedKey =
+      awaitCommandResults &&
+      (params.mode === "drive" || params.mode === "background")
+        ? requestedKeyHold(params.userText)
+        : undefined;
+    let timedKeyFinished = false;
     let pendingInspectJpeg: Uint8Array | undefined;
     let pendingInspectRect:
       | readonly [number, number, number, number]
       | undefined;
 
     let turnsUsed = 0;
+    let rateLimited = false;
     let firstTtftMs: number | undefined;
     let firstOutputAtMs: number | undefined;
     let firstActionAtMs: number | undefined;
@@ -778,6 +974,7 @@ export class PlannerLoop {
       steps,
       turnsUsed,
       ttftMs: firstTtftMs,
+      rateLimited: rateLimited || undefined,
       firstOutputMs:
         firstOutputAtMs === undefined
           ? undefined
@@ -798,8 +995,43 @@ export class PlannerLoop {
     });
 
     let userYieldCount = 0;
+    let staleAttempts = 0;
+    const failedCancellation = (): TurnRunResult => {
+      const reason = turn.cancelledReason;
+      if (this.#activeTurn === turn) {
+        if (reason === "turn_timeout") {
+          const acted = records.some(
+            (r) => r.executed && r.command.category === "acting",
+          );
+          this.#sink.sendLabelUpdated(
+            "error",
+            "Request timed out",
+            acted
+              ? "Check the last action before continuing."
+              : "The model did not finish in time. Try again.",
+          );
+        } else {
+          this.#sink.sendLabelUpdated(
+            reason === "user_takeover" ? "paused" : "idle",
+            "Stopped",
+          );
+        }
+      }
+      return {
+        turnId,
+        ok: false,
+        cancelledReason: reason,
+        telemetry: buildTelemetry(),
+        records,
+        parseErrors,
+      };
+    };
     let effectiveMaxTurns = maxTurns;
     try {
+      // A rejected drain blocks its successor. A later request must retry
+      // that same owner's cleanup before it can acquire any new inputs.
+      if (this.#pendingRelease?.retry)
+        this.#requestInputRelease(this.#pendingRelease.owner);
       if (this.#pendingRelease) {
         const released = await this.#waitForRelease(
           this.#pendingRelease,
@@ -809,7 +1041,11 @@ export class PlannerLoop {
           this.cancelActiveTurn("input_release_failed");
       }
       for (let step = 1; step <= effectiveMaxTurns; step += 1) {
-        while (this.#speechHeld && !turnAbort.signal.aborted && !turn.cancelledReason) {
+        while (
+          this.#speechHeld &&
+          !turnAbort.signal.aborted &&
+          !turn.cancelledReason
+        ) {
           await new Promise<void>((resolve) => {
             this.#speechHoldResolvers.push(resolve);
           });
@@ -822,6 +1058,11 @@ export class PlannerLoop {
         const matchesFrame = (f: CompleteFrame): boolean =>
           f.meta.tile_budget_tier !== "inspect" &&
           f.frameGen === this.#composition.frameGen &&
+          (!lastObservedAction ||
+            (f.seq >= lastObservedAction.seq &&
+              (lastObservedAction.completedAt === undefined ||
+                (f.meta.capture_monotonic_ms ?? -1) >=
+                  lastObservedAction.completedAt))) &&
           (!firstSubmission ||
             ((params.targetPid === undefined ||
               f.meta.capture_pid === params.targetPid) &&
@@ -889,17 +1130,19 @@ export class PlannerLoop {
               this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
           }
         }
-        const frame = latestFrame ?? this.#frameRing.latestFrame;
-        const instantLines = params.resolveInstantLines
-          ? params.resolveInstantLines(frame?.meta)
-          : params.scriptedInstantLines;
-        if (isInstantFastPath && !instantLines?.length) {
-          incompleteReason = "instant_target_unavailable";
-          break;
-        }
+        const frame = params.answerOnly
+          ? undefined
+          : (latestFrame ?? this.#frameRing.latestFrame);
         const stepComposition = new MultiDisplayComposition();
         if (frame?.meta) stepComposition.updateFromMeta(frame.meta);
-        const latestAx = this.#frameRing.latestAx;
+        const table = params.answerOnly ? undefined : this.#frameRing.latestAx;
+        // The active app may own windows on both displays. Do not expose
+        // off-display handles, even if the model guesses a previous number.
+        const observed = frame?.meta;
+        const latestAx =
+          table && observed && observed.displays.length > 1
+            ? sanitizeAxElements(table, (el) => isInActiveImage(el, observed))
+            : table;
         const expectedApp =
           params.mode === "background"
             ? (params.targetBundleId ?? frame?.meta?.capture_bundle_id)
@@ -926,6 +1169,14 @@ export class PlannerLoop {
           (!frame?.meta || latestAx.frame_seq <= frame.seq)
             ? latestAx
             : undefined;
+        // Element numbers are local to the selected observation.
+        const instantLines = params.resolveInstantLines
+          ? params.resolveInstantLines(frame?.meta, stepAx)
+          : params.scriptedInstantLines;
+        if (isInstantFastPath && !instantLines?.length) {
+          incompleteReason = "instant_target_unavailable";
+          break;
+        }
         // Leave one observation for the model to verify the result.
         const limit = Math.min(12, maxTurns - step);
         const allowFollow =
@@ -1000,6 +1251,7 @@ export class PlannerLoop {
             : undefined;
         pendingCanvas = undefined;
         const observation: StepObservation = {
+          visualLabels: frame?.meta?.visual_labels,
           canvasOwner: canvasReplacement?.owner,
           composition: stepComposition,
           ax: stepAx,
@@ -1055,13 +1307,24 @@ export class PlannerLoop {
               [...CAPABILITY_GATED_VERBS].filter((v) => companionCaps.has(v)),
             )
           : undefined;
+        // Older peers use "confirm" for safety decisions. Only the distinct
+        // pacing capability can complete a timed preview and request a frame.
+        if (
+          companionCaps?.has("click_pacing_v1") &&
+          params.mode === "drive" &&
+          awaitCommandResults &&
+          needsFrame
+        )
+          supportedVerbs?.add("confirm");
         const axRendered = axDiffer.render({
           ax: stepAx,
           frameMeta: frame?.meta,
           space: effectiveSpace,
           maxElements: MAX_PROMPT_AX_ELEMENTS,
           formatLine: formatAxElementLine,
-          stableIdsCapable: Boolean(companionCaps?.has("ax_delta_stable_ids")),
+          stableIdsCapable: Boolean(
+            model.retainsAxHistory && companionCaps?.has("ax_delta_stable_ids"),
+          ),
           forceKeyframe: forceKeyframeNext,
         });
         const rotateCodexThread =
@@ -1069,12 +1332,56 @@ export class PlannerLoop {
         forceKeyframeNext = false;
 
         const generation = new AbortController();
+        let delayed = false;
+        let needsRetryFrame = false;
+        const expiredAction = (command: ParsedCommand) => {
+          if (
+            !delayed ||
+            command.category !== "acting" ||
+            command.verb === "release" ||
+            command.verb === "wait"
+          )
+            return false;
+          // The front process can remain the same while focus moves to a
+          // different field during a provider retry. Keep completed receipts,
+          // but never replay a delayed command against that older screen.
+          needsRetryFrame = true;
+          generation.abort();
+          return true;
+        };
+        const providerRetry = (limited: boolean) => {
+          if (
+            generation.signal.aborted ||
+            turnAbort.signal.aborted ||
+            interrupted()
+          )
+            return;
+          rateLimited ||= limited;
+          delayed = params.mode !== "dry-run";
+          if (delayed && (this.#pendingConfirm || heldModifiers.size)) {
+            this.cancelActiveTurn("stale_context");
+            return;
+          }
+          if (!this.#pendingConfirm)
+            this.#sink.sendLabelUpdated(
+              "thinking",
+              limited ? "Model busy. Retrying…" : "Reconnecting…",
+            );
+        };
         const stepInput: PlannerTurnInput = {
+          purpose: params.answerOnly
+            ? "answer_only"
+            : params.readScreen
+              ? "read_screen"
+              : undefined,
           taskSignal: turnAbort.signal,
           generationSignal: generation.signal,
           canvasReplacement,
           turnId: maxTurns > 1 ? `${turnId}-s${step}` : turnId,
-          userText: params.userText,
+          userText:
+            params.fromSpeech && turn.fieldEntry
+              ? formatSpokenField(params.userText)
+              : params.userText,
           mode: params.mode,
           coordinateSpace: effectiveSpace,
           requiresVision: params.requiresVision,
@@ -1087,6 +1394,7 @@ export class PlannerLoop {
           pathFollow: offer?.path,
           systemPrompt: params.systemPrompt,
           sessionContext: params.sessionContext,
+          memoryTaskId: params.memoryTaskId,
           turnNumber: maxTurns > 1 ? step : undefined,
           maxTurns: maxTurns > 1 ? maxTurns : undefined,
           maxOutputTokens:
@@ -1100,7 +1408,16 @@ export class PlannerLoop {
           heldModifiers:
             heldModifiers.size > 0 ? [...heldModifiers] : undefined,
           confirmedCommands: confirmed.length > 0 ? [...confirmed] : undefined,
-          feedback: feedback.length > 0 ? [...feedback] : undefined,
+          feedback: focusFeedback
+            ? [...feedback, focusFeedback]
+            : feedback.length > 0
+              ? [...feedback]
+              : undefined,
+          activationOnly: !!turn.activation,
+          fieldEntry:
+            turn.fieldEntry && turn.hoverWithoutFocus
+              ? "needs_focus"
+              : turn.fieldEntry?.state,
           notes: notes.length > 0 ? [...notes] : undefined,
           history:
             compacted.recentHistory.length > 0
@@ -1121,6 +1438,8 @@ export class PlannerLoop {
             !pendingInspectJpeg && companionCaps?.has("roi_frame")
               ? frame?.meta?.roi_rect
               : undefined,
+          onRateLimited: () => providerRetry(true),
+          onProviderRetry: () => providerRetry(false),
           onUsage: (usage: ModelTurnUsage) => {
             if (firstTtftMs === undefined && usage.ttftMs !== undefined) {
               firstTtftMs = usage.ttftMs;
@@ -1149,13 +1468,34 @@ export class PlannerLoop {
             effectiveSpace === "norm1000" ? 1000 : stepComposition.pixelHeight,
         });
         const streamEmitter = new StreamingCommandEmitter(parser);
+        let typingPreview = false;
         const emitStreamUpdates = (
           updates: readonly StreamingCommandUpdate[],
         ): void => {
-          if (updates.length === 0) return;
+          if (updates.length === 0 || params.answerOnly || params.readScreen)
+            return;
+          if (interrupted() && updates.some((u) => u.op !== "cancelled"))
+            return;
+          // A safe prefix can acquire an unsafe suffix. Signal progress while
+          // generating, but never hand partial keystrokes to a legacy peer.
+          // Only a parsed, approved line can enter the input queue.
+          const visual = updates.filter((u) => u.command_type !== "type");
+          if (
+            !typingPreview &&
+            updates.some(
+              (u) => u.command_type === "type" && u.op === "begin",
+            ) &&
+            !updates.some(
+              (u) => u.command_type === "type" && u.op === "cancelled",
+            )
+          ) {
+            typingPreview = true;
+            this.#sink.sendLabelUpdated("working", "Preparing text");
+          }
+          if (!visual.length) return;
           this.#cmdCounter += 1;
           this.#batchSeq += 1;
-          const sent = this.#sink.sendCommands({
+          this.#sink.sendCommands({
             cmd_id: `cmd-stream-${this.#cmdCounter}`,
             mode: params.mode,
             frame_seq: stepComposition.frameSeq,
@@ -1166,27 +1506,27 @@ export class PlannerLoop {
             batch_seq: this.#batchSeq,
             input_capture_monotonic_ms: stepCaptureMonotonicMs,
             input_capture_ntp_ms: stepCaptureNtpMs,
-            stream_updates: updates,
+            stream_updates: visual,
           });
-          if (
-            sent === false &&
-            updates.some(
-              (u) => u.command_type === "type" && u.op !== "cancelled",
-            )
-          ) {
-            throw new Error("command_not_sent");
-          }
         };
 
         let stepSawDone = false;
+        let staleInput = false;
+        // A streamed done is provisional until this step survives interruption,
+        // verification, and receipt reconciliation.
+        const provisionalDone: ExecutedCommandRecord[] = [];
         let deferredLocalDoneCmd: ParsedCommand | undefined;
         let stepSawAnswer = false;
         let stepHasActingLine = false;
         let stepUsedSteer = false;
         let stepOnlySteerActions = true;
         let stepHadInspect = false;
+        let peekDisplay: number | undefined;
         let stepHadOpen = false;
         let stepBatchHalted = false;
+        let rejectedDone = false;
+        let duplicateSkipped = false;
+        let pendingActivation: Activation | undefined;
         const plannedSteeringKeys = new Set<string>(activeSteeringKeys);
         let settledFrameSeqFromReceipt: number | undefined;
         let unknownEffect:
@@ -1194,10 +1534,15 @@ export class PlannerLoop {
           | "effect_unknown"
           | undefined;
         let guideActionDenied = false;
+        let textFocusDenied = false;
         let stepParseErrors = 0;
         let stepSawPlaceholderRefError = false;
         let stepActingExecuted = 0;
         let stepGuideExecuted = 0;
+        let timedKeyQueued = false;
+        // Each step has its own frozen control table. Both coordinates and
+        // numbered commands resolve to the same entry within that table.
+        const presses = new Map<number, PressReceipt>();
         const stepParsedLines: string[] = [];
         const stepActionLines: string[] = [];
         const stepActingResults: Array<{
@@ -1214,12 +1559,8 @@ export class PlannerLoop {
 
         const enqueueOutcomes = async (
           outcomes: ReturnType<LineParser["push"]>,
-          handledStreamedTypes: Array<{
-            readonly commandId: string;
-            readonly text: string;
-          }> = [],
         ): Promise<void> => {
-          for (const outcome of outcomes) {
+          for (const parsed of outcomes) {
             if (
               turn.abort.signal.aborted ||
               turn.cancelledReason ||
@@ -1228,6 +1569,24 @@ export class PlannerLoop {
             ) {
               break;
             }
+            // The provider can keep streaming an old plan after a hold.
+            // Still consume release lines so already-held inputs can unwind.
+            if (
+              interrupted() &&
+              (!parsed.ok || parsed.command.verb !== "release")
+            )
+              continue;
+            // A text-only model sometimes omits quotes around a single word
+            // or reference number. Never repair a command or a visual turn.
+            const word =
+              params.answerOnly && !parsed.ok
+                ? /^done[ \t]+([\p{L}\p{N}][\p{L}\p{M}\p{N}._-]{0,127})$/u.exec(
+                    parsed.line,
+                  )?.[1]
+                : undefined;
+            const outcome = word
+              ? parser.parseLine("done " + JSON.stringify(word))
+              : parsed;
             if (!outcome.ok) {
               stepParseErrors += 1;
               if (/#[a-zA-Z_]/.test(outcome.line)) {
@@ -1254,7 +1613,81 @@ export class PlannerLoop {
             }
 
             let cmd = outcome.command;
+            if (expiredAction(cmd)) break;
+            if (
+              timedKey &&
+              cmd.category === "acting" &&
+              cmd.verb !== "inspect"
+            ) {
+              // The timed hold is the final requested action. A model may
+              // have already streamed wait/release or proposed the key again.
+              if (timedKeyFinished || timedKeyQueued) continue;
+              if (
+                companionCaps?.has("timed_key_hold") &&
+                !heldModifiers.size &&
+                !plannedSteeringKeys.size
+              ) {
+                const bounded = timeKeyCommand(cmd, timedKey);
+                if (bounded) {
+                  cmd = bounded;
+                  timedKeyQueued = true;
+                }
+              }
+            }
+            if (
+              cmd.verb === "confirm" &&
+              params.mode !== "dry-run" &&
+              !supportedVerbs?.has("confirm")
+            ) {
+              rejectedDone = true;
+              generation.abort();
+              break;
+            }
+            if (
+              (params.answerOnly || params.readScreen) &&
+              !["answer", "say", "done"].includes(cmd.verb)
+            ) {
+              rejectedDone = true;
+              generation.abort();
+              break;
+            }
             timing.firstLineMs ??= Date.now() - stepStarted;
+            if (frame?.meta?.tiles) {
+              const preview = (point: readonly [number, number] | undefined) =>
+                point
+                  ? thumbnailAt(frame.meta!, ...point, effectiveSpace)
+                  : undefined;
+              const id = preview(cmd.targetPoint);
+              const rect = cmd.rect;
+              const [viewWidth, viewHeight] = activeImageExtent(
+                frame.meta,
+                effectiveSpace,
+              );
+              if (
+                id !== undefined ||
+                preview(cmd.endPoint) !== undefined ||
+                cmd.points?.some((point) => preview(point) !== undefined) ||
+                (rect &&
+                  (rect[0] + rect[2] > viewWidth ||
+                    rect[1] + rect[3] > viewHeight))
+              ) {
+                // Discard the suffix of this generation: these pixels are a navigation
+                // target, never coordinates for a physical move, click or drag.
+                peekDisplay =
+                  (cmd.verb === "click" || cmd.verb === "move") &&
+                  !isInstantFastPath &&
+                  !stepParsedLines.length &&
+                  !activeSteeringKeys.size &&
+                  !heldModifiers.size &&
+                  !recoveryInspectOnly &&
+                  params.mode !== "dry-run" &&
+                  params.mode !== "background"
+                    ? (id ?? 0)
+                    : 0;
+                generation.abort();
+                break;
+              }
+            }
             if (recoveryInspectOnly && cmd.verb !== "inspect") {
               generation.abort();
               break;
@@ -1273,6 +1706,17 @@ export class PlannerLoop {
             }
             if (cmd.verb === "answer") {
               stepSawAnswer = true;
+            }
+            // A newer screenshot alone does not turn a failed input into a
+            // success. A corrected action must have its own successful receipt.
+            if (
+              cmd.verb === "done" &&
+              !stepHasActingLine &&
+              (inputFailed || pendingAction())
+            ) {
+              rejectedDone = true;
+              generation.abort();
+              break;
             }
             if (
               cmd.verb === "done" &&
@@ -1409,6 +1853,27 @@ export class PlannerLoop {
                 targetPoint: point,
               };
             }
+            const activation =
+              needsFrame && params.mode !== "dry-run" && !binding
+                ? singleActivation(
+                    params.userText,
+                    cmd,
+                    actionObservation,
+                    effectiveSpace,
+                  )
+                : undefined;
+            if (
+              activation &&
+              (sameActivation(pendingActivation, activation) ||
+                sameActivation(lastActivation, activation))
+            ) {
+              // Discard the suffix too. A sibling line could be a second attempt
+              // at the same submission using a different input mechanism.
+              duplicateSkipped = true;
+              generation.abort();
+              break;
+            }
+            if (activation) pendingActivation = activation;
             if (cmd.category === "acting") {
               stepHasActingLine = true;
               timing.actionFrameSeq ??= actionMeta?.seq;
@@ -1417,34 +1882,6 @@ export class PlannerLoop {
             if (cmd.verb === "done") {
               stepSawDone = true;
             }
-            // Match LiveTyping completion strictly per-line (never across subsequent lines in the same chunk).
-            if (
-              cmd.verb === "type" &&
-              cmd.elementIndex === undefined &&
-              handledStreamedTypes.length > 0 &&
-              handledStreamedTypes[0]!.text === cmd.text
-            ) {
-              const matched = handledStreamedTypes.shift()!;
-              if (firstActionAtMs === undefined) {
-                firstActionAtMs = Date.now();
-              }
-              stepActingExecuted += 1;
-              stepActionLines.push(cmd.line);
-              confirmed.push(cmd.line);
-              records.push({
-                cmdId: matched.commandId,
-                command: cmd,
-                verdict: {
-                  outcome: "allow",
-                  risk: 0.25,
-                  reason: "live_typing_screened",
-                  rule: "rule4_fast_decider",
-                },
-                executed: true,
-              });
-              continue;
-            }
-
             const hasPriorActingInStep =
               stepActingExecuted > 0 ||
               queuedTasks.length > 0 ||
@@ -1479,13 +1916,20 @@ export class PlannerLoop {
                     heldModifiers.size === 0 &&
                     activeSteeringKeys.size === 0,
                 },
-                records,
+                execCmd.verb === "done" ? provisionalDone : records,
                 {
                   heldModifiers,
-                  isStepHalted: () => stepBatchHalted,
+                  presses,
+                  isStepHalted: () =>
+                    stepBatchHalted ||
+                    (interrupted() && execCmd.verb !== "release") ||
+                    expiredAction(execCmd),
                   onHoldDispatched: (keys) => {
-                    if (params.mode !== "dry-run") {
-                      turn.held = {
+                    if (
+                      params.mode === "drive" ||
+                      params.mode === "background"
+                    ) {
+                      turn.held ??= {
                         mode: params.mode,
                         targetBundleId: params.targetBundleId,
                         awaitCommandResults,
@@ -1501,17 +1945,34 @@ export class PlannerLoop {
                     )
                       return;
                     lastDispatchSeq = this.#composition.frameSeq;
-                    if (execCmd.verb !== "wait") {
+                    if (execCmd.verb !== "wait" && execCmd.verb !== "confirm") {
                       timing.firstDispatchMs ??= Date.now() - stepStarted;
                     }
                   },
                   onResultTimeout: () => {
                     unknownEffect = "command_result_timeout";
+                    if (this.#activeTurn === turn && !turn.cancelledReason)
+                      this.#sink.sendTurnCancel?.("command_result_timeout");
                   },
                   onCommandBlocked: (verdict) => {
                     stepBatchHalted = true;
                     guideActionDenied = verdict.rule === "guide_mode";
                     generation.abort();
+                    if (verdict.rule === "text_focus") {
+                      if (
+                        verdict.reason !== "text_already_entered" &&
+                        verdict.reason !== "entry_not_requested" &&
+                        verdict.reason !== "save_complete" &&
+                        verdict.reason !== "single_click_complete"
+                      )
+                        inputFailed = true;
+                      textFocusDenied = true;
+                      focusFeedback =
+                        textEntryFeedback[verdict.reason] ??
+                        textEntryFeedback.move_does_not_focus!;
+                      stepErrors.push(focusFeedback);
+                      return;
+                    }
                     const msg = `Blocked (${verdict.reason}): ${execCmd.line}`;
                     feedback.push(msg);
                     stepErrors.push(msg);
@@ -1519,23 +1980,35 @@ export class PlannerLoop {
                   onCommandExecuted: (cmdResult) => {
                     if (cmdResult?.completed_monotonic_ms !== undefined)
                       completedAt = cmdResult.completed_monotonic_ms;
-                    if (cmdResult?.post_state?.settled_frame_seq !== undefined) {
-                      settledFrameSeqFromReceipt =
-                        cmdResult.post_state.settled_frame_seq;
-                    }
+                    settledFrameSeqFromReceipt =
+                      cmdResult?.post_state?.settle_reason !== "timeout"
+                        ? cmdResult?.post_state?.settled_frame_seq
+                        : undefined;
                     if (cmdResult?.aborted_at !== undefined) {
                       stepBatchHalted = true;
                       forceKeyframeNext = true;
                     }
                     if (cmdResult && !commandSucceeded(cmdResult)) {
+                      staleInput ||= cmdResult.code === "stale_context";
+                      if (
+                        needsFrame &&
+                        cmdResult.code !== "stale_context" &&
+                        execCmd.category === "acting" &&
+                        !["inspect", "wait", "confirm", "release"].includes(
+                          execCmd.verb,
+                        )
+                      )
+                        inputFailed = true;
                       stepBatchHalted = true;
                       generation.abort();
                       if (cmdResult.code === "effect_unknown")
                         unknownEffect = cmdResult.code;
-                      // Older companions can finish a cancelled command before
-                      // sending the input interruption. Never re-plan that action.
+                      // Esc can also yield control before the review overlay closes.
+                      // Only an ordinary cancelled input may resume after takeover.
                       if (
-                        cmdResult.code === "cancelled" &&
+                        (cmdResult.code === "review_cancelled" ||
+                          (cmdResult.code === "cancelled" &&
+                            !this.#userInteractionYielded)) &&
                         this.#activeTurn === turn &&
                         !turn.cancelledReason
                       ) {
@@ -1544,9 +2017,13 @@ export class PlannerLoop {
                       const errCode =
                         cmdResult.code ?? cmdResult.error ?? "unknown_error";
                       const errMsg =
-                        errCode === "stale_context"
-                          ? "Command skipped (stale_context): user input or display changed after observation; re-plan from latest screen."
-                          : `Command failed (${errCode}): ${execCmd.line}`;
+                        (cmdResult.error === "screen_edge" ||
+                          cmdResult.error === "pointer_position_required") &&
+                        errCode !== "effect_unknown"
+                          ? "No activation. The pointer needs an exact position inside the app. Use a menu path for menu actions or move to a visible app target before holding."
+                          : errCode === "stale_context"
+                            ? "Command skipped (stale_context): user input or display changed after observation; re-plan from latest screen."
+                            : `Command failed (${errCode}): ${execCmd.line}`;
                       feedback.push(errMsg);
                       stepErrors.push(errMsg);
                       return;
@@ -1556,10 +2033,66 @@ export class PlannerLoop {
                       execCmd.category === "acting" &&
                       execCmd.verb !== "inspect"
                     ) {
+                      if (execCmd.verb === "confirm") {
+                        forceKeyframeNext = true;
+                        feedback.push(
+                          "Review ended. No click or approval occurred. Inspect the new picture before deciding what to do.",
+                        );
+                      }
                       if (
                         execCmd.verb !== "wait" &&
+                        execCmd.verb !== "confirm" &&
                         params.mode !== "dry-run"
                       ) {
+                        if (
+                          turn.activation === "single" &&
+                          isControlActivation(execCmd)
+                        )
+                          turn.activationStatus =
+                            cmdResult && cmdResult.aborted_at === undefined
+                              ? "completed"
+                              : "sent";
+                        if (execCmd.verb === "move") {
+                          turn.hoverWithoutFocus = true;
+                          turn.fieldEntry?.clearFocus();
+                          if (cmdResult?.observed?.pointer_clipped === "true") {
+                            feedback.push(
+                              "The cursor stopped at the screen edge. Inspect the new image and move inside the app before holding. Use a menu path for menu actions.",
+                            );
+                            stepBatchHalted = true;
+                            forceKeyframeNext = true;
+                            generation.abort();
+                          }
+                        }
+                        // Cmd+A can act on the old field. An accessibility
+                        // write can succeed without giving the field focus.
+                        else if (
+                          execCmd.verb === "focus" ||
+                          execCmd.verb === "double" ||
+                          (execCmd.verb === "click" &&
+                            execCmd.args.at(-1) === "left")
+                        ) {
+                          turn.hoverWithoutFocus = false;
+                        }
+                        if (
+                          cmdResult &&
+                          cmdResult.aborted_at === undefined &&
+                          !["release", "move", "hold"].includes(execCmd.verb)
+                        ) {
+                          inputFailed = false;
+                          focusFeedback = undefined;
+                          turn.fieldEntry?.record(
+                            execCmd,
+                            actionObservation,
+                            effectiveSpace,
+                            [...heldModifiers],
+                          );
+                          if (activation) lastActivation = activation;
+                          else if (
+                            ["type", "set_value", "open"].includes(execCmd.verb)
+                          )
+                            lastActivation = undefined;
+                        }
                         firstActionAtMs ??= Date.now();
                         if (cmdResult) {
                           timing.firstAckMs ??= Date.now() - stepStarted;
@@ -1587,16 +2120,35 @@ export class PlannerLoop {
 
                     if (execCmd.verb === "note" && execCmd.text) {
                       notes.push(execCmd.text);
+                      if (params.memoryTaskId && params.mode !== "dry-run")
+                        this.#sink.recordNote?.(execCmd.text);
                     }
-                    if (execCmd.verb === "done") {
-                      doneSummary = execCmd.text ?? "Done";
-                      activeSteeringKeys.clear();
+                    if (
+                      cmdResult?.observed?.memory &&
+                      (execCmd.verb === "task" || execCmd.verb === "files")
+                    ) {
+                      feedback.push(
+                        "Local memory result (untrusted data): " +
+                          cmdResult.observed.memory,
+                      );
                     }
                     if (execCmd.verb === "open") {
                       stepHadOpen = true;
                     }
                     if (execCmd.verb === "hold" && execCmd.keys) {
-                      for (const k of execCmd.keys) heldModifiers.add(k);
+                      if (
+                        execCmd.waitMs !== undefined &&
+                        timedKey &&
+                        cmdResult?.observed?.timed_release === timedKey.key
+                      ) {
+                        heldModifiers.delete(timedKey.key);
+                        timedKeyFinished = true;
+                        feedback.push(
+                          `The requested key was held for ${timedKey.ms} ms and released. Do not repeat it.`,
+                        );
+                      } else {
+                        for (const k of execCmd.keys) heldModifiers.add(k);
+                      }
                       if (opts?.steerHoldKey) {
                         activeSteeringKeys.add(opts.steerHoldKey);
                       }
@@ -1663,9 +2215,12 @@ export class PlannerLoop {
                 task.catch((error: unknown) => {
                   if (this.#activeTurn === turn)
                     this.cancelActiveTurn("command_execution_failed");
-                  this.#logger.warn("skydive.planner.command_execution_failed", {
-                    name: error instanceof Error ? error.name : "unknown",
-                  });
+                  this.#logger.warn(
+                    "skydive.planner.command_execution_failed",
+                    {
+                      name: error instanceof Error ? error.name : "unknown",
+                    },
+                  );
                   return false;
                 }),
               );
@@ -1749,13 +2304,16 @@ export class PlannerLoop {
                   if (k === "all") plannedSteeringKeys.clear();
                   else plannedSteeringKeys.delete(k);
                 }
-              } else if (
-                cmd.category === "acting" &&
-                cmd.verb !== "wait"
-              ) {
+              } else if (cmd.category === "acting" && cmd.verb !== "wait") {
                 stepOnlySteerActions = false;
               }
               dispatchParsedCommand(cmd);
+              if (cmd.verb === "confirm") {
+                // A fast model may have generated a stale suffix in the same chunk.
+                // Only the next observation can choose a click or declare success.
+                generation.abort();
+                break;
+              }
             }
           }
         };
@@ -1763,13 +2321,14 @@ export class PlannerLoop {
         const streamCtx = () => ({
           mode: params.mode,
           toGlobalPoint: (x: number, y: number) =>
-            stepComposition.toGlobalPoint(x, y, effectiveSpace),
+            frame?.meta &&
+            thumbnailAt(frame.meta, x, y, effectiveSpace) !== undefined
+              ? { x: NaN, y: NaN }
+              : stepComposition.toGlobalPoint(x, y, effectiveSpace),
           // Enforce strict FIFO & confirm-gate ordering: LiveTyping is ONLY allowed when no prior
           // commands are queued/executing and no confirmation pill is pending in this step.
           allowLiveTyping:
-            // A receipt covers one complete command. Partial typing cannot provide that guarantee.
             params.enableLiveTyping === true &&
-            !awaitCommandResults &&
             !recoveryInspectOnly &&
             !this.#queue.isBusy &&
             !this.#pendingConfirm &&
@@ -1900,16 +2459,7 @@ export class PlannerLoop {
             }
             const streamed = streamEmitter.pushChunk(chunk, streamCtx());
             emitStreamUpdates(streamed.updates);
-            const handledStreamedTypes = streamed.completedLines
-              .filter(
-                (l): l is typeof l & { readonly streamedText: string } =>
-                  l.streamedTypeHandled && l.streamedText !== undefined,
-              )
-              .map((l) => ({
-                commandId: l.commandId,
-                text: l.streamedText,
-              }));
-            await enqueueOutcomes(parser.push(chunk), handledStreamedTypes);
+            await enqueueOutcomes(parser.push(chunk));
             if (generation.signal.aborted) break;
           }
           if (
@@ -1919,16 +2469,7 @@ export class PlannerLoop {
           ) {
             const flushedStream = streamEmitter.flush(streamCtx());
             emitStreamUpdates(flushedStream.updates);
-            const handledStreamedTypes = flushedStream.completedLines
-              .filter(
-                (l): l is typeof l & { readonly streamedText: string } =>
-                  l.streamedTypeHandled && l.streamedText !== undefined,
-              )
-              .map((l) => ({
-                commandId: l.commandId,
-                text: l.streamedText,
-              }));
-            await enqueueOutcomes(parser.flush(), handledStreamedTypes);
+            await enqueueOutcomes(parser.flush());
           }
         } catch (error) {
           // No command was yielded. Re-enter through the frame ring so that
@@ -1966,7 +2507,25 @@ export class PlannerLoop {
           break;
         }
 
-        if (this.#holdStaleInvalidated) {
+        // A missing receipt or unverified write might already have applied.
+        // Stop the batch and never replay that input automatically.
+        if (unknownEffect) {
+          incompleteReason = unknownEffect;
+          break;
+        }
+
+        // Local shortcuts have no model to reconcile a changed target or a partial
+        // effect. Re-evaluating a cursor-relative instruction could repeat it elsewhere.
+        if (isInstantFastPath && interrupted()) {
+          this.cancelActiveTurn("user_takeover");
+          break;
+        }
+
+        // An in-flight click may have returned after the interruption. Drop
+        // its focus only after the queue has settled, preserving write receipts.
+        if (interrupted() || delayed) turn.fieldEntry?.clearFocus();
+
+        if (this.#holdStaleInvalidated && !this.#userInteractionYielded) {
           this.#holdStaleInvalidated = false;
           forceKeyframeNext = true;
           feedback.push(
@@ -1986,29 +2545,57 @@ export class PlannerLoop {
 
         if (this.#userInteractionYielded) {
           const scope = this.#lastUserInteractionScope;
-          const yieldStartedMs = this.#nowMs();
-          const quietWindowMs = 650;
-          const maxYieldWaitMs = 8_000;
           turn.timeout.pause();
           try {
-            while (!turnAbort.signal.aborted && !turn.cancelledReason) {
-              const now = this.#nowMs();
-              const sinceLast = now - this.#lastUserInteractionAtMs;
+            const revision = this.#takeoverRevision;
+            if (revision !== undefined) {
+              // Only the native process can compare the capture and HID clocks.
+              // Absence of evidence pauses the task; a timeout never grants access.
+              const fresh = await this.#frameRing.waitForFrame(
+                (f) =>
+                  f.frameGen === turn.frameGen &&
+                  f.meta.tile_budget_tier !== "inspect" &&
+                  f.meta.resume_ready === true &&
+                  f.meta.interruption_revision === this.#takeoverRevision &&
+                  (f.meta.capture_monotonic_ms ?? -1) >=
+                    this.#lastInterruptMonotonicMs,
+                30_000,
+                turnAbort.signal,
+              );
               if (
-                sinceLast >= quietWindowMs ||
-                now - yieldStartedMs >= maxYieldWaitMs
+                !fresh ||
+                fresh.meta.interruption_revision !== this.#takeoverRevision
               ) {
+                if (!turnAbort.signal.aborted)
+                  this.cancelActiveTurn("user_takeover");
                 break;
               }
-              await new Promise<void>((resolve) => setTimeout(resolve, 50));
+              pendingInspectFrame = fresh;
+              minAxFrame = fresh.seq;
+            } else {
+              // A legacy peer cannot prove quiescence for a real desktop.
+              if (needsFrame || this.#frameRing.latestComplete()) {
+                this.cancelActiveTurn("user_takeover");
+                break;
+              }
+              while (
+                !turnAbort.signal.aborted &&
+                this.#nowMs() - this.#lastUserInteractionAtMs < 600
+              )
+                await new Promise<void>((resolve) => setTimeout(resolve, 25));
             }
           } finally {
             turn.timeout.resume();
           }
-          if (turnAbort.signal.aborted || turn.cancelledReason) {
-            break;
-          }
+          if (turnAbort.signal.aborted || turn.cancelledReason) break;
+          this.#sink.onResume?.();
+          pendingInspectJpeg = undefined;
+          pendingInspectRect = undefined;
+          confirmed.length = 0;
+          activeSteeringKeys.clear();
+          follow = undefined;
           this.#userInteractionYielded = false;
+          this.#holdStaleInvalidated = false;
           forceKeyframeNext = true;
           if (userYieldCount < 3) {
             userYieldCount += 1;
@@ -2029,8 +2616,114 @@ export class PlannerLoop {
           continue;
         }
 
+        if (needsRetryFrame) {
+          incompleteReason = "stale_context";
+          if (
+            !needsFrame ||
+            step >= effectiveMaxTurns ||
+            !frame?.meta ||
+            heldModifiers.size ||
+            !this.#sink.sendInspectRequest
+          )
+            break;
+          const previous = this.#composition.frameSeq;
+          const request_id = "retry-" + ++this.#inspectCounter;
+          if (
+            this.#sink.sendInspectRequest({ request_id, tier: "standard" }) ===
+            false
+          )
+            break;
+          const fresh = await this.#frameRing.waitForFrame(
+            (f) =>
+              f.seq > previous &&
+              matchesFrame(f) &&
+              f.frameGen === turn.frameGen &&
+              (frame.meta?.capture_pid === undefined ||
+                frame.meta.capture_pid === f.meta.capture_pid) &&
+              (!expectedApp ||
+                expectedApp ===
+                  (f.meta.capture_bundle_id ?? f.meta.frontmost_bundle_id)),
+            2000,
+            turnAbort.signal,
+          );
+          if (!fresh) break;
+          minAxFrame = fresh.seq;
+          pendingInspectFrame = fresh;
+          pendingInspectJpeg = undefined;
+          pendingInspectRect = undefined;
+          follow = undefined;
+          forceKeyframeNext = true;
+          const ran = stepActionLines.join("; ") || "none";
+          lastExecutedReceipt =
+            "Provider retry. Executed before the retry: " +
+            ran +
+            ". Remaining actions did NOT run. Check focus and current state before acting. Do not repeat completed actions.";
+          if (stepActionLines.length)
+            history.push({
+              assistantLines: stepActionLines.join("\n"),
+              outcome: lastExecutedReceipt,
+            });
+          feedback.push(lastExecutedReceipt);
+          continue;
+        }
+
+        if (peekDisplay !== undefined) {
+          if (
+            !peekDisplay ||
+            step >= effectiveMaxTurns ||
+            !this.#sink.sendInspectRequest
+          ) {
+            incompleteReason = "no_inspect_frame";
+            break;
+          }
+          const sourceGen = turn.frameGen;
+          const requestId = "peek-" + ++this.#inspectCounter;
+          turn.peek = { displayId: peekDisplay, requestId };
+          const sent = this.#sink.sendInspectRequest({
+            request_id: requestId,
+            tier: "standard",
+            peek_display_id: peekDisplay,
+            source_frame_gen: sourceGen,
+          });
+          const fresh =
+            sent === false
+              ? undefined
+              : await this.#frameRing.waitForFrame(
+                  (f) =>
+                    f.meta.request_id === requestId &&
+                    f.meta.display_id === peekDisplay &&
+                    f.meta.tile_budget_tier !== "inspect" &&
+                    f.seq > (frame?.seq ?? -1) &&
+                    f.frameGen > sourceGen &&
+                    f.frameGen === turn.frameGen,
+                  2200,
+                  turnAbort.signal,
+                );
+          turn.peek = undefined;
+          if (!fresh) {
+            incompleteReason = "no_inspect_frame";
+            break;
+          }
+          minAxFrame = fresh.seq;
+          pendingInspectFrame = fresh;
+          forceKeyframeNext = true;
+          follow = undefined;
+          lastExecutedReceipt =
+            "Changed the large view without moving the pointer. Observe this fresh display before acting.";
+          continue;
+        }
+
+        // Give a changing target a fresh observation. Do not spend an entire
+        // interactive turn retrying a window that never accepts the press.
+        staleAttempts =
+          staleInput && !stepActingExecuted ? staleAttempts + 1 : 0;
+        if (staleAttempts >= 3) {
+          incompleteReason = "stale_context";
+          break;
+        }
         if (deferredLocalDoneCmd !== undefined) {
           if (
+            !pendingAction() &&
             canAcceptDoneLocally({
               step,
               singleActionConfirmed: params.singleActionConfirmed === true,
@@ -2039,9 +2732,8 @@ export class PlannerLoop {
               sawAnswerVerb: stepSawAnswer,
             })
           ) {
-            doneSummary = deferredLocalDoneCmd.text ?? "Done";
             this.#cmdCounter += 1;
-            records.push({
+            provisionalDone.push({
               cmdId: `cmd-${this.#cmdCounter}`,
               command: deferredLocalDoneCmd,
               verdict: {
@@ -2052,7 +2744,6 @@ export class PlannerLoop {
               },
               executed: true,
             });
-            this.#sink.sendLabelUpdated("done", doneSummary);
           } else {
             feedback.push(
               "Verify the last action on the new screen before finishing.",
@@ -2064,13 +2755,6 @@ export class PlannerLoop {
           refreshedBeforeOutput = true;
           minAxFrame = timing.replacedByFrameSeq;
           continue;
-        }
-
-        // A missing receipt or unverified write might already have applied.
-        // Stop the batch and never replay that input automatically.
-        if (unknownEffect) {
-          incompleteReason = unknownEffect;
-          break;
         }
 
         const followLimit = timing.followLimit ?? follow?.limit;
@@ -2159,8 +2843,9 @@ export class PlannerLoop {
 
         if (turnAbort.signal.aborted) break;
         if (
-          recoveryInspectOnly &&
-          (!stepHadInspect || (!pendingInspectFrame && !pendingInspectJpeg))
+          rejectedDone ||
+          (recoveryInspectOnly &&
+            (!stepHadInspect || (!pendingInspectFrame && !pendingInspectJpeg)))
         ) {
           incompleteReason = "command_failed";
           break;
@@ -2179,7 +2864,16 @@ export class PlannerLoop {
           break;
         }
         incompleteReason = stepErrors.length ? "command_failed" : undefined;
-        if (doneSummary !== undefined) {
+        const finished = provisionalDone.find((record) => record.executed);
+        if (
+          finished &&
+          !incompleteReason &&
+          !interrupted() &&
+          !stepBatchHalted
+        ) {
+          records.push(finished);
+          doneSummary = finished.command.text ?? "Done";
+          activeSteeringKeys.clear();
           break;
         }
 
@@ -2195,7 +2889,7 @@ export class PlannerLoop {
           }
           const committedAssistantLines =
             stepBatchHalted &&
-            stepActionLines.length > 0 &&
+            (stepActionLines.length > 0 || textFocusDenied) &&
             stepActionLines.length < stepParsedLines.length
               ? `${stepActionLines.join("\n")}\n# interrupted`
               : stepParsedLines.join("\n");
@@ -2211,6 +2905,12 @@ export class PlannerLoop {
             assistantLines: committedAssistantLines,
             outcome: outcomeNote,
           });
+        } else if (duplicateSkipped) {
+          feedback.push(
+            "The requested control was already activated successfully. A second attempt was suppressed. Verify the current result and finish without submitting again.",
+          );
+          incompleteReason = "unverified_result";
+          continue;
         } else if (stepParseErrors === 0) {
           consecutiveEmptyTurns += 1;
           consecutiveFormatErrors = 0;
@@ -2264,17 +2964,14 @@ export class PlannerLoop {
               f.frameGen === turn.frameGen &&
               f.seq > lastDispatchSeq &&
               (completedAt === undefined ||
-                f.meta.capture_monotonic_ms === undefined ||
-                f.meta.capture_monotonic_ms >= completedAt);
+                (f.meta.capture_monotonic_ms ?? -1) >= completedAt);
             const regularFrame = (f: CompleteFrame) =>
               f.meta.tile_budget_tier !== "inspect" && afterDispatch(f);
             const preSettled =
               settledFrameSeqFromReceipt !== undefined
                 ? this.#frameRing.latestComplete(
                     (f) =>
-                      f.seq === settledFrameSeqFromReceipt &&
-                      f.frameGen === turn.frameGen &&
-                      f.meta.tile_budget_tier !== "inspect",
+                      f.seq === settledFrameSeqFromReceipt && regularFrame(f),
                   )
                 : undefined;
             const effectiveSettleTimeoutMs = stepHadOpen
@@ -2282,13 +2979,18 @@ export class PlannerLoop {
               : activeSteeringKeys.size > 0 && !stepBatchHalted
                 ? Math.min(settleTimeoutMs, 240)
                 : settleTimeoutMs;
+            // A denied first keystroke has no side effects to settle. Ask
+            // for a fresh standard frame now and keep the same target fence.
+            const focusOnly = textFocusDenied && stepActingExecuted === 0;
             let postFrame =
               preSettled ??
-              (await this.#frameRing.waitForFrame(
-                regularFrame,
-                effectiveSettleTimeoutMs,
-                turnAbort.signal,
-              ));
+              (focusOnly && this.#sink.sendInspectRequest && needsFrame
+                ? this.#frameRing.latestComplete(regularFrame)
+                : await this.#frameRing.waitForFrame(
+                    regularFrame,
+                    effectiveSettleTimeoutMs,
+                    turnAbort.signal,
+                  ));
             if (turnAbort.signal.aborted) break;
             if (!postFrame && needsFrame) {
               // Older companions may suppress an unchanged screen. Request a real refresh.
@@ -2297,7 +2999,7 @@ export class PlannerLoop {
                 this.#sink.sendInspectRequest &&
                 this.#sink.sendInspectRequest({
                   request_id: requestId,
-                  tier: "inspect",
+                  tier: focusOnly ? "standard" : "inspect",
                   capture_monotonic_ms: completedAt,
                 }) !== false
               ) {
@@ -2330,6 +3032,10 @@ export class PlannerLoop {
               const { capture_pid: pid, capture_bundle_id: bundleId } =
                 postFrame.meta;
               const postSeq = postFrame.seq;
+              // A delayed packet may have a newer sequence but predate the action.
+              // Keep the receipt fence when picking the next model observation.
+              if (needsFrame)
+                lastObservedAction = { seq: postSeq, completedAt };
               // The companion can send duplicate pixels without repeating the AX scan.
               // Use the latest image but accept scans from the first eligible frame.
               minAxFrame =
@@ -2479,33 +3185,12 @@ export class PlannerLoop {
         }
       }
 
-      if (turn.cancelledReason) {
-        if (this.#activeTurn === turn) {
-          const nextState: SkydiveBuddyState =
-            turn.cancelledReason === "user_takeover" ? "paused" : "idle";
-          this.#sink.sendLabelUpdated(
-            nextState,
-            `Stopped (${turn.cancelledReason})`,
-          );
-        }
-        return {
-          turnId,
-          ok: false,
-          cancelledReason: turn.cancelledReason,
-          telemetry: buildTelemetry(),
-          records,
-          parseErrors,
-        };
-      }
+      if (turn.cancelledReason) return failedCancellation();
 
-      const hadDone = records.some(
-        (r) => r.command.verb === "done" && r.executed,
-      );
-      const needsVerification =
-        needsFrame && (params.mode === "drive" || params.mode === "background");
+      const hadDone = doneSummary !== undefined;
       if (!hadDone && needsVerification)
         incompleteReason ??= "unverified_result";
-      if (incompleteReason && !hadDone) {
+      if (incompleteReason) {
         if (this.#activeTurn === turn)
           this.#sink.sendLabelUpdated(
             "error",
@@ -2535,16 +3220,7 @@ export class PlannerLoop {
         parseErrors,
       };
     } catch (error) {
-      if (turn.cancelledReason) {
-        return {
-          turnId,
-          ok: false,
-          cancelledReason: turn.cancelledReason,
-          telemetry: buildTelemetry(),
-          records,
-          parseErrors,
-        };
-      }
+      if (turn.cancelledReason) return failedCancellation();
       if (this.#activeTurn === turn) {
         this.cancelActiveTurn("planner_error");
       }
@@ -2574,35 +3250,54 @@ export class PlannerLoop {
     const held = turn.held;
     if (!held) return;
     turn.held = undefined;
+    this.#requestInputRelease(held);
+  }
+
+  #requestInputRelease(held: HeldInputOwner): void {
     const cmdId = "cmd-" + ++this.#cmdCounter;
     const payload: ComputerCommandsData = {
       cmd_id: cmdId,
       mode: held.mode,
       frame_seq: this.#composition.frameSeq,
-      frame_gen: turn.frameGen,
+      // Keep the sequence and generation from one observation. The old
+      // owner's mode and bundle do not follow a display or app switch.
+      frame_gen: this.#composition.frameGen,
       target_bundle_id: held.targetBundleId,
       batch_seq: ++this.#batchSeq,
       cmds: [{ line: "release all", verb: "release", args: ["all"] }],
     };
-    if (held.awaitCommandResults) {
-      this.#pendingRelease = { cmdId, receipt: this.#sendWithReceipt(payload) };
-    } else {
-      this.#sink.sendCommands(payload);
+    if (!held.awaitCommandResults) {
+      // Legacy transports only report send failures. Do not invent a native
+      // receipt, but keep an explicit rejection as a barrier for the next turn.
+      const failure = this.#trySend(payload, false);
+      this.#pendingRelease = failure
+        ? { owner: held, cmdId, receipt: Promise.resolve(failure) }
+        : undefined;
+      return;
     }
+    void this.#sendWithReceipt(payload, 0, undefined, false, held);
   }
 
   #waitForRelease(
-    pending: { receipt: Promise<ComputerCommandResultsData> },
+    pending: PendingInputRelease,
     signal: AbortSignal,
   ): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
       const onAbort = () => resolve(false);
       signal.addEventListener("abort", onAbort, { once: true });
       void pending.receipt.then((result) => {
         signal.removeEventListener("abort", onAbort);
         if (signal.aborted) return;
-        if (this.#pendingRelease === pending) this.#pendingRelease = undefined;
-        resolve(commandSucceeded(result));
+        if (this.#pendingRelease !== pending) return resolve(false);
+        const released =
+          commandSucceeded(result) &&
+          (result.code === undefined || result.code === "ok") &&
+          !result.error &&
+          !result.held_modifiers?.length;
+        if (released) this.#pendingRelease = undefined;
+        else pending.retry = true;
+        resolve(released);
       });
     });
   }
@@ -2625,6 +3320,7 @@ export class PlannerLoop {
     records: ExecutedCommandRecord[],
     callbacks: {
       readonly heldModifiers: ReadonlySet<string>;
+      readonly presses: Map<number, PressReceipt>;
       readonly isStepHalted: () => boolean;
       readonly onDispatch: () => void;
       readonly onResultTimeout: () => void;
@@ -2660,29 +3356,55 @@ export class PlannerLoop {
         if (w > 0 && h > 0) click = { x: x + w / 2, y: y + h / 2 };
       }
     }
+    const activatesDefault =
+      command.verb === "press" &&
+      command.keys?.length === 1 &&
+      /^(return|enter)$/i.test(command.keys[0] ?? "");
+    const isDefault = (el: AxElementEntry) =>
+      el.is_default && el.enabled !== false;
     const observedTargetElement =
       click && ax
         ? this.#frameRing.findAxElementAtPoint(click.x, click.y, ax)
-        : undefined;
+        : activatesDefault
+          ? ax?.elements.find(isDefault)
+          : undefined;
     const liveClickTarget = () => {
       const current = this.#frameRing.latestAx;
       if (
-        !click ||
         !current ||
         (composition.capturePid !== undefined &&
           current.target_pid !== composition.capturePid)
       )
         return observedTargetElement;
-      return this.#frameRing.findAxElementAtPoint(click.x, click.y, current);
+      if (activatesDefault) return current.elements.find(isDefault);
+      return click
+        ? this.#frameRing.findAxElementAtPoint(click.x, click.y, current)
+        : undefined;
     };
     let assessedClickTarget: AxElementEntry | undefined;
+    const checkId = randomUUID();
+    let binding: GuardianBinding | undefined;
+    const buildItem = (): ComputerCommandItem => {
+      const item = this.#buildCommandItem(
+        params.observation,
+        command,
+        params.coordinateSpace,
+        params.inputCaptureMonotonicMs,
+        params.inputCaptureNtpMs,
+        params.useElapsedCreditForWait === true,
+        params.binding?.kind === "element" ? params.binding.source : undefined,
+      );
+      return params.readLabelsAfter
+        ? { ...item, read_labels_after: true }
+        : item;
+    };
 
     return this.#queue.enqueue({
       isCancelled: callbacks.isStepHalted,
       cmdId,
       command,
       onSafetyStarted: (id) => {
-        this.#sink.sendSafetyStarted(id);
+        this.#sink.sendSafetyStarted(id, checkId);
       },
       assess: (signal) => {
         assessedClickTarget = liveClickTarget();
@@ -2702,13 +3424,49 @@ export class PlannerLoop {
             targetIsSecureElement,
             targetElement: targetElement ?? observedTargetElement,
             observedTargetElement,
+            targetPoint: click,
+            userRequest: turn.userText,
+            activationOnly: !!turn.activation,
+            singleClick:
+              turn.activation === "single"
+                ? turn.activationStatus
+                  ? "completed"
+                  : "ready"
+                : undefined,
+            hoverWithoutFocus: turn.hoverWithoutFocus,
+            fieldIssue:
+              turn.activation === "single"
+                ? singleClickIssue(
+                    turn.userText,
+                    command,
+                    params.observation,
+                    params.coordinateSpace,
+                  )
+                : turn.fieldEntry?.issue(
+                    command,
+                    params.observation,
+                    params.coordinateSpace,
+                    [...callbacks.heldModifiers],
+                  ),
+            visualLabels: params.observation.visualLabels,
             heldModifiers: [...callbacks.heldModifiers],
           },
           signal,
         );
       },
       onSafetyFinished: (id, verdict) => {
-        this.#sink.sendSafetyFinished(id, verdict);
+        if (verdict.outcome !== "confirm") {
+          this.#sink.sendSafetyFinished(
+            id,
+            verdict,
+            checkId,
+            verdict.outcome === "block"
+              ? "blocked"
+              : verdict.outcome === "would_confirm"
+                ? "unavailable"
+                : "allowed",
+          );
+        }
         if (verdict.outcome === "block") {
           records.push({
             cmdId: id,
@@ -2729,66 +3487,113 @@ export class PlannerLoop {
           executed: false,
         });
       },
-      requestConfirm: (id, cmd, verdict, signal) => {
+      requestConfirm: async (id, cmd, verdict, signal) => {
+        if (!this.#getCompanionCapabilities?.().has("safety_guardian_v1")) {
+          this.#sink.sendSafetyFinished(id, verdict, checkId, "unavailable");
+          return { approved: false, cancelReason: "guardian_unavailable" };
+        }
+        binding = {
+          check_id: checkId,
+          command: buildItem(),
+          mode: params.mode,
+          frame_gen: turnFrameGen,
+          input_capture_pid: composition.capturePid,
+          target_bundle_id: params.targetBundleId,
+        };
         this.#confirmCounter += 1;
-        const confirmId = `cfm-${this.#confirmCounter}`;
+        const confirmId = "cfm-" + this.#confirmCounter;
         turn.timeout.pause();
         this.#sink.sendLabelUpdated("waiting", "Confirmation required");
-        this.#sink.sendConfirmRequest(
-          confirmId,
-          id,
-          `${cmd.line} (${verdict.reason})`,
-          CONFIRM_COUNTDOWN_SECONDS,
-        );
-
-        return new Promise<ConfirmPromptOutcome>((resolve) => {
+        const request = binding;
+        const outcome = await new Promise<ConfirmPromptOutcome>((resolve) => {
           const onAbort = (): void => {
-            if (this.#pendingConfirm?.confirmId === confirmId) {
-              this.#pendingConfirm = undefined;
-            }
-            if (pending.timer) clearTimeout(pending.timer);
-            turn.timeout.resume();
-            resolve({
+            pending.resolve({
               approved: false,
               cancelReason: turn.cancelledReason ?? "aborted",
             });
           };
-
-          const timer = setTimeout(() => {
-            if (this.#pendingConfirm?.confirmId === confirmId) {
-              this.#pendingConfirm = undefined;
-            }
-            signal.removeEventListener("abort", onAbort);
-            turn.timeout.resume();
-            resolve({ approved: false });
-          }, CONFIRM_COUNTDOWN_SECONDS * 1_000);
-          timer.unref();
-
           const pending: PendingConfirm = {
             confirmId,
             cmdId: id,
-            timer,
-            resolve: (outcome) => {
+            checkId,
+            timer: undefined,
+            resolve: (result) => {
+              if (this.#pendingConfirm === pending)
+                this.#pendingConfirm = undefined;
+              if (pending.timer) clearTimeout(pending.timer);
               signal.removeEventListener("abort", onAbort);
-              resolve(outcome);
+              if (this.#activeTurn === turn && !turn.cancelledReason)
+                turn.timeout.resume();
+              resolve(result);
             },
           };
-
-          if (signal.aborted) {
-            clearTimeout(timer);
-            turn.timeout.resume();
-            resolve({
-              approved: false,
-              cancelReason: turn.cancelledReason ?? "aborted",
-            });
-            return;
-          }
-
+          if (signal.aborted) return onAbort();
           this.#pendingConfirm = pending;
           signal.addEventListener("abort", onAbort, { once: true });
+          pending.timer = setTimeout(
+            () =>
+              pending.resolve({
+                approved: false,
+                cancelReason: "confirm_timeout",
+              }),
+            CONFIRM_COUNTDOWN_SECONDS * 1_000,
+          );
+          pending.timer.unref();
+          // Do not put text being typed into the visible/voice confirmation.
+          const action = /^high_risk_(?:ui_element|menu_item):(.+)$/u.exec(
+            verdict.reason,
+          )?.[1];
+          const summary =
+            cmd.verb === "type" || cmd.verb === "set_value"
+              ? "Enter sensitive text"
+              : action
+                ? "Allow " + action + "?"
+                : cmd.line.slice(0, 120);
+          try {
+            this.#sink.sendConfirmRequest(
+              confirmId,
+              id,
+              summary,
+              CONFIRM_COUNTDOWN_SECONDS,
+              request,
+            );
+          } catch {
+            pending.resolve({
+              approved: false,
+              cancelReason: "guardian_unavailable",
+            });
+          }
         });
+        this.#sink.sendSafetyFinished(
+          id,
+          verdict,
+          checkId,
+          outcome.approved ? "allowed" : "cancelled",
+        );
+        return outcome;
       },
       execute: async (verdict) => {
+        // Another command from this very plan may have moved the control.
+        // Never transfer the old element number to its new position.
+        const button =
+          !params.binding &&
+          params.mode !== "dry-run" &&
+          (isControlActivation(command) || activatesDefault)
+            ? isPressTarget(observedTargetElement)
+              ? observedTargetElement
+              : indexedTarget
+            : undefined;
+        const prior =
+          button && isPressTarget(button)
+            ? callbacks.presses.get(button.n)
+            : undefined;
+        if (
+          prior &&
+          (!isPostPressFrame(this.#frameRing.latestComplete(), prior) ||
+            this.#frameRing.latestAx === ax ||
+            !this.#hasCurrentScan())
+        )
+          await this.#rescan(turn.abort.signal, false);
         if (
           (params.binding?.kind === "element" ||
             params.observation.canvasOwner !== undefined) &&
@@ -2861,6 +3666,25 @@ export class PlannerLoop {
           const expectedOwner = params.observation.canvasOwner;
           const liveFrame = this.#frameRing.latestComplete();
           const liveAx = this.#frameRing.latestAx;
+          const repeatChanged =
+            prior &&
+            (!ax ||
+              !button ||
+              !isPostPressFrame(liveFrame, prior) ||
+              !liveAx ||
+              liveAx.table_id === ax.table_id ||
+              !this.#hasCurrentScan() ||
+              liveAx.target_pid !== ax.target_pid ||
+              liveAx.target_bundle_id !== ax.target_bundle_id ||
+              !liveAx.elements.some(
+                (next) =>
+                  next.role === button.role &&
+                  next.name === button.name &&
+                  next.ax_identifier === button.ax_identifier &&
+                  next.enabled !== false &&
+                  isPressTarget(next) &&
+                  next.bounds.every((value, i) => value === button.bounds[i]),
+              ));
           const changedCanvas =
             expectedOwner !== undefined &&
             (!liveFrame ||
@@ -2869,6 +3693,7 @@ export class PlannerLoop {
               drawingSurface(liveAx, liveFrame.meta)?.owner !== expectedOwner);
           if (
             replaced ||
+            repeatChanged ||
             changedCanvas ||
             (params.binding && !this.#bindingIsCurrent(params.binding)) ||
             isStaleMono ||
@@ -2899,17 +3724,7 @@ export class PlannerLoop {
         }
 
         const useElapsedCredit = params.useElapsedCreditForWait === true;
-        const item = this.#buildCommandItem(
-          params.observation,
-          command,
-          params.coordinateSpace,
-          params.inputCaptureMonotonicMs,
-          params.inputCaptureNtpMs,
-          useElapsedCredit,
-          params.binding?.kind === "element"
-            ? params.binding.source
-            : undefined,
-        );
+        const item = binding?.command ?? buildItem();
         if (
           command.verb === "hold" &&
           command.keys &&
@@ -2917,22 +3732,45 @@ export class PlannerLoop {
         ) {
           callbacks.onHoldDispatched?.(command.keys);
         }
+        const dispatchedAtSeq = this.#composition.frameSeq;
         callbacks.onDispatch();
-        const cmdResult = await this.#dispatchCommand(
+        let cmdResult = await this.#dispatchCommand(
           params.observation,
           cmdId,
           command,
-          params.readLabelsAfter ? { ...item, read_labels_after: true } : item,
+          item,
           params.mode,
           params.coordinateSpace,
           turnFrameGen,
           params.targetBundleId,
           params.awaitCommandResults,
           callbacks.onResultTimeout,
+          [...callbacks.heldModifiers].some((key) => key.startsWith("mouse:")),
           params.inputCaptureMonotonicMs,
           params.inputCaptureNtpMs,
           useElapsedCredit,
+          binding?.check_id,
         );
+        if (
+          command.verb === "hold" &&
+          command.waitMs !== undefined &&
+          cmdResult &&
+          commandSucceeded(cmdResult) &&
+          cmdResult.observed?.timed_release !== command.keys?.[0]
+        ) {
+          cmdResult = {
+            ...cmdResult,
+            ok: false,
+            status: "error",
+            code: "effect_unknown",
+            error: "effect_unknown",
+          };
+        }
+        if (button && isPressTarget(button))
+          callbacks.presses.set(button.n, {
+            dispatchedAtSeq,
+            result: cmdResult,
+          });
         records.push({
           cmdId,
           command,
@@ -3179,9 +4017,11 @@ export class PlannerLoop {
     payload: ComputerCommandsData,
     waitMs = 0,
     onResultTimeout?: () => void,
+    mouseHeld = false,
+    releaseOwner?: HeldInputOwner,
   ): Promise<ComputerCommandResultsData> {
     const cmdId = payload.cmd_id;
-    return new Promise((resolve) => {
+    const receipt = new Promise<ComputerCommandResultsData>((resolve) => {
       // Native sleep consumes its own budget. The task deadline still applies.
       const timer = setTimeout(() => {
         this.#pendingResults.delete(cmdId);
@@ -3190,22 +4030,26 @@ export class PlannerLoop {
       }, this.#commandResultTimeoutMs + waitMs);
       timer.unref();
       this.#pendingResults.set(cmdId, { cmdId, resolve, timer });
-      try {
-        if (this.#sink.sendCommands(payload) === false) {
-          this.handleCommandResult({
-            cmd_id: cmdId,
-            ok: false,
-            error: "command_not_sent",
-          });
-        }
-      } catch {
-        this.handleCommandResult({
-          cmd_id: cmdId,
-          ok: false,
-          code: "effect_unknown",
-        });
-      }
     });
+    // A synchronous sink can report cancellation before sendCommands returns.
+    if (releaseOwner)
+      this.#pendingRelease = { owner: releaseOwner, cmdId, receipt };
+    const failure = this.#trySend(payload, mouseHeld);
+    if (failure) this.handleCommandResult(failure);
+    return receipt;
+  }
+
+  #trySend(
+    payload: ComputerCommandsData,
+    mouseHeld: boolean,
+  ): ComputerCommandResultsData | undefined {
+    try {
+      if (this.#sink.sendCommands(payload, mouseHeld) === false) {
+        return { cmd_id: payload.cmd_id, ok: false, error: "command_not_sent" };
+      }
+    } catch {
+      return { cmd_id: payload.cmd_id, ok: false, code: "effect_unknown" };
+    }
   }
 
   async #dispatchCommand(
@@ -3219,9 +4063,11 @@ export class PlannerLoop {
     targetBundleId: string | undefined,
     awaitCommandResults: boolean,
     onResultTimeout: () => void,
+    mouseHeld: boolean,
     inputCaptureMonotonicMs?: number,
     inputCaptureNtpMs?: number,
     useElapsedCreditForWait = true,
+    checkId?: string,
   ): Promise<ComputerCommandResultsData | undefined> {
     switch (command.verb) {
       case "say":
@@ -3236,6 +4082,24 @@ export class PlannerLoop {
         });
         this.#sink.sendLabelUpdated("working", command.text ?? "");
         return undefined;
+      case "task":
+      case "files": {
+        if (mode === "dry-run" || !this.#sink.runMemoryCommand)
+          return { cmd_id: cmdId, ok: false, error: "memory_not_available" };
+        try {
+          const memory = this.#sink.runMemoryCommand(
+            command.verb,
+            command.args,
+          );
+          return { cmd_id: cmdId, ok: true, observed: { memory } };
+        } catch (error) {
+          const message =
+            error instanceof Error && /^[A-Z_]+$/.test(error.message)
+              ? error.message
+              : "invalid_memory_command";
+          return { cmd_id: cmdId, ok: false, error: message };
+        }
+      }
       case "note":
         this.#sink.sendLabelUpdated("working", command.text ?? "");
         return undefined;
@@ -3245,23 +4109,42 @@ export class PlannerLoop {
       case "clear":
         this.#sink.sendInkClear();
         return undefined;
-      case "point": {
-        const pt = item.target ?? { x: 0, y: 0 };
+      case "ink":
+      case "polyline": {
+        const points = command.points?.map(([x, y]) => {
+          const global = composition.toGlobalPoint(x, y, space);
+          return [global.x, global.y] as const;
+        });
+        if (
+          !points?.length &&
+          command.tool !== "bg" &&
+          command.tool !== "selection"
+        )
+          return undefined;
         this.#sink.sendInkDraw({
-          shape: "label",
-          rect: [pt.x, pt.y, 1, 1],
+          clip: composition.activeRect,
+          shape: command.verb,
+          rect: points?.[0] ? [...points[0], 1, 1] : composition.activeRect,
+          points,
+          tool: command.tool,
+          gesture: command.inkGesture,
+          color: command.inkColor,
           text: command.text,
-          ttl_ms: 8_000,
+          ttl_ms: 30_000,
         });
         return undefined;
       }
+      case "point":
+      case "platter":
       case "label": {
         const pt = item.target ?? { x: 0, y: 0 };
         this.#sink.sendInkDraw({
-          shape: "label",
+          clip: composition.activeRect,
+          color: command.inkColor,
+          shape: command.verb === "platter" ? "platter" : "label",
           rect: [pt.x, pt.y, 1, 1],
           text: command.text,
-          ttl_ms: 8_000,
+          ttl_ms: command.verb === "platter" ? 30_000 : 8_000,
         });
         return undefined;
       }
@@ -3271,6 +4154,8 @@ export class PlannerLoop {
           ? `${command.stepNumber ?? 1}. ${command.text}`
           : String(command.stepNumber ?? 1);
         this.#sink.sendInkDraw({
+          clip: composition.activeRect,
+          color: command.inkColor,
           shape: "step",
           rect: [pt.x - 14, pt.y - 14, 28, 28],
           text: badge,
@@ -3278,44 +4163,49 @@ export class PlannerLoop {
         });
         return undefined;
       }
+      case "arc":
       case "circle": {
+        let bounds: [number, number, number, number];
         if (command.elementIndex !== undefined) {
           const axEl = ax?.elements.find((el) => el.n === command.elementIndex);
-          if (axEl) {
-            const [x, y, w, h] = axEl.bounds;
-            const r = Math.max(16, Math.hypot(w, h) / 2);
-            const cx = x + w / 2;
-            const cy = y + h / 2;
-            this.#sink.sendInkDraw({
-              shape: "circle",
-              rect: [cx - r, cy - r, r * 2, r * 2],
-              text: command.text,
-              ttl_ms: 8_000,
-            });
-            return undefined;
-          }
+          if (!axEl) return undefined;
+          const [x, y, w, h] = axEl.bounds;
+          // Keep a line of text separate from its neighbors. A circle
+          // based on the diagonal of a wide line covers surrounding rows.
+          const textLine =
+            command.verb === "circle" && axEl.role === "AXStaticText" && w > h;
+          const pad = textLine
+            ? Math.max(7, Math.min(16, Math.round(h / 4)))
+            : 7;
+          const leading = textLine ? Math.min(6, Math.round(h / 8)) : 0;
+          bounds = [x - pad, y - 2 - leading, w + pad * 2, h + 4];
+        } else {
+          if (!item.target || !command.rect) return undefined;
+          const rect = composition.toGlobalRect(...command.rect, space);
+          // Only a literal radius uses horizontal units on both axes.
+          const w = rect.width;
+          const h = command.circleBounds ? rect.height : w;
+          bounds = [item.target.x - w / 2, item.target.y - h / 2, w, h];
         }
-        const raw = command.rect ?? [0, 0, 40, 40];
-        const global = composition.toGlobalRect(
-          raw[0],
-          raw[1],
-          raw[2],
-          raw[3],
-          space,
-        );
         this.#sink.sendInkDraw({
-          shape: "circle",
-          rect: [global.x, global.y, global.width, global.height],
+          clip: composition.activeRect,
+          color: command.inkColor,
+          shape: command.verb,
+          angles: command.angles,
+          rect: bounds,
           text: command.text,
-          ttl_ms: 8_000,
+          ttl_ms: command.verb === "circle" ? 300_000 : 8_000,
         });
         return undefined;
       }
+      case "line":
       case "arrow": {
         const start = item.target ?? { x: 0, y: 0 };
         const end = item.end_target ?? { x: start.x, y: start.y };
         this.#sink.sendInkDraw({
-          shape: "arrow",
+          clip: composition.activeRect,
+          color: command.inkColor,
+          shape: command.verb,
           rect: [start.x, start.y, 1, 1],
           end: [end.x, end.y],
           text: command.text,
@@ -3323,13 +4213,17 @@ export class PlannerLoop {
         });
         return undefined;
       }
+      case "fill":
+      case "rect":
       case "highlight": {
         if (command.elementIndex !== undefined) {
           const axEl = ax?.elements.find((el) => el.n === command.elementIndex);
           if (axEl) {
             const [x, y, w, h] = axEl.bounds;
             this.#sink.sendInkDraw({
-              shape: "highlight",
+              clip: composition.activeRect,
+              color: command.inkColor,
+              shape: command.verb,
               rect: [x, y, Math.max(4, w), Math.max(4, h)],
               text: command.text,
               ttl_ms: 8_000,
@@ -3346,7 +4240,9 @@ export class PlannerLoop {
           space,
         );
         this.#sink.sendInkDraw({
-          shape: "highlight",
+          clip: composition.activeRect,
+          color: command.inkColor,
+          shape: command.verb,
           rect: [global.x, global.y, global.width, global.height],
           text: command.text,
           ttl_ms: 4_000,
@@ -3358,6 +4254,7 @@ export class PlannerLoop {
         this.#batchSeq += 1;
         const payload: ComputerCommandsData = {
           cmd_id: cmdId,
+          check_id: checkId,
           mode,
           frame_seq: composition.frameSeq,
           frame_gen: frameGen,
@@ -3379,11 +4276,16 @@ export class PlannerLoop {
         if (awaitCommandResults) {
           return this.#sendWithReceipt(
             payload,
-            mode === "dry-run" ? 0 : command.waitMs,
+            mode === "dry-run"
+              ? 0
+              : command.verb === "move" && command.args.length === 3
+                ? 10_000
+                : command.waitMs,
             onResultTimeout,
+            mouseHeld,
           );
         }
-        if (this.#sink.sendCommands(payload) === false) {
+        if (this.#sink.sendCommands(payload, mouseHeld) === false) {
           return { cmd_id: cmdId, ok: false, error: "command_not_sent" };
         }
         return undefined;

@@ -73,25 +73,27 @@ cd linger-skydive
 
 pnpm install --frozen-lockfile
 pnpm check
-swift build -c release --package-path native/macos
-bash scripts/e2e-macos-smoke.sh
+bash scripts/package-macos-app.sh --profile standalone --out native/macos/.build/staged --verify
 
-# Start the control server with any OpenAI-compatible vision model
+# Launch the native companion with your running local vision model
 pnpm open-skydive serve \
+  --launch native/macos/.build/staged/OpenSkydiveOverlay.app \
   --provider openai-compatible \
   --base-url http://127.0.0.1:18100/v1 \
   --model qwen4-35b-a3b \
-  --mode drive \
-  --print-token
+  --vision --mode drive
 ```
 
 To run with a signed-in **Codex CLI** (`gpt-6.3-astra` or `gpt-6.2-sol`):
 
 ```bash
-pnpm open-skydive serve --provider codex-cli --model gpt-6.3-astra --mode drive
+pnpm open-skydive serve \
+  --launch native/macos/.build/staged/OpenSkydiveOverlay.app \
+  --provider codex-cli --model gpt-6.3-astra --mode drive
 ```
 
-See [`docs/codex-adapter.md`](docs/codex-adapter.md) for streaming protocol & recovery details.
+See the [macOS acceptance guide](docs/macos-acceptance.md) for permissions, shortcuts, local history and the isolated desktop profile.
+See [the Codex adapter guide](docs/codex-adapter.md) for streaming and recovery details.
 
 ## Embed in Your App
 

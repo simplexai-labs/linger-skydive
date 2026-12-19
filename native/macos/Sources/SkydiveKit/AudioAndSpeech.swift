@@ -1,6 +1,7 @@
 import Accelerate
 import AVFoundation
 import CoreAudio
+import Darwin
 import Foundation
 import Speech
 
@@ -159,8 +160,8 @@ public enum VADEvent: Equatable, Sendable {
 
 /// Pure deterministic Voice Activity Detection endpointing on 40 ms RMS frames.
 /// Detects speech onset, early speculative pauses (~360-400 ms) with speech-resumed
-/// cancellation, auto-commits utterances after trailing silence (~1.2 s) or max
-/// utterance duration (25 s), and resets prolonged idle silence.
+/// cancellation, commits after trailing silence (~1.2 s), reports the maximum
+/// utterance duration (25 s) separately, and resets prolonged idle silence.
 public struct VoiceActivityEndpointDetector: Sendable {
     public let speechStartThreshold: Double
     public let speechContinueThreshold: Double
@@ -322,6 +323,40 @@ public struct SpeechErrorRecoveryPolicy: Sendable {
 /// Guards TCC access behind `NSSpeechRecognitionUsageDescription` so unsigned/CLI runs
 /// without an app bundle never crash, prefers on-device Apple Silicon recognition with
 /// automatic fallback when offline assets are absent, and deduplicates final utterances.
+/// Apple Speech may finalize several segments during a single held shortcut.
+/// This buffer is owned by the recognizer lock, just like its generation.
+struct HeldDictation {
+    let untilRelease: Bool
+    private var parts = [String]()
+    private(set) var pending: UInt64?
+
+    init(untilRelease: Bool = false) { self.untilRelease = untilRelease }
+
+    mutating func accept(_ text: String) -> String? {
+        guard !text.isEmpty else { return nil }
+        guard untilRelease else { return text }
+        parts.append(text)
+        return nil
+    }
+
+    mutating func finish(commit: Bool) -> String? {
+        defer { parts.removeAll(); pending = nil }
+        guard commit, !parts.isEmpty else { return nil }
+        return parts.joined(separator: " ")
+    }
+
+    mutating func waitForFinal(generation: UInt64) {
+        if untilRelease { pending = generation }
+    }
+
+    mutating func resolve(generation: UInt64, partial: String, commit: Bool) -> String? {
+        guard pending == generation else { return nil }
+        // A final result clears latestTranscript. A remaining partial can
+        // still contain an unfinished negation or correction.
+        return finish(commit: commit && partial.isEmpty)
+    }
+}
+
 public final class NativeSpeechTranscriber: @unchecked Sendable {
     public typealias TranscriptHandler = @Sendable (String) -> Void
     public typealias UnavailableHandler = @Sendable (String) -> Void
@@ -340,6 +375,8 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     private var submittedForGeneration = false
     private var hadTranscriptInCurrentTask = false
     private var errorRecovery = SpeechErrorRecoveryPolicy()
+    private var dictation = HeldDictation()
+    private var releaseCheck: (@Sendable () -> Bool)?
 
     public var onPartialTranscript: TranscriptHandler?
     public var onFinalTranscript: TranscriptHandler?
@@ -373,13 +410,15 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         return Locale(identifier: "en-US")
     }
 
-    public func startListening() {
+    public func startListening(untilRelease: Bool = false) {
+        cancelPendingRelease()
         guard Self.hasSpeechUsageDescription() else {
             onUnavailable?("missing_speech_usage_description")
             return
         }
 
         lock.lock()
+        dictation = HeldDictation(untilRelease: untilRelease)
         isListening = true
         isPausedForTTS = false
         errorRecovery.reset()
@@ -459,6 +498,9 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     public func finishCurrentUtterance(restartAfter: Bool) -> String? {
         let (transcript, oldReq, oldTask, oldTimer, shouldRestart) = lock.withLock {
             () -> (String, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, DispatchWorkItem?, Bool) in
+            guard dictation.pending == nil, !restartAfter || !dictation.untilRelease else {
+                return ("", nil, nil, nil, false)
+            }
             let text = submittedForGeneration
                 ? ""
                 : latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -470,7 +512,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
             recognitionTask = nil
             transcriptCommitTimer = nil
             let restart = restartAfter && isListening && !isPausedForTTS
-            return (text, tuple.0, tuple.1, tuple.2, restart)
+            return (dictation.accept(text) ?? "", tuple.0, tuple.1, tuple.2, restart)
         }
         oldTimer?.cancel()
         oldReq?.endAudio()
@@ -484,29 +526,89 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         return transcript.isEmpty ? nil : transcript
     }
 
-    public func stopListening(commitPending: Bool) {
-        if commitPending {
+    /// End the audio input before consuming the last hypotheses. Cancelling
+    /// the task on key-up loses the last word, especially for short commands.
+    private func requestFinalOnRelease(canSubmit: @escaping @Sendable () -> Bool) -> Bool {
+        let pending = lock.withLock { () -> (UInt64, SFSpeechAudioBufferRecognitionRequest)? in
+            guard dictation.untilRelease, isListening, !submittedForGeneration,
+                  let request = recognitionRequest else { return nil }
+            dictation.waitForFinal(generation: generation)
+            releaseCheck = canSubmit
+            isListening = false
+            transcriptCommitTimer?.cancel()
+            transcriptCommitTimer = nil
+            return (generation, request)
+        }
+        guard let (token, request) = pending else { return false }
+        request.endAudio()
+        timerQueue.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+            self?.resolveRelease(token, commit: true)
+        }
+        return true
+    }
+
+    public func cancelPendingRelease() {
+        if let token = lock.withLock({ dictation.pending }) {
+            resolveRelease(token, commit: false)
+        }
+    }
+
+    private func resolveRelease(_ token: UInt64, commit: Bool) {
+        let (text, task, check) = lock.withLock { () -> (String?, SFSpeechRecognitionTask?, (@Sendable () -> Bool)?) in
+            guard generation == token, dictation.pending == token else { return (nil, nil, nil) }
+            let text = dictation.resolve(generation: token, partial: latestTranscript, commit: commit)
+            generation &+= 1
+            latestTranscript = ""
+            submittedForGeneration = true
+            recognitionRequest = nil
+            defer { recognitionTask = nil; releaseCheck = nil }
+            return (text, recognitionTask, releaseCheck)
+        }
+        task?.cancel()
+        guard commit, check?() == true else { return }
+        if let text { onFinalTranscript?(text) }
+        else { onUnavailable?("speech_unconfirmed") }
+    }
+
+    public func stopListening(commitPending: Bool, canSubmit: @escaping @Sendable () -> Bool = { true }) {
+        if commitPending && requestFinalOnRelease(canSubmit: canSubmit) { return }
+        if commitPending, lock.withLock({ !dictation.untilRelease }) {
             _ = finishCurrentUtterance(restartAfter: false)
         }
-        let (oldReq, oldTask, oldTimer) = lock.withLock {
-            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, DispatchWorkItem?) in
+        let (oldReq, oldTask, oldTimer, held) = lock.withLock {
+            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, DispatchWorkItem?, String?) in
             isListening = false
             isPausedForTTS = false
             generation &+= 1
+            let complete = latestTranscript.isEmpty
             latestTranscript = ""
             submittedForGeneration = true
             let tuple = (recognitionRequest, recognitionTask, transcriptCommitTimer)
             recognitionRequest = nil
             recognitionTask = nil
             transcriptCommitTimer = nil
-            return tuple
+            releaseCheck = nil
+            return (tuple.0, tuple.1, tuple.2, dictation.finish(commit: commitPending && complete))
         }
         oldTimer?.cancel()
         oldReq?.endAudio()
         oldTask?.cancel()
+        if let held, canSubmit() { onFinalTranscript?(held) }
+    }
+
+    /// An audio cap can cut off a correction. Drop the partial now, but let
+    /// the main queue tear down the tap, never the tap callback itself.
+    func discardOverlongUtterance() {
+        stopListening(commitPending: false)
+        let stopped = lock.withLock { generation }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lock.withLock({ self.generation == stopped && !self.isListening }) else { return }
+            self.onUnavailable?("speech_unconfirmed")
+        }
     }
 
     private func scheduleTranscriptInactivityCommit(for expectedGen: UInt64) {
+        guard lock.withLock({ !dictation.untilRelease && generation == expectedGen }) else { return }
         let item = DispatchWorkItem { [weak self] in
             guard let self else { return }
             let shouldCommit = self.lock.withLock {
@@ -573,9 +675,9 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
             if let result {
                 let text = result.bestTranscription.formattedString
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                let (isCurrent, shouldEmitFinal) = self.lock.withLock { () -> (Bool, Bool) in
+                let (isCurrent, shouldEmitFinal, submission) = self.lock.withLock { () -> (Bool, Bool, String?) in
                     guard self.generation == myGen, !self.submittedForGeneration else {
-                        return (false, false)
+                        return (false, false, nil)
                     }
                     if !text.isEmpty {
                         self.latestTranscript = text
@@ -587,9 +689,9 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
                         self.latestTranscript = ""
                         self.recognitionRequest = nil
                         self.recognitionTask = nil
-                        return (true, true)
+                        return (true, true, self.dictation.accept(text))
                     }
-                    return (true, false)
+                    return (true, false, nil)
                 }
                 guard isCurrent else { return }
                 if shouldEmitFinal {
@@ -599,7 +701,8 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
                         return t
                     }
                     oldTimer?.cancel()
-                    self.onFinalTranscript?(text)
+                    self.resolveRelease(myGen, commit: true)
+                    if let submission { self.onFinalTranscript?(submission) }
                     let stillActive = self.lock.withLock { self.isListening && !self.isPausedForTTS }
                     if stillActive {
                         self.beginRecognitionTask()
@@ -610,11 +713,16 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
                 }
             }
             if error != nil {
+                self.resolveRelease(myGen, commit: true)
                 let recovery: SpeechRecoveryAction? = self.lock.withLock { () -> SpeechRecoveryAction? in
                     guard self.generation == myGen else { return nil }
                     self.recognitionRequest = nil
                     self.recognitionTask = nil
                     guard self.isListening && !self.isPausedForTTS else { return nil }
+                    if self.dictation.untilRelease, !self.latestTranscript.isEmpty {
+                        self.isListening = false
+                        return .stopUnavailable("speech_unconfirmed")
+                    }
                     let action = self.errorRecovery.evaluateError(
                         hadTranscriptInTask: self.hadTranscriptInCurrentTask,
                         usedOnDevice: useOnDevice
@@ -662,6 +770,44 @@ public enum MicAudioState: String, Codable, Sendable, Equatable {
     case muted
     case paused
     case unavailable
+
+    var accessibilityValue: String {
+        switch self {
+        case .off: return ""
+        case .starting: return "Starting voice…"
+        case .listening: return "Listening"
+        case .muted: return "Microphone muted"
+        case .paused: return "Voice paused"
+        case .unavailable: return "Voice unavailable"
+        }
+    }
+
+    func buttonAction(showsStop: Bool) -> MicButtonAction {
+        switch self {
+        case .off, .unavailable: return .start
+        case .starting: return .cancel
+        case .muted: return showsStop ? .unmute : .stop
+        case .listening, .paused: return showsStop ? .mute : .stop
+        }
+    }
+}
+
+enum MicButtonAction: String, Sendable {
+    case start = "Speak to Skydive"
+    case cancel = "Cancel voice connection"
+    case unmute = "Unmute microphone"
+    case mute = "Mute microphone"
+    case stop = "Stop Voice"
+
+    // Recheck availability without turning a stale button into its opposite.
+    func accepts(_ state: MicAudioState, streaming: Bool) -> Bool {
+        switch self {
+        case .start: return !streaming && (state == .off || state == .unavailable)
+        case .cancel, .stop: return streaming
+        case .unmute: return streaming && state == .muted
+        case .mute: return streaming && (state == .listening || state == .paused)
+        }
+    }
 }
 
 /// Accumulates raw 24 kHz mono Int16LE PCM samples and slices them into fixed
@@ -727,6 +873,47 @@ public final class PCMChunker: @unchecked Sendable {
     }
 }
 
+/// Separate user intent from transient suppression. Closing a menu must not
+/// unmute a microphone or undo a playback pause.
+struct MicrophoneGate {
+    var muted = false
+    var playback = false
+    var editing = false
+    var menu = false
+    var hostUI = false
+
+    var activeState: MicAudioState {
+        if muted { return .muted }
+        if editing || menu || hostUI || playback { return .paused }
+        return .listening
+    }
+
+    mutating func stopped() {
+        muted = false
+        playback = false
+    }
+}
+
+/// AudioEngine may deliver a buffer after focus returns even though its first
+/// sample predates the resume. Host time here and AVAudioTime use Mach ticks.
+struct MicSampleWindow {
+    private(set) var epoch: UInt64 = 0
+    private var resumedAt: UInt64?
+    private(set) var resetConverter = false
+
+    mutating func transition(to state: MicAudioState, now: UInt64 = mach_absolute_time()) {
+        epoch &+= 1
+        resumedAt = state == .listening ? now : nil
+        resetConverter = true
+    }
+
+    mutating func begin(at hostTime: UInt64?) -> (epoch: UInt64, reset: Bool)? {
+        guard let resumedAt, let hostTime, hostTime >= resumedAt else { return nil }
+        defer { resetConverter = false }
+        return (epoch, resetConverter)
+    }
+}
+
 /// Pure-uplink microphone capture that intentionally avoids `VoiceProcessingIO`
 /// playout attachment so macOS Bluetooth headphones stay on A2DP instead of
 /// downgrading to low-bitrate HFP/SCO.
@@ -739,6 +926,8 @@ public final class MicAudioCapture: @unchecked Sendable {
     private let lock = NSLock()
     private let chunker = PCMChunker(chunkSamples: PCMChunker.defaultChunkSamples)
     private var micState: MicAudioState = .off
+    private var gate = MicrophoneGate()
+    private var sampleWindow = MicSampleWindow()
     private var converter: AVAudioConverter?
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
@@ -802,8 +991,8 @@ public final class MicAudioCapture: @unchecked Sendable {
         lock.unlock()
 
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
-            self?.processInputBuffer(buffer)
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, time in
+            self?.processInputBuffer(buffer, hostTime: time.isHostTimeValid ? time.hostTime : nil)
         }
 
         do {
@@ -820,62 +1009,41 @@ public final class MicAudioCapture: @unchecked Sendable {
         }
     }
 
-    public func setMuted(_ muted: Bool) {
+    public func setMuted(_ muted: Bool) { changeGate { $0.muted = muted } }
+    public func setPaused(_ paused: Bool) { changeGate { $0.playback = paused } }
+    func setEditing(_ editing: Bool) { changeGate { $0.editing = editing } }
+    func setMenuOpen(_ open: Bool) { changeGate { $0.menu = open } }
+    func setHostUI(_ open: Bool) { changeGate { $0.hostUI = open } }
+
+    private func changeGate(_ change: (inout MicrophoneGate) -> Void) {
         lock.lock()
-        let next: MicAudioState?
-        if muted && micState == .listening {
-            micState = .muted
-            next = .muted
-        } else if !muted && micState == .muted {
-            micState = .listening
-            next = .listening
-        } else {
-            next = nil
+        change(&gate)
+        let next = gate.activeState
+        guard [.muted, .paused, .listening].contains(micState), next != micState else {
+            lock.unlock()
+            return
         }
+        micState = next
+        sampleWindow.transition(to: next)
+        chunker.reset()
         lock.unlock()
-        if let next {
-            if next == .muted {
-                onLevelChanged?(0.0)
-            }
-            onStateChanged?(next)
-        }
+        if next != .listening { onLevelChanged?(0) }
+        onStateChanged?(next)
     }
 
-    public func setPaused(_ paused: Bool) {
-        lock.lock()
-        let next: MicAudioState?
-        if paused && (micState == .listening || micState == .muted) {
-            micState = .paused
-            next = .paused
-        } else if !paused && micState == .paused {
-            micState = .listening
-            next = .listening
-        } else {
-            next = nil
-        }
-        lock.unlock()
-        if let next {
-            if next == .paused {
-                onLevelChanged?(0.0)
-            }
-            onStateChanged?(next)
-        }
-    }
-
-    public func stop(flushRemainder: Bool = false) {
+    public func stop(flushRemainder: Bool = false, onFlush: ChunkHandler? = nil) {
         lock.lock()
         let active = (micState == .starting || micState == .listening || micState == .muted || micState == .paused)
         let wasListening = (micState == .listening)
         micState = .off
+        sampleWindow.transition(to: .off)
+        gate.stopped()
         converter = nil
+        let remainder = chunker.flush()
         lock.unlock()
 
-        if flushRemainder && wasListening, let remainder = chunker.flush(), !remainder.isEmpty {
-            let level = PCMChunker.normalizedRmsLevel(pcm16: remainder)
-            onLevelChanged?(level)
-            onAudioChunk?(remainder)
-        } else {
-            chunker.reset()
+        if flushRemainder && wasListening, let remainder, !remainder.isEmpty {
+            (onFlush ?? onAudioChunk)?(remainder)
         }
         if active {
             engine.inputNode.removeTap(onBus: 0)
@@ -887,20 +1055,23 @@ public final class MicAudioCapture: @unchecked Sendable {
 
     private func transitionState(_ newState: MicAudioState) {
         lock.lock()
-        let changed = micState != newState
-        micState = newState
+        let next = newState == .listening ? gate.activeState : newState
+        let changed = micState != next
+        micState = next
+        sampleWindow.transition(to: next)
         lock.unlock()
-        if changed {
-            onStateChanged?(newState)
-        }
+        if changed { onStateChanged?(next) }
     }
 
-    private func processInputBuffer(_ buffer: AVAudioPCMBuffer) {
+    private func processInputBuffer(_ buffer: AVAudioPCMBuffer, hostTime: UInt64?) {
         lock.lock()
-        let currentState = micState
+        let window = sampleWindow.begin(at: hostTime)
         let conv = converter
         lock.unlock()
-        guard currentState == .listening, let conv else { return }
+        guard let (epoch, reset) = window, let conv else { return }
+        // Reset only on the tap thread, never concurrently with convert().
+        if reset { conv.reset() }
+        guard lock.withLock({ sampleWindow.epoch == epoch }) else { return }
         onRawAudioBuffer?(buffer)
 
         let ratio = targetFormat.sampleRate / max(1.0, buffer.format.sampleRate)
@@ -931,8 +1102,11 @@ public final class MicAudioCapture: @unchecked Sendable {
         let sampleCount = Int(outBuffer.frameLength)
         let byteCount = sampleCount * MemoryLayout<Int16>.size
         let rawData = Data(bytes: int16Ptr, count: byteCount)
-        let chunks = chunker.append(rawData)
+        let chunks = lock.withLock {
+            sampleWindow.epoch == epoch && micState == .listening ? chunker.append(rawData) : []
+        }
         for chunk in chunks {
+            guard lock.withLock({ sampleWindow.epoch == epoch && micState == .listening }) else { return }
             let level = PCMChunker.normalizedRmsLevel(pcm16: chunk)
             onLevelChanged?(level)
             onAudioChunk?(chunk)

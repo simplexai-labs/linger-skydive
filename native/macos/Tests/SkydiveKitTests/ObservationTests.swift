@@ -29,15 +29,16 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(frames.publish(at: 10.5, request: nil))
     }
 
+    private func frame(changedAt pixel: Int) throws -> CGImage {
+        var bytes = [UInt8](repeating: 255, count: 1024)
+        bytes[4 * pixel] = 0
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
+        return try XCTUnwrap(CGImage(width: 16, height: 16, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 64,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+    }
+
     func testOnlyUnrelatedAnimationCanCoalesceWithinTheSameOwnerAndDisplay() throws {
-        func frame(changedAt pixel: Int) throws -> CGImage {
-            var bytes = [UInt8](repeating: 255, count: 1024)
-            bytes[4 * pixel] = 0
-            let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
-            return try XCTUnwrap(CGImage(width: 16, height: 16, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 64,
-                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
-        }
         let display = CGRect(x: -100, y: 0, width: 32, height: 32)
         let anchor = LabelAnchor(atMs: 100, pixels: CGRect(x: 4, y: 2, width: 8, height: 12),
                                  display: display, displayID: 11, pid: 8)
@@ -79,6 +80,33 @@ final class ObservationTests: XCTestCase {
         grid[3 * 32 + 8] = 0
         clicks.publish(seq: 6, rect: screen, grid: grid)
         XCTAssertFalse(clicks.matches(point, seq: 5))
+    }
+
+    func testMouseDownRechecksVisualCueAndAlternativesBeforeNextPublishedFrame() throws {
+        let display = CGRect(x: -100, y: 0, width: 32, height: 32)
+        let area = CGRect(x: -92, y: 4, width: 16, height: 24)
+        let point = CGPoint(x: -86, y: 22)
+        let grid = [UInt8](repeating: 255, count: 4 * 4)
+        var clicks = ClickObservation(columns: 4, rows: 4)
+        func key(_ pixel: Int, pid: pid_t = 8, screen: UInt32 = 11) throws -> LabelFingerprint {
+            let image = try frame(changedAt: pixel)
+            return try XCTUnwrap(LabelFingerprint(image, displayID: screen, pid: pid, display: display, area: area))
+        }
+        let original = try key(0)
+        clicks.publish(seq: 5, rect: display, grid: grid, labelArea: area, labelKey: original)
+        clicks.retain(5)
+        XCTAssertTrue(clicks.needsFreshPixels)
+        XCTAssertTrue(clicks.matches(point, seq: 5))
+        // The click point and coarse sample do not change during hover.
+        XCTAssertFalse(try clicks.matchesStill(point, seq: 5, grid: grid, labelKey: key(16 * 3 + 5)))
+        XCTAssertFalse(try clicks.matchesStill(point, seq: 5, grid: grid, labelKey: key(16 * 12 + 11)))
+        XCTAssertFalse(try clicks.matchesStill(point, seq: 5, grid: grid, labelKey: key(0, pid: 9)))
+        XCTAssertFalse(try clicks.matchesStill(point, seq: 5, grid: grid, labelKey: key(0, screen: 12)))
+        XCTAssertFalse(clicks.matchesStill(point, seq: 5, grid: grid))
+        XCTAssertTrue(try clicks.matchesStill(point, seq: 5, grid: grid, labelKey: key(15)))
+        // A late still cannot revive a replaced read, even if the pixels match.
+        clicks.publish(seq: 6, rect: display, grid: grid, labelArea: area, labelKey: original)
+        XCTAssertFalse(clicks.matchesStill(point, seq: 5, grid: grid, labelKey: original))
     }
 
     func testCanvasReplacementIsScopedToOnePlanningFrameAndSkipsSmallOrDenseChanges() {
@@ -142,7 +170,7 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(clicks.matchesStill(point, seq: 10, grid: first))
         clicks.publish(seq: 12, rect: display, grid: second, labelArea: display)
         clicks.retain(12)
-        XCTAssertFalse(clicks.needsFreshPixels)
+        XCTAssertTrue(clicks.needsFreshPixels)
         XCTAssertFalse(clicks.matchesStill(point, seq: 12, grid: second))
     }
 

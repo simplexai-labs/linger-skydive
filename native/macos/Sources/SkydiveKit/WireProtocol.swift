@@ -492,6 +492,7 @@ public struct StreamingCommandUpdate: Codable, Equatable, Sendable {
 }
 
 public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
+    public let checkId: String?
     public let cmdId: String
     public let mode: SkydiveMode
     public let frameSeq: UInt64
@@ -506,6 +507,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
     public let streamUpdates: [StreamingCommandUpdate]?
 
     enum CodingKeys: String, CodingKey {
+        case checkId = "check_id"
         case cmdId = "cmd_id"
         case mode
         case frameSeq = "frame_seq"
@@ -522,6 +524,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.checkId = try c.decodeIfPresent(String.self, forKey: .checkId)
         self.cmdId = try c.decode(String.self, forKey: .cmdId)
         self.mode = try c.decode(SkydiveMode.self, forKey: .mode)
         self.frameSeq = try c.decodeIfPresent(UInt64.self, forKey: .frameSeq) ?? 0
@@ -538,6 +541,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
 
     public init(
         cmdId: String,
+        checkId: String? = nil,
         mode: SkydiveMode,
         frameSeq: UInt64,
         frameGen: UInt64,
@@ -550,6 +554,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         sleepMode: String? = nil,
         streamUpdates: [StreamingCommandUpdate]? = nil
     ) {
+        self.checkId = checkId
         self.cmdId = cmdId
         self.mode = mode
         self.frameSeq = frameSeq
@@ -570,6 +575,8 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
     public let tier: TileBudgetTier
     public let readLabels: Bool?
     public let axFrameSeq: UInt64?
+    public let peekDisplayID: UInt32?
+    public let sourceFrameGen: UInt64?
     public let rect: [Double]?
     public let captureMonotonicMs: Double?
 
@@ -578,6 +585,8 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         case tier
         case readLabels = "read_labels"
         case axFrameSeq = "ax_frame_seq"
+        case peekDisplayID = "peek_display_id"
+        case sourceFrameGen = "source_frame_gen"
         case rect
         case captureMonotonicMs = "capture_monotonic_ms"
     }
@@ -588,6 +597,8 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         rect: [Double]? = nil,
         readLabels: Bool? = nil,
         axFrameSeq: UInt64? = nil,
+        peekDisplayID: UInt32? = nil,
+        sourceFrameGen: UInt64? = nil,
         captureMonotonicMs: Double? = nil
     ) {
         self.requestId = requestId
@@ -595,6 +606,8 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         self.rect = rect
         self.readLabels = readLabels
         self.axFrameSeq = axFrameSeq
+        self.peekDisplayID = peekDisplayID
+        self.sourceFrameGen = sourceFrameGen
         self.captureMonotonicMs = captureMonotonicMs
     }
 }
@@ -615,12 +628,23 @@ public struct AudioClearPayload: Codable, Equatable, Sendable {
 }
 
 public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
+    public let checkId: String
+    public let frameGen: UInt64
+    public let command: ComputerCommand
+    public let mode: SkydiveMode
+    public let inputCapturePID: Int32?
+    public let targetBundleId: String?
     public let confirmId: String
     public let cmdId: String
     public let summary: String
     public let countdownS: Double
 
     enum CodingKeys: String, CodingKey {
+        case checkId = "check_id"
+        case frameGen = "frame_gen"
+        case command, mode
+        case inputCapturePID = "input_capture_pid"
+        case targetBundleId = "target_bundle_id"
         case confirmId = "confirm_id"
         case cmdId = "cmd_id"
         case summary
@@ -636,8 +660,13 @@ public struct InkDrawPayload: Codable, Equatable, Sendable {
     public let text: String?
     public let ttlMs: Int
     public let clip: [Double]?
+    public var points: [[Double]]? = nil
+    public var angles: [Double]? = nil
+    public var tool: String? = nil
+    public var gesture: String? = nil
 
     enum CodingKeys: String, CodingKey {
+        case points, angles, tool, gesture
         case shape
         case rect
         case end

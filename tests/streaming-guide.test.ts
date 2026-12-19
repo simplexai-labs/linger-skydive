@@ -197,3 +197,45 @@ describe("Streaming guide previews", () => {
     }
   });
 });
+
+describe("Streaming stroke previews", () => {
+  it.each(["ink pen", "ink marker", "polyline"])(
+    "appends complete point pairs once for %s",
+    (tool) => {
+      const emitter = new StreamingCommandEmitter();
+      const ctx = {
+        ...guide,
+        toGlobalPoint: (x: number, y: number) => ({ x: x - 200, y: y / 2 }),
+      };
+      expect(emitter.pushChunk(tool + " 10 20 30 4", ctx).updates).toEqual([]);
+      const first = emitter.pushChunk("0 50", ctx).updates;
+      expect(first).toMatchObject([
+        {
+          op: "begin",
+          points: [
+            [-190, 10],
+            [-170, 20],
+          ],
+        },
+      ]);
+      expect(emitter.pushChunk(" 60 70 8", ctx).updates).toMatchObject([
+        { op: "delta", command_id: first[0]!.command_id, points: [[-150, 30]] },
+      ]);
+      expect(emitter.pushChunk("0\n", ctx).updates).toMatchObject([
+        { op: "cancelled", command_id: first[0]!.command_id },
+      ]);
+    },
+  );
+  it("withdraws a stroke at an invalid or thumbnail coordinate", () => {
+    const emitter = new StreamingCommandEmitter();
+    const ctx = {
+      ...guide,
+      toGlobalPoint: (x: number, y: number) => ({ x, y: y < 700 ? y : NaN }),
+    };
+    const first = emitter.pushChunk("ink pen3 10 10 30 60 ", ctx).updates;
+    expect(emitter.pushChunk("50 800 ", ctx).updates).toMatchObject([
+      { op: "cancelled", command_id: first[0]!.command_id },
+    ]);
+    expect(emitter.pushChunk("20 50 ", ctx).updates).toEqual([]);
+  });
+});

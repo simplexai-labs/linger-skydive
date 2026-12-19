@@ -111,6 +111,45 @@ function connected(defer?: string, model = "gpt-6.3-astra") {
   };
 }
 
+describe("Backpressure from the Codex CLI", () => {
+  it("reports a 429 once and consumes the original turn without resending input", async () => {
+    const { adapter, emit, finish, sent, item } = connected();
+    const onRateLimited = vi.fn();
+    const onProviderRetry = vi.fn();
+    const stream = adapter.planStream(
+      { ...input, onRateLimited, onProviderRetry },
+      new AbortController().signal,
+    );
+    const streamed = stream[Symbol.asyncIterator]();
+    const first = streamed.next();
+    await nextTick();
+    const retry = {
+      willRetry: true,
+      error: {
+        codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 429 } },
+      },
+    };
+    emit("error", { ...retry, turnId: "previous" });
+    emit("error", {
+      willRetry: true,
+      error: { message: "received 429 of 1024 bytes" },
+    });
+    emit("error", { willRetry: true, error: { httpStatusCode: 503 } });
+    emit("error", { willRetry: true, error: { message: "network error" } });
+    await nextTick();
+    expect(onProviderRetry).toHaveBeenCalledTimes(1);
+    expect(onRateLimited).not.toHaveBeenCalled();
+    emit("error", retry);
+    emit("error", retry);
+    emit("item/started", { item });
+    finish("done");
+    expect((await first).value).toContain("done");
+    expect((await streamed.next()).done).toBe(true);
+    expect(onRateLimited).toHaveBeenCalledTimes(1);
+    expect(sent.filter((m) => m.method === "turn/start")).toHaveLength(1);
+  });
+});
+
 describe("Codex tool fallback", () => {
   it("excludes commentary when the model returns text without using the tool", async () => {
     const { begin, emit, item, finish } = connected(undefined, "codex-cli");
@@ -481,7 +520,10 @@ describe("Astra command transport", () => {
       emit("item/started", { item });
       finish('done "Checked"');
       const finished = await result;
-      expect(finished.ok).toBe(true);
+      // Replanning must still start after the fresh frame. A check alone
+      // cannot turn a rejected Tab into a successful input receipt.
+      expect(finished.ok).toBe(validPrefix);
+      if (!validPrefix) expect(finished.errorCode).toBe("command_failed");
       expect(finished.records[0]?.executed).toBe(validPrefix);
       expect(finished.parseErrors).toHaveLength(validPrefix ? 1 : 0);
       expect(commands).toHaveLength(1);
@@ -908,5 +950,49 @@ describe("Shared Codex process lifetime", () => {
     expect(directory).toContain("skydive-codex-app-");
     expect(existsSync(directory)).toBe(false);
     expect((await getSharedCodexAppServer(binary)).isReusable).toBe(true);
+  });
+});
+
+describe("Astra voice routing alongside visual planning", () => {
+  it("classifies on a separate text thread without releasing or steering the visual turn", async () => {
+    const { adapter, begin, sent, finish, emit, item } = connected();
+    const session = new AbortController();
+    const { first, stream } = await begin(session.signal);
+    const { createVoiceRouterFromModelAdapter } =
+      await import("../voice/voice-intent-router.js");
+    emit("item/started", { item });
+    const route = createVoiceRouterFromModelAdapter(adapter).classify(
+      "hello",
+      "Return JSON only",
+      new AbortController().signal,
+    );
+    await nextTick();
+    const threads = sent.filter((m) => m.method === "thread/start");
+    expect(threads).toHaveLength(2);
+    expect(threads[1]?.params).toMatchObject({
+      baseInstructions: "Return JSON only",
+      dynamicTools: [],
+    });
+    emit("item/started", { item });
+    finish('{"intent":"ignore"}');
+    expect(await route).toContain("ignore");
+    expect(
+      sent
+        .filter((m) => m.method === "thread/unsubscribe")
+        .map((m) => m.params),
+    ).toEqual([{ threadId: "t2" }]);
+    emit("item/completed", {
+      threadId: "t1",
+      turnId: "a1",
+      item: { ...item, text: "click 80 20" },
+    });
+    emit("turn/completed", {
+      threadId: "t1",
+      turnId: "a1",
+      turn: { id: "a1", status: "completed" },
+    });
+    expect((await first).value).toContain("click 80 20");
+    await stream.next();
+    adapter.release(session.signal);
   });
 });

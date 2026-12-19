@@ -16,6 +16,59 @@ import {
 } from "../packages/core/src/protocol/index.js";
 
 describe("protocol binary & envelope codecs", () => {
+  it("keeps confirm pauses separate from clicks, streams and Guardian approvals", () => {
+    const pause = {
+      verb: "confirm",
+      line: "confirm 10000 100,200 : click",
+      args: [10000, 100, 200, "click"],
+      target: { x: -120, y: 250, space: "points" },
+    };
+    const cancel = {
+      verb: "confirm",
+      line: "confirm cancel",
+      args: ["cancel"],
+    };
+    const envelope = { type: "computer.commands", id: "pause", seq: 1, ts: 1 };
+    const data = { cmd_id: "c", mode: "drive", frame_seq: 1, frame_gen: 2 };
+    function validate(extra: object) {
+      return validateHostMessage({ ...envelope, data: { ...data, ...extra } });
+    }
+    for (const item of [pause, cancel]) {
+      expect(validate({ cmds: [item] }).type).toBe("computer.commands");
+      expect(validate({ cmds: [item], stream_updates: [] }).type).toBe(
+        "computer.commands",
+      );
+    }
+    for (const extra of [
+      { cmds: [{ ...pause, args: [10001, 100, 200, "click"] }] },
+      { cmds: [{ ...pause, args: [100, -1, 200, "click"] }] },
+      { cmds: [{ ...pause, args: [100, 100, 32769, "click"] }] },
+      { cmds: [{ ...pause, args: [100, 100, 200, "click\npress"] }] },
+      { cmds: [{ ...pause, target: undefined }] },
+      { cmds: [{ ...cancel, target: pause.target }] },
+      { cmds: [pause], check_id: "approval" },
+      { cmds: [{ ...pause, verb: "CONFIRM" }], check_id: "approval" },
+      { cmds: [pause, { verb: "click", args: [100, 200] }] },
+      { cmds: [], stream_updates: [{ op: "ready", command: pause }] },
+    ]) {
+      expect(() => validate(extra)).toThrow(ProtocolValidationError);
+    }
+    expect(() =>
+      validateHostMessage({
+        ...envelope,
+        type: "confirm.request",
+        data: {
+          ...data,
+          command: pause,
+          check_id: "approval",
+          confirm_id: "approval",
+          countdown_s: 30,
+          summary: "Delete",
+        },
+      }),
+    ).toThrow(ProtocolValidationError);
+  });
+
   it("encodes and decodes 13-byte >BdI binary frames for all kinds", () => {
     const ts = 1765814400.125;
     for (const kind of [
@@ -143,5 +196,110 @@ describe("protocol binary & envelope codecs", () => {
     expect(isProtectedBundleId("com.apple.UserNotificationCenter")).toBe(true);
     expect(isProtectedBundleId("com.apple.TextEdit")).toBe(false);
     expect(isProtectedBundleId(undefined)).toBe(false);
+  });
+});
+
+describe("Display navigation and annotation payloads", () => {
+  const envelope = { id: "test", ts: 1, seq: 1 };
+  const active = { display_id: 2, pixel_rect: [0, 0, 1000, 500] };
+  const other = { display_id: 3, pixel_rect: [360, 510, 180, 80] };
+  const frame = (tiles: unknown[]) =>
+    validateCompanionMessage({
+      ...envelope,
+      type: "media.frame.meta",
+      data: {
+        seq: 2,
+        frame_gen: 1,
+        display_id: 2,
+        width: 1000,
+        height: 600,
+        scale: 1,
+        active_display_rect: [0, 0, 1000, 500],
+        cursor: { x: 20, y: 40 },
+        displays: [{ display_id: 2 }, { display_id: 3 }, { display_id: 4 }],
+        tiles,
+      },
+    });
+  it("rejects a thumbnail that overlaps the primary image, escapes the frame or repeats an id", () => {
+    expect(frame([active, other]).type).toBe("media.frame.meta");
+    expect(
+      frame([active, { ...other, pixel_rect: [360.5, 510, 180, 80] }]).type,
+    ).toBe("media.frame.meta");
+    for (const bad of [
+      [active, { ...other, pixel_rect: [360, 490, 180, 80] }],
+      [active, { ...other, pixel_rect: [960, 510, 180, 80] }],
+      [active, other, { ...other, display_id: 4 }],
+      [active, { ...other, display_id: 2 }],
+      [active, { ...other, display_id: 99 }],
+      [other, active],
+    ]) {
+      expect(() => frame(bad)).toThrow(ProtocolValidationError);
+    }
+  });
+
+  it("accepts ordered right-strip targets and rejects overlap or an ambiguous working view", () => {
+    const main = { display_id: 2, pixel_rect: [0, 0, 888, 600] };
+    const first = { display_id: 3, pixel_rect: [894, 12, 100, 80] };
+    const last = { display_id: 4, pixel_rect: [900, 232, 88, 96] };
+    expect(frame([main, first, last]).type).toBe("media.frame.meta");
+    for (const bad of [
+      [main, { ...first, pixel_rect: [887, 12, 100, 80] }],
+      [main, first, { ...last, pixel_rect: [894, 91, 100, 80] }],
+      [main, last, first],
+      [{ ...main, pixel_rect: [0, 0, 888, 588] }, first],
+      [{ ...main, pixel_rect: [0, 0, Number.NaN, 600] }, first],
+    ]) {
+      expect(() => frame(bad)).toThrow(ProtocolValidationError);
+    }
+  });
+
+  it("binds a peek to one source generation and a standard-tier frame", () => {
+    const peek = (extra: Record<string, unknown>) =>
+      validateHostMessage({
+        ...envelope,
+        type: "computer.inspect.request",
+        data: {
+          request_id: "peek-2",
+          tier: "standard",
+          peek_display_id: 3,
+          source_frame_gen: 1,
+          ...extra,
+        },
+      });
+    expect(peek({}).type).toBe("computer.inspect.request");
+    expect(() => peek({ source_frame_gen: undefined })).toThrow(
+      ProtocolValidationError,
+    );
+    expect(() => peek({ tier: "inspect" })).toThrow(ProtocolValidationError);
+    expect(() => peek({ ax_frame_seq: 8 })).toThrow(ProtocolValidationError);
+  });
+
+  it("requires a valid tool, bounded points and a valid annotation clip", () => {
+    const ink = (extra: Record<string, unknown>) =>
+      validateHostMessage({
+        ...envelope,
+        type: "ink.draw",
+        data: {
+          shape: "ink",
+          tool: "pen2",
+          rect: [-300, 20, 1, 1],
+          points: [
+            [-300, 20],
+            [-250, 70],
+          ],
+          clip: [-640, 0, 640, 480],
+          ttl_ms: 7000,
+          ...extra,
+        },
+      });
+    expect(ink({}).type).toBe("ink.draw");
+    expect(() => ink({ tool: "pen9" })).toThrow(ProtocolValidationError);
+    expect(() => ink({ points: [[0, 0], [120]] })).toThrow(
+      ProtocolValidationError,
+    );
+    expect(() => ink({ points: Array(257).fill([0, 0]) })).toThrow(
+      ProtocolValidationError,
+    );
+    expect(() => ink({ clip: [12] })).toThrow(ProtocolValidationError);
   });
 });

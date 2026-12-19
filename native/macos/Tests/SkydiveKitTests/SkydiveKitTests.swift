@@ -84,6 +84,27 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertThrowsError(try ControlTokenLoader.load(environment: [:]))
     }
 
+    func testOnlyDirectHostLaunchAcceptsInheritedSettings() {
+        let fixture = ["SKYDIVE_SETTINGS_SOCKET": "/tmp/example/settings.sock",
+                       "SKYDIVE_SETTINGS_TOKEN": String(repeating: "a", count: 64)]
+        XCTAssertNotNil(HostSettingsSocket(environment: fixture, parentPID: 123))
+        XCTAssertNil(HostSettingsSocket(environment: fixture, parentPID: 1))
+        XCTAssertNil(HostSettingsSocket(environment: [:], parentPID: 123))
+        XCTAssertNil(HostSettingsSocket(environment: ["SKYDIVE_SETTINGS_SOCKET": "/tmp/example/settings.sock"],
+                                        parentPID: 123))
+    }
+
+    func testLockedSessionBlocksOrdinaryAndBackgroundSurfacesEvenWithoutSecureInput() {
+        XCTAssertTrue(PrivacyPolicy.unavailable(nil))
+        XCTAssertTrue(PrivacyPolicy.unavailable([kCGSessionOnConsoleKey: false]))
+        XCTAssertTrue(PrivacyPolicy.unavailable([kCGSessionOnConsoleKey: true, "CGSSessionScreenIsLocked": true]))
+        XCTAssertFalse(PrivacyPolicy.unavailable([kCGSessionOnConsoleKey: true]))
+        let policy = PrivacyPolicy(sessionBlocked: { true })
+        for id in ["com.apple.TextEdit", "test.preview"] {
+            XCTAssertEqual(policy.evaluate(frontmostBundleID: id, secureInputChecker: { false }), .suppressed(.secureInput))
+        }
+    }
+
     func testPrivacyPolicyProtectedBundleIDsAndSecureInput() {
         let policy = PrivacyPolicy(additionalBundleIDs: ["com.1password.1password"])
         XCTAssertEqual(
@@ -1122,7 +1143,8 @@ final class SkydiveKitTests: XCTestCase {
                 recorder.lock.lock()
                 recorder.typedChunks.append(chunk)
                 recorder.lock.unlock()
-            }
+            },
+            backgroundSecureFieldChecker: { _ in false }
         )
 
         // 1. LiveTyping begin -> delta -> overlap rejected -> delta -> ready
@@ -1425,23 +1447,24 @@ final class SkydiveKitTests: XCTestCase {
     }
 
     func testWave4ChannelQuietTrackerAndSelectiveAIModifierRelease() {
-        // 3 independent channels: pointer (150ms), keyboard (80ms), click (120ms)
+        // Human motion only delays clicks and drag starts.
         let tracker = ChannelQuietTracker(pointerMs: 150, keyboardMs: 80, clickMs: 120)
         tracker.recordHumanEvent(channel: .pointer, nowMs: 1000.0)
-        XCTAssertEqual(tracker.remainingQuietMs(for: .pointer, nowMs: 1050.0), 100.0, accuracy: 0.001)
-        XCTAssertFalse(tracker.isQuiet(for: .pointer, nowMs: 1050.0))
-        // Keyboard and click remain completely unblocked!
-        XCTAssertEqual(tracker.remainingQuietMs(for: .keyboard, nowMs: 1050.0), 0.0, accuracy: 0.001)
+        XCTAssertTrue(tracker.isQuiet(for: .pointer, nowMs: 1050.0))
         XCTAssertTrue(tracker.isQuiet(for: .keyboard, nowMs: 1050.0))
-        XCTAssertEqual(tracker.remainingQuietMs(for: .click, nowMs: 1050.0), 0.0, accuracy: 0.001)
-        XCTAssertTrue(tracker.isQuiet(for: .click, nowMs: 1050.0))
-        // Expires cleanly after 150ms
-        XCTAssertTrue(tracker.isQuiet(for: .pointer, nowMs: 1150.0))
+        XCTAssertEqual(tracker.remainingQuietMs(for: .click, nowMs: 1050.0), 100.0, accuracy: 0.001)
+        XCTAssertTrue(tracker.isQuiet(for: .click, nowMs: 1150.0))
 
         tracker.recordHumanEvent(channel: .keyboard, nowMs: 2000.0)
         XCTAssertEqual(tracker.remainingQuietMs(for: .keyboard, nowMs: 2030.0), 50.0, accuracy: 0.001)
         XCTAssertTrue(tracker.isQuiet(for: .pointer, nowMs: 2030.0))
-        XCTAssertTrue(tracker.isQuiet(for: .click, nowMs: 2030.0))
+        XCTAssertEqual(tracker.remainingQuietMs(for: .click, nowMs: 2030.0), 50.0, accuracy: 0.001)
+
+        tracker.recordHumanEvent(channel: .click, nowMs: 2100)
+        for action in InputChannel.allCases {
+            XCTAssertEqual(tracker.remainingQuietMs(for: action, nowMs: 2150), 70)
+            XCTAssertTrue(tracker.isQuiet(for: action, nowMs: 2220))
+        }
 
         tracker.updateQuietPeriods(pointerMs: 220, keyboardMs: 60, clickMs: 180)
         let updated = tracker.currentPeriods()
@@ -1599,21 +1622,32 @@ final class SkydiveKitTests: XCTestCase {
                 "A"
             )
         }
+    }
 
-        // Log-distance calibrated pointer kinematics (5200 / 2600 pt/s, ref = 600pt)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 150, mode: .balanced), 0.045, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .balanced), 0.1154, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: .balanced), 0.1829, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1800, mode: .balanced), 0.2308, accuracy: 0.005)
-
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 150, mode: .deliberate), 0.0743, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .deliberate), 0.2308, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: .deliberate), 0.3658, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1800, mode: .deliberate), 0.4500, accuracy: 0.005)
-
+    func testPointerSpeedPresetsExplicitThresholdAndHeldButtons() {
+        for (distance, seconds) in [(1.5, 0.00088283), (150, 0.05433234), (600, 0.11538462),
+                                    (1200, 0.15209114), (1800, 0.17459334)] {
+            XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: distance, mode: .balanced),
+                           seconds, accuracy: 0.000001)
+            XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: distance, mode: .deliberate),
+                           seconds * 2, accuracy: 0.000001)
+        }
         XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .fast), 0.0)
         XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .balanced, reduceMotion: true), 0.0)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1.5, mode: .balanced), 0.0)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: .deliberate, dragging: true),
+                       1200.0 / 2600, accuracy: 0.000001)
+        for mode in PointerSpeedMode.allCases {
+            for speed in [1.0, 99.5, 5199, 5200] {
+                XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: mode,
+                                                               explicitSpeedPtPerSec: speed),
+                               1200 / speed, accuracy: 0.000001)
+            }
+            XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: mode,
+                                                           explicitSpeedPtPerSec: 5201), 0)
+            XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: mode,
+                                                           explicitSpeedPtPerSec: 6000, dragging: true),
+                           0.2, accuracy: 0.000001)
+        }
     }
 
     func testWave4AudioChunkerVoiceProcessingSafetyAndCoordinatorWire() throws {
@@ -1759,11 +1793,11 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .waiting))
         XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .paused))
 
-        // Unified capsule widths: idle compact < active compact < expanded inline composer
+        // The stop control uses the existing trailing space of the compact bar.
         let idleW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .idle)
         let activeW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .working)
         let expandedW = OverlayWindowController.capsuleWidth(isComposerOpen: true, state: .idle)
-        XCTAssertLessThan(idleW, activeW)
+        XCTAssertEqual(idleW, activeW)
         XCTAssertLessThan(activeW, expandedW)
 
         // Send arrow icon hidden when composer closed or empty; visible only when non-empty

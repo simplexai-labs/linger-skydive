@@ -4,15 +4,19 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 NATIVE_DIR="$ROOT_DIR/native/macos"
 ALLOW_NO_TCC=0
+EXPECT_LOCKED=0
 
 for arg in "$@"; do
   case "$arg" in
     --allow-no-tcc)
       ALLOW_NO_TCC=1
       ;;
+    --expect-locked)
+      EXPECT_LOCKED=1
+      ;;
     *)
       echo "Unknown option: $arg" >&2
-      echo "Usage: $0 [--allow-no-tcc]" >&2
+      echo "Usage: $0 [--allow-no-tcc] [--expect-locked]" >&2
       exit 2
       ;;
   esac
@@ -26,112 +30,33 @@ else
 fi
 
 echo "==> [1/5] Running Swift unit tests..."
-swift test --package-path "$NATIVE_DIR"
-
-echo "==> [2/5] Building release SwiftPM targets..."
-swift build -c release --package-path "$NATIVE_DIR"
-BIN_DIR="$(swift build -c release --package-path "$NATIVE_DIR" --show-bin-path)"
+swift test --package-path "$NATIVE_DIR" --jobs "${SWIFT_JOBS:-2}"
 
 WORK_DIR="$(mktemp -d /tmp/skydive-smoke.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
+echo "==> [2/5] Building signed release SwiftPM targets..."
+bash "$ROOT_DIR/scripts/package-macos-app.sh" --profile standalone --out "$WORK_DIR" --verify
+
 echo "==> [3/5] Verifying flat zero-dep direct swiftc compilation ($SWIFT_TARGET)..."
 DIRECT_BIN="$WORK_DIR/linger-skydive-direct"
-swiftc -O -target "$SWIFT_TARGET" \
+swiftc -O -j 2 -package-name OpenSkydiveMacOS -target "$SWIFT_TARGET" \
   "$NATIVE_DIR"/Sources/SkydiveKit/*.swift \
   "$NATIVE_DIR"/Sources/SkydiveApp/main.swift \
   -o "$DIRECT_BIN"
 file "$DIRECT_BIN"
 
-echo "==> [4/5] Packaging OpenSkydiveOverlay.app and FixtureApp.app..."
+echo "==> [4/5] Checking both package entries and embedded resources..."
 OVERLAY_APP="$WORK_DIR/OpenSkydiveOverlay.app"
 OVERLAY_EXE="$OVERLAY_APP/Contents/MacOS/OpenSkydiveOverlay"
-mkdir -p "$OVERLAY_APP/Contents/MacOS" "$OVERLAY_APP/Contents/Resources"
-cp "$BIN_DIR/OpenSkydiveOverlay" "$OVERLAY_EXE"
-chmod 755 "$OVERLAY_EXE"
-if [[ -f "$NATIVE_DIR/Resources/linger-skydive.icns" ]]; then
-  cp "$NATIVE_DIR/Resources/linger-skydive.icns" "$OVERLAY_APP/Contents/Resources/linger-skydive.icns"
-fi
-
-cat > "$OVERLAY_APP/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDevelopmentRegion</key>
-  <string>en</string>
-  <key>CFBundleDisplayName</key>
-  <string>OpenSkydiveOverlay</string>
-  <key>CFBundleExecutable</key>
-  <string>OpenSkydiveOverlay</string>
-  <key>CFBundleIconFile</key>
-  <string>linger-skydive</string>
-  <key>CFBundleIdentifier</key>
-  <string>com.heylinger.open-skydive</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>CFBundleName</key>
-  <string>OpenSkydiveOverlay</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
-  <key>CFBundleVersion</key>
-  <string>1</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>14.0</string>
-  <key>LSUIElement</key>
-  <true/>
-  <key>NSMicrophoneUsageDescription</key>
-  <string>OpenSkydive uses the microphone for push-to-talk voice commands.</string>
-  <key>NSScreenCaptureUsageDescription</key>
-  <string>OpenSkydive captures the active display to understand screen context.</string>
-  <key>NSAppleEventsUsageDescription</key>
-  <string>OpenSkydive automates macOS windows when authorized.</string>
-</dict>
-</plist>
-PLIST
-
-FIXTURE_APP="$WORK_DIR/FixtureApp.app"
-FIXTURE_EXE="$FIXTURE_APP/Contents/MacOS/FixtureApp"
-mkdir -p "$FIXTURE_APP/Contents/MacOS"
-cp "$BIN_DIR/FixtureApp" "$FIXTURE_EXE"
-chmod 755 "$FIXTURE_EXE"
-
-cat > "$FIXTURE_APP/Contents/Info.plist" <<'PLIST'
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>CFBundleDevelopmentRegion</key>
-  <string>en</string>
-  <key>CFBundleExecutable</key>
-  <string>FixtureApp</string>
-  <key>CFBundleIdentifier</key>
-  <string>com.heylinger.open-skydive.fixture</string>
-  <key>CFBundleInfoDictionaryVersion</key>
-  <string>6.0</string>
-  <key>CFBundleName</key>
-  <string>FixtureApp</string>
-  <key>CFBundlePackageType</key>
-  <string>APPL</string>
-  <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
-  <key>CFBundleVersion</key>
-  <string>1</string>
-  <key>LSMinimumSystemVersion</key>
-  <string>14.0</string>
-</dict>
-</plist>
-PLIST
-
-codesign --force --sign - "$OVERLAY_APP"
-codesign --verify --deep --strict "$OVERLAY_APP"
-codesign --force --sign - "$FIXTURE_APP"
-codesign --verify --deep --strict "$FIXTURE_APP"
+FIXTURE_EXE="$WORK_DIR/FixtureApp.app/Contents/MacOS/FixtureApp"
+test -x "$OVERLAY_EXE" && test -x "$FIXTURE_EXE"
+test -x "$OVERLAY_APP/Contents/SharedSupport/SkydiveHelper.app/Contents/MacOS/SkydiveHelper"
+test -s "$OVERLAY_APP/Contents/Resources/VoiceSounds/start.caf"
+test -s "$OVERLAY_APP/Contents/Resources/VoiceSounds/end.caf"
 
 echo "==> [5/5] Running real UDS WebSocket + Overlay + FixtureApp smoke..."
-python3 - "$OVERLAY_EXE" "$FIXTURE_EXE" "$WORK_DIR" "$ALLOW_NO_TCC" <<'PY'
+python3 - "$OVERLAY_EXE" "$FIXTURE_EXE" "$WORK_DIR" "$ALLOW_NO_TCC" "$EXPECT_LOCKED" <<'PY'
 import base64
 import hashlib
 import json
@@ -145,6 +70,7 @@ import time
 
 overlay_exe, fixture_exe, work_dir, allow_no_tcc_str = sys.argv[1:5]
 allow_no_tcc = allow_no_tcc_str == "1"
+expect_locked = sys.argv[5] == "1"
 
 sock_dir = os.path.join(work_dir, "sock")
 os.makedirs(sock_dir, mode=0o700, exist_ok=True)
@@ -165,6 +91,14 @@ srv.settimeout(10.0)
 env = os.environ.copy()
 env["SKYDIVE_CONTROL_SOCKET"] = sock_path
 env["SKYDIVE_CONTROL_TOKEN_FILE"] = token_path
+settings_srv = settings_conn = None
+if expect_locked:
+    settings_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    env["SKYDIVE_SETTINGS_SOCKET"] = os.path.join(sock_dir, "settings.sock")
+    env["SKYDIVE_SETTINGS_TOKEN"] = os.urandom(32).hex()
+    settings_srv.bind(env["SKYDIVE_SETTINGS_SOCKET"])
+    settings_srv.listen(1)
+    settings_srv.settimeout(5.0)
 
 overlay_proc = subprocess.Popen(
     [overlay_exe],
@@ -281,10 +215,65 @@ try:
             "or pass --allow-no-tcc in headless CI."
         )
         send_ws_text(conn, make_env("session.stop", {"reason": "tcc_preflight_exit"}))
-        if not allow_no_tcc:
+        if not allow_no_tcc or expect_locked:
             print(f"  [fail] {msg}", file=sys.stderr)
             sys.exit(2)
         print(f"  [warn] {msg} (--allow-no-tcc enabled; skipping live GUI assertions)")
+        sys.exit(0)
+
+    if expect_locked:
+        settings_conn, _ = settings_srv.accept()
+        settings_conn.settimeout(3.0)
+        assert recv_exact(settings_conn, 65) == (env["SKYDIVE_SETTINGS_TOKEN"] + "\n").encode()
+        settings_conn.sendall(b'{"sequence":1,"refresh":true,"sections":[]}\n')
+        pending = b""
+        send_ws_text(conn, make_env("session.created", {
+            "session_id": "smoke-lock", "mode": "dry-run", "protocol_version": 1,
+            "capabilities": ["vision", "ax"], "protected_bundle_ids": [],
+        }))
+        blocked = False
+        stages = []
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            ready = select.select([conn, settings_conn], [], [], 0.1)[0]
+            if settings_conn in ready:
+                packet = settings_conn.recv(65536)
+                assert packet, "Settings connection closed"
+                pending += packet
+                while b"\n" in pending:
+                    line, pending = pending.split(b"\n", 1)
+                    if not blocked or not line.startswith(b"{"):
+                        continue
+                    state = json.loads(line)
+                    if state["sequence"] != -1:
+                        continue
+                    if not stages and state["visible"] and state["working"]:
+                        stages.append("working")
+                        send_ws_text(conn, make_env("ui.visibility", {"visible": False}))
+                    elif len(stages) == 1 and not state["visible"] and state["working"]:
+                        stages.append("hidden-working")
+                        send_ws_text(conn, make_env("computer.label.updated", {"state": "done", "label": "Done"}))
+                    elif len(stages) == 2 and not state["working"] and not state["visible"] and not state["returning"]:
+                        stages.append("closed")
+                        assert state["settingsReady"] and state["canReopen"]
+            if conn not in ready:
+                continue
+            op, payload = read_ws_frame(conn)
+            assert op != 0x2, "Media emitted while locked"
+            if op == 0x1:
+                msg = json.loads(payload)
+                assert msg["type"] not in ["media.frame.meta", "ax.elements"], "Desktop emitted while locked"
+                if not blocked and msg["type"] == "computer.input.nack" and msg["data"]["reason"] == "secure_input":
+                    blocked = True
+                    # Exercise the real launcher channel with status-only messages.
+                    # Never issue desktop commands, request audio or open the editor.
+                    send_ws_text(conn, make_env("ui.visibility", {"visible": True, "open_composer": False}))
+                    send_ws_text(conn, make_env("computer.label.updated", {"state": "working", "label": "Test"}))
+        assert blocked, "Expected an explicit privacy interruption"
+        assert stages == ["working", "hidden-working", "closed"], stages
+        print("  [ok] Native launcher reported working, hidden while working, then closed on completion")
+        print("  [ok] Locked desktop: secure_input interruption, zero media or AX snapshots during 4s")
+        send_ws_text(conn, make_env("session.stop", {"reason": "user_stop"}))
         sys.exit(0)
 
     # Launch FixtureApp for real ScreenCaptureKit + AX + dry-run + guide smoke
@@ -354,12 +343,12 @@ try:
             elif msg["type"] == "ax.elements":
                 raw_dump = json.dumps(msg["data"])
                 assert "fixture-secret-12345" not in raw_dump, "AXSecureTextField value leaked!"
-                if len(msg["data"].get("elements", [])) > 0:
+                if "Click Target" in raw_dump and "Public Input" in raw_dump:
                     got_ax = True
 
     assert got_jpeg, "Expected >= 1 ScreenCaptureKit JPEG frame"
     assert got_meta, "Expected valid media.frame.meta with width>0, height>0, frame_gen>=1 and displays[].rect[4]"
-    assert got_ax, "Expected >= 1 AX element in ax.elements"
+    assert got_ax, "Fixture button and public input missing from ax.elements"
     print("  [ok] Real SCStream JPEG frame, media.frame.meta & AX snapshot (AXSecureTextField omitted) verified")
 
     results = {}
@@ -473,6 +462,10 @@ try:
 
     send_ws_text(conn, make_env("session.stop", {"reason": "user_stop"}))
 finally:
+    if settings_conn:
+        settings_conn.close()
+    if settings_srv:
+        settings_srv.close()
     if fixture_proc and fixture_proc.poll() is None:
         fixture_proc.terminate()
     try:
@@ -482,4 +475,4 @@ finally:
     srv.close()
 PY
 
-echo "==> All M2 macOS smoke checks passed."
+echo "==> macOS smoke run complete. See assertions above for GUI coverage."

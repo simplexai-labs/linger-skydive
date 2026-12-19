@@ -1,6 +1,9 @@
 import { LineParser } from "../parser/line-parser.js";
 import type { SkydiveMode, StreamingCommandUpdate } from "../protocol/types.js";
-import { normalizeShellObfuscation } from "../safety/safety-gate.js";
+import {
+  isSensitiveOperation,
+  normalizeShellObfuscation,
+} from "../safety/safety-gate.js";
 
 const LIVE_TYPING_LOOKBEHIND_CHARS = 24;
 
@@ -12,7 +15,8 @@ const STREAM_ELEVATED_KEYWORD_RE =
 
 function isUnsafeForLiveTyping(text: string): boolean {
   if (text.includes("\n") || text.includes("\r")) return true;
-  if (STREAM_ELEVATED_KEYWORD_RE.test(text)) return true;
+  if (isSensitiveOperation(text) || STREAM_ELEVATED_KEYWORD_RE.test(text))
+    return true;
   const normalized = normalizeShellObfuscation(text);
   return (
     STREAM_DANGEROUS_PREFIX_RE.test(normalized) ||
@@ -47,6 +51,7 @@ interface ActiveStreamState {
   readonly commandId: string;
   readonly commandType: "type" | "ink" | "label";
   emittedRawChars: number;
+  emittedPoints?: number;
   pendingSafeText: string;
   fullText: string;
   cancelled: boolean;
@@ -269,9 +274,18 @@ export class StreamingCommandEmitter {
     }
 
     const line = this.#lineBuffer.trimStart();
+    if (/^(polyline|ink\s+(?:pen[2-7]?|marker))\s/i.test(line)) {
+      this.#previewStroke(line, ctx, updates);
+      return;
+    }
     const quoteStart = line.indexOf('"');
     if (!this.#active) {
-      if (!/^(point|label|circle|arrow|step)\s/i.test(line)) return;
+      if (
+        !/^(point|label|circle|arrow|line|platter|ink\s+text1|step)\s/i.test(
+          line,
+        )
+      )
+        return;
       const prefix = quoteStart < 0 ? line : line.slice(0, quoteStart);
       // A chunk boundary can split a coordinate. Only a token separator
       // closes the geometry, which must pass the final command's bounds.
@@ -324,6 +338,58 @@ export class StreamingCommandEmitter {
       input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
       input_capture_ntp_ms: ctx.inputCaptureNtpMs,
       append,
+    });
+  }
+
+  #previewStroke(
+    line: string,
+    ctx: StreamingEmitterContext,
+    updates: StreamingCommandUpdate[],
+  ): void {
+    // Ignore the unfinished token, even if it currently looks like a number.
+    const closed = line
+      .replace(/[^\s,]+$/, "")
+      .trim()
+      .split(/[\s,]+/);
+    if (!closed.at(-1)) closed.pop();
+    const header = closed[0]?.toLowerCase() === "ink" ? 2 : 1;
+    if ((closed.length - header) % 2) closed.pop();
+    if (closed.length - header < 4) return;
+    const emitted = this.#active?.emittedPoints ?? 0;
+    if ((closed.length - header) / 2 <= emitted) return;
+    const parsed = this.#parser.parseLine(closed.join(" "));
+    if (!parsed.ok || !parsed.command.points) {
+      this.#suppressPreview = true;
+      updates.push(...this.cancelActive(ctx));
+      return;
+    }
+    const points: [number, number][] = [];
+    for (const [x, y] of parsed.command.points.slice(emitted)) {
+      const pt = ctx.toGlobalPoint ? ctx.toGlobalPoint(x, y) : { x, y };
+      if (!Number.isFinite(pt.x) || !Number.isFinite(pt.y)) {
+        this.#suppressPreview = true;
+        updates.push(...this.cancelActive(ctx));
+        return;
+      }
+      points.push([pt.x, pt.y]);
+    }
+    this.#active ??= {
+      commandId: this.#nextCommandId(),
+      commandType: "ink",
+      emittedRawChars: 0,
+      pendingSafeText: "",
+      fullText: "",
+      cancelled: false,
+    };
+    this.#active.emittedPoints = parsed.command.points.length;
+    updates.push({
+      op: emitted ? "delta" : "begin",
+      command_id: this.#active.commandId,
+      command_type: "ink",
+      batch_seq: ctx.batchSeq,
+      input_capture_monotonic_ms: ctx.inputCaptureMonotonicMs,
+      input_capture_ntp_ms: ctx.inputCaptureNtpMs,
+      points,
     });
   }
 

@@ -118,10 +118,40 @@ export interface CodexAppServerTurnParams {
   readonly model?: string;
   readonly effort?: string;
   readonly turnTimeoutMs?: number;
+  /** The CLI owns the retry. No command may be replayed by the caller. */
+  readonly onRateLimited?: () => void;
+  readonly onProviderRetry?: () => void;
   readonly onUsage?: (usage: {
     readonly inputTokens?: number;
     readonly outputTokens?: number;
   }) => void;
+}
+
+/** The error can contain byte counts and arbitrary server text. Only classify
+ * an actual HTTP status or an explicit throttling diagnostic. */
+function isRateLimit(error: unknown): boolean {
+  const object = (value: unknown): Record<string, unknown> =>
+    value && typeof value === "object"
+      ? (value as Record<string, unknown>)
+      : {};
+  const detail = object(error);
+  const info = object(detail.codexErrorInfo);
+  const statuses = [detail, info, ...Object.values(info).map(object)].flatMap(
+    (part) => [part.httpStatusCode, part.statusCode, part.status, part.code],
+  );
+  if (statuses.some((code) => code === 429 || code === "429")) return true;
+  if (
+    detail.code === "rate_limit_exceeded" ||
+    detail.codexErrorInfo === "usageLimitExceeded"
+  )
+    return true;
+  const message = typeof error === "string" ? error : detail.message;
+  return (
+    typeof message === "string" &&
+    /\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?)\s*:?\s*429\b|\btoo many requests\b|\brate[ -]?limit(?:ed|ing| exceeded| reached)?\b/i.test(
+      message,
+    )
+  );
 }
 
 // A caller may stop waiting for startup, but the RPC must still settle so
@@ -504,6 +534,7 @@ class AsyncMessageQueue {
 
   async next(
     timeoutMs: number,
+    timeoutError: () => Error,
     signal?: AbortSignal,
   ): Promise<JsonRpcMessage | null> {
     if (this.#items.length > 0) {
@@ -537,11 +568,7 @@ class AsyncMessageQueue {
           signal?.removeEventListener("abort", onAbort);
           const idx = this.#waiters.indexOf(onMessage);
           if (idx >= 0) this.#waiters.splice(idx, 1);
-          reject(
-            new Error(
-              `Codex turn timed out after ${Math.round(timeoutMs / 1000)}s`,
-            ),
-          );
+          reject(timeoutError());
         },
         Math.max(100, timeoutMs),
       );
@@ -959,16 +986,20 @@ export class CodexAppServerClient {
       turnId = started;
       const turnTimeoutMs = params.turnTimeoutMs ?? 90_000;
       const deadline = Date.now() + turnTimeoutMs;
+      let rateLimited = false;
+      let retryNotified = false;
+      const timeoutError = () =>
+        new Error(
+          rateLimited
+            ? "Model rate limit reached. Please try again later."
+            : `Codex turn timed out after ${Math.round(turnTimeoutMs / 1000)}s`,
+        );
 
       while (true) {
         if (signal?.aborted) break;
         const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          throw new Error(
-            `Codex turn exceeded ${Math.round(turnTimeoutMs / 1000)}s timeout`,
-          );
-        }
-        const msg = await queue.next(remaining, signal);
+        if (remaining <= 0) throw timeoutError();
+        const msg = await queue.next(remaining, timeoutError, signal);
         if (msg === null) {
           const tail = this.#transport.stderrTail();
           throw new Error(
@@ -1146,6 +1177,14 @@ export class CodexAppServerClient {
           if (typeof last?.outputTokens === "number") {
             outputTokens = last.outputTokens;
           }
+        } else if (method === "error" && p.willRetry === true) {
+          if (!rateLimited && isRateLimit(p.error)) {
+            rateLimited = true;
+            params.onRateLimited?.();
+          } else if (!retryNotified && !rateLimited) {
+            params.onProviderRetry?.();
+          }
+          retryNotified = true;
         } else if (method === "error" && !p.willRetry) {
           const errObj =
             p.error && typeof p.error === "object"

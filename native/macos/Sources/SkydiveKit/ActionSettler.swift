@@ -270,6 +270,7 @@ public enum SettleReason: String, Codable, Sendable, Equatable {
 
 public enum ActionSettleDecision: Equatable, Sendable {
     case pending
+    case timedOut(elapsed: Double)
     case settled(reason: SettleReason, settledFrameSeq: UInt64, settleMs: Double)
 }
 
@@ -294,7 +295,8 @@ public struct ActionSettlerStateMachine: Sendable {
     public private(set) var observedMenuOpened: Bool = false
     public private(set) var stableCount: Int = 0
     private var previousFrameGrid: [UInt8]?
-    private var lastFrameSeq: UInt64 = 0
+    fileprivate private(set) var lastFrameSeq: UInt64 = 0
+    private var lastCaptureMs: Double = -.infinity
 
     /// Dynamic timeout ceilings per action verb and surface (P1.6):
     /// >= 350 ms for clicks inside `AXWebArea`, 650 ms for `open`, 180 ms for native actions.
@@ -328,7 +330,7 @@ public struct ActionSettlerStateMachine: Sendable {
     }
 
     public mutating func recordAXEvent(_ event: ObservedAXEvent) {
-        guard targetPID == 0 || event.pid == targetPID else { return }
+        guard event.timestampMs >= startedAtMs, targetPID == 0 || event.pid == targetPID else { return }
         switch event.kind {
         case .windowCreated, .sheetCreated:
             sawRelevantAXEvent = true
@@ -353,7 +355,11 @@ public struct ActionSettlerStateMachine: Sendable {
         nowMs: Double
     ) -> ActionSettleDecision {
         let elapsed = max(0.0, nowMs - startedAtMs)
+        guard elapsed < timeoutMs else { return .timedOut(elapsed: elapsed) }
+        guard nowMs >= startedAtMs, nowMs > lastCaptureMs, frameSeq > lastFrameSeq,
+              !grid.isEmpty, grid.count == baselineGrid.count else { return .pending }
         lastFrameSeq = frameSeq
+        lastCaptureMs = nowMs
 
         if !sawBaselineChange {
             let deltaFromBaseline = Self.meanAbsoluteDelta(baselineGrid, grid)
@@ -380,9 +386,6 @@ public struct ActionSettlerStateMachine: Sendable {
                     stableCount = 1
                 }
             }
-            if elapsed >= timeoutMs {
-                return .settled(reason: .timeout, settledFrameSeq: frameSeq, settleMs: elapsed)
-            }
             return .pending
         }
 
@@ -407,16 +410,13 @@ public struct ActionSettlerStateMachine: Sendable {
             stableCount = 1
         }
 
-        if elapsed >= timeoutMs {
-            return .settled(reason: .timeout, settledFrameSeq: frameSeq, settleMs: elapsed)
-        }
         return .pending
     }
 
     public func checkTimeout(nowMs: Double) -> ActionSettleDecision {
         let elapsed = max(0.0, nowMs - startedAtMs)
         if elapsed >= timeoutMs {
-            return .settled(reason: .timeout, settledFrameSeq: lastFrameSeq, settleMs: elapsed)
+            return .timedOut(elapsed: elapsed)
         }
         return .pending
     }
@@ -428,6 +428,66 @@ public struct ActionSettlerStateMachine: Sendable {
             sum += abs(Int(a[i]) - Int(b[i]))
         }
         return Double(sum) / Double(a.count)
+    }
+}
+
+/// One waiter belongs to exactly one command on the serial command queue.
+/// The capture queue never blocks and only wakes this command after publishing its JPEG.
+final class ActionReceiptWaiter: @unchecked Sendable {
+    let commandID: String
+    let frameGen: UInt64
+    private let lock = NSLock()
+    private let ready = DispatchSemaphore(value: 0)
+    private var machine: ActionSettlerStateMachine
+    private var decision = ActionSettleDecision.pending
+    private var cancelled = false
+
+    init(commandID: String, frameGen: UInt64, machine: ActionSettlerStateMachine) {
+        self.commandID = commandID
+        self.frameGen = frameGen
+        self.machine = machine
+    }
+
+    func observe(_ event: ObservedAXEvent) {
+        lock.withLock { machine.recordAXEvent(event) }
+    }
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+        ready.signal()
+    }
+
+    func publish(grid: [UInt8], seq: UInt64, generation: UInt64, capturedAt: Double) -> Bool {
+        lock.withLock {
+            guard !cancelled, decision == .pending else { return false }
+            guard generation == frameGen else {
+                cancelled = true
+                ready.signal()
+                return false
+            }
+            let previous = machine.lastFrameSeq
+            decision = machine.ingestFrame(grid: grid, frameSeq: seq, nowMs: capturedAt)
+            guard decision == .pending else {
+                ready.signal()
+                return false
+            }
+            // An idle screen produces no second stream callback. Sample once more
+            // when a baseline change or a target event actually needs confirmation.
+            return machine.lastFrameSeq != previous && machine.stableCount == 1
+        }
+    }
+
+    func wait() -> ActionSettleDecision {
+        let deadline = lock.withLock { machine.startedAtMs + machine.timeoutMs }
+        let delay = max(0, deadline - SkydiveProtocolConstants.monotonicNowMs())
+        _ = ready.wait(timeout: .now() + delay / 1000)
+        return lock.withLock {
+            guard !cancelled else { return .pending }
+            if decision == .pending {
+                decision = machine.checkTimeout(nowMs: max(deadline, SkydiveProtocolConstants.monotonicNowMs()))
+            }
+            return decision
+        }
     }
 }
 

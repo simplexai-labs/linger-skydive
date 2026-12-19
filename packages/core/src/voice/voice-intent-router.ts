@@ -1,14 +1,44 @@
 import { randomUUID } from "node:crypto";
 
 import type { ModelAdapter } from "../models/adapters.js";
-import {
-  createNoopLogger,
-  type SkydiveLogger,
-} from "../protocol/types.js";
+import { createNoopLogger, type SkydiveLogger } from "../protocol/types.js";
 
 const DEFAULT_ROUTER_TIMEOUT_MS = 1_800;
 const MAX_APP_NAME_CHARS = 120;
 const MAX_DICTATE_CHARS = 4_000;
+
+/** Exact spoken commands only. Allow repetitions and a clipped or
+ * misrecognized final syllable of "stop the current task" while busy.
+ * Do not pick up negations, quoted instructions or embedded verbs. */
+export function isSpokenStop(text: string, busy: boolean): boolean {
+  if (text.length > 128) return false;
+  const parts = text
+    .trim()
+    .split(/[.!,\u3002\uff01\uff0c]+/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return (
+    parts.length > 0 &&
+    parts.every((part) => {
+      if (
+        /^(?:please |skydive )?(?:stop|cancel|abort|halt)(?: now| (?:this|the current) task)?$/iu.test(
+          part,
+        )
+      )
+        return true;
+      const phrase = part.replace(/\s+/gu, "");
+      return (
+        /^\u8bf7?(?:\u505c(?:\u6b62|\u4e0b|\u4e00\u4e0b)?|\u53d6\u6d88)(?:(?:\u5f53\u524d|\u8fd9\u4e2a)?\u4efb\u52a1)?$/u.test(
+          phrase,
+        ) ||
+        (busy &&
+          /^\u8bf7?\u505c\u6b62\u5f53\u524d\u4efb\p{Script=Han}?$/u.test(
+            phrase,
+          ))
+      );
+    })
+  );
+}
 
 const MODIFIER_ALIASES: Readonly<Record<string, string>> = {
   cmd: "cmd",
@@ -161,7 +191,10 @@ function sanitizeDictatedText(
       prefix.length > 0 &&
       text.toLowerCase().startsWith(prefix.toLowerCase())
     ) {
-      text = text.slice(prefix.length).replace(/^[\s:,-]+/, "").trim();
+      text = text
+        .slice(prefix.length)
+        .replace(/^[\s:,-]+/, "")
+        .trim();
     }
   }
   if (text.length === 0 || text.length > MAX_DICTATE_CHARS) {
@@ -170,7 +203,9 @@ function sanitizeDictatedText(
   return text;
 }
 
-function extractFirstJsonObject(raw: string): Record<string, unknown> | undefined {
+function extractFirstJsonObject(
+  raw: string,
+): Record<string, unknown> | undefined {
   const cleaned = raw
     .trim()
     .replace(/^```(?:json)?\s*/i, "")
@@ -232,10 +267,7 @@ export function routeDecisionToScriptedLines(
         `done ${JSON.stringify(`Opened ${decision.app}`)}`,
       ];
     case "dictate":
-      return [
-        `type ${JSON.stringify(decision.text)}`,
-        'done "Dictated text"',
-      ];
+      return [`type ${JSON.stringify(decision.text)}`, 'done "Dictated text"'];
     case "press_key":
       return [
         `press ${decision.key}`,
@@ -266,6 +298,7 @@ export function createVoiceRouterFromModelAdapter(
       for await (const chunk of adapter.planStream(
         {
           turnId: `route-${randomUUID()}`,
+          purpose: "voice_intent",
           userText: userPrompt,
           mode: "dry-run",
           coordinateSpace: "norm1000",
@@ -296,7 +329,10 @@ export class VoiceIntentRouter {
   constructor(options: VoiceIntentRouterOptions = {}) {
     this.#model = options.model;
     this.#getFallbackAdapter = options.getFallbackAdapter;
-    this.#timeoutMs = Math.max(150, options.timeoutMs ?? DEFAULT_ROUTER_TIMEOUT_MS);
+    this.#timeoutMs = Math.max(
+      150,
+      options.timeoutMs ?? DEFAULT_ROUTER_TIMEOUT_MS,
+    );
     this.#logger = options.logger ?? createNoopLogger();
   }
 
@@ -340,6 +376,10 @@ export class VoiceIntentRouter {
       return { intent: "look" };
     }
 
+    // An undecided interruption must not replace an active task with ambient speech.
+    const fallback: VoiceRouteDecision = context.activeTaskRunning
+      ? { intent: "ignore" }
+      : { intent: "look" };
     const payload = JSON.stringify({
       transcript: trimmed,
       dictation_active: context.dictationActive ?? this.#dictationActive,
@@ -358,7 +398,7 @@ export class VoiceIntentRouter {
     };
     if (signal?.aborted) {
       clearTimeout(timer);
-      return { intent: "look" };
+      return fallback;
     }
     signal?.addEventListener("abort", onExternalAbort, { once: true });
 
@@ -369,14 +409,14 @@ export class VoiceIntentRouter {
         timeoutAbort.signal,
       );
       if (timeoutAbort.signal.aborted) {
-        return { intent: "look" };
+        return fallback;
       }
       return parseVoiceRouteResponse(raw);
     } catch (error) {
       this.#logger.warn("skydive.voice.router_fallback", {
         reason: error instanceof Error ? error.message : String(error),
       });
-      return { intent: "look" };
+      return fallback;
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onExternalAbort);

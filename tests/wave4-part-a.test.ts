@@ -252,7 +252,9 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
         },
       );
       expect(multiRes.records.length).toBe(2);
-      expect(multiRes.records[0]?.verdict.reason).toBe("live_typing_screened");
+      expect(multiRes.records[0]?.verdict.outcome).toBe("allow");
+      expect(multiRes.records[0]?.command.text).toBe("safe hello");
+      expect(multiRes.records[0]?.cmdId).not.toContain("stream");
       expect(multiRes.records[1]?.verdict.outcome).toBe("block");
       expect(multiRes.records[1]?.verdict.rule).toBe("rule1_hard_deny");
     } finally {

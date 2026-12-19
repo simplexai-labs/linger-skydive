@@ -168,6 +168,71 @@ async function waitFor(
 }
 
 describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () => {
+  it("records only completed free speech, once, without interrupting a screen task", async () => {
+    const xai = await startMockXaiRealtimeServer();
+    const engine = new SkydiveEngine({
+      dbPath: ":memory:",
+      settings: { mode: "drive", voiceMode: "xai-live" },
+      modelAdapter: new FakeModelAdapter({ scriptedLines: ["done"] }),
+      xaiConfig: {
+        apiKey: "test-only",
+        webSocketUrl: xai.url,
+        allowInsecureLoopbackWsForTesting: true,
+      },
+    });
+    const client = new SkydiveControlClient({
+      socketPath: await engine.start(),
+      authToken: engine.authToken,
+    });
+    try {
+      await client.connect(true);
+      const task = engine.memory!.beginTurn("Existing screen task");
+      client.sendJson("input.audio.start", {
+        sample_rate: 24000,
+        commit: true,
+      });
+      await waitFor(() =>
+        xai.receivedJson.some((m) => m.type === "session.update"),
+      );
+      const send = xai.sendServerEvent;
+      const respond = (id: string, status: string) => {
+        send({ type: "response.created", response: { id } });
+        for (const delta of ["First ", "word"])
+          send({ type: "response.text.delta", response_id: id, delta });
+        send({ type: "response.done", response: { id, status } });
+      };
+      for (const id of ["interim", "cancelled", "live"]) {
+        send({ type: "input_audio_buffer.speech_started", item_id: id });
+        send({
+          type: "conversation.item.input_audio_transcription.completed",
+          item_id: id,
+          transcript: "Question " + id,
+          status: id === "interim" ? "in_progress" : "completed",
+        });
+        respond(
+          "response-" + id,
+          id === "cancelled" ? "cancelled" : "completed",
+        );
+      }
+      respond("duplicate", "completed");
+      send({ type: "response.done", response: { id: "duplicate" } });
+      await waitFor(() => engine.history().length >= 2);
+      expect(engine.history()).toMatchObject([
+        { userText: "Existing screen task", outcome: "active" },
+        {
+          userText: "Question live",
+          replies: ["First word"],
+          outcome: "completed",
+        },
+      ]);
+      expect(engine.memory?.currentTaskId).toBe(task.taskId);
+    } finally {
+      await client.close();
+      await engine.stop();
+      await xai.close();
+    }
+  });
+
   it("A01-A05, A11, A15: enforces final-transcript tool auth, per-turn mode clamping, FIFO tool serialization, markup silencing, and Escape cancel on xai-live", async () => {
     const xai = await startMockXaiRealtimeServer();
     const executedTurns: Array<{ text: string; mode: string }> = [];
@@ -527,7 +592,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     for (const chunk of sliceFrames(makeSinePcm16(360))) {
       engine.voice.handleMicPcm16(chunk, seq++);
     }
-    for (const chunk of sliceFrames(makeSilencePcm16(560))) {
+    for (const chunk of sliceFrames(makeSilencePcm16(1_240))) {
       engine.voice.handleMicPcm16(chunk, seq++);
     }
     await waitFor(() => localCalls.length === 1);
@@ -608,7 +673,12 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     const client = new SkydiveControlClient({
       socketPath,
       authToken: engine.authToken,
-      capabilities: ["mic_control", "playback_state", "turn_cancel"],
+      capabilities: [
+        "mic_control",
+        "playback_state",
+        "turn_cancel",
+        "safety_guardian_v1",
+      ],
     });
     const hostMessages: SkydiveEnvelope[] = [];
     const ttsBinary: SkydiveBinaryFrame[] = [];
@@ -618,11 +688,35 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     });
     await client.connect();
 
-    // A17: Capability-negotiated companion receives mic.control start when opensWithVoice=true
+    // A hidden reconnect cannot listen, even when voice is the preferred input.
+    await waitFor(() => hostMessages.some((m) => m.type === "permissions.get"));
+    expect(hostMessages.some((m) => m.type === "mic.control")).toBe(false);
+    expect(engine.controlCompanionMic("start")).toBe(false);
+    engine.open();
     await waitFor(() => hostMessages.some((m) => m.type === "mic.control"));
+    expect(
+      hostMessages.find((m) => m.type === "ui.visibility")?.data,
+    ).toMatchObject({
+      visible: true,
+      open_composer: true,
+      focus_composer: false,
+    });
+    engine.hide();
+    await waitFor(
+      () => hostMessages.filter((m) => m.type === "mic.control").length === 2,
+    );
+    expect(
+      hostMessages.filter((m) => m.type === "mic.control")[1]?.data,
+    ).toEqual({
+      action: "stop",
+      commit: false,
+    });
+    engine.open();
 
     // Start turn that speaks via streaming TTS and blocks on confirm.request (press cmd+delete)
-    const turnPromise = engine.runTurn("Delete item");
+    const turnPromise = engine.runTurn("Delete item", {
+      requiresVision: false,
+    });
     await waitFor(() => hostMessages.some((m) => m.type === "confirm.request"));
     await waitFor(() => ttsBinary.length === 1);
 
@@ -784,6 +878,10 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     const executed: Array<{ text: string; mode: string }> = [];
     let activeUserMode: "drive" | "guide" | "dry-run" | "background" = "drive";
     let gateA: (() => void) | undefined;
+    const releaseGate = () => {
+      gateA?.();
+      gateA = undefined;
+    };
     let playedMs = 0;
     let audioFrames = 0;
 
@@ -820,12 +918,15 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
                 cmdId: "cmd-del",
                 command: {
                   verb: "press",
-                  combo: "cmd+delete",
+                  category: "acting",
+                  args: ["cmd+delete"],
+                  keys: ["cmd", "delete"],
                   line: "press cmd+delete",
                 },
                 verdict: {
                   outcome: "confirm",
-                  risk: "high",
+                  risk: 0.9,
+                  rule: "rule3_always_confirm",
                   reason: "always_confirm_shortcut:cmd+delete",
                 },
                 executed: false,
@@ -1002,8 +1103,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       });
       await waitFor(() => gateA !== undefined);
       activeUserMode = "guide";
-      gateA?.();
-      gateA = undefined;
+      releaseGate();
       await waitFor(() =>
         xai.receivedJson.some(
           (m) =>
@@ -1055,8 +1155,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       });
       await waitFor(() => gateA !== undefined);
       session.bargeIn({ localSpeech: false });
-      gateA?.();
-      gateA = undefined;
+      releaseGate();
       await new Promise((r) => setTimeout(r, 30));
       expect(executed).toEqual([{ text: "gate-a", mode: "drive" }]);
 
@@ -1273,7 +1372,9 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     let virtualNowMs = 10_000;
 
     const engine = new SkydiveEngine({
-      modelAdapter: new FakeModelAdapter({ scriptedLines: ['done "Typed ok"'] }),
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ['done "Typed ok"'],
+      }),
       settings: {
         mode: "dry-run",
         voiceMode: "xai-live",
@@ -1361,9 +1462,9 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       await new Promise((r) => setTimeout(r, 40));
 
       expect(xai.receivedBinaryBytes()).toBe(bytesBeforeSpeaker);
-      expect(
-        hostMessages.filter((m) => m.type === "audio.clear").length,
-      ).toBe(clearsBeforeSpeaker);
+      expect(hostMessages.filter((m) => m.type === "audio.clear").length).toBe(
+        clearsBeforeSpeaker,
+      );
       expect(
         xai.receivedJson.filter((m) => m.type === "response.cancel").length,
       ).toBe(cancelsBeforeSpeaker);

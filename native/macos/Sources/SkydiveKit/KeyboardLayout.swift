@@ -395,26 +395,37 @@ public enum PointerKinematics {
     public static let referenceDistancePt: Double = 600.0
     public static let balancedSpeedPtPerSec: Double = 5_200.0
     public static let deliberateSpeedPtPerSec: Double = 2_600.0
+    // Local per-command budget, shared with the planner's receipt deadline.
+    static let maximumMoveDuration: TimeInterval = 10
 
     public static func durationSeconds(
         distancePt d: Double,
         mode: PointerSpeedMode,
         explicitSpeedPtPerSec: Double? = nil,
-        reduceMotion: Bool = false
+        reduceMotion: Bool = false,
+        dragging: Bool = false
     ) -> TimeInterval {
-        if reduceMotion || d < 2.0 || mode == .fast {
-            return 0.0
+        guard !reduceMotion, d.isFinite, d > 0 else { return 0 }
+        if let speed = explicitSpeedPtPerSec {
+            guard speed.isFinite, speed >= 1, dragging || speed <= balancedSpeedPtPerSec else { return 0 }
+            return d / speed
         }
-        if let spd = explicitSpeedPtPerSec {
-            if spd >= balancedSpeedPtPerSec {
-                return 0.0
-            }
-            return min(0.6, max(0.03, d / max(100.0, spd)))
-        }
-        let vRef = (mode == .deliberate) ? deliberateSpeedPtPerSec : balancedSpeedPtPerSec
-        let tRef = referenceDistancePt / vRef
-        let raw = tRef * log2(1.0 + d / referenceDistancePt)
-        return min(0.45, max(0.045, raw))
+        guard mode != .fast else { return 0 }
+        let speed = mode == .deliberate ? deliberateSpeedPtPerSec : balancedSpeedPtPerSec
+        if dragging { return d / speed }
+        return referenceDistancePt * log1p(d / 100) / log(7.0) / speed
+    }
+
+    static func smoothstep(_ fraction: Double) -> Double {
+        let t = min(1, max(0, fraction))
+        return t * t * (3 - 2 * t)
+    }
+
+    static func easedProgress(_ fraction: Double) -> Double {
+        if fraction <= 0 { return 0 }
+        if fraction >= 1 { return 1 }
+        let t = 7 * fraction
+        return (1 - (1 + t) * exp(-t)) / (1 - 8 * exp(-7.0))
     }
 
     public static func distance(_ a: CGPoint, _ b: CGPoint) -> Double {

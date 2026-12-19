@@ -1,10 +1,12 @@
 import { once } from "node:events";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   BINARY_KIND_JPEG,
+  FakeModelAdapter,
   InstantCommandMatcher,
   SkydiveControlClient,
   SkydiveEngine,
+  type AxElementsData,
   type ComputerCommandsData,
   type HostToCompanionMessage,
   type MediaFrameMetaData,
@@ -28,7 +30,289 @@ function frame(seq: number, x: number, y: number): MediaFrameMetaData {
   };
 }
 
+function buttons(seq: number, names: readonly string[]): AxElementsData {
+  return {
+    table_id: "table-" + seq,
+    frame_seq: seq,
+    target_bundle_id: "com.example.editor",
+    target_pid: 42,
+    truncated: false,
+    elements: names.map((name, i) => ({
+      n: i + 1,
+      name,
+      role: "AXButton",
+      actions: ["AXPress"],
+      bounds: [100 + i * 160, 200, 100, 38],
+    })),
+  };
+}
+
+function observe(
+  engine: SkydiveEngine,
+  meta: MediaFrameMetaData,
+  ax?: AxElementsData,
+) {
+  engine.composition.updateFromMeta(meta);
+  engine.frameRing.pushMeta(meta);
+  if (ax) engine.frameRing.setAxElements(ax);
+  engine.frameRing.pushJpeg(meta.seq, Date.now(), new Uint8Array([meta.seq]));
+}
+
+function instantEngine(route?: string) {
+  const seen: [string, number | undefined, number | undefined][] = [];
+  const engine = new SkydiveEngine({
+    settings: { mode: "drive", provider: "fake", coordinateSpace: "pixels" },
+    awaitCommandResults: false,
+    voiceRouterModel: route
+      ? {
+          async classify() {
+            return route;
+          },
+        }
+      : undefined,
+    modelAdapter: new FakeModelAdapter({
+      scriptedLines(input) {
+        seen.push([input.mode, input.frameMeta?.seq, input.frameJpeg?.[0]]);
+        if (!input.frameMeta) return ['done "remembered"'];
+        return [route ? 'type "no"' : "press #1", 'done "attempt"'];
+      },
+    }),
+  });
+  onTestFinished(() => engine.stop());
+  const sent: ComputerCommandsData[] = [];
+  vi.spyOn(engine.server, "sendJson").mockImplementation((type, data) => {
+    if (type === "computer.commands") sent.push(data as ComputerCommandsData);
+    return true;
+  });
+  return { engine, sent, seen };
+}
+
+const submission = { submittedMonotonicMs: 150, targetPid: 42 };
+const original = buttons(1, ["Next", "Back"]);
+
 describe("Instant commands on submission", () => {
+  it("binds the requested name and index to the same submitted control table", async () => {
+    const { engine, sent, seen } = instantEngine();
+    observe(engine, frame(1, 40, 60), original);
+    const run = engine.runTurn("Click Next", submission);
+    expect(sent).toHaveLength(0);
+    observe(engine, frame(2, 40, 60), buttons(2, ["Back", "Next"]));
+    expect(await run).toMatchObject({
+      ok: true,
+      telemetry: { instantFastPath: true },
+    });
+    expect(seen).toHaveLength(0);
+    expect(sent).toMatchObject([
+      {
+        frame_seq: 2,
+        cmds: [{ line: "press #2", element: { table_id: "table-2" } }],
+      },
+    ]);
+  });
+
+  const risky = buttons(2, ["Next"]);
+  it.each([
+    ["missing", undefined],
+    ["duplicate", buttons(2, ["Next", "Next"])],
+    ["gone", buttons(2, ["Back"])],
+    [
+      "dialog",
+      {
+        ...risky,
+        elements: risky.elements.map((el) => ({ ...el, in_dialog: true })),
+      },
+    ],
+  ] as const)(
+    "rejects a %s button instead of replaying its index",
+    async (_, table) => {
+      const { engine, sent } = instantEngine();
+      observe(engine, frame(1, 40, 60), original);
+      const run = engine.runTurn("Click Next", submission);
+      observe(engine, frame(2, 40, 60), table);
+      expect(await run).toMatchObject({
+        ok: false,
+        errorCode: "instant_target_unavailable",
+      });
+      expect(sent).toHaveLength(0);
+    },
+  );
+
+  it("reprojects recognized text and never clicks stale pixels", async () => {
+    const { engine, sent } = instantEngine();
+    function label(seq: number, x: number): MediaFrameMetaData {
+      return {
+        ...frame(seq, 10, 40),
+        visual_labels: [
+          { text: "Next", bounds: [x, 100, 100, 40], ax_actionable: true },
+        ],
+      };
+    }
+    observe(engine, label(1, 30));
+    const moved = engine.runTurn("Click Next", { submittedMonotonicMs: 150 });
+    observe(engine, label(2, 530));
+    expect((await moved).ok).toBe(true);
+    expect(sent).toMatchObject([
+      { frame_seq: 2, cmds: [{ target: { x: 580, y: 120 } }] },
+    ]);
+    const gone = engine.runTurn("Click Next", { submittedMonotonicMs: 250 });
+    observe(engine, frame(3, 10, 40));
+    expect(await gone).toMatchObject({
+      ok: false,
+      errorCode: "instant_target_unavailable",
+    });
+    expect(sent).toHaveLength(1);
+  });
+
+  it("waits for post-submit pixels and sends nothing if none arrive", async () => {
+    vi.useFakeTimers();
+    try {
+      const { engine, sent } = instantEngine();
+      observe(engine, frame(1, 40, 60), original);
+      const run = engine.runTurn("Click Next", submission);
+      await vi.advanceTimersByTimeAsync(2050);
+      expect(await run).toMatchObject({ ok: false });
+      expect(sent).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the submitted pixels for read and ink requests, but omits them for recall", async () => {
+    const { engine, seen, sent } = instantEngine();
+    observe(engine, frame(1, 10, 40), original);
+    let seq = 1;
+    for (const prompt of [
+      "只告诉我屏幕上的入场码，不要操作。",
+      "请圈出保存按钮不要点击",
+      "Just highlight the Send button, do not click it.",
+      "Read the code on the screen. Do not take any action.",
+      "Read the badge, don't click the Register button.",
+      "只告诉我屏幕上有哪些按钮。",
+    ]) {
+      const run = engine.runTurn(prompt, {
+        targetPid: 42,
+        submittedMonotonicMs: seq * 100 + 50,
+      });
+      ++seq;
+      observe(engine, frame(seq, 10, 40), buttons(seq, ["Next"]));
+      await run;
+      expect(seen.at(-1), prompt).toEqual(["guide", seq, seq]);
+    }
+    await engine.runTurn(
+      "上一条你读到的入场码是什么？只回答原来的入场码，不要操作。",
+    );
+    expect(seen.at(-1)).toEqual(["guide", undefined, undefined]);
+    expect(sent).toHaveLength(0);
+  });
+
+  it.each([
+    ["只告诉我屏幕上的数字，不要操作", '{"intent":"dictate","text":"a code"}'],
+    [
+      "Just highlight the Send button, do not click it.",
+      '{"intent":"press_key","key":"return"}',
+    ],
+  ])("keeps speech out of input shortcuts for %s", async (text, route) => {
+    const { engine, seen, sent } = instantEngine(route);
+    observe(engine, frame(1, 10, 40));
+    engine.voiceRouter.setDictationActive(true);
+    const routed = once(engine, "voiceRouteDecision");
+    const finished = once(engine, "turnCompleted");
+    engine.server.emit("message", {
+      type: "input.text",
+      data: {
+        text,
+        source: "voice",
+        target_pid: 42,
+        submitted_monotonic_ms: 150,
+      },
+    });
+    expect((await routed)[0]).toEqual({ intent: "look" });
+    expect(engine.voiceRouter.isDictationActive).toBe(false);
+    observe(engine, frame(2, 10, 40));
+    await finished;
+    expect(seen.at(-1)).toEqual(["guide", 2, 2]);
+    expect(sent).toHaveLength(0);
+    await engine.runTurn('type "Do not take any action"');
+    expect(sent).toMatchObject([{ mode: "drive", cmds: [{ verb: "type" }] }]);
+  });
+
+  it("confines an annotation submitted from drive to ink for just that turn", async () => {
+    const modes: string[] = [];
+    const engine = new SkydiveEngine({
+      settings: { mode: "drive", provider: "fake", coordinateSpace: "pixels" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines(input) {
+          modes.push(input.mode);
+          return input.mode === "guide"
+            ? ["circle 110 140 30", "click 110 140 left", "done"]
+            : ["done"];
+        },
+      }),
+    });
+    const client = new SkydiveControlClient({
+      socketPath: await engine.start(),
+      authToken: engine.authToken,
+    });
+    const output: string[] = [];
+    client.on("message", (msg) => {
+      if (msg.type === "computer.commands") output.push(msg.type);
+      if (msg.type === "ink.draw") output.push(msg.data.shape);
+    });
+    let seq = 0;
+    async function submit(text: string) {
+      const done = once(engine, "turnCompleted");
+      client.sendJson("input.text", {
+        mode: "drive",
+        target_pid: 42,
+        target_bundle_id: "com.example.editor",
+        submitted_monotonic_ms: seq * 100 + 50,
+        text,
+      });
+      client.sendJson("media.frame.meta", frame(++seq, 40, 60));
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now() / 1000,
+        seq,
+        new Uint8Array([seq]),
+      );
+      expect((await done)[0]).toMatchObject({ ok: true });
+      expect(engine.getStatus().mode).toBe("drive");
+    }
+    try {
+      const ready = once(engine, "companionAuthenticated");
+      await client.connect(true);
+      await ready;
+      client.sendJson("permissions.status", {
+        screen_recording: "granted",
+        accessibility: "granted",
+        microphone: "denied",
+        relaunch_required: false,
+      });
+      await submit("请在屏幕上圈出标题。不要点击。");
+      await submit("请圈出标题，然后点击标题");
+      await submit("Please highlight the title without clicking");
+      await submit("Circle the first entry and click the next");
+      await submit("麻烦你帮个忙，只圈日期，不要点击");
+      await submit("只圈标题，再点击下一条");
+      await submit("Read the window and click Next");
+      await submit("请在字段填入姓名，不要点击保存");
+      expect(modes).toEqual([
+        "guide",
+        "drive",
+        "guide",
+        "drive",
+        "guide",
+        "drive",
+        "drive",
+        "drive",
+      ]);
+      expect(output).toEqual(["circle", "circle", "circle"]);
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
+  });
+
   it("uses the submitted cursor, rejects an off-screen click and preserves keyboard shortcuts", async () => {
     const engine = new SkydiveEngine({
       awaitCommandResults: true,

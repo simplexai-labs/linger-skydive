@@ -41,7 +41,7 @@ jobs:
       - run: swift build -c release --package-path native/macos
       - name: Verify flat zero-dependency swiftc build
         run: |
-          swiftc -O -target arm64-apple-macos14.0 \
+          swiftc -O -package-name OpenSkydiveMacOS -target arm64-apple-macos14.0 \
             native/macos/Sources/SkydiveKit/*.swift \
             native/macos/Sources/SkydiveApp/main.swift \
             -o "${RUNNER_TEMP}/linger-skydive-flat"

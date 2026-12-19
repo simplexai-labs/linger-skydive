@@ -1,0 +1,358 @@
+import ApplicationServices
+import Carbon
+import XCTest
+@testable import SkydiveKit
+
+final class InputDeliveryTests: XCTestCase {
+    private func executor(tracker: ModifierTracker = ModifierTracker(), tap: UserInputTap = UserInputTap()) -> CommandExecutor {
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(displayID: 1, displayRect: CGRect(x: 0, y: 0, width: 400, height: 300),
+                              frameWidth: 400, frameHeight: 300, scale: 1)
+        return CommandExecutor(
+            privacyPolicy: policy, frameFence: fence, axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: tracker, inputTap: tap, frontmostBundleIDProvider: { "test.fixture" },
+            frontmostPIDProvider: { 42 }, secureInputChecker: { false },
+            liveTypingSink: { _, _ in }, backgroundSecureFieldChecker: { _ in false }
+        )
+    }
+
+    func testHeldKeyIsEitherDeliveredBeforeTheDrainOrNeverRegistered() {
+        var releases: [CGKeyCode] = []
+        let tracker = ModifierTracker { event, _ in
+            releases.append(CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode)))
+        }
+        let executor = executor(tracker: tracker)
+        let generation = executor.currentCancellationGeneration()
+        let code = CGKeyCode(kVK_Tab)
+        XCTAssertFalse(executor.beginKeyPress(.key("tab"), code: code, flags: [], targetPID: 42,
+                                              generation: generation, send: { _, _, _, _ in false }))
+        XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+        XCTAssertTrue(executor.beginKeyPress(.key("tab"), code: code, flags: [], targetPID: 42,
+                                             generation: generation) { _, _, _, _ in
+            executor.recordInterruption()
+            _ = tracker.releaseAIHeldOnly()
+            return true
+        })
+        XCTAssertFalse(executor.beginKeyPress(.modifier("cmd"), code: CGKeyCode(kVK_Command), flags: .maskCommand,
+                                              targetPID: 42, generation: generation) { _, _, _, _ in
+            XCTFail("No down after interruption")
+            return true
+        })
+        XCTAssertEqual(releases, [code])
+        XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+    }
+
+    func testNativeEditorStopsForegroundTypingWithoutSwallowingIMEEvents() {
+        let tap = UserInputTap()
+        let executor = executor(tap: tap)
+        var events = 0
+        _ = executor.postUnicodeText(
+            "汉字", targetPID: nil, inputPID: 42, generation: executor.currentCancellationGeneration(),
+            send: { _, _ in
+                events += 1
+                if events == 1 { tap.setNativeEditorFocused(true) }
+            }
+        )
+        XCTAssertEqual(events, 2, "Complete the current key pair and stop before the second character")
+        XCTAssertTrue(tap.ownsKeyboard)
+        XCTAssertFalse(tap.isComposerCapturingText)
+        tap.setNativeEditorFocused(false)
+        XCTAssertFalse(tap.ownsKeyboard)
+    }
+
+    func testUnicodeInterruptionNeverSplitsPairsOrReportsSkippedAfterTheFirstCharacter() {
+        let executor = executor()
+        let skipped = CommandExecutionOutcome(ok: false, error: "stale_context", status: .skipped, code: .staleContext)
+        for stopAt in [0, 1, 2, 3, 4, 5] {
+            var events: [CGEventType] = []
+            let delivery = executor.postUnicodeText(
+                "A\t🧑‍🚀\nZ", targetPID: nil, inputPID: 42, generation: executor.currentCancellationGeneration(),
+                validate: { stopAt > 0 },
+                send: { event, _ in
+                    events.append(event.type)
+                    if events.count == 2 * stopAt - 1 { executor.recordInterruption() }
+                }
+            )
+            XCTAssertEqual(events, Array(repeating: [CGEventType.keyDown, .keyUp], count: stopAt).flatMap { $0 })
+            let receipt = delivery.failure(beforeStart: skipped)
+            if stopAt == 0 {
+                XCTAssertEqual(delivery, .notStarted)
+                XCTAssertEqual(receipt?.code, .staleContext)
+                XCTAssertEqual(receipt?.status, .skipped)
+            } else if stopAt < 5 {
+                XCTAssertEqual(delivery, .partial)
+                XCTAssertEqual(receipt?.code, .effectUnknown)
+                XCTAssertEqual(receipt?.error, "effect_unknown")
+                XCTAssertEqual(receipt?.status, .error)
+                XCTAssertFalse(receipt?.ok ?? true)
+            } else {
+                XCTAssertEqual(delivery, .complete)
+                XCTAssertNil(receipt)
+            }
+        }
+    }
+
+    func testTargetChangesAfterTheFirstCharacterOrClickAreNotRetryable() {
+        let executor = executor()
+        let gen = executor.currentCancellationGeneration()
+        var typed = 0
+        let delivery = executor.postUnicodeText("abc", targetPID: nil, inputPID: 42, generation: gen,
+                                                validate: { typed == 0 }, send: { _, _ in typed += 1 })
+        XCTAssertEqual(typed, 2)
+        XCTAssertEqual(delivery, .partial)
+        XCTAssertEqual(executor.sendClickSteps(count: 2, generation: gen) { $0 == 1 }, .partial)
+        XCTAssertEqual(executor.sendClickSteps(count: 2, generation: gen) { _ in false }, .notStarted)
+        XCTAssertEqual(executor.sendScrollSteps(dx: 0, dy: 12, generation: gen) { _, _ in false }, .notStarted)
+        var chunks = 0
+        XCTAssertEqual(executor.sendScrollSteps(dx: 0, dy: 259, generation: gen) { _, _ in
+            chunks += 1
+            return chunks == 1
+        }, .partial)
+        XCTAssertEqual(chunks, 2)
+    }
+
+    func testEmergencyReleaseCannotOvertakeMouseDown() {
+        let entered = DispatchSemaphore(value: 0)
+        let draining = DispatchSemaphore(value: 0)
+        let allowPost = DispatchSemaphore(value: 0)
+        let posted = DispatchSemaphore(value: 0)
+        let done = DispatchSemaphore(value: 0)
+        let tracker = ModifierTracker { event, pid in
+            XCTAssertEqual(pid, 42)
+            XCTAssertEqual(event.type, .leftMouseUp)
+            XCTAssertEqual(posted.wait(timeout: .now()), .success)
+        }
+        DispatchQueue.global().async {
+            let success = tracker.postPress(.mouseButton("left"), targetPID: 42, point: .zero, validate: { true }) {
+                entered.signal()
+                XCTAssertEqual(allowPost.wait(timeout: .now() + 2), .success)
+                posted.signal()
+            }
+            XCTAssertTrue(success)
+        }
+        XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)
+        DispatchQueue.global().async {
+            draining.signal()
+            XCTAssertEqual(tracker.releaseAIHeldOnly(), ["mouse:left"])
+            done.signal()
+        }
+        XCTAssertEqual(draining.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(done.wait(timeout: .now() + 0.03), .timedOut)
+        allowPost.signal()
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+    }
+
+    func testFocusChangeBeforeAChordNeverSendsAStaleModifier() {
+        let executor = executor()
+        var events: [Bool] = []
+        let outcome = executor.postKeyCombo("cmd+shift+tab", targetPID: nil,
+            generation: executor.currentCancellationGeneration(), validate: { false }) { _, down, _, _ in
+                events.append(down)
+                return true
+            }
+        XCTAssertEqual(outcome, .notStarted)
+        XCTAssertEqual(events, [])
+        var allowed = true
+        let partial = executor.postKeyCombo("cmd+shift+tab", targetPID: nil,
+            generation: executor.currentCancellationGeneration(), validate: { allowed }) { _, down, _, _ in
+                events.append(down)
+                allowed = false
+                return true
+            }
+        XCTAssertEqual(partial, .partial)
+        XCTAssertEqual(events, [true, false])
+    }
+
+    func testHeldButtonsUseTheirDraggedEventAndOriginalWindowThroughRelease() throws {
+        let cases: [(SharedPointer.Button, CGEventType, CGEventType, CGEventType)] = [
+            (.left, .leftMouseDown, .leftMouseDragged, .leftMouseUp),
+            (.right, .rightMouseDown, .rightMouseDragged, .rightMouseUp),
+            (.middle, .otherMouseDown, .otherMouseDragged, .otherMouseUp)
+        ]
+        for (button, down, drag, up) in cases {
+            for mode in [SkydiveMode.drive, .background] {
+                var events: [CGEvent] = []
+                let tracker = ModifierTracker { event, pid in
+                    XCTAssertEqual(pid, mode == .background ? 42 : nil)
+                    XCTAssertEqual(event.getIntegerValueField(.eventSourceUserData), SkydiveProtocolConstants.syntheticEventMagic)
+                    for raw: UInt32 in [91, 92] where mode == .background {
+                        if let field = CGEventField(rawValue: raw) { XCTAssertEqual(event.getIntegerValueField(field), 471) }
+                    }
+                    events.append(event)
+                }
+                let executor = executor(tracker: tracker)
+                let start = CGPoint(x: 10, y: 20), end = CGPoint(x: 61, y: 45)
+                let hold = SharedPointer.Hold(button: button, origin: start, mode: mode, owner: 42,
+                                              destination: .init(pid: 42, windowID: 471), displayID: 1, frameGen: 1,
+                                              generation: executor.currentCancellationGeneration())
+                XCTAssertTrue(executor.postHeldDown(hold))
+                XCTAssertFalse(executor.postHeldDown(hold))
+                XCTAssertTrue(executor.postHeldDrag(hold, to: CGPoint(x: 30.6, y: 22.2)))
+                XCTAssertTrue(executor.postHeldDrag(hold, to: end))
+                let press = try XCTUnwrap(tracker.takePress(.mouseButton(button.rawValue), consume: false))
+                XCTAssertEqual(press.dragPoint, end)
+                XCTAssertTrue(executor.postHeldUp(hold, at: end))
+                XCTAssertFalse(executor.postHeldUp(hold, at: end))
+                XCTAssertTrue(tracker.releaseAllHeld().isEmpty)
+                XCTAssertEqual(events.map(\.type), [down, drag, drag, up])
+                let drags = events.filter { $0.type == drag }
+                XCTAssertEqual(drags.reduce(Int64(0)) { $0 + $1.getIntegerValueField(.mouseEventDeltaX) }, 51)
+                XCTAssertEqual(drags.reduce(Int64(0)) { $0 + $1.getIntegerValueField(.mouseEventDeltaY) }, 25)
+                XCTAssertEqual(events.last?.location, end)
+            }
+        }
+    }
+
+    func testInterruptedSplitDragDrainsOnlyOnceAndCannotPostAnotherMove() {
+        for emergencyFirst in [false, true] {
+            var events: [CGEvent] = []
+            let tracker = ModifierTracker { event, pid in
+                XCTAssertEqual(pid, 42)
+                events.append(event)
+            }
+            let executor = executor(tracker: tracker)
+            let hold = SharedPointer.Hold(button: .right, origin: CGPoint(x: 10, y: 20), mode: .background, owner: 42,
+                                          destination: .init(pid: 42, windowID: 471), displayID: 1, frameGen: 1,
+                                          generation: executor.currentCancellationGeneration())
+            XCTAssertTrue(executor.postHeldDown(hold))
+            XCTAssertTrue(executor.postHeldDrag(hold, to: CGPoint(x: 80, y: 48)))
+            executor.recordInterruption()
+            if emergencyFirst { _ = tracker.releaseAIHeldOnly() }
+            XCTAssertFalse(executor.postHeldDrag(hold, to: CGPoint(x: 90, y: 55)))
+            executor.cancelHeldMouse(hold)
+            XCTAssertTrue(tracker.releaseAIHeldOnly().isEmpty)
+            XCTAssertEqual(events.map(\.type), [.rightMouseDown, .rightMouseDragged, .rightMouseUp])
+            XCTAssertEqual(events.last?.location, hold.origin)
+            XCTAssertFalse(executor.postHeldDown(hold))
+        }
+    }
+
+    func testCompositeDragChecksTheWindowAgainAfterMouseDown() {
+        let tracker = ModifierTracker()
+        let executor = executor(tracker: tracker)
+        var events: [CGEventType] = []
+        let result = executor.postMouseDrag(
+            from: CGPoint(x: 70, y: 70), to: CGPoint(x: 120, y: 120),
+            generation: executor.currentCancellationGeneration(), targetPID: 42, windowID: 12,
+            validate: { true }, validatePoint: { _ in !events.contains(.leftMouseDown) }
+        ) { event, _, _ in events.append(event.type) }
+        XCTAssertEqual(result, .partial)
+        XCTAssertEqual(events, [.mouseMoved, .leftMouseDown, .leftMouseUp])
+        XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+    }
+
+    func testDragReleaseIsSentExactlyOnceEvenIfTheEmergencyHandlerDrainsThePress() {
+        let start = CGPoint(x: 70, y: 70), end = CGPoint(x: 120, y: 120)
+        let cases: [(CGEventType?, Bool, InputDelivery)] = [
+            (.mouseMoved, false, .notStarted), (.leftMouseDown, false, .partial), (.leftMouseDown, true, .partial),
+            (.leftMouseDragged, false, .partial), (.leftMouseDragged, true, .partial), (nil, false, .complete),
+        ]
+        for (stop, drain, expected) in cases {
+            var events: [CGEventType] = []
+            var releases: [CGPoint] = []
+            let tracker = ModifierTracker { event, pid in
+                XCTAssertEqual(pid, 42)
+                XCTAssertEqual(event.type, .leftMouseUp)
+                releases.append(event.location)
+            }
+            let executor = executor(tracker: tracker)
+            let result = executor.postMouseDrag(
+                from: start, to: end, generation: executor.currentCancellationGeneration(),
+                targetPID: 42, validate: { true }, validatePoint: { _ in true }
+            ) { event, pid, _ in
+                XCTAssertEqual(pid, 42)
+                let interrupt = stop == event.type && !events.contains(event.type)
+                events.append(event.type)
+                if event.type == .leftMouseUp { releases.append(event.location) }
+                if interrupt {
+                    executor.recordInterruption()
+                    if drain { _ = tracker.releaseAIHeldOnly() }
+                }
+            }
+            XCTAssertEqual(result, expected)
+            XCTAssertEqual(events.filter { $0 == .leftMouseDown }.count, expected == .notStarted ? 0 : 1)
+            if stop == .leftMouseDragged { XCTAssertEqual(events.filter { $0 == .leftMouseDragged }.count, 1) }
+            XCTAssertEqual(releases, expected == .notStarted ? [] : [expected == .complete ? end : start])
+            XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+        }
+    }
+
+    func testDragUsesOnlyTheReceivingApplicationsHeldModifiers() {
+        let tracker = ModifierTracker { _, _ in }
+        tracker.markModifierDown("shift", targetPID: 42)
+        tracker.markModifierDown("cmd", targetPID: 99)
+        let driver = executor(tracker: tracker)
+        var actions = [CGEventType]()
+        let result = driver.postMouseDrag(
+            from: CGPoint(x: 60, y: 30), to: CGPoint(x: 170, y: 90),
+            generation: driver.currentCancellationGeneration(), targetPID: 42,
+            validate: { true }, validatePoint: { _ in true }
+        ) { event, _, _ in
+            guard event.type != .mouseMoved else { return }
+            actions.append(event.type)
+            XCTAssertTrue(event.flags.contains(.maskShift))
+            XCTAssertFalse(event.flags.contains(.maskCommand))
+        }
+        XCTAssertEqual(result, .complete)
+        XCTAssertEqual(actions.first, .leftMouseDown)
+        XCTAssertTrue(actions.contains(.leftMouseDragged))
+        XCTAssertEqual(actions.last, .leftMouseUp)
+    }
+
+    func testSuccessfulAndUnverifiedAXWritesSurviveALateStop() {
+        let executor = executor()
+        let original = executor.currentCancellationGeneration()
+        executor.recordInterruption()
+        XCTAssertEqual(executor.backgroundAXOutcome(.handled("ax-insert"), pid: 42, generation: original)?.code, .ok)
+        XCTAssertEqual(executor.backgroundAXOutcome(.failed(.effectUnknown), pid: 42, generation: original)?.code, .effectUnknown)
+        XCTAssertEqual(executor.backgroundAXOutcome(.unsupported, pid: 42, generation: original)?.code, .cancelled)
+    }
+
+    func testLiveTypingTracksOnlyTheStreamThatActuallyDispatchedText() {
+        let executor = executor()
+        func run(_ updates: [StreamingCommandUpdate], command: ComputerCommand? = nil) -> CommandExecutionOutcome {
+            executor.execute(payload: .init(cmdId: "c1", mode: .drive, frameSeq: 1, frameGen: 1,
+                                            cmds: command.map { [$0] } ?? [], streamUpdates: updates))
+        }
+        let begin = StreamingCommandUpdate(op: .begin, commandId: "s", commandType: "type")
+        let delta = StreamingCommandUpdate(op: .delta, commandId: "s", commandType: "type", append: "prefix")
+        let ready = StreamingCommandUpdate(op: .ready, commandId: "s", commandType: "type")
+        let cancel = StreamingCommandUpdate(op: .cancelled, commandId: "s", commandType: "type")
+        let missingTarget = ComputerCommand(line: "focus", verb: "focus")
+        XCTAssertTrue(run([begin, cancel]).ok)
+        XCTAssertTrue(run([begin, delta]).ok)
+        executor.recordInterruption()
+        let afterInterruption = run([delta])
+        XCTAssertEqual(afterInterruption.code, .effectUnknown)
+        XCTAssertFalse(afterInterruption.ok)
+        XCTAssertEqual(run([cancel]).code, .effectUnknown)
+        XCTAssertTrue(run([begin, delta, ready]).ok)
+        let laterError = run([begin, delta, ready], command: missingTarget)
+        XCTAssertEqual(laterError.code, .effectUnknown)
+        XCTAssertEqual(laterError.abortedAt, 0)
+        XCTAssertEqual(run([], command: missingTarget).code, .executionFailed)
+    }
+
+    func testSpaceAliasesAndHoldsActivateTheFocusedButtonButNotAnOrdinaryDocument() {
+        let element = AXUIElementCreateApplication(getpid())
+        func target(_ role: String, secure: Bool = false) -> NativeGuardian.Target {
+            .init(frontPID: 42, pid: 42, role: role, label: "Pay now", element: element, selected: [], secure: secure)
+        }
+        for verb in ["press", "hold"] {
+            for key in ["space", "SpaceBar", "enter", "return"] {
+                let cmd = ComputerCommand(line: "\(verb) \(key)", verb: verb, args: [.string(key)])
+                let activation = NativeGuardian.activationKey(cmd)
+                XCTAssertEqual(activation, CGKeyCode(key.lowercased().hasPrefix("space") ? kVK_Space : kVK_Return))
+                XCTAssertTrue(target("AXButton").blocksUnapprovedInput(keyboardActivation: activation != nil))
+                XCTAssertFalse(target("AXWebArea").blocksUnapprovedInput(keyboardActivation: activation != nil))
+                XCTAssertTrue(target("AXTextField", secure: true).blocksUnapprovedInput(keyboardActivation: true))
+            }
+        }
+        for shortcut in ["cmd+space", "ctrl+spacebar", "pagedown", "tab"] {
+            XCTAssertNil(NativeGuardian.activationKey(.init(line: "press \(shortcut)", verb: "press", args: [.string(shortcut)])))
+        }
+        XCTAssertNil(NativeGuardian.activationKey(.init(line: "release space", verb: "release", args: [.string("space")])))
+    }
+}
