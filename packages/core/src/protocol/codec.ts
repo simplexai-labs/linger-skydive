@@ -458,15 +458,17 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
         isBoolean(d.speaking) &&
           isFiniteNumber(d.played_ms) &&
           d.played_ms >= 0 &&
-          isFiniteNumber(d.playback_gen) &&
+          typeof d.playback_gen === "number" &&
+          Number.isSafeInteger(d.playback_gen) &&
           d.playback_gen >= 0 &&
           (d.route === undefined ||
             d.route === "speaker" ||
             d.route === "headphones") &&
           (d.tail_ms === undefined ||
-            (isFiniteNumber(d.tail_ms) && d.tail_ms >= 0)),
+            (isFiniteNumber(d.tail_ms) && d.tail_ms >= 0)) &&
+          (d.aec_full_duplex === undefined || isBoolean(d.aec_full_duplex)),
         env.type,
-        "requires speaking, played_ms >= 0, playback_gen >= 0",
+        "requires speaking, played_ms >= 0, safe integer playback_gen >= 0",
       );
       return env as unknown as CompanionToHostMessage;
 
@@ -477,9 +479,14 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
             d.route === "speaker" ||
             d.route === "headphones") &&
           (d.tail_ms === undefined ||
-            (isFiniteNumber(d.tail_ms) && d.tail_ms >= 0)),
+            (isFiniteNumber(d.tail_ms) && d.tail_ms >= 0)) &&
+          (d.playback_gen === undefined ||
+            (typeof d.playback_gen === "number" &&
+              Number.isSafeInteger(d.playback_gen) &&
+              d.playback_gen >= 0)) &&
+          (d.aec_full_duplex === undefined || isBoolean(d.aec_full_duplex)),
         env.type,
-        "requires playing boolean and optional route/tail_ms",
+        "requires playing boolean and optional route/tail_ms/safe playback_gen",
       );
       return env as unknown as CompanionToHostMessage;
 

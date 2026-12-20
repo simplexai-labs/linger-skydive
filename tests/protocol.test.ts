@@ -234,8 +234,7 @@ describe("protocol binary & envelope codecs", () => {
     expect(v11.supportsCorrelatedNack).toBe(true);
     expect(v11.supportsFdToken).toBe(true);
     expect(v11.supportsActuatorLeaseEpoch).toBe(true);
-    // Deferred Phase 2 capabilities are NOT advertised before their implementation commits land.
-    expect(v11.supportsPlaybackGeneration).toBe(false);
+    expect(v11.supportsPlaybackGeneration).toBe(true);
 
     // Explicit capability tokens negotiate cleanly once enabled.
     const futureEnabled = negotiateSkydiveCapabilities(

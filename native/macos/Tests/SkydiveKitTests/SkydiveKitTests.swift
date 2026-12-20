@@ -2762,7 +2762,7 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("binary.roi_jpeg"))
         XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("auth.fd_token"))
         XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("lease.actuator_epoch"))
-        XCTAssertFalse(SkydiveProtocolConstants.companionCapabilities.contains("audio.playback_gen"))
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("audio.playback_gen"))
 
         // [D1-06] TCC usage key matrix parity
         XCTAssertEqual(

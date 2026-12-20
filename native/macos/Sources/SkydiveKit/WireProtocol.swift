@@ -34,6 +34,7 @@ public enum SkydiveProtocolConstants {
         "auth.fd_token",
         "lease.actuator_epoch",
         "watchdog.kqueue_parent",
+        "audio.playback_gen",
         "voice.dual_track",
         "mic_control",
         "playback_state",

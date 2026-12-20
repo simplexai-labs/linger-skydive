@@ -172,6 +172,12 @@ export interface SkydiveEngineOptions {
   readonly connectorActionCatalog?: () => ConnectorActionCatalog;
   readonly hostEventBus?: SkydiveHostEventBus;
   readonly hostEventExtraSecrets?: () => readonly string[];
+  /**
+   * Host-side hardware verification gate for speaker full-duplex AEC3 [D2-04].
+   * Defaults to `false` (speaker echo protection stays ON) until hardware gate
+   * verification unlocks full-duplex.
+   */
+  readonly allowHardwareVerifiedSpeakerFullDuplex?: boolean;
   readonly nowMs?: () => number;
 }
 
@@ -203,6 +209,7 @@ export class SkydiveEngine extends EventEmitter {
   readonly #explicitFastDecider: FastDecider | undefined;
   readonly #enableModelFastDecider: boolean;
   readonly #enableLiveTyping: boolean;
+  readonly #allowHardwareVerifiedSpeakerFullDuplex: boolean;
   readonly #actuatorLeaseManager: DesktopActuatorLeaseManager;
   readonly #ownsLeaseManager: boolean;
   readonly #actuatorLeaseTtlMs: number;
@@ -265,6 +272,8 @@ export class SkydiveEngine extends EventEmitter {
   #companionMicState: SkydiveMicState = "off";
   #companionSpeaking = false;
   #companionPlayedMs = 0;
+  #companionPlaybackGen = 0;
+  #companionAecFullDuplex = false;
   #audioOutputRoute: SkydiveAudioOutputRoute = "speaker";
   #agentPlaybackTailUntilMs = 0;
   #estimatedPcmPlayoutEndMs = 0;
@@ -312,6 +321,8 @@ export class SkydiveEngine extends EventEmitter {
     this.#explicitFastDecider = options.fastDecider;
     this.#enableModelFastDecider = options.enableModelFastDecider ?? true;
     this.#enableLiveTyping = options.enableLiveTyping ?? false;
+    this.#allowHardwareVerifiedSpeakerFullDuplex =
+      options.allowHardwareVerifiedSpeakerFullDuplex ?? false;
     this.#actuatorLeaseTtlMs =
       options.actuatorLeaseTtlMs ?? DEFAULT_ACTUATOR_LEASE_TTL_MS;
     this.#preemptActuatorLease = options.preemptActuatorLease ?? true;
@@ -859,6 +870,14 @@ export class SkydiveEngine extends EventEmitter {
     return this.#companionMicState;
   }
 
+  getCompanionPlaybackGeneration(): number {
+    return this.#companionPlaybackGen;
+  }
+
+  isCompanionAecFullDuplexActive(): boolean {
+    return this.#companionAecFullDuplex;
+  }
+
   async start(): Promise<string> {
     const socketPath = await this.#server.start();
     // Overlap the empty transport handshake with companion startup. Only an
@@ -905,6 +924,8 @@ export class SkydiveEngine extends EventEmitter {
     this.#companionConnected = false;
     this.#companionCapabilities.clear();
     this.#companionMicState = "off";
+    this.#companionPlaybackGen = 0;
+    this.#companionAecFullDuplex = false;
     this.#clearPlaybackEchoState();
     this.#audioOutputRoute = "speaker";
     this.#launcherState = "closed";
@@ -1975,6 +1996,8 @@ export class SkydiveEngine extends EventEmitter {
         auth.capabilities,
       );
       this.#companionMicState = "off";
+      this.#companionPlaybackGen = 0;
+      this.#companionAecFullDuplex = false;
       this.#clearPlaybackEchoState();
       this.#audioOutputRoute = "speaker";
       this.#sessionId = randomUUID();
@@ -2037,6 +2060,8 @@ export class SkydiveEngine extends EventEmitter {
         [],
       );
       this.#companionMicState = "off";
+      this.#companionPlaybackGen = 0;
+      this.#companionAecFullDuplex = false;
       this.#clearPlaybackEchoState();
       this.#audioOutputRoute = "speaker";
       this.#launcherState = "closed";
@@ -2289,10 +2314,28 @@ export class SkydiveEngine extends EventEmitter {
       }
 
       case "audio.playback_state": {
+        if (typeof msg.data.playback_gen === "number") {
+          if (msg.data.playback_gen < this.#companionPlaybackGen) {
+            break;
+          }
+          this.#companionPlaybackGen = msg.data.playback_gen;
+        } else if (
+          this.#negotiatedCapabilities.supportsPlaybackGeneration ||
+          this.#companionPlaybackGen > 0
+        ) {
+          // Drop unversioned `audio.playback_state` once `audio.playback_gen` is negotiated
+          // or active so legacy/unversioned envelopes never overwrite generational state [C2B P1-6].
+          break;
+        }
         const route = msg.data.route;
         if (route === "speaker" || route === "headphones") {
           this.#audioOutputRoute = route;
         }
+        this.#companionAecFullDuplex =
+          this.#allowHardwareVerifiedSpeakerFullDuplex &&
+          this.#negotiatedCapabilities.supportsPlaybackGeneration &&
+          this.#audioOutputRoute === "speaker" &&
+          msg.data.aec_full_duplex === true;
         if (msg.data.playing) {
           this.#companionSpeaking = true;
           this.#agentPlaybackTailUntilMs = 0;
@@ -2301,7 +2344,8 @@ export class SkydiveEngine extends EventEmitter {
           this.#companionPlayedMs = 0;
           this.#estimatedPcmPlayoutEndMs = 0;
           const tailMs =
-            this.#audioOutputRoute === "headphones"
+            this.#audioOutputRoute === "headphones" ||
+            this.#companionAecFullDuplex
               ? 0
               : Math.max(0, msg.data.tail_ms ?? 0);
           this.#agentPlaybackTailUntilMs =
@@ -2312,11 +2356,20 @@ export class SkydiveEngine extends EventEmitter {
       }
 
       case "audio.playback.state": {
+        if (msg.data.playback_gen < this.#companionPlaybackGen) {
+          break;
+        }
+        this.#companionPlaybackGen = msg.data.playback_gen;
         const wasSpeaking = this.#companionSpeaking;
         const route = msg.data.route;
         if (route === "speaker" || route === "headphones") {
           this.#audioOutputRoute = route;
         }
+        this.#companionAecFullDuplex =
+          this.#allowHardwareVerifiedSpeakerFullDuplex &&
+          this.#negotiatedCapabilities.supportsPlaybackGeneration &&
+          this.#audioOutputRoute === "speaker" &&
+          msg.data.aec_full_duplex === true;
         this.#companionSpeaking = msg.data.speaking;
         this.#companionPlayedMs = msg.data.speaking ? msg.data.played_ms : 0;
         if (msg.data.speaking) {
@@ -2324,7 +2377,8 @@ export class SkydiveEngine extends EventEmitter {
         } else if (wasSpeaking) {
           this.#estimatedPcmPlayoutEndMs = 0;
           const tailMs =
-            this.#audioOutputRoute === "headphones"
+            this.#audioOutputRoute === "headphones" ||
+            this.#companionAecFullDuplex
               ? 0
               : Math.max(0, msg.data.tail_ms ?? DEFAULT_SPEAKER_ECHO_TAIL_MS);
           this.#agentPlaybackTailUntilMs =
@@ -2427,7 +2481,10 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   #isSpeakerEchoGated(): boolean {
-    if (this.#audioOutputRoute === "headphones") {
+    if (
+      this.#audioOutputRoute === "headphones" ||
+      this.#companionAecFullDuplex
+    ) {
       return false;
     }
     if (this.#companionSpeaking || this.#ttsStreaming) {

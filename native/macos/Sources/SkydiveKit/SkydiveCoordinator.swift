@@ -70,6 +70,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var isVisible = false
     private var isMicStreaming = false
     private var micPausedForTTS = false
+    private var micPausedPlaybackGeneration: UInt64 = 0
+    private var lastAppliedPlaybackGeneration: UInt64 = 0
     private var voiceSttMode: VoiceSttMode = .native
     private var vadDetector = VoiceActivityEndpointDetector()
     private var voiceEventSeq: UInt64 = 0
@@ -519,61 +521,37 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             guard let self else { return }
             self.inputTap.setTTSSpeaking(speaking)
             self.overlayController.updateSpeakingState(speaking)
-            let route = self.speechManager.currentOutputRoute()
-            let (action, clearGen) = self.stateLock.withLock { () -> (Int, UInt64) in
-                guard self.voiceSttMode == .native else { return (0, 0) }
-                if speaking && route == .speaker && self.isMicStreaming && !self.micPausedForTTS {
-                    self.micPausedForTTS = true
-                    self.vadDetector.reset()
-                    return (1, self.speechManager.currentClearGeneration) // pause
-                }
-                if !speaking && self.micPausedForTTS {
-                    self.micPausedForTTS = false
-                    self.vadDetector.reset()
-                    return (self.isMicStreaming ? 2 : 0, self.speechManager.currentClearGeneration) // resume
-                }
-                return (0, 0)
-            }
-            if action == 1 {
-                self.micCapture.setPaused(true)
-                self.nativeTranscriber.pauseForTTS()
-            } else if action == 2 {
-                let delay = route == .speaker ? (AcousticEchoGate.defaultTailMs / 1000.0) : 0.0
-                let resumeWork: @Sendable () -> Void = { [weak self] in
-                    guard let self else { return }
-                    guard !self.speechManager.isEchoGated(route: route) else { return }
-                    let stillActive = self.stateLock.withLock { self.isMicStreaming && !self.micPausedForTTS }
-                    if stillActive {
-                        self.micCapture.setPaused(false)
-                        self.nativeTranscriber.resumeAfterTTS()
-                    }
-                }
-                if delay > 0 && self.speechManager.currentClearGeneration == clearGen {
-                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + delay, execute: resumeWork)
-                } else {
-                    resumeWork()
-                }
-            }
         }
 
-        speechManager.onPlaybackRouteStateChanged = { [weak self] playing, route, tailMs in
+        speechManager.onEchoGateStateChanged = { [weak self] isGated, playbackGen in
+            self?.applyAuthoritativeEchoGateTransition(isGated: isGated, playbackGen: playbackGen)
+        }
+
+        speechManager.onPlaybackRouteStateChangedWithGen = { [weak self] playing, route, tailMs, gen, aecFullDuplex in
             self?.socketClient.sendText(
                 type: "audio.playback_state",
                 data: [
                     "playing": .bool(playing),
                     "route": .string(route.rawValue),
                     "tail_ms": .int(Int64(tailMs)),
+                    "playback_gen": .int(Int64(bitPattern: gen & 0x7fff_ffff_ffff_ffff)),
+                    "aec_full_duplex": .bool(aecFullDuplex),
                 ]
             )
         }
 
         speechManager.onPlaybackProgressChanged = { [weak self] speaking, playedMs, gen in
-            self?.socketClient.sendText(
+            guard let self else { return }
+            let route = self.speechManager.currentOutputRoute()
+            let fullDuplex = self.speechManager.isAEC3FullDuplexActive
+            self.socketClient.sendText(
                 type: "audio.playback.state",
                 data: [
                     "speaking": .bool(speaking),
                     "played_ms": .double(max(0.0, playedMs)),
                     "playback_gen": .int(Int64(bitPattern: gen & 0x7fff_ffff_ffff_ffff)),
+                    "route": .string(route.rawValue),
+                    "aec_full_duplex": .bool(fullDuplex),
                 ]
             )
         }
@@ -745,15 +723,17 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let (sttMode, streaming) = stateLock.withLock { (voiceSttMode, isMicStreaming) }
         guard streaming || bypassStreamingCheck else { return }
 
-        // Route-aware acoustic echo gate: on built-in/external speakers, suppress both
-        // VAD events and raw PCM16 uplink during agent playout + 450 ms acoustic decay
-        // tail so xAI Grok Live / local VAD never self-interrupts mid-sentence.
-        if speechManager.isEchoGated() {
+        // Process 24 kHz mic capture through 10 ms reference-aligned AEC3 + hardware gate [D2-04]:
+        // On built-in/external speakers without hardware-verified full-duplex AEC3 (or after a
+        // runtime self-excitation safety trip), suppress VAD & PCM16 uplink during playout + 450 ms tail.
+        let aecOutcome = speechManager.processMicCapturePCM16(pcmData)
+        if aecOutcome.shouldGateMic {
             stateLock.withLock { vadDetector.reset() }
             return
         }
+        let effectivePCM = aecOutcome.cleanedPCM16
 
-        let level = PCMChunker.normalizedRmsLevel(pcm16: pcmData)
+        let level = PCMChunker.normalizedRmsLevel(pcm16: effectivePCM)
         let (vadEvent, eventSeq) = stateLock.withLock { () -> (VADEvent, UInt64) in
             let ev = vadDetector.processLevel(level)
             switch ev {
@@ -817,7 +797,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 kind: .micPCM16,
                 timestamp: Date().timeIntervalSince1970,
                 seq: seq,
-                payload: pcmData
+                payload: effectivePCM
             )
         )
     }
@@ -1696,19 +1676,65 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
+    func applyAuthoritativeEchoGateTransition(isGated: Bool, playbackGen: UInt64) {
+        let action = stateLock.withLock { () -> Int in
+            guard playbackGen >= lastAppliedPlaybackGeneration else { return 0 }
+            lastAppliedPlaybackGeneration = playbackGen
+            if isGated {
+                guard voiceSttMode == .native, isMicStreaming, !micPausedForTTS else { return 0 }
+                micPausedForTTS = true
+                micPausedPlaybackGeneration = playbackGen
+                vadDetector.reset()
+                return 1 // pause
+            } else {
+                guard micPausedForTTS, playbackGen >= micPausedPlaybackGeneration else { return 0 }
+                micPausedForTTS = false
+                micPausedPlaybackGeneration = 0
+                vadDetector.reset()
+                return isMicStreaming ? 2 : 0 // resume
+            }
+        }
+        if action == 1 {
+            micCapture.setPaused(true)
+            nativeTranscriber.pauseForTTS()
+        } else if action == 2 {
+            micCapture.setPaused(false)
+            nativeTranscriber.resumeAfterTTS()
+        }
+    }
+
     private func applyVoiceSttMode(_ newMode: VoiceSttMode) {
-        let (changed, streaming) = stateLock.withLock { () -> (Bool, Bool) in
+        let gatedNow = speechManager.isEchoGated()
+        let curPlaybackGen = speechManager.currentPlaybackGeneration
+        let (changed, streaming, shouldUnpauseMic, shouldPauseNative) = stateLock.withLock {
+            () -> (Bool, Bool, Bool, Bool) in
             let didChange = voiceSttMode != newMode
+            let wasPaused = micPausedForTTS
             voiceSttMode = newMode
             if didChange {
                 vadDetector.reset()
-                micPausedForTTS = false
+                if newMode == .native && isMicStreaming && gatedNow {
+                    micPausedForTTS = true
+                    micPausedPlaybackGeneration = curPlaybackGen
+                } else {
+                    micPausedForTTS = false
+                    micPausedPlaybackGeneration = 0
+                }
             }
-            return (didChange, isMicStreaming)
+            let unpause = didChange && isMicStreaming && newMode == .server && wasPaused
+            let pauseNative = didChange && isMicStreaming && newMode == .native && gatedNow
+            return (didChange, isMicStreaming, unpause, pauseNative)
         }
         guard changed, streaming else { return }
+        if shouldUnpauseMic {
+            micCapture.setPaused(false)
+        }
         if newMode == .native {
             nativeTranscriber.startListening()
+            if shouldPauseNative {
+                micCapture.setPaused(true)
+                nativeTranscriber.pauseForTTS()
+            }
             socketClient.sendText(
                 type: "input.audio.end",
                 data: [
@@ -1758,6 +1784,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     func currentSpeechClearGenerationForTesting() -> UInt64 {
         speechManager.currentClearGeneration
+    }
+
+    func currentSpeechPlaybackGenerationForTesting() -> UInt64 {
+        speechManager.currentPlaybackGeneration
+    }
+
+    func isMicPausedForTTSForTesting() -> Bool {
+        stateLock.withLock { micPausedForTTS }
     }
 
     func currentCancelGenerationForTesting() -> UInt64 {
@@ -1849,9 +1883,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 return
             }
             if micCapture.start() {
+                let gatedAtStart = speechManager.isEchoGated()
+                let curGen = speechManager.currentPlaybackGeneration
+                let shouldPauseAtStart = (sttMode == .native && gatedAtStart)
                 stateLock.withLock {
                     isMicStreaming = true
-                    micPausedForTTS = false
+                    micPausedForTTS = shouldPauseAtStart
+                    micPausedPlaybackGeneration = shouldPauseAtStart ? curGen : 0
                     vadDetector.reset()
                     if sttMode == .native {
                         currentState = .listening
@@ -1860,6 +1898,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 overlayController.updateAudioLevel(0.1, micActive: true)
                 if sttMode == .native {
                     nativeTranscriber.startListening()
+                    if shouldPauseAtStart {
+                        micCapture.setPaused(true)
+                        nativeTranscriber.pauseForTTS()
+                    }
                     overlayController.updateState(.listening, label: "Listening…", detail: nil)
                 } else {
                     socketClient.sendText(
@@ -1902,9 +1944,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 return
             }
             if micCapture.start() {
+                let gatedAtStart = speechManager.isEchoGated()
+                let curGen = speechManager.currentPlaybackGeneration
+                let shouldPauseAtStart = (sttMode == .native && gatedAtStart)
                 stateLock.withLock {
                     isMicStreaming = true
-                    micPausedForTTS = false
+                    micPausedForTTS = shouldPauseAtStart
+                    micPausedPlaybackGeneration = shouldPauseAtStart ? curGen : 0
                     vadDetector.reset()
                     if sttMode == .native {
                         currentState = .listening
@@ -1913,6 +1959,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 overlayController.updateAudioLevel(0.1, micActive: true)
                 if sttMode == .native {
                     nativeTranscriber.startListening()
+                    if shouldPauseAtStart {
+                        micCapture.setPaused(true)
+                        nativeTranscriber.pauseForTTS()
+                    }
                     overlayController.updateState(.listening, label: "Listening…", detail: nil)
                 } else {
                     socketClient.sendText(
@@ -1939,6 +1989,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let prev = isMicStreaming
             isMicStreaming = false
             micPausedForTTS = false
+            micPausedPlaybackGeneration = 0
             vadDetector.reset()
             return (prev, voiceSttMode)
         }

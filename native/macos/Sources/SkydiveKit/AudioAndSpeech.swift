@@ -727,9 +727,924 @@ public final class PCMChunker: @unchecked Sendable {
     }
 }
 
+/// Estimates CoreAudio round-trip hardware playout + capture latency and uniquely
+/// identifies the active default output/input device pair for hardware-gated AEC3 [D2-04].
+public enum CoreAudioLatencyEstimator {
+    public static let defaultFallbackDelayMs: Double = 42.0
+
+    public static func currentDefaultDeviceID(isInput: Bool) -> AudioDeviceID {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: isInput
+                ? kAudioHardwarePropertyDefaultInputDevice
+                : kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &size,
+            &deviceID
+        )
+        guard status == noErr else { return AudioDeviceID(kAudioObjectUnknown) }
+        return deviceID
+    }
+
+    public static func currentDeviceProfileID() -> String {
+        let outID = currentDefaultDeviceID(isInput: false)
+        let inID = currentDefaultDeviceID(isInput: true)
+        return "out:\(outID)-in:\(inID)"
+    }
+
+    /// Rejects `kAudioObjectUnknown` (`0`) or malformed profile IDs [C2B P1-2].
+    public static func isValidDeviceProfileID(_ profile: String) -> Bool {
+        let trimmed = profile.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("out:"),
+              let sepRange = trimmed.range(of: "-in:") else {
+            return false
+        }
+        let outPart = String(trimmed[trimmed.index(trimmed.startIndex, offsetBy: 4)..<sepRange.lowerBound])
+        let inPart = String(trimmed[sepRange.upperBound...])
+        guard !outPart.isEmpty, !inPart.isEmpty,
+              outPart != "0", inPart != "0" else {
+            return false
+        }
+        return true
+    }
+
+    /// Verifies that a live, active CoreAudio default input or output device with >= 1 channel
+    /// exists before touching `AVAudioEngine` nodes so device yank races never hit AVFAudio
+    /// Objective-C preconditions [C2B P1-7].
+    public static func isAudioDeviceAlive(isInput: Bool) -> Bool {
+        let deviceID = currentDefaultDeviceID(isInput: isInput)
+        guard deviceID != AudioDeviceID(kAudioObjectUnknown) else { return false }
+
+        var alive: UInt32 = 0
+        var aliveSize = UInt32(MemoryLayout<UInt32>.size)
+        var aliveAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsAlive,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let aliveStatus = AudioObjectGetPropertyData(deviceID, &aliveAddr, 0, nil, &aliveSize, &alive)
+        if aliveStatus == noErr && alive == 0 {
+            return false
+        }
+
+        let scope = isInput ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput
+        var streamCfgSize: UInt32 = 0
+        var cfgAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: scope,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        guard AudioObjectGetPropertyDataSize(deviceID, &cfgAddr, 0, nil, &streamCfgSize) == noErr,
+              streamCfgSize >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return false
+        }
+        let rawPtr = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(streamCfgSize),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawPtr.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &cfgAddr, 0, nil, &streamCfgSize, rawPtr) == noErr else {
+            return false
+        }
+        let ablPtr = rawPtr.assumingMemoryBound(to: AudioBufferList.self)
+        let buffers = UnsafeMutableAudioBufferListPointer(ablPtr)
+        var totalChannels: UInt32 = 0
+        for buf in buffers {
+            totalChannels &+= buf.mNumberChannels
+        }
+        return totalChannels > 0
+    }
+
+    public static func estimateRoundTripDelayMs() -> Double {
+        let outID = currentDefaultDeviceID(isInput: false)
+        let inID = currentDefaultDeviceID(isInput: true)
+        guard outID != AudioDeviceID(kAudioObjectUnknown),
+              inID != AudioDeviceID(kAudioObjectUnknown) else {
+            return defaultFallbackDelayMs
+        }
+        let outMs = deviceSingleStreamDelayMs(deviceID: outID, isInput: false)
+        let inMs = deviceSingleStreamDelayMs(deviceID: inID, isInput: true)
+        let total = outMs + inMs + 12.0 // acoustic air-path + mixer scheduling cushion
+        return max(5.0, min(250.0, total))
+    }
+
+    private static func deviceSingleStreamDelayMs(deviceID: AudioDeviceID, isInput: Bool) -> Double {
+        let scope = isInput ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput
+        var sampleRate: Float64 = 48_000.0
+        var srSize = UInt32(MemoryLayout<Float64>.size)
+        var srAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        _ = AudioObjectGetPropertyData(deviceID, &srAddr, 0, nil, &srSize, &sampleRate)
+        if sampleRate <= 0 { sampleRate = 48_000.0 }
+
+        func readUInt32(_ selector: AudioObjectPropertySelector) -> UInt32 {
+            var val: UInt32 = 0
+            var sz = UInt32(MemoryLayout<UInt32>.size)
+            var addr = AudioObjectPropertyAddress(
+                mSelector: selector,
+                mScope: scope,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            let ok = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &sz, &val)
+            return ok == noErr ? val : 0
+        }
+
+        let latencyFrames = readUInt32(kAudioDevicePropertyLatency)
+        let safetyFrames = readUInt32(kAudioDevicePropertySafetyOffset)
+        let bufferFrames = readUInt32(kAudioDevicePropertyBufferFrameSize)
+        let totalFrames = Double(latencyFrames + safetyFrames + bufferFrames)
+        guard totalFrames > 0 else { return 15.0 }
+        return (totalFrames / sampleRate) * 1000.0
+    }
+}
+
+public struct AEC3ProcessingTelemetry: Sendable, Equatable {
+    public let aligned10msFramesProcessed: UInt64
+    public let lockedDelaySamples: Int
+    public let estimatedHardwareDelayMs: Double
+    public let estimatedClockDriftPpm: Double
+    public let lastMeasuredErleDb: Double
+    public let peakErleDb: Double
+    public let doubleTalkFrames: UInt64
+    public let selfExcitationCount: Int
+    public let isStable: Bool
+}
+
+public struct AEC3CaptureProcessResult: Sendable {
+    public let cleanedPCM16: Data
+    public let measuredErleDb: Double
+    public let doubleTalkDetected: Bool
+    public let selfExcitationTripped: Bool
+}
+
+/// 10 ms (`240`-sample @ `24 kHz`) reference-aligned Acoustic Echo Canceller (`AEC3`-inspired)
+/// with CoreAudio hardware latency seeding, `vDSP` normalized cross-correlation coarse delay
+/// lock, fractional linear-interpolated clock-drift compensation (`±500 ppm`), NLMS adaptive
+/// filter, double-talk detector, and self-excitation safety monitor [D2-04].
+public struct ReferenceAlignedAEC3Processor: Sendable {
+    public static let sampleRate: Int = 24_000
+    public static let frameSamples: Int = 240 // exact 10 ms frame alignment @ 24 kHz
+    public static let filterTaps: Int = 360 // 15 ms room impulse window
+    public static let maxHistorySamples: Int = 24_000 * 2 // 2.0 s @ 24 kHz
+    public static let maxAllowedDriftPpm: Double = 500.0
+
+    public private(set) var estimatedHardwareDelayMs: Double
+    public private(set) var lockedDelaySamples: Int
+    public private(set) var estimatedClockDriftPpm: Double
+    public private(set) var aligned10msFramesProcessed: UInt64 = 0
+    public private(set) var lastMeasuredErleDb: Double = 0.0
+    public private(set) var peakErleDb: Double = 0.0
+    public private(set) var doubleTalkFrames: UInt64 = 0
+    public private(set) var selfExcitationCount: Int = 0
+
+    private var farHistory: [Float] = []
+    private var farPendingFrame: [Float] = []
+    private var farHistoryStartSample: Int64 = 0
+    private var nearPendingSamples: [Float] = []
+    private var nearCursorSample: Int64 = 0
+    private var weights: [Float]
+    private var fractionalDriftAccumulator: Double = 0.0
+    private var lastRenderTimestampMs: Double?
+    private var firstCaptureTimestampMs: Double?
+    private var lastCaptureTimestampMs: Double?
+    private var firstCaptureChunkSamples: Int64 = 0
+    private var cumulativeCaptureSamplesForDrift: Int64 = 0
+    private var consecutiveDriftViolations: Int = 0
+    private var delayLockedOnce: Bool = false
+
+    public init(
+        estimatedHardwareDelayMs: Double = CoreAudioLatencyEstimator.defaultFallbackDelayMs,
+        initialClockDriftPpm: Double = 0.0
+    ) {
+        let clampedDelayMs = max(0.0, min(250.0, estimatedHardwareDelayMs))
+        self.estimatedHardwareDelayMs = clampedDelayMs
+        self.lockedDelaySamples = Int((clampedDelayMs * Double(Self.sampleRate) / 1000.0).rounded())
+        self.estimatedClockDriftPpm = initialClockDriftPpm
+        self.weights = [Float](repeating: 0.0, count: Self.filterTaps)
+    }
+
+    public mutating func reset(estimatedHardwareDelayMs: Double? = nil) {
+        if let delayMs = estimatedHardwareDelayMs {
+            let clamped = max(0.0, min(250.0, delayMs))
+            self.estimatedHardwareDelayMs = clamped
+            self.lockedDelaySamples = Int((clamped * Double(Self.sampleRate) / 1000.0).rounded())
+        }
+        farHistory.removeAll(keepingCapacity: true)
+        farPendingFrame.removeAll(keepingCapacity: true)
+        farHistoryStartSample = 0
+        nearPendingSamples.removeAll(keepingCapacity: true)
+        nearCursorSample = 0
+        for i in 0..<weights.count { weights[i] = 0.0 }
+        fractionalDriftAccumulator = 0.0
+        lastRenderTimestampMs = nil
+        firstCaptureTimestampMs = nil
+        lastCaptureTimestampMs = nil
+        firstCaptureChunkSamples = 0
+        cumulativeCaptureSamplesForDrift = 0
+        consecutiveDriftViolations = 0
+        delayLockedOnce = false
+    }
+
+    public mutating func setClockDriftPpm(_ ppm: Double) {
+        estimatedClockDriftPpm = ppm
+    }
+
+    public func telemetry() -> AEC3ProcessingTelemetry {
+        AEC3ProcessingTelemetry(
+            aligned10msFramesProcessed: aligned10msFramesProcessed,
+            lockedDelaySamples: lockedDelaySamples,
+            estimatedHardwareDelayMs: estimatedHardwareDelayMs,
+            estimatedClockDriftPpm: estimatedClockDriftPpm,
+            lastMeasuredErleDb: lastMeasuredErleDb,
+            peakErleDb: peakErleDb,
+            doubleTalkFrames: doubleTalkFrames,
+            selfExcitationCount: selfExcitationCount,
+            isStable: selfExcitationCount == 0 && abs(estimatedClockDriftPpm) <= Self.maxAllowedDriftPpm
+        )
+    }
+
+    /// Slices far-end 24 kHz mono Int16LE playout audio into exact 10 ms (`240`-sample)
+    /// reference frames in the bounded reference ring buffer.
+    public mutating func enqueueFarEndReference(pcm16: Data, renderTimestampMs: Double? = nil) {
+        let count = pcm16.count / MemoryLayout<Int16>.size
+        guard count > 0 else { return }
+        if let ts = renderTimestampMs {
+            lastRenderTimestampMs = ts
+        }
+        if farHistory.isEmpty && farPendingFrame.isEmpty {
+            farHistoryStartSample = nearCursorSample
+        }
+        pcm16.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+            farPendingFrame.reserveCapacity(farPendingFrame.count + count)
+            for i in 0..<count {
+                farPendingFrame.append(Float(base[i]) / 32768.0)
+            }
+        }
+        while farPendingFrame.count >= Self.frameSamples {
+            farHistory.append(contentsOf: farPendingFrame.prefix(Self.frameSamples))
+            farPendingFrame.removeFirst(Self.frameSamples)
+        }
+        if farHistory.count > Self.maxHistorySamples {
+            let excess = farHistory.count - Self.maxHistorySamples
+            farHistory.removeFirst(excess)
+            farHistoryStartSample += Int64(excess)
+        }
+    }
+
+    /// Processes near-end 24 kHz mono Int16LE mic capture in exact 10 ms (`240`-sample)
+    /// aligned blocks against the drift-compensated far-end reference stream.
+    public mutating func processNearEndCapture(
+        pcm16: Data,
+        captureTimestampMs: Double? = nil
+    ) -> AEC3CaptureProcessResult {
+        let totalSamples = pcm16.count / MemoryLayout<Int16>.size
+        guard totalSamples > 0 else {
+            return AEC3CaptureProcessResult(
+                cleanedPCM16: pcm16,
+                measuredErleDb: lastMeasuredErleDb,
+                doubleTalkDetected: false,
+                selfExcitationTripped: false
+            )
+        }
+
+        if let capTs = captureTimestampMs {
+            let chunkDurationMs = (Double(totalSamples) / Double(Self.sampleRate)) * 1000.0
+            let maxContinuousGapMs = max(300.0, chunkDurationMs * 6.0)
+            if let anchorTs = firstCaptureTimestampMs,
+               let prevTs = lastCaptureTimestampMs,
+               capTs >= prevTs,
+               (capTs - prevTs) <= maxContinuousGapMs {
+                lastCaptureTimestampMs = capTs
+                cumulativeCaptureSamplesForDrift += Int64(totalSamples)
+                // Reconcile both end-of-chunk (`sum_{1..k} N_i`) and start-of-chunk (`sum_{0..k-1} N_i`)
+                // timestamp conventions so variable chunk sizes (e.g. `[250, 240, 240, ...]`) never introduce
+                // a constant `(N_0 - N_k)` offset into crystal drift estimation [C2B R2 P2-1].
+                let expectedEndMs = (Double(cumulativeCaptureSamplesForDrift) / Double(Self.sampleRate)) * 1000.0
+                let samplesStartAnchored = max(
+                    1,
+                    cumulativeCaptureSamplesForDrift + firstCaptureChunkSamples - Int64(totalSamples)
+                )
+                let expectedStartMs = (Double(samplesStartAnchored) / Double(Self.sampleRate)) * 1000.0
+                let actualElapsedMs = capTs - anchorTs
+                let expectedElapsedMs = abs(actualElapsedMs - expectedStartMs) < abs(actualElapsedMs - expectedEndMs)
+                    ? expectedStartMs
+                    : expectedEndMs
+
+                // Measure true crystal clock skew over a >= 400 ms cumulative window so normal
+                // macOS dispatch scheduling jitter (±5..15 ms) or offline faster-than-realtime
+                // loops never masquerade as oscillator drift.
+                if expectedElapsedMs >= 400.0 &&
+                    actualElapsedMs >= expectedElapsedMs * 0.5 &&
+                    actualElapsedMs <= expectedElapsedMs * 1.5 {
+                    let cumulativePpm = ((actualElapsedMs - expectedElapsedMs) / expectedElapsedMs) * 1_000_000.0
+                    estimatedClockDriftPpm = estimatedClockDriftPpm * 0.75 + cumulativePpm * 0.25
+                    if abs(estimatedClockDriftPpm) > Self.maxAllowedDriftPpm {
+                        consecutiveDriftViolations += 1
+                    } else {
+                        consecutiveDriftViolations = 0
+                    }
+                }
+            } else {
+                // Initial timestamp or stream pause/resume discontinuity: (re-)anchor drift window cleanly.
+                firstCaptureTimestampMs = capTs
+                lastCaptureTimestampMs = capTs
+                firstCaptureChunkSamples = Int64(totalSamples)
+                cumulativeCaptureSamplesForDrift = 0
+                consecutiveDriftViolations = 0
+            }
+        }
+
+        if !estimatedClockDriftPpm.isFinite ||
+            (abs(estimatedClockDriftPpm) > Self.maxAllowedDriftPpm &&
+                (captureTimestampMs == nil || consecutiveDriftViolations >= 3)) {
+            selfExcitationCount += 1
+            for i in 0..<weights.count { weights[i] = 0.0 }
+            return AEC3CaptureProcessResult(
+                cleanedPCM16: pcm16,
+                measuredErleDb: 0.0,
+                doubleTalkDetected: false,
+                selfExcitationTripped: true
+            )
+        }
+
+        var micFloats = [Float](repeating: 0.0, count: totalSamples)
+        pcm16.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return }
+            vDSP_vflt16(base, 1, &micFloats, 1, vDSP_Length(totalSamples))
+            var scale: Float = 1.0 / 32768.0
+            vDSP_vsmul(micFloats, 1, &scale, &micFloats, 1, vDSP_Length(totalSamples))
+        }
+
+        // Preserve sub-10ms (<240-sample) remainders across calls so non-240-multiple
+        // chunks never lose 10ms physical alignment against farHistory [C2B P2-8].
+        nearPendingSamples.append(contentsOf: micFloats)
+        let alignedBlockCount = nearPendingSamples.count / Self.frameSamples
+        guard alignedBlockCount > 0 else {
+            return AEC3CaptureProcessResult(
+                cleanedPCM16: Data(),
+                measuredErleDb: lastMeasuredErleDb,
+                doubleTalkDetected: false,
+                selfExcitationTripped: false
+            )
+        }
+
+        let alignedSampleCount = alignedBlockCount * Self.frameSamples
+        var outFloats = [Float](repeating: 0.0, count: alignedSampleCount)
+        var anyDoubleTalk = false
+        var anyExcitation = false
+        var erleSum = 0.0
+        var erleFrames = 0
+
+        var offset = 0
+        while offset + Self.frameSamples <= alignedSampleCount {
+            let nearStart = nearCursorSample
+            nearCursorSample += Int64(Self.frameSamples)
+            let blockResult = process10msSubframe(
+                micSlice: Array(nearPendingSamples[offset..<(offset + Self.frameSamples)]),
+                nearFrameStartSample: nearStart
+            )
+            for i in 0..<Self.frameSamples {
+                outFloats[offset + i] = blockResult.cleaned[i]
+            }
+            if blockResult.doubleTalk { anyDoubleTalk = true }
+            if blockResult.selfExcitation { anyExcitation = true }
+            if blockResult.erleSampled {
+                erleSum += blockResult.erleDb
+                erleFrames += 1
+            }
+            offset += Self.frameSamples
+        }
+        nearPendingSamples.removeFirst(alignedSampleCount)
+
+        if erleFrames > 0 {
+            lastMeasuredErleDb = erleSum / Double(erleFrames)
+            if lastMeasuredErleDb > peakErleDb {
+                peakErleDb = lastMeasuredErleDb
+            }
+        }
+
+        var outInt16 = [Int16](repeating: 0, count: alignedSampleCount)
+        for i in 0..<alignedSampleCount {
+            let clamped = max(-1.0, min(0.999969, Double(outFloats[i])))
+            outInt16[i] = Int16((clamped * 32768.0).rounded())
+        }
+        let outData = outInt16.withUnsafeBufferPointer { Data(buffer: $0) }
+        return AEC3CaptureProcessResult(
+            cleanedPCM16: outData,
+            measuredErleDb: lastMeasuredErleDb,
+            doubleTalkDetected: anyDoubleTalk,
+            selfExcitationTripped: anyExcitation
+        )
+    }
+
+    private mutating func process10msSubframe(
+        micSlice: [Float],
+        nearFrameStartSample: Int64
+    ) -> (cleaned: [Float], erleDb: Double, erleSampled: Bool, doubleTalk: Bool, selfExcitation: Bool) {
+        aligned10msFramesProcessed &+= 1
+        let n = Self.frameSamples
+        let taps = Self.filterTaps
+        guard farHistory.count >= n + taps else {
+            return (micSlice, lastMeasuredErleDb, false, false, false)
+        }
+
+        var micEnergy: Float = 0.0
+        vDSP_svesq(micSlice, 1, &micEnergy, vDSP_Length(n))
+        if micEnergy < 1e-8 {
+            // Still advance drift accumulator across silent near-end frames
+            fractionalDriftAccumulator += (estimatedClockDriftPpm * 1e-6) * Double(n)
+            return (micSlice, lastMeasuredErleDb, false, false, false)
+        }
+
+        // One-time coarse delay lock around hardware latency estimate using vDSP cross-correlation
+        // before NLMS filter weights adapt (prevents mid-stream delay jumps from invalidating weights).
+        if !delayLockedOnce {
+            refineCoarseDelay(micSlice: micSlice, micEnergy: micEnergy, nearFrameStartSample: nearFrameStartSample)
+        }
+
+        // Advance fractional drift accumulator (samples per 10 ms frame)
+        let driftStepPerSample = estimatedClockDriftPpm * 1e-6
+        fractionalDriftAccumulator += driftStepPerSample * Double(n)
+        if abs(fractionalDriftAccumulator) > 480.0 {
+            fractionalDriftAccumulator = max(-480.0, min(480.0, fractionalDriftAccumulator))
+        }
+
+        // Stream-exact base index in farHistory corresponding to sample 0 of this 10 ms subframe
+        // (100% invariant to pre-buffered TTS lookahead or odd-sized chunk remainders).
+        let targetFarSample = Double(nearFrameStartSample - Int64(lockedDelaySamples)) - fractionalDriftAccumulator
+        let idealStart = targetFarSample - Double(farHistoryStartSample)
+        let minStart = Double(taps - 1)
+        let maxStart = Double(farHistory.count - n - 2)
+        guard idealStart >= minStart, idealStart <= maxStart else {
+            return (micSlice, lastMeasuredErleDb, false, false, false)
+        }
+        let basePos = idealStart
+
+        // Build drift-compensated far-end window `[basePos - taps + 1 ... basePos + n - 1]`
+        let winLen = taps + n
+        var xWin = [Float](repeating: 0.0, count: winLen)
+        let firstPos = basePos - Double(taps - 1)
+        for k in 0..<winLen {
+            let pos = firstPos + Double(k)
+            let idx0 = max(0, min(farHistory.count - 2, Int(floor(pos))))
+            let frac = Float(max(0.0, min(1.0, pos - Double(idx0))))
+            xWin[k] = farHistory[idx0] * (1.0 - frac) + farHistory[idx0 + 1] * frac
+        }
+
+        var farFrameEnergy: Float = 0.0
+        xWin.withUnsafeBufferPointer { buf in
+            guard let ptr = buf.baseAddress else { return }
+            vDSP_svesq(ptr.advanced(by: taps - 1), 1, &farFrameEnergy, vDSP_Length(n))
+        }
+        if farFrameEnergy < 1e-7 {
+            return (micSlice, lastMeasuredErleDb, false, false, false)
+        }
+
+        // First-pass prediction to classify single-talk echo vs near-end human double-talk
+        var predicted = [Float](repeating: 0.0, count: n)
+        var rawResidual = [Float](repeating: 0.0, count: n)
+        xWin.withUnsafeBufferPointer { xBuf in
+            weights.withUnsafeBufferPointer { wBuf in
+                guard let xBase = xBuf.baseAddress, let wBase = wBuf.baseAddress else { return }
+                for i in 0..<n {
+                    // Convolve weights[0..<taps] with reversed x[i ... i + taps - 1]
+                    var yHat: Float = 0.0
+                    // w[0] corresponds to most recent sample x[i + taps - 1]
+                    vDSP_dotpr(xBase.advanced(by: i), 1, wBase, 1, &yHat, vDSP_Length(taps))
+                    predicted[i] = yHat
+                    rawResidual[i] = micSlice[i] - yHat
+                }
+            }
+        }
+
+        var predEnergy: Float = 0.0
+        var rawResEnergy: Float = 0.0
+        var micPredCross: Float = 0.0
+        vDSP_svesq(predicted, 1, &predEnergy, vDSP_Length(n))
+        vDSP_svesq(rawResidual, 1, &rawResEnergy, vDSP_Length(n))
+        vDSP_dotpr(micSlice, 1, predicted, 1, &micPredCross, vDSP_Length(n))
+
+        let coherence: Float = (predEnergy > 1e-6 && micEnergy > 1e-6)
+            ? abs(micPredCross) / sqrt(micEnergy * predEnergy)
+            : 0.0
+        // Double-talk detected when filter has converged (predEnergy > 1e-5) AND residual
+        // near-end speech energy significantly exceeds echo residual with low echo coherence.
+        let isDoubleTalk = predEnergy > 1e-5 &&
+            rawResEnergy > predEnergy * 0.85 &&
+            coherence < 0.72
+        if isDoubleTalk {
+            doubleTalkFrames &+= 1
+        }
+
+        var out = [Float](repeating: 0.0, count: n)
+        let mu: Float = isDoubleTalk ? 0.0 : 0.45
+        let reg: Float = 1e-4
+
+        for i in 0..<n {
+            var yHat: Float = 0.0
+            var tapNorm: Float = reg
+            xWin.withUnsafeBufferPointer { xBuf in
+                weights.withUnsafeBufferPointer { wBuf in
+                    guard let xPtr = xBuf.baseAddress?.advanced(by: i),
+                          let wPtr = wBuf.baseAddress else { return }
+                    vDSP_dotpr(xPtr, 1, wPtr, 1, &yHat, vDSP_Length(taps))
+                    var sq: Float = 0.0
+                    vDSP_svesq(xPtr, 1, &sq, vDSP_Length(taps))
+                    tapNorm += sq
+                }
+            }
+            let err = micSlice[i] - yHat
+            out[i] = err
+            if mu > 0.0 {
+                var gain = (mu * err) / tapNorm
+                xWin.withUnsafeBufferPointer { xBuf in
+                    guard let xPtr = xBuf.baseAddress?.advanced(by: i) else { return }
+                    vDSP_vsma(xPtr, 1, &gain, weights, 1, &weights, 1, vDSP_Length(taps))
+                }
+            }
+        }
+
+        var postEnergy: Float = 0.0
+        vDSP_svesq(out, 1, &postEnergy, vDSP_Length(n))
+
+        // Self-excitation / divergence safety fuse: never amplify mic energy or emit NaN/Inf!
+        if !postEnergy.isFinite || weights.contains(where: { !$0.isFinite }) ||
+            (postEnergy > micEnergy * 1.35 && micEnergy > 1e-5) {
+            selfExcitationCount += 1
+            for k in 0..<weights.count { weights[k] = 0.0 }
+            return (micSlice, 0.0, false, isDoubleTalk, true)
+        }
+
+        // Mild non-linear residual echo suppression ONLY during single-talk echo after convergence
+        if !isDoubleTalk && postEnergy < micEnergy * 0.35 {
+            var nlpGain: Float = max(0.15, sqrt(postEnergy / max(micEnergy, 1e-7)) * 0.55)
+            vDSP_vsmul(out, 1, &nlpGain, &out, 1, vDSP_Length(n))
+            vDSP_svesq(out, 1, &postEnergy, vDSP_Length(n))
+        }
+
+        let erleSampled = !isDoubleTalk && farFrameEnergy > 1e-4 && micEnergy > 1e-5
+        let erleDb = erleSampled
+            ? max(0.0, 10.0 * log10(Double(micEnergy) / max(Double(postEnergy), 1e-10)))
+            : lastMeasuredErleDb
+        return (out, erleDb, erleSampled, isDoubleTalk, false)
+    }
+
+    private mutating func refineCoarseDelay(
+        micSlice: [Float],
+        micEnergy: Float,
+        nearFrameStartSample: Int64
+    ) {
+        let n = Self.frameSamples
+        let maxDelayByHistory = Int(nearFrameStartSample - farHistoryStartSample)
+        let maxSearchSamples = min(
+            Int(0.220 * Double(Self.sampleRate)),
+            maxDelayByHistory
+        )
+        guard maxSearchSamples >= 0 else { return }
+
+        let center = Int((estimatedHardwareDelayMs * Double(Self.sampleRate) / 1000.0).rounded())
+        // Wait until farHistory spans at least `center + 40 ms` before locking coarse delay
+        // so delays slightly above `estimatedHardwareDelayMs` (e.g. 42 ms vs 40 ms) are in view!
+        guard maxDelayByHistory >= center + 960 else { return }
+        let lo = max(0, center - 1440)
+        let hi = min(maxSearchSamples, center + 2400)
+        guard hi >= lo else { return }
+
+        var bestCorr: Float = -1.0
+        var bestDelay = lockedDelaySamples
+        let step = 12 // 0.5 ms search resolution; filterTaps (15 ms) spans fine sub-delay + room tail!
+
+        farHistory.withUnsafeBufferPointer { farBuf in
+            micSlice.withUnsafeBufferPointer { micBuf in
+                guard let farBase = farBuf.baseAddress, let micBase = micBuf.baseAddress else { return }
+                var cand = lo
+                while cand <= hi {
+                    let startIdx = Int(nearFrameStartSample - Int64(cand) - farHistoryStartSample)
+                    if startIdx >= 0 && startIdx + n <= farHistory.count {
+                        let ptr = farBase.advanced(by: startIdx)
+                        var farE: Float = 0.0
+                        vDSP_svesq(ptr, 1, &farE, vDSP_Length(n))
+                        if farE > 1e-5 {
+                            var dot: Float = 0.0
+                            vDSP_dotpr(ptr, 1, micBase, 1, &dot, vDSP_Length(n))
+                            let normCorr = abs(dot) / sqrt(farE * micEnergy)
+                            if normCorr > bestCorr {
+                                bestCorr = normCorr
+                                bestDelay = cand
+                            }
+                        }
+                    }
+                    cand += step
+                }
+            }
+        }
+
+        if bestCorr >= 0.60 {
+            // Position coarse delay ~3 ms before correlation peak so causal filterTaps capture main peak + reflections,
+            // and reset pre-lock weights whenever coarse delay shifts so phase never jumps under non-zero taps!
+            let nextLocked = max(0, bestDelay - 72)
+            if nextLocked != lockedDelaySamples {
+                for k in 0..<weights.count { weights[k] = 0.0 }
+                lockedDelaySamples = nextLocked
+            }
+            delayLockedOnce = true
+        }
+    }
+}
+
+/// Hardware verification gate enforcing `[D2-04]`:
+/// Speaker echo protection (`AcousticEchoGate` pause + 450 ms tail) remains ON by default
+/// until the active device profile passes zero-self-excitation ERLE verification, and
+/// automatically trips back to safe speaker pause on any runtime instability or route change.
+public struct HardwareAEC3VerificationGate: Sendable, Equatable {
+    public static let defaultMinimumErleDb: Double = 12.0
+    public static let minimumVerified10msFrames: UInt64 = 50
+
+    public let minimumRequiredErleDb: Double
+    public private(set) var verifiedDeviceProfiles: Set<String> = []
+    public private(set) var autoFallbackTripCount: Int = 0
+    public private(set) var lastFallbackReason: String?
+
+    public init(minimumRequiredErleDb: Double = HardwareAEC3VerificationGate.defaultMinimumErleDb) {
+        self.minimumRequiredErleDb = max(6.0, minimumRequiredErleDb)
+    }
+
+    @discardableResult
+    public mutating func recordHardwareVerificationFromTelemetry(
+        deviceProfileId: String,
+        telemetry: AEC3ProcessingTelemetry
+    ) -> Bool {
+        let trimmed = deviceProfileId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveErle = max(telemetry.lastMeasuredErleDb, telemetry.peakErleDb)
+        guard CoreAudioLatencyEstimator.isValidDeviceProfileID(trimmed),
+              telemetry.aligned10msFramesProcessed >= Self.minimumVerified10msFrames,
+              effectiveErle.isFinite,
+              effectiveErle >= minimumRequiredErleDb,
+              telemetry.selfExcitationCount == 0,
+              telemetry.isStable,
+              telemetry.estimatedClockDriftPpm.isFinite,
+              abs(telemetry.estimatedClockDriftPpm) <= ReferenceAlignedAEC3Processor.maxAllowedDriftPpm else {
+            verifiedDeviceProfiles.remove(trimmed)
+            lastFallbackReason = "verification_criteria_not_met"
+            return false
+        }
+        verifiedDeviceProfiles.insert(trimmed)
+        lastFallbackReason = nil
+        return true
+    }
+
+    public mutating func tripRuntimeSafetyFallback(deviceProfileId: String? = nil, reason: String) {
+        if let id = deviceProfileId {
+            verifiedDeviceProfiles.remove(id)
+        } else {
+            verifiedDeviceProfiles.removeAll()
+        }
+        autoFallbackTripCount += 1
+        lastFallbackReason = reason
+    }
+
+    public func isSpeakerFullDuplexUnlocked(deviceProfileId: String) -> Bool {
+        verifiedDeviceProfiles.contains(deviceProfileId)
+    }
+}
+
+public enum PlaybackLifecyclePhase: Sendable, Equatable {
+    case idle
+    case playing(generation: UInt64)
+    case acousticTail(generation: UInt64, endedAtMs: Double, dueAtMs: Double)
+}
+
+public enum TailPollOutcome: Sendable, Equatable {
+    case staleGeneration
+    case remaining(ms: Double)
+    case released(generation: UInt64)
+}
+
+/// Deterministic serial audio state machine unifying `AVAudioPlayerNode` buffer tracking,
+/// `AVSpeechSynthesizer` utterance ownership, 450 ms speaker decay tail scheduling,
+/// route hot-swap transitions, and monotonic `playbackGeneration` [D2-03].
+public struct PlaybackGenerationStateMachine: Sendable {
+    public let tailMs: Double
+    public private(set) var playbackGeneration: UInt64 = 0
+    public private(set) var clearGeneration: UInt64 = 0
+    public private(set) var phase: PlaybackLifecyclePhase = .idle
+    public private(set) var pendingPCMCount: Int = 0
+    public private(set) var playedPCMSamples: Int = 0
+    public private(set) var synthSpeaking: Bool = false
+    public private(set) var currentRoute: AudioOutputRoute = .speaker
+    public private(set) var aecFullDuplexActive: Bool = false
+    public private(set) var echoGate: AcousticEchoGate
+
+    public init(tailMs: Double = AcousticEchoGate.defaultTailMs) {
+        self.tailMs = max(0.0, tailMs)
+        self.echoGate = AcousticEchoGate(tailMs: tailMs)
+    }
+
+    public var isSpeaking: Bool {
+        if case .playing = phase { return true }
+        return pendingPCMCount > 0 || synthSpeaking
+    }
+
+    public var playedMs: Double {
+        (Double(playedPCMSamples) / 24_000.0) * 1000.0
+    }
+
+    public func shouldGateMicInput(
+        route: AudioOutputRoute? = nil,
+        nowMs: Double = SkydiveProtocolConstants.monotonicNowMs()
+    ) -> Bool {
+        let effectiveRoute = route ?? currentRoute
+        guard effectiveRoute == .speaker, !aecFullDuplexActive else { return false }
+        switch phase {
+        case .idle:
+            return false
+        case .playing:
+            return true
+        case .acousticTail(_, let endedAt, let dueAt):
+            return nowMs >= endedAt && nowMs < dueAt
+        }
+    }
+
+    public mutating func beginSynthUtterance(
+        route: AudioOutputRoute,
+        aecFullDuplex: Bool
+    ) -> UInt64 {
+        playbackGeneration &+= 1
+        currentRoute = route
+        aecFullDuplexActive = aecFullDuplex
+        pendingPCMCount = 0
+        playedPCMSamples = 0
+        synthSpeaking = true
+        echoGate.resetImmediate()
+        echoGate.setSynthSpeaking(true)
+        phase = .playing(generation: playbackGeneration)
+        return playbackGeneration
+    }
+
+    public mutating func schedulePCMBuffer(
+        route: AudioOutputRoute,
+        aecFullDuplex: Bool
+    ) -> (generation: UInt64, wasFirstBuffer: Bool) {
+        let wasFirst: Bool
+        if case .playing = phase {
+            wasFirst = (pendingPCMCount == 0 && playedPCMSamples == 0)
+        } else {
+            playbackGeneration &+= 1
+            playedPCMSamples = 0
+            pendingPCMCount = 0
+            wasFirst = true
+        }
+        currentRoute = route
+        aecFullDuplexActive = aecFullDuplex
+        pendingPCMCount += 1
+        echoGate.bufferScheduled()
+        phase = .playing(generation: playbackGeneration)
+        return (playbackGeneration, wasFirst)
+    }
+
+    public mutating func completePCMBuffer(
+        generation: UInt64,
+        sampleCount: Int,
+        route: AudioOutputRoute,
+        aecFullDuplex: Bool,
+        nowMs: Double
+    ) -> (accepted: Bool, finishedPlayout: Bool, tailDelayMs: Double, totalPlayedMs: Double) {
+        guard generation == playbackGeneration else {
+            return (false, false, 0.0, playedMs)
+        }
+        currentRoute = route
+        aecFullDuplexActive = aecFullDuplex
+        playedPCMSamples += max(0, sampleCount)
+        let finalPlayedMs = playedMs
+        pendingPCMCount = max(0, pendingPCMCount - 1)
+        _ = echoGate.bufferPlayedBack(nowMs: nowMs)
+        if pendingPCMCount == 0 && !synthSpeaking {
+            playedPCMSamples = 0
+            let needsTail = (route == .speaker && !aecFullDuplex && tailMs > 0.0)
+            if needsTail {
+                phase = .acousticTail(generation: generation, endedAtMs: nowMs, dueAtMs: nowMs + tailMs)
+                return (true, true, tailMs, finalPlayedMs)
+            } else {
+                echoGate.resetImmediate()
+                phase = .idle
+                return (true, true, 0.0, finalPlayedMs)
+            }
+        }
+        return (true, false, 0.0, finalPlayedMs)
+    }
+
+    public mutating func completeSynthUtterance(
+        generation: UInt64,
+        route: AudioOutputRoute,
+        aecFullDuplex: Bool,
+        nowMs: Double
+    ) -> (accepted: Bool, finishedPlayout: Bool, tailDelayMs: Double) {
+        guard generation == playbackGeneration else {
+            return (false, false, 0.0)
+        }
+        currentRoute = route
+        aecFullDuplexActive = aecFullDuplex
+        synthSpeaking = false
+        echoGate.setSynthSpeaking(false, nowMs: nowMs)
+        if pendingPCMCount == 0 {
+            playedPCMSamples = 0
+            let needsTail = (route == .speaker && !aecFullDuplex && tailMs > 0.0)
+            if needsTail {
+                phase = .acousticTail(generation: generation, endedAtMs: nowMs, dueAtMs: nowMs + tailMs)
+                return (true, true, tailMs)
+            } else {
+                echoGate.resetImmediate()
+                phase = .idle
+                return (true, true, 0.0)
+            }
+        }
+        return (true, false, 0.0)
+    }
+
+    /// Evaluates an acoustic tail timer wakeup without ever losing the wakeup when
+    /// `DispatchTime` fires sub-millisecond early [D2-03].
+    public mutating func pollOrCompleteAcousticTail(
+        expectedGeneration: UInt64,
+        nowMs: Double
+    ) -> TailPollOutcome {
+        guard expectedGeneration == playbackGeneration,
+              case .acousticTail(let gen, _, let dueAtMs) = phase,
+              gen == expectedGeneration else {
+            return .staleGeneration
+        }
+        let remaining = dueAtMs - nowMs
+        if remaining > 0.25 {
+            return .remaining(ms: remaining)
+        }
+        echoGate.resetImmediate()
+        phase = .idle
+        return .released(generation: expectedGeneration)
+    }
+
+    public mutating func clearImmediate(
+        route: AudioOutputRoute,
+        aecFullDuplex: Bool
+    ) -> (playbackGen: UInt64, clearGen: UInt64, interruptedPlayedMs: Double) {
+        let lastPlayed = playedMs
+        clearGeneration &+= 1
+        playbackGeneration &+= 1
+        currentRoute = route
+        aecFullDuplexActive = aecFullDuplex
+        pendingPCMCount = 0
+        playedPCMSamples = 0
+        synthSpeaking = false
+        echoGate.resetImmediate()
+        phase = .idle
+        return (playbackGeneration, clearGeneration, lastPlayed)
+    }
+
+    public mutating func handleRouteOrEngineChange(
+        newRoute: AudioOutputRoute,
+        aecFullDuplex: Bool,
+        engineStopped: Bool
+    ) -> UInt64 {
+        currentRoute = newRoute
+        aecFullDuplexActive = aecFullDuplex
+        if engineStopped {
+            // Engine halted: flush all pending buffers and synth state under a new generation [C2B P1-4].
+            playbackGeneration &+= 1
+            pendingPCMCount = 0
+            playedPCMSamples = 0
+            synthSpeaking = false
+            echoGate.resetImmediate()
+            phase = .idle
+            return playbackGeneration
+        }
+        // Non-halting route/device metadata change (e.g. Speaker A -> Speaker B or Speaker -> Headphones):
+        // NEVER bump `playbackGeneration` while `.playing` or during an active speaker `.acousticTail`,
+        // otherwise in-flight buffer completions and tail timers become `.staleGeneration` and strand!
+        if newRoute == .headphones || aecFullDuplex {
+            if case .acousticTail = phase {
+                playbackGeneration &+= 1
+                echoGate.resetImmediate()
+                phase = .idle
+            }
+        }
+        return playbackGeneration
+    }
+}
+
 /// Pure-uplink microphone capture that intentionally avoids `VoiceProcessingIO`
 /// playout attachment so macOS Bluetooth headphones stay on A2DP instead of
-/// downgrading to low-bitrate HFP/SCO.
+/// downgrading to low-bitrate HFP/SCO, with automatic `.AVAudioEngineConfigurationChange`
+/// and CoreAudio default-input hot-swap recovery [D2-03].
 public final class MicAudioCapture: @unchecked Sendable {
     public typealias ChunkHandler = @Sendable (Data) -> Void
     public typealias LevelHandler = @Sendable (Double) -> Void
@@ -737,9 +1652,20 @@ public final class MicAudioCapture: @unchecked Sendable {
 
     private let engine = AVAudioEngine()
     private let lock = NSLock()
+    private let recoveryQueue = DispatchQueue(label: "com.heylinger.skydive.mic.recovery", qos: .userInitiated)
+    private let micQueueSpecificKey = DispatchSpecificKey<Bool>()
+    private let micOwnerThreadLock = NSLock()
+    private var micQueueOwnerThread: pthread_t?
     private let chunker = PCMChunker(chunkSamples: PCMChunker.defaultChunkSamples)
+    private let converterFactory: @Sendable (AVAudioFormat, AVAudioFormat) -> AVAudioConverter?
     private var micState: MicAudioState = .off
+    private var tapInstalled = false
     private var converter: AVAudioConverter?
+    private var converterSourceSampleRate: Double = 0.0
+    private var converterSourceChannels: AVAudioChannelCount = 0
+    private var configObserver: NSObjectProtocol?
+    private var coreAudioInputListenerBlock: AudioObjectPropertyListenerBlock?
+    private var reconfigurationCount: Int = 0
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: 24_000,
@@ -752,7 +1678,80 @@ public final class MicAudioCapture: @unchecked Sendable {
     public var onLevelChanged: LevelHandler?
     public var onStateChanged: StateHandler?
 
-    public init() {}
+    public init(
+        converterFactory: @escaping @Sendable (AVAudioFormat, AVAudioFormat) -> AVAudioConverter? = {
+            AVAudioConverter(from: $0, to: $1)
+        }
+    ) {
+        self.converterFactory = converterFactory
+        recoveryQueue.setSpecific(key: micQueueSpecificKey, value: true)
+        configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.scheduleHotSwapRecovery()
+        }
+        var inputAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] (
+            _ inNumberAddresses: UInt32,
+            _ inAddresses: UnsafePointer<AudioObjectPropertyAddress>
+        ) in
+            self?.scheduleHotSwapRecovery()
+        }
+        coreAudioInputListenerBlock = listener
+        _ = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &inputAddr,
+            recoveryQueue,
+            listener
+        )
+    }
+
+    deinit {
+        if let obs = configObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let listener = coreAudioInputListenerBlock {
+            var inputAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &inputAddr,
+                recoveryQueue,
+                listener
+            )
+        }
+    }
+
+    private func runWithMicOwnerThread<T>(_ body: () -> T) -> T {
+        let current = pthread_self()
+        let previous = micOwnerThreadLock.withLock { () -> pthread_t? in
+            let prev = micQueueOwnerThread
+            micQueueOwnerThread = current
+            return prev
+        }
+        defer { micOwnerThreadLock.withLock { micQueueOwnerThread = previous } }
+        return body()
+    }
+
+    private func performOnMicQueueSync<T>(_ body: () -> T) -> T {
+        let selfThread = pthread_self()
+        let alreadyOwnedByThread = micOwnerThreadLock.withLock { micQueueOwnerThread == selfThread }
+        if DispatchQueue.getSpecific(key: micQueueSpecificKey) == true || alreadyOwnedByThread {
+            return runWithMicOwnerThread(body)
+        }
+        return recoveryQueue.sync {
+            self.runWithMicOwnerThread(body)
+        }
+    }
 
     public var state: MicAudioState {
         lock.lock()
@@ -760,26 +1759,115 @@ public final class MicAudioCapture: @unchecked Sendable {
         return micState
     }
 
+    public var hotSwapRecoveryCountForTesting: Int {
+        lock.withLock { reconfigurationCount }
+    }
+
     /// True when VoiceProcessingIO is disabled on the capture input node (Bluetooth-safe).
+    /// Never lazily instantiates `engine.inputNode` (`AUHAL` bind) while microphone TCC is not
+    /// `.authorized` or while capture is `.off` (prevents `coreaudiod` IPC stall & surprise orange mic dot).
     public var isVoiceProcessingDisabled: Bool {
-        !engine.inputNode.isVoiceProcessingEnabled
+        let isActiveCapture = lock.withLock {
+            micState == .listening || micState == .muted || micState == .paused
+        }
+        guard isActiveCapture,
+              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              CoreAudioLatencyEstimator.isAudioDeviceAlive(isInput: true) else {
+            return true
+        }
+        return !engine.inputNode.isVoiceProcessingEnabled
     }
 
     @discardableResult
     public func start() -> Bool {
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
-            transitionState(.unavailable)
-            return false
-        }
-        lock.lock()
-        if micState == .listening || micState == .starting || micState == .muted || micState == .paused {
-            lock.unlock()
+        performOnMicQueueSync { () -> Bool in
+            guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+                if setMicStateLocked(.unavailable) {
+                    onStateChanged?(.unavailable)
+                }
+                return false
+            }
+            let current = lock.withLock { micState }
+            if current == .listening || current == .starting || current == .muted || current == .paused {
+                return true
+            }
+            if setMicStateLocked(.starting) {
+                onStateChanged?(.starting)
+            }
+            guard configureAndStartInputTapOnQueue() else {
+                if setMicStateLocked(.unavailable) {
+                    onStateChanged?(.unavailable)
+                }
+                return false
+            }
+            if setMicStateLocked(.listening) {
+                onStateChanged?(.listening)
+            }
             return true
         }
-        micState = .starting
-        lock.unlock()
-        onStateChanged?(.starting)
+    }
 
+    /// Synchronously exercises the input device hot-swap recovery path for deterministic tests.
+    public func simulateEngineConfigurationChangeForTesting(engineStopped: Bool = true) {
+        _ = engineStopped
+        performOnMicQueueSync {
+            if let st = self.recoverFromHotSwapOnQueue() {
+                self.onStateChanged?(st)
+            }
+        }
+    }
+
+    private func scheduleHotSwapRecovery() {
+        recoveryQueue.async { [weak self] in
+            guard let self else { return }
+            if let st = self.recoverFromHotSwapOnQueue() {
+                self.onStateChanged?(st)
+            }
+        }
+    }
+
+    /// Runs strictly serialized on `recoveryQueue` alongside `start()` and `stop()` so
+    /// hot-swap recovery can NEVER resurrect a stopped microphone or collide on bus 0 [C2B P1-5, P1-7].
+    private func recoverFromHotSwapOnQueue() -> MicAudioState? {
+        let preservedState = lock.withLock { () -> MicAudioState? in
+            reconfigurationCount += 1
+            guard micState == .listening || micState == .muted || micState == .paused else {
+                return nil
+            }
+            converter = nil
+            converterSourceSampleRate = 0.0
+            converterSourceChannels = 0
+            return micState
+        }
+        guard let preservedState else { return nil }
+
+        teardownInputTapOnQueue()
+        chunker.reset()
+
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              configureAndStartInputTapOnQueue() else {
+            return setMicStateLocked(.unavailable) ? .unavailable : nil
+        }
+        // `recoveryQueue` is strictly serial with `stop()`, so `micState` cannot have raced,
+        // and we preserve exact pre-swap logical state (`.listening`, `.muted`, or `.paused`).
+        _ = setMicStateLocked(preservedState)
+        return preservedState
+    }
+
+    private func teardownInputTapOnQueue() {
+        if tapInstalled {
+            engine.inputNode.removeTap(onBus: 0)
+            tapInstalled = false
+        }
+        if engine.isRunning {
+            engine.stop()
+        }
+    }
+
+    private func configureAndStartInputTapOnQueue() -> Bool {
+        guard CoreAudioLatencyEstimator.isAudioDeviceAlive(isInput: true) else {
+            return false
+        }
         let inputNode = engine.inputNode
         // Never enable VoiceProcessingIO on the uplink-only capture engine to prevent
         // Bluetooth A2DP -> HFP downgrade when headphones are connected.
@@ -788,119 +1876,191 @@ public final class MicAudioCapture: @unchecked Sendable {
         }
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
-            transitionState(.unavailable)
             return false
         }
-        guard let conv = AVAudioConverter(from: inputFormat, to: targetFormat) else {
-            transitionState(.unavailable)
+
+        guard let initialConverter = converterFactory(inputFormat, targetFormat) else {
+            lock.withLock {
+                converter = nil
+                converterSourceSampleRate = 0.0
+                converterSourceChannels = 0
+            }
             return false
         }
 
         chunker.reset()
-        lock.lock()
-        converter = conv
-        lock.unlock()
+        lock.withLock {
+            converter = initialConverter
+            converterSourceSampleRate = inputFormat.sampleRate
+            converterSourceChannels = inputFormat.channelCount
+        }
 
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: inputFormat) { [weak self] buffer, _ in
+        teardownInputTapOnQueue()
+        // Pass `format: nil` so AVAudioEngine binds atomically to the live hardware bus format
+        // instead of throwing an Objective-C precondition exception if sample rate shifts mid-call [C2B P1-7].
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, _ in
             self?.processInputBuffer(buffer)
         }
+        tapInstalled = true
 
         do {
             try engine.start()
-            transitionState(.listening)
             return true
         } catch {
-            inputNode.removeTap(onBus: 0)
-            lock.lock()
-            converter = nil
-            lock.unlock()
-            transitionState(.unavailable)
+            teardownInputTapOnQueue()
+            lock.withLock {
+                converter = nil
+                converterSourceSampleRate = 0.0
+                converterSourceChannels = 0
+            }
             return false
         }
     }
 
     public func setMuted(_ muted: Bool) {
-        lock.lock()
-        let next: MicAudioState?
-        if muted && micState == .listening {
-            micState = .muted
-            next = .muted
-        } else if !muted && micState == .muted {
-            micState = .listening
-            next = .listening
-        } else {
-            next = nil
-        }
-        lock.unlock()
-        if let next {
-            if next == .muted {
-                onLevelChanged?(0.0)
+        performOnMicQueueSync {
+            let next = lock.withLock { () -> MicAudioState? in
+                if muted && micState == .listening {
+                    micState = .muted
+                    return .muted
+                } else if !muted && micState == .muted {
+                    micState = .listening
+                    return .listening
+                }
+                return nil
             }
-            onStateChanged?(next)
+            if let next {
+                if next == .muted {
+                    onLevelChanged?(0.0)
+                }
+                onStateChanged?(next)
+            }
         }
     }
 
     public func setPaused(_ paused: Bool) {
-        lock.lock()
-        let next: MicAudioState?
-        if paused && (micState == .listening || micState == .muted) {
-            micState = .paused
-            next = .paused
-        } else if !paused && micState == .paused {
-            micState = .listening
-            next = .listening
-        } else {
-            next = nil
-        }
-        lock.unlock()
-        if let next {
-            if next == .paused {
-                onLevelChanged?(0.0)
+        performOnMicQueueSync {
+            let next = lock.withLock { () -> MicAudioState? in
+                if paused && (micState == .listening || micState == .muted) {
+                    micState = .paused
+                    return .paused
+                } else if !paused && micState == .paused {
+                    micState = .listening
+                    return .listening
+                }
+                return nil
             }
-            onStateChanged?(next)
+            if let next {
+                if next == .paused {
+                    onLevelChanged?(0.0)
+                }
+                onStateChanged?(next)
+            }
         }
     }
 
     public func stop(flushRemainder: Bool = false) {
-        lock.lock()
-        let active = (micState == .starting || micState == .listening || micState == .muted || micState == .paused)
-        let wasListening = (micState == .listening)
-        micState = .off
-        converter = nil
-        lock.unlock()
-
-        if flushRemainder && wasListening, let remainder = chunker.flush(), !remainder.isEmpty {
-            let level = PCMChunker.normalizedRmsLevel(pcm16: remainder)
-            onLevelChanged?(level)
-            onAudioChunk?(remainder)
-        } else {
-            chunker.reset()
+        performOnMicQueueSync {
+            let (active, wasListening) = lock.withLock { () -> (Bool, Bool) in
+                let act = (micState == .starting || micState == .listening || micState == .muted || micState == .paused)
+                let list = (micState == .listening)
+                micState = .off
+                converter = nil
+                converterSourceSampleRate = 0.0
+                converterSourceChannels = 0
+                return (act, list)
+            }
+            let remainderToEmit: Data?
+            if flushRemainder && wasListening, let flushed = chunker.flush(), !flushed.isEmpty {
+                remainderToEmit = flushed
+            } else {
+                chunker.reset()
+                remainderToEmit = nil
+            }
+            if active || tapInstalled || engine.isRunning {
+                teardownInputTapOnQueue()
+            }
+            if let remainder = remainderToEmit {
+                let level = PCMChunker.normalizedRmsLevel(pcm16: remainder)
+                onLevelChanged?(level)
+                onAudioChunk?(remainder)
+            }
+            onLevelChanged?(0.0)
+            onStateChanged?(.off)
         }
-        if active {
-            engine.inputNode.removeTap(onBus: 0)
-            engine.stop()
-        }
-        onLevelChanged?(0.0)
-        onStateChanged?(.off)
     }
 
-    private func transitionState(_ newState: MicAudioState) {
-        lock.lock()
-        let changed = micState != newState
-        micState = newState
-        lock.unlock()
-        if changed {
-            onStateChanged?(newState)
+    @discardableResult
+    private func setMicStateLocked(_ newState: MicAudioState) -> Bool {
+        lock.withLock {
+            let changed = micState != newState
+            micState = newState
+            return changed
+        }
+    }
+
+    /// Deterministic test hook evaluating input format -> 24 kHz PCM16 converter creation
+    /// and ensuring converter failure transitions cleanly to `.unavailable` instead of silent `.listening` [C2B R2 P1-2].
+    func validateOrTransitionUnavailableOnConverterFailureForTesting(inputFormat: AVAudioFormat) -> Bool {
+        performOnMicQueueSync {
+            if let created = converterFactory(inputFormat, targetFormat) {
+                lock.withLock {
+                    converter = created
+                    converterSourceSampleRate = inputFormat.sampleRate
+                    converterSourceChannels = inputFormat.channelCount
+                }
+                return true
+            }
+            lock.withLock {
+                converter = nil
+                converterSourceSampleRate = 0.0
+                converterSourceChannels = 0
+            }
+            teardownInputTapOnQueue()
+            chunker.reset()
+            if setMicStateLocked(.unavailable) {
+                onLevelChanged?(0.0)
+                onStateChanged?(.unavailable)
+            }
+            return false
         }
     }
 
     private func processInputBuffer(_ buffer: AVAudioPCMBuffer) {
-        lock.lock()
-        let currentState = micState
-        let conv = converter
-        lock.unlock()
-        guard currentState == .listening, let conv else { return }
+        let bufFormat = buffer.format
+        guard bufFormat.sampleRate > 0, bufFormat.channelCount > 0 else { return }
+        let (conv, failedWhileListening) = lock.withLock { () -> (AVAudioConverter?, Bool) in
+            guard micState == .listening else { return (nil, false) }
+            if converter == nil ||
+                converterSourceSampleRate != bufFormat.sampleRate ||
+                converterSourceChannels != bufFormat.channelCount {
+                let rebuilt = converterFactory(bufFormat, targetFormat)
+                converter = rebuilt
+                converterSourceSampleRate = rebuilt != nil ? bufFormat.sampleRate : 0.0
+                converterSourceChannels = rebuilt != nil ? bufFormat.channelCount : 0
+                if rebuilt == nil {
+                    return (nil, true)
+                }
+            }
+            return (converter, false)
+        }
+        if failedWhileListening {
+            recoveryQueue.async { [weak self] in
+                guard let self else { return }
+                let stillActive = self.lock.withLock {
+                    self.micState == .listening && self.converter == nil
+                }
+                guard stillActive else { return }
+                self.teardownInputTapOnQueue()
+                self.chunker.reset()
+                if self.setMicStateLocked(.unavailable) {
+                    self.onLevelChanged?(0.0)
+                    self.onStateChanged?(.unavailable)
+                }
+            }
+            return
+        }
+        guard let conv else { return }
         onRawAudioBuffer?(buffer)
 
         let ratio = targetFormat.sampleRate / max(1.0, buffer.format.sampleRate)
@@ -941,17 +2101,45 @@ public final class MicAudioCapture: @unchecked Sendable {
 }
 
 public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthesizerDelegate {
+    private struct PlaybackSnapshot: Sendable {
+        var playbackGeneration: UInt64 = 0
+        var clearGeneration: UInt64 = 0
+        var speaking: Bool = false
+        var playedMs: Double = 0.0
+        var route: AudioOutputRoute = .speaker
+        var verifiedDeviceProfiles: Set<String> = []
+        var echoGate: AcousticEchoGate
+        var phase: PlaybackLifecyclePhase = .idle
+        var engineReconfigCount: Int = 0
+        var playerNodeFlushCount: Int = 0
+    }
+
     private let synthesizer = AVSpeechSynthesizer()
-    private let lock = NSLock()
+    private let audioStateQueue = DispatchQueue(
+        label: "com.heylinger.skydive.audio.state",
+        qos: .userInteractive
+    )
+    private let audioQueueSpecificKey = DispatchSpecificKey<Bool>()
+    private let audioOwnerThreadLock = NSLock()
+    private var audioQueueOwnerThread: pthread_t?
+    private let snapshotLock = NSLock()
     private let outputRouteProvider: @Sendable () -> AudioOutputRoute
-    private var echoGate: AcousticEchoGate
-    private var speaking = false
-    private var clearGeneration: UInt64 = 0
-    private var pendingPCMCount: Int = 0
-    private var playedPCMSamples: Int = 0
+    private let deviceProfileProvider: @Sendable () -> String
+    private let monotonicClock: @Sendable () -> Double
+
+    private var stateMachine: PlaybackGenerationStateMachine
+    private var aecProcessor: ReferenceAlignedAEC3Processor
+    private var aecGate: HardwareAEC3VerificationGate
+    private var snapshot: PlaybackSnapshot
+    private var tailWorkItem: DispatchWorkItem?
+    private var utteranceGenerations: [ObjectIdentifier: UInt64] = [:]
+
     private let playbackEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
+    private var playerAttached = false
     private var playbackStarted = false
+    private var engineConfigObserver: NSObjectProtocol?
+    private var coreAudioOutputListenerBlock: AudioObjectPropertyListenerBlock?
     private let pcmFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
         sampleRate: 24_000,
@@ -962,15 +2150,187 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
     public var onSpeakingStateChanged: (@Sendable (Bool) -> Void)?
     public var onPlaybackProgressChanged: (@Sendable (Bool, Double, UInt64) -> Void)?
     public var onPlaybackRouteStateChanged: (@Sendable (Bool, AudioOutputRoute, Int) -> Void)?
+    public var onPlaybackRouteStateChangedWithGen: (@Sendable (Bool, AudioOutputRoute, Int, UInt64, Bool) -> Void)?
+    public var onEchoGateStateChanged: (@Sendable (Bool, UInt64) -> Void)?
 
     public init(
         tailMs: Double = AcousticEchoGate.defaultTailMs,
-        outputRouteProvider: @escaping @Sendable () -> AudioOutputRoute = { AudioRouteDetector.currentDefaultOutputRoute() }
+        outputRouteProvider: @escaping @Sendable () -> AudioOutputRoute = { AudioRouteDetector.currentDefaultOutputRoute() },
+        deviceProfileProvider: @escaping @Sendable () -> String = { CoreAudioLatencyEstimator.currentDeviceProfileID() },
+        estimatedHardwareDelayMs: Double = CoreAudioLatencyEstimator.estimateRoundTripDelayMs(),
+        monotonicClock: @escaping @Sendable () -> Double = { SkydiveProtocolConstants.monotonicNowMs() }
     ) {
-        self.echoGate = AcousticEchoGate(tailMs: tailMs)
+        let initialMachine = PlaybackGenerationStateMachine(tailMs: tailMs)
+        self.stateMachine = initialMachine
+        self.aecProcessor = ReferenceAlignedAEC3Processor(estimatedHardwareDelayMs: estimatedHardwareDelayMs)
+        self.aecGate = HardwareAEC3VerificationGate()
         self.outputRouteProvider = outputRouteProvider
+        self.deviceProfileProvider = deviceProfileProvider
+        self.monotonicClock = monotonicClock
+        self.snapshot = PlaybackSnapshot(echoGate: initialMachine.echoGate)
         super.init()
+        audioStateQueue.setSpecific(key: audioQueueSpecificKey, value: true)
         synthesizer.delegate = self
+
+        engineConfigObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: playbackEngine,
+            queue: nil
+        ) { [weak self] _ in
+            self?.scheduleEngineOrRouteReconfiguration(engineStopped: true)
+        }
+        var outAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let listener: AudioObjectPropertyListenerBlock = { [weak self] (
+            _ inNumberAddresses: UInt32,
+            _ inAddresses: UnsafePointer<AudioObjectPropertyAddress>
+        ) in
+            self?.scheduleEngineOrRouteReconfiguration(engineStopped: false)
+        }
+        coreAudioOutputListenerBlock = listener
+        _ = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &outAddr,
+            audioStateQueue,
+            listener
+        )
+    }
+
+    deinit {
+        if let obs = engineConfigObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        if let listener = coreAudioOutputListenerBlock {
+            var outAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &outAddr,
+                audioStateQueue,
+                listener
+            )
+        }
+    }
+
+    private func runWithAudioOwnerThread<T>(_ body: () -> T) -> T {
+        let current = pthread_self()
+        let previous = audioOwnerThreadLock.withLock { () -> pthread_t? in
+            let prev = audioQueueOwnerThread
+            audioQueueOwnerThread = current
+            return prev
+        }
+        defer { audioOwnerThreadLock.withLock { audioQueueOwnerThread = previous } }
+        return body()
+    }
+
+    private func performOnAudioQueueSync<T>(_ body: () -> T) -> T {
+        let selfThread = pthread_self()
+        let alreadyOwnedByThread = audioOwnerThreadLock.withLock { audioQueueOwnerThread == selfThread }
+        if DispatchQueue.getSpecific(key: audioQueueSpecificKey) == true || alreadyOwnedByThread {
+            return runWithAudioOwnerThread(body)
+        }
+        return audioStateQueue.sync {
+            self.runWithAudioOwnerThread(body)
+        }
+    }
+
+    /// Regression test helper simulating an Apple framework (`AVFAudio` `-[AVAudioPlayerNode stop]`)
+    /// synchronously invoking a completion callback via an internal `dispatch_sync` lane from BOTH
+    /// external `performOnAudioQueueSync` entry AND `audioStateQueue.async` (`getSpecific == true`) entry.
+    func invokeNestedFrameworkQueueReentrancyForTesting() -> UInt64 {
+        let frameworkInternalQueue = DispatchQueue(label: "com.apple.avfaudio.simulated-completion")
+        _ = performOnAudioQueueSync {
+            frameworkInternalQueue.sync {
+                self.performOnAudioQueueSync {
+                    self.stateMachine.playbackGeneration
+                }
+            }
+        }
+        let sem = DispatchSemaphore(value: 0)
+        let box = NSLock()
+        var asyncGen: UInt64 = 0
+        audioStateQueue.async {
+            let g = self.performOnAudioQueueSync {
+                frameworkInternalQueue.sync {
+                    self.performOnAudioQueueSync {
+                        self.stateMachine.playbackGeneration
+                    }
+                }
+            }
+            box.lock()
+            asyncGen = g
+            box.unlock()
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + .seconds(2))
+        box.lock()
+        defer { box.unlock() }
+        return asyncGen
+    }
+
+    private func publishSnapshotOnQueue(engineReconfigDelta: Int = 0, playerFlushDelta: Int = 0) {
+        let (reconfigCount, flushCount) = snapshotLock.withLock {
+            (snapshot.engineReconfigCount + engineReconfigDelta, snapshot.playerNodeFlushCount + playerFlushDelta)
+        }
+        let next = PlaybackSnapshot(
+            playbackGeneration: stateMachine.playbackGeneration,
+            clearGeneration: stateMachine.clearGeneration,
+            speaking: stateMachine.isSpeaking,
+            playedMs: stateMachine.playedMs,
+            route: stateMachine.currentRoute,
+            verifiedDeviceProfiles: aecGate.verifiedDeviceProfiles,
+            echoGate: stateMachine.echoGate,
+            phase: stateMachine.phase,
+            engineReconfigCount: reconfigCount,
+            playerNodeFlushCount: flushCount
+        )
+        snapshotLock.withLock { snapshot = next }
+    }
+
+    public var playerNodeFlushCountForTesting: Int {
+        snapshotLock.withLock { snapshot.playerNodeFlushCount }
+    }
+
+    /// Purges all scheduled buffers on `playerNode` even when CoreAudio has ALREADY stopped
+    /// `playbackEngine` (`playbackEngine.isRunning == false`) prior to `.AVAudioEngineConfigurationChange` [C2B R2 P1-3].
+    @discardableResult
+    private func flushPlayerNodeBuffersOnQueue(detachWhenStopped: Bool = false) -> Bool {
+        guard playbackEngine.attachedNodes.contains(playerNode),
+              playerNode.engine === playbackEngine else {
+            playerAttached = false
+            return false
+        }
+        let hasConnection = !playbackEngine.outputConnectionPoints(for: playerNode, outputBus: 0).isEmpty
+        if hasConnection {
+            playerNode.stop()
+            playerNode.reset()
+            if detachWhenStopped {
+                playbackEngine.detach(playerNode)
+                playbackEngine.reset()
+                playerAttached = false
+            }
+            return true
+        }
+        if detachWhenStopped {
+            playbackEngine.detach(playerNode)
+            playbackEngine.reset()
+            playerAttached = false
+            return true
+        }
+        return false
+    }
+
+    private func isFullDuplexActiveOnQueue(for route: AudioOutputRoute) -> Bool {
+        guard route == .speaker else { return true }
+        let profile = deviceProfileProvider()
+        guard CoreAudioLatencyEstimator.isValidDeviceProfileID(profile) else { return false }
+        return aecGate.isSpeakerFullDuplexUnlocked(deviceProfileId: profile)
     }
 
     public func currentOutputRoute() -> AudioOutputRoute {
@@ -979,66 +2339,196 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
 
     public func isEchoGated(
         route: AudioOutputRoute? = nil,
-        nowMs: Double = SkydiveProtocolConstants.monotonicNowMs()
+        nowMs: Double? = nil
     ) -> Bool {
         let effectiveRoute = route ?? outputRouteProvider()
-        return lock.withLock {
-            echoGate.shouldGateMicInput(route: effectiveRoute, nowMs: nowMs)
+        guard effectiveRoute == .speaker else { return false }
+        let liveProfile = deviceProfileProvider()
+        let effectiveNow = nowMs ?? monotonicClock()
+        let snap = snapshotLock.withLock { snapshot }
+        let liveSpeakerFullDuplex = CoreAudioLatencyEstimator.isValidDeviceProfileID(liveProfile) &&
+            snap.verifiedDeviceProfiles.contains(liveProfile)
+        guard !liveSpeakerFullDuplex else { return false }
+        switch snap.phase {
+        case .idle:
+            return false
+        case .playing:
+            return true
+        case .acousticTail(_, let endedAt, let dueAt):
+            return effectiveNow >= endedAt && effectiveNow < dueAt
         }
     }
 
     public func currentEchoGateForTesting() -> AcousticEchoGate {
-        lock.withLock { echoGate }
+        snapshotLock.withLock { snapshot.echoGate }
     }
 
     public var isSpeaking: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return speaking || synthesizer.isSpeaking
+        let snapSpeaking = snapshotLock.withLock { snapshot.speaking }
+        return snapSpeaking || synthesizer.isSpeaking
     }
 
     public var currentClearGeneration: UInt64 {
-        lock.lock()
-        defer { lock.unlock() }
-        return clearGeneration
+        snapshotLock.withLock { snapshot.clearGeneration }
+    }
+
+    public var currentPlaybackGeneration: UInt64 {
+        snapshotLock.withLock { snapshot.playbackGeneration }
+    }
+
+    public var currentPlayedMs: Double {
+        snapshotLock.withLock { snapshot.playedMs }
+    }
+
+    public var isAEC3FullDuplexActive: Bool {
+        let route = outputRouteProvider()
+        guard route == .speaker else { return false }
+        let profile = deviceProfileProvider()
+        guard CoreAudioLatencyEstimator.isValidDeviceProfileID(profile) else { return false }
+        return snapshotLock.withLock { snapshot.verifiedDeviceProfiles.contains(profile) }
+    }
+
+    public var engineReconfigurationCountForTesting: Int {
+        snapshotLock.withLock { snapshot.engineReconfigCount }
+    }
+
+    public func aec3TelemetrySnapshot() -> (telemetry: AEC3ProcessingTelemetry, gate: HardwareAEC3VerificationGate) {
+        performOnAudioQueueSync {
+            (aecProcessor.telemetry(), aecGate)
+        }
+    }
+
+    /// Evaluates the live `aecProcessor.telemetry()` accumulated on `audioStateQueue` against
+    /// the current active device profile (`deviceProfileProvider()`) — never trusting caller-supplied
+    /// ERLE or forged `"out:0-in:0"` IDs [C2B P1-2, D2-04].
+    @discardableResult
+    public func evaluateAndUnlockHardwareAEC3FromLiveTelemetry() -> Bool {
+        let (unlocked, route, gen, nowSpeaking, shouldReleaseGate) = performOnAudioQueueSync {
+            () -> (Bool, AudioOutputRoute, UInt64, Bool, Bool) in
+            let liveProfile = deviceProfileProvider()
+            let liveTelemetry = aecProcessor.telemetry()
+            let ok = aecGate.recordHardwareVerificationFromTelemetry(
+                deviceProfileId: liveProfile,
+                telemetry: liveTelemetry
+            )
+            let r = outputRouteProvider()
+            let fullDuplex = isFullDuplexActiveOnQueue(for: r)
+            let wasGated = stateMachine.shouldGateMicInput(route: r, nowMs: monotonicClock())
+            let nextGen = stateMachine.handleRouteOrEngineChange(
+                newRoute: r,
+                aecFullDuplex: fullDuplex,
+                engineStopped: false
+            )
+            if fullDuplex {
+                cancelTailTimerOnQueue()
+            }
+            publishSnapshotOnQueue()
+            let nowGated = stateMachine.shouldGateMicInput(route: r, nowMs: monotonicClock())
+            return (ok, r, nextGen, stateMachine.isSpeaking, wasGated && !nowGated)
+        }
+        if shouldReleaseGate {
+            onEchoGateStateChanged?(false, gen)
+            onPlaybackRouteStateChanged?(nowSpeaking, route, 0)
+            onPlaybackRouteStateChangedWithGen?(nowSpeaking, route, 0, gen, unlocked)
+        }
+        return unlocked
+    }
+
+    /// Feeds near-end 24 kHz mono PCM16 mic capture through the 10 ms reference-aligned
+    /// AEC3 processor and returns whether speaker echo protection should gate the frame [D2-04].
+    public func processMicCapturePCM16(
+        _ pcm16: Data,
+        captureTimestampMs: Double? = nil
+    ) -> (cleanedPCM16: Data, shouldGateMic: Bool, measuredErleDb: Double, trippedFallback: Bool) {
+        let nowMs = captureTimestampMs ?? monotonicClock()
+        let (cleaned, shouldGate, erleDb, tripped, gen, route) = performOnAudioQueueSync {
+            () -> (Data, Bool, Double, Bool, UInt64, AudioOutputRoute) in
+            let route = outputRouteProvider()
+            let liveFullDuplex = isFullDuplexActiveOnQueue(for: route)
+            if stateMachine.aecFullDuplexActive != liveFullDuplex || stateMachine.currentRoute != route {
+                _ = stateMachine.handleRouteOrEngineChange(
+                    newRoute: route,
+                    aecFullDuplex: liveFullDuplex,
+                    engineStopped: false
+                )
+                publishSnapshotOnQueue()
+            }
+            let result = aecProcessor.processNearEndCapture(pcm16: pcm16, captureTimestampMs: nowMs)
+            var didTrip = false
+            if result.selfExcitationTripped {
+                let profile = deviceProfileProvider()
+                let wasUnlocked = aecGate.isSpeakerFullDuplexUnlocked(deviceProfileId: profile)
+                aecGate.tripRuntimeSafetyFallback(deviceProfileId: profile, reason: "aec3_self_excitation")
+                didTrip = wasUnlocked || result.selfExcitationTripped
+                _ = stateMachine.handleRouteOrEngineChange(
+                    newRoute: route,
+                    aecFullDuplex: false,
+                    engineStopped: false
+                )
+                publishSnapshotOnQueue()
+            }
+            let gated = stateMachine.shouldGateMicInput(route: route, nowMs: nowMs)
+            let outData = (route == .speaker && stateMachine.aecFullDuplexActive && !gated)
+                ? result.cleanedPCM16
+                : pcm16
+            return (outData, gated, result.measuredErleDb, didTrip, stateMachine.playbackGeneration, route)
+        }
+        if tripped {
+            if shouldGate {
+                onEchoGateStateChanged?(true, gen)
+            }
+            onPlaybackRouteStateChangedWithGen?(isSpeaking, route, 0, gen, false)
+        }
+        return (cleaned, shouldGate, erleDb, tripped)
     }
 
     public func speak(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let expectedGen: UInt64 = {
-            lock.lock()
-            defer { lock.unlock() }
-            pendingPCMCount = 0
-            playedPCMSamples = 0
-            return clearGeneration
-        }()
+        let (utteranceGen, wasSpeaking, route, fullDuplex, gatedNow) = performOnAudioQueueSync {
+            () -> (UInt64, Bool, AudioOutputRoute, Bool, Bool) in
+            cancelTailTimerOnQueue()
+            let prevSpeaking = stateMachine.isSpeaking
+            let r = outputRouteProvider()
+            let fd = isFullDuplexActiveOnQueue(for: r)
+            let gen = stateMachine.beginSynthUtterance(route: r, aecFullDuplex: fd)
+            let flushed = flushPlayerNodeBuffersOnQueue(detachWhenStopped: false)
+            publishSnapshotOnQueue(playerFlushDelta: flushed ? 1 : 0)
+            let gated = stateMachine.shouldGateMicInput(route: r, nowMs: monotonicClock())
+            return (gen, prevSpeaking, r, fd, gated)
+        }
+
+        if !wasSpeaking {
+            onSpeakingStateChanged?(true)
+        }
+        if gatedNow {
+            onEchoGateStateChanged?(true, utteranceGen)
+        }
+        onPlaybackRouteStateChanged?(true, route, 0)
+        onPlaybackRouteStateChangedWithGen?(true, route, 0, utteranceGen, fullDuplex)
 
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            let stillValid: Bool = {
-                self.lock.lock()
-                defer { self.lock.unlock() }
-                return self.clearGeneration == expectedGen
-            }()
-            guard stillValid else { return }
-            if self.playbackStarted {
-                self.playerNode.stop()
-                self.playerNode.reset()
+            let utterance = AVSpeechUtterance(string: trimmed)
+            utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+            let stillCurrent = self.performOnAudioQueueSync { () -> Bool in
+                guard self.stateMachine.playbackGeneration == utteranceGen else { return false }
+                self.utteranceGenerations[ObjectIdentifier(utterance)] = utteranceGen
+                return true
             }
+            guard stillCurrent else { return }
             if self.synthesizer.isSpeaking {
                 self.synthesizer.stopSpeaking(at: .immediate)
             }
-            let utterance = AVSpeechUtterance(string: trimmed)
-            utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-            self.lock.withLock { self.echoGate.setSynthSpeaking(true) }
-            self.setSpeaking(true)
             self.synthesizer.speak(utterance)
         }
     }
 
-    public func enqueuePCM16Audio(_ pcmData: Data) {
+    public func enqueuePCM16Audio(
+        _ pcmData: Data,
+        scheduleOnAudioHardware: Bool = true
+    ) {
         guard !pcmData.isEmpty else { return }
         let sampleCount = pcmData.count / MemoryLayout<Int16>.size
         guard sampleCount > 0,
@@ -1054,74 +2544,121 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             }
         }
 
-        ensurePlaybackStarted()
-        let (gen, wasFirstBuffer): (UInt64, Bool) = {
-            lock.lock()
-            defer { lock.unlock() }
-            let first = (pendingPCMCount == 0 && playedPCMSamples == 0)
-            pendingPCMCount += 1
-            echoGate.bufferScheduled()
-            return (clearGeneration, first)
-        }()
+        let (gen, wasFirstBuffer, wasSpeaking, route, fullDuplex, gatedNow, engineReady) = performOnAudioQueueSync {
+            () -> (UInt64, Bool, Bool, AudioOutputRoute, Bool, Bool, Bool) in
+            cancelTailTimerOnQueue()
+            let prevSpeaking = stateMachine.isSpeaking
+            let r = outputRouteProvider()
+            let fd = isFullDuplexActiveOnQueue(for: r)
+            let ready = scheduleOnAudioHardware ? ensurePlaybackStartedOnQueue() : false
+            let (g, first) = stateMachine.schedulePCMBuffer(route: r, aecFullDuplex: fd)
+            aecProcessor.enqueueFarEndReference(pcm16: pcmData, renderTimestampMs: monotonicClock())
+            if ready {
+                // Always hop asynchronously onto `audioStateQueue` from `AVAudioPlayerNode`'s hardware
+                // completion callback: `-[AVAudioPlayerNode stop]` drains pending completion handlers
+                // synchronously via AVFAudio's internal barrier queue while `clearAudio()` already owns
+                // `audioStateQueue` on the calling thread.
+                playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
+                    self?.audioStateQueue.async { [weak self] in
+                        self?.handlePCMBufferCompleted(generation: g, sampleCount: sampleCount)
+                    }
+                }
+                if !playerNode.isPlaying && playbackEngine.isRunning {
+                    playerNode.play()
+                }
+            }
+            publishSnapshotOnQueue()
+            let gated = stateMachine.shouldGateMicInput(route: r, nowMs: monotonicClock())
+            return (g, first, prevSpeaking, r, fd, gated, ready)
+        }
+
         if wasFirstBuffer {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.synthesizer.isSpeaking else { return }
                 self.synthesizer.stopSpeaking(at: .immediate)
             }
         }
-        setSpeaking(true)
-        playerNode.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack) { [weak self] _ in
-            guard let self else { return }
-            var shouldClearSpeaking = false
-            var reportProgress: (Bool, Double, UInt64)?
-            let nowMs = SkydiveProtocolConstants.monotonicNowMs()
-            self.lock.lock()
-            if self.clearGeneration == gen {
-                self.playedPCMSamples += sampleCount
-                self.pendingPCMCount = max(0, self.pendingPCMCount - 1)
-                _ = self.echoGate.bufferPlayedBack(nowMs: nowMs)
-                let playedMs = (Double(self.playedPCMSamples) / 24_000.0) * 1000.0
-                if self.pendingPCMCount == 0 && !self.synthesizer.isSpeaking {
-                    self.playedPCMSamples = 0
-                    shouldClearSpeaking = true
-                    reportProgress = (false, playedMs, gen)
-                } else {
-                    reportProgress = (true, playedMs, gen)
-                }
-            }
-            self.lock.unlock()
-            if shouldClearSpeaking {
-                self.setSpeaking(false)
-            }
-            if let (spk, ms, g) = reportProgress {
-                self.onPlaybackProgressChanged?(spk, ms, g)
+        if !wasSpeaking {
+            onSpeakingStateChanged?(true)
+        }
+        if gatedNow {
+            onEchoGateStateChanged?(true, gen)
+        }
+        onPlaybackRouteStateChanged?(true, route, 0)
+        onPlaybackRouteStateChangedWithGen?(true, route, 0, gen, fullDuplex)
+
+        // If running headless without an active CoreAudio output device, complete deterministically
+        if scheduleOnAudioHardware && !engineReady {
+            audioStateQueue.async { [weak self] in
+                self?.handlePCMBufferCompleted(generation: gen, sampleCount: sampleCount)
             }
         }
-        if !playerNode.isPlaying {
-            playerNode.play()
+    }
+
+    /// Deterministic test hook completing a scheduled PCM buffer under a specific generation.
+    public func completeScheduledPCMBufferForTesting(generation: UInt64, sampleCount: Int) {
+        handlePCMBufferCompleted(generation: generation, sampleCount: sampleCount)
+    }
+
+    private func handlePCMBufferCompleted(generation: UInt64, sampleCount: Int) {
+        let outcome = performOnAudioQueueSync {
+            () -> (accepted: Bool, finished: Bool, tailDelayMs: Double, playedMs: Double, route: AudioOutputRoute, fullDuplex: Bool, gatedAfter: Bool) in
+            let nowMs = monotonicClock()
+            let r = outputRouteProvider()
+            let fd = isFullDuplexActiveOnQueue(for: r)
+            let res = stateMachine.completePCMBuffer(
+                generation: generation,
+                sampleCount: sampleCount,
+                route: r,
+                aecFullDuplex: fd,
+                nowMs: nowMs
+            )
+            if res.accepted && res.finishedPlayout && res.tailDelayMs > 0 {
+                scheduleAcousticTailTimerOnQueue(generation: generation, delayMs: res.tailDelayMs)
+            }
+            publishSnapshotOnQueue()
+            let gated = stateMachine.shouldGateMicInput(route: r, nowMs: nowMs)
+            return (res.accepted, res.finishedPlayout, res.tailDelayMs, res.totalPlayedMs, r, fd, gated)
+        }
+        guard outcome.accepted else { return }
+        if outcome.finished {
+            onSpeakingStateChanged?(false)
+            let tailInt = Int(outcome.tailDelayMs.rounded())
+            onPlaybackRouteStateChanged?(false, outcome.route, tailInt)
+            onPlaybackRouteStateChangedWithGen?(false, outcome.route, tailInt, generation, outcome.fullDuplex)
+            if !outcome.gatedAfter {
+                onEchoGateStateChanged?(false, generation)
+            }
+            onPlaybackProgressChanged?(false, outcome.playedMs, generation)
+        } else {
+            onPlaybackProgressChanged?(true, outcome.playedMs, generation)
         }
     }
 
     /// Immediately stops TTS speech synthesis and flushes all queued `AVAudioPlayerNode`
-    /// playout buffers (called on `audio.clear`, Escape, or barge-in).
+    /// playout buffers on `audioStateQueue` (called on `audio.clear`, Escape, or barge-in).
     public func clearAudio() {
-        let (started, playedMs, nextGen): (Bool, Double, UInt64) = {
-            lock.lock()
-            defer { lock.unlock() }
-            let ms = (Double(playedPCMSamples) / 24_000.0) * 1000.0
-            clearGeneration &+= 1
-            pendingPCMCount = 0
-            playedPCMSamples = 0
-            echoGate.resetImmediate()
-            return (playbackStarted, ms, clearGeneration)
-        }()
-
-        if started {
-            playerNode.stop()
-            playerNode.reset()
+        let (wasSpeaking, playedMs, nextPlaybackGen, route, fullDuplex) = performOnAudioQueueSync {
+            () -> (Bool, Double, UInt64, AudioOutputRoute, Bool) in
+            cancelTailTimerOnQueue()
+            let prevSpeaking = stateMachine.isSpeaking
+            let r = outputRouteProvider()
+            let fd = isFullDuplexActiveOnQueue(for: r)
+            let cleared = stateMachine.clearImmediate(route: r, aecFullDuplex: fd)
+            utteranceGenerations.removeAll()
+            aecProcessor.reset(estimatedHardwareDelayMs: aecProcessor.estimatedHardwareDelayMs)
+            let flushed = flushPlayerNodeBuffersOnQueue(detachWhenStopped: false)
+            publishSnapshotOnQueue(playerFlushDelta: flushed ? 1 : 0)
+            return (prevSpeaking, cleared.interruptedPlayedMs, cleared.playbackGen, r, fd)
         }
-        setSpeaking(false, immediateClear: true)
-        onPlaybackProgressChanged?(false, playedMs, nextGen)
+
+        if wasSpeaking {
+            onSpeakingStateChanged?(false)
+        }
+        onEchoGateStateChanged?(false, nextPlaybackGen)
+        onPlaybackRouteStateChanged?(false, route, 0)
+        onPlaybackRouteStateChangedWithGen?(false, route, 0, nextPlaybackGen, fullDuplex)
+        onPlaybackProgressChanged?(false, playedMs, nextPlaybackGen)
 
         let stopSynth = { [weak self] in
             guard let self else { return }
@@ -1140,56 +2677,191 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
         clearAudio()
     }
 
-    public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        let nowMs = SkydiveProtocolConstants.monotonicNowMs()
-        let hasPCM: Bool = {
-            lock.lock()
-            defer { lock.unlock() }
-            echoGate.setSynthSpeaking(false, nowMs: nowMs)
-            return pendingPCMCount > 0
-        }()
-        if !hasPCM {
-            setSpeaking(false)
+    /// Synchronously exercises output device hot-swap / `AVAudioEngineConfigurationChange`
+    /// recovery on `audioStateQueue` for deterministic tests [D2-03].
+    public func simulateEngineConfigurationChangeForTesting(engineStopped: Bool = true) {
+        handleEngineOrRouteReconfiguration(engineStopped: engineStopped)
+    }
+
+    private func scheduleEngineOrRouteReconfiguration(engineStopped: Bool) {
+        audioStateQueue.async { [weak self] in
+            self?.handleEngineOrRouteReconfiguration(engineStopped: engineStopped)
         }
+    }
+
+    private func handleEngineOrRouteReconfiguration(engineStopped: Bool) {
+        let (wasSpeaking, nowSpeaking, wasGated, nowGated, route, fullDuplex, nextGen) = performOnAudioQueueSync {
+            () -> (Bool, Bool, Bool, Bool, AudioOutputRoute, Bool, UInt64) in
+            let nowMs = monotonicClock()
+            let prevSpeaking = stateMachine.isSpeaking
+            let prevGated = stateMachine.shouldGateMicInput(nowMs: nowMs)
+            let newRoute = outputRouteProvider()
+            let fd = isFullDuplexActiveOnQueue(for: newRoute)
+
+            var flushedDelta = 0
+            if engineStopped {
+                cancelTailTimerOnQueue()
+                utteranceGenerations.removeAll()
+                if playbackEngine.isRunning {
+                    playbackEngine.stop()
+                }
+                if flushPlayerNodeBuffersOnQueue(detachWhenStopped: true) {
+                    flushedDelta += 1
+                } else {
+                    playbackEngine.reset()
+                    flushedDelta += 1
+                }
+                playbackStarted = false
+                aecProcessor.reset(estimatedHardwareDelayMs: CoreAudioLatencyEstimator.estimateRoundTripDelayMs())
+                if ensurePlaybackStartedOnQueue() {
+                    // Guarantee freshly re-attached/connected playerNode has zero residual buffers before resuming.
+                    _ = flushPlayerNodeBuffersOnQueue(detachWhenStopped: false)
+                }
+            } else if newRoute == .headphones || fd {
+                cancelTailTimerOnQueue()
+            }
+
+            let gen = stateMachine.handleRouteOrEngineChange(
+                newRoute: newRoute,
+                aecFullDuplex: fd,
+                engineStopped: engineStopped
+            )
+            publishSnapshotOnQueue(engineReconfigDelta: 1, playerFlushDelta: flushedDelta)
+            let curSpeaking = stateMachine.isSpeaking
+            let curGated = stateMachine.shouldGateMicInput(route: newRoute, nowMs: nowMs)
+            return (prevSpeaking, curSpeaking, prevGated, curGated, newRoute, fd, gen)
+        }
+
+        if engineStopped {
+            let stopSynth = { [weak self] in
+                guard let self else { return }
+                if self.synthesizer.isSpeaking {
+                    self.synthesizer.stopSpeaking(at: .immediate)
+                }
+            }
+            if Thread.isMainThread {
+                stopSynth()
+            } else {
+                DispatchQueue.main.async(execute: stopSynth)
+            }
+        }
+        if wasSpeaking != nowSpeaking {
+            onSpeakingStateChanged?(nowSpeaking)
+        }
+        if wasGated != nowGated || !nowGated {
+            onEchoGateStateChanged?(nowGated, nextGen)
+        }
+        onPlaybackRouteStateChanged?(nowSpeaking, route, 0)
+        onPlaybackRouteStateChangedWithGen?(nowSpeaking, route, 0, nextGen, fullDuplex)
+    }
+
+    public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        handleSynthesizerUtteranceEnded(utterance)
     }
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        let nowMs = SkydiveProtocolConstants.monotonicNowMs()
-        let hasPCM: Bool = {
-            lock.lock()
-            defer { lock.unlock() }
-            echoGate.setSynthSpeaking(false, nowMs: nowMs)
-            return pendingPCMCount > 0
-        }()
-        if !hasPCM {
-            setSpeaking(false)
+        handleSynthesizerUtteranceEnded(utterance)
+    }
+
+    private func handleSynthesizerUtteranceEnded(_ utterance: AVSpeechUtterance) {
+        let key = ObjectIdentifier(utterance)
+        audioStateQueue.async { [weak self] in
+            guard let self else { return }
+            guard let boundGen = self.utteranceGenerations.removeValue(forKey: key) else {
+                return
+            }
+            let nowMs = self.monotonicClock()
+            let r = self.outputRouteProvider()
+            let fd = self.isFullDuplexActiveOnQueue(for: r)
+            let res = self.stateMachine.completeSynthUtterance(
+                generation: boundGen,
+                route: r,
+                aecFullDuplex: fd,
+                nowMs: nowMs
+            )
+            guard res.accepted else { return }
+            if res.finishedPlayout && res.tailDelayMs > 0 {
+                self.scheduleAcousticTailTimerOnQueue(generation: boundGen, delayMs: res.tailDelayMs)
+            }
+            self.publishSnapshotOnQueue()
+            let gatedAfter = self.stateMachine.shouldGateMicInput(route: r, nowMs: nowMs)
+            if res.finishedPlayout {
+                self.onSpeakingStateChanged?(false)
+                let tailInt = Int(res.tailDelayMs.rounded())
+                self.onPlaybackRouteStateChanged?(false, r, tailInt)
+                self.onPlaybackRouteStateChangedWithGen?(false, r, tailInt, boundGen, fd)
+                if !gatedAfter {
+                    self.onEchoGateStateChanged?(false, boundGen)
+                }
+            }
         }
     }
 
-    private func ensurePlaybackStarted() {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !playbackStarted else { return }
-        playbackEngine.attach(playerNode)
-        playbackEngine.connect(playerNode, to: playbackEngine.mainMixerNode, format: pcmFormat)
-        try? playbackEngine.start()
-        playbackStarted = true
+    private func cancelTailTimerOnQueue() {
+        tailWorkItem?.cancel()
+        tailWorkItem = nil
     }
 
-    private func setSpeaking(_ value: Bool, immediateClear: Bool = false) {
-        let (changed, tailMs): (Bool, Int) = lock.withLock {
-            let diff = speaking != value
-            speaking = value
-            return (diff, Int(echoGate.tailMs.rounded()))
+    private func scheduleAcousticTailTimerOnQueue(generation: UInt64, delayMs: Double) {
+        cancelTailTimerOnQueue()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            let nowMs = self.monotonicClock()
+            switch self.stateMachine.pollOrCompleteAcousticTail(
+                expectedGeneration: generation,
+                nowMs: nowMs
+            ) {
+            case .staleGeneration:
+                break
+            case .remaining(let remMs):
+                self.scheduleAcousticTailTimerOnQueue(generation: generation, delayMs: max(1.0, remMs))
+            case .released(let releasedGen):
+                self.tailWorkItem = nil
+                self.publishSnapshotOnQueue()
+                let r = self.outputRouteProvider()
+                let fd = self.isFullDuplexActiveOnQueue(for: r)
+                self.onEchoGateStateChanged?(false, releasedGen)
+                self.onPlaybackRouteStateChanged?(false, r, 0)
+                self.onPlaybackRouteStateChangedWithGen?(false, r, 0, releasedGen, fd)
+            }
         }
-        if changed {
-            onSpeakingStateChanged?(value)
-            let route = outputRouteProvider()
-            let effectiveTail = (!value && !immediateClear && route == .speaker) ? tailMs : 0
-            onPlaybackRouteStateChanged?(value, route, effectiveTail)
-        } else if immediateClear {
-            let route = outputRouteProvider()
-            onPlaybackRouteStateChanged?(false, route, 0)
+        tailWorkItem = item
+        audioStateQueue.asyncAfter(deadline: .now() + max(0.001, delayMs / 1000.0), execute: item)
+    }
+
+    @discardableResult
+    private func ensurePlaybackStartedOnQueue() -> Bool {
+        if playbackStarted && playbackEngine.isRunning && playerNode.engine === playbackEngine {
+            return true
+        }
+        guard CoreAudioLatencyEstimator.isAudioDeviceAlive(isInput: false) else {
+            playbackStarted = false
+            return false
+        }
+        let outFormat = playbackEngine.outputNode.outputFormat(forBus: 0)
+        guard outFormat.sampleRate > 0, outFormat.channelCount > 0 else {
+            playbackStarted = false
+            return false
+        }
+        if !playbackEngine.attachedNodes.contains(playerNode) {
+            playbackEngine.attach(playerNode)
+        }
+        playerAttached = true
+        let mixerFormat = playbackEngine.mainMixerNode.outputFormat(forBus: 0)
+        guard mixerFormat.sampleRate > 0, mixerFormat.channelCount > 0 else {
+            playbackStarted = false
+            return false
+        }
+        if playbackEngine.outputConnectionPoints(for: playerNode, outputBus: 0).isEmpty {
+            playbackEngine.connect(playerNode, to: playbackEngine.mainMixerNode, format: pcmFormat)
+        }
+        do {
+            try playbackEngine.start()
+            playbackStarted = true
+            return true
+        } catch {
+            playbackStarted = false
+            return false
         }
     }
 }

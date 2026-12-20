@@ -440,12 +440,15 @@ export interface AudioPlaybackStateData {
   readonly playback_gen: number;
   readonly route?: SkydiveAudioOutputRoute;
   readonly tail_ms?: number;
+  readonly aec_full_duplex?: boolean;
 }
 
 export interface AudioPlaybackRouteStateData {
   readonly playing: boolean;
   readonly route?: SkydiveAudioOutputRoute;
   readonly tail_ms?: number;
+  readonly playback_gen?: number;
+  readonly aec_full_duplex?: boolean;
 }
 
 export interface AuthData {
