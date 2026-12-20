@@ -382,6 +382,81 @@ describe("Instant commands on submission", () => {
     }
   });
 
+  it("rebinds a local click once after a native stale_context receipt", async () => {
+    const engine = new SkydiveEngine({
+      awaitCommandResults: true,
+      settings: { mode: "drive", provider: "fake", coordinateSpace: "pixels" },
+    });
+    const client = new SkydiveControlClient({
+      socketPath: await engine.start(),
+      authToken: engine.authToken,
+    });
+    let commandCount = 0;
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type !== "computer.commands") return;
+      commandCount += 1;
+      if (commandCount === 1) {
+        client.sendJson("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: false,
+          status: "skipped",
+          code: "stale_context",
+          error: "stale_context",
+        });
+        setTimeout(() => {
+          client.sendJson("media.frame.meta", frame(3, 700, 320));
+          client.sendBinary(
+            BINARY_KIND_JPEG,
+            Date.now() / 1000,
+            3,
+            new Uint8Array([3]),
+          );
+        }, 25);
+      } else {
+        client.sendJson("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: true,
+        });
+      }
+    });
+    try {
+      const ready = once(engine, "companionAuthenticated");
+      await client.connect(true);
+      await ready;
+      const first = once(engine, "frame");
+      client.sendJson("media.frame.meta", frame(1, 20, 40));
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now() / 1000,
+        1,
+        new Uint8Array([1]),
+      );
+      await first;
+      const run = engine.runTurn("click", {
+        submittedMonotonicMs: 150,
+        targetPid: 42,
+      });
+      const second = once(engine, "frame");
+      client.sendJson("media.frame.meta", frame(2, 640, 320));
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now() / 1000,
+        2,
+        new Uint8Array([2]),
+      );
+      await second;
+      const result = await run;
+      expect(result).toMatchObject({
+        ok: true,
+        telemetry: { instantFastPath: true },
+      });
+      expect(commandCount).toBe(2);
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
+  });
+
   it("takes page size and scroll position from the new frame and advances repeat distance once", () => {
     const matcher = new InstantCommandMatcher();
     const page = matcher.prepare("page down", "pixels");

@@ -835,8 +835,11 @@ export class PlannerLoop {
     const actionTurns = needsVerification
       ? model.defaultActionTurns
       : undefined;
+    // A local instant command can be rejected with stale_context before the
+    // native side sends any input. Reserve one bounded re-observation turn so
+    // the resolver can bind the same request to the fresh control table.
     const maxTurns = isInstantFastPath
-      ? 1
+      ? 2
       : Math.max(
           1,
           params.maxTurns ??
@@ -1991,6 +1994,14 @@ export class PlannerLoop {
                     if (cmdResult && !commandSucceeded(cmdResult)) {
                       staleInput ||= cmdResult.code === "stale_context";
                       if (
+                        isInstantFastPath &&
+                        cmdResult.code === "stale_context" &&
+                        stepActingExecuted === 0
+                      ) {
+                        needsRetryFrame = true;
+                        forceKeyframeNext = true;
+                      }
+                      if (
                         needsFrame &&
                         cmdResult.code !== "stale_context" &&
                         execCmd.category === "acting" &&
@@ -2619,20 +2630,19 @@ export class PlannerLoop {
         if (needsRetryFrame) {
           incompleteReason = "stale_context";
           if (
-            !needsFrame ||
+            (!needsFrame && !isInstantFastPath) ||
             step >= effectiveMaxTurns ||
             !frame?.meta ||
             heldModifiers.size ||
-            !this.#sink.sendInspectRequest
+            (!this.#sink.sendInspectRequest && !isInstantFastPath)
           )
             break;
           const previous = this.#composition.frameSeq;
           const request_id = "retry-" + ++this.#inspectCounter;
-          if (
-            this.#sink.sendInspectRequest({ request_id, tier: "standard" }) ===
-            false
-          )
-            break;
+          const sent = this.#sink.sendInspectRequest
+            ? this.#sink.sendInspectRequest({ request_id, tier: "standard" })
+            : true;
+          if (sent === false) break;
           const fresh = await this.#frameRing.waitForFrame(
             (f) =>
               f.seq > previous &&
