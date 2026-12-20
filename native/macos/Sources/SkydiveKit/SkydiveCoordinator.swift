@@ -1733,11 +1733,17 @@ public enum SkydiveAppMain {
             fputs("error: failed to load control auth token: \(error)\n", stderr)
             exit(2)
         }
+        // Scrub control-channel env vars from process memory immediately after loading
+        // so child processes and crash reports cannot inherit the socket or token path.
+        unsetenv("SKYDIVE_CONTROL_SOCKET")
+        unsetenv("SKYDIVE_CONTROL_TOKEN")
+        unsetenv("SKYDIVE_CONTROL_TOKEN_FILE")
 
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
         let allowDemoCapture = parseAllowDemoCapture(args: args, environment: env)
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        installStandardEditMenu(on: app)
 
         let coordinator = SkydiveCoordinator(
             socketPath: socketPath,
@@ -1747,6 +1753,26 @@ public enum SkydiveAppMain {
         )
         coordinator.start()
         app.run()
+    }
+
+    private static func installStandardEditMenu(on app: NSApplication) {
+        let mainMenu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+        app.mainMenu = mainMenu
     }
 
     public static func parseAllowDemoCapture(

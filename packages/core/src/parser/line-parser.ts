@@ -355,6 +355,10 @@ const VERB_ALIASES: Readonly<Record<string, string>> = {
   launch: "open",
   switch: "open",
   box: "highlight",
+  rect: "highlight",
+  line: "arrow",
+  clearannotations: "clear",
+  clear_annotations: "clear",
 };
 
 export class LineParser {
@@ -1129,14 +1133,15 @@ export class LineParser {
 
       case "circle": {
         if (isElementRefToken(args[0])) {
-          if (args.length < 1 || args.length > 2) {
+          if (args.length < 1 || args.length > 3) {
             throw new Error(
-              `circle #N expects 1 or 2 arguments, got ${args.length}`,
+              `circle #N expects 1 to 3 arguments, got ${args.length}`,
             );
           }
           const elementIndex = parseElementRef(args[0]);
-          const label = args[1]
-            ? parseQuotedString(args[1], "label")
+          const labelTok = args[1]?.quoted ? args[1] : args[2];
+          const label = labelTok
+            ? parseQuotedString(labelTok, "label")
             : undefined;
           return {
             line,
@@ -1147,9 +1152,9 @@ export class LineParser {
             text: label,
           };
         }
-        if (args.length < 3 || args.length > 4) {
+        if (args.length < 3 || args.length > 5) {
           throw new Error(
-            `circle expects 3 or 4 arguments, got ${args.length}`,
+            `circle expects 3 to 5 arguments, got ${args.length}`,
           );
         }
         const [x, y] = this.#parseCoordinatePair(args[0], args[1]);
@@ -1158,7 +1163,8 @@ export class LineParser {
           Math.max(this.#maxWidth, this.#maxHeight),
           "r",
         );
-        const label = args[3] ? parseQuotedString(args[3], "label") : undefined;
+        const labelTok = args[3]?.quoted ? args[3] : args[4];
+        const label = labelTok ? parseQuotedString(labelTok, "label") : undefined;
         return {
           line,
           verb,
@@ -1171,12 +1177,13 @@ export class LineParser {
       }
 
       case "arrow": {
-        if (args.length < 4 || args.length > 5) {
-          throw new Error(`arrow expects 4 or 5 arguments, got ${args.length}`);
+        if (args.length < 4 || args.length > 6) {
+          throw new Error(`arrow expects 4 to 6 arguments, got ${args.length}`);
         }
         const [x1, y1] = this.#parseCoordinatePair(args[0], args[1], "x1", "y1");
         const [x2, y2] = this.#parseCoordinatePair(args[2], args[3], "x2", "y2");
-        const label = args[4] ? parseQuotedString(args[4], "label") : undefined;
+        const labelTok = args[4]?.quoted ? args[4] : args[5];
+        const label = labelTok ? parseQuotedString(labelTok, "label") : undefined;
         return {
           line,
           verb,
@@ -1190,14 +1197,15 @@ export class LineParser {
 
       case "highlight": {
         if (isElementRefToken(args[0])) {
-          if (args.length < 1 || args.length > 2) {
+          if (args.length < 1 || args.length > 3) {
             throw new Error(
-              `highlight #N expects 1 or 2 arguments, got ${args.length}`,
+              `highlight #N expects 1 to 3 arguments, got ${args.length}`,
             );
           }
           const elementIndex = parseElementRef(args[0]);
-          const label = args[1]
-            ? parseQuotedString(args[1], "label")
+          const labelTok = args[1]?.quoted ? args[1] : args[2];
+          const label = labelTok
+            ? parseQuotedString(labelTok, "label")
             : undefined;
           return {
             line,
@@ -1208,9 +1216,9 @@ export class LineParser {
             text: label,
           };
         }
-        if (args.length < 4 || args.length > 5) {
+        if (args.length < 4 || args.length > 6) {
           throw new Error(
-            `highlight expects 4 or 5 arguments, got ${args.length}`,
+            `highlight expects 4 to 6 arguments, got ${args.length}`,
           );
         }
         const x = this.#assertX(parseFiniteNumber(args[0], "x"));
@@ -1225,7 +1233,8 @@ export class LineParser {
           this.#maxHeight,
           "h",
         );
-        const label = args[4] ? parseQuotedString(args[4], "label") : undefined;
+        const labelTok = args[4]?.quoted ? args[4] : args[5];
+        const label = labelTok ? parseQuotedString(labelTok, "label") : undefined;
         return {
           line,
           verb,

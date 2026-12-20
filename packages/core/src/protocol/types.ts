@@ -535,6 +535,7 @@ export interface AxElementsData {
   readonly target_bundle_id: string;
   readonly target_pid: number;
   readonly truncated: boolean;
+  readonly selected_text?: string;
   readonly elements: readonly AxElementEntry[];
 }
 

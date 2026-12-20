@@ -53,9 +53,9 @@ public enum InputChannel: String, Codable, Sendable, CaseIterable {
 /// Tracks independent per-channel human activity timestamps and quiet periods
 /// so pointer, keyboard, and click channels do not unnecessarily block each other.
 public final class ChannelQuietTracker: @unchecked Sendable {
-    public static let defaultPointerMs: Double = 150.0
-    public static let defaultKeyboardMs: Double = 80.0
-    public static let defaultClickMs: Double = 120.0
+    public static let defaultPointerMs: Double = 600.0
+    public static let defaultKeyboardMs: Double = 800.0
+    public static let defaultClickMs: Double = 1_000.0
 
     private let lock = NSLock()
     private var quietPeriodMs: [InputChannel: Double]
@@ -67,17 +67,17 @@ public final class ChannelQuietTracker: @unchecked Sendable {
         clickMs: Double = ChannelQuietTracker.defaultClickMs
     ) {
         self.quietPeriodMs = [
-            .pointer: max(0.0, min(1_000.0, pointerMs)),
-            .keyboard: max(0.0, min(1_000.0, keyboardMs)),
-            .click: max(0.0, min(1_000.0, clickMs)),
+            .pointer: max(0.0, min(5_000.0, pointerMs)),
+            .keyboard: max(0.0, min(5_000.0, keyboardMs)),
+            .click: max(0.0, min(5_000.0, clickMs)),
         ]
     }
 
     public func updateQuietPeriods(pointerMs: Double? = nil, keyboardMs: Double? = nil, clickMs: Double? = nil) {
         lock.lock()
-        if let p = pointerMs { quietPeriodMs[.pointer] = max(0.0, min(1_000.0, p)) }
-        if let k = keyboardMs { quietPeriodMs[.keyboard] = max(0.0, min(1_000.0, k)) }
-        if let c = clickMs { quietPeriodMs[.click] = max(0.0, min(1_000.0, c)) }
+        if let p = pointerMs { quietPeriodMs[.pointer] = max(0.0, min(5_000.0, p)) }
+        if let k = keyboardMs { quietPeriodMs[.keyboard] = max(0.0, min(5_000.0, k)) }
+        if let c = clickMs { quietPeriodMs[.click] = max(0.0, min(5_000.0, c)) }
         lock.unlock()
     }
 

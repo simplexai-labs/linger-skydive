@@ -420,6 +420,12 @@ export function buildFencedPlannerPrompt(
   if (input.sessionContext && input.sessionContext.trim().length > 0) {
     userLines.push(input.sessionContext.trim());
   }
+  const selectedText = input.axElements?.selected_text?.trim();
+  if (selectedText && selectedText.length > 0) {
+    userLines.push(
+      `User-selected text on screen (pay special attention if the user asks about or refers to selected content): ${JSON.stringify(selectedText.slice(0, 400))}`,
+    );
+  }
 
   if (input.followLimit !== undefined && input.mode === "drive") {
     if (input.pathFollow) {
@@ -1766,13 +1772,18 @@ function astraInstructions(context: PlanningContext): string {
     "Only use the newest observation for coordinates and element numbers. Never reuse an earlier element list.",
     "Group independent actions on stable controls. Stop before a decision that requires seeing the result.",
     "Each action batch triggers a new screenshot automatically. Omit wait for routine clicks, scrolling and typing.",
-    "If a new panel, layout or target is needed, end the batch now. Finish on a later observation using done and a brief quoted summary.",
+    "If a new panel, layout or target is needed, end the batch now. Finish on a later observation with bare done after UI actions or annotations, or done \"concise answer\" only when answering a user question or explaining a blocker.",
     "Do not put quotation marks inside the summary. Use the latest screenshot dimensions, including after inspect.",
   ].join("\n");
 }
 
 export function supportsCodexCommandStream(model: string): boolean {
-  return model === "gpt-6.3-astra" || model === "gpt-6.2-sol";
+  return (
+    model === "gpt-6.3-astra" ||
+    model === "gpt-6.2-sol" ||
+    model === "gpt-6.1-terra" ||
+    model.startsWith("gpt-6.")
+  );
 }
 
 export class CodexCliModelAdapter implements ModelAdapter {

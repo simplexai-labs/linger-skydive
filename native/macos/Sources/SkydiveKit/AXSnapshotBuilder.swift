@@ -438,6 +438,7 @@ public struct AXSnapshotResult: Sendable {
     public let elements: [AXElementEntry]
     public let chainId: String?
     public let isKeyframe: Bool?
+    public let selectedText: String?
 
     public init(
         tableId: String,
@@ -447,7 +448,8 @@ public struct AXSnapshotResult: Sendable {
         truncated: Bool,
         elements: [AXElementEntry],
         chainId: String? = nil,
-        isKeyframe: Bool? = nil
+        isKeyframe: Bool? = nil,
+        selectedText: String? = nil
     ) {
         self.tableId = tableId
         self.frameSeq = frameSeq
@@ -457,6 +459,7 @@ public struct AXSnapshotResult: Sendable {
         self.elements = elements
         self.chainId = chainId
         self.isKeyframe = isKeyframe
+        self.selectedText = selectedText
     }
 
     public func contentFingerprint() -> String {
@@ -514,6 +517,9 @@ public struct AXSnapshotResult: Sendable {
         }
         if let isKeyframe {
             out["is_keyframe"] = .bool(isKeyframe)
+        }
+        if let selectedText, !selectedText.isEmpty {
+            out["selected_text"] = .string(selectedText)
         }
         return out
     }
@@ -1040,6 +1046,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             )
         }
 
+        let focusedSelectedText = captureSafeFocusedSelectedText(appElement: appElement)
         let tableId = "ax-\(UUID().uuidString.prefix(8).lowercased())"
         let result = AXSnapshotResult(
             tableId: tableId,
@@ -1049,7 +1056,8 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             truncated: truncated,
             elements: entries,
             chainId: chainId,
-            isKeyframe: isKeyframe
+            isKeyframe: isKeyframe,
+            selectedText: focusedSelectedText
         )
         // Foreground focus can change during a large AX walk. Never publish its
         // handles under a different app, or evict a table the host still uses
@@ -1060,6 +1068,31 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
               shouldPublish(result) else { return nil }
         storeTable(tableId: tableId, pid: pid, bundleID: bundleID, elements: elementMap)
         return result
+    }
+
+    private func captureSafeFocusedSelectedText(appElement: AXUIElement) -> String? {
+        var focusedRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
+              let focused = focusedRef,
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else {
+            return nil
+        }
+        let focusedEl = focused as! AXUIElement
+        let role = copyStringAttribute(focusedEl, kAXRoleAttribute as CFString) ?? ""
+        let subrole = copyStringAttribute(focusedEl, kAXSubroleAttribute as CFString)
+        if AXSecurityFilter.isSecureNode(role: role, subrole: subrole) {
+            return nil
+        }
+        var selRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focusedEl, kAXSelectedTextAttribute as CFString, &selRef) == .success,
+              let raw = selRef as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !AXSecurityFilter.isHighEntropyToken(trimmed) else {
+            return nil
+        }
+        return trimmed.count > 400 ? String(trimmed.prefix(400)) : trimmed
     }
 
     func ownsElement(tableId: String, index: Int, pid: pid_t) -> Bool {

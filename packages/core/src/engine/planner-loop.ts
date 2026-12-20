@@ -1987,7 +1987,12 @@ export class PlannerLoop {
         if (this.#userInteractionYielded) {
           const scope = this.#lastUserInteractionScope;
           const yieldStartedMs = this.#nowMs();
-          const quietWindowMs = 650;
+          const quietWindowMs =
+            scope === "pointer"
+              ? 600
+              : scope === "keyboard"
+                ? 800
+                : 1_000;
           const maxYieldWaitMs = 8_000;
           turn.timeout.pause();
           try {

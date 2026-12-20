@@ -17,6 +17,7 @@ import {
   createSkydiveSettingsState,
   decodeBinaryFrame,
   encodeBinaryFrame,
+  supportsCodexCommandStream,
 } from "./index.js";
 
 describe("@open-skydive/core self-check", () => {
@@ -226,5 +227,53 @@ describe("@open-skydive/core self-check", () => {
     expect(callCount).toBe(2);
     expect(seenFeedback[1]?.some((f) => f.includes("user interacted"))).toBe(true);
     expect(labels.some((l) => l.includes("Planning ("))).toBe(false);
+  });
+
+  it("supports frontier Codex streaming, official annotation aliases, and selected_text prompt context", () => {
+    expect(supportsCodexCommandStream("gpt-6.3-astra")).toBe(true);
+    expect(supportsCodexCommandStream("gpt-6.2-sol")).toBe(true);
+    expect(supportsCodexCommandStream("gpt-6.1-terra")).toBe(true);
+
+    const parser = new LineParser({ coordinateSpace: "norm1000" });
+    const circleColored = parser.parseLine('circle 500 300 40 red "Person"');
+    expect(circleColored.ok).toBe(true);
+    if (circleColored.ok) {
+      expect(circleColored.command.verb).toBe("circle");
+      expect(circleColored.command.text).toBe("Person");
+    }
+    const rectCmd = parser.parseLine('rect 100 100 200 150 blue "Box"');
+    expect(rectCmd.ok).toBe(true);
+    if (rectCmd.ok) {
+      expect(rectCmd.command.verb).toBe("highlight");
+      expect(rectCmd.command.text).toBe("Box");
+    }
+    const lineCmd = parser.parseLine("line 100 100 300 300");
+    expect(lineCmd.ok).toBe(true);
+    if (lineCmd.ok) {
+      expect(lineCmd.command.verb).toBe("arrow");
+    }
+    const clearCmd = parser.parseLine("clearAnnotations");
+    expect(clearCmd.ok).toBe(true);
+    if (clearCmd.ok) {
+      expect(clearCmd.command.verb).toBe("clear");
+    }
+
+    const prompt = buildFencedPlannerPrompt({
+      turnId: "t-selected",
+      userText: "Explain this error",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      axElements: {
+        table_id: "ax-1",
+        frame_seq: 1,
+        target_bundle_id: "com.apple.Safari",
+        target_pid: 42,
+        truncated: false,
+        selected_text: "ECONNREFUSED 127.0.0.1:5432",
+        elements: [],
+      },
+    });
+    expect(prompt.user).toContain("User-selected text on screen");
+    expect(prompt.user).toContain("ECONNREFUSED 127.0.0.1:5432");
   });
 });
