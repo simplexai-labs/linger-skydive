@@ -57,6 +57,21 @@ import {
   type SkydiveVoiceSttMode,
 } from "../protocol/index.js";
 import {
+  DelegationAuthorizer,
+  mintVerifiedUserDelegationRequest,
+  type ConnectorActionCatalog,
+  type DelegationExecutionResult,
+  type DelegationOperation,
+  type DelegationRequest,
+  type DelegationTargetResource,
+  type DelegationTier,
+  type DelegationToolScope,
+  type IssuedConfirmationToken,
+  type RegisteredDelegationGrant,
+  type RendererDelegationIntent,
+  type SkydiveDelegationHandler,
+} from "../safety/delegation.js";
+import {
   HeuristicFastDecider,
   ModelFastDecider,
   type FastDecider,
@@ -83,6 +98,11 @@ import {
   type VoiceRouterModel,
   type XaiLiveEndpointConfig,
 } from "../voice/index.js";
+import {
+  SkydiveHostEventBus,
+  type SkydiveHostEvent,
+  type SkydiveSnapshotConsentState,
+} from "./host-event-bus.js";
 import { InstantCommandMatcher } from "./instant-commands.js";
 import { resolveTier0Command } from "./tier0-resolver.js";
 import {
@@ -145,6 +165,11 @@ export interface SkydiveEngineOptions {
   readonly actuatorLeaseTtlMs?: number;
   readonly preemptActuatorLease?: boolean;
   readonly excludedWindowIds?: readonly number[];
+  readonly delegationHandler?: SkydiveDelegationHandler;
+  readonly grantedWorkspaceRoots?: () => readonly string[];
+  readonly connectorActionCatalog?: () => ConnectorActionCatalog;
+  readonly hostEventBus?: SkydiveHostEventBus;
+  readonly hostEventExtraSecrets?: () => readonly string[];
   readonly nowMs?: () => number;
 }
 
@@ -180,6 +205,11 @@ export class SkydiveEngine extends EventEmitter {
   readonly #ownsLeaseManager: boolean;
   readonly #actuatorLeaseTtlMs: number;
   readonly #preemptActuatorLease: boolean;
+  readonly #hostEvents: SkydiveHostEventBus;
+  readonly #delegationAuthorizer = new DelegationAuthorizer();
+  readonly #delegationHandler: SkydiveDelegationHandler | undefined;
+  readonly #grantedWorkspaceRoots: (() => readonly string[]) | undefined;
+  readonly #connectorActionCatalog: (() => ConnectorActionCatalog) | undefined;
   #offLeaseReleased: (() => void) | undefined;
   #activeDriveLease: DesktopActuatorLease | undefined;
   #driveLeaseSeq = 0;
@@ -291,6 +321,14 @@ export class SkydiveEngine extends EventEmitter {
     this.#excludedWindowIds = this.#normalizeExcludedWindowIds(
       options.excludedWindowIds ?? [],
     );
+    this.#delegationHandler = options.delegationHandler;
+    this.#grantedWorkspaceRoots = options.grantedWorkspaceRoots;
+    this.#connectorActionCatalog = options.connectorActionCatalog;
+    this.#hostEvents =
+      options.hostEventBus ??
+      new SkydiveHostEventBus({
+        extraSecrets: options.hostEventExtraSecrets,
+      });
 
     this.#offLeaseReleased = this.#actuatorLeaseManager.onRelease((event) => {
       if (
@@ -367,6 +405,17 @@ export class SkydiveEngine extends EventEmitter {
           risk: verdict.risk,
           reason: verdict.reason,
         });
+        if (verdict.outcome === "block") {
+          this.#hostEvents.publish({
+            kind: "safety.blocked",
+            summary: `Blocked unsafe command (${cmdId}): ${verdict.reason}`,
+            metadata: {
+              cmdId,
+              risk: verdict.risk,
+              reason: verdict.reason,
+            },
+          });
+        }
       },
       sendCommands: (data) => {
         if (
@@ -454,6 +503,17 @@ export class SkydiveEngine extends EventEmitter {
       getSessionId: () => this.#sessionId,
       enableTwoStageRoiRefinement: options.enableTwoStageRoiRefinement,
       cropRoi: options.cropRoi,
+      onSecurityBlocked: (ev) => {
+        this.#hostEvents.publish({
+          kind: "safety.blocked",
+          summary: `Blocked untrusted planner delegation attempt (${ev.code})`,
+          metadata: {
+            code: ev.code,
+            turnId: ev.turnId,
+            linePreview: ev.line.slice(0, 120),
+          },
+        });
+      },
       nowMs: this.#nowMs,
     });
 
@@ -817,6 +877,7 @@ export class SkydiveEngine extends EventEmitter {
     const serverBudget = Math.max(40, deadline - performance.now());
     await this.#server.close(serverBudget);
     this.#emitStatus();
+    this.#hostEvents.dispose();
   }
 
   getBuddyState(): SkydiveBuddyState {
@@ -1074,6 +1135,271 @@ export class SkydiveEngine extends EventEmitter {
 
   getActuatorLeaseManager(): DesktopActuatorLeaseManager {
     return this.#actuatorLeaseManager;
+  }
+
+  get hostEvents(): SkydiveHostEventBus {
+    return this.#hostEvents;
+  }
+
+  getSnapshotConsent(): SkydiveSnapshotConsentState {
+    return this.#hostEvents.getSnapshotConsent();
+  }
+
+  setSnapshotConsent(options: {
+    readonly granted: boolean;
+    readonly ttlMs?: number;
+    readonly allowedRoomId?: string;
+  }): SkydiveSnapshotConsentState {
+    return this.#hostEvents.setSnapshotConsent(options);
+  }
+
+  getRetainedHostEvents(targetRoomId?: string): readonly SkydiveHostEvent[] {
+    return this.#hostEvents.getRetainedEvents({ targetRoomId });
+  }
+
+  readAuthorizedHostEventSnapshot(
+    eventId: string,
+    roomId: string,
+  ): string | undefined {
+    return this.#hostEvents.readAuthorizedSnapshotBase64(eventId, { roomId });
+  }
+
+  get sessionId(): string {
+    return this.#sessionId;
+  }
+
+  registerVerifiedDelegationGrant(params: {
+    readonly turnId: string;
+    readonly rawUserUtterance: string;
+    readonly tier: DelegationTier;
+    readonly allowedToolScopes: readonly DelegationToolScope[];
+    readonly targetResource: DelegationTargetResource;
+    readonly operation: DelegationOperation;
+    readonly mintedBeforeObservation?: boolean;
+    readonly ttlMs?: number;
+    readonly grantId?: string;
+  }): RegisteredDelegationGrant {
+    return this.#delegationAuthorizer.registerVerifiedDelegationGrant({
+      sessionId: this.#sessionId,
+      turnId: params.turnId,
+      rawUserUtterance: params.rawUserUtterance,
+      tier: params.tier,
+      allowedToolScopes: params.allowedToolScopes,
+      targetResource: params.targetResource,
+      operation: params.operation,
+      mintedBeforeObservation: params.mintedBeforeObservation,
+      ttlMs: params.ttlMs,
+      grantId: params.grantId,
+    });
+  }
+
+  issueDelegationConfirmationToken(params: {
+    readonly turnId: string;
+    readonly ttlMs?: number;
+  }): IssuedConfirmationToken {
+    return this.#delegationAuthorizer.issueConfirmationToken({
+      sessionId: this.#sessionId,
+      turnId: params.turnId,
+      ttlMs: params.ttlMs,
+    });
+  }
+
+  /**
+   * Untrusted renderer/IPC entry point [Round-2 P1-1]:
+   * Renderer supplies ONLY `{ grantId, confirmationNonce? }` — zero scopes,
+   * targets, operations, or MCP action lists are accepted from the renderer.
+   */
+  async executeRendererDelegationIntent(
+    intent: RendererDelegationIntent,
+  ): Promise<DelegationExecutionResult> {
+    const startedAt = Date.now();
+    const rawKeys =
+      intent && typeof intent === "object" ? Object.keys(intent) : [];
+    const hasForbiddenKey = rawKeys.some(
+      (k) => k !== "grantId" && k !== "confirmationNonce",
+    );
+    if (
+      !intent ||
+      typeof intent !== "object" ||
+      typeof intent.grantId !== "string" ||
+      hasForbiddenKey
+    ) {
+      const safeId =
+        intent && typeof intent.grantId === "string"
+          ? intent.grantId
+          : "invalid_renderer_intent";
+      this.#hostEvents.publish({
+        kind: "delegation.rejected",
+        summary:
+          "Rejected renderer delegation payload override (RENDERER_DELEGATION_PAYLOAD_FORBIDDEN)",
+        metadata: {
+          grantId: safeId,
+          code: "RENDERER_DELEGATION_PAYLOAD_FORBIDDEN",
+        },
+      });
+      return {
+        ok: false,
+        requestId: safeId,
+        tier: "pi",
+        rejectionCode: "RENDERER_DELEGATION_PAYLOAD_FORBIDDEN",
+        error:
+          "Renderer delegation intent may only specify { grantId, confirmationNonce? }",
+        durationMs: 0,
+      };
+    }
+    const grant = this.#delegationAuthorizer.getRegisteredDelegationGrant(
+      intent.grantId,
+      startedAt,
+    );
+    if (!grant || grant.sessionId !== this.#sessionId) {
+      this.#hostEvents.publish({
+        kind: "delegation.rejected",
+        summary:
+          "Rejected renderer delegation trigger (UNREGISTERED_VERIFIED_TURN)",
+        metadata: {
+          grantId: intent.grantId,
+          code: "UNREGISTERED_VERIFIED_TURN",
+        },
+      });
+      return {
+        ok: false,
+        requestId: intent.grantId,
+        tier: "pi",
+        rejectionCode: "UNREGISTERED_VERIFIED_TURN",
+        error:
+          "Renderer delegation trigger references an unregistered, consumed, or expired main-process grant",
+        durationMs: 0,
+      };
+    }
+
+    const ttlRemainingMs = Math.max(1_000, grant.expiresAtMs - startedAt);
+    const minted = mintVerifiedUserDelegationRequest({
+      requestId: grant.grantId,
+      rawUserUtterance: grant.rawUserUtterance,
+      sessionId: this.#sessionId,
+      turnId: grant.turnId,
+      tier: grant.tier,
+      allowedToolScopes: grant.allowedToolScopes,
+      targetResource: grant.targetResource,
+      operation: grant.operation,
+      mintedBeforeObservation: grant.mintedBeforeObservation,
+      ttlMs: ttlRemainingMs,
+      nowMs: startedAt,
+      confirmState: intent.confirmationNonce
+        ? {
+            status: "user_confirmed",
+            confirmedAtMs: startedAt,
+            confirmationNonce: intent.confirmationNonce,
+            sessionId: this.#sessionId,
+            turnId: grant.turnId,
+          }
+        : { status: "not_required" },
+    });
+    return await this.executeDelegation(minted);
+  }
+
+  /**
+   * Executes a structured `DelegationRequest` through the zero-trust Tier-1
+   * background bridge [D1-02, D3-03]:
+   * - Validates `intentSource === "verified_user_turn"`, main-process 1:1 grant
+   *   binding, session binding, TTL, tool scopes, connector catalog read/write
+   *   classification, workspace grant containment, user confirmation state, and
+   *   one-time replay nonces BEFORE calling the host delegation bridge.
+   * - Never touches physical cursor/keyboard HID or `DesktopActuatorLease`.
+   */
+  async executeDelegation(
+    candidateRequest: unknown,
+    options: {
+      readonly enforceActiveSession?: boolean;
+      readonly requireMainProcessProvenance?: boolean;
+    } = {},
+  ): Promise<DelegationExecutionResult> {
+    const startedAt = Date.now();
+    const grantedRoots = this.#grantedWorkspaceRoots?.() ?? [];
+    const auth = this.#delegationAuthorizer.authorize(candidateRequest, {
+      grantedWorkspaceRoots: grantedRoots,
+      connectorActionCatalog: this.#connectorActionCatalog?.(),
+      requireMainProcessProvenance: options.requireMainProcessProvenance,
+      ...(options.enforceActiveSession === false
+        ? {}
+        : { activeSessionId: this.#sessionId }),
+    });
+    const fallbackReqId =
+      candidateRequest &&
+      typeof candidateRequest === "object" &&
+      typeof (candidateRequest as { requestId?: unknown }).requestId ===
+        "string"
+        ? (candidateRequest as { requestId: string }).requestId
+        : "unknown";
+    const fallbackTier =
+      candidateRequest &&
+      typeof candidateRequest === "object" &&
+      typeof (candidateRequest as { tier?: unknown }).tier === "string"
+        ? ((candidateRequest as { tier: DelegationRequest["tier"] }).tier ??
+          "pi")
+        : "pi";
+
+    if (!auth.ok) {
+      this.#hostEvents.publish({
+        kind: "delegation.rejected",
+        summary: `Rejected background delegation (${auth.code}): ${auth.reason}`,
+        metadata: {
+          requestId: fallbackReqId,
+          tier: fallbackTier,
+          code: auth.code,
+        },
+      });
+      return {
+        ok: false,
+        requestId: fallbackReqId,
+        tier: fallbackTier,
+        rejectionCode: auth.code,
+        error: auth.reason,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      };
+    }
+
+    if (!this.#delegationHandler) {
+      this.#hostEvents.publish({
+        kind: "delegation.rejected",
+        summary: `Background delegation handler unavailable for tier "${auth.request.tier}"`,
+        metadata: {
+          requestId: auth.request.requestId,
+          tier: auth.request.tier,
+          code: "TIER_UNAVAILABLE",
+        },
+      });
+      return {
+        ok: false,
+        requestId: auth.request.requestId,
+        tier: auth.request.tier,
+        rejectionCode: "TIER_UNAVAILABLE",
+        error: "Host background delegation bridge is not configured",
+        durationMs: Math.max(0, Date.now() - startedAt),
+      };
+    }
+
+    const execResult = await this.#delegationHandler.execute(auth.request, {
+      resolvedPiTools: auth.resolvedPiTools,
+      grantedWorkspaceRoots: grantedRoots,
+    });
+    this.#hostEvents.publish({
+      kind: execResult.ok ? "delegation.completed" : "delegation.rejected",
+      summary: execResult.ok
+        ? `Completed background ${auth.request.tier} delegation (${auth.request.operation.kind})`
+        : `Background ${auth.request.tier} delegation failed: ${execResult.error ?? execResult.rejectionCode ?? "unknown"}`,
+      metadata: {
+        requestId: auth.request.requestId,
+        tier: auth.request.tier,
+        operationKind: auth.request.operation.kind,
+        ok: execResult.ok,
+        durationMs: execResult.durationMs,
+        ...(execResult.rejectionCode
+          ? { code: execResult.rejectionCode }
+          : {}),
+      },
+    });
+    return execResult;
   }
 
   getExcludedWindowIds(): readonly number[] {
@@ -1375,6 +1701,14 @@ export class SkydiveEngine extends EventEmitter {
       this.#startLeaseHeartbeat(acquireRes.lease);
     }
 
+    this.#hostEvents.publish({
+      kind: "turn.started",
+      summary: `Started ${effectiveMode} turn`,
+      metadata: {
+        mode: effectiveMode,
+        provenance: provenance ?? "planner",
+      },
+    });
     const sessionHistory = this.#pruneSessionHistory();
     let result: TurnRunResult;
     try {
@@ -1412,6 +1746,21 @@ export class SkydiveEngine extends EventEmitter {
       this.#lastError = undefined;
     }
     this.#recordSessionTurn(prompt, result);
+    this.#hostEvents.publish({
+      kind: result.ok ? "turn.completed" : "turn.failed",
+      summary: result.ok
+        ? result.doneSummary ?? "Turn completed"
+        : result.error ?? result.cancelledReason ?? "Turn cancelled",
+      metadata: {
+        turnId: result.turnId,
+        ok: result.ok,
+        mode: effectiveMode,
+        actionsExecuted: result.records.length,
+        ...(result.cancelledReason
+          ? { cancelledReason: result.cancelledReason }
+          : {}),
+      },
+    });
     const stats = result.telemetry;
     this.#logger.info("skydive.turn_finished", {
       ok: result.ok,
@@ -2411,5 +2760,16 @@ export class SkydiveEngine extends EventEmitter {
       listener(status);
     }
     this.emit("status", status);
+    this.#hostEvents.publish({
+      kind: "status.changed",
+      summary: `Skydive ${status.state} (${this.#buddyState})`,
+      metadata: {
+        launcherState: status.state,
+        buddyState: this.#buddyState,
+        mode: status.mode,
+        companionConnected: status.companionConnected,
+        ...(status.error ? { error: status.error } : {}),
+      },
+    });
   }
 }

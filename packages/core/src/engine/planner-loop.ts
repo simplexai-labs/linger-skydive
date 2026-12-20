@@ -222,6 +222,11 @@ export interface PlannerLoopOptions {
     roiRect: readonly [number, number, number, number],
     frame: CompleteFrame,
   ) => Promise<Uint8Array | undefined> | Uint8Array | undefined;
+  readonly onSecurityBlocked?: (event: {
+    readonly code: string;
+    readonly line: string;
+    readonly turnId: string;
+  }) => void;
   readonly nowMs?: () => number;
 }
 
@@ -410,6 +415,13 @@ export class PlannerLoop {
         frame: CompleteFrame,
       ) => Promise<Uint8Array | undefined> | Uint8Array | undefined)
     | undefined;
+  readonly #onSecurityBlocked:
+    | ((event: {
+        readonly code: string;
+        readonly line: string;
+        readonly turnId: string;
+      }) => void)
+    | undefined;
   readonly #nowMs: () => number;
   readonly #queue = new TurnExecutionQueue();
 
@@ -459,6 +471,7 @@ export class PlannerLoop {
     this.#enableTwoStageRoiRefinement =
       options.enableTwoStageRoiRefinement ?? true;
     this.#cropRoi = options.cropRoi;
+    this.#onSecurityBlocked = options.onSecurityBlocked;
     this.#nowMs = options.nowMs ?? (() => performance.now());
   }
 
@@ -1394,6 +1407,24 @@ export class PlannerLoop {
                 code: outcome.code,
                 error: outcome.error,
               });
+              if (outcome.code === "FORBIDDEN_UNTRUSTED_DELEGATION") {
+                this.#logger.warn(
+                  "skydive.security.untrusted_delegation_blocked",
+                  {
+                    code: outcome.code,
+                    turn_id: turn.turnId,
+                  },
+                );
+                this.#onSecurityBlocked?.({
+                  code: outcome.code,
+                  line: outcome.line,
+                  turnId: turn.turnId,
+                });
+                turn.cancelledReason = "untrusted_delegation_blocked";
+                generation.abort();
+                turn.abort.abort();
+                break;
+              }
               feedback.push(
                 `Parse error (${outcome.code}): ${outcome.error} for line "${outcome.line.slice(0, 80)}"`,
               );

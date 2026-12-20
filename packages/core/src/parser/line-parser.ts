@@ -462,6 +462,22 @@ export class LineParser {
     }
 
     const rawVerb = head.value.toLowerCase();
+    if (
+      rawVerb === "delegate_background" ||
+      rawVerb === "delegate" ||
+      rawVerb === "delegate_pi" ||
+      rawVerb === "run_background" ||
+      rawVerb === "exec" ||
+      rawVerb === "shell" ||
+      rawVerb === "bash"
+    ) {
+      return {
+        ok: false,
+        line,
+        code: "FORBIDDEN_UNTRUSTED_DELEGATION",
+        error: `Background delegation cannot be authorized by planner/VLM output (${rawVerb}); structured verified_user_turn DelegationRequest required [D1-02]`,
+      };
+    }
     const verb = VERB_ALIASES[rawVerb] ?? rawVerb;
     try {
       const command = this.#parseCommand(line, verb, tokens.slice(1));
