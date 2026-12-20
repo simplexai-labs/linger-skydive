@@ -16,6 +16,7 @@ import {
   assertVisionSupport,
   CanvasReplacement,
   formatAxElementLine,
+  isPokeSurvivorTask,
   MAX_PROMPT_AX_ELEMENTS,
   type ModelAdapter,
   type ModelTurnUsage,
@@ -861,6 +862,9 @@ export class PlannerLoop {
             actionTurns ??
             (model.provider === "fake" ? 1 : 8),
         );
+    const turnTimeoutMs = isPokeSurvivorTask(params.userText)
+      ? Math.max(this.#turnTimeoutMs, 15 * 60_000)
+      : this.#turnTimeoutMs;
     const settleTimeoutMs = params.settleTimeoutMs ?? this.#settleTimeoutMs;
 
     const records: ExecutedCommandRecord[] = [];
@@ -907,7 +911,7 @@ export class PlannerLoop {
     }
 
     const turnAbort = new AbortController();
-    const turnTimeout = new PausableTimeout(this.#turnTimeoutMs, () => {
+    const turnTimeout = new PausableTimeout(turnTimeoutMs, () => {
       if (this.#activeTurn === turn) {
         this.cancelActiveTurn("turn_timeout");
       }
@@ -2397,12 +2401,7 @@ export class PlannerLoop {
             generation.abort(reason);
           };
           void this.#frameRing
-            .waitForTargetChange(
-              stepAx,
-              frame.meta,
-              this.#turnTimeoutMs,
-              signal,
-            )
+            .waitForTargetChange(stepAx, frame.meta, turnTimeoutMs, signal)
             .then((newer) => replace(newer?.frame_seq));
           if (step === 1 && offer?.visual && surface) {
             const prior = frame.meta;
@@ -2421,7 +2420,7 @@ export class PlannerLoop {
                   meta.tile_budget_tier !== "inspect" &&
                   (meta.capture_monotonic_ms ?? -1) >
                     (prior.capture_monotonic_ms ?? 0),
-                this.#turnTimeoutMs,
+                turnTimeoutMs,
                 signal,
               )
               .then((newer) => {
