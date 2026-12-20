@@ -7,13 +7,23 @@ import type {
 } from "../protocol/types.js";
 import { createNoopLogger } from "../protocol/types.js";
 import { EnergyVAD, type EnergyVadOptions } from "./energy-vad.js";
+import {
+  SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
+  SKYDIVE_TRUSTED_SYSTEM_PROXY_TOKEN,
+  VoiceSessionOwner,
+  XaiRealtimeVoiceProviderAdapter,
+  createRealtimeVoiceProvider,
+  type RealtimeVoiceEndpointConfig,
+  type RealtimeVoiceProvider,
+  type VoiceSessionOwnerSnapshot,
+  type VoiceTrackId,
+} from "./realtime-provider.js";
 import { resamplePcm16Bytes } from "./resampler.js";
 import { encodePcm16ToWav, type SttAdapter } from "./stt-adapter.js";
 import type { TtsAdapter } from "./tts-adapter.js";
 import {
   XaiRealtimeVoiceSession,
   type XaiDelegatedTurnRequest,
-  type XaiRealtimeError,
 } from "./xai-realtime.js";
 
 const DEFAULT_SAMPLE_RATE = 24_000;
@@ -29,10 +39,11 @@ export interface XaiLiveEndpointConfig {
   readonly model?: string;
   readonly voice?: string;
   readonly proxyUrl?: string;
+  readonly trustedSystemProxyToken?: typeof SKYDIVE_TRUSTED_SYSTEM_PROXY_TOKEN;
   readonly instructions?: string;
   readonly handshakeTimeoutMs?: number;
   readonly sessionTimeoutMs?: number;
-  readonly allowInsecureLoopbackWsForTesting?: boolean;
+  readonly loopbackTestToken?: typeof SKYDIVE_LOOPBACK_WS_TEST_TOKEN;
 }
 
 export interface SkydiveVoiceRuntimeConfig {
@@ -41,6 +52,8 @@ export interface SkydiveVoiceRuntimeConfig {
   readonly sttAdapter?: SttAdapter;
   readonly ttsAdapter?: TtsAdapter;
   readonly xaiConfig?: XaiLiveEndpointConfig;
+  readonly realtimeConfig?: RealtimeVoiceEndpointConfig;
+  readonly fallbackTrack?: "native";
   readonly configError?: string;
 }
 
@@ -49,6 +62,9 @@ export interface VoiceSessionControllerOptions {
   readonly ttsAdapter?: TtsAdapter;
   readonly voiceMode?: SkydiveVoiceMode;
   readonly xaiConfig?: XaiLiveEndpointConfig;
+  readonly realtimeConfig?: RealtimeVoiceEndpointConfig;
+  readonly fallbackTrack?: "native";
+  readonly owner?: VoiceSessionOwner;
   readonly vadOptions?: EnergyVadOptions;
   readonly watchdogMs?: number;
   readonly minVoicedMs?: number;
@@ -140,16 +156,21 @@ export class VoiceSessionController {
   readonly #onStopRequested: (reason: "user_stop") => void;
   readonly #onBargeIn?: () => void;
   readonly #onVoiceError?: (code: string) => void;
+  readonly #owner: VoiceSessionOwner;
 
   #generation = 1;
   #sessionId = "voice-1";
   #disposed = false;
+  #closed = false;
+  #closeEpoch = 0;
   #voiceMode: SkydiveVoiceMode;
   #handsFree: boolean;
   #sttAdapter?: SttAdapter;
   #ttsAdapter?: TtsAdapter;
   #xaiConfig?: XaiLiveEndpointConfig;
-  #xaiSession?: XaiRealtimeVoiceSession;
+  #realtimeConfig?: RealtimeVoiceEndpointConfig;
+  #fallbackTrack?: "native";
+  #realtimeProvider?: RealtimeVoiceProvider;
   #sampleRate = DEFAULT_SAMPLE_RATE;
   #recording = false;
   #manualChunks: Uint8Array[] = [];
@@ -176,6 +197,9 @@ export class VoiceSessionController {
     this.#voiceMode =
       options.voiceMode ?? (options.sttAdapter ? "push-to-talk" : "off");
     this.#xaiConfig = options.xaiConfig;
+    this.#realtimeConfig = options.realtimeConfig;
+    this.#fallbackTrack = options.fallbackTrack;
+    this.#owner = options.owner ?? new VoiceSessionOwner();
     this.#handsFree = options.handsFree ?? this.#voiceMode === "local-live";
     this.#speculativePrefetchEnabled =
       options.speculativePrefetchEnabled ?? true;
@@ -232,47 +256,112 @@ export class VoiceSessionController {
   }
 
   get xaiSession(): XaiRealtimeVoiceSession | undefined {
-    return this.#xaiSession;
+    if (this.#realtimeProvider instanceof XaiRealtimeVoiceProviderAdapter) {
+      return this.#realtimeProvider.rawXaiSession;
+    }
+    return undefined;
+  }
+
+  get realtimeProvider(): RealtimeVoiceProvider | undefined {
+    return this.#realtimeProvider;
   }
 
   get hasActiveXaiResponse(): boolean {
-    return this.#xaiSession?.hasActiveResponse ?? false;
+    return this.#realtimeProvider?.hasActiveResponse ?? false;
   }
 
   get isXaiConfigured(): boolean {
-    return Boolean(this.#xaiConfig?.apiKey.trim());
+    return Boolean(
+      this.#realtimeConfig?.apiKey.trim() || this.#xaiConfig?.apiKey.trim(),
+    );
+  }
+
+  get activeTrack(): VoiceTrackId {
+    return this.#resolveTargetTrack({
+      voiceMode: this.#voiceMode,
+      sttAdapter: this.#sttAdapter,
+      ttsAdapter: this.#ttsAdapter,
+      xaiConfig: this.#xaiConfig,
+      realtimeConfig: this.#realtimeConfig,
+      fallbackTrack: this.#fallbackTrack,
+    });
+  }
+
+  getOwnerSnapshot(): VoiceSessionOwnerSnapshot {
+    return this.#owner.snapshot();
+  }
+
+  #resolveTargetTrack(config: SkydiveVoiceRuntimeConfig): VoiceTrackId {
+    if (config.voiceMode === "off" || config.configError) {
+      return "off";
+    }
+    if (config.voiceMode === "xai-live") {
+      return "cloud-live";
+    }
+    if (config.fallbackTrack === "native" && !config.sttAdapter) {
+      return "native";
+    }
+    if (config.sttAdapter) {
+      return "local-sidecar";
+    }
+    return "native";
   }
 
   /**
-   * Immediately cancels any active spoken xAI response (e.g. when the user
+   * Immediately cancels any active spoken Realtime response (e.g. when the user
    * submits a new typed message mid-utterance) without closing the session.
    */
   cancelActiveSpeech(): void {
     this.#cancelSpeculativePrefetch();
     this.#echoConsecutiveSpeechFrames = 0;
-    if (this.#voiceMode === "xai-live" && this.#xaiSession) {
-      this.#xaiSession.bargeIn({ localSpeech: false });
+    if (this.#voiceMode === "xai-live" && this.#realtimeProvider) {
+      this.#realtimeProvider.bargeIn({ localSpeech: false });
     }
   }
 
   /**
-   * Atomically switches voice runtime configuration (`P0-07`, `A08`):
-   * invalidates the previous generation, stops accepting old audio, aborts
-   * in-flight STT/Realtime connections, zeroes & discards all buffered pre-swap
-   * PCM chunks so pre-swap local audio can NEVER be sent to a newly selected
-   * cloud provider, and installs the new immutable configuration.
+   * Atomically switches voice runtime configuration (`P0-07`, `A08`, `D2-05`):
+   * serializes via `VoiceSessionOwner` (`cancelOldTrack -> await TeardownAck ->
+   * zeroPcmBuffers -> startNewTrack(nextEpoch)`), preventing any dual-track
+   * concurrent mic capture or overlapping TTS playback.
    */
   async reconfigure(config: SkydiveVoiceRuntimeConfig): Promise<void> {
-    this.#rotateGeneration("voice_reconfigure");
-    this.#disposed = false;
-    this.#voiceMode = config.voiceMode;
-    this.#sttAdapter = config.sttAdapter;
-    this.#ttsAdapter = config.ttsAdapter;
-    this.#xaiConfig = config.xaiConfig;
-    this.#handsFree = config.handsFree ?? config.voiceMode === "local-live";
-    if (config.configError) {
-      this.#onVoiceError?.(config.configError);
-    }
+    if (this.#closed) return;
+    const requestedCloseEpoch = this.#closeEpoch;
+    const nextTrack = this.#resolveTargetTrack(config);
+    await this.#owner.switchTrack({
+      nextTrack,
+      shouldActivateNewTrack: () =>
+        !this.#closed && this.#closeEpoch === requestedCloseEpoch,
+      cancelAndTeardownOldTrack: async () => {
+        const prevRealtime = this.#realtimeProvider;
+        this.#realtimeProvider = undefined;
+        this.#rotateGeneration("voice_reconfigure");
+        if (prevRealtime) {
+          await prevRealtime.close(200);
+        }
+      },
+      zeroPcmBuffers: () => {
+        this.#zeroAndClearManualChunks();
+      },
+      startNewTrack: () => {
+        if (this.#closed || this.#closeEpoch !== requestedCloseEpoch) return;
+        this.#disposed = false;
+        this.#voiceMode = config.voiceMode;
+        this.#sttAdapter = config.sttAdapter;
+        this.#ttsAdapter = config.ttsAdapter;
+        this.#xaiConfig = config.xaiConfig;
+        this.#realtimeConfig = config.realtimeConfig;
+        this.#fallbackTrack = config.fallbackTrack;
+        this.#handsFree =
+          config.handsFree ??
+          (config.voiceMode === "local-live" ||
+            config.voiceMode === "xai-live");
+        if (config.configError) {
+          this.#onVoiceError?.(config.configError);
+        }
+      },
+    });
   }
 
   setSttAdapter(adapter: SttAdapter | undefined): void {
@@ -352,7 +441,11 @@ export class VoiceSessionController {
 
     if (this.#voiceMode === "xai-live") {
       void this.#ensureXaiSessionConnected();
-    } else if (this.#voiceMode !== "off" && this.#sttAdapter && !this.#handsFree) {
+    } else if (
+      this.#voiceMode !== "off" &&
+      this.#sttAdapter &&
+      !this.#handsFree
+    ) {
       this.#armWatchdog();
     }
   }
@@ -399,12 +492,15 @@ export class VoiceSessionController {
       ) {
         this.#echoConsecutiveSpeechFrames = 0;
         this.#logger.info("skydive.voice.barge_in", { seq, mode: "xai-live" });
-        this.#xaiSession?.bargeIn({ localSpeech: true });
+        this.#realtimeProvider?.bargeIn({ localSpeech: true });
         this.#onSendAudioClear("user_barge_in", seq);
         this.#onBargeIn?.();
       }
-      if (this.#xaiSession?.isConnected) {
-        this.#xaiSession.sendMicPcm16(pcm);
+      if (
+        this.#realtimeProvider?.isConnected ||
+        this.#realtimeProvider?.isHibernatedForIdle
+      ) {
+        this.#realtimeProvider.sendMicPcm16(pcm);
       }
       return;
     }
@@ -493,11 +589,13 @@ export class VoiceSessionController {
       this.#inFlightStt.abort(new Error(`audio_clear:${reason}`));
       this.#inFlightStt = undefined;
     }
-    if (this.#voiceMode === "xai-live" && this.#xaiSession) {
+    if (this.#voiceMode === "xai-live" && this.#realtimeProvider) {
       if (reason === "escape" || reason === "stop") {
-        this.#xaiSession.handleAudioEnd(false);
+        this.#realtimeProvider.handleAudioEnd(false);
       } else {
-        this.#xaiSession.bargeIn({ localSpeech: reason === "user_barge_in" });
+        this.#realtimeProvider.bargeIn({
+          localSpeech: reason === "user_barge_in",
+        });
       }
     }
   }
@@ -513,7 +611,7 @@ export class VoiceSessionController {
     if (this.#voiceMode === "xai-live") {
       this.#zeroAndClearManualChunks();
       this.#vad.reset();
-      this.#xaiSession?.handleAudioEnd(commit);
+      this.#realtimeProvider?.handleAudioEnd(commit);
       return undefined;
     }
 
@@ -562,24 +660,44 @@ export class VoiceSessionController {
 
   noteContext(text: string): void {
     if (this.#disposed) return;
-    this.#xaiSession?.note(text);
+    this.#realtimeProvider?.note(text);
   }
 
   dispose(): void {
+    this.#closeEpoch += 1;
     this.#disposed = true;
     this.#rotateGeneration("stop");
     this.#disposed = true;
   }
 
   async close(timeoutMs = 200): Promise<void> {
+    this.#closeEpoch += 1;
+    this.#closed = true;
     this.#disposed = true;
-    const prevXai = this.#xaiSession;
-    this.#xaiSession = undefined;
-    this.#rotateGeneration("stop");
-    this.#disposed = true;
-    if (prevXai) {
-      await prevXai.close(timeoutMs);
-    }
+    await this.#owner.switchTrack({
+      nextTrack: "off",
+      cancelAndTeardownOldTrack: async () => {
+        const prevRealtime = this.#realtimeProvider;
+        this.#realtimeProvider = undefined;
+        this.#rotateGeneration("stop");
+        this.#disposed = true;
+        if (prevRealtime) {
+          await prevRealtime.close(timeoutMs);
+        }
+      },
+      zeroPcmBuffers: () => {
+        this.#zeroAndClearManualChunks();
+      },
+      startNewTrack: () => {
+        this.#disposed = true;
+        this.#voiceMode = "off";
+        this.#sttAdapter = undefined;
+        this.#ttsAdapter = undefined;
+        this.#xaiConfig = undefined;
+        this.#realtimeConfig = undefined;
+        this.#fallbackTrack = undefined;
+      },
+    });
   }
 
   #rotateGeneration(
@@ -600,9 +718,9 @@ export class VoiceSessionController {
       this.#inFlightStt.abort(new Error(`voice_gen_rotated:${reason}`));
       this.#inFlightStt = undefined;
     }
-    if (this.#xaiSession) {
-      this.#xaiSession.abort();
-      this.#xaiSession = undefined;
+    if (this.#realtimeProvider) {
+      this.#realtimeProvider.abort();
+      this.#realtimeProvider = undefined;
     }
   }
 
@@ -617,105 +735,134 @@ export class VoiceSessionController {
   async #ensureXaiSessionConnected(): Promise<void> {
     if (this.#disposed || this.#voiceMode !== "xai-live") return;
     if (
-      this.#xaiSession &&
-      (this.#xaiSession.isConnected || this.#xaiSession.isConnecting)
+      this.#realtimeProvider &&
+      (this.#realtimeProvider.isConnected ||
+        this.#realtimeProvider.isConnecting)
     ) {
       return;
     }
-    const cfg = this.#xaiConfig;
-    if (!cfg || !cfg.apiKey.trim()) {
+    if (
+      this.#xaiConfig &&
+      (
+        this.#xaiConfig as {
+          readonly allowInsecureLoopbackWsForTesting?: unknown;
+        }
+      ).allowInsecureLoopbackWsForTesting &&
+      this.#xaiConfig.loopbackTestToken !== SKYDIVE_LOOPBACK_WS_TEST_TOKEN
+    ) {
+      this.#onVoiceError?.("xai_disallowed_endpoint");
+      return;
+    }
+    const effectiveCfg: RealtimeVoiceEndpointConfig | undefined =
+      this.#realtimeConfig ??
+      (this.#xaiConfig
+        ? {
+            provider: "xai",
+            apiKey: this.#xaiConfig.apiKey,
+            webSocketUrl: this.#xaiConfig.webSocketUrl,
+            model: this.#xaiConfig.model,
+            voice: this.#xaiConfig.voice,
+            proxyUrl: this.#xaiConfig.proxyUrl,
+            trustedSystemProxyToken: this.#xaiConfig.trustedSystemProxyToken,
+            instructions: this.#xaiConfig.instructions,
+            handshakeTimeoutMs: this.#xaiConfig.handshakeTimeoutMs,
+            sessionTimeoutMs: this.#xaiConfig.sessionTimeoutMs,
+            loopbackTestToken: this.#xaiConfig.loopbackTestToken,
+          }
+        : undefined);
+    if (!effectiveCfg || !effectiveCfg.apiKey.trim()) {
       this.#onVoiceError?.("xai_missing_api_key");
       return;
     }
 
     const expectedGen = this.#generation;
-    const session = new XaiRealtimeVoiceSession({
-      sessionId: this.#sessionId,
-      generation: expectedGen,
-      apiKey: cfg.apiKey,
-      webSocketUrl: cfg.webSocketUrl,
-      model: cfg.model,
-      voice: cfg.voice,
-      proxyUrl: cfg.proxyUrl,
-      instructions: cfg.instructions,
-      handshakeTimeoutMs: cfg.handshakeTimeoutMs,
-      sessionTimeoutMs: cfg.sessionTimeoutMs,
-      allowInsecureLoopbackWsForTesting: cfg.allowInsecureLoopbackWsForTesting,
-      logger: this.#logger,
-      getUserMode: this.#getUserMode,
-      getPlayedMs: this.#getPlayedMs,
-      onAudioDelta: (pcm24k) => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        this.#onSendTtsPcmChunk?.(pcm24k);
-      },
-      onSpeechStarted: () => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        if (this.#isSpeakerEchoGated()) {
-          this.#logger.info("skydive.voice.echo_barge_in_suppressed", {
-            mode: "xai-live",
-            source: "server_vad",
-          });
-          return;
-        }
-        this.#onSendAudioClear("user_barge_in", this.#lastAudioSeq);
-        this.#onBargeIn?.();
-      },
-      onTranscript: (text, isFinal) => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        this.#onRealtimeTranscript?.(text, isFinal);
-        if (isFinal && STOP_PHRASES.has(normalizeStopPhrase(text))) {
-          session.bargeIn({ localSpeech: false });
-          this.#onStopRequested("user_stop");
-        }
-      },
-      onAssistantText: (text) => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        this.#onAssistantText?.(text);
-      },
-      onExecuteTurn: async (req) => {
-        if (
-          this.#disposed ||
-          this.#generation !== expectedGen ||
-          !this.#onExecuteDelegatedTurn
-        ) {
-          return {
-            turnId: `cancelled-${req.callId}`,
-            ok: false,
-            records: [],
-            parseErrors: [],
-            error: "voice_session_superseded",
-          };
-        }
-        return this.#onExecuteDelegatedTurn(req);
-      },
-      onStopRequested: (reason) => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        this.#onStopRequested(reason);
-      },
-      onError: (err: XaiRealtimeError) => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        this.#onVoiceError?.(err.code);
-      },
-    });
-
-    this.#xaiSession = session;
+    let provider: RealtimeVoiceProvider;
     try {
-      await session.connect();
+      provider = createRealtimeVoiceProvider(effectiveCfg, {
+        sessionId: this.#sessionId,
+        generation: expectedGen,
+        logger: this.#logger,
+        getUserMode: this.#getUserMode,
+        getPlayedMs: this.#getPlayedMs,
+        onAudioDelta: (pcm24k) => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          this.#onSendTtsPcmChunk?.(pcm24k);
+        },
+        onSpeechStarted: () => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          if (this.#isSpeakerEchoGated()) {
+            this.#logger.info("skydive.voice.echo_barge_in_suppressed", {
+              mode: "xai-live",
+              source: "server_vad",
+            });
+            return;
+          }
+          this.#onSendAudioClear("user_barge_in", this.#lastAudioSeq);
+          this.#onBargeIn?.();
+        },
+        onTranscript: (text, isFinal) => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          this.#onRealtimeTranscript?.(text, isFinal);
+          if (isFinal && STOP_PHRASES.has(normalizeStopPhrase(text))) {
+            provider.bargeIn({ localSpeech: false });
+            this.#onStopRequested("user_stop");
+          }
+        },
+        onAssistantText: (text) => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          this.#onAssistantText?.(text);
+        },
+        onExecuteTurn: async (req) => {
+          if (
+            this.#disposed ||
+            this.#generation !== expectedGen ||
+            !this.#onExecuteDelegatedTurn
+          ) {
+            return {
+              turnId: `cancelled-${req.callId}`,
+              ok: false,
+              records: [],
+              parseErrors: [],
+              error: "voice_session_superseded",
+            };
+          }
+          return this.#onExecuteDelegatedTurn(req);
+        },
+        onStopRequested: (reason) => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          this.#onStopRequested(reason);
+        },
+        onError: (code: string) => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          this.#onVoiceError?.(code);
+        },
+      });
+    } catch (err) {
+      const code =
+        err instanceof Error ? err.message : "realtime_provider_invalid";
+      this.#onVoiceError?.(code);
+      return;
+    }
+
+    this.#realtimeProvider = provider;
+    try {
+      await provider.connect();
       if (!this.#disposed && this.#generation === expectedGen) {
-        this.#logger.info("skydive.voice.xai_connected", {
-          voice: cfg.voice ?? "Carina",
+        this.#logger.info("skydive.voice.realtime_connected", {
+          provider: effectiveCfg.provider,
+          voice: effectiveCfg.voice ?? "Carina",
         });
       }
     } catch (err) {
-      if (this.#xaiSession === session) {
-        this.#xaiSession = undefined;
+      if (this.#realtimeProvider === provider) {
+        this.#realtimeProvider = undefined;
       }
       if (!this.#disposed && this.#generation === expectedGen) {
         const code =
           err instanceof Error && err.message
             ? err.message
-            : "xai_connect_failed";
-        this.#logger.warn("skydive.voice.xai_connect_failed", { code });
+            : `${effectiveCfg.provider}_connect_failed`;
+        this.#logger.warn("skydive.voice.realtime_connect_failed", { code });
         this.#onVoiceError?.(code);
       }
     }

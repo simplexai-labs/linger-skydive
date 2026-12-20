@@ -11,6 +11,7 @@ import {
   VoiceToolExecutionQueue,
   clampVoiceToolMode,
 } from "./tool-authorizer.js";
+import { summarizeVoiceTurnResult } from "./realtime-provider.js";
 
 export const XAI_DEFAULT_REALTIME_URL = "wss://api.x.ai/v1/realtime";
 export const XAI_DEFAULT_MODEL = "grok-voice-3.0";
@@ -60,6 +61,7 @@ export interface XaiDelegatedTurnRequest {
   readonly instruction: string;
   readonly mode: SkydiveMode;
   readonly callId: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface XaiRealtimeVoiceSessionOptions {
@@ -294,46 +296,7 @@ function isAllowedXaiEndpoint(
 }
 
 function summarizeTurnResult(result: TurnRunResult): string {
-  const unexecutedConfirm = result.records.find(
-    (r) => r.verdict.outcome === "confirm" && !r.executed,
-  );
-  const denied =
-    Boolean(unexecutedConfirm) ||
-    result.records.some(
-      (r) => !r.executed && r.verdict.reason === "user_denied_confirm",
-    );
-  const blocked = result.records.find(
-    (r) => r.verdict.outcome === "block" && !r.executed,
-  );
-  const executedCommands = result.records.filter((r) => r.executed).length;
-  const effectiveOk =
-    result.ok && !denied && !(blocked && executedCommands === 0);
-  const status = denied
-    ? "denied_by_user"
-    : blocked && executedCommands === 0
-      ? "blocked_by_safety"
-      : effectiveOk
-        ? "succeeded"
-        : result.error?.includes("cancel") ||
-            result.error?.includes("barge_in") ||
-            result.error?.includes("stop")
-          ? "cancelled"
-          : "failed";
-
-  return JSON.stringify({
-    ok: effectiveOk,
-    status,
-    executed_commands: executedCommands,
-    turns_used: result.telemetry?.turnsUsed ?? 1,
-    ...(result.error ? { error: result.error } : {}),
-    ...(denied
-      ? {
-          denied_reason:
-            unexecutedConfirm?.verdict.reason ?? "user_denied_confirm",
-        }
-      : {}),
-    ...(blocked ? { blocked_reason: blocked.verdict.reason } : {}),
-  });
+  return summarizeVoiceTurnResult(result);
 }
 
 export class XaiRealtimeVoiceSession {
@@ -359,6 +322,7 @@ export class XaiRealtimeVoiceSession {
   readonly #pendingCallsByResponse = new Map<string, Set<string>>();
   readonly #writtenCalls = new Set<string>();
   readonly #respondedCallIds = new Set<string>();
+  readonly #inFlightToolAborts = new Set<AbortController>();
   #textCallSeq = 0;
   #pendingFollowUpResponse = false;
   #responseEpoch = 0;
@@ -589,6 +553,10 @@ export class XaiRealtimeVoiceSession {
     this.#pendingInputEdit = undefined;
     this.#authorizer.rotateSession("", -1);
     this.#toolQueue.rotateSession("", -1);
+    for (const ac of this.#inFlightToolAborts) {
+      ac.abort(new Error("voice_session_aborted"));
+    }
+    this.#inFlightToolAborts.clear();
     this.#pendingCallsByResponse.clear();
     this.#chunker.reset();
     this.#connectAbort?.abort();
@@ -606,6 +574,10 @@ export class XaiRealtimeVoiceSession {
     this.#pendingInputEdit = undefined;
     this.#authorizer.rotateSession("", -1);
     this.#toolQueue.rotateSession("", -1);
+    for (const ac of this.#inFlightToolAborts) {
+      ac.abort(new Error("voice_session_closed"));
+    }
+    this.#inFlightToolAborts.clear();
     this.#pendingCallsByResponse.clear();
     this.#chunker.reset();
     this.#connectAbort?.abort();
@@ -1333,11 +1305,18 @@ export class XaiRealtimeVoiceSession {
             error: "guide_mode_acting_denied",
           };
         }
-        return this.#options.onExecuteTurn({
-          instruction,
-          mode: liveEffectiveMode,
-          callId,
-        });
+        const toolAbort = new AbortController();
+        this.#inFlightToolAborts.add(toolAbort);
+        try {
+          return await this.#options.onExecuteTurn({
+            instruction,
+            mode: liveEffectiveMode,
+            callId,
+            signal: toolAbort.signal,
+          });
+        } finally {
+          this.#inFlightToolAborts.delete(toolAbort);
+        }
       })
       .then((outcome) => {
         const set = this.#pendingCallsByResponse.get(resp.id);

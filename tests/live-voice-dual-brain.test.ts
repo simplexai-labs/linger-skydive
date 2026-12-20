@@ -14,6 +14,7 @@ import {
   OPCODE_TEXT,
   OpenAiCompatibleSttAdapter,
   OpenAiCompatibleTtsAdapter,
+  SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
   SkydiveControlClient,
   SkydiveEngine,
   StreamingPcm16Resampler,
@@ -202,7 +203,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       xaiConfig: {
         apiKey: "xai-test-key",
         webSocketUrl: xai.url,
-        allowInsecureLoopbackWsForTesting: true,
+        loopbackTestToken: SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
       },
     });
     const socketPath = await engine.start();
@@ -1273,7 +1274,9 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     let virtualNowMs = 10_000;
 
     const engine = new SkydiveEngine({
-      modelAdapter: new FakeModelAdapter({ scriptedLines: ['done "Typed ok"'] }),
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ['done "Typed ok"'],
+      }),
       settings: {
         mode: "dry-run",
         voiceMode: "xai-live",
@@ -1283,7 +1286,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       xaiConfig: {
         apiKey: "xai-test-key",
         webSocketUrl: xai.url,
-        allowInsecureLoopbackWsForTesting: true,
+        loopbackTestToken: SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
       },
     });
 
@@ -1361,9 +1364,9 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       await new Promise((r) => setTimeout(r, 40));
 
       expect(xai.receivedBinaryBytes()).toBe(bytesBeforeSpeaker);
-      expect(
-        hostMessages.filter((m) => m.type === "audio.clear").length,
-      ).toBe(clearsBeforeSpeaker);
+      expect(hostMessages.filter((m) => m.type === "audio.clear").length).toBe(
+        clearsBeforeSpeaker,
+      );
       expect(
         xai.receivedJson.filter((m) => m.type === "response.cancel").length,
       ).toBe(cancelsBeforeSpeaker);

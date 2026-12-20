@@ -1,4 +1,5 @@
 export * from "./energy-vad.js";
+export * from "./realtime-provider.js";
 export * from "./resampler.js";
 export * from "./stt-adapter.js";
 export * from "./tool-authorizer.js";

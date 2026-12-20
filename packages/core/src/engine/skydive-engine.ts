@@ -96,6 +96,8 @@ import {
   type TtsAdapter,
   type VoiceRouteDecision,
   type VoiceRouterModel,
+  type VoiceSessionOwnerSnapshot,
+  type VoiceTrackId,
   type XaiLiveEndpointConfig,
 } from "../voice/index.js";
 import {
@@ -218,6 +220,7 @@ export class SkydiveEngine extends EventEmitter {
   #reconfigEpoch = 0;
   #reconfigInFlight = 0;
   #reconfigTail: Promise<void> = Promise.resolve();
+  #voiceReconfigTail: Promise<void> = Promise.resolve();
   #safetyGate: SafetyGate;
   readonly #planner: PlannerLoop;
   readonly #modelConfigResolver:
@@ -418,10 +421,7 @@ export class SkydiveEngine extends EventEmitter {
         }
       },
       sendCommands: (data) => {
-        if (
-          data.mode === "drive" &&
-          !isReleaseAllCleanupCommands(data.cmds)
-        ) {
+        if (data.mode === "drive" && !isReleaseAllCleanupCommands(data.cmds)) {
           const activeLease = this.#activeDriveLease;
           if (!activeLease) {
             this.#planner.cancelActiveTurn("lease_preempted");
@@ -555,6 +555,8 @@ export class SkydiveEngine extends EventEmitter {
       handsFree: initialVoiceCfg?.handsFree,
       speculativePrefetchEnabled: this.#settings.speculativeVoicePrefetch,
       xaiConfig: initialVoiceCfg?.xaiConfig ?? options.xaiConfig,
+      realtimeConfig: initialVoiceCfg?.realtimeConfig,
+      fallbackTrack: initialVoiceCfg?.fallbackTrack,
       logger: this.#logger,
       getUserMode: () => this.#settings.mode,
       getPlayedMs: () =>
@@ -611,8 +613,27 @@ export class SkydiveEngine extends EventEmitter {
       onSpeculativeCancelled: () => {
         this.#cancelSpeculativeRoute();
       },
-      onExecuteDelegatedTurn: (req) =>
-        this.runTurn(req.instruction, { mode: req.mode }),
+      onExecuteDelegatedTurn: async (req) => {
+        if (req.signal?.aborted) {
+          return {
+            turnId: `cancelled-${req.callId}`,
+            ok: false,
+            cancelledReason: "voice_teardown",
+            records: [],
+            parseErrors: [],
+            error: "voice_session_superseded",
+          };
+        }
+        const onAbort = (): void => {
+          this.#cancelTurnWithCompanion("voice_teardown");
+        };
+        req.signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          return await this.runTurn(req.instruction, { mode: req.mode });
+        } finally {
+          req.signal?.removeEventListener("abort", onAbort);
+        }
+      },
       onStopRequested: (reason) => {
         this.stopSession(reason);
       },
@@ -741,52 +762,71 @@ export class SkydiveEngine extends EventEmitter {
     this.#voice.setTtsAdapter(adapter);
   }
 
+  getVoiceOwnerSnapshot(): VoiceSessionOwnerSnapshot {
+    return this.#voice.getOwnerSnapshot();
+  }
+
+  getActiveVoiceTrack(): VoiceTrackId {
+    return this.#voice.activeTrack;
+  }
+
   async reconfigureVoice(override?: SkydiveVoiceRuntimeConfig): Promise<void> {
-    const wasMicActive =
-      this.#companionMicState === "listening" || this.#voice.isRecording;
-    this.#cancelSpeculativeRoute();
-    this.#releaseSpeechHold();
-    this.#clearPlaybackEchoState();
-    this.#abortStreamingTts();
-    this.#cancelTurnWithCompanion("voice_reconfigure");
-    if (this.#server.isClientConnected) {
-      this.#server.sendJson("audio.clear", { reason: "voice_reconfigure" });
-    }
-    const resolved =
-      override ??
-      (this.#voiceConfigResolver
-        ? await this.#voiceConfigResolver(this.#settings)
-        : {
-            voiceMode: this.#settings.voiceMode,
-            sttAdapter: undefined,
-            ttsAdapter: undefined,
-          });
-    if (resolved.configError) {
-      this.#lastError = resolved.configError;
-    } else if (
-      this.#lastError?.startsWith("xai_") ||
-      this.#lastError?.startsWith("local_voice_") ||
-      this.#lastError === "ptt_stt_unconfigured"
-    ) {
-      this.#lastError = undefined;
-    }
-    await this.#voice.reconfigure(resolved);
-    if (this.#server.isClientConnected) {
-      this.#server.sendJson("settings.response", {
-        request_id: randomUUID(),
-        voice_stt_mode: this.#resolvedVoiceSttMode(),
-      });
-    }
-    if (resolved.voiceMode === "off" || resolved.configError) {
-      this.controlCompanionMic("stop", false);
-    } else if (wasMicActive) {
-      if (this.controlCompanionMic("stop", false)) {
-        this.controlCompanionMic("start");
-      } else {
-        this.#voice.handleAudioStart(24_000);
+    const run = async (): Promise<void> => {
+      const wasMicActive =
+        this.#companionMicState === "listening" || this.#voice.isRecording;
+      this.#cancelSpeculativeRoute();
+      this.#releaseSpeechHold();
+      this.#clearPlaybackEchoState();
+      this.#abortStreamingTts();
+      this.#cancelTurnWithCompanion("voice_reconfigure");
+      if (this.#server.isClientConnected) {
+        this.#server.sendJson("audio.clear", { reason: "voice_reconfigure" });
       }
-    }
-    this.#emitStatus();
+      const resolved =
+        override ??
+        (this.#voiceConfigResolver
+          ? await this.#voiceConfigResolver(this.#settings)
+          : {
+              voiceMode: this.#settings.voiceMode,
+              sttAdapter: undefined,
+              ttsAdapter: undefined,
+            });
+      if (resolved.configError) {
+        this.#lastError = resolved.configError;
+      } else if (
+        this.#lastError?.startsWith("xai_") ||
+        this.#lastError?.startsWith("openai_") ||
+        this.#lastError?.startsWith("realtime_") ||
+        this.#lastError?.startsWith("local_voice_") ||
+        this.#lastError === "ptt_stt_unconfigured"
+      ) {
+        this.#lastError = undefined;
+      }
+      await this.#voice.reconfigure(resolved);
+      if (this.#server.isClientConnected) {
+        this.#server.sendJson("settings.response", {
+          request_id: randomUUID(),
+          voice_stt_mode: this.#resolvedVoiceSttMode(),
+        });
+      }
+      if (resolved.voiceMode === "off" || resolved.configError) {
+        this.controlCompanionMic("stop", false);
+      } else if (wasMicActive) {
+        if (this.controlCompanionMic("stop", false)) {
+          this.controlCompanionMic("start");
+        } else {
+          this.#voice.handleAudioStart(24_000);
+        }
+      }
+      this.#emitStatus();
+    };
+
+    const next = this.#voiceReconfigTail.then(run, run);
+    this.#voiceReconfigTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   #resolvedVoiceSttMode(): SkydiveVoiceSttMode {
@@ -1394,9 +1434,7 @@ export class SkydiveEngine extends EventEmitter {
         operationKind: auth.request.operation.kind,
         ok: execResult.ok,
         durationMs: execResult.durationMs,
-        ...(execResult.rejectionCode
-          ? { code: execResult.rejectionCode }
-          : {}),
+        ...(execResult.rejectionCode ? { code: execResult.rejectionCode } : {}),
       },
     });
     return execResult;
@@ -1749,8 +1787,8 @@ export class SkydiveEngine extends EventEmitter {
     this.#hostEvents.publish({
       kind: result.ok ? "turn.completed" : "turn.failed",
       summary: result.ok
-        ? result.doneSummary ?? "Turn completed"
-        : result.error ?? result.cancelledReason ?? "Turn cancelled",
+        ? (result.doneSummary ?? "Turn completed")
+        : (result.error ?? result.cancelledReason ?? "Turn cancelled"),
       metadata: {
         turnId: result.turnId,
         ok: result.ok,
