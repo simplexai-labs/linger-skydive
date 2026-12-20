@@ -18,12 +18,16 @@ import {
   BINARY_KIND_MIC_PCM16,
   BINARY_KIND_ROI_JPEG,
   BINARY_KIND_TTS_PCM16,
+  DEFAULT_HOST_CAPABILITIES,
   PROTECTED_MAC_BUNDLE_IDS,
+  SKYDIVE_PROTOCOL_MINOR_VERSION,
   SKYDIVE_PROTOCOL_VERSION,
   createNoopLogger,
   isProtectedBundleId,
+  negotiateSkydiveCapabilities,
   type AuthData,
   type CompanionToHostMessage,
+  type NegotiatedSkydiveCapabilities,
   type SkydiveAnchor,
   type SkydiveAudioOutputRoute,
   type SkydiveBinaryFrame,
@@ -185,6 +189,8 @@ export class SkydiveEngine extends EventEmitter {
   #settingsReady = true;
   #companionConnected = false;
   #companionCapabilities = new Set<string>();
+  #negotiatedCapabilities: NegotiatedSkydiveCapabilities =
+    negotiateSkydiveCapabilities(DEFAULT_HOST_CAPABILITIES, []);
   #companionMicState: SkydiveMicState = "off";
   #companionSpeaking = false;
   #companionPlayedMs = 0;
@@ -505,7 +511,9 @@ export class SkydiveEngine extends EventEmitter {
           ? ` | executed: ${entry.executedCommands.slice(-8).join("; ")}`
           : "";
       const summary =
-        entry.summary && entry.summary.trim().length > 0 && entry.summary !== "Done"
+        entry.summary &&
+        entry.summary.trim().length > 0 &&
+        entry.summary !== "Done"
           ? ` | result: ${entry.summary.trim()}`
           : "";
       if (entry.outcome === "paused_by_user") {
@@ -801,6 +809,10 @@ export class SkydiveEngine extends EventEmitter {
 
   getSettingsState(): SkydiveSettingsState {
     return this.#settings;
+  }
+
+  get negotiatedCapabilities(): NegotiatedSkydiveCapabilities {
+    return this.#negotiatedCapabilities;
   }
 
   setEnabled(enabled: boolean): void {
@@ -1251,6 +1263,10 @@ export class SkydiveEngine extends EventEmitter {
     this.#server.on("authenticated", (auth: AuthData) => {
       this.#companionConnected = true;
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
+      this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
+        DEFAULT_HOST_CAPABILITIES,
+        auth.capabilities,
+      );
       this.#companionMicState = "off";
       this.#clearPlaybackEchoState();
       this.#audioOutputRoute = "speaker";
@@ -1262,6 +1278,7 @@ export class SkydiveEngine extends EventEmitter {
         mode: this.#settings.mode,
         launcher_shortcut: this.#settings.launcherShortcut,
         protocol_version: SKYDIVE_PROTOCOL_VERSION,
+        protocol_minor: SKYDIVE_PROTOCOL_MINOR_VERSION,
         visible: false,
         voice_stt_mode: this.#resolvedVoiceSttMode(),
         capabilities: [
@@ -1274,7 +1291,9 @@ export class SkydiveEngine extends EventEmitter {
           "permissions",
           "mic_control",
           "turn_cancel",
+          ...DEFAULT_HOST_CAPABILITIES,
         ],
+        negotiated_capabilities: this.#negotiatedCapabilities.negotiated,
         protected_bundle_ids: PROTECTED_MAC_BUNDLE_IDS,
         frame_rate: this.#settings.displayFrameRate,
         shows_cursor: this.#settings.compositeVideoCursor,
@@ -1299,6 +1318,10 @@ export class SkydiveEngine extends EventEmitter {
     this.#server.on("disconnected", () => {
       this.#companionConnected = false;
       this.#companionCapabilities.clear();
+      this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
+        DEFAULT_HOST_CAPABILITIES,
+        [],
+      );
       this.#companionMicState = "off";
       this.#clearPlaybackEchoState();
       this.#audioOutputRoute = "speaker";
@@ -1429,7 +1452,10 @@ export class SkydiveEngine extends EventEmitter {
           msg.data.interrupt_monotonic_ms,
           msg.data.interrupt_ntp_ms,
         );
-        if (msg.data.reason === "user_takeover") {
+        if (
+          msg.data.reason === "user_takeover" &&
+          !this.#planner.hasPendingConfirm
+        ) {
           // Cooperative shared control: yield the in-flight physical input batch,
           // wait for user input to settle, then re-inspect the fresh screen and continue.
           this.#planner.notifyUserInteraction(msg.data.scope);
@@ -1701,7 +1727,9 @@ export class SkydiveEngine extends EventEmitter {
       (this.#voice.voiceMode === "xai-live" ||
         !this.#companionCapabilities.has("playback_state"))
     ) {
-      return now < this.#estimatedPcmPlayoutEndMs + DEFAULT_SPEAKER_ECHO_TAIL_MS;
+      return (
+        now < this.#estimatedPcmPlayoutEndMs + DEFAULT_SPEAKER_ECHO_TAIL_MS
+      );
     }
     return false;
   }

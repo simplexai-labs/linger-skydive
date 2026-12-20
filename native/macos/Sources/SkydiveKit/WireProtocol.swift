@@ -3,6 +3,14 @@ import Foundation
 
 public enum SkydiveProtocolConstants {
     public static let protocolVersion = 1
+    public static let protocolMinorVersion = 1
+    public static let protocolVersionString = "1.1"
+    public static let hostBundleIdentifier = "com.simplexai.linger.desktop.preview"
+    public static let companionAppName = "LingerSkydive.app"
+    public static let companionBundleIdentifier = "com.heylinger.skydive"
+    public static let companionExecutableName = "linger-skydive"
+    public static let packagedExecutableRelativePath =
+        "Contents/Resources/skydive/LingerSkydive.app/Contents/MacOS/linger-skydive"
     public static let maxScreenFrameBytes = 8 * 1024 * 1024
     public static let mediaHeaderSize = 13
     public static let syntheticEventMagic: Int64 = 0x534B5944 // "SKYD"
@@ -14,6 +22,23 @@ public enum SkydiveProtocolConstants {
         "protected_app",
         "secure_input",
         "tcc_denied",
+        "lease_preempted",
+        "stale_lease_epoch",
+    ]
+    public static let companionCapabilities: [String] = [
+        "protocol.v1.1",
+        "binary.roi_jpeg",
+        "mic_control",
+        "playback_state",
+        "turn_cancel",
+        "post_state",
+        "ax_delta_stable_ids",
+        "roi_frame",
+        "menu",
+        "set_value",
+        "select",
+        "scroll_to",
+        "hold_epoch",
     ]
 
     /// Monotonic uptime in milliseconds for cross-component freshness checks.
@@ -56,6 +81,8 @@ public enum CommandResultCode: String, Codable, Sendable, Equatable {
     case tccDenied = "tcc_denied"
     case protectedApp = "protected_app"
     case secureInput = "secure_input"
+    case leasePreempted = "lease_preempted"
+    case staleLeaseEpoch = "stale_lease_epoch"
     case executionFailed = "execution_failed"
 }
 
@@ -342,13 +369,30 @@ public struct WireEnvelope: Codable, Equatable, Sendable {
     public let seq: UInt64
     public let ts: Double
     public let data: [String: JSONValue]
+    public let v: String?
+    public let correlationId: String?
 
-    public init(type: String, id: String, seq: UInt64, ts: Double, data: [String: JSONValue]) {
+    enum CodingKeys: String, CodingKey {
+        case type, id, seq, ts, data, v
+        case correlationId = "correlation_id"
+    }
+
+    public init(
+        type: String,
+        id: String,
+        seq: UInt64,
+        ts: Double,
+        data: [String: JSONValue],
+        v: String? = nil,
+        correlationId: String? = nil
+    ) {
         self.type = type
         self.id = id
         self.seq = seq
         self.ts = ts
         self.data = data
+        self.v = v
+        self.correlationId = correlationId
     }
 
     public static func encode(_ envelope: WireEnvelope) throws -> Data {
@@ -496,6 +540,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
     public let mode: SkydiveMode
     public let frameSeq: UInt64
     public let frameGen: UInt64
+    public let leaseEpoch: Int64?
     public let inputCapturePID: Int32?
     public let targetBundleId: String?
     public let cmds: [ComputerCommand]
@@ -510,6 +555,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         case mode
         case frameSeq = "frame_seq"
         case frameGen = "frame_gen"
+        case leaseEpoch = "lease_epoch"
         case inputCapturePID = "input_capture_pid"
         case targetBundleId = "target_bundle_id"
         case cmds
@@ -526,6 +572,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.mode = try c.decode(SkydiveMode.self, forKey: .mode)
         self.frameSeq = try c.decodeIfPresent(UInt64.self, forKey: .frameSeq) ?? 0
         self.frameGen = try c.decodeIfPresent(UInt64.self, forKey: .frameGen) ?? 0
+        self.leaseEpoch = try c.decodeIfPresent(Int64.self, forKey: .leaseEpoch)
         self.inputCapturePID = try c.decodeIfPresent(Int32.self, forKey: .inputCapturePID)
         self.targetBundleId = try c.decodeIfPresent(String.self, forKey: .targetBundleId)
         self.cmds = try c.decodeIfPresent([ComputerCommand].self, forKey: .cmds) ?? []
@@ -541,6 +588,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         mode: SkydiveMode,
         frameSeq: UInt64,
         frameGen: UInt64,
+        leaseEpoch: Int64? = nil,
         inputCapturePID: Int32? = nil,
         targetBundleId: String? = nil,
         cmds: [ComputerCommand] = [],
@@ -554,6 +602,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.mode = mode
         self.frameSeq = frameSeq
         self.frameGen = frameGen
+        self.leaseEpoch = leaseEpoch
         self.inputCapturePID = inputCapturePID
         self.targetBundleId = targetBundleId
         self.cmds = cmds
@@ -619,13 +668,50 @@ public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
     public let cmdId: String
     public let summary: String
     public let countdownS: Double
+    public let sessionId: String?
+    public let turnId: String?
+    public let actionId: String?
+    public let expiresAtMs: Double?
 
     enum CodingKeys: String, CodingKey {
         case confirmId = "confirm_id"
         case cmdId = "cmd_id"
         case summary
         case countdownS = "countdown_s"
+        case sessionId = "session_id"
+        case turnId = "turn_id"
+        case actionId = "action_id"
+        case expiresAtMs = "expires_at_ms"
     }
+}
+
+public struct ActuatorLeaseSnapshot: Codable, Equatable, Sendable {
+    public let owner: String
+    public let leaseId: String
+    public let epoch: Int64
+    public let expiresAtMs: Double
+
+    public init(owner: String, leaseId: String, epoch: Int64, expiresAtMs: Double) {
+        self.owner = owner
+        self.leaseId = leaseId
+        self.epoch = epoch
+        self.expiresAtMs = expiresAtMs
+    }
+}
+
+public enum SkydiveTCCMatrix {
+    public static let requiredCompanionUsageKeys: Set<String> = [
+        "NSScreenCaptureUsageDescription",
+        "NSMicrophoneUsageDescription",
+        "NSSpeechRecognitionUsageDescription",
+        "NSAppleEventsUsageDescription",
+    ]
+    public static let requiredOuterUsageKeys: Set<String> = [
+        "NSScreenCaptureUsageDescription",
+        "NSMicrophoneUsageDescription",
+        "NSSpeechRecognitionUsageDescription",
+        "NSAppleEventsUsageDescription",
+    ]
 }
 
 public struct InkDrawPayload: Codable, Equatable, Sendable {

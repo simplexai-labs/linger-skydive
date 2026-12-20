@@ -1,3 +1,4 @@
+import { type SkydiveProtocolErrorCode } from "./contracts.js";
 import {
   BINARY_HEADER_BYTES,
   BINARY_KIND_JPEG,
@@ -5,9 +6,11 @@ import {
   BINARY_KIND_ROI_JPEG,
   BINARY_KIND_TTS_PCM16,
   MAX_JPEG_BYTES,
+  SKYDIVE_PROTOCOL_VERSION,
   type AxElementEntry,
   type AxElementsData,
   type CompanionToHostMessage,
+  type ComputerInputNackData,
   type HostToCompanionMessage,
   type SkydiveBinaryFrame,
   type SkydiveBinaryKind,
@@ -21,9 +24,9 @@ import {
 } from "./types.js";
 
 export class ProtocolValidationError extends Error {
-  readonly code: string;
+  readonly code: SkydiveProtocolErrorCode;
 
-  constructor(code: string, message: string) {
+  constructor(code: SkydiveProtocolErrorCode, message: string) {
     super(message);
     this.name = "ProtocolValidationError";
     this.code = code;
@@ -44,6 +47,10 @@ function isNonEmptyString(value: unknown): value is string {
 
 function isBoolean(value: unknown): value is boolean {
   return typeof value === "boolean";
+}
+
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
 function isTuple4Numbers(
@@ -96,7 +103,7 @@ const VALID_STOP_REASONS = new Set<SkydiveStopReason>([
   "update_if_idle",
 ]);
 
-const VALID_NACK_REASONS = new Set<SkydiveNackReason>([
+const KNOWN_WIRE_NACK_REASONS = new Set<SkydiveNackReason>([
   "user_takeover",
   "escape_killswitch",
   "stale_display_frame",
@@ -107,6 +114,8 @@ const VALID_NACK_REASONS = new Set<SkydiveNackReason>([
   "user_stop",
   "shutdown",
   "update_if_idle",
+  "lease_preempted",
+  "stale_lease_epoch",
 ]);
 
 const VALID_AUDIO_CLEAR_REASONS = new Set([
@@ -225,21 +234,16 @@ export function decodeBinaryFrame(raw: Uint8Array): SkydiveBinaryFrame {
   return { kind, ts, seq, payload };
 }
 
+/**
+ * Validates the outer JSON envelope while tolerating unknown future top-level
+ * fields from newer minor protocol revisions [D3-01].
+ */
 export function validateEnvelope(value: unknown): SkydiveEnvelope {
   if (!isRecord(value)) {
     throw new ProtocolValidationError(
       "INVALID_ENVELOPE",
       "Envelope must be a JSON object",
     );
-  }
-  const allowedKeys = new Set(["type", "id", "seq", "ts", "data"]);
-  for (const key of Object.keys(value)) {
-    if (!allowedKeys.has(key)) {
-      throw new ProtocolValidationError(
-        "INVALID_ENVELOPE",
-        `Unexpected envelope property: ${key}`,
-      );
-    }
   }
   if (!isNonEmptyString(value.type)) {
     throw new ProtocolValidationError(
@@ -271,12 +275,31 @@ export function validateEnvelope(value: unknown): SkydiveEnvelope {
       "Envelope.data must be an object",
     );
   }
+  if (value.v !== undefined && !isNonEmptyString(value.v)) {
+    throw new ProtocolValidationError(
+      "INVALID_ENVELOPE",
+      "Envelope.v must be a non-empty string when present",
+    );
+  }
+  if (
+    value.correlation_id !== undefined &&
+    typeof value.correlation_id !== "string"
+  ) {
+    throw new ProtocolValidationError(
+      "INVALID_ENVELOPE",
+      "Envelope.correlation_id must be a string when present",
+    );
+  }
   return {
     type: value.type,
     id: value.id,
     seq: value.seq,
     ts: value.ts,
     data: value.data,
+    ...(value.v !== undefined ? { v: value.v } : {}),
+    ...(value.correlation_id !== undefined
+      ? { correlation_id: value.correlation_id }
+      : {}),
   };
 }
 
@@ -332,15 +355,26 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
     case "auth":
       assertFields(
         isNonEmptyString(d.token) &&
-          isFiniteNumber(d.protocol_version) &&
+          typeof d.protocol_version === "number" &&
+          Number.isSafeInteger(d.protocol_version) &&
+          d.protocol_version >= 1 &&
+          (d.protocol_minor === undefined ||
+            isNonNegativeSafeInt(d.protocol_minor)) &&
           typeof d.app_version === "string" &&
-          isFiniteNumber(d.pid) &&
+          isNonNegativeSafeInt(d.pid) &&
+          d.pid > 0 &&
           (d.capabilities === undefined ||
             (Array.isArray(d.capabilities) &&
               d.capabilities.every((c) => typeof c === "string"))),
         env.type,
-        "requires token, protocol_version, app_version, pid",
+        "requires token, integer protocol_version >= 1, app_version, positive integer pid",
       );
+      if (d.protocol_version !== SKYDIVE_PROTOCOL_VERSION) {
+        throw new ProtocolValidationError(
+          "UNSUPPORTED_PROTOCOL_VERSION",
+          `Unsupported companion protocol_version: ${String(d.protocol_version)}`,
+        );
+      }
       return env as unknown as CompanionToHostMessage;
 
     case "input.text":
@@ -489,6 +523,7 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
                     isBoolean(item.ax_actionable)),
               ))) &&
           (d.roi_rect === undefined || isTuple4Numbers(d.roi_rect)) &&
+          (d.roi_native_1x === undefined || isBoolean(d.roi_native_1x)) &&
           (d.last_pointer_marker === undefined ||
             isTuple2Numbers(d.last_pointer_marker)) &&
           isTuple4Numbers(d.active_display_rect) &&
@@ -554,32 +589,65 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       assertFields(
         isNonEmptyString(d.cmd_id) &&
           isBoolean(d.ok) &&
-          (d.aborted_at === undefined ||
-            (isFiniteNumber(d.aborted_at) &&
-              Number.isInteger(d.aborted_at) &&
-              d.aborted_at >= 0)) &&
+          (d.lease_epoch === undefined ||
+            isNonNegativeSafeInt(d.lease_epoch)) &&
+          (d.aborted_at === undefined || isNonNegativeSafeInt(d.aborted_at)) &&
           (d.post_state === undefined || isRecord(d.post_state)),
         env.type,
         "requires cmd_id and ok",
       );
       return env as unknown as CompanionToHostMessage;
 
-    case "computer.input.nack":
+    case "computer.input.nack": {
       assertFields(
-        VALID_NACK_REASONS.has(d.reason as SkydiveNackReason) &&
-          Array.isArray(d.held_released),
+        isNonEmptyString(d.reason) &&
+          (d.raw_reason === undefined || isNonEmptyString(d.raw_reason)) &&
+          (d.reason !== "unknown_future_reason" ||
+            isNonEmptyString(d.raw_reason)) &&
+          Array.isArray(d.held_released) &&
+          d.held_released.every((entry) => typeof entry === "string") &&
+          (d.cmd_id === undefined || isNonEmptyString(d.cmd_id)) &&
+          (d.correlation_id === undefined ||
+            typeof d.correlation_id === "string") &&
+          (d.lease_epoch === undefined || isNonNegativeSafeInt(d.lease_epoch)),
         env.type,
-        "requires valid reason and held_released[]",
+        "requires non-empty reason (and raw_reason if sentinel) and held_released[]",
       );
-      return env as unknown as CompanionToHostMessage;
+      if (
+        KNOWN_WIRE_NACK_REASONS.has(d.reason as SkydiveNackReason) ||
+        d.reason === "unknown_future_reason"
+      ) {
+        return env as unknown as CompanionToHostMessage;
+      }
+      const normalized: ComputerInputNackData = {
+        ...(d as unknown as ComputerInputNackData),
+        reason: "unknown_future_reason",
+        raw_reason: d.reason,
+      };
+      return {
+        ...env,
+        type: "computer.input.nack",
+        data: normalized,
+      };
+    }
 
-    case "confirm.response":
+    case "confirm.response": {
+      const hasAnyBinding =
+        d.session_id !== undefined ||
+        d.turn_id !== undefined ||
+        d.action_id !== undefined;
       assertFields(
-        isNonEmptyString(d.confirm_id) && isBoolean(d.approved),
+        isNonEmptyString(d.confirm_id) &&
+          isBoolean(d.approved) &&
+          (!hasAnyBinding ||
+            (isNonEmptyString(d.session_id) &&
+              isNonEmptyString(d.turn_id) &&
+              isNonEmptyString(d.action_id))),
         env.type,
-        "requires confirm_id and approved",
+        "requires confirm_id, approved, and complete non-empty binding tuple when bound",
       );
       return env as unknown as CompanionToHostMessage;
+    }
 
     case "launcher.state":
       assertFields(
@@ -645,6 +713,15 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
         isNonEmptyString(d.session_id) &&
           VALID_MODES.has(d.mode as SkydiveMode) &&
           Array.isArray(d.capabilities) &&
+          (d.negotiated_capabilities === undefined ||
+            (Array.isArray(d.negotiated_capabilities) &&
+              d.negotiated_capabilities.every((c) => typeof c === "string"))) &&
+          (d.protocol_version === undefined ||
+            (typeof d.protocol_version === "number" &&
+              Number.isSafeInteger(d.protocol_version) &&
+              d.protocol_version >= 1)) &&
+          (d.protocol_minor === undefined ||
+            isNonNegativeSafeInt(d.protocol_minor)) &&
           Array.isArray(d.protected_bundle_ids) &&
           (d.visible === undefined || isBoolean(d.visible)) &&
           (d.voice_stt_mode === undefined ||
@@ -653,6 +730,15 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
         env.type,
         "requires session_id, mode, capabilities, protected_bundle_ids",
       );
+      if (
+        d.protocol_version !== undefined &&
+        d.protocol_version !== SKYDIVE_PROTOCOL_VERSION
+      ) {
+        throw new ProtocolValidationError(
+          "UNSUPPORTED_PROTOCOL_VERSION",
+          `Unsupported host protocol_version: ${String(d.protocol_version)}`,
+        );
+      }
       return env as unknown as HostToCompanionMessage;
 
     case "computer.label.updated":
@@ -680,6 +766,8 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           VALID_MODES.has(d.mode as SkydiveMode) &&
           isFiniteNumber(d.frame_seq) &&
           isFiniteNumber(d.frame_gen) &&
+          (d.lease_epoch === undefined ||
+            isNonNegativeSafeInt(d.lease_epoch)) &&
           Array.isArray(d.cmds),
         env.type,
         "requires cmd_id, mode, frame_seq, frame_gen, cmds[]",
@@ -735,16 +823,29 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
       );
       return env as unknown as HostToCompanionMessage;
 
-    case "confirm.request":
+    case "confirm.request": {
+      const hasAnyBinding =
+        d.session_id !== undefined ||
+        d.turn_id !== undefined ||
+        d.action_id !== undefined ||
+        d.expires_at_ms !== undefined;
       assertFields(
         isNonEmptyString(d.confirm_id) &&
           isNonEmptyString(d.cmd_id) &&
           typeof d.summary === "string" &&
-          isFiniteNumber(d.countdown_s),
+          isFiniteNumber(d.countdown_s) &&
+          d.countdown_s > 0 &&
+          (!hasAnyBinding ||
+            (isNonEmptyString(d.session_id) &&
+              isNonEmptyString(d.turn_id) &&
+              isNonEmptyString(d.action_id) &&
+              isFiniteNumber(d.expires_at_ms) &&
+              d.expires_at_ms > 0)),
         env.type,
-        "requires confirm_id, cmd_id, summary, countdown_s",
+        "requires confirm_id, cmd_id, summary, countdown_s > 0, and complete valid binding tuple when bound",
       );
       return env as unknown as HostToCompanionMessage;
+    }
 
     case "say":
       assertFields(

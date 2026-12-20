@@ -2748,6 +2748,94 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertEqual(emitted.last?.2, 0)
     }
 
+    func testProtocolV11GoldenFixturesPathLockAndTCCMatrix() throws {
+        // [D4-05] Canonical single companion path lock (never Contents/Helpers)
+        XCTAssertEqual(
+            SkydiveProtocolConstants.packagedExecutableRelativePath,
+            "Contents/Resources/skydive/LingerSkydive.app/Contents/MacOS/linger-skydive"
+        )
+        XCTAssertFalse(SkydiveProtocolConstants.packagedExecutableRelativePath.contains("Contents/Helpers"))
+        XCTAssertEqual(SkydiveProtocolConstants.protocolVersion, 1)
+        XCTAssertEqual(SkydiveProtocolConstants.protocolMinorVersion, 1)
+        XCTAssertEqual(SkydiveProtocolConstants.protocolVersionString, "1.1")
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("protocol.v1.1"))
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("binary.roi_jpeg"))
+        XCTAssertFalse(SkydiveProtocolConstants.companionCapabilities.contains("lease.actuator_epoch"))
+
+        // [D1-06] TCC usage key matrix parity
+        XCTAssertEqual(
+            SkydiveTCCMatrix.requiredCompanionUsageKeys,
+            [
+                "NSScreenCaptureUsageDescription",
+                "NSMicrophoneUsageDescription",
+                "NSSpeechRecognitionUsageDescription",
+                "NSAppleEventsUsageDescription",
+            ]
+        )
+
+        // [D3-01] Golden ROI_JPEG binary frame round-trip (kind=4, seq=0x00010203)
+        let roiFrame = MediaFrame(
+            kind: .roiJPEG,
+            timestamp: 1766200000.5,
+            seq: 0x00010203,
+            payload: Data([0xFF, 0xD8, 0xFF, 0xD9])
+        )
+        let encodedRoi = try MediaFrameCodec.encode(roiFrame)
+        XCTAssertEqual(encodedRoi[0], 4)
+        XCTAssertEqual(Array(encodedRoi[9..<13]), [0x00, 0x01, 0x02, 0x03])
+        XCTAssertEqual(try MediaFrameCodec.decode(encodedRoi), roiFrame)
+
+        // [D3-01] WireEnvelope v1.1 decodes optional v/correlation_id and ignores unknown future keys
+        let v11Json = """
+        {
+          "type": "computer.commands",
+          "id": "srv-cmd-7",
+          "seq": 7,
+          "ts": 1766200000250,
+          "v": "1.1",
+          "correlation_id": "turn-42",
+          "future_envelope_hint": "ignored",
+          "data": {
+            "cmd_id": "cmd-42",
+            "mode": "drive",
+            "frame_seq": 10,
+            "frame_gen": 1,
+            "lease_epoch": 3,
+            "future_cmd_field": true,
+            "cmds": [
+              { "line": "wait 50", "verb": "wait", "args": [50], "future_item_field": "ignored" }
+            ]
+          }
+        }
+        """
+        let decodedEnv = try WireEnvelope.decode(Data(v11Json.utf8))
+        XCTAssertEqual(decodedEnv.type, "computer.commands")
+        XCTAssertEqual(decodedEnv.v, "1.1")
+        XCTAssertEqual(decodedEnv.correlationId, "turn-42")
+        let payloadData = try JSONEncoder().encode(decodedEnv.data)
+        let cmdPayload = try JSONDecoder().decode(ComputerCommandsPayload.self, from: payloadData)
+        XCTAssertEqual(cmdPayload.cmdId, "cmd-42")
+        XCTAssertEqual(cmdPayload.leaseEpoch, 3)
+        XCTAssertEqual(cmdPayload.cmds.count, 1)
+
+        // [D1-05] Action-bound ConfirmRequestPayload decodes both v1.0 and v1.1 shapes
+        let confirmJson = """
+        {
+          "confirm_id": "cfm-1",
+          "cmd_id": "cmd-42",
+          "summary": "Submit form",
+          "countdown_s": 30,
+          "session_id": "sess-1",
+          "turn_id": "turn-42",
+          "action_id": "act-99",
+          "expires_at_ms": 1766200030000
+        }
+        """
+        let confirm = try JSONDecoder().decode(ConfirmRequestPayload.self, from: Data(confirmJson.utf8))
+        XCTAssertEqual(confirm.actionId, "act-99")
+        XCTAssertEqual(confirm.turnId, "turn-42")
+    }
+
     private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {
         var out = Data([0x80 | opcode])
         if payload.count < 126 {

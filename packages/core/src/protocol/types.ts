@@ -66,7 +66,10 @@ export type SkydiveNackReason =
   | "tcc_denied"
   | "user_stop"
   | "shutdown"
-  | "update_if_idle";
+  | "update_if_idle"
+  | "lease_preempted"
+  | "stale_lease_epoch"
+  | "unknown_future_reason";
 
 export type SkydivePermissionValue = "granted" | "denied" | "not_determined";
 export type SkydiveBinaryPermissionValue = "granted" | "denied";
@@ -103,6 +106,8 @@ export type SkydiveCommandResultCode =
   | "tcc_denied"
   | "protected_app"
   | "secure_input"
+  | "lease_preempted"
+  | "stale_lease_epoch"
   | "execution_failed";
 export type SkydiveAudioClearReason =
   | "user_barge_in"
@@ -213,6 +218,8 @@ export interface SkydiveEnvelope<
   readonly seq: number;
   readonly ts: number;
   readonly data: TData;
+  readonly v?: string;
+  readonly correlation_id?: string;
 }
 
 export interface SkydiveBinaryFrame {
@@ -227,8 +234,10 @@ export interface SessionCreatedData {
   readonly session_id: string;
   readonly mode: SkydiveMode;
   readonly capabilities: readonly string[];
+  readonly negotiated_capabilities?: readonly string[];
   readonly protected_bundle_ids: readonly string[];
   readonly protocol_version?: number;
+  readonly protocol_minor?: number;
   readonly visible?: boolean;
   readonly voice_stt_mode?: SkydiveVoiceSttMode;
   readonly anchor?: SkydiveAnchor;
@@ -297,6 +306,7 @@ export interface ComputerCommandsData {
   readonly mode: SkydiveMode;
   readonly frame_seq: number;
   readonly frame_gen: number;
+  readonly lease_epoch?: number;
   readonly target_bundle_id?: string;
   readonly cmds: readonly ComputerCommandItem[];
   readonly batch_seq?: number;
@@ -338,6 +348,10 @@ export interface ConfirmRequestData {
   readonly cmd_id: string;
   readonly summary: string;
   readonly countdown_s: number;
+  readonly session_id?: string;
+  readonly turn_id?: string;
+  readonly action_id?: string;
+  readonly expires_at_ms?: number;
 }
 
 export interface SayData {
@@ -423,6 +437,7 @@ export interface AudioPlaybackRouteStateData {
 export interface AuthData {
   readonly token: string;
   readonly protocol_version: number;
+  readonly protocol_minor?: number;
   readonly app_version: string;
   readonly pid: number;
   readonly capabilities?: readonly string[];
@@ -489,6 +504,7 @@ export interface MediaFrameMetaData {
   readonly replaced_surface_seq?: number;
   readonly visual_labels?: readonly VisualLabel[];
   readonly roi_rect?: readonly [number, number, number, number];
+  readonly roi_native_1x?: boolean;
   /** Frame-pixel coordinates where the companion drew an in-memory post-action crosshair. */
   readonly last_pointer_marker?: readonly [number, number];
   readonly capture_pid?: number;
@@ -563,6 +579,7 @@ export interface ComputerCommandResultsData {
   readonly held_modifiers?: readonly string[];
   readonly aborted_at?: number;
   readonly post_state?: CommandPostState;
+  readonly lease_epoch?: number;
   readonly received_monotonic_ms?: number;
   readonly started_monotonic_ms?: number;
   readonly completed_monotonic_ms?: number;
@@ -570,8 +587,12 @@ export interface ComputerCommandResultsData {
 
 export interface ComputerInputNackData {
   readonly reason: SkydiveNackReason;
+  readonly raw_reason?: string;
   readonly held_released: readonly string[];
   readonly scope?: SkydiveInterruptScope;
+  readonly cmd_id?: string;
+  readonly correlation_id?: string;
+  readonly lease_epoch?: number;
   readonly interrupt_monotonic_ms?: number;
   readonly interrupt_ntp_ms?: number;
 }
@@ -579,6 +600,9 @@ export interface ComputerInputNackData {
 export interface ConfirmResponseData {
   readonly confirm_id: string;
   readonly approved: boolean;
+  readonly session_id?: string;
+  readonly turn_id?: string;
+  readonly action_id?: string;
 }
 
 export interface LauncherStateData {

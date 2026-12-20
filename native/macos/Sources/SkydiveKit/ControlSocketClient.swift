@@ -405,21 +405,10 @@ public final class ControlSocketClient: @unchecked Sendable {
             data: [
                 "token": .string(authToken),
                 "protocol_version": .int(Int64(SkydiveProtocolConstants.protocolVersion)),
+                "protocol_minor": .int(Int64(SkydiveProtocolConstants.protocolMinorVersion)),
                 "app_version": .string(appVersion),
                 "pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
-                "capabilities": .array([
-                    .string("mic_control"),
-                    .string("playback_state"),
-                    .string("turn_cancel"),
-                    .string("post_state"),
-                    .string("ax_delta_stable_ids"),
-                    .string("roi_frame"),
-                    .string("menu"),
-                    .string("set_value"),
-                    .string("select"),
-                    .string("scroll_to"),
-                    .string("hold_epoch"),
-                ]),
+                "capabilities": .array(SkydiveProtocolConstants.companionCapabilities.map { .string($0) }),
             ]
         )
     }

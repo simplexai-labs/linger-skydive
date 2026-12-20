@@ -462,7 +462,8 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
         held_released: [],
       });
       await new Promise((r) => setTimeout(r, 20));
-      expect(engine.getBuddyState()).toBe("paused");
+      // Cooperative shared control yields without locking idle sessions into paused.
+      expect(engine.getBuddyState()).toBe("idle");
     } finally {
       await client.close();
       await engine.stop("shutdown");
@@ -817,13 +818,25 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
     let sawFallbackNotice = false;
     const engine = new SkydiveEngine({
       awaitCommandResults: false,
-      settings: { mode: "drive", provider: "fake", opensWithVoice: true, voiceMode: "off" },
+      settings: {
+        mode: "drive",
+        provider: "fake",
+        opensWithVoice: true,
+        voiceMode: "off",
+      },
       modelAdapter: new FakeModelAdapter({
         scriptedLines: (input) => {
-          if (input.systemPrompt?.includes("Screen Recording permission is currently not granted")) {
+          if (
+            input.systemPrompt?.includes(
+              "Screen Recording permission is currently not granted",
+            )
+          ) {
             sawFallbackNotice = true;
           }
-          return ['say "Hello! Grant Screen Recording to let me see your screen."', 'done "Replied without screen"'];
+          return [
+            'say "Hello! Grant Screen Recording to let me see your screen."',
+            'done "Replied without screen"',
+          ];
         },
       }),
     });
@@ -910,7 +923,10 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       modelAdapter: new FakeModelAdapter({
         scriptedLines: (input) => {
           observedSystemPrompts.push(input.systemPrompt ?? "");
-          return ['say "Click outside the password field to continue."', 'done "Privacy pause explained"'];
+          return [
+            'say "Click outside the password field to continue."',
+            'done "Privacy pause explained"',
+          ];
         },
       }),
     });
@@ -977,7 +993,9 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       });
       expect(secureRes.ok).toBe(true);
       expect(secureRes.doneSummary).toBe("Privacy pause explained");
-      expect(observedSystemPrompts[0]).toContain("password or secure text field");
+      expect(observedSystemPrompts[0]).toContain(
+        "password or secure text field",
+      );
 
       // Simulate protected_app suppression (System Settings frontmost).
       client.sendJson("media.frame.meta", {

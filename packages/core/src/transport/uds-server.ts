@@ -13,6 +13,7 @@ import {
   type SkydiveLogger,
 } from "../protocol/index.js";
 import {
+  ProtocolValidationError,
   decodeBinaryFrame,
   encodeBinaryFrame,
   parseEnvelopeJson,
@@ -463,6 +464,16 @@ export class SkydiveControlServer extends EventEmitter {
         error: error instanceof Error ? error.message : String(error),
       });
       if (!conn.authenticated) {
+        if (
+          error instanceof ProtocolValidationError &&
+          error.code === "UNSUPPORTED_PROTOCOL_VERSION"
+        ) {
+          this.#closeConnection(conn, 4005, "unsupported_protocol_version");
+          this.emit("clientRejected", {
+            reason: "unsupported_protocol_version",
+          });
+          return;
+        }
         this.#closeConnection(conn, 4002, "invalid_auth_frame");
         this.emit("clientRejected", { reason: "invalid_auth_frame" });
       }
