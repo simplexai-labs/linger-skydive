@@ -12,6 +12,7 @@ import {
 import {
   FakeModelAdapter,
   createModelAdapter,
+  isPokeSurvivorTask,
   supportsCodexCommandStream,
   type ModelAdapter,
   type ModelAdapterConfig,
@@ -1420,6 +1421,10 @@ export class SkydiveEngine extends EventEmitter {
       : this.#buildSessionContext();
     const turn = memory?.beginTurn(prompt, options.taskId, options.fromEditor);
     this.#hasPendingTakeover = false;
+    const gameMaxTurns =
+      isPokeSurvivorTask(prompt) && effectiveMode !== "dry-run"
+        ? Math.max(options.maxTurns ?? 0, 120)
+        : options.maxTurns;
     const result = await this.#planner.runTurn({
       userText: prompt,
       fromSpeech: options.fromSpeech,
@@ -1441,7 +1446,7 @@ export class SkydiveEngine extends EventEmitter {
       submittedMonotonicMs: textOnlyFallback
         ? undefined
         : options.submittedMonotonicMs,
-      maxTurns: textOnlyFallback ? 1 : options.maxTurns,
+      maxTurns: textOnlyFallback ? 1 : gameMaxTurns,
       settleTimeoutMs: options.settleTimeoutMs,
       enableLiveTyping: options.enableLiveTyping ?? this.#enableLiveTyping,
       singleActionConfirmed,

@@ -145,8 +145,12 @@ describe("@open-skydive/core self-check", () => {
         'Recent session context:\n- Previous task (PAUSED when user took over mouse/keyboard): "open calculator and compute 6*7" | executed: open "Calculator"',
     });
     expect(prompt.system).toContain("Screen annotations");
-    expect(prompt.system).toContain("You CAN draw directly on the user's screen");
-    expect(prompt.system).toContain("finish pure action/annotation tasks with bare done");
+    expect(prompt.system).toContain(
+      "You CAN draw directly on the user's screen",
+    );
+    expect(prompt.system).toContain(
+      "finish pure action/annotation tasks with bare done",
+    );
     expect(prompt.user).toContain("Recent session context:");
     expect(prompt.user).toContain("PAUSED when user took over mouse/keyboard");
 
@@ -158,6 +162,20 @@ describe("@open-skydive/core self-check", () => {
       expect(stripped.command.verb).toBe("click");
       expect(stripped.command.targetPoint).toEqual([560, 450]);
     }
+  });
+
+  it("adds a Poke Survivor survival policy for dodge and pickup requests", () => {
+    const prompt = buildFencedPlannerPrompt({
+      turnId: "t-poke-survivor",
+      userText:
+        "Play Poke Survivor until the character dies. Dodge attacks and collect drops.",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      requiresVision: true,
+    });
+    expect(prompt.system).toContain("Poke Survivor gameplay context");
+    expect(prompt.system).toContain("Use short WASD movement intervals");
+    expect(prompt.system).toContain("Prioritize safe visible pickups");
   });
 
   it("yields cooperatively on notifyUserInteraction and resumes on the next step without cancelling", async () => {
@@ -224,7 +242,9 @@ describe("@open-skydive/core self-check", () => {
     expect(result.ok).toBe(true);
     expect(result.cancelledReason).toBeUndefined();
     expect(callCount).toBe(2);
-    expect(seenFeedback[1]?.some((f) => f.includes("user interacted"))).toBe(true);
+    expect(seenFeedback[1]?.some((f) => f.includes("user interacted"))).toBe(
+      true,
+    );
     expect(labels.some((l) => l.includes("Planning ("))).toBe(false);
   });
 });
