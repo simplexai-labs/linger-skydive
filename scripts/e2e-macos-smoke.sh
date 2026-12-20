@@ -84,6 +84,8 @@ cat > "$OVERLAY_APP/Contents/Info.plist" <<'PLIST'
   <true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>OpenSkydive uses the microphone for push-to-talk voice commands.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>OpenSkydive transcribes your spoken commands locally when native speech recognition is active.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>OpenSkydive captures the active display to understand screen context.</string>
   <key>NSAppleEventsUsageDescription</key>

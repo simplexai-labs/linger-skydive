@@ -1389,10 +1389,19 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
 
       // Advance past the 450ms tail -> mic uplink resumes immediately!
       virtualNowMs += 260;
-      for (const chunk of sliceFrames(makeSinePcm16(80, 24_000, 18_000))) {
+      const resumedChunks = sliceFrames(makeSinePcm16(80, 24_000, 18_000));
+      const expectedResumedBytes = resumedChunks.reduce(
+        (sum, c) => sum + c.byteLength,
+        0,
+      );
+      for (const chunk of resumedChunks) {
         client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), micSeq++, chunk);
       }
-      await waitFor(() => xai.receivedBinaryBytes() > bytesBeforeSpeaker);
+      await waitFor(
+        () =>
+          xai.receivedBinaryBytes() >=
+          bytesBeforeSpeaker + expectedResumedBytes,
+      );
 
       // 3. Defensive TS-side guard (even without companion audio.playback_state):
       // streaming output audio gates speaker echo for audio duration + 450ms tail.

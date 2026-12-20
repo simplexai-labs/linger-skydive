@@ -1,4 +1,5 @@
 import Foundation
+import os
 import XCTest
 @testable import SkydiveKit
 
@@ -26,14 +27,10 @@ final class C3ACaptureHibernateTests: XCTestCase {
         XCTAssertEqual(manager.inFlightCapturesCount, 2)
 
         let hibDone = expectation(description: "drainAndHibernate waits for both in-flight captures")
-        let lock = NSLock()
-        var completedEarly = true
-        var resultTuple: (Bool, UInt64, Int)?
+        let resultBox = OSAllocatedUnfairLock<(Bool, UInt64, Int)?>(initialState: nil)
 
         manager.drainAndHibernate(timeoutMs: 1_500.0) { hibernated, gen, drained in
-            lock.lock()
-            resultTuple = (hibernated, gen, drained)
-            lock.unlock()
+            resultBox.withLock { $0 = (hibernated, gen, drained) }
             hibDone.fulfill()
         }
 
@@ -42,10 +39,7 @@ final class C3ACaptureHibernateTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.030)
         XCTAssertFalse(manager.isHibernated)
         XCTAssertEqual(manager.inFlightCapturesCount, 1)
-        lock.lock()
-        completedEarly = (resultTuple != nil)
-        lock.unlock()
-        XCTAssertFalse(completedEarly)
+        XCTAssertNil(resultBox.withLock { $0 })
 
         // Release second capture -> immediately enters hibernated state!
         releaseSecond()
@@ -53,9 +47,7 @@ final class C3ACaptureHibernateTests: XCTestCase {
 
         XCTAssertTrue(manager.isHibernated)
         XCTAssertEqual(manager.inFlightCapturesCount, 0)
-        lock.lock()
-        let snap = resultTuple
-        lock.unlock()
+        let snap = resultBox.withLock { $0 }
         XCTAssertEqual(snap?.0, true)
         XCTAssertEqual(snap?.2, 2)
 
@@ -73,14 +65,14 @@ final class C3ACaptureHibernateTests: XCTestCase {
         // 3. Mid-drain wake race: wakeFromHibernate() bumps powerGeneration and aborts in-flight hibernate!
         let releaseMid = manager.simulateInFlightCaptureForTesting()
         let midDone = expectation(description: "mid-drain wake aborts hibernation")
-        var midHibernated = true
+        let midBox = OSAllocatedUnfairLock(initialState: true)
         manager.drainAndHibernate(timeoutMs: 1_000.0) { hibernated, _, _ in
-            midHibernated = hibernated
+            midBox.withLock { $0 = hibernated }
             midDone.fulfill()
         }
         _ = manager.wakeFromHibernate(startStream: false)
         wait(for: [midDone], timeout: 1.0)
-        XCTAssertFalse(midHibernated)
+        XCTAssertFalse(midBox.withLock { $0 })
         XCTAssertFalse(manager.isHibernated)
         releaseMid()
         XCTAssertEqual(manager.inFlightCapturesCount, 0)
@@ -93,13 +85,13 @@ final class C3ACaptureHibernateTests: XCTestCase {
             throw SimulatedStopError()
         }
         let failStopExp = expectation(description: "stopCapture failure reports hibernated=false")
-        var failStopHibernated = true
+        let failStopBox = OSAllocatedUnfairLock(initialState: true)
         manager.drainAndHibernate(timeoutMs: 500.0) { hibernated, _, _ in
-            failStopHibernated = hibernated
+            failStopBox.withLock { $0 = hibernated }
             failStopExp.fulfill()
         }
         wait(for: [failStopExp], timeout: 1.0)
-        XCTAssertFalse(failStopHibernated)
+        XCTAssertFalse(failStopBox.withLock { $0 })
         XCTAssertFalse(manager.isHibernated)
         manager.simulatedStreamStopHookForTesting = nil
 
@@ -108,7 +100,6 @@ final class C3ACaptureHibernateTests: XCTestCase {
         let stalePublished = manager.publishROIUnderGenerationFence(capturedGeneration: activeGen) {
             true
         }
-        // `startStream: false` leaves `isRunning == false`, so publication is blocked fail-closed!
         XCTAssertFalse(stalePublished)
     }
 
@@ -121,26 +112,24 @@ final class C3ACaptureHibernateTests: XCTestCase {
             allowDemoCapture: false
         )
 
-        // While hidden (`isVisible == false`), `capture.power: hibernate` drains in-flight capture and hibernates
         let releaseInFlight = coordinator.simulateInFlightCaptureForTesting()
         let drainedExp = expectation(description: "coordinator drains in-flight ROI before hibernating")
-        var didHibernate = false
+        let didHibBox = OSAllocatedUnfairLock(initialState: false)
         coordinator.requestIdleCaptureHibernate(
             reason: "test_hidden",
             drainTimeoutMs: 1_200.0,
             requestId: "hib-swift-req-1"
         ) { ok in
-            didHibernate = ok
+            didHibBox.withLock { $0 = ok }
             drainedExp.fulfill()
         }
         Thread.sleep(forTimeInterval: 0.025)
         XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
         releaseInFlight()
         wait(for: [drainedExp], timeout: 1.0)
-        XCTAssertTrue(didHibernate)
+        XCTAssertTrue(didHibBox.withLock { $0 })
         XCTAssertTrue(coordinator.isCaptureHibernatedForTesting())
 
-        // Receiving `ui.visibility: { visible: true }` wakes capture immediately, and while visible, hibernate refuses!
         coordinator.handleEnvelopeForTesting(
             WireEnvelope(
                 type: "ui.visibility",
@@ -153,13 +142,13 @@ final class C3ACaptureHibernateTests: XCTestCase {
         XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
 
         let visibleRefused = expectation(description: "visible capsule refuses idle hibernate")
-        var visibleHibResult = true
+        let visibleHibBox = OSAllocatedUnfairLock(initialState: true)
         coordinator.requestIdleCaptureHibernate(reason: "while_visible", drainTimeoutMs: 200.0) { ok in
-            visibleHibResult = ok
+            visibleHibBox.withLock { $0 = ok }
             visibleRefused.fulfill()
         }
         wait(for: [visibleRefused], timeout: 1.0)
-        XCTAssertFalse(visibleHibResult)
+        XCTAssertFalse(visibleHibBox.withLock { $0 })
         XCTAssertFalse(coordinator.isCaptureHibernatedForTesting())
     }
 }
