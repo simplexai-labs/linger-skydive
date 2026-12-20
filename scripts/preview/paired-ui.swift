@@ -13,6 +13,8 @@ private enum Surface: String, CaseIterable {
         switch self {
         case .preview:
             return [
+                "com.simplexai.linger.desktop.skydivecodexm5.helper",
+                "com.simplexai.linger.desktop.skydivecodexm5",
                 "com.simplexai.linger.desktop.skydivecodexlab.helper",
                 "com.simplexai.linger.desktop.skydivecodexlab.companion",
                 "com.simplexai.linger.desktop.skydivecodexlab",
