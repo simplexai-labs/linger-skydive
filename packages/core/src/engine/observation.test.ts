@@ -1641,6 +1641,29 @@ describe("Command observations and receipts", () => {
     },
   );
 
+  it.each([
+    ["Click the button", "checked", "Done"],
+    ["What is on the screen?", "The button is ready", "The button is ready"],
+  ] as const)(
+    "only publishes a text reply for conversational turns (%s)",
+    async (userText, summary, expectedLabel) => {
+      const labels: Array<[string, string | undefined]> = [];
+      const { planner } = fixture(
+        async function* () {
+          yield `done "${summary}"\n`;
+        },
+        {
+          sendLabelUpdated(state, label) {
+            labels.push([state, label]);
+          },
+        },
+      );
+      const result = await planner.runTurn({ ...params, userText });
+      expect(result.ok).toBe(true);
+      expect(labels.at(-1)).toEqual(["done", expectedLabel]);
+    },
+  );
+
   it.each(["ordinary", "rm -rf /"])(
     "previews typing but never sends a prefix before checking the suffix %s",
     async (suffix) => {
