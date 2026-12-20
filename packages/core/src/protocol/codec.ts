@@ -799,7 +799,10 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           (d.read_labels === undefined ||
             d.read_labels === false ||
             (d.read_labels === true && isTuple4Numbers(d.rect))) &&
-          (d.rect === undefined || isTuple4Numbers(d.rect)),
+          (d.rect === undefined || isTuple4Numbers(d.rect)) &&
+          (d.roi_native_1x === undefined ||
+            (isBoolean(d.roi_native_1x) &&
+              (!d.roi_native_1x || isTuple4Numbers(d.rect)))),
         env.type,
         "requires request_id, a capture tier, and optional rect[4]",
       );

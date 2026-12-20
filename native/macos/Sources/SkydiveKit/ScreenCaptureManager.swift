@@ -749,6 +749,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
 
     public var onFrameReady: FrameHandler?
     public var onROIFeatureReady: (@Sendable (_ jpeg: Data, _ seq: UInt32, _ roiRect: [Double]) -> Void)?
+    public var onROIInspectFrameReady: (@Sendable (_ jpeg: Data, _ meta: [String: JSONValue], _ seq: UInt32) -> Void)?
     public var onLumaGridSampled: (@Sendable (_ grid: [UInt8], _ seq: UInt64, _ monotonicMs: Double) -> Void)?
     public var onPrivacySuppressed: PrivacySuppressionHandler?
     public var onBackgroundTargetUnavailable: (@Sendable () -> Void)?
@@ -1108,35 +1109,67 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         requestPostActionFrame(after: nowMs)
     }
 
+    /// Computes true 1:1 native-Retina physical pixel dimensions for an ROI crop,
+    /// avoiding `TileBudgetScaler.scaleToBudget` downscaling while capping only at
+    /// `maxPixelEdge` (default 4096 px) to protect GPU/ImageIO texture limits.
+    public static func computeNativeRetinaROISize(
+        pointRect: CGRect,
+        backingScale: Double,
+        maxPixelEdge: Int = 4096
+    ) -> (width: Int, height: Int, isNative1x: Bool) {
+        let safeScale = max(1.0, backingScale)
+        let nativeW = max(2.0, Double(pointRect.width) * safeScale)
+        let nativeH = max(2.0, Double(pointRect.height) * safeScale)
+        let cap = Double(max(64, maxPixelEdge))
+        let maxDim = max(nativeW, nativeH)
+        if maxDim <= cap {
+            return (max(2, Int(nativeW.rounded())), max(2, Int(nativeH.rounded())), true)
+        }
+        let ratio = cap / maxDim
+        return (
+            max(2, Int((nativeW * ratio).rounded())),
+            max(2, Int((nativeH * ratio).rounded())),
+            false
+        )
+    }
+
+    public func currentPublishedFrameSeq() -> UInt64 {
+        stateLock.withLock { UInt64(frameSeq) }
+    }
+
     /// Captures a safe 1:1 native-Retina ROI JPEG using `SCScreenshotManager` with the
     /// exact same `SelfExclusionHelper`-filtered `SCContentFilter` and ONLY after
     /// `captureAllowed(frontBundle:)` succeeds (P0.1). Never uses SLSHW or pins SCStream surfaces.
     public func captureRetinaROI(
         globalRect: CGRect,
-        frameSeq: UInt32,
-        completion: @escaping @Sendable (_ jpeg: Data, _ roiRect: [Double]) -> Void
+        frameSeq: UInt32 = 0,
+        requestId: String? = nil,
+        completion: (@Sendable (_ jpeg: Data, _ roiRect: [Double]) -> Void)? = nil
     ) {
         captureQueue.async { [weak self] in
             guard let self else { return }
-            let context = self.stateLock.withLock { () -> (SCContentFilter, SCDisplay, Bool)? in
+            let context = self.stateLock.withLock {
+                () -> (SCContentFilter, SCDisplay, Bool, CGDirectDisplayID, [DisplayDescriptor], CGRect?)? in
                 guard self.isRunning, let source = self.snapshotSource else { return nil }
-                return (source.filter, source.display, self.captureMode != .background && self.showsCursor)
+                return (
+                    source.filter,
+                    source.display,
+                    self.captureMode != .background && self.showsCursor,
+                    self.activeDisplayID,
+                    self.cachedDisplays,
+                    self.activeCaptureRect
+                )
             }
-            guard let (filter, display, cursor) = context else { return }
+            guard let (filter, display, cursor, currentDisplayID, displays, cropRect) = context else { return }
             guard CGPreflightScreenCaptureAccess() else { return }
             let front = self.readFrontmostAndCursor()
             guard self.captureAllowed(frontBundle: front.bundleID) else { return }
 
-            let clamped = globalRect.intersection(display.frame).integral
+            let activeBounds = cropRect ?? display.frame
+            let clamped = globalRect.intersection(activeBounds).intersection(display.frame).integral
             guard !clamped.isNull, !clamped.isEmpty, clamped.width >= 32, clamped.height >= 32 else { return }
             let scale = self.displayBackingScale(displayID: display.displayID)
-            let nativeW = Double(clamped.width) * scale
-            let nativeH = Double(clamped.height) * scale
-            let sized = TileBudgetScaler.scaleToBudget(
-                maxTiles: Self.roiTileBudgetCap,
-                srcW: nativeW,
-                srcH: nativeH
-            )
+            let sized = Self.computeNativeRetinaROISize(pointRect: clamped, backingScale: scale)
             let cfg = SCStreamConfiguration()
             cfg.pixelFormat = kCVPixelFormatType_32BGRA
             cfg.showsCursor = cursor
@@ -1146,17 +1179,79 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 width: clamped.width,
                 height: clamped.height
             )
-            cfg.width = max(2, Int(sized.width))
-            cfg.height = max(2, Int(sized.height))
+            cfg.width = sized.width
+            cfg.height = sized.height
 
+            let captureMonoMs = SkydiveProtocolConstants.monotonicNowMs()
+            let captureNtpMs = SkydiveProtocolConstants.ntpNowMs()
             SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { [weak self] buffer, _ in
                 guard let self, let buffer, buffer.isValid,
                       let pixels = CMSampleBufferGetImageBuffer(buffer),
                       let image = self.frameImage(pixels),
-                      let jpeg = self.encodeJPEG(cgImage: image, quality: Self.roiJpegQuality) else { return }
+                      let jpeg = self.encodeJPEG(cgImage: image, quality: Self.roiJpegQuality),
+                      jpeg.count <= SkydiveProtocolConstants.maxScreenFrameBytes else { return }
+                let frontAfter = self.readFrontmostAndCursor()
+                guard self.captureAllowed(frontBundle: frontAfter.bundleID), CGPreflightScreenCaptureAccess() else { return }
                 let rectArr = [Double(clamped.origin.x), Double(clamped.origin.y), Double(clamped.width), Double(clamped.height)]
-                completion(jpeg, rectArr)
-                self.onROIFeatureReady?(jpeg, frameSeq, rectArr)
+                if let requestId {
+                    let roiPublication = self.stateLock.withLock { () -> (UInt32, UInt64, pid_t?, String?)? in
+                        guard self.isRunning, self.lastSuppressedReason == nil else { return nil }
+                        self.frameSeq &+= 1
+                        if self.frameSeq == 0 { self.frameSeq = 1 }
+                        let fGen = self.frameFence.currentSnapshot().frameGen
+                        return (
+                            self.frameSeq,
+                            fGen,
+                            self.activeTargetAppPID ?? frontAfter.pid,
+                            self.activeTargetAppBundleID ?? frontAfter.bundleID
+                        )
+                    }
+                    guard let (allocatedSeq, fGen, targetPid, targetBundle) = roiPublication else { return }
+                    let displayJSON: [JSONValue] = displays.map { d in
+                        .object([
+                            "display_id": .int(Int64(d.displayId)),
+                            "rect": .array(d.rect.map { .double($0) }),
+                            "scale": .double(d.scale),
+                            "is_active": .bool(d.displayId == currentDisplayID),
+                        ])
+                    }
+                    var meta: [String: JSONValue] = [
+                        "seq": .int(Int64(allocatedSeq)),
+                        "frame_gen": .int(Int64(fGen)),
+                        "display_id": .int(Int64(currentDisplayID)),
+                        "width": .int(Int64(image.width)),
+                        "height": .int(Int64(image.height)),
+                        "scale": .double(scale),
+                        "active_display_rect": .array([
+                            .double(Double(activeBounds.origin.x)),
+                            .double(Double(activeBounds.origin.y)),
+                            .double(Double(activeBounds.width)),
+                            .double(Double(activeBounds.height)),
+                        ]),
+                        "displays": .array(displayJSON),
+                        "cursor": .object([
+                            "x": .double(Double(frontAfter.cursor.x)),
+                            "y": .double(Double(frontAfter.cursor.y)),
+                        ]),
+                        "secure_input": .bool(false),
+                        "capture_monotonic_ms": .double(captureMonoMs),
+                        "capture_ntp_ms": .double(captureNtpMs),
+                        "tile_budget_tier": .string(TileBudgetTier.inspect.rawValue),
+                        "tile_count": .int(Int64(TileBudgetScaler.tileCount(width: image.width, height: image.height))),
+                        "request_id": .string(requestId),
+                        "roi_rect": .array(rectArr.map { .double($0) }),
+                        "roi_native_1x": .bool(sized.isNative1x),
+                    ]
+                    if let targetPid { meta["capture_pid"] = .int(Int64(targetPid)) }
+                    if let targetBundle { meta["capture_bundle_id"] = .string(targetBundle) }
+                    if let bundleID = frontAfter.bundleID { meta["frontmost_bundle_id"] = .string(bundleID) }
+                    if let appName = frontAfter.appName { meta["frontmost_app"] = .string(appName) }
+                    completion?(jpeg, rectArr)
+                    self.onROIInspectFrameReady?(jpeg, meta, allocatedSeq)
+                } else {
+                    completion?(jpeg, rectArr)
+                    self.onROIFeatureReady?(jpeg, frameSeq, rectArr)
+                }
             }
         }
     }
@@ -1350,6 +1445,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             } else if let pending = stateLock.withLock({ postActionFrames.pendingAfterMs }) {
                 // The original still request may have fired during the switch.
                 captureQueue.async { [weak self] in self?.captureStill(.postAction(afterMs: pending)) }
+            } else if stateLock.withLock({ latestCGImage == nil }) {
+                // External/static displays can stay idle right after SCStream startup until a window
+                // redraws; capture an immediate cold-start still so Frame 1 is always available.
+                requestPostActionFrame(after: SkydiveProtocolConstants.monotonicNowMs())
             }
         } catch {
             if let target = stateLock.withLock({ backgroundTarget }) {
@@ -1492,10 +1591,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     /// Inspect preserves the active capture rectangle so all coordinates remain
-    /// relative to the same display. The command receipt carries the local crop.
+    /// relative to the same display, except when `roiNative1x` requests a true 1:1
+    /// native-Retina ROI crop emitted via `.roiJPEG`.
     public func requestInspectFrame(
-        requestId: String, rect: CGRect? = nil, tier: TileBudgetTier = .inspect, readLabels: Bool = false
+        requestId: String,
+        rect: CGRect? = nil,
+        tier: TileBudgetTier = .inspect,
+        readLabels: Bool = false,
+        roiNative1x: Bool = false
     ) {
+        if (roiNative1x || requestId.hasPrefix("roi-")), let rect, !readLabels {
+            captureRetinaROI(globalRect: rect, requestId: requestId)
+            return
+        }
         if readLabels && rect != nil { setReadingLabels(true) }
         captureQueue.async { [weak self] in
             self?.captureStill(.inspect(id: requestId, tier: tier, labelsIn: readLabels ? rect : nil))
@@ -1794,7 +1902,15 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 }
             }()
             let diff = diffDetector.evaluate(lumaGrid: lumaGrid, ignoreNormalizedRects: normalizedExcluded)
-            guard diff.changed || decision == .send || compareLabels != nil else { return }
+            if !diff.changed && decision != .send && compareLabels == nil {
+                // Still feed unchanged live luma samples to `ActionSettler` against the latest
+                // published `frameSeq` so the 2nd consecutive stable frame settles promptly.
+                let publishedSeq = stateLock.withLock { UInt64(frameSeq) }
+                if publishedSeq > 0 {
+                    onLumaGridSampled?(lumaGrid, publishedSeq, captureMonoMs)
+                }
+                return
+            }
             diffBox = diff.diffBox
         }
 
@@ -1899,7 +2015,6 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return (fenceSnap, frameSeq, clicks.replaced)
         }
         guard let (fenceSnap, seq, replaced) = publication else { return }
-        onLumaGridSampled?(lumaGrid, UInt64(seq), captureMonoMs)
 
         let displayJSON: [JSONValue] = displays.map { d in
             .object([
@@ -1963,6 +2078,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             self.stream === stream && snapshotSource != nil && latestSnapshot != nil && frameSeq == seq
         }) else { return }
         onFrameReady?(jpegData, meta, seq)
+        onLumaGridSampled?(lumaGrid, UInt64(seq), captureMonoMs)
     }
 
     private func backgroundWindows(for target: BackgroundCaptureTarget) -> [CGRect] {

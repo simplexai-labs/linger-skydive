@@ -28,6 +28,10 @@ public enum SkydiveProtocolConstants {
     public static let companionCapabilities: [String] = [
         "protocol.v1.1",
         "binary.roi_jpeg",
+        "roi.native_1x",
+        "settler.atomic_frame_seq",
+        "nack.correlated",
+        "watchdog.kqueue_parent",
         "mic_control",
         "playback_state",
         "turn_cancel",
@@ -620,6 +624,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
     public let readLabels: Bool?
     public let axFrameSeq: UInt64?
     public let rect: [Double]?
+    public let roiNative1x: Bool?
     public let captureMonotonicMs: Double?
 
     enum CodingKeys: String, CodingKey {
@@ -628,6 +633,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         case readLabels = "read_labels"
         case axFrameSeq = "ax_frame_seq"
         case rect
+        case roiNative1x = "roi_native_1x"
         case captureMonotonicMs = "capture_monotonic_ms"
     }
 
@@ -637,6 +643,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         rect: [Double]? = nil,
         readLabels: Bool? = nil,
         axFrameSeq: UInt64? = nil,
+        roiNative1x: Bool? = nil,
         captureMonotonicMs: Double? = nil
     ) {
         self.requestId = requestId
@@ -644,6 +651,7 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         self.rect = rect
         self.readLabels = readLabels
         self.axFrameSeq = axFrameSeq
+        self.roiNative1x = roiNative1x
         self.captureMonotonicMs = captureMonotonicMs
     }
 }

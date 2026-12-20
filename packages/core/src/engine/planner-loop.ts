@@ -1616,7 +1616,9 @@ export class PlannerLoop {
                         jpeg: frame.jpeg,
                       });
                     }
-                    if (!this.#sink.sendInspectRequest) return undefined;
+                    if (!this.#sink.sendInspectRequest) {
+                      return frame.roiJpeg;
+                    }
                     const [rx, ry, rw, rh] = roiRect;
                     const globalRect: readonly [
                       number,
@@ -1631,22 +1633,49 @@ export class PlannerLoop {
                     ];
                     const roiReqId = "roi-stage2-" + ++this.#inspectCounter;
                     const preSeq = this.#composition.frameSeq;
+                    if (!companionCaps?.has("roi.native_1x")) {
+                      // Explicit legacy fallback when companion has not negotiated `roi.native_1x`:
+                      // request a higher-tier full-display inspect frame and crop locally via `#cropRoi`
+                      // (or use pre-pushed `frame.roiJpeg`), never mistaking a full-screen JPEG for a crop.
+                      if (!this.#cropRoi) {
+                        return frame.roiJpeg;
+                      }
+                      const legacySent = this.#sink.sendInspectRequest({
+                        request_id: roiReqId,
+                        tier: "inspect",
+                        rect: globalRect,
+                        capture_monotonic_ms: stepCaptureMonotonicMs,
+                      });
+                      if (legacySent === false) return frame.roiJpeg;
+                      const legacyFull = await this.#frameRing.waitForFrame(
+                        (f) =>
+                          f.seq > preSeq &&
+                          f.frameGen === turn.frameGen &&
+                          f.meta.request_id === roiReqId,
+                        450,
+                        turnAbort.signal,
+                      );
+                      if (!legacyFull?.jpeg) return frame.roiJpeg;
+                      return this.#cropRoi(roiRect, legacyFull);
+                    }
                     const sent = this.#sink.sendInspectRequest({
                       request_id: roiReqId,
                       tier: "inspect",
                       rect: globalRect,
+                      roi_native_1x: true,
                       capture_monotonic_ms: stepCaptureMonotonicMs,
                     });
                     if (sent === false) return undefined;
-                    const roiFrame = await this.#frameRing.waitForFrame(
+                    const roiFrame = await this.#frameRing.waitForRoiFrame(
                       (f) =>
                         f.seq > preSeq &&
                         f.frameGen === turn.frameGen &&
-                        f.meta.request_id === roiReqId,
+                        f.meta.request_id === roiReqId &&
+                        f.meta.roi_rect !== undefined,
                       450,
                       turnAbort.signal,
                     );
-                    return roiFrame?.roiJpeg ?? roiFrame?.jpeg;
+                    return roiFrame?.roiJpeg;
                   },
                 });
                 if (

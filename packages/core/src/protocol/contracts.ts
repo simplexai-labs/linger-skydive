@@ -58,6 +58,7 @@ export type SkydiveProtocolErrorCode =
 export const SKYDIVE_CAPABILITIES = [
   "protocol.v1.1",
   "binary.roi_jpeg",
+  "roi.native_1x",
   "settler.atomic_frame_seq",
   "nack.correlated",
   "auth.fd_token",
@@ -83,6 +84,10 @@ export type SkydiveCapability = (typeof SKYDIVE_CAPABILITIES)[number];
 export const DEFAULT_HOST_CAPABILITIES: readonly SkydiveCapability[] = [
   "protocol.v1.1",
   "binary.roi_jpeg",
+  "roi.native_1x",
+  "settler.atomic_frame_seq",
+  "nack.correlated",
+  "watchdog.kqueue_parent",
   "mic_control",
   "playback_state",
   "turn_cancel",
@@ -99,6 +104,10 @@ export const DEFAULT_HOST_CAPABILITIES: readonly SkydiveCapability[] = [
 export const DEFAULT_COMPANION_CAPABILITIES: readonly SkydiveCapability[] = [
   "protocol.v1.1",
   "binary.roi_jpeg",
+  "roi.native_1x",
+  "settler.atomic_frame_seq",
+  "nack.correlated",
+  "watchdog.kqueue_parent",
   "mic_control",
   "playback_state",
   "turn_cancel",
@@ -116,6 +125,7 @@ export interface NegotiatedSkydiveCapabilities {
   readonly negotiated: readonly string[];
   readonly protocolV11: boolean;
   readonly supportsRoiJpeg: boolean;
+  readonly supportsNative1xRoi: boolean;
   readonly supportsAtomicSettler: boolean;
   readonly supportsCorrelatedNack: boolean;
   readonly supportsActuatorLeaseEpoch: boolean;
@@ -136,6 +146,7 @@ export function negotiateSkydiveCapabilities(
     negotiated,
     protocolV11: negSet.has("protocol.v1.1"),
     supportsRoiJpeg: negSet.has("binary.roi_jpeg") || negSet.has("roi_frame"),
+    supportsNative1xRoi: negSet.has("roi.native_1x"),
     supportsAtomicSettler: negSet.has("settler.atomic_frame_seq"),
     supportsCorrelatedNack: negSet.has("nack.correlated"),
     supportsActuatorLeaseEpoch: negSet.has("lease.actuator_epoch"),

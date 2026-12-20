@@ -182,11 +182,15 @@ export class MultiDisplayComposition {
     const displayChanged =
       this.#frameSeq > 0 && (meta.display_id !== prevDisplay || rectChanged);
 
-    this.#frameSeq = meta.seq;
+    const isRoiCropOnly =
+      meta.roi_native_1x === true || meta.roi_rect !== undefined;
+    this.#frameSeq = Math.max(this.#frameSeq, meta.seq);
     this.#activeDisplayId = meta.display_id;
     this.#activeRect = meta.active_display_rect;
-    this.#pixelWidth = Math.max(1, meta.width);
-    this.#pixelHeight = Math.max(1, meta.height);
+    if (!isRoiCropOnly) {
+      this.#pixelWidth = Math.max(1, meta.width);
+      this.#pixelHeight = Math.max(1, meta.height);
+    }
     this.#scale = meta.scale > 0 ? meta.scale : 1;
     this.#displays = meta.displays;
     this.#capturePid = meta.capture_pid;
@@ -323,8 +327,14 @@ export interface CompleteFrame extends BufferedFrame {
   readonly roiJpeg?: Uint8Array;
 }
 
+export interface CompleteRoiFrame extends BufferedFrame {
+  readonly meta: MediaFrameMetaData;
+  readonly roiJpeg: Uint8Array;
+}
+
 export class FrameRing {
   readonly #arrivals = new Set<(frame: CompleteFrame) => void>();
+  readonly #roiArrivals = new Set<(frame: CompleteRoiFrame) => void>();
   readonly #axArrivals = new Set<(ax: AxElementsData) => void>();
   readonly #capacity: number;
   readonly #frames: BufferedFrame[] = [];
@@ -394,6 +404,32 @@ export class FrameRing {
     return this.#waitFor(
       this.#arrivals,
       this.latestComplete(match),
+      match,
+      timeoutMs,
+      signal,
+    );
+  }
+
+  latestCompleteRoi(
+    match?: (frame: CompleteRoiFrame) => boolean,
+  ): CompleteRoiFrame | undefined {
+    for (let i = this.#frames.length - 1; i >= 0; i--) {
+      const frame = this.#frames[i]!;
+      if (!frame.meta || !frame.roiJpeg?.byteLength) continue;
+      const complete = frame as CompleteRoiFrame;
+      if (!match || match(complete)) return complete;
+    }
+    return undefined;
+  }
+
+  async waitForRoiFrame(
+    match: (frame: CompleteRoiFrame) => boolean,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<CompleteRoiFrame | undefined> {
+    return this.#waitFor(
+      this.#roiArrivals,
+      this.latestCompleteRoi(match),
       match,
       timeoutMs,
       signal,
@@ -478,7 +514,11 @@ export class FrameRing {
   }
 
   #notify(frame: BufferedFrame): void {
-    if (!frame.meta || !frame.jpeg?.byteLength) return;
+    if (!frame.meta) return;
+    if (frame.roiJpeg?.byteLength) {
+      for (const onRoi of this.#roiArrivals) onRoi(frame as CompleteRoiFrame);
+    }
+    if (!frame.jpeg?.byteLength) return;
     for (const onFrame of this.#arrivals) onFrame(frame as CompleteFrame);
   }
 
@@ -529,6 +569,7 @@ export class FrameRing {
     if (existing) {
       const idx = this.#frames.indexOf(existing);
       this.#frames[idx] = { ...existing, roiJpeg, ts };
+      this.#notify(this.#frames[idx]);
       return;
     }
     this.#push({

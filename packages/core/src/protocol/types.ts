@@ -328,6 +328,7 @@ export interface ComputerInspectRequestData {
   /** Repeat the accessibility scan only while this frame is still current. */
   readonly ax_frame_seq?: number;
   readonly rect?: readonly [number, number, number, number];
+  readonly roi_native_1x?: boolean;
   readonly capture_monotonic_ms?: number;
 }
 

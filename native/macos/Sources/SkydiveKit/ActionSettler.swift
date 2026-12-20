@@ -431,6 +431,130 @@ public struct ActionSettlerStateMachine: Sendable {
     }
 }
 
+/// Pre-execution armed settler context [D2-01].
+/// Captures the pre-action luma baseline and begins recording `AXObserver` notifications
+/// BEFORE `commandExecutor.execute(...)` runs, while deferring the 2-stable-frame
+/// completion gate until physical/AX execution finishes so `computer.command.results`
+/// carries an authoritative post-action `settled_frame_seq`.
+public struct PreArmedActionSettler: Sendable {
+    public let cmdId: String
+    public let cancelGeneration: UInt64
+    public let preActionFrameSeq: UInt64
+    public let timeoutMs: Double
+    public private(set) var isExecutionCompleted: Bool = false
+    public private(set) var executionCompletedAtMs: Double = 0
+    public private(set) var latestPostActionFrameSeq: UInt64 = 0
+    public private(set) var stateMachine: ActionSettlerStateMachine
+
+    public init(
+        cmdId: String,
+        cancelGeneration: UInt64,
+        preActionFrameSeq: UInt64,
+        baselineGrid: [UInt8],
+        targetPID: pid_t,
+        armedAtMs: Double,
+        timeoutMs: Double,
+        requiredStableFrames: Int = 2
+    ) {
+        self.cmdId = cmdId
+        self.cancelGeneration = cancelGeneration
+        self.preActionFrameSeq = preActionFrameSeq
+        self.timeoutMs = max(50.0, timeoutMs)
+        self.stateMachine = ActionSettlerStateMachine(
+            baselineGrid: baselineGrid,
+            targetPID: targetPID,
+            startedAtMs: armedAtMs,
+            timeoutMs: timeoutMs,
+            requiredStableFrames: requiredStableFrames
+        )
+    }
+
+    public mutating func recordAXEvent(_ event: ObservedAXEvent) {
+        stateMachine.recordAXEvent(event)
+    }
+
+    public mutating func markExecutionCompleted(at completedAtMs: Double) {
+        guard !isExecutionCompleted else { return }
+        isExecutionCompleted = true
+        executionCompletedAtMs = completedAtMs
+        var next = ActionSettlerStateMachine(
+            baselineGrid: stateMachine.baselineGrid,
+            targetPID: stateMachine.targetPID,
+            startedAtMs: completedAtMs,
+            timeoutMs: timeoutMs,
+            requiredStableFrames: stateMachine.requiredStableFrames,
+            changeThresholdMeanDelta: stateMachine.changeThresholdMeanDelta,
+            stableThresholdMeanDelta: stateMachine.stableThresholdMeanDelta
+        )
+        if stateMachine.observedWindowOpened {
+            next.recordAXEvent(ObservedAXEvent(pid: stateMachine.targetPID, kind: .windowCreated, timestampMs: completedAtMs))
+        }
+        if stateMachine.observedMenuOpened {
+            next.recordAXEvent(ObservedAXEvent(pid: stateMachine.targetPID, kind: .menuOpened, timestampMs: completedAtMs))
+        }
+        if stateMachine.observedFocusChanged {
+            next.recordAXEvent(ObservedAXEvent(pid: stateMachine.targetPID, kind: .focusChanged, timestampMs: completedAtMs))
+        }
+        if stateMachine.observedValueChanged {
+            next.recordAXEvent(ObservedAXEvent(pid: stateMachine.targetPID, kind: .valueChanged, timestampMs: completedAtMs, matchesActionTarget: true))
+        }
+        stateMachine = next
+    }
+
+    public mutating func ingestFrame(
+        grid: [UInt8],
+        frameSeq: UInt64,
+        nowMs: Double
+    ) -> ActionSettleDecision {
+        guard isExecutionCompleted else {
+            return .pending
+        }
+        guard frameSeq > preActionFrameSeq else {
+            if case .settled(_, _, let settleMs) = stateMachine.checkTimeout(nowMs: nowMs) {
+                return .settled(reason: .timeout, settledFrameSeq: preActionFrameSeq, settleMs: settleMs)
+            }
+            return .pending
+        }
+        latestPostActionFrameSeq = max(latestPostActionFrameSeq, frameSeq)
+        let decision = stateMachine.ingestFrame(grid: grid, frameSeq: latestPostActionFrameSeq, nowMs: nowMs)
+        if case .settled(let reason, _, let settleMs) = decision {
+            return .settled(reason: reason, settledFrameSeq: latestPostActionFrameSeq, settleMs: settleMs)
+        }
+        return .pending
+    }
+
+    public func forceTimeout(nowMs: Double) -> ActionSettleDecision {
+        let anchor = isExecutionCompleted ? executionCompletedAtMs : stateMachine.startedAtMs
+        let elapsed = max(0.0, nowMs - anchor)
+        let seqOut = latestPostActionFrameSeq > 0 ? latestPostActionFrameSeq : preActionFrameSeq
+        return .settled(reason: .timeout, settledFrameSeq: seqOut, settleMs: elapsed)
+    }
+
+    public func enrichPostState(_ existing: CommandPostState?, decision: ActionSettleDecision) -> CommandPostState {
+        var post = existing ?? CommandPostState()
+        if stateMachine.observedWindowOpened && post.windowOpened == nil {
+            post.windowOpened = true
+        }
+        if stateMachine.observedFocusChanged && post.focusChanged == nil {
+            post.focusChanged = true
+        }
+        if stateMachine.observedValueChanged && post.valueChanged == nil {
+            post.valueChanged = true
+        }
+        if stateMachine.observedMenuOpened && post.menuInvoked == nil {
+            post.menuInvoked = true
+        }
+        if case .settled(let reason, let settledSeq, let settleMs) = decision {
+            if settledSeq > 0 {
+                post.settledFrameSeq = settledSeq
+            }
+            post.settleMs = (settleMs * 100.0).rounded() / 100.0
+            post.settleReason = reason.rawValue
+        }
+        return post
+    }
+}
+
 private extension NSLock {
     func withLock<T>(_ body: () -> T) -> T {
         lock()

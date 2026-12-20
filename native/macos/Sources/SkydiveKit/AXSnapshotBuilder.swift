@@ -215,26 +215,31 @@ public enum AXTreeCompactor {
         return mergeTextAndLinks(step6)
     }
 
-    private static func stripSecureAndRedactRows(_ node: AXRawNode) -> AXRawNode? {
+    private static func subtreeHasSecureNode(_ node: AXRawNode, recurseAllDescendants: Bool) -> Bool {
+        for child in node.children {
+            if AXSecurityFilter.isSecureNode(role: child.role, subrole: child.subrole) {
+                return true
+            }
+            if recurseAllDescendants && subtreeHasSecureNode(child, recurseAllDescendants: true) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func stripSecureAndRedactRows(
+        _ node: AXRawNode,
+        inheritedSensitiveRow: Bool = false
+    ) -> AXRawNode? {
         if AXSecurityFilter.isSecureNode(role: node.role, subrole: node.subrole) {
             return nil
         }
-        let hasSecureChild = node.children.contains {
-            AXSecurityFilter.isSecureNode(role: $0.role, subrole: $0.subrole)
-        }
+        let isRowOrGroup = (node.role == "AXRow" || node.role == "AXCell" || node.role == "AXGroup")
+        let inSensitiveRow = inheritedSensitiveRow || subtreeHasSecureNode(node, recurseAllDescendants: isRowOrGroup)
         var cleanChildren: [AXRawNode] = []
         for child in node.children {
-            guard var cleaned = stripSecureAndRedactRows(child) else { continue }
-            if hasSecureChild {
-                cleaned = AXRawNode(
-                    role: cleaned.role,
-                    subrole: cleaned.subrole,
-                    name: cleaned.name,
-                    value: AXSecurityFilter.sanitizeValue(cleaned.value, inSensitiveRow: true),
-                    bounds: cleaned.bounds,
-                    actions: cleaned.actions,
-                    children: cleaned.children
-                )
+            guard let cleaned = stripSecureAndRedactRows(child, inheritedSensitiveRow: inSensitiveRow) else {
+                continue
             }
             cleanChildren.append(cleaned)
         }
@@ -242,7 +247,7 @@ public enum AXTreeCompactor {
             role: node.role,
             subrole: node.subrole,
             name: node.name,
-            value: AXSecurityFilter.sanitizeValue(node.value, inSensitiveRow: hasSecureChild),
+            value: AXSecurityFilter.sanitizeValue(node.value, inSensitiveRow: inSensitiveRow),
             bounds: node.bounds,
             actions: node.actions,
             children: cleanChildren
@@ -795,6 +800,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             let defaultBtn: AXUIElement?
             let cancelBtn: AXUIElement?
             let shortcut: String?
+            let rawUncensoredValue: String?
             if let cachedProps {
                 let pos = cachedProps[kAXPositionAttribute as String] as CFTypeRef?
                 let sz = cachedProps[kAXSizeAttribute as String] as CFTypeRef?
@@ -809,12 +815,9 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 if Self.valueRoles.contains(role) {
                     var valRef: CFTypeRef?
                     let ok = AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success
-                    rawValue = ok ? AXSecurityFilter.sanitizeValue(
-                        Self.truncatedValue(valRef, maxLength: 160),
-                        inSensitiveRow: inheritedSensitiveRow
-                    ) : nil
+                    rawUncensoredValue = ok ? Self.truncatedValue(valRef, maxLength: 160) : nil
                 } else {
-                    rawValue = nil
+                    rawUncensoredValue = nil
                 }
                 if role == "AXWindow" || role == "AXSheet" || role == "AXDialog" {
                     let defRaw = cachedProps[kAXDefaultButtonAttribute as String] as CFTypeRef?
@@ -836,10 +839,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                             kAXEnabledAttribute, kAXChildrenAttribute]
                 if Self.valueRoles.contains(role) { keys.append(kAXValueAttribute) }
                 props = attributes(of: el, keys)
-                rawValue = props.count > 8 ? AXSecurityFilter.sanitizeValue(
-                    Self.truncatedValue(props[8], maxLength: 160),
-                    inSensitiveRow: inheritedSensitiveRow
-                ) : nil
+                rawUncensoredValue = props.count > 8 ? Self.truncatedValue(props[8], maxLength: 160) : nil
                 if role == "AXWindow" || role == "AXSheet" || role == "AXDialog" {
                     defaultBtn = copyElementAttribute(el, kAXDefaultButtonAttribute as CFString) ?? inheritedDefault
                     cancelBtn = copyElementAttribute(el, kAXCancelButtonAttribute as CFString) ?? inheritedCancel
@@ -849,6 +849,73 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 }
                 shortcut = nil
             }
+
+            var childElements = (props[7] as? [AXUIElement]) ?? []
+            // macOS 26 Tahoe empty-shell AXSheet probe: also inspect contents/visibleChildren/focused
+            // when a sheet reports empty AXChildren so Save/Open sheets never appear empty.
+            if childElements.isEmpty && (role == "AXSheet" || role == "AXDialog") {
+                if let contents = copyElementArrayAttribute(el, kAXContentsAttribute as CFString), !contents.isEmpty {
+                    childElements = contents
+                } else if let visible = copyElementArrayAttribute(el, kAXVisibleChildrenAttribute as CFString), !visible.isEmpty {
+                    childElements = visible
+                } else if let focusedChild = copyElementAttribute(appElement, kAXFocusedUIElementAttribute as CFString) {
+                    childElements = [focusedChild]
+                }
+            }
+            if role == "AXWindow", let sheets = copyElementArrayAttribute(el, "AXSheets" as CFString), !sheets.isEmpty {
+                for sheet in sheets where !childElements.contains(where: { CFEqual($0, sheet) }) {
+                    childElements.append(sheet)
+                }
+            }
+            // Detect whether this row/group contains an AXSecureTextField sibling or nested
+            // descendant (e.g. AXRow -> AXGroup -> ... -> AXSecureTextField) in BOTH SPI and
+            // non-SPI paths. Scans all direct children and row/group descendants up to `maxDepth`;
+            // if a row/group subtree exceeds the probe budget, fails CLOSED (`true`) so deep/wide
+            // wrapper trees can never leak sibling password values.
+            let isRowOrGroupContainer = (role == "AXRow" || role == "AXCell" || role == "AXGroup")
+            let scanMaxDepth = isRowOrGroupContainer ? max(1, maxDepth - depth) : 1
+            let rowContainsSecure: Bool = {
+                if inheritedSensitiveRow { return true }
+                var probeQueue: [(AXUIElement, Int)] = childElements.map { ($0, 1) }
+                var probed = 0
+                let maxRowProbes = 512
+                while !probeQueue.isEmpty {
+                    if probed >= maxRowProbes {
+                        // Fail-closed: treat overflowed row/group subtrees as potentially sensitive.
+                        return isRowOrGroupContainer
+                    }
+                    let (candidate, d) = probeQueue.removeFirst()
+                    probed += 1
+                    let cRole: String
+                    let cSubrole: String?
+                    let grandChildren: [AXUIElement]
+                    if let cachedChild = batchCache[candidate] {
+                        cRole = cachedChild[kAXRoleAttribute as String] as? String ?? ""
+                        cSubrole = cachedChild[kAXSubroleAttribute as String] as? String
+                        grandChildren = (d < scanMaxDepth)
+                            ? ((cachedChild[kAXChildrenAttribute as String] as? [AXUIElement]) ?? [])
+                            : []
+                    } else {
+                        cRole = copyStringAttribute(candidate, kAXRoleAttribute as CFString) ?? ""
+                        cSubrole = copyStringAttribute(candidate, kAXSubroleAttribute as CFString)
+                        if d < scanMaxDepth && (Self.containerRoles.contains(cRole) || cRole == "AXRow" || cRole == "AXCell") {
+                            grandChildren = copyElementArrayAttribute(candidate, kAXChildrenAttribute as CFString) ?? []
+                        } else {
+                            grandChildren = []
+                        }
+                    }
+                    if AXSecurityFilter.isSecureNode(role: cRole, subrole: cSubrole) {
+                        return true
+                    }
+                    if d < scanMaxDepth && !grandChildren.isEmpty {
+                        for gc in grandChildren {
+                            probeQueue.append((gc, d + 1))
+                        }
+                    }
+                }
+                return false
+            }()
+            rawValue = AXSecurityFilter.sanitizeValue(rawUncensoredValue, inSensitiveRow: rowContainsSecure)
 
             let bounds = Self.bounds(position: props[0], size: props[1])
             let hasValidBounds = bounds.count == 4 && bounds[2] > 0 && bounds[3] > 0
@@ -906,34 +973,6 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 )
             }
 
-            var childElements = (props[7] as? [AXUIElement]) ?? []
-            // macOS 26 Tahoe empty-shell AXSheet probe: also inspect contents/visibleChildren/focused
-            // when a sheet reports empty AXChildren so Save/Open sheets never appear empty.
-            if childElements.isEmpty && (role == "AXSheet" || role == "AXDialog") {
-                if let contents = copyElementArrayAttribute(el, kAXContentsAttribute as CFString), !contents.isEmpty {
-                    childElements = contents
-                } else if let visible = copyElementArrayAttribute(el, kAXVisibleChildrenAttribute as CFString), !visible.isEmpty {
-                    childElements = visible
-                } else if let focusedChild = copyElementAttribute(appElement, kAXFocusedUIElementAttribute as CFString) {
-                    childElements = [focusedChild]
-                }
-            }
-            if role == "AXWindow", let sheets = copyElementArrayAttribute(el, "AXSheets" as CFString), !sheets.isEmpty {
-                for sheet in sheets where !childElements.contains(where: { CFEqual($0, sheet) }) {
-                    childElements.append(sheet)
-                }
-            }
-            // Detect whether this row/group directly contains an AXSecureTextField sibling (P0.5).
-            let rowContainsSecure = inheritedSensitiveRow || childElements.contains { child in
-                if let cachedChild = batchCache[child] {
-                    return AXSecurityFilter.isSecureNode(
-                        role: cachedChild[kAXRoleAttribute as String] as? String ?? "",
-                        subrole: cachedChild[kAXSubroleAttribute as String] as? String
-                    )
-                }
-                return false
-            }
-
             if depth < maxDepth && !childElements.isEmpty {
                 for child in childElements.prefix(96).reversed() {
                     if stack.count + visited < maxVisited * 2 {
@@ -983,6 +1022,51 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         }
         if !misalignedRoles.isEmpty {
             candidates.removeAll { misalignedRoles.contains($0.role) }
+        }
+
+        // Semantic compaction step (AXTreeCompactor Step 1 + redundant static-text pruning):
+        // bind adjacent left/top AXStaticText labels onto unnamed actionable input controls
+        // and drop consumed static labels while keeping every actionable AXUIElement handle intact.
+        if candidates.count >= 2 {
+            var consumedStaticIndices: Set<Int> = []
+            for idx in 1..<candidates.count {
+                let ctrl = candidates[idx]
+                guard ctrl.name.isEmpty,
+                      Self.textRoles.contains(ctrl.role) || ctrl.role == "AXPopUpButton" || ctrl.role == "AXCheckBox" || ctrl.role == "AXRadioButton" || ctrl.role == "AXSlider",
+                      ctrl.bounds.count == 4 else { continue }
+                let prev = candidates[idx - 1]
+                guard !consumedStaticIndices.contains(idx - 1),
+                      prev.role == "AXStaticText",
+                      !prev.name.isEmpty,
+                      prev.bounds.count == 4 else { continue }
+                let sameRowLeft = abs(prev.bounds[1] - ctrl.bounds[1]) <= 24.0 &&
+                    ctrl.bounds[0] >= prev.bounds[0] - 4.0 &&
+                    (ctrl.bounds[0] - (prev.bounds[0] + prev.bounds[2])) <= 180.0
+                let stackedAbove = abs(prev.bounds[0] - ctrl.bounds[0]) <= 32.0 &&
+                    ctrl.bounds[1] >= prev.bounds[1] - 2.0 &&
+                    (ctrl.bounds[1] - (prev.bounds[1] + prev.bounds[3])) <= 36.0
+                if sameRowLeft || stackedAbove {
+                    candidates[idx] = CandidateNode(
+                        element: ctrl.element,
+                        identifier: ctrl.identifier,
+                        role: ctrl.role,
+                        name: prev.name,
+                        value: ctrl.value,
+                        enabled: ctrl.enabled,
+                        bounds: ctrl.bounds,
+                        actions: ctrl.actions,
+                        actionable: ctrl.actionable,
+                        isDefault: ctrl.isDefault,
+                        isCancel: ctrl.isCancel,
+                        inDialog: ctrl.inDialog,
+                        shortcut: ctrl.shortcut
+                    )
+                    consumedStaticIndices.insert(idx - 1)
+                }
+            }
+            if !consumedStaticIndices.isEmpty {
+                candidates = candidates.enumerated().compactMap { consumedStaticIndices.contains($0.offset) ? nil : $0.element }
+            }
         }
 
         // Actionable + enabled controls first, then reading order (y-bucket 8pt, then x).

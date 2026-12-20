@@ -75,13 +75,39 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var voiceEventSeq: UInt64 = 0
     private var captureEnabledFromSession = false
     private var isStarted = false
-    private var pendingConfirmId: String?
+    private final class PendingSettlerContext: @unchecked Sendable {
+        var settler: PreArmedActionSettler
+        var resultObj: [String: JSONValue] = [:]
+        var outcomePostState: CommandPostState?
+        var correlationId: String?
+        var inputCapturePID: pid_t?
+        var timeoutTimer: DispatchSourceTimer?
+        var probeTimer: DispatchSourceTimer?
+        var isFlushed = false
+
+        init(settler: PreArmedActionSettler, correlationId: String?, inputCapturePID: pid_t?) {
+            self.settler = settler
+            self.correlationId = correlationId
+            self.inputCapturePID = inputCapturePID
+        }
+
+        func cancelTimers() {
+            timeoutTimer?.cancel()
+            timeoutTimer = nil
+            probeTimer?.cancel()
+            probeTimer = nil
+        }
+    }
+
+    private var pendingConfirmPayload: ConfirmRequestPayload?
     private var pendingConfirmFrontmost: String?
     private var pendingConfirmFrameGen: UInt64 = 0
     private var audioSeq: UInt32 = 0
     private var lastObservedFrameGen: UInt64 = 0
     private var axObservations = AXObservationQueue()
-    private var activeSettler: ActionSettlerStateMachine?
+    private var pendingSettlerContext: PendingSettlerContext?
+    private var activeCommandId: String?
+    private var activeCommandCorrelationId: String?
     private var lastSentPermissions: PermissionsSnapshot?
     private var workspaceObserver: NSObjectProtocol?
     private var shouldExitOnStop = true
@@ -156,21 +182,31 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     public func stop(reason: String = "shutdown") {
         let monoMs = SkydiveProtocolConstants.monotonicNowMs()
         let ntpMs = SkydiveProtocolConstants.ntpNowMs()
-        commandExecutor.cancelCurrentExecution()
-        inputTap.setDrivingTurn(false)
-        inputTap.setComposerCapturingText(false)
-        let released = modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
-        if !released.isEmpty && SkydiveProtocolConstants.validNackReasons.contains(reason) {
-            socketClient.sendText(
-                type: "computer.input.nack",
-                data: [
+        interruptionLock.withLock {
+            let (corrCmdId, corrId, pending) = claimPendingSettlerAndCorrelation(nowMs: monoMs)
+            commandExecutor.cancelCurrentExecution()
+            inputTap.setDrivingTurn(false)
+            inputTap.setComposerCapturingText(false)
+            let released = modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
+            if !released.isEmpty && SkydiveProtocolConstants.validNackReasons.contains(reason) {
+                var nackData: [String: JSONValue] = [
                     "reason": .string(reason),
                     "held_released": .array(released.map { .string($0) }),
                     "scope": .string(InputNackScope.all.rawValue),
                     "interrupt_monotonic_ms": .double(monoMs),
                     "interrupt_ntp_ms": .double(ntpMs),
                 ]
-            )
+                if let corrCmdId { nackData["cmd_id"] = .string(corrCmdId) }
+                if let corrId { nackData["correlation_id"] = .string(corrId) }
+                socketClient.sendText(
+                    type: "computer.input.nack",
+                    data: nackData,
+                    correlationId: corrId
+                )
+            }
+            if let (ctx, decision) = pending {
+                emitSettledCommandResultLocked(context: ctx, decision: decision)
+            }
         }
         cancelPendingConfirmIfAny()
         speechManager.clearAudio()
@@ -192,6 +228,85 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
+    /// Synchronous emergency teardown invoked directly by `ParentDeathWatchdog` on parent `SIGKILL` [D4-04].
+    /// Releases AI-held modifiers immediately off-main-thread so physical keys never remain stuck;
+    /// kernel `_exit(0)` immediately reclaims Mach ports, threads, and sockets in <5 ms without blocking.
+    public func emergencyParentExitCleanup() {
+        commandExecutor.cancelCurrentExecution()
+        inputTap.setDrivingTurn(false)
+        inputTap.setComposerCapturingText(false)
+        _ = modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
+        let ctx = stateLock.withLock { () -> PendingSettlerContext? in
+            let current = pendingSettlerContext
+            pendingSettlerContext = nil
+            activeCommandId = nil
+            activeCommandCorrelationId = nil
+            return current
+        }
+        ctx?.cancelTimers()
+        hotKeyManager.unregister()
+    }
+
+    /// Must be called ONLY while holding `interruptionLock` (`interruptionLock -> stateLock`).
+    private func claimPendingSettlerAndCorrelation(
+        cmdId: String? = nil,
+        nowMs: Double = SkydiveProtocolConstants.monotonicNowMs()
+    ) -> (String?, String?, (PendingSettlerContext, ActionSettleDecision)?) {
+        stateLock.withLock {
+            let corrCmd = activeCommandId
+            let corrId = activeCommandCorrelationId
+            guard let ctx = pendingSettlerContext, !ctx.isFlushed else {
+                return (corrCmd, corrId, nil)
+            }
+            if let cmdId, ctx.settler.cmdId != cmdId {
+                return (corrCmd, corrId, nil)
+            }
+            pendingSettlerContext = nil
+            if activeCommandId == ctx.settler.cmdId {
+                activeCommandId = nil
+                activeCommandCorrelationId = nil
+            }
+            ctx.isFlushed = true
+            ctx.cancelTimers()
+            guard ctx.settler.isExecutionCompleted else {
+                return (corrCmd, corrId, nil)
+            }
+            return (corrCmd, corrId, (ctx, ctx.settler.forceTimeout(nowMs: nowMs)))
+        }
+    }
+
+    private func flushPendingSettler(cmdId: String? = nil, nowMs: Double = SkydiveProtocolConstants.monotonicNowMs()) {
+        interruptionLock.withLock {
+            let (_, _, claimed) = claimPendingSettlerAndCorrelation(cmdId: cmdId, nowMs: nowMs)
+            if let (ctx, decision) = claimed {
+                emitSettledCommandResultLocked(context: ctx, decision: decision)
+            }
+        }
+    }
+
+    /// Must be called ONLY while holding `interruptionLock` so receipt emission, video-frame
+    /// pinning/substitution, and concurrent NACK correlation are strictly serialized [D2-01, D2-06].
+    private func emitSettledCommandResultLocked(context: PendingSettlerContext, decision: ActionSettleDecision) {
+        var finalObj = context.resultObj
+        var enriched = context.settler.enrichPostState(context.outcomePostState, decision: decision)
+        if let settledSeq = enriched.settledFrameSeq, let seq32 = UInt32(exactly: settledSeq) {
+            switch socketClient.resolveOrPinSettledVideoFrame(seq: seq32) {
+            case .alreadyTransmitted(let validSeq), .promoted(let validSeq), .substituted(let validSeq):
+                enriched.settledFrameSeq = UInt64(validSeq)
+            case .unavailable:
+                enriched.settledFrameSeq = nil
+            }
+        }
+        if !enriched.isEmpty {
+            finalObj["post_state"] = .object(enriched.toJSONObject())
+        }
+        socketClient.sendText(
+            type: "computer.command.results",
+            data: finalObj,
+            correlationId: context.correlationId
+        )
+    }
+
     private func wireCallbacks() {
         socketClient.onConnectionStateChanged = { [weak self] connected, _ in
             guard let self else { return }
@@ -201,6 +316,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.stateLock.withLock { self.lastSentPermissions = perms }
                 self.socketClient.sendText(type: "permissions.status", data: perms.toJSONObject())
             } else {
+                self.flushPendingSettler()
                 self.commandExecutor.cancelCurrentExecution()
                 _ = self.modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
                 self.speechManager.clearAudio()
@@ -237,7 +353,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 if frameGenNow > self.lastObservedFrameGen {
                     self.lastObservedFrameGen = frameGenNow
                 }
-                let stale = (self.pendingConfirmId != nil && self.pendingConfirmFrameGen > 0 && frameGenNow > self.pendingConfirmFrameGen)
+                let stale = (self.pendingConfirmPayload != nil && self.pendingConfirmFrameGen > 0 && frameGenNow > self.pendingConfirmFrameGen)
                 return (stale, bumped)
             }
             if genBumped {
@@ -250,9 +366,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if staleConfirm {
                 self.cancelPendingConfirmIfAny()
             }
-            self.socketClient.sendText(type: "media.frame.meta", data: meta)
-            self.socketClient.sendBinary(
-                MediaFrame(
+            self.socketClient.sendScreenFrame(
+                meta: meta,
+                frame: MediaFrame(
                     kind: .screenJPEG,
                     timestamp: Date().timeIntervalSince1970,
                     seq: seq,
@@ -279,8 +395,22 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         captureManager.onROIFeatureReady = { [weak self] jpeg, seq, _ in
             guard let self else { return }
-            self.socketClient.sendBinary(
-                MediaFrame(
+            self.socketClient.sendROIFrame(
+                meta: nil,
+                frame: MediaFrame(
+                    kind: .roiJPEG,
+                    timestamp: Date().timeIntervalSince1970,
+                    seq: seq,
+                    payload: jpeg
+                )
+            )
+        }
+
+        captureManager.onROIInspectFrameReady = { [weak self] jpeg, meta, seq in
+            guard let self else { return }
+            self.socketClient.sendROIFrame(
+                meta: meta,
+                frame: MediaFrame(
                     kind: .roiJPEG,
                     timestamp: Date().timeIntervalSince1970,
                     seq: seq,
@@ -291,25 +421,32 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         captureManager.onLumaGridSampled = { [weak self] grid, seq, monoMs in
             guard let self else { return }
-            let settled = self.stateLock.withLock { () -> Bool in
-                guard var settler = self.activeSettler else { return false }
-                let decision = settler.ingestFrame(grid: grid, frameSeq: seq, nowMs: monoMs)
-                if case .settled = decision {
-                    self.activeSettler = nil
-                    return true
+            self.interruptionLock.withLock {
+                let claimed: (PendingSettlerContext, ActionSettleDecision)? = self.stateLock.withLock {
+                    guard let ctx = self.pendingSettlerContext, !ctx.isFlushed else { return nil }
+                    let decision = ctx.settler.ingestFrame(grid: grid, frameSeq: seq, nowMs: monoMs)
+                    if case .settled = decision {
+                        self.pendingSettlerContext = nil
+                        if self.activeCommandId == ctx.settler.cmdId {
+                            self.activeCommandId = nil
+                            self.activeCommandCorrelationId = nil
+                        }
+                        ctx.isFlushed = true
+                        ctx.cancelTimers()
+                        return (ctx, decision)
+                    }
+                    return nil
                 }
-                self.activeSettler = settler
-                return false
-            }
-            if settled {
-                self.captureManager.requestPostActionFrame(after: monoMs)
+                if let (ctx, decision) = claimed {
+                    self.emitSettledCommandResultLocked(context: ctx, decision: decision)
+                }
             }
         }
 
         axObserverMonitor.onEvent = { [weak self] event in
             guard let self else { return }
             self.stateLock.withLock {
-                self.activeSettler?.recordAXEvent(event)
+                self.pendingSettlerContext?.settler.recordAXEvent(event)
             }
         }
 
@@ -518,9 +655,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.inputTap.setDrivingTurn(false)
             self.inputTap.setMode(baseSessionMode)
             self.interruptionLock.withLock {
+                let (_, _, pending) = self.claimPendingSettlerAndCorrelation()
                 self.commandExecutor.recordInterruption()
                 _ = self.modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
                 self.socketClient.sendText(type: "ui.action", data: ["action": .string("stop")])
+                if let (ctx, decision) = pending {
+                    self.emitSettledCommandResultLocked(context: ctx, decision: decision)
+                }
             }
             self.cancelPendingConfirmIfAny()
             if self.stateLock.withLock({ self.isMicStreaming }) {
@@ -536,19 +677,30 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         overlayController.onConfirmResponse = { [weak self] confirmId, approved in
             guard let self else { return }
-            self.stateLock.withLock {
-                if self.pendingConfirmId == confirmId {
-                    self.pendingConfirmId = nil
-                    self.pendingConfirmFrontmost = nil
-                    self.pendingConfirmFrameGen = 0
+            let matchedPayload = self.stateLock.withLock { () -> ConfirmRequestPayload? in
+                guard let payload = self.pendingConfirmPayload, payload.confirmId == confirmId else {
+                    return nil
                 }
+                self.pendingConfirmPayload = nil
+                self.pendingConfirmFrontmost = nil
+                self.pendingConfirmFrameGen = 0
+                return payload
+            }
+            guard let matchedPayload else { return }
+            var responseData: [String: JSONValue] = [
+                "confirm_id": .string(confirmId),
+                "approved": .bool(approved),
+            ]
+            if let sid = matchedPayload.sessionId, !sid.isEmpty,
+               let tid = matchedPayload.turnId, !tid.isEmpty,
+               let aid = matchedPayload.actionId, !aid.isEmpty {
+                responseData["session_id"] = .string(sid)
+                responseData["turn_id"] = .string(tid)
+                responseData["action_id"] = .string(aid)
             }
             self.socketClient.sendText(
                 type: "confirm.response",
-                data: [
-                    "confirm_id": .string(confirmId),
-                    "approved": .bool(approved),
-                ]
+                data: responseData
             )
         }
 
@@ -575,7 +727,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
             let shouldCancelConfirm = self.stateLock.withLock { () -> Bool in
                 if self.currentMode != .background { self.axObservations.reset(after: activatedAt) }
-                guard self.pendingConfirmId != nil else { return false }
+                guard self.pendingConfirmPayload != nil else { return false }
                 return self.pendingConfirmFrontmost != bundleID
             }
             if shouldCancelConfirm {
@@ -790,7 +942,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
 
         case "computer.commands":
-            handleComputerCommands(envelope.data)
+            handleComputerCommands(envelope.data, correlationId: envelope.correlationId ?? envelope.id)
 
         case "computer.inspect.request":
             handleInspectRequest(envelope.data)
@@ -1020,7 +1172,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         emitLauncherState()
     }
 
-    private func handleComputerCommands(_ data: [String: JSONValue]) {
+    private func handleComputerCommands(_ data: [String: JSONValue], correlationId: String? = nil) {
         let received = SkydiveProtocolConstants.monotonicNowMs()
         guard let payload = decodeDictionary(data, as: ComputerCommandsPayload.self) else {
             return
@@ -1047,12 +1199,41 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let enqueueGen = commandExecutor.currentCancellationGeneration()
         commandQueue.async { [weak self] in
             guard let self else { return }
+            // Strictly FIFO receipts: finalize any prior pending settler before running next batch.
+            self.flushPendingSettler()
+
             let started = SkydiveProtocolConstants.monotonicNowMs()
-            let modeStillAllowed = self.stateLock.withLock {
-                self.currentMode == payload.mode ||
+            let preActionBaseline = payload.needsPostActionFrame ? self.captureManager.latestLumaGrid() : nil
+            let preActionFrameSeq = self.captureManager.currentPublishedFrameSeq()
+            let primaryVerb = payload.cmds.last?.verb ?? "click"
+            let settleTimeoutMs = ActionSettlerStateMachine.recommendedTimeoutMs(verb: primaryVerb)
+            let preTargetPID = payload.inputCapturePID ?? self.axObserverMonitor.currentObservedPID()
+
+            let modeStillAllowed = self.stateLock.withLock { () -> Bool in
+                let ok = self.currentMode == payload.mode ||
                     payload.mode == .dryRun ||
                     (payload.mode == .guide && (self.sessionMode == .drive || self.sessionMode == .background))
+                self.activeCommandId = payload.cmdId
+                self.activeCommandCorrelationId = correlationId
+                if ok, let baseline = preActionBaseline {
+                    let preArmed = PreArmedActionSettler(
+                        cmdId: payload.cmdId,
+                        cancelGeneration: enqueueGen,
+                        preActionFrameSeq: preActionFrameSeq,
+                        baselineGrid: baseline,
+                        targetPID: preTargetPID,
+                        armedAtMs: started,
+                        timeoutMs: settleTimeoutMs
+                    )
+                    self.pendingSettlerContext = PendingSettlerContext(
+                        settler: preArmed,
+                        correlationId: correlationId,
+                        inputCapturePID: payload.inputCapturePID
+                    )
+                }
+                return ok
             }
+
             let outcome: CommandExecutionOutcome
             if modeAllowed && modeStillAllowed &&
                 self.commandExecutor.currentCancellationGeneration() == enqueueGen {
@@ -1070,15 +1251,21 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 let nackMonoMs = SkydiveProtocolConstants.monotonicNowMs()
                 let nackNtpMs = SkydiveProtocolConstants.ntpNowMs()
                 let released = self.modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
+                var nackPayload: [String: JSONValue] = [
+                    "reason": .string(nack),
+                    "held_released": .array(released.map { .string($0) }),
+                    "scope": .string(InputNackScope.all.rawValue),
+                    "interrupt_monotonic_ms": .double(nackMonoMs),
+                    "interrupt_ntp_ms": .double(nackNtpMs),
+                    "cmd_id": .string(payload.cmdId),
+                ]
+                if let correlationId {
+                    nackPayload["correlation_id"] = .string(correlationId)
+                }
                 self.socketClient.sendText(
                     type: "computer.input.nack",
-                    data: [
-                        "reason": .string(nack),
-                        "held_released": .array(released.map { .string($0) }),
-                        "scope": .string(InputNackScope.all.rawValue),
-                        "interrupt_monotonic_ms": .double(nackMonoMs),
-                        "interrupt_ntp_ms": .double(nackNtpMs),
-                    ]
+                    data: nackPayload,
+                    correlationId: correlationId
                 )
             }
 
@@ -1112,16 +1299,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if let postState = outcome.postState, !postState.isEmpty {
                 resultObj["post_state"] = .object(postState.toJSONObject())
             }
-            if outcome.code == .cancelled || outcome.code == .staleContext {
-                self.interruptionLock.withLock {
-                    self.socketClient.sendText(type: "computer.command.results", data: resultObj)
-                }
-            } else {
-                self.socketClient.sendText(type: "computer.command.results", data: resultObj)
-            }
 
-            if payload.needsPostActionFrame && (outcome.ok || outcome.code == .staleContext) &&
-                self.commandExecutor.currentCancellationGeneration() == enqueueGen {
+            let canAwaitSettle = payload.needsPostActionFrame &&
+                preActionBaseline != nil &&
+                (outcome.ok || outcome.code == .staleContext) &&
+                self.commandExecutor.currentCancellationGeneration() == enqueueGen
+
+            if canAwaitSettle {
                 if outcome.ok && payload.mode == .background {
                     let postTarget = self.commandExecutor.currentBackgroundTarget()
                     self.captureManager.setCaptureTarget(
@@ -1129,20 +1313,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         bundleID: postTarget.bundleID ?? payload.targetBundleId,
                         pid: postTarget.pid
                     )
-                }
-                self.stateLock.withLock {
-                    self.axObservations.didAct(at: outcome.completedMonotonicMs)
-                    if let baseline = self.captureManager.latestLumaGrid() {
-                        let primaryVerb = payload.cmds.last?.verb ?? "click"
-                        let timeout = ActionSettlerStateMachine.recommendedTimeoutMs(verb: primaryVerb)
-                        let targetPID = payload.inputCapturePID ?? self.axObserverMonitor.currentObservedPID()
-                        self.activeSettler = ActionSettlerStateMachine(
-                            baselineGrid: baseline,
-                            targetPID: targetPID,
-                            startedAtMs: outcome.completedMonotonicMs,
-                            timeoutMs: timeout
-                        )
-                    }
                 }
                 let readNext = outcome.ok && payload.mode == .drive && payload.cmds.count == 1 &&
                     payload.cmds.first?.verb == "click" && payload.cmds.first?.readLabelsAfter == true
@@ -1153,9 +1323,82 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         recordedAtMs: outcome.completedMonotonicMs
                     )
                 }
-                self.captureManager.requestPostActionFrame(
-                    after: outcome.completedMonotonicMs,
-                    readingFrom: readNext ? payload.frameSeq : nil, owner: payload.inputCapturePID
+
+                let armed = self.stateLock.withLock { () -> PendingSettlerContext? in
+                    self.axObservations.didAct(at: outcome.completedMonotonicMs)
+                    guard let ctx = self.pendingSettlerContext,
+                          !ctx.isFlushed,
+                          ctx.settler.cmdId == payload.cmdId else {
+                        return nil
+                    }
+                    ctx.resultObj = resultObj
+                    ctx.outcomePostState = outcome.postState
+                    ctx.settler.markExecutionCompleted(at: outcome.completedMonotonicMs)
+                    return ctx
+                }
+
+                if let ctx = armed {
+                    let probe = DispatchSource.makeTimerSource(queue: self.commandQueue)
+                    probe.schedule(deadline: .now() + .milliseconds(75))
+                    probe.setEventHandler { [weak self] in
+                        guard let self else { return }
+                        let stillWaiting = self.stateLock.withLock {
+                            self.pendingSettlerContext?.settler.cmdId == payload.cmdId &&
+                                self.pendingSettlerContext?.isFlushed == false
+                        }
+                        if stillWaiting {
+                            self.captureManager.requestPostActionFrame(
+                                after: outcome.completedMonotonicMs,
+                                owner: payload.inputCapturePID
+                            )
+                        }
+                    }
+
+                    let timer = DispatchSource.makeTimerSource(queue: self.commandQueue)
+                    let deadlineMs = max(50, Int(settleTimeoutMs.rounded(.up)))
+                    timer.schedule(deadline: .now() + .milliseconds(deadlineMs))
+                    timer.setEventHandler { [weak self] in
+                        self?.flushPendingSettler(cmdId: payload.cmdId)
+                    }
+
+                    self.stateLock.withLock {
+                        if self.pendingSettlerContext === ctx && !ctx.isFlushed {
+                            ctx.probeTimer = probe
+                            ctx.timeoutTimer = timer
+                            probe.resume()
+                            timer.resume()
+                        } else {
+                            probe.cancel()
+                            timer.cancel()
+                        }
+                    }
+
+                    self.captureManager.requestPostActionFrame(
+                        after: outcome.completedMonotonicMs,
+                        readingFrom: readNext ? payload.frameSeq : nil,
+                        owner: payload.inputCapturePID
+                    )
+                    return
+                }
+            }
+
+            // Non-settling, dry-run, or interrupted commands emit their receipt immediately
+            // while holding `interruptionLock` before clearing `activeCommandId`.
+            self.interruptionLock.withLock {
+                self.stateLock.withLock {
+                    if self.pendingSettlerContext?.settler.cmdId == payload.cmdId {
+                        self.pendingSettlerContext?.cancelTimers()
+                        self.pendingSettlerContext = nil
+                    }
+                    if self.activeCommandId == payload.cmdId {
+                        self.activeCommandId = nil
+                        self.activeCommandCorrelationId = nil
+                    }
+                }
+                self.socketClient.sendText(
+                    type: "computer.command.results",
+                    data: resultObj,
+                    correlationId: correlationId
                 )
             }
         }
@@ -1168,16 +1411,27 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     ) {
         captureManager.clearPendingPointerMarker()
         interruptionLock.withLock {
+            let (corrCmdId, corrId, pending) = claimPendingSettlerAndCorrelation(nowMs: mono)
             commandExecutor.recordInterruption(monotonicMs: mono, ntpMs: ntp)
             inputTap.setDrivingTurn(false)
             let released = modifierTracker.releaseAIHeldOnly(postEvents: AXIsProcessTrusted())
-            socketClient.sendText(type: "computer.input.nack", data: [
+            var nackData: [String: JSONValue] = [
                 "reason": .string(reason),
                 "held_released": .array(released.map { .string($0) }),
                 "scope": .string(scope.rawValue),
                 "interrupt_monotonic_ms": .double(mono),
                 "interrupt_ntp_ms": .double(ntp),
-            ])
+            ]
+            if let corrCmdId { nackData["cmd_id"] = .string(corrCmdId) }
+            if let corrId { nackData["correlation_id"] = .string(corrId) }
+            socketClient.sendText(
+                type: "computer.input.nack",
+                data: nackData,
+                correlationId: corrId
+            )
+            if let (ctx, decision) = pending {
+                emitSettledCommandResultLocked(context: ctx, decision: decision)
+            }
         }
     }
 
@@ -1222,7 +1476,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let gen = frameFence.currentSnapshot().frameGen
         stateLock.withLock {
-            pendingConfirmId = payload.confirmId
+            pendingConfirmPayload = payload
             pendingConfirmFrontmost = front
             pendingConfirmFrameGen = gen
         }
@@ -1230,10 +1484,27 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func cancelPendingConfirmIfAny() {
-        let hasPending = stateLock.withLock { pendingConfirmId != nil }
-        if hasPending {
-            overlayController.cancelPendingConfirm(approved: false)
+        let matchedPayload = stateLock.withLock { () -> ConfirmRequestPayload? in
+            guard let payload = pendingConfirmPayload else { return nil }
+            pendingConfirmPayload = nil
+            pendingConfirmFrontmost = nil
+            pendingConfirmFrameGen = 0
+            return payload
         }
+        guard let matchedPayload else { return }
+        overlayController.cancelPendingConfirm(approved: false, sendResponse: false)
+        var responseData: [String: JSONValue] = [
+            "confirm_id": .string(matchedPayload.confirmId),
+            "approved": .bool(false),
+        ]
+        if let sid = matchedPayload.sessionId, !sid.isEmpty,
+           let tid = matchedPayload.turnId, !tid.isEmpty,
+           let aid = matchedPayload.actionId, !aid.isEmpty {
+            responseData["session_id"] = .string(sid)
+            responseData["turn_id"] = .string(tid)
+            responseData["action_id"] = .string(aid)
+        }
+        socketClient.sendText(type: "confirm.response", data: responseData)
     }
 
     private func handleInspectRequest(_ data: [String: JSONValue]) {
@@ -1253,7 +1524,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             rect = nil
         }
         captureManager.requestInspectFrame(
-            requestId: payload.requestId, rect: rect, tier: payload.tier, readLabels: payload.readLabels == true
+            requestId: payload.requestId,
+            rect: rect,
+            tier: payload.tier,
+            readLabels: payload.readLabels == true,
+            roiNative1x: payload.roiNative1x == true
         )
     }
 
@@ -1428,6 +1703,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         captureManager.clearPendingPointerMarker()
         let monoMs = SkydiveProtocolConstants.monotonicNowMs()
         let ntpMs = SkydiveProtocolConstants.ntpNowMs()
+        flushPendingSettler(nowMs: monoMs)
         commandExecutor.recordInterruption(monotonicMs: monoMs, ntpMs: ntpMs)
         inputTap.setDrivingTurn(false)
         let (activeMode, baseSessionMode) = stateLock.withLock { () -> (SkydiveMode, SkydiveMode) in
@@ -1612,7 +1888,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         } else if stateLock.withLock({ currentMode != .dryRun }) && CGPreflightScreenCaptureAccess() {
             captureManager.requestWarmupFrame()
         }
-        overlayController.setVisibility(visible: next.visible, openComposer: next.openComposer)
+        overlayController.setVisibility(
+            visible: next.visible,
+            openComposer: next.openComposer,
+            userInitiated: true
+        )
         emitLauncherState()
     }
 
@@ -1705,9 +1985,22 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
 @available(macOS 14.0, *)
 public enum SkydiveAppMain {
+    private static var parentWatchdog: ParentDeathWatchdog?
+
+    public static func parseParentPID(args: [String], environment: [String: String]) -> (pid: pid_t, explicit: Bool) {
+        if let rawArg = argValue("--parent-pid", in: args)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Int32(rawArg), parsed > 1 {
+            return (parsed, true)
+        }
+        if let rawEnv = environment["SKYDIVE_PARENT_PID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let parsed = Int32(rawEnv), parsed > 1 {
+            return (parsed, true)
+        }
+        return (Darwin.getppid(), false)
+    }
+
     public static func run() {
         signal(SIGPIPE, SIG_IGN)
-        _ = CGMainDisplayID()
 
         let args = CommandLine.arguments
         if args.contains("--version") {
@@ -1717,6 +2010,10 @@ public enum SkydiveAppMain {
         }
 
         let env = ProcessInfo.processInfo.environment
+        let parentInfo = parseParentPID(args: args, environment: env)
+        let initialParentIdentity = parentInfo.pid > 1
+            ? ParentDeathWatchdog.queryProcessIdentity(pid: parentInfo.pid)
+            : nil
         let socketPath = argValue("--control-socket", in: args)
             ?? env["SKYDIVE_CONTROL_SOCKET"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             ?? ""
@@ -1738,7 +2035,35 @@ public enum SkydiveAppMain {
         unsetenv("SKYDIVE_CONTROL_SOCKET")
         unsetenv("SKYDIVE_CONTROL_TOKEN")
         unsetenv("SKYDIVE_CONTROL_TOKEN_FILE")
+        unsetenv("SKYDIVE_CONTROL_TOKEN_FD")
+        unsetenv("SKYDIVE_PARENT_PID")
 
+        final class CoordinatorWatchdogBox: @unchecked Sendable {
+            let lock = NSLock()
+            weak var coordinator: SkydiveCoordinator?
+        }
+        let coordinatorBox = CoordinatorWatchdogBox()
+
+        // Arm `kqueue` parent-death watchdog BEFORE `CGMainDisplayID()` / `NSApplication.shared`
+        // so parent `SIGKILL` terminates in <200 ms even during cold WindowServer registration [D4-04].
+        if parentInfo.pid > 1 {
+            let watchdog = ParentDeathWatchdog()
+            parentWatchdog = watchdog
+            watchdog.start(
+                parentPID: parentInfo.pid,
+                verifyDirectParent: !parentInfo.explicit,
+                expectedIdentity: initialParentIdentity
+            ) {
+                DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + .milliseconds(120)) {
+                    Darwin._exit(0)
+                }
+                let live = coordinatorBox.lock.withLock { coordinatorBox.coordinator }
+                live?.emergencyParentExitCleanup()
+                Darwin._exit(0)
+            }
+        }
+
+        _ = CGMainDisplayID()
         let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
         let allowDemoCapture = parseAllowDemoCapture(args: args, environment: env)
         let app = NSApplication.shared
@@ -1751,6 +2076,10 @@ public enum SkydiveAppMain {
             appVersion: appVersion,
             allowDemoCapture: allowDemoCapture
         )
+        coordinatorBox.lock.withLock {
+            coordinatorBox.coordinator = coordinator
+        }
+
         coordinator.start()
         app.run()
     }

@@ -3,6 +3,178 @@ import Foundation
 import Network
 import Security
 
+/// 3-tier outbound priority scheduler for UDS WebSocket framing [D2-06]:
+/// - `.control` (0): JSON control envelopes, NACKs, receipts, mic audio, and pinned settled frames (NEVER dropped).
+/// - `.roi` (1): 1:1 Retina `.roiJPEG` + paired `media.frame.meta` (NEVER dropped, behind control).
+/// - `.video` (2): Live `.screenJPEG` + paired `media.frame.meta` (sheds stale older unpinned frames under backpressure).
+public enum OutboundFramePriority: Int, Comparable, Sendable {
+    case control = 0
+    case roi = 1
+    case video = 2
+
+    public static func < (lhs: OutboundFramePriority, rhs: OutboundFramePriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+public struct OutboundScheduledUnit: Sendable, Equatable {
+    public struct WireChunk: Sendable, Equatable {
+        public let opcode: UInt8
+        public let payload: Data
+
+        public init(opcode: UInt8, payload: Data) {
+            self.opcode = opcode
+            self.payload = payload
+        }
+    }
+
+    public let priority: OutboundFramePriority
+    public let frameSeq: UInt32?
+    public let chunks: [WireChunk]
+
+    public init(priority: OutboundFramePriority, frameSeq: UInt32? = nil, chunks: [WireChunk]) {
+        self.priority = priority
+        self.frameSeq = frameSeq
+        self.chunks = chunks
+    }
+}
+
+public enum PinVideoFrameResult: Equatable, Sendable {
+    case alreadyTransmitted(UInt32)
+    case promoted(UInt32)
+    case substituted(UInt32)
+    case unavailable
+}
+
+public struct OutboundFrameScheduler: Sendable {
+    public let maxInFlightUnits: Int
+    public let maxQueuedVideoUnits: Int
+
+    public private(set) var inFlightUnits: Int = 0
+    public private(set) var droppedVideoFrames: UInt64 = 0
+
+    private var controlQueue: [OutboundScheduledUnit] = []
+    private var roiQueue: [OutboundScheduledUnit] = []
+    private var videoQueue: [OutboundScheduledUnit] = []
+    private var recentTransmittedSeqs: [UInt32] = []
+
+    public init(maxInFlightUnits: Int = 2, maxQueuedVideoUnits: Int = 1) {
+        self.maxInFlightUnits = max(1, maxInFlightUnits)
+        self.maxQueuedVideoUnits = max(1, maxQueuedVideoUnits)
+    }
+
+    public var queuedControlCount: Int { controlQueue.count }
+    public var queuedROICount: Int { roiQueue.count }
+    public var queuedVideoCount: Int { videoQueue.count }
+
+    public mutating func reset() {
+        inFlightUnits = 0
+        controlQueue.removeAll()
+        roiQueue.removeAll()
+        videoQueue.removeAll()
+        recentTransmittedSeqs.removeAll()
+    }
+
+    public mutating func enqueue(_ unit: OutboundScheduledUnit) {
+        switch unit.priority {
+        case .control:
+            controlQueue.append(unit)
+        case .roi:
+            roiQueue.append(unit)
+        case .video:
+            if videoQueue.count >= maxQueuedVideoUnits {
+                let overflow = (videoQueue.count - maxQueuedVideoUnits) + 1
+                let dropCount = min(overflow, videoQueue.count)
+                if dropCount > 0 {
+                    videoQueue.removeFirst(dropCount)
+                    droppedVideoFrames &+= UInt64(dropCount)
+                }
+            }
+            videoQueue.append(unit)
+        }
+    }
+
+    /// Ensures a settled frame reference can NEVER point at a video frame dropped by backpressure:
+    /// - `.promoted(seq)` if `seq` was waiting in `videoQueue` (moved into `controlQueue` ahead of receipts),
+    /// - `.alreadyTransmitted(seq)` if `seq` is already transmitted or in `controlQueue`/`roiQueue`,
+    /// - `.substituted(newerSeq)` if `seq` was shed in favor of a fresher `newerSeq > seq` (promoting `newerSeq` if queued),
+    /// - `.unavailable` if no frame `>= seq` was retained or transmitted.
+    public mutating func resolveOrPinSettledVideoFrame(seq: UInt32) -> PinVideoFrameResult {
+        if let idx = videoQueue.firstIndex(where: { $0.frameSeq == seq }) {
+            let unit = videoQueue.remove(at: idx)
+            controlQueue.append(
+                OutboundScheduledUnit(priority: .control, frameSeq: unit.frameSeq, chunks: unit.chunks)
+            )
+            return .promoted(seq)
+        }
+        if controlQueue.contains(where: { $0.frameSeq == seq }) ||
+            roiQueue.contains(where: { $0.frameSeq == seq }) ||
+            recentTransmittedSeqs.contains(seq) {
+            return .alreadyTransmitted(seq)
+        }
+        if let newestIdx = videoQueue.indices.last,
+           let newestSeq = videoQueue[newestIdx].frameSeq,
+           newestSeq > seq {
+            let unit = videoQueue.remove(at: newestIdx)
+            controlQueue.append(
+                OutboundScheduledUnit(priority: .control, frameSeq: unit.frameSeq, chunks: unit.chunks)
+            )
+            return .substituted(newestSeq)
+        }
+        if let newestSent = recentTransmittedSeqs.last(where: { $0 > seq }) {
+            return .substituted(newestSent)
+        }
+        return .unavailable
+    }
+
+    @discardableResult
+    public mutating func pinVideoFrame(seq: UInt32) -> Bool {
+        if case .promoted = resolveOrPinSettledVideoFrame(seq: seq) {
+            return true
+        }
+        return false
+    }
+
+    private mutating func noteTransmitted(_ unit: OutboundScheduledUnit) {
+        guard let seq = unit.frameSeq else { return }
+        recentTransmittedSeqs.append(seq)
+        if recentTransmittedSeqs.count > 64 {
+            recentTransmittedSeqs.removeFirst(recentTransmittedSeqs.count - 64)
+        }
+    }
+
+    public mutating func popNextForSend() -> OutboundScheduledUnit? {
+        guard inFlightUnits < maxInFlightUnits else {
+            return nil
+        }
+        if !controlQueue.isEmpty {
+            inFlightUnits += 1
+            let unit = controlQueue.removeFirst()
+            noteTransmitted(unit)
+            return unit
+        }
+        if !roiQueue.isEmpty {
+            inFlightUnits += 1
+            let unit = roiQueue.removeFirst()
+            noteTransmitted(unit)
+            return unit
+        }
+        if !videoQueue.isEmpty {
+            inFlightUnits += 1
+            let unit = videoQueue.removeFirst()
+            noteTransmitted(unit)
+            return unit
+        }
+        return nil
+    }
+
+    public mutating func didCompleteSend() {
+        if inFlightUnits > 0 {
+            inFlightUnits -= 1
+        }
+    }
+}
+
 public final class ControlSocketClient: @unchecked Sendable {
     public typealias TextHandler = @Sendable (WireEnvelope) -> Void
     public typealias BinaryHandler = @Sendable (MediaFrame) -> Void
@@ -21,6 +193,7 @@ public final class ControlSocketClient: @unchecked Sendable {
     private var readBuffer = Data()
     private var fragmentedOpcode: UInt8?
     private var fragmentedPayload = Data()
+    private var scheduler = OutboundFrameScheduler(maxInFlightUnits: 1, maxQueuedVideoUnits: 1)
 
     public var onTextFrame: TextHandler?
     public var onBinaryFrame: BinaryHandler?
@@ -40,6 +213,7 @@ public final class ControlSocketClient: @unchecked Sendable {
         readBuffer.removeAll()
         fragmentedOpcode = nil
         fragmentedPayload.removeAll()
+        scheduler.reset()
         lock.unlock()
 
         let tcpOptions = NWProtocolTCP.Options()
@@ -64,6 +238,7 @@ public final class ControlSocketClient: @unchecked Sendable {
         isStopped = true
         let conn = connection
         connection = nil
+        scheduler.reset()
         lock.unlock()
 
         if !alreadyStopped, let conn {
@@ -83,41 +258,171 @@ public final class ControlSocketClient: @unchecked Sendable {
         return outgoingSeq
     }
 
-    public func sendText(type: String, id: String = UUID().uuidString, data: [String: JSONValue]) {
+    public func droppedVideoFrameCount() -> UInt64 {
+        lock.withLock { scheduler.droppedVideoFrames }
+    }
+
+    public func resolveOrPinSettledVideoFrame(seq: UInt32) -> PinVideoFrameResult {
+        let outcome = lock.withLock { scheduler.resolveOrPinSettledVideoFrame(seq: seq) }
+        switch outcome {
+        case .promoted, .substituted:
+            drainOutboundQueue()
+        case .alreadyTransmitted, .unavailable:
+            break
+        }
+        return outcome
+    }
+
+    @discardableResult
+    public func pinVideoFrame(seq: UInt32) -> Bool {
+        if case .promoted = resolveOrPinSettledVideoFrame(seq: seq) {
+            return true
+        }
+        return false
+    }
+
+    public func sendText(
+        type: String,
+        id: String = UUID().uuidString,
+        data: [String: JSONValue],
+        correlationId: String? = nil
+    ) {
         let envelope = WireEnvelope(
             type: type,
             id: id,
             seq: nextSeq(),
             ts: Date().timeIntervalSince1970 * 1000.0,
-            data: data
+            data: data,
+            correlationId: correlationId
         )
         guard let encoded = try? WireEnvelope.encode(envelope) else {
             return
         }
-        sendWebSocketFrame(opcode: 0x1, payload: encoded)
+        enqueueScheduledUnit(
+            OutboundScheduledUnit(
+                priority: .control,
+                chunks: [.init(opcode: 0x1, payload: encoded)]
+            )
+        )
     }
 
     public func sendBinary(_ frame: MediaFrame) {
         guard let encoded = try? MediaFrameCodec.encode(frame) else {
             return
         }
-        sendWebSocketFrame(opcode: 0x2, payload: encoded)
+        let priority: OutboundFramePriority
+        switch frame.kind {
+        case .micPCM16, .ttsPCM16:
+            priority = .control
+        case .roiJPEG:
+            priority = .roi
+        case .screenJPEG:
+            priority = .video
+        }
+        enqueueScheduledUnit(
+            OutboundScheduledUnit(
+                priority: priority,
+                frameSeq: frame.seq,
+                chunks: [.init(opcode: 0x2, payload: encoded)]
+            )
+        )
     }
 
-    private func sendWebSocketFrame(opcode: UInt8, payload: Data) {
-        lock.lock()
-        let conn = connection
-        let stopped = isStopped
-        let ready = handshakeComplete
-        lock.unlock()
-        guard !stopped, ready, let conn else {
+    /// Atomically pairs `media.frame.meta` + `.screenJPEG` as a single unit so shedding
+    /// a stale video frame under UDS backpressure never orphans `media.frame.meta`.
+    public func sendScreenFrame(meta: [String: JSONValue], frame: MediaFrame, pinned: Bool = false) {
+        let envelope = WireEnvelope(
+            type: "media.frame.meta",
+            id: UUID().uuidString,
+            seq: nextSeq(),
+            ts: Date().timeIntervalSince1970 * 1000.0,
+            data: meta
+        )
+        guard let metaBytes = try? WireEnvelope.encode(envelope),
+              let mediaBytes = try? MediaFrameCodec.encode(frame) else {
             return
         }
-        let wire = encodeWebSocketFrame(opcode: opcode, payload: payload)
-        conn.send(content: wire, completion: .contentProcessed { [weak self] error in
-            if let error {
-                self?.notifyDisconnected(error)
+        enqueueScheduledUnit(
+            OutboundScheduledUnit(
+                priority: pinned ? .control : .video,
+                frameSeq: frame.seq,
+                chunks: [
+                    .init(opcode: 0x1, payload: metaBytes),
+                    .init(opcode: 0x2, payload: mediaBytes),
+                ]
+            )
+        )
+    }
+
+    /// Atomically pairs `media.frame.meta` + `.roiJPEG` on the non-droppable `.roi` tier.
+    public func sendROIFrame(meta: [String: JSONValue]?, frame: MediaFrame) {
+        guard let mediaBytes = try? MediaFrameCodec.encode(frame) else {
+            return
+        }
+        var chunks: [OutboundScheduledUnit.WireChunk] = []
+        if let meta {
+            let envelope = WireEnvelope(
+                type: "media.frame.meta",
+                id: UUID().uuidString,
+                seq: nextSeq(),
+                ts: Date().timeIntervalSince1970 * 1000.0,
+                data: meta
+            )
+            guard let metaBytes = try? WireEnvelope.encode(envelope) else {
+                return
             }
+            chunks.append(.init(opcode: 0x1, payload: metaBytes))
+        }
+        chunks.append(.init(opcode: 0x2, payload: mediaBytes))
+        enqueueScheduledUnit(
+            OutboundScheduledUnit(
+                priority: .roi,
+                frameSeq: frame.seq,
+                chunks: chunks
+            )
+        )
+    }
+
+    private func enqueueScheduledUnit(_ unit: OutboundScheduledUnit) {
+        let shouldDrain = lock.withLock { () -> Bool in
+            guard !isStopped, handshakeComplete, connection != nil else {
+                return false
+            }
+            scheduler.enqueue(unit)
+            return true
+        }
+        if shouldDrain {
+            drainOutboundQueue()
+        }
+    }
+
+    private func drainOutboundQueue() {
+        let next: (NWConnection, Data)? = lock.withLock {
+            guard !isStopped, handshakeComplete, let conn = connection else {
+                return nil
+            }
+            guard let unit = scheduler.popNextForSend() else {
+                return nil
+            }
+            var combined = Data()
+            for chunk in unit.chunks {
+                combined.append(encodeWebSocketFrame(opcode: chunk.opcode, payload: chunk.payload))
+            }
+            return (conn, combined)
+        }
+        guard let (conn, wireBytes) = next else {
+            return
+        }
+        conn.send(content: wireBytes, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.notifyDisconnected(error)
+                return
+            }
+            self.lock.withLock {
+                self.scheduler.didCompleteSend()
+            }
+            self.drainOutboundQueue()
         })
     }
 
@@ -144,6 +449,7 @@ public final class ControlSocketClient: @unchecked Sendable {
         isStopped = true
         let conn = connection
         connection = nil
+        scheduler.reset()
         lock.unlock()
         conn?.cancel()
         if !stopped {

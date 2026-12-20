@@ -229,9 +229,10 @@ describe("protocol binary & envelope codecs", () => {
     );
     expect(v11.protocolV11).toBe(true);
     expect(v11.supportsRoiJpeg).toBe(true);
-    // Deferred capabilities are NOT advertised before their implementation commits land.
-    expect(v11.supportsAtomicSettler).toBe(false);
-    expect(v11.supportsCorrelatedNack).toBe(false);
+    expect(v11.supportsNative1xRoi).toBe(true);
+    expect(v11.supportsAtomicSettler).toBe(true);
+    expect(v11.supportsCorrelatedNack).toBe(true);
+    // Deferred Phase 1/2 capabilities are NOT advertised before their implementation commits land.
     expect(v11.supportsActuatorLeaseEpoch).toBe(false);
     expect(v11.supportsPlaybackGeneration).toBe(false);
 

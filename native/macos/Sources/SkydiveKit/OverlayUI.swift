@@ -962,6 +962,52 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     private var cachedCapsuleCGRect: CGRect?
     private var workspaceActivateObserver: NSObjectProtocol?
     private var panelResignKeyObserver: NSObjectProtocol?
+    private var screenParamsObserver: NSObjectProtocol?
+
+    private final class SecondaryScreenCanvas {
+        let displayID: CGDirectDisplayID
+        let panel: OverlayPanel
+        let rootView: NSView
+        let inkView: InkLayerView
+        let cursorView: AgentCursorView
+
+        init(displayID: CGDirectDisplayID, frame: NSRect, sharingType: NSWindow.SharingType) {
+            self.displayID = displayID
+            let p = OverlayPanel(
+                contentRect: frame,
+                styleMask: [.borderless, .nonactivatingPanel],
+                backing: .buffered,
+                defer: false
+            )
+            p.level = .screenSaver
+            p.becomesKeyOnlyIfNeeded = false
+            p.allowsKeyWindow = false
+            p.hidesOnDeactivate = false
+            p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+            p.sharingType = sharingType
+            p.isOpaque = false
+            p.backgroundColor = .clear
+            p.hasShadow = false
+            p.ignoresMouseEvents = true
+
+            let root = NSView(frame: NSRect(origin: .zero, size: frame.size))
+            root.autoresizingMask = [.width, .height]
+            let ink = InkLayerView(frame: root.bounds)
+            ink.autoresizingMask = [.width, .height]
+            let cursor = AgentCursorView(frame: root.bounds)
+            cursor.autoresizingMask = [.width, .height]
+            root.addSubview(ink)
+            root.addSubview(cursor)
+            p.contentView = root
+
+            self.panel = p
+            self.rootView = root
+            self.inkView = ink
+            self.cursorView = cursor
+        }
+    }
+
+    private var secondaryCanvases: [CGDirectDisplayID: SecondaryScreenCanvas] = [:]
 
     // Calm state-transition debouncer + animation/hover/speaking state
     private var stateDebouncer = CapsuleStateTransitionDebouncer(minTransientDwellMs: 130.0)
@@ -1256,6 +1302,13 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         if let r = panelResignKeyObserver {
             NotificationCenter.default.removeObserver(r)
         }
+        if let s = screenParamsObserver {
+            NotificationCenter.default.removeObserver(s)
+        }
+        for canvas in secondaryCanvases.values {
+            canvas.panel.orderOut(nil)
+        }
+        secondaryCanvases.removeAll()
     }
 
     public func ensureCreated() {
@@ -1274,7 +1327,56 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         return union.isEmpty ? CGRect(x: 0, y: 0, width: 1440, height: 900) : union
     }
 
-    public func setVisibility(visible: Bool, openComposer: Bool = false, anchor: SkydiveAnchor? = nil) {
+    /// Selects the single `NSScreen` frame containing `appKitPoint` (or nearest display),
+    /// ensuring an `OverlayPanel` never spans a union across separate macOS Spaces.
+    public static func selectDisplayFrame(containing appKitPoint: CGPoint?, screenFrames: [CGRect]) -> CGRect {
+        let valid = screenFrames.filter { $0.width > 0 && $0.height > 0 }
+        guard let first = valid.first else {
+            return CGRect(x: 0, y: 0, width: 1440, height: 900)
+        }
+        guard let pt = appKitPoint else {
+            return first
+        }
+        if let exact = valid.first(where: { $0.contains(pt) }) {
+            return exact
+        }
+        return valid.min(by: { a, b in
+            let ax = max(a.minX, min(a.maxX, pt.x)) - pt.x
+            let ay = max(a.minY, min(a.maxY, pt.y)) - pt.y
+            let bx = max(b.minX, min(b.maxX, pt.x)) - pt.x
+            let by = max(b.minY, min(b.maxY, pt.y)) - pt.y
+            return (ax * ax + ay * ay) < (bx * bx + by * by)
+        }) ?? first
+    }
+
+    /// Reads `NSPasteboard.general` ONLY when `Cmd+V` is pressed (without Ctrl/Option),
+    /// preventing unnecessary pasteboard probes on regular typing keystrokes.
+    public static func shouldReadPasteboardForVirtualKey(keyCode: CGKeyCode, flags: CGEventFlags) -> Bool {
+        flags.contains(.maskCommand) &&
+            !flags.contains(.maskControl) &&
+            !flags.contains(.maskAlternate) &&
+            Int(keyCode) == 9 // kVK_ANSI_V
+    }
+
+    /// Blocks unprompted composer focus-stealing while a `Drive` turn is actively thinking or acting.
+    public static func shouldAllowComposerFocus(
+        mode: SkydiveMode,
+        state: BuddyState,
+        userInitiated: Bool
+    ) -> Bool {
+        if userInitiated { return true }
+        if mode == .drive && (state == .thinking || state == .working) {
+            return false
+        }
+        return true
+    }
+
+    public func setVisibility(
+        visible: Bool,
+        openComposer: Bool = false,
+        anchor: SkydiveAnchor? = nil,
+        userInitiated: Bool = false
+    ) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildPanelIfNeeded()
@@ -1293,7 +1395,11 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 NSApp?.unhideWithoutActivation()
                 self.capsuleShadowView?.isHidden = false
                 self.capsuleShadowView?.alphaValue = 1.0
-                if openComposer {
+                if openComposer && Self.shouldAllowComposerFocus(
+                    mode: self.currentMode,
+                    state: self.currentState,
+                    userInitiated: userInitiated
+                ) {
                     self.setComposerOpen(true)
                 } else {
                     self.layoutCapsuleContents(animated: false)
@@ -1313,8 +1419,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 self.dragStartMouseScreenPoint = nil
                 self.setComposerOpen(false)
                 self.hideReplyBubbleImmediate()
-                self.inkView?.clearAll()
-                self.cursorView?.hideCursor()
+                self.clearAllCanvasesInkAndCursor()
                 self.dismissConfirmPill(sendResponse: false)
                 self.stopActivityAnimations()
                 self.animateCapsuleExitAndOrderOut(generation: gen)
@@ -1324,12 +1429,82 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         }
     }
 
+    private static func displayID(for screen: NSScreen) -> CGDirectDisplayID {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+    }
+
+    private func preferredHUDAppKitAnchorPoint() -> CGPoint? {
+        if let customOrigin = customCapsuleScreenOrigin {
+            return CGPoint(x: customOrigin.x + Self.compactIdleWidth / 2.0, y: customOrigin.y + Self.capsuleHeight / 2.0)
+        }
+        if let anchor = currentAnchor, let primaryH = NSScreen.screens.first?.frame.height {
+            return OverlayCoordinateHelper.cgPointToAppKitScreen(
+                CGPoint(x: anchor.x, y: anchor.y),
+                primaryScreenHeight: primaryH
+            )
+        }
+        return (NSScreen.main ?? NSScreen.screens.first).map { CGPoint(x: $0.frame.midX, y: $0.frame.midY) }
+    }
+
+    private func clearAllCanvasesInkAndCursor() {
+        inkView?.clearAll()
+        cursorView?.hideCursor()
+        for canvas in secondaryCanvases.values {
+            canvas.inkView.clearAll()
+            canvas.cursorView.hideCursor()
+            canvas.panel.orderOut(nil)
+        }
+    }
+
+    private func canvasTarget(forAppKitPoint appPt: CGPoint) -> (panel: OverlayPanel, ink: InkLayerView, cursor: AgentCursorView)? {
+        if let panel, let inkView, let cursorView, panel.frame.contains(appPt) {
+            return (panel, inkView, cursorView)
+        }
+        for canvas in secondaryCanvases.values where canvas.panel.frame.contains(appPt) {
+            return (canvas.panel, canvas.inkView, canvas.cursorView)
+        }
+        if let panel, let inkView, let cursorView {
+            return (panel, inkView, cursorView)
+        }
+        return nil
+    }
+
     private func syncPanelFrameToScreens() {
         guard let panel else { return }
-        let targetFrame = Self.resolvedUnionFrame(screens: NSScreen.screens.map(\.frame))
-        if panel.frame != targetFrame {
-            panel.setFrame(targetFrame, display: false)
-            rootView?.frame = NSRect(origin: .zero, size: targetFrame.size)
+        let screens = NSScreen.screens
+        let hudFrame = Self.selectDisplayFrame(
+            containing: preferredHUDAppKitAnchorPoint(),
+            screenFrames: screens.map(\.frame)
+        )
+        if panel.frame != hudFrame {
+            panel.setFrame(hudFrame, display: false)
+            rootView?.frame = NSRect(origin: .zero, size: hudFrame.size)
+        }
+
+        let sharing = Self.resolveSharingType(allowDemoCapture: allowDemoCapture)
+        let hudScreen = screens.first(where: { $0.frame == hudFrame })
+        let hudDisplayID = hudScreen.map(Self.displayID(for:)) ?? 0
+        var activeSecondaryIDs = Set<CGDirectDisplayID>()
+        for screen in screens {
+            let id = Self.displayID(for: screen)
+            guard id != 0, id != hudDisplayID, screen.frame != hudFrame else { continue }
+            activeSecondaryIDs.insert(id)
+            if let existing = secondaryCanvases[id] {
+                if existing.panel.frame != screen.frame {
+                    existing.panel.setFrame(screen.frame, display: false)
+                    existing.rootView.frame = NSRect(origin: .zero, size: screen.frame.size)
+                }
+            } else {
+                secondaryCanvases[id] = SecondaryScreenCanvas(
+                    displayID: id,
+                    frame: screen.frame,
+                    sharingType: sharing
+                )
+            }
+        }
+        for staleID in secondaryCanvases.keys where !activeSecondaryIDs.contains(staleID) {
+            secondaryCanvases[staleID]?.panel.orderOut(nil)
+            secondaryCanvases.removeValue(forKey: staleID)
         }
     }
 
@@ -1359,8 +1534,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 self.setComposerOpen(false)
                 self.isVisible = false
                 self.hideReplyBubbleImmediate()
-                self.inkView?.clearAll()
-                self.cursorView?.hideCursor()
+                self.clearAllCanvasesInkAndCursor()
                 self.dismissConfirmPill(sendResponse: false)
                 self.stopActivityAnimations()
                 self.animateCapsuleExitAndOrderOut(generation: gen)
@@ -1408,6 +1582,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         // A stale display fence can drop the last preview cancellation.
         if state == .paused || SkydiveCoordinator.isTerminalTurnState(state) {
             self.inkView?.clearPreviews()
+            for canvas in self.secondaryCanvases.values {
+                canvas.inkView.clearPreviews()
+            }
         }
         self.lastRawLabel = label
         self.lastRawDetail = detail
@@ -1530,9 +1707,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         }
     }
 
-    public func cancelPendingConfirm(approved: Bool = false) {
+    public func cancelPendingConfirm(approved: Bool = false, sendResponse: Bool = true) {
         DispatchQueue.main.async { [weak self] in
-            self?.dismissConfirmPill(sendResponse: true, approved: approved)
+            self?.dismissConfirmPill(sendResponse: sendResponse, approved: approved)
         }
     }
 
@@ -1642,9 +1819,19 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildPanelIfNeeded()
-            guard let viewPt = self.cgPointToOverlayView(point) else { return }
-            self.panel?.orderFrontRegardless()
-            self.cursorView?.move(to: viewPt, duration: duration)
+            self.syncPanelFrameToScreens()
+            guard let primaryH = NSScreen.screens.first?.frame.height else { return }
+            let appPt = OverlayCoordinateHelper.cgPointToAppKitScreen(point, primaryScreenHeight: primaryH)
+            guard let target = self.canvasTarget(forAppKitPoint: appPt) else { return }
+            for canvas in self.secondaryCanvases.values where canvas.panel !== target.panel {
+                canvas.cursorView.hideCursor()
+            }
+            if self.panel !== target.panel {
+                self.cursorView?.hideCursor()
+            }
+            let viewPt = CGPoint(x: appPt.x - target.panel.frame.origin.x, y: appPt.y - target.panel.frame.origin.y)
+            target.panel.orderFrontRegardless()
+            target.cursor.move(to: viewPt, duration: duration)
         }
     }
 
@@ -1652,9 +1839,13 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildPanelIfNeeded()
-            guard let viewPt = self.cgPointToOverlayView(point) else { return }
-            self.panel?.orderFrontRegardless()
-            self.cursorView?.showClickRipple(at: viewPt)
+            self.syncPanelFrameToScreens()
+            guard let primaryH = NSScreen.screens.first?.frame.height else { return }
+            let appPt = OverlayCoordinateHelper.cgPointToAppKitScreen(point, primaryScreenHeight: primaryH)
+            guard let target = self.canvasTarget(forAppKitPoint: appPt) else { return }
+            let viewPt = CGPoint(x: appPt.x - target.panel.frame.origin.x, y: appPt.y - target.panel.frame.origin.y)
+            target.panel.orderFrontRegardless()
+            target.cursor.showClickRipple(at: viewPt)
         }
     }
 
@@ -1662,15 +1853,17 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildPanelIfNeeded()
+            self.syncPanelFrameToScreens()
             guard payload.rect.count >= 4,
-                  let panel = self.panel,
                   let primaryH = NSScreen.screens.first?.frame.height else { return }
 
             let cgRect = CGRect(x: payload.rect[0], y: payload.rect[1], width: payload.rect[2], height: payload.rect[3])
             let appRect = OverlayCoordinateHelper.cgRectToAppKitScreen(cgRect, primaryScreenHeight: primaryH)
+            guard let target = self.canvasTarget(forAppKitPoint: CGPoint(x: appRect.midX, y: appRect.midY)) else { return }
+            let targetPanel = target.panel
             let viewRect = CGRect(
-                x: appRect.origin.x - panel.frame.origin.x,
-                y: appRect.origin.y - panel.frame.origin.y,
+                x: appRect.origin.x - targetPanel.frame.origin.x,
+                y: appRect.origin.y - targetPanel.frame.origin.y,
                 width: appRect.width,
                 height: appRect.height
             )
@@ -1681,7 +1874,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                     CGPoint(x: endArr[0], y: endArr[1]),
                     primaryScreenHeight: primaryH
                 )
-                endPt = CGPoint(x: appEnd.x - panel.frame.origin.x, y: appEnd.y - panel.frame.origin.y)
+                endPt = CGPoint(x: appEnd.x - targetPanel.frame.origin.x, y: appEnd.y - targetPanel.frame.origin.y)
             }
 
             var clipViewRect: CGRect?
@@ -1689,24 +1882,28 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 let cgClip = CGRect(x: clip[0], y: clip[1], width: clip[2], height: clip[3])
                 let appClip = OverlayCoordinateHelper.cgRectToAppKitScreen(cgClip, primaryScreenHeight: primaryH)
                 clipViewRect = CGRect(
-                    x: appClip.origin.x - panel.frame.origin.x,
-                    y: appClip.origin.y - panel.frame.origin.y,
+                    x: appClip.origin.x - targetPanel.frame.origin.x,
+                    y: appClip.origin.y - targetPanel.frame.origin.y,
                     width: appClip.width,
                     height: appClip.height
                 )
             }
 
-            panel.orderFrontRegardless()
+            targetPanel.orderFrontRegardless()
             if payload.shape.lowercased() == "label" || payload.shape.lowercased() == "step" {
-                self.cursorView?.move(to: CGPoint(x: viewRect.midX, y: viewRect.midY), duration: 0.22)
+                target.cursor.move(to: CGPoint(x: viewRect.midX, y: viewRect.midY), duration: 0.22)
             }
-            self.inkView?.addAnnotation(payload: payload, viewRect: viewRect, endPoint: endPt, clipRect: clipViewRect)
+            target.ink.addAnnotation(payload: payload, viewRect: viewRect, endPoint: endPt, clipRect: clipViewRect)
         }
     }
 
     public func clearInk() {
         DispatchQueue.main.async { [weak self] in
-            self?.inkView?.clearAll()
+            guard let self else { return }
+            self.inkView?.clearAll()
+            for canvas in self.secondaryCanvases.values {
+                canvas.inkView.clearAll()
+            }
         }
     }
 
@@ -1723,14 +1920,24 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildPanelIfNeeded()
+            self.syncPanelFrameToScreens()
             guard self.currentState != .paused,
                   !SkydiveCoordinator.isTerminalTurnState(self.currentState) else { return }
+            let primaryH = NSScreen.screens.first?.frame.height ?? 900.0
+            let firstAppPt: CGPoint? = points?.first.flatMap { pair in
+                guard pair.count >= 2 else { return nil }
+                return OverlayCoordinateHelper.cgPointToAppKitScreen(CGPoint(x: pair[0], y: pair[1]), primaryScreenHeight: primaryH)
+            }
+            guard let target = self.canvasTarget(forAppKitPoint: firstAppPt ?? self.preferredHUDAppKitAnchorPoint() ?? .zero) else {
+                return
+            }
             let viewPoints: [CGPoint]? = points?.compactMap { pair -> CGPoint? in
                 guard pair.count >= 2 else { return nil }
-                return self.cgPointToOverlayView(CGPoint(x: pair[0], y: pair[1]))
+                let appPt = OverlayCoordinateHelper.cgPointToAppKitScreen(CGPoint(x: pair[0], y: pair[1]), primaryScreenHeight: primaryH)
+                return CGPoint(x: appPt.x - target.panel.frame.origin.x, y: appPt.y - target.panel.frame.origin.y)
             }
-            self.panel?.orderFrontRegardless()
-            self.inkView?.upsertStreamingAnnotation(
+            target.panel.orderFrontRegardless()
+            target.ink.upsertStreamingAnnotation(
                 commandId: commandId,
                 commandType: commandType,
                 append: append,
@@ -1741,13 +1948,21 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     public func cancelStreamingAnnotation(commandId: String) {
         DispatchQueue.main.async { [weak self] in
-            self?.inkView?.cancelStreamingAnnotation(commandId: commandId)
+            guard let self else { return }
+            self.inkView?.cancelStreamingAnnotation(commandId: commandId)
+            for canvas in self.secondaryCanvases.values {
+                canvas.inkView.cancelStreamingAnnotation(commandId: commandId)
+            }
         }
     }
 
     public func finalizeStreamingAnnotation(commandId: String) {
         DispatchQueue.main.async { [weak self] in
-            self?.inkView?.finalizeStreamingAnnotation(commandId: commandId)
+            guard let self else { return }
+            self.inkView?.finalizeStreamingAnnotation(commandId: commandId)
+            for canvas in self.secondaryCanvases.values {
+                canvas.inkView.finalizeStreamingAnnotation(commandId: commandId)
+            }
         }
     }
 
@@ -1756,7 +1971,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
     public func receiveVirtualKey(keyCode: CGKeyCode, characters: String?, flags: CGEventFlags) {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isComposerOpen else { return }
-            let pasteboardStr = NSPasteboard.general.string(forType: .string)
+            let pasteboardStr: String? = Self.shouldReadPasteboardForVirtualKey(keyCode: keyCode, flags: flags)
+                ? NSPasteboard.general.string(forType: .string)
+                : nil
             let action = self.virtualComposerBuffer.handleKey(
                 keyCode: keyCode,
                 characters: characters,
@@ -1809,10 +2026,10 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         if panel != nil { return }
         guard NSApp != nil else { return }
 
-        let unionFrame = NSScreen.screens.reduce(CGRect.zero) { acc, screen in
-            acc.isEmpty ? screen.frame : acc.union(screen.frame)
-        }
-        let targetFrame = unionFrame.isEmpty ? NSRect(x: 0, y: 0, width: 1440, height: 900) : unionFrame
+        let targetFrame = Self.selectDisplayFrame(
+            containing: preferredHUDAppKitAnchorPoint(),
+            screenFrames: NSScreen.screens.map(\.frame)
+        )
 
         let p = OverlayPanel(
             contentRect: targetFrame,
@@ -1870,6 +2087,7 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         self.bannerView = banner
 
         installMouseMonitors()
+        syncPanelFrameToScreens()
         refreshStatusAppearance()
         layoutCapsuleContents(animated: false)
     }
@@ -2705,6 +2923,15 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
         if let y = capsuleAvoidanceY {
             frame = Self.capsuleFrame(frame, avoidingY: y, in: screenVisibleFrame(for: screenOrigin))
         }
+        let desiredHUDDisplay = Self.selectDisplayFrame(
+            containing: CGPoint(x: frame.midX, y: frame.midY),
+            screenFrames: NSScreen.screens.map(\.frame)
+        )
+        if panel.frame != desiredHUDDisplay {
+            panel.setFrame(desiredHUDDisplay, display: false)
+            rootView?.frame = NSRect(origin: .zero, size: desiredHUDDisplay.size)
+            syncPanelFrameToScreens()
+        }
         let targetFrame = panel.convertFromScreen(frame)
 
         let applyFrames: (Bool) -> Void = { useAnimator in
@@ -2880,6 +3107,15 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
                 self.setComposerOpen(false)
             }
         }
+        screenParamsObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.syncPanelFrameToScreens()
+            self.layoutCapsuleContents(animated: false)
+        }
     }
 
     private func refreshMousePassthrough(screenPoint: NSPoint) {
@@ -2978,6 +3214,9 @@ public final class OverlayWindowController: NSObject, NSTextFieldDelegate, Overl
 
     public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {
+            if textView.hasMarkedText() {
+                return false
+            }
             submitComposerText()
             return true
         }

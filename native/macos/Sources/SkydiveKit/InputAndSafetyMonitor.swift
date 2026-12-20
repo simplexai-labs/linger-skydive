@@ -454,9 +454,30 @@ public final class UserInputTap: @unchecked Sendable {
         init(owner: UserInputTap) { self.owner = owner }
     }
 
+    private final class OnceTapBoxReleaser: @unchecked Sendable {
+        private let lock = NSLock()
+        private var unmanaged: Unmanaged<WeakTapBox>?
+
+        init(_ unmanaged: Unmanaged<WeakTapBox>) {
+            self.unmanaged = unmanaged
+        }
+
+        func releaseOnce() {
+            let target = lock.withLock { () -> Unmanaged<WeakTapBox>? in
+                let current = unmanaged
+                unmanaged = nil
+                return current
+            }
+            target?.release()
+        }
+    }
+
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var tapThread: Thread?
+    private var tapRunLoop: CFRunLoop?
     private var tapBox: WeakTapBox?
+    private var tapBoxReleaser: OnceTapBoxReleaser?
     private var activeTapEnabled = false
     private var activeMode: SkydiveMode = .dryRun
     private var isDrivingTurn = false
@@ -698,7 +719,9 @@ public final class UserInputTap: @unchecked Sendable {
         }
 
         let box = WeakTapBox(owner: self)
-        let boxPtr = Unmanaged.passRetained(box).toOpaque()
+        let retainedBox = Unmanaged.passRetained(box)
+        let boxPtr = retainedBox.toOpaque()
+        let releaser = OnceTapBoxReleaser(retainedBox)
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
             guard let userInfo else { return Unmanaged.passUnretained(event) }
             let box = Unmanaged<WeakTapBox>.fromOpaque(userInfo).takeUnretainedValue()
@@ -732,20 +755,57 @@ public final class UserInputTap: @unchecked Sendable {
             )
         }
         guard let tap = createdTap else {
-            Unmanaged<WeakTapBox>.fromOpaque(boxPtr).release()
+            releaser.releaseOnce()
             return false
         }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+        let ready = DispatchSemaphore(value: 0)
+        let worker = Thread { [weak self] in
+            defer {
+                releaser.releaseOnce()
+            }
+            let rl = CFRunLoopGetCurrent()
+            var ctx = CFRunLoopTimerContext()
+            let keepAlive = CFRunLoopTimerCreate(
+                kCFAllocatorDefault,
+                CFAbsoluteTimeGetCurrent() + 3600.0 * 24.0 * 365.0,
+                3600.0 * 24.0 * 365.0,
+                0,
+                0,
+                { _, _ in },
+                &ctx
+            )
+            if let keepAlive {
+                CFRunLoopAddTimer(rl, keepAlive, .commonModes)
+            }
+            if let source {
+                CFRunLoopAddSource(rl, source, .commonModes)
+            }
+            CGEvent.tapEnable(tap: tap, enable: true)
+            self?.lock.withLock {
+                self?.tapRunLoop = rl
+            }
+            ready.signal()
+            CFRunLoopRun()
+            if let keepAlive {
+                CFRunLoopRemoveTimer(rl, keepAlive, .commonModes)
+            }
+        }
+        worker.name = "com.heylinger.skydive.event-tap"
+        worker.qualityOfService = .userInteractive
 
         lock.lock()
         eventTap = tap
         runLoopSource = source
+        tapThread = worker
         tapBox = box
+        tapBoxReleaser = releaser
         activeTapEnabled = usedActiveTap
         lock.unlock()
+
+        worker.start()
+        _ = ready.wait(timeout: .now() + .seconds(1))
         return true
     }
 
@@ -753,10 +813,15 @@ public final class UserInputTap: @unchecked Sendable {
         lock.lock()
         let tap = eventTap
         let source = runLoopSource
+        let rl = tapRunLoop
         let box = tapBox
+        let releaser = tapBoxReleaser
         eventTap = nil
         runLoopSource = nil
+        tapThread = nil
+        tapRunLoop = nil
         tapBox = nil
+        tapBoxReleaser = nil
         activeTapEnabled = false
         composerCapturingText = false
         lock.unlock()
@@ -768,17 +833,28 @@ public final class UserInputTap: @unchecked Sendable {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
         }
-        if let source {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        if let box {
-            // Release on the next main runloop turn so any in-flight tap callback
-            // on the main runloop safely reads `box.owner == nil` before deallocation.
-            let retained = Unmanaged.passUnretained(box)
-            DispatchQueue.main.async {
-                retained.release()
+        if let rl {
+            let done = DispatchSemaphore(value: 0)
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+                if let source {
+                    CFRunLoopRemoveSource(rl, source, .commonModes)
+                }
+                releaser?.releaseOnce()
+                CFRunLoopStop(rl)
+                done.signal()
             }
+            CFRunLoopWakeUp(rl)
+            // Never release `box` on timeout here: if a tap callback blocked >250 ms,
+            // `worker`'s queued block / `defer` will execute `releaser.releaseOnce()`
+            // strictly once after the callback returns, avoiding both UAF and double-release.
+            _ = done.wait(timeout: .now() + .milliseconds(250))
+        } else {
+            releaser?.releaseOnce()
         }
+    }
+
+    public var isRunningOnDedicatedRunLoopForTesting: Bool {
+        lock.withLock { tapRunLoop != nil && tapRunLoop !== CFRunLoopGetMain() }
     }
 
     private func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -2634,6 +2710,37 @@ public final class CommandExecutor: @unchecked Sendable {
                     postState: CommandPostState(valueChanged: true)
                 )
             }
+            // When CJK/non-ASCII text or an active macOS IME (e.g. Simplified Chinese Pinyin SCIM)
+            // is present in foreground Drive mode, prefer direct AX focused text insertion first
+            // so phonetic IME candidate bars never swallow digits (e.g. "0") or ASCII runs.
+            if !text.isEmpty,
+               !text.contains("\n"), !text.contains("\r"), !text.contains("\t"),
+               (text.unicodeScalars.contains(where: { !$0.isASCII }) || Self.isIMEInputModeActive()),
+               let frontPID = frontmostPIDProvider(),
+               frontPID > 0, frontPID != ownPID {
+                if inputPID == nil || frontPID == inputPID {
+                    if !isPIDProtected(frontPID) {
+                        switch axBuilder.performAXTypeFocused(pid: frontPID, text: text, canAct: canAct) {
+                        case .handled(let via):
+                            return CommandExecutionOutcome(
+                                ok: true,
+                                observed: ["via": via],
+                                postState: CommandPostState(valueChanged: true)
+                            )
+                        case .secureElement:
+                            return CommandExecutionOutcome(
+                                ok: false,
+                                error: "secure_input",
+                                nackReason: "secure_input",
+                                status: .skipped,
+                                code: .secureInput
+                            )
+                        case .unsupported, .failed:
+                            break
+                        }
+                    }
+                }
+            }
             guard postUnicodeText(text, targetPID: nil, inputPID: inputPID, generation: generation) else {
                 return CommandExecutionOutcome(ok: false, error: "stale_context", status: .skipped, code: .staleContext)
             }
@@ -3578,34 +3685,112 @@ public final class CommandExecutor: @unchecked Sendable {
         return !privacyPolicy.isProtectedBundleID(frontmostBundleIDProvider()) && !isCancelled(generation)
     }
 
+    /// Unmapped virtual keycode (`0xFF`) used for `keyboardSetUnicodeString` injection so macOS
+    /// phonetic IMEs (`SCIM` Pinyin / Japanese / Korean) never mistake virtualKey `0` (`kVK_ANSI_A`)
+    /// for a physical `'a'` / candidate-selection keystroke.
+    public static let unicodeInjectionVirtualKey: CGKeyCode = 0xFF
+
+    public enum UnicodeInjectionPiece: Equatable, Sendable {
+        case controlKey(Character)
+        case utf16Chunk([UniChar])
+    }
+
+    /// Splits `text` into control keys (`\n`, `\r`, `\t`) and UTF-16 chunks capped at `maxUnits`
+    /// (`<= 16` UTF-16 code units, never splitting UTF-16 surrogate pairs). Multi-unit chunks
+    /// bypass macOS `IMK` single-key Pinyin composition while respecting `CGEvent` buffer limits.
+    public static func chunkUnicodeForCGEvent(_ text: String, maxUnits: Int = 16) -> [UnicodeInjectionPiece] {
+        let cap = max(1, min(20, maxUnits))
+        var pieces: [UnicodeInjectionPiece] = []
+        var buffer: [UniChar] = []
+        for ch in text {
+            if ch == "\n" || ch == "\r" || ch == "\t" {
+                if !buffer.isEmpty {
+                    pieces.append(.utf16Chunk(buffer))
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                pieces.append(.controlKey(ch))
+                continue
+            }
+            let units = Array(String(ch).utf16)
+            if !buffer.isEmpty && (buffer.count + units.count > cap) {
+                pieces.append(.utf16Chunk(buffer))
+                buffer.removeAll(keepingCapacity: true)
+            }
+            buffer.append(contentsOf: units)
+            if buffer.count >= cap {
+                pieces.append(.utf16Chunk(buffer))
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+        if !buffer.isEmpty {
+            pieces.append(.utf16Chunk(buffer))
+        }
+        return pieces
+    }
+
+    public static func isIMEInputModeActive() -> Bool {
+        let query: () -> Bool = {
+            guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+                return false
+            }
+            if let rawType = TISGetInputSourceProperty(source, kTISPropertyInputSourceType) {
+                let cfType = Unmanaged<CFString>.fromOpaque(rawType).takeUnretainedValue() as String
+                if cfType == (kTISTypeKeyboardInputMode as String) || cfType == (kTISTypeKeyboardInputMethodWithoutModes as String) {
+                    return true
+                }
+            }
+            if let rawID = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
+                let sourceID = (Unmanaged<CFString>.fromOpaque(rawID).takeUnretainedValue() as String).lowercased()
+                if sourceID.contains("inputmethod") || sourceID.contains("scim") || sourceID.contains("tcim") || sourceID.contains("kotoeri") {
+                    return true
+                }
+            }
+            return false
+        }
+        return Thread.isMainThread ? query() : DispatchQueue.main.sync(execute: query)
+    }
+
     private func postUnicodeText(
         _ text: String, targetPID: pid_t?, inputPID: pid_t?, generation: UInt64, expectedRev: UInt64? = nil
     ) -> Bool {
         let src = makeEventSource()
-        for ch in text {
-            // Never split a down/up pair. Re-check ownership between characters,
-            // including the first one after a quiet period or AX fallback click.
+        let maxChunk = (expectedRev == nil) ? 16 : 2
+        let pieces = Self.chunkUnicodeForCGEvent(text, maxUnits: maxChunk)
+        for piece in pieces {
+            // Never split a down/up pair. Re-check ownership between pieces.
             guard canType(targetPID: targetPID, inputPID: inputPID, generation: generation, expectedRev: expectedRev) else {
                 return false
             }
-            if ch == "\n" || ch == "\r" || ch == "\t" {
+            switch piece {
+            case .controlKey(let ch):
                 let code = CGKeyCode(ch == "\t" ? kVK_Tab : kVK_Return)
                 postKey(code: code, keyDown: true, flags: [], targetPID: targetPID)
                 usleep(expectedRev == nil ? 6_000 : 250)
                 postKey(code: code, keyDown: false, flags: [], targetPID: targetPID)
                 usleep(expectedRev == nil ? 8_000 : 250)
-                continue
+            case .utf16Chunk(let units):
+                guard let down = CGEvent(
+                    keyboardEventSource: src,
+                    virtualKey: Self.unicodeInjectionVirtualKey,
+                    keyDown: true
+                ),
+                let up = CGEvent(
+                    keyboardEventSource: src,
+                    virtualKey: Self.unicodeInjectionVirtualKey,
+                    keyDown: false
+                ) else {
+                    return false
+                }
+                down.flags = []
+                up.flags = []
+                units.withUnsafeBufferPointer { buf in
+                    down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                    up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
+                }
+                deliver(down, to: targetPID)
+                deliver(up, to: targetPID)
+                usleep(expectedRev == nil ? 4_000 : 250)
             }
-            let units = Array(String(ch).utf16)
-            guard let down = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: src, virtualKey: 0, keyDown: false) else { return false }
-            units.withUnsafeBufferPointer { buf in
-                down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-                up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
-            }
-            deliver(down, to: targetPID)
-            deliver(up, to: targetPID)
-            usleep(expectedRev == nil ? 4_000 : 250)
         }
         return true
     }
@@ -3651,6 +3836,144 @@ public final class CommandExecutor: @unchecked Sendable {
         let completed = sleepInterruptible(0.010, generation: generation)
         send(resolved.code, false, completed ? flags : modifierTracker.activeModifierFlags(targetPID: targetPID), targetPID)
         return completed
+    }
+}
+
+public struct WatchedProcessIdentity: Equatable, Sendable {
+    public let pid: pid_t
+    public let startTimeSec: Int
+    public let startTimeUsec: Int32
+    public let isZombie: Bool
+
+    public init(pid: pid_t, startTimeSec: Int, startTimeUsec: Int32, isZombie: Bool) {
+        self.pid = pid
+        self.startTimeSec = startTimeSec
+        self.startTimeUsec = startTimeUsec
+        self.isZombie = isZombie
+    }
+}
+
+/// `kqueue` (`EVFILT_PROC` / `NOTE_EXIT` via `DispatchSource.makeProcessSource`) parent-death
+/// watchdog [D4-04]. Guarantees `<200ms` modifier-release & self-exit even if the parent
+/// host process receives `SIGKILL` (`kill -9`), with `sysctl(KERN_PROC_PID)` start-time &
+/// zombie verification before and after `kqueue` registration to defeat PID-reuse TOCTOU.
+public final class ParentDeathWatchdog: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.heylinger.skydive.parent-watchdog", qos: .userInteractive)
+    private var processSource: DispatchSourceProcess?
+    private var hasFired = false
+    private var isStopped = false
+
+    public init() {}
+
+    deinit {
+        stop()
+    }
+
+    public static func queryProcessIdentity(pid: pid_t) -> WatchedProcessIdentity? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        let rc = mib.withUnsafeMutableBufferPointer { mibPtr in
+            Darwin.sysctl(mibPtr.baseAddress, UInt32(mibPtr.count), &info, &size, nil, 0)
+        }
+        guard rc == 0, size > 0, info.kp_proc.p_pid == pid else {
+            return nil
+        }
+        let isZombie = Int32(info.kp_proc.p_stat) == SZOMB
+        return WatchedProcessIdentity(
+            pid: pid,
+            startTimeSec: info.kp_proc.p_starttime.tv_sec,
+            startTimeUsec: info.kp_proc.p_starttime.tv_usec,
+            isZombie: isZombie
+        )
+    }
+
+    /// Starts watching `parentPID` for exit. Validates `expectedIdentity` (process start
+    /// timestamp + non-zombie status) both before and after `EVFILT_PROC` attachment.
+    public func start(
+        parentPID: pid_t,
+        verifyDirectParent: Bool = false,
+        expectedIdentity: WatchedProcessIdentity? = nil,
+        onParentExited: @escaping @Sendable () -> Void
+    ) {
+        guard parentPID > 1 else { return }
+        stop()
+        lock.withLock {
+            isStopped = false
+            hasFired = false
+        }
+
+        let baselineIdentity = expectedIdentity ?? Self.queryProcessIdentity(pid: parentPID)
+        let isAlreadyDead: () -> Bool = {
+            if verifyDirectParent && Darwin.getppid() != parentPID {
+                return true
+            }
+            guard let live = Self.queryProcessIdentity(pid: parentPID), !live.isZombie else {
+                return true
+            }
+            if let expected = baselineIdentity {
+                if expected.isZombie ||
+                    live.startTimeSec != expected.startTimeSec ||
+                    live.startTimeUsec != expected.startTimeUsec {
+                    return true
+                }
+            }
+            return false
+        }
+
+        if isAlreadyDead() {
+            fireOnce(onParentExited)
+            return
+        }
+
+        let src = DispatchSource.makeProcessSource(
+            identifier: parentPID,
+            eventMask: .exit,
+            queue: queue
+        )
+        src.setEventHandler { [weak self] in
+            self?.fireOnce(onParentExited)
+        }
+        lock.withLock {
+            processSource = src
+        }
+        src.resume()
+
+        // Post-registration TOCTOU check: close the microsecond window between initial
+        // liveness check and `EVFILT_PROC` attachment in the kernel.
+        if isAlreadyDead() {
+            fireOnce(onParentExited)
+        }
+    }
+
+    public func stop() {
+        let src = lock.withLock { () -> DispatchSourceProcess? in
+            isStopped = true
+            let existing = processSource
+            processSource = nil
+            return existing
+        }
+        src?.cancel()
+    }
+
+    private func fireOnce(_ callback: @escaping @Sendable () -> Void) {
+        let shouldInvoke = lock.withLock { () -> Bool in
+            guard !isStopped, !hasFired else { return false }
+            hasFired = true
+            return true
+        }
+        guard shouldInvoke else { return }
+        let src = lock.withLock { () -> DispatchSourceProcess? in
+            let existing = processSource
+            processSource = nil
+            return existing
+        }
+        src?.cancel()
+        queue.async {
+            callback()
+        }
     }
 }
 
