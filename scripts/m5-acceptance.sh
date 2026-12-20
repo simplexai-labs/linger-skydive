@@ -32,6 +32,7 @@ WARN_COUNT=0
 FAIL_COUNT=0
 BOARD_PID=""
 BOARD_LOG=""
+BACKEND="${SKYDIVE_BACKEND:-codex}"
 
 say() {
   printf '%s\n' "$*"
@@ -55,7 +56,61 @@ record() {
 require_files() {
   [[ -d "$APP" ]] || fail "找不到应用 $APP"
   [[ -x "$FIXTURE" ]] || fail "找不到练习页面 $FIXTURE"
-  [[ -x "$PAIR" ]] || fail "找不到探针 $PAIR"
+  [[ -f "$LAB/scripts/preview/paired-ui.swift" ]] || fail "找不到探针源码"
+  if ! swiftc -parse-as-library -j 1 -O \
+      "$LAB/scripts/preview/paired-ui.swift" -o "$PAIR" >/tmp/skydive-m5-pair-build.log 2>&1; then
+    say "探针编译失败。日志 /tmp/skydive-m5-pair-build.log"
+    exit 2
+  fi
+}
+
+stop_lab_app() {
+  local pid command
+  while read -r pid command; do
+    if [[ "$command" == "$APP_EXE" || "$command" == "$APP_EXE "* ]]; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done < <(ps -axo pid=,command=)
+  sleep 1
+}
+
+stop_lab_fixtures() {
+  local pid command
+  while read -r pid command; do
+    if [[ "$command" == "$FIXTURE" || "$command" == "$FIXTURE "* ]]; then
+      kill "$pid" 2>/dev/null || true
+    fi
+  done < <(ps -axo pid=,command=)
+  sleep 1
+}
+
+configure_backend() {
+  local config="$HOME/Library/Application Support/Linger Skydive Codex/lab/config.json"
+  [[ -f "$config" ]] || return 0
+  if [[ "$BACKEND" == "codex" ]]; then
+    /usr/bin/python3 - "$config" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+data = json.loads(path.read_text())
+sky = data.setdefault("skydive", {})
+sky.update({"provider": "codex-cli", "modelName": "gpt-6.3-astra", "baseUrl": "", "supportsVision": True})
+path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
+PY
+    say "模型后端  Codex CLI · gpt-6.3-astra"
+  elif [[ "$BACKEND" == "qwen4" ]]; then
+    /usr/bin/python3 - "$config" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+data = json.loads(path.read_text())
+sky = data.setdefault("skydive", {})
+sky.update({"provider": "openai-compatible", "modelName": "gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl", "baseUrl": "http://192.168.10.118:3425/v1", "supportsVision": True})
+path.write_text(json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n")
+PY
+    say "模型后端  Qwen4 BYOK · gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl"
+    say "密钥来源  使用验收副本已保存的 BYOK，不写入脚本。"
+  else
+    fail "SKYDIVE_BACKEND 只能是 codex 或 qwen4"
+  fi
 }
 
 stop_owned_fixture() {
@@ -191,6 +246,9 @@ main() {
   say "应用  $APP"
   say "结果  $SUMMARY"
   require_files
+  stop_lab_app
+  stop_lab_fixtures
+  configure_backend
   launch_app || fail "应用启动失败"
   start_board text preflight || fail "练习页面启动失败"
   check_permissions || fail "系统权限未满足"

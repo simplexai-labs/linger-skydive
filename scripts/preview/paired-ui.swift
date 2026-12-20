@@ -9,17 +9,25 @@ import ScreenCaptureKit
 
 private enum Surface: String, CaseIterable {
     case preview, official, practice
-    var bundle: String {
+    var bundles: [String] {
         switch self {
-        case .preview: return "com.heylinger.skydive.codexpreview"
-        case .official: return "com.openai.sky.dive"
-        case .practice: return "com.heylinger.skydive.codexpreview.fixture"
+        case .preview:
+            return [
+                "com.simplexai.linger.desktop.skydivecodexlab.helper",
+                "com.simplexai.linger.desktop.skydivecodexlab",
+                "com.heylinger.skydive.codexpreviewlab",
+                "com.heylinger.skydive.codexpreview",
+            ]
+        case .official:
+            return ["com.openai.sky.dive"]
+        case .practice:
+            return [
+                "com.simplexai.linger.desktop.skydivecodexlab.fixture",
+                "com.heylinger.skydive.codexpreview.fixture",
+            ]
         }
     }
     var app: NSRunningApplication? {
-        let instances = NSRunningApplication.runningApplications(withBundleIdentifier: bundle)
-            .filter { !$0.isTerminated }
-        guard instances.count == 1, let url = instances[0].bundleURL else { return nil }
         let path: URL
         switch self {
         case .official:
@@ -29,7 +37,14 @@ private enum Surface: String, CaseIterable {
         case .practice:
             path = URL(fileURLWithPath: "staged/FixtureApp.app")
         }
-        guard path.resolvingSymlinksInPath().path == url.resolvingSymlinksInPath().path else { return nil }
+        let expectedPath = path.resolvingSymlinksInPath().path
+        let instances = bundles.flatMap {
+            NSRunningApplication.runningApplications(withBundleIdentifier: $0)
+        }.filter {
+            !$0.isTerminated &&
+              $0.bundleURL?.resolvingSymlinksInPath().path == expectedPath
+        }
+        guard instances.count == 1 else { return nil }
         return instances[0]
     }
     static func of(_ pid: pid_t) -> Surface? {
