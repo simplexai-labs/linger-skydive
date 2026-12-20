@@ -33,6 +33,7 @@ import {
   negotiateSkydiveCapabilities,
   type ActuatorLeaseReleaseReason,
   type AuthData,
+  type CaptureStateData,
   type CompanionToHostMessage,
   type ComputerCommandItem,
   type DesktopActuatorLease,
@@ -41,6 +42,7 @@ import {
   type SkydiveAudioOutputRoute,
   type SkydiveBinaryFrame,
   type SkydiveBuddyState,
+  type SkydiveCaptureLifecycleState,
   type SkydiveControlOption,
   type SkydiveLauncherState,
   type SkydiveLogger,
@@ -85,6 +87,7 @@ import {
   createSkydiveSettingsState,
   type SkydiveSettingsState,
 } from "../settings/schema.js";
+import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
 import { SkydiveControlServer } from "../transport/uds-server.js";
 import {
   VoiceIntentRouter,
@@ -118,10 +121,13 @@ const PCM16_24K_BYTES_PER_MS = 48;
 
 export interface SkydiveEngineOptions {
   readonly enabled?: boolean;
+  readonly transport?: SkydiveCompanionTransport;
   readonly socketPath?: string;
   readonly baseDir?: string;
   readonly authToken?: string;
   readonly authTimeoutMs?: number;
+  readonly idleCaptureHibernateMs?: number;
+  readonly captureDrainTimeoutMs?: number;
   readonly logger?: SkydiveLogger;
   readonly settings?: Partial<SkydiveSettingsState>;
   readonly modelAdapter?: ModelAdapter;
@@ -197,7 +203,20 @@ function isReleaseAllCleanupCommands(
 export class SkydiveEngine extends EventEmitter {
   readonly #logger: SkydiveLogger;
   readonly #nowMs: () => number;
-  readonly #server: SkydiveControlServer;
+  readonly #server: SkydiveCompanionTransport;
+  readonly #udsServer: SkydiveControlServer | undefined;
+  readonly #idleCaptureHibernateMs: number;
+  readonly #captureDrainTimeoutMs: number;
+  #capturePowerState: SkydiveCaptureLifecycleState = "active";
+  #capturePowerEpoch = 0;
+  #capsuleVisible = false;
+  #companionCaptureState: CaptureStateData | undefined;
+  #lastCompanionCaptureGeneration = -1;
+  #windowShareCaptureActive = false;
+  #idleHibernateTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #captureStateWaiters = new Set<
+    (state: CaptureStateData | undefined) => void
+  >();
   readonly #composition = new MultiDisplayComposition();
   readonly #fence = new DisplayFrameFence(this.#composition);
   readonly #frameRing = new FrameRing(12);
@@ -371,14 +390,39 @@ export class SkydiveEngine extends EventEmitter {
       }
     });
 
-    this.#server = new SkydiveControlServer({
-      socketPath: options.socketPath,
-      baseDir: options.baseDir,
-      sessionId: this.#sessionId,
-      authToken: options.authToken,
-      authTimeoutMs: options.authTimeoutMs,
-      logger: this.#logger,
-    });
+    this.#idleCaptureHibernateMs =
+      options.idleCaptureHibernateMs !== undefined &&
+      Number.isFinite(options.idleCaptureHibernateMs) &&
+      options.idleCaptureHibernateMs > 0
+        ? Math.max(50, Math.floor(options.idleCaptureHibernateMs))
+        : 0;
+    this.#captureDrainTimeoutMs =
+      options.captureDrainTimeoutMs !== undefined &&
+      Number.isFinite(options.captureDrainTimeoutMs)
+        ? Math.max(
+            20,
+            Math.min(15_000, Math.floor(options.captureDrainTimeoutMs)),
+          )
+        : 1_500;
+
+    if (options.transport) {
+      this.#server = options.transport;
+      this.#udsServer =
+        options.transport instanceof SkydiveControlServer
+          ? options.transport
+          : undefined;
+    } else {
+      const uds = new SkydiveControlServer({
+        socketPath: options.socketPath,
+        baseDir: options.baseDir,
+        sessionId: this.#sessionId,
+        authToken: options.authToken,
+        authTimeoutMs: options.authTimeoutMs,
+        logger: this.#logger,
+      });
+      this.#server = uds;
+      this.#udsServer = uds;
+    }
 
     const initialModel =
       options.modelAdapter ?? this.#buildModelFromSettings(this.#settings);
@@ -461,8 +505,10 @@ export class SkydiveEngine extends EventEmitter {
         if (!this.#companionCapabilities.has("hold_epoch")) return false;
         return this.#server.sendJson("computer.hold", data);
       },
-      sendInspectRequest: (data) =>
-        this.#server.sendJson("computer.inspect.request", data),
+      sendInspectRequest: (data) => {
+        this.wakeCapture("inspect_request");
+        return this.#server.sendJson("computer.inspect.request", data);
+      },
       sendConfirmRequest: (confirmId, cmdId, summary, countdownS, binding) => {
         // Inject confirmation state silently as a system note (no mid-turn
         // `response.create` to avoid speaker echo-gate stop blackouts, P1.3).
@@ -675,8 +721,12 @@ export class SkydiveEngine extends EventEmitter {
     this.#wireServerEvents();
   }
 
+  get transport(): SkydiveCompanionTransport {
+    return this.#server;
+  }
+
   get socketPath(): string {
-    return this.#server.socketPath;
+    return this.#server.endpoint;
   }
 
   get authToken(): string {
@@ -692,7 +742,12 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   get server(): SkydiveControlServer {
-    return this.#server;
+    if (!this.#udsServer) {
+      throw new Error(
+        "SkydiveEngine is using a custom SkydiveCompanionTransport; access engine.transport instead of engine.server",
+      );
+    }
+    return this.#udsServer;
   }
 
   get planner(): PlannerLoop {
@@ -897,6 +952,9 @@ export class SkydiveEngine extends EventEmitter {
     timeoutMs = 450,
   ): Promise<void> {
     const deadline = performance.now() + Math.max(60, timeoutMs);
+    this.#clearIdleHibernateTimer();
+    this.#capturePowerEpoch += 1;
+    this.#flushCaptureStateWaiters(undefined);
     this.#cancelSpeculativeRoute();
     this.#releaseSpeechHold();
     this.#voiceRouter.reset();
@@ -926,6 +984,13 @@ export class SkydiveEngine extends EventEmitter {
     this.#companionMicState = "off";
     this.#companionPlaybackGen = 0;
     this.#companionAecFullDuplex = false;
+    this.#clearIdleHibernateTimer();
+    this.#capturePowerEpoch += 1;
+    this.#lastCompanionCaptureGeneration = -1;
+    this.#flushCaptureStateWaiters(undefined);
+    this.#companionCaptureState = undefined;
+    this.#capturePowerState = "active";
+    this.#capsuleVisible = false;
     this.#clearPlaybackEchoState();
     this.#audioOutputRoute = "speaker";
     this.#launcherState = "closed";
@@ -965,6 +1030,8 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   open(anchor?: SkydiveAnchor, openComposer = true): void {
+    this.#capsuleVisible = true;
+    this.wakeCapture("capsule_open");
     if (this.#launcherState === "closed") {
       this.#launcherState = "visible";
     }
@@ -986,9 +1053,294 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   hide(): void {
+    this.#capsuleVisible = false;
     this.#launcherState = "closed";
     this.#server.sendJson("ui.visibility", { visible: false });
     this.#emitStatus();
+    if (this.#companionConnected && this.#server.isClientConnected) {
+      void this.drainAndHibernateCapture("capsule_hidden");
+    }
+  }
+
+  getCapturePowerSnapshot(): {
+    readonly hostState: SkydiveCaptureLifecycleState;
+    readonly epoch: number;
+    readonly windowShareActive: boolean;
+    readonly companionState?: CaptureStateData;
+  } {
+    return {
+      hostState: this.#capturePowerState,
+      epoch: this.#capturePowerEpoch,
+      windowShareActive: this.#windowShareCaptureActive,
+      ...(this.#companionCaptureState
+        ? { companionState: this.#companionCaptureState }
+        : {}),
+    };
+  }
+
+  wakeCapture(reason = "activity"): void {
+    this.#clearIdleHibernateTimer();
+    this.#capturePowerEpoch += 1;
+    this.#flushCaptureStateWaiters(undefined);
+    const neededCompanionWake =
+      this.#capturePowerState !== "active" ||
+      this.#companionCaptureState?.state === "hibernated" ||
+      this.#companionCaptureState?.state === "draining";
+    this.#capturePowerState = "active";
+    if (
+      neededCompanionWake &&
+      this.#companionConnected &&
+      this.#server.isClientConnected &&
+      this.#negotiatedCapabilities.supportsCaptureIdleHibernate
+    ) {
+      this.#server.sendJson("capture.power", {
+        state: "active",
+        reason,
+      });
+    }
+  }
+
+  /**
+   * Coordinates `LingerWindowShare.app` and `LingerSkydive.app` on macOS [D4-08]:
+   * when WindowShare starts capturing while the Skydive capsule is hidden and idle,
+   * Skydive drains in-flight receipts/ROIs and hibernates its `SCStream` immediately
+   * so macOS never keeps a redundant idle capture stream running.
+   */
+  notifyWindowShareCaptureState(active: boolean):
+    | Promise<{
+        readonly hibernated: boolean;
+        readonly epoch: number;
+        readonly companionAcked: boolean;
+        readonly drainedHost: boolean;
+      }>
+    | undefined {
+    this.#windowShareCaptureActive = active;
+    if (
+      active &&
+      !this.#capsuleVisible &&
+      !this.#planner.isRunning &&
+      this.#companionConnected &&
+      this.#server.isClientConnected
+    ) {
+      return this.drainAndHibernateCapture("window_share_active");
+    }
+    return undefined;
+  }
+
+  /**
+   * Waits deterministically for all in-flight command receipts (`ActionSettler`)
+   * and pending `FrameRing` ROI / inspect waiters to drain before instructing the
+   * companion to hibernate `SCStream`, bounded by `drainTimeoutMs` so no Promise
+   * can ever hang [D4-08].
+   */
+  async drainAndHibernateCapture(
+    reason = "capsule_hidden",
+    drainTimeoutMs = this.#captureDrainTimeoutMs,
+  ): Promise<{
+    readonly hibernated: boolean;
+    readonly epoch: number;
+    readonly companionAcked: boolean;
+    readonly drainedHost: boolean;
+  }> {
+    this.#clearIdleHibernateTimer();
+    const myEpoch = ++this.#capturePowerEpoch;
+    this.#flushCaptureStateWaiters(undefined);
+    if (!this.#companionConnected || !this.#server.isClientConnected) {
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost: true,
+      };
+    }
+
+    this.#capturePowerState = "draining";
+    const totalBudget = Math.max(20, Math.min(15_000, drainTimeoutMs));
+    const startedAt = performance.now();
+
+    const plannerDrain = await this.#planner.waitForInFlightDrain(totalBudget);
+    const remainingForRing = Math.max(
+      10,
+      totalBudget - (performance.now() - startedAt),
+    );
+    const ringDrained =
+      await this.#frameRing.waitForWaitersDrained(remainingForRing);
+    const drainedHost = plannerDrain.drained && ringDrained;
+
+    if (
+      this.#capturePowerEpoch !== myEpoch ||
+      !this.#companionConnected ||
+      !this.#server.isClientConnected ||
+      this.#capsuleVisible ||
+      this.#planner.isRunning
+    ) {
+      if (this.#capturePowerEpoch === myEpoch) {
+        this.#capturePowerState = "active";
+      }
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost,
+      };
+    }
+
+    if (!this.#negotiatedCapabilities.supportsCaptureIdleHibernate) {
+      if (this.#capturePowerEpoch === myEpoch) {
+        this.#capturePowerState = "active";
+      }
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost,
+      };
+    }
+
+    const companionDrainBudget = Math.max(
+      50,
+      Math.round(totalBudget - (performance.now() - startedAt)),
+    );
+    const ackWaitMs = Math.max(120, companionDrainBudget + 250);
+    const requestId = `hib-${myEpoch}-${randomUUID().slice(0, 8)}`;
+    let cancelWaiter: (() => void) | undefined;
+    const ackPromise = new Promise<CaptureStateData | undefined>((resolve) => {
+      let settled = false;
+      const finish = (val: CaptureStateData | undefined): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#captureStateWaiters.delete(onState);
+        resolve(val);
+      };
+      const onState = (st: CaptureStateData | undefined): void => {
+        if (st === undefined) {
+          finish(undefined);
+          return;
+        }
+        if (st.state === "hibernated" && st.request_id === requestId) {
+          finish(st);
+        }
+      };
+      cancelWaiter = () => finish(undefined);
+      const timer = setTimeout(() => finish(undefined), ackWaitMs);
+      timer.unref?.();
+      this.#captureStateWaiters.add(onState);
+    });
+
+    const sent = this.#server.sendJson("capture.power", {
+      state: "hibernate",
+      reason,
+      drain_timeout_ms: companionDrainBudget,
+      request_id: requestId,
+    });
+    if (!sent) {
+      cancelWaiter?.();
+      if (this.#capturePowerEpoch === myEpoch) {
+        this.#capturePowerState = "active";
+      }
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost,
+      };
+    }
+
+    const ackState = await ackPromise;
+
+    if (
+      this.#capturePowerEpoch !== myEpoch ||
+      !this.#companionConnected ||
+      !this.#server.isClientConnected ||
+      this.#capsuleVisible ||
+      this.#planner.isRunning
+    ) {
+      if (this.#capturePowerEpoch === myEpoch) {
+        this.#capturePowerState = "active";
+      }
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost,
+      };
+    }
+
+    if (ackState?.state !== "hibernated") {
+      this.#capturePowerState = "active";
+      if (this.#companionConnected && this.#server.isClientConnected) {
+        this.#server.sendJson("capture.power", {
+          state: "active",
+          reason: "hibernate_ack_timeout",
+        });
+      }
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost,
+      };
+    }
+
+    this.#capturePowerState = "hibernated";
+    this.emit("capturePowerState", {
+      state: "hibernated",
+      epoch: myEpoch,
+      companionAcked: true,
+      reason,
+    });
+    return {
+      hibernated: true,
+      epoch: myEpoch,
+      companionAcked: true,
+      drainedHost,
+    };
+  }
+
+  #clearIdleHibernateTimer(): void {
+    if (this.#idleHibernateTimer !== undefined) {
+      clearTimeout(this.#idleHibernateTimer);
+      this.#idleHibernateTimer = undefined;
+    }
+  }
+
+  #armIdleHibernateIfEligible(reason: string): void {
+    this.#clearIdleHibernateTimer();
+    if (
+      !this.#companionConnected ||
+      !this.#server.isClientConnected ||
+      this.#capsuleVisible ||
+      this.#planner.isRunning
+    ) {
+      return;
+    }
+    if (this.#windowShareCaptureActive) {
+      void this.drainAndHibernateCapture("window_share_active");
+      return;
+    }
+    if (this.#idleCaptureHibernateMs <= 0) {
+      return;
+    }
+    this.#idleHibernateTimer = setTimeout(() => {
+      this.#idleHibernateTimer = undefined;
+      if (
+        this.#companionConnected &&
+        this.#server.isClientConnected &&
+        !this.#capsuleVisible &&
+        !this.#planner.isRunning
+      ) {
+        void this.drainAndHibernateCapture(reason);
+      }
+    }, this.#idleCaptureHibernateMs);
+    this.#idleHibernateTimer.unref?.();
+  }
+
+  #flushCaptureStateWaiters(state: CaptureStateData | undefined): void {
+    if (this.#captureStateWaiters.size === 0) return;
+    for (const waiter of [...this.#captureStateWaiters]) {
+      waiter(state);
+    }
   }
 
   stopSession(reason: SkydiveStopReason = "user_stop"): void {
@@ -1656,6 +2008,7 @@ export class SkydiveEngine extends EventEmitter {
       readonly allowSpokenReply?: boolean;
     } = {},
   ): Promise<TurnRunResult> {
+    this.wakeCapture("turn_started");
     this.#activeTurnAllowSpokenReply =
       options.allowSpokenReply ??
       (this.#voice.voiceMode !== "off" && this.#voice.voiceMode !== "xai-live");
@@ -1869,6 +2222,9 @@ export class SkydiveEngine extends EventEmitter {
       })),
     });
     if (result.ok && this.#launcherState !== "closed") this.#prepareModel();
+    if (!this.#capsuleVisible) {
+      this.#armIdleHibernateIfEligible("idle_timeout_after_turn");
+    }
     this.#emitStatus();
     return result;
   }
@@ -1998,6 +2354,13 @@ export class SkydiveEngine extends EventEmitter {
       this.#companionMicState = "off";
       this.#companionPlaybackGen = 0;
       this.#companionAecFullDuplex = false;
+      this.#capturePowerEpoch += 1;
+      this.#lastCompanionCaptureGeneration = -1;
+      this.#flushCaptureStateWaiters(undefined);
+      this.#companionCaptureState = undefined;
+      this.#capturePowerState = "active";
+      this.#capsuleVisible = false;
+      this.#clearIdleHibernateTimer();
       this.#clearPlaybackEchoState();
       this.#audioOutputRoute = "speaker";
       this.#sessionId = randomUUID();
@@ -2039,6 +2402,20 @@ export class SkydiveEngine extends EventEmitter {
         this.#sendLeaseSnapshotToCompanion(currentLease);
       }
       this.#server.sendJson("permissions.get", {});
+      if (this.#negotiatedCapabilities.supportsCaptureIdleHibernate) {
+        if (
+          this.#windowShareCaptureActive &&
+          !this.#capsuleVisible &&
+          !this.#planner.isRunning
+        ) {
+          void this.drainAndHibernateCapture("window_share_active");
+        } else {
+          this.#server.sendJson("capture.power", {
+            state: "active",
+            reason: "session_authenticated",
+          });
+        }
+      }
       if (
         this.#settings.opensWithVoice &&
         (this.#settings.voiceMode === "local-live" ||
@@ -2062,6 +2439,13 @@ export class SkydiveEngine extends EventEmitter {
       this.#companionMicState = "off";
       this.#companionPlaybackGen = 0;
       this.#companionAecFullDuplex = false;
+      this.#companionCaptureState = undefined;
+      this.#lastCompanionCaptureGeneration = -1;
+      this.#capturePowerState = "active";
+      this.#capsuleVisible = false;
+      this.#clearIdleHibernateTimer();
+      this.#capturePowerEpoch += 1;
+      this.#flushCaptureStateWaiters(undefined);
       this.#clearPlaybackEchoState();
       this.#audioOutputRoute = "speaker";
       this.#launcherState = "closed";
@@ -2218,6 +2602,8 @@ export class SkydiveEngine extends EventEmitter {
       }
 
       case "launcher.state": {
+        const wasVisible = this.#capsuleVisible;
+        this.#capsuleVisible = msg.data.visible;
         this.#buddyState = msg.data.state;
         this.#settingsReady = msg.data.settings_ready;
         this.#launcherState = msg.data.working
@@ -2225,7 +2611,27 @@ export class SkydiveEngine extends EventEmitter {
           : msg.data.visible
             ? "visible"
             : "closed";
+        if (msg.data.visible || msg.data.working) {
+          this.wakeCapture("companion_capsule_visible");
+        } else if (wasVisible) {
+          void this.drainAndHibernateCapture("companion_capsule_hidden");
+        } else {
+          this.#armIdleHibernateIfEligible("idle_timeout");
+        }
         this.#emitStatus();
+        break;
+      }
+
+      case "capture.state": {
+        if (msg.data.generation < this.#lastCompanionCaptureGeneration) {
+          break;
+        }
+        this.#lastCompanionCaptureGeneration = msg.data.generation;
+        this.#companionCaptureState = msg.data;
+        if (msg.data.state === "hibernated") {
+          this.#flushCaptureStateWaiters(msg.data);
+        }
+        this.emit("captureState", msg.data);
         break;
       }
 

@@ -702,6 +702,22 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "capture.state":
+      assertFields(
+        (d.state === "active" ||
+          d.state === "draining" ||
+          d.state === "hibernated") &&
+          isNonNegativeSafeInt(d.generation) &&
+          isNonNegativeSafeInt(d.drained_commands) &&
+          isNonNegativeSafeInt(d.drained_inspects) &&
+          (d.reason === undefined || typeof d.reason === "string") &&
+          (d.request_id === undefined ||
+            (isNonEmptyString(d.request_id) && d.request_id.length <= 128)),
+        env.type,
+        "requires state in {active, draining, hibernated}, safe integer generation, drained_commands, drained_inspects, and optional request_id (1..128 chars)",
+      );
+      return env as unknown as CompanionToHostMessage;
+
     default:
       throw new ProtocolValidationError(
         "UNKNOWN_MESSAGE_TYPE",
@@ -947,6 +963,21 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           ),
         env.type,
         "requires window_ids uint32[]",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "capture.power":
+      assertFields(
+        (d.state === "active" || d.state === "hibernate") &&
+          (d.reason === undefined || typeof d.reason === "string") &&
+          (d.request_id === undefined ||
+            (isNonEmptyString(d.request_id) && d.request_id.length <= 128)) &&
+          (d.drain_timeout_ms === undefined ||
+            (isFiniteNumber(d.drain_timeout_ms) &&
+              d.drain_timeout_ms >= 0 &&
+              d.drain_timeout_ms <= 60_000)),
+        env.type,
+        "requires state in {active, hibernate}, optional request_id (1..128 chars), and optional drain_timeout_ms in 0..60000",
       );
       return env as unknown as HostToCompanionMessage;
 

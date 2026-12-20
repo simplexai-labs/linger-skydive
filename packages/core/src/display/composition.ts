@@ -336,6 +336,7 @@ export class FrameRing {
   readonly #arrivals = new Set<(frame: CompleteFrame) => void>();
   readonly #roiArrivals = new Set<(frame: CompleteRoiFrame) => void>();
   readonly #axArrivals = new Set<(ax: AxElementsData) => void>();
+  readonly #drainWaiters = new Set<() => void>();
   readonly #capacity: number;
   readonly #frames: BufferedFrame[] = [];
   #latestAx: AxElementsData | undefined;
@@ -360,6 +361,33 @@ export class FrameRing {
 
   get axVersion(): number {
     return this.#axVersion;
+  }
+
+  get pendingWaiterCount(): number {
+    return this.#arrivals.size + this.#roiArrivals.size + this.#axArrivals.size;
+  }
+
+  async waitForWaitersDrained(timeoutMs = 1_500): Promise<boolean> {
+    if (this.pendingWaiterCount === 0) return true;
+    const budget = Math.max(1, timeoutMs);
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#drainWaiters.delete(onDrained);
+        resolve(this.pendingWaiterCount === 0);
+      };
+      const onDrained = (): void => {
+        if (this.pendingWaiterCount === 0) {
+          finish();
+        }
+      };
+      const timer = setTimeout(finish, budget);
+      timer.unref?.();
+      this.#drainWaiters.add(onDrained);
+    });
   }
 
   get latestFrame(): BufferedFrame | undefined {
@@ -500,6 +528,11 @@ export class FrameRing {
         clearTimeout(timer);
         listeners.delete(onItem);
         signal.removeEventListener("abort", onAbort);
+        if (this.pendingWaiterCount === 0 && this.#drainWaiters.size > 0) {
+          for (const waiter of [...this.#drainWaiters]) {
+            waiter();
+          }
+        }
         resolve(item);
       };
       const onAbort = (): void => finish();

@@ -36,6 +36,7 @@ public enum SkydiveProtocolConstants {
         "watchdog.kqueue_parent",
         "audio.playback_gen",
         "voice.dual_track",
+        "capture.idle_hibernate",
         "mic_control",
         "playback_state",
         "turn_cancel",

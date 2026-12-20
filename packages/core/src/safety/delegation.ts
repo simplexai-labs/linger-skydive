@@ -16,11 +16,7 @@ export type ConnectorActionCatalog = Readonly<
   Record<string, ConnectorActionAccess>
 >;
 
-export type DelegationTier =
-  | "pi"
-  | "playwright-cdp"
-  | "cli"
-  | "connected-app";
+export type DelegationTier = "pi" | "playwright-cdp" | "cli" | "connected-app";
 
 export type DelegationToolScope =
   | "fs.read"
@@ -391,7 +387,9 @@ export function promptReferencesPathOutsideGrants(
   if (/(?:^|[\s"'`(=])~\//.test(prompt)) {
     return "home_tilde_reference";
   }
-  if (/\$HOME\b|\$\{HOME\}|%USERPROFILE%|%APPDATA%|%LOCALAPPDATA%/i.test(prompt)) {
+  if (
+    /\$HOME\b|\$\{HOME\}|%USERPROFILE%|%APPDATA%|%LOCALAPPDATA%/i.test(prompt)
+  ) {
     return "env_home_reference";
   }
   if (/\bfile:\/\//i.test(prompt)) {
@@ -401,8 +399,9 @@ export function promptReferencesPathOutsideGrants(
     return "windows_drive_path";
   }
   const absMatches =
-    prompt.match(/(?:^|[\s"'`(=])(\/[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)*)/g) ??
-    [];
+    prompt.match(
+      /(?:^|[\s"'`(=])(\/[A-Za-z0-9._@+-]+(?:\/[A-Za-z0-9._@+-]+)*)/g,
+    ) ?? [];
   for (const rawToken of absMatches) {
     const slashIdx = rawToken.indexOf("/");
     if (slashIdx < 0) continue;
@@ -552,8 +551,7 @@ export class DelegationAuthorizer {
         Math.trunc(params.ttlMs ?? DEFAULT_DELEGATION_TTL_MS),
       ),
     );
-    const grantId =
-      params.grantId ?? `dlg_${randomBytes(16).toString("hex")}`;
+    const grantId = params.grantId ?? `dlg_${randomBytes(16).toString("hex")}`;
     if (
       this.#registeredGrants.has(grantId) ||
       this.#consumedRequestIds.has(grantId)
@@ -603,8 +601,7 @@ export class DelegationAuthorizer {
       ),
     );
     const nonce =
-      params.confirmationNonce ??
-      `confirm_${randomBytes(16).toString("hex")}`;
+      params.confirmationNonce ?? `confirm_${randomBytes(16).toString("hex")}`;
     const token: IssuedConfirmationToken = Object.freeze({
       confirmationNonce: nonce,
       sessionId: params.sessionId,
@@ -715,7 +712,8 @@ export class DelegationAuthorizer {
       return {
         ok: false,
         code: "REPLAY_STORE_SATURATED",
-        reason: "Replay protection store saturated with active unexpired tokens",
+        reason:
+          "Replay protection store saturated with active unexpired tokens",
       };
     }
 
@@ -782,7 +780,10 @@ export class DelegationAuthorizer {
           [...registeredGrant.allowedToolScopes],
           [...req.allowedToolScopes],
         ) ||
-        !isDeepStrictEqual(registeredGrant.targetResource, req.targetResource) ||
+        !isDeepStrictEqual(
+          registeredGrant.targetResource,
+          req.targetResource,
+        ) ||
         !isDeepStrictEqual(registeredGrant.operation, req.operation)
       ) {
         return {
@@ -872,7 +873,8 @@ export class DelegationAuthorizer {
               return {
                 ok: false,
                 code: "INVALID_SCHEMA",
-                reason: "Invalid connectorId or action in allowedConnectorActions",
+                reason:
+                  "Invalid connectorId or action in allowedConnectorActions",
               };
             }
             const key = `${item.connectorId.toLowerCase()}::${item.action.toLowerCase()}`;
@@ -884,7 +886,10 @@ export class DelegationAuthorizer {
                 reason: `Connector action "${key}" is not registered in connectorActionCatalog`,
               };
             }
-            if (access === "write" && (!scopeSet.has("app.write") || !op.mutatesState)) {
+            if (
+              access === "write" &&
+              (!scopeSet.has("app.write") || !op.mutatesState)
+            ) {
               return {
                 ok: false,
                 code: "SCOPE_TIER_MISMATCH",
@@ -1068,7 +1073,10 @@ export class DelegationAuthorizer {
             reason: `Connector action "${catalogKey}" is not registered in connectorActionCatalog`,
           };
         }
-        if (catalogAccess === "write" && (!op.mutatesState || !scopeSet.has("app.write"))) {
+        if (
+          catalogAccess === "write" &&
+          (!op.mutatesState || !scopeSet.has("app.write"))
+        ) {
           return {
             ok: false,
             code: "SCOPE_TIER_MISMATCH",
@@ -1090,8 +1098,7 @@ export class DelegationAuthorizer {
           return {
             ok: false,
             code: "SCOPE_TIER_MISMATCH",
-            reason:
-              "Read-only connected_app_call requires only app.read scope",
+            reason: "Read-only connected_app_call requires only app.read scope",
           };
         }
         if (

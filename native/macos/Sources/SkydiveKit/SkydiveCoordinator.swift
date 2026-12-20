@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import os
 
 extension ComputerCommandsPayload {
     // Turn-final release and cancelled previews refer to the old observation.
@@ -110,6 +111,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var pendingSettlerContext: PendingSettlerContext?
     private var activeCommandId: String?
     private var activeCommandCorrelationId: String?
+    private var commandDrainCallbacks: [@Sendable () -> Void] = []
+    private var coordinatorCapturePowerGen: UInt64 = 0
     private var latestLeaseOwner: String?
     private var latestLeaseEpoch: Int64 = 0
     private var lastSentPermissions: PermissionsSnapshot?
@@ -274,6 +277,18 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
             ctx.isFlushed = true
             ctx.cancelTimers()
+            let callbacksToFire: [@Sendable () -> Void]
+            if activeCommandId == nil && pendingSettlerContext == nil && !commandDrainCallbacks.isEmpty {
+                callbacksToFire = commandDrainCallbacks
+                commandDrainCallbacks.removeAll()
+            } else {
+                callbacksToFire = []
+            }
+            if !callbacksToFire.isEmpty {
+                commandQueue.async {
+                    for cb in callbacksToFire { cb() }
+                }
+            }
             guard ctx.settler.isExecutionCompleted else {
                 return (corrCmd, corrId, nil)
             }
@@ -855,6 +870,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         // Always request a fresh still frame when Screen Recording is granted so a
         // stationary screen (or recovery after SecureInput / protected app) never starves.
         if mode != .dryRun, CGPreflightScreenCaptureAccess() {
+            wakeCaptureIfNeeded(reason: "input_text")
             let submitted = SkydiveProtocolConstants.monotonicNowMs()
             stateLock.withLock { axObservations.reset(after: submitted) }
             if let front, front.processIdentifier != getpid(), front.bundleIdentifier != nil {
@@ -961,6 +977,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let ids = Self.parseExcludedWindowIDs(envelope.data["window_ids"])
             captureManager.setExcludedWindowIDs(ids)
 
+        case "capture.power":
+            handleCapturePower(envelope.data)
+
         case "computer.safety.started":
             overlayController.updateState(.thinking, label: "Checking safety...", detail: nil)
 
@@ -997,6 +1016,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let openComposer = envelope.data["open_composer"]?.boolValue ?? false
             let anchor = envelope.data["anchor"].flatMap { decodeJSONValue($0, as: SkydiveAnchor.self) }
             stateLock.withLock { isVisible = visible }
+            if visible {
+                wakeCaptureIfNeeded(reason: "ui_visibility")
+                if stateLock.withLock({ currentMode != .dryRun }) && CGPreflightScreenCaptureAccess() {
+                    captureManager.requestWarmupFrame()
+                }
+            }
             overlayController.setVisibility(visible: visible, openComposer: openComposer, anchor: anchor)
             emitLauncherState()
 
@@ -1237,6 +1262,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         guard let payload = decodeDictionary(data, as: ComputerCommandsPayload.self) else {
             return
         }
+        if !payload.isCleanupOnly {
+            wakeCaptureIfNeeded(reason: "computer_commands")
+        }
 
         // Only session and settings events can escalate execution mode or change
         // the capture target; a per-turn guide downgrade from drive/background is
@@ -1476,6 +1504,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
             // Non-settling, dry-run, or interrupted commands emit their receipt immediately
             // while holding `interruptionLock` before clearing `activeCommandId`.
+            var drainCallbacksToFire: [@Sendable () -> Void] = []
             self.interruptionLock.withLock {
                 self.stateLock.withLock {
                     if self.pendingSettlerContext?.settler.cmdId == payload.cmdId {
@@ -1486,6 +1515,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         self.activeCommandId = nil
                         self.activeCommandCorrelationId = nil
                     }
+                    if self.activeCommandId == nil && self.pendingSettlerContext == nil && !self.commandDrainCallbacks.isEmpty {
+                        drainCallbacksToFire = self.commandDrainCallbacks
+                        self.commandDrainCallbacks.removeAll()
+                    }
                 }
                 self.socketClient.sendText(
                     type: "computer.command.results",
@@ -1493,6 +1526,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     correlationId: correlationId
                 )
             }
+            for cb in drainCallbacksToFire { cb() }
         }
     }
 
@@ -1603,6 +1637,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         guard let payload = decodeDictionary(data, as: ComputerInspectRequestPayload.self) else {
             return
         }
+        wakeCaptureIfNeeded(reason: "inspect_request")
         if let seq = payload.axFrameSeq, payload.tier == .standard, payload.readLabels != true,
            let request = stateLock.withLock({ currentMode == .drive ? axObservations.rescan(frameSeq: seq) : nil }),
            let id = UInt32(exactly: seq), captureManager.observationTarget(for: id) == request.target {
@@ -2048,8 +2083,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         if !next.visible {
             inputTap.setComposerCapturingText(false)
-        } else if stateLock.withLock({ currentMode != .dryRun }) && CGPreflightScreenCaptureAccess() {
-            captureManager.requestWarmupFrame()
+        } else {
+            wakeCaptureIfNeeded(reason: "launcher_hotkey")
+            if stateLock.withLock({ currentMode != .dryRun }) && CGPreflightScreenCaptureAccess() {
+                captureManager.requestWarmupFrame()
+            }
         }
         overlayController.setVisibility(
             visible: next.visible,
@@ -2073,6 +2111,197 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             emitLauncherState()
         } else if fromComposer {
             overlayController.closeComposerFromVirtualEscape()
+        }
+    }
+
+    func isCaptureHibernatedForTesting() -> Bool {
+        captureManager.isHibernated
+    }
+
+    func simulateInFlightCaptureForTesting() -> @Sendable () -> Void {
+        captureManager.simulateInFlightCaptureForTesting()
+    }
+
+    private func emitCaptureState(
+        state: String,
+        generation: UInt64,
+        drainedCommands: Int,
+        drainedInspects: Int,
+        reason: String?,
+        requestId: String? = nil
+    ) {
+        var payload: [String: JSONValue] = [
+            "state": .string(state),
+            "generation": .int(Int64(bitPattern: generation & 0x7fff_ffff_ffff_ffff)),
+            "drained_commands": .int(Int64(max(0, drainedCommands))),
+            "drained_inspects": .int(Int64(max(0, drainedInspects))),
+        ]
+        if let reason, !reason.isEmpty {
+            payload["reason"] = .string(reason)
+        }
+        if let requestId, !requestId.isEmpty {
+            payload["request_id"] = .string(requestId)
+        }
+        socketClient.sendText(type: "capture.state", data: payload)
+    }
+
+    private func handleCapturePower(_ data: [String: JSONValue]) {
+        let targetState = data["state"]?.stringValue ?? "active"
+        let reason = data["reason"]?.stringValue
+        let requestId = data["request_id"]?.stringValue
+        let drainTimeoutMs = data["drain_timeout_ms"]?.doubleValue ?? 1_500.0
+        if targetState == "hibernate" {
+            requestIdleCaptureHibernate(
+                reason: reason ?? "host_request",
+                drainTimeoutMs: drainTimeoutMs,
+                requestId: requestId
+            )
+        } else {
+            wakeCaptureIfNeeded(reason: reason ?? "host_request", requestId: requestId)
+        }
+    }
+
+    func wakeCaptureIfNeeded(reason: String, requestId: String? = nil) {
+        let (started, captureEnabled, flushCbs) = stateLock.withLock {
+            () -> (Bool, Bool, [@Sendable () -> Void]) in
+            coordinatorCapturePowerGen &+= 1
+            let cbs = commandDrainCallbacks
+            commandDrainCallbacks.removeAll()
+            return (isStarted, captureEnabledFromSession, cbs)
+        }
+        for cb in flushCbs { cb() }
+        let screenGranted = permissionsManager.currentStatus().screenRecording == "granted"
+        let shouldStartStream = started && captureEnabled && screenGranted
+        guard captureManager.isHibernated || (shouldStartStream && !captureManager.isStreamActive) else {
+            return
+        }
+        let res = captureManager.wakeFromHibernate(startStream: shouldStartStream)
+        if res.woke {
+            emitCaptureState(
+                state: "active",
+                generation: res.generation,
+                drainedCommands: 0,
+                drainedInspects: 0,
+                reason: reason,
+                requestId: requestId
+            )
+        }
+    }
+
+    /// Deterministically drains all in-flight command executions + `ActionSettler` receipts
+    /// AND all in-flight `ScreenCaptureManager` ROI/still captures before hibernating `SCStream` [D4-08].
+    public func requestIdleCaptureHibernate(
+        reason: String,
+        drainTimeoutMs: Double = 1_500.0,
+        requestId: String? = nil,
+        completion: (@Sendable (Bool) -> Void)? = nil
+    ) {
+        let totalBudgetMs = max(20.0, min(10_000.0, drainTimeoutMs))
+        let startedAtMs = SkydiveProtocolConstants.monotonicNowMs()
+        let (myCoordGen, hasInFlightCmd, currentlyVisible) = stateLock.withLock {
+            () -> (UInt64, Bool, Bool) in
+            coordinatorCapturePowerGen &+= 1
+            let g = coordinatorCapturePowerGen
+            let busy = (activeCommandId != nil || pendingSettlerContext != nil)
+            return (g, busy, isVisible)
+        }
+        if currentlyVisible {
+            completion?(false)
+            return
+        }
+
+        let initialInspects = captureManager.inFlightCapturesCount
+        emitCaptureState(
+            state: "draining",
+            generation: captureManager.currentPowerGeneration &+ 1,
+            drainedCommands: hasInFlightCmd ? 1 : 0,
+            drainedInspects: initialInspects,
+            reason: reason,
+            requestId: requestId
+        )
+
+        let proceedToCaptureDrain: @Sendable () -> Void = { [weak self] in
+            guard let self else {
+                completion?(false)
+                return
+            }
+            let stillValid = self.stateLock.withLock {
+                self.coordinatorCapturePowerGen == myCoordGen && !self.isVisible
+            }
+            guard stillValid else {
+                completion?(false)
+                return
+            }
+            let elapsed = max(0.0, SkydiveProtocolConstants.monotonicNowMs() - startedAtMs)
+            let remainingMs = max(20.0, totalBudgetMs - elapsed)
+            self.captureManager.drainAndHibernate(timeoutMs: remainingMs) { [weak self] hibernated, gen, drainedInspects in
+                guard let self else {
+                    completion?(false)
+                    return
+                }
+                let validAtEnd = self.stateLock.withLock {
+                    self.coordinatorCapturePowerGen == myCoordGen && !self.isVisible
+                }
+                guard validAtEnd && hibernated else {
+                    if !validAtEnd {
+                        self.wakeCaptureIfNeeded(reason: "woken_during_capture_drain")
+                    }
+                    completion?(false)
+                    return
+                }
+                self.emitCaptureState(
+                    state: "hibernated",
+                    generation: gen,
+                    drainedCommands: hasInFlightCmd ? 1 : 0,
+                    drainedInspects: max(initialInspects, drainedInspects),
+                    reason: reason,
+                    requestId: requestId
+                )
+                completion?(true)
+            }
+        }
+
+        if !hasInFlightCmd {
+            proceedToCaptureDrain()
+            return
+        }
+
+        let cmdSettled = OSAllocatedUnfairLock(initialState: false)
+        let cmdBudgetMs = max(20.0, totalBudgetMs * 0.6)
+        let cmdTimer = DispatchSource.makeTimerSource(queue: commandQueue)
+
+        let finishCommandDrain: @Sendable (_ timedOut: Bool) -> Void = { [weak self] timedOut in
+            let first = cmdSettled.withLock { cmdDone -> Bool in
+                guard !cmdDone else { return false }
+                cmdDone = true
+                return true
+            }
+            guard first else { return }
+            cmdTimer.cancel()
+            if timedOut {
+                // Flush any overdue PendingSettlerContext so zero command receipt is ever dropped!
+                self?.flushPendingSettler()
+            }
+            proceedToCaptureDrain()
+        }
+
+        cmdTimer.schedule(deadline: .now() + .milliseconds(Int(cmdBudgetMs.rounded(.up))))
+        cmdTimer.setEventHandler {
+            finishCommandDrain(true)
+        }
+        cmdTimer.resume()
+
+        let alreadyIdle = stateLock.withLock { () -> Bool in
+            if coordinatorCapturePowerGen != myCoordGen || (activeCommandId == nil && pendingSettlerContext == nil) {
+                return true
+            }
+            commandDrainCallbacks.append {
+                finishCommandDrain(false)
+            }
+            return false
+        }
+        if alreadyIdle {
+            finishCommandDrain(false)
         }
     }
 

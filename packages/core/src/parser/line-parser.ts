@@ -91,7 +91,9 @@ interface Token {
 
 function stripDsmlTags(rawLine: string): string {
   // Strip leaked DeepSeek/Qwen DSML tags using unicode escapes (no literal fullwidth chars).
-  return rawLine.replace(/<\/?(?:\||\uFF5C)DSML(?:\||\uFF5C)[^>]*>/gi, "").trim();
+  return rawLine
+    .replace(/<\/?(?:\||\uFF5C)DSML(?:\||\uFF5C)[^>]*>/gi, "")
+    .trim();
 }
 
 const STEER_KEY_ALIASES: Readonly<Record<string, string>> = {
@@ -158,7 +160,10 @@ function preprocessLine(rawLine: string): string {
   let line = stripDsmlTags(rawLine);
   // Strip leaked LLM tool/stop control tags (e.g., Qwen `<tool_call>` or `<|im_end|>`).
   line = line
-    .replace(/<\/?(?:tool_call|tool_response)>|<\|(?:im_end|im_start|endoftext)\|>/gi, "")
+    .replace(
+      /<\/?(?:tool_call|tool_response)>|<\|(?:im_end|im_start|endoftext)\|>/gi,
+      "",
+    )
     .trim();
   // Strip leading list markers like "- ", "* ", "1. ", "2) ".
   line = line.replace(/^(?:[-*•]\s+|\d+[.)]\s+)/, "").trim();
@@ -677,8 +682,18 @@ export class LineParser {
 
       case "drag": {
         this.#assertArity(args, 4, verb);
-        const [x1, y1] = this.#parseCoordinatePair(args[0], args[1], "x1", "y1");
-        const [x2, y2] = this.#parseCoordinatePair(args[2], args[3], "x2", "y2");
+        const [x1, y1] = this.#parseCoordinatePair(
+          args[0],
+          args[1],
+          "x1",
+          "y1",
+        );
+        const [x2, y2] = this.#parseCoordinatePair(
+          args[2],
+          args[3],
+          "x2",
+          "y2",
+        );
         return {
           line,
           verb,
@@ -921,7 +936,9 @@ export class LineParser {
         }
         for (const [a, b] of STEER_OPPOSITE_PAIRS) {
           if (keys.includes(a) && keys.includes(b)) {
-            throw new Error(`steer cannot combine opposite directions: ${a} and ${b}`);
+            throw new Error(
+              `steer cannot combine opposite directions: ${a} and ${b}`,
+            );
           }
         }
         return {
@@ -1180,7 +1197,9 @@ export class LineParser {
           "r",
         );
         const labelTok = args[3]?.quoted ? args[3] : args[4];
-        const label = labelTok ? parseQuotedString(labelTok, "label") : undefined;
+        const label = labelTok
+          ? parseQuotedString(labelTok, "label")
+          : undefined;
         return {
           line,
           verb,
@@ -1196,10 +1215,22 @@ export class LineParser {
         if (args.length < 4 || args.length > 6) {
           throw new Error(`arrow expects 4 to 6 arguments, got ${args.length}`);
         }
-        const [x1, y1] = this.#parseCoordinatePair(args[0], args[1], "x1", "y1");
-        const [x2, y2] = this.#parseCoordinatePair(args[2], args[3], "x2", "y2");
+        const [x1, y1] = this.#parseCoordinatePair(
+          args[0],
+          args[1],
+          "x1",
+          "y1",
+        );
+        const [x2, y2] = this.#parseCoordinatePair(
+          args[2],
+          args[3],
+          "x2",
+          "y2",
+        );
         const labelTok = args[4]?.quoted ? args[4] : args[5];
-        const label = labelTok ? parseQuotedString(labelTok, "label") : undefined;
+        const label = labelTok
+          ? parseQuotedString(labelTok, "label")
+          : undefined;
         return {
           line,
           verb,
@@ -1250,7 +1281,9 @@ export class LineParser {
           "h",
         );
         const labelTok = args[4]?.quoted ? args[4] : args[5];
-        const label = labelTok ? parseQuotedString(labelTok, "label") : undefined;
+        const label = labelTok
+          ? parseQuotedString(labelTok, "label")
+          : undefined;
         return {
           line,
           verb,

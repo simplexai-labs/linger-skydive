@@ -832,6 +832,42 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var pendingPointerMarker: (point: CGPoint, recordedAtMs: Double)?
     private var hostParentPID: pid_t?
     private var excludedWindowIDs: Set<CGWindowID> = []
+    private var isHibernatedState = false
+    private var powerGeneration: UInt64 = 0
+    private var inFlightCaptureCount: Int = 0
+    private var captureDrainCallbacks: [@Sendable () -> Void] = []
+    private var pendingWakeInspectClosures: [@Sendable () -> Void] = []
+    private var pendingStreamStopTask: Task<Bool, Never>?
+    private var unstoppedStreams: [SCStream] = []
+    private let roiPublishGate = NSLock()
+    /// Test hook simulating an active `SCStream.stopCapture()` invocation in headless unit tests [Round-2 P1-7].
+    var simulatedStreamStopHookForTesting: (@Sendable () async throws -> Void)?
+
+    /// Leak-proof once-only token tracking an in-flight still/ROI capture (`SCScreenshotManager`).
+    /// Guarantees `inFlightCaptureCount` decrements even if a framework callback is dropped on teardown [D4-08].
+    private final class InFlightCaptureToken: @unchecked Sendable {
+        private let once = OSAllocatedUnfairLock(initialState: false)
+        private let onRelease: @Sendable () -> Void
+
+        init(onRelease: @escaping @Sendable () -> Void) {
+            self.onRelease = onRelease
+        }
+
+        func complete() {
+            let shouldFire = once.withLock { alreadyCompleted -> Bool in
+                guard !alreadyCompleted else { return false }
+                alreadyCompleted = true
+                return true
+            }
+            if shouldFire {
+                onRelease()
+            }
+        }
+
+        deinit {
+            complete()
+        }
+    }
 
     public static let streamQueueDepth: Int = 6
     public static let pointerMarkerTTLMs: Double = 3_000.0
@@ -1149,16 +1185,24 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public func start() {
+        roiPublishGate.lock()
         stateLock.lock()
-        if isRunning {
+        if isRunning && !isHibernatedState {
             stateLock.unlock()
+            roiPublishGate.unlock()
             return
         }
+        powerGeneration &+= 1
+        isHibernatedState = false
         isRunning = true
         lastSuppressedReason = nil
         lastSuppressedBundleID = nil
         updateTargetMonitorLocked()
+        let drainCallbacks = captureDrainCallbacks
+        captureDrainCallbacks.removeAll()
         stateLock.unlock()
+        roiPublishGate.unlock()
+        for cb in drainCallbacks { cb() }
         diffDetector.reset()
 
         Task { [weak self] in
@@ -1167,7 +1211,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public func stop() {
+        roiPublishGate.lock()
         stateLock.lock()
+        powerGeneration &+= 1
+        isHibernatedState = false
         isRunning = false
         readingLabels = false
         updateTargetMonitorLocked()
@@ -1175,6 +1222,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         targetUnavailable = false
         backgroundTarget = nil
         let existing = stream
+        let stopHook = simulatedStreamStopHookForTesting
         stream = nil
         snapshotSource = nil
         postActionFrames = PostActionFrames()
@@ -1187,12 +1235,268 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         activeTargetAppBundleID = nil
         isSwitchingStream = false
         pendingStreamSwitch = false
+        pendingWakeInspectClosures.removeAll()
+        let drainCallbacks = captureDrainCallbacks
+        captureDrainCallbacks.removeAll()
         stateLock.unlock()
+        roiPublishGate.unlock()
 
-        if let existing {
-            Task {
-                try? await existing.stopCapture()
+        for cb in drainCallbacks { cb() }
+        if existing != nil || stopHook != nil || stateLock.withLock({ !unstoppedStreams.isEmpty }) {
+            _ = launchStreamStopTask(existing, stopHook: stopHook)
+        }
+    }
+
+    @discardableResult
+    private func launchStreamStopTask(
+        _ oldStream: SCStream?,
+        stopHook: (@Sendable () async throws -> Void)? = nil
+    ) -> Task<Bool, Never> {
+        let (previousStop, lingeringStreams) = stateLock.withLock {
+            () -> (Task<Bool, Never>?, [SCStream]) in
+            let prev = pendingStreamStopTask
+            let lingering = unstoppedStreams
+            unstoppedStreams.removeAll()
+            return (prev, lingering)
+        }
+        let task = Task<Bool, Never> { [weak self] in
+            _ = await previousStop?.value
+            var candidates = lingeringStreams
+            if let oldStream, !candidates.contains(where: { $0 === oldStream }) {
+                candidates.append(oldStream)
             }
+            var stillUnstopped: [SCStream] = []
+            var allStopped = true
+            for candidate in candidates {
+                do {
+                    try await candidate.stopCapture()
+                } catch {
+                    stillUnstopped.append(candidate)
+                    self?.onError?("scstream_stop_failed: \(error.localizedDescription)")
+                    allStopped = false
+                }
+            }
+            if !stillUnstopped.isEmpty {
+                self?.stateLock.withLock {
+                    guard let self else { return }
+                    for failed in stillUnstopped where !self.unstoppedStreams.contains(where: { $0 === failed }) {
+                        self.unstoppedStreams.append(failed)
+                    }
+                }
+            }
+            if let stopHook {
+                do {
+                    try await stopHook()
+                } catch {
+                    self?.onError?("scstream_stop_failed: \(error.localizedDescription)")
+                    allStopped = false
+                }
+            }
+            return allStopped
+        }
+        stateLock.withLock {
+            pendingStreamStopTask = task
+        }
+        return task
+    }
+
+    public var isHibernated: Bool {
+        stateLock.withLock { isHibernatedState }
+    }
+
+    public var isStreamActive: Bool {
+        stateLock.withLock { isRunning && !isHibernatedState && stream != nil }
+    }
+
+    public var currentPowerGeneration: UInt64 {
+        stateLock.withLock { powerGeneration }
+    }
+
+    public var inFlightCapturesCount: Int {
+        stateLock.withLock { inFlightCaptureCount }
+    }
+
+    private func beginInFlightCaptureToken() -> InFlightCaptureToken {
+        stateLock.withLock {
+            inFlightCaptureCount += 1
+        }
+        return InFlightCaptureToken { [weak self] in
+            guard let self else { return }
+            let callbacks: [@Sendable () -> Void] = self.stateLock.withLock {
+                self.inFlightCaptureCount = max(0, self.inFlightCaptureCount - 1)
+                guard self.inFlightCaptureCount == 0, !self.captureDrainCallbacks.isEmpty else {
+                    return []
+                }
+                let list = self.captureDrainCallbacks
+                self.captureDrainCallbacks.removeAll()
+                return list
+            }
+            for cb in callbacks { cb() }
+        }
+    }
+
+    /// Test hook returning a release closure for a simulated in-flight ROI/still capture [D4-08].
+    func simulateInFlightCaptureForTesting() -> @Sendable () -> Void {
+        let token = beginInFlightCaptureToken()
+        return { token.complete() }
+    }
+
+    /// Wakes `ScreenCaptureManager` from idle hibernation while preserving `captureMode`,
+    /// `backgroundTarget`, `excludedWindowIDs`, `hostParentPID`, and `targetFPS` [D4-08].
+    @discardableResult
+    public func wakeFromHibernate(startStream: Bool = true) -> (woke: Bool, generation: UInt64) {
+        roiPublishGate.lock()
+        let (wasHibernated, gen, shouldLaunchStream, drainCallbacks) = stateLock.withLock {
+            () -> (Bool, UInt64, Bool, [@Sendable () -> Void]) in
+            powerGeneration &+= 1
+            let g = powerGeneration
+            let wasHib = isHibernatedState
+            isHibernatedState = false
+            let cbs = captureDrainCallbacks
+            captureDrainCallbacks.removeAll()
+            guard startStream else {
+                return (wasHib, g, false, cbs)
+            }
+            let needStream = !isRunning || (stream == nil && !isSwitchingStream)
+            isRunning = true
+            lastSuppressedReason = nil
+            lastSuppressedBundleID = nil
+            updateTargetMonitorLocked()
+            return (wasHib || needStream, g, needStream, cbs)
+        }
+        roiPublishGate.unlock()
+        for cb in drainCallbacks { cb() }
+        if shouldLaunchStream {
+            diffDetector.reset()
+            Task { [weak self] in
+                await self?.startOrSwitchStream(preferredDisplayID: nil)
+            }
+        }
+        return (wasHibernated, gen)
+    }
+
+    /// Waits for all in-flight ROI / still captures to complete (up to `timeoutMs`) before
+    /// stopping `SCStream` and entering zero-idle-GPU hibernation, preserving session target
+    /// settings and aborting cleanly if woken mid-drain [D4-08].
+    public func drainAndHibernate(
+        timeoutMs: Double = 1_500.0,
+        completion: (@Sendable (_ hibernated: Bool, _ generation: UInt64, _ drainedCaptures: Int) -> Void)? = nil
+    ) {
+        let clampedBudgetMs = max(20.0, min(10_000.0, timeoutMs))
+        let setup = roiPublishGate.withLock {
+            stateLock.withLock { () -> (alreadyHibernated: Bool, gen: UInt64, initialInFlight: Int) in
+                if isHibernatedState {
+                    return (true, powerGeneration, 0)
+                }
+                powerGeneration &+= 1
+                return (false, powerGeneration, inFlightCaptureCount)
+            }
+        }
+        if setup.alreadyHibernated {
+            completion?(true, setup.gen, 0)
+            return
+        }
+
+        let myGen = setup.gen
+        let initialInFlight = setup.initialInFlight
+        let settled = OSAllocatedUnfairLock(initialState: false)
+        let timerBox = OSAllocatedUnfairLock<DispatchSourceTimer?>(initialState: nil)
+
+        let finalize: @Sendable () -> Void = { [weak self] in
+            let first = settled.withLock { done -> Bool in
+                guard !done else { return false }
+                done = true
+                return true
+            }
+            guard first else { return }
+            let timer = timerBox.withLock { t -> DispatchSourceTimer? in
+                let old = t
+                t = nil
+                return old
+            }
+            timer?.cancel()
+
+            guard let self else {
+                completion?(false, myGen, 0)
+                return
+            }
+            let (didHibernate, currentGen, oldStream, stopHook, hasLingeringUnstopped) = self.roiPublishGate.withLock {
+                self.stateLock.withLock {
+                    () -> (Bool, UInt64, SCStream?, (@Sendable () async throws -> Void)?, Bool) in
+                    guard self.powerGeneration == myGen else {
+                        return (false, self.powerGeneration, nil, nil, false)
+                    }
+                    self.isHibernatedState = true
+                    self.isRunning = false
+                    self.readingLabels = false
+                    self.updateTargetMonitorLocked()
+                    self.cancelSuppressionRecoveryLocked()
+                    let existing = self.stream
+                    let hook = self.simulatedStreamStopHookForTesting
+                    let lingering = !self.unstoppedStreams.isEmpty
+                    self.stream = nil
+                    self.snapshotSource = nil
+                    self.postActionFrames = PostActionFrames()
+                    self.activeDisplayID = 0
+                    self.lastSuppressedReason = nil
+                    self.lastSuppressedBundleID = nil
+                    self.clearFrameLocked()
+                    self.activeCaptureRect = nil
+                    self.activeTargetAppPID = nil
+                    self.activeTargetAppBundleID = nil
+                    self.isSwitchingStream = false
+                    self.pendingStreamSwitch = false
+                    self.pendingWakeInspectClosures.removeAll()
+                    return (true, myGen, existing, hook, lingering)
+                }
+            }
+            if didHibernate && (oldStream != nil || stopHook != nil || hasLingeringUnstopped) {
+                let stopTask = self.launchStreamStopTask(oldStream, stopHook: stopHook)
+                Task { [weak self] in
+                    let stoppedCleanly = await stopTask.value
+                    let (stillHibernated, finalGen) = self?.roiPublishGate.withLock {
+                        self?.stateLock.withLock {
+                            () -> (Bool, UInt64) in
+                            guard let self else { return (false, myGen) }
+                            if !stoppedCleanly {
+                                if self.powerGeneration == myGen {
+                                    self.isHibernatedState = false
+                                }
+                                return (false, self.powerGeneration)
+                            }
+                            let ok = didHibernate && self.powerGeneration == myGen && self.isHibernatedState
+                            return (ok, self.powerGeneration)
+                        }
+                    } ?? (false, myGen)
+                    completion?(stillHibernated, finalGen, initialInFlight)
+                }
+            } else {
+                completion?(didHibernate, currentGen, initialInFlight)
+            }
+        }
+
+        if initialInFlight == 0 {
+            finalize()
+            return
+        }
+
+        let timer = DispatchSource.makeTimerSource(queue: captureQueue)
+        timer.schedule(deadline: .now() + .milliseconds(Int(clampedBudgetMs.rounded(.up))))
+        timer.setEventHandler {
+            finalize()
+        }
+        timerBox.withLock { $0 = timer }
+        timer.resume()
+
+        let drainedSynchronously = stateLock.withLock { () -> Bool in
+            if powerGeneration != myGen || inFlightCaptureCount == 0 {
+                return true
+            }
+            captureDrainCallbacks.append(finalize)
+            return false
+        }
+        if drainedSynchronously {
+            finalize()
         }
     }
 
@@ -1274,28 +1578,45 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         requestId: String? = nil,
         completion: (@Sendable (_ jpeg: Data, _ roiRect: [Double]) -> Void)? = nil
     ) {
+        let inFlightToken = beginInFlightCaptureToken()
         captureQueue.async { [weak self] in
-            guard let self else { return }
+            guard let self else {
+                inFlightToken.complete()
+                return
+            }
             let context = self.stateLock.withLock {
-                () -> (SCContentFilter, SCDisplay, Bool, CGDirectDisplayID, [DisplayDescriptor], CGRect?)? in
-                guard self.isRunning, let source = self.snapshotSource else { return nil }
+                () -> (SCContentFilter, SCDisplay, Bool, CGDirectDisplayID, [DisplayDescriptor], CGRect?, UInt64)? in
+                guard self.isRunning, !self.isHibernatedState, let source = self.snapshotSource else { return nil }
                 return (
                     source.filter,
                     source.display,
                     self.captureMode != .background && self.showsCursor,
                     self.activeDisplayID,
                     self.cachedDisplays,
-                    self.activeCaptureRect
+                    self.activeCaptureRect,
+                    self.powerGeneration
                 )
             }
-            guard let (filter, display, cursor, currentDisplayID, displays, cropRect) = context else { return }
-            guard CGPreflightScreenCaptureAccess() else { return }
+            guard let (filter, display, cursor, currentDisplayID, displays, cropRect, capturedPowerGen) = context else {
+                inFlightToken.complete()
+                return
+            }
+            guard CGPreflightScreenCaptureAccess() else {
+                inFlightToken.complete()
+                return
+            }
             let front = self.readFrontmostAndCursor()
-            guard self.captureAllowed(frontBundle: front.bundleID) else { return }
+            guard self.captureAllowed(frontBundle: front.bundleID) else {
+                inFlightToken.complete()
+                return
+            }
 
             let activeBounds = cropRect ?? display.frame
             let clamped = globalRect.intersection(activeBounds).intersection(display.frame).integral
-            guard !clamped.isNull, !clamped.isEmpty, clamped.width >= 32, clamped.height >= 32 else { return }
+            guard !clamped.isNull, !clamped.isEmpty, clamped.width >= 32, clamped.height >= 32 else {
+                inFlightToken.complete()
+                return
+            }
             let scale = self.displayBackingScale(displayID: display.displayID)
             let sized = Self.computeNativeRetinaROISize(pointRect: clamped, backingScale: scale)
             let cfg = SCStreamConfiguration()
@@ -1313,6 +1634,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let captureMonoMs = SkydiveProtocolConstants.monotonicNowMs()
             let captureNtpMs = SkydiveProtocolConstants.ntpNowMs()
             SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: cfg) { [weak self] buffer, _ in
+                defer { inFlightToken.complete() }
                 guard let self, let buffer, buffer.isValid,
                       let pixels = CMSampleBufferGetImageBuffer(buffer),
                       let image = self.frameImage(pixels),
@@ -1321,67 +1643,91 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 let frontAfter = self.readFrontmostAndCursor()
                 guard self.captureAllowed(frontBundle: frontAfter.bundleID), CGPreflightScreenCaptureAccess() else { return }
                 let rectArr = [Double(clamped.origin.x), Double(clamped.origin.y), Double(clamped.width), Double(clamped.height)]
-                if let requestId {
-                    let roiPublication = self.stateLock.withLock { () -> (UInt32, UInt64, pid_t?, String?)? in
-                        guard self.isRunning, self.lastSuppressedReason == nil else { return nil }
-                        self.frameSeq &+= 1
-                        if self.frameSeq == 0 { self.frameSeq = 1 }
-                        let fGen = self.frameFence.currentSnapshot().frameGen
-                        return (
-                            self.frameSeq,
-                            fGen,
-                            self.activeTargetAppPID ?? frontAfter.pid,
-                            self.activeTargetAppBundleID ?? frontAfter.bundleID
-                        )
+                _ = self.publishROIUnderGenerationFence(capturedGeneration: capturedPowerGen) {
+                    if let requestId {
+                        let roiPublication = self.stateLock.withLock { () -> (UInt32, UInt64, pid_t?, String?)? in
+                            guard self.isRunning,
+                                  !self.isHibernatedState,
+                                  self.powerGeneration == capturedPowerGen,
+                                  self.lastSuppressedReason == nil else { return nil }
+                            self.frameSeq &+= 1
+                            if self.frameSeq == 0 { self.frameSeq = 1 }
+                            let fGen = self.frameFence.currentSnapshot().frameGen
+                            return (
+                                self.frameSeq,
+                                fGen,
+                                self.activeTargetAppPID ?? frontAfter.pid,
+                                self.activeTargetAppBundleID ?? frontAfter.bundleID
+                            )
+                        }
+                        guard let (allocatedSeq, fGen, targetPid, targetBundle) = roiPublication else { return false }
+                        let displayJSON: [JSONValue] = displays.map { d in
+                            .object([
+                                "display_id": .int(Int64(d.displayId)),
+                                "rect": .array(d.rect.map { .double($0) }),
+                                "scale": .double(d.scale),
+                                "is_active": .bool(d.displayId == currentDisplayID),
+                            ])
+                        }
+                        var meta: [String: JSONValue] = [
+                            "seq": .int(Int64(allocatedSeq)),
+                            "frame_gen": .int(Int64(fGen)),
+                            "display_id": .int(Int64(currentDisplayID)),
+                            "width": .int(Int64(image.width)),
+                            "height": .int(Int64(image.height)),
+                            "scale": .double(scale),
+                            "active_display_rect": .array([
+                                .double(Double(activeBounds.origin.x)),
+                                .double(Double(activeBounds.origin.y)),
+                                .double(Double(activeBounds.width)),
+                                .double(Double(activeBounds.height)),
+                            ]),
+                            "displays": .array(displayJSON),
+                            "cursor": .object([
+                                "x": .double(Double(frontAfter.cursor.x)),
+                                "y": .double(Double(frontAfter.cursor.y)),
+                            ]),
+                            "secure_input": .bool(false),
+                            "capture_monotonic_ms": .double(captureMonoMs),
+                            "capture_ntp_ms": .double(captureNtpMs),
+                            "tile_budget_tier": .string(TileBudgetTier.inspect.rawValue),
+                            "tile_count": .int(Int64(TileBudgetScaler.tileCount(width: image.width, height: image.height))),
+                            "request_id": .string(requestId),
+                            "roi_rect": .array(rectArr.map { .double($0) }),
+                            "roi_native_1x": .bool(sized.isNative1x),
+                        ]
+                        if let targetPid { meta["capture_pid"] = .int(Int64(targetPid)) }
+                        if let targetBundle { meta["capture_bundle_id"] = .string(targetBundle) }
+                        if let bundleID = frontAfter.bundleID { meta["frontmost_bundle_id"] = .string(bundleID) }
+                        if let appName = frontAfter.appName { meta["frontmost_app"] = .string(appName) }
+                        completion?(jpeg, rectArr)
+                        self.onROIInspectFrameReady?(jpeg, meta, allocatedSeq)
+                        return true
+                    } else {
+                        completion?(jpeg, rectArr)
+                        self.onROIFeatureReady?(jpeg, frameSeq, rectArr)
+                        return true
                     }
-                    guard let (allocatedSeq, fGen, targetPid, targetBundle) = roiPublication else { return }
-                    let displayJSON: [JSONValue] = displays.map { d in
-                        .object([
-                            "display_id": .int(Int64(d.displayId)),
-                            "rect": .array(d.rect.map { .double($0) }),
-                            "scale": .double(d.scale),
-                            "is_active": .bool(d.displayId == currentDisplayID),
-                        ])
-                    }
-                    var meta: [String: JSONValue] = [
-                        "seq": .int(Int64(allocatedSeq)),
-                        "frame_gen": .int(Int64(fGen)),
-                        "display_id": .int(Int64(currentDisplayID)),
-                        "width": .int(Int64(image.width)),
-                        "height": .int(Int64(image.height)),
-                        "scale": .double(scale),
-                        "active_display_rect": .array([
-                            .double(Double(activeBounds.origin.x)),
-                            .double(Double(activeBounds.origin.y)),
-                            .double(Double(activeBounds.width)),
-                            .double(Double(activeBounds.height)),
-                        ]),
-                        "displays": .array(displayJSON),
-                        "cursor": .object([
-                            "x": .double(Double(frontAfter.cursor.x)),
-                            "y": .double(Double(frontAfter.cursor.y)),
-                        ]),
-                        "secure_input": .bool(false),
-                        "capture_monotonic_ms": .double(captureMonoMs),
-                        "capture_ntp_ms": .double(captureNtpMs),
-                        "tile_budget_tier": .string(TileBudgetTier.inspect.rawValue),
-                        "tile_count": .int(Int64(TileBudgetScaler.tileCount(width: image.width, height: image.height))),
-                        "request_id": .string(requestId),
-                        "roi_rect": .array(rectArr.map { .double($0) }),
-                        "roi_native_1x": .bool(sized.isNative1x),
-                    ]
-                    if let targetPid { meta["capture_pid"] = .int(Int64(targetPid)) }
-                    if let targetBundle { meta["capture_bundle_id"] = .string(targetBundle) }
-                    if let bundleID = frontAfter.bundleID { meta["frontmost_bundle_id"] = .string(bundleID) }
-                    if let appName = frontAfter.appName { meta["frontmost_app"] = .string(appName) }
-                    completion?(jpeg, rectArr)
-                    self.onROIInspectFrameReady?(jpeg, meta, allocatedSeq)
-                } else {
-                    completion?(jpeg, rectArr)
-                    self.onROIFeatureReady?(jpeg, frameSeq, rectArr)
                 }
             }
         }
+    }
+
+    /// Holds `roiPublishGate` (`roiPublishGate -> stateLock` strict lock order) across BOTH
+    /// `powerGeneration` validation AND ROI callback delivery so `drainAndHibernate`, `stop`,
+    /// or `wakeFromHibernate` can NEVER interleave between validation and publication [Round-2 P1-6].
+    @discardableResult
+    func publishROIUnderGenerationFence(
+        capturedGeneration: UInt64,
+        publish: () -> Bool
+    ) -> Bool {
+        roiPublishGate.lock()
+        defer { roiPublishGate.unlock() }
+        let valid = stateLock.withLock {
+            isRunning && !isHibernatedState && powerGeneration == capturedGeneration && lastSuppressedReason == nil
+        }
+        guard valid else { return false }
+        return publish()
     }
 
     public func latestLumaGrid() -> [UInt8]? {
@@ -1431,6 +1777,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     pendingStreamSwitch = false
                     return true
                 }
+                if stream == nil {
+                    pendingWakeInspectClosures.removeAll()
+                }
                 return false
             }
             if shouldRetry {
@@ -1438,6 +1787,18 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     await self?.startOrSwitchStream(preferredDisplayID: nil)
                 }
             }
+        }
+
+        let inFlightStop = stateLock.withLock { pendingStreamStopTask }
+        if let inFlightStop {
+            let prevStopped = await inFlightStop.value
+            if !prevStopped && stateLock.withLock({ !unstoppedStreams.isEmpty }) {
+                let retryStopped = await launchStreamStopTask(nil).value
+                guard retryStopped else { return }
+            }
+        } else if stateLock.withLock({ !unstoppedStreams.isEmpty }) {
+            let retryStopped = await launchStreamStopTask(nil).value
+            guard retryStopped else { return }
         }
 
         do {
@@ -1544,15 +1905,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 showsCursorOverride: effectiveShowsCursor
             )
 
-            let oldStream: SCStream? = stateLock.withLock {
+            let (oldStream, stopHook): (SCStream?, (@Sendable () async throws -> Void)?) = stateLock.withLock {
                 let s = stream
                 stream = nil
                 snapshotSource = nil
                 clearFrameLocked()
-                return s
+                return (s, simulatedStreamStopHookForTesting)
             }
-            if let oldStream {
-                try? await oldStream.stopCapture()
+            if oldStream != nil || stopHook != nil || stateLock.withLock({ !unstoppedStreams.isEmpty }) {
+                let stopped = await launchStreamStopTask(oldStream, stopHook: stopHook).value
+                guard stopped else { return }
             }
 
             guard stateLock.withLock({ isRunning }) else { return }
@@ -1587,13 +1949,24 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             }
             if stateLock.withLock({ stream !== newStream || !isRunning }) {
                 try? await newStream.stopCapture()
-            } else if let pending = stateLock.withLock({ postActionFrames.pendingAfterMs }) {
-                // The original still request may have fired during the switch.
-                captureQueue.async { [weak self] in self?.captureStill(.postAction(afterMs: pending)) }
-            } else if stateLock.withLock({ latestCGImage == nil }) {
-                // External/static displays can stay idle right after SCStream startup until a window
-                // redraws; capture an immediate cold-start still so Frame 1 is always available.
-                requestPostActionFrame(after: SkydiveProtocolConstants.monotonicNowMs())
+            } else {
+                let queuedInspects: [@Sendable () -> Void] = stateLock.withLock {
+                    guard !pendingWakeInspectClosures.isEmpty else { return [] }
+                    let list = pendingWakeInspectClosures
+                    pendingWakeInspectClosures.removeAll()
+                    return list
+                }
+                for job in queuedInspects {
+                    job()
+                }
+                if let pending = stateLock.withLock({ postActionFrames.pendingAfterMs }) {
+                    // The original still request may have fired during the switch.
+                    captureQueue.async { [weak self] in self?.captureStill(.postAction(afterMs: pending)) }
+                } else if stateLock.withLock({ latestCGImage == nil }) {
+                    // External/static displays can stay idle right after SCStream startup until a window
+                    // redraws; capture an immediate cold-start still so Frame 1 is always available.
+                    requestPostActionFrame(after: SkydiveProtocolConstants.monotonicNowMs())
+                }
             }
         } catch {
             if let target = stateLock.withLock({ backgroundTarget }) {
@@ -1745,6 +2118,25 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         readLabels: Bool = false,
         roiNative1x: Bool = false
     ) {
+        let deferredWhileWaking = stateLock.withLock { () -> Bool in
+            guard isRunning && snapshotSource == nil else { return false }
+            if pendingWakeInspectClosures.count >= 16 {
+                pendingWakeInspectClosures.removeFirst()
+            }
+            pendingWakeInspectClosures.append { [weak self] in
+                self?.requestInspectFrame(
+                    requestId: requestId,
+                    rect: rect,
+                    tier: tier,
+                    readLabels: readLabels,
+                    roiNative1x: roiNative1x
+                )
+            }
+            return true
+        }
+        if deferredWhileWaking {
+            return
+        }
         if (roiNative1x || requestId.hasPrefix("roi-")), let rect, !readLabels {
             captureRetinaROI(globalRect: rect, requestId: requestId)
             return
@@ -1756,20 +2148,34 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     private func captureStill(_ request: StillFrameRequest, preparing ticket: UUID? = nil) {
+        let inFlightToken = beginInFlightCaptureToken()
         let context = stateLock.withLock { () -> (SCStream, SCContentFilter, SCDisplay, CGRect?, Int32, Bool)? in
             guard isRunning, let stream, let source = snapshotSource else { return nil }
             if case .postAction(let timeMs, _, _) = request, postActionFrames.pendingAfterMs != timeMs { return nil }
             return (stream, source.filter, source.display, activeCaptureRect, targetFPS, captureMode != .background && showsCursor)
         }
-        guard let (stream, filter, display, crop, fps, cursor) = context else { return }
+        guard let (stream, filter, display, crop, fps, cursor) = context else {
+            inFlightToken.complete()
+            return
+        }
         guard CGPreflightScreenCaptureAccess() else {
+            inFlightToken.complete()
             onError?("tcc_screen_recording_denied")
             return
         }
         let front = readFrontmostAndCursor()
-        guard captureAllowed(frontBundle: front.bundleID) else { return }
-        if case .postAction(_, _, let owner?) = request, front.pid != owner { return }
-        if let ticket, !stateLock.withLock({ preparationID == ticket && latestTarget?.pid == front.pid }) { return }
+        guard captureAllowed(frontBundle: front.bundleID) else {
+            inFlightToken.complete()
+            return
+        }
+        if case .postAction(_, _, let owner?) = request, front.pid != owner {
+            inFlightToken.complete()
+            return
+        }
+        if let ticket, !stateLock.withLock({ preparationID == ticket && latestTarget?.pid == front.pid }) {
+            inFlightToken.complete()
+            return
+        }
         let config = makeConfiguration(
             for: display, cropRect: crop, fps: fps, tier: request.tier, showsCursorOverride: cursor
         )
@@ -1777,10 +2183,12 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let requestedAt = SkydiveProtocolConstants.monotonicNowMs()
         SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak self, weak stream] buffer, error in
             guard let buffer else {
+                inFlightToken.complete()
                 if ticket == nil, let error { self?.onError?(error.localizedDescription) }
                 return
             }
             if let ticket {
+                defer { inFlightToken.complete() }
                 // A speculative read never publishes a frame or advances the
                 // display fence. Keep it off the live capture queue.
                 guard let self, let stream, let area = request.labelArea, let pid = front.pid,
@@ -1793,7 +2201,12 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 self.prepareLabels(ticket, image: image, displayID: display.displayID, pid: pid, display: rect, area: area)
                 return
             }
-            self?.captureQueue.async { [weak self, weak stream] in
+            guard let self else {
+                inFlightToken.complete()
+                return
+            }
+            self.captureQueue.async { [weak self, weak stream] in
+                defer { inFlightToken.complete() }
                 guard let self, let stream else { return }
                 self.consumeFrame(stream, buffer, request: request, requestedAt: requestedAt, expectedFrontPID: front.pid)
             }

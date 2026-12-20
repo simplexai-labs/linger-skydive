@@ -146,8 +146,12 @@ describe("@open-skydive/core self-check", () => {
         'Recent session context:\n- Previous task (PAUSED when user took over mouse/keyboard): "open calculator and compute 6*7" | executed: open "Calculator"',
     });
     expect(prompt.system).toContain("Screen annotations");
-    expect(prompt.system).toContain("You CAN draw directly on the user's screen");
-    expect(prompt.system).toContain("finish pure action/annotation tasks with bare done");
+    expect(prompt.system).toContain(
+      "You CAN draw directly on the user's screen",
+    );
+    expect(prompt.system).toContain(
+      "finish pure action/annotation tasks with bare done",
+    );
     expect(prompt.user).toContain("Recent session context:");
     expect(prompt.user).toContain("PAUSED when user took over mouse/keyboard");
 
@@ -225,7 +229,9 @@ describe("@open-skydive/core self-check", () => {
     expect(result.ok).toBe(true);
     expect(result.cancelledReason).toBeUndefined();
     expect(callCount).toBe(2);
-    expect(seenFeedback[1]?.some((f) => f.includes("user interacted"))).toBe(true);
+    expect(seenFeedback[1]?.some((f) => f.includes("user interacted"))).toBe(
+      true,
+    );
     expect(labels.some((l) => l.includes("Planning ("))).toBe(false);
   });
 

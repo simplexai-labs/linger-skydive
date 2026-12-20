@@ -161,7 +161,10 @@ describe("C1A capabilities, socket owner cleanup, actuator lease & serialized re
       capabilities: DEFAULT_COMPANION_CAPABILITIES,
     });
 
-    const receivedHostMessages: Array<{ type: string; data: Record<string, unknown> }> = [];
+    const receivedHostMessages: Array<{
+      type: string;
+      data: Record<string, unknown>;
+    }> = [];
     client.on("message", (env) => {
       receivedHostMessages.push({
         type: env.type,
@@ -172,7 +175,11 @@ describe("C1A capabilities, socket owner cleanup, actuator lease & serialized re
         client.sendJson("computer.command.results", {
           cmd_id: d.cmd_id,
           ok: true,
-          post_state: { settled_frame_seq: 2, settle_ms: 12, settle_reason: "frames_stable" },
+          post_state: {
+            settled_frame_seq: 2,
+            settle_ms: 12,
+            settle_reason: "frames_stable",
+          },
         });
       }
     });
@@ -216,7 +223,12 @@ describe("C1A capabilities, socket owner cleanup, actuator lease & serialized re
         frontmost_bundle_id: "com.apple.finder",
         cursor: { x: 100, y: 100 },
       });
-      client.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, new Uint8Array([0xff, 0xd8, 0xff, 0xd9]));
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        seq,
+        new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      );
     };
     pushFrame(1);
     pushFrame(2);

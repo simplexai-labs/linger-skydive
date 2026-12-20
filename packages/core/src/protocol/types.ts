@@ -634,6 +634,26 @@ export interface UiActionData {
   readonly payload?: Record<string, unknown>;
 }
 
+export type SkydiveCapturePowerTarget = "active" | "hibernate";
+
+export type SkydiveCaptureLifecycleState = "active" | "draining" | "hibernated";
+
+export interface CapturePowerData {
+  readonly state: SkydiveCapturePowerTarget;
+  readonly reason?: string;
+  readonly drain_timeout_ms?: number;
+  readonly request_id?: string;
+}
+
+export interface CaptureStateData {
+  readonly state: SkydiveCaptureLifecycleState;
+  readonly generation: number;
+  readonly drained_commands: number;
+  readonly drained_inspects: number;
+  readonly reason?: string;
+  readonly request_id?: string;
+}
+
 export interface SettingsRequestData {
   readonly request_id: string;
   readonly id?: string;
@@ -662,6 +682,7 @@ export type HostToCompanionMessage =
   | SkydiveEnvelope<"mic.control", MicControlData>
   | SkydiveEnvelope<"session.lease", SessionLeaseData>
   | SkydiveEnvelope<"ui.excluded_windows", UiExcludedWindowsData>
+  | SkydiveEnvelope<"capture.power", CapturePowerData>
   | SkydiveEnvelope<"session.stop", SessionStopData>;
 
 export type CompanionToHostMessage =
@@ -686,4 +707,5 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"permissions.status", SkydivePermissionsStatus>
   | SkydiveEnvelope<"permissions.request", SkydivePermissionsStatus>
   | SkydiveEnvelope<"settings.get", SettingsRequestData>
-  | SkydiveEnvelope<"settings.set", SettingsRequestData>;
+  | SkydiveEnvelope<"settings.set", SettingsRequestData>
+  | SkydiveEnvelope<"capture.state", CaptureStateData>;

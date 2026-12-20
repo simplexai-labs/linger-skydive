@@ -68,6 +68,7 @@ export const SKYDIVE_CAPABILITIES = [
   "watchdog.kqueue_parent",
   "audio.playback_gen",
   "voice.dual_track",
+  "capture.idle_hibernate",
   "mic_control",
   "playback_state",
   "turn_cancel",
@@ -96,6 +97,7 @@ export const DEFAULT_HOST_CAPABILITIES: readonly SkydiveCapability[] = [
   "watchdog.kqueue_parent",
   "audio.playback_gen",
   "voice.dual_track",
+  "capture.idle_hibernate",
   "mic_control",
   "playback_state",
   "turn_cancel",
@@ -120,6 +122,7 @@ export const DEFAULT_COMPANION_CAPABILITIES: readonly SkydiveCapability[] = [
   "watchdog.kqueue_parent",
   "audio.playback_gen",
   "voice.dual_track",
+  "capture.idle_hibernate",
   "mic_control",
   "playback_state",
   "turn_cancel",
@@ -143,6 +146,7 @@ export interface NegotiatedSkydiveCapabilities {
   readonly supportsFdToken: boolean;
   readonly supportsActuatorLeaseEpoch: boolean;
   readonly supportsPlaybackGeneration: boolean;
+  readonly supportsCaptureIdleHibernate: boolean;
 }
 
 export function negotiateSkydiveCapabilities(
@@ -165,6 +169,7 @@ export function negotiateSkydiveCapabilities(
     supportsFdToken: negSet.has("auth.fd_token"),
     supportsActuatorLeaseEpoch: negSet.has("lease.actuator_epoch"),
     supportsPlaybackGeneration: negSet.has("audio.playback_gen"),
+    supportsCaptureIdleHibernate: negSet.has("capture.idle_hibernate"),
   };
 }
 

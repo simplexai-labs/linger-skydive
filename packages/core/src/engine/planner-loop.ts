@@ -448,6 +448,7 @@ export class PlannerLoop {
   #speechHeld = false;
   #speechHoldResolvers: Array<() => void> = [];
   #idleResolvers: Array<() => void> = [];
+  #commandDrainResolvers: Array<() => void> = [];
   #userInteractionYielded = false;
   #lastUserInteractionAtMs = 0;
   #lastUserInteractionScope = "all";
@@ -490,6 +491,61 @@ export class PlannerLoop {
 
   get isRunning(): boolean {
     return this.#activeTurn !== undefined;
+  }
+
+  get pendingCommandReceiptCount(): number {
+    return this.#pendingResults.size;
+  }
+
+  #notifyIfCommandReceiptsDrained(): void {
+    if (
+      this.#pendingResults.size === 0 &&
+      this.#commandDrainResolvers.length > 0
+    ) {
+      const resolvers = this.#commandDrainResolvers.splice(0);
+      for (const r of resolvers) r();
+    }
+  }
+
+  /**
+   * Deterministically waits for any active turn AND all in-flight command
+   * receipts (including turn-final `release all` and `ActionSettler` receipts)
+   * to settle within `timeoutMs`, never leaving a hanging Promise [D4-08].
+   */
+  async waitForInFlightDrain(timeoutMs = 1_500): Promise<{
+    readonly drained: boolean;
+    readonly remainingCommands: number;
+    readonly turnActive: boolean;
+  }> {
+    const budget = Math.max(1, timeoutMs);
+    const startedAt = performance.now();
+    await this.waitForIdle(budget);
+    if (this.#pendingResults.size > 0) {
+      const rem = Math.max(1, budget - (performance.now() - startedAt));
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const onDrained = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          const idx = this.#commandDrainResolvers.indexOf(onDrained);
+          if (idx >= 0) this.#commandDrainResolvers.splice(idx, 1);
+          resolve();
+        }, rem);
+        timer.unref?.();
+        this.#commandDrainResolvers.push(onDrained);
+      });
+    }
+    return {
+      drained: !this.#activeTurn && this.#pendingResults.size === 0,
+      remainingCommands: this.#pendingResults.size,
+      turnActive: this.#activeTurn !== undefined,
+    };
   }
 
   /**
@@ -685,6 +741,7 @@ export class PlannerLoop {
     clearTimeout(pending.timer);
     this.#pendingResults.delete(data.cmd_id);
     pending.resolve(data);
+    this.#notifyIfCommandReceiptsDrained();
     return true;
   }
 
@@ -711,6 +768,7 @@ export class PlannerLoop {
       this.#pendingResults.delete(cmdId);
       entry.resolve({ cmd_id: cmdId, ok: false, error: reason });
     }
+    this.#notifyIfCommandReceiptsDrained();
 
     this.#queue.cancelAll(reason);
     if (turn) {
@@ -3631,6 +3689,7 @@ export class PlannerLoop {
         this.#pendingResults.delete(cmdId);
         onResultTimeout?.();
         resolve({ cmd_id: cmdId, ok: false, error: "command_result_timeout" });
+        this.#notifyIfCommandReceiptsDrained();
       }, this.#commandResultTimeoutMs + waitMs);
       timer.unref();
       this.#pendingResults.set(cmdId, { cmdId, resolve, timer });

@@ -68,7 +68,10 @@ function projectCenterToSpace(
     return [Math.round(nx * 1000), Math.round(ny * 1000)];
   }
   return [
-    Math.min(Math.max(0, frameMeta.width - 1), Math.round(nx * frameMeta.width)),
+    Math.min(
+      Math.max(0, frameMeta.width - 1),
+      Math.round(nx * frameMeta.width),
+    ),
     Math.min(
       Math.max(0, frameMeta.height - 1),
       Math.round(ny * frameMeta.height),
