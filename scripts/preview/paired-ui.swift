@@ -14,6 +14,7 @@ private enum Surface: String, CaseIterable {
         case .preview:
             return [
                 "com.simplexai.linger.desktop.skydivecodexlab.helper",
+                "com.simplexai.linger.desktop.skydivecodexlab.companion",
                 "com.simplexai.linger.desktop.skydivecodexlab",
                 "com.heylinger.skydive.codexpreviewlab",
                 "com.heylinger.skydive.codexpreview",
