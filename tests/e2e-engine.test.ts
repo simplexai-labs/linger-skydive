@@ -378,15 +378,22 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       await client.connect(true);
       await new Promise((r) => setTimeout(r, 20));
 
-      engine.setModelAdapter(
-        new FakeModelAdapter({ scriptedLines: ["click 111 111 left"] }),
-      );
+      engine.setModelAdapter({
+        id: "supersede-fake",
+        provider: "fake",
+        model: "supersede-fake",
+        supportsVision: true,
+        async *planStream(input) {
+          if (input.userText === "turn 1") {
+            yield 'click 111 111 left\ndone "t1"\n';
+          } else {
+            yield 'click 222 222 left\ndone "t2"\n';
+          }
+        },
+      });
       const t1 = engine.runTurn("turn 1", { requiresVision: false });
       await new Promise((r) => setTimeout(r, 25));
 
-      engine.setModelAdapter(
-        new FakeModelAdapter({ scriptedLines: ["click 222 222 left"] }),
-      );
       const t2 = engine.runTurn("turn 2", { requiresVision: false });
 
       const [r1, r2] = await Promise.all([t1, t2]);

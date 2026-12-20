@@ -87,6 +87,8 @@ export const DEFAULT_HOST_CAPABILITIES: readonly SkydiveCapability[] = [
   "roi.native_1x",
   "settler.atomic_frame_seq",
   "nack.correlated",
+  "auth.fd_token",
+  "lease.actuator_epoch",
   "watchdog.kqueue_parent",
   "mic_control",
   "playback_state",
@@ -107,6 +109,8 @@ export const DEFAULT_COMPANION_CAPABILITIES: readonly SkydiveCapability[] = [
   "roi.native_1x",
   "settler.atomic_frame_seq",
   "nack.correlated",
+  "auth.fd_token",
+  "lease.actuator_epoch",
   "watchdog.kqueue_parent",
   "mic_control",
   "playback_state",
@@ -128,6 +132,7 @@ export interface NegotiatedSkydiveCapabilities {
   readonly supportsNative1xRoi: boolean;
   readonly supportsAtomicSettler: boolean;
   readonly supportsCorrelatedNack: boolean;
+  readonly supportsFdToken: boolean;
   readonly supportsActuatorLeaseEpoch: boolean;
   readonly supportsPlaybackGeneration: boolean;
 }
@@ -149,6 +154,7 @@ export function negotiateSkydiveCapabilities(
     supportsNative1xRoi: negSet.has("roi.native_1x"),
     supportsAtomicSettler: negSet.has("settler.atomic_frame_seq"),
     supportsCorrelatedNack: negSet.has("nack.correlated"),
+    supportsFdToken: negSet.has("auth.fd_token"),
     supportsActuatorLeaseEpoch: negSet.has("lease.actuator_epoch"),
     supportsPlaybackGeneration: negSet.has("audio.playback_gen"),
   };

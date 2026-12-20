@@ -43,6 +43,7 @@ import {
 export interface SkydiveControlServerOptions {
   readonly socketPath?: string;
   readonly baseDir?: string;
+  readonly sessionId?: string;
   readonly authToken?: string;
   readonly authTimeoutMs?: number;
   readonly logger?: SkydiveLogger;
@@ -66,6 +67,7 @@ export class SkydiveControlServer extends EventEmitter {
   readonly #authTimeoutMs: number;
   readonly #customSocketPath: string | undefined;
   readonly #baseDir: string | undefined;
+  readonly #sessionId: string | undefined;
   readonly #utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
   #server: net.Server | undefined;
@@ -82,6 +84,7 @@ export class SkydiveControlServer extends EventEmitter {
     this.#authTimeoutMs = options.authTimeoutMs ?? AUTH_TIMEOUT_MS;
     this.#customSocketPath = options.socketPath;
     this.#baseDir = options.baseDir;
+    this.#sessionId = options.sessionId;
   }
 
   get socketPath(): string {
@@ -125,7 +128,10 @@ export class SkydiveControlServer extends EventEmitter {
         ownedByServer: false,
       };
     } else {
-      this.#location = createSecureSocketDir({ baseDir: this.#baseDir });
+      this.#location = createSecureSocketDir({
+        baseDir: this.#baseDir,
+        sessionId: this.#sessionId,
+      });
     }
 
     const socketPath = this.#location.socketPath;

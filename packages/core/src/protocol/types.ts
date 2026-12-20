@@ -247,6 +247,18 @@ export interface SessionCreatedData {
   readonly quiet_periods?: SkydiveQuietPeriods;
   readonly pointer_speed_mode?: SkydivePointerSpeedMode;
   readonly enable_private_spi?: boolean;
+  readonly excluded_window_ids?: readonly number[];
+}
+
+export interface SessionLeaseData {
+  readonly owner: string;
+  readonly lease_id: string;
+  readonly epoch: number;
+  readonly expires_at_ms: number;
+}
+
+export interface UiExcludedWindowsData {
+  readonly window_ids: readonly number[];
 }
 
 export interface ComputerLabelUpdatedData {
@@ -391,6 +403,7 @@ export interface SettingsResponseData {
   readonly quiet_periods?: SkydiveQuietPeriods;
   readonly pointer_speed_mode?: SkydivePointerSpeedMode;
   readonly enable_private_spi?: boolean;
+  readonly excluded_window_ids?: readonly number[];
 }
 
 export interface PermissionsCommandData {
@@ -644,6 +657,8 @@ export type HostToCompanionMessage =
   | SkydiveEnvelope<"permissions.relaunch", PermissionsCommandData>
   | SkydiveEnvelope<"turn.cancel", TurnCancelData>
   | SkydiveEnvelope<"mic.control", MicControlData>
+  | SkydiveEnvelope<"session.lease", SessionLeaseData>
+  | SkydiveEnvelope<"ui.excluded_windows", UiExcludedWindowsData>
   | SkydiveEnvelope<"session.stop", SessionStopData>;
 
 export type CompanionToHostMessage =

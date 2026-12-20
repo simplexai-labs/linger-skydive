@@ -435,6 +435,7 @@ export class PlannerLoop {
     | undefined;
   #speechHeld = false;
   #speechHoldResolvers: Array<() => void> = [];
+  #idleResolvers: Array<() => void> = [];
   #userInteractionYielded = false;
   #lastUserInteractionAtMs = 0;
   #lastUserInteractionScope = "all";
@@ -476,6 +477,35 @@ export class PlannerLoop {
 
   get isRunning(): boolean {
     return this.#activeTurn !== undefined;
+  }
+
+  /**
+   * Resolves `true` once any active turn finishes unwinding (`#activeTurn === undefined`),
+   * or `false` if `timeoutMs` expires first [D2-07].
+   */
+  async waitForIdle(timeoutMs = 500): Promise<boolean> {
+    if (!this.#activeTurn) return true;
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const onIdle = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(
+        () => {
+          if (settled) return;
+          settled = true;
+          const idx = this.#idleResolvers.indexOf(onIdle);
+          if (idx >= 0) this.#idleResolvers.splice(idx, 1);
+          resolve(!this.#activeTurn);
+        },
+        Math.max(1, timeoutMs),
+      );
+      timer.unref?.();
+      this.#idleResolvers.push(onIdle);
+    });
   }
 
   get hasPendingConfirm(): boolean {
@@ -2910,6 +2940,10 @@ export class PlannerLoop {
       turnTimeout.clear();
       if (this.#activeTurn === turn) {
         this.#activeTurn = undefined;
+      }
+      if (!this.#activeTurn && this.#idleResolvers.length > 0) {
+        const waiters = this.#idleResolvers.splice(0);
+        for (const resolve of waiters) resolve();
       }
     }
   }

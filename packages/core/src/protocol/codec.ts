@@ -917,6 +917,32 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
       );
       return env as unknown as HostToCompanionMessage;
 
+    case "session.lease":
+      assertFields(
+        isNonEmptyString(d.owner) &&
+          isNonEmptyString(d.lease_id) &&
+          isNonNegativeSafeInt(d.epoch) &&
+          isFiniteNumber(d.expires_at_ms),
+        env.type,
+        "requires owner, lease_id, non-negative integer epoch, and expires_at_ms",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "ui.excluded_windows":
+      assertFields(
+        Array.isArray(d.window_ids) &&
+          d.window_ids.every(
+            (id) =>
+              typeof id === "number" &&
+              Number.isInteger(id) &&
+              id >= 0 &&
+              id <= 0xffffffff,
+          ),
+        env.type,
+        "requires window_ids uint32[]",
+      );
+      return env as unknown as HostToCompanionMessage;
+
     case "session.stop":
       assertFields(
         VALID_STOP_REASONS.has(d.reason as SkydiveStopReason),

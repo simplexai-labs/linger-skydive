@@ -570,8 +570,97 @@ struct ClickObservation {
 
 @available(macOS 14.0, *)
 public enum SelfExclusionHelper {
+    public static let defaultExcludedHelperBundleIDs: Set<String> = [
+        "com.heylinger.skydive",
+        "com.heylinger.open-skydive",
+        "com.heylinger.window-share",
+    ]
+
+    /// Pure predicate deciding whether a window (e.g. `FloatingPIP` from WHI-1740
+    /// or Electron's floating `VoiceWindow` island/capsule) must be excluded from VLM capture.
+    public static func shouldExcludeWindow(
+        windowID: CGWindowID,
+        owningPID: pid_t?,
+        owningBundleID: String?,
+        windowLayer: Int,
+        hostParentPID: pid_t? = nil,
+        explicitWindowIDs: Set<CGWindowID> = []
+    ) -> Bool {
+        if explicitWindowIDs.contains(windowID) {
+            return true
+        }
+        if let rawBundle = owningBundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawBundle.isEmpty,
+           defaultExcludedHelperBundleIDs.contains(rawBundle) {
+            return true
+        }
+        if let hostPID = hostParentPID, hostPID > 1,
+           let winPID = owningPID, winPID == hostPID,
+           windowLayer > 0 {
+            return true
+        }
+        return false
+    }
+
+    /// Decides whether `windowID` should be passed in `SCContentFilter(display:excludingApplications:exceptingWindows:)`.
+    /// Apple's `exceptingWindows` toggles the inclusion state produced by `excludingApplications` — passing a window
+    /// owned by an already-excluded application (`excludedApplicationPIDs` / `excludedApplicationBundleIDs`) would
+    /// re-include that window into VLM frames. Any window belonging to an excluded application MUST return `false`.
+    public static func shouldExceptWindowInDisplayFilter(
+        windowID: CGWindowID,
+        owningPID: pid_t?,
+        owningBundleID: String?,
+        windowLayer: Int,
+        excludedApplicationPIDs: Set<pid_t>,
+        excludedApplicationBundleIDs: Set<String> = [],
+        hostParentPID: pid_t? = nil,
+        explicitWindowIDs: Set<CGWindowID> = []
+    ) -> Bool {
+        if let owningPID, excludedApplicationPIDs.contains(owningPID) {
+            return false
+        }
+        if let rawBundle = owningBundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawBundle.isEmpty,
+           excludedApplicationBundleIDs.contains(rawBundle) {
+            return false
+        }
+        return shouldExcludeWindow(
+            windowID: windowID,
+            owningPID: owningPID,
+            owningBundleID: owningBundleID,
+            windowLayer: windowLayer,
+            hostParentPID: hostParentPID,
+            explicitWindowIDs: explicitWindowIDs
+        )
+    }
+
+    /// Returns windows to pass as `exceptingWindows` to `SCContentFilter(display:excludingApplications:exceptingWindows:)`:
+    /// matches explicit excluded IDs (`FloatingPIP` / `VoiceWindow`), helper bundle IDs, or floating (`windowLayer > 0`)
+    /// host chrome windows, while omitting any window whose owning application is already in `excludingApplications`.
+    public static func matchingExcludedWindows(
+        in windows: [SCWindow],
+        excludedApplicationPIDs: Set<pid_t> = [],
+        excludedApplicationBundleIDs: Set<String> = [],
+        hostParentPID: pid_t? = nil,
+        explicitWindowIDs: Set<CGWindowID> = []
+    ) -> [SCWindow] {
+        windows.filter { win in
+            shouldExceptWindowInDisplayFilter(
+                windowID: win.windowID,
+                owningPID: win.owningApplication?.processID,
+                owningBundleID: win.owningApplication?.bundleIdentifier,
+                windowLayer: win.windowLayer,
+                excludedApplicationPIDs: excludedApplicationPIDs,
+                excludedApplicationBundleIDs: excludedApplicationBundleIDs,
+                hostParentPID: hostParentPID,
+                explicitWindowIDs: explicitWindowIDs
+            )
+        }
+    }
+
     /// Returns applications matching the current companion process PID or bundle ID
-    /// so `SCContentFilter` never captures `LingerSkydive.app` / `OpenSkydiveOverlay.app`.
+    /// (plus `LingerWindowShare.app` / `FloatingPIP`) so `SCContentFilter` never captures
+    /// `LingerSkydive.app`, `OpenSkydiveOverlay.app`, or `LingerWindowShare.app`.
     public static func matchingSelfApplications(
         in applications: [SCRunningApplication],
         pid: pid_t = ProcessInfo.processInfo.processIdentifier,
@@ -579,7 +668,7 @@ public enum SelfExclusionHelper {
     ) -> [SCRunningApplication] {
         let normalizedBundle = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let knownSelfBundleIDs: Set<String> = {
-            var ids: Set<String> = ["com.heylinger.skydive", "com.heylinger.open-skydive"]
+            var ids = defaultExcludedHelperBundleIDs
             if let normalizedBundle, !normalizedBundle.isEmpty {
                 ids.insert(normalizedBundle)
             }
@@ -741,6 +830,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var isSwitchingStream = false
     private var pendingStreamSwitch = false
     private var pendingPointerMarker: (point: CGPoint, recordedAtMs: Double)?
+    private var hostParentPID: pid_t?
+    private var excludedWindowIDs: Set<CGWindowID> = []
 
     public static let streamQueueDepth: Int = 6
     public static let pointerMarkerTTLMs: Double = 3_000.0
@@ -772,6 +863,43 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return nil
         }
         return padded
+    }
+
+    public func setHostParentPID(_ pid: pid_t?) {
+        let validPID = (pid ?? 0) > 1 ? pid : nil
+        let shouldRestart: Bool = stateLock.withLock {
+            guard hostParentPID != validPID else { return false }
+            hostParentPID = validPID
+            guard isRunning else { return false }
+            if isSwitchingStream {
+                pendingStreamSwitch = true
+                return false
+            }
+            return true
+        }
+        if shouldRestart {
+            Task { [weak self] in
+                await self?.startOrSwitchStream(preferredDisplayID: nil)
+            }
+        }
+    }
+
+    public func setExcludedWindowIDs(_ windowIDs: Set<CGWindowID>) {
+        let shouldRestart: Bool = stateLock.withLock {
+            guard excludedWindowIDs != windowIDs else { return false }
+            excludedWindowIDs = windowIDs
+            guard isRunning else { return false }
+            if isSwitchingStream {
+                pendingStreamSwitch = true
+                return false
+            }
+            return true
+        }
+        if shouldRestart {
+            Task { [weak self] in
+                await self?.startOrSwitchStream(preferredDisplayID: nil)
+            }
+        }
     }
 
     public func setCaptureTarget(mode: SkydiveMode, bundleID: String?, pid: pid_t?) {
@@ -1380,15 +1508,32 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 matchedPID = app.processID
                 matchedBundle = app.bundleIdentifier
             } else {
+                let (parentPID, explicitWinIDs) = stateLock.withLock {
+                    (hostParentPID, excludedWindowIDs)
+                }
                 let own = SelfExclusionHelper.matchingSelfApplications(in: content.applications)
                 let excludedApps = content.applications.filter { app in
                     privacyPolicy.isProtectedBundleID(app.bundleIdentifier) ||
+                        privacyPolicy.isProtectedAppName(app.applicationName) ||
                         own.contains { $0.processID == app.processID }
                 }
+                let excludedAppPIDs = Set(excludedApps.map(\.processID))
+                let excludedAppBundles = Set(
+                    excludedApps
+                        .map { $0.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                        .filter { !$0.isEmpty }
+                )
+                let excludedWindows = SelfExclusionHelper.matchingExcludedWindows(
+                    in: content.windows,
+                    excludedApplicationPIDs: excludedAppPIDs,
+                    excludedApplicationBundleIDs: excludedAppBundles,
+                    hostParentPID: parentPID,
+                    explicitWindowIDs: explicitWinIDs
+                )
                 filter = SCContentFilter(
                     display: targetDisplay,
                     excludingApplications: excludedApps,
-                    exceptingWindows: []
+                    exceptingWindows: excludedWindows
                 )
             }
 

@@ -232,8 +232,9 @@ describe("protocol binary & envelope codecs", () => {
     expect(v11.supportsNative1xRoi).toBe(true);
     expect(v11.supportsAtomicSettler).toBe(true);
     expect(v11.supportsCorrelatedNack).toBe(true);
-    // Deferred Phase 1/2 capabilities are NOT advertised before their implementation commits land.
-    expect(v11.supportsActuatorLeaseEpoch).toBe(false);
+    expect(v11.supportsFdToken).toBe(true);
+    expect(v11.supportsActuatorLeaseEpoch).toBe(true);
+    // Deferred Phase 2 capabilities are NOT advertised before their implementation commits land.
     expect(v11.supportsPlaybackGeneration).toBe(false);
 
     // Explicit capability tokens negotiate cleanly once enabled.

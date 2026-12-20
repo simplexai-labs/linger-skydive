@@ -31,6 +31,8 @@ public enum SkydiveProtocolConstants {
         "roi.native_1x",
         "settler.atomic_frame_seq",
         "nack.correlated",
+        "auth.fd_token",
+        "lease.actuator_epoch",
         "watchdog.kqueue_parent",
         "mic_control",
         "playback_state",
@@ -207,10 +209,13 @@ public enum MediaFrameCodec {
 public enum ControlTokenError: Error, Equatable {
     case missingToken
     case unreadableFD(Int32, Int32)
+    case invalidTokenFD(Int32)
+    case tokenTooLarge(Int)
     case unreadableFile(String)
 }
 
 public enum ControlTokenLoader {
+    public static let maxTokenBytes = 4096
     /// Reads the control socket auth token in priority order:
     /// 1. `SKYDIVE_CONTROL_TOKEN_FD` (inherited pipe FD, read to EOF and closed)
     /// 2. `SKYDIVE_CONTROL_TOKEN_FILE` (`0600` file, unlinked immediately after reading)
@@ -243,6 +248,13 @@ public enum ControlTokenLoader {
 
     private static func readAndCloseFD(_ fd: Int32) throws -> String {
         defer { _ = Darwin.close(fd) }
+        var st = Darwin.stat()
+        if Darwin.fstat(fd, &st) == 0 {
+            let fileType = st.st_mode & S_IFMT
+            if fileType == S_IFDIR {
+                throw ControlTokenError.invalidTokenFD(fd)
+            }
+        }
         var collected = Data()
         var buffer = [UInt8](repeating: 0, count: 1024)
         while true {
@@ -250,6 +262,9 @@ public enum ControlTokenLoader {
                 Darwin.read(fd, ptr.baseAddress, ptr.count)
             }
             if n > 0 {
+                if collected.count + n > maxTokenBytes {
+                    throw ControlTokenError.tokenTooLarge(collected.count + n)
+                }
                 collected.append(contentsOf: buffer[0..<n])
             } else if n == 0 {
                 break
@@ -698,6 +713,13 @@ public struct ActuatorLeaseSnapshot: Codable, Equatable, Sendable {
     public let leaseId: String
     public let epoch: Int64
     public let expiresAtMs: Double
+
+    enum CodingKeys: String, CodingKey {
+        case owner
+        case leaseId = "lease_id"
+        case epoch
+        case expiresAtMs = "expires_at_ms"
+    }
 
     public init(owner: String, leaseId: String, epoch: Int64, expiresAtMs: Double) {
         self.owner = owner

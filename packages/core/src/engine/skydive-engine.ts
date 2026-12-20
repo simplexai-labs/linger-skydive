@@ -16,20 +16,26 @@ import {
   type ModelAdapterConfig,
   type SkydiveSessionHistoryEntry,
 } from "../models/adapters.js";
+import { closeAllCodexAppServers } from "../models/codex-app-server.js";
 import {
   BINARY_KIND_JPEG,
   BINARY_KIND_MIC_PCM16,
   BINARY_KIND_ROI_JPEG,
   BINARY_KIND_TTS_PCM16,
+  DEFAULT_ACTUATOR_LEASE_TTL_MS,
   DEFAULT_HOST_CAPABILITIES,
+  DesktopActuatorLeaseManager,
   PROTECTED_MAC_BUNDLE_IDS,
   SKYDIVE_PROTOCOL_MINOR_VERSION,
   SKYDIVE_PROTOCOL_VERSION,
   createNoopLogger,
   isProtectedBundleId,
   negotiateSkydiveCapabilities,
+  type ActuatorLeaseReleaseReason,
   type AuthData,
   type CompanionToHostMessage,
+  type ComputerCommandItem,
+  type DesktopActuatorLease,
   type NegotiatedSkydiveCapabilities,
   type SkydiveAnchor,
   type SkydiveAudioOutputRoute,
@@ -135,7 +141,24 @@ export interface SkydiveEngineOptions {
     roiRect: readonly [number, number, number, number],
     frame: CompleteFrame,
   ) => Promise<Uint8Array | undefined> | Uint8Array | undefined;
+  readonly actuatorLeaseManager?: DesktopActuatorLeaseManager;
+  readonly actuatorLeaseTtlMs?: number;
+  readonly preemptActuatorLease?: boolean;
+  readonly excludedWindowIds?: readonly number[];
   readonly nowMs?: () => number;
+}
+
+function isReleaseAllCleanupCommands(
+  cmds: readonly ComputerCommandItem[],
+): boolean {
+  return (
+    cmds.length > 0 &&
+    cmds.every(
+      (cmd) =>
+        cmd.verb.toLowerCase() === "release" &&
+        String(cmd.args[0] ?? "").toLowerCase() === "all",
+    )
+  );
 }
 
 export class SkydiveEngine extends EventEmitter {
@@ -153,6 +176,18 @@ export class SkydiveEngine extends EventEmitter {
   readonly #explicitFastDecider: FastDecider | undefined;
   readonly #enableModelFastDecider: boolean;
   readonly #enableLiveTyping: boolean;
+  readonly #actuatorLeaseManager: DesktopActuatorLeaseManager;
+  readonly #ownsLeaseManager: boolean;
+  readonly #actuatorLeaseTtlMs: number;
+  readonly #preemptActuatorLease: boolean;
+  #offLeaseReleased: (() => void) | undefined;
+  #activeDriveLease: DesktopActuatorLease | undefined;
+  #driveLeaseSeq = 0;
+  #leaseHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
+  #excludedWindowIds: readonly number[] = [];
+  #reconfigEpoch = 0;
+  #reconfigInFlight = 0;
+  #reconfigTail: Promise<void> = Promise.resolve();
   #safetyGate: SafetyGate;
   readonly #planner: PlannerLoop;
   readonly #modelConfigResolver:
@@ -244,10 +279,50 @@ export class SkydiveEngine extends EventEmitter {
     this.#explicitFastDecider = options.fastDecider;
     this.#enableModelFastDecider = options.enableModelFastDecider ?? true;
     this.#enableLiveTyping = options.enableLiveTyping ?? false;
+    this.#actuatorLeaseTtlMs =
+      options.actuatorLeaseTtlMs ?? DEFAULT_ACTUATOR_LEASE_TTL_MS;
+    this.#preemptActuatorLease = options.preemptActuatorLease ?? true;
+    this.#ownsLeaseManager = options.actuatorLeaseManager === undefined;
+    this.#actuatorLeaseManager =
+      options.actuatorLeaseManager ??
+      new DesktopActuatorLeaseManager({
+        defaultTtlMs: this.#actuatorLeaseTtlMs,
+      });
+    this.#excludedWindowIds = this.#normalizeExcludedWindowIds(
+      options.excludedWindowIds ?? [],
+    );
+
+    this.#offLeaseReleased = this.#actuatorLeaseManager.onRelease((event) => {
+      if (
+        event.lease.owner === "skydive" &&
+        this.#activeDriveLease?.leaseId === event.lease.leaseId &&
+        this.#activeDriveLease.epoch === event.lease.epoch
+      ) {
+        this.#stopLeaseHeartbeat();
+        this.#activeDriveLease = undefined;
+        if (
+          event.reason === "preempted" ||
+          event.reason === "ttl_expired" ||
+          event.reason === "heartbeat_missed"
+        ) {
+          this.#cancelTurnWithCompanion("lease_preempted");
+          const currentHolder = this.#actuatorLeaseManager.currentSnapshot();
+          if (currentHolder) {
+            this.#sendLeaseSnapshotToCompanion(currentHolder);
+          }
+        }
+      } else {
+        const currentHolder = this.#actuatorLeaseManager.currentSnapshot();
+        if (currentHolder) {
+          this.#sendLeaseSnapshotToCompanion(currentHolder);
+        }
+      }
+    });
 
     this.#server = new SkydiveControlServer({
       socketPath: options.socketPath,
       baseDir: options.baseDir,
+      sessionId: this.#sessionId,
       authToken: options.authToken,
       authTimeoutMs: options.authTimeoutMs,
       logger: this.#logger,
@@ -293,7 +368,35 @@ export class SkydiveEngine extends EventEmitter {
           reason: verdict.reason,
         });
       },
-      sendCommands: (data) => this.#server.sendJson("computer.commands", data),
+      sendCommands: (data) => {
+        if (
+          data.mode === "drive" &&
+          !isReleaseAllCleanupCommands(data.cmds)
+        ) {
+          const activeLease = this.#activeDriveLease;
+          if (!activeLease) {
+            this.#planner.cancelActiveTurn("lease_preempted");
+            return false;
+          }
+          const validation = this.#actuatorLeaseManager.validateEpoch(
+            "skydive",
+            activeLease.epoch,
+          );
+          if (!validation.ok) {
+            this.#planner.cancelActiveTurn(
+              validation.code === "STALE_LEASE_EPOCH"
+                ? "stale_lease_epoch"
+                : "lease_preempted",
+            );
+            return false;
+          }
+          return this.#server.sendJson("computer.commands", {
+            ...data,
+            lease_epoch: validation.lease.epoch,
+          });
+        }
+        return this.#server.sendJson("computer.commands", data);
+      },
       sendHold: (data) => {
         if (!this.#companionCapabilities.has("hold_epoch")) return false;
         return this.#server.sendJson("computer.hold", data);
@@ -681,7 +784,19 @@ export class SkydiveEngine extends EventEmitter {
     this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
     this.#planner.cancelActiveTurn(reason);
+    this.#releaseDriveLease("shutdown");
+    this.#offLeaseReleased?.();
+    this.#offLeaseReleased = undefined;
+    if (this.#ownsLeaseManager) {
+      this.#actuatorLeaseManager.dispose();
+    }
+    const drainBudget = Math.max(
+      25,
+      Math.min(120, deadline - performance.now()),
+    );
+    await this.#planner.waitForIdle(drainBudget);
     this.#planner.getModelAdapter().release?.();
+    closeAllCodexAppServers();
     if (this.#server.isClientConnected) {
       this.#server.sendJson("turn.cancel", { reason });
       this.#server.sendJson("audio.clear", { reason: "stop" });
@@ -762,6 +877,9 @@ export class SkydiveEngine extends EventEmitter {
     this.#abortStreamingTts();
     this.#voice.resetSession();
     this.#cancelTurnWithCompanion(reason);
+    this.#releaseDriveLease(
+      reason === "escape_killswitch" ? "escape_killswitch" : "completed",
+    );
     this.#planner.getModelAdapter().release?.();
     this.#frameRing.clearSensitive();
     this.#buddyState = "idle";
@@ -861,9 +979,7 @@ export class SkydiveEngine extends EventEmitter {
     ) {
       try {
         const nextModel = this.#buildModelFromSettings(this.#settings);
-        this.#planner.setModelAdapter(nextModel);
-        this.#safetyGate = this.#buildSafetyGateForModel(nextModel);
-        this.#planner.setSafetyGate(this.#safetyGate);
+        void this.#scheduleSerializedModelSwap(nextModel);
         this.#lastError = undefined;
       } catch (error) {
         this.#lastError =
@@ -933,10 +1049,169 @@ export class SkydiveEngine extends EventEmitter {
 
   setModelAdapter(adapter: ModelAdapter): void {
     this.#lastError = undefined;
+    void this.#scheduleSerializedModelSwap(adapter);
+    this.#emitStatus();
+  }
+
+  /**
+   * Serializes provider/model reconfiguration through a single actor [D2-07]:
+   * increments `#reconfigEpoch`, cancels any in-flight turn, waits for the
+   * planner loop to drain, releases the retiring adapter, and installs the
+   * newest epoch's adapter + safety gate.
+   */
+  async reconfigureModelAdapter(
+    adapterOrFactory?: ModelAdapter | (() => ModelAdapter),
+    drainTimeoutMs = 500,
+  ): Promise<void> {
+    this.#lastError = undefined;
+    const nextAdapter =
+      typeof adapterOrFactory === "function"
+        ? adapterOrFactory()
+        : (adapterOrFactory ?? this.#buildModelFromSettings(this.#settings));
+    await this.#scheduleSerializedModelSwap(nextAdapter, drainTimeoutMs);
+    this.#emitStatus();
+  }
+
+  getActuatorLeaseManager(): DesktopActuatorLeaseManager {
+    return this.#actuatorLeaseManager;
+  }
+
+  getExcludedWindowIds(): readonly number[] {
+    return this.#excludedWindowIds;
+  }
+
+  setExcludedWindowIds(windowIds: readonly number[]): void {
+    const normalized = this.#normalizeExcludedWindowIds(windowIds);
+    if (
+      normalized.length === this.#excludedWindowIds.length &&
+      normalized.every((id, idx) => id === this.#excludedWindowIds[idx])
+    ) {
+      return;
+    }
+    this.#excludedWindowIds = normalized;
+    if (this.#companionConnected) {
+      this.#server.sendJson("ui.excluded_windows", {
+        window_ids: this.#excludedWindowIds,
+      });
+    }
+  }
+
+  #normalizeExcludedWindowIds(windowIds: readonly number[]): readonly number[] {
+    const set = new Set<number>();
+    for (const id of windowIds) {
+      if (
+        typeof id === "number" &&
+        Number.isInteger(id) &&
+        id > 0 &&
+        id <= 0xffffffff
+      ) {
+        set.add(id);
+      }
+    }
+    return [...set].sort((a, b) => a - b);
+  }
+
+  #scheduleSerializedModelSwap(
+    nextAdapter: ModelAdapter,
+    drainTimeoutMs = 500,
+  ): Promise<void> {
+    const epoch = ++this.#reconfigEpoch;
+    if (!this.#planner.isRunning && this.#reconfigInFlight === 0) {
+      this.#applyModelAdapterNow(nextAdapter);
+      return this.#reconfigTail;
+    }
+    this.#reconfigInFlight += 1;
+    if (this.#planner.isRunning) {
+      this.#cancelTurnWithCompanion("provider_reconfigured");
+    }
+    const task = this.#reconfigTail
+      .then(async () => {
+        const idle = await this.#planner.waitForIdle(drainTimeoutMs);
+        if (epoch !== this.#reconfigEpoch) {
+          nextAdapter.release?.();
+          return;
+        }
+        if (!idle || this.#planner.isRunning) {
+          nextAdapter.release?.();
+          this.#lastError = "model_reconfig_drain_timeout";
+          this.#logger.warn("skydive.model_reconfig_drain_timeout", {
+            drainTimeoutMs,
+          });
+          this.#emitStatus();
+          return;
+        }
+        this.#applyModelAdapterNow(nextAdapter);
+        if (this.#companionConnected && !this.#lastError) {
+          this.#prepareModel();
+        }
+        this.#emitStatus();
+      })
+      .finally(() => {
+        this.#reconfigInFlight = Math.max(0, this.#reconfigInFlight - 1);
+      });
+    this.#reconfigTail = task.catch(() => {});
+    return this.#reconfigTail;
+  }
+
+  #applyModelAdapterNow(adapter: ModelAdapter): void {
     this.#planner.setModelAdapter(adapter);
     this.#safetyGate = this.#buildSafetyGateForModel(adapter);
     this.#planner.setSafetyGate(this.#safetyGate);
-    this.#emitStatus();
+  }
+
+  #sendLeaseSnapshotToCompanion(lease: DesktopActuatorLease): void {
+    if (
+      !this.#companionConnected ||
+      !this.#negotiatedCapabilities.supportsActuatorLeaseEpoch
+    ) {
+      return;
+    }
+    this.#server.sendJson("session.lease", {
+      owner: lease.owner,
+      lease_id: lease.leaseId,
+      epoch: lease.epoch,
+      expires_at_ms: lease.expiresAtWallMs,
+    });
+  }
+
+  #startLeaseHeartbeat(lease: DesktopActuatorLease): void {
+    this.#stopLeaseHeartbeat();
+    const intervalMs = Math.max(250, Math.floor(lease.ttlMs / 3));
+    this.#leaseHeartbeatTimer = setInterval(() => {
+      const active = this.#activeDriveLease;
+      if (!active || active.leaseId !== lease.leaseId) {
+        this.#stopLeaseHeartbeat();
+        return;
+      }
+      const res = this.#actuatorLeaseManager.heartbeat(
+        active.leaseId,
+        active.epoch,
+      );
+      if (res.ok) {
+        this.#activeDriveLease = res.lease;
+        this.#sendLeaseSnapshotToCompanion(res.lease);
+      } else {
+        this.#stopLeaseHeartbeat();
+        this.#activeDriveLease = undefined;
+        this.#cancelTurnWithCompanion("lease_preempted");
+      }
+    }, intervalMs);
+    this.#leaseHeartbeatTimer.unref?.();
+  }
+
+  #stopLeaseHeartbeat(): void {
+    if (this.#leaseHeartbeatTimer !== undefined) {
+      clearInterval(this.#leaseHeartbeatTimer);
+      this.#leaseHeartbeatTimer = undefined;
+    }
+  }
+
+  #releaseDriveLease(reason: ActuatorLeaseReleaseReason): void {
+    this.#stopLeaseHeartbeat();
+    const active = this.#activeDriveLease;
+    this.#activeDriveLease = undefined;
+    if (!active) return;
+    this.#actuatorLeaseManager.release(active.leaseId, active.epoch, reason);
   }
 
   clearError(): void {
@@ -1069,26 +1344,68 @@ export class SkydiveEngine extends EventEmitter {
           .join("\n\n")
       : this.#settings.systemPrompt || undefined;
 
+    if (this.#reconfigEpoch > 0) {
+      await this.#reconfigTail;
+    }
+    let acquiredDriveLease: DesktopActuatorLease | undefined;
+    if (effectiveMode === "drive") {
+      const turnLeaseId = `lease-skydive-${++this.#driveLeaseSeq}`;
+      const acquireRes = this.#actuatorLeaseManager.acquire({
+        owner: "skydive",
+        leaseId: turnLeaseId,
+        ttlMs: this.#actuatorLeaseTtlMs,
+        preempt: this.#preemptActuatorLease,
+      });
+      if (!acquireRes.ok) {
+        this.#lastError = "Desktop actuator lease is currently held";
+        this.#emitStatus();
+        return {
+          turnId: `turn-lease-blocked-${Date.now()}`,
+          ok: false,
+          cancelledReason: "lease_preempted",
+          error: `Desktop actuator lease held by ${acquireRes.holder?.owner ?? "another actuator"}`,
+          errorCode: acquireRes.code,
+          records: [],
+          parseErrors: [],
+        };
+      }
+      acquiredDriveLease = acquireRes.lease;
+      this.#activeDriveLease = acquireRes.lease;
+      this.#sendLeaseSnapshotToCompanion(acquireRes.lease);
+      this.#startLeaseHeartbeat(acquireRes.lease);
+    }
+
     const sessionHistory = this.#pruneSessionHistory();
-    const result = await this.#planner.runTurn({
-      userText: prompt,
-      mode: effectiveMode,
-      coordinateSpace: this.#settings.coordinateSpace,
-      requiresVision: textOnlyFallback ? false : options.requiresVision,
-      systemPrompt: effectiveSystemPrompt,
-      sessionHistory: sessionHistory.length > 0 ? sessionHistory : undefined,
-      provenance,
-      targetBundleId: textOnlyFallback ? undefined : options.targetBundleId,
-      targetPid: textOnlyFallback ? undefined : options.targetPid,
-      submittedMonotonicMs: textOnlyFallback
-        ? undefined
-        : options.submittedMonotonicMs,
-      maxTurns: textOnlyFallback ? 1 : options.maxTurns,
-      settleTimeoutMs: options.settleTimeoutMs,
-      enableLiveTyping: options.enableLiveTyping ?? this.#enableLiveTyping,
-      singleActionConfirmed,
-      ...instant,
-    });
+    let result: TurnRunResult;
+    try {
+      result = await this.#planner.runTurn({
+        userText: prompt,
+        mode: effectiveMode,
+        coordinateSpace: this.#settings.coordinateSpace,
+        requiresVision: textOnlyFallback ? false : options.requiresVision,
+        systemPrompt: effectiveSystemPrompt,
+        sessionHistory: sessionHistory.length > 0 ? sessionHistory : undefined,
+        provenance,
+        targetBundleId: textOnlyFallback ? undefined : options.targetBundleId,
+        targetPid: textOnlyFallback ? undefined : options.targetPid,
+        submittedMonotonicMs: textOnlyFallback
+          ? undefined
+          : options.submittedMonotonicMs,
+        maxTurns: textOnlyFallback ? 1 : options.maxTurns,
+        settleTimeoutMs: options.settleTimeoutMs,
+        enableLiveTyping: options.enableLiveTyping ?? this.#enableLiveTyping,
+        singleActionConfirmed,
+        ...instant,
+      });
+    } finally {
+      if (
+        acquiredDriveLease &&
+        this.#activeDriveLease?.leaseId === acquiredDriveLease.leaseId &&
+        this.#activeDriveLease.epoch === acquiredDriveLease.epoch
+      ) {
+        this.#releaseDriveLease("completed");
+      }
+    }
     if (!result.ok && result.error) {
       this.#lastError = result.error;
     } else {
@@ -1161,6 +1478,7 @@ export class SkydiveEngine extends EventEmitter {
         'done "Dry-run check complete"',
       ],
     });
+    const epochBefore = this.#reconfigEpoch;
     const prevModel = this.#planner.getModelAdapter();
     this.#planner.setModelAdapter(fake);
     try {
@@ -1178,8 +1496,11 @@ export class SkydiveEngine extends EventEmitter {
         error: result.error,
       };
     } finally {
-      if (this.#planner.getModelAdapter() === fake) {
-        this.#planner.setModelAdapter(prevModel);
+      if (
+        this.#reconfigEpoch === epochBefore &&
+        this.#planner.getModelAdapter() === fake
+      ) {
+        this.#applyModelAdapterNow(prevModel);
       }
     }
   }
@@ -1299,7 +1620,14 @@ export class SkydiveEngine extends EventEmitter {
         quiet_periods: this.#currentQuietPeriods(),
         pointer_speed_mode: this.#settings.pointerSpeedMode,
         enable_private_spi: this.#settings.enablePrivateSPI,
+        ...(this.#excludedWindowIds.length > 0
+          ? { excluded_window_ids: this.#excludedWindowIds }
+          : {}),
       });
+      const currentLease = this.#actuatorLeaseManager.currentSnapshot();
+      if (currentLease) {
+        this.#sendLeaseSnapshotToCompanion(currentLease);
+      }
       this.#server.sendJson("permissions.get", {});
       if (
         this.#settings.opensWithVoice &&
@@ -1330,6 +1658,7 @@ export class SkydiveEngine extends EventEmitter {
       this.#abortStreamingTts();
       this.#voice.resetSession();
       this.#planner.cancelActiveTurn("companion_disconnected");
+      this.#releaseDriveLease("ipc_disconnected");
       this.#composition.reset();
       this.#planner.getModelAdapter().release?.();
       this.#frameRing.clearSensitive();

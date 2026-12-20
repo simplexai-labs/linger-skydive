@@ -108,6 +108,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var pendingSettlerContext: PendingSettlerContext?
     private var activeCommandId: String?
     private var activeCommandCorrelationId: String?
+    private var latestLeaseOwner: String?
+    private var latestLeaseEpoch: Int64 = 0
     private var lastSentPermissions: PermissionsSnapshot?
     private var workspaceObserver: NSObjectProtocol?
     private var shouldExitOnStop = true
@@ -117,7 +119,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         authToken: String,
         appVersion: String = "0.1.0",
         shouldExitOnStop: Bool = true,
-        allowDemoCapture: Bool = true
+        allowDemoCapture: Bool = true,
+        hostParentPID: pid_t? = nil
     ) {
         self.shouldExitOnStop = shouldExitOnStop
         self.socketClient = ControlSocketClient(
@@ -128,6 +131,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         self.privacyPolicy = PrivacyPolicy()
         self.frameFence = DisplayFrameFence()
         self.captureManager = ScreenCaptureManager(privacyPolicy: privacyPolicy, frameFence: frameFence)
+        self.captureManager.setHostParentPID(hostParentPID)
         self.axBuilder = AXSnapshotBuilder(privacyPolicy: privacyPolicy)
         self.modifierTracker = ModifierTracker()
         self.inputTap = UserInputTap()
@@ -970,6 +974,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         case "mic.control":
             handleMicControl(envelope.data)
 
+        case "session.lease":
+            handleSessionLease(envelope.data)
+
+        case "ui.excluded_windows":
+            let ids = Self.parseExcludedWindowIDs(envelope.data["window_ids"])
+            captureManager.setExcludedWindowIDs(ids)
+
         case "computer.safety.started":
             overlayController.updateState(.thinking, label: "Checking safety...", detail: nil)
 
@@ -1147,6 +1158,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             !bindFrontmost(NSWorkspace.shared.frontmostApplication) {
             captureManager.setCaptureTarget(mode: mode, bundleID: targetBundle, pid: nil)
         }
+        let initialExcludedWindows = Self.parseExcludedWindowIDs(data["excluded_window_ids"])
+        captureManager.setExcludedWindowIDs(initialExcludedWindows)
         captureManager.forceNextKeyframe()
         let initialVisible = data["visible"]?.boolValue ?? (anchor != nil)
         stateLock.withLock {
@@ -1170,6 +1183,73 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         activateCapabilitiesForGrantedPermissions(permissionsManager.currentStatus())
         emitLauncherState()
+    }
+
+    private static func parseExcludedWindowIDs(_ raw: JSONValue?) -> Set<CGWindowID> {
+        guard let arr = raw?.arrayValue else { return [] }
+        var out: Set<CGWindowID> = []
+        for elem in arr {
+            if let num = elem.intValue, num > 0, num <= Int64(UInt32.max) {
+                out.insert(CGWindowID(num))
+            }
+        }
+        return out
+    }
+
+    private func handleSessionLease(_ data: [String: JSONValue]) {
+        guard let snapshot = decodeDictionary(data, as: ActuatorLeaseSnapshot.self),
+              snapshot.epoch >= 0 else {
+            return
+        }
+        let shouldPreempt = stateLock.withLock { () -> Bool in
+            if snapshot.epoch < latestLeaseEpoch {
+                return false
+            }
+            latestLeaseOwner = snapshot.owner
+            latestLeaseEpoch = snapshot.epoch
+            return snapshot.owner != "skydive"
+        }
+        if shouldPreempt {
+            cancelActiveExecutionFromHost()
+        }
+    }
+
+    /// Pure actuator lease validator for physical-HID `.drive` batches [D2-02].
+    /// Cleanup `release all` batches are always permitted so AI-held modifiers never wedge.
+    public static func evaluateDriveActuatorLease(
+        mode: SkydiveMode,
+        cmds: [ComputerCommand],
+        commandLeaseEpoch: Int64?,
+        latestLeaseOwner: String?,
+        latestLeaseEpoch: Int64
+    ) -> (allowed: Bool, updatedEpoch: Int64, updatedOwner: String?, code: CommandResultCode?, nackReason: String?) {
+        let isReleaseAllCleanup = !cmds.isEmpty && cmds.allSatisfy {
+            $0.verb.lowercased() == "release" && $0.args.first?.stringValue?.lowercased() == "all"
+        }
+        if mode != .drive || isReleaseAllCleanup {
+            return (true, latestLeaseEpoch, latestLeaseOwner, nil, nil)
+        }
+        if let owner = latestLeaseOwner, owner != "skydive" {
+            if let cmdEpoch = commandLeaseEpoch, cmdEpoch > latestLeaseEpoch {
+                // Newer epoch carried directly on a Skydive command supersedes older foreign snapshot.
+                return (true, cmdEpoch, "skydive", nil, nil)
+            }
+            return (false, latestLeaseEpoch, latestLeaseOwner, .leasePreempted, "lease_preempted")
+        }
+        if let cmdEpoch = commandLeaseEpoch {
+            if cmdEpoch < latestLeaseEpoch {
+                return (false, latestLeaseEpoch, latestLeaseOwner, .staleLeaseEpoch, "stale_lease_epoch")
+            }
+            return (true, max(latestLeaseEpoch, cmdEpoch), "skydive", nil, nil)
+        }
+        if latestLeaseEpoch > 0 {
+            return (false, latestLeaseEpoch, latestLeaseOwner, .staleLeaseEpoch, "stale_lease_epoch")
+        }
+        return (true, latestLeaseEpoch, latestLeaseOwner, nil, nil)
+    }
+
+    func currentActuatorLeaseStateForTesting() -> (owner: String?, epoch: Int64) {
+        stateLock.withLock { (latestLeaseOwner, latestLeaseEpoch) }
     }
 
     private func handleComputerCommands(_ data: [String: JSONValue], correlationId: String? = nil) {
@@ -1209,13 +1289,30 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let settleTimeoutMs = ActionSettlerStateMachine.recommendedTimeoutMs(verb: primaryVerb)
             let preTargetPID = payload.inputCapturePID ?? self.axObserverMonitor.currentObservedPID()
 
+            var effectiveLeaseEpoch: Int64? = payload.leaseEpoch
+            var leaseFailure: (code: CommandResultCode, nackReason: String)?
             let modeStillAllowed = self.stateLock.withLock { () -> Bool in
                 let ok = self.currentMode == payload.mode ||
                     payload.mode == .dryRun ||
                     (payload.mode == .guide && (self.sessionMode == .drive || self.sessionMode == .background))
+                let leaseEval = Self.evaluateDriveActuatorLease(
+                    mode: payload.mode,
+                    cmds: payload.cmds,
+                    commandLeaseEpoch: payload.leaseEpoch,
+                    latestLeaseOwner: self.latestLeaseOwner,
+                    latestLeaseEpoch: self.latestLeaseEpoch
+                )
+                self.latestLeaseEpoch = leaseEval.updatedEpoch
+                self.latestLeaseOwner = leaseEval.updatedOwner
+                if payload.leaseEpoch != nil || self.latestLeaseEpoch > 0 {
+                    effectiveLeaseEpoch = self.latestLeaseEpoch
+                }
+                if !leaseEval.allowed, let code = leaseEval.code, let reason = leaseEval.nackReason {
+                    leaseFailure = (code, reason)
+                }
                 self.activeCommandId = payload.cmdId
                 self.activeCommandCorrelationId = correlationId
-                if ok, let baseline = preActionBaseline {
+                if ok, leaseEval.allowed, let baseline = preActionBaseline {
                     let preArmed = PreArmedActionSettler(
                         cmdId: payload.cmdId,
                         cancelGeneration: enqueueGen,
@@ -1235,7 +1332,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
 
             let outcome: CommandExecutionOutcome
-            if modeAllowed && modeStillAllowed &&
+            if let failure = leaseFailure {
+                outcome = CommandExecutionOutcome(
+                    ok: false,
+                    error: failure.nackReason,
+                    nackReason: failure.nackReason,
+                    status: .skipped,
+                    code: failure.code,
+                    heldModifiers: self.modifierTracker.snapshotAIHeldModifiers()
+                )
+            } else if modeAllowed && modeStillAllowed &&
                 self.commandExecutor.currentCancellationGeneration() == enqueueGen {
                 if payload.usesPhysicalHID { self.inputTap.setDrivingTurn(true) }
                 outcome = self.commandExecutor.execute(payload: payload, turnGeneration: enqueueGen)
@@ -1259,6 +1365,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     "interrupt_ntp_ms": .double(nackNtpMs),
                     "cmd_id": .string(payload.cmdId),
                 ]
+                if let epoch = effectiveLeaseEpoch {
+                    nackPayload["lease_epoch"] = .int(epoch)
+                }
                 if let correlationId {
                     nackPayload["correlation_id"] = .string(correlationId)
                 }
@@ -1280,6 +1389,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 "started_monotonic_ms": .double(started),
                 "completed_monotonic_ms": .double(outcome.completedMonotonicMs),
             ]
+            if let epoch = effectiveLeaseEpoch {
+                resultObj["lease_epoch"] = .int(epoch)
+            }
             if let err = outcome.error {
                 resultObj["error"] = .string(err)
             }
@@ -2074,7 +2186,8 @@ public enum SkydiveAppMain {
             socketPath: socketPath,
             authToken: token,
             appVersion: appVersion,
-            allowDemoCapture: allowDemoCapture
+            allowDemoCapture: allowDemoCapture,
+            hostParentPID: parentInfo.pid > 1 ? parentInfo.pid : nil
         )
         coordinatorBox.lock.withLock {
             coordinatorBox.coordinator = coordinator
