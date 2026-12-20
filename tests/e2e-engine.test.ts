@@ -327,6 +327,9 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
           client.sendJson("confirm.response", {
             confirm_id: msg.data.confirm_id,
             approved: false,
+            session_id: msg.data.session_id,
+            turn_id: msg.data.turn_id,
+            action_id: msg.data.action_id,
           });
         }
       };

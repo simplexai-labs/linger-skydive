@@ -5,13 +5,16 @@ import {
   FrameRing,
   MultiDisplayComposition,
   resolveEffectiveCoordinateSpace,
+  type CompleteFrame,
 } from "../display/composition.js";
 import {
   FakeModelAdapter,
   createModelAdapter,
+  createTaggedSessionHistoryEntry,
   supportsCodexCommandStream,
   type ModelAdapter,
   type ModelAdapterConfig,
+  type SkydiveSessionHistoryEntry,
 } from "../models/adapters.js";
 import {
   BINARY_KIND_JPEG,
@@ -51,6 +54,7 @@ import {
   HeuristicFastDecider,
   ModelFastDecider,
   type FastDecider,
+  type SkydiveActionProvenance,
 } from "../safety/fast-decider.js";
 import { SafetyGate } from "../safety/safety-gate.js";
 import { AppNotesStore } from "../settings/app-notes.js";
@@ -126,6 +130,11 @@ export interface SkydiveEngineOptions {
   readonly turnTimeoutMs?: number;
   readonly maxTurns?: number;
   readonly settleTimeoutMs?: number;
+  readonly enableTwoStageRoiRefinement?: boolean;
+  readonly cropRoi?: (
+    roiRect: readonly [number, number, number, number],
+    frame: CompleteFrame,
+  ) => Promise<Uint8Array | undefined> | Uint8Array | undefined;
   readonly nowMs?: () => number;
 }
 
@@ -177,13 +186,7 @@ export class SkydiveEngine extends EventEmitter {
   #settings: SkydiveSettingsState;
   #enabled: boolean;
   #sessionId = randomUUID();
-  #sessionHistory: {
-    readonly userText: string;
-    readonly outcome: "completed" | "paused_by_user" | "stopped" | "incomplete";
-    readonly executedCommands: readonly string[];
-    readonly summary?: string;
-    readonly timestampMs: number;
-  }[] = [];
+  #sessionHistory: SkydiveSessionHistoryEntry[] = [];
   #launcherState: SkydiveLauncherState = "closed";
   #buddyState: SkydiveBuddyState = "idle";
   #settingsReady = true;
@@ -297,7 +300,7 @@ export class SkydiveEngine extends EventEmitter {
       },
       sendInspectRequest: (data) =>
         this.#server.sendJson("computer.inspect.request", data),
-      sendConfirmRequest: (confirmId, cmdId, summary, countdownS) => {
+      sendConfirmRequest: (confirmId, cmdId, summary, countdownS, binding) => {
         // Inject confirmation state silently as a system note (no mid-turn
         // `response.create` to avoid speaker echo-gate stop blackouts, P1.3).
         this.#voice.noteContext(
@@ -308,6 +311,16 @@ export class SkydiveEngine extends EventEmitter {
           cmd_id: cmdId,
           summary,
           countdown_s: countdownS,
+          ...(binding?.sessionId !== undefined
+            ? { session_id: binding.sessionId }
+            : {}),
+          ...(binding?.turnId !== undefined ? { turn_id: binding.turnId } : {}),
+          ...(binding?.actionId !== undefined
+            ? { action_id: binding.actionId }
+            : {}),
+          ...(binding?.expiresAtMs !== undefined
+            ? { expires_at_ms: binding.expiresAtMs }
+            : {}),
         });
       },
       sendSay: (text, speak) => {
@@ -335,6 +348,9 @@ export class SkydiveEngine extends EventEmitter {
       maxTurns: options.maxTurns,
       settleTimeoutMs: options.settleTimeoutMs,
       getCompanionCapabilities: () => this.#companionCapabilities,
+      getSessionId: () => this.#sessionId,
+      enableTwoStageRoiRefinement: options.enableTwoStageRoiRefinement,
+      cropRoi: options.cropRoi,
       nowMs: this.#nowMs,
     });
 
@@ -496,43 +512,16 @@ export class SkydiveEngine extends EventEmitter {
     this.#sessionHistory = [];
   }
 
-  #buildSessionContext(): string | undefined {
-    const now = this.#nowMs();
-    const ttlMs = 15 * 60 * 1000;
-    this.#sessionHistory = this.#sessionHistory.filter(
-      (entry) => now - entry.timestampMs <= ttlMs,
-    );
-    if (this.#sessionHistory.length === 0) return undefined;
+  getSessionHistory(): readonly SkydiveSessionHistoryEntry[] {
+    return this.#pruneSessionHistory();
+  }
 
-    const lines: string[] = ["Recent session context:"];
-    for (const entry of this.#sessionHistory.slice(-4)) {
-      const cmds =
-        entry.executedCommands.length > 0
-          ? ` | executed: ${entry.executedCommands.slice(-8).join("; ")}`
-          : "";
-      const summary =
-        entry.summary &&
-        entry.summary.trim().length > 0 &&
-        entry.summary !== "Done"
-          ? ` | result: ${entry.summary.trim()}`
-          : "";
-      if (entry.outcome === "paused_by_user") {
-        lines.push(
-          `- Previous task (PAUSED when user took over mouse/keyboard): "${entry.userText}"${cmds}`,
-        );
-      } else {
-        lines.push(
-          `- Earlier task (${entry.outcome}): "${entry.userText}"${cmds}${summary}`,
-        );
-      }
-    }
-    const latest = this.#sessionHistory[this.#sessionHistory.length - 1];
-    if (latest?.outcome === "paused_by_user") {
-      lines.push(
-        "If the user is asking to continue or follow up on the paused task, resume it directly from the current screen state without repeating steps that are already complete.",
-      );
-    }
-    return lines.join("\n");
+  #pruneSessionHistory(): readonly SkydiveSessionHistoryEntry[] {
+    const now = this.#nowMs();
+    this.#sessionHistory = this.#sessionHistory.filter(
+      (entry) => now <= entry.expiresAtMs,
+    );
+    return this.#sessionHistory;
   }
 
   #recordSessionTurn(userText: string, result: TurnRunResult): void {
@@ -556,13 +545,16 @@ export class SkydiveEngine extends EventEmitter {
           : result.ok
             ? "completed"
             : "incomplete";
-    this.#sessionHistory.push({
-      userText: trimmed,
-      outcome,
-      executedCommands,
-      summary: result.doneSummary,
-      timestampMs: this.#nowMs(),
-    });
+    this.#sessionHistory.push(
+      createTaggedSessionHistoryEntry({
+        turnId: result.turnId,
+        userText: trimmed,
+        outcome,
+        executedCommands,
+        summary: result.doneSummary,
+        timestampMs: this.#nowMs(),
+      }),
+    );
     if (this.#sessionHistory.length > 6) {
       this.#sessionHistory = this.#sessionHistory.slice(-6);
     }
@@ -1011,12 +1003,14 @@ export class SkydiveEngine extends EventEmitter {
     let instant:
       | ReturnType<InstantCommandMatcher["prepare"]>
       | { readonly scriptedInstantLines: readonly string[] };
+    let provenance: SkydiveActionProvenance | undefined;
     let singleActionConfirmed = options.singleActionConfirmed === true;
     if (
       options.scriptedInstantLines &&
       options.scriptedInstantLines.length > 0
     ) {
       instant = { scriptedInstantLines: options.scriptedInstantLines };
+      provenance = "instant_command";
     } else if (
       this.#settings.instantCommandsEnabled &&
       !(effectiveMode === "background" && options.targetPid !== undefined)
@@ -1027,6 +1021,9 @@ export class SkydiveEngine extends EventEmitter {
       );
       if (effectiveMode !== "guide") {
         instant = this.#instantMatcher.prepare(prompt, effectiveSpace);
+        if (instant) {
+          provenance = "instant_command";
+        }
       }
       if (!instant && options.requiresVision !== false) {
         const tier0 = resolveTier0Command({
@@ -1040,6 +1037,7 @@ export class SkydiveEngine extends EventEmitter {
         });
         if (tier0) {
           instant = { scriptedInstantLines: tier0.lines };
+          provenance = "tier0_resolver";
           singleActionConfirmed = true;
         }
       }
@@ -1071,14 +1069,15 @@ export class SkydiveEngine extends EventEmitter {
           .join("\n\n")
       : this.#settings.systemPrompt || undefined;
 
-    const sessionContext = this.#buildSessionContext();
+    const sessionHistory = this.#pruneSessionHistory();
     const result = await this.#planner.runTurn({
       userText: prompt,
       mode: effectiveMode,
       coordinateSpace: this.#settings.coordinateSpace,
       requiresVision: textOnlyFallback ? false : options.requiresVision,
       systemPrompt: effectiveSystemPrompt,
-      sessionContext,
+      sessionHistory: sessionHistory.length > 0 ? sessionHistory : undefined,
+      provenance,
       targetBundleId: textOnlyFallback ? undefined : options.targetBundleId,
       targetPid: textOnlyFallback ? undefined : options.targetPid,
       submittedMonotonicMs: textOnlyFallback
