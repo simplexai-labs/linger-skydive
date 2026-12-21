@@ -37,6 +37,7 @@ import {
   FieldEntry,
   formatSpokenField,
   requestsFieldEntry,
+  requestsSingleDrag,
   requestsWebSearchOnly,
   activationRequest,
   sameActivation,
@@ -1175,13 +1176,14 @@ export class PlannerLoop {
       params.mode === "drive" &&
       requestsWebSearchOnly(params.userText);
     let searchSubmitted = false;
-    // A user asking for a single move authorizes one gesture on the
-    // board, never follow-up clicks on the site's controls or move list.
-    const singleChessMove =
+    // A single requested move or drop authorizes one gesture. A new
+    // screenshot, including a reset animation, cannot authorize a replay.
+    const chess = requestedChessMove(params.userText)?.single === true;
+    const singleDrag =
       needsVerification &&
       awaitCommandResults &&
-      requestedChessMove(params.userText)?.single === true;
-    let chessMoveSent = false;
+      (chess || requestsSingleDrag(params.userText));
+    let dragSent = false;
     let calculatorEqualsSent = false;
     const turn: ActiveTurnState = {
       turnId,
@@ -1228,7 +1230,7 @@ export class PlannerLoop {
       needsVerification &&
       ((turn.activation === "single" &&
         turn.activationStatus !== "completed") ||
-        (singleChessMove && !chessMoveSent) ||
+        (singleDrag && !dragSent) ||
         turn.fieldEntry?.pending);
     const interrupted = () =>
       this.#userInteractionYielded || this.#holdStaleInvalidated;
@@ -1786,7 +1788,9 @@ export class PlannerLoop {
               ? "loading"
               : "locate"
             : undefined,
-          chessMoveSent: chessMoveSent || undefined,
+          chessMoveSent: (chess && dragSent) || undefined,
+          dragPhase:
+            singleDrag && !chess ? (dragSent ? "verify" : "locate") : undefined,
           calculatorEqualsSent: calculatorEqualsSent || undefined,
           timedKeyReleased:
             (timedKeyFinished && !heldModifiers.size && !inputFailed) ||
@@ -2038,7 +2042,7 @@ export class PlannerLoop {
 
             let cmd = outcome.command;
             if (
-              (chessMoveSent ||
+              (dragSent ||
                 calculatorEqualsSent ||
                 searchSubmitted ||
                 (linkOnly && turn.activationStatus === "completed")) &&
@@ -2052,10 +2056,11 @@ export class PlannerLoop {
               break;
             }
             if (
-              singleChessMove &&
+              singleDrag &&
               cmd.category === "acting" &&
               (!["drag", "wait", "inspect", "release"].includes(cmd.verb) ||
-                (cmd.verb === "drag" &&
+                (chess &&
+                  cmd.verb === "drag" &&
                   chessSquares(stepInput)?.matches(
                     cmd.targetPoint,
                     cmd.endPoint,
@@ -2808,12 +2813,12 @@ export class PlannerLoop {
                               ? "completed"
                               : "sent";
                         if (
-                          singleChessMove &&
+                          singleDrag &&
                           execCmd.verb === "drag" &&
                           cmdResult &&
                           cmdResult.aborted_at === undefined
                         ) {
-                          chessMoveSent = true;
+                          dragSent = true;
                         }
                         if (
                           endsCalculation(execCmd) &&
@@ -3102,7 +3107,7 @@ export class PlannerLoop {
               if (
                 cmd.verb === "confirm" ||
                 (linkOnly && isControlActivation(cmd)) ||
-                (singleChessMove && cmd.verb === "drag") ||
+                (singleDrag && cmd.verb === "drag") ||
                 endsCalculation(cmd) ||
                 (searchOnly &&
                   cmd.verb === "press" &&
@@ -3129,7 +3134,7 @@ export class PlannerLoop {
           allowLiveTyping:
             params.enableLiveTyping === true &&
             !searchOnly &&
-            !singleChessMove &&
+            !singleDrag &&
             !recoveryInspectOnly &&
             !this.#queue.isBusy &&
             !this.#pendingConfirm &&
@@ -3687,9 +3692,9 @@ export class PlannerLoop {
           !stepBatchHalted
         ) {
           // The single-move protocol reserves bare done for verified success.
-          // A drag receipt does not prove the board accepted the move.
+          // A drag receipt does not prove the destination accepted the drop.
           if (
-            chessMoveSent &&
+            dragSent &&
             finished.command.line.trim().toLowerCase() !== "done"
           ) {
             incompleteReason = "unverified_result";
@@ -3764,7 +3769,7 @@ export class PlannerLoop {
           incompleteReason = "unverified_result";
           if (validationRetryUsed || step >= maxTurns) break;
           feedback.push(
-            "No input sent. Locate both square centers. Use a single drag X1 Y1 X2 Y2 on the full image.",
+            "No input sent. Locate the source and destination centers. Use a single drag X1 Y1 X2 Y2 on the full image.",
           );
           validationRetryUsed = true;
           validationRetryCount += 1;
@@ -4196,7 +4201,11 @@ export class PlannerLoop {
                   : "No progress. Take over or give new instructions.",
               incompleteReason,
             );
-          else if (incompleteReason === "unverified_result" && singleChessMove)
+          else if (
+            incompleteReason === "unverified_result" &&
+            singleDrag &&
+            chess
+          )
             this.#sink.sendLabelUpdated(
               "error",
               /\p{Script=Han}/u.test(params.userText)

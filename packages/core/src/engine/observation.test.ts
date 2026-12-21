@@ -2283,6 +2283,54 @@ describe("Command observations and receipts", () => {
     expect(states.at(-1)).toBe("error");
   });
 
+  it.each([
+    ["Drag the orange piece over the target and release once.", 1],
+    [
+      "\u628a\u5706\u7247\u62d6\u5165\u5706\u5708\uff0c\u677e\u5f00\u4e00\u6b21\u3002",
+      1,
+    ],
+    ["Drag the piece twice", 2],
+    ["Click once, then drag both items to the tray", 2],
+    ["\u62d6\u52a8\u4e00\u6b21\uff0c\u7136\u540e\u518d\u62d6\u4e00\u6b21", 2],
+  ] as const)(
+    "checks the requested number of drops before dispatch for %s",
+    async (userText, count) => {
+      const drag = "drag 456 657 740 657";
+      const plans = [
+        drag + "\n" + drag,
+        ...(count === 1 ? [drag] : []),
+        "done",
+      ];
+      const { planner, add, commands } = fixture(
+        async function* () {
+          yield (plans.shift() ?? "done") + "\n";
+        },
+        {
+          sendCommands(d) {
+            commands.push(d);
+            planner.handleCommandResult({
+              cmd_id: d.cmd_id,
+              ok: true,
+              status: "succeeded",
+              completed_monotonic_ms: 205,
+            });
+            add(meta(2 + commands.length));
+            return true;
+          },
+        },
+      );
+      const result = await planner.runTurn({
+        ...params,
+        userText,
+        maxTurns: 4,
+      });
+      expect(commands.flatMap((d) => d.cmds.map((c) => c.line))).toEqual(
+        Array(count).fill(drag),
+      );
+      expect(result.ok, result.error).toBe(true);
+    },
+  );
+
   it("limits a single chess move to one verified drag even with a click suffix", async () => {
     const plans = [
       "click 426 628\nclick 455 579\ndone\n",

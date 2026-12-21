@@ -269,6 +269,7 @@ export interface PlannerTurnInput {
   readonly searchPhase?: "query" | "results";
   readonly linkPhase?: "locate" | "loading";
   readonly chessMoveSent?: boolean;
+  readonly dragPhase?: "locate" | "verify";
   readonly timedKeyReleased?: boolean;
   readonly calculatorEqualsSent?: boolean;
   readonly maxTurns?: number;
@@ -1419,7 +1420,12 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
         : squares
           ? "Check the source piece and orientation in the full image against the square centers. If they match, use one drag X1 Y1 X2 Y2 from the requested source center to the requested destination center. Never click or type. Verify the new position and move list before finishing."
           : chessMoveHint(input.userText, input.chessMoveSent);
-      if (input.calculatorEqualsSent) {
+      if (input.dragPhase) {
+        focusHint =
+          input.dragPhase === "verify"
+            ? "One drag and release were sent. Inspect the new image for a drop indicator or changed count. The item may reset. Never repeat the drag. Output bare done if successful. Otherwise describe the discrepancy in done."
+            : "Locate the source and destination centers in the full image. Send one drag X1 Y1 X2 Y2. It includes the release. Do not click or send another drag.";
+      } else if (input.calculatorEqualsSent) {
         focusHint =
           "Equals was pressed. Check the visible display now. Leave the result on screen. Do not clear, enter or calculate again. If complete return bare done. If not, describe the discrepancy in done.";
       } else if (input.timedKeyReleased) {

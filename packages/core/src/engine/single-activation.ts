@@ -23,6 +23,22 @@ export interface Activation {
   readonly identifier?: string;
 }
 
+// Limit a stand-alone, explicitly single drag. Counts on other verbs
+// (e.g. click once, then drag) do not specify the number of drops.
+export function requestsSingleDrag(text: string): boolean {
+  if (text.length > 200) return false;
+  const phrase = text.replace(quotedTarget, "#");
+  return (
+    !/(?:\b(?:twice|each|times|repeat|click|type|press|scroll|until|again)\b|\u70b9\u51fb|\u6eda\u52a8|\u518d\u62d6|\u6bcf|\u91cd\u590d|\u7136\u540e(?!\u677e)|(?:\u4e24|\u591a|[2-9])\u6b21)/iu.test(
+      phrase,
+    ) &&
+    phrase.match(/\bdrag\b|\u62d6/giu)?.length === 1 &&
+    /(?:\bdrag\b[^\n.!?]*\bonce\b|\b(?:one|single) drag\b|\u62d6[^\u3002\n]*\u4e00\u6b21)/iu.test(
+      phrase,
+    )
+  );
+}
+
 // A model may reissue a successful one-off click with a few pixels of
 // grounding jitter. Only compare desktop points inside this turn. Distinct
 // controls, a different app and normal repeated-click tasks remain available.
