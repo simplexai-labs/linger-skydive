@@ -2052,6 +2052,57 @@ describe("Command observations and receipts", () => {
     expect(commands.map((d) => d.cmds[0]!.line)).toEqual(["click #1"]);
   });
 
+  it("limits a single chess move to one verified drag even with a click suffix", async () => {
+    const plans = [
+      "click 426 628\nclick 455 579\ndone\n",
+      "drag 456 657 456 501\nclick 456 423\ndone\n",
+      "click 426 628\ndone\n",
+      "done\n",
+    ];
+    const { planner, commands, add } = fixture(
+      async function* () {
+        yield plans.shift() ?? "done\n";
+      },
+      {
+        sendCommands(d) {
+          commands.push(d);
+          planner.handleCommandResult({
+            cmd_id: d.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 205,
+          });
+          add(meta(2 + commands.length));
+          return true;
+        },
+      },
+    );
+    const result = await planner.runTurn({
+      ...params,
+      userText:
+        "On this chessboard move the pawn from e2 to e4. Only this move.",
+      maxTurns: 4,
+    });
+    expect(commands.flatMap((d) => d.cmds.map((c) => c.line))).toEqual([
+      "drag 456 657 456 501",
+    ]);
+    expect(result.ok, result.error).toBe(true);
+    expect(plans).toHaveLength(0);
+  });
+
+  it("does not accept a single chess move without a receipt", async () => {
+    const { planner, commands } = fixture(async function* () {
+      yield "done\n";
+    });
+    const result = await planner.runTurn({
+      ...params,
+      userText:
+        "\u5728\u56fd\u9645\u8c61\u68cb\u68cb\u76d8\u4e0a\u628a g8 \u7684\u9a6c\u8d70\u5230 f6\u3002\u53ea\u8d70\u8fd9\u4e00\u6b65\u3002",
+    });
+    expect(commands).toHaveLength(0);
+    expect(result.ok).toBe(false);
+  });
+
   it("retires the previous page mark after a screenshot-only link click", async () => {
     const clear = vi.fn();
     const { planner, ring, add, commands } = fixture(

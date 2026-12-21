@@ -21,6 +21,7 @@ import {
   CanvasReplacement,
   formatAxElementLine,
   isPokeSurvivorTask,
+  requestedChessMove,
   MAX_PROMPT_AX_ELEMENTS,
   resolveModelCapabilities,
   type ModelAdapter,
@@ -1167,6 +1168,13 @@ export class PlannerLoop {
       params.mode === "drive" &&
       requestsWebSearchOnly(params.userText);
     let searchSubmitted = false;
+    // A user asking for a single move authorizes one gesture on the
+    // board, never follow-up clicks on the site's controls or move list.
+    const singleChessMove =
+      needsVerification &&
+      awaitCommandResults &&
+      requestedChessMove(params.userText)?.single === true;
+    let chessMoveSent = false;
     const turn: ActiveTurnState = {
       turnId,
       activation: activationRequest(params.userText),
@@ -1212,6 +1220,7 @@ export class PlannerLoop {
       needsVerification &&
       ((turn.activation === "single" &&
         turn.activationStatus !== "completed") ||
+        (singleChessMove && !chessMoveSent) ||
         turn.fieldEntry?.pending);
     const interrupted = () =>
       this.#userInteractionYielded || this.#holdStaleInvalidated;
@@ -1744,6 +1753,7 @@ export class PlannerLoop {
               ? "loading"
               : "locate"
             : undefined,
+          chessMoveSent: chessMoveSent || undefined,
           searchPhase: searchOnly
             ? searchSubmitted
               ? "results"
@@ -1872,6 +1882,7 @@ export class PlannerLoop {
         let stepBatchHalted = false;
         let rejectedDone = false;
         let duplicateSkipped = false;
+        let rejectedGesture = false;
         let pendingActivation: Activation | undefined;
         const plannedSteeringKeys = new Set<string>(activeSteeringKeys);
         let settledFrameSeqFromReceipt: number | undefined;
@@ -1969,7 +1980,8 @@ export class PlannerLoop {
 
             let cmd = outcome.command;
             if (
-              (searchSubmitted ||
+              (chessMoveSent ||
+                searchSubmitted ||
                 (linkOnly && turn.activationStatus === "completed")) &&
               cmd.category === "acting" &&
               !["wait", "inspect", "release"].includes(cmd.verb)
@@ -1977,6 +1989,15 @@ export class PlannerLoop {
               // After one requested navigation, check the destination only.
               // Do not authorize a speculative follow-up on an old screenshot.
               duplicateSkipped = true;
+              generation.abort();
+              break;
+            }
+            if (
+              singleChessMove &&
+              cmd.category === "acting" &&
+              !["drag", "wait", "inspect", "release"].includes(cmd.verb)
+            ) {
+              rejectedGesture = true;
               generation.abort();
               break;
             }
@@ -2686,6 +2707,14 @@ export class PlannerLoop {
                             cmdResult && cmdResult.aborted_at === undefined
                               ? "completed"
                               : "sent";
+                        if (
+                          singleChessMove &&
+                          execCmd.verb === "drag" &&
+                          cmdResult &&
+                          cmdResult.aborted_at === undefined
+                        ) {
+                          chessMoveSent = true;
+                        }
                         if (execCmd.verb === "move") {
                           turn.hoverWithoutFocus = true;
                           turn.fieldEntry?.clearFocus();
@@ -2963,6 +2992,7 @@ export class PlannerLoop {
               if (
                 cmd.verb === "confirm" ||
                 (linkOnly && isControlActivation(cmd)) ||
+                (singleChessMove && cmd.verb === "drag") ||
                 (searchOnly &&
                   cmd.verb === "press" &&
                   /^(?:enter|return)$/i.test(cmd.keys?.join("+") ?? ""))
@@ -2988,6 +3018,7 @@ export class PlannerLoop {
           allowLiveTyping:
             params.enableLiveTyping === true &&
             !searchOnly &&
+            !singleChessMove &&
             !recoveryInspectOnly &&
             !this.#queue.isBusy &&
             !this.#pendingConfirm &&
@@ -3575,6 +3606,15 @@ export class PlannerLoop {
             assistantLines: committedAssistantLines,
             outcome: outcomeNote,
           });
+        } else if (rejectedGesture) {
+          incompleteReason = "unverified_result";
+          if (validationRetryUsed || step >= maxTurns) break;
+          feedback.push(
+            "No input sent. Locate both square centers. Use a single drag X1 Y1 X2 Y2 on the full image.",
+          );
+          validationRetryUsed = true;
+          validationRetryCount += 1;
+          continue;
         } else if (duplicateSkipped) {
           feedback.push(
             "The requested control was already activated successfully. A second attempt was suppressed. Verify the current result and finish without submitting again.",

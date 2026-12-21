@@ -152,6 +152,15 @@ describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grou
       "chessboard",
     );
     expect(prompt("Play chess")).not.toContain("from a, rank");
+    expect(
+      prompt("On this chessboard move b8 to c6. Only this move."),
+    ).toContain("12.5%, 25%");
+    expect(
+      prompt("On this chessboard move e2 to e4. Only this move."),
+    ).toContain("0%, -25%");
+    expect(
+      prompt("On this chessboard click e2 and e4 to move. Only this move."),
+    ).not.toContain("Never click or type");
   });
 
   it("requests JSON object output for compatible visual grounding", async () => {

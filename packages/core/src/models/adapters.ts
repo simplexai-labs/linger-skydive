@@ -262,6 +262,7 @@ export interface PlannerTurnInput {
   readonly activationOnly?: boolean;
   readonly searchPhase?: "query" | "results";
   readonly linkPhase?: "locate" | "loading";
+  readonly chessMoveSent?: boolean;
   readonly maxTurns?: number;
   readonly maxOutputTokens?: number;
   /** Optional per-turn thinking toggle override for OpenAI-compatible reasoning servers. */
@@ -680,7 +681,7 @@ function buildSystemPrompt(
 
 // Give relative square centers, never display coordinates. The image is
 // still required for board orientation, extent and verification.
-function chessMoveHint(request: string) {
+export function requestedChessMove(request: string) {
   if (
     !/(?:\bchess(?:board)?\b|\u56fd\u9645\u8c61\u68cb)/iu.test(request) ||
     !/(?:\b(?:move|play|drag)\b|\u8d70|\u62d6|\u79fb\u52a8)/iu.test(request)
@@ -690,7 +691,26 @@ function chessMoveHint(request: string) {
     .toLowerCase()
     .match(/(?<![a-z0-9])[a-h][1-8](?![a-z0-9])/gu);
   if (squares?.length !== 2 || squares[0] === squares[1]) return;
-  const centers = squares.map((square) => {
+  const [from, to] = squares as [string, string];
+  const single =
+    /(?:\b(?:only (?:this|one) move|one move only|just (?:one|this) move)\b|\u53ea(?:\u8d70|\u4e0b)(?:\u8fd9)?\u4e00\u6b65)/iu.test(
+      request,
+    ) &&
+    !/(?:\b(?:click|tap|then|promote)\b|\u70b9\u51fb|\u7136\u540e|\u5347\u53d8)/iu.test(
+      request,
+    );
+  return { from, to, single };
+}
+
+function chessMoveHint(request: string, moved = false) {
+  const move = requestedChessMove(request);
+  if (!move) return;
+  const { from, to, single } = move;
+  if (moved)
+    return "The one drag has been sent. Do not act again. Check the board and the move list on the fresh image. If correct, output bare done. Otherwise describe the discrepancy in done.";
+  const deltaX = (to.charCodeAt(0) - from.charCodeAt(0)) * 12.5;
+  const deltaY = (Number(from[1]) - Number(to[1])) * 12.5;
+  const centers = [from, to].map((square) => {
     const file = square.charCodeAt(0) - 96;
     const rank = Number(square[1]);
     return (
@@ -710,7 +730,11 @@ function chessMoveHint(request: string) {
     "Identify the 8 by 8 chessboard itself. Ignore fields and side panels. Check its corner labels. " +
     "If White is below and a1 is bottom left, use " +
     centers.join(" to ") +
-    " relative to the BOARD, not the full screenshot. If rotated 180 degrees reverse both axes. " +
+    " relative to the BOARD. " +
+    (single
+      ? `Drag displacement is (${deltaX}%, ${deltaY}%) of board width and height. Positive is right and down. Use one drag X1 Y1 X2 Y2 in full-screen coordinates. Never click or type. `
+      : "") +
+    "If rotated 180 degrees reverse both axes. " +
     "Verify the piece first. Drag once between those square centers, then check the position and move list. Finish with bare done if correct."
   );
 }
@@ -1109,7 +1133,7 @@ export function buildFencedPlannerPrompt(
           /^(AXTextField|AXTextArea|AXComboBox|AXSearchField)$/.test(e.role),
       );
     if (input.mode === "drive" || input.mode === "background") {
-      let focusHint = chessMoveHint(input.userText);
+      let focusHint = chessMoveHint(input.userText, input.chessMoveSent);
       if (input.linkPhase === "locate") {
         focusHint =
           "Look for the requested link in the current image first. A small source label next to a summary can be the link. Prefer a visible source with the matching name. Click it once, then wait for navigation. Only scroll down if the link is absent. Do not alternate up and down.";
