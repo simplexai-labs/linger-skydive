@@ -87,4 +87,3 @@ struct PointerBoundary: Sendable {
         return nil
     }
 }
-

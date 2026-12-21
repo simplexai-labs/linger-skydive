@@ -88,4 +88,3 @@ final class ReplyReader: NSView {
         return super.hitTest(point)
     }
 }
-
