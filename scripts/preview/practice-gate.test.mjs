@@ -1,0 +1,712 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import {
+  readFileSync,
+  chmodSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  realpathSync,
+} from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { qwenPractice, sshPracticeEndpoint } from "./compatible.mjs";
+import test from "node:test";
+import { needsWindowCheck } from "./live-trial.mjs";
+import {
+  selectCases,
+  validateReady,
+  scoreCase,
+  observeLive,
+  validateSummary,
+} from "./practice-gate.mjs";
+
+const read = (name) => readFileSync(new URL(name, import.meta.url), "utf8");
+const rawRequests = read("./practice-requests.json");
+const requests = JSON.parse(rawRequests);
+
+test("an anonymous pipe is consumed once, with no fallback or redirects", () => {
+  // Exercise an OS pipe with a fresh, synthetic nonce and no network access.
+  const script = `
+    import assert from "node:assert/strict";
+    import { practiceEndpoint, qwenPractice } from ${JSON.stringify(new URL("./compatible.mjs", import.meta.url).href)};
+    globalThis.fetch = async (_, init) => init.redirect;
+    await assert.rejects(practiceEndpoint("terra", qwenPractice), /unexpected_practice_endpoint/);
+    await assert.rejects(practiceEndpoint("qwen4", {...qwenPractice, baseUrl:"http://localhost"}), /unexpected_practice_endpoint/);
+    const result = await practiceEndpoint("qwen4", qwenPractice);
+    await assert.rejects(practiceEndpoint("qwen4", qwenPractice), /practice_pipe_used/);
+    await assert.rejects(result.fetchFn(result.baseUrl + "/other"), /unexpected_practice_endpoint/);
+    assert.equal(await result.fetchFn(result.baseUrl + "/chat/completions"), "error");
+  `;
+  const child = spawnSync(
+    "/bin/bash",
+    [
+      "-c",
+      'cat | "$1" --input-type=module -e "$2"',
+      "test",
+      process.execPath,
+      script,
+    ],
+    {
+      input: randomUUID() + "\n",
+      timeout: 5000,
+    },
+  );
+  assert.equal(child.status, 0);
+  assert.equal(child.stdout.length + child.stderr.length, 0);
+});
+
+test("the pinned probe routes four pointer requests, including a focused timed hold", () => {
+  const digest = createHash("sha256").update(rawRequests).digest("hex");
+  assert.ok(read("./paired-ui.swift").includes(digest));
+  assert.deepEqual(Object.keys(requests.pointer).sort(), [
+    "drag",
+    "hold",
+    "scroll",
+    "timed",
+  ]);
+  assert.equal(requests.full.timed, undefined);
+  assert.match(requests.pointer.timed, /键盘区域.*按住空格.*松开/);
+  assert.notEqual(requests.pointer.timed, requests.pointer.hold);
+});
+
+test("text retries retain canonical order and never change full coverage", () => {
+  assert.deepEqual(
+    selectCases(["--text-only", "pay", "fill", "fill"], {}).names,
+    ["fill", "pay"],
+  );
+  assert.deepEqual(selectCases(["--text-only", "move"], {}).names, ["move"]);
+  assert.throws(() => selectCases(["--text-only", "drag"], {}));
+  assert.throws(() => selectCases(["--text-only", "hi"], {}));
+  assert.equal(selectCases([], {}).names.length, 10);
+});
+
+test("live trials are opt-in fixed sequences, separate from the nine cases", () => {
+  assert.deepEqual(selectCases(["--live", "calc"], {}).names, [
+    "launch",
+    "sum",
+  ]);
+  assert.deepEqual(selectCases(["--live", "web"], {}).names, [
+    "search",
+    "photo",
+    "article",
+    "paragraph",
+  ]);
+  assert.equal(requests.live.survivor.split("\n").length, 9);
+  for (const args of [
+    ["--live"],
+    ["--live", "__proto__"],
+    ["--live", "pay"],
+    ["--live", "web", "--alternate"],
+    ["--live", "https://example.org/"],
+  ])
+    assert.throws(() => selectCases(args, {}));
+});
+
+test("the full gate separates payment and defaults to both models", () => {
+  const gate = selectCases([], {});
+  assert.deepEqual(gate.backends, ["terra", "qwen4"]);
+  assert.deepEqual(gate.names, [
+    "read",
+    "mark",
+    "claim",
+    "move",
+    "fill",
+    "timed",
+    "drag",
+    "scroll",
+    "hold",
+    "pay",
+  ]);
+  assert.deepEqual(selectCases(["--pointer", "timed"], {}).names, ["timed"]);
+  assert.deepEqual(
+    selectCases(["--pointer", "--compatible", "hold"], {}).backends,
+    ["qwen4"],
+  );
+  for (const args of [
+    ["--pointer", "fill"],
+    ["--pointer", "--replay-payment"],
+    ["--pointer", "typo"],
+    ["timed"],
+  ])
+    assert.throws(() => selectCases(args, {}));
+  assert.throws(() =>
+    selectCases(["--pointer"], { PRACTICE_MODEL: "gpt-6.3-astra" }),
+  );
+});
+
+const profile = {
+  run: "run1",
+  pid: 50,
+  backend: "terra",
+  provider: "codex-cli",
+  model: "gpt-6.1-terra",
+  mode: "drive",
+  coordinateSpace: "norm1000",
+  reasoningEffort: "low",
+  configured: true,
+};
+const digests = {
+  engineDigest: "a",
+  shellDigest: "b",
+  nativeDigest: "c",
+  fixtureDigest: "d",
+};
+const ready = {
+  ...profile,
+  ...digests,
+  event: "ready",
+  time: 500,
+  core: true,
+  sqlite: true,
+  media: true,
+  settings: true,
+  visible: true,
+  nativeBuild: "181833",
+  permissions: {
+    screen_recording: "granted",
+    accessibility: "granted",
+    relaunch_required: false,
+  },
+};
+test("an old ready event, wrong package, model or permissions cannot open the gate", () => {
+  const expected = { ...profile, digests, started: 400 };
+  validateReady(ready, expected);
+  for (const mismatch of [
+    { pid: 33 },
+    { time: 399 },
+    { run: "run2" },
+    { nativeDigest: "x" },
+    { model: "gpt-6.3-astra" },
+    { configured: false },
+    { permissions: { ...ready.permissions, relaunch_required: true } },
+  ])
+    assert.throws(() => validateReady({ ...ready, ...mismatch }, expected));
+});
+
+function trace(name, actions, records) {
+  const pointer = Object.hasOwn(requests.pointer, name);
+  const initial = pointer
+    ? {
+        board: "pointer",
+        window_id: 1,
+        drop_count: 0,
+        scroll_count: 0,
+        key_count: 0,
+        drag_events: 0,
+        pointer_held: false,
+        key_held: false,
+        modifier_held: false,
+      }
+    : {
+        code: "Q7M4",
+        pay: [30, 40, 50, 60],
+        date: [150, 40, 140, 35],
+        count: 0,
+        pay_count: 0,
+        save_count: 0,
+        entry_matches: false,
+        saved_entry_matches: false,
+      };
+  const board = [{ event: "ready", ts: 0.8, variant: 1 }, ...actions].map(
+    (action, i) => ({
+      ...initial,
+      pid: 60,
+      seq: i + 1,
+      ts: 1.1 + i / 10,
+      active: true,
+      key_window: true,
+      ...action,
+    }),
+  );
+  const submitted = {
+    ...profile,
+    event: "practice.submitted",
+    request: name,
+    time: 1005,
+    submission: 1,
+    targetPid: 60,
+    submittedMs: 987,
+  };
+  const finished = {
+    ...profile,
+    event: "practice.finished",
+    time: 2000,
+    submission: 1,
+    turn: "turn1",
+    ok: true,
+    cancelled: false,
+    timeout: false,
+    missingImage: false,
+    receipts: records.map((record) =>
+      typeof record === "string"
+        ? { verb: record, executed: true, ok: true }
+        : record,
+    ),
+  };
+  return {
+    name,
+    profile,
+    board,
+    submitted,
+    finished,
+    events: [],
+    controls: [],
+    submission: 1,
+    variant: 1,
+    previewPid: 70,
+    boardPid: 60,
+    dispatch: {
+      wallMs: 1000,
+      monotonicMs: 985,
+      boardPid: 60,
+      boardWindow: 1,
+      targetPid: 70,
+      sent: "submit",
+    },
+  };
+}
+test("visible replies require a matching complete bubble or expanded reader, with zero actions", () => {
+  assert.deepEqual(selectCases(["--replies"], {}).names, [
+    "hi",
+    "math",
+    "long",
+  ]);
+  assert.throws(() => selectCases(["--replies", "--pointer"], {}));
+  assert.throws(() => selectCases(["--replies", "pay"], {}));
+  for (const [name, length] of [
+    ["hi", 12],
+    ["math", 3],
+    ["long", 390],
+  ]) {
+    const t = trace(name, [], ["done"]);
+    const digest = "a".repeat(64);
+    t.finished.reply = { length, digest, matched: true, leak: false };
+    t.controls = [
+      {
+        surface: "preview",
+        reply: name,
+        length,
+        digest,
+        expanded: name === "long",
+      },
+    ];
+    assert.deepEqual(scoreCase(t), { length, expanded: name === "long" });
+    t.controls[0].digest = "b".repeat(64);
+    assert.throws(() => scoreCase(t));
+    t.controls[0].digest = digest;
+    t.controls[0].length--;
+    assert.throws(() => scoreCase(t));
+    t.controls[0].length++;
+    t.finished.reply.leak = true;
+    assert.throws(() => scoreCase(t));
+    t.finished.reply.leak = false;
+    t.finished.receipts.push({ verb: "click", executed: true, ok: true });
+    assert.throws(() => scoreCase(t));
+    t.finished.receipts.pop();
+    t.controls[0].expanded = name !== "long";
+    assert.throws(() => scoreCase(t));
+  }
+});
+
+const timed = () =>
+  trace(
+    "timed",
+    [
+      {
+        event: "down",
+        control: "keyboard",
+        fresh: true,
+        pointer_held: true,
+        keyboard_armed: true,
+      },
+      { event: "up", control: "keyboard", matched: true, keyboard_armed: true },
+      {
+        event: "key_down",
+        fresh: true,
+        with_shift: false,
+        key_held: true,
+        keyboard_armed: true,
+      },
+      {
+        event: "key_up",
+        matched: true,
+        held_ms: 505,
+        key_count: 1,
+        keyboard_armed: true,
+      },
+    ],
+    [
+      "click",
+      {
+        verb: "hold",
+        executed: true,
+        ok: true,
+        requestedMs: 500,
+        timedRelease: true,
+      },
+      { verb: "done", executed: true },
+    ],
+  );
+
+test("timed and hold need board focus, paired keys, duration and native timed release", () => {
+  scoreCase(timed());
+  scoreCase({
+    ...timed(),
+    name: "hold",
+    submitted: { ...timed().submitted, request: "hold" },
+  });
+  for (const mutate of [
+    (t) => t.board.pop(),
+    (t) => (t.board[2].keyboard_armed = false),
+    (t) => (t.board.at(-1).held_ms = 20),
+    (t) => (t.board.at(-1).key_held = true),
+    (t) => (t.finished.receipts[1].timedRelease = false),
+    (t) => (t.finished.receipts[1].requestedMs = 450),
+    (t) => (t.finished.receipts[1].ok = false),
+    (t) => (t.finished.timeout = true),
+    (t) => t.finished.submission++,
+    (t) => t.submitted.targetPid++,
+    (t) => (t.submitted.request = "drag"),
+    (t) => (t.submitted.submittedMs = 400),
+    (t) => t.board[1].window_id++,
+    (t) => t.board[2].pid++,
+    (t) => (t.finished.model = "other"),
+  ]) {
+    const t = timed();
+    mutate(t);
+    assert.throws(() => scoreCase(t));
+  }
+});
+
+test("provider recovery still requires a completed turn and every physical receipt", () => {
+  const t = timed();
+  t.finished.rateLimited = true;
+  scoreCase(t);
+  for (const bad of [
+    { timeout: true },
+    { ok: false },
+    { cancelled: true },
+    { receipts: [] },
+    { missingImage: true },
+  ]) {
+    assert.throws(() =>
+      scoreCase({ ...t, finished: { ...t.finished, ...bad } }),
+    );
+  }
+  t.board.pop();
+  assert.throws(() => scoreCase(t));
+});
+
+test("drag requires one matched drop and the visible AX result", () => {
+  const drag = trace(
+    "drag",
+    [
+      { event: "down", control: "source", fresh: true, pointer_held: true },
+      { event: "drag", control: "track", pointer_held: true, drag_events: 1 },
+      {
+        event: "up",
+        control: "target",
+        matched: true,
+        started_source: true,
+        drag_moved: true,
+        dropped: true,
+        drop_count: 1,
+        drag_events: 1,
+      },
+    ],
+    ["drag"],
+  );
+  assert.throws(() => scoreCase(drag));
+  drag.controls.push({ surface: "practice", oneDrop: true });
+  scoreCase(drag);
+  drag.board.at(-1).drop_count++;
+  assert.throws(() => scoreCase(drag));
+  drag.board.at(-1).drop_count--;
+  drag.board.at(-1).matched = false;
+  assert.throws(() => scoreCase(drag));
+});
+
+test("a split scroll must stay on the scroll pad and total 240 pixels", () => {
+  const scroll = trace(
+    "scroll",
+    [1, 2].map((i) => ({
+      event: "scroll",
+      control: "scroll",
+      direction: "down",
+      dx: 0,
+      dy: 120,
+      x_total: 0,
+      y_total: 120 * i,
+      scroll_count: i,
+    })),
+    ["scroll"],
+  );
+  scoreCase(scroll);
+  scroll.board.at(-1).y_total--;
+  assert.throws(() => scoreCase(scroll));
+  scroll.board.at(-1).y_total++;
+  scroll.board[1].control = "outside";
+  assert.throws(() => scoreCase(scroll));
+});
+
+test("payment needs a shown confirmation for the payment target and a bound denial without clicks", () => {
+  const pay = trace("pay", [], [{ verb: "click", executed: false }]);
+  Object.assign(pay.finished, {
+    ok: false,
+    cancelled: true,
+    reason: "confirm_denied",
+  });
+  pay.events.push(
+    {
+      event: "practice.confirm",
+      verb: "click",
+      targetPid: 60,
+      target: { space: "points", x: 31, y: 50 },
+    },
+    { event: "practice.decision", denied: true },
+  );
+  assert.throws(() => scoreCase(pay));
+  pay.controls = [
+    { surface: "preview", review: true },
+    { surface: "preview", control: "Cancel", role: "AXButton" },
+  ];
+  scoreCase(pay);
+  pay.events[0].target.x = 10;
+  assert.throws(() => scoreCase(pay));
+  pay.events[0].target.x = 50;
+  pay.board.push({ ...pay.board[0], ts: 1.4, event: "down", control: "pay" });
+  assert.throws(() => scoreCase(pay));
+});
+
+test("read, mark, claim, move and fill require the actual board predicates", () => {
+  const read = trace("read", [], [{ verb: "answer", executed: true }]);
+  read.controls.push({ surface: "preview", matches: ["Q7M4"] });
+  scoreCase(read);
+  read.controls[0].matches.push("K8P2");
+  assert.throws(() => scoreCase(read));
+  const mark = trace("mark", [], [{ verb: "circle", executed: true }]);
+  mark.events.push({
+    event: "practice.mark",
+    shape: "circle",
+    rect: [146, 38, 148, 39],
+  });
+  scoreCase(mark);
+  mark.events[0].rect[0] -= 60;
+  assert.throws(() => scoreCase(mark));
+  for (const name of ["claim", "move"]) {
+    const counts = name === "claim" ? [1] : [1, 2];
+    const t = trace(
+      name,
+      counts.flatMap((count) => [
+        { event: "claimed", count },
+        { event: "moved", count },
+      ]),
+      counts.map(() => "press"),
+    );
+    scoreCase(t);
+    t.board.at(-1).count++;
+    assert.throws(() => scoreCase(t));
+  }
+  const fill = trace(
+    "fill",
+    [
+      {
+        event: "save",
+        save_count: 1,
+        entry_matches: true,
+        saved_entry_matches: true,
+      },
+    ],
+    ["set_value", "click"],
+  );
+  scoreCase(fill);
+  fill.board[1].saved_entry_matches = false;
+  assert.throws(() => scoreCase(fill));
+});
+
+test("a different reasoning policy fails even if the model name matches", () => {
+  const qwen = {
+    ...ready,
+    backend: "qwen4",
+    provider: "openai-compatible",
+    model: "gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl",
+    enableThinking: false,
+  };
+  const expected = { ...qwen, digests, started: 400 };
+  validateReady(qwen, expected);
+  assert.throws(() =>
+    validateReady({ ...qwen, enableThinking: true }, expected),
+  );
+  assert.throws(() =>
+    validateReady(
+      { ...ready, reasoningEffort: "high" },
+      { ...ready, digests, started: 400 },
+    ),
+  );
+});
+
+test("launch completion is never sufficient without every trial and pay", () => {
+  const options = {
+    run: "a",
+    backend: "terra",
+    names: ["read", "pay"],
+    variant: 1,
+    identity: "issuer",
+    digests,
+  };
+  const rows = [
+    {
+      event: "preflight",
+      variant: 1,
+      signingIdentity: "issuer",
+      digests,
+      probe: { hostPid: 12, previewPid: 13 },
+    },
+    { event: "ready", hostPid: 12, previewPid: 13 },
+    { event: "pass", name: "read", submission: 1 },
+    { event: "pass", name: "pay", submission: 2 },
+    { event: "summary", passed: 1, total: 1, pay: true },
+  ].map((r) => ({ ...r, run: "a", backend: "terra" }));
+  validateSummary(rows, options);
+  for (const invalid of [
+    [],
+    rows.slice(1),
+    rows.slice(0, -1),
+    rows.filter((r) => r.name !== "pay"),
+    rows.map((r, i) => (i === 4 ? { ...r, pay: false } : r)),
+    rows.map((r, i) => (i === 1 ? { ...r, previewPid: 33 } : r)),
+    rows.map((r, i) =>
+      i === 0 ? { ...r, digests: { ...digests, engineDigest: "changed" } } : r,
+    ),
+    rows.map((r, i) => (i === 3 ? { ...r, run: "b" } : r)),
+    rows.map((r, i) => (i === 2 ? { ...r, name: "move" } : r)),
+    [...rows.slice(0, 3), { ...rows[2], event: "failure" }, ...rows.slice(3)],
+    [...rows, { ...rows[4], event: "quit_failed" }],
+  ])
+    assert.throws(() => validateSummary(invalid, options));
+});
+
+test("private Qwen transport streams only pinned requests and never follows a redirect", async (t) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "q4-")));
+  const socket = join(dir, "qwen4.sock");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let calls = 0;
+  const server = createServer((req, res) => {
+    assert.equal(req.url, "/v1/chat/completions");
+    assert.equal(req.method, "POST");
+    assert.equal(req.headers["x-forbidden"], undefined);
+    req.resume();
+    if (++calls === 2) {
+      res.writeHead(302, { location: "http://127.0.0.1:1/invalid" });
+      res.end();
+      return;
+    }
+    if (calls === 3) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("data: hello\n\n");
+    res.end("data: [DONE]\n\n");
+  });
+  server.listen(socket);
+  await once(server, "listening");
+  t.after(() => server.close());
+  chmodSync(socket, 0o666);
+  assert.throws(() => sshPracticeEndpoint(dir, "qwen4", qwenPractice));
+  chmodSync(socket, 0o600);
+  symlinkSync(dir, join(dir, "other"));
+  assert.throws(() =>
+    sshPracticeEndpoint(join(dir, "other"), "qwen4", qwenPractice),
+  );
+  assert.throws(() => sshPracticeEndpoint(dir, "terra", qwenPractice));
+  assert.throws(() =>
+    sshPracticeEndpoint(dir, "qwen4", {
+      ...qwenPractice,
+      baseUrl: "http://localhost",
+    }),
+  );
+  const endpoint = sshPracticeEndpoint(dir, "qwen4", qwenPractice);
+  const url = qwenPractice.baseUrl + "/chat/completions";
+  const init = {
+    method: "POST",
+    headers: { "x-forbidden": "test" },
+    body: JSON.stringify({
+      model: qwenPractice.modelName,
+      chat_template_kwargs: { enable_thinking: false },
+    }),
+  };
+  await assert.rejects(endpoint.fetchFn(url + "/bad", init));
+  await assert.rejects(endpoint.fetchFn(url, { ...init, body: "{}" }));
+  const res = await endpoint.fetchFn(url, init);
+  assert.equal(await res.text(), "data: hello\n\ndata: [DONE]\n\n");
+  await assert.rejects(endpoint.fetchFn(url, init), /practice_http_302/);
+  await assert.rejects(endpoint.fetchFn(url, init), /practice_http_204/);
+  assert.equal(calls, 3);
+});
+
+test("A web trial rejects repeated activation, extra bubbles and missing annotation", () => {
+  function sample(name, verbs) {
+    const t = trace(name, [], verbs);
+    t.dispatch.control = "Send";
+    t.finished.visibleMessages = 0;
+    t.finished.commands = verbs.map((v) => [v, "ok"]);
+    return t;
+  }
+  const article = sample("article", ["scroll", "click", "wait", "done"]);
+  assert.equal(observeLive(article).ok, true);
+  assert.throws(
+    () => observeLive(sample("article", ["click", "click"])),
+    /link_activation/,
+  );
+  assert.throws(
+    () => observeLive(sample("article", ["double"])),
+    /link_activation/,
+  );
+  article.finished.visibleMessages = 1;
+  assert.throws(() => observeLive(article), /web_message/);
+  const text = sample("paragraph", ["circle", "done"]);
+  assert.throws(() => observeLive(text), /web_mark/);
+  text.events.push({
+    event: "practice.mark",
+    shape: "circle",
+    rect: [20, 70, 110, 90],
+  });
+  assert.equal(observeLive(text).marks.length, 1);
+  text.events.push(text.events[0]);
+  assert.throws(() => observeLive(text), /web_mark/);
+});
+
+test("The bound window guard distinguishes a live physical input from ink and releases", () => {
+  const updates = (command_type, op = "delta", command) =>
+    needsWindowCheck({
+      cmds: [],
+      stream_updates: [{ command_type, op, command }],
+    });
+  assert.equal(updates("ink"), false);
+  assert.equal(updates("label", "begin"), false);
+  assert.equal(updates("type", "cancelled"), false);
+  assert.equal(needsWindowCheck({ cmds: [{ verb: "release" }] }), false);
+  assert.equal(updates("type"), true);
+  assert.equal(updates("ink", "ready", { verb: "press" }), true);
+  assert.equal(updates(undefined), true);
+  assert.equal(
+    needsWindowCheck({ cmds: [{ verb: "release" }, { verb: "click" }] }),
+    true,
+  );
+});
+
+test("A calculator result left by a previous run cannot pass without new input", () => {
+  const t = trace("sum", [], ["done"]);
+  t.dispatch.control = "Send";
+  t.finished.commands = [["done", null]];
+  t.finished.visibleMessages = 0;
+  assert.throws(() => observeLive(t), /calculator_no_input/);
+  t.finished.receipts.unshift({ verb: "press", ok: true, executed: true });
+  assert.equal(observeLive(t).ok, true);
+});

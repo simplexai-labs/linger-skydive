@@ -818,15 +818,15 @@ export class CodexAppServerClient {
     params: Pick<CodexAppServerTurnParams, "model" | "instructions" | "effort">,
     textOnly: boolean,
   ): Promise<string> {
+    const pinned = !!params.model && params.model !== "codex-cli";
     const threadParams: Record<string, unknown> = {
       baseInstructions: params.instructions,
       sandbox: "read-only",
       approvalPolicy: "never",
       ephemeral: true,
       dynamicTools: textOnly ? [] : [SKYDIVE_COMMANDS_TOOL_SPEC],
-      ...(textOnly
-        ? { environments: [], allowProviderModelFallback: false }
-        : {}),
+      ...(textOnly ? { environments: [] } : {}),
+      ...(pinned ? { allowProviderModelFallback: false } : {}),
       // Match the first real turn during prewarm. The command-only session
       // has no tools that could use a local skills catalog.
       config: {
@@ -845,7 +845,7 @@ export class CodexAppServerClient {
     if (this.#workDir) {
       threadParams.cwd = this.#workDir;
     }
-    if (params.model && params.model !== "codex-cli") {
+    if (pinned) {
       threadParams.model = params.model;
     }
 
@@ -863,7 +863,7 @@ export class CodexAppServerClient {
       throw new Error("Codex thread/start returned no thread id");
     }
 
-    if (textOnly && started?.model && started.model !== params.model) {
+    if (pinned && started?.model !== params.model) {
       this.releaseThread(threadId);
       throw new Error("Codex did not select the requested Skydive model");
     }

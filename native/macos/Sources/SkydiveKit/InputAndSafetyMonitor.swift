@@ -1419,9 +1419,8 @@ public final class CommandExecutor: @unchecked Sendable {
     private var isHeldBySpeech: Bool = false
     private var pendingSpeechSequence: UInt64?
     private var hostHoldEpoch: UInt64?
-    private var lastSpeechOnset: (monotonic: Double, ntp: Double)?
+    private var lastSpeechOnset: Double?
     private var lastInterruptMonotonicMs: Double = 0
-    private var lastInterruptNtpMs: Double = 0
     let guardian = NativeGuardian()
     let clickPacing = ClickPacing()
     var requestReviewPicture: (@Sendable () -> Void)?
@@ -1569,8 +1568,7 @@ public final class CommandExecutor: @unchecked Sendable {
             holdEpoch &+= 1
             pendingSpeechSequence = awaitAcknowledgement ? sequence : nil
             isHeldBySpeech = awaitAcknowledgement || isHeldBySpeech
-            lastSpeechOnset = (max(monotonicMs, lastSpeechOnset?.monotonic ?? 0),
-                               max(ntpMs, lastSpeechOnset?.ntp ?? 0))
+            lastSpeechOnset = max(monotonicMs, lastSpeechOnset ?? 0)
             activeTypingID = nil
             cancelGeneration &+= 1
             return holdEpoch
@@ -1586,17 +1584,17 @@ public final class CommandExecutor: @unchecked Sendable {
         guard needsInput || !updates.isEmpty else { return false }
         if isHeldForVoice() { return true }
         guard let onset = stateLock.withLock({ lastSpeechOnset }) else { return false }
-        func stale(_ mono: Double?, _ ntp: Double?) -> Bool {
-            if let mono { return !(mono > onset.monotonic) }
-            if let ntp { return !(ntp > onset.ntp) }
-            return true
+        // Wall-clock time cannot prove an observation followed speech.
+        func stale(_ mono: Double?) -> Bool {
+            guard let mono, mono.isFinite else { return true }
+            return mono <= onset
         }
-        if needsInput && stale(payload.inputCaptureMonotonicMs, payload.inputCaptureNtpMs) { return true }
+        if needsInput && stale(payload.inputCaptureMonotonicMs) { return true }
         return updates.contains { update in
             if update.inputCaptureMonotonicMs != nil || update.inputCaptureNtpMs != nil {
-                return stale(update.inputCaptureMonotonicMs, update.inputCaptureNtpMs)
+                return stale(update.inputCaptureMonotonicMs)
             }
-            return stale(payload.inputCaptureMonotonicMs, payload.inputCaptureNtpMs)
+            return stale(payload.inputCaptureMonotonicMs)
         }
     }
 
@@ -1625,9 +1623,6 @@ public final class CommandExecutor: @unchecked Sendable {
             if monotonicMs > lastInterruptMonotonicMs {
                 lastInterruptMonotonicMs = monotonicMs
             }
-            if ntpMs > lastInterruptNtpMs {
-                lastInterruptNtpMs = ntpMs
-            }
             activeTypingID = nil
             cancelGeneration &+= 1
             return interruptionRev
@@ -1638,16 +1633,10 @@ public final class CommandExecutor: @unchecked Sendable {
         captureMonotonicMs: Double?,
         captureNtpMs: Double?
     ) -> Bool {
-        let (lastMono, lastNtp) = stateLock.withLock {
-            (lastInterruptMonotonicMs, lastInterruptNtpMs)
-        }
-        if let mono = captureMonotonicMs, lastMono > 0 {
-            return mono < lastMono
-        }
-        if let ntp = captureNtpMs, lastNtp > 0 {
-            return ntp < lastNtp
-        }
-        return false
+        let interruptedAt = stateLock.withLock { lastInterruptMonotonicMs }
+        guard interruptedAt > 0 else { return false }
+        guard let mono = captureMonotonicMs, mono.isFinite else { return true }
+        return mono <= interruptedAt
     }
 
     @discardableResult
@@ -1725,10 +1714,6 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         if let captureMono = captureMonotonicMs {
             let elapsed = max(0.0, nowMonotonicMs - captureMono)
-            return max(0.0, clampedRequested - elapsed)
-        }
-        if let captureNtp = captureNtpMs {
-            let elapsed = max(0.0, nowNtpMs - captureNtp)
             return max(0.0, clampedRequested - elapsed)
         }
         return clampedRequested
@@ -3732,7 +3717,10 @@ public final class CommandExecutor: @unchecked Sendable {
                 interrupted = true
                 break
             }
-            let remaining = deadline - DispatchTime.now().uptimeNanoseconds
+            // A focus check can cross the deadline. Still pair the key-up below.
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else { break }
+            let remaining = deadline - now
             Thread.sleep(forTimeInterval: min(Double(remaining) / 1_000_000_000, 0.008))
         }
         if !interrupted, !stillBound() { interrupted = true }

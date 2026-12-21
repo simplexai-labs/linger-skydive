@@ -51,7 +51,15 @@ final class SpeechHoldTests: XCTestCase {
             XCTAssertEqual(exec.execute(payload: stale).code, .staleContext)
         }
         XCTAssertTrue(exec.execute(payload: waitCommand(101)).ok)
-        XCTAssertTrue(exec.execute(payload: waitCommand(nil, ntp: 1001)).ok)
+        XCTAssertEqual(exec.execute(payload: waitCommand(nil, ntp: 1001)).code, .staleContext)
+    }
+
+    func testFutureNetworkTimeCannotBypassInterrupt() {
+        let exec = executor()
+        exec.recordInterruption(monotonicMs: 100, ntpMs: 1000)
+        XCTAssertTrue(exec.isStaleContext(captureMonotonicMs: nil, captureNtpMs: 2000))
+        XCTAssertTrue(exec.isStaleContext(captureMonotonicMs: nil, captureNtpMs: nil))
+        XCTAssertFalse(exec.isStaleContext(captureMonotonicMs: 101, captureNtpMs: 1))
     }
 
     func testEarlierReleaseCannotEndLaterUtteranceAtSameHostEpoch() {

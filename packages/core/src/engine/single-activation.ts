@@ -91,10 +91,25 @@ export function activationRequest(
     /\b(?:before|after|with)\b/iu.test(first)
   )
     return;
-  let single = clickOnce.test(first);
+  // Navigating a single named link remains one click while the page loads.
+  const link =
+    /(?:\blink(?: in (?:this|the (?:same|current)) (?:window|tab))?|\u94fe\u63a5)$/iu.test(
+      first,
+    ) &&
+    !/\b(?:twice|times|each|every|both)\b|\u4e24\u6b21|\u6bcf\u4e2a|\u5168\u90e8|\u548c|[2-9]\u6b21/iu.test(
+      first,
+    );
+  let single = clickOnce.test(first) || link;
   let otherControls = false;
   for (const part of more) {
     if (singleReminder.test(part) || noRepeat.test(part)) single = true;
+    else if (
+      link &&
+      /^(?:stay in (?:this|the (?:same|current)) (?:window|tab)|\u7559\u5728(?:\u5f53\u524d|\u540c\u4e00)(?:\u7a97\u53e3|\u6807\u7b7e\u9875))$/iu.test(
+        part,
+      )
+    )
+      continue;
     else if (buttonRequest.test(part)) otherControls = true;
     else if (!observation.test(part)) return;
   }
@@ -238,6 +253,34 @@ export function sameActivation(
     (!a.label || !b.label || a.label === b.label) &&
     Math.abs(a.x - b.x) <= 10 &&
     Math.abs(a.y - b.y) <= 10
+  );
+}
+
+// Only a standalone request to search the web ends at the results page.
+// Compound instructions (open a result, scroll, etc.) need another action.
+export function requestsWebSearchOnly(request: string): boolean {
+  if (request.length > 160) return false;
+  const phrase = request
+    .trim()
+    .replace(quotedTarget, "#")
+    .replace(
+      /(?:[,\uff0c\u3002]\s*)?(?:(?:and\s+)?wait for (?:the )?results(?: to (?:appear|load))?|\u7b49(?:\u5f85)?(?:\u641c\u7d22)?\u7ed3\u679c(?:\u51fa\u73b0|\u52a0\u8f7d(?:\u5b8c\u6210)?)?)[\u3002.\uff01!]?$/iu,
+      "",
+    )
+    .replace(/[\u3002.\uff01!]$/u, "");
+  if (
+    /\b(?:and|then|after|click|open|visit|scroll|go to|select|follow|enter|find|read|summarize)\b|[\uff0c,\u3002\uff1b;\n]|\u7136\u540e|\u518d|\u5e76|\u70b9\u51fb|\u6253\u5f00|\u8fdb\u5165|\u9009\u62e9|\u6eda\u52a8|\u7ffb\u9875|\u627e\u51fa|\u603b\u7ed3|\u9605\u8bfb/iu.test(
+      phrase,
+    )
+  )
+    return false;
+  return (
+    /^(?:(?:please|just)\s+)*search (?:on )?(?:google|bing|the web) for\s+\S.+$/iu.test(
+      phrase,
+    ) ||
+    /^(?:\u8bf7)?(?:\u5e2e\u6211)?(?:\u5728|\u7528|\u4f7f\u7528)(?:\u5f53\u524d)?\s*(?:google|bing|\u8c37\u6b4c|\u5fc5\u5e94|\u767e\u5ea6)(?:\s*(?:\u7a97\u53e3|\u7f51\u9875|\u9875\u9762|\u6d4f\u89c8\u5668))?[\u91cc\u4e2d\u4e0a]?\s*(?:\u641c\u7d22|\u641c\u4e00\u4e0b|\u641c\u4e00\u641c)(?!\u7ed3\u679c|\u6846)\s*\S/iu.test(
+      phrase,
+    )
   );
 }
 

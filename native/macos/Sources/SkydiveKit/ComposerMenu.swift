@@ -9,7 +9,10 @@ final class ComposerMenu: NSObject, NSMenuDelegate {
     var stop: (() -> Void)?
     var changed: ((Bool) -> Void)?
     var updateSetting: (@MainActor (String, String) -> Void)?
-    private var openMenus = Set<ObjectIdentifier>()
+    private var openMenus: [ObjectIdentifier: DispatchTime] = [:]
+    static let pauseCheckDelay = DispatchTimeInterval.milliseconds(1500)
+    private var hostSequence = 0
+    var refreshHostUI: (() -> Void)?
     private var pending: (id: String, session: String, deadline: TimeInterval)?
     private var pendingCheck: (id: String, session: String)?
     private var stopShortcutAvailable: Bool?
@@ -51,15 +54,53 @@ final class ComposerMenu: NSObject, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
-        if openMenus.insert(ObjectIdentifier(menu)).inserted && openMenus.count == 1 { changed?(true) }
+        let wasEmpty = openMenus.isEmpty
+        openMenus[ObjectIdentifier(menu)] = .now() + Self.pauseCheckDelay
+        if wasEmpty { changed?(true) }
     }
+
+    // Only the host can confirm that its own UI is closed. Recheck an
+    // outstanding pause via the authenticated settings channel.
+    func acceptHostUI(_ open: Bool, sequence: Int) -> Bool {
+        guard sequence > hostSequence else { return false }
+        hostSequence = sequence
+        if open { scheduleHostCheck(sequence) }
+        return true
+    }
+
+    private func scheduleHostCheck(_ sequence: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.pauseCheckDelay) { [weak self] in
+            guard let self, self.hostSequence == sequence, let refresh = self.refreshHostUI else { return }
+            refresh()
+            self.scheduleHostCheck(sequence)
+        }
+    }
+
     func menuDidClose(_ menu: NSMenu) {
-        if openMenus.remove(ObjectIdentifier(menu)) != nil && openMenus.isEmpty { changed?(false) }
+        finishMenu(ObjectIdentifier(menu))
+    }
+
+    private func finishMenu(_ id: ObjectIdentifier) {
+        if openMenus.removeValue(forKey: id) != nil && openMenus.isEmpty { changed?(false) }
+    }
+
+    // Tracking can end without a delegate close. Never infer a close from
+    // elapsed time alone, or let a delayed close affect a reopened menu.
+    @objc private func trackingEnded(_ notification: Notification) {
+        guard let menu = notification.object as? NSMenu else { return }
+        let id = ObjectIdentifier(menu)
+        guard let deadline = openMenus[id] else { return }
+        DispatchQueue.main.asyncAfter(deadline: deadline) { [weak self] in
+            guard let self, self.openMenus[id] == deadline else { return }
+            self.finishMenu(id)
+        }
     }
 
     override init() {
         super.init()
         menu.delegate = self
+        NotificationCenter.default.addObserver(self, selector: #selector(trackingEnded(_:)),
+                                               name: NSMenu.didEndTrackingNotification, object: nil)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

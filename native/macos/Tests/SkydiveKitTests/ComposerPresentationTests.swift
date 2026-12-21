@@ -5,6 +5,200 @@ import XCTest
 
 final class ComposerPresentationTests: XCTestCase {
     @MainActor
+    func testMenuTrackingEndsOnlyItsOwnExpiredPause() async throws {
+        _ = NSApplication.shared
+        let owner = ComposerMenu()
+        let events = NotificationCenter.default
+        var occupied: [Bool] = []
+        owner.changed = { occupied.append($0) }
+        owner.menuWillOpen(owner.menu)
+        events.post(name: NSMenu.didEndTrackingNotification, object: NSMenu())
+        try await Task.sleep(nanoseconds: 1_650_000_000)
+        XCTAssertEqual(occupied, [true], "An open menu may outlive the timeout")
+        events.post(name: NSMenu.didEndTrackingNotification, object: owner.menu)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(occupied, [true, false], "Tracking ended but menuDidClose was lost")
+        owner.menuWillOpen(owner.menu)
+        events.post(name: NSMenu.didEndTrackingNotification, object: owner.menu)
+        owner.menuDidClose(owner.menu)
+        owner.menuWillOpen(owner.menu)
+        try await Task.sleep(nanoseconds: 1_650_000_000)
+        XCTAssertEqual(occupied, [true, false, true, false, true])
+        owner.menuDidClose(owner.menu)
+        XCTAssertEqual(occupied.last, false)
+    }
+
+    @MainActor
+    func testMarkedTextChangesRefreshMouseSubmitOnCommit() {
+        _ = NSApplication.shared
+        let field = ComposerEditor(frame: CGRect(x: 0, y: 0, width: 300, height: 20))
+        let viewport = field.makeViewport()
+        defer { _ = viewport }
+        var marked: [Bool] = []
+        field.resized = { [weak field] in marked.append(field?.hasMarkedText() == true) }
+        field.replacePrompt("开始游戏\n移动到安全位置")
+        field.setMarkedText("baoke", selectedRange: NSRange(location: 5, length: 0),
+                            replacementRange: field.selectedRange())
+        XCTAssertTrue(field.hasMarkedText())
+        XCTAssertEqual(marked.last, true)
+        field.unmarkText()
+        XCTAssertFalse(field.hasMarkedText())
+        XCTAssertEqual(marked.last, false, "Unmarking can finish without a text edit")
+    }
+
+    @MainActor
+    func testHostMenuCheckDoesNotReleaseActiveOrReopenedMenu() async throws {
+        _ = NSApplication.shared
+        let controller = OverlayWindowController()
+        let menu = controller.composerMenu
+        var checks = 0
+        var occupied: [Bool] = []
+        controller.onMenuOccupied = { occupied.append($0) }
+        menu.refreshHostUI = { checks += 1 }
+        func receive(_ open: Bool, _ sequence: Int) {
+            guard menu.acceptHostUI(open, sequence: sequence) else { return }
+            controller.pauseEditorForMenu(.host, active: open)
+        }
+        receive(true, 1)
+        receive(false, 2)
+        receive(true, 3)
+        receive(false, 2)
+        try await Task.sleep(nanoseconds: 1_700_000_000)
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(occupied, [true, false, true])
+        receive(true, 4)
+        controller.pauseEditorForMenu(.native, active: true)
+        receive(false, 5)
+        XCTAssertEqual(occupied, [true, false, true])
+        controller.pauseEditorForMenu(.native, active: false)
+        XCTAssertEqual(occupied, [true, false, true, false])
+    }
+
+    func testMouseSubmitForMultilineDraftRespectsIMEAndStop() {
+        let draft = "打开游戏\n" + String(repeating: "用 WASD 移动并避开敌人。\n", count: 40)
+        func visible(_ state: BuddyState, marked: Bool = false) -> Bool {
+            OverlayWindowController.shouldShowSendButton(composerOpen: true, text: draft,
+                                                         state: state, hasMarkedText: marked)
+        }
+        XCTAssertTrue(visible(.idle))
+        XCTAssertTrue(visible(.done))
+        XCTAssertFalse(visible(.idle, marked: true))
+        XCTAssertFalse(visible(.working))
+        XCTAssertFalse(visible(.paused))
+    }
+
+    @MainActor
+    func testOffscreenMultilineSubmitRetainsPausedDraftAndSendsOnce() async throws {
+        let app = NSApplication.shared
+        let existing = Set(app.windows.map(ObjectIdentifier.init))
+        let controller = OverlayWindowController()
+        var sent: [String] = []
+        controller.onSubmitText = { sent.append($0) }
+        controller.ensureCreated()
+        await withCheckedContinuation { done in DispatchQueue.main.async { done.resume() } }
+        let panel = try XCTUnwrap(app.windows.compactMap { $0 as? OverlayPanel }.first {
+            !existing.contains(ObjectIdentifier($0))
+        })
+        XCTAssertFalse(panel.isVisible || panel.canvas.isVisible)
+        controller.setComposerOpen(true, focus: false)
+        func views(_ v: NSView) -> [NSView] { [v] + v.subviews.flatMap(views) }
+        let children = views(panel.controls)
+        let field = try XCTUnwrap(children.compactMap { $0 as? ComposerEditor }.first)
+        let send = try XCTUnwrap(children.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Send" })
+        let draft = "打开游戏\n" + String(repeating: "使用 WASD 移动并躲开敌人。\n", count: 30) + "最后停下。"
+        XCTAssertTrue(send.isHidden)
+        field.replacePrompt(draft)
+        XCTAssertFalse(send.isHidden)
+        let capsule = try XCTUnwrap(send.superview)
+        // Exercise actual hit testing without ordering either panel on screen.
+        let shadow = try XCTUnwrap(capsule.superview)
+        shadow.isHidden = false
+        let point = CGPoint(x: send.frame.midX, y: send.frame.midY)
+        XCTAssertTrue(capsule.hitTest(capsule.convert(point, to: shadow)) === send)
+        if let dir = ProcessInfo.processInfo.environment["SKYDIVE_SNAPSHOT_DIR"] {
+            // Hidden windows have no glass backdrop. Use the built-in
+            // Reduce Transparency rendering for this offscreen snapshot.
+            for surface in children.compactMap({ $0 as? GlassBackdrop }) { surface.setReducedTransparency(true) }
+            panel.contentView?.layoutSubtreeIfNeeded()
+            capsule.displayIfNeeded()
+            let bitmap = try XCTUnwrap(capsule.bitmapImageRepForCachingDisplay(in: capsule.bounds))
+            capsule.effectiveAppearance.performAsCurrentDrawingAppearance {
+                capsule.cacheDisplay(in: capsule.bounds, to: bitmap)
+            }
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            try png.write(to: URL(fileURLWithPath: dir).appendingPathComponent("composer-multiline.png"))
+        }
+        controller.pauseEditorForMenu(.host, active: true)
+        send.performClick(nil)
+        XCTAssertEqual(field.string, draft)
+        XCTAssertTrue(sent.isEmpty)
+        controller.pauseEditorForMenu(.host, active: false)
+        field.setMarkedText("bao", selectedRange: NSRange(location: 3, length: 0), replacementRange: field.selectedRange())
+        XCTAssertTrue(send.isHidden)
+        field.submit?(false)
+        XCTAssertTrue(sent.isEmpty)
+        field.unmarkText()
+        field.replacePrompt(draft)
+        XCTAssertFalse(send.isHidden)
+        send.performClick(nil)
+        XCTAssertTrue(send.isHidden)
+        XCTAssertEqual(sent, [draft])
+        XCTAssertEqual(field.string, "")
+        XCTAssertFalse(panel.isVisible || panel.canvas.isVisible)
+    }
+
+    func testReplySegmentsSurviveAnotherPlanningStepAndExpireAfterDone() {
+        var reply = StreamingReplyRevealState()
+        let first = String(repeating: "一段完整的多句说明。", count: 150)
+        reply.beginTurn()
+        _ = reply.updateSegment(first)
+        _ = reply.revealAllImmediately()
+        XCTAssertFalse(reply.canAutoHide)
+        XCTAssertFalse(reply.startsNewTurn(on: .thinking))
+        _ = reply.updateSegment("第二段")
+        _ = reply.updateSegment("第二段完整。")
+        _ = reply.updateSegment("第二段完整。")
+        let full = first + "\n第二段完整。"
+        XCTAssertEqual(reply.revealAllImmediately(), full)
+        XCTAssertFalse(reply.canAutoHide)
+        reply.endTurn()
+        XCTAssertTrue(reply.canAutoHide)
+        XCTAssertTrue(reply.startsNewTurn(on: .thinking))
+        XCTAssertEqual(reply.targetText, full)
+        reply.beginTurn()
+        _ = reply.updateSegment("89 + 89 = 178")
+        XCTAssertEqual(reply.revealAllImmediately(), "89 + 89 = 178")
+        reply.reset()
+        XCTAssertEqual(reply.targetText, "")
+        XCTAssertFalse(reply.canAutoHide)
+        _ = reply.updateSegment("late standalone message")
+        XCTAssertTrue(reply.startsNewTurn(on: .thinking))
+        reply.beginTurn()
+        _ = reply.updateSegment("新的正文")
+        XCTAssertEqual(reply.targetText, "新的正文")
+    }
+
+    @MainActor
+    func testReplyHeightIncludesLastWrappedLineAtActualLabelWidth() {
+        let label = NSTextField(wrappingLabelWithString: "")
+        label.font = .systemFont(ofSize: 14.5)
+        label.usesSingleLineMode = false
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 10
+        for text in [
+            String(repeating: "测", count: 49) + "。",
+            String(repeating: "测", count: 73) + "。",
+            String(repeating: "Mixed 中英文🙂 ", count: 8) + "最后一句。",
+            "第一行\n第二行\n第三行\n最后一句。",
+        ] {
+            label.stringValue = text
+            let size = OverlayWindowController.replyBubbleSize(for: text)
+            let required = label.sizeThatFits(NSSize(width: size.width - 36, height: 10000)).height
+            XCTAssertGreaterThanOrEqual(size.height - 26, ceil(required), "length \(text.utf16.count)")
+        }
+    }
+
+    @MainActor
     func testLongReplyReaderOnDemand() async throws {
         guard let dir = ProcessInfo.processInfo.environment["SKYDIVE_SNAPSHOT_DIR"] else { return }
         let app = NSApplication.shared
@@ -33,8 +227,14 @@ final class ComposerPresentationTests: XCTestCase {
         controller.showReplyBubble("One short reply")
         try await Task.sleep(nanoseconds: 180_000_000)
         XCTAssertTrue(reader.isHiddenOrHasHiddenAncestor)
-        let message = (1...24).map { "第 \($0) 项" }.joined(separator: "\n") + "\n验收码 Q7M4"
-        controller.showReplyBubble(message)
+        let first = (1...24).map { "第 \($0) 项" }.joined(separator: "\n")
+        let message = first + "\n验收码 Q7M4"
+        controller.beginFollowUp()
+        controller.updateState(.thinking, label: "Planning (1/2)", detail: nil)
+        controller.showReplyBubble(first)
+        controller.updateState(.thinking, label: "Planning (2/2)", detail: nil)
+        controller.drawInk(payload: InkDrawPayload(shape: "answer", rect: [], end: nil, color: nil,
+                                                   text: "验收码 Q7M4", ttlMs: 0, clip: nil))
         try await Task.sleep(nanoseconds: 950_000_000)
         XCTAssertFalse(reader.isHiddenOrHasHiddenAncestor)
         XCTAssertFalse(reader.expanded)
@@ -53,6 +253,7 @@ final class ComposerPresentationTests: XCTestCase {
         XCTAssertGreaterThan(viewport.contentView.bounds.minY, 0)
         try photo("reply-full")
         controller.showReplyBubble(message + " ✓")
+        controller.updateState(.done, label: "Done", detail: nil)
         try await Task.sleep(nanoseconds: 60_000_000)
         XCTAssertTrue(reader.expanded)
         XCTAssertTrue(body.string.hasSuffix("Q7M4 ✓"))
@@ -637,11 +838,9 @@ final class ComposerPresentationTests: XCTestCase {
         let send = try XCTUnwrap(allViews(root).compactMap { $0 as? NSButton }.first {
             $0.accessibilityLabel() == "Send"
         })
-        controller.usesSpokenInterface = { false }
         controller.refreshMousePassthrough(screenPoint: panel.convertPoint(toScreen: center))
-        XCTAssertTrue(send.isHidden)
+        XCTAssertFalse(send.isHiddenOrHasHiddenAncestor)
         try photo("hover")
-        controller.usesSpokenInterface = { true }
         controller.refreshMousePassthrough(screenPoint: panel.frame.origin)
         controller.refreshMousePassthrough(screenPoint: panel.convertPoint(toScreen: center))
         XCTAssertFalse(send.isHiddenOrHasHiddenAncestor)
@@ -650,10 +849,9 @@ final class ComposerPresentationTests: XCTestCase {
         XCTAssertEqual(send.action.map(NSStringFromSelector), "onComposerSubmitClicked")
         XCTAssertEqual(inputMic.frame, restingMicFrame)
         try photo("send")
-        controller.usesSpokenInterface = { false }
         try await darkPhoto("typed-dark")
         controller.refreshMousePassthrough(screenPoint: panel.frame.origin)
-        XCTAssertTrue(send.isHidden)
+        XCTAssertFalse(send.isHiddenOrHasHiddenAncestor)
         XCTAssertEqual(inputMic.frame, restingMicFrame)
         try press(36, repeatKey: true)
         XCTAssertTrue(sent.isEmpty)
@@ -662,6 +860,7 @@ final class ComposerPresentationTests: XCTestCase {
         XCTAssertGreaterThan(viewport.frame.height, 20)
         XCTAssertEqual(capsule.frame.width, 429)
         XCTAssertLessThan(inputMic.frame.maxY, viewport.frame.minY)
+        XCTAssertFalse(send.isHiddenOrHasHiddenAncestor)
         try photo("multiline")
         try press(36, [.command])
         XCTAssertEqual(sent, ["在屏幕上圈出日期\n别改其他内容"])
@@ -701,9 +900,18 @@ final class ComposerPresentationTests: XCTestCase {
         try await Task.sleep(nanoseconds: 180_000_000)
         XCTAssertTrue(editing)
         XCTAssertEqual(field.string, "草稿 📅")
-        field.replacePrompt("在屏幕上圈出日期")
-        try press(36)
-        XCTAssertEqual(sent.last, "在屏幕上圈出日期")
+        let instruction = "打开宝可梦\n" + String(repeating: "使用 WASD 移动并躲开敌人。\n", count: 30) + "最后停下。"
+        field.replacePrompt(instruction)
+        XCTAssertFalse(send.isHiddenOrHasHiddenAncestor)
+        let point = send.convert(CGPoint(x: send.bounds.midX, y: send.bounds.midY), to: root.superview)
+        XCTAssertTrue(root.hitTest(point) === send)
+        controller.pauseEditorForMenu(.host, active: true)
+        send.performClick(nil)
+        XCTAssertEqual(sent.count, 1)
+        XCTAssertEqual(field.string, instruction)
+        controller.pauseEditorForMenu(.host, active: false)
+        send.performClick(nil)
+        XCTAssertEqual(sent.last, instruction)
         XCTAssertEqual(sent.count, 2)
         controller.updateState(.working, label: "圈出海报日期", detail: nil)
         try await Task.sleep(nanoseconds: 750_000_000)

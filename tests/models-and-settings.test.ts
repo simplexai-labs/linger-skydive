@@ -513,7 +513,10 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
               result: { data: [{ name: "github", tools: [] }] },
             });
           } else if (method === "thread/start" && id !== undefined) {
-            msgHandler?.({ id, result: { thread: { id: "thr-1" } } });
+            msgHandler?.({
+              id,
+              result: { thread: { id: "thr-1" }, model: "gpt-6.2-sol" },
+            });
           } else if (method === "turn/start" && id !== undefined) {
             msgHandler?.({ id, result: { turn: { id: "turn-1" } } });
             msgHandler?.({
@@ -666,7 +669,10 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
           } else if (method === "mcpServerStatus/list" && id !== undefined) {
             msgHandler?.({ id, result: { data: [] } });
           } else if (method === "thread/start" && id !== undefined) {
-            msgHandler?.({ id, result: { thread: { id: "thr-fast" } } });
+            msgHandler?.({
+              id,
+              result: { thread: { id: "thr-fast" }, model: "gpt-6.3-astra" },
+            });
           } else if (method === "turn/start" && id !== undefined) {
             msgHandler?.({ id, result: { turn: { id: "turn-fast" } } });
             // Emit tool call ONLY (deliberately omit turn/completed to prove zero second round-trip wait)

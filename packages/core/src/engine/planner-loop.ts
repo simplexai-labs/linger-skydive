@@ -29,6 +29,7 @@ import {
   FieldEntry,
   formatSpokenField,
   requestsFieldEntry,
+  requestsWebSearchOnly,
   activationRequest,
   sameActivation,
   singleActivation,
@@ -118,7 +119,11 @@ export interface PlannerDispatchSink {
     checkId: string,
     outcome: GuardianOutcome,
   ): void;
-  sendCommands(data: ComputerCommandsData, mouseHeld?: boolean): boolean | void;
+  sendCommands(
+    data: ComputerCommandsData,
+    mouseHeld?: boolean,
+    receiptDeadline?: number,
+  ): boolean | void;
   sendTurnCancel?(reason: string): void;
   sendHold?(data: ComputerHoldData): boolean | void;
   sendInspectRequest?(data: ComputerInspectRequestData): boolean | void;
@@ -157,6 +162,10 @@ export interface StepTiming {
   readonly frameSeq: number;
   inputReadyMs?: number;
   firstDeltaMs?: number;
+  finishReason?: ModelTurnUsage["finishReason"];
+  rawResponsePresent?: boolean;
+  rawFirstDeltaMs?: number;
+  reasoningExtractionCount?: number;
   deltaCount?: number;
   maxDeltaGapMs?: number;
   captureToQueueMs?: number;
@@ -191,6 +200,8 @@ export interface TurnTelemetry {
   readonly outputTokens: number;
   readonly cachedInputTokens?: number;
   readonly parseErrorCount: number;
+  readonly emptyActionCount: number;
+  readonly validationRetryCount: number;
   readonly compactionWindowIndex?: number;
   readonly instantFastPath?: boolean;
 }
@@ -333,6 +344,7 @@ interface ActiveTurnState {
   readonly abort: AbortController;
   readonly timeout: PausableTimeout;
   frameGen: number;
+  readonly screenFreeReply: boolean;
   peek?: { readonly displayId: number; readonly requestId: string };
   bundleId: string | undefined;
   cancelledReason: string | undefined;
@@ -343,6 +355,8 @@ interface ActiveTurnState {
   readonly activation: ReturnType<typeof activationRequest>;
   activationStatus?: "sent" | "completed";
 }
+
+const REPLY_VERBS = new Set(["answer", "say", "done"]);
 
 const CAPABILITY_GATED_VERBS = new Set([
   "menu",
@@ -502,7 +516,6 @@ export class PlannerLoop {
   #holdAxTableId: string | undefined;
   #holdStaleInvalidated = false;
   #lastInterruptMonotonicMs = 0;
-  #lastInterruptNtpMs = 0;
   #activeTurn: ActiveTurnState | undefined;
   #pendingConfirm: PendingConfirm | undefined;
   #pendingResults = new Map<string, PendingCommandResult>();
@@ -644,16 +657,15 @@ export class PlannerLoop {
     this.#safetyGate = gate;
   }
 
-  recordPhysicalInterrupt(monotonicMs?: number, ntpMs?: number): void {
-    if (monotonicMs !== undefined && Number.isFinite(monotonicMs)) {
+  recordPhysicalInterrupt(monotonicMs?: number): void {
+    const at =
+      monotonicMs ??
+      this.#frameRing.latestComplete()?.meta.capture_monotonic_ms;
+    if (at !== undefined && Number.isFinite(at))
       this.#lastInterruptMonotonicMs = Math.max(
         this.#lastInterruptMonotonicMs,
-        monotonicMs,
+        at,
       );
-    }
-    const effectiveNtp =
-      ntpMs !== undefined && Number.isFinite(ntpMs) ? ntpMs : Date.now();
-    this.#lastInterruptNtpMs = Math.max(this.#lastInterruptNtpMs, effectiveNtp);
   }
 
   /**
@@ -745,6 +757,17 @@ export class PlannerLoop {
   ): void {
     const turn = this.#activeTurn;
     if (!turn) return;
+    // Closing the composer can change the crop while a text-only reply is
+    // streaming. There is no screen observation or input target to invalidate.
+    if (
+      turn.screenFreeReply &&
+      !turn.held &&
+      !this.#pendingConfirm &&
+      newFrameGen > turn.frameGen
+    ) {
+      turn.frameGen = newFrameGen;
+      return;
+    }
     if (turn.frameGen > 0 && newFrameGen > turn.frameGen) {
       // Only a matching host-requested peek may transfer the active observation.
       // An unrelated screen change must still cancel every pending input.
@@ -780,6 +803,7 @@ export class PlannerLoop {
     readonly requiresVision?: boolean;
     readonly systemPrompt?: string;
     readonly sessionContext?: string;
+    readonly verifyPreviousAction?: boolean;
     readonly answerOnly?: boolean;
     readonly readScreen?: boolean;
     readonly memoryTaskId?: number;
@@ -815,6 +839,7 @@ export class PlannerLoop {
     // The first observation can switch from a desktop to an app crop.
     // Establish its display fence only once that capture is complete.
     const awaitSubmission =
+      params.verifyPreviousAction === true ||
       params.submittedMonotonicMs !== undefined ||
       params.targetPid !== undefined;
     const turnFrameGen = awaitSubmission ? 0 : this.#composition.frameGen;
@@ -916,21 +941,38 @@ export class PlannerLoop {
         this.cancelActiveTurn("turn_timeout");
       }
     });
+    const searchOnly =
+      !isInstantFastPath &&
+      needsVerification &&
+      params.mode === "drive" &&
+      requestsWebSearchOnly(params.userText);
+    let searchSubmitted = false;
     const turn: ActiveTurnState = {
       turnId,
       activation: activationRequest(params.userText),
       fieldEntry:
-        !isInstantFastPath && requestsFieldEntry(params.userText)
+        searchOnly ||
+        (!isInstantFastPath && requestsFieldEntry(params.userText))
           ? new FieldEntry(params.userText)
           : undefined,
       userText: params.userText,
       abort: turnAbort,
       timeout: turnTimeout,
       frameGen: turnFrameGen,
+      screenFreeReply:
+        params.answerOnly === true &&
+        params.mode === "guide" &&
+        params.requiresVision === false &&
+        !params.readScreen &&
+        !awaitSubmission &&
+        !isInstantFastPath,
       bundleId: turnBundleId,
       cancelledReason: undefined,
     };
     this.#activeTurn = turn;
+    const linkOnly =
+      turn.activation === "single" &&
+      /(?:\blink\b|\u94fe\u63a5)/iu.test(params.userText);
 
     const confirmed: string[] = [];
     const feedback: string[] = [];
@@ -955,6 +997,7 @@ export class PlannerLoop {
       this.#userInteractionYielded || this.#holdStaleInvalidated;
     let focusFeedback: string | undefined;
     let lastActivation: Activation | undefined;
+    let lastWasTextEntry = false;
     const history: TurnHistoryEntry[] = [];
     const compactor = new ContextCompactor();
     const heldModifiers = new Set<string>();
@@ -979,16 +1022,20 @@ export class PlannerLoop {
     let totalOutputTokens = 0;
     let totalCachedInputTokens = 0;
     let sawCachedInputTokens = false;
+    let emptyActionCount = 0;
+    let validationRetryCount = 0;
     let doneSummary: string | undefined;
+    // Persist delivery across model steps. A completion label is status only.
     let turnHasConversationalReply = false;
+    let hadActingCommand = false;
+    let hadAnnotationCommand = false;
     const recentActionSignatures: string[] = [];
     let cycleHits = 0;
     let cycleCooldownTurns = 0;
     let lastActingFrameHash: string | undefined;
     const recentFrameHashes: string[] = [];
     let unchangedScreenStreak = 0;
-    let consecutiveEmptyTurns = 0;
-    let consecutiveFormatErrors = 0;
+    let validationRetryUsed = false;
     let refreshedBeforeOutput = false;
     let pendingCanvas: CanvasReplacement | undefined;
 
@@ -1012,12 +1059,13 @@ export class PlannerLoop {
         ? { cachedInputTokens: totalCachedInputTokens }
         : {}),
       parseErrorCount: parseErrors.length,
+      emptyActionCount,
+      validationRetryCount,
       compactionWindowIndex: compactor.windowIndex,
       instantFastPath: isInstantFastPath ? true : undefined,
     });
 
     let userYieldCount = 0;
-    let staleAttempts = 0;
     const failedCancellation = (): TurnRunResult => {
       const reason = turn.cancelledReason;
       if (this.#activeTurn === turn) {
@@ -1025,12 +1073,16 @@ export class PlannerLoop {
           const acted = records.some(
             (r) => r.executed && r.command.category === "acting",
           );
+          const limited =
+            rateLimited && !acted && firstOutputAtMs === undefined;
           this.#sink.sendLabelUpdated(
             "error",
-            "Request timed out",
+            limited ? "Model rate limit reached" : "Request timed out",
             acted
               ? "Check the last action before continuing."
-              : "The model did not finish in time. Try again.",
+              : limited
+                ? "The provider is busy. Try again later."
+                : "The model did not finish in time. Try again.",
           );
         } else {
           this.#sink.sendLabelUpdated(
@@ -1077,9 +1129,33 @@ export class PlannerLoop {
         turnsUsed = step;
         const stepStarted = Date.now();
         const firstSubmission = step === 1 && awaitSubmission;
+        const verify = step === 1 && params.verifyPreviousAction;
+        const priorSeq = this.#composition.frameSeq;
+        const priorCaptureMs = verify
+          ? this.#frameRing.latestComplete()?.meta.capture_monotonic_ms
+          : undefined;
+        if (verify) {
+          // Observe only after any previous owner's release has drained.
+          const sent = this.#sink.sendInspectRequest?.({
+            request_id: "verify-" + ++this.#inspectCounter,
+            tier: "standard",
+          });
+          if (sent === false) {
+            incompleteReason = "no_inspect_frame";
+            break;
+          }
+        }
         const matchesFrame = (f: CompleteFrame): boolean =>
           f.meta.tile_budget_tier !== "inspect" &&
           f.frameGen === this.#composition.frameGen &&
+          (!verify ||
+            (f.seq > priorSeq &&
+              f.meta.capture_monotonic_ms !== undefined &&
+              f.meta.capture_monotonic_ms > (priorCaptureMs ?? -1) &&
+              f.meta.capture_monotonic_ms >= this.#lastInterruptMonotonicMs &&
+              (!params.targetBundleId ||
+                (f.meta.capture_bundle_id ?? f.meta.frontmost_bundle_id) ===
+                  params.targetBundleId))) &&
           (!lastObservedAction ||
             (f.seq >= lastObservedAction.seq &&
               (lastObservedAction.completedAt === undefined ||
@@ -1106,6 +1182,7 @@ export class PlannerLoop {
             throw new Error("No complete screen frame available");
           }
         }
+        if (verify && latestFrame) minAxFrame = latestFrame.seq;
         if (step === 1 && turn.frameGen === 0)
           turn.frameGen = this.#composition.frameGen;
         if (firstSubmission && latestFrame && params.targetPid !== undefined) {
@@ -1436,6 +1513,16 @@ export class PlannerLoop {
               ? [...feedback]
               : undefined,
           activationOnly: !!turn.activation,
+          linkPhase: linkOnly
+            ? turn.activationStatus === "completed"
+              ? "loading"
+              : "locate"
+            : undefined,
+          searchPhase: searchOnly
+            ? searchSubmitted
+              ? "results"
+              : "query"
+            : undefined,
           fieldEntry:
             turn.fieldEntry && turn.hoverWithoutFocus
               ? "needs_focus"
@@ -1463,6 +1550,10 @@ export class PlannerLoop {
           onRateLimited: () => providerRetry(true),
           onProviderRetry: () => providerRetry(false),
           onUsage: (usage: ModelTurnUsage) => {
+            timing.finishReason = usage.finishReason;
+            timing.rawResponsePresent = usage.rawResponsePresent;
+            timing.rawFirstDeltaMs = usage.rawFirstDeltaMs;
+            timing.reasoningExtractionCount = usage.reasoningExtractionCount;
             if (firstTtftMs === undefined && usage.ttftMs !== undefined) {
               firstTtftMs = usage.ttftMs;
             }
@@ -1557,6 +1648,7 @@ export class PlannerLoop {
           | undefined;
         let guideActionDenied = false;
         let textFocusDenied = false;
+        let submittedText = false;
         let stepParseErrors = 0;
         let stepSawPlaceholderRefError = false;
         let stepActingExecuted = 0;
@@ -1598,17 +1690,7 @@ export class PlannerLoop {
               (!parsed.ok || parsed.command.verb !== "release")
             )
               continue;
-            // A text-only model sometimes omits quotes around a single word
-            // or reference number. Never repair a command or a visual turn.
-            const word =
-              params.answerOnly && !parsed.ok
-                ? /^done[ \t]+([\p{L}\p{N}][\p{L}\p{M}\p{N}._-]{0,127})$/u.exec(
-                    parsed.line,
-                  )?.[1]
-                : undefined;
-            const outcome = word
-              ? parser.parseLine("done " + JSON.stringify(word))
-              : parsed;
+            const outcome = parser.repairDone(parsed);
             if (!outcome.ok) {
               stepParseErrors += 1;
               if (/#[a-zA-Z_]/.test(outcome.line)) {
@@ -1635,6 +1717,18 @@ export class PlannerLoop {
             }
 
             let cmd = outcome.command;
+            if (
+              (searchSubmitted ||
+                (linkOnly && turn.activationStatus === "completed")) &&
+              cmd.category === "acting" &&
+              !["wait", "inspect", "release"].includes(cmd.verb)
+            ) {
+              // After one requested navigation, check the destination only.
+              // Do not authorize a speculative follow-up on an old screenshot.
+              duplicateSkipped = true;
+              generation.abort();
+              break;
+            }
             if (expiredAction(cmd)) break;
             if (
               timedKey &&
@@ -1667,7 +1761,7 @@ export class PlannerLoop {
             }
             if (
               (params.answerOnly || params.readScreen) &&
-              !["answer", "say", "done"].includes(cmd.verb)
+              !REPLY_VERBS.has(cmd.verb)
             ) {
               rejectedDone = true;
               generation.abort();
@@ -1728,7 +1822,6 @@ export class PlannerLoop {
             }
             if (cmd.verb === "answer" || cmd.verb === "say") {
               stepSawAnswer = true;
-              turnHasConversationalReply = true;
             }
             // A newer screenshot alone does not turn a failed input into a
             // success. A corrected action must have its own successful receipt.
@@ -1896,6 +1989,15 @@ export class PlannerLoop {
               generation.abort();
               break;
             }
+            // There is no release or wait to dispatch in this case. Counting
+            // it as an action would let the model spin on the same frame.
+            if (
+              cmd.verb === "steer" &&
+              !cmd.keys?.length &&
+              !plannedSteeringKeys.size &&
+              params.mode !== "guide"
+            )
+              continue;
             if (activation) pendingActivation = activation;
             if (cmd.category === "acting") {
               stepHasActingLine = true;
@@ -2001,6 +2103,12 @@ export class PlannerLoop {
                     stepErrors.push(msg);
                   },
                   onCommandExecuted: (cmdResult) => {
+                    if (
+                      (execCmd.verb === "answer" || execCmd.verb === "say") &&
+                      execCmd.text?.trim() &&
+                      (!cmdResult || commandSucceeded(cmdResult))
+                    )
+                      turnHasConversationalReply = true;
                     if (cmdResult?.completed_monotonic_ms !== undefined)
                       completedAt = cmdResult.completed_monotonic_ms;
                     settledFrameSeqFromReceipt =
@@ -2014,12 +2122,27 @@ export class PlannerLoop {
                     if (cmdResult && !commandSucceeded(cmdResult)) {
                       staleInput ||= cmdResult.code === "stale_context";
                       if (
-                        isInstantFastPath &&
                         cmdResult.code === "stale_context" &&
-                        stepActingExecuted === 0
+                        cmdResult.status === "skipped" &&
+                        (cmdResult.aborted_at ?? 0) === 0 &&
+                        !hadActingCommand
                       ) {
-                        needsRetryFrame = true;
-                        forceKeyframeNext = true;
+                        // A hold reserves keys at dispatch, before the native
+                        // receipt. A skipped first hold acquired no keys.
+                        if (execCmd.verb === "hold") {
+                          heldModifiers.clear();
+                          turn.held = undefined;
+                        }
+                        if (
+                          step === 1 &&
+                          !followUsed &&
+                          (needsFrame || isInstantFastPath)
+                        ) {
+                          needsRetryFrame = true;
+                          forceKeyframeNext = true;
+                          if (params.maxTurns === undefined)
+                            effectiveMaxTurns = Math.max(effectiveMaxTurns, 2);
+                        }
                       }
                       if (
                         needsFrame &&
@@ -2047,6 +2170,19 @@ export class PlannerLoop {
                       }
                       const errCode =
                         cmdResult.code ?? cmdResult.error ?? "unknown_error";
+                      if (
+                        errCode === "stale_context" &&
+                        cmdResult.observed?.skipped_before_down ===
+                          "image_superseded"
+                      ) {
+                        feedback.push(
+                          "The click was stopped before mouse-down because the target changed. Recheck the new frame. Prefer a matching accessible control over the old coordinates. Never repeat the old click blindly.",
+                        );
+                        if (isPokeSurvivorTask(params.userText))
+                          feedback.push(
+                            "Read this fresh frame. During focused gameplay use a single WASD steer command. Never click the playfield to move. Only if starting was requested and the start menu is still visible, locate Play again and click its center once.",
+                          );
+                      }
                       const errMsg =
                         (cmdResult.error === "screen_edge" ||
                           cmdResult.error === "pointer_position_required") &&
@@ -2112,6 +2248,18 @@ export class PlannerLoop {
                         ) {
                           inputFailed = false;
                           focusFeedback = undefined;
+                          submittedText ||=
+                            lastWasTextEntry &&
+                            execCmd.verb === "press" &&
+                            execCmd.keys?.length === 1 &&
+                            /^(?:return|enter)$/i.test(execCmd.keys[0]!) &&
+                            heldModifiers.size === 0;
+                          if (searchOnly && submittedText)
+                            searchSubmitted = true;
+                          if (!["wait", "inspect"].includes(execCmd.verb))
+                            lastWasTextEntry =
+                              execCmd.verb === "type" ||
+                              execCmd.verb === "set_value";
                           turn.fieldEntry?.record(
                             execCmd,
                             actionObservation,
@@ -2139,6 +2287,11 @@ export class PlannerLoop {
                           }
                         }
                       }
+                      if (
+                        !["wait", "confirm"].includes(execCmd.verb) &&
+                        params.mode !== "dry-run"
+                      )
+                        hadActingCommand = true;
                       stepActingExecuted += 1;
                       stepActionLines.push(execCmd.line);
                       stepActingResults.push({
@@ -2146,6 +2299,7 @@ export class PlannerLoop {
                         result: cmdResult,
                       });
                     } else if (execCmd.category === "guide") {
+                      hadAnnotationCommand = true;
                       stepGuideExecuted += 1;
                     }
 
@@ -2339,7 +2493,13 @@ export class PlannerLoop {
                 stepOnlySteerActions = false;
               }
               dispatchParsedCommand(cmd);
-              if (cmd.verb === "confirm") {
+              if (
+                cmd.verb === "confirm" ||
+                (linkOnly && isControlActivation(cmd)) ||
+                (searchOnly &&
+                  cmd.verb === "press" &&
+                  /^(?:enter|return)$/i.test(cmd.keys?.join("+") ?? ""))
+              ) {
                 // A fast model may have generated a stale suffix in the same chunk.
                 // Only the next observation can choose a click or declare success.
                 generation.abort();
@@ -2360,6 +2520,7 @@ export class PlannerLoop {
           // commands are queued/executing and no confirmation pill is pending in this step.
           allowLiveTyping:
             params.enableLiveTyping === true &&
+            !searchOnly &&
             !recoveryInspectOnly &&
             !this.#queue.isBusy &&
             !this.#pendingConfirm &&
@@ -2549,7 +2710,10 @@ export class PlannerLoop {
 
         // An in-flight click may have returned after the interruption. Drop
         // its focus only after the queue has settled, preserving write receipts.
-        if (interrupted() || delayed) turn.fieldEntry?.clearFocus();
+        if (interrupted() || delayed) {
+          turn.fieldEntry?.clearFocus();
+          lastWasTextEntry = false;
+        }
 
         if (this.#holdStaleInvalidated && !this.#userInteractionYielded) {
           this.#holdStaleInvalidated = false;
@@ -2649,10 +2813,15 @@ export class PlannerLoop {
             step >= effectiveMaxTurns ||
             !frame?.meta ||
             heldModifiers.size ||
-            (!this.#sink.sendInspectRequest && !isInstantFastPath)
+            (!this.#sink.sendInspectRequest &&
+              !isInstantFastPath &&
+              !staleInput)
           )
             break;
-          const previous = this.#composition.frameSeq;
+          // The next frame can arrive before the skipped receipt.
+          const previous = staleInput
+            ? Math.max(frame.seq, lastDispatchSeq)
+            : this.#composition.frameSeq;
           const request_id = "retry-" + ++this.#inspectCounter;
           const sent = this.#sink.sendInspectRequest
             ? this.#sink.sendInspectRequest({ request_id, tier: "standard" })
@@ -2662,6 +2831,15 @@ export class PlannerLoop {
             (f) =>
               f.seq > previous &&
               matchesFrame(f) &&
+              (!staleInput ||
+                (f.meta.display_id === frame.meta?.display_id &&
+                  f.meta.capture_monotonic_ms !== undefined &&
+                  f.meta.capture_monotonic_ms >
+                    (frame.meta?.capture_monotonic_ms ?? -1) &&
+                  f.meta.capture_monotonic_ms >
+                    this.#lastInterruptMonotonicMs &&
+                  (completedAt === undefined ||
+                    f.meta.capture_monotonic_ms >= completedAt))) &&
               f.frameGen === turn.frameGen &&
               (frame.meta?.capture_pid === undefined ||
                 frame.meta.capture_pid === f.meta.capture_pid) &&
@@ -2672,6 +2850,7 @@ export class PlannerLoop {
             turnAbort.signal,
           );
           if (!fresh) break;
+          timing.postFrameSeq = fresh.seq;
           minAxFrame = fresh.seq;
           pendingInspectFrame = fresh;
           pendingInspectJpeg = undefined;
@@ -2680,7 +2859,8 @@ export class PlannerLoop {
           forceKeyframeNext = true;
           const ran = stepActionLines.join("; ") || "none";
           lastExecutedReceipt =
-            "Provider retry. Executed before the retry: " +
+            (staleInput ? "Stale observation." : "Provider retry.") +
+            " Executed before the retry: " +
             ran +
             ". Remaining actions did NOT run. Check focus and current state before acting. Do not repeat completed actions.";
           if (stepActionLines.length)
@@ -2738,11 +2918,9 @@ export class PlannerLoop {
           continue;
         }
 
-        // Give a changing target a fresh observation. Do not spend an entire
-        // interactive turn retrying a window that never accepts the press.
-        staleAttempts =
-          staleInput && !stepActingExecuted ? staleAttempts + 1 : 0;
-        if (staleAttempts >= 3) {
+        // Follow and canvas updates already have a separate bounded recheck.
+        // Only a confirmed first-step skip can retry an ordinary action.
+        if (staleInput && !followUsed && !canvasReplacement) {
           incompleteReason = "stale_context";
           break;
         }
@@ -2904,8 +3082,7 @@ export class PlannerLoop {
 
         // Record multi-turn history so the model advances rather than repeating Turn 1.
         if (stepParsedLines.length > 0) {
-          consecutiveEmptyTurns = 0;
-          consecutiveFormatErrors = 0;
+          validationRetryUsed = false;
           lastExecutedReceipt = stepBatchHalted
             ? `Execution receipt: ran ${stepActionLines.length} of ${stepParsedLines.length} planned lines (${stepActionLines.join("; ") || "none"}); remaining planned lines did NOT run.`
             : `Execution receipt: ran lines 1..${stepParsedLines.length} (${stepParsedLines.join("; ")}).`;
@@ -2936,29 +3113,28 @@ export class PlannerLoop {
           );
           incompleteReason = "unverified_result";
           continue;
-        } else if (stepParseErrors === 0) {
-          consecutiveEmptyTurns += 1;
-          consecutiveFormatErrors = 0;
-          feedback.push(
-            'No DSL commands were emitted. Reply immediately with 1-6 valid DSL command lines (no prose, no empty output), or done "summary" if complete.',
-          );
-          if (consecutiveEmptyTurns >= 3 || step >= maxTurns) {
-            incompleteReason = "empty_response";
-            break;
-          }
-          continue;
         } else {
-          consecutiveEmptyTurns = 0;
-          consecutiveFormatErrors += 1;
-          feedback.push(
-            stepSawPlaceholderRefError
-              ? 'Format rescue: literal placeholder refs like "#N" are invalid. Use a real element number from the AX list (e.g. click #3) or numeric X Y coordinates (e.g. click 500 300 left).'
-              : 'Format rescue: your reply contained prose or invalid syntax instead of Skydive DSL. Reply ONLY with 1-4 raw DSL command lines (e.g. click 500 300 left, press cmd+l, or done "summary"). No explanations or markdown.',
-          );
-          if (consecutiveFormatErrors >= 2 || step >= maxTurns) {
-            incompleteReason = "parse_error";
+          // A blank response and a rejected line both consume the same
+          // validation budget. Alternating them must not reset the budget.
+          const empty = stepParseErrors === 0;
+          if (empty) {
+            emptyActionCount += 1;
+            feedback.push(
+              'Validation feedback: empty_action. Reply once with 1-6 valid DSL command lines (no prose, no empty output), or done "summary" if complete.',
+            );
+          } else {
+            feedback.push(
+              stepSawPlaceholderRefError
+                ? 'Format rescue: literal placeholder refs like "#N" are invalid. Use a real element number from the AX list (e.g. click #3) or numeric X Y coordinates (e.g. click 500 300 left).'
+                : 'Format rescue: your reply contained prose or invalid syntax instead of Skydive DSL. Reply ONLY with 1-4 raw DSL command lines (e.g. click 500 300 left, press cmd+l, or done "summary"). No explanations or markdown.',
+            );
+          }
+          if (validationRetryUsed || step >= maxTurns) {
+            incompleteReason = empty ? "empty_response" : "parse_error";
             break;
           }
+          validationRetryCount += 1;
+          validationRetryUsed = true;
           continue;
         }
 
@@ -3043,6 +3219,64 @@ export class PlannerLoop {
                 incompleteReason = "no_post_action_frame";
                 break;
               }
+            }
+            // A click or Return can be acknowledged before the old page
+            // disappears. Use the companion clock for the navigation fence.
+            const followedLink =
+              linkOnly &&
+              turn.activationStatus === "completed" &&
+              stepActingResults.some(({ command }) =>
+                isControlActivation(command),
+              );
+            // The clicked document can navigate before the next AX scan.
+            // Retire the old overlay only after a successful link receipt
+            // and a new screen observation, even on screenshot-only pages.
+            if (
+              followedLink &&
+              needsFrame &&
+              !stepBatchHalted &&
+              postFrame &&
+              completedAt !== undefined &&
+              this.#activeTurn === turn
+            )
+              this.#sink.sendInkClear();
+            if (
+              (submittedText || followedLink) &&
+              needsFrame &&
+              !stepBatchHalted &&
+              stepAx &&
+              frame?.meta &&
+              completedAt !== undefined &&
+              postFrame &&
+              !heldModifiers.size
+            ) {
+              const updated = await this.#frameRing.waitForTargetChange(
+                stepAx,
+                {
+                  ...frame.meta,
+                  seq: lastDispatchSeq,
+                  capture_monotonic_ms: completedAt,
+                },
+                followedLink ? 2200 : 1200,
+                turnAbort.signal,
+                searchOnly || followedLink ? "new_link" : undefined,
+              );
+              if (turnAbort.signal.aborted) break;
+              if (updated) {
+                postFrame =
+                  this.#frameRing.latestComplete(
+                    (f) =>
+                      regularFrame(f) &&
+                      f.seq === updated.frame_seq &&
+                      f.meta.capture_pid === updated.target_pid &&
+                      f.meta.capture_bundle_id === updated.target_bundle_id,
+                  ) ?? postFrame;
+              }
+              feedback.push(
+                followedLink
+                  ? "The requested link was activated. Check the destination. Do not click again while it loads."
+                  : "Text and Return were delivered. Check the new screen. Do not repeat a completed submission or click a control on the departing page. If the page is still loading, wait for it.",
+              );
             }
             if (!postFrame && stepBatchHalted) {
               // A planner without a regular video feed can request a fresh crop,
@@ -3217,8 +3451,25 @@ export class PlannerLoop {
         incompleteReason ??= "unverified_result";
       if (incompleteReason) {
         if (this.#activeTurn === turn) {
+          // This turn has ended. A paused label keeps Stop in place of
+          // Send and prevents the user from submitting the next draft.
           if (incompleteReason === "stale_context")
-            this.#sink.sendLabelUpdated("idle", "Ready");
+            this.#sink.sendLabelUpdated(
+              "error",
+              /\p{Script=Han}/u.test(params.userText)
+                ? "\u753b\u9762\u5df2\u53d8\u5316\uff0c\u8bf7\u6838\u5bf9\u76ee\u6807\u540e\u91cd\u8bd5\u3002"
+                : "The screen or window changed. Check the target and try again.",
+            );
+          else if (
+            incompleteReason === "effect_unknown" ||
+            incompleteReason === "command_result_timeout"
+          )
+            this.#sink.sendLabelUpdated(
+              "error",
+              /\p{Script=Han}/u.test(params.userText)
+                ? "\u64cd\u4f5c\u7ed3\u679c\u672a\u786e\u8ba4\uff0c\u8bf7\u6838\u5bf9\u753b\u9762\u540e\u518d\u7ee7\u7eed\u3002"
+                : "Action not confirmed. Check the screen before continuing.",
+            );
           else
             this.#sink.sendLabelUpdated(
               "error",
@@ -3237,16 +3488,21 @@ export class PlannerLoop {
         };
       }
       if (this.#activeTurn === turn) {
-        const showAnswer =
-          params.answerOnly ||
-          params.readScreen ||
-          turnHasConversationalReply ||
-          requestsConversationalAnswer(params.userText);
-        if (hadDone)
-          this.#sink.sendLabelUpdated(
-            "done",
-            showAnswer ? (doneSummary ?? "Done") : "Done",
+        const summary = doneSummary?.trim();
+        if (
+          !turnHasConversationalReply &&
+          summary &&
+          summary !== "Done" &&
+          (hadActingCommand
+            ? requestsConversationalAnswer(params.userText)
+            : !hadAnnotationCommand)
+        )
+          this.#sink.sendSay(
+            summary,
+            !hadActingCommand && params.fromSpeech === true,
           );
+        if (hadDone || turnHasConversationalReply)
+          this.#sink.sendLabelUpdated("done", "Done");
         else this.#sink.sendLabelUpdated("idle", "Ready");
       }
       return {
@@ -3427,9 +3683,6 @@ export class PlannerLoop {
         params.observation,
         command,
         params.coordinateSpace,
-        params.inputCaptureMonotonicMs,
-        params.inputCaptureNtpMs,
-        params.useElapsedCreditForWait === true,
         params.binding?.kind === "element" ? params.binding.source : undefined,
       );
       return params.readLabelsAfter
@@ -3649,7 +3902,11 @@ export class PlannerLoop {
         ) {
           return;
         }
-        const fenceResult = this.#fence.check(turnFrameGen);
+        const fenceResult = this.#fence.check(
+          turn.screenFreeReply && REPLY_VERBS.has(command.verb)
+            ? turn.frameGen
+            : turnFrameGen,
+        );
         if (!fenceResult.ok) {
           records.push({
             cmdId,
@@ -3667,14 +3924,9 @@ export class PlannerLoop {
           command.elementIndex !== undefined
         ) {
           const isStaleMono =
-            params.inputCaptureMonotonicMs !== undefined &&
             this.#lastInterruptMonotonicMs > 0 &&
-            params.inputCaptureMonotonicMs < this.#lastInterruptMonotonicMs;
-          const isStaleNtp =
-            params.inputCaptureMonotonicMs === undefined &&
-            params.inputCaptureNtpMs !== undefined &&
-            this.#lastInterruptNtpMs > 0 &&
-            params.inputCaptureNtpMs < this.#lastInterruptNtpMs;
+            (params.inputCaptureMonotonicMs ?? -1) <=
+              this.#lastInterruptMonotonicMs;
           const appChanged =
             params.mode === "drive" &&
             composition.frontmostBundleId &&
@@ -3735,7 +3987,6 @@ export class PlannerLoop {
             changedCanvas ||
             (params.binding && !this.#bindingIsCurrent(params.binding)) ||
             isStaleMono ||
-            isStaleNtp ||
             appChanged ||
             processChanged ||
             unknownElement ||
@@ -3954,9 +4205,6 @@ export class PlannerLoop {
     { composition, ax }: StepObservation,
     command: ParsedCommand,
     space: ResolvedCoordinateSpace,
-    inputCaptureMonotonicMs?: number,
-    inputCaptureNtpMs?: number,
-    useElapsedCreditForWait = true,
     cueIndex?: number,
   ): ComputerCommandItem {
     const element =
@@ -4013,22 +4261,6 @@ export class PlannerLoop {
     }
 
     let args = command.args;
-    if (
-      command.verb === "wait" &&
-      useElapsedCreditForWait &&
-      command.waitMs !== undefined &&
-      inputCaptureMonotonicMs === undefined &&
-      inputCaptureNtpMs !== undefined
-    ) {
-      // TS-side fallback elapsed_credit deduction when companion has not sent monotonic timestamps.
-      const remaining = Math.max(
-        0,
-        Math.round(
-          command.waitMs - Math.max(0, Date.now() - inputCaptureNtpMs),
-        ),
-      );
-      args = [remaining];
-    }
     if (command.verb === "inspect" && command.rect) {
       const globalRect = composition.toGlobalRect(
         command.rect[0],
@@ -4059,6 +4291,8 @@ export class PlannerLoop {
     releaseOwner?: HeldInputOwner,
   ): Promise<ComputerCommandResultsData> {
     const cmdId = payload.cmd_id;
+    const receiptDeadline =
+      performance.now() + this.#commandResultTimeoutMs + waitMs;
     const receipt = new Promise<ComputerCommandResultsData>((resolve) => {
       // Native sleep consumes its own budget. The task deadline still applies.
       const timer = setTimeout(() => {
@@ -4072,7 +4306,7 @@ export class PlannerLoop {
     // A synchronous sink can report cancellation before sendCommands returns.
     if (releaseOwner)
       this.#pendingRelease = { owner: releaseOwner, cmdId, receipt };
-    const failure = this.#trySend(payload, mouseHeld);
+    const failure = this.#trySend(payload, mouseHeld, receiptDeadline);
     if (failure) this.handleCommandResult(failure);
     return receipt;
   }
@@ -4080,9 +4314,12 @@ export class PlannerLoop {
   #trySend(
     payload: ComputerCommandsData,
     mouseHeld: boolean,
+    receiptDeadline?: number,
   ): ComputerCommandResultsData | undefined {
     try {
-      if (this.#sink.sendCommands(payload, mouseHeld) === false) {
+      if (
+        this.#sink.sendCommands(payload, mouseHeld, receiptDeadline) === false
+      ) {
         return { cmd_id: payload.cmd_id, ok: false, error: "command_not_sent" };
       }
     } catch {
@@ -4118,7 +4355,6 @@ export class PlannerLoop {
           text: command.text,
           ttl_ms: 8_000,
         });
-        this.#sink.sendLabelUpdated("working", command.text ?? "");
         return undefined;
       case "task":
       case "files": {
@@ -4304,7 +4540,7 @@ export class PlannerLoop {
           input_capture_ntp_ms: inputCaptureNtpMs,
           sleep_mode:
             command.verb === "wait"
-              ? useElapsedCreditForWait
+              ? useElapsedCreditForWait && inputCaptureMonotonicMs !== undefined
                 ? "elapsed_credit"
                 : "fixed"
               : undefined,

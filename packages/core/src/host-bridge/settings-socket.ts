@@ -41,15 +41,15 @@ export async function startSettingsSocket(
     active.write(JSON.stringify(message) + "\n");
     return true;
   };
+  const hostUISnapshot = () => ({
+    sequence: ++sequence,
+    refresh: true,
+    hostUI,
+    hasSettingsWindow: !!host.openSettings,
+    canRelaunch: !!host.relaunchAfterPermissions,
+  });
   function refresh() {
-    send({
-      sequence: ++sequence,
-      refresh: true,
-      hostUI,
-      hasSettingsWindow: !!host.openSettings,
-      canRelaunch: !!host.relaunchAfterPermissions,
-      sections: engine.getSettings(),
-    });
+    send({ ...hostUISnapshot(), sections: engine.getSettings() });
   }
   // A menu can contain a user's full history. Wait for the companion to
   // suspend capture before displaying it. Reapply the state on reconnect.
@@ -92,7 +92,11 @@ export async function startSettingsSocket(
       seq > 0 &&
       (message.refresh === true || typeof message.id === "string")
     ) {
-      if (message.refresh === true) {
+      if (message.refresh === true && message.hostUIOnly === true) {
+        // Order this observation with setHostUI. A refresh never acknowledges
+        // an in-flight pause and does not need to enumerate user settings.
+        send(hostUISnapshot());
+      } else if (message.refresh === true) {
         send({ sequence: seq, sections: engine.getSettings() });
       } else if (
         typeof message.id === "string" &&

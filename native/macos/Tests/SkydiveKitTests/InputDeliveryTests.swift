@@ -312,9 +312,11 @@ final class InputDeliveryTests: XCTestCase {
 
     func testLiveTypingTracksOnlyTheStreamThatActuallyDispatchedText() {
         let executor = executor()
+        var capturedAt: Double?
         func run(_ updates: [StreamingCommandUpdate], command: ComputerCommand? = nil) -> CommandExecutionOutcome {
             executor.execute(payload: .init(cmdId: "c1", mode: .drive, frameSeq: 1, frameGen: 1,
-                                            cmds: command.map { [$0] } ?? [], streamUpdates: updates))
+                                            cmds: command.map { [$0] } ?? [], inputCaptureMonotonicMs: capturedAt,
+                                            streamUpdates: updates))
         }
         let begin = StreamingCommandUpdate(op: .begin, commandId: "s", commandType: "type")
         let delta = StreamingCommandUpdate(op: .delta, commandId: "s", commandType: "type", append: "prefix")
@@ -323,11 +325,13 @@ final class InputDeliveryTests: XCTestCase {
         let missingTarget = ComputerCommand(line: "focus", verb: "focus")
         XCTAssertTrue(run([begin, cancel]).ok)
         XCTAssertTrue(run([begin, delta]).ok)
-        executor.recordInterruption()
+        executor.recordInterruption(monotonicMs: 100)
         let afterInterruption = run([delta])
         XCTAssertEqual(afterInterruption.code, .effectUnknown)
         XCTAssertFalse(afterInterruption.ok)
         XCTAssertEqual(run([cancel]).code, .effectUnknown)
+        XCTAssertEqual(run([begin]).code, .staleContext)
+        capturedAt = 101
         XCTAssertTrue(run([begin, delta, ready]).ok)
         let laterError = run([begin, delta, ready], command: missingTarget)
         XCTAssertEqual(laterError.code, .effectUnknown)

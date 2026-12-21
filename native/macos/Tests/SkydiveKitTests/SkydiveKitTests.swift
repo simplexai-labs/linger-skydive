@@ -1345,7 +1345,7 @@ final class SkydiveKitTests: XCTestCase {
             500.0,
             accuracy: 0.001
         )
-        // NTP fallback when monotonic timestamp is absent
+        // Network time alone cannot shorten the requested wait.
         XCTAssertEqual(
             CommandExecutor.computeRemainingSleepMs(
                 requestedMs: 600,
@@ -1354,7 +1354,7 @@ final class SkydiveKitTests: XCTestCase {
                 captureNtpMs: 5000.0,
                 nowNtpMs: 5400.0
             ),
-            200.0,
+            600.0,
             accuracy: 0.001
         )
 

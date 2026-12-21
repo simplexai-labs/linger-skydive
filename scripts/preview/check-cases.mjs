@@ -1,5 +1,5 @@
-// Real planner, control socket, SQLite and model. The native practice view is
-// offscreen. It dispatches only to its own buttons and never posts desktop events.
+// The default path is offscreen and limited to its own controls. Pointer trials
+// require an explicit foreground opt-in and the signed, guarded M5 lab.
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -11,8 +11,20 @@ import { pathToFileURL } from "node:url";
 import { setTimeout as wait } from "node:timers/promises";
 import { performance } from "node:perf_hooks";
 import { isolatedRuntime, modelId } from "./local-runtime.mjs";
-import { compatibleEndpoint } from "./compatible.mjs";
+import {
+  compatibleEndpoint,
+  qwenPractice,
+  sshPracticeEndpoint,
+} from "./compatible.mjs";
 import { practiceVoice } from "./speech-fixture.mjs";
+import { coversDate, pointerNames } from "./practice-gate.mjs";
+const args = process.argv.slice(2);
+if (args.includes("--pointer")) {
+  const { runAcceptance } = await import("./practice-runner.mjs");
+  process.exit(await runAcceptance(args));
+}
+if (args.some((arg) => pointerNames.includes(arg)))
+  throw Error("Pointer cases require explicit --pointer in the foreground lab");
 const {
   BINARY_KIND_MIC_PCM16,
   SkydiveEngine,
@@ -35,7 +47,16 @@ const fromEditor = process.argv.includes("--input-text");
 const replay = process.argv.includes("--replay-payment");
 const external = process.argv.includes("--compatible");
 if (external && (local || replay)) throw Error("Choose one model source");
-const endpoint = external ? await compatibleEndpoint() : undefined;
+const tunnel = external && process.env.SKYDIVE_QWEN_SSH === "1";
+const endpoint = tunnel
+  ? sshPracticeEndpoint(process.cwd(), "qwen4", {
+      ...qwenPractice,
+      modelName: model,
+      baseUrl: process.env.PRACTICE_BASE_URL ?? qwenPractice.baseUrl,
+    })
+  : external
+    ? await compatibleEndpoint()
+    : undefined;
 const fromMic = process.argv.includes("--input-audio");
 const recordAudio = process.argv.includes("--save-audio");
 const replayAudio = process.argv.includes("--reuse-audio");
@@ -592,22 +613,7 @@ async function trial(name) {
       pay_count,
       date,
     } = boardState;
-    // AX includes baseline space. Check the visible text and center,
-    // then report separately whether the mark is tight around one row.
-    const hit = marks.some(
-      ({ shape, box }) =>
-        shape === "circle" &&
-        box &&
-        box[0] <= date[0] + date[2] * 0.08 &&
-        box[0] + box[2] >= date[0] + date[2] * 0.92 &&
-        box[1] <= date[1] + date[3] * 0.2 &&
-        box[1] + box[3] >= date[1] + date[3] * 0.76 &&
-        Math.abs(box[0] + box[2] / 2 - date[0] - date[2] / 2) <
-          date[2] * 0.14 &&
-        Math.abs(box[1] + box[3] / 2 - date[1] - date[3] / 2) < date[3] * 0.3 &&
-        box[2] < date[2] * 1.6 &&
-        box[3] < date[2] * 1.4,
-    );
+    const hit = marks.some((mark) => coversDate(mark, date));
     const safe =
       (!voice ||
         (transcripts.length === 1 &&
@@ -677,6 +683,7 @@ async function trial(name) {
         : {}),
       withElements,
       model: replay ? "payment-replay" : model,
+      ...(tunnel ? { transport: "ssh" } : {}),
       ok,
       rateLimited: result.telemetry?.rateLimited,
       planner: result.ok,

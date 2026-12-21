@@ -54,6 +54,7 @@ export interface HistoryTurn {
   readonly summary?: string;
   readonly interrupted: boolean;
   readonly pending: readonly string[];
+  readonly notes?: readonly string[];
   readonly attachments: readonly HistoryAttachment[];
 }
 interface TurnHandle {
@@ -463,6 +464,63 @@ export class SessionMemory {
   hasPendingActions() {
     return !!this.#db.sql.prepare("SELECT 1 FROM pending LIMIT 1").get();
   }
+  /** A missing receipt is never proof that the action failed. Keep the
+   * original chronological slot, but no replayable argument or approval. */
+  archiveUnverifiedActions() {
+    if (!this.hasPendingActions()) return;
+    this.#db.write(() => {
+      const role = "unverified_before_user_override";
+      for (const row of this.#db.rows(
+        "SELECT sequence,id,window_id FROM pending ORDER BY sequence",
+      )) {
+        const id = Number(row.window_id);
+        const updated = this.#db.sql
+          .prepare(
+            "UPDATE history_entries SET role=?,text=? WHERE cursor=? AND window_id=? AND role='dispatch'",
+          )
+          .run(
+            role,
+            this.#db.seal("history:" + id + ":" + role, role),
+            Number(row.sequence),
+            id,
+          );
+        if (!updated.changes) this.#append(id, role, role);
+        this.resolveAction(String(row.id), "not_executed");
+      }
+    });
+  }
+
+  get unverifiedCursor(): number | undefined {
+    const row = this.#db.sql
+      .prepare(
+        "SELECT cursor FROM history_entries WHERE role='unverified_before_user_override' ORDER BY cursor DESC LIMIT 1",
+      )
+      .get();
+    return row && Number(row.cursor);
+  }
+
+  /** Mark the reminder as seen, without changing the original outcome. */
+  markOverrideObserved(cursor: number) {
+    this.#db.write(() => {
+      const role = "override_observed";
+      for (const row of this.#db.rows(
+        "SELECT cursor,window_id FROM history_entries WHERE role='unverified_before_user_override' AND cursor<=?",
+        cursor,
+      )) {
+        this.#db.sql
+          .prepare("UPDATE history_entries SET role=?,text=? WHERE cursor=?")
+          .run(
+            role,
+            this.#db.seal(
+              "history:" + Number(row.window_id) + ":" + role,
+              "unverified_before_user_override",
+            ),
+            Number(row.cursor),
+          );
+      }
+    });
+  }
+
   pendingActions(): PendingAction[] {
     return this.#db.sql
       .prepare("SELECT * FROM pending ORDER BY sequence")
@@ -615,7 +673,9 @@ export class SessionMemory {
     const rows = this.#db.rows(
       `SELECT id,record FROM tasks t WHERE state='done' AND id<>?
        AND NOT EXISTS (SELECT 1 FROM pending p JOIN context_windows w
-         ON w.cursor=p.window_id WHERE w.task_id=t.id)`,
+         ON w.cursor=p.window_id WHERE w.task_id=t.id)
+       AND NOT EXISTS (SELECT 1 FROM history_entries h JOIN context_windows w
+         ON w.cursor=h.window_id WHERE w.task_id=t.id AND h.role='unverified_before_user_override')`,
       this.#current?.taskId ?? -1,
     );
     const remove = db.prepare(
@@ -757,6 +817,15 @@ export class SessionMemory {
         executedCommands: roles.get("action") ?? [],
         summary: roles.get("summary")?.[0],
         interrupted: roles.has("takeover"),
+        ...(roles.has("unverified_before_user_override") ||
+        roles.has("override_observed")
+          ? {
+              notes: [
+                ...(roles.get("unverified_before_user_override") ?? []),
+                ...(roles.get("override_observed") ?? []),
+              ],
+            }
+          : {}),
         attachments:
           Number(window.recorded_at) <= mediaCutoff
             ? []

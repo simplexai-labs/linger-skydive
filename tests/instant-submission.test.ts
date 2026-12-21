@@ -91,6 +91,220 @@ const submission = { submittedMonotonicMs: 150, targetPid: 42 };
 const original = buttons(1, ["Next", "Back"]);
 
 describe("Instant commands on submission", () => {
+  it("reports stale game input as terminal so the next draft can be sent", async () => {
+    const engine = new SkydiveEngine({
+      awaitCommandResults: true,
+      settings: {
+        mode: "drive",
+        provider: "fake",
+        instantCommandsEnabled: false,
+      },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ["hold w", "wait 200", "release w"],
+      }),
+    });
+    const client = new SkydiveControlClient({
+      socketPath: await engine.start(),
+      authToken: engine.authToken,
+    });
+    const labels: string[] = [];
+    const sent: string[] = [];
+    let seq = 1;
+    client.on("message", (msg) => {
+      if (msg.type === "computer.label.updated" && msg.data.state === "error")
+        labels.push(msg.data.label);
+      if (msg.type !== "computer.commands") return;
+      sent.push(...msg.data.cmds.map(({ verb }) => verb));
+      client.sendJson("computer.command.results", {
+        cmd_id: msg.data.cmd_id,
+        ok: false,
+        status: "skipped",
+        code: "stale_context",
+      });
+      observe(engine, frame(++seq, 20, 40));
+    });
+    try {
+      const ready = once(engine, "companionAuthenticated");
+      await client.connect(true);
+      await ready;
+      observe(engine, frame(1, 20, 40));
+      const result = await engine.runTurn(
+        "继续玩一把宝可梦\n用 WASD 走位躲避怪兽攻击，多捡道具",
+        {
+          requiresVision: true,
+          settleTimeoutMs: 20,
+        },
+      );
+      expect(result).toMatchObject({ ok: false, errorCode: "stale_context" });
+      expect(sent).toEqual(["hold", "hold"]);
+      await vi.waitFor(() => expect(labels).toHaveLength(1));
+      expect(labels[0]).toMatch(/screen|window|画面|窗口/i);
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
+  });
+
+  it.each(["hi", " Hi! ", "hello", "你好！", "嗨", "89+89"])(
+    "answers %s through the model without a screenshot or desktop input",
+    async (text) => {
+      const { engine, seen, sent } = instantEngine();
+      const labels: string[] = [];
+      const send = engine.server.sendJson;
+      vi.mocked(send).mockImplementation((type, data) => {
+        if (
+          type === "computer.label.updated" &&
+          "state" in data &&
+          data.state === "done"
+        )
+          labels.push(data.label);
+        if (type === "computer.commands")
+          sent.push(data as ComputerCommandsData);
+        return true;
+      });
+      observe(engine, frame(1, 40, 60), original);
+      const finished = once(engine, "turnCompleted");
+      engine.server.emit("message", {
+        type: "input.text",
+        data: {
+          text,
+          mode: "drive",
+          target_pid: 42,
+          submitted_monotonic_ms: 150,
+        },
+      });
+      observe(engine, frame(2, 40, 60), buttons(2, ["Next"]));
+      await finished;
+      expect(seen).toEqual([["guide", undefined, undefined]]);
+      expect(labels).toEqual(["Done"]);
+      expect(
+        vi.mocked(send).mock.calls.filter(([type]) => type === "say"),
+      ).toEqual([["say", { text: "remembered", speak: false }]]);
+      expect(sent).toEqual([]);
+    },
+  );
+
+  it("keeps a full explicit answer when the final line contains only a summary", async () => {
+    const text =
+      "第一段。" + "这是一句完整的回答。".repeat(30) + "末句标记 Q7M4。";
+    const engine = new SkydiveEngine({
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ["answer " + JSON.stringify(text), 'done "Answered"'],
+      }),
+    });
+    onTestFinished(() => engine.stop());
+    observe(engine, frame(1, 10, 40));
+    const labels: string[] = [];
+    vi.spyOn(engine.server, "sendJson").mockImplementation((type, data) => {
+      if (
+        type === "computer.label.updated" &&
+        "state" in data &&
+        data.state === "done"
+      )
+        labels.push(data.label);
+      return true;
+    });
+    const result = await engine.runTurn(
+      "请详细解释，最后一句加标记。不要操作。",
+    );
+    expect(result.ok).toBe(true);
+    expect(labels).toEqual(["Done"]);
+    const messages = vi.mocked(engine.server.sendJson).mock.calls;
+    expect(messages.filter(([type]) => type === "ink.draw")).toEqual([
+      ["ink.draw", expect.objectContaining({ shape: "answer", text })],
+    ]);
+    expect(
+      messages.some(
+        ([type, data]) =>
+          type === "say" ||
+          (type === "computer.label.updated" &&
+            "label" in data &&
+            data.label === text),
+      ),
+    ).toBe(false);
+  });
+
+  it.each([false, true])(
+    "never replaces a delivered say with a summary (across steps = %s)",
+    async (split) => {
+      const full = "第一段。" + "完整回答。".repeat(55) + "末句 Z19。";
+      let calls = 0;
+      const engine = new SkydiveEngine({
+        settings: {
+          mode: "drive",
+          provider: "fake",
+          instantCommandsEnabled: false,
+        },
+        modelAdapter: new FakeModelAdapter({
+          scriptedLines() {
+            calls++;
+            const say = "say " + JSON.stringify(full);
+            const done = 'done "Short summary"';
+            return split ? [calls === 1 ? say : done] : [say, done];
+          },
+        }),
+      });
+      onTestFinished(() => engine.stop());
+      const send = vi.spyOn(engine.server, "sendJson").mockReturnValue(true);
+      observe(engine, frame(1, 10, 40));
+      const result = await engine.runTurn("What can you see?", {
+        requiresVision: true,
+        maxTurns: 2,
+        settleTimeoutMs: 10,
+      });
+      expect(result.ok).toBe(true);
+      expect(calls).toBe(split ? 2 : 1);
+      expect(send.mock.calls.filter(([type]) => type === "say")).toEqual([
+        ["say", { text: full, speak: false }],
+      ]);
+      expect(
+        send.mock.calls.filter(
+          ([type, data]) =>
+            type === "computer.label.updated" &&
+            "state" in data &&
+            data.state === "done",
+        ),
+      ).toEqual([
+        ["computer.label.updated", expect.objectContaining({ label: "Done" })],
+      ]);
+    },
+  );
+
+  it("keeps a greeting followed by a game instruction visual and silent", async () => {
+    const engine = new SkydiveEngine({
+      settings: { mode: "drive", provider: "fake" },
+      awaitCommandResults: false,
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: (input) => {
+          expect(input.mode).toBe("drive");
+          expect(input.frameMeta?.seq).toBe(1);
+          return ["press w", 'done "Checked the board"'];
+        },
+      }),
+    });
+    onTestFinished(() => engine.stop());
+    const labels: string[] = [];
+    vi.spyOn(engine.server, "sendJson").mockImplementation((type, data) => {
+      if (
+        type === "computer.label.updated" &&
+        "state" in data &&
+        data.state === "done"
+      )
+        labels.push(data.label);
+      return true;
+    });
+    observe(engine, frame(1, 10, 40));
+    const result = await engine.runTurn("Hi，帮我玩宝可梦，按指南走位");
+    expect(result.ok).toBe(true);
+    expect(labels).toEqual(["Done"]);
+    const sent = vi.mocked(engine.server.sendJson).mock.calls;
+    expect(sent.filter(([type]) => type === "computer.commands")).toHaveLength(
+      1,
+    );
+    expect(sent.filter(([type]) => type === "say")).toEqual([]);
+  });
+
   it("binds the requested name and index to the same submitted control table", async () => {
     const { engine, sent, seen } = instantEngine();
     observe(engine, frame(1, 40, 60), original);
@@ -289,6 +503,8 @@ describe("Instant commands on submission", () => {
         relaunch_required: false,
       });
       await submit("请在屏幕上圈出标题。不要点击。");
+      await submit("请圈出一张照片。只圈照片，不点击。");
+      await submit("请圈出正文中介绍身份和经历的核心段落，只做标注。");
       await submit("请圈出标题，然后点击标题");
       await submit("Please highlight the title without clicking");
       await submit("Circle the first entry and click the next");
@@ -298,6 +514,8 @@ describe("Instant commands on submission", () => {
       await submit("请在字段填入姓名，不要点击保存");
       expect(modes).toEqual([
         "guide",
+        "guide",
+        "guide",
         "drive",
         "guide",
         "drive",
@@ -306,7 +524,13 @@ describe("Instant commands on submission", () => {
         "drive",
         "drive",
       ]);
-      expect(output).toEqual(["circle", "circle", "circle"]);
+      expect(output).toEqual([
+        "circle",
+        "circle",
+        "circle",
+        "circle",
+        "circle",
+      ]);
     } finally {
       await client.close();
       await engine.stop();

@@ -98,6 +98,8 @@ final class PointerPractice: NSView {
               size: 21, color: ink, leftAligned: true)
         label("等待按下", in: CGRect(x: x + 185, y: y + 143, width: width - 370, height: 36),
               size: 21, color: ink, field: dragState)
+        dragState.setAccessibilityIdentifier("pointer-drag")
+        dragState.setAccessibilityValue(dragState.stringValue)
         surface(CGRect(x: target.x - radius, y: target.y - radius, width: radius * 2, height: radius * 2),
                 color: NSColor(srgbRed: 0.91, green: 0.95, blue: 1, alpha: 1), radius: radius)
         label("B", in: CGRect(x: target.x - radius, y: target.y - 19, width: radius * 2, height: 40),
@@ -129,6 +131,12 @@ final class PointerPractice: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    private func updateDragState(_ value: String) {
+        guard dragState.stringValue != value else { return }
+        dragState.stringValue = value
+        dragState.setAccessibilityValue(value)
+    }
 
     private func moveToken(to center: CGPoint) {
         marker.setFrameOrigin(CGPoint(x: center.x - radius, y: center.y - radius))
@@ -174,7 +182,7 @@ final class PointerPractice: NSView {
         dragMoved = false
         dragReachedTarget = false
         dragEvents = 0
-        if pressedSource { dragState.stringValue = "已按住 A" }
+        if pressedSource { updateDragState("已按住 A") }
         record("down", event, ["fresh": fresh])
     }
 
@@ -188,7 +196,7 @@ final class PointerPractice: NSView {
         if pressedSource {
             moveToken(to: CGPoint(x: min(track.maxX - radius, max(track.minX + radius, p.x)),
                                   y: min(track.maxY - radius, max(track.minY + radius, p.y))))
-            dragState.stringValue = "拖动中"
+            updateDragState("拖动中")
         }
         record("drag", event)
     }
@@ -198,7 +206,7 @@ final class PointerPractice: NSView {
         if dropped { drops += 1 }
         if pressedSource {
             moveToken(to: source)
-            dragState.stringValue = dropped ? "已拖入 B 共 \(drops) 次" : "未拖入 B"
+            updateDragState(dropped ? "已拖入 B 共 \(drops) 次" : "未拖入 B")
         }
         var result: [String: Any] = ["dropped": dropped, "matched": pressedAt != nil]
         if let pressedAt {

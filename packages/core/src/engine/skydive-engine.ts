@@ -73,6 +73,7 @@ import {
 import {
   InstantCommandMatcher,
   asksOnlyForAnnotation,
+  isStandaloneConversation,
   observationRequest,
 } from "./instant-commands.js";
 import { requestsFieldEntry, activationRequest } from "./single-activation.js";
@@ -356,7 +357,7 @@ export class SkydiveEngine extends EventEmitter {
         if (this.#server.isClientConnected)
           this.#server.sendJson("turn.cancel", { reason });
       },
-      sendCommands: (data, mouseHeld = false) => {
+      sendCommands: (data, mouseHeld = false, receiptDeadline) => {
         const memory = this.#memory;
         const acting =
           data.mode !== "dry-run" &&
@@ -399,7 +400,7 @@ export class SkydiveEngine extends EventEmitter {
         if (pending && sent)
           this.#dispatchDeadlines.set(
             data.cmd_id,
-            performance.now() + this.#receiptTimeoutMs,
+            receiptDeadline ?? performance.now() + this.#receiptTimeoutMs,
           );
         return sent;
       },
@@ -435,7 +436,7 @@ export class SkydiveEngine extends EventEmitter {
       },
       sendSay: (text, speak) => {
         if (this.#privacyHold && !this.#privacyHold.textOnlySafe) return;
-        this.#memory?.noteReply(text);
+        if (!this.#privacyHold) this.#memory?.noteReply(text);
         this.#dispatchSay(text, this.#privacyHold ? false : speak);
       },
       sendInkDraw: (data) => {
@@ -444,7 +445,7 @@ export class SkydiveEngine extends EventEmitter {
           !(this.#privacyHold.textOnlySafe && data.shape === "answer")
         )
           return;
-        if (data.shape === "answer" && data.text)
+        if (!this.#privacyHold && data.shape === "answer" && data.text)
           this.#memory?.noteReply(data.text);
         this.#server.sendJson("ink.draw", data);
       },
@@ -588,8 +589,8 @@ export class SkydiveEngine extends EventEmitter {
       },
       onExecuteDelegatedTurn: (req) =>
         this.runTurn(req.instruction, { mode: req.mode }),
-      onStopRequested: (reason) => {
-        this.stopSession(reason);
+      onStopRequested: (reason, automatic) => {
+        this.#stopSession(reason, !automatic);
       },
       onBargeIn: () => {
         this.#abortStreamingTts();
@@ -678,7 +679,7 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   clearMemory(resetSettings = false): void {
-    this.stopSession();
+    this.#stopSession("user_stop", false);
     this.#sessionHistory = [];
     this.#memory?.clearMemory({ resetSettings });
     this.#syncLauncherHistory(true);
@@ -997,6 +998,13 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   stopSession(reason: SkydiveStopReason = "user_stop"): void {
+    this.#stopSession(
+      reason,
+      reason === "user_stop" || reason === "escape_killswitch",
+    );
+  }
+
+  #stopSession(reason: SkydiveStopReason, byUser: boolean): void {
     this.#discardVoiceInput();
     this.#releaseSpeechHold();
     this.#clearPlaybackEchoState();
@@ -1005,6 +1013,7 @@ export class SkydiveEngine extends EventEmitter {
     this.#cancelTurnWithCompanion(reason);
     this.#planner.getModelAdapter().release?.();
     this.#frameRing.clearSensitive();
+    if (byUser) this.#archiveSettledOverrides();
     this.#buddyState = "idle";
     this.#lastError = undefined;
     this.#launcher.working = false;
@@ -1065,7 +1074,7 @@ export class SkydiveEngine extends EventEmitter {
     if (this.#enabled === enabled) return;
     this.#enabled = enabled;
     if (!enabled) {
-      this.stopSession("user_stop");
+      this.#stopSession("user_stop", false);
       this.hide();
       return;
     }
@@ -1288,6 +1297,8 @@ export class SkydiveEngine extends EventEmitter {
       (this.#voice.voiceMode !== "off" && this.#voice.voiceMode !== "xai-live");
     const protectedTextOnly =
       this.#privacyHold?.textOnlySafe === true &&
+      options.fromEditor === true &&
+      !options.fromSpeech &&
       !options.scriptedInstantLines &&
       options.requiresVision !== true;
     if (
@@ -1310,9 +1321,14 @@ export class SkydiveEngine extends EventEmitter {
     this.#releaseSpeechHold();
     const observation = observationRequest(prompt);
     const recallOnly = observation === "recall";
+    const conversationOnly =
+      !options.scriptedInstantLines &&
+      options.requiresVision !== true &&
+      isStandaloneConversation(prompt);
     const requestedMode = options.mode ?? this.#settings.mode;
     const effectiveMode =
       recallOnly ||
+      conversationOnly ||
       (observation === "guide" && requestedMode !== "dry-run") ||
       protectedTextOnly ||
       this.#screenSuspended
@@ -1332,6 +1348,7 @@ export class SkydiveEngine extends EventEmitter {
     } else if (
       !this.#screenSuspended &&
       !recallOnly &&
+      !conversationOnly &&
       !protectedTextOnly &&
       this.#settings.instantCommandsEnabled &&
       !(effectiveMode === "background" && options.targetPid !== undefined)
@@ -1368,24 +1385,29 @@ export class SkydiveEngine extends EventEmitter {
       this.#screenSuspended ||
       protectedTextOnly ||
       recallOnly ||
+      conversationOnly ||
       (options.requiresVision === undefined &&
         screenPermissionDenied &&
         !instant);
     const fallbackNotice =
-      "Screen Recording permission is currently not granted, so no screenshot is attached. Answer conversational questions naturally using say and done. If the user asks to see or control the screen, briefly ask them to grant Screen Recording in Linger Settings -> Skydive and relaunch Linger, using say and done without issuing acting commands.";
+      "Screen Recording permission is currently not granted, so no screenshot is attached. Answer conversational questions naturally in the user’s language. If the user asks to see or control the screen, briefly ask them to grant Screen Recording in Linger Settings -> Skydive and relaunch Linger. Never act on the desktop.";
     const effectiveSystemPrompt = recallOnly
       ? 'Answer the question only from previous exchanges. Return one line: done "your answer". Say if the answer is unavailable. Never act on the desktop.'
-      : textOnlyFallback
-        ? [this.#settings.systemPrompt.trim(), fallbackNotice]
-            .filter((part) => part.length > 0)
-            .join("\n\n")
-        : this.#settings.systemPrompt || undefined;
+      : conversationOnly
+        ? "Respond naturally to the current message in the user’s language. Include the actual reply, never a status or a bare done. Never act on the desktop."
+        : textOnlyFallback
+          ? [this.#settings.systemPrompt.trim(), fallbackNotice]
+              .filter((part) => part.length > 0)
+              .join("\n\n")
+          : this.#settings.systemPrompt || undefined;
 
-    const memory = this.#memory;
+    const memory = protectedTextOnly ? undefined : this.#memory;
+    const byUser = options.fromEditor === true || options.fromSpeech === true;
     const requireReceipts =
       memory && (effectiveMode === "drive" || effectiveMode === "background");
     if (
-      requireReceipts &&
+      memory &&
+      (requireReceipts || byUser) &&
       this.#dispatchDeadlines.size &&
       memory.hasPendingActions()
     ) {
@@ -1401,10 +1423,21 @@ export class SkydiveEngine extends EventEmitter {
           parseErrors: [],
         };
     }
-    if (requireReceipts && memory.hasPendingActions()) {
+    if (byUser && memory && !request.aborted) this.#archiveSettledOverrides();
+    const override = memory?.unverifiedCursor;
+    const verifyPreviousAction =
+      override !== undefined && requireReceipts && !textOnlyFallback;
+    if (
+      memory &&
+      ((memory.hasPendingActions() && (requireReceipts || byUser)) ||
+        (verifyPreviousAction &&
+          (!byUser || !this.#planner.getModelAdapter().supportsVision)))
+    ) {
       const reason = "Verify the previous action before continuing.";
       this.#server.sendJson("computer.label.updated", {
-        state: "paused",
+        // No resumable turn was started. Allow a fresh explicit submission
+        // while keeping the unresolved receipt and its dispatch deadline.
+        state: "error",
         label: reason,
       });
       return {
@@ -1416,9 +1449,19 @@ export class SkydiveEngine extends EventEmitter {
         parseErrors: [],
       };
     }
-    const sessionContext = memory
-      ? memory.context(options.taskId)
-      : this.#buildSessionContext();
+    const history = protectedTextOnly
+      ? undefined
+      : memory
+        ? memory.context(options.taskId)
+        : this.#buildSessionContext();
+    const sessionContext = verifyPreviousAction
+      ? [
+          "unverified_before_user_override: Check the fresh screen before acting. An earlier action may already have taken effect. Never repeat it blindly. Pause if the result cannot be verified.",
+          history,
+        ]
+          .filter(Boolean)
+          .join("\n")
+      : history;
     const turn = memory?.beginTurn(prompt, options.taskId, options.fromEditor);
     this.#hasPendingTakeover = false;
     const gameMaxTurns =
@@ -1432,7 +1475,12 @@ export class SkydiveEngine extends EventEmitter {
       // Live sessions with durable storage always require native receipts.
       awaitCommandResults: requireReceipts ? true : undefined,
       coordinateSpace: this.#settings.coordinateSpace,
-      requiresVision: textOnlyFallback ? false : options.requiresVision,
+      requiresVision: verifyPreviousAction
+        ? true
+        : textOnlyFallback
+          ? false
+          : options.requiresVision,
+      verifyPreviousAction,
       systemPrompt: effectiveSystemPrompt,
       answerOnly: textOnlyFallback,
       readScreen:
@@ -1449,9 +1497,23 @@ export class SkydiveEngine extends EventEmitter {
       maxTurns: textOnlyFallback ? 1 : gameMaxTurns,
       settleTimeoutMs: options.settleTimeoutMs,
       enableLiveTyping: options.enableLiveTyping ?? this.#enableLiveTyping,
-      singleActionConfirmed,
-      ...instant,
+      singleActionConfirmed: !verifyPreviousAction && singleActionConfirmed,
+      ...(verifyPreviousAction ? undefined : instant),
     });
+    if (
+      verifyPreviousAction &&
+      result.ok &&
+      !request.aborted &&
+      !this.#privacyHold &&
+      memory === this.#memory &&
+      memory &&
+      turn &&
+      memory.currentTaskId === turn.taskId &&
+      result.telemetry?.steps?.some(
+        (step) => step.source === "model" && step.frameSeq > 0,
+      )
+    )
+      memory.markOverrideObserved(override);
     if (!result.ok && result.error) {
       this.#lastError = result.error;
     } else {
@@ -1483,6 +1545,8 @@ export class SkydiveEngine extends EventEmitter {
       first_action_ms: stats?.ttfaMs,
       total_ms: stats?.totalMs,
       parse_errors: stats?.parseErrorCount,
+      empty_action_count: stats?.emptyActionCount,
+      validation_retry_count: stats?.validationRetryCount,
       commands: result.records.flatMap(({ commandResult: receipt }) => {
         if (
           !receipt ||
@@ -1510,6 +1574,10 @@ export class SkydiveEngine extends EventEmitter {
         replaced_by_frame: step.replacedByFrameSeq,
         input_ready_ms: step.inputReadyMs,
         delta_ms: step.firstDeltaMs,
+        finish_reason: step.finishReason,
+        raw_response_present: step.rawResponsePresent,
+        raw_first_delta_ms: step.rawFirstDeltaMs,
+        reasoning_extraction_count: step.reasoningExtractionCount,
         delta_count: step.deltaCount,
         max_delta_gap_ms: step.maxDeltaGapMs,
         capture_to_queue_ms: step.captureToQueueMs,
@@ -1753,6 +1821,16 @@ export class SkydiveEngine extends EventEmitter {
     return this.#latestInput.signal;
   }
 
+  #archiveSettledOverrides(): void {
+    if (this.#privacyHold || !this.#memory?.hasPendingActions()) return;
+    // Expiry ends the live wait. It never establishes a negative receipt.
+    const now = performance.now();
+    for (const [id, deadline] of this.#dispatchDeadlines)
+      if (deadline <= now) this.#dispatchDeadlines.delete(id);
+    if (this.#dispatchDeadlines.size === 0)
+      this.#memory.archiveUnverifiedActions();
+  }
+
   #waitForDispatchedInput(signal: AbortSignal): Promise<void> {
     const until = Math.max(...this.#dispatchDeadlines.values());
     if (signal.aborted || until <= performance.now()) return Promise.resolve();
@@ -1761,6 +1839,7 @@ export class SkydiveEngine extends EventEmitter {
       label: "Checking previous action",
     });
     return new Promise((resolve) => {
+      let timeout: ReturnType<typeof setTimeout>;
       const finish = () => {
         clearTimeout(timeout);
         this.off("commandResult", check);
@@ -1768,14 +1847,17 @@ export class SkydiveEngine extends EventEmitter {
         resolve();
       };
       const check = () => {
-        if (!this.#dispatchDeadlines.size) finish();
+        // A receipt may remove the longest deadline. Always consult the
+        // remaining live actions, including after an early timer wake-up.
+        const left =
+          Math.max(...this.#dispatchDeadlines.values()) - performance.now();
+        if (signal.aborted || left <= 0) return finish();
+        clearTimeout(timeout);
+        timeout = setTimeout(check, Math.ceil(left));
       };
-      const timeout = setTimeout(
-        finish,
-        Math.max(0, until - performance.now()),
-      );
       this.on("commandResult", check);
       signal.addEventListener("abort", finish, { once: true });
+      check();
     });
   }
 
@@ -1991,10 +2073,7 @@ export class SkydiveEngine extends EventEmitter {
             msg.data.interrupt_monotonic_ms,
           );
         }
-        this.#planner.recordPhysicalInterrupt(
-          msg.data.interrupt_monotonic_ms,
-          msg.data.interrupt_ntp_ms,
-        );
+        this.#planner.recordPhysicalInterrupt(msg.data.interrupt_monotonic_ms);
         if (msg.data.reason === "user_takeover") {
           // Cooperative shared control: yield the in-flight physical input batch,
           // wait for user input to settle, then re-inspect the fresh screen and continue.
@@ -2423,7 +2502,7 @@ export class SkydiveEngine extends EventEmitter {
         this.#logger.info("skydive.voice.speech_hold_timeout", {});
         // An unknown transcript can be a stop. Never resume a desktop
         // action on a timer without a decision from the recognizer.
-        this.stopSession("user_stop");
+        this.#stopSession("user_stop", false);
         this.#server.sendJson("computer.label.updated", {
           state: "error",
           label: "Speech timed out. Task stopped.",
@@ -2532,7 +2611,10 @@ export class SkydiveEngine extends EventEmitter {
         if (this.#planner.isRunning) {
           this.#cancelTurnWithCompanion("voice_correction");
         }
-        const result = await this.runTurn(trimmed, options);
+        const result = await this.runTurn(trimmed, {
+          ...options,
+          fromSpeech: true,
+        });
         this.emit("turnCompleted", result);
         return;
       }
@@ -2608,6 +2690,7 @@ export class SkydiveEngine extends EventEmitter {
         }
         const result = await this.runTurn(trimmed, {
           ...options,
+          fromSpeech: true,
           requiresVision: false,
           maxTurns: 1,
           singleActionConfirmed: true,

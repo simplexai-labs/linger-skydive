@@ -135,6 +135,222 @@ async function connect(engine: SkydiveEngine) {
   return client;
 }
 
+function leaveUncertainAction(engine: SkydiveEngine) {
+  const memory = engine.memory!;
+  const original = memory.beginTurn("Original task");
+  memory.beforeDispatch("pending-one", "click 400 300");
+  memory.beforeDispatch("pending-two", "type");
+  memory.endTurn(original, "incomplete");
+  return original;
+}
+
+function pushFrame(engine: SkydiveEngine, seq: number, time?: number) {
+  const meta = observation(seq, time);
+  engine.composition.updateFromMeta(meta);
+  engine.frameRing.pushMeta(meta);
+  engine.frameRing.pushJpeg(seq, Date.now(), new Uint8Array([seq]));
+}
+
+describe("unverified user override", () => {
+  it("requires an explicit stop, preserves the original history and survives restart and small talk", async () => {
+    const dir = temporaryStore();
+    const engine = new SkydiveEngine({
+      ...dir,
+      settings: { mode: "drive", provider: "fake" },
+    });
+    const original = leaveUncertainAction(engine);
+    try {
+      engine.setEnabled(false);
+      engine.clearMemory();
+      expect(engine.memory!.pendingActions()).toHaveLength(2);
+      engine.server.emit("message", {
+        type: "ui.action",
+        data: { action: "stop" },
+      });
+      expect(engine.memory!.pendingActions()).toEqual([]);
+      engine.memory!.acknowledge("pending-one", true);
+      expect(engine.history()).toMatchObject([
+        {
+          id: original.id,
+          outcome: "incomplete",
+          pending: [],
+          executedCommands: [],
+          notes: [
+            "unverified_before_user_override",
+            "unverified_before_user_override",
+          ],
+        },
+      ]);
+    } finally {
+      await engine.stop();
+    }
+    const calls: PlannerTurnInput[] = [];
+    const next = new SkydiveEngine({
+      ...dir,
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines(input) {
+          calls.push(input);
+          return ['done "OK"'];
+        },
+      }),
+    });
+    try {
+      expect((await next.runTurn("hi", { fromEditor: true })).ok).toBe(true);
+      expect(calls[0]?.sessionContext).not.toContain(
+        "unverified_before_user_override",
+      );
+      expect(
+        (await next.runTurn("Continue", { requiresVision: false }))
+          .cancelledReason,
+      ).toBe("effect_unknown");
+      expect(calls).toHaveLength(1);
+    } finally {
+      await next.stop();
+    }
+  });
+
+  it.each(["fromEditor", "fromSpeech"] as const)(
+    "requires a new visual observation for %s before bypassing the pending lock",
+    async (source) => {
+      const calls: PlannerTurnInput[] = [];
+      const engine = new SkydiveEngine({
+        ...temporaryStore(),
+        settings: { mode: "drive", provider: "fake" },
+        modelAdapter: new FakeModelAdapter({
+          scriptedLines(input) {
+            calls.push(input);
+            return ['done "Observed"'];
+          },
+        }),
+      });
+      const client = await connect(engine);
+      const sent: string[] = [];
+      client.on("message", (msg: HostToCompanionMessage) => {
+        sent.push(msg.type);
+        if (msg.type === "computer.inspect.request") {
+          pushFrame(engine, 2, 90);
+          pushFrame(engine, 3, 300);
+        }
+      });
+      try {
+        leaveUncertainAction(engine);
+        pushFrame(engine, 1, 100);
+        const result = await engine.runTurn("Check current state", {
+          [source]: true,
+          requiresVision: false,
+          scriptedInstantLines: ["press w"],
+        });
+        expect(result.ok).toBe(true);
+        expect(engine.memory!.pendingActions()).toEqual([]);
+        expect(calls[0]?.frameMeta?.seq).toBe(3);
+        expect(calls[0]?.sessionContext).toContain(
+          "unverified_before_user_override",
+        );
+        expect(calls[0]?.sessionContext).not.toContain("click 400 300");
+        expect(sent).not.toContain("computer.commands");
+        expect(
+          (
+            await engine.runTurn("Check again", {
+              fromEditor: true,
+              requiresVision: true,
+            })
+          ).ok,
+        ).toBe(true);
+        expect(calls[1]?.sessionContext).not.toContain(
+          "unverified_before_user_override",
+        );
+        expect(engine.history()[0]).toMatchObject({
+          notes: [
+            "unverified_before_user_override",
+            "unverified_before_user_override",
+          ],
+          executedCommands: [],
+        });
+      } finally {
+        await client.close();
+        await engine.stop();
+      }
+    },
+  );
+
+  it("does not consume the prompt when the next observation is cancelled", async () => {
+    const engine = new SkydiveEngine({
+      ...temporaryStore(),
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({ scriptedLines: ['done "OK"'] }),
+    });
+    const client = await connect(engine);
+    try {
+      leaveUncertainAction(engine);
+      pushFrame(engine, 1);
+      const inspect = vi.spyOn(engine.server, "sendJson");
+      const turn = engine.runTurn("Check current state", {
+        fromEditor: true,
+        requiresVision: true,
+      });
+      await vi.waitFor(
+        () =>
+          expect(
+            inspect.mock.calls.some(
+              ([type]) => type === "computer.inspect.request",
+            ),
+          ).toBe(true),
+        { timeout: 400 },
+      );
+      engine.stopSession();
+      expect((await turn).ok).toBe(false);
+      expect(
+        (await engine.runTurn("Continue", { requiresVision: false }))
+          .cancelledReason,
+      ).toBe("effect_unknown");
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
+  });
+
+  it("keeps live receipts gated and allows a new typed request only after the timeout", async () => {
+    const engine = new SkydiveEngine({
+      ...temporaryStore(),
+      commandResultTimeoutMs: 220,
+      settings: {
+        mode: "drive",
+        provider: "fake",
+        instantCommandsEnabled: false,
+      },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines(input) {
+          return input.userText === "Old"
+            ? ["click 30 40", "done"]
+            : ['done "Hello"'];
+        },
+      }),
+    });
+    const client = await connect(engine);
+    try {
+      const turn = engine.runTurn("Old", { requiresVision: false });
+      await vi.waitFor(() =>
+        expect(engine.memory!.pendingActions()).toHaveLength(1),
+      );
+      engine.stopSession();
+      expect(engine.memory!.pendingActions()).toHaveLength(1);
+      const next = engine.runTurn("hi", { fromEditor: true });
+      expect(engine.memory!.pendingActions()).toHaveLength(1);
+      await turn;
+      expect((await next).ok).toBe(true);
+      expect(engine.memory!.pendingActions()).toHaveLength(0);
+      expect(engine.history()[0]).toMatchObject({
+        notes: ["unverified_before_user_override"],
+        executedCommands: [],
+      });
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
+  });
+});
+
 describe("account-scoped task memory", () => {
   it("hands only typed user prompts to an authenticated editor after restarting and clears the editor immediately", async () => {
     const storage = temporaryStore();
@@ -634,7 +850,13 @@ describe("account-scoped task memory", () => {
     }
   });
 
-  it.each(["ok", "effect_unknown", "superseded"] as const)(
+  it.each([
+    "ok",
+    "effect_unknown",
+    "superseded",
+    "typed",
+    "typed_superseded",
+  ] as const)(
     "cancels the old batch before waiting for its %s receipt",
     async (code) => {
       const calls: string[] = [];
@@ -669,17 +891,22 @@ describe("account-scoped task memory", () => {
       try {
         const old = engine.runTurn("Old", { requiresVision: false });
         await vi.waitFor(() => expect(ids.length).toBe(1));
-        const correction = engine.runTurn("New", { requiresVision: false });
+        const correction = engine.runTurn("New", {
+          requiresVision: false,
+          fromEditor: code.startsWith("typed"),
+        });
         await vi.waitFor(() => expect(cancel).toBe(true));
         expect(calls).toEqual(["Old"]);
-        const last =
-          code === "superseded"
-            ? engine.runTurn("Latest", { requiresVision: false })
-            : undefined;
+        const last = code.endsWith("superseded")
+          ? engine.runTurn("Latest", {
+              requiresVision: false,
+              fromSpeech: code === "typed_superseded",
+            })
+          : undefined;
         client.sendJson("computer.command.results", {
           cmd_id: ids[0]!,
           ok: code !== "effect_unknown",
-          code,
+          code: code === "effect_unknown" ? code : "ok",
         });
         expect((await old).ok).toBe(false);
         expect(ids.length).toBe(1);
@@ -695,6 +922,14 @@ describe("account-scoped task memory", () => {
           expect(result.ok).toBe(true);
           expect(calls).toEqual(["Old", "New"]);
         }
+        if (code.startsWith("typed")) {
+          expect(engine.memory!.pendingActions()).toEqual([]);
+          expect(engine.memory!.unverifiedCursor).toBeUndefined();
+          expect(engine.history()[0]?.executedCommands).toHaveLength(1);
+          expect(engine.history()[0]?.notes ?? []).not.toContain(
+            "unverified_before_user_override",
+          );
+        }
       } finally {
         await client.close();
         await engine.stop();
@@ -705,6 +940,7 @@ describe("account-scoped task memory", () => {
   it("accepts only typed answers after an explicit native recheck without screen recording", async () => {
     const inputs: PlannerTurnInput[] = [];
     const engine = new SkydiveEngine({
+      ...temporaryStore(),
       settings: { mode: "drive", provider: "fake" },
       modelAdapter: new FakeModelAdapter({
         scriptedLines: (input) => {
@@ -714,6 +950,8 @@ describe("account-scoped task memory", () => {
       }),
     });
     const client = await connect(engine);
+    leaveUncertainAction(engine);
+    const previous = engine.history();
     let actions = 0;
     client.on("message", (msg: HostToCompanionMessage) => {
       if (msg.type === "computer.commands") actions++;
@@ -746,6 +984,11 @@ describe("account-scoped task memory", () => {
       const voice = once(engine, "turnCompleted");
       client.sendJson("input.text", { text: "press space", source: "voice" });
       expect((await voice)[0].ok).toBe(false);
+      expect((await engine.runTurn("hi", { fromSpeech: true })).ok).toBe(false);
+      expect((await engine.runTurn("hi")).ok).toBe(false);
+      expect(engine.history()).toEqual(previous);
+      expect(engine.memory!.pendingActions()).toHaveLength(2);
+      expect(inputs[0]?.sessionContext).toBeUndefined();
       await nack();
       expect((await engine.runTurn("How are you?")).ok).toBe(false);
       expect(inputs).toHaveLength(1);
@@ -1437,8 +1680,20 @@ describe("memory at the companion boundary", () => {
         }),
       });
       const client = await connect(engine);
+      const labels: string[] = [];
+      const failures: string[] = [];
       let dispatched = 0;
       client.on("message", (packet: HostToCompanionMessage) => {
+        if (
+          packet.type === "computer.label.updated" &&
+          packet.data.state === "error"
+        )
+          failures.push(packet.data.label);
+        if (
+          packet.type === "computer.label.updated" &&
+          packet.data.label.includes("Verify the previous action")
+        )
+          labels.push(packet.data.state);
         if (packet.type !== "computer.commands") return;
         dispatched++;
         const receipt = { cmd_id: packet.data.cmd_id, ok: code === "ok", code };
@@ -1457,11 +1712,19 @@ describe("memory at the companion boundary", () => {
         expect(engine.memory?.hasPendingActions()).toBe(
           code === "effect_unknown",
         );
+        if (code === "effect_unknown")
+          await vi.waitFor(() =>
+            expect(failures).toContain(
+              "Action not confirmed. Check the screen before continuing.",
+            ),
+          );
         if (code !== "ok") {
           expect((await engine.runTurn("Do not replay")).cancelledReason).toBe(
             code,
           );
           expect(engine.history()).toHaveLength(1);
+          if (code === "effect_unknown")
+            await vi.waitFor(() => expect(labels).toEqual(["error"]));
         }
       } finally {
         await client.close();

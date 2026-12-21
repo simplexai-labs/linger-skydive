@@ -2,6 +2,7 @@
 // Only a separately copied, version-checked app under this directory is staged.
 import {
   readFileSync,
+  lstatSync,
   writeFileSync,
   copyFileSync,
   cpSync,
@@ -16,7 +17,37 @@ import { join, resolve, basename } from "node:path";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
+import {
+  previewFiles as extraFiles,
+  requireSigningIdentity,
+  verifySignature,
+} from "./signature.mjs";
+
+const signingIdentity = requireSigningIdentity(
+  process.env.SKYDIVE_SIGN_IDENTITY,
+);
 const root = realpathSync(process.cwd());
+function sign(file, ...args) {
+  const keychain = process.env.SKYDIVE_SIGN_KEYCHAIN;
+  const signer = process.env.SKYDIVE_PREVIEW_SIGNER || "/usr/bin/codesign";
+  if (
+    signer !== "/usr/bin/codesign" &&
+    (!keychain ||
+      realpathSync(signer) !== signer ||
+      statSync(signer).uid !== process.getuid() ||
+      statSync(signer).mode & 0o022)
+  )
+    throw Error("Expected a private lab signer and keychain");
+  execFileSync(signer, [
+    "--force",
+    "--sign",
+    signingIdentity,
+    ...(keychain ? ["--keychain", keychain] : []),
+    ...args,
+    file,
+  ]);
+  verifySignature(file, signingIdentity);
+}
 const target = join(root, "Linger Codex.app");
 const resources = join(target, "Contents/Resources");
 const desktop = join(resources, "app/dist/main");
@@ -29,8 +60,10 @@ const version = execFileSync(
 ).trim();
 if (
   version !== "0.2.3" ||
-  ![target, desktop, native].every((p) => realpathSync(p) === p) ||
-  target.startsWith("/Applications/")
+  ![target, desktop, native, plist].every((p) => realpathSync(p) === p) ||
+  target.startsWith("/Applications/") ||
+  target.startsWith(join(process.env.HOME, "Applications") + "/") ||
+  (process.env.SKYDIVE_LAB && root !== realpathSync(process.env.SKYDIVE_LAB))
 )
   throw Error("Expected an isolated copy of Linger 0.2.3");
 const baseline = readFileSync(join(root, "host-baseline.mjs"), "utf8");
@@ -40,7 +73,9 @@ const approvedBaseline =
 if (digest(baseline) !== approvedBaseline)
   throw Error("Verify the Linger source version before updating host anchors");
 const staged = join(root, "staged/LingerSkydive.app");
-execFileSync("codesign", ["--verify", "--deep", "--strict", staged]);
+for (const file of [staged, join(root, "staged/FixtureApp.app")])
+  verifySignature(file, signingIdentity);
+execFileSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", target]);
 if (!existsSync("core/index.js"))
   throw Error("Build and stage packages/core/dist first");
 let source = baseline;
@@ -107,7 +142,7 @@ patch(
 );
 patch(
   "if (process.env.LINGER_DESKTOP_USER_DATA)\n  app4.setPath",
-  `process.env.LINGER_DESKTOP_USER_DATA = path76.join(app4.getPath("appData"), "Linger Skydive Codex", process.argv.includes("--verify-skydive") ? "verification" : "interactive");
+  `process.env.LINGER_DESKTOP_USER_DATA = path76.join(app4.getPath("appData"), "Linger Skydive Codex", process.argv.includes("--verify-skydive") ? "verification" : process.argv.includes("--practice-timing") ? "lab" : "interactive");
 if (process.env.LINGER_DESKTOP_USER_DATA)
   app4.setPath`,
 );
@@ -116,7 +151,7 @@ patch(
   `  void app4.whenReady().then(async () => {
     const {launchPreview} = await import("./preview.mjs");
     return launchPreview({SkydiveModule, SkydiveModelBridge, SkydiveSecretStore, ConfigStore, EventBus, skydiveCodexRuntime, PreviewCore});
-  }).catch(error => { console.error("Preview start failed:", error.message); app4.exit(1); });`,
+  }).catch(error => { console.error("Preview start failed"); app4.exit(1); });`,
 );
 source = 'import * as PreviewCore from "./preview-core/index.js";\n' + source;
 const core = join(desktop, "preview-core");
@@ -150,12 +185,13 @@ const python = installed(
 );
 const manifest = {
   ...(kitPath && python ? { kit: { path: kitPath, python } } : {}),
+  signingIdentity,
   hostVersion: version,
   hostDigest: approvedBaseline,
   shellDigest: digest(
     JSON.stringify([
       digest(source),
-      ...["preview.mjs", "local-runtime.mjs"].map((name) =>
+      ...extraFiles.map((name) =>
         digest(readFileSync(new URL("./" + name, import.meta.url))),
       ),
     ]),
@@ -171,6 +207,28 @@ if (
   basename(target) !== "Linger Codex.app"
 )
   throw Error("Not a staging app");
+const pair = join(root, "pair-lab");
+if (existsSync(pair)) verifySignature(pair, signingIdentity);
+for (const file of [
+  core,
+  ...["index.mjs", "preview-build.json", ...extraFiles].map((name) =>
+    join(desktop, name),
+  ),
+]) {
+  const info = lstatSync(file, { throwIfNoEntry: false });
+  if (info && (info.isSymbolicLink() || (info.isFile() && info.nlink !== 1)))
+    throw Error("Unsafe staging input");
+}
+execFileSync("/usr/bin/swiftc", [
+  "-parse-as-library",
+  "-j",
+  "1",
+  "-O",
+  fileURLToPath(new URL("./paired-ui.swift", import.meta.url)),
+  "-o",
+  pair,
+]);
+sign(pair, "--identifier", "com.heylinger.skydive.codexpreview.probe");
 rmSync(core, { recursive: true, force: true });
 cpSync(resolve("core"), core, {
   recursive: true,
@@ -183,19 +241,16 @@ writeFileSync(
   join(desktop, "preview-build.json"),
   JSON.stringify(manifest, null, 2),
 );
-copyFileSync(
-  fileURLToPath(new URL("./preview.mjs", import.meta.url)),
-  join(desktop, "preview.mjs"),
-);
-copyFileSync(
-  fileURLToPath(new URL("./local-runtime.mjs", import.meta.url)),
-  join(desktop, "local-runtime.mjs"),
-);
+for (const name of extraFiles)
+  copyFileSync(
+    fileURLToPath(new URL("./" + name, import.meta.url)),
+    join(desktop, name),
+  );
 writeFileSync(join(desktop, "index.mjs"), source);
 if (
   digest(
     JSON.stringify(
-      ["index.mjs", "preview.mjs", "local-runtime.mjs"].map((name) =>
+      ["index.mjs", ...extraFiles].map((name) =>
         digest(readFileSync(join(desktop, name))),
       ),
     ),
@@ -211,8 +266,8 @@ for (const [key, value] of Object.entries({
   CFBundleDisplayName: "Linger Codex",
 }))
   execFileSync("plutil", ["-replace", key, "-string", value, plist]);
-execFileSync("codesign", ["--force", "--sign", "-", target]);
-execFileSync("codesign", ["--verify", "--deep", "--strict", target]);
+verifySignature(native, signingIdentity);
+sign(target);
 if (
   digest(readFileSync(join(native, "Contents/MacOS/linger-skydive"))) !==
   nativeDigest

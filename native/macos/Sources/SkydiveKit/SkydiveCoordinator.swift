@@ -179,15 +179,20 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     func attachSettings(_ channel: HostSettingsSocket?) {
         settingsChannel = channel
-        channel?.onMessage = { [weak self] data in
-            DispatchQueue.main.async { [weak self] in
-                guard let self, let sequence = data["sequence"]?.intValue else { return }
+        overlayController.composerMenu.refreshHostUI = { [weak channel] in
+            channel?.request(#"{"sequence":1,"refresh":true,"hostUIOnly":true}"#) {}
+        }
+        channel?.onMessage = { [weak self, weak channel] data in
+            DispatchQueue.main.async { [weak self, weak channel] in
+                guard let self, let channel, self.settingsChannel === channel,
+                      let sequence = data["sequence"]?.intValue else { return }
                 if sequence > 0, let open = data["hostUI"]?.boolValue {
+                    guard self.overlayController.composerMenu.acceptHostUI(open, sequence: sequence) else { return }
                     self.micCapture.setHostUI(open)
                     self.overlayController.pauseEditorForMenu(.host, active: open)
                     self.updateVideoPause(.hostUI, active: open)
                     if data["refresh"]?.boolValue != true {
-                        self.settingsChannel?.request("{\"sequence\":\(sequence),\"hostUI\":\(open)}") {}
+                        channel.request("{\"sequence\":\(sequence),\"hostUI\":\(open)}") {}
                     }
                 }
                 if sequence < -1 {
@@ -287,6 +292,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.settingsChannel?.state(visible: false, working: false, returning: false, sessionReady: false)
                 self.inputTap.setComposerCapturingText(false)
                 self.overlayController.blurComposer()
+                self.overlayController.hideReplyBubble()
+                self.overlayController.clearInk()
                 self.commandExecutor.cancelCurrentExecution()
                 self.commandExecutor.resetHostSpeechHold()
                 _ = self.modifierTracker.releaseIfPermitted()
@@ -784,6 +791,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
             self.inputTap.setComposerCapturingText(false)
             self.overlayController.blurComposer()
+            self.overlayController.hideReplyBubble()
+            self.overlayController.clearInk()
             self.suppressDesktop(.secureInput, bundle: nil)
             self.speechManager.clearAudio()
         }
@@ -1008,6 +1017,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if source == nil { rememberTextInputIfIdle() }
     }
 
+    private var mayPresentReply: Bool {
+        stateLock.withLock {
+            !voicePrivacy.blocked || (!voicePrivacy.awaitingUnlock && voicePrivacy.textOnlySurface != nil)
+        }
+    }
+
     private func handleEnvelope(_ envelope: WireEnvelope) {
         switch envelope.type {
         case "session.created":
@@ -1070,7 +1085,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 } else if activeMode == .drive && (state == .thinking || state == .working) {
                     inputTap.setDrivingTurn(true)
                 }
-                overlayController.updateState(state, label: label, detail: detail)
+                let showText = mayPresentReply
+                overlayController.updateState(state, label: showText ? label : state.rawValue.capitalized,
+                                              detail: showText ? detail : nil)
                 // The control peer already knows its own label. Publish changes
                 // to the independent host observer without echoing the label.
                 if stateChanged { emitLauncherState(reportToControl: false) }
@@ -1095,6 +1112,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 // warm-up image. A confirmation's turn.cancel is still strict.
                 let seq = envelope.data["cleared_before_seq"]?.intValue.flatMap { UInt64(exactly: $0) }
                 let speechFlush = clearReason == "user_barge_in" && seq.map(commandExecutor.awaitsSpeechReply) == true
+                if clearReason == "escape" || clearReason == "stop" { overlayController.hideReplyBubble() }
                 cancelActiveExecutionFromHost(recordInputBoundary: !speechFlush)
             }
 
@@ -1105,6 +1123,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             // taken before the host sent its cancellation.
             let reason = envelope.data["reason"]?.stringValue
             let replacing = reason == "superseded_by_new_turn" || reason == "voice_correction"
+            overlayController.hideReplyBubble()
             cancelActiveExecutionFromHost(recordInputBoundary: !replacing)
 
         case "computer.hold":
@@ -1139,6 +1158,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             handleConfirmRequest(envelope.data)
 
         case "say":
+            guard mayPresentReply else { return }
             let text = envelope.data["text"]?.stringValue ?? ""
             let speak = envelope.data["speak"]?.boolValue ?? true
             if !text.isEmpty {
@@ -1150,6 +1170,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
 
         case "ink.draw":
+            guard mayPresentReply else { return }
             if let payload = decodeDictionary(envelope.data, as: InkDrawPayload.self) {
                 overlayController.drawInk(payload: payload)
             }
@@ -1851,6 +1872,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         speechManager.clearAudio()
         overlayController.clearInk()
+        overlayController.hideReplyBubble()
         cancelPendingConfirmIfAny()
         stateLock.withLock {
             taskState = .idle
@@ -1961,6 +1983,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
             if let submission, submission.revision == revision, submission.mode == currentMode,
                surface != nil, voicePrivacy.textOnlySurface == surface {
+                overlayController.beginFollowUp()
                 socketClient.sendText(type: "input.text", data: [
                     "text": .string(submission.text), "mode": .string(submission.mode.rawValue),
                 ])
@@ -1972,7 +1995,6 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if submission != nil {
             if sent {
                 rememberTextInputIfIdle()
-                overlayController.beginFollowUp()
             }
             else { overlayController.showBanner("Return to a safe window and try again") }
         }
@@ -2008,6 +2030,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             voicePrivacy.suppress(at: SkydiveProtocolConstants.monotonicNowMs())
             return isMicStreaming
         }
+        overlayController.hideReplyBubble()
+        overlayController.clearInk()
         scheduleTextPrivacyProbe()
         guard wasActive else { return }
         // Never stop an audio engine synchronously on its own render thread.

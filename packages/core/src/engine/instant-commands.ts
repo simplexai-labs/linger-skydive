@@ -9,6 +9,21 @@ const PAGE_FRACTION = 0.85;
 const REPEAT_SCROLL_WINDOW_MS = 15_000;
 const MAX_INSTANT_CHARS = 200;
 
+/** Only a self-contained greeting or arithmetic expression needs no desktop.
+ * Quoted text, mixed instructions and screen questions stay on the normal path. */
+export function isStandaloneConversation(text: string): boolean {
+  const query = text.trim();
+  if (!query || query.length > MAX_INSTANT_CHARS) return false;
+  return (
+    /^(?:hi|hello|hey|\u4f60\u597d|\u60a8\u597d|\u55e8|\u54c8\u55bd|\u54c8\u7f57)[\s.!,?\u3002\uff01\uff1f\uff0c]*$/iu.test(
+      query,
+    ) ||
+    /^\d+(?:\.\d+)?(?:\s*[+\-*/\u00d7\u00f7\uff0b]\s*\d+(?:\.\d+)?)+\s*[=?\uff1f]*$/u.test(
+      query,
+    )
+  );
+}
+
 /** A direct question about a previous answer has no new visual target.
  * Mixed requests (copy it, compare it to the screen, etc.) stay visual. */
 export function asksAboutPreviousReply(text: string): boolean {
@@ -102,7 +117,7 @@ export function asksOnlyForAnnotation(text: string): boolean {
       "",
     )
     .replace(
-      /(?:\u4e0d\u8981|\u522b|\u7981\u6b62)(?:\u70b9\u51fb|\u64cd\u4f5c)/gu,
+      /(?:\u4e0d\u8981|\u522b|\u7981\u6b62|(?<!\u4e0d\u5f97)\u4e0d)(?:\u70b9\u51fb|\u64cd\u4f5c)/gu,
       "",
     );
   return !/(?:\b(?:and|then|after|before|also|click|tap|drag|type|paste|open|press|scroll|fill|select|save|submit|delete|send)\b|\u7136\u540e|\u4e4b\u540e|\u63a5\u7740|\u518d|\u5e76|\u70b9\u51fb|\u70b9\u6309|\u62d6|\u6253\u5f00|\u586b|\u8f93\u5165|\u6309\u4e0b|\u7c98\u8d34|\u6eda\u52a8|\u9009\u4e2d|\u4fdd\u5b58|\u63d0\u4ea4|\u5220\u9664|\u53d1\u9001)/u.test(

@@ -461,6 +461,16 @@ export class LineParser {
     }
   }
 
+  // A single unquoted reference is safe to quote only for the non-acting
+  // terminal reply. Never repair a coordinate, target or executable line.
+  repairDone(parsed: LineParseOutcome): LineParseOutcome {
+    if (parsed.ok) return parsed;
+    const word = /^done[ \t]+([\p{L}\p{N}][\p{L}\p{M}\p{N}._-]{0,127})$/u.exec(
+      parsed.line,
+    )?.[1];
+    return word ? this.parseLine("done " + JSON.stringify(word)) : parsed;
+  }
+
   parseLine(rawLine: string): LineParseOutcome {
     const line = preprocessLine(rawLine);
     let tokens: Token[];

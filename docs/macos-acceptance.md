@@ -99,6 +99,63 @@ The practice view uses native capture dimensions and JPEG quality. It handles co
 `--input-audio` feeds generated speech through the live input protocol without using a physical microphone.
 Use Astra only with test content intended for the selected model service.
 
+### Signed foreground acceptance
+
+Use a private lab directory on an unlocked, single-screen test Mac.
+Set `SKYDIVE_LAB` to its real absolute path and `SKYDIVE_SIGN_IDENTITY` to the fixed certificate fingerprint before packaging or staging.
+Keep the signing key in its own keychain. The runner checks the exact certificate, signed bundles and staged content.
+Copy `scripts/m5-acceptance.sh` alongside the preview sources. Grant Screen Recording and Accessibility to the staged GUI only.
+Resolve any system consent dialog yourself. The runner never grants permissions or dismisses alerts.
+
+```sh
+cd "$SKYDIVE_LAB"
+bash scripts/m5-acceptance.sh
+bash scripts/m5-acceptance.sh --replies
+bash scripts/m5-acceptance.sh --live calc
+bash scripts/m5-acceptance.sh --live web
+```
+
+The default run checks Terra Low and Qwen4 in normalized coordinates.
+Set `SKYDIVE_BACKEND` to `terra` or `qwen4` for a single backend.
+Each complete run needs nine passing cases and a denied simulated payment with zero clicks.
+Use `--pointer drag timed` or `--text-only pay` to diagnose one group. Subsets never count as full runs.
+
+Start Chrome beforehand and leave Calculator closed. Each live trial uses a new window.
+For `--live tiles` and `--live chess`, inspect the initial screenshot named by the runner.
+Only when the correct board is ready, write its SHA-256 hex digest into that run's `board-ready` file within 60 seconds.
+Review the before and after images with the corresponding receipts.
+An `observed` entry records the interaction and still requires this review.
+If ownership becomes uncertain, retain the window and record the failure.
+Keep screenshots and `evidence/<run>/summary.jsonl` private.
+
+For a lab with approved SSH forwarding, bind only private Unix sockets in the lab directory.
+Set `SKYDIVE_QWEN_SSH=1` for `qwen4.sock` forwarded to the model host's loopback service.
+Set `SKYDIVE_TERRA_SSH=1` for `terra.sock` forwarded to the Mac with the existing Codex login.
+The following snippet starts the latter endpoint from a built checkout on that Mac.
+Set `SKYDIVE_SOCKET_DIR` to a fresh private directory owned by the current user.
+
+```sh
+umask 077
+node --input-type=module <<'JS'
+import { getSharedCodexAppServer, closeAllCodexAppServers } from "./packages/core/dist/index.js";
+import { serveTerra } from "./scripts/preview/terra-practice.mjs";
+const client = await getSharedCodexAppServer("codex");
+const server = serveTerra(process.env.SKYDIVE_SOCKET_DIR, client);
+const stop = () => {
+  server.close();
+  server.closeAllConnections();
+  closeAllCodexAppServers();
+};
+process.once("SIGTERM", stop);
+process.once("SIGINT", stop);
+JS
+```
+
+The endpoint accepts only pinned model requests with text and optional inline JPEG inputs.
+Keep the CLI login on the original Mac. Never forward the general Codex app server.
+Close the forwarding sessions and stop the helper after the trial.
+A forwarded run cannot validate the direct client connection.
+
 ### Reproduce a speech correction
 
 Use the same lab, fixture and service versions for both runs. Store generated samples in a new private evidence directory.

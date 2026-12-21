@@ -75,7 +75,7 @@ export interface VoiceSessionControllerOptions {
   readonly onExecuteDelegatedTurn?: (
     request: XaiDelegatedTurnRequest,
   ) => Promise<TurnRunResult>;
-  readonly onStopRequested: (reason: "user_stop") => void;
+  readonly onStopRequested: (reason: "user_stop", automatic?: boolean) => void;
   readonly onBargeIn?: () => void;
   readonly onVoiceError?: (code: string) => void;
 }
@@ -140,7 +140,7 @@ export class VoiceSessionController {
   readonly #onExecuteDelegatedTurn:
     | ((request: XaiDelegatedTurnRequest) => Promise<TurnRunResult>)
     | undefined;
-  readonly #onStopRequested: (reason: "user_stop") => void;
+  readonly #onStopRequested: (reason: "user_stop", automatic?: boolean) => void;
   readonly #onBargeIn?: () => void;
   readonly #onVoiceError?: (code: string) => void;
 
@@ -499,7 +499,7 @@ export class VoiceSessionController {
           // No silence or explicit release: the remaining words could qualify
           // or cancel an apparent instruction. Discard both halves.
           this.handleAudioClear("stop");
-          this.#onStopRequested("user_stop");
+          this.#onStopRequested("user_stop", true);
           this.#onVoiceError?.("voice_request_too_long");
           return;
         }
@@ -531,7 +531,7 @@ export class VoiceSessionController {
         if (this.#untilRelease) {
           // A cap is not the user's release. Never execute a truncated command.
           this.handleAudioClear("stop");
-          this.#onStopRequested("user_stop");
+          this.#onStopRequested("user_stop", true);
           this.#onVoiceError?.("voice_hold_too_long");
           return;
         }

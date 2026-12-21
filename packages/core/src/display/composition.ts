@@ -475,9 +475,18 @@ export class FrameRing {
     meta: MediaFrameMetaData,
     timeoutMs: number,
     signal: AbortSignal,
+    requireChange?: "new_link",
   ): Promise<AxElementsData | undefined> {
     const targets = pressTargets(previous, meta);
-    if (!targets.size) return undefined;
+    const links =
+      requireChange === "new_link"
+        ? new Set(
+            previous.elements
+              .filter((e) => e.role === "AXLink")
+              .map((e) => e.name),
+          )
+        : undefined;
+    if (!targets.size && !links) return undefined;
     return this.waitForAx(
       (next) => {
         if (
@@ -496,6 +505,10 @@ export class FrameRing {
               (meta.capture_monotonic_ms ?? 0),
         );
         if (!changedFrame) return false;
+        if (links)
+          return next.elements.some(
+            (e) => e.role === "AXLink" && e.name.trim() && !links.has(e.name),
+          );
         const current = pressTargets(next, changedFrame.meta);
         for (const key of targets) if (!current.has(key)) return true;
         return false;

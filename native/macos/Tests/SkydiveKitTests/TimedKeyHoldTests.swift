@@ -37,6 +37,30 @@ final class TimedKeyHoldTests: XCTestCase {
         XCTAssertLessThan(elapsed, 250)
     }
 
+    func testBindingCheckMayFinishAfterDeadlineAndStillPairsKeyUp() {
+        let tracker = ModifierTracker()
+        let executor = executor(tracker: tracker)
+        let owner = ModifierTracker.HoldOwner(mode: .drive, bundle: nil, batch: nil)
+        var checks = 0
+        var events: [Bool] = []
+        let result = executor.performTimedKeyHold(
+            key: "space", code: CGKeyCode(kVK_Space), flags: [], targetPID: nil,
+            generation: executor.currentCancellationGeneration(), holdEpoch: executor.currentHoldEpoch(),
+            interruption: executor.currentInterruptionRevision(), durationMs: 10,
+            owner: owner, requireFrontmost: false,
+            canDeliver: {
+                checks += 1
+                if checks == 2 { Thread.sleep(forTimeInterval: 0.025) }
+                return true
+            },
+            post: { _, down, _, _ in events.append(down); return true }
+        )
+        XCTAssertTrue(result.ok)
+        XCTAssertEqual(result.observed["timed_release"], "space")
+        XCTAssertEqual(events, [true, false])
+        XCTAssertTrue(tracker.snapshotAIHeldKeys().isEmpty)
+    }
+
     func testInterruptionImmediatelyPairsKeyUpAndReportsUnknownEffect() {
         let executor = executor()
         let generation = executor.currentCancellationGeneration()

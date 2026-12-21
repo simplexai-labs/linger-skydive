@@ -135,6 +135,8 @@ public struct StreamingReplyRevealState: Equatable, Sendable {
     public private(set) var targetText: String = ""
     public private(set) var revealedUTF16Count: Int = 0
     public private(set) var isError: Bool = false
+    private(set) var turnActive = false
+    private var lastSegment: String?
 
     public init() {}
 
@@ -152,6 +154,43 @@ public struct StreamingReplyRevealState: Equatable, Sendable {
         targetText = ""
         revealedUTF16Count = 0
         isError = false
+        turnActive = false
+        lastSegment = nil
+    }
+
+    var hasExplicitReply: Bool { lastSegment != nil }
+    var canAutoHide: Bool { !turnActive && !targetText.isEmpty && !hasMoreToReveal }
+
+    func startsNewTurn(on state: BuddyState) -> Bool {
+        state == .thinking && !turnActive
+    }
+
+    mutating func beginTurn() {
+        reset()
+        turnActive = true
+    }
+
+    mutating func endTurn() {
+        turnActive = false
+    }
+
+    // Both say and ink.draw(answer) may extend a previous fragment or
+    // contribute a new paragraph. Keep the same reveal and scroll position.
+    mutating func updateSegment(_ text: String) -> UpdateAction {
+        let part = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !part.isEmpty else { return .unchanged }
+        guard turnActive else { return updateTarget(part, isError: false) }
+        var next = part
+        if let lastSegment, !part.hasPrefix(targetText) {
+            if part == lastSegment { return .unchanged }
+            if part.hasPrefix(lastSegment) {
+                next = String(targetText.dropLast(lastSegment.count)) + part
+            } else {
+                next = targetText + "\n" + part
+            }
+        }
+        lastSegment = part
+        return updateTarget(next, isError: false)
     }
 
     /// Updates the target reply text.
@@ -1237,8 +1276,10 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         return CGPoint(x: clampedX, y: clampedY)
     }
 
-    public static func shouldShowSendButton(composerOpen: Bool, text: String) -> Bool {
-        composerOpen && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    public static func shouldShowSendButton(composerOpen: Bool, text: String,
+                                            state: BuddyState = .idle, hasMarkedText: Bool = false) -> Bool {
+        composerOpen && !shouldShowStopButton(for: state) && !hasMarkedText
+            && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public static func modeChipTitle(for mode: SkydiveMode) -> String {
@@ -1291,7 +1332,20 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             attributes: [.font: font]
         )
         let width = max(minWidth, min(maxWidth, ceil(bounding.width) + horizontalPad * 2.0 + 4.0))
-        let height = single && bounding.height < 28 ? 42 : max(42.0, min(maxHeight, ceil(bounding.height) + verticalPad * 2.0 + 2.0))
+        // AppKit reserves horizontal insets and rounds each line's height.
+        // Measuring the string at the maximum width can lose the final line
+        // when the label is narrower, especially with CJK punctuation.
+        if single { return CGSize(width: width, height: 42) }
+        let cell = NSTextFieldCell(textCell: clean)
+        cell.font = font
+        cell.isBordered = false
+        cell.isBezeled = false
+        cell.isScrollable = false
+        cell.wraps = true
+        cell.lineBreakMode = .byWordWrapping
+        let available = NSRect(x: 0, y: 0, width: width - horizontalPad * 2, height: maxHeight)
+        let required = ceil(cell.cellSize(forBounds: available).height)
+        let height = max(42, min(maxHeight, required + verticalPad * 2 + 2))
         return CGSize(width: width, height: height)
     }
 
@@ -1541,6 +1595,12 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildPanelIfNeeded()
+            // Consume the turn boundary in wire order, before the capsule
+            // debouncer can delay a planning label past the first reply.
+            if self.replyRevealState.startsNewTurn(on: state) {
+                self.finishPreviousReply()
+                self.replyRevealState.beginTurn()
+            }
             let nowMs = SkydiveProtocolConstants.monotonicNowMs()
             let decision = self.stateDebouncer.submit(state: state, label: label, detail: detail, nowMs: nowMs)
             switch decision {
@@ -1594,10 +1654,13 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         }
         self.refreshStatusAppearance()
         self.layoutCapsuleContents(animated: self.isVisible)
-        if let replyText = Self.externalReplyText(for: state, label: label, detail: detail) {
+        if SkydiveCoordinator.isTerminalTurnState(state), replyRevealState.turnActive {
+            replyRevealState.endTurn()
+            if let text = currentReplyText { scheduleReplyAutoHide(forLength: text.count) }
+        }
+        if (state == .error || !replyRevealState.hasExplicitReply),
+           let replyText = Self.externalReplyText(for: state, label: label, detail: detail) {
             self.presentReplyBubble(replyText, isError: state == .error)
-        } else if state == .thinking {
-            self.finishPreviousReply()
         }
         if state == .done, replyIsPresented, let text = currentReplyText, Self.compactReply(text),
            !replyRevealState.isError, let frame = replyShadowView?.frame, let panel,
@@ -1619,6 +1682,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     public func hideReplyBubble() {
         DispatchQueue.main.async { [weak self] in
+            self?.pendingStateWorkItem?.cancel()
+            self?.pendingStateWorkItem = nil
+            self?.stateDebouncer.reset()
             self?.hideReplyBubbleImmediate()
         }
     }
@@ -1627,7 +1693,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isVisible else { return }
             self.buildPanelIfNeeded()
-            self.presentReplyBubble(text, isError: isError)
+            self.presentReplyBubble(text, isError: isError, segment: !isError)
         }
     }
 
@@ -1638,7 +1704,14 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     func beginFollowUp() {
-        DispatchQueue.main.async { [weak self] in self?.finishPreviousReply() }
+        // A late fragment between submission and the next planning label
+        // must not become the first paragraph of the new turn.
+        DispatchQueue.main.async { [weak self] in
+            self?.pendingStateWorkItem?.cancel()
+            self?.pendingStateWorkItem = nil
+            self?.stateDebouncer.reset()
+            self?.finishPreviousReply()
+        }
     }
 
     public func updateMode(_ mode: SkydiveMode) {
@@ -2001,7 +2074,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             // Older models may send an answer before done. Both belong to
             // the same reply view and must not produce overlapping cards.
             if payload.shape.lowercased() == "answer" {
-                if let text = payload.text { self.presentReplyBubble(text, isError: false) }
+                if let text = payload.text { self.presentReplyBubble(text, isError: false, segment: true) }
                 return
             }
             guard payload.rect.count >= 4,
@@ -2339,8 +2412,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             }
         }
 
-        // Keep a named button available to VoiceOver without rearranging
-        // the standard editor when the pointer crosses it.
+        // Keep the Send target stable when the pointer crosses the editor.
         let sendBtn = ComposerActionButton(.send, target: self, action: #selector(onComposerSubmitClicked))
         sendBtn.isHidden = true
 
@@ -2515,6 +2587,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         bubble.layer?.backgroundColor = NSColor.black.cgColor
 
         let label = NSTextField(wrappingLabelWithString: "")
+        label.setAccessibilityIdentifier("skydive.reply.bubble")
         label.font = NSFont.systemFont(ofSize: 14.5, weight: .regular)
         label.textColor = .white
         label.lineBreakMode = .byWordWrapping
@@ -2544,14 +2617,14 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         return shadowWrapper
     }
 
-    private func presentReplyBubble(_ text: String, isError: Bool) {
+    private func presentReplyBubble(_ text: String, isError: Bool, segment: Bool = false) {
         guard isVisible else { return }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         guard confirmShadowView?.isHidden != false else { return }
         guard let shadow = replyShadowView, let bubble = replyBubbleView, replyLabel != nil else { return }
 
-        let action = replyRevealState.updateTarget(trimmed, isError: isError)
+        let action = segment ? replyRevealState.updateSegment(text) : replyRevealState.updateTarget(text, isError: isError)
+        let trimmed = replyRevealState.targetText
         switch action {
         case .clear:
             hideReplyBubbleImmediate()
@@ -2724,10 +2797,11 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     private func scheduleReplyAutoHide(forLength charCount: Int) {
         replyHideWorkItem?.cancel()
-        guard replyReader?.expanded != true, !replyRevealState.hasMoreToReveal else { return }
+        guard replyReader?.expanded != true, replyRevealState.canAutoHide else { return }
         let duration = max(6.5, min(14.0, Double(charCount) * 0.08 + 5.0))
         let item = DispatchWorkItem { [weak self] in
-            self?.finishPreviousReply()
+            guard let self, self.replyReader?.expanded != true, self.replyRevealState.canAutoHide else { return }
+            self.finishPreviousReply()
         }
         replyHideWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: item)
@@ -2959,7 +3033,8 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     func pauseEditorForMenu(_ reason: MenuPause, active: Bool) {
         let previouslyFree = menuPauses.isEmpty
-        if active { menuPauses.insert(reason) } else { menuPauses.remove(reason) }
+        let changed = active ? menuPauses.insert(reason).inserted : menuPauses.remove(reason) != nil
+        guard changed else { return }
         if previouslyFree != menuPauses.isEmpty { onMenuOccupied?(!menuPauses.isEmpty) }
         guard isComposerVirtualMode else { return }
         focusGeneration &+= 1
@@ -2981,7 +3056,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         if let field = composerField { panel?.makeFirstResponder(field) }
     }
 
-    private func setComposerOpen(_ open: Bool, focus: Bool = true) {
+    func setComposerOpen(_ open: Bool, focus: Bool = true) {
         awaitingFirstAction = false
         if open {
             guard activeConfirmId == nil else { return }
@@ -3094,11 +3169,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         stopButton?.isHidden = !showStop
     }
 
-    var usesSpokenInterface: () -> Bool = { NSWorkspace.shared.isVoiceOverEnabled }
     private var showsMouseSubmit: Bool {
-        usesSpokenInterface() && !Self.shouldShowStopButton(for: currentState)
-            && composerField?.hasMarkedText() != true
-            && Self.shouldShowSendButton(composerOpen: isComposerOpen, text: composerField?.string ?? "")
+        Self.shouldShowSendButton(composerOpen: isComposerOpen, text: composerField?.string ?? "",
+                                  state: currentState, hasMarkedText: composerField?.hasMarkedText() == true)
     }
 
     private func updateSendButtonVisibility() {
@@ -3499,6 +3572,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     @MainActor @objc private func onComposerSubmitClicked() {
+        guard showsMouseSubmit else { return }
         submitComposerText()
     }
 
@@ -3511,7 +3585,12 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     @MainActor private func submitComposerText(reopen: Bool = false) {
         // A host setting can still be changing after its menu disappears.
         // Keep the draft intact until the host explicitly releases the pause.
-        guard menuPauses.isEmpty, let field = composerField, !field.hasMarkedText() else { return }
+        guard isComposerOpen, activeConfirmId == nil, let field = composerField, !field.hasMarkedText() else { return }
+        guard menuPauses.isEmpty else {
+            if menuPauses.contains(.host) { composerMenu.refreshHostUI?() }
+            showBanner("Close the menu and send again. Draft kept.")
+            return
+        }
         let text = field.string.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, canSubmitText?(text) != false else { return }
         let ink = composerViewport.flatMap { SubmitMotion.capture($0) }

@@ -20,13 +20,50 @@ case "$profile" in
   linger) app=LingerSkydive; executable=linger-skydive; identifier=com.heylinger.skydive;;
   *) echo "Unknown profile: $profile" >&2; exit 2;;
 esac
+identity=${SKYDIVE_SIGN_IDENTITY:--}
+if [[ "$profile" == preview ]]; then
+  [[ "$identity" =~ ^[0-9a-fA-F]{40}$ ]] || {
+    echo "SKYDIVE_SIGN_IDENTITY must be a fixed certificate fingerprint for preview" >&2
+    exit 2
+  }
+  verify=1
+fi
+sign_args=(--force --sign "$identity")
+if [[ -n "${SKYDIVE_SIGN_KEYCHAIN:-}" ]]; then
+  [[ -f "$SKYDIVE_SIGN_KEYCHAIN" ]] || { echo "Signing keychain missing" >&2; exit 2; }
+  sign_args+=(--keychain "$SKYDIVE_SIGN_KEYCHAIN")
+fi
+# A lab certificate need not be trusted system-wide. Keep the installer and
+# the verifier independent. Only the preview profile accepts a private signer.
+signer=/usr/bin/codesign
+if [[ -n "${SKYDIVE_PREVIEW_SIGNER:-}" ]]; then
+  signer="$SKYDIVE_PREVIEW_SIGNER"
+  [[ "$profile" == preview && -n "${SKYDIVE_SIGN_KEYCHAIN:-}" &&
+      "$signer" == /* && -f "$signer" && -x "$signer" && -O "$signer" && ! -L "$signer" ]] ||
+    { echo "Expected a private preview signer and keychain" >&2; exit 2; }
+  (( (8#$(stat -f %Lp "$signer") & 8#022) == 0 )) || exit 2
+fi
 swift build --package-path "$native" -c release --jobs "${SWIFT_JOBS:-2}"
 bin=$(swift build --package-path "$native" -c release --show-bin-path)
 mkdir -p "$out"
-out=$(cd "$out" && pwd)
+out=$(cd "$out" && pwd -P)
+case "$out/" in
+  /Applications/*|"$HOME"/Applications/*) echo "Only isolated staging directories are allowed" >&2; exit 2;;
+esac
 stage=$(mktemp -d "$out/.assemble.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
-identity=${SKYDIVE_SIGN_IDENTITY:--}
+sign_bundle() {
+  "$signer" "${sign_args[@]}" "$1"
+  if (( verify )); then /usr/bin/codesign --verify --deep --strict "$1"; fi
+  if [[ "$profile" == preview ]]; then
+    local certdir actual
+    certdir=$(mktemp -d "$stage/.certificate.XXXXXX")
+    /usr/bin/codesign -d --extract-certificates="$certdir/leaf-" "$1"
+    actual=$(/usr/bin/shasum -a 1 "$certdir/leaf-0" | awk '{print toupper($1)}')
+    [[ "$actual" == "$(printf '%s' "$identity" | tr '[:lower:]' '[:upper:]')" ]] ||
+      { echo "Unexpected preview signing certificate" >&2; exit 1; }
+  fi
+}
 build=${SKYDIVE_BUILD_NUMBER:-1}
 [[ $build =~ ^[0-9]+$ ]] || exit 2
 bundle() {
@@ -73,11 +110,10 @@ if [[ -x "$bin/SkydiveHelper" ]]; then
 <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict></plist>
 PLIST
-  codesign --force --sign "$identity" "$helper"
+  sign_bundle "$helper"
 fi
 for package in "$stage/FixtureApp.app" "$main"; do
-  codesign --force --sign "$identity" "$package"
-  if (( verify )); then codesign --verify --deep --strict --verbose=2 "$package"; fi
+  sign_bundle "$package"
   dest="$out/$(basename "$package")"
   # Refuse to replace bundles not produced by this script.
   if [[ -e "$dest" ]]; then

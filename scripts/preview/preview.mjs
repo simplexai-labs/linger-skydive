@@ -2,10 +2,17 @@
 // No Linger login cookies, installed keys or user history are copied.
 import { app, dialog, Menu, Tray, nativeImage, safeStorage } from "electron";
 import { join } from "node:path";
+import { terraPracticeClient } from "./terra-practice.mjs";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdirSync, readFileSync, appendFileSync } from "node:fs";
 import { setTimeout as wait } from "node:timers/promises";
+import {
+  practiceEndpoint,
+  qwenPractice,
+  sshPracticeEndpoint,
+} from "./compatible.mjs";
 import {
   isolatedRuntime,
   bindSpeechModels,
@@ -23,26 +30,61 @@ export async function launchPreview({
   PreviewCore,
 }) {
   const verify = process.argv.includes("--verify-skydive");
+  const acceptance = process.argv.includes("--practice-acceptance");
+  const option = (name) =>
+    process.argv
+      .find((arg) => arg.startsWith(name + "="))
+      ?.slice(name.length + 1);
+  const run = option("--practice-run");
+  const backend = option("--practice-backend");
+  const timing = process.argv.includes("--practice-timing");
+  if (
+    (acceptance || run !== undefined || backend !== undefined) &&
+    (!timing ||
+      verify ||
+      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(run) ||
+      !["terra", "qwen4"].includes(backend))
+  )
+    throw Error("Invalid practice profile");
+  const selected =
+    backend === "qwen4"
+      ? qwenPractice
+      : {
+          provider: "codex-cli",
+          modelName: run ? "gpt-6.1-terra" : "gpt-6.3-astra",
+        };
   const spec = JSON.parse(
     readFileSync(new URL("./preview-build.json", import.meta.url), "utf8"),
   );
   const local = isolatedRuntime(process.resourcesPath, spec.kit);
   app.once("will-quit", () => local.stop());
   process.once("exit", () => local.stop());
-  const profile = app.getPath("userData");
-  mkdirSync(profile, { recursive: true, mode: 0o700 });
+  const base = app.getPath("userData");
+  if (
+    run &&
+    base !== join(app.getPath("appData"), "Linger Skydive Codex", "lab")
+  )
+    throw Error("Practice requires isolated lab storage");
+  const profile = run ? join(base, "runs", run) : base;
+  if (run) mkdirSync(join(base, "runs"), { recursive: true, mode: 0o700 });
+  mkdirSync(profile, { recursive: !run, mode: 0o700 });
   const log = (event, fields = {}) =>
     appendFileSync(
       join(profile, "verification.jsonl"),
-      JSON.stringify({ time: Date.now(), event, ...fields }) + "\n",
+      JSON.stringify({
+        time: Date.now(),
+        event,
+        ...fields,
+        ...(run ? { run, pid: process.pid } : {}),
+      }) + "\n",
       { mode: 0o600 },
     );
   const previewShortcut = "Command+Shift+Space";
   const config = new ConfigStore(join(profile, "config.json"), {
     skydive: {
       enabled: true,
-      provider: "codex-cli",
-      modelName: "gpt-6.3-astra",
+      ...selected,
+      ...(run ? { coordinateSpace: "norm1000" } : {}),
       mode: "drive",
       voiceMode: "off",
       voiceModeExplicit: true,
@@ -61,7 +103,59 @@ export async function launchPreview({
     );
     return app.quit();
   }
+  const viaTerra = process.argv.includes("--practice-terra-ssh");
+  const tunnel = process.argv.includes("--practice-ssh");
+  const stdin = process.argv.includes("--practice-stdin");
+  if (viaTerra && (!acceptance || backend !== "terra" || tunnel || stdin))
+    throw Error("unexpected_terra_transport");
+  if (tunnel && (stdin || !run)) throw Error("ambiguous_practice_transport");
+  const endpoint = tunnel
+    ? sshPracticeEndpoint(
+        join(process.resourcesPath, "../../.."),
+        backend,
+        selected,
+      )
+    : stdin
+      ? await practiceEndpoint(backend, selected)
+      : undefined;
+  let practicePolicy;
   class AcceptanceBridge extends SkydiveModelBridge {
+    async refreshModelCatalog(settings) {
+      // A pinned trial has no reason to probe unrelated accounts or endpoints.
+      if (!run) return super.refreshModelCatalog(settings);
+    }
+    resolveAdapterConfig(settings) {
+      if (
+        endpoint &&
+        (settings.provider !== selected.provider ||
+          settings.modelName !== selected.modelName ||
+          settings.baseUrl !== selected.baseUrl)
+      )
+        throw Error("unexpected_practice_endpoint");
+      const cfg = endpoint
+        ? { provider: selected.provider, ...endpoint, supportsVision: true }
+        : super.resolveAdapterConfig(settings);
+      if (!run) return cfg;
+      if (
+        cfg.provider !== selected.provider ||
+        cfg.model !== selected.modelName ||
+        cfg.supportsVision === false ||
+        (selected.baseUrl && cfg.baseUrl !== selected.baseUrl)
+      )
+        throw Error("Unexpected practice backend");
+      practicePolicy =
+        backend === "terra"
+          ? {
+              reasoningEffort: "low",
+              transport: viaTerra ? "codex-ssh" : undefined,
+            }
+          : {
+              enableThinking: false,
+              reasoningEffort: undefined,
+              transport: tunnel ? "ssh" : "direct",
+            };
+      return { ...cfg, ...practicePolicy };
+    }
     async startSpeech() {
       await local.speech();
       const cfg = await super.resolveVoiceConfigAsync(
@@ -97,7 +191,7 @@ export async function launchPreview({
   }
   const modelBridge = new AcceptanceBridge({
     secretStore: new SkydiveSecretStore(
-      join(profile, "preview-secrets.enc"),
+      join(base, "preview-secrets.enc"),
       safeStorage,
     ),
     codexRuntime: () => runtime,
@@ -611,12 +705,14 @@ export async function launchPreview({
     ];
     return Menu.buildFromTemplate(menu);
   }
+  let shutdown;
+  const stop = () => (shutdown ??= sky.stop("quit"));
   let stopping = false;
   app.on("before-quit", (event) => {
     if (stopping) return;
     event.preventDefault();
     stopping = true;
-    void sky.stop("quit").finally(() => {
+    void stop().finally(() => {
       local.stop();
       app.exit(0);
     });
@@ -631,6 +727,9 @@ export async function launchPreview({
             ok: fields.ok,
             ms: fields.total_ms,
             first: fields.first_delta_ms,
+            firstAction: fields.first_action_ms,
+            empty_action_count: fields.empty_action_count,
+            validation_retry_count: fields.validation_retry_count,
             steps: fields.turns,
             cancelled: fields.cancelled,
             actions: fields.commands?.length,
@@ -642,6 +741,10 @@ export async function launchPreview({
               replacement: step.replaced_by_frame,
               ready: step.input_ready_ms,
               delta: step.delta_ms,
+              raw_first_delta_ms: step.raw_first_delta_ms,
+              finish_reason: step.finish_reason,
+              raw_response_present: step.raw_response_present,
+              reasoning_extraction_count: step.reasoning_extraction_count,
               line: step.line_ms,
               settle: step.settle_ms,
               axWait: step.ax_wait_ms,
@@ -658,24 +761,332 @@ export async function launchPreview({
     },
   });
   const engine = sky.verificationEngine;
-  if (process.argv.includes("--practice-timing")) {
+  // A lab trial may keep a Codex login on its original Mac. The adapter,
+  // observation, planning, validation and execution still run on this Mac.
+  const terra = viaTerra
+    ? new PreviewCore.CodexCliModelAdapter({
+        model: selected.modelName,
+        reasoningEffort: "low",
+        appServerClient: terraPracticeClient(
+          join(process.resourcesPath, "../../.."),
+        ),
+      })
+    : undefined;
+  if (terra) engine.setModelAdapter(terra);
+  function actualBackend() {
+    const model = engine.planner.getModelAdapter();
+    const { coordinateSpace, mode } = engine.getSettingsState();
+    return {
+      backend,
+      coordinateSpace,
+      mode,
+      ...practicePolicy,
+      provider: model.provider,
+      model: model.model,
+      configured:
+        !!practicePolicy &&
+        (!terra || model === terra) &&
+        model.supportsVision &&
+        (backend === "terra"
+          ? model instanceof PreviewCore.CodexCliModelAdapter
+          : model instanceof PreviewCore.OpenAICompatibleModelAdapter),
+    };
+  }
+  let checkLiveDispatch;
+  if (timing) {
+    // Identify only accepted fixture requests. Never record arbitrary input.
+    const requests = run
+      ? JSON.parse(
+          readFileSync(
+            new URL("./practice-requests.json", import.meta.url),
+            "utf8",
+          ),
+        )
+      : undefined;
+    const requestName = (text) =>
+      requests &&
+      [
+        ...Object.keys(requests.replies),
+        ...Object.keys(requests.live),
+        "read",
+        "mark",
+        "claim",
+        "move",
+        "fill",
+        "pay",
+        "drag",
+        "scroll",
+        "timed",
+        "hold",
+      ].find(
+        (name) =>
+          text ===
+          (requests.pointer[name] ??
+            requests.full[name] ??
+            requests.replies[name] ??
+            requests.live[name]),
+      );
     let frames = 0;
+    let submission = 0;
+    const gameCommands = new Map();
+    let confirmation;
+    let replyRequest,
+      replyParts,
+      visibleMessages = 0;
     const sample = () => ({
       frames,
       frame: engine.frameRing.latestComplete()?.seq,
       controls: engine.frameRing.latestAx?.frame_seq,
+      ...(run ? { submission, ...actualBackend() } : {}),
     });
     engine.on("frame", () => {
       frames++;
     });
-    engine.server.on("message", (message) => {
-      if (message.type === "input.text") log("practice.submitted", sample());
+    engine.server.prependListener("message", ({ type, data }) => {
+      if (type === "input.text") {
+        submission++;
+        gameCommands.clear();
+        confirmation = undefined;
+        replyRequest = requestName(data.text);
+        visibleMessages = 0;
+        replyParts =
+          requests && Object.hasOwn(requests.replies, replyRequest)
+            ? []
+            : undefined;
+        log("practice.submitted", {
+          ...sample(),
+          request: replyRequest,
+          targetPid: data.target_pid,
+          submittedMs: data.submitted_monotonic_ms,
+        });
+      }
+      if (run && type === "confirm.response") {
+        log("practice.decision", {
+          submission,
+          denied:
+            data.approved === false &&
+            data.source === "cancel" &&
+            !!confirmation &&
+            data.confirm_id === confirmation.confirm_id &&
+            data.cmd_id === confirmation.cmd_id &&
+            data.check_id === confirmation.check_id,
+        });
+        confirmation = undefined;
+      }
+      if (run && type === "computer.input.nack") {
+        log("practice.interruption", {
+          submission,
+          reason: data.reason,
+          scope: data.scope,
+          revision: data.interruption_revision,
+          interruptedMs: data.interrupt_monotonic_ms,
+          released: data.held_released?.filter((key) => /^[wasd]$/i.test(key)),
+        });
+      }
     });
+    if (run) {
+      // Observe successful socket writes only. Never retain free-form text,
+      // authorization bindings or the content of any keystroke.
+      engine.on("commandResult", (result) => {
+        const item = gameCommands.get(result.cmd_id);
+        if (!item) return;
+        gameCommands.delete(result.cmd_id);
+        log("practice.game", {
+          submission,
+          ...item,
+          ok: result.ok,
+          status: result.status,
+          startedMs: result.started_monotonic_ms,
+          completedMs: result.completed_monotonic_ms,
+          heldCount: result.held_modifiers?.length,
+        });
+      });
+      const send = engine.server.sendJson.bind(engine.server);
+      engine.server.sendJson = (type, data, id) => {
+        if (
+          checkLiveDispatch &&
+          type === "computer.commands" &&
+          !checkLiveDispatch(data)
+        )
+          return false;
+        const sent = send(type, data, id);
+        try {
+          if (
+            sent &&
+            (type === "say" || (type === "ink.draw" && data.shape === "answer"))
+          ) {
+            visibleMessages++;
+            replyParts?.push(data.text.trim());
+          }
+          if (sent && type === "computer.commands" && data.cmds.length === 1) {
+            const cmd = data.cmds[0];
+            if (
+              replyRequest === "survivor" &&
+              ["click", "hold", "wait", "release"].includes(cmd.verb)
+            ) {
+              const image = engine.frameRing.latestComplete(
+                (f) =>
+                  f.seq === data.frame_seq && f.frameGen === data.frame_gen,
+              );
+              gameCommands.set(data.cmd_id, {
+                verb: cmd.verb,
+                keys: ["hold", "release"].includes(cmd.verb)
+                  ? cmd.args.filter(
+                      (k) =>
+                        typeof k === "string" && /^(?:[wasd]|all)$/i.test(k),
+                    )
+                  : undefined,
+                frame: data.frame_seq,
+                revision: image?.meta.interruption_revision,
+                resumeReady: image?.meta.resume_ready,
+                captureMs: image?.meta.capture_monotonic_ms,
+              });
+            }
+            if (
+              requests &&
+              Object.hasOwn(requests.live, replyRequest) &&
+              ["type", "set_value", "drag", "click", "scroll"].includes(
+                cmd.verb,
+              )
+            ) {
+              const ax = engine.frameRing.latestAx;
+              const target =
+                ax?.table_id === cmd.element?.table_id
+                  ? ax?.elements.find((e) => e.n === cmd.element?.index)
+                  : undefined;
+              const coords = (p) =>
+                p && Number.isFinite(p.x) && Number.isFinite(p.y)
+                  ? [p.x, p.y]
+                  : undefined;
+              log("practice.target", {
+                submission,
+                verb: cmd.verb,
+                frame: data.frame_seq,
+                role: /^AX[A-Za-z]{2,24}$/.test(target?.role)
+                  ? target.role
+                  : undefined,
+                point: coords(cmd.target),
+                end: coords(cmd.end_target),
+                delta:
+                  cmd.verb === "scroll" &&
+                  cmd.args.slice(-2).every(Number.isFinite)
+                    ? cmd.args.slice(-2)
+                    : undefined,
+              });
+            }
+          }
+          if (sent && type === "confirm.request") {
+            const { confirm_id, cmd_id, check_id } = data;
+            confirmation = { confirm_id, cmd_id, check_id };
+            const { verb, target } = data.command;
+            log("practice.confirm", {
+              submission,
+              verb,
+              target,
+              targetPid: data.input_capture_pid,
+            });
+          }
+          if (sent && type === "ink.draw" && data.shape !== "answer")
+            log("practice.mark", {
+              submission,
+              shape: data.shape,
+              rect: data.rect,
+            });
+        } catch {
+          // A failed observation must never cause a second send.
+        }
+        return sent;
+      };
+    }
     engine.on("turnCompleted", (result) => {
+      // Compare only signed, fixed reply trials against the visible AppKit
+      // value. Keep no arbitrary user input or model text in diagnostic logs.
+      const body = replyParts?.join("\n").normalize("NFC");
+      replyParts = undefined;
+      const reply = body
+        ? {
+            length: body.length,
+            digest: createHash("sha256").update(body).digest("hex"),
+            matched:
+              replyRequest === "hi"
+                ? /\b(?:hi|hello|hey|help)\b|你好|您好|嗨/iu.test(body)
+                : replyRequest === "math"
+                  ? /\b178\b/u.test(body)
+                  : body.length >= 360 && body.endsWith("Z8T6"),
+            leak: /<\/?think\b/i.test(body),
+          }
+        : undefined;
       log("practice.finished", {
         ...sample(),
+        reply,
+        visibleMessages,
+        turn: result.turnId,
+        reason: result.cancelledReason,
+        modelSteps: result.telemetry?.steps?.filter(
+          (step) => step.source === "model",
+        ).length,
+        instantSteps: result.telemetry?.steps?.filter(
+          (step) => step.source === "instant",
+        ).length,
+        receipts: result.records.map(
+          ({ command, commandResult, executed }) => ({
+            verb: command.verb,
+            executed,
+            ok: commandResult?.ok,
+            requestedMs: command.verb === "hold" ? command.waitMs : undefined,
+            timedRelease: commandResult?.observed?.timed_release === "space",
+            ...(run && requests && replyRequest
+              ? {
+                  status: commandResult?.status,
+                  pixelReview: [
+                    "changed",
+                    "context",
+                    "permission",
+                    "timeout",
+                    "unavailable",
+                  ].find((v) => v === commandResult?.observed?.pixel_check),
+                  abortedAt: commandResult?.aborted_at,
+                  startedMs: commandResult?.started_monotonic_ms,
+                  completedMs: commandResult?.completed_monotonic_ms,
+                  skippedBeforeDown:
+                    commandResult?.observed?.skipped_before_down ===
+                    "image_superseded",
+                  via: [
+                    "ax-insert",
+                    "hid-events",
+                    "pid-events",
+                    "ax-press",
+                    "ax",
+                    "dry-run",
+                    "stale_context",
+                    "micro_batch_guard",
+                    "micro_batch_occlusion",
+                  ].find((v) => v === commandResult?.observed?.via),
+                  indexed: command.elementIndex !== undefined,
+                  changed: commandResult?.post_state?.value_changed,
+                  queryMatched:
+                    command.verb === "type" && replyRequest === "search"
+                      ? command.text === "黄仁勋"
+                      : undefined,
+                  expiredHold:
+                    commandResult?.observed?.timed_release ===
+                      command.keys?.[0] && command.verb === "hold",
+                  keys: command.keys?.filter((k) =>
+                    /^(?:[wasd]|left|right|up|down|space|return|enter|all)$/i.test(
+                      k,
+                    ),
+                  ),
+                  heldCount: commandResult?.held_modifiers?.length,
+                }
+              : {}),
+          }),
+        ),
         ok: result.ok,
         rateLimited: result.telemetry?.rateLimited,
+        modelBusy:
+          /model[ _-]?busy|practice_http_(?:429|503)\b/i.test(
+            result.error ?? "",
+          ) || undefined,
         timeout:
           result.cancelledReason === "turn_timeout" ||
           /timed? ?out|timeout/i.test(result.error ?? ""),
@@ -714,6 +1125,7 @@ export async function launchPreview({
     await wait(100);
   const permissions = await sky.getPermissions();
   const status = {
+    ...(run ? actualBackend() : {}),
     media: sky.getStatus().companionConnected,
     settings: sky.verificationChannel.connected,
     nativeBuild,
@@ -730,6 +1142,50 @@ export async function launchPreview({
     core: engine instanceof PreviewCore.SkydiveEngine,
   };
   log("ready", status);
+  if (run && !acceptance && process.argv.includes("--practice-permissions")) {
+    // Let the operator decide in the system dialog. Never change consent,
+    // prompt for microphone access or run trials in this process.
+    engine.on("permissions", (permissions) =>
+      log("permissions", { permissions }),
+    );
+    for (const name of ["screen_recording", "accessibility"]) {
+      if (permissions[name] !== "granted") {
+        const current = await engine.requestPermission(name, "prompt");
+        log("permission.requested", { name, permissions: current });
+        if (current[name] !== "granted" || current.relaunch_required) break;
+      }
+    }
+    return;
+  }
+  if (acceptance) {
+    // LaunchServices attributes the probe and companion to this sealed lab
+    // app. Remote login and the regular desktop client need no extra access.
+    try {
+      const { runPracticeSession } = await import("./practice-runner.mjs");
+      await runPracticeSession({
+        lab: join(process.resourcesPath, "../../.."),
+        run,
+        backend,
+        identity: spec.signingIdentity,
+        openComposer: () => engine.open(),
+        bindDispatchGuard: (guard) => {
+          checkLiveDispatch = guard;
+        },
+        captureTarget: () => {
+          const f = engine.frameRing.latestComplete();
+          return (
+            f && { pid: f.meta.capture_pid, generation: f.frameGen, seq: f.seq }
+          );
+        },
+        stop,
+      });
+    } catch {
+      log("practice.aborted");
+    } finally {
+      app.quit();
+    }
+    return;
+  }
   if (verify && process.argv.includes("--check-local")) {
     await selectBackend("modelSelection", "openai-compatible::" + modelId);
     const previous = engine.planner.getModelAdapter();
@@ -808,7 +1264,7 @@ export async function launchPreview({
       local.stop();
     }
   }
-  if (!verify) sky.verificationChannel.showGuide(true);
+  if (!verify && !run) sky.verificationChannel.showGuide(true);
   if (verify && process.argv.includes("--check-model")) {
     const model = engine.planner.getModelAdapter();
     const signal = AbortSignal.timeout(40000);

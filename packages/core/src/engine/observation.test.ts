@@ -1642,25 +1642,53 @@ describe("Command observations and receipts", () => {
   );
 
   it.each([
-    ["Click the button", "checked", "Done"],
-    ["What is on the screen?", "The button is ready", "The button is ready"],
+    ["Press W", "press w", "checked", false, false],
+    ["What is on the screen?", "", "The button is ready", false, true],
+    ["Tell me what happened", "press w", "Moved", true, true],
+    ["Point to the button", "point 100 100", "Here it is", true, false],
+    ["Hello", "", "Hello!", true, true],
+    ["Hello", "", "Done", true, false],
   ] as const)(
-    "only publishes a text reply for conversational turns (%s)",
-    async (userText, summary, expectedLabel) => {
+    "reports completion separately from a conversational reply (%s, %s, %s)",
+    async (userText, command, summary, fromSpeech, shouldReply) => {
       const labels: Array<[string, string | undefined]> = [];
-      const { planner } = fixture(
-        async function* () {
-          yield `done "${summary}"\n`;
+      const replies: Array<[string, boolean]> = [];
+      const { planner, add } = fixture(
+        async function* (input) {
+          if (command && input.turnNumber !== 2) yield command + "\n";
+          yield 'done "' + summary + '"\n';
         },
         {
+          sendCommands(data) {
+            planner.handleCommandResult({
+              cmd_id: data.cmd_id,
+              ok: true,
+              status: "succeeded",
+              completed_monotonic_ms: 120,
+            });
+            add(meta(2));
+            return true;
+          },
+          sendSay(text, speak) {
+            replies.push([text, speak]);
+          },
           sendLabelUpdated(state, label) {
             labels.push([state, label]);
           },
         },
       );
-      const result = await planner.runTurn({ ...params, userText });
+      const result = await planner.runTurn({
+        ...params,
+        userText,
+        fromSpeech,
+        maxTurns: 2,
+      });
       expect(result.ok).toBe(true);
-      expect(labels.at(-1)).toEqual(["done", expectedLabel]);
+      expect(result.parseErrors).toEqual([]);
+      expect(labels.at(-1)).toEqual(["done", "Done"]);
+      expect(replies).toEqual(
+        shouldReply ? [[summary, fromSpeech && !command]] : [],
+      );
     },
   );
 
@@ -1977,6 +2005,196 @@ describe("Command observations and receipts", () => {
     },
   );
 
+  it("only observes after following a link, even when loading changes its index", async () => {
+    const clear = vi.fn();
+    const phases: (string | undefined)[] = [];
+    const { planner, ring, add, commands } = fixture(
+      async function* (input) {
+        phases.push(input.linkPhase);
+        if (phases.length === 1) yield "click #1\nclick #1\ndone\n";
+        else if (phases.length === 2) yield "click #2\n";
+        else yield "done\n";
+      },
+      {
+        sendInkClear: clear,
+        sendCommands(data) {
+          commands.push(data);
+          planner.handleCommandResult({
+            cmd_id: data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 225,
+          });
+          add(meta(3));
+          ring.setAxElements({
+            ...table(3),
+            elements: [
+              {
+                ...table(3).elements[0]!,
+                role: "AXLink",
+                n: 2,
+                name: "New page",
+              },
+            ],
+          });
+          return true;
+        },
+      },
+    );
+    const r = await planner.runTurn({
+      ...params,
+      userText: "Click the reference link in this tab",
+      maxTurns: 3,
+    });
+    expect(r.ok, r.error).toBe(true);
+    expect(clear).toHaveBeenCalledTimes(1);
+    expect(phases).toEqual(["locate", "loading", "loading"]);
+    expect(commands.map((d) => d.cmds[0]!.line)).toEqual(["click #1"]);
+  });
+
+  it("retires the previous page mark after a screenshot-only link click", async () => {
+    const clear = vi.fn();
+    const { planner, ring, add, commands } = fixture(
+      async function* (input) {
+        expect(input.axElements).toBeUndefined();
+        yield input.linkPhase === "locate" ? "click 242 145\n" : "done\n";
+      },
+      {
+        sendInkClear: clear,
+        sendCommands(d) {
+          commands.push(d);
+          expect(clear).not.toHaveBeenCalled();
+          planner.handleCommandResult({
+            cmd_id: d.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 225,
+          });
+          add(meta(3));
+          return true;
+        },
+      },
+    );
+    ring.clearSensitive();
+    add(meta(2));
+    const result = await planner.runTurn({
+      ...params,
+      userText: "Click the reference link in this tab",
+      maxTurns: 3,
+    });
+    expect(result.ok, result.error).toBe(true);
+    expect(commands).toHaveLength(1);
+    expect(clear).toHaveBeenCalledTimes(1);
+  });
+
+  it("waits for a post-submit page change without clicking the departing page", async () => {
+    const seen: number[] = [];
+    const phases: (string | undefined)[] = [];
+    const results = (seq: number, name: string) => ({
+      ...table(seq),
+      elements: [
+        {
+          ...table(seq).elements[0]!,
+          name,
+          role: name === "Results" ? "AXLink" : "AXComboBox",
+          bounds: [250, 170, 70, 36] as const,
+        },
+      ],
+    });
+    const { planner, add, ring, commands } = fixture(
+      async function* (input) {
+        seen.push(input.frameMeta!.seq);
+        phases.push(input.searchPhase);
+        if (seen.length === 1)
+          yield 'click #1\ntype "orchard"\npress return\nclick #1\n';
+        else if (seen.length === 2)
+          yield 'click #1\ntype "orchard"\npress return\n';
+        else yield "done\n";
+      },
+      {
+        sendCommands(data) {
+          commands.push(data);
+          planner.handleCommandResult({
+            cmd_id: data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 205,
+          });
+          if (data.cmds[0]!.verb === "press") {
+            add(meta(3));
+            ring.setAxElements(results(3, "Suggest"));
+            setTimeout(() => {
+              add(meta(4));
+              ring.setAxElements(results(4, "Results"));
+            }, 70);
+          }
+          return true;
+        },
+      },
+    );
+    ring.setAxElements(results(1, "Search"));
+    const r = await planner.runTurn({
+      ...params,
+      userText: "Search Google for orchard",
+      maxTurns: 3,
+    });
+    expect(r.ok, r.error).toBe(true);
+    expect(commands.flatMap((c) => c.cmds.map((i) => i.verb))).toEqual([
+      "click",
+      "type",
+      "press",
+    ]);
+    expect(seen).toEqual([1, 4, 4]);
+    expect(phases).toEqual(["query", "results", "results"]);
+  });
+
+  it("keeps a stale game retry on one decision per new frame", async () => {
+    const observations: number[] = [];
+    const inputs: string[] = [];
+    let feedback = "";
+    const { planner, add } = fixture(
+      async function* (input) {
+        observations.push(input.frameMeta!.seq);
+        if (observations.length === 1) yield "click 300 350\n";
+        else if (observations.length === 2) {
+          feedback = input.feedback?.join(" ") ?? "";
+          yield "steer d\n";
+        } else yield "done\n";
+      },
+      {
+        sendCommands(data) {
+          inputs.push(data.cmds[0]!.line);
+          const skipped = inputs.length === 1;
+          planner.handleCommandResult({
+            cmd_id: data.cmd_id,
+            ok: !skipped,
+            status: skipped ? "skipped" : "succeeded",
+            code: skipped ? "stale_context" : "ok",
+            ...(skipped
+              ? {
+                  aborted_at: 0,
+                  observed: { skipped_before_down: "image_superseded" },
+                }
+              : {}),
+            completed_monotonic_ms: 100 * inputs.length + 20,
+          });
+          add(meta(inputs.length + 1));
+          return true;
+        },
+      },
+    );
+    const result = await planner.runTurn({
+      ...params,
+      userText: "Play Poke Survivor. Dodge enemies until death.",
+      maxTurns: 3,
+    });
+    expect(result.ok).toBe(true);
+    expect(observations).toEqual([1, 2, 3]);
+    expect(inputs).toEqual(["click 300 350", "hold d", "release all"]);
+    expect(feedback).toMatch(/steer/);
+    expect(feedback).not.toContain("hold, wait, release");
+  });
+
   it("stops when cancellation arrives before the input interruption", async () => {
     const sent: string[] = [];
     const { planner, add } = fixture(
@@ -2004,36 +2222,91 @@ describe("Command observations and receipts", () => {
     expect(sent).toEqual(["wait"]);
   });
 
-  it("replans from a fresh observation after a known failure", async () => {
-    const { planner, add, ring } = fixture(
-      async function* (input) {
-        if (input.turnNumber === 1) yield "click 50 50\n";
-        else {
-          expect(input.frameMeta?.seq).toBe(3);
-          expect(input.axElements?.frame_seq).toBe(3);
-          expect(input.feedback?.length).toBeGreaterThan(0);
-          yield 'done "verified"';
-        }
-      },
-      {
-        sendCommands(d) {
-          planner.handleCommandResult({
-            cmd_id: d.cmd_id,
-            ok: false,
-            status: "skipped",
-            code: "stale_context",
-            completed_monotonic_ms: 205,
-          });
-          add(meta(3));
-          ring.setAxElements(table(3));
-          return true;
-        },
-      },
-    );
-    const result = await planner.runTurn({ ...params, maxTurns: 2 });
-    expect(result.ok).toBe(true);
-    expect(result.telemetry?.steps?.[0]?.postFrameSeq).toBe(3);
+  it("does not use a later network timestamp as a freshness proof after input", async () => {
+    const { planner, add, commands } = fixture(async function* () {
+      yield "press w";
+    });
+    planner.recordPhysicalInterrupt(150);
+    add(meta(2, { capture_monotonic_ms: undefined, capture_ntp_ms: 999999 }));
+    const result = await planner.runTurn(params);
+    expect(commands).toHaveLength(0);
+    expect(result.errorCode).toBe("stale_context");
   });
+
+  it.each([
+    ["error", undefined],
+    ["skipped", 1],
+    [undefined, undefined],
+  ] as const)(
+    "does not replay an ambiguous stale receipt (%s, index %s)",
+    async (status, aborted_at) => {
+      let calls = 0;
+      const { planner, add } = fixture(
+        async function* () {
+          calls++;
+          yield 'click 50 50\ndone "bad"';
+        },
+        {
+          sendCommands(data) {
+            planner.handleCommandResult({
+              cmd_id: data.cmd_id,
+              ok: false,
+              status,
+              code: "stale_context",
+              aborted_at,
+            });
+            add(meta(3));
+            return true;
+          },
+        },
+      );
+      const result = await planner.runTurn({ ...params, maxTurns: 4 });
+      expect(result).toMatchObject({ ok: false, errorCode: "stale_context" });
+      expect(calls).toBe(1);
+    },
+  );
+
+  it.each([undefined, 0])(
+    "replans from a fresh observation after a known failure (index %s)",
+    async (aborted_at) => {
+      const { planner, add, ring } = fixture(
+        async function* (input) {
+          if (input.turnNumber === 1) yield "click 50 50\n";
+          else {
+            expect(input.frameMeta?.seq).toBe(6);
+            expect(input.axElements?.frame_seq).toBe(6);
+            expect(input.feedback?.length).toBeGreaterThan(0);
+            yield 'done "verified"';
+          }
+        },
+        {
+          sendCommands(d) {
+            planner.handleCommandResult({
+              cmd_id: d.cmd_id,
+              ok: false,
+              status: "skipped",
+              code: "stale_context",
+              aborted_at,
+              completed_monotonic_ms: 205,
+            });
+            add(meta(2)); // Captured before completion.
+            add(meta(3, { capture_pid: 33 }));
+            add(meta(4, { capture_bundle_id: "other" }));
+            add(meta(5, { capture_monotonic_ms: undefined }));
+            ring.setAxElements(table(3, 33));
+            setImmediate(() => {
+              add(meta(6));
+              ring.setAxElements(table(6));
+            });
+            return true;
+          },
+        },
+      );
+      const result = await planner.runTurn({ ...params, maxTurns: 2 });
+      expect(result.ok).toBe(true);
+      expect(result.telemetry?.steps?.[0]?.postFrameSeq).toBe(6);
+    },
+  );
 
   it("checks the held modifier at execution and refuses a late confirmation", async () => {
     let confirm = "";
@@ -3412,6 +3685,165 @@ describe("physical takeover and receipts", () => {
       expect(labels).toEqual([]);
     },
   );
+
+  it.each([
+    ["steer none", "Invalid answer", "parse_error"],
+    ["Invalid answer", "", "empty_response"],
+    ["", "Invalid answer", "parse_error"],
+  ] as const)(
+    "limits mixed validation failures to one retry (%s → %s)",
+    async (first, second, code) => {
+      let calls = 0;
+      const { planner, commands } = fixture(async function* () {
+        yield [first, second, "press w"][calls++] ?? "done";
+      });
+      const result = await planner.runTurn({
+        ...params,
+        userText: "Play Poke Survivor. Move using WASD.",
+        maxTurns: 6,
+      });
+      expect(result.errorCode).toBe(code);
+      expect(calls).toBe(2);
+      expect(commands).toHaveLength(0);
+      expect(result.telemetry).toMatchObject({
+        emptyActionCount: 1,
+        validationRetryCount: 1,
+      });
+    },
+  );
+
+  it.each(["hi", "89+89"])(
+    "preserves a screen-free reply to %s across a display refresh",
+    async (text) => {
+      const replies: string[] = [];
+      const { planner, add, commands } = fixture(
+        async function* (input) {
+          expect(input.frameJpeg).toBeUndefined();
+          expect(input.axElements).toBeUndefined();
+          add(meta(2, { frame_gen: 2 }));
+          planner.onDisplayOrAppStateChanged(2, "test");
+          yield 'done "complete reply"\n';
+        },
+        {
+          sendSay: (value) => {
+            replies.push(value);
+          },
+        },
+      );
+      const r = await planner.runTurn({
+        ...params,
+        userText: text,
+        mode: "guide",
+        answerOnly: true,
+        requiresVision: false,
+      });
+      expect(r.ok).toBe(true);
+      expect(replies).toEqual(["complete reply"]);
+      expect(commands).toHaveLength(0);
+    },
+  );
+
+  it.each(["click 150 250", 'type "no"', "hold w", "circle 20 40 120 150"])(
+    "refuses a non-reply %s on a refreshed text-only turn",
+    async (line) => {
+      const inks: unknown[] = [];
+      const { planner, add, commands } = fixture(
+        async function* () {
+          add(meta(2, { frame_gen: 2 }));
+          planner.onDisplayOrAppStateChanged(2, "test");
+          yield line + '\ndone "bad"\n';
+        },
+        {
+          sendInkDraw: (i) => {
+            inks.push(i);
+          },
+        },
+      );
+      const r = await planner.runTurn({
+        ...params,
+        userText: "hi",
+        mode: "guide",
+        answerOnly: true,
+        requiresVision: false,
+      });
+      expect(r.ok).toBe(false);
+      expect(inks).toHaveLength(0);
+      expect(commands).toHaveLength(0);
+    },
+  );
+
+  it.each(["user_stop", "secure_input", "protected_app"])(
+    "honors %s on a refreshed screen-free reply",
+    async (reason) => {
+      const replies: string[] = [];
+      const { planner, add, commands } = fixture(
+        async function* () {
+          add(meta(2, { frame_gen: 2 }));
+          planner.onDisplayOrAppStateChanged(2, "test");
+          planner.cancelActiveTurn(reason);
+          yield 'done "late"';
+        },
+        {
+          sendSay: (value) => {
+            replies.push(value);
+          },
+        },
+      );
+      const r = await planner.runTurn({
+        ...params,
+        userText: "hi",
+        mode: "guide",
+        answerOnly: true,
+        requiresVision: false,
+      });
+      expect(r.cancelledReason).toBe(reason);
+      expect(replies).toHaveLength(0);
+      expect(commands).toHaveLength(0);
+    },
+  );
+
+  it("still cancels a screen-based answer on a display refresh", async () => {
+    const { planner, add, commands } = fixture(async function* () {
+      add(meta(2, { frame_gen: 2 }));
+      planner.onDisplayOrAppStateChanged(2, "test");
+      yield 'done "stale"';
+    });
+    const r = await planner.runTurn({
+      ...params,
+      userText: "What does this say?",
+      mode: "guide",
+      readScreen: true,
+    });
+    expect(r.cancelledReason).toBe("stale_display_frame");
+    expect(commands).toHaveLength(0);
+  });
+
+  it("reports provider throttling on a timed out text turn without replaying it", async () => {
+    const labels: string[] = [];
+    const { planner, commands } = fixture(
+      async function* (input) {
+        input.onRateLimited?.();
+        planner.cancelActiveTurn("turn_timeout");
+        yield 'done "late"';
+      },
+      {
+        sendLabelUpdated(state, label) {
+          if (state === "error") labels.push(label);
+        },
+      },
+    );
+    const result = await planner.runTurn({
+      ...params,
+      mode: "guide",
+      userText: "hi",
+      requiresVision: false,
+      answerOnly: true,
+    });
+    expect(result.cancelledReason).toBe("turn_timeout");
+    expect(result.telemetry?.rateLimited).toBe(true);
+    expect(labels).toEqual(["Model rate limit reached"]);
+    expect(commands).toEqual([]);
+  });
 
   it("refreshes the picture on transport retry without reporting a rate limit", async () => {
     const seen: number[] = [];

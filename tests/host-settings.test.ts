@@ -263,10 +263,23 @@ it("authenticates settings peers, refreshes controls and accepts a new peer afte
       const hold = channel.setHostUI(true);
       const pause = await read();
       expect(pause.hostUI).toBe(true);
+      const checkMenu = async (open: boolean, after: unknown) => {
+        peer.write('{"sequence":1,"refresh":true,"hostUIOnly":true}\n');
+        const snapshot = await read();
+        expect(snapshot).toMatchObject({
+          refresh: true,
+          hostUI: open,
+          hasSettingsWindow: true,
+        });
+        expect(snapshot.sequence).toBeGreaterThan(Number(after));
+        expect(snapshot).not.toHaveProperty("sections");
+      };
+      await checkMenu(true, pause.sequence);
       peer.write(JSON.stringify(pause) + "\n");
       expect(await hold).toBe(true);
       const resume = channel.setHostUI(false);
       const later = await read();
+      await checkMenu(false, later.sequence);
       peer.write(JSON.stringify(pause) + "\n");
       const superseded = channel.setHostUI(true);
       expect(await resume).toBe(false);

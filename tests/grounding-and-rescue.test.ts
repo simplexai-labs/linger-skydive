@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
+  activationRequest,
+  requestsWebSearchOnly,
+} from "../packages/core/src/engine/single-activation.js";
+import {
   DisplayFrameFence,
   FrameRing,
   LineParser,
@@ -46,6 +50,134 @@ function makeFrameMeta(
 }
 
 describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grounding", () => {
+  it("keeps visual regions out of unrelated form and button indices", () => {
+    const view = (userText: string) =>
+      buildFencedPlannerPrompt({
+        turnId: "a",
+        mode: "guide",
+        turnNumber: 1,
+        maxTurns: 4,
+        userText,
+        coordinateSpace: "norm1000",
+        axElements: {
+          table_id: "a",
+          target_pid: 1,
+          target_bundle_id: "web",
+          frame_seq: 1,
+          truncated: false,
+          elements: [
+            {
+              n: 1,
+              name: "Close",
+              role: "AXButton",
+              bounds: [100, 120, 32, 40],
+              actions: ["AXPress"],
+            },
+          ],
+        },
+      });
+    for (const request of [
+      "Circle the first photo",
+      "\u5708\u51fa\u4ecb\u7ecd\u8eab\u4efd\u548c\u7ecf\u5386\u7684\u6bb5\u843d",
+    ]) {
+      const task = view(request);
+      expect(task.user).toContain("circle X1 Y1 X2 Y2");
+      expect(task.user).not.toContain("circle #42");
+    }
+    expect(view("Circle Close").user).toContain("circle #42");
+  });
+
+  it("identifies a single link despite window instructions", () => {
+    expect(
+      activationRequest(
+        "\u8bf7\u70b9\u51fb\u4eba\u7269\u4ecb\u7ecd\u94fe\u63a5\uff0c\u7559\u5728\u5f53\u524d\u7a97\u53e3\u3002",
+      ),
+    ).toBe("single");
+    expect(activationRequest("Click the guide link in this tab")).toBe(
+      "single",
+    );
+    expect(activationRequest("Click the guide link then click Help")).toBe(
+      "controls",
+    );
+    expect(activationRequest("Click each link")).toBe("controls");
+  });
+
+  it("only limits simple browser queries to viewing results", () => {
+    expect(
+      requestsWebSearchOnly(
+        "\u5728\u5f53\u524d Google \u7a97\u53e3\u91cc\u641c\u7d22\u6811\u6728\uff0c\u7b49\u641c\u7d22\u7ed3\u679c\u51fa\u73b0\u3002",
+      ),
+    ).toBe(true);
+    expect(
+      requestsWebSearchOnly("Search Google for spring, then click a link"),
+    ).toBe(false);
+    expect(
+      requestsWebSearchOnly("Search for receipts and open the first PDF"),
+    ).toBe(false);
+    expect(
+      requestsWebSearchOnly(
+        "\u5728 Bing \u641c\u7d22\u6811\u6728\u5e76\u6253\u5f00\u7b2c\u4e00\u6761",
+      ),
+    ).toBe(false);
+    const task = buildFencedPlannerPrompt({
+      mode: "drive",
+      turnId: "test",
+      userText: "Search Bing for trees",
+      turnNumber: 2,
+      maxTurns: 4,
+      searchPhase: "results",
+      coordinateSpace: "norm1000",
+    });
+    expect(task.user).toContain("The query was submitted");
+    expect(task.user).not.toContain("Use type #");
+  });
+
+  it("grounds algebraic chess squares relative to the visible board only", () => {
+    const prompt = (userText: string) =>
+      buildFencedPlannerPrompt({
+        mode: "drive",
+        turnId: "test",
+        userText,
+        turnNumber: 1,
+        maxTurns: 4,
+        coordinateSpace: "norm1000",
+      }).user;
+    expect(prompt("On the chessboard move b8 to c6")).toContain(
+      "b8 (file 2 from a, rank 8 from 1) at 18.75% across and 6.25% down",
+    );
+    expect(prompt("On the chessboard move b8 to c6")).toContain(
+      "31.25% across and 31.25% down",
+    );
+    expect(prompt("Move b8 to c6 in the spreadsheet")).not.toContain(
+      "chessboard",
+    );
+    expect(prompt("Play chess")).not.toContain("from a, rank");
+  });
+
+  it("requests JSON object output for compatible visual grounding", async () => {
+    let body: Record<string, unknown> | undefined;
+    const adapter = new OpenAICompatibleModelAdapter({
+      model: "qwen4-test",
+      baseUrl: "http://localhost/v1",
+      fetchFn: async (_url, init) => {
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        body = JSON.parse(rawBody) as Record<string, unknown>;
+        return Response.json({
+          choices: [{ message: { content: '{"point_2d":[520,380]}' } }],
+        });
+      },
+    });
+
+    const result = await adapter.groundTarget({
+      instruction: "click the Start button",
+      frameJpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      enableThinking: false,
+    });
+
+    expect(result.point).toEqual([520, 380]);
+    expect(body?.response_format).toEqual({ type: "json_object" });
+  });
+
   it("keeps system prompt immutable with concrete #3..#7 examples and zero literal #N placeholders", () => {
     const emptyDrive = buildFencedPlannerPrompt({
       turnId: "t1",
@@ -181,9 +313,9 @@ describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grou
     expect(res.ok).toBe(true);
     expect(res.doneSummary).toBe("recovered from prose");
     expect(attempt).toBe(2);
-    expect(
-      seenFeedback[1]?.some((f) => f.includes("Format rescue:")),
-    ).toBe(true);
+    expect(seenFeedback[1]?.some((f) => f.includes("Format rescue:"))).toBe(
+      true,
+    );
 
     // Literal `#N` placeholder error gets targeted #N format rescue and halts cleanly after 2 consecutive format failures.
     const refFeedback: string[][] = [];
@@ -225,7 +357,9 @@ describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grou
     expect(refRes.errorCode).toBe("parse_error");
     expect(refAttempts).toBe(2);
     expect(
-      refFeedback[1]?.some((f) => f.includes('literal placeholder refs like "#N"')),
+      refFeedback[1]?.some((f) =>
+        f.includes('literal placeholder refs like "#N"'),
+      ),
     ).toBe(true);
   });
 
@@ -303,16 +437,31 @@ describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grou
 
     // Inverse projection from ROI norm1000 back to 4K full-frame norm1000 and pixels.
     expect(
-      projectRoiPointToFullFrame([500, 500], [1600, 760, 640, 640], [3840, 2160], "norm1000"),
+      projectRoiPointToFullFrame(
+        [500, 500],
+        [1600, 760, 640, 640],
+        [3840, 2160],
+        "norm1000",
+      ),
     ).toEqual([500, 500]);
     expect(
-      projectRoiPointToFullFrame([250, 750], [1600, 760, 640, 640], [3840, 2160], "norm1000"),
+      projectRoiPointToFullFrame(
+        [250, 750],
+        [1600, 760, 640, 640],
+        [3840, 2160],
+        "norm1000",
+      ),
     ).toEqual([
       Math.round(((1600 + 160) / 3840) * 1000),
       Math.round(((760 + 480) / 2160) * 1000),
     ]);
     expect(
-      projectRoiPointToFullFrame([160, 480], [1600, 760, 640, 640], [3840, 2160], "pixels"),
+      projectRoiPointToFullFrame(
+        [160, 480],
+        [1600, 760, 640, 640],
+        [3840, 2160],
+        "pixels",
+      ),
     ).toEqual([1760, 1240]);
 
     // End-to-end 2-stage refinement helper: Stage 1 coarse -> Stage 2 1:1 ROI -> full-frame projection.

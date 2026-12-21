@@ -777,7 +777,7 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
     }
   });
 
-  it("retries empty model output instead of exiting on turn 1 and forwards multi-turn history", async () => {
+  it("retries one empty model output and then forwards multi-turn history", async () => {
     const observedHistoryLengths: number[] = [];
     const observedFeedback: Array<readonly string[] | undefined> = [];
     let callCount = 0;
@@ -821,9 +821,75 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       expect(observedHistoryLengths).toEqual([0, 0, 1]);
       expect(
         observedFeedback[1]?.some((msg) =>
-          msg.includes("No DSL commands were emitted"),
+          msg.includes("empty_action"),
         ),
       ).toBe(true);
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("stops after the single empty-action validation retry", async () => {
+    let callCount = 0;
+    const engine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: () => {
+          callCount += 1;
+          return [""];
+        },
+      }),
+    });
+
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    try {
+      await client.connect(true);
+      const result = await engine.runTurn("Test repeated empty output", {
+        requiresVision: false,
+        maxTurns: 5,
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBe("empty_response");
+      expect(callCount).toBe(2);
+      expect(result.telemetry?.emptyActionCount).toBe(2);
+      expect(result.telemetry?.validationRetryCount).toBe(1);
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("repairs an unquoted done word without enabling any acting command", async () => {
+    const engine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ["done Q7M4"],
+      }),
+    });
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    try {
+      await client.connect(true);
+      const result = await engine.runTurn("read the code", {
+        requiresVision: false,
+        maxTurns: 1,
+      });
+      expect(result.ok).toBe(true);
+      expect(result.doneSummary).toBe("Q7M4");
+      expect(result.records.map((record) => record.command.verb)).toEqual([
+        "done",
+      ]);
     } finally {
       await client.close();
       await engine.stop("shutdown");
