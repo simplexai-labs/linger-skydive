@@ -264,12 +264,13 @@ export interface PlannerTurnInput {
   };
   readonly systemPrompt?: string;
   readonly turnNumber?: number;
-  readonly fieldEntry?: "needs_focus" | "focused" | "entered";
+  readonly fieldEntry?: "needs_focus" | "focused" | "entered" | "save_sent";
   readonly activationOnly?: boolean;
   readonly searchPhase?: "query" | "results";
   readonly linkPhase?: "locate" | "loading";
   readonly chessMoveSent?: boolean;
   readonly timedKeyReleased?: boolean;
+  readonly calculatorEqualsSent?: boolean;
   readonly maxTurns?: number;
   readonly maxOutputTokens?: number;
   /** Optional per-turn thinking toggle override for OpenAI-compatible reasoning servers. */
@@ -715,10 +716,10 @@ export function requestedChessMove(request: string) {
 // Reference numbers on a dense keypad are easily mistaken for the digit
 // printed on a neighboring key. Offer only a lookup in the current image.
 // Never synthesize input, fill in an answer or carry the lookup across frames.
-function keypadLookup(input: PlannerTurnInput): string | undefined {
+export function keypadLookup(input: PlannerTurnInput) {
   const { axElements: ax, frameMeta: frame } = input;
   if (
-    input.turnNumber !== 1 ||
+    input.turnNumber === undefined ||
     input.mode !== "drive" ||
     input.purpose ||
     !ax ||
@@ -755,6 +756,11 @@ function keypadLookup(input: PlannerTurnInput): string | undefined {
   if (keys.length > 24 || !/^\d+(?:\.\d+)?(?:[+*/-]\d+(?:\.\d+)?)+$/.test(keys))
     return;
   const names = new Map([
+    ["all clear", "AC"],
+    ["ac", "AC"],
+    ["\u5168\u90e8\u6e05\u9664", "AC"],
+    ["equals", "="],
+    ["\u7b49\u4e8e", "="],
     ["add", "+"],
     ["subtract", "-"],
     ["multiply", "*"],
@@ -784,10 +790,29 @@ function keypadLookup(input: PlannerTurnInput): string | undefined {
     handles.set(key, handles.has(key) ? undefined : el.n);
   }
   if (![...keys].every((k) => handles.get(k))) return;
-  return (
-    "Keypad lookup (label and current handle): " +
-    [...keys].map((k) => k + "(#" + handles.get(k) + ")").join(" ")
-  );
+  // Only an explicit final equals may end input. An unrelated follow-up
+  // (e.g. copy the result) must remain available to the planner.
+  const equals =
+    /(?:\bequals|=|\u7b49\u53f7)[\s.,!\u3002]*(?:(?:leave (?:the )?result on (?:the )?(?:screen|display)|\u628a\u7ed3\u679c\u7559\u5728\u5c4f\u5e55\u4e0a)[\s.!\u3002]*)?$/iu.test(
+      text,
+    )
+      ? handles.get("=")
+      : undefined;
+  const clear =
+    /\b(?:ac|clear)\b|\u6e05\u9664/iu.test(
+      text.slice(0, text.indexOf(literal)),
+    ) && handles.get("AC");
+  const requested = [
+    ...(clear ? ["AC"] : []),
+    ...keys,
+    ...(equals ? ["="] : []),
+  ];
+  return {
+    equals,
+    hint:
+      "Keypad lookup (label and current handle): " +
+      requested.map((k) => k + "(#" + handles.get(k) + ")").join(" "),
+  };
 }
 
 // The AX tree may expose the board but redact the lettering. Use a
@@ -1302,7 +1327,7 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
     userLines.push("", fencedSessionHistory);
   }
 
-  const keypad = keypadLookup(input);
+  const keypad = input.turnNumber === 1 ? keypadLookup(input)?.hint : undefined;
   const squares = !keypad && chessSquares(input);
   const selectedText = input.axElements?.selected_text;
   const selection =
@@ -1363,7 +1388,7 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
       userLines.push(
         paragraphTarget
           ? "Select the complete relevant paragraph of body text, including all its lines. Start above its first line and end below its last line. If the requested facts span adjacent paragraphs, enclose both in one box, including the opening sentence that identifies the subject. Use the blank gaps between paragraphs as boundaries. Exclude the title, navigation, captions and sidebars."
-          : "Locate a single matching photo, preferably the largest. Trace its four edges and exclude every adjacent thumbnail, title and caption.",
+          : "Choose just ONE matching photograph. In a gallery use the largest individual tile. Trace its four edges, stopping at the gutters between images. Never circle the entire gallery or include a second face from a neighboring tile. Exclude titles and captions.",
       );
   }
 
@@ -1394,9 +1419,15 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
         : squares
           ? "Check the source piece and orientation in the full image against the square centers. If they match, use one drag X1 Y1 X2 Y2 from the requested source center to the requested destination center. Never click or type. Verify the new position and move list before finishing."
           : chessMoveHint(input.userText, input.chessMoveSent);
-      if (input.timedKeyReleased) {
+      if (input.calculatorEqualsSent) {
+        focusHint =
+          "Equals was pressed. Check the visible display now. Leave the result on screen. Do not clear, enter or calculate again. If complete return bare done. If not, describe the discrepancy in done.";
+      } else if (input.timedKeyReleased) {
         focusHint =
           "Timed key release confirmed by the computer. The final hold and key-up have already happened. Only verify the result on the latest screen. Output bare done if complete. If a required result is missing, report the problem. No click, hold, press, wait or release commands.";
+      } else if (input.fieldEntry === "save_sent") {
+        focusHint =
+          "The field was filled and a save action was sent. Verify the result on the latest image. Do not type again or repeat the save. If complete, output bare done. Only perform other steps explicitly requested by the user.";
       } else if (input.linkPhase === "locate") {
         focusHint =
           "Look for the requested link in the current image first. A small source label next to a summary can be the link. Prefer a visible source with the matching name. Click it once, then wait for navigation. Only scroll down if the link is absent. Do not alternate up and down.";

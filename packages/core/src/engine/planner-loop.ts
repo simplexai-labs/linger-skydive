@@ -23,6 +23,7 @@ import {
   isPokeSurvivorTask,
   requestedChessMove,
   chessSquares,
+  keypadLookup,
   MAX_PROMPT_AX_ELEMENTS,
   resolveModelCapabilities,
   type ModelAdapter,
@@ -1181,6 +1182,7 @@ export class PlannerLoop {
       awaitCommandResults &&
       requestedChessMove(params.userText)?.single === true;
     let chessMoveSent = false;
+    let calculatorEqualsSent = false;
     const turn: ActiveTurnState = {
       turnId,
       activation: activationRequest(params.userText),
@@ -1289,6 +1291,7 @@ export class PlannerLoop {
     const progress = new UIProgress();
     let refusedRepeat = false;
     let validationRetryUsed = false;
+    let rejectedActivations = 0;
     let refreshedBeforeOutput = false;
     let pendingCanvas: CanvasReplacement | undefined;
 
@@ -1784,6 +1787,7 @@ export class PlannerLoop {
               : "locate"
             : undefined,
           chessMoveSent: chessMoveSent || undefined,
+          calculatorEqualsSent: calculatorEqualsSent || undefined,
           timedKeyReleased:
             (timedKeyFinished && !heldModifiers.size && !inputFailed) ||
             undefined,
@@ -1944,6 +1948,13 @@ export class PlannerLoop {
         let stepActingExecuted = 0;
         let stepGuideExecuted = 0;
         let timedKeyQueued = false;
+        const equalsHandle = awaitCommandResults
+          ? keypadLookup(stepInput)?.equals
+          : undefined;
+        const endsCalculation = (candidate: ParsedCommand) =>
+          equalsHandle !== undefined &&
+          candidate.verb === "press" &&
+          candidate.elementIndex === equalsHandle;
         let suppressedTimedReplay = false;
         // Each step has its own frozen control table. Both coordinates and
         // numbered commands resolve to the same entry within that table.
@@ -2028,6 +2039,7 @@ export class PlannerLoop {
             let cmd = outcome.command;
             if (
               (chessMoveSent ||
+                calculatorEqualsSent ||
                 searchSubmitted ||
                 (linkOnly && turn.activationStatus === "completed")) &&
               cmd.category === "acting" &&
@@ -2634,6 +2646,11 @@ export class PlannerLoop {
                     generation.abort();
                     if (verdict.rule === "text_focus") {
                       if (
+                        verdict.reason === "save_complete" ||
+                        verdict.reason === "single_click_complete"
+                      )
+                        duplicateSkipped = true;
+                      if (
                         verdict.reason !== "text_already_entered" &&
                         verdict.reason !== "entry_not_requested" &&
                         verdict.reason !== "save_complete" &&
@@ -2798,6 +2815,12 @@ export class PlannerLoop {
                         ) {
                           chessMoveSent = true;
                         }
+                        if (
+                          endsCalculation(execCmd) &&
+                          cmdResult &&
+                          cmdResult.aborted_at === undefined
+                        )
+                          calculatorEqualsSent = true;
                         if (execCmd.verb === "move") {
                           turn.hoverWithoutFocus = true;
                           turn.fieldEntry?.clearFocus();
@@ -3080,6 +3103,7 @@ export class PlannerLoop {
                 cmd.verb === "confirm" ||
                 (linkOnly && isControlActivation(cmd)) ||
                 (singleChessMove && cmd.verb === "drag") ||
+                endsCalculation(cmd) ||
                 (searchOnly &&
                   cmd.verb === "press" &&
                   /^(?:enter|return)$/i.test(cmd.keys?.join("+") ?? ""))
@@ -3688,6 +3712,15 @@ export class PlannerLoop {
           }
           stepBatchHalted = true;
         } else if (actingReceipt) refusedRepeat = false;
+
+        // Rejected proposals are not executions, so the screen progress
+        // counter cannot bound them. Do not spend the whole turn retrying
+        // an already executed save, click or drag.
+        if (actingReceipt) rejectedActivations = 0;
+        else if (duplicateSkipped && ++rejectedActivations >= 3) {
+          incompleteReason = "unverified_result";
+          break;
+        }
 
         // Record multi-turn history so the model advances rather than repeating Turn 1.
         if (stepParsedLines.length > 0) {

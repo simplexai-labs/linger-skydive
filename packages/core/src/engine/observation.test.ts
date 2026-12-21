@@ -296,6 +296,31 @@ describe("Field entry receipts", () => {
     },
   );
 
+  it("distinguishes a dispatched save from insertion and never sends a second save", async () => {
+    const { result, sent, states } = await runForm(
+      [write + "\npress #3", "press #3", "done"],
+      { request: fill + " and save once" },
+    );
+    expect(sent).toEqual([write, "press #3"]);
+    expect(states[1]).toBe("save_sent");
+    expect(result.ok).toBe(true);
+    const unfinished = await runForm([write], {
+      request: fill + " and save once",
+    });
+    expect(unfinished.states[1]).toBe("entered");
+    expect(unfinished.result.ok).toBe(false);
+  });
+
+  it("limits repeated rejected activations even without a dispatch", async () => {
+    const { result, sent, states } = await runForm(
+      [write + "\npress #3", ...Array<string>(7).fill("press #3")],
+      { request: fill + " and save once" },
+    );
+    expect(sent).toEqual([write, "press #3"]);
+    expect(result.ok).toBe(false);
+    expect(states.length).toBeLessThanOrEqual(4);
+  });
+
   it.each(["press cmd+s", 'menu "File > Save"', "press return"])(
     "refuses a second save via %s after a successful click",
     async (extra) => {
@@ -818,7 +843,9 @@ describe("Command observations and receipts", () => {
               'type "preview"\n' +
               (userText.endsWith("and save") ? "press cmd+s\n" : "");
           } else {
-            expect(input.fieldEntry).toBe("entered");
+            expect(input.fieldEntry).toBe(
+              userText.endsWith("and save") ? "save_sent" : "entered",
+            );
             expect(input.feedback?.join(" ") ?? "").not.toContain(
               "input field first",
             );
@@ -2091,6 +2118,66 @@ describe("Command observations and receipts", () => {
     expect(clear).toHaveBeenCalledTimes(1);
     expect(phases).toEqual(["locate", "loading", "loading"]);
     expect(commands.map((d) => d.cmds[0]!.line)).toEqual(["click #1"]);
+  });
+
+  it("never replays a complete calculator expression after the requested equals receipt", async () => {
+    const bundle = "com.apple.calculator";
+    const observed = (seq: number) =>
+      meta(seq, { capture_bundle_id: bundle, frontmost_bundle_id: bundle });
+    const plans = [
+      "press #1\npress #2\npress #3\npress #2\npress #4\npress #1",
+      "press #1",
+      "done",
+    ];
+    const prompts: string[] = [];
+    const { planner, commands, add, ring } = fixture(
+      async function* (input) {
+        prompts.push(buildFencedPlannerPrompt(input).user);
+        yield (plans.shift() ?? "done") + "\n";
+      },
+      {
+        sendCommands(d) {
+          commands.push(d);
+          planner.handleCommandResult({
+            cmd_id: d.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 205,
+          });
+          render(2 + commands.length);
+          return true;
+        },
+      },
+    );
+    function render(seq: number) {
+      add(observed(seq));
+      ring.setAxElements({
+        ...table(seq),
+        target_bundle_id: bundle,
+        elements: ["All Clear", "7", "Subtract", "Equals"].map((name, i) => ({
+          n: i + 1,
+          name,
+          role: "AXButton",
+          actions: ["AXPress"],
+          bounds: [160 + 50 * i, 180, 40, 32] as const,
+        })),
+      });
+    }
+    render(2);
+    const result = await planner.runTurn({
+      ...params,
+      userText: "Clear the display. Enter 7-7 and press equals.",
+      maxTurns: 5,
+    });
+    expect(commands.flatMap((d) => d.cmds.map((c) => c.line))).toEqual([
+      "press #1",
+      "press #2",
+      "press #3",
+      "press #2",
+      "press #4",
+    ]);
+    expect(prompts[1]).toContain("Equals was pressed");
+    expect(result.ok, result.error).toBe(true);
   });
 
   it("rejects a proposed drag across the wrong squares without generating a move", async () => {

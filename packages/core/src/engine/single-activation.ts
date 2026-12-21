@@ -447,6 +447,7 @@ export class FieldEntry {
   }
 
   get state() {
+    if (this.#progress === "complete" && this.#requiresSave) return "save_sent";
     if (this.#progress !== "needs_entry") return "entered";
     return this.#anchor ? "focused" : "needs_focus";
   }
