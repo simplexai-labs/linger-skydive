@@ -1,7 +1,7 @@
 // Test transport only. Keep the Codex login and CLI on their original Mac.
 // Only Skydive input text and JPEGs may cross the private SSH socket. Never
 // export a raw app-server endpoint, account method, local path or tool call.
-import { createServer, request } from "node:http";
+import { Agent, createServer, request } from "node:http";
 import { lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -32,11 +32,7 @@ function validate(p) {
       p.instructions.length <= 65536,
   );
   const items = p.inputItems;
-  check(
-    Array.isArray(items) &&
-      items.length >= 1 &&
-      items.length <= (p.textOnly ? 1 : 3),
-  );
+  check(Array.isArray(items) && items.length >= 1 && items.length <= 3);
   const text = items.at(-1);
   check(
     text.type === "text" &&
@@ -64,6 +60,9 @@ function validate(p) {
 
 export function serveTerra(dir, client) {
   privateDir(dir);
+  // One private keep-alive connection per command thread. Thread IDs and
+  // app-server methods never cross the SSH boundary.
+  const sessions = new WeakMap();
   const server = createServer(async (req, res) => {
     const abort = new AbortController();
     res.on("close", () => abort.abort());
@@ -87,7 +86,22 @@ export function serveTerra(dir, client) {
         if (!res.destroyed) res.write(JSON.stringify(event) + "\n");
       };
       res.writeHead(200, { "content-type": "application/x-ndjson" });
-      if (p.textOnly) id = await client.startThread(input, true);
+      const active = sessions.get(req.socket);
+      check(!p.resume || active);
+      if (active) {
+        check(
+          p.textOnly && p.resume && active.instructions === input.instructions,
+        );
+        id = active.id;
+      } else if (p.textOnly) {
+        id = await client.startThread(input, true);
+        if (req.socket.destroyed || abort.signal.aborted) {
+          client.releaseThread(id);
+          return;
+        }
+        sessions.set(req.socket, { id, instructions: input.instructions });
+        req.socket.once("close", () => client.releaseThread(id));
+      }
       for await (const piece of client.runTurn(
         {
           ...input,
@@ -104,10 +118,9 @@ export function serveTerra(dir, client) {
     } catch {
       if (!res.headersSent) res.writeHead(400);
       if (!res.destroyed) res.end('{"failed":true}\n');
-    } finally {
-      if (id) client.releaseThread(id);
     }
   });
+  server.keepAliveTimeout = 75000;
   server.requestTimeout = 15000;
   server.maxConnections = 3;
   server.listen(join(dir, "terra.sock"));
@@ -130,10 +143,15 @@ export function terraPracticeClient(dir) {
         textOnly === true && params.model === model && params.effort === effort,
       );
       const id = randomUUID();
-      threads.set(id, params.instructions);
+      threads.set(id, {
+        instructions: params.instructions,
+        started: false,
+        agent: new Agent({ keepAlive: true, maxSockets: 1, maxFreeSockets: 1 }),
+      });
       return id;
     },
     releaseThread(id) {
+      threads.get(id)?.agent.destroy();
       threads.delete(id);
     },
     async *runTurn(p, signal) {
@@ -145,10 +163,19 @@ export function terraPracticeClient(dir) {
           p.updateTurnId === undefined,
       );
       const textOnly = p.textThreadId !== undefined;
-      if (textOnly) check(threads.get(p.textThreadId) === p.instructions);
+      const thread = threads.get(p.textThreadId);
+      if (textOnly) check(thread);
+      // A text thread emits commands without tools. It can take JPEGs.
+      // Codex pins the instructions at thread/start, ignoring the generic
+      // tool-mode preamble supplied to subsequent turns.
       const body = JSON.stringify({
-        ...validate({ ...p, textOnly }),
+        ...validate({
+          ...p,
+          textOnly,
+          instructions: thread ? thread.instructions : p.instructions,
+        }),
         textOnly,
+        resume: thread?.started,
       });
       check(Buffer.byteLength(body) <= limit);
       const res = await new Promise((resolve, reject) => {
@@ -156,7 +183,7 @@ export function terraPracticeClient(dir) {
           {
             socketPath: path,
             path: "/terra",
-            agent: false,
+            agent: thread?.agent ?? false,
             method: "POST",
             signal,
             headers: { "Content-Type": "application/json" },
@@ -168,9 +195,13 @@ export function terraPracticeClient(dir) {
         r.end(body);
       });
       let lines;
+      let complete = false;
       const close = () => {
         lines?.close();
-        res.destroy();
+        if (!complete) {
+          thread?.agent.destroy();
+          res.destroy();
+        }
       };
       signal?.addEventListener("abort", close, { once: true });
       try {
@@ -193,7 +224,11 @@ export function terraPracticeClient(dir) {
           else if (e.complete) done = true;
           else throw new Error("terra_trial_failed");
         }
-        if (!signal?.aborted) check(done && res.complete);
+        if (!signal?.aborted) {
+          check(done && res.complete);
+          complete = true;
+          if (thread) thread.started = true;
+        }
       } catch (error) {
         if (!signal?.aborted) throw error;
       } finally {

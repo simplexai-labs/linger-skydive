@@ -140,3 +140,67 @@ test(
     assert.equal((await iterator.next()).done, true);
   },
 );
+
+test("Terra command streams accept visual turns, retain the task and release the private thread", async (t) => {
+  const image = { type: "image", url: "data:image/jpeg;base64,/9j/2Q==" };
+  const started = [],
+    turns = [],
+    released = [];
+  const { client } = await lab(t, {
+    async startThread(input, commands) {
+      assert.equal(commands, true);
+      assert.equal(input.instructions, base.instructions);
+      assert.equal(input.effort, "low");
+      assert.equal(input.tools, undefined);
+      started.push(input.model);
+      return "pinned-" + started.length;
+    },
+    async *runTurn(input) {
+      assert.equal(input.instructions, base.instructions);
+      assert.deepEqual(input.inputItems.slice(0, -1), [image]);
+      turns.push(input.textThreadId);
+      yield "done";
+    },
+    releaseThread(id) {
+      released.push(id);
+    },
+  });
+  const submit = (key) =>
+    Array.fromAsync(
+      client.runTurn({
+        ...base,
+        textThreadId: key,
+        instructions: "unused generic prompt for tool-backed mode",
+        inputItems: [image, text],
+      }),
+    );
+  const key = await client.startThread(base, true);
+  try {
+    assert.deepEqual(await submit(key), ["done"]);
+    assert.deepEqual(await submit(key), ["done"]);
+    await assert.rejects(
+      Array.fromAsync(
+        client.runTurn({
+          ...base,
+          textThreadId: key,
+          inputItems: [{ type: "localImage", path: "private" }, text],
+        }),
+      ),
+      /invalid_terra_trial/,
+    );
+    assert.deepEqual(turns, ["pinned-1", "pinned-1"]);
+  } finally {
+    client.releaseThread(key);
+  }
+  await assert.rejects(submit(key), /invalid_terra_trial/);
+  const next = await client.startThread(base, true);
+  try {
+    await submit(next);
+  } finally {
+    client.releaseThread(next);
+  }
+  assert.deepEqual(turns, ["pinned-1", "pinned-1", "pinned-2"]);
+  for (let i = 0; i < 40 && released.length < 2; i++)
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.deepEqual(released.sort(), ["pinned-1", "pinned-2"]);
+});
