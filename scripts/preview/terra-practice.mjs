@@ -32,12 +32,19 @@ function validate(p) {
       p.instructions.length <= 65536,
   );
   const items = p.inputItems;
-  check(Array.isArray(items) && items.length >= 1 && items.length <= 3);
+  // Fresh threads and compaction can prepend one untrusted history
+  // block. Rebuild every item, with one shared text budget, on both ends.
+  check(Array.isArray(items) && items.length >= 1 && items.length <= 4);
+  const prefix =
+    items.length > 1 && items[0]?.type === "text" ? items[0] : undefined;
+  const frames = items.slice(prefix ? 1 : 0, -1);
   const text = items.at(-1);
   check(
-    text.type === "text" &&
+    frames.length <= 2 &&
+      text?.type === "text" &&
       typeof text.text === "string" &&
-      text.text.length <= 512 * 1024,
+      (!prefix || typeof prefix.text === "string") &&
+      text.text.length + (prefix?.text.length ?? 0) <= 512 * 1024,
   );
   return {
     model,
@@ -45,9 +52,12 @@ function validate(p) {
     instructions: p.instructions,
     turnTimeoutMs: 60000,
     inputItems: [
-      ...items.slice(0, -1).map((i) => {
+      ...(prefix
+        ? [{ type: "text", text: prefix.text, text_elements: [] }]
+        : []),
+      ...frames.map((i) => {
         check(
-          i.type === "image" &&
+          i?.type === "image" &&
             typeof i.url === "string" &&
             /^data:image\/jpeg;base64,\/9j\/[A-Za-z0-9+/]+=*$/.test(i.url),
         );
@@ -108,8 +118,8 @@ export function serveTerra(dir, client) {
           textThreadId: id,
           onProviderRetry: () => send({ retry: true }),
           onRateLimited: () => send({ limited: true }),
-          onUsage: ({ inputTokens, outputTokens }) =>
-            send({ usage: { inputTokens, outputTokens } }),
+          onUsage: ({ inputTokens, outputTokens, cachedInputTokens }) =>
+            send({ usage: { inputTokens, outputTokens, cachedInputTokens } }),
         },
         abort.signal,
       ))

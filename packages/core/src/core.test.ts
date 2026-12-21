@@ -175,9 +175,9 @@ describe("@open-skydive/core self-check", () => {
       coordinateSpace: "norm1000",
       requiresVision: true,
     });
-    expect(prompt.system).toContain("Poke Survivor gameplay context");
-    expect(prompt.system).toContain("Use short WASD movement intervals");
-    expect(prompt.system).toContain("Prioritize safe visible pickups");
+    expect(prompt.user).toContain("Poke Survivor gameplay context");
+    expect(prompt.user).toContain("Use short WASD movement intervals");
+    expect(prompt.user).toContain("Prioritize safe visible pickups");
   });
 
   it("yields cooperatively on notifyUserInteraction and resumes on the next step without cancelling", async () => {

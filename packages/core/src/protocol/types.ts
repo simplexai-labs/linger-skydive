@@ -619,6 +619,9 @@ export interface MediaFrameMetaData {
   readonly can_verify_choice?: boolean;
   /** A live frame superseded a pinned, initially unlabelled surface. */
   readonly replaced_surface_seq?: number;
+  /** Only set together on standard frames compared with a pre-action luma grid. */
+  readonly verification_cmd_id?: string;
+  readonly screen_unchanged_after_action?: boolean;
   readonly visual_labels?: readonly VisualLabel[];
   readonly roi_rect?: readonly [number, number, number, number];
   readonly roi_native_1x?: boolean;

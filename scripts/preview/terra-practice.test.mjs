@@ -44,7 +44,7 @@ test("Only pinned low-effort inputs cross the lab socket. No paths or other tool
       assert.equal(input.tools, undefined);
       input.onRateLimited();
       input.onProviderRetry();
-      input.onUsage({ inputTokens: 33, outputTokens: 7 });
+      input.onUsage({ inputTokens: 33, outputTokens: 7, cachedInputTokens: 0 });
       yield "done";
       yield " OK";
     },
@@ -67,7 +67,11 @@ test("Only pinned low-effort inputs cross the lab socket. No paths or other tool
     }),
   );
   assert.deepEqual(pieces, ["done", " OK"]);
-  assert.deepEqual(events, [1, 2, { inputTokens: 33, outputTokens: 7 }]);
+  assert.deepEqual(events, [
+    1,
+    2,
+    { inputTokens: 33, outputTokens: 7, cachedInputTokens: 0 },
+  ]);
   for (const change of [
     { model: "auto" },
     { effort: "high" },
@@ -90,6 +94,41 @@ test("Only pinned low-effort inputs cross the lab socket. No paths or other tool
   chmodSync(dir, 0o750);
   assert.throws(() => terraPracticeClient(dir), /invalid_terra_trial/);
 });
+test("A thread restart forwards one bounded history prefix before the frame and optional crop", async (t) => {
+  const image = { type: "image", url: "data:image/jpeg;base64,/9j/2Q==" };
+  const prefix = { type: "text", text: "Earlier actions" };
+  const observed = [];
+  const { client } = await lab(t, {
+    async *runTurn(input) {
+      observed.push(input.inputItems);
+      yield "done";
+    },
+  });
+  const submit = (inputItems) =>
+    Array.fromAsync(client.runTurn({ ...base, inputItems }));
+  for (const images of [[], [image], [image, image]]) {
+    assert.deepEqual(
+      await submit([{ ...prefix, path: "excluded" }, ...images, text]),
+      ["done"],
+    );
+    assert.deepEqual(observed.at(-1), [
+      { ...prefix, text_elements: [] },
+      ...images,
+      { ...text, text_elements: [] },
+    ]);
+  }
+  for (const rejected of [
+    [prefix, prefix, text],
+    [image, prefix, text],
+    [prefix, image, image, image, text],
+    [{ ...prefix, text: "x".repeat(512 * 1024) }, text],
+    [prefix, { type: "localImage", path: "excluded" }, text],
+  ]) {
+    await assert.rejects(submit(rejected), /invalid_terra_trial/);
+  }
+  assert.equal(observed.length, 3);
+});
+
 test(
   "An interrupted text trial cancels only its own no-tools thread",
   { timeout: 4000 },

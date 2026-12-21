@@ -90,6 +90,16 @@ extension ComputerCommandsPayload {
             $0.op == .ready && ($0.commandType == "type" || $0.command.map(acts) == true)
         } == true
     }
+
+    var settlingCommand: ComputerCommand? {
+        guard needsPostActionFrame, let command = cmds.last,
+              command.readLabelsAfter != true, command.element?.cueIndex == nil else { return nil }
+        switch command.verb {
+        case "open", "menu", "click", "double", "select", "set_value", "drag", "scroll_to": return command
+        case "press" where command.element != nil: return command
+        default: return nil
+        }
+    }
 }
 
 // Mutated only under the coordinator's stateLock. Command traffic is never a
@@ -424,7 +434,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     // The serial command queue alone owns the final receipt. Interrupts wake
     // its waiter without also emitting a second, potentially conflicting result.
     private func cancelSettlerAndCorrelation() -> (String?, String?, Int64?) {
-        stateLock.withLock {
+        axObserverMonitor.setActionTargetElement(nil)
+        return stateLock.withLock {
             activeSettler?.cancel()
             pointerLeaseEpoch = nil
             return (activeCommandId, activeCommandCorrelationId, activeCommandLeaseEpoch)
@@ -555,9 +566,20 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if meta["tile_budget_tier"]?.stringValue == "standard",
                let captureMs = meta["capture_monotonic_ms"]?.doubleValue,
                let waiter = self.stateLock.withLock({ self.activeSettler }),
-               let grid = self.captureManager.latestLumaGrid(),
-               waiter.publish(grid: grid, seq: UInt64(seq), generation: frameGenNow, capturedAt: captureMs) {
-                self.captureManager.requestPostActionFrame(after: captureMs + 1)
+               meta["verification_cmd_id"]?.stringValue.map({ $0 == waiter.commandID }) ?? true,
+               let grid = self.captureManager.latestLumaGrid() {
+                let publish: @Sendable () -> Void = { [weak self, weak waiter] in
+                    guard let self, let waiter,
+                          self.stateLock.withLock({ self.activeSettler === waiter && !self.voicePrivacy.blocked }) else { return }
+                    if let pid = waiter.webPID {
+                        guard self.captureManager.observationTarget(for: seq)?.pid == pid,
+                              self.captureManager.acceptsCapture(captureMs), CGPreflightScreenCaptureAccess() else { return }
+                    }
+                    if waiter.publish(grid: grid, seq: UInt64(seq), generation: frameGenNow, capturedAt: captureMs) {
+                        self.captureManager.requestPostActionFrame(after: captureMs + 1, continuationOf: UInt64(seq))
+                    }
+                }
+                if waiter.webPID != nil { self.axQueue.async(execute: publish) } else { publish() }
             }
             if let target = self.captureManager.observationTarget(for: seq),
                let captureMs = meta["capture_monotonic_ms"]?.doubleValue {
@@ -1209,14 +1231,17 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         case "computer.label.updated", "overlay.status":
             let rawState = envelope.data["state"]?.stringValue ?? "idle"
-            let state = BuddyState(rawValue: rawState) ?? .idle
-            let label = envelope.data["label"]?.stringValue ?? rawState.capitalized
-            let detail = envelope.data["detail"]?.stringValue
+            let update = CapsuleStateTransitionDebouncer.Snapshot(
+                state: BuddyState(rawValue: rawState) ?? .idle,
+                label: envelope.data["label"]?.stringValue ?? rawState.capitalized,
+                detail: envelope.data["detail"]?.stringValue
+            )
+            let state = update.taskState
             var stateChanged = false
             let shouldApply = stateLock.withLock { () -> Bool in
                 // A queued pause can arrive arbitrarily late after a local stop.
                 // Only a new active state makes a remote pause meaningful again.
-                if state == .paused && stoppedByKillswitch { return false }
+                if update.state == .paused && stoppedByKillswitch { return false }
                 if !Self.isTerminalTurnState(state) && state != .paused {
                     stoppedByKillswitch = false
                 }
@@ -1259,9 +1284,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 } else if activeMode == .drive && (state == .thinking || state == .working) {
                     inputTap.setDrivingTurn(true)
                 }
-                let showText = mayPresentReply
-                overlayController.updateState(state, label: showText ? label : state.rawValue.capitalized,
-                                              detail: showText ? detail : nil)
+                let visible = update.forDisplay(allowText: mayPresentReply)
+                overlayController.updateState(visible.state, label: visible.label, detail: visible.detail)
                 // The control peer already knows its own label. Publish changes
                 // to the independent host observer without echoing the label.
                 if stateChanged { emitLauncherState(reportToControl: false) }
@@ -1708,7 +1732,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 return (allowed && self.sessionId == originalSession,
                         initialFailure ?? self.actuatorLease.failure(payload, nowMs: Date().timeIntervalSince1970 * 1000))
             }
-            let primary = payload.cmds.last
+            let verification = payload.needsPostActionFrame ? self.captureManager.actionBaseline(cmdID: payload.cmdId) : nil
+            defer { self.axObserverMonitor.setActionTargetElement(nil) }
             var waiter: ActionReceiptWaiter?
             let outcome: CommandExecutionOutcome
             let requiresActuator = payload.requiresActuator
@@ -1728,17 +1753,25 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 defer { if requiresActuator { self.modifierTracker.endActuation() } }
                 // Arm before dispatch to retain synchronous AX changes. Key
                 // holds, live previews and label clicks have separate pacing.
-                if payload.needsPostActionFrame, primary?.readLabelsAfter != true,
-                   primary?.element?.cueIndex == nil, let verb = primary?.verb,
-                   ["open", "menu", "click", "double", "select", "set_value", "drag", "scroll_to"].contains(verb),
-                   let baseline = self.captureManager.latestLumaGrid() {
-                    let arm = PreArmedActionSettler(
-                        cmdId: payload.cmdId, cancelGeneration: enqueueGen,
-                        preActionFrameSeq: self.captureManager.currentPublishedFrameSeq(), baselineGrid: baseline,
-                        targetPID: payload.inputCapturePID ?? self.axObserverMonitor.currentObservedPID(),
-                        armedAtMs: started, timeoutMs: ActionSettlerStateMachine.recommendedTimeoutMs(verb: verb))
-                    waiter = ActionReceiptWaiter(frameGen: payload.frameGen, settler: arm)
-                    self.stateLock.withLock { self.activeSettler = waiter }
+                if let command = payload.settlingCommand, let baseline = verification {
+                    let target = command.element.flatMap {
+                        self.axBuilder.actionObservation(for: $0, expectedPID: payload.inputCapturePID ?? baseline.pid,
+                            checkWeb: ["click", "double", "select", "press"].contains(command.verb))
+                    }
+                    let web = target?.web
+                    // Only an explicit, verified web press changes the previous
+                    // press pacing. Game keys and native shortcuts never wait.
+                    if command.verb != "press" || web != nil {
+                        let arm = PreArmedActionSettler(
+                            cmdId: payload.cmdId, cancelGeneration: enqueueGen,
+                            preActionFrameSeq: baseline.seq, baselineGrid: baseline.grid,
+                            targetPID: target?.pid ?? payload.inputCapturePID ?? self.axObserverMonitor.currentObservedPID(),
+                            armedAtMs: SkydiveProtocolConstants.monotonicNowMs(),
+                            timeoutMs: ActionSettlerStateMachine.recommendedTimeoutMs(verb: command.verb, isWebArea: web != nil))
+                        waiter = ActionReceiptWaiter(frameGen: payload.frameGen, settler: arm, web: web)
+                        self.axObserverMonitor.setActionTargetElement(target?.element)
+                        self.stateLock.withLock { self.activeSettler = waiter }
+                    }
                 }
                 if payload.mode == .drive && requiresActuator {
                     self.stateLock.withLock { self.pointerLeaseEpoch = effectiveLeaseEpoch }
@@ -1758,7 +1791,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 }
                 if outcome.ok { waiter?.completed(at: outcome.completedMonotonicMs) }
                 if payload.mode == .drive, outcome.ok, !payload.isHeldInputCleanup,
-                   let verb = primary?.verb,
+                   let verb = payload.cmds.last?.verb,
                    ["drag", "scroll", "click", "double", "release", "press", "hold"].contains(verb),
                    self.modifierTracker.snapshotHeld().isEmpty {
                     self.inputTap.returnPointerAfterAction()
@@ -1856,7 +1889,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.stateLock.withLock { self.axObservations.didAct(at: outcome.completedMonotonicMs) }
                 self.captureManager.requestPostActionFrame(
                     after: outcome.completedMonotonicMs,
-                    readingFrom: readNext ? payload.frameSeq : nil, owner: payload.inputCapturePID
+                    readingFrom: readNext ? payload.frameSeq : nil, owner: payload.inputCapturePID,
+                    verification: verification
                 )
                 if outcome.ok, let waiter {
                     let decision = waiter.wait()
@@ -3105,10 +3139,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         // A hold may finish concurrently with the terminal label. Use the
         // original recipients, never the currently focused app or display.
         commandQueue.async { [weak self] in
-            guard let self, self.stateLock.withLock({ Self.isTerminalTurnState(self.taskState) }),
-                  !self.modifierTracker.snapshotHeld().isEmpty else { return }
-            _ = self.modifierTracker.releaseIfPermitted()
+            guard let self else { return }
+            Self.releasePendingInputs(self.modifierTracker, state: self.stateLock.withLock { self.taskState })
         }
+    }
+
+    static func releasePendingInputs(_ tracker: ModifierTracker, state: BuddyState) {
+        guard isTerminalTurnState(state), !tracker.snapshotHeld().isEmpty else { return }
+        _ = tracker.releaseIfPermitted()
     }
 
     public func isOverlayVisibleForTesting() -> Bool {

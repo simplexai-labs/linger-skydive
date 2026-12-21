@@ -2045,6 +2045,9 @@ describe("memory at the companion boundary", () => {
         capture_bundle_id: "com.apple.systempreferences",
       });
       await vi.waitFor(() => expect(signal?.aborted).toBe(true));
+      expect(() =>
+        engine.memory!.files.write("root/memory.md", "sensitive"),
+      ).toThrow("MEMORY_PRIVACY_HOLD");
       client.sendBinary(
         BINARY_KIND_MIC_PCM16,
         Date.now(),
@@ -2061,6 +2064,10 @@ describe("memory at the companion boundary", () => {
       await vi.waitFor(() =>
         expect(engine.frameRing.latestComplete()?.seq).toBe(2),
       );
+      expect(engine.memory!.files.get("root/memory.md")).toBeUndefined();
+      expect(
+        engine.memory!.files.write("root/memory.md", "allowed").revision,
+      ).toBe(1);
       complete('{"intent":"look"}');
       await new Promise<void>((resolve) => setImmediate(resolve));
       expect(decisions).toEqual([]);
@@ -2170,4 +2177,203 @@ describe("memory at the companion boundary", () => {
       }
     },
   );
+});
+
+describe("editor task continuity", () => {
+  it("reuses the paused working set only on an explicit continuation and resets for a new request", async () => {
+    const calls: PlannerTurnInput[] = [];
+    const engine = new SkydiveEngine({
+      ...temporaryStore(),
+      settings: {
+        mode: "drive",
+        provider: "fake",
+        instantCommandsEnabled: false,
+      },
+      awaitCommandResults: true,
+      maxTurns: 8,
+      settleTimeoutMs: 80,
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: (input) => {
+          calls.push(input);
+          return calls.length <= 6 ? ["press tab"] : ['done "observed"'];
+        },
+      }),
+    });
+    const client = await connect(engine);
+    let seq = 1;
+    function update(cmd?: string) {
+      client.sendJson("media.frame.meta", {
+        ...observation(seq),
+        ...(cmd
+          ? { verification_cmd_id: cmd, screen_unchanged_after_action: true }
+          : {}),
+      });
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now() / 1000,
+        seq,
+        new Uint8Array(512).fill(seq),
+      );
+      seq++;
+    }
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type !== "computer.commands") return;
+      client.sendJson("computer.command.results", {
+        cmd_id: msg.data.cmd_id,
+        ok: true,
+        status: "succeeded",
+        completed_monotonic_ms: (seq - 1) * 100 + 10,
+      });
+      if (msg.data.cmds[0]?.verb === "press") update(msg.data.cmd_id);
+    });
+    async function submit(text: string): Promise<TurnRunResult> {
+      const pending = once(engine, "turnCompleted");
+      client.sendJson("input.text", { source: "typed", text });
+      return (await pending)[0];
+    }
+    try {
+      update();
+      await vi.waitFor(() =>
+        expect(engine.frameRing.latestComplete()?.seq).toBe(1),
+      );
+      const paused = await submit(
+        "Navigate this list and choose the right entry",
+      );
+      expect(paused.errorCode).toBe("stagnant_ui_loop");
+      const selected = calls[0]!.memoryTaskId!;
+      expect(engine.memory!.getTask(selected).stopReason).toBe("paused");
+      await submit("What did you just say?");
+      expect(engine.memory!.getTask(selected).stopReason).toBe("paused");
+      const resumed = await submit("\u7ee7\u7eed");
+      expect(calls.at(-1)?.memoryTaskId).toBe(calls[0]?.memoryTaskId);
+      expect(calls.at(-1)?.history).toHaveLength(6);
+      expect(resumed.telemetry?.sideEffectEpoch).toBe(6);
+      await submit("What did you just say?");
+      expect(calls.at(-1)?.memoryTaskId).toBe(calls[0]?.memoryTaskId);
+      await submit("Find my calendar");
+      expect(calls.at(-1)?.memoryTaskId).not.toBe(calls[0]?.memoryTaskId);
+      expect(calls.at(-1)?.history).toBeUndefined();
+      engine.clearMemory();
+      await submit("resume");
+      expect(calls.at(-1)?.history).toBeUndefined();
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
+  });
+});
+
+describe("privacy boundaries on disk", () => {
+  it("rejects private text settings, applies reduced permissions immediately and saves only after recovery", async () => {
+    const options = temporaryStore();
+    const engine = new SkydiveEngine({
+      ...options,
+      settings: { provider: "fake", mode: "drive" },
+    });
+    const client = await connect(engine);
+    try {
+      expect(engine.updateSetting("mode", "drive").ok).toBe(true);
+      const nack = once(engine, "inputNack");
+      client.sendJson("computer.input.nack", {
+        reason: "secure_input",
+        held_released: [],
+      });
+      await nack;
+      expect(engine.updateSetting("systemPrompt", "do not retain").ok).toBe(
+        false,
+      );
+      expect(engine.updateSetting("mode", "guide")).toMatchObject({
+        ok: false,
+        error: expect.stringContaining("session"),
+      });
+      expect(engine.memory!.settings?.mode).toBe("drive");
+      expect(engine.updateSetting("mode", "drive").ok).toBe(false);
+      client.sendJson("media.frame.meta", observation(20));
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now() / 1000,
+        20,
+        new Uint8Array([1, 2]),
+      );
+      await vi.waitFor(() =>
+        expect(engine.memory!.settings?.mode).toBe("guide"),
+      );
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
+    const reopened = new SessionMemory(options);
+    try {
+      expect(reopened.settings?.mode).toBe("guide");
+      expect(reopened.settings?.systemPrompt).not.toContain("do not retain");
+    } finally {
+      reopened.close();
+    }
+  });
+
+  it("does not write during a hold, defers only known receipt ids, and drops private notes", () => {
+    const options = temporaryStore();
+    const memory = new SessionMemory(options);
+    try {
+      const turn = memory.beginTurn("test privacy");
+      memory.files.write("root/preferences.md", "A".repeat(1220));
+      memory.files.write("root/memory.md", "\u4e2d");
+      expect(memory.contextForTurn().longMemoryBytes).toBe(1203);
+      memory.beforeDispatch("before", "click 30 40");
+      memory.setPrivacyHold(true);
+      const capture = () =>
+        readdirSync(options.storagePath)
+          .filter((file) => !file.endsWith("-shm"))
+          .map((file) => readFileSync(path.join(options.storagePath, file)));
+      const before = capture();
+      memory.note("private note");
+      memory.noteTakeover();
+      memory.noteReply("private reply");
+      memory.recordConversation("private turn", "private result");
+      expect(memory.contextForTurn()).toEqual({ longMemoryBytes: 0 });
+      expect(() =>
+        memory.files.patch([
+          { op: "add", path: "root/other.md", text: "private file" },
+        ]),
+      ).toThrow("MEMORY_PRIVACY_HOLD");
+      expect(() =>
+        memory.files.append("root/memory.md", "private append"),
+      ).toThrow("MEMORY_PRIVACY_HOLD");
+      expect(() => memory.renameTask(turn.taskId, "private rename")).toThrow(
+        "MEMORY_PRIVACY_HOLD",
+      );
+      memory.acknowledge("before", true);
+      memory.acknowledge("before", false);
+      memory.acknowledge("unknown", true);
+      memory.endTurn(turn, "stopped", "private summary");
+      expect(memory.hasPendingActions()).toBe(true);
+      expect(capture()).toEqual(before);
+      memory.setPrivacyHold(false);
+      expect(memory.hasPendingActions()).toBe(false);
+      expect(memory.history()).toHaveLength(1);
+      expect(memory.history()[0]?.executedCommands).toEqual(["click 30 40"]);
+      expect(memory.context()).not.toContain("private");
+      expect(memory.files.read("root/memory.md")).toEqual("\u4e2d");
+    } finally {
+      memory.close();
+    }
+  });
+
+  it("closing a suspended account preserves unresolved actions without recording the private response", () => {
+    const options = temporaryStore();
+    const memory = new SessionMemory(options);
+    const turn = memory.beginTurn("test close");
+    memory.beforeDispatch("a", "press tab");
+    memory.setPrivacyHold(true);
+    memory.endTurn(turn, "completed", "private response");
+    memory.close();
+    const reopened = new SessionMemory(options);
+    try {
+      expect(reopened.pendingActions().length).toBe(1);
+      expect(reopened.context()).not.toContain("private response");
+      expect(reopened.history()[0]?.outcome).not.toBe("completed");
+    } finally {
+      reopened.close();
+    }
+  });
 });

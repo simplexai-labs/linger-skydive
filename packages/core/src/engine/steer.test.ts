@@ -273,7 +273,25 @@ describe("PlannerLoop continuous steering", () => {
     expect(result.errorCode).toBeUndefined();
   });
 
-  it("still triggers stuck_screen when steering produces identical frames", async () => {
+  it("counts repeated steering in the same direction but never an explicit wait", async () => {
+    const { planner, dispatchedLines } = createSteerFixture(
+      Array.from({ length: 8 }, () => ["steer w"]),
+      { freezeFrames: true },
+    );
+    const result = await planner.runTurn({
+      userText: "Steer continuously",
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      requiresVision: true,
+      maxTurns: 8,
+    });
+    expect(result.errorCode).toBe("stagnant_ui_loop");
+    expect(result.telemetry?.turnsUsed).toBe(6);
+    expect(dispatchedLines.filter((line) => line === "hold w")).toHaveLength(1);
+    expect(dispatchedLines.at(-1)).toBe("release all");
+  });
+
+  it("pauses after six verified steering steps with identical frames", async () => {
     const { planner } = createSteerFixture(
       [
         ["steer w d"],
@@ -295,7 +313,9 @@ describe("PlannerLoop continuous steering", () => {
     });
 
     expect(result.ok).toBe(false);
-    expect(result.errorCode).toBe("stuck_screen");
+    expect(result.errorCode).toBe("stagnant_ui_loop");
+    expect(result.telemetry?.turnsUsed).toBe(6);
+    expect(result.telemetry?.steps?.[2]?.alternativeRequired).toBe(true);
   });
 });
 

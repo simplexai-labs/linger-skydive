@@ -332,7 +332,8 @@ public final class FrameChangeDetector: @unchecked Sendable {
     public func evaluate(
         lumaGrid: [UInt8],
         now: TimeInterval = Date().timeIntervalSinceReferenceDate,
-        ignoreNormalizedRects: [CGRect] = []
+        ignoreNormalizedRects: [CGRect] = [],
+        allowKeepalive: Bool = true
     ) -> FrameDiffResult {
         guard lumaGrid.count == gridWidth * gridHeight else {
             return FrameDiffResult(changed: true, meanDelta: 255.0, diffBox: nil)
@@ -346,6 +347,21 @@ public final class FrameChangeDetector: @unchecked Sendable {
             return FrameDiffResult(changed: true, meanDelta: 255.0, diffBox: [0, 0, 1, 1])
         }
 
+        let diff = difference(from: prev, to: lumaGrid, ignoring: ignoreNormalizedRects)
+        let send = diff.changed || (allowKeepalive && now - lastSentAt >= maxKeepaliveInterval)
+        if send {
+            previousGrid = lumaGrid
+            lastSentAt = now
+        }
+        return FrameDiffResult(changed: send, meanDelta: diff.meanDelta, diffBox: diff.diffBox)
+    }
+
+    // Compare to the image seen before dispatch, independent of idle sampling
+    // and any intermediate frames published during the action.
+    func difference(from prev: [UInt8], to lumaGrid: [UInt8], ignoring ignoreNormalizedRects: [CGRect]) -> FrameDiffResult {
+        guard prev.count == gridWidth * gridHeight, lumaGrid.count == prev.count else {
+            return FrameDiffResult(changed: true, meanDelta: 255, diffBox: nil)
+        }
         let startY = menuBarExcludedRows
         let validIgnoreRects = ignoreNormalizedRects.filter { $0.width > 0 && $0.height > 0 }
         var sumDelta: Int = 0
@@ -382,12 +398,7 @@ public final class FrameChangeDetector: @unchecked Sendable {
         }
 
         let mean = Double(sumDelta) / Double(max(1, evaluatedCells))
-        let keepaliveDue = (now - lastSentAt) >= maxKeepaliveInterval
-        let changed = mean >= deltaThreshold || changedCells >= minChangedCells || keepaliveDue
-        if changed {
-            previousGrid = lumaGrid
-            lastSentAt = now
-        }
+        let changed = mean >= deltaThreshold || changedCells >= minChangedCells
 
         let box: [Double]?
         if maxX >= minX && maxY >= minY {
@@ -748,12 +759,40 @@ struct ComposerCaptureGate {
 
 /// One standard frame satisfies the latest completed action. A late still
 /// capture must not overwrite a fresher live frame or another action's result.
+struct ActionFrameBaseline: Sendable {
+    let cmdID: String
+    let seq: UInt64
+    let snapshot: DisplayFrameSnapshot
+    let pid: pid_t?
+    let grid: [UInt8]
+    let epoch: UInt64
+
+    func unchanged(on current: Self, using detector: FrameChangeDetector, ignoring excluded: [CGRect]) -> Bool? {
+        guard seq < current.seq, epoch == current.epoch, snapshot == current.snapshot,
+              pid == current.pid, !grid.isEmpty, grid.count == current.grid.count else { return nil }
+        return !detector.difference(from: grid, to: current.grid, ignoring: excluded).changed
+    }
+}
+
 struct PostActionFrames {
     enum Decision { case discard, changedOnly, send }
 
     private var lastStandardMs: Double = -.infinity
     private var lastActionMs: Double = -.infinity
     private(set) var pending: StillFrameRequest?
+    private(set) var verification: ActionFrameBaseline?
+    private var continuation: (UInt64, ActionFrameBaseline)?
+
+    mutating func clearVerification() {
+        verification = nil
+        continuation = nil
+    }
+
+    mutating func takeVerification(seq: UInt64) -> ActionFrameBaseline? {
+        defer { verification = nil }
+        continuation = verification.map { (seq, $0) }
+        return verification
+    }
     var pendingAfterMs: Double? {
         if case .postAction(let ms, _, _) = pending { return ms }
         return nil
@@ -765,10 +804,19 @@ struct PostActionFrames {
         return area
     }
 
-    mutating func request(after timeMs: Double, labelsIn area: CGRect? = nil, owner: pid_t? = nil) -> Bool {
+    mutating func request(
+        after timeMs: Double, labelsIn area: CGRect? = nil, owner: pid_t? = nil,
+        verification baseline: ActionFrameBaseline? = nil, continuationOf seq: UInt64? = nil
+    ) -> Bool {
         guard timeMs > lastActionMs else { return false }
+        if seq != nil && pending != nil { return false }
+        let next = baseline ?? (seq != nil && continuation?.0 == seq ? continuation?.1 : nil)
         lastActionMs = timeMs
-        guard timeMs > lastStandardMs else { return false }
+        guard timeMs > lastStandardMs || next != nil else { return false }
+        // Even a live frame that won the race before the receipt was sent
+        // has no command binding. Require a new, explicitly bound frame.
+        verification = next
+        continuation = nil
         pending = .postAction(afterMs: timeMs, labelsIn: area, owner: owner)
         return true
     }
@@ -898,7 +946,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var latestCGImage: CGImage?
     private var labelAnchor: LabelAnchor?
     private var preparationID: UUID?
-    private var preparedLabels: (LabelFingerprint, VisualLabels)?
+    private var preparedLabels: PreparedLabels?
     private var latestSnapshot: DisplayFrameSnapshot?
     private var latestTarget: AXObservationQueue.Target?
     private var captureMode: SkydiveMode = .dryRun
@@ -1254,7 +1302,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         resetThumbnailsLocked()
         clicks.clear()
         latestCGImage = nil
-        latestLumaGridBuffer = nil
+        latestStandard = nil
+        postActionFrames.clearVerification()
         labelAnchor = nil
         preparationID = nil
         preparedLabels = nil
@@ -2019,17 +2068,32 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     public func latestLumaGrid() -> [UInt8]? {
-        stateLock.withLock { latestLumaGridBuffer }
+        stateLock.withLock { latestStandard?.grid }
     }
 
-    private var latestLumaGridBuffer: [UInt8]?
+    private var latestStandard: ActionFrameBaseline?
 
-    func requestPostActionFrame(after timeMs: Double, readingFrom frame: UInt64? = nil, owner: pid_t? = nil) {
+    func actionBaseline(cmdID: String) -> ActionFrameBaseline? {
+        stateLock.withLock {
+            guard isRunning, lastSuppressedReason == nil, !cmdID.isEmpty, let base = latestStandard,
+                  base.epoch == thumbnailEpoch, base.snapshot.frameGen == frameFence.currentSnapshot().frameGen,
+                  base.pid == latestTarget?.pid else { return nil }
+            return ActionFrameBaseline(cmdID: cmdID, seq: base.seq, snapshot: base.snapshot, pid: base.pid,
+                                       grid: base.grid, epoch: base.epoch)
+        }
+    }
+
+    func requestPostActionFrame(
+        after timeMs: Double, readingFrom frame: UInt64? = nil, owner: pid_t? = nil,
+        verification: ActionFrameBaseline? = nil, continuationOf seq: UInt64? = nil
+    ) {
         let request = stateLock.withLock { () -> StillFrameRequest? in
             guard isRunning else { return nil }
             let area = frame.flatMap { clicks.labelArea(for: $0) }
             let read = captureMode == .drive && owner != nil && latestTarget?.pid == owner
-            guard postActionFrames.request(after: timeMs, labelsIn: read ? area : nil, owner: owner) else { return nil }
+            let valid = verification?.epoch == thumbnailEpoch && lastSuppressedReason == nil
+            guard postActionFrames.request(after: timeMs, labelsIn: read ? area : nil, owner: owner,
+                                           verification: valid ? verification : nil, continuationOf: seq) else { return nil }
             return postActionFrames.pending
         }
         guard let request else { return }
@@ -2536,6 +2600,17 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
+    private func recognitionKey(_ surface: LabelFingerprint, pid: pid_t, displayID: CGDirectDisplayID,
+                                area: CGRect) -> PreparedLabels.Key? {
+        let state = stateLock.withLock { (latestSnapshot, snapshotSource?.windowAccess) }
+        guard let snap = state.0, snap.displayID == displayID, let access = state.1,
+              snap.frameGen == frameFence.currentSnapshot().frameGen,
+              let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                       kCGNullWindowID) as? [[String: Any]],
+              let id = PreparedLabels.window(in: windows, pid: pid, area: area, access: access) else { return nil }
+        return .init(surface: surface, window: id, generation: snap.frameGen, filter: access.generation, scale: snap.scale)
+    }
+
     private func prepareLabels(_ ticket: UUID, image: CGImage, displayID: CGDirectDisplayID,
                                pid: pid_t, display: CGRect, area: CGRect) {
         func stillAllowed() -> Bool {
@@ -2547,21 +2622,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     latestTarget?.pid == pid && lastSuppressedReason == nil
             }
         }
-        guard let key = LabelFingerprint(image, displayID: displayID, pid: pid, display: display, area: area),
-              stillAllowed() else { return }
-        let excludedRects = excludedOverlayRectsProvider?() ?? []
-        let checker = axActionableChecker
-        let result = VisualLabels.read(
-            image,
-            display: display,
-            area: area,
-            excludedWindowRects: excludedRects,
-            axActionableChecker: checker.map { fn in { pt, box in fn(pid, pt, box) } }
-        )
-        guard !result.entries.isEmpty, stillAllowed() else { return }
+        guard stillAllowed(),
+              let surface = LabelFingerprint(image, displayID: displayID, pid: pid, display: display, area: area),
+              let key = recognitionKey(surface, pid: pid, displayID: displayID, area: area) else { return }
+        let observations = VisualLabels.recognize(image, display: display, area: area)
+        guard !observations.isEmpty, stillAllowed(),
+              key == recognitionKey(surface, pid: pid, displayID: displayID, area: area) else { return }
         stateLock.withLock {
             guard preparationID == ticket else { return }
-            preparedLabels = (key, result)
+            preparedLabels = PreparedLabels(key: key, observations: observations,
+                                            preparedAtMs: SkydiveProtocolConstants.monotonicNowMs())
         }
     }
 
@@ -2754,8 +2824,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return (anchor, original)
         }
         let excludedOverlayRects = excludedOverlayRectsProvider?() ?? []
+        var normalizedExcluded: [CGRect] = []
         if tier == .standard {
-            let normalizedExcluded: [CGRect] = {
+            normalizedExcluded = {
                 guard displayRect.width > 0, displayRect.height > 0, !excludedOverlayRects.isEmpty else {
                     return []
                 }
@@ -2770,7 +2841,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     )
                 }
             }()
-            let diff = diffDetector.evaluate(lumaGrid: lumaGrid, ignoreNormalizedRects: normalizedExcluded)
+            let diff = diffDetector.evaluate(lumaGrid: lumaGrid, ignoreNormalizedRects: normalizedExcluded,
+                                             allowKeepalive: false)
             if !diff.changed && decision != .send && compareLabels == nil {
                 // A repeated sequence has no distinct JPEG to settle against.
                 return
@@ -2837,19 +2909,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             if let pid = frontInfo.pid {
                 labelKey = LabelFingerprint(encoded.image, displayID: currentDisplayID, pid: pid, display: displayRect, area: area)
             }
-            if let (key, result) = prepared, key == labelKey {
-                labels = result
-            } else {
-                let checker = axActionableChecker
-                let frontPID = frontInfo.pid
-                labels = VisualLabels.read(
-                    encoded.image,
-                    display: displayRect,
-                    area: area,
-                    excludedWindowRects: excludedOverlayRects,
-                    axActionableChecker: (checker != nil && frontPID != nil) ? { pt, box in checker!(frontPID!, pt, box) } : nil
-                )
+            let frontPID = frontInfo.pid
+            var key: PreparedLabels.Key?
+            if prepared != nil, let pid = frontPID, let surface = labelKey {
+                key = recognitionKey(surface, pid: pid, displayID: currentDisplayID, area: area)
+                if key?.scale != scale { key = nil }
             }
+            let checker = axActionableChecker
+            let cached = prepared?.matching(key, nowMs: SkydiveProtocolConstants.monotonicNowMs())
+            labels = VisualLabels.read(
+                encoded.image, display: displayRect, area: area, prepared: cached,
+                excludedWindowRects: excludedOverlayRectsProvider?() ?? [],
+                axActionableChecker: (checker != nil && frontPID != nil) ? { pt, box in checker!(frontPID!, pt, box) } : nil
+            )
             // A text pass can outlast a focus or permission change.
             let front = readFrontmostAndCursor()
             guard front.pid == frontInfo.pid, captureAllowed(frontBundle: front.bundleID),
@@ -2859,7 +2931,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             _ = captureAllowed(frontBundle: frontInfo.bundleID)
             return
         }
-        let publication = stateLock.withLock { () -> (DisplayFrameSnapshot, UInt32, UInt64?, String?)? in
+        let publication = stateLock.withLock {
+            () -> (DisplayFrameSnapshot, UInt32, UInt64?, String?, ActionFrameBaseline?, ActionFrameBaseline?)? in
             guard isRunning, self.stream === stream, let source = snapshotSource, lastSuppressedReason == nil,
                   composerGate.accepts(captureMonoMs), thumbnailEpoch == epoch,
                   postActionFrames.publish(at: captureMonoMs, request: request) else { return nil }
@@ -2887,13 +2960,18 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 latestTarget = nil
             }
             frameSeq = nextMediaSeqLocked()
-            if tier == .standard { latestLumaGridBuffer = lumaGrid }
+            var verification: ActionFrameBaseline?
+            if tier == .standard {
+                latestStandard = ActionFrameBaseline(cmdID: "", seq: UInt64(frameSeq), snapshot: fenceSnap,
+                                                     pid: latestTarget?.pid, grid: lumaGrid, epoch: thumbnailEpoch)
+                verification = postActionFrames.takeVerification(seq: UInt64(frameSeq))
+            }
             clicks.publish(seq: UInt64(frameSeq), rect: displayRect, grid: lumaGrid, labelArea: area, labelKey: labelKey)
             let peek = pendingPeek?.id == currentDisplayID ? pendingPeek?.request : nil
             if peek != nil { pendingPeek = nil }
-            return (fenceSnap, frameSeq, clicks.replaced, peek)
+            return (fenceSnap, frameSeq, clicks.replaced, peek, verification, latestStandard)
         }
-        guard let (fenceSnap, seq, replaced, peek) = publication else { return }
+        guard let (fenceSnap, seq, replaced, peek, verification, observed) = publication else { return }
 
         let displayJSON: [JSONValue] = displays.map { d in
             .object([
@@ -2929,6 +3007,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             "tile_budget_tier": .string(tier.rawValue),
             "tile_count": .int(Int64(tiles)),
         ]
+        if let verification, let observed,
+           let unchanged = verification.unchanged(on: observed, using: diffDetector, ignoring: normalizedExcluded) {
+            meta["verification_cmd_id"] = .string(verification.cmdID)
+            meta["screen_unchanged_after_action"] = .bool(unchanged)
+        }
         capturedExclusions.stamp(&meta)
         if let mosaic {
             meta["tiles"] = .array(mosaic.tiles.map(\.json))

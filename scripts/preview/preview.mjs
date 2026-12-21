@@ -1,12 +1,18 @@
 // Isolated desktop acceptance profile with the shipping Linger Skydive module.
 // No Linger login cookies, installed keys or user history are copied.
-import { app, dialog, Menu, Tray, nativeImage, safeStorage } from "electron";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { terraPracticeClient } from "./terra-practice.mjs";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdirSync, readFileSync, appendFileSync } from "node:fs";
+import {
+  appendFileSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+} from "node:fs";
 import { setTimeout as wait } from "node:timers/promises";
 import {
   practiceEndpoint,
@@ -20,6 +26,100 @@ import {
   resilientLocalVoice,
   restoreLocalPreferences,
 } from "./local-runtime.mjs";
+
+function checkedDirectory(directory, privateMode = true) {
+  const stat = lstatSync(directory, { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (
+    !stat.isDirectory() ||
+    stat.uid !== process.getuid() ||
+    (stat.mode & (privateMode ? 0o077 : 0o022)) !== 0
+  )
+    throw Error("Unsafe preview storage directory");
+  return true;
+}
+
+export function previewStoragePath(profile, isolated, override) {
+  // Electron can create the user data directory before the preview starts.
+  checkedDirectory(profile, false);
+  // The pinned preview host forwards storagePath only. An explicit empty
+  // path keeps the same SessionMemory and receipts on SQLite :memory:.
+  if (override === ":memory:" || override === "") return "";
+  if (!isolated && override !== undefined) {
+    const explicit = resolve(override);
+    checkedDirectory(explicit);
+    return explicit;
+  }
+  const target = join(profile, "skydive-account");
+  const parent = join(profile, "memory");
+  const legacy = join(parent, "local");
+  const hasTarget = checkedDirectory(target);
+  if (
+    checkedDirectory(parent, false) &&
+    checkedDirectory(legacy) &&
+    readdirSync(legacy).length
+  ) {
+    if (hasTarget && readdirSync(target).length)
+      throw Error("Conflicting preview storage directories");
+    // Keep the database, its companion files and any recovery journal
+    // together. The preview host owns the single-instance lock.
+    renameSync(legacy, target);
+  }
+  return target;
+}
+
+// Keep this allowlist independent of prompt, screenshot and model payloads.
+// Missing provider measurements stay absent when serialized. Zero is observed.
+export function previewTurnMetrics(fields) {
+  const metric = (value) => (Number.isFinite(value) ? value : undefined);
+  const flag = (value) => (typeof value === "boolean" ? value : undefined);
+  return {
+    ok: fields.ok,
+    ms: fields.total_ms,
+    first: fields.first_delta_ms,
+    firstAction: fields.first_action_ms,
+    empty_action_count: fields.empty_action_count,
+    validation_retry_count: fields.validation_retry_count,
+    input_tokens: metric(fields.input_tokens),
+    cached_input_tokens: metric(fields.cached_input_tokens),
+    cache_hit_ratio: metric(fields.cache_hit_ratio),
+    compaction_window_index: metric(fields.compaction_window_index),
+    compactions: fields.compactions?.map(({ step, window }) => ({
+      step: metric(step),
+      window: metric(window),
+    })),
+    long_memory_bytes: metric(fields.long_memory_bytes),
+    side_effect_epoch: metric(fields.side_effect_epoch),
+    steps: fields.turns,
+    cancelled: fields.cancelled,
+    actions: fields.commands?.length,
+    parseErrors: fields.parse_errors,
+    timings: fields.steps?.map((step) => ({
+      source: step.source,
+      screen_unchanged_after_action: flag(step.screen_unchanged_after_action),
+      unchanged_steps: metric(step.unchanged_steps),
+      alternative_required: flag(step.alternative_required),
+      frame: step.frame,
+      controls: step.ax_frame,
+      replacement: step.replaced_by_frame,
+      ready: step.input_ready_ms,
+      delta: step.delta_ms,
+      raw_first_delta_ms: step.raw_first_delta_ms,
+      finish_reason: step.finish_reason,
+      raw_response_present: step.raw_response_present,
+      reasoning_extraction_count: step.reasoning_extraction_count,
+      line: step.line_ms,
+      settle: step.settle_ms,
+      axWait: step.ax_wait_ms,
+      capture: step.capture_after_action_ms,
+      count: step.delta_count,
+      model: step.model_ms,
+      dispatch: step.dispatch_ms,
+      receipt: step.receipt_ms,
+    })),
+  };
+}
+
 export async function launchPreview({
   SkydiveModule,
   SkydiveModelBridge,
@@ -29,6 +129,8 @@ export async function launchPreview({
   skydiveCodexRuntime,
   PreviewCore,
 }) {
+  const { app, dialog, Menu, Tray, nativeImage, safeStorage } =
+    await import("electron");
   const verify = process.argv.includes("--verify-skydive");
   const acceptance = process.argv.includes("--practice-acceptance");
   const option = (name) =>
@@ -60,14 +162,30 @@ export async function launchPreview({
   app.once("will-quit", () => local.stop());
   process.once("exit", () => local.stop());
   const base = app.getPath("userData");
+  const isolated = verify || timing;
   if (
-    run &&
-    base !== join(app.getPath("appData"), "Linger Skydive Codex", "lab")
+    isolated &&
+    base !==
+      join(
+        app.getPath("appData"),
+        "Linger Skydive Codex",
+        verify ? "verification" : "lab",
+      )
   )
     throw Error("Practice requires isolated lab storage");
   const profile = run ? join(base, "runs", run) : base;
-  if (run) mkdirSync(join(base, "runs"), { recursive: true, mode: 0o700 });
+  if (run) {
+    checkedDirectory(base, false);
+    const runs = join(base, "runs");
+    mkdirSync(runs, { recursive: true, mode: 0o700 });
+    checkedDirectory(runs);
+  }
   mkdirSync(profile, { recursive: !run, mode: 0o700 });
+  const storagePath = previewStoragePath(
+    profile,
+    isolated,
+    process.env.SKYDIVE_STORAGE_PATH,
+  );
   const log = (event, fields = {}) =>
     appendFileSync(
       join(profile, "verification.jsonl"),
@@ -239,7 +357,7 @@ export async function launchPreview({
         "skydive/LingerSkydive.app/Contents/MacOS/linger-skydive",
       ),
     modelBridge,
-    storagePath: join(profile, "memory", "local"),
+    storagePath,
     onOpenSettings: popup,
     onPreviewReady: (build) => {
       launcher = undefined;
@@ -723,38 +841,7 @@ export async function launchPreview({
     log: {
       info: (evt, fields) => {
         if (evt === "skydive.turn_finished")
-          log(evt, {
-            ok: fields.ok,
-            ms: fields.total_ms,
-            first: fields.first_delta_ms,
-            firstAction: fields.first_action_ms,
-            empty_action_count: fields.empty_action_count,
-            validation_retry_count: fields.validation_retry_count,
-            steps: fields.turns,
-            cancelled: fields.cancelled,
-            actions: fields.commands?.length,
-            parseErrors: fields.parse_errors,
-            timings: fields.steps?.map((step) => ({
-              source: step.source,
-              frame: step.frame,
-              controls: step.ax_frame,
-              replacement: step.replaced_by_frame,
-              ready: step.input_ready_ms,
-              delta: step.delta_ms,
-              raw_first_delta_ms: step.raw_first_delta_ms,
-              finish_reason: step.finish_reason,
-              raw_response_present: step.raw_response_present,
-              reasoning_extraction_count: step.reasoning_extraction_count,
-              line: step.line_ms,
-              settle: step.settle_ms,
-              axWait: step.ax_wait_ms,
-              capture: step.capture_after_action_ms,
-              count: step.delta_count,
-              model: step.model_ms,
-              dispatch: step.dispatch_ms,
-              receipt: step.receipt_ms,
-            })),
-          });
+          log(evt, previewTurnMetrics(fields));
       },
       warn: (evt) => log(evt),
       error: (evt) => log(evt),

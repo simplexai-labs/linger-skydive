@@ -5,15 +5,14 @@ The desktop profile adds a separate settings connection. Neither profile needs a
 
 ## Run from source
 
-Use macOS 14 or newer and an installed Swift toolchain. Use Node 22.13 or newer for persistent SQLite storage.
+Use macOS 14 or newer and an installed Swift toolchain. Use Node 22.13 or newer with built-in SQLite.
 From the checkout, run the following commands.
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm build
 bash scripts/package-macos-app.sh --profile standalone --out native/macos/.build/staged --verify
-SKYDIVE_STORAGE_PATH="$HOME/Library/Application Support/OpenSkydive/local" \
-  pnpm open-skydive serve \
+pnpm open-skydive serve \
   --provider codex-cli --model gpt-6.3-astra --mode guide \
   --launcher-shortcut Command+Shift+Space \
   --launch native/macos/.build/staged/OpenSkydiveOverlay.app
@@ -27,7 +26,9 @@ The standalone profile uses system dictation. The desktop acceptance profile als
 - `--launch` starts a companion, passes the control token through a pipe and reports readiness after authentication.
 - Omit `--launch` for a server managed by another host. Set `SKYDIVE_SETTINGS_ENABLED=1` to enable the separate settings socket in that configuration.
 - `--launcher-shortcut` overrides `SKYDIVE_LAUNCHER_SHORTCUT`. The default is Option+Space. Use distinct shortcuts when comparing two clients.
-- `SKYDIVE_STORAGE_PATH` names a private directory for one profile. Omit it to run without persistent task storage.
+- By default, the CLI restores tasks and pending actions from `~/Library/Application Support/OpenSkydive/skydive-account/`.
+- Set `SKYDIVE_STORAGE_PATH` to a private directory to use another profile. Keep the same override to reopen a previous directory such as `OpenSkydive/local`.
+- Set `SKYDIVE_STORAGE_PATH=:memory:` or an explicit empty value to keep session data in memory for this process only.
 - Use `--review-pending` with the same directory if an earlier action has an unknown result. Check the target application before answering yes or no.
 - Ctrl+C shuts down the host and the companion it launched.
 
@@ -81,7 +82,10 @@ Use a dedicated lab directory with the following inputs.
 Run `node scripts/preview/stage.mjs` inside the lab. It verifies the pinned host digest and signs the independent copy.
 It replaces the embedded companion and integration files in that copy. Keep the installed app and the source checkout separate.
 Launch the copy and choose a practice group from its Skydive menu.
-The verification and interactive profiles have separate settings and history.
+Each preview profile uses its own `skydive-account/` directory under its Electron user data directory.
+The first launch moves the whole legacy `memory/local/` directory into place. If both directories contain data, startup stops and preserves both.
+Only the interactive preview accepts an external `SKYDIVE_STORAGE_PATH` directory.
+Verification and timed practice use separate profiles, with a fresh directory for each acceptance run.
 
 For offline practice, issue the following commands from the lab.
 

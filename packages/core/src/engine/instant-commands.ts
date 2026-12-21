@@ -24,6 +24,21 @@ export function isStandaloneConversation(text: string): boolean {
   );
 }
 
+/** Binds a user-authored continuation to the immediately preceding task.
+ * It never starts a command or restores an approval. */
+export function continuesPreviousTask(text: string): boolean {
+  const query = text.trim().replace(/[.!?\u3002\uff01\uff1f]+$/u, "");
+  if (!query || query.length > MAX_INSTANT_CHARS) return false;
+  return (
+    /^(?:please\s+)?(?:continue|resume|carry on|keep going|go on|next step)(?:\s+(?:(?:the |our )?(?:previous |last )?(?:task|step|request)|where (?:you|we) (?:stopped|left off)|from (?:there|here)))?(?:[,.:]\s*.+)?$/iu.test(
+      query,
+    ) ||
+    /^(?:\u8bf7|\u5e2e\u6211)?(?:\u7ee7\u7eed|\u63a5\u7740|\u6062\u590d(?:\u4e0a\u6b21|\u4e4b\u524d|\u521a\u624d)\u7684\u4efb\u52a1|\u4e0b\u4e00\u6b65)(?:(?:\u4e0a\u6b21|\u521a\u624d|\u4e4b\u524d|\u4e0a\u4e00\u6b65)\u7684?(?:\u4efb\u52a1|\u64cd\u4f5c|\u6b65\u9aa4)?|\u505a|\u6267\u884c|\u5427|\u4e0b\u53bb|\u64cd\u4f5c)?(?:[,\uff0c:\uff1a]\s*.+)?$/u.test(
+      query,
+    )
+  );
+}
+
 /** A direct question about a previous answer has no new visual target.
  * Mixed requests (copy it, compare it to the screen, etc.) stay visual. */
 export function asksAboutPreviousReply(text: string): boolean {

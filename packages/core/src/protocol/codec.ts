@@ -682,6 +682,12 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           isFiniteNumber(d.width) &&
           isFiniteNumber(d.height) &&
           isFiniteNumber(d.scale) &&
+          ((d.verification_cmd_id === undefined &&
+            d.screen_unchanged_after_action === undefined) ||
+            (d.tile_budget_tier === "standard" &&
+              isNonEmptyString(d.verification_cmd_id) &&
+              d.verification_cmd_id.length <= 256 &&
+              isBoolean(d.screen_unchanged_after_action))) &&
           (d.replaced_surface_seq === undefined ||
             (isFiniteNumber(d.replaced_surface_seq) &&
               Number.isSafeInteger(d.replaced_surface_seq) &&

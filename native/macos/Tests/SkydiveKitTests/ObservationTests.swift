@@ -38,6 +38,91 @@ final class ObservationTests: XCTestCase {
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
     }
 
+    func testStaticIdleNeverKeepsJPEGAliveButVerifiedActionsGetANewSequence() throws {
+        let detector = FrameChangeDetector(gridWidth: 8, gridHeight: 8, maxKeepaliveInterval: 1)
+        let base = [UInt8](repeating: 25, count: 64)
+        XCTAssertTrue(detector.evaluate(lumaGrid: base, now: 1, allowKeepalive: false).changed)
+        for t in 2...60 {
+            XCTAssertFalse(detector.evaluate(lumaGrid: base, now: Double(t), allowKeepalive: false).changed)
+        }
+        let snap = DisplayFrameFence().recordFrame(displayID: 2, displayRect: CGRect(x: 0, y: 0, width: 8, height: 8),
+                                                      frameWidth: 8, frameHeight: 8, scale: 1).snapshot
+        func baseline(_ seq: UInt64, _ grid: [UInt8], pid: Int32 = 10, epoch: UInt64 = 1) -> ActionFrameBaseline {
+            ActionFrameBaseline(cmdID: "click", seq: seq, snapshot: snap, pid: pid, grid: grid, epoch: epoch)
+        }
+        var frames = PostActionFrames()
+        let before = baseline(1, base)
+        XCTAssertTrue(frames.request(after: 12, verification: before))
+        XCTAssertFalse(frames.publish(at: 11, request: nil))
+        XCTAssertEqual(frames.decision(at: 13, request: nil), .send)
+        XCTAssertTrue(frames.publish(at: 13, request: .inspect(id: "inspect")))
+        XCTAssertEqual(frames.verification?.cmdID, "click")
+        XCTAssertTrue(frames.publish(at: 14, request: nil))
+        let first = try XCTUnwrap(frames.takeVerification(seq: 3))
+        XCTAssertEqual(first.unchanged(on: baseline(3, base), using: detector, ignoring: []), true)
+        XCTAssertTrue(frames.request(after: 15, continuationOf: 3))
+        XCTAssertTrue(frames.publish(at: 16, request: nil))
+        let stable = try XCTUnwrap(frames.takeVerification(seq: 4))
+        XCTAssertEqual(stable.seq, 1)
+        var changed = base
+        changed[43] = 240
+        _ = detector.evaluate(lumaGrid: changed, now: 70)
+        XCTAssertEqual(stable.unchanged(on: baseline(4, changed), using: detector, ignoring: []), false)
+        XCTAssertEqual(stable.unchanged(on: baseline(4, changed), using: detector, ignoring: [
+            CGRect(x: 0.375, y: 0.625, width: 0.125, height: 0.125)
+        ]), true)
+        XCTAssertNil(stable.unchanged(on: baseline(1, base), using: detector, ignoring: []))
+        XCTAssertNil(stable.unchanged(on: baseline(4, base, pid: 20), using: detector, ignoring: []))
+        XCTAssertNil(stable.unchanged(on: baseline(4, base, epoch: 2), using: detector, ignoring: []))
+        XCTAssertTrue(frames.request(after: 17))
+        XCTAssertNil(frames.verification)
+        XCTAssertFalse(frames.request(after: 18, continuationOf: 4))
+        XCTAssertEqual(frames.pendingAfterMs, 17)
+        XCTAssertTrue(frames.publish(at: 19, request: nil))
+        XCTAssertNil(frames.takeVerification(seq: 5))
+        XCTAssertTrue(frames.request(after: 20, verification: before))
+        frames.clearVerification()
+        XCTAssertTrue(frames.publish(at: 21, request: nil))
+        XCTAssertNil(frames.takeVerification(seq: 6))
+    }
+
+    func testRecognitionCacheRequiresCurrentWindowAndNeverReusesActionability() throws {
+        let image = try frame(changedAt: 1)
+        let rect = CGRect(x: 0, y: 0, width: 32, height: 32)
+        let surface = try XCTUnwrap(LabelFingerprint(image, displayID: 3, pid: 6, display: rect, area: rect))
+        let access = AXWindowAccess()
+        func key(window: CGWindowID = 9, generation: UInt64 = 1, filter: UUID? = nil, scale: Double = 1) -> PreparedLabels.Key {
+            .init(surface: surface, window: window, generation: generation, filter: filter ?? access.generation, scale: scale)
+        }
+        let cached = PreparedLabels(key: key(), observations: [
+            .init(text: "A", box: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5))
+        ], preparedAtMs: 10)
+        for candidate in [nil, key(window: 8), key(generation: 2), key(filter: UUID()), key(scale: 2)] {
+            XCTAssertNil(cached.matching(candidate, nowMs: 20))
+        }
+        XCTAssertNil(cached.matching(key(), nowMs: 2_011))
+        let hit = try XCTUnwrap(cached.matching(key(), nowMs: 20))
+        for allowed in [true, false] {
+            let labels = VisualLabels.read(image, display: rect, area: rect, prepared: hit) { _, _ in allowed }
+            XCTAssertEqual(labels.entries.first?.objectValue?["ax_actionable"]?.boolValue, allowed)
+        }
+        let hidden = VisualLabels.read(image, display: rect, area: rect, prepared: hit, excludedWindowRects: [rect]) { _, _ in
+            XCTFail("never check obscured labels")
+            return true
+        }
+        XCTAssertTrue(hidden.entries.isEmpty)
+        let window: [String: Any] = [
+            kCGWindowBounds as String: rect.dictionaryRepresentation, kCGWindowNumber as String: 9,
+            kCGWindowOwnerPID as String: 6, kCGWindowLayer as String: 0,
+        ]
+        XCTAssertEqual(PreparedLabels.window(in: [window], pid: 6, area: rect, access: access), 9)
+        XCTAssertNil(PreparedLabels.window(in: [window], pid: 7, area: rect, access: access))
+        XCTAssertNil(PreparedLabels.window(in: [window], pid: 6, area: rect, access: .unavailable))
+        var popover = window
+        popover[kCGWindowBounds as String] = rect.insetBy(dx: 6, dy: 6).dictionaryRepresentation
+        XCTAssertNil(PreparedLabels.window(in: [popover, window], pid: 6, area: rect, access: access))
+    }
+
     func testOnlyUnrelatedAnimationCanCoalesceWithinTheSameOwnerAndDisplay() throws {
         let display = CGRect(x: -100, y: 0, width: 32, height: 32)
         let anchor = LabelAnchor(atMs: 100, pixels: CGRect(x: 4, y: 2, width: 8, height: 12),

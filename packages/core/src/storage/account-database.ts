@@ -167,6 +167,8 @@ export class AccountDatabase {
   readonly #epoch = randomUUID();
   readonly #readers = new Set<StatementSync>();
   #writing = false;
+  /** One gate for SessionMemory and its VirtualFiles, including direct callers. */
+  writesSuspended = false;
   #closed = false;
 
   constructor(options: AccountStorageOptions = {}) {
@@ -289,6 +291,7 @@ export class AccountDatabase {
   }
 
   write<T>(fn: () => T): T {
+    if (this.writesSuspended) throw new Error("MEMORY_PRIVACY_HOLD");
     if (this.#writing) return fn();
     this.sql.exec("BEGIN IMMEDIATE");
     this.#writing = true;

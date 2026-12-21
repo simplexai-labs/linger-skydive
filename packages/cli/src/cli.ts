@@ -20,8 +20,12 @@ function printUsage(): void {
       "  --launcher-shortcut <keys>     e.g. Command+Shift+Space",
       "  --launch <path.app>   Start the macOS companion with this server",
       "  --vision / --no-vision",
-      "  --review-pending     Review prior actions in SKYDIVE_STORAGE_PATH at startup",
+      "  --review-pending     Review prior unverified actions at startup",
       "  --print-token        Print generated token to stdout (dev only)",
+      "",
+      "Session memory:",
+      "  Defaults to skydive-account under OpenSkydive's user data directory.",
+      "  Set SKYDIVE_STORAGE_PATH to a private directory, or :memory: to disable persistence.",
       "",
     ].join("\n"),
   );

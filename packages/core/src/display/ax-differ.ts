@@ -50,6 +50,39 @@ export class AXTreeDiffer {
     }
   >();
 
+  /** Compare observed state without advancing the model's delta chain.
+   * Renumbering, keyframe policy and capture ids are transport details. */
+  static materiallyChanged(
+    before: AxElementsData,
+    after: AxElementsData,
+  ): boolean {
+    if (
+      before.target_pid !== after.target_pid ||
+      before.target_bundle_id !== after.target_bundle_id ||
+      before.selected_text !== after.selected_text ||
+      before.truncated !== after.truncated ||
+      before.elements.length !== after.elements.length
+    )
+      return true;
+    return before.elements.some((prior, i) => {
+      const next = after.elements[i]!;
+      return (
+        prior.role !== next.role ||
+        prior.ax_identifier !== next.ax_identifier ||
+        prior.name !== next.name ||
+        prior.value !== next.value ||
+        prior.enabled !== next.enabled ||
+        prior.in_dialog !== next.in_dialog ||
+        prior.is_default !== next.is_default ||
+        prior.is_cancel !== next.is_cancel ||
+        prior.shortcut !== next.shortcut ||
+        prior.actions.length !== next.actions.length ||
+        prior.actions.some((action, index) => next.actions[index] !== action) ||
+        prior.bounds.some((v, index) => Math.abs(v - next.bounds[index]!) > 2)
+      );
+    });
+  }
+
   get consecutiveDeltas(): number {
     return this.#consecutiveDeltas;
   }

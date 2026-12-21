@@ -367,7 +367,18 @@ public struct AXStableIDMapper: Sendable {
     public private(set) var pid: pid_t = 0
     public private(set) var nextID: Int = 1
     public private(set) var deltaCount: Int = 0
-    private var keyToID: [String: Int] = [:]
+    // The AX hash is a bucket hint only. Distinct provider handles can have
+    // the same hash, role and identifier. Keep only the last scan's handles.
+    private struct Entry: @unchecked Sendable {
+        let element: AXUIElement?
+        let id: Int
+
+        func matches(_ other: AXUIElement?) -> Bool {
+            guard let element, let other else { return element == nil && other == nil }
+            return CFEqual(element, other)
+        }
+    }
+    private var entries: [String: [Entry]] = [:]
 
     public static let maxConsecutiveDeltas = 8
 
@@ -378,15 +389,17 @@ public struct AXStableIDMapper: Sendable {
         self.chainId = "chain-\(UUID().uuidString.prefix(8).lowercased())"
         self.nextID = 1
         self.deltaCount = 0
-        self.keyToID.removeAll()
+        self.entries.removeAll()
         return chainId
     }
 
     public mutating func assignIDs(
         pid: pid_t,
         identityKeys: [String],
+        elements: [AXUIElement]? = nil,
         forceKeyframe: Bool = false
     ) -> (chainId: String, isKeyframe: Bool, ids: [Int]) {
+        precondition(elements == nil || elements?.count == identityKeys.count)
         let shouldKeyframe = forceKeyframe ||
             chainId.isEmpty ||
             self.pid != pid ||
@@ -402,23 +415,70 @@ public struct AXStableIDMapper: Sendable {
 
         var assigned: [Int] = []
         assigned.reserveCapacity(identityKeys.count)
-        var usedThisFrame: Set<Int> = []
-        for rawKey in identityKeys {
-            if let existing = keyToID[rawKey], !usedThisFrame.contains(existing) {
-                assigned.append(existing)
-                usedThisFrame.insert(existing)
+        var live: [String: [Entry]] = [:]
+        for (offset, key) in identityKeys.enumerated() {
+            let element = elements?[offset]
+            let id: Int
+            if let match = entries[key]?.firstIndex(where: { $0.matches(element) }) {
+                id = entries[key, default: []].remove(at: match).id
             } else {
-                let id = nextID
+                id = nextID
                 nextID += 1
-                keyToID[rawKey] = id
-                assigned.append(id)
-                usedThisFrame.insert(id)
+            }
+            assigned.append(id)
+            live[key, default: []].append(Entry(element: element, id: id))
+        }
+        entries = live
+        return (chainId, isKeyframe, assigned)
+    }
+}
+
+/// A search hit can only prioritize a branch already present in AXChildren.
+/// Walk its ancestors normally so secure siblings and dialog scope still apply.
+enum AXTraversal {
+    static let maxDepth = 18
+    static let width = 96
+    static let maxHits = 24
+
+    static func children<Node: Hashable>(
+        of root: Node, nodes: [Node], depth: Int,
+        query: () -> [Node]?, checkedParent: (Node) -> Node?
+    ) -> (nodes: [Node], truncated: Bool) {
+        guard depth < maxDepth else { return ([], !nodes.isEmpty) }
+        guard nodes.count > width else { return (nodes, false) }
+        let fallback = (Array(nodes.prefix(width)), true)
+        guard nodes.count <= 512, let hits = query(), !hits.isEmpty, hits.count <= maxHits,
+              Set(hits).count == hits.count, Set(nodes).count == nodes.count else { return fallback }
+
+        var parents: [Node: Node] = [:]
+        var priority: Set<Node> = []
+        for hit in hits {
+            var current = hit
+            var path: Set<Node> = []
+            while true {
+                guard current != root, path.insert(current).inserted, depth + path.count <= maxDepth else {
+                    return fallback
+                }
+                let parent: Node
+                if let known = parents[current] {
+                    parent = known
+                } else {
+                    guard parents.count < width, let next = checkedParent(current) else { return fallback }
+                    parents[current] = next
+                    parent = next
+                }
+                if parent == root {
+                    guard nodes.contains(current) else { return fallback }
+                    priority.insert(current)
+                    break
+                }
+                current = parent
             }
         }
-        // Prune keys absent from this snapshot WITHOUT ever recycling their IDs.
-        let liveSet = Set(identityKeys)
-        keyToID = keyToID.filter { liveSet.contains($0.key) }
-        return (chainId, isKeyframe, assigned)
+        // Preserve every branch the original walk would have inspected. The
+        // existing total visit/candidate budgets still bound the entire scan.
+        let ordered = nodes.filter(priority.contains) + fallback.0.filter { !priority.contains($0) }
+        return (ordered, ordered.count < nodes.count)
     }
 }
 
@@ -790,8 +850,9 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         var selectionAllowed = Set<AXUIElement>()
         var visited = 0
         let maxVisited = 3000
-        let maxDepth = 18
+        let maxDepth = AXTraversal.maxDepth
         let maxCandidates = maxElements * 3
+        var queriedWideWebTree = false
 
         while let (el, depth, inheritedWindowBounds, inheritedInDialog, inheritedDefault, inheritedCancel, inheritedSensitiveRow) = stack.popLast() {
             if visited >= maxVisited || candidates.count >= maxCandidates {
@@ -913,13 +974,17 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                     if cRole.isEmpty || AXSecurityFilter.isSecureNode(role: cRole, subrole: cSubrole) {
                         return true
                     }
-                    guard d < scanMaxDepth else { continue }
+                    guard isRowOrGroupContainer else { continue }
                     let grandChildren: [AXUIElement]
                     if let cached = batchCache[candidate]?[kAXChildrenAttribute as String] as? [AXUIElement] {
                         grandChildren = cached
                     } else if Self.containerRoles.contains(cRole) || cRole == "AXRow" || cRole == "AXCell" {
                         grandChildren = copyElementArrayAttribute(candidate, kAXChildrenAttribute as CFString) ?? []
                     } else {
+                        continue
+                    }
+                    if d >= scanMaxDepth {
+                        if !grandChildren.isEmpty { return true }
                         continue
                     }
                     guard grandChildren.count <= maxRowProbes - probeQueue.count else { return true }
@@ -998,10 +1063,35 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 )
             }
 
-            if childElements.count > 96 { truncated = true }
-
-            if depth < maxDepth && !childElements.isEmpty {
-                for child in childElements.prefix(96).reversed() {
+            if !childElements.isEmpty {
+                var searchWindow: CGWindowID?
+                var viewport = CGRect.null
+                let branch = AXTraversal.children(of: el, nodes: childElements, depth: depth, query: {
+                    guard !queriedWideWebTree, !restricted, !rowContainsSecure,
+                          DynamicSPI.shared.isEnabled(), currentWindowAccess == access,
+                          let window = effectiveWindowBounds, let web = containingWebArea(of: el),
+                          let wid = access.ownedWindowID(of: web, pid: pid), access.permits(pid: pid, windowID: wid),
+                          access.ownedWindowID(of: el, pid: pid) == wid else { return nil }
+                    let box = elementBounds(web)
+                    viewport = window.intersection(CGRect(x: box[0], y: box[1], width: box[2], height: box[3]))
+                    guard !viewport.isEmpty else { return nil }
+                    searchWindow = wid
+                    queriedWideWebTree = true
+                    return visibleWebControls(in: web)
+                }, checkedParent: { item in
+                    guard currentWindowAccess == access, let searchWindow,
+                          access.ownedWindowID(of: item, pid: pid) == searchWindow else { return nil }
+                    let (role, subrole) = identity(of: item)
+                    guard !role.isEmpty, !AXSecurityFilter.isSecureNode(role: role, subrole: subrole) else { return nil }
+                    let props = attributes(of: item, [kAXPositionAttribute, kAXSizeAttribute, "AXHidden"])
+                    let box = Self.bounds(position: props[0], size: props[1])
+                    guard props[2] as? Bool != true, box[2] > 0, box[3] > 0,
+                          viewport.intersects(CGRect(x: box[0], y: box[1], width: box[2], height: box[3]))
+                    else { return nil }
+                    return copyElementAttribute(item, kAXParentAttribute as CFString)
+                })
+                if branch.truncated { truncated = true }
+                for child in branch.nodes.reversed() {
                     if stack.count + visited < maxVisited * 2 {
                         stack.append((child, depth + 1, effectiveWindowBounds, effectiveInDialog, defaultBtn, cancelBtn, rowContainsSecure))
                     } else {
@@ -1152,7 +1242,8 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             guard tableRevision == revision else { return nil }
             let forced = forceNextKeyframeFlag
             forceNextKeyframeFlag = false
-            return stableIDMapper.assignIDs(pid: pid, identityKeys: identityKeys, forceKeyframe: forced)
+            return stableIDMapper.assignIDs(pid: pid, identityKeys: identityKeys,
+                                            elements: selected.map(\.element), forceKeyframe: forced)
         }) else { return nil }
 
         var entries: [AXElementEntry] = []
@@ -1573,6 +1664,47 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return false
     }
 
+    /// Bind observation to the same checked handle as execution. This does not
+    /// authorize dispatch; the executor still revalidates after any quiet wait.
+    func actionObservation(for ref: ElementRef, expectedPID: pid_t?, checkWeb: Bool)
+        -> (pid: pid_t, element: AXUIElement, web: WebActionProbe?)? {
+        guard ref.tableId != "latest", case .success(let target) = validatedElement(tableId: ref.tableId, index: ref.index),
+              expectedPID == nil || expectedPID == target.pid else { return nil }
+        let element = target.stored.element
+        var web: WebActionProbe?
+        if checkWeb, let area = containingWebArea(of: element) {
+            let read = { [weak self] in self?.webActionState(of: target, area: area) }
+            if let initial = read() {
+                web = WebActionProbe(initial: initial, read: read)
+            }
+        }
+        guard stillAllowed(target) else { return nil }
+        return (target.pid, element, web)
+    }
+
+    private func webActionState(of target: ValidatedElement, area: AXUIElement) -> WebActionState? {
+        let access = currentWindowAccess
+        guard stillAllowed(target), access.permits(area, pid: target.pid),
+              privacyPolicy.evaluate(frontmostBundleID: target.bundleID) == .allowed,
+              copyStringAttribute(area, kAXRoleAttribute as CFString) == "AXWebArea" else { return nil }
+        // No AXValue, titles, selected text or page content. The address is
+        // reduced to a process-local token before leaving this scope.
+        var address: CFTypeRef?
+        let available = AXUIElementCopyAttributeValue(area, kAXURLAttribute as CFString, &address) == .success
+        let url = available ? ((address as? URL) ?? (address as? String).flatMap(URL.init(string:))) : nil
+        let properties = attributes(of: target.stored.element,
+            [kAXRoleAttribute, kAXSubroleAttribute, kAXSelectedAttribute, kAXExpandedAttribute, kAXEnabledAttribute])
+        let role = properties[0] as? String
+        guard currentWindowAccess == access, stillAllowed(target),
+              role == nil || role == target.stored.role,
+              !AXSecurityFilter.isSecureNode(role: role ?? "", subrole: properties[1] as? String) else { return nil }
+        // A navigation may already have destroyed the old control. In that
+        // case only the surviving document's address can supply evidence.
+        if role == nil { return url.map { WebActionState(document: $0) } }
+        return WebActionState(document: url, selected: properties[2] as? Bool,
+                              expanded: properties[3] as? Bool, enabled: properties[4] as? Bool)
+    }
+
     public func validateElementTarget(
         tableId: String,
         index: Int
@@ -1683,23 +1815,44 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return FocusedControl(target: target, current: { target.matches(read(), equal: { CFEqual($0, $1) }) })
     }
 
+    private func visibleWebControls(in web: AXUIElement) -> [AXUIElement]? {
+        let query: [String: Any] = [
+            "AXSearchKey": ["AXControlSearchKey", "AXLinkSearchKey"],
+            "AXResultsLimit": AXTraversal.maxHits, "AXDirection": "AXDirectionNext",
+            "AXVisibleOnly": true, "AXImmediateDescendantsOnly": false,
+        ]
+        var result: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(web, "AXUIElementsForSearchPredicate" as CFString,
+                  query as CFDictionary, &result) == .success,
+              let hits = result as? [AnyObject], hits.count <= AXTraversal.maxHits,
+              hits.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() }) else { return nil }
+        return hits.map { $0 as! AXUIElement }
+    }
+
+    func isInWebArea(_ element: AXUIElement) -> Bool {
+        containingWebArea(of: element) != nil
+    }
+
     // Only inspect roles up to the enclosing document. Do not cross an
     // exclusion boundary or infer web content from the application name.
-    func isInWebArea(_ element: AXUIElement) -> Bool {
+    private func containingWebArea(of element: AXUIElement) -> AXUIElement? {
         let access = currentWindowAccess
         var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success, access.allowsProcess(pid) else { return false }
+        guard AXUIElementGetPid(element, &pid) == .success, access.allowsProcess(pid) else { return nil }
         var node: AXUIElement? = element
         for _ in 0..<24 {
             var owner: pid_t = 0
             guard let item = node, currentWindowAccess == access,
-                  AXUIElementGetPid(item, &owner) == .success, owner == pid, access.permits(item, pid: pid),
-                  let role = copyStringAttribute(item, kAXRoleAttribute as CFString) else { return false }
-            if role == "AXWebArea" { return currentWindowAccess == access }
-            if role == "AXWindow" || role == "AXApplication" { return false }
+                  AXUIElementGetPid(item, &owner) == .success, owner == pid,
+                  access.permits(item, pid: pid) else { return nil }
+            let identity = attributes(of: item, [kAXRoleAttribute, kAXSubroleAttribute])
+            guard let role = identity[0] as? String, !role.isEmpty,
+                  !AXSecurityFilter.isSecureNode(role: role, subrole: identity[1] as? String) else { return nil }
+            if role == "AXWebArea" { return currentWindowAccess == access ? item : nil }
+            if role == "AXWindow" || role == "AXApplication" { return nil }
             node = copyElementAttribute(item, kAXParentAttribute as CFString)
         }
-        return false
+        return nil
     }
 
     static func needsValueReadback(role: String, webEditor: Bool) -> Bool {

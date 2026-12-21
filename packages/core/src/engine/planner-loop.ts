@@ -28,7 +28,6 @@ import {
   type ModelTurnUsage,
   type PlannerTurnInput,
   type SkydiveSessionHistoryEntry,
-  type TurnHistoryEntry,
 } from "../models/adapters.js";
 import { CodexUpdateUnavailable } from "../models/codex-app-server.js";
 import { LineParser, type ParsedCommand } from "../parser/line-parser.js";
@@ -94,7 +93,8 @@ import {
   type ActiveFollow,
   type FollowMatch,
 } from "./follow.js";
-import { ContextCompactor } from "./context-compactor.js";
+import { TaskContextState } from "./context-compactor.js";
+import { CHANGE_MODALITY, UIProgress } from "./ui-progress.js";
 import { StreamingCommandEmitter } from "./streaming-emitter.js";
 
 function requestsConversationalAnswer(text: string): boolean {
@@ -190,6 +190,9 @@ export interface StepTiming {
   modelMs?: number;
   settleMs?: number;
   postFrameSeq?: number;
+  screenUnchangedAfterAction?: boolean;
+  unchangedSteps?: number;
+  alternativeRequired?: boolean;
   captureAfterAckMs?: number;
   axWaitMs?: number;
   axFrameSeq?: number;
@@ -219,6 +222,9 @@ export interface TurnTelemetry {
   readonly emptyActionCount: number;
   readonly validationRetryCount: number;
   readonly compactionWindowIndex?: number;
+  readonly compactions?: readonly { step: number; window: number }[];
+  readonly inputTokensReported?: boolean;
+  readonly sideEffectEpoch?: number;
   readonly instantFastPath?: boolean;
   readonly roiRefinedCount?: number;
 }
@@ -568,6 +574,12 @@ export class PlannerLoop {
   #holdStaleInvalidated = false;
   #lastInterruptMonotonicMs = 0;
   #activeTurn: ActiveTurnState | undefined;
+  #taskContext?: TaskContextState;
+
+  resetTaskContext(nextTaskId?: number): void {
+    if (nextTaskId === undefined || nextTaskId !== this.#taskContext?.taskId)
+      this.#taskContext = undefined;
+  }
   #pendingConfirm: PendingConfirm | undefined;
   #pendingResults = new Map<string, PendingCommandResult>();
   #pendingRelease: PendingInputRelease | undefined;
@@ -1049,6 +1061,12 @@ export class PlannerLoop {
     this.#userInteractionYielded = false;
     this.#lastUserInteractionAtMs = 0;
     this.#lastUserInteractionScope = "all";
+    this.resetTaskContext(params.memoryTaskId);
+    const taskContext =
+      this.#taskContext ?? new TaskContextState(params.memoryTaskId);
+    if (params.memoryTaskId !== undefined) this.#taskContext = taskContext;
+    // The provider's retained AX chain lives only until release(turnSignal).
+    // A new request needs a full first table even when text history survives.
     const axDiffer = new AXTreeDiffer();
     let forceKeyframeNext = false;
     let lastExecutedReceipt: string | undefined;
@@ -1204,7 +1222,7 @@ export class PlannerLoop {
 
     const confirmed: string[] = [];
     const feedback: string[] = [];
-    const notes: string[] = [];
+    const { history, compactor, notes } = taskContext;
     const steps: StepTiming[] = [];
     let pendingInspectFrame: CompleteFrame | undefined;
     let recoveryInspectOnly = false;
@@ -1227,8 +1245,7 @@ export class PlannerLoop {
     let focusFeedback: string | undefined;
     let lastActivation: Activation | undefined;
     let lastWasTextEntry = false;
-    const history: TurnHistoryEntry[] = [];
-    const compactor = new ContextCompactor();
+    const compactions: { step: number; window: number }[] = [];
     const heldModifiers = new Set<string>();
     const activeSteeringKeys = new Set<string>();
     const timedKey =
@@ -1250,7 +1267,25 @@ export class PlannerLoop {
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let totalCachedInputTokens = 0;
+    let sawInputTokens = false;
     let sawCachedInputTokens = false;
+    let missingCachedInputTokens = false;
+    let missingInputTokens = false;
+    const recordUsage = (usage: ModelTurnUsage) => {
+      if (usage.inputTokens === undefined) missingInputTokens = true;
+      if (usage.inputTokens !== undefined) {
+        totalInputTokens += usage.inputTokens;
+        sawInputTokens = true;
+        if (usage.cachedInputTokens === undefined)
+          missingCachedInputTokens = true;
+      }
+      if (usage.outputTokens !== undefined)
+        totalOutputTokens += usage.outputTokens;
+      if (usage.cachedInputTokens !== undefined) {
+        totalCachedInputTokens += usage.cachedInputTokens;
+        sawCachedInputTokens = true;
+      }
+    };
     let emptyActionCount = 0;
     let validationRetryCount = 0;
     let roiRefinedCount = 0;
@@ -1262,9 +1297,9 @@ export class PlannerLoop {
     const recentActionSignatures: string[] = [];
     let cycleHits = 0;
     let cycleCooldownTurns = 0;
-    let lastActingFrameHash: string | undefined;
     const recentFrameHashes: string[] = [];
-    let unchangedScreenStreak = 0;
+    const progress = new UIProgress();
+    let refusedRepeat = false;
     let validationRetryUsed = false;
     let refreshedBeforeOutput = false;
     let pendingCanvas: CanvasReplacement | undefined;
@@ -1285,7 +1320,12 @@ export class PlannerLoop {
       totalMs: Math.max(0, Date.now() - startedAtMs),
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
-      ...(sawCachedInputTokens
+      inputTokensReported: sawInputTokens && !missingInputTokens,
+      compactions,
+      sideEffectEpoch: taskContext.sideEffectEpoch,
+      ...(sawCachedInputTokens &&
+      !missingCachedInputTokens &&
+      !missingInputTokens
         ? { cachedInputTokens: totalCachedInputTokens }
         : {}),
       parseErrorCount: parseErrors.length,
@@ -1589,6 +1629,7 @@ export class PlannerLoop {
         turn.bundleId =
           stepComposition.frontmostBundleId ??
           this.#composition.frontmostBundleId;
+        let reportedUsage = false;
         const timing: StepTiming = {
           source: continuation
             ? "follow"
@@ -1618,6 +1659,7 @@ export class PlannerLoop {
           activeAppName,
         );
         if (compacted.didCompact) {
+          compactions.push({ step, window: compacted.windowIndex });
           forceKeyframeNext = true;
           this.#logger.info("skydive.planner.context_compacted", {
             turn_id: turnId,
@@ -1754,6 +1796,9 @@ export class PlannerLoop {
               : "locate"
             : undefined,
           chessMoveSent: chessMoveSent || undefined,
+          timedKeyReleased:
+            (timedKeyFinished && !heldModifiers.size && !inputFailed) ||
+            undefined,
           searchPhase: searchOnly
             ? searchSubmitted
               ? "results"
@@ -1799,16 +1844,8 @@ export class PlannerLoop {
             if (firstTtftMs === undefined && usage.ttftMs !== undefined) {
               firstTtftMs = usage.ttftMs;
             }
-            if (usage.inputTokens !== undefined) {
-              totalInputTokens += usage.inputTokens;
-            }
-            if (usage.outputTokens !== undefined) {
-              totalOutputTokens += usage.outputTokens;
-            }
-            if (usage.cachedInputTokens !== undefined) {
-              totalCachedInputTokens += usage.cachedInputTokens;
-              sawCachedInputTokens = true;
-            }
+            reportedUsage = true;
+            recordUsage(usage);
           },
         };
         pendingInspectJpeg = undefined;
@@ -1880,6 +1917,27 @@ export class PlannerLoop {
         let stepRoiRefined = false;
         let stepHadOpen = false;
         let stepBatchHalted = false;
+        let blockedRepeat = false;
+        const rejectBatch = () => {
+          blockedRepeat = true;
+          stepBatchHalted = true;
+          generation.abort();
+          return true;
+        };
+        let actingReceipt: ComputerCommandResultsData | undefined;
+        let actingDispatchSeq = lastDispatchSeq;
+        const directClick = (
+          cmd: ParsedCommand,
+          observation: StepObservation,
+        ) =>
+          cmd.targetPoint &&
+          cmd.elementIndex === undefined &&
+          (cmd.verb === "click" || cmd.verb === "double")
+            ? observation.composition.toGlobalPoint(
+                ...cmd.targetPoint,
+                effectiveSpace,
+              )
+            : undefined;
         let rejectedDone = false;
         let duplicateSkipped = false;
         let rejectedGesture = false;
@@ -1898,6 +1956,7 @@ export class PlannerLoop {
         let stepActingExecuted = 0;
         let stepGuideExecuted = 0;
         let timedKeyQueued = false;
+        let suppressedTimedReplay = false;
         // Each step has its own frozen control table. Both coordinates and
         // numbered commands resolve to the same entry within that table.
         const presses = new Map<number, PressReceipt>();
@@ -2009,7 +2068,10 @@ export class PlannerLoop {
             ) {
               // The timed hold is the final requested action. A model may
               // have already streamed wait/release or proposed the key again.
-              if (timedKeyFinished || timedKeyQueued) continue;
+              if (timedKeyFinished || timedKeyQueued) {
+                if (timedKeyFinished) suppressedTimedReplay = true;
+                continue;
+              }
               if (
                 companionCaps?.has("timed_key_hold") &&
                 !heldModifiers.size &&
@@ -2422,10 +2484,7 @@ export class PlannerLoop {
                   break;
                 }
                 if (refinedOutcome.stage2Usage) {
-                  totalInputTokens +=
-                    refinedOutcome.stage2Usage.inputTokens ?? 0;
-                  totalOutputTokens +=
-                    refinedOutcome.stage2Usage.outputTokens ?? 0;
+                  recordUsage(refinedOutcome.stage2Usage);
                 }
                 if (refinedOutcome.refined) {
                   const [rawPx, rawPy] = refinedOutcome.point;
@@ -2482,7 +2541,11 @@ export class PlannerLoop {
                 }
               }
             }
-            stepParsedLines.push(cmd.line);
+            if (progress.rejects(directClick(cmd, actionObservation))) {
+              rejectBatch();
+              break;
+            }
+            stepParsedLines.push(TaskContextState.describe(cmd));
             if (cmd.verb === "done") {
               stepSawDone = true;
             }
@@ -2503,6 +2566,7 @@ export class PlannerLoop {
               execCmd: ParsedCommand,
               opts?: {
                 readonly steerHoldKey?: string;
+                readonly continuingSteer?: boolean;
                 readonly isAutoRelease?: boolean;
               },
             ): void => {
@@ -2535,6 +2599,10 @@ export class PlannerLoop {
                   presses,
                   isStepHalted: () =>
                     stepBatchHalted ||
+                    (progress.rejects(
+                      directClick(execCmd, actionObservation),
+                    ) &&
+                      rejectBatch()) ||
                     (interrupted() && execCmd.verb !== "release") ||
                     expiredAction(execCmd),
                   onHoldDispatched: (keys) => {
@@ -2586,7 +2654,7 @@ export class PlannerLoop {
                       stepErrors.push(focusFeedback);
                       return;
                     }
-                    const msg = `Blocked (${verdict.reason}): ${execCmd.line}`;
+                    const msg = `Blocked (${verdict.reason}): ${TaskContextState.describe(execCmd)}`;
                     feedback.push(msg);
                     stepErrors.push(msg);
                   },
@@ -2678,7 +2746,7 @@ export class PlannerLoop {
                           ? "No activation. The pointer needs an exact position inside the app. Use a menu path for menu actions or move to a visible app target before holding."
                           : errCode === "stale_context"
                             ? "Command skipped (stale_context): user input or display changed after observation; re-plan from latest screen."
-                            : `Command failed (${errCode}): ${execCmd.line}`;
+                            : `Command failed (${errCode}): ${TaskContextState.describe(execCmd)}`;
                       feedback.push(errMsg);
                       stepErrors.push(errMsg);
                       return;
@@ -2688,6 +2756,28 @@ export class PlannerLoop {
                       execCmd.category === "acting" &&
                       execCmd.verb !== "inspect"
                     ) {
+                      if (
+                        cmdResult &&
+                        cmdResult.aborted_at === undefined &&
+                        (params.mode === "drive" ||
+                          params.mode === "background")
+                      ) {
+                        taskContext.sideEffectEpoch++;
+                        progress.acknowledge(
+                          execCmd,
+                          directClick(execCmd, actionObservation),
+                        );
+                        if (
+                          !["wait", "confirm", "release"].includes(
+                            execCmd.verb,
+                          ) ||
+                          (opts?.continuingSteer === true &&
+                            activeSteeringKeys.size > 0)
+                        ) {
+                          actingReceipt = cmdResult;
+                          actingDispatchSeq = lastDispatchSeq;
+                        }
+                      }
                       if (execCmd.verb === "confirm") {
                         forceKeyframeNext = true;
                         feedback.push(
@@ -2789,7 +2879,7 @@ export class PlannerLoop {
                       )
                         hadActingCommand = true;
                       stepActingExecuted += 1;
-                      stepActionLines.push(execCmd.line);
+                      stepActionLines.push(TaskContextState.describe(execCmd));
                       stepActingResults.push({
                         command: execCmd,
                         result: cmdResult,
@@ -2800,7 +2890,7 @@ export class PlannerLoop {
                     }
 
                     if (execCmd.verb === "note" && execCmd.text) {
-                      notes.push(execCmd.text);
+                      taskContext.rememberNote(execCmd.text);
                       if (params.memoryTaskId && params.mode !== "dry-run")
                         this.#sink.recordNote?.(execCmd.text);
                     }
@@ -2820,6 +2910,7 @@ export class PlannerLoop {
                       if (
                         execCmd.waitMs !== undefined &&
                         timedKey &&
+                        cmdResult?.aborted_at === undefined &&
                         cmdResult?.observed?.timed_release === timedKey.key
                       ) {
                         heldModifiers.delete(timedKey.key);
@@ -2853,8 +2944,8 @@ export class PlannerLoop {
                         : undefined;
                     const labeledLine =
                       axLabel && axLabel.trim().length > 0
-                        ? `${execCmd.line} ("${axLabel.trim().slice(0, 32)}")`
-                        : execCmd.line;
+                        ? `${TaskContextState.describe(execCmd)} ("${axLabel.trim().slice(0, 32)}")`
+                        : TaskContextState.describe(execCmd);
                     confirmed.push(labeledLine);
 
                     if (execCmd.verb === "inspect") {
@@ -2947,13 +3038,16 @@ export class PlannerLoop {
                   toHold.length === 0 &&
                   desired.size > 0
                 ) {
-                  dispatchParsedCommand({
-                    line: "wait 140",
-                    verb: "wait",
-                    category: "acting",
-                    args: [140],
-                    waitMs: 140,
-                  });
+                  dispatchParsedCommand(
+                    {
+                      line: "wait 140",
+                      verb: "wait",
+                      category: "acting",
+                      args: [140],
+                      waitMs: 140,
+                    },
+                    { continuingSteer: true },
+                  );
                 }
               }
             } else {
@@ -3178,6 +3272,8 @@ export class PlannerLoop {
             );
           emitStreamUpdates(streamEmitter.cancelActive(streamCtx()));
         }
+        if (timing.source === "model" && !reportedUsage)
+          missingInputTokens = true;
         await Promise.all(queuedTasks);
         if (!turnAbort.signal.aborted && !turn.cancelledReason) {
           await this.#queue.waitForIdle();
@@ -3185,7 +3281,7 @@ export class PlannerLoop {
 
         if (turn.cancelledReason || turnAbort.signal.aborted) {
           if (stepActionLines.length > 0) {
-            history.push({
+            taskContext.append({
               assistantLines: `${stepActionLines.join("\n")}\n# interrupted`,
               outcome: `Interrupted (${turn.cancelledReason ?? "aborted"}) after executing: ${stepActionLines.join("; ")}.`,
             });
@@ -3224,7 +3320,7 @@ export class PlannerLoop {
             lastExecutedReceipt = `Execution receipt: ran ${stepActionLines.length} of ${stepParsedLines.length} planned lines (${stepActionLines.join("; ") || "none"}); remaining planned lines did NOT run due to speech hold.`;
           }
           if (stepActionLines.length > 0) {
-            history.push({
+            taskContext.append({
               assistantLines: `${stepActionLines.join("\n")}\n# interrupted`,
               outcome: `Interrupted by speech hold after executing: ${stepActionLines.join("; ")}. Remaining planned lines did NOT run; inspect the new screen before continuing.`,
             });
@@ -3297,7 +3393,7 @@ export class PlannerLoop {
             lastExecutedReceipt = `Execution receipt: ran ${stepActionLines.length} of ${stepParsedLines.length} planned lines (${stepActionLines.join("; ") || "none"}); remaining planned lines were yielded to user input.`;
           }
           if (stepActionLines.length > 0) {
-            history.push({
+            taskContext.append({
               assistantLines: `${stepActionLines.join("\n")}\n# yielded_to_user`,
               outcome: `Yielded to user interaction (${scope}) after executing: ${stepActionLines.join("; ")}. Re-inspect the updated screen and continue.`,
             });
@@ -3363,7 +3459,7 @@ export class PlannerLoop {
             ran +
             ". Remaining actions did NOT run. Check focus and current state before acting. Do not repeat completed actions.";
           if (stepActionLines.length)
-            history.push({
+            taskContext.append({
               assistantLines: stepActionLines.join("\n"),
               outcome: lastExecutedReceipt,
             });
@@ -3579,6 +3675,18 @@ export class PlannerLoop {
           break;
         }
 
+        if (blockedRepeat) {
+          feedback.push(CHANGE_MODALITY);
+          forceKeyframeNext = true;
+          if (!actingReceipt) {
+            incompleteReason = "action_mode_required";
+            if (refusedRepeat || step >= maxTurns) break;
+            refusedRepeat = true;
+            continue;
+          }
+          stepBatchHalted = true;
+        } else if (actingReceipt) refusedRepeat = false;
+
         // Record multi-turn history so the model advances rather than repeating Turn 1.
         if (stepParsedLines.length > 0) {
           validationRetryUsed = false;
@@ -3601,11 +3709,22 @@ export class PlannerLoop {
           const outcomeNote =
             stepErrors.length > 0
               ? `Executed with issues: ${stepErrors.join("; ")}.${steerStatusNote} Check the new screenshot and continue with the next step.`
-              : `Executed successfully: ${stepParsedLines.join("; ")}.${steerStatusNote} Do NOT repeat these commands; inspect the new screenshot and perform the next step (or emit done "summary" if complete).`;
-          history.push({
+              : `Executed successfully.${steerStatusNote} Check the new observation before proceeding. Do not repeat completed actions.`;
+          taskContext.append({
             assistantLines: committedAssistantLines,
             outcome: outcomeNote,
           });
+        } else if (suppressedTimedReplay) {
+          // A duplicate proposal is neither a blank model response nor
+          // proof that the requested on-screen result was achieved.
+          incompleteReason = "unverified_result";
+          if (validationRetryUsed || step >= maxTurns) break;
+          feedback.push(
+            "No second input was sent. Verify the completed key-up on this frame. Finish with done.",
+          );
+          validationRetryUsed = true;
+          validationRetryCount++;
+          continue;
         } else if (rejectedGesture) {
           incompleteReason = "unverified_result";
           if (validationRetryUsed || step >= maxTurns) break;
@@ -3657,7 +3776,10 @@ export class PlannerLoop {
           }
         }
 
-        if (step < maxTurns) {
+        if (
+          step < maxTurns ||
+          (progress.unchangedSteps >= 5 && actingReceipt)
+        ) {
           let lastPostFrameWasNovel = false;
           if (stepBatchHalted && params.mode === "dry-run") break;
           if (
@@ -3674,8 +3796,14 @@ export class PlannerLoop {
               f.seq > lastDispatchSeq &&
               (completedAt === undefined ||
                 (f.meta.capture_monotonic_ms ?? -1) >= completedAt);
+            const tailId = stepActingResults.at(-1)?.result?.cmd_id;
             const regularFrame = (f: CompleteFrame) =>
-              f.meta.tile_budget_tier !== "inspect" && afterDispatch(f);
+              f.meta.tile_budget_tier !== "inspect" &&
+              afterDispatch(f) &&
+              (!actingReceipt ||
+                f.meta.verification_cmd_id === undefined ||
+                f.meta.verification_cmd_id === actingReceipt.cmd_id ||
+                f.meta.verification_cmd_id === tailId);
             const preSettled =
               settledFrameSeqFromReceipt !== undefined
                 ? this.#frameRing.latestComplete(
@@ -3716,7 +3844,9 @@ export class PlannerLoop {
                   (f) =>
                     afterDispatch(f) &&
                     (f.meta.request_id === requestId ||
-                      f.meta.request_id === undefined),
+                      (f.meta.request_id === undefined &&
+                        (f.meta.verification_cmd_id === undefined ||
+                          regularFrame(f)))),
                   1_200,
                   turnAbort.signal,
                 );
@@ -3855,40 +3985,89 @@ export class PlannerLoop {
               timing.captureAfterAckMs =
                 postFrame.meta.capture_monotonic_ms - completedAt;
             }
-            const observedJpeg =
-              postFrame?.jpeg ?? this.#frameRing.latestComplete()?.jpeg;
-            if (observedJpeg && observedJpeg.byteLength > 256) {
+            if (actingReceipt && !turnAbort.signal.aborted) {
+              // A wait/release tail can have its own verification id. It
+              // fences the next observation but must not stand in for a click.
+              const receipt = actingReceipt;
+              const tail = postFrame;
+              const bound =
+                tail &&
+                this.#frameRing.latestComplete(
+                  (f) =>
+                    f.seq > actingDispatchSeq &&
+                    f.seq <= tail.seq &&
+                    f.frameGen === turn.frameGen &&
+                    f.meta.tile_budget_tier !== "inspect" &&
+                    f.meta.verification_cmd_id === receipt.cmd_id &&
+                    f.meta.display_id === tail.meta.display_id &&
+                    f.meta.capture_pid === tail.meta.capture_pid &&
+                    f.meta.capture_bundle_id === tail.meta.capture_bundle_id &&
+                    (receipt.completed_monotonic_ms === undefined ||
+                      (f.meta.capture_monotonic_ms ?? -1) >=
+                        receipt.completed_monotonic_ms),
+                );
+              const evidence =
+                tail?.meta.verification_cmd_id !== undefined &&
+                tail.meta.verification_cmd_id !== receipt.cmd_id
+                  ? tail.meta.screen_unchanged_after_action === true
+                    ? bound
+                    : undefined
+                  : tail;
+              const observedAX = this.#frameRing.latestAx;
+              const alignedAX =
+                evidence &&
+                observedAX &&
+                observedAX.frame_seq >=
+                  (evidence === tail ? minAxFrame : evidence.seq) &&
+                observedAX.frame_seq <= evidence.seq &&
+                this.#frameRing.latestComplete(
+                  (f) =>
+                    f.seq === observedAX.frame_seq &&
+                    (evidence === tail
+                      ? regularFrame(f)
+                      : evidence.seq === f.seq) &&
+                    f.meta.capture_pid === evidence.meta.capture_pid &&
+                    f.meta.capture_bundle_id ===
+                      evidence.meta.capture_bundle_id,
+                )
+                  ? evidence.meta.displays.length > 1
+                    ? sanitizeAxElements(observedAX, (el) =>
+                        isInActiveImage(el, evidence.meta),
+                      )
+                    : observedAX
+                  : undefined;
+              timing.screenUnchangedAfterAction = progress.observe(
+                frame,
+                evidence,
+                stepAx,
+                alignedAX,
+                receipt,
+              );
+              timing.unchangedSteps = progress.unchangedSteps;
+              if (progress.unchangedSteps >= 6) {
+                incompleteReason = "stagnant_ui_loop";
+                this.#logger.warn("skydive.planner.stagnant_ui_loop", {
+                  step,
+                  unchangedSteps: progress.unchangedSteps,
+                });
+                break;
+              }
+              if (progress.requiresAlternative) {
+                timing.alternativeRequired = true;
+                feedback.push(CHANGE_MODALITY);
+                forceKeyframeNext = true;
+                follow = undefined;
+              }
+            }
+            if (postFrame && postFrame.jpeg.byteLength > 256) {
+              // Retain the existing A-B oscillation guard. Novel JPEGs
+              // alone never prove semantic progress.
               const postHash = createHash("sha256")
-                .update(observedJpeg)
+                .update(postFrame.jpeg)
                 .digest("hex");
-              const seenPreviously = recentFrameHashes.includes(postHash);
-              lastPostFrameWasNovel = !seenPreviously;
+              lastPostFrameWasNovel = !recentFrameHashes.includes(postHash);
               recentFrameHashes.push(postHash);
-              if (recentFrameHashes.length > 8) {
-                recentFrameHashes.shift();
-              }
-              if (
-                lastActingFrameHash !== undefined &&
-                postHash === lastActingFrameHash
-              ) {
-                unchangedScreenStreak += 1;
-                if (unchangedScreenStreak >= 4) {
-                  incompleteReason = "stuck_screen";
-                  this.#logger.warn("skydive.planner.stuck_screen_guard", {
-                    step,
-                    unchangedScreenStreak,
-                  });
-                  break;
-                }
-                if (unchangedScreenStreak >= 2) {
-                  feedback.push(
-                    `Warning: the screen has not visually changed across your last ${unchangedScreenStreak} acting turns. The target app may be paused, ended, frozen, or unfocused—adapt your action or emit done "summary".`,
-                  );
-                }
-              } else {
-                lastActingFrameHash = postHash;
-                unchangedScreenStreak = 0;
-              }
+              if (recentFrameHashes.length > 8) recentFrameHashes.shift();
             }
           }
 
@@ -3920,7 +4099,11 @@ export class PlannerLoop {
               // When a multi-step cycle (k >= 2, e.g. 2048 left/down or game dodging)
               // produces brand-new unseen frames, the task is making real forward
               // progress and must not be aborted as a stuck oscillation.
-              if (cycleLen >= 2 && lastPostFrameWasNovel) {
+              if (
+                progress.unchangedSteps ||
+                progress.requiresAlternative ||
+                (lastPostFrameWasNovel && cycleLen > 0)
+              ) {
                 cycleHits = 0;
               } else if (cycleLen > 0) {
                 cycleHits += 1;
@@ -3959,9 +4142,24 @@ export class PlannerLoop {
         incompleteReason ??= "unverified_result";
       if (incompleteReason) {
         if (this.#activeTurn === turn) {
-          // This turn has ended. A paused label keeps Stop in place of
-          // Send and prevents the user from submitting the next draft.
-          if (incompleteReason === "stale_context")
+          // These two terminal pauses release the editor for a new request.
+          // Other pauses retain the current turn and its Stop control.
+          if (
+            incompleteReason === "stagnant_ui_loop" ||
+            incompleteReason === "action_mode_required"
+          )
+            this.#sink.sendLabelUpdated(
+              "paused",
+              /\p{Script=Han}/u.test(params.userText)
+                ? incompleteReason === "action_mode_required"
+                  ? "\u5df2\u62e6\u622a\u91cd\u590d\u70b9\u51fb\uff0c\u8bf7\u6307\u5b9a\u5176\u4ed6\u64cd\u4f5c\u65b9\u5f0f\u3002"
+                  : "\u753b\u9762\u6ca1\u6709\u8fdb\u5c55\uff0c\u8bf7\u63a5\u7ba1\u6216\u8865\u5145\u6307\u793a\u3002"
+                : incompleteReason === "action_mode_required"
+                  ? "Repeated click blocked. Suggest a different action."
+                  : "No progress. Take over or give new instructions.",
+              incompleteReason,
+            );
+          else if (incompleteReason === "stale_context")
             this.#sink.sendLabelUpdated(
               "error",
               /\p{Script=Han}/u.test(params.userText)

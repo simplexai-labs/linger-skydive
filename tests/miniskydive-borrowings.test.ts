@@ -413,7 +413,11 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
     // messages[0] = system, messages[1..2] = fixed compactedSummary anchor.
     expect(msgs1[1]).toEqual({
       role: "user",
-      content: compacted.compactedSummary,
+      content: [
+        "<<<UNTRUSTED_COMPACTED_SUMMARY>>>",
+        compacted.compactedSummary,
+        "<<<END_UNTRUSTED_COMPACTED_SUMMARY>>>",
+      ].join("\n"),
     });
     expect(msgs1[2]).toEqual({ role: "assistant", content: "Acknowledged." });
     // Tail user message must NOT duplicate compactedSummary.

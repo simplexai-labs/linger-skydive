@@ -116,6 +116,7 @@ import {
   asksOnlyForAnnotation,
   isStandaloneConversation,
   observationRequest,
+  continuesPreviousTask,
 } from "./instant-commands.js";
 import { requestsFieldEntry, activationRequest } from "./single-activation.js";
 import { prepareTier0Command } from "./tier0-resolver.js";
@@ -258,6 +259,7 @@ export class SkydiveEngine extends EventEmitter {
   #memory?: SessionMemory;
   // Native capture sends a privacy NACK instead of publishing a protected frame.
   // Keep it latched until the next verified, complete standard observation.
+  #saveSafetySettingsOnResume = false;
   #privacyHold?: {
     reason: "secure_input" | "protected_app";
     afterMs?: number;
@@ -405,7 +407,9 @@ export class SkydiveEngine extends EventEmitter {
         storagePath: options.storagePath,
         dbPath: options.dbPath,
       };
-      this.#memory = new SessionMemory(this.#storage);
+      this.#memory = new SessionMemory(this.#storage, (id) =>
+        this.#planner.resetTaskContext(id),
+      );
     }
     this.#settingsDefaults = createSkydiveSettingsState({
       ...options.settingsDefaults,
@@ -1296,7 +1300,10 @@ export class SkydiveEngine extends EventEmitter {
   async start(): Promise<string> {
     this.#retiring = false;
     if (this.#storage && !this.#memory)
-      this.#memory = new SessionMemory(this.#storage);
+      this.#memory = new SessionMemory(this.#storage, (id) =>
+        this.#planner.resetTaskContext(id),
+      );
+    this.#memory?.setPrivacyHold(!!this.#privacyHold);
     const socketPath = await this.#server.start();
     // Overlap the empty transport handshake with companion startup. Only an
     // explicitly configured streaming session with stock instructions may start early.
@@ -1374,6 +1381,8 @@ export class SkydiveEngine extends EventEmitter {
     await this.#voice.close(voiceBudget);
     const serverBudget = Math.max(40, deadline - performance.now());
     await this.#server.close(serverBudget);
+    this.#planner.resetTaskContext();
+    this.#saveSafetySettingsOnResume = false;
     this.#memory?.close();
     this.#memory = undefined;
     this.#emitStatus();
@@ -1901,6 +1910,28 @@ export class SkydiveEngine extends EventEmitter {
         sections: this.getSettings(),
       };
     }
+    const suspended = !!this.#privacyHold && !!this.#memory;
+    if (
+      suspended &&
+      !(
+        (id === "mode" && (value === "guide" || value === "dry-run")) ||
+        (id === "voiceMode" && value === "off") ||
+        (value === "false" &&
+          [
+            "voiceSttEnabled",
+            "opensWithVoice",
+            "enablePrivateSPI",
+            "speculativeVoicePrefetch",
+            "instantCommandsEnabled",
+          ].includes(id))
+      )
+    ) {
+      return {
+        ok: false,
+        sections: this.getSettings(),
+        error: "Settings are locked while a protected screen is open.",
+      };
+    }
     const result = applySkydiveSettingUpdate(this.#settings, id, value);
     if (!result.ok) {
       return {
@@ -1914,7 +1945,8 @@ export class SkydiveEngine extends EventEmitter {
       this.#cancelTurnWithCompanion("mode_changed");
       this.#frameRing.clearSensitive();
     }
-    this.#memory?.saveSettings(result.nextState);
+    if (suspended) this.#saveSafetySettingsOnResume = true;
+    else this.#memory?.saveSettings(result.nextState);
     this.#settings = result.nextState;
     if (
       id === "provider" ||
@@ -1979,8 +2011,14 @@ export class SkydiveEngine extends EventEmitter {
     }
     this.#emitStatus();
     return {
-      ok: true,
+      ok: !suspended,
       sections: this.getSettings(),
+      ...(suspended
+        ? {
+            error:
+              "Applied for this session. Keep the app open until privacy protection ends to save.",
+          }
+        : {}),
     };
   }
 
@@ -2751,11 +2789,13 @@ export class SkydiveEngine extends EventEmitter {
         parseErrors: [],
       };
     }
-    const history = protectedTextOnly
-      ? undefined
-      : memory
-        ? memory.context(options.taskId)
-        : undefined;
+    const taskId =
+      options.taskId ??
+      (recallOnly || continuesPreviousTask(prompt)
+        ? memory?.followUpTaskId()
+        : undefined);
+    const context = memory?.contextForTurn(taskId);
+    const history = context?.text;
     const sessionContext = verifyPreviousAction
       ? [
           "unverified_before_user_override: Check the fresh screen before acting. An earlier action may already have taken effect. Never repeat it blindly. Pause if the result cannot be verified.",
@@ -2812,7 +2852,7 @@ export class SkydiveEngine extends EventEmitter {
     try {
       // A synchronous host event subscriber can stop the session.
       if (request.aborted) return cancelled();
-      turn = memory?.beginTurn(prompt, options.taskId, options.fromEditor);
+      turn = memory?.beginTurn(prompt, taskId, options.fromEditor, recallOnly);
       this.#hasPendingTakeover = false;
       const gameMaxTurns =
         isPokeSurvivorTask(prompt) && effectiveMode !== "dry-run"
@@ -2931,6 +2971,21 @@ export class SkydiveEngine extends EventEmitter {
       parse_errors: stats?.parseErrorCount,
       empty_action_count: stats?.emptyActionCount,
       validation_retry_count: stats?.validationRetryCount,
+      input_tokens: stats?.inputTokensReported ? stats.inputTokens : undefined,
+      cached_input_tokens: stats?.cachedInputTokens,
+      cache_hit_ratio:
+        stats?.inputTokensReported &&
+        stats.inputTokens > 0 &&
+        stats.cachedInputTokens !== undefined &&
+        stats.cachedInputTokens <= stats.inputTokens
+          ? stats.cachedInputTokens / stats.inputTokens
+          : undefined,
+      compaction_window_index: stats?.compactionWindowIndex,
+      compactions: stats?.compactions,
+      long_memory_bytes: stats?.steps?.some((s) => s.source === "model")
+        ? (context?.longMemoryBytes ?? 0)
+        : 0,
+      side_effect_epoch: stats?.sideEffectEpoch,
       commands: result.records.flatMap(({ commandResult: receipt }) => {
         if (
           !receipt ||
@@ -2953,6 +3008,9 @@ export class SkydiveEngine extends EventEmitter {
         follow_limit: step.followLimit,
         label_read_ms: step.labelReadMs,
         action_frame: step.actionFrameSeq,
+        screen_unchanged_after_action: step.screenUnchangedAfterAction,
+        unchanged_steps: step.unchangedSteps,
+        alternative_required: step.alternativeRequired,
         frame: step.frameSeq,
         ax_frame: step.axFrameSeq,
         replaced_by_frame: step.replacedByFrameSeq,
@@ -3365,6 +3423,8 @@ export class SkydiveEngine extends EventEmitter {
           ? this.#privacyHold?.afterMs
           : Math.max(afterMs, this.#privacyHold?.afterMs ?? 0),
     };
+    this.#memory?.setPrivacyHold(true);
+    this.#planner.resetTaskContext();
     this.#frameRing.clearSensitive();
     if (!first) return;
     this.#discardVoiceInput();
@@ -3404,7 +3464,17 @@ export class SkydiveEngine extends EventEmitter {
         frame.seq !== this.#privacyHold.candidate
       )
         return;
+      if (
+        isProtectedBundleId(this.#composition.frontmostBundleId) ||
+        this.#composition.secureInput
+      )
+        return;
       this.#privacyHold = undefined;
+      this.#memory?.setPrivacyHold(false);
+      if (this.#saveSafetySettingsOnResume) {
+        this.#memory?.saveSettings(this.#settings);
+        this.#saveSafetySettingsOnResume = false;
+      }
       if (this.#latestInput.signal.aborted)
         this.#latestInput = new AbortController();
     }

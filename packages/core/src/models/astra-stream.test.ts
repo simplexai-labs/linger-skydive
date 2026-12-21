@@ -115,6 +115,151 @@ function connected(
   };
 }
 
+describe("Codex observation prefixes", () => {
+  it("rotates on a memory task or observation purpose change even with one shared signal", async () => {
+    const { adapter, sent, emit, finish, item } = connected();
+    const task = new AbortController();
+    const onUsage = vi.fn();
+    for (const step of [
+      { memoryTaskId: 31 },
+      { memoryTaskId: 32 },
+      { memoryTaskId: 32, purpose: "read_screen" as const },
+    ]) {
+      const pending = adapter.planStream(
+        { ...input, ...step, onUsage },
+        task.signal,
+      );
+      const stream = pending[Symbol.asyncIterator]();
+      const first = stream.next();
+      await nextTick();
+      emit("item/started", { item });
+      emit("thread/tokenUsage/updated", {
+        turnId: "earlier",
+        tokenUsage: { last: { inputTokens: 50, cachedInputTokens: 20 } },
+      });
+      emit("thread/tokenUsage/updated", {
+        tokenUsage: { total: { inputTokens: 1000, cachedInputTokens: 800 } },
+      });
+      finish("done");
+      await first;
+      await stream.next();
+    }
+    adapter.release(task.signal);
+    await nextTick();
+    expect(
+      sent
+        .filter((m) => m.method === "turn/start")
+        .map((m) => m.params?.threadId),
+    ).toEqual(["t1", "t2", "t3"]);
+    expect(sent.filter((m) => m.method === "thread/unsubscribe")).toHaveLength(
+      3,
+    );
+    expect(
+      sent.filter((m) => m.method === "thread/start").at(-1)?.params
+        ?.baseInstructions,
+    ).toContain("Never operate the computer");
+    expect(onUsage).toHaveBeenCalledTimes(3);
+    for (const [usage] of onUsage.mock.calls) {
+      expect(usage).not.toHaveProperty("cachedInputTokens");
+      expect(usage).not.toHaveProperty("inputTokens");
+    }
+  });
+
+  it("seeds each fresh thread once, sends later instructions and accounts only the last turn", async () => {
+    const { adapter, sent, emit, finish, item } = connected();
+    const task = new AbortController();
+    const onUsage = vi.fn();
+    const history = [
+      { assistantLines: "click 22 15 left", outcome: "prior result" },
+    ];
+    for (const i of [1, 2, 3]) {
+      const pending = adapter.planStream(
+        {
+          ...input,
+          turnId: "turn-" + i,
+          turnNumber: i,
+          userText: "current request " + i,
+          frameJpeg: new Uint8Array([i]),
+          compactedSummary: "folded summary",
+          history,
+          axElements: {
+            target_bundle_id: "test",
+            target_pid: 1,
+            table_id: "current",
+            frame_seq: i,
+            truncated: false,
+            elements: [
+              {
+                n: 1,
+                role: "AXButton",
+                name: "full control",
+                bounds: [0, 0, 20, 15],
+                actions: ["AXPress"],
+              },
+            ],
+          },
+          axRendered: {
+            body: "only changed rows",
+            headerSuffix: "delta",
+            isDelta: true,
+          },
+          executedLinesReceipt: "accepted batch",
+          forceThreadRotation: i === 3,
+          onUsage,
+        },
+        task.signal,
+      );
+      const stream = pending[Symbol.asyncIterator]();
+      const first = stream.next();
+      await nextTick();
+      emit("item/started", { item });
+      emit("thread/tokenUsage/updated", {
+        tokenUsage: {
+          total: { inputTokens: 9999, cachedInputTokens: 8888 },
+          last: { inputTokens: 30, cachedInputTokens: i, outputTokens: 2 },
+        },
+      });
+      finish("done");
+      await first;
+      await stream.next();
+    }
+    adapter.release(task.signal);
+    const turns = sent.filter((request) => request.method === "turn/start");
+    expect(turns.map((turn) => turn.params?.threadId)).toEqual([
+      "t1",
+      "t1",
+      "t2",
+    ]);
+    for (const [index, turn] of turns.entries()) {
+      const body = JSON.stringify(turn.params?.input);
+      expect(body).toContain("current request " + (index + 1));
+      expect(body.match(/data:image/g)).toHaveLength(1);
+      if (index === 1) {
+        expect(body).not.toMatch(/folded summary|prior result|full control/);
+        expect(body).toContain("accepted batch");
+        expect(body).toContain("only changed rows");
+      } else {
+        expect(body).toContain("full control");
+        expect(body).not.toContain("only changed rows");
+        expect(body.indexOf("folded summary")).toBeLessThan(
+          body.indexOf("prior result"),
+        );
+        expect(body.indexOf("prior result")).toBeLessThan(
+          body.indexOf("data:image"),
+        );
+      }
+      expect(onUsage).toHaveBeenNthCalledWith(
+        index + 1,
+        expect.objectContaining({
+          inputTokens: 30,
+          cachedInputTokens: index + 1,
+          outputTokens: 2,
+        }),
+      );
+    }
+  });
+});
+
 describe("Backpressure from the Codex CLI", () => {
   it("reports a 429 once and consumes the original turn without resending input", async () => {
     const { adapter, emit, finish, sent, item } = connected();

@@ -428,7 +428,11 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(finalParts[0]?.type).toBe("image_url");
     expect(finalParts[0]?.image_url?.detail).toBeUndefined();
     expect(finalParts[1]?.type).toBe("text");
-    expect(finalParts[1]?.text).toContain("Executed successfully: type Alpha.");
+    expect(messages[3]?.content).toContain(
+      "Executed successfully: type Alpha.",
+    );
+    expect(finalParts[1]?.text).toContain("User request: search alpha");
+    expect(finalParts[1]?.text).not.toContain("Executed successfully:");
 
     // CodexCliModelAdapter defaults reasoningEffort to "low" and includes history
     let capturedEffort: string | undefined;

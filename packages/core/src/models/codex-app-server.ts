@@ -7,6 +7,7 @@ import {
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { reportedTokens, type TokenUsage } from "./token-usage.js";
 
 export const SKYDIVE_CODEX_TOOL_NAME = "skydive_commands";
 const MAX_LINES_PER_CALL = 24;
@@ -121,10 +122,7 @@ export interface CodexAppServerTurnParams {
   /** The CLI owns the retry. No command may be replayed by the caller. */
   readonly onRateLimited?: () => void;
   readonly onProviderRetry?: () => void;
-  readonly onUsage?: (usage: {
-    readonly inputTokens?: number;
-    readonly outputTokens?: number;
-  }) => void;
+  readonly onUsage?: (usage: TokenUsage) => void;
 }
 
 /** The error can contain byte counts and arbitrary server text. Only classify
@@ -935,8 +933,7 @@ export class CodexAppServerClient {
       }
       answerText += chunk;
     };
-    let inputTokens: number | undefined;
-    let outputTokens: number | undefined;
+    let tokens: TokenUsage = {};
 
     try {
       if (signal?.aborted) return;
@@ -1171,12 +1168,13 @@ export class CodexAppServerClient {
             usage?.last && typeof usage.last === "object"
               ? (usage.last as Record<string, unknown>)
               : undefined;
-          if (typeof last?.inputTokens === "number") {
-            inputTokens = last.inputTokens;
-          }
-          if (typeof last?.outputTokens === "number") {
-            outputTokens = last.outputTokens;
-          }
+          // The cumulative total includes earlier turns in retained threads.
+          if (last)
+            tokens = reportedTokens(
+              last.inputTokens,
+              last.outputTokens,
+              last.cachedInputTokens,
+            );
         } else if (method === "error" && p.willRetry === true) {
           if (!rateLimited && isRateLimit(p.error)) {
             rateLimited = true;
@@ -1235,7 +1233,7 @@ export class CodexAppServerClient {
           yield `${fallback}\n`;
         }
       }
-      params.onUsage?.({ inputTokens, outputTokens });
+      params.onUsage?.(tokens);
     } finally {
       this.#threads.delete(threadId);
       if (

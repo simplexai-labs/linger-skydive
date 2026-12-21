@@ -1,6 +1,7 @@
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, rmSync } from "node:fs";
 import { spawn, type ChildProcess } from "node:child_process";
-import { basename, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, posix, resolve, win32 } from "node:path";
 import { createInterface } from "node:readline/promises";
 import {
   BINARY_KIND_JPEG,
@@ -300,7 +301,7 @@ export function runDoctor(env: NodeJS.ProcessEnv): DoctorReport {
   const major = Number(process.versions.node.split(".")[0] ?? 0);
   checks.push({
     name: "node_runtime",
-    ok: major >= 22,
+    ok: major >= 22 && !!process.getBuiltinModule?.("node:sqlite"),
     detail: `node=${process.versions.node}`,
   });
 
@@ -506,8 +507,7 @@ export async function reviewPending(
   ask: (summary: string) => Promise<string>,
 ) {
   const memory = engine.memory;
-  if (!memory)
-    throw new Error("Set SKYDIVE_STORAGE_PATH to review pending actions");
+  if (!memory) throw new Error("Session memory is unavailable");
   for (const action of memory.pendingActions()) {
     if (engine.planner.isRunning || memory.currentTaskId)
       throw new Error("TASK_RUNNING");
@@ -517,6 +517,49 @@ export async function reviewPending(
     if (answer === "yes") memory.resolveAction(action.id, "executed");
     else if (answer === "no") memory.resolveAction(action.id, "not_executed");
   }
+}
+
+export function defaultStorageDirectory(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  home: string,
+): string {
+  if (platform === "win32") {
+    const data =
+      env.APPDATA && win32.isAbsolute(env.APPDATA)
+        ? env.APPDATA
+        : win32.join(home, "AppData", "Roaming");
+    return win32.join(data, "OpenSkydive", "skydive-account");
+  }
+  const data =
+    platform === "darwin"
+      ? posix.join(home, "Library", "Application Support")
+      : env.XDG_DATA_HOME && posix.isAbsolute(env.XDG_DATA_HOME)
+        ? env.XDG_DATA_HOME
+        : posix.join(home, ".local", "share");
+  return posix.join(data, "OpenSkydive", "skydive-account");
+}
+
+export function serveStorage(
+  env: NodeJS.ProcessEnv,
+  home = homedir(),
+): { storagePath: string } | { dbPath: ":memory:" } {
+  const path =
+    env.SKYDIVE_STORAGE_PATH ??
+    defaultStorageDirectory(env, process.platform, home);
+  if (!path || path === ":memory:") return { dbPath: ":memory:" };
+  const storagePath = resolve(path);
+  // AccountDatabase creates absent directories with mode 0700. Never repair
+  // or write through a pre-existing shared or redirected profile.
+  const stat = lstatSync(storagePath, { throwIfNoEntry: false });
+  if (
+    stat &&
+    (!stat.isDirectory() ||
+      (process.platform !== "win32" &&
+        (stat.uid !== process.getuid?.() || (stat.mode & 0o077) !== 0)))
+  )
+    throw new Error("Unsafe Skydive storage directory");
+  return { storagePath };
 }
 
 export async function runServe(
@@ -539,7 +582,7 @@ export async function runServe(
   const logger = createStructuredLogger(true);
 
   const engine = new SkydiveEngine({
-    storagePath: env.SKYDIVE_STORAGE_PATH || undefined,
+    ...serveStorage(env),
     socketPath: opts.socketPath,
     authToken: opts.authToken,
     awaitCommandResults: true,

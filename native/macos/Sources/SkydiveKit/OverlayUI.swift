@@ -292,6 +292,12 @@ public struct StreamingReplyRevealState: Equatable, Sendable {
     }
 }
 
+private extension BuddyState {
+    func isTerminalPause(detail: String?) -> Bool {
+        self == .paused && (detail == "stagnant_ui_loop" || detail == "action_mode_required")
+    }
+}
+
 /// Calm state-transition debouncer for the floating capsule HUD.
 /// Enforces a minimum dwell (~130ms) on rapid transient `thinking`/`working`/`waiting`
 /// flips so multi-step agent turns glide smoothly instead of strobing, while keeping
@@ -301,6 +307,16 @@ public struct CapsuleStateTransitionDebouncer: Equatable, Sendable {
         public let state: BuddyState
         public let label: String
         public let detail: String?
+
+        // The planner has already ended these turns. Keep the original label
+        // for the reply while returning the launcher to an editable state.
+        var taskState: BuddyState {
+            state.isTerminalPause(detail: detail) ? .idle : state
+        }
+
+        func forDisplay(allowText: Bool) -> Self {
+            allowText ? self : Self(state: taskState, label: taskState.rawValue.capitalized, detail: nil)
+        }
 
         public init(state: BuddyState, label: String, detail: String?) {
             self.state = state
@@ -1430,7 +1446,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             // Never display user speech transcripts or idle placeholders in the reply bubble.
             return nil
         case .working, .thinking, .waiting, .paused:
-            if !labelIsGeneric && (cleanLabel.count > 26 || cleanLabel.contains("\n")) {
+            if !labelIsGeneric && (state.isTerminalPause(detail: detail) || cleanLabel.count > 26 || cleanLabel.contains("\n")) {
                 return cleanLabel
             }
             return nil
@@ -1800,9 +1816,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     private func applyStateSnapshot(_ snap: CapsuleStateTransitionDebouncer.Snapshot) {
-        let state = snap.state
+        let state = snap.taskState
         let label = snap.label
-        let detail = snap.detail
+        let detail = state == snap.state ? snap.detail : nil
         self.currentState = state
         if SkydiveCoordinator.isTerminalTurnState(state) { awaitingFirstAction = false }
         if micStatus != .listening && (state == .idle || state == .error || state == .done) {
@@ -1833,6 +1849,11 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         }
         self.refreshStatusAppearance()
         self.layoutCapsuleContents(animated: self.isVisible)
+        // Append the reason before endTurn so a preceding answer survives.
+        if state != snap.state,
+           let reason = Self.externalReplyText(for: snap.state, label: label, detail: snap.detail) {
+            presentReplyBubble(reason, isError: false, segment: true)
+        }
         if SkydiveCoordinator.isTerminalTurnState(state), replyRevealState.turnActive {
             replyRevealState.endTurn()
             if let text = currentReplyText { scheduleReplyAutoHide(forLength: text.count) }

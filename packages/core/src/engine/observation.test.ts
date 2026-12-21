@@ -2722,9 +2722,11 @@ describe("Command observations and receipts", () => {
       adapter.planStream = async function* (input) {
         rounds++;
         expect(input.frameMeta?.seq).toBe(rounds);
+        // Distinct controls, spaced 50 desktop points apart. The one-pixel
+        // jitter case is covered separately by the modality guard tests.
         yield rounds === 10
           ? 'done "verified"'
-          : "click " + (400 + rounds) + " 320";
+          : "click " + (400 + 100 * rounds) + " 320";
       };
       const { planner, add, ring } = fixture(adapter.planStream, {
         sendCommands(d) {

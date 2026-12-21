@@ -19,20 +19,16 @@ struct VisualLabels {
         return rect
     }
 
-    /// Reads local-only OCR labels inside `area`, masking out any hit overlapping
-    /// `excludedWindowRects` (our own overlay windows per P0.1) and optionally annotating
-    /// `ax_actionable` via `axActionableChecker` (per P0.6).
-    static func read(
-        _ image: CGImage,
-        display: CGRect,
-        area: CGRect,
-        excludedWindowRects: [CGRect] = [],
-        axActionableChecker: ((CGPoint, CGRect) -> Bool)? = nil
-    ) -> Self {
+    struct Recognition {
+        let text: String
+        let box: CGRect
+    }
+
+    // The only reusable output is Vision text with normalized boxes.
+    // Never cache hit tests, exclusions, image data or an execution binding.
+    static func recognize(_ image: CGImage, display: CGRect, area: CGRect) -> [Recognition] {
         guard let crop = crop(image, display: display, area: area),
-              let pixels = image.cropping(to: crop) else { return Self() }
-        let sx = CGFloat(image.width) / display.width
-        let sy = CGFloat(image.height) / display.height
+              let pixels = image.cropping(to: crop) else { return [] }
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.automaticallyDetectsLanguage = true
@@ -41,15 +37,32 @@ struct VisualLabels {
         do {
             try VNImageRequestHandler(cgImage: pixels).perform([request])
         } catch {
-            return Self()
+            return []
         }
-        guard let items = request.results, items.count <= 80 else { return Self() }
+        guard let items = request.results, items.count <= 80 else { return [] }
+        return items.compactMap { observation in
+            guard let result = observation.topCandidates(1).first,
+                  result.confidence >= 0.9, !result.string.isEmpty,
+                  result.string.utf8.count <= 160 else { return nil }
+            return Recognition(text: result.string, box: observation.boundingBox)
+        }
+    }
+
+    static func read(
+        _ image: CGImage,
+        display: CGRect,
+        area: CGRect,
+        prepared: [Recognition]? = nil,
+        excludedWindowRects: [CGRect] = [],
+        axActionableChecker: ((CGPoint, CGRect) -> Bool)? = nil
+    ) -> Self {
+        guard let crop = crop(image, display: display, area: area) else { return Self() }
+        let sx = CGFloat(image.width) / display.width
+        let sy = CGFloat(image.height) / display.height
         var labels = Self()
         var margin: CGFloat = 0
-        for observation in items {
-            guard let result = observation.topCandidates(1).first,
-                  result.confidence >= 0.9, !result.string.isEmpty, result.string.utf8.count <= 160 else { continue }
-            let box = observation.boundingBox
+        for observation in prepared ?? recognize(image, display: display, area: area) {
+            let box = observation.box
             let rect = CGRect(
                 x: display.minX + (crop.minX + box.minX * crop.width) / sx,
                 y: display.minY + (crop.minY + (1 - box.maxY) * crop.height) / sy,
@@ -64,7 +77,7 @@ struct VisualLabels {
             labels.pixels = labels.pixels.union(pixelBox)
             margin = max(margin, pixelBox.height * 2)
             var entry: [String: JSONValue] = [
-                "text": .string(result.string),
+                "text": .string(observation.text),
                 "bounds": .array([rect.minX, rect.minY, rect.width, rect.height].map { .double(Double($0)) }),
             ]
             if let checker = axActionableChecker {
@@ -119,6 +132,42 @@ struct LabelFingerprint: Equatable {
             hash.update(bufferPointer: UnsafeRawBufferPointer(start: bytes.advanced(by: start), count: Int(rect.width) * 4))
         }
         digest = hash.finalize()
+    }
+}
+
+/// A single bounded, short-lived prefetch. Window identity is resolved
+/// independently on the fresh frame; uncertainty always takes the cold path.
+struct PreparedLabels {
+    struct Key: Equatable {
+        let surface: LabelFingerprint
+        let window: CGWindowID
+        let generation: UInt64
+        let filter: UUID
+        let scale: Double
+    }
+
+    let key: Key
+    let observations: [VisualLabels.Recognition]
+    let preparedAtMs: Double
+
+    func matching(_ candidate: Key?, nowMs: Double) -> [VisualLabels.Recognition]? {
+        guard nowMs >= preparedAtMs, nowMs - preparedAtMs <= 2_000, candidate == key else { return nil }
+        return observations
+    }
+
+    static func window(in windows: [[String: Any]], pid: pid_t, area: CGRect, access: AXWindowAccess) -> CGWindowID? {
+        for window in windows {
+            guard let bounds = window[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
+            if !rect.intersects(area) { continue }
+            // Reject overlapping windows, including same-app popovers.
+            guard rect.contains(area), window[kCGWindowLayer as String] as? Int == 0,
+                  (window[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  let id = (window[kCGWindowNumber as String] as? NSNumber)?.uint32Value, id != 0,
+                  access.permits(pid: pid, windowID: id) else { return nil }
+            return id
+        }
+        return nil
     }
 }
 

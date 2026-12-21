@@ -1,3 +1,4 @@
+import type { ParsedCommand } from "../parser/line-parser.js";
 import type { TurnHistoryEntry } from "../models/adapters.js";
 
 export interface ContextCompactorOptions {
@@ -77,7 +78,11 @@ export class ContextCompactor {
     activeApp?: string,
   ): CompactedHistoryView {
     if (activeApp && activeApp.trim().length > 0) {
-      this.#seenApps.add(activeApp.trim());
+      const name = activeApp.trim().slice(0, 120);
+      this.#seenApps.delete(name);
+      this.#seenApps.add(name);
+      if (this.#seenApps.size > 5)
+        this.#seenApps.delete(this.#seenApps.values().next().value!);
     }
 
     const totalChars =
@@ -112,17 +117,15 @@ export class ContextCompactor {
         .map((l) => l.trim())
         .filter((l) => l.length > 0);
       for (const cmd of cmds) {
-        if (this.#executedSteps.length < 20) {
-          this.#executedSteps.push(cmd.slice(0, 80));
-        }
+        this.#executedSteps.push(cmd.slice(0, 80));
+        if (this.#executedSteps.length > 12) this.#executedSteps.shift();
       }
       if (
         entry.outcome.toLowerCase().includes("issues:") ||
         entry.outcome.toLowerCase().includes("failed")
       ) {
-        if (this.#resolvedErrors.length < 6) {
-          this.#resolvedErrors.push(entry.outcome.slice(0, 120));
-        }
+        this.#resolvedErrors.push(entry.outcome.slice(0, 120));
+        if (this.#resolvedErrors.length > 3) this.#resolvedErrors.shift();
       }
     }
 
@@ -140,7 +143,7 @@ export class ContextCompactor {
     }
     if (this.#resolvedErrors.length > 0) {
       parts.push(
-        `Errors Resolved: ${this.#resolvedErrors.slice(-3).join(" | ")}`,
+        `Previous errors: ${this.#resolvedErrors.slice(-3).join(" | ")}`,
       );
     }
     this.#compactedSummary = `${parts.join(" | ")}]`;
@@ -151,5 +154,45 @@ export class ContextCompactor {
       recentHistory: [...history],
       didCompact: true,
     };
+  }
+}
+
+/** Single in-memory working set for the selected task. SessionMemory owns
+ * durable history. An omitted id always gets a throwaway context. */
+export class TaskContextState {
+  readonly compactor = new ContextCompactor();
+  readonly history: TurnHistoryEntry[] = [];
+  readonly notes: string[] = [];
+  sideEffectEpoch = 0;
+  constructor(readonly taskId?: number) {}
+
+  static describe(command: ParsedCommand): string {
+    // Use the canonical verb from LineParser, including every typing alias.
+    if (["type", "set_value", "files", "task", "note"].includes(command.verb))
+      return command.verb + " [omitted]";
+    if (command.verb === "open" && /:\/\//.test(command.line))
+      return "open [omitted]";
+    return command.line;
+  }
+
+  append(entry: TurnHistoryEntry): void {
+    // Keep the command shape, never typed text, a clipboard payload or file
+    // contents. This applies before compaction so the prefix stays immutable.
+    const redact = (text: string) =>
+      text
+        .replace(
+          /\b(type|input|write|type_text|set_value|paste|files|note|task)\s+(?:"|#)[^\n]*/gi,
+          "$1 [omitted]",
+        )
+        .slice(0, 2000);
+    this.history.push({
+      assistantLines: redact(entry.assistantLines),
+      outcome: redact(entry.outcome),
+    });
+  }
+
+  rememberNote(text: string): void {
+    this.notes.push(text.slice(0, 600));
+    if (this.notes.length > 5) this.notes.shift();
   }
 }
