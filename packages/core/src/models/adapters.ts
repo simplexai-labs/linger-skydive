@@ -790,6 +790,92 @@ function keypadLookup(input: PlannerTurnInput): string | undefined {
   );
 }
 
+// The AX tree may expose the board but redact the lettering. Use a
+// unique, visible square only to check proposals, never to choose a move.
+export function chessSquares(input: PlannerTurnInput) {
+  const { axElements: ax, frameMeta: frame } = input;
+  if (
+    !ax ||
+    !frame ||
+    !input.frameJpeg ||
+    input.mode !== "drive" ||
+    input.purpose ||
+    input.chessMoveSent ||
+    frame.secure_input ||
+    ax.frame_seq !== frame.seq ||
+    ax.target_pid !== frame.capture_pid ||
+    ax.target_bundle_id !== frame.capture_bundle_id ||
+    frame.frontmost_bundle_id !== frame.capture_bundle_id
+  )
+    return;
+  const move = requestedChessMove(input.userText);
+  if (!move?.single) return;
+  const [left, top, w, h] = frame.active_display_rect;
+  const matches = ax.elements.filter(
+    ({ role, bounds: [x, y, width, height], enabled, in_dialog, actions }) =>
+      role === "AXGroup" &&
+      actions.includes("AXPress") &&
+      enabled !== false &&
+      !in_dialog &&
+      width >= Math.max(160, 0.3 * Math.min(w, h)) &&
+      Math.abs(width - height) <= 2 &&
+      x >= left &&
+      y >= top &&
+      x + width <= left + w &&
+      y + height <= top + h,
+  );
+  if (matches.length !== 1) return;
+  const [x, y, width, height] = matches[0]!.bounds;
+  const project = (file: number, rank: number) =>
+    projectGlobalToSpace(
+      x + (file * width) / 8,
+      y + (rank * height) / 8,
+      frame,
+      input.coordinateSpace === "pixels" ? "pixels" : "norm1000",
+    );
+  const square = (name: string, rotate: boolean) => {
+    const file = name.charCodeAt(0) - 96.5,
+      rank = Number(name[1]) - 0.5;
+    return rotate ? project(8 - file, rank) : project(file, 8 - rank);
+  };
+  const options = [false, true].map((rotate) => ({
+    corner: rotate ? "h8" : "a1",
+    from: square(move.from, rotate),
+    to: square(move.to, rotate),
+  }));
+  const origin = project(0, 0),
+    unit = project(1, 1);
+  const near = (
+    point: readonly number[] | undefined,
+    center: readonly number[],
+  ) =>
+    !!point &&
+    center.every(
+      (v, i) => Math.abs(point[i]! - v) <= 0.34 * (unit[i]! - origin[i]!),
+    );
+  return {
+    hint:
+      "Square centers in the full image:\n" +
+      options
+        .map(
+          (o) =>
+            "If bottom left is " +
+            o.corner +
+            ": " +
+            move.from +
+            " @" +
+            o.from.join(",") +
+            " to " +
+            move.to +
+            " @" +
+            o.to.join(","),
+        )
+        .join("\n"),
+    matches: (a?: readonly number[], b?: readonly number[]) =>
+      options.some((o) => near(a, o.from) && near(b, o.to)),
+  };
+}
+
 function chessMoveHint(request: string, moved = false) {
   const move = requestedChessMove(request);
   if (!move) return;
@@ -1217,6 +1303,7 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
   }
 
   const keypad = keypadLookup(input);
+  const squares = !keypad && chessSquares(input);
   const selectedText = input.axElements?.selected_text;
   const selection =
     selectedText &&
@@ -1236,6 +1323,7 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
     `AX elements (${escapePlannerData(input.axElements?.target_bundle_id ?? "none")}, @x,y in ${effectiveSpace === "norm1000" ? "0-1000 grid" : "px"}${input.axElements?.truncated ? ", truncated" : ""}${escapePlannerData(axHeaderSuffix)}):`,
     escapePlannerData(axLines),
     ...(keypad ? [keypad] : []),
+    ...(squares ? [squares.hint] : []),
     "<<<END_UNTRUSTED_SCREEN_AND_AX_CONTEXT>>>",
   );
 
@@ -1269,6 +1357,14 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
     userLines.push(
       "Mode hint (guide): Do not emit acting commands. Use the requested shape, then done. Only explain if asked.",
     );
+    // Single-shot guides have no turn counter. Keep region constraints in
+    // the current request regardless of how many planning steps are allowed.
+    if (singleCircle && visualRegion)
+      userLines.push(
+        paragraphTarget
+          ? "Select the complete relevant paragraph of body text, including all its lines. Start above its first line and end below its last line. If the requested facts span adjacent paragraphs, enclose both in one box, including the opening sentence that identifies the subject. Use the blank gaps between paragraphs as boundaries. Exclude the title, navigation, captions and sidebars."
+          : "Locate a single matching photo, preferably the largest. Trace its four edges and exclude every adjacent thumbnail, title and caption.",
+      );
   }
 
   if (input.turnNumber !== undefined && input.maxTurns !== undefined) {
@@ -1295,7 +1391,9 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
     if (input.mode === "drive" || input.mode === "background") {
       let focusHint = keypad
         ? "For Calculator input, match each requested digit or operator to its label in the keypad lookup. Use press #N with the current handle on a separate line for each key. Respect the requested order including clear or equals only when requested. Check the new display before finishing. Never repeat a completed calculation."
-        : chessMoveHint(input.userText, input.chessMoveSent);
+        : squares
+          ? "Check the source piece and orientation in the full image against the square centers. If they match, use one drag X1 Y1 X2 Y2 from the requested source center to the requested destination center. Never click or type. Verify the new position and move list before finishing."
+          : chessMoveHint(input.userText, input.chessMoveSent);
       if (input.timedKeyReleased) {
         focusHint =
           "Timed key release confirmed by the computer. The final hold and key-up have already happened. Only verify the result on the latest screen. Output bare done if complete. If a required result is missing, report the problem. No click, hold, press, wait or release commands.";
@@ -1392,12 +1490,6 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
         );
       }
     } else if (singleCircle) {
-      if (visualRegion)
-        userLines.push(
-          paragraphTarget
-            ? "Select the complete relevant paragraph of body text, including all its lines. Exclude the title, navigation, captions and sidebars."
-            : "Locate a single matching photo, preferably the largest. Trace its four edges and exclude every adjacent thumbnail, title and caption.",
-        );
       userLines.push(
         useCircleElement
           ? "Use the correct element number prefixed by #, e.g. circle #42. Then bare done."

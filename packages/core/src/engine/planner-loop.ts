@@ -22,6 +22,7 @@ import {
   formatAxElementLine,
   isPokeSurvivorTask,
   requestedChessMove,
+  chessSquares,
   MAX_PROMPT_AX_ELEMENTS,
   resolveModelCapabilities,
   type ModelAdapter,
@@ -2041,7 +2042,12 @@ export class PlannerLoop {
             if (
               singleChessMove &&
               cmd.category === "acting" &&
-              !["drag", "wait", "inspect", "release"].includes(cmd.verb)
+              (!["drag", "wait", "inspect", "release"].includes(cmd.verb) ||
+                (cmd.verb === "drag" &&
+                  chessSquares(stepInput)?.matches(
+                    cmd.targetPoint,
+                    cmd.endPoint,
+                  ) === false))
             ) {
               rejectedGesture = true;
               generation.abort();
@@ -3656,6 +3662,15 @@ export class PlannerLoop {
           !interrupted() &&
           !stepBatchHalted
         ) {
+          // The single-move protocol reserves bare done for verified success.
+          // A drag receipt does not prove the board accepted the move.
+          if (
+            chessMoveSent &&
+            finished.command.line.trim().toLowerCase() !== "done"
+          ) {
+            incompleteReason = "unverified_result";
+            break;
+          }
           records.push(finished);
           doneSummary = finished.command.text ?? "Done";
           activeSteeringKeys.clear();
@@ -4147,6 +4162,13 @@ export class PlannerLoop {
                   ? "Repeated click blocked. Suggest a different action."
                   : "No progress. Take over or give new instructions.",
               incompleteReason,
+            );
+          else if (incompleteReason === "unverified_result" && singleChessMove)
+            this.#sink.sendLabelUpdated(
+              "error",
+              /\p{Script=Han}/u.test(params.userText)
+                ? "\u672a\u786e\u8ba4\u843d\u5b50\uff0c\u8bf7\u6838\u5bf9\u68cb\u76d8\u3002"
+                : "Move unconfirmed. Check the board.",
             );
           else if (incompleteReason === "stale_context")
             this.#sink.sendLabelUpdated(

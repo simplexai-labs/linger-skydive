@@ -105,7 +105,7 @@ export function requestsConversationalAnswer(
   )
     return true;
   return (
-    /(?:^|[.!]\s+)(?:is|are|has|have|did|does|was|were|can it|can i)\b.*\?\s*$/u.test(
+    /(?:^|[.!,:;\uff0c\u3002]\s*)(?:is|are|has|have|did|does|was|were|can it|can i)\b.*[?\uff1f]\s*$/u.test(
       query,
     ) ||
     /\b(?:what|who|where|when|why|how|which|calculate|compute)\b/u.test(
@@ -114,6 +114,7 @@ export function requestsConversationalAnswer(
     /(?:\u4ec0\u4e48|\u8c01|\u54ea\u91cc|\u54ea\u513f|\u4f55\u65f6|\u4e3a\u4ec0\u4e48|\u4e3a\u4f55|\u600e\u4e48|\u5982\u4f55|\u54ea\u4e2a|\u591a\u5c11|\u662f\u51e0|\u8ba1\u7b97(?!\u5668|\u673a)|\u7b97\u4e00\u4e0b)/u.test(
       query,
     ) ||
+    /\u662f\u5426[^?\uff1f]*[?\uff1f]\s*$/u.test(query) ||
     /(?:\u5417|\u5462|\u7ed3\u679c|\u51e0(?:\u4e2a|\u6b21)?|\b(?:result|total))[?\uff1f]\s*$/u.test(
       query,
     )

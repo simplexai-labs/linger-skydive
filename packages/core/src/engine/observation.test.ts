@@ -14,6 +14,7 @@ import {
   type ModelAdapter,
   type PlannerDispatchSink,
 } from "../index.js";
+import { buildFencedPlannerPrompt } from "../models/adapters.js";
 
 function meta(
   seq: number,
@@ -1656,6 +1657,20 @@ describe("Command observations and receipts", () => {
       false,
       false,
     ],
+    [
+      "Open Settings, is Bluetooth enabled?",
+      "press tab",
+      "Enabled",
+      false,
+      true,
+    ],
+    [
+      "\u6253\u5f00\u8bbe\u7f6e\uff0c\u84dd\u7259\u662f\u5426\u5f00\u542f\uff1f",
+      "press tab",
+      "Enabled",
+      false,
+      true,
+    ],
     ["Show the results", "press tab", "Showing", false, false],
     ['Type "What is this?"', 'type "What is this?"', "Typed", false, false],
     [
@@ -2076,6 +2091,109 @@ describe("Command observations and receipts", () => {
     expect(clear).toHaveBeenCalledTimes(1);
     expect(phases).toEqual(["locate", "loading", "loading"]);
     expect(commands.map((d) => d.cmds[0]!.line)).toEqual(["click #1"]);
+  });
+
+  it("rejects a proposed drag across the wrong squares without generating a move", async () => {
+    const requests: string[] = [];
+    const { planner, commands, ring } = fixture(async function* (turn) {
+      requests.push(buildFencedPlannerPrompt(turn).user);
+      yield "drag 520 756 520 504\ndone\n";
+    });
+    ring.setAxElements(board());
+    const result = await planner.runTurn({
+      ...params,
+      userText: "On this chessboard move e2 to e4. Only this move.",
+      maxTurns: 3,
+    });
+    expect(commands).toHaveLength(0);
+    expect(result.ok).toBe(false);
+    expect(requests[0]).toContain("e2 @560,680");
+    expect(requests[0]).toContain("e4 @560,520");
+  });
+
+  function board(): AxElementsData {
+    return {
+      ...table(1),
+      elements: [
+        {
+          n: 1,
+          name: "",
+          role: "AXGroup",
+          actions: ["AXPress"],
+          bounds: [200, 180, 320, 320],
+        },
+      ],
+    };
+  }
+
+  it("requires a single visible board and presents both possible orientations", () => {
+    const axes = board();
+    const view = (axElements: AxElementsData) =>
+      buildFencedPlannerPrompt({
+        ...params,
+        turnId: "test",
+        turnNumber: 1,
+        frameJpeg: new Uint8Array([1]),
+        userText: "On this chessboard move e2 to e4. Only this move.",
+        frameMeta: meta(1),
+        axElements,
+      }).user;
+    expect(view(axes)).toContain("e2 @480,280");
+    const item = axes.elements[0]!;
+    for (const changes of [
+      { frame_seq: 0 },
+      { target_pid: 99 },
+      { elements: [] },
+      {
+        elements: [
+          item,
+          { ...item, n: 2, bounds: [530, 180, 320, 320] as const },
+        ],
+      },
+      ...[
+        { in_dialog: true },
+        { enabled: false },
+        { role: "AXButton" },
+        { bounds: [240, 260, 320, 320] as const },
+        { bounds: [200, 180, 320, 120] as const },
+      ].map((change) => ({ elements: [{ ...item, ...change }] })),
+    ])
+      expect(view({ ...axes, ...changes })).not.toContain("Square centers");
+  });
+
+  it("keeps a reported miss incomplete after a single drag receipt", async () => {
+    const states: string[] = [];
+    const { planner, commands, add } = fixture(
+      async function* (input) {
+        yield input.turnNumber === 1
+          ? "drag 456 657 456 501\n"
+          : 'done "Pawn still on e2"\n';
+      },
+      {
+        sendLabelUpdated(state) {
+          states.push(state);
+        },
+        sendCommands(d) {
+          commands.push(d);
+          planner.handleCommandResult({
+            cmd_id: d.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 205,
+          });
+          add(meta(3));
+          return true;
+        },
+      },
+    );
+    const result = await planner.runTurn({
+      ...params,
+      userText: "On this chessboard move e2 to e4. Only this move.",
+      maxTurns: 3,
+    });
+    expect(result.errorCode).toBe("unverified_result");
+    expect(commands).toHaveLength(1);
+    expect(states.at(-1)).toBe("error");
   });
 
   it("limits a single chess move to one verified drag even with a click suffix", async () => {

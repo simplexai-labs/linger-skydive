@@ -206,7 +206,15 @@ private struct Window {
                       unlocked(), !IsSecureEventInputEnabled() else { throw Check.wrongOwner }
                 guard let first = windows.first(where: { !$0.accessory }) else { throw Check.missingWindow }
                 if first.id == task.id {
-                    guard taskMainWindow(task) != nil else { throw Check.unverifiedPage }
+                    // A translation popover can temporarily clear Chrome's
+                    // main AX window. Poll only the same bound trial. Never
+                    // retry any input or accept an unverified destination.
+                    guard taskMainWindow(task) != nil else {
+                        guard attempt < 5, ProcessInfo.processInfo.environment["SKYDIVE_LIVE_TRIAL"] == "web"
+                            else { throw Check.unverifiedPage }
+                        Thread.sleep(forTimeInterval: 0.06)
+                        continue
+                    }
                     capture?(all)
                     return task
                 }
@@ -535,6 +543,11 @@ private func editor(_ pid: pid_t, requireFocus: Bool = true) throws -> AXUIEleme
         guard NSScreen.screens.count == 1 else { throw Check.multipleDisplays }
         guard try Window.practice(for: target).id == board.id, target.app?.processIdentifier == pid else {
             throw Check.targetChanged
+        }
+        if ["enter","submit","submit-reopen"].contains(args[0]),
+           ProcessInfo.processInfo.environment["SKYDIVE_LIVE_TRIAL"] == "web" {
+            guard let main = taskMainWindow(board), ownedBrowserTabs(main),
+                  !systemAlertVisible(), unlocked(), !IsSecureEventInputEnabled() else { throw Check.unverifiedPage }
         }
         if launch {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == board.pid else { throw Check.noPractice }

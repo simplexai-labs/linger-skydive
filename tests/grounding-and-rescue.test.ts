@@ -140,6 +140,24 @@ describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grou
     expect(task.user).not.toContain("Use type #");
   });
 
+  it("keeps the whole target in a one-shot visual guide without a turn counter", () => {
+    const guide = (userText: string) =>
+      buildFencedPlannerPrompt({
+        turnId: "test",
+        mode: "guide",
+        userText,
+        coordinateSpace: "norm1000",
+      }).user;
+    const passage = guide(
+      "\u5708\u51fa\u6b63\u6587\u4e2d\u8eab\u4efd\u548c\u7ecf\u5386\u7684\u6838\u5fc3\u6bb5\u843d",
+    );
+    expect(passage).toContain("first line");
+    expect(passage).toContain("adjacent paragraphs");
+    expect(guide("Circle the opening paragraph")).toContain("last line");
+    expect(guide("Circle the photo")).toContain("four edges");
+    expect(guide("Circle the folder")).not.toContain("adjacent paragraphs");
+  });
+
   it("grounds algebraic chess squares relative to the visible board only", () => {
     const prompt = (userText: string) =>
       buildFencedPlannerPrompt({
