@@ -843,7 +843,21 @@ export async function launchPreview({
         if (evt === "skydive.turn_finished")
           log(evt, previewTurnMetrics(fields));
       },
-      warn: (evt) => log(evt),
+      warn: (evt, fields) => {
+        // Record the parser category only, never a model line or a prompt.
+        if (
+          evt === "skydive.parser.rejected_line" &&
+          [
+            "MALFORMED_QUOTES",
+            "UNKNOWN_VERB",
+            "WAIT_OUT_OF_RANGE",
+            "COORDINATE_OUT_OF_RANGE",
+            "INVALID_ARGUMENTS",
+          ].includes(fields?.code)
+        )
+          log(evt, { code: fields.code });
+        else log(evt);
+      },
       error: (evt) => log(evt),
     },
   });

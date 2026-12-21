@@ -1293,6 +1293,7 @@ export class PlannerLoop {
     const progress = new UIProgress();
     let refusedRepeat = false;
     let validationRetryUsed = false;
+    let formatRetryStep = 0;
     let rejectedActivations = 0;
     let refreshedBeforeOutput = false;
     let pendingCanvas: CanvasReplacement | undefined;
@@ -1782,6 +1783,7 @@ export class PlannerLoop {
             : feedback.length > 0
               ? [...feedback]
               : undefined,
+          formatRetry: step === formatRetryStep || undefined,
           activationOnly: !!turn.activation,
           linkPhase: linkOnly
             ? turn.activationStatus === "completed"
@@ -2025,9 +2027,9 @@ export class PlannerLoop {
                 turn.abort.abort();
                 break;
               }
-              feedback.push(
-                `Parse error (${outcome.code}): ${outcome.error} for line "${outcome.line.slice(0, 80)}"`,
-              );
+              // Retain the code only. Never make a rejected command or
+              // model prose part of the next planning instruction.
+              feedback.push("Parse error: " + outcome.code);
               this.#logger.warn("skydive.parser.rejected_line", {
                 code: outcome.code,
               });
@@ -3793,7 +3795,7 @@ export class PlannerLoop {
             feedback.push(
               stepSawPlaceholderRefError
                 ? 'Format rescue: literal placeholder refs like "#N" are invalid. Use a real element number from the AX list (e.g. click #3) or numeric X Y coordinates (e.g. click 500 300 left).'
-                : 'Format rescue: your reply contained prose or invalid syntax instead of Skydive DSL. Reply ONLY with 1-4 raw DSL command lines (e.g. click 500 300 left, press cmd+l, or done "summary"). No explanations or markdown.',
+                : "Format rescue: the previous reply was invalid. Correct only the syntax. Do not repeat a completed action.",
             );
           }
           if (validationRetryUsed || step >= maxTurns) {
@@ -3802,6 +3804,7 @@ export class PlannerLoop {
           }
           validationRetryCount += 1;
           validationRetryUsed = true;
+          formatRetryStep = step + 1;
           continue;
         }
 

@@ -272,6 +272,7 @@ export interface PlannerTurnInput {
   readonly dragPhase?: "locate" | "verify";
   readonly timedKeyReleased?: boolean;
   readonly calculatorEqualsSent?: boolean;
+  readonly formatRetry?: boolean;
   readonly maxTurns?: number;
   readonly maxOutputTokens?: number;
   /** Optional per-turn thinking toggle override for OpenAI-compatible reasoning servers. */
@@ -1540,6 +1541,14 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
     );
   }
 
+  if (
+    input.formatRetry &&
+    !input.purpose &&
+    (input.mode === "drive" || input.mode === "background")
+  )
+    userLines.push(
+      "Check the latest image and prior receipts. Return one valid command line only. Do not repeat an executed action. If complete, return exactly done with no punctuation. If the user requested an answer, use done with one double-quoted string.",
+    );
   return { system, user: userLines.join("\n") };
 }
 
@@ -2076,7 +2085,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
     const body: Record<string, unknown> = {
       model: this.model,
       stream: true,
-      temperature: 0.1,
+      temperature: compatible && input.formatRetry ? 0 : 0.1,
       max_tokens: thinking
         ? Math.max(2048, effectiveMaxTokens)
         : effectiveMaxTokens,

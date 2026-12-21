@@ -305,6 +305,7 @@ describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grou
     ring.pushJpeg(1, Date.now(), new Uint8Array(300).fill(0x55), 1);
 
     const seenFeedback: string[][] = [];
+    const prompts: string[] = [];
     let attempt = 0;
     const adapter: ModelAdapter = {
       id: "rescue-prose",
@@ -313,6 +314,7 @@ describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grou
       supportsVision: true,
       async *planStream(input: PlannerTurnInput) {
         seenFeedback.push([...(input.feedback ?? [])]);
+        prompts.push(buildFencedPlannerPrompt(input).user);
         attempt += 1;
         if (attempt === 1) {
           yield "I will now click the reload button for you.\n";
@@ -351,6 +353,11 @@ describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grou
     expect(seenFeedback[1]?.some((f) => f.includes("Format rescue:"))).toBe(
       true,
     );
+
+    expect(prompts[1]).not.toContain("I will now click");
+    expect(prompts[1]).not.toContain("press cmd+l");
+    expect(prompts[1]).toMatch(/If complete, return exactly done.*$/);
+    expect(prompts[0]).not.toContain("If complete, return exactly done");
 
     // Literal `#N` placeholder error gets targeted #N format rescue and halts cleanly after 2 consecutive format failures.
     const refFeedback: string[][] = [];
