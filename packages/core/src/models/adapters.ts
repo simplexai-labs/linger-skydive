@@ -712,6 +712,84 @@ export function requestedChessMove(request: string) {
   return { from, to, single };
 }
 
+// Reference numbers on a dense keypad are easily mistaken for the digit
+// printed on a neighboring key. Offer only a lookup in the current image.
+// Never synthesize input, fill in an answer or carry the lookup across frames.
+function keypadLookup(input: PlannerTurnInput): string | undefined {
+  const { axElements: ax, frameMeta: frame } = input;
+  if (
+    input.turnNumber !== 1 ||
+    input.mode !== "drive" ||
+    input.purpose ||
+    !ax ||
+    !frame ||
+    frame.secure_input ||
+    ax.target_bundle_id.toLowerCase() !== "com.apple.calculator" ||
+    frame.capture_bundle_id !== ax.target_bundle_id ||
+    frame.frontmost_bundle_id !== ax.target_bundle_id ||
+    frame.capture_pid !== ax.target_pid ||
+    frame.seq !== ax.frame_seq ||
+    input.userText.length > 200
+  )
+    return;
+  const text = input.userText.normalize("NFKC");
+  if (
+    !/(?:\b(?:enter|type|key in|calculate)\b|\u8f93\u5165|\u952e\u5165|\u8ba1\u7b97)/iu.test(
+      text,
+    ) ||
+    /["'?\n%()^]|\d\s+\d|\b(?:not|never|without|avoid|if)\b|\u4e0d|\u522b|\u52ff|\u5047\u5982|\u5982\u679c/iu.test(
+      text,
+    )
+  )
+    return;
+  const literal =
+    /^[^\d+*/\u2212\u00d7\u00f7-]*(\d[\d. +*/\u2212\u00d7\u00f7-]*\d)[^\d+*/\u2212\u00d7\u00f7-]*$/u.exec(
+      text,
+    )?.[1];
+  if (!literal) return;
+  const keys = literal
+    .replaceAll(" ", "")
+    .replaceAll("\u00d7", "*")
+    .replaceAll("\u00f7", "/")
+    .replaceAll("\u2212", "-");
+  if (keys.length > 24 || !/^\d+(?:\.\d+)?(?:[+*/-]\d+(?:\.\d+)?)+$/.test(keys))
+    return;
+  const names = new Map([
+    ["add", "+"],
+    ["subtract", "-"],
+    ["multiply", "*"],
+    ["divide", "/"],
+    ["point", "."],
+    ["\u00d7", "*"],
+    ["\u00f7", "/"],
+    ["\u2212", "-"],
+    ["\u52a0", "+"],
+    ["\u51cf", "-"],
+    ["\u4e58", "*"],
+    ["\u9664", "/"],
+    ["\u5c0f\u6570\u70b9", "."],
+  ]);
+  const handles = new Map<string, number | undefined>();
+  for (const el of ax.elements.slice(0, MAX_PROMPT_AX_ELEMENTS)) {
+    if (
+      el.role !== "AXButton" ||
+      el.enabled === false ||
+      el.in_dialog ||
+      !el.actions.includes("AXPress") ||
+      !isInActiveImage(el, frame)
+    )
+      continue;
+    const name = el.name.trim().toLowerCase();
+    const key = names.get(name) ?? name;
+    handles.set(key, handles.has(key) ? undefined : el.n);
+  }
+  if (![...keys].every((k) => handles.get(k))) return;
+  return (
+    "Keypad lookup (label and current handle): " +
+    [...keys].map((k) => k + "(#" + handles.get(k) + ")").join(" ")
+  );
+}
+
 function chessMoveHint(request: string, moved = false) {
   const move = requestedChessMove(request);
   if (!move) return;
@@ -1138,6 +1216,7 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
     userLines.push("", fencedSessionHistory);
   }
 
+  const keypad = keypadLookup(input);
   const selectedText = input.axElements?.selected_text;
   const selection =
     selectedText &&
@@ -1156,6 +1235,7 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
       : []),
     `AX elements (${escapePlannerData(input.axElements?.target_bundle_id ?? "none")}, @x,y in ${effectiveSpace === "norm1000" ? "0-1000 grid" : "px"}${input.axElements?.truncated ? ", truncated" : ""}${escapePlannerData(axHeaderSuffix)}):`,
     escapePlannerData(axLines),
+    ...(keypad ? [keypad] : []),
     "<<<END_UNTRUSTED_SCREEN_AND_AX_CONTEXT>>>",
   );
 
@@ -1213,7 +1293,9 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
           /^(AXTextField|AXTextArea|AXComboBox|AXSearchField)$/.test(e.role),
       );
     if (input.mode === "drive" || input.mode === "background") {
-      let focusHint = chessMoveHint(input.userText, input.chessMoveSent);
+      let focusHint = keypad
+        ? "For Calculator input, match each requested digit or operator to its label in the keypad lookup. Use press #N with the current handle on a separate line for each key. Respect the requested order including clear or equals only when requested. Check the new display before finishing. Never repeat a completed calculation."
+        : chessMoveHint(input.userText, input.chessMoveSent);
       if (input.timedKeyReleased) {
         focusHint =
           "Timed key release confirmed by the computer. The final hold and key-up have already happened. Only verify the result on the latest screen. Output bare done if complete. If a required result is missing, report the problem. No click, hold, press, wait or release commands.";
