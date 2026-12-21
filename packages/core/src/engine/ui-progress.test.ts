@@ -47,7 +47,7 @@ function harness(
   lines: readonly string[],
   unchanged = true,
   timed = false,
-  dual?: "other-display" | "future-table",
+  dual?: "other-display" | "future-table" | "wait-change",
 ) {
   const composition = new MultiDisplayComposition();
   const ring = new FrameRing(12);
@@ -80,7 +80,12 @@ function harness(
           n: i + 1,
           role: "AXSlider",
           name: "Volume",
-          value: i === 0 ? "fixed" : "changed-" + seq,
+          value:
+            i === 0
+              ? dual === "wait-change" && seq === 3
+                ? "updated"
+                : "fixed"
+              : "changed-" + seq,
           actions: [],
           bounds: [x, 40, 50, 20] as const,
         })),
@@ -213,6 +218,36 @@ describe("task working set and UI progress", () => {
     expect(result.ok).toBe(true);
     expect(h.seen[1]?.frameMeta?.seq).toBe(3);
     expect(result.telemetry?.steps?.[0]?.unchangedSteps).toBe(1);
+  });
+
+  it("pauses on six unchanged action batches with a wait tail and an active AX table", async () => {
+    const h = harness(
+      Array.from(
+        { length: 6 },
+        (_, i) => (i % 2 ? "press tab" : "press down") + "\nwait 140",
+      ),
+      true,
+      false,
+      "other-display",
+    );
+    const result = await h.run();
+    expect(result.telemetry?.steps?.map((s) => s.unchangedSteps)).toEqual([
+      1, 2, 3, 4, 5, 6,
+    ]);
+    expect(result.errorCode).toBe("stagnant_ui_loop");
+    // Both press and wait have an executed receipt, one observation per batch.
+    expect(result.telemetry?.sideEffectEpoch).toBe(12);
+  });
+
+  it("honors a control value that changes during a static wait", async () => {
+    const h = harness(
+      ["press tab\nwait 140", 'done "end"'],
+      true,
+      false,
+      "wait-change",
+    );
+    const result = await h.run();
+    expect(result.telemetry?.steps?.[0]?.unchangedSteps).toBe(0);
   });
 
   it("requires visual verification after a timed release and never calls a rejected replay an empty response", async () => {

@@ -38,6 +38,21 @@ final class ObservationTests: XCTestCase {
             provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
     }
 
+    func testStaticVerificationMatchesTheCapturedProcessRatherThanTheForegroundApp() throws {
+        var frames = PostActionFrames()
+        XCTAssertTrue(frames.request(after: 100, owner: 42))
+        let request = try XCTUnwrap(frames.pending)
+        let target = BackgroundCaptureTarget(bundleID: "editor", pid: 42)
+        XCTAssertEqual(frames.decision(at: 135, request: request), .send)
+        XCTAssertTrue(request.acceptsOwner(front: 21, mode: .background, target: target, streamPID: 42))
+        XCTAssertFalse(request.acceptsOwner(front: 42, mode: .background, target: target, streamPID: 43))
+        XCTAssertFalse(request.acceptsOwner(front: 42, mode: .background, target: nil, streamPID: 42))
+        let replacement = BackgroundCaptureTarget(bundleID: "editor", pid: 43)
+        XCTAssertFalse(request.acceptsOwner(front: 21, mode: .background, target: replacement, streamPID: 42))
+        XCTAssertFalse(request.acceptsOwner(front: 21, mode: .drive, target: nil, streamPID: nil))
+        XCTAssertTrue(request.acceptsOwner(front: 42, mode: .drive, target: nil, streamPID: nil))
+    }
+
     func testStaticIdleNeverKeepsJPEGAliveButVerifiedActionsGetANewSequence() throws {
         let detector = FrameChangeDetector(gridWidth: 8, gridHeight: 8, maxKeepaliveInterval: 1)
         let base = [UInt8](repeating: 25, count: 64)

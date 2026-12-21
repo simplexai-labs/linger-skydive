@@ -726,6 +726,16 @@ enum StillFrameRequest: Equatable, Sendable {
     case postAction(afterMs: Double, labelsIn: CGRect? = nil, owner: pid_t? = nil)
     case inspect(id: String, tier: TileBudgetTier = .inspect, labelsIn: CGRect? = nil)
 
+    // In background mode the stream is pinned to a single app. The
+    // foreground PID is still checked independently for privacy and drift.
+    func acceptsOwner(front: pid_t?, mode: SkydiveMode, target: BackgroundCaptureTarget?, streamPID: pid_t?) -> Bool {
+        guard case .postAction(_, _, let owner?) = self else { return true }
+        if mode == .background {
+            return owner > 0 && target?.pid == owner && streamPID == owner
+        }
+        return front == owner && target == nil && streamPID == nil
+    }
+
     var labelArea: CGRect? {
         switch self {
         case .inspect(_, _, let area), .postAction(_, let area, _): return area
@@ -2554,7 +2564,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             inFlightToken.complete()
             return
         }
-        if case .postAction(_, _, let owner?) = request, front.pid != owner {
+        guard stateLock.withLock({
+            self.stream === stream && request.acceptsOwner(front: front.pid, mode: captureMode,
+                                                           target: backgroundTarget, streamPID: activeTargetAppPID)
+        }) else {
             inFlightToken.complete()
             return
         }
@@ -2785,7 +2798,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         )
         let captureNtpMs = SkydiveProtocolConstants.ntpNowMs() - (receivedAt - captureMonoMs)
         let decision = stateLock.withLock { () -> PostActionFrames.Decision in
-            guard isRunning, self.stream === stream, snapshotSource != nil else { return .discard }
+            guard isRunning, self.stream === stream, snapshotSource != nil,
+                  request?.acceptsOwner(front: expectedFrontPID, mode: captureMode, target: backgroundTarget,
+                                        streamPID: activeTargetAppPID) != false else { return .discard }
             return postActionFrames.decision(at: captureMonoMs, request: request)
         }
         guard decision != .discard else { return }

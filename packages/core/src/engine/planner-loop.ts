@@ -4019,13 +4019,14 @@ export class PlannerLoop {
                 observedAX &&
                 observedAX.frame_seq >=
                   (evidence === tail ? minAxFrame : evidence.seq) &&
-                observedAX.frame_seq <= evidence.seq &&
+                tail &&
+                observedAX.frame_seq <= tail.seq &&
                 this.#frameRing.latestComplete(
                   (f) =>
                     f.seq === observedAX.frame_seq &&
-                    (evidence === tail
-                      ? regularFrame(f)
-                      : evidence.seq === f.seq) &&
+                    (regularFrame(f) ||
+                      (evidence !== tail && f.seq === evidence.seq)) &&
+                    f.meta.display_id === evidence.meta.display_id &&
                     f.meta.capture_pid === evidence.meta.capture_pid &&
                     f.meta.capture_bundle_id ===
                       evidence.meta.capture_bundle_id,
@@ -4042,6 +4043,7 @@ export class PlannerLoop {
                 stepAx,
                 alignedAX,
                 receipt,
+                tail,
               );
               timing.unchangedSteps = progress.unchangedSteps;
               if (progress.unchangedSteps >= 6) {

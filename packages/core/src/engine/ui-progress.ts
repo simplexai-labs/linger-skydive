@@ -64,6 +64,7 @@ export class UIProgress {
     previousAX: AxElementsData | undefined,
     nextAX: AxElementsData | undefined,
     receipt: ComputerCommandResultsData,
+    tail?: CompleteFrame,
   ): boolean | undefined {
     const meta = after?.meta;
     const prior = before?.meta;
@@ -106,10 +107,24 @@ export class UIProgress {
             ).equals(after.jpeg)
           : undefined;
     const post = receipt.post_state;
+    // A static wait/release can publish the latest AX scan after the
+    // action JPEG. It may extend the scan window, never replace that JPEG.
+    const scanThrough =
+      tail &&
+      tail.seq > after.seq &&
+      tail.frameGen === after.frameGen &&
+      tail.meta.display_id === meta.display_id &&
+      tail.meta.capture_pid === meta.capture_pid &&
+      tail.meta.capture_bundle_id === meta.capture_bundle_id &&
+      tail.meta.frontmost_bundle_id === meta.frontmost_bundle_id &&
+      tail.meta.screen_unchanged_after_action === true &&
+      tail.meta.tile_budget_tier !== "inspect"
+        ? tail.seq
+        : after.seq;
     const scan =
       nextAX &&
       nextAX.frame_seq > before.seq &&
-      nextAX.frame_seq <= after.seq &&
+      nextAX.frame_seq <= scanThrough &&
       (meta.capture_pid === undefined ||
         nextAX.target_pid === meta.capture_pid) &&
       (meta.capture_bundle_id === undefined ||
