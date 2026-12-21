@@ -112,6 +112,53 @@ final class InputDeliveryTests: XCTestCase {
         XCTAssertEqual(chunks, 2)
     }
 
+    func testReleaseAllRevalidatesTheActualRollbackAndAlwaysDrainsStaleMouseHolds() throws {
+        for unchanged in [false, true] {
+            var events = [CGEvent]()
+            let tracker = ModifierTracker(releasePermission: { true }) { event, _ in events.append(event) }
+            let executor = executor(tracker: tracker)
+            let start = CGPoint(x: 25, y: 25)
+            let hold = SharedPointer.Hold(button: .left, origin: start, mode: .drive, owner: 42,
+                                          destination: .init(pid: 42, windowID: 471), displayID: 1, frameGen: 1,
+                                          generation: executor.currentCancellationGeneration())
+            let command = ComputerCommand(line: "hold mouse", verb: "hold", args: [.string("mouse")],
+                                          target: .init(x: 25, y: 25, display: 1, space: "points"))
+            let request = ConfirmRequestPayload(checkId: "check", frameGen: 1, command: command, mode: .drive,
+                                                inputCapturePID: 42, targetBundleId: "test.app", confirmId: "confirm",
+                                                cmdId: "c1", summary: "Hold", countdownS: 5, frameSeq: 10)
+            let canvas = NativeGuardian.Target(frontPID: 42, pid: 42, role: "AXGroup", label: "Canvas",
+                                               element: AXUIElementCreateApplication(getpid()), selected: [], secure: false)
+            func pixels(_ luma: UInt8) -> NativeGuardian.Evidence {
+                .init(canvas, patches: [GuardianPatch(luma: [UInt8](repeating: luma, count: 256))!])
+            }
+            let guardian = NativeGuardian()
+            XCTAssertTrue(guardian.stage(request, evidence: pixels(42), revision: 8, now: 0))
+            XCTAssertTrue(guardian.didShow("confirm"))
+            let reserved = try XCTUnwrap(guardian.beginTab())
+            XCTAssertEqual(guardian.finishTab(reserved, live: pixels(42), revision: 8, frame: 1, now: 1)?.approved, true)
+            let payload = ComputerCommandsPayload(cmdId: "c1", checkId: "check", mode: .drive, frameSeq: 10,
+                                                  frameGen: 1, inputCapturePID: 42, targetBundleId: "test.app", cmds: [command])
+            let permit = try XCTUnwrap(guardian.claim(payload, now: 2))
+            XCTAssertTrue(executor.postHeldDown(hold, review: permit))
+            XCTAssertTrue(executor.postHeldDrag(hold, to: CGPoint(x: 80, y: 60)))
+            var checks = 0
+            let result = tracker.releaseForCommand(cursorPoint: CGPoint(x: 80, y: 60), validateDrop: { active, point, origin in
+                checks += 1
+                XCTAssertEqual(active, hold)
+                XCTAssertEqual(point, start)
+                XCTAssertNotNil(tracker.currentMouseHold())
+                guard let origin else { XCTFail("missing rollback approval"); return false }
+                return guardian.isCurrent(origin, live: pixels(unchanged ? 42 : 43), revision: 8, frame: 1, now: 3)
+            }) { true }
+            XCTAssertEqual(checks, 1)
+            XCTAssertEqual(result.ok, unchanged)
+            XCTAssertEqual(result.code, unchanged ? .ok : .effectUnknown)
+            XCTAssertEqual(events.filter { $0.type == .leftMouseUp }.count, 1)
+            XCTAssertEqual(events.last?.location, start)
+            XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+        }
+    }
+
     func testEmergencyReleaseCannotOvertakeMouseDown() {
         let entered = DispatchSemaphore(value: 0)
         let draining = DispatchSemaphore(value: 0)

@@ -8,6 +8,16 @@ struct GuardianPatch: Equatable, Sendable {
     let targetPatchHash: UInt64
     private let pixels: SHA256.Digest
     private let target: Target?
+    private var windowPixels: SHA256.Digest?
+
+    // A pass-through overlay can hide a repaint of the window receiving the
+    // click. Bind both the composited display and the window under the pointer.
+    func bindingWindow(_ raw: Self) -> Self? {
+        guard let target, target == raw.target, raw.windowPixels == nil else { return nil }
+        var result = self
+        if !target.overlays.isEmpty { result.windowPixels = raw.pixels }
+        return result
+    }
 
     private struct Overlay: Equatable, Sendable {
         let owner: pid_t
@@ -42,7 +52,8 @@ struct GuardianPatch: Equatable, Sendable {
         // Zero Hamming tolerance for approvals. A one-pixel edit can change
         // the action yet disappear in the grid average, as can a color swap.
         (targetPatchHash ^ other.targetPatchHash).nonzeroBitCount == 0 &&
-            target == other.target && pixels == other.pixels
+            target == other.target && pixels == other.pixels &&
+            (target?.overlays.isEmpty != false || windowPixels != nil) && windowPixels == other.windowPixels
     }
 
     /// One native-resolution capture covers both ends of a drag. Only the
@@ -54,9 +65,17 @@ struct GuardianPatch: Equatable, Sendable {
         private let targets: [Target]
         private let scale: Int
 
+        var needsWindowProof: Bool { targets.contains { !$0.overlays.isEmpty } }
+
+        func permitsWindow(id: CGWindowID, owner: pid_t, bounds: CGRect) -> Bool {
+            targets.contains { $0.window == id && $0.pid == owner && $0.bounds == bounds }
+        }
+
+        var windowIDs: Set<CGWindowID> { Set(targets.map(\.window)) }
+
         init?(points: [CGPoint], pid: pid_t, display: DisplayFrameSnapshot, access: AXWindowAccess,
               windows: [[String: Any]], secure: [CGRect], overlays: [CGRect],
-              passThroughPanels: Set<CGWindowID> = [], hitWindows: [CGWindowID]? = nil) {
+              passThroughPanels: Set<CGWindowID> = [], hitWindows: [CGWindowID]? = nil, dockPID: pid_t? = nil) {
             guard hitWindows == nil || hitWindows?.count == points.count,
                   (1...2).contains(points.count), access.allowsProcess(pid),
                   display.frameGen > 0, display.displayID != 0,
@@ -75,6 +94,7 @@ struct GuardianPatch: Equatable, Sendable {
                 let hit = hitWindows?[index]
                 var layers = [Overlay]()
                 var above = true
+                var transmission = 1.0
                 // The Dock and full-display overlays can cover the screen in
                 // window metadata without taking a hit. Only skip those exact
                 // bounds after AppKit attests all five hit points. Keep them
@@ -90,10 +110,16 @@ struct GuardianPatch: Equatable, Sendable {
                           (0...1).contains(alpha),
                           let bounds = item[kCGWindowBounds as String] as? NSDictionary,
                           CGRect(dictionaryRepresentation: bounds) == display.displayRect else { return true }
+                    // Only the system Dock may report an opaque display-sized
+                    // surface. Bound the combined opacity of all other layers.
+                    if owner != dockPID || layer != 20 {
+                        transmission *= 1 - alpha
+                        guard transmission >= 0.5 else { return true }
+                    }
                     layers.append(Overlay(owner: owner, id: id, layer: layer, alpha: alpha))
                     return false
                 }
-                guard display.displayRect.contains(area),
+                guard transmission >= 0.5, display.displayRect.contains(area),
                       !secure.contains(where: { $0.insetBy(dx: -4, dy: -4).intersects(area) }),
                       !overlays.contains(where: { $0.intersects(area) }),
                       !access.containsExcludedPoint(point, windows: windows),

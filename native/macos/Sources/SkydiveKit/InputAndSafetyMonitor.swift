@@ -358,6 +358,10 @@ public final class ModifierTracker: @unchecked Sendable {
         let point: CGPoint?
         var mouseHold: SharedPointer.Hold?
         var dragPoint: CGPoint?
+        // Release-all rolls back to the original down. A later move (including
+        // an unreviewed move) must never replace that per-button approval.
+        var originReview: NativeGuardian.Permit?
+        var dropReview: NativeGuardian.Permit?
         var owner: HoldOwner?
 
         var releaseOrder: Int {
@@ -512,7 +516,7 @@ public final class ModifierTracker: @unchecked Sendable {
     // permission checks run before entering these short critical sections.
     func postPress(_ kind: HeldInputKind, targetPID: pid_t?, windowID: CGWindowID? = nil,
                    code: CGKeyCode? = nil, point: CGPoint? = nil, mouseHold: SharedPointer.Hold? = nil,
-                   owner: HoldOwner? = nil,
+                   owner: HoldOwner? = nil, review: NativeGuardian.Permit? = nil,
                    validate: () -> Bool, post: () -> Void) -> Bool {
         lock.withLock {
             guard !held.contains(where: { $0.kind == kind && ($0.targetPID == targetPID || mouseHold != nil) })
@@ -525,17 +529,21 @@ public final class ModifierTracker: @unchecked Sendable {
             guard validate() else { return false }
             held.append(Press(kind: kind, targetPID: targetPID, windowID: windowID,
                               code: code, point: point, mouseHold: mouseHold, dragPoint: mouseHold?.origin,
-                              owner: owner))
+                              originReview: review, dropReview: review, owner: owner))
             post()
             return true
         }
     }
 
-    func advanceMouseHold(_ hold: SharedPointer.Hold, to point: CGPoint, post: (CGPoint) -> Bool) -> Bool {
+    func advanceMouseHold(_ hold: SharedPointer.Hold, to point: CGPoint, review: NativeGuardian.Permit? = nil,
+                          post: (CGPoint) -> Bool) -> Bool {
         lock.withLock {
             guard let press = held.last(where: { $0.mouseHold != nil }), press.mouseHold == hold,
                   let previous = press.dragPoint, post(previous) else { return false }
-            for index in held.indices where held[index].mouseHold != nil { held[index].dragPoint = point }
+            for index in held.indices where held[index].mouseHold != nil {
+                held[index].dragPoint = point
+                held[index].dropReview = review
+            }
             return true
         }
     }
@@ -677,10 +685,20 @@ public final class ModifierTracker: @unchecked Sendable {
     }
 
     func releaseForCommand(cleanup: ComputerCommandsPayload? = nil, cursorPoint: CGPoint = .zero,
+                           validateDrop: (SharedPointer.Hold, CGPoint, NativeGuardian.Permit?) -> Bool = { _, _, _ in false },
                            isCurrent: () -> Bool) -> CommandExecutionOutcome {
+        // Normal release-all rolls each mouse button back to its *origin*.
+        // Attest that point outside the lock. A stale review cannot strand a
+        // held button, but neither can its cleanup be reported as a success.
+        let presses = lock.withLock { held }
+        let verified = cleanup != nil || presses.allSatisfy { press in
+            guard let hold = press.mouseHold else { return true }
+            return validateDrop(hold, hold.origin, press.originReview)
+        }
         switch drainHeld(cleanup: cleanup, cursorPoint: cursorPoint, permitted: releasePermission(), isCurrent: isCurrent) {
         case .success:
-            return CommandExecutionOutcome(ok: true, observed: ["via": "release_all"])
+            let result = CommandExecutionOutcome(ok: true, observed: ["via": "release_all"])
+            return verified ? result : result.withUnknownEffect()
         case .failure(let error):
             return CommandExecutionOutcome(ok: false, error: error.rawValue, status: .skipped,
                                            heldModifiers: snapshotAIHeldModifiers())
@@ -1626,9 +1644,6 @@ public final class CommandExecutor: @unchecked Sendable {
     private var currentCursor: CGPoint = CGPoint(x: 400, y: 400)
     // No hold at the initial animation origin or an unverified destination.
     private var placement: SharedPointer.Placement?
-    // A split drag may complete later. Retain only its last approved destination
-    // until the matching up, never as authority for another press.
-    private var heldDrop: NativeGuardian.Permit?
     private let stateLock = NSLock()
     private var cancelGeneration: UInt64 = 0
     // Installed only for the lifetime of the command on the serial executor.
@@ -2071,7 +2086,6 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         if speechBlocks(payload) { return staleInput() }
         if payload.isHeldInputCleanup {
-            heldDrop = nil
             return modifierTracker.releaseForCommand(cleanup: payload) { !self.isCancelled(activeGen) }
         }
         if !frameFence.validate(commandFrameGen: payload.frameGen) {
@@ -2960,10 +2974,9 @@ public final class CommandExecutor: @unchecked Sendable {
                 let failure = movePointer(to: pt, duration: moveDur, generation: generation,
                                           frameGen: snapshot.frameGen, interpolate: true, dragging: true) { point in
                     guard bound(point), point != pt || mayDeliver(at: point) else { return false }
-                    return postHeldDrag(hold, to: point, permitLive: permitLive)
+                    return postHeldDrag(hold, to: point, review: permit, permitLive: permitLive)
                 }
                 if let failure { return failure }
-                heldDrop = permit
                 keepHeld = true
                 return CommandExecutionOutcome(ok: true, observed: ["via": hold.mode == .drive ? "hid-events" : "pid-events"])
             }
@@ -3517,8 +3530,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 guard permit != nil, mayDeliver(at: currentCursor) else { return staleInput() }
                 guard mouseHoldIsCurrent(hold, at: currentCursor, mode: mode, captured: inputPID, bundle: targetBundleId,
                                          display: cmd.target?.display, generation: generation),
-                      postHeldDown(hold, owner: holdOwner, permitLive: permitLive) else { return canAct() ? staleInput() : cancelledInput() }
-                heldDrop = permit
+                      postHeldDown(hold, owner: holdOwner, review: permit, permitLive: permitLive) else { return canAct() ? staleInput() : cancelledInput() }
                 return CommandExecutionOutcome(ok: true, observed: ["via": mode == .drive ? "hid-events" : "pid-events"])
             }
             if !waitForChannelQuiet(.keyboard, generation: generation) {
@@ -3586,8 +3598,20 @@ public final class CommandExecutor: @unchecked Sendable {
             guard let key = cmd.args.first?.stringValue else {
                 return CommandExecutionOutcome(ok: false, error: "missing_key")
             }
+            func validDrop(_ hold: SharedPointer.Hold, _ point: CGPoint, _ review: NativeGuardian.Permit?) -> Bool {
+                guard mouseHoldIsCurrent(hold, at: point, mode: mode, captured: inputPID, bundle: targetBundleId,
+                                         display: cmd.target?.display, generation: generation) else { return false }
+                guard let review else { return mayDeliver(at: point) }
+                guard let approved = review.request.command.target,
+                      hypot(approved.x - point.x, approved.y - point.y) <= 0.5 else { return false }
+                let live = guardianEvidence(review.request)
+                return guardian.isCurrent(review, live: live, revision: currentInterruptionRevision(),
+                                          frame: frameFence.currentSnapshot().frameGen) && canAct()
+            }
             if key.lowercased() == "all" {
-                return modifierTracker.releaseForCommand(cursorPoint: currentCursor) { !self.isCancelled(generation) }
+                return modifierTracker.releaseForCommand(cursorPoint: currentCursor, validateDrop: validDrop) {
+                    !self.isCancelled(generation)
+                }
             }
             let preferredPID = mode == .background
                 ? inputPID ?? resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId, capturePID: inputPID)
@@ -3614,18 +3638,8 @@ public final class CommandExecutor: @unchecked Sendable {
                 guard trusted else {
                     return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
                 }
-                let review = heldDrop
-                heldDrop = nil
-                func currentDrop() -> Bool {
-                    guard let review else { return mayDeliver(at: point) }
-                    guard let approved = review.request.command.target,
-                          hypot(approved.x - point.x, approved.y - point.y) <= 0.5 else { return false }
-                    let live = guardianEvidence(review.request)
-                    return guardian.isCurrent(review, live: live, revision: currentInterruptionRevision(),
-                                              frame: frameFence.currentSnapshot().frameGen) && canAct()
-                }
-                let valid = mouseHoldIsCurrent(hold, at: point, mode: mode, captured: inputPID, bundle: targetBundleId,
-                                               display: cmd.target?.display, generation: generation) && currentDrop()
+                let atOrigin = hypot(point.x - hold.origin.x, point.y - hold.origin.y) <= 0.5
+                let valid = validDrop(hold, point, atOrigin ? press.originReview : press.dropReview)
                 guard postHeldUp(hold, at: valid ? point : hold.origin), valid else { return staleInput().withUnknownEffect() }
                 recordDeliveredPosition(point, mode: mode, destination: hold.destination,
                                         frameGen: hold.frameGen, generation: generation)
@@ -4431,10 +4445,10 @@ public final class CommandExecutor: @unchecked Sendable {
     }
 
     func postHeldDown(_ hold: SharedPointer.Hold, owner: ModifierTracker.HoldOwner? = nil,
-                      permitLive: () -> Bool = { true }) -> Bool {
+                      review: NativeGuardian.Permit? = nil, permitLive: () -> Bool = { true }) -> Bool {
         guard let down = heldEvent(hold, type: hold.button.events.down, at: hold.origin) else { return false }
         return modifierTracker.postPress(.mouseButton(hold.button.rawValue), targetPID: hold.delivery?.pid,
-                                         windowID: hold.delivery?.windowID, point: hold.origin, mouseHold: hold, owner: owner,
+                                         windowID: hold.delivery?.windowID, point: hold.origin, mouseHold: hold, owner: owner, review: review,
                                          validate: {
             !isCancelled(hold.generation) && inputTap.quietTracker.isQuiet(for: .click)
                 && frameFence.currentSnapshot().frameGen == hold.frameGen && permitLive()
@@ -4444,9 +4458,10 @@ public final class CommandExecutor: @unchecked Sendable {
         }
     }
 
-    func postHeldDrag(_ hold: SharedPointer.Hold, to point: CGPoint, permitLive: () -> Bool = { true }) -> Bool {
+    func postHeldDrag(_ hold: SharedPointer.Hold, to point: CGPoint, review: NativeGuardian.Permit? = nil,
+                      permitLive: () -> Bool = { true }) -> Bool {
         guard let drag = heldEvent(hold, type: hold.button.events.drag, at: point) else { return false }
-        return modifierTracker.advanceMouseHold(hold, to: point) { previous in
+        return modifierTracker.advanceMouseHold(hold, to: point, review: review) { previous in
             guard !isCancelled(hold.generation), permitLive(), inputTap.quietTracker.isQuiet(for: .pointer),
                   frameFence.currentSnapshot().frameGen == hold.frameGen,
                   let dx = Int64(exactly: point.x.rounded() - previous.x.rounded()),
@@ -4468,7 +4483,6 @@ public final class CommandExecutor: @unchecked Sendable {
     }
 
     func cancelHeldMouse(_ hold: SharedPointer.Hold) {
-        heldDrop = nil
         let current = hold.delivery == nil && isCancelled(hold.generation) ? CGEvent(source: nil)?.location : nil
         _ = postHeldUp(hold, at: current ?? hold.origin)
     }

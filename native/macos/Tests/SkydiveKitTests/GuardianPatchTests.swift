@@ -19,11 +19,12 @@ final class GuardianPatchTests: XCTestCase {
     private func capture(_ points: [CGPoint]? = nil, pid: pid_t = 42, scale: Double = 2,
                          frame: UInt64 = 4, display: UInt32 = 5, access: AXWindowAccess? = nil,
                          windows: [[String: Any]]? = nil, secure: [CGRect] = [], overlays: [CGRect] = [],
-                         panels: Set<CGWindowID> = [], hits: [CGWindowID]? = nil) -> Capture? {
+                         panels: Set<CGWindowID> = [], hits: [CGWindowID]? = nil, dockPID: pid_t? = nil) -> Capture? {
         let snapshot = DisplayFrameSnapshot(frameGen: frame, displayID: display, displayRect: screen,
                                             frameWidth: 280, frameHeight: 210, scale: scale)
         return Capture(points: points ?? [point], pid: pid, display: snapshot, access: access ?? self.access,
-                       windows: windows ?? [window()], secure: secure, overlays: overlays, passThroughPanels: panels, hitWindows: hits)
+                       windows: windows ?? [window()], secure: secure, overlays: overlays, passThroughPanels: panels, hitWindows: hits,
+                       dockPID: dockPID)
     }
 
     private func image(_ capture: Capture, color: Pixel = (0, 0, 0, 255),
@@ -144,9 +145,23 @@ final class GuardianPatchTests: XCTestCase {
         XCTAssertNil(capture(windows: layered, hits: []))
         let planned = try XCTUnwrap(capture(windows: layered, hits: [31]))
         let patch = try XCTUnwrap(planned.read(try image(planned))?.first)
+        XCTAssertTrue(planned.needsWindowProof)
+        XCTAssertTrue(planned.permitsWindow(id: 31, owner: 42, bounds: screen))
+        XCTAssertFalse(planned.permitsWindow(id: 31, owner: 44, bounds: screen))
+        XCTAssertFalse(planned.permitsWindow(id: 31, owner: 42, bounds: screen.offsetBy(dx: 1, dy: 1)))
+        XCTAssertFalse(patch.matches(patch))
+        let original = try XCTUnwrap(planned.read(try image(planned, color: (64, 32, 16, 255)))?.first)
+        let replacement = try XCTUnwrap(planned.read(try image(planned, color: (64, 32, 17, 255)))?.first)
+        let approved = try XCTUnwrap(patch.bindingWindow(original))
+        XCTAssertTrue(approved.matches(try XCTUnwrap(patch.bindingWindow(original))))
+        XCTAssertFalse(approved.matches(try XCTUnwrap(patch.bindingWindow(replacement))))
+        XCTAssertFalse(approved.matches(patch))
+        XCTAssertNil(capture(windows: [surface, surface, window()], hits: [31]))
         surface[kCGWindowNumber as String] = 84
         let changed = try XCTUnwrap(capture(windows: [surface, window()], hits: [31]))
-        XCTAssertFalse(patch.matches(try XCTUnwrap(changed.read(try image(changed))?.first)))
+        let newPatch = try XCTUnwrap(changed.read(try image(changed))?.first)
+        XCTAssertNil(patch.bindingWindow(newPatch))
+        XCTAssertFalse(approved.matches(try XCTUnwrap(newPatch.bindingWindow(newPatch))))
         surface[kCGWindowBounds as String] = screen.insetBy(dx: 1, dy: 1).dictionaryRepresentation
         XCTAssertNil(capture(windows: [surface, window()], hits: [31]))
         surface[kCGWindowBounds as String] = screen.dictionaryRepresentation
@@ -155,6 +170,17 @@ final class GuardianPatchTests: XCTestCase {
         surface[kCGWindowLayer as String] = 25
         surface[kCGWindowOwnerPID as String] = 42
         XCTAssertNil(capture(windows: [surface, window()], hits: [31]))
+    }
+
+    func testOpaqueFullScreenPassThroughIsRejectedEvenWithAValidHit() throws {
+        var layer = window(81, pid: 44)
+        layer[kCGWindowLayer as String] = 25
+        XCTAssertNil(capture(windows: [layer, window()], hits: [31]))
+        XCTAssertNil(capture(windows: [layer, window()], hits: [31], dockPID: 44))
+        layer[kCGWindowLayer as String] = 20
+        XCTAssertNil(capture(windows: [layer, window()], hits: [31], dockPID: 45))
+        let dock = try XCTUnwrap(capture(windows: [layer, window()], hits: [31], dockPID: 44))
+        XCTAssertTrue(dock.needsWindowProof)
     }
 
     func testRefusesUncertainWindowsClippingAndRedactedOrOccludedRegions() {

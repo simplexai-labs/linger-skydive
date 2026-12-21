@@ -1283,8 +1283,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     /// Transparent drawing panels can span a whole display. Only AppKit can
     /// attest that one of our own panels is currently passing through input.
     private func guardianWindows(pid: pid_t, bundle: String, points: [CGPoint], deadline: DispatchTime)
-        -> (panels: Set<CGWindowID>, hits: [CGWindowID])? {
-        let result = OSAllocatedUnfairLock<(Set<CGWindowID>, [CGWindowID])?>(initialState: nil)
+        -> (panels: Set<CGWindowID>, hits: [CGWindowID], dockPID: pid_t?)? {
+        let result = OSAllocatedUnfairLock<(Set<CGWindowID>, [CGWindowID], pid_t?)?>(initialState: nil)
         let ready = DispatchSemaphore(value: 0)
         DispatchQueue.main.async { [weak self] in
             defer { ready.signal() }
@@ -1307,9 +1307,38 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                       let hit = SharedPointer.hitWindow(at: point, alsoCovering: corners) else { return }
                 hits.append(hit)
             }
-            result.withLock { $0 = (Set(panels), hits) }
+            let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first {
+                !$0.isTerminated && $0.executableURL?.path == "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"
+            }
+            let proof = (Set(panels), hits, dock?.processIdentifier)
+            result.withLock { $0 = proof }
         }
         guard ready.wait(timeout: deadline) == .success else { return nil }
+        return result.withLock { $0 }
+    }
+
+    // Only the foreground windows already authorized by currentTargets can
+    // contribute to this second proof. Never substitute it for the display.
+    private func guardianWindowFilter(_ capture: GuardianPatch.Capture, display: DisplayFrameSnapshot,
+                                      deadline: DispatchTime) -> SCContentFilter? {
+        let result = OSAllocatedUnfairLock<SCContentFilter?>(initialState: nil)
+        let ready = DispatchSemaphore(value: 0)
+        SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, error in
+            defer { ready.signal() }
+            guard error == nil, let content, DispatchTime.now() < deadline,
+                  let screen = content.displays.first(where: {
+                      $0.displayID == display.displayID && $0.frame == display.displayRect
+                  }) else { return }
+            let windows = content.windows.filter { window in
+                guard window.isOnScreen, let owner = window.owningApplication else { return false }
+                return capture.permitsWindow(id: window.windowID, owner: owner.processID, bounds: window.frame)
+            }
+            guard !windows.isEmpty, Set(windows.map(\.windowID)) == capture.windowIDs else { return }
+            let filter = SCContentFilter(display: screen, including: windows)
+            guard Double(filter.pointPixelScale) == display.scale else { return }
+            result.withLock { $0 = filter }
+        }
+        guard ready.wait(timeout: deadline) == .success, DispatchTime.now() < deadline else { return nil }
         return result.withLock { $0 }
     }
 
@@ -1348,7 +1377,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                   let capture = GuardianPatch.Capture(points: points, pid: pid, display: display,
                                                      access: target.windowAccess, windows: windows,
                                                      secure: secureRectsProvider(), overlays: excludedOverlayRectsProvider(),
-                                                     passThroughPanels: front.panels, hitWindows: front.hits),
+                                                     passThroughPanels: front.panels, hitWindows: front.hits,
+                                                     dockPID: front.dockPID),
                   let (liveStream, liveFilter, liveDisplay, liveTarget) = active(),
                   liveStream === stream, liveFilter === filter, liveDisplay == display, liveTarget == target,
                   DispatchTime.now() < deadline else { return nil }
@@ -1363,7 +1393,13 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         config.height = capture.height
         let result = beforeDownStill(filter: filter, config: config, deadline: deadline) { capture.read($0) }
         guard let patches = result.value, currentTargets() == capture else { return nil }
-        return patches
+        guard capture.needsWindowProof else { return patches }
+        guard let windowFilter = guardianWindowFilter(capture, display: display, deadline: deadline),
+              currentTargets() == capture else { return nil }
+        let raw = beforeDownStill(filter: windowFilter, config: config, deadline: deadline) { capture.read($0) }
+        guard let originals = raw.value, originals.count == patches.count, currentTargets() == capture else { return nil }
+        let bound = zip(patches, originals).compactMap { $0.bindingWindow($1) }
+        return bound.count == patches.count && DispatchTime.now() < deadline ? bound : nil
     }
 
     /// Called on the serial input queue after hover and before mouse-down.
