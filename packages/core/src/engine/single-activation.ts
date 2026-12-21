@@ -138,6 +138,52 @@ interface Observation {
   visualLabels?: readonly VisualLabel[];
 }
 
+// Item quantities alone are not click counts. Bound only observed
+// one-item controls, never synthesize a click or assume the new total.
+export function collectionLimit(request: string) {
+  const task = request.trim().replace(quotedTarget, "#").toLowerCase();
+  const match =
+    /^(?:(?:please|can you|could you)\s+)*(claim|collect)\s+(one|two|three|four|five|six|seven|eight|nine|ten|[1-9]|10)\b/u.exec(
+      task,
+    ) ??
+    /^(?:\u8bf7)?(?:\u5e2e\u6211)?(\u9886\u53d6?|\u6536\u96c6|\u83b7\u53d6)\s*(10|[1-9\u4e00\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341])(?![0-9\u5341])/u.exec(
+      task,
+    );
+  if (
+    !match ||
+    /\b(?:or|then|another|each of|at least|and (?:collect|claim|tap|click))\b|\u6216|\u6bcf\u79cd|\u81f3\u5c11|\u518d(?:\u9886|\u70b9|\u6536|\u83b7)/u.test(
+      task,
+    )
+  )
+    return;
+  const count = match[2]!;
+  const limit =
+    Number(count) ||
+    "one two three four five six seven eight nine ten"
+      .split(" ")
+      .indexOf(count) + 1 ||
+    "\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341".indexOf(
+      count.replace("\u4e24", "\u4e8c"),
+    ) + 1;
+  if (limit < 1) return;
+  const verb = match[1]!.replace(/^\u9886$/u, "\u9886\u53d6");
+  return {
+    limit,
+    matches(
+      cmd: ParsedCommand,
+      frame: Observation,
+      space: ResolvedCoordinateSpace,
+    ) {
+      if (!isControlActivation(cmd)) return false;
+      const target = targetOf(cmd, frame, space, "control");
+      if (target?.role !== "AXButton" || !target.label?.startsWith(verb))
+        return false;
+      const quantity = target.label.slice(verb.length).trim();
+      return /^(?:one\b|1(?![0-9])|\u4e00(?!\u5341))/u.test(quantity);
+    },
+  };
+}
+
 // Constrain an explicit single click only when the observation identifies
 // one requested control. Never substitute its location for the model's.
 export function singleClickIssue(

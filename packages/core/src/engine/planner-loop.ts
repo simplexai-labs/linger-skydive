@@ -38,6 +38,7 @@ import {
   formatSpokenField,
   requestsFieldEntry,
   requestsSingleDrag,
+  collectionLimit,
   requestsWebSearchOnly,
   activationRequest,
   sameActivation,
@@ -1212,6 +1213,11 @@ export class PlannerLoop {
       turn.activation === "single" &&
       /(?:\blink\b|\u94fe\u63a5)/iu.test(params.userText);
 
+    const collection =
+      turn.activation === "controls" && needsVerification && awaitCommandResults
+        ? collectionLimit(params.userText)
+        : undefined;
+    let unitReceipts = 0;
     const confirmed: string[] = [];
     const feedback: string[] = [];
     const { history, compactor, notes } = taskContext;
@@ -1784,6 +1790,9 @@ export class PlannerLoop {
               ? [...feedback]
               : undefined,
           formatRetry: step === formatRetryStep || undefined,
+          collection: collection
+            ? { limit: collection.limit, receipts: unitReceipts }
+            : undefined,
           activationOnly: !!turn.activation,
           linkPhase: linkOnly
             ? turn.activationStatus === "completed"
@@ -1939,6 +1948,7 @@ export class PlannerLoop {
         let rejectedDone = false;
         let duplicateSkipped = false;
         let rejectedGesture = false;
+        let rejectedUnit = false;
         let pendingActivation: Activation | undefined;
         const plannedSteeringKeys = new Set<string>(activeSteeringKeys);
         let settledFrameSeqFromReceipt: number | undefined;
@@ -2045,6 +2055,7 @@ export class PlannerLoop {
             let cmd = outcome.command;
             if (
               (dragSent ||
+                (collection && unitReceipts >= collection.limit) ||
                 calculatorEqualsSent ||
                 searchSubmitted ||
                 (linkOnly && turn.activationStatus === "completed")) &&
@@ -2314,6 +2325,23 @@ export class PlannerLoop {
                 args: [...point, "left"],
                 targetPoint: point,
               };
+            }
+            const unitActivation = collection?.matches(
+              cmd,
+              actionObservation,
+              effectiveSpace,
+            );
+            if (
+              unitActivation &&
+              (cmd.verb === "double" ||
+                (cmd.verb === "click" && cmd.args.at(-1) !== "left"))
+            ) {
+              feedback.push(
+                "The target may move. Select just one item with a single primary click or press and verify its effect.",
+              );
+              rejectedUnit = true;
+              generation.abort();
+              break;
             }
             const activation =
               needsFrame && params.mode !== "dry-run" && !binding
@@ -2779,6 +2807,7 @@ export class PlannerLoop {
                         (params.mode === "drive" ||
                           params.mode === "background")
                       ) {
+                        if (unitActivation && execCmd === cmd) unitReceipts++;
                         taskContext.sideEffectEpoch++;
                         progress.acknowledge(
                           execCmd,
@@ -3108,6 +3137,7 @@ export class PlannerLoop {
               dispatchParsedCommand(cmd);
               if (
                 cmd.verb === "confirm" ||
+                unitActivation ||
                 (linkOnly && isControlActivation(cmd)) ||
                 (singleDrag && cmd.verb === "drag") ||
                 endsCalculation(cmd) ||
@@ -3767,12 +3797,13 @@ export class PlannerLoop {
           validationRetryUsed = true;
           validationRetryCount++;
           continue;
-        } else if (rejectedGesture) {
+        } else if (rejectedGesture || rejectedUnit) {
           incompleteReason = "unverified_result";
           if (validationRetryUsed || step >= maxTurns) break;
-          feedback.push(
-            "No input sent. Locate the source and destination centers. Use a single drag X1 Y1 X2 Y2 on the full image.",
-          );
+          if (rejectedGesture)
+            feedback.push(
+              "No input sent. Locate the source and destination centers. Use a single drag X1 Y1 X2 Y2 on the full image.",
+            );
           validationRetryUsed = true;
           validationRetryCount += 1;
           continue;

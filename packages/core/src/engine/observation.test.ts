@@ -2120,6 +2120,66 @@ describe("Command observations and receipts", () => {
     expect(commands.map((d) => d.cmds[0]!.line)).toEqual(["click #1"]);
   });
 
+  it.each([
+    ["Collect two passes. Verify the count.", "Collect one", 2],
+    [
+      "\u5e2e\u6211\u83b7\u53d6\u4e24\u4e2a\u4ee3\u5e01\u3002\u8bf7\u6838\u5bf9\u6570\u91cf",
+      "\u83b7\u53d6\u4e00\u4e2a",
+      2,
+    ],
+    ["Claim 2 passes", "Claim 1", 2],
+    ["Collect two passes. Verify the count.", "Next page", 3],
+  ] as const)(
+    "bounds successful unit activations without assuming a required click count (%s, %s)",
+    async (userText, label, expected) => {
+      const { planner, add, ring, commands } = fixture(
+        async function* (request) {
+          const action =
+            label === "Claim 1"
+              ? request.turnNumber === 2
+                ? "click 640 195"
+                : "click 150 195"
+              : "press #1";
+          yield request.turnNumber! <= 3 ? action + "\n" : "done\n";
+        },
+        {
+          sendCommands(d) {
+            commands.push(d);
+            planner.handleCommandResult({
+              cmd_id: d.cmd_id,
+              ok: true,
+              status: "succeeded",
+              completed_monotonic_ms: 205,
+            });
+            render(commands.length + 2);
+            return true;
+          },
+        },
+      );
+      function render(seq: number) {
+        add(meta(seq));
+        ring.setAxElements({
+          ...table(seq),
+          elements: [
+            {
+              ...table(seq).elements[0]!,
+              name: label,
+              bounds: [150 + (seq % 2) * 240, 180, 120, 35],
+            },
+          ],
+        });
+      }
+      render(2);
+      const result = await planner.runTurn({
+        ...params,
+        userText,
+        maxTurns: 5,
+      });
+      expect(commands).toHaveLength(expected);
+      if (expected === 2) expect(result.ok, result.error).toBe(true);
+    },
+  );
+
   it("never replays a complete calculator expression after the requested equals receipt", async () => {
     const bundle = "com.apple.calculator";
     const observed = (seq: number) =>

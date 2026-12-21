@@ -266,6 +266,7 @@ export interface PlannerTurnInput {
   readonly turnNumber?: number;
   readonly fieldEntry?: "needs_focus" | "focused" | "entered" | "save_sent";
   readonly activationOnly?: boolean;
+  readonly collection?: { readonly limit: number; readonly receipts: number };
   readonly searchPhase?: "query" | "results";
   readonly linkPhase?: "locate" | "loading";
   readonly chessMoveSent?: boolean;
@@ -1421,7 +1422,18 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
         : squares
           ? "Check the source piece and orientation in the full image against the square centers. If they match, use one drag X1 Y1 X2 Y2 from the requested source center to the requested destination center. Never click or type. Verify the new position and move list before finishing."
           : chessMoveHint(input.userText, input.chessMoveSent);
-      if (input.dragPhase) {
+      if (input.collection && input.collection.receipts > 0) {
+        const { limit, receipts } = input.collection;
+        focusHint =
+          "Requested quantity: " +
+          limit +
+          ". Successful one-item button actions: " +
+          receipts +
+          ". Check the actual count in the latest image. " +
+          (receipts >= limit
+            ? "No more inputs allowed. If the count is correct, return bare done. If it is wrong, report the discrepancy in done."
+            : "If already complete, return bare done. Otherwise locate the button at its new position and activate it once. Verify before continuing.");
+      } else if (input.dragPhase) {
         focusHint =
           input.dragPhase === "verify"
             ? "One drag and release were sent. Inspect the new image for a drop indicator or changed count. The item may reset. Never repeat the drag. Output bare done if successful. Otherwise describe the discrepancy in done."
