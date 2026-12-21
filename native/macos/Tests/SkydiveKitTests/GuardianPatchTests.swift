@@ -172,6 +172,22 @@ final class GuardianPatchTests: XCTestCase {
         XCTAssertNil(capture(windows: [surface, window()], hits: [31]))
     }
 
+    func testDelayedWindowCallbackCannotExtendTheLifeOfEitherProof() {
+        let sample = ScreenCaptureManager.approvalSampleTime
+        let fresh = ScreenCaptureManager.approvalSamplesAreFresh
+        let display = sample(10, 120, 137), window = sample(10, 215, 314)
+        XCTAssertTrue(fresh(display, window, 321))
+        XCTAssertTrue(fresh(display, window, 370))
+        XCTAssertFalse(fresh(display, window, 370.1))
+        XCTAssertFalse(fresh(window, display, 371))
+        XCTAssertFalse(fresh(display, window, 214))
+        for invalid in [Double.nan, .infinity, 0, 315] {
+            let fallback = sample(10, invalid, 314)
+            XCTAssertEqual(fallback, 10)
+            XCTAssertFalse(fresh(fallback, window, 321))
+        }
+    }
+
     func testOpaqueFullScreenPassThroughIsRejectedEvenWithAValidHit() throws {
         var layer = window(81, pid: 44)
         layer[kCGWindowLayer as String] = 25
