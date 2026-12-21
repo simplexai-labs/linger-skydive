@@ -81,6 +81,178 @@ describe("C1A capabilities, socket owner cleanup, actuator lease & serialized re
     ).toBe(true);
   });
 
+  it("rejects queued native and direct requests immediately on shutdown while still draining receipts", async () => {
+    const adapter = new FakeModelAdapter({
+      scriptedLines: ['say "old reply"', "done"],
+    });
+    const engine = new SkydiveEngine({
+      modelAdapter: adapter,
+      dbPath: ":memory:",
+      settings: {
+        provider: "fake",
+        mode: "dry-run",
+        instantCommandsEnabled: false,
+      },
+    });
+    const client = new SkydiveControlClient({
+      socketPath: await engine.start(),
+      authToken: engine.authToken,
+      capabilities: DEFAULT_COMPANION_CAPABILITIES,
+    });
+    const planner = vi.spyOn(engine.planner, "runTurn");
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const originalClose = engine.voice.close.bind(engine.voice);
+    const close = vi
+      .spyOn(engine.voice, "close")
+      .mockImplementationOnce(async (ms) => {
+        await gate;
+        await originalClose(ms);
+      });
+    let ending: Promise<void> | undefined;
+    try {
+      await client.connect(true);
+      await vi.waitFor(() =>
+        expect(engine.getStatus().companionConnected).toBe(true),
+      );
+      ending = engine.stop("shutdown");
+      await vi.waitFor(() => expect(close).toHaveBeenCalled());
+      const receive = vi.fn();
+      engine.on("commandResult", receive);
+      client.sendJson("input.text", { text: "hi", mode: "dry-run" });
+      client.sendJson("computer.command.results", {
+        cmd_id: "late",
+        ok: false,
+        code: "effect_unknown",
+      });
+      await vi.waitFor(() => expect(receive).toHaveBeenCalledTimes(1));
+      const result = await engine.runTurn("hi", {
+        requiresVision: false,
+        mode: "dry-run",
+        maxTurns: 1,
+      });
+      expect(planner).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ ok: false, cancelledReason: "shutdown" });
+      expect(engine.memory!.historyPage({ limit: 2 }).items).toHaveLength(0);
+    } finally {
+      release();
+      await ending;
+      await client.close();
+      if (!ending) await engine.stop();
+    }
+  });
+
+  it("recovers only a confirmed exited session after a native input-idle check, without resolving lost effects", async () => {
+    const manager = new DesktopActuatorLeaseManager();
+    const engine = new SkydiveEngine({
+      actuatorLeaseManager: manager,
+      awaitCommandResults: true,
+      commandResultTimeoutMs: 180,
+      dbPath: ":memory:",
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ["click 210 190", "done"],
+      }),
+      settings: {
+        mode: "drive",
+        provider: "fake",
+        instantCommandsEnabled: false,
+      },
+    });
+    const client = new SkydiveControlClient({
+      socketPath: await engine.start(),
+      authToken: engine.authToken,
+      capabilities: DEFAULT_COMPANION_CAPABILITIES,
+    });
+    const seen: string[] = [];
+    let session = "";
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "session.created") session = msg.data.session_id;
+      if (msg.type === "computer.commands")
+        seen.push(...msg.data.cmds.map((c) => c.line));
+    });
+    try {
+      await client.connect(true);
+      await vi.waitFor(() => expect(session).toBeTruthy());
+      const task = engine.runTurn("Click", {
+        requiresVision: false,
+        mode: "drive",
+        maxTurns: 1,
+      });
+      await vi.waitFor(() => expect(seen).toContain("click 210 190"));
+      engine.stopSession("shutdown");
+      await vi.waitFor(() => expect(seen).toContain("release all"));
+      await client.close();
+      await task;
+      expect(engine.memory!.pendingActions()).toHaveLength(1);
+      await engine.stop();
+      const contender = () =>
+        manager.acquire({ owner: "computer-daemon", preempt: true });
+      expect(contender().ok).toBe(false);
+      expect(engine.notifyCompanionExited("different-session")).toBeUndefined();
+      expect(contender().ok).toBe(false);
+      const confirmIdle = engine.notifyCompanionExited(session);
+      expect(contender().ok).toBe(false);
+      expect(confirmIdle).toBeTypeOf("function");
+      expect(confirmIdle!()).toBe(true);
+      const daemon = contender();
+      expect(daemon.ok).toBe(true);
+      if (!daemon.ok) return;
+      const end = manager.reserveInput(daemon.lease)!;
+      confirmIdle!();
+      expect(manager.acquire({ owner: "skydive", preempt: true }).ok).toBe(
+        false,
+      );
+      end();
+      expect(seen.filter((line) => line !== "release all")).toEqual([
+        "click 210 190",
+      ]);
+    } finally {
+      await client.close();
+      await engine.stop();
+      manager.dispose();
+    }
+  });
+
+  it("cancels opening on real native hide and direct stops, never on hidden handshake", async () => {
+    const engine = new SkydiveEngine({
+      settings: { provider: "fake", voiceMode: "off" },
+    });
+    const client = new SkydiveControlClient({
+      socketPath: await engine.start(),
+      authToken: engine.authToken,
+      capabilities: DEFAULT_COMPANION_CAPABILITIES,
+    });
+    const invalidate = vi.fn();
+    engine.on("openCancelled", invalidate);
+    const status = (visible: boolean) =>
+      client.sendJson("launcher.state", {
+        visible,
+        working: false,
+        settings_ready: true,
+        state: "idle",
+      });
+    try {
+      await client.connect(true);
+      status(false);
+      await vi.waitFor(() =>
+        expect(engine.getStatus().settingsReady).toBe(true),
+      );
+      expect(invalidate).not.toHaveBeenCalled();
+      status(true);
+      await vi.waitFor(() => expect(engine.getStatus().state).toBe("visible"));
+      status(false);
+      await vi.waitFor(() => expect(engine.getStatus().state).toBe("closed"));
+      expect(invalidate).toHaveBeenCalledTimes(1);
+      engine.stopSession("user_stop");
+      expect(invalidate).toHaveBeenCalledTimes(2);
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
+  });
+
   it.each(["drive", "background"] as const)(
     "blocks CUA preemption until the %s cleanup receipt and ignores stale receipts",
     async (mode) => {

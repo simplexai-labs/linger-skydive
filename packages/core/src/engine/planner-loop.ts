@@ -623,6 +623,21 @@ export class PlannerLoop {
     return !!this.#activeTurn?.held || !!this.#pendingRelease;
   }
 
+  /** The issuing process exited and the OS independently confirmed no held
+   * input. Retire only its cleanup waiter. Action receipts remain unknown. */
+  retireOrphanedRelease(): boolean {
+    if (this.#activeTurn) return false;
+    const pending = this.#pendingRelease;
+    this.#pendingRelease = undefined;
+    if (pending)
+      this.handleCommandResult({
+        cmd_id: pending.cmdId,
+        ok: false,
+        error: "companion_disconnected",
+      });
+    return true;
+  }
+
   /** Reuse the turn-final release receipt before handing the device to another
    * actuator. Only retry the cleanup, never the interrupted command. */
   async drainHeldInputs(

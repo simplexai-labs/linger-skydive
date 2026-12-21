@@ -294,6 +294,7 @@ export class SkydiveEngine extends EventEmitter {
   #leaseDrain?: Promise<boolean>;
   readonly #wireInputs = new Set<string>();
   #inputReservation?: {
+    readonly sessionId: string;
     readonly epoch: number;
     readonly mode: "drive" | "background";
     readonly targetBundleId?: string;
@@ -339,6 +340,7 @@ export class SkydiveEngine extends EventEmitter {
   #settings: SkydiveSettingsState;
   #enabled: boolean;
   #changingBackend = false;
+  #retiring = false;
   #sessionId = randomUUID();
   #sessionHistory: SkydiveSessionHistoryEntry[] = [];
   // A turn can keep working while the panel is hidden. Do not infer visibility
@@ -575,6 +577,7 @@ export class SkydiveEngine extends EventEmitter {
       },
       sendCommands: (data, mouseHeld = false, receiptDeadline) => {
         const cleanup = isReleaseAllCleanup(data);
+        if (this.#retiring && !cleanup) return false;
         if ((data.mode === "drive" || data.mode === "background") && !cleanup) {
           const active = this.#activeDriveLease;
           const valid =
@@ -630,6 +633,7 @@ export class SkydiveEngine extends EventEmitter {
                 active && this.#actuatorLeaseManager.reserveInput(active);
               if (!active || !release) return false;
               this.#inputReservation = {
+                sessionId: this.#sessionId,
                 epoch: active.epoch,
                 mode: data.mode,
                 targetBundleId: data.target_bundle_id,
@@ -1173,8 +1177,22 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   /** Only the process supervisor can confirm teardown after socket loss. */
-  notifyCompanionExited(sessionId: string): void {
+  notifyCompanionExited(sessionId: string): (() => boolean) | undefined {
     this.#nativeMicOwners.delete(sessionId);
+    const reservation = this.#inputReservation;
+    if (!reservation || reservation.sessionId !== sessionId) return;
+    // Exit fences future dispatch, not a down event already posted to macOS.
+    // Only the host's read-only OS probe can complete this exact reservation.
+    return () => {
+      if (this.#inputReservation !== reservation) return true;
+      if (this.#leaseDrain || !this.#planner.retireOrphanedRelease())
+        return false;
+      this.#wireInputs.clear();
+      this.#releaseIfQuiescent();
+      if (this.#activeDriveLease?.epoch === reservation.epoch)
+        this.#releaseDriveLease("ipc_disconnected");
+      return true;
+    };
   }
 
   /** The host acquires before getUserMedia and releases after stopping the
@@ -1258,6 +1276,7 @@ export class SkydiveEngine extends EventEmitter {
 
   #micSuppressed(): boolean {
     return (
+      this.#retiring ||
       this.#changingBackend ||
       !!this.#hostMic ||
       this.#companionMicState === "muted" ||
@@ -1275,6 +1294,7 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   async start(): Promise<string> {
+    this.#retiring = false;
     if (this.#storage && !this.#memory)
       this.#memory = new SessionMemory(this.#storage);
     const socketPath = await this.#server.start();
@@ -1294,6 +1314,7 @@ export class SkydiveEngine extends EventEmitter {
     reason: SkydiveStopReason = "shutdown",
     timeoutMs = 450,
   ): Promise<void> {
+    this.#retiring = true;
     const deadline = performance.now() + Math.max(60, timeoutMs);
     this.#voiceRevision++;
     this.#hostMic?.finish?.(false);
@@ -1409,6 +1430,7 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   hide(): void {
+    this.emit("openCancelled");
     this.#launcher.visible = false;
     this.#cancelUnsubmittedVoice();
     void this.#voice.handleAudioEnd(false);
@@ -1734,6 +1756,8 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   #stopSession(reason: SkydiveStopReason, byUser: boolean): void {
+    if (reason === "shutdown") this.#retiring = true;
+    this.emit("openCancelled");
     this.#discardVoiceInput();
     this.#releaseSpeechHold();
     this.#clearPlaybackEchoState();
@@ -2425,6 +2449,7 @@ export class SkydiveEngine extends EventEmitter {
       if (this.#inputReservation || this.#planner.hasHeldInput) {
         const signal = AbortSignal.timeout(Math.max(1, Math.floor(timeoutMs)));
         const pending = this.#inputReservation;
+        if (pending && pending.sessionId !== this.#sessionId) return false;
         const released = await this.#planner.drainHeldInputs(
           signal,
           pending && this.#wireInputs.size
@@ -2521,6 +2546,14 @@ export class SkydiveEngine extends EventEmitter {
       readonly taskId?: number;
     } = {},
   ): Promise<TurnRunResult> {
+    if (this.#retiring)
+      return {
+        turnId: randomUUID(),
+        ok: false,
+        records: [],
+        parseErrors: [],
+        cancelledReason: "shutdown",
+      };
     if (this.#changingBackend) return this.#backendBusy();
     this.#activeTurnAllowSpokenReply =
       options.allowSpokenReply ??
@@ -3029,6 +3062,7 @@ export class SkydiveEngine extends EventEmitter {
   #prepareModel(): void {
     if (
       !this.#enabled ||
+      this.#retiring ||
       this.#changingBackend ||
       this.#privacyHold ||
       this.#planner.isRunning
@@ -3074,6 +3108,10 @@ export class SkydiveEngine extends EventEmitter {
 
   #wireServerEvents(): void {
     this.#server.on("authenticated", (auth: AuthData) => {
+      if (this.#retiring) {
+        this.#server.sendJson("session.stop", { reason: "shutdown" });
+        return;
+      }
       this.#companionConnected = true;
       this.#captureFramesClosed = false;
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
@@ -3201,11 +3239,14 @@ export class SkydiveEngine extends EventEmitter {
     });
 
     this.#server.on("message", (msg: CompanionToHostMessage) => {
+      // During teardown accept final receipts only, never new work from
+      // the departing account, even while the voice connection drains.
+      if (this.#retiring && msg.type !== "computer.command.results") return;
       this.#handleCompanionMessage(msg);
     });
 
     this.#server.on("binary", (frame: SkydiveBinaryFrame) => {
-      this.#handleBinaryFrame(frame);
+      if (!this.#retiring) this.#handleBinaryFrame(frame);
     });
   }
 
@@ -3229,7 +3270,10 @@ export class SkydiveEngine extends EventEmitter {
   #advanceInput(): AbortSignal {
     this.#pendingVoiceDecision = undefined;
     this.#latestInput.abort();
-    if (!this.#privacyHold || this.#privacyHold.textOnlySafe)
+    if (
+      !this.#retiring &&
+      (!this.#privacyHold || this.#privacyHold.textOnlySafe)
+    )
       this.#latestInput = new AbortController();
     return this.#latestInput.signal;
   }
@@ -3546,6 +3590,7 @@ export class SkydiveEngine extends EventEmitter {
       case "launcher.state": {
         const wasVisible = this.#launcher.visible;
         if (this.#launcher.visible && !msg.data.visible) {
+          this.emit("openCancelled");
           this.#cancelUnsubmittedVoice();
           void this.#voice.handleAudioEnd(false);
         }
@@ -4074,6 +4119,7 @@ export class SkydiveEngine extends EventEmitter {
   ): Promise<void> {
     if (
       !this.#enabled ||
+      this.#retiring ||
       this.#changingBackend ||
       this.#privacyHold ||
       isProtectedBundleId(options.targetBundleId)

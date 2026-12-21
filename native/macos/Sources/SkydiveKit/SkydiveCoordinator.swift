@@ -3174,6 +3174,17 @@ public enum SkydiveAppMain {
         signal(SIGPIPE, SIG_IGN)
 
         let args = CommandLine.arguments
+        if args.dropFirst().elementsEqual(["--verify-input-idle"]) {
+            let probe = DesktopActuatorFileLock()
+            for _ in 0..<20 {
+                if probe.verifyIdle() {
+                    print("skydive-input-idle-v1")
+                    return
+                }
+                Thread.sleep(forTimeInterval: 0.2)
+            }
+            exit(3)
+        }
         if args.contains("--version") {
             let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
             print("OpenSkydiveOverlay \(ver)")

@@ -244,6 +244,30 @@ final class DesktopActuatorFileLock {
 
     deinit { release() }
 
+    static func inputsAreUp(buttons: UInt, flags: CGEventFlags, keyDown: (CGKeyCode) -> Bool) -> Bool {
+        guard buttons == 0,
+              flags.intersection([.maskCommand, .maskControl, .maskAlternate, .maskShift, .maskSecondaryFn]).isEmpty
+        else { return false }
+        return !(0..<128).contains { keyDown(CGKeyCode($0)) }
+    }
+
+    // A crashed process no longer owns the flock, but a down event may
+    // survive it. Never synthesize a release on behalf of a different owner.
+    func verifyIdle(allowed: () -> Bool = {
+        AXIsProcessTrusted() && CGPreflightPostEventAccess() && !IsSecureEventInputEnabled() &&
+            TextOnlySurface.unlocked(CGSessionCopyCurrentDictionary() as? [String: Any])
+    }, quiet: () -> Bool = {
+        inputsAreUp(buttons: UInt(bitPattern: NSEvent.pressedMouseButtons),
+                    flags: CGEventSource.flagsState(.combinedSessionState),
+                    keyDown: { CGEventSource.keyState(.combinedSessionState, key: $0) })
+    }, pause: () -> Void = { Thread.sleep(forTimeInterval: 0.12) }) -> Bool {
+        guard allowed(), acquire() else { return false }
+        defer { release() }
+        guard quiet() else { return false }
+        pause()
+        return allowed() && quiet() && isCurrent()
+    }
+
     // A held key can survive a cache rotation. The old descriptor remains
     // exclusively locked, but another process can already own the new path.
     func isCurrent() -> Bool {

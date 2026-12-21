@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import XCTest
@@ -284,6 +285,31 @@ final class C1ALeaseAndTokenTests: XCTestCase {
                 XCTAssertEqual(state.failure(batch([release], updates: [update]), nowMs: 100), .staleLeaseEpoch)
             }
         }
+    }
+
+    func testExitRecoveryRequiresExclusiveDeviceAndQuietSamplesWithoutReleasingHumanInputs() throws {
+        let path = try XCTUnwrap(realpath(FileManager.default.temporaryDirectory.path, nil))
+        defer { free(path) }
+        let root = URL(fileURLWithPath: String(cString: path)).appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let probe = DesktopActuatorFileLock(cachesRoot: root)
+        let other = DesktopActuatorFileLock(cachesRoot: root)
+        let quiet = { DesktopActuatorFileLock.inputsAreUp(buttons: 0, flags: [], keyDown: { _ in false }) }
+        XCTAssertTrue(other.acquire())
+        XCTAssertFalse(probe.verifyIdle(allowed: { true }, quiet: quiet, pause: {}))
+        other.release()
+        XCTAssertFalse(probe.verifyIdle(allowed: { false }, quiet: quiet, pause: {}))
+        XCTAssertFalse(DesktopActuatorFileLock.inputsAreUp(buttons: 1, flags: [], keyDown: { _ in false }))
+        XCTAssertFalse(DesktopActuatorFileLock.inputsAreUp(buttons: 0, flags: [.maskShift], keyDown: { _ in false }))
+        XCTAssertFalse(DesktopActuatorFileLock.inputsAreUp(buttons: 0, flags: [], keyDown: { $0 == 126 }))
+        var allowed = true
+        XCTAssertFalse(probe.verifyIdle(allowed: { allowed }, quiet: quiet, pause: { allowed = false }))
+        var up = true
+        XCTAssertFalse(probe.verifyIdle(allowed: { true }, quiet: { up }, pause: { up = false }))
+        XCTAssertTrue(probe.verifyIdle(allowed: { true }, quiet: quiet, pause: { XCTAssertFalse(other.acquire()) }))
+        XCTAssertTrue(other.acquire())
+        other.release()
     }
 
     func testHeldActuatorRejectsReplacedFileAndParentButAllowsCleanup() throws {
