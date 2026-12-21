@@ -334,6 +334,9 @@ async function trial(name) {
       };
       client.sendJson("confirm.response", {
         confirm_id: data.confirm_id,
+        session_id: data.session_id,
+        turn_id: data.turn_id,
+        action_id: data.action_id,
         cmd_id: data.cmd_id,
         check_id: data.check_id,
         approved: false,

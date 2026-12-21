@@ -352,6 +352,9 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
           client.sendJson("confirm.response", {
             confirm_id: msg.data.confirm_id,
             approved: false,
+            session_id: msg.data.session_id,
+            turn_id: msg.data.turn_id,
+            action_id: msg.data.action_id,
           });
         }
       };
@@ -401,15 +404,22 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       await client.connect(true);
       await new Promise((r) => setTimeout(r, 20));
 
-      engine.setModelAdapter(
-        new FakeModelAdapter({ scriptedLines: ["click 111 111 left"] }),
-      );
+      engine.setModelAdapter({
+        id: "supersede-fake",
+        provider: "fake",
+        model: "supersede-fake",
+        supportsVision: true,
+        async *planStream(input) {
+          if (input.userText === "turn 1") {
+            yield 'click 111 111 left\ndone "t1"\n';
+          } else {
+            yield 'click 222 222 left\ndone "t2"\n';
+          }
+        },
+      });
       const t1 = engine.runTurn("turn 1", { requiresVision: false });
       await new Promise((r) => setTimeout(r, 25));
 
-      engine.setModelAdapter(
-        new FakeModelAdapter({ scriptedLines: ["click 222 222 left"] }),
-      );
       const t2 = engine.runTurn("turn 2", { requiresVision: false });
 
       const [r1, r2] = await Promise.all([t1, t2]);
@@ -820,9 +830,7 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       expect(callCount).toBe(3);
       expect(observedHistoryLengths).toEqual([0, 0, 1]);
       expect(
-        observedFeedback[1]?.some((msg) =>
-          msg.includes("empty_action"),
-        ),
+        observedFeedback[1]?.some((msg) => msg.includes("empty_action")),
       ).toBe(true);
     } finally {
       await client.close();

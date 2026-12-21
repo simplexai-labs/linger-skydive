@@ -54,6 +54,7 @@ test -x "$OVERLAY_EXE" && test -x "$FIXTURE_EXE"
 test -x "$OVERLAY_APP/Contents/SharedSupport/SkydiveHelper.app/Contents/MacOS/SkydiveHelper"
 test -s "$OVERLAY_APP/Contents/Resources/VoiceSounds/start.caf"
 test -s "$OVERLAY_APP/Contents/Resources/VoiceSounds/end.caf"
+/usr/libexec/PlistBuddy -c "Print :NSSpeechRecognitionUsageDescription" "$OVERLAY_APP/Contents/Info.plist" | grep -q '[^[:space:]]'
 
 echo "==> [5/5] Running real UDS WebSocket + Overlay + FixtureApp smoke..."
 python3 - "$OVERLAY_EXE" "$FIXTURE_EXE" "$WORK_DIR" "$ALLOW_NO_TCC" "$EXPECT_LOCKED" <<'PY'

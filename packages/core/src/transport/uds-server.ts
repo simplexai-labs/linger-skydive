@@ -4,6 +4,7 @@ import net from "node:net";
 import {
   AUTH_TIMEOUT_MS,
   SKYDIVE_PROTOCOL_VERSION,
+  SKYDIVE_PROTOCOL_VERSION_STRING,
   createNoopLogger,
   type AuthData,
   type CompanionToHostMessage,
@@ -13,6 +14,7 @@ import {
   type SkydiveLogger,
 } from "../protocol/index.js";
 import {
+  ProtocolValidationError,
   decodeBinaryFrame,
   encodeBinaryFrame,
   parseEnvelopeJson,
@@ -38,10 +40,15 @@ import {
   verifyAuthToken,
   type SecureSocketLocation,
 } from "./socket-dir.js";
+import type {
+  SkydiveCompanionTransport,
+  SkydiveTransportKind,
+} from "./companion-transport.js";
 
 export interface SkydiveControlServerOptions {
   readonly socketPath?: string;
   readonly baseDir?: string;
+  readonly sessionId?: string;
   readonly authToken?: string;
   readonly authTimeoutMs?: number;
   readonly logger?: SkydiveLogger;
@@ -59,12 +66,17 @@ interface ClientConnection {
 
 const MAX_HTTP_UPGRADE_HEADER_BYTES = 16 * 1024;
 
-export class SkydiveControlServer extends EventEmitter {
+export class SkydiveControlServer
+  extends EventEmitter
+  implements SkydiveCompanionTransport
+{
+  readonly kind: SkydiveTransportKind = "uds";
   readonly #logger: SkydiveLogger;
   readonly #authToken: string;
   readonly #authTimeoutMs: number;
   readonly #customSocketPath: string | undefined;
   readonly #baseDir: string | undefined;
+  readonly #sessionId: string | undefined;
   readonly #utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
   #server: net.Server | undefined;
@@ -72,6 +84,7 @@ export class SkydiveControlServer extends EventEmitter {
   #activeClient: ClientConnection | undefined;
   #pendingClients = new Set<ClientConnection>();
   #seq = 0;
+  #negotiatedEnvelopeVersion: string = SKYDIVE_PROTOCOL_VERSION_STRING;
   #closed = false;
 
   constructor(options: SkydiveControlServerOptions = {}) {
@@ -81,6 +94,7 @@ export class SkydiveControlServer extends EventEmitter {
     this.#authTimeoutMs = options.authTimeoutMs ?? AUTH_TIMEOUT_MS;
     this.#customSocketPath = options.socketPath;
     this.#baseDir = options.baseDir;
+    this.#sessionId = options.sessionId;
   }
 
   get socketPath(): string {
@@ -88,6 +102,10 @@ export class SkydiveControlServer extends EventEmitter {
       throw new Error("SkydiveControlServer has not started yet");
     }
     return this.#location.socketPath;
+  }
+
+  get endpoint(): string {
+    return this.socketPath;
   }
 
   get dirPath(): string {
@@ -124,7 +142,10 @@ export class SkydiveControlServer extends EventEmitter {
         ownedByServer: false,
       };
     } else {
-      this.#location = createSecureSocketDir({ baseDir: this.#baseDir });
+      this.#location = createSecureSocketDir({
+        baseDir: this.#baseDir,
+        sessionId: this.#sessionId,
+      });
     }
 
     const socketPath = this.#location.socketPath;
@@ -175,6 +196,7 @@ export class SkydiveControlServer extends EventEmitter {
       id: id ?? `srv-${this.#seq}`,
       seq: this.#seq,
       ts: Date.now(),
+      v: this.#negotiatedEnvelopeVersion,
       data,
     };
     const payload = Buffer.from(JSON.stringify(envelope), "utf8");
@@ -210,10 +232,16 @@ export class SkydiveControlServer extends EventEmitter {
     }
     this.#pendingClients.clear();
 
+    let notifyDisconnected = false;
     if (this.#activeClient) {
+      notifyDisconnected = this.#activeClient.authenticated;
       trackedSockets.push(this.#activeClient.socket);
       this.#closeConnection(this.#activeClient, 1001, "server_shutdown");
       this.#activeClient = undefined;
+      this.#negotiatedEnvelopeVersion = SKYDIVE_PROTOCOL_VERSION_STRING;
+    }
+    if (notifyDisconnected) {
+      this.emit("disconnected");
     }
 
     const server = this.#server;
@@ -307,6 +335,7 @@ export class SkydiveControlServer extends EventEmitter {
       this.#pendingClients.delete(conn);
       if (this.#activeClient === conn) {
         this.#activeClient = undefined;
+        this.#negotiatedEnvelopeVersion = SKYDIVE_PROTOCOL_VERSION_STRING;
         this.#logger.info("skydive.transport.client_disconnected");
         this.emit("disconnected");
       }
@@ -463,6 +492,16 @@ export class SkydiveControlServer extends EventEmitter {
         error: error instanceof Error ? error.message : String(error),
       });
       if (!conn.authenticated) {
+        if (
+          error instanceof ProtocolValidationError &&
+          error.code === "UNSUPPORTED_PROTOCOL_VERSION"
+        ) {
+          this.#closeConnection(conn, 4005, "unsupported_protocol_version");
+          this.emit("clientRejected", {
+            reason: "unsupported_protocol_version",
+          });
+          return;
+        }
         this.#closeConnection(conn, 4002, "invalid_auth_frame");
         this.emit("clientRejected", { reason: "invalid_auth_frame" });
       }
@@ -507,6 +546,10 @@ export class SkydiveControlServer extends EventEmitter {
       conn.authenticated = true;
       this.#pendingClients.delete(conn);
       this.#activeClient = conn;
+      this.#negotiatedEnvelopeVersion =
+        (auth.protocol_minor ?? 0) >= 1
+          ? SKYDIVE_PROTOCOL_VERSION_STRING
+          : "1.0";
       this.#logger.info("skydive.transport.authenticated", {
         app_version: auth.app_version,
         pid: auth.pid,

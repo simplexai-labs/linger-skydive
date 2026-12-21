@@ -32,8 +32,9 @@ final class NativeGuardian: @unchecked Sendable {
         }
 
         /// Read identity and action labels only. Never fetch AXValue or AXSelectedText.
-        static func read(frontPID: pid_t, pid: pid_t, point: CGPoint?, defaultAction: Bool) -> Self? {
-            guard pid > 0, AXIsProcessTrusted() else { return nil }
+        static func read(frontPID: pid_t, pid: pid_t, point: CGPoint?, defaultAction: Bool,
+                         windowAccess: AXWindowAccess) -> Self? {
+            guard windowAccess.allowsProcess(pid), AXIsProcessTrusted() else { return nil }
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 0.08)
             var target: AXUIElement?
@@ -49,6 +50,7 @@ final class NativeGuardian: @unchecked Sendable {
                     return (value as! AXUIElement)
                 }
                 if defaultAction, let window = element(app, kAXFocusedWindowAttribute) {
+                    guard windowAccess.permits(window, pid: pid) else { return nil }
                     AXUIElementSetMessagingTimeout(window, 0.08)
                     target = element(window, kAXDefaultButtonAttribute)
                 }
@@ -59,7 +61,8 @@ final class NativeGuardian: @unchecked Sendable {
             for _ in 0..<4 {
                 guard let node = target else { break }
                 var owner: pid_t = 0
-                guard AXUIElementGetPid(node, &owner) == .success, owner == pid else { return nil }
+                guard AXUIElementGetPid(node, &owner) == .success, owner == pid,
+                      windowAccess.permits(node, pid: pid) else { return nil }
                 AXUIElementSetMessagingTimeout(node, 0.08)
                 var items: CFArray?
                 let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute,
@@ -75,7 +78,8 @@ final class NativeGuardian: @unchecked Sendable {
                     var children: CFArray?
                     if AXUIElementCopyAttributeValues(node, kAXSelectedChildrenAttribute as CFString, 0, 65, &children) == .success,
                        let snapshot = children as? [AXUIElement] {
-                        guard snapshot.count <= 64 else { return nil }
+                        guard snapshot.count <= 64,
+                              snapshot.allSatisfy({ windowAccess.permits($0, pid: pid) }) else { return nil }
                         selected = snapshot
                     }
                 }

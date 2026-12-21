@@ -129,7 +129,7 @@ final class GuardianTests: XCTestCase {
         XCTAssertFalse(requires("delete", app: "com.apple.TextEdit"))
     }
 
-    func testLiveTypingStopsAtSensitiveBoundaryOrSecureFocus() {
+    func testLiveTypingRejectsEvenSafePrefixBeforeSensitiveSuffixOrSecureFocus() {
         let policy = PrivacyPolicy()
         let fence = DisplayFrameFence()
         _ = fence.recordFrame(displayID: 1, displayRect: CGRect(x: 0, y: 0, width: 500, height: 500),
@@ -154,12 +154,12 @@ final class GuardianTests: XCTestCase {
                                                                   append: chunk)])).ok
         }
         XCTAssertTrue(apply(.begin))
-        XCTAssertTrue(apply(.delta, "pa"))
+        XCTAssertFalse(apply(.delta, "pa"))
         XCTAssertFalse(apply(.delta, "y"))
         XCTAssertNil(executor.currentActiveTypingID())
         XCTAssertTrue(apply(.begin))
         recorder.lock.withLock { recorder.secure = true }
         XCTAssertFalse(apply(.delta, "secret"))
-        XCTAssertEqual(recorder.lock.withLock { recorder.typed }, "pa")
+        XCTAssertEqual(recorder.lock.withLock { recorder.typed }, "")
     }
 }

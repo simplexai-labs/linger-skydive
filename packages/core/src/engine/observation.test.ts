@@ -103,7 +103,7 @@ function fixture(
     model: {
       provider: "codex-cli",
       id: "test",
-      model: "test",
+      model: "gpt-6.1-terra",
       supportsVision: true,
       planStream,
     },
@@ -113,7 +113,7 @@ function fixture(
     sink,
     safetyGate: new SafetyGate(),
     getCompanionCapabilities: () =>
-      new Set(["safety_guardian_v1", ...capabilities]),
+      new Set(["safety_guardian_v1", "post_state", ...capabilities]),
     awaitCommandResults: true,
     commandResultTimeoutMs: 120,
     settleTimeoutMs: 100,

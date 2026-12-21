@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import http from "node:http";
 import net from "node:net";
 import { readFileSync, readdirSync } from "node:fs";
@@ -14,6 +15,7 @@ import {
   OPCODE_TEXT,
   OpenAiCompatibleSttAdapter,
   OpenAiCompatibleTtsAdapter,
+  SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
   SkydiveControlClient,
   SkydiveEngine,
   StreamingPcm16Resampler,
@@ -21,6 +23,7 @@ import {
   TlsWebSocketClient,
   WebSocketFrameDecoder,
   XaiRealtimeVoiceSession,
+  buildVoiceTurnSummaryPayload,
   computeAcceptKey,
   createSkydiveSettingsState,
   encodeCloseFrame,
@@ -168,6 +171,37 @@ async function waitFor(
 }
 
 describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () => {
+  it("keeps the spoken answer distinct from the shorter completion summary", () => {
+    const reply = "First paragraph. " + "x".repeat(620) + " tail.";
+    const summary = buildVoiceTurnSummaryPayload({
+      turnId: "reply",
+      ok: true,
+      parseErrors: [],
+      doneSummary: "Short",
+      records: (["say", "answer", "done"] as const).map((verb, i) => ({
+        cmdId: String(i),
+        executed: true,
+        verdict: {
+          outcome: "allow",
+          risk: 0,
+          reason: "non_acting_command",
+          rule: "non_acting",
+        },
+        command: {
+          verb,
+          category: "meta",
+          line: verb,
+          text: [reply, "Second.", "Short"][i],
+          args: [],
+        },
+      })),
+    });
+    expect(summary).toMatchObject({
+      answer: reply + "\nSecond.",
+      done_summary: "Short",
+    });
+  });
+
   it("records only completed free speech, once, without interrupting a screen task", async () => {
     const xai = await startMockXaiRealtimeServer();
     const engine = new SkydiveEngine({
@@ -177,7 +211,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       xaiConfig: {
         apiKey: "test-only",
         webSocketUrl: xai.url,
-        allowInsecureLoopbackWsForTesting: true,
+        loopbackTestToken: SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
       },
     });
     const client = new SkydiveControlClient({
@@ -265,9 +299,9 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
         spokenRepliesEnabled: true,
       },
       xaiConfig: {
-        apiKey: "xai-test-key",
+        apiKey: randomUUID(),
         webSocketUrl: xai.url,
-        allowInsecureLoopbackWsForTesting: true,
+        loopbackTestToken: SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
       },
     });
     const socketPath = await engine.start();
@@ -277,7 +311,15 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     });
     const hostMessages: SkydiveEnvelope[] = [];
     const ttsFrames: SkydiveBinaryFrame[] = [];
-    client.on("message", (m: SkydiveEnvelope) => hostMessages.push(m));
+    client.on("message", (m) => {
+      hostMessages.push(m);
+      if (m.type === "computer.commands") {
+        client.sendJson("computer.command.results", {
+          cmd_id: m.data.cmd_id,
+          ok: true,
+        });
+      }
+    });
     client.on("binary", (b: SkydiveBinaryFrame) => {
       if (b.kind === BINARY_KIND_TTS_PCM16) ttsFrames.push(b);
     });
@@ -756,7 +798,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     await engine.reconfigureVoice({
       voiceMode: "xai-live",
       xaiConfig: {
-        apiKey: "xai-hung-test",
+        apiKey: randomUUID(),
         webSocketUrl: `wss://127.0.0.1:${hungPort}/v1/realtime`,
         handshakeTimeoutMs: 10_000,
       },
@@ -888,7 +930,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     const session = new XaiRealtimeVoiceSession({
       sessionId: "sess-r2",
       generation: 1,
-      apiKey: "xai-test-key",
+      apiKey: randomUUID(),
       webSocketUrl: xai.url,
       allowInsecureLoopbackWsForTesting: true,
       getUserMode: () => activeUserMode,
@@ -1382,9 +1424,9 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       },
       nowMs: () => virtualNowMs,
       xaiConfig: {
-        apiKey: "xai-test-key",
+        apiKey: randomUUID(),
         webSocketUrl: xai.url,
-        allowInsecureLoopbackWsForTesting: true,
+        loopbackTestToken: SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
       },
     });
 
@@ -1487,10 +1529,19 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
 
       // Advance past the 450ms tail -> mic uplink resumes immediately!
       virtualNowMs += 260;
-      for (const chunk of sliceFrames(makeSinePcm16(80, 24_000, 18_000))) {
+      const resumedChunks = sliceFrames(makeSinePcm16(80, 24_000, 18_000));
+      const expectedResumedBytes = resumedChunks.reduce(
+        (sum, c) => sum + c.byteLength,
+        0,
+      );
+      for (const chunk of resumedChunks) {
         client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), micSeq++, chunk);
       }
-      await waitFor(() => xai.receivedBinaryBytes() > bytesBeforeSpeaker);
+      await waitFor(
+        () =>
+          xai.receivedBinaryBytes() >=
+          bytesBeforeSpeaker + expectedResumedBytes,
+      );
 
       // 3. Defensive TS-side guard (even without companion audio.playback_state):
       // streaming output audio gates speaker echo for audio duration + 450ms tail.

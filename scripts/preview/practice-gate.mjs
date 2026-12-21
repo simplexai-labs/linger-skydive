@@ -24,6 +24,9 @@ const liveTrials = {
   calc: ["launch", "sum"],
   web: ["search", "photo", "article", "paragraph"],
   tiles: ["tiles"],
+  tilesup: ["tilesup"],
+  tilesdown: ["tilesdown"],
+  tilesright: ["tilesright"],
   chess: ["chess"],
   survivor: ["survivor"],
 };
@@ -38,7 +41,13 @@ export function selectCases(args, env) {
     const options = selectCases([], env);
     // Every real window is inspected separately. This mode never supplies a
     // missing practice score or implies that the visible outcome was correct.
-    return { ...options, live, names: liveTrials[live] };
+    // A persisted board may already be flush against one edge. Bind every
+    // sealed direction to the same site and the same manual readiness check.
+    return {
+      ...options,
+      live: live.startsWith("tiles") ? "tiles" : live,
+      names: liveTrials[live],
+    };
   }
   const pointer = args.includes("--pointer");
   const replies = args.includes("--replies");

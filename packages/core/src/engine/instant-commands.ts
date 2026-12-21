@@ -138,11 +138,126 @@ const RESERVED_OPEN_NOUNS = new Set([
   "button",
   "menu",
   "file",
+  "folder",
   "document",
   "page",
   "result",
   "results",
+  "settings",
+  "preferences",
+  "sidebar",
+  "panel",
+  "drawer",
+  "dialog",
+  "modal",
+  "sheet",
+  "popover",
+  "dropdown",
+  "picker",
+  "list",
+  "table",
+  "row",
+  "cell",
+  "card",
+  "item",
+  "section",
+  "view",
+  "screen",
+  "form",
+  "field",
+  "input",
+  "search",
+  "filter",
+  "notification",
+  "notifications",
+  "message",
+  "email",
+  "invoice",
+  "report",
+  "project",
+  "issue",
+  "pr",
+  "branch",
+  "commit",
+  "chat",
+  "thread",
+  "channel",
+  "profile",
+  "account",
+  "history",
+  "bookmarks",
+  "devtools",
+  "inspector",
+  "recent",
+  "new",
+  "first",
+  "second",
+  "third",
+  "last",
+  "next",
+  "previous",
+  "selected",
+  "current",
 ]);
+
+const CANONICAL_MULTIWORD_MACOS_APPS = new Set([
+  "activity monitor",
+  "app store",
+  "audio midi setup",
+  "color sync utility",
+  "console",
+  "digital color meter",
+  "disk utility",
+  "font book",
+  "google chrome",
+  "image capture",
+  "keychain access",
+  "migration assistant",
+  "photo booth",
+  "quicktime player",
+  "script editor",
+  "system information",
+  "system preferences",
+  "system settings",
+  "time machine",
+  "visual studio code",
+  "voice memos",
+]);
+
+function isExplicitStructuralOpenTarget(rawTarget: string): boolean {
+  if (/^https?:\/\/[^\s/$.?#].[^\s]*$/i.test(rawTarget)) {
+    try {
+      const parsed = new URL(rawTarget);
+      return Boolean(parsed.hostname && parsed.hostname.trim().length > 0);
+    } catch {
+      return false;
+    }
+  }
+  if (rawTarget.startsWith("/") || rawTarget.endsWith(".app")) {
+    return !/[\r\n\0]/.test(rawTarget);
+  }
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+){2,}$/i.test(rawTarget)) {
+    return true;
+  }
+  // Reject non-ASCII / natural-language phrases so ambiguous localized UI requests
+  // never bypass AX / VLM resolution [D1-03].
+  if (!/^[A-Za-z0-9 ._-]+$/.test(rawTarget)) {
+    return false;
+  }
+  const words = rawTarget.split(/\s+/).filter((w) => w.length > 0);
+  if (words.length === 0 || words.length > 4) return false;
+  // Multi-word targets without `.app`, `/`, or reverse-DNS bundle ID are accepted
+  // ONLY when matching a known canonical multi-word macOS application name [D1-03].
+  // Checked before `RESERVED_OPEN_NOUNS` so canonical system apps like "System Settings"
+  // and "System Preferences" match and hit SafetyGate Rule 2 fail-closed.
+  if (words.length >= 2) {
+    return CANONICAL_MULTIWORD_MACOS_APPS.has(rawTarget.toLowerCase());
+  }
+  if (words.some((w) => RESERVED_OPEN_NOUNS.has(w.toLowerCase()))) {
+    return false;
+  }
+  return true;
+}
 
 const MODIFIER_ALIASES: Readonly<Record<string, string>> = {
   cmd: "cmd",
@@ -379,6 +494,24 @@ export class InstantCommandMatcher {
       };
     }
 
+    // Explicit single-token http(s) URL open (checked before `:`/`?` punctuation filter) [D1-03].
+    const explicitUrlOpen =
+      /^open\s+(?:"(https?:\/\/[^\s"]+)"|'(https?:\/\/[^\s']+)'|(https?:\/\/\S+))$/i.exec(
+        stripped,
+      );
+    const urlTarget =
+      explicitUrlOpen?.[1] ?? explicitUrlOpen?.[2] ?? explicitUrlOpen?.[3];
+    if (urlTarget && isExplicitStructuralOpenTarget(urlTarget)) {
+      return {
+        kind: "open",
+        lines: [
+          `open ${JSON.stringify(urlTarget)}`,
+          `done "Opened ${urlTarget}"`,
+        ],
+        summary: `Opened ${urlTarget}`,
+      };
+    }
+
     if (CONJUNCTION_OR_PUNCT_RE.test(stripped)) return null;
 
     // 1. Repeat recent scroll (`again`, `a little more`, `another page`)
@@ -508,16 +641,11 @@ export class InstantCommandMatcher {
       return null;
     }
 
-    // 6. Open app or folder (`open Calculator`, `open Downloads`, `open /tmp/dir`)
+    // 6. Open explicit structural app, bundle ID, path, or http(s) URL [D1-03]
     const openMatch = /^open\s+(.+)$/i.exec(stripped);
     if (openMatch?.[1]) {
       const rawTarget = openMatch[1].replace(/^["']|["']$/g, "").trim();
-      const words = rawTarget.split(/\s+/).filter((w) => w.length > 0);
-      if (
-        rawTarget.length > 0 &&
-        words.length <= 4 &&
-        !words.some((w) => RESERVED_OPEN_NOUNS.has(w.toLowerCase()))
-      ) {
+      if (rawTarget.length > 0 && isExplicitStructuralOpenTarget(rawTarget)) {
         return {
           kind: "open",
           lines: [

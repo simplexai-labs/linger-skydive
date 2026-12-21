@@ -295,6 +295,9 @@ async function runWithCompanion(
     if (msg.type === "confirm.request") {
       const answer = {
         confirm_id: msg.data.confirm_id,
+        session_id: msg.data.session_id,
+        turn_id: msg.data.turn_id,
+        action_id: msg.data.action_id,
         cmd_id: reply === "wrong-cmd" ? "different" : msg.data.cmd_id,
         check_id: reply === "wrong-check" ? "different" : msg.data.check_id,
         approved: reply !== "cancel",

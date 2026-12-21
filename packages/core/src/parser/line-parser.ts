@@ -361,6 +361,18 @@ function parseSingleKey(token: Token | undefined): string {
   return token.value.toLowerCase();
 }
 
+const ANNOTATION_COLORS = new Map([
+  ["red", "#ff0000"],
+  ["orange", "#ffa500"],
+  ["yellow", "#ffff00"],
+  ["green", "#008000"],
+  ["blue", "#0000ff"],
+  ["purple", "#800080"],
+  ["pink", "#ffc0cb"],
+  ["white", "#ffffff"],
+  ["black", "#000000"],
+]);
+
 const VERB_ALIASES: Readonly<Record<string, string>> = {
   double_click: "double",
   doubleclick: "double",
@@ -383,6 +395,7 @@ const VERB_ALIASES: Readonly<Record<string, string>> = {
   switch: "open",
   box: "highlight",
   clearannotations: "clear",
+  clear_annotations: "clear",
 };
 
 export class LineParser {
@@ -498,9 +511,41 @@ export class LineParser {
     }
 
     const rawVerb = head.value.toLowerCase();
+    if (
+      rawVerb === "delegate_background" ||
+      rawVerb === "delegate" ||
+      rawVerb === "delegate_pi" ||
+      rawVerb === "run_background" ||
+      rawVerb === "exec" ||
+      rawVerb === "shell" ||
+      rawVerb === "bash"
+    ) {
+      return {
+        ok: false,
+        line,
+        code: "FORBIDDEN_UNTRUSTED_DELEGATION",
+        error: `Background delegation cannot be authorized by planner/VLM output (${rawVerb}); structured verified_user_turn DelegationRequest required [D1-02]`,
+      };
+    }
     const verb = VERB_ALIASES[rawVerb] ?? rawVerb;
     try {
       const last = tokens.at(-1);
+      // Strip a named color before parsing coordinates. A fourth numeric
+      // argument to circle denotes bounds, while a quoted color is a label.
+      if (/^(circle|arrow|line|rect|fill|highlight)$/.test(verb)) {
+        const colorIndex = tokens.length - (last?.quoted ? 2 : 1);
+        const token = tokens[colorIndex];
+        const inkColor =
+          colorIndex > 1 && token && !token.quoted
+            ? ANNOTATION_COLORS.get(token.value.toLowerCase())
+            : undefined;
+        if (inkColor) {
+          const args = tokens.slice(1);
+          args.splice(colorIndex - 1, 1);
+          const command = this.#parseCommand(line, verb, args);
+          return { ok: true, command: { ...command, inkColor } };
+        }
+      }
       const colored =
         last &&
         !last.quoted &&

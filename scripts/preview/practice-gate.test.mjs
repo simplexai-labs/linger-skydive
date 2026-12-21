@@ -95,6 +95,13 @@ test("live trials are opt-in fixed sequences, separate from the nine cases", () 
     "article",
     "paragraph",
   ]);
+  for (const name of ["tiles", "tilesup", "tilesdown", "tilesright"]) {
+    const game = selectCases(["--live", name], {});
+    assert.equal(game.live, "tiles");
+    assert.deepEqual(game.names, [name]);
+    assert.match(requests.live[name], /500/);
+  }
+  assert.throws(() => selectCases(["--live", "tilesother"], {}));
   assert.equal(requests.live.survivor.split("\n").length, 9);
   for (const args of [
     ["--live"],

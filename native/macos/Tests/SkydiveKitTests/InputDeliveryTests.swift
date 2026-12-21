@@ -310,7 +310,7 @@ final class InputDeliveryTests: XCTestCase {
         XCTAssertEqual(executor.backgroundAXOutcome(.unsupported, pid: 42, generation: original)?.code, .cancelled)
     }
 
-    func testLiveTypingTracksOnlyTheStreamThatActuallyDispatchedText() {
+    func testUnapprovedLiveTypingNeverDispatchesAndCannotBecomeUnknownEffect() {
         let executor = executor()
         var capturedAt: Double?
         func run(_ updates: [StreamingCommandUpdate], command: ComputerCommand? = nil) -> CommandExecutionOutcome {
@@ -324,18 +324,27 @@ final class InputDeliveryTests: XCTestCase {
         let cancel = StreamingCommandUpdate(op: .cancelled, commandId: "s", commandType: "type")
         let missingTarget = ComputerCommand(line: "focus", verb: "focus")
         XCTAssertTrue(run([begin, cancel]).ok)
-        XCTAssertTrue(run([begin, delta]).ok)
+        XCTAssertEqual(run([begin, delta]).error, "stream_input_denied")
+        XCTAssertNil(executor.currentActiveTypingID())
+        XCTAssertTrue(run([begin]).ok)
+        let guide = executor.execute(payload: .init(cmdId: "c1", mode: .guide, frameSeq: 1, frameGen: 1,
+                                                  streamUpdates: [delta]))
+        XCTAssertEqual(guide.error, "stream_input_denied")
+        XCTAssertNil(executor.currentActiveTypingID())
+        let disguised = StreamingCommandUpdate(op: .ready, commandId: "s", commandType: "label",
+            command: .init(line: "type prefix", verb: "type", args: [.string("prefix")]))
+        XCTAssertEqual(run([disguised]).error, "stream_input_denied")
         executor.recordInterruption(monotonicMs: 100)
         let afterInterruption = run([delta])
-        XCTAssertEqual(afterInterruption.code, .effectUnknown)
+        XCTAssertNotEqual(afterInterruption.code, .effectUnknown)
         XCTAssertFalse(afterInterruption.ok)
-        XCTAssertEqual(run([cancel]).code, .effectUnknown)
+        XCTAssertEqual(run([cancel]).code, .cancelled)
         XCTAssertEqual(run([begin]).code, .staleContext)
         capturedAt = 101
-        XCTAssertTrue(run([begin, delta, ready]).ok)
+        XCTAssertEqual(run([begin, delta, ready]).error, "stream_input_denied")
         let laterError = run([begin, delta, ready], command: missingTarget)
-        XCTAssertEqual(laterError.code, .effectUnknown)
-        XCTAssertEqual(laterError.abortedAt, 0)
+        XCTAssertEqual(laterError.error, "stream_input_denied")
+        XCTAssertNotEqual(laterError.code, .effectUnknown)
         XCTAssertEqual(run([], command: missingTarget).code, .executionFailed)
     }
 

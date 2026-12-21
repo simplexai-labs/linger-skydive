@@ -4,11 +4,29 @@ import type {
   PlannerTurnInput,
 } from "../models/adapters.js";
 import { LineParser, type ParsedCommand } from "../parser/line-parser.js";
-import type { MediaFrameMetaData, SkydiveMode } from "../protocol/types.js";
+import type {
+  AxElementEntry,
+  MediaFrameMetaData,
+  SkydiveMode,
+} from "../protocol/types.js";
 
 export const STANDARD_TILE_BUDGET = 768;
 export const HIGH_RES_TILE_BUDGET = 2_048;
 export const TILE_EDGE_PX = 32;
+
+const BROAD_CONTAINER_AX_ROLES = new Set([
+  "axwebarea",
+  "axgroup",
+  "axscrollarea",
+  "axwindow",
+  "axsplitgroup",
+  "axlayoutarea",
+  "aximage",
+  "axcanvas",
+  "axunknown",
+]);
+
+const ROI_REFINABLE_VERBS = new Set(["click", "double", "point", "circle"]);
 
 /**
  * Computes aspect-preserving target image dimensions whose 32x32 tile count
@@ -137,6 +155,77 @@ export function projectRoiPointToFullFrame(
   return [Math.round(globalPxX), Math.round(globalPxY)];
 }
 
+/**
+ * Determines whether a coarse coordinate-based command inside `PlannerLoop`
+ * warrants a Stage-2 1:1 native Retina ROI crop refinement pass (e.g. 4K dense
+ * toolbar icons, unlabelled canvas targets, or broad web/group surfaces).
+ */
+export function shouldRefineCoordinateWithRoi(options: {
+  readonly command: ParsedCommand;
+  readonly frameMeta: MediaFrameMetaData | undefined;
+  readonly hitElement?: AxElementEntry;
+  readonly alreadyHasSecondaryCrop?: boolean;
+}): boolean {
+  const { command, frameMeta, hitElement, alreadyHasSecondaryCrop } = options;
+  if (alreadyHasSecondaryCrop) return false;
+  if (!frameMeta || frameMeta.tile_budget_tier === "inspect") return false;
+  if (command.elementIndex !== undefined || !command.targetPoint) return false;
+  if (!ROI_REFINABLE_VERBS.has(command.verb)) return false;
+
+  const [, , displayPtW, displayPtH] = frameMeta.active_display_rect;
+  const nativeW = Math.round(displayPtW * Math.max(1, frameMeta.scale));
+  const nativeH = Math.round(displayPtH * Math.max(1, frameMeta.scale));
+  const isDownscaledFromNative =
+    nativeW > frameMeta.width * 1.15 || nativeH > frameMeta.height * 1.15;
+  const tileCount =
+    frameMeta.tile_count ??
+    Math.ceil(frameMeta.width / TILE_EDGE_PX) *
+      Math.ceil(frameMeta.height / TILE_EDGE_PX);
+  if (!isDownscaledFromNative && tileCount < STANDARD_TILE_BUDGET) {
+    return false;
+  }
+
+  if (!hitElement) {
+    return true;
+  }
+  const role = hitElement.role.trim().toLowerCase();
+  const [, , w, h] = hitElement.bounds;
+  if (w <= 28 || h <= 28) {
+    return true;
+  }
+  if (BROAD_CONTAINER_AX_ROLES.has(role) && w * h > 64 * 64) {
+    return true;
+  }
+  return false;
+}
+
+export interface RefinePointWithRoiOptions {
+  readonly adapter: ModelAdapter;
+  readonly userText: string;
+  readonly coarsePoint: readonly [number, number];
+  readonly frameMeta: MediaFrameMetaData;
+  readonly nativeSize?: readonly [number, number];
+  readonly coordinateSpace?: "norm1000" | "pixels";
+  readonly mode?: SkydiveMode;
+  readonly systemPrompt?: string;
+  readonly cropSize?: number;
+  readonly enableThinking?: boolean;
+  readonly cropRoi: (
+    roiRect: readonly [number, number, number, number],
+  ) => Promise<Uint8Array | undefined> | Uint8Array | undefined;
+  readonly signal?: AbortSignal;
+}
+
+export interface RefinePointWithRoiResult {
+  readonly point: readonly [number, number];
+  readonly coarsePoint: readonly [number, number];
+  readonly roiRect?: readonly [number, number, number, number];
+  readonly refined: boolean;
+  readonly stage2Command?: ParsedCommand;
+  readonly stage2Raw?: string;
+  readonly stage2Usage?: ModelTurnUsage;
+}
+
 export interface TwoStageGroundingOptions {
   readonly adapter: ModelAdapter;
   readonly userText: string;
@@ -203,6 +292,143 @@ async function collectAdapterStream(
 }
 
 /**
+ * Runs Stage-2 1:1 native-resolution ROI crop refinement around an already
+ * predicted Stage-1 `coarsePoint` (shared by both `PlannerLoop` live turns and
+ * `runTwoStageGrounding` standalone evaluations).
+ */
+export async function refinePointWithRoiCrop(
+  options: RefinePointWithRoiOptions,
+): Promise<RefinePointWithRoiResult> {
+  const space = options.coordinateSpace ?? "norm1000";
+  const mode = options.mode ?? "drive";
+  const nativeSize: readonly [number, number] = options.nativeSize ?? [
+    options.frameMeta.width,
+    options.frameMeta.height,
+  ];
+
+  const roiRect = computeCoarseRoiCrop(options.coarsePoint, nativeSize, {
+    space,
+    cropSize: options.cropSize,
+  });
+  const [rx, ry, rw, rh] = roiRect;
+  if (rw >= nativeSize[0] && rh >= nativeSize[1]) {
+    return {
+      point: options.coarsePoint,
+      coarsePoint: options.coarsePoint,
+      roiRect,
+      refined: false,
+    };
+  }
+
+  const roiJpeg = await options.cropRoi(roiRect);
+  if (!roiJpeg || roiJpeg.byteLength === 0) {
+    return {
+      point: options.coarsePoint,
+      coarsePoint: options.coarsePoint,
+      roiRect,
+      refined: false,
+    };
+  }
+
+  const [origDispX, origDispY, origDispW, origDispH] =
+    options.frameMeta.active_display_rect;
+  const safeNativeW = Math.max(1, nativeSize[0]);
+  const safeNativeH = Math.max(1, nativeSize[1]);
+  const roiDisplayRect: readonly [number, number, number, number] = [
+    Math.round((origDispX + (rx / safeNativeW) * origDispW) * 100) / 100,
+    Math.round((origDispY + (ry / safeNativeH) * origDispH) * 100) / 100,
+    Math.max(0.01, Math.round((rw / safeNativeW) * origDispW * 100) / 100),
+    Math.max(0.01, Math.round((rh / safeNativeH) * origDispH * 100) / 100),
+  ];
+
+  const roiTileCount =
+    Math.ceil(rw / TILE_EDGE_PX) * Math.ceil(rh / TILE_EDGE_PX);
+  const roiFrameMeta: MediaFrameMetaData = {
+    ...options.frameMeta,
+    seq: options.frameMeta.seq + 1,
+    width: rw,
+    height: rh,
+    active_display_rect: roiDisplayRect,
+    tile_budget_tier: "inspect",
+    tile_count: roiTileCount,
+    roi_native_1x: true,
+    roi_rect: undefined,
+    last_pointer_marker: undefined,
+  };
+
+  let stage2Usage: ModelTurnUsage | undefined;
+  let stage2Raw: string | undefined;
+  try {
+    stage2Raw = await collectAdapterStream(
+      options.adapter,
+      {
+        turnId: "grounding-stage2-roi",
+        userText: `${options.userText} (This attached image is a zoomed 1:1 native-resolution crop around the target region; emit exact coordinates within this zoomed crop.)`,
+        mode,
+        coordinateSpace: space,
+        requiresVision: true,
+        maxTurns: 1,
+        frameJpeg: roiJpeg,
+        frameMeta: roiFrameMeta,
+        systemPrompt: options.systemPrompt,
+        enableThinking: options.enableThinking,
+        onUsage: (u) => {
+          stage2Usage = u;
+        },
+      },
+      options.signal,
+    );
+  } catch (error) {
+    if (options.signal?.aborted) {
+      throw error;
+    }
+    return {
+      point: options.coarsePoint,
+      coarsePoint: options.coarsePoint,
+      roiRect,
+      refined: false,
+      stage2Usage,
+    };
+  }
+
+  const stage2MaxW = space === "norm1000" ? 1000 : rw;
+  const stage2MaxH = space === "norm1000" ? 1000 : rh;
+  const stage2Command = parseFirstCommand(
+    stage2Raw,
+    space,
+    stage2MaxW,
+    stage2MaxH,
+  );
+  if (!stage2Command?.targetPoint) {
+    return {
+      point: options.coarsePoint,
+      coarsePoint: options.coarsePoint,
+      roiRect,
+      refined: false,
+      stage2Command,
+      stage2Raw,
+      stage2Usage,
+    };
+  }
+
+  const projected = projectRoiPointToFullFrame(
+    stage2Command.targetPoint,
+    roiRect,
+    nativeSize,
+    space,
+  );
+  return {
+    point: projected,
+    coarsePoint: options.coarsePoint,
+    roiRect,
+    refined: true,
+    stage2Command,
+    stage2Raw,
+    stage2Usage,
+  };
+}
+
+/**
  * Reusable 2-stage coarse -> 1:1 native-resolution ROI crop refinement helper
  * for 4K and pure-pixel grounding (usable in both live Skydive and headless
  * ScreenSpot-Pro / OSWorld-G evaluations).
@@ -247,9 +473,32 @@ export async function runTwoStageGrounding(
     stage1MaxH,
   );
   const coarsePoint = stage1Command?.targetPoint;
-  if (!coarsePoint || !options.cropRoi) {
+  if (!coarsePoint) {
     return {
-      point: coarsePoint,
+      point: undefined,
+      coarsePoint: undefined,
+      refined: false,
+      stage1Command,
+      stage1Raw,
+      stage1Usage,
+    };
+  }
+  const nativeCoarsePoint: readonly [number, number] =
+    space === "pixels"
+      ? [
+          Math.round(
+            (coarsePoint[0] / Math.max(1, options.frameMeta.width)) *
+              nativeSize[0],
+          ),
+          Math.round(
+            (coarsePoint[1] / Math.max(1, options.frameMeta.height)) *
+              nativeSize[1],
+          ),
+        ]
+      : coarsePoint;
+  if (!options.cropRoi) {
+    return {
+      point: nativeCoarsePoint,
       coarsePoint,
       refined: false,
       stage1Command,
@@ -258,124 +507,31 @@ export async function runTwoStageGrounding(
     };
   }
 
-  const roiRect = computeCoarseRoiCrop(coarsePoint, nativeSize, {
-    space,
-    cropSize: options.cropSize,
-  });
-  const [rx, ry, rw, rh] = roiRect;
-  // Skip Stage 2 if the crop already covers the entire native image.
-  if (rw >= nativeSize[0] && rh >= nativeSize[1]) {
-    return {
-      point: coarsePoint,
-      coarsePoint,
-      roiRect,
-      refined: false,
-      stage1Command,
-      stage1Raw,
-      stage1Usage,
-    };
-  }
-
-  const roiJpeg = await options.cropRoi(roiRect);
-  if (!roiJpeg || roiJpeg.byteLength === 0) {
-    return {
-      point: coarsePoint,
-      coarsePoint,
-      roiRect,
-      refined: false,
-      stage1Command,
-      stage1Raw,
-      stage1Usage,
-    };
-  }
-
-  const roiTileCount =
-    Math.ceil(rw / TILE_EDGE_PX) * Math.ceil(rh / TILE_EDGE_PX);
-  const roiFrameMeta: MediaFrameMetaData = {
-    ...options.frameMeta,
-    seq: options.frameMeta.seq + 1,
-    width: rw,
-    height: rh,
-    active_display_rect: [rx, ry, rw, rh],
-    tile_budget_tier: "inspect",
-    tile_count: roiTileCount,
-    roi_rect: undefined,
-    last_pointer_marker: undefined,
-  };
-
-  let stage2Usage: ModelTurnUsage | undefined;
-  let stage2Raw: string | undefined;
-  try {
-    stage2Raw = await collectAdapterStream(
-      options.adapter,
-      {
-        turnId: "grounding-stage2-roi",
-        userText: `${options.userText} (This attached image is a zoomed 1:1 native-resolution crop around the target region; emit exact coordinates within this zoomed crop.)`,
-        mode,
-        coordinateSpace: space,
-        requiresVision: true,
-        maxTurns: 1,
-        frameJpeg: roiJpeg,
-        frameMeta: roiFrameMeta,
-        systemPrompt: options.systemPrompt,
-        enableThinking: options.stage2EnableThinking ?? options.enableThinking,
-        onUsage: (u) => {
-          stage2Usage = u;
-        },
-      },
-      options.signal,
-    );
-  } catch {
-    return {
-      point: coarsePoint,
-      coarsePoint,
-      roiRect,
-      refined: false,
-      stage1Command,
-      stage1Raw,
-      stage1Usage,
-    };
-  }
-
-  const stage2MaxW = space === "norm1000" ? 1000 : rw;
-  const stage2MaxH = space === "norm1000" ? 1000 : rh;
-  const stage2Command = parseFirstCommand(
-    stage2Raw,
-    space,
-    stage2MaxW,
-    stage2MaxH,
-  );
-  if (!stage2Command?.targetPoint) {
-    return {
-      point: coarsePoint,
-      coarsePoint,
-      roiRect,
-      refined: false,
-      stage1Command,
-      stage2Command,
-      stage1Raw,
-      stage2Raw,
-      stage1Usage,
-      stage2Usage,
-    };
-  }
-
-  const projected = projectRoiPointToFullFrame(
-    stage2Command.targetPoint,
-    roiRect,
+  const stage2 = await refinePointWithRoiCrop({
+    adapter: options.adapter,
+    userText: options.userText,
+    coarsePoint: nativeCoarsePoint,
+    frameMeta: options.frameMeta,
     nativeSize,
-    space,
-  );
+    coordinateSpace: space,
+    mode,
+    systemPrompt: options.systemPrompt,
+    cropSize: options.cropSize,
+    enableThinking: options.stage2EnableThinking ?? options.enableThinking,
+    cropRoi: options.cropRoi,
+    signal: options.signal,
+  });
+
   return {
-    point: projected,
+    point: stage2.point,
     coarsePoint,
-    roiRect,
-    refined: true,
+    roiRect: stage2.roiRect,
+    refined: stage2.refined,
     stage1Command,
-    stage2Command,
+    stage2Command: stage2.stage2Command,
     stage1Raw,
-    stage2Raw,
+    stage2Raw: stage2.stage2Raw,
     stage1Usage,
-    stage2Usage,
+    stage2Usage: stage2.stage2Usage,
   };
 }

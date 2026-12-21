@@ -1,3 +1,4 @@
+import { type SkydiveProtocolErrorCode } from "./contracts.js";
 import {
   BINARY_HEADER_BYTES,
   BINARY_KIND_JPEG,
@@ -5,11 +6,13 @@ import {
   BINARY_KIND_ROI_JPEG,
   BINARY_KIND_TTS_PCM16,
   MAX_JPEG_BYTES,
+  SKYDIVE_PROTOCOL_VERSION,
   isClickPacingArgs,
   isSecureTextRole,
   type AxElementEntry,
   type AxElementsData,
   type CompanionToHostMessage,
+  type ComputerInputNackData,
   type HostToCompanionMessage,
   type SkydiveBinaryFrame,
   type SkydiveBinaryKind,
@@ -24,9 +27,9 @@ import {
 } from "./types.js";
 
 export class ProtocolValidationError extends Error {
-  readonly code: string;
+  readonly code: SkydiveProtocolErrorCode;
 
-  constructor(code: string, message: string) {
+  constructor(code: SkydiveProtocolErrorCode, message: string) {
     super(message);
     this.name = "ProtocolValidationError";
     this.code = code;
@@ -195,6 +198,17 @@ function isBoolean(value: unknown): value is boolean {
   return typeof value === "boolean";
 }
 
+function isNonNegativeSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isWindowIdList(value: unknown): value is readonly number[] {
+  return (
+    Array.isArray(value) &&
+    value.every((id) => isNonNegativeSafeInt(id) && id <= 0xffffffff)
+  );
+}
+
 function isTuple4Numbers(
   value: unknown,
 ): value is readonly [number, number, number, number] {
@@ -249,7 +263,7 @@ const VALID_STOP_REASONS = new Set<SkydiveStopReason>([
   "update_if_idle",
 ]);
 
-const VALID_NACK_REASONS = new Set<SkydiveNackReason>([
+const KNOWN_WIRE_NACK_REASONS = new Set<SkydiveNackReason>([
   "user_takeover",
   "escape_killswitch",
   "stale_display_frame",
@@ -260,6 +274,8 @@ const VALID_NACK_REASONS = new Set<SkydiveNackReason>([
   "user_stop",
   "shutdown",
   "update_if_idle",
+  "lease_preempted",
+  "stale_lease_epoch",
 ]);
 
 const VALID_AUDIO_CLEAR_REASONS = new Set([
@@ -378,21 +394,16 @@ export function decodeBinaryFrame(raw: Uint8Array): SkydiveBinaryFrame {
   return { kind, ts, seq, payload };
 }
 
+/**
+ * Validates the outer JSON envelope while tolerating unknown future top-level
+ * fields from newer minor protocol revisions [D3-01].
+ */
 export function validateEnvelope(value: unknown): SkydiveEnvelope {
   if (!isRecord(value)) {
     throw new ProtocolValidationError(
       "INVALID_ENVELOPE",
       "Envelope must be a JSON object",
     );
-  }
-  const allowedKeys = new Set(["type", "id", "seq", "ts", "data"]);
-  for (const key of Object.keys(value)) {
-    if (!allowedKeys.has(key)) {
-      throw new ProtocolValidationError(
-        "INVALID_ENVELOPE",
-        `Unexpected envelope property: ${key}`,
-      );
-    }
   }
   if (!isNonEmptyString(value.type)) {
     throw new ProtocolValidationError(
@@ -424,12 +435,31 @@ export function validateEnvelope(value: unknown): SkydiveEnvelope {
       "Envelope.data must be an object",
     );
   }
+  if (value.v !== undefined && !isNonEmptyString(value.v)) {
+    throw new ProtocolValidationError(
+      "INVALID_ENVELOPE",
+      "Envelope.v must be a non-empty string when present",
+    );
+  }
+  if (
+    value.correlation_id !== undefined &&
+    typeof value.correlation_id !== "string"
+  ) {
+    throw new ProtocolValidationError(
+      "INVALID_ENVELOPE",
+      "Envelope.correlation_id must be a string when present",
+    );
+  }
   return {
     type: value.type,
     id: value.id,
     seq: value.seq,
     ts: value.ts,
     data: value.data,
+    ...(value.v !== undefined ? { v: value.v } : {}),
+    ...(value.correlation_id !== undefined
+      ? { correlation_id: value.correlation_id }
+      : {}),
   };
 }
 
@@ -459,6 +489,8 @@ export function sanitizeAxElements(
   }
   const result: AxElementsData = {
     ...data,
+    // The snapshot has no field linking selected text to a safe AX node.
+    ...(stripped.size ? { selected_text: undefined } : {}),
     elements: safeElements,
   };
   if (stripped.size > 0) {
@@ -488,15 +520,26 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
     case "auth":
       assertFields(
         isNonEmptyString(d.token) &&
-          isFiniteNumber(d.protocol_version) &&
+          typeof d.protocol_version === "number" &&
+          Number.isSafeInteger(d.protocol_version) &&
+          d.protocol_version >= 1 &&
+          (d.protocol_minor === undefined ||
+            isNonNegativeSafeInt(d.protocol_minor)) &&
           typeof d.app_version === "string" &&
-          isFiniteNumber(d.pid) &&
+          isNonNegativeSafeInt(d.pid) &&
+          d.pid > 0 &&
           (d.capabilities === undefined ||
             (Array.isArray(d.capabilities) &&
               d.capabilities.every((c) => typeof c === "string"))),
         env.type,
-        "requires token, protocol_version, app_version, pid",
+        "requires token, integer protocol_version >= 1, app_version, positive integer pid",
       );
+      if (d.protocol_version !== SKYDIVE_PROTOCOL_VERSION) {
+        throw new ProtocolValidationError(
+          "UNSUPPORTED_PROTOCOL_VERSION",
+          `Unsupported companion protocol_version: ${String(d.protocol_version)}`,
+        );
+      }
       return env as unknown as CompanionToHostMessage;
 
     case "input.text":
@@ -581,15 +624,17 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
         isBoolean(d.speaking) &&
           isFiniteNumber(d.played_ms) &&
           d.played_ms >= 0 &&
-          isFiniteNumber(d.playback_gen) &&
+          typeof d.playback_gen === "number" &&
+          Number.isSafeInteger(d.playback_gen) &&
           d.playback_gen >= 0 &&
           (d.route === undefined ||
             d.route === "speaker" ||
             d.route === "headphones") &&
           (d.tail_ms === undefined ||
-            (isFiniteNumber(d.tail_ms) && d.tail_ms >= 0)),
+            (isFiniteNumber(d.tail_ms) && d.tail_ms >= 0)) &&
+          (d.aec_full_duplex === undefined || isBoolean(d.aec_full_duplex)),
         env.type,
-        "requires speaking, played_ms >= 0, playback_gen >= 0",
+        "requires speaking, played_ms >= 0, safe integer playback_gen >= 0",
       );
       return env as unknown as CompanionToHostMessage;
 
@@ -600,9 +645,14 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
             d.route === "speaker" ||
             d.route === "headphones") &&
           (d.tail_ms === undefined ||
-            (isFiniteNumber(d.tail_ms) && d.tail_ms >= 0)),
+            (isFiniteNumber(d.tail_ms) && d.tail_ms >= 0)) &&
+          (d.playback_gen === undefined ||
+            (typeof d.playback_gen === "number" &&
+              Number.isSafeInteger(d.playback_gen) &&
+              d.playback_gen >= 0)) &&
+          (d.aec_full_duplex === undefined || isBoolean(d.aec_full_duplex)),
         env.type,
-        "requires playing boolean and optional route/tail_ms",
+        "requires playing boolean and optional route/tail_ms/safe playback_gen",
       );
       return env as unknown as CompanionToHostMessage;
 
@@ -610,6 +660,12 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       assertFields(
         typeof d.state === "string" &&
           VALID_MIC_STATES.has(d.state) &&
+          ((d.reservation_id === undefined &&
+            d.reserved_for_host === undefined) ||
+            (isNonEmptyString(d.reservation_id) &&
+              d.reservation_id.length <= 128 &&
+              isBoolean(d.reserved_for_host) &&
+              (!d.reserved_for_host || d.state === "off"))) &&
           (d.reason === undefined || typeof d.reason === "string"),
         env.type,
         "requires valid mic.state",
@@ -619,6 +675,8 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
     case "media.frame.meta":
       assertFields(
         isFiniteNumber(d.seq) &&
+          (d.exclusion_epoch === undefined ||
+            isNonNegativeSafeInt(d.exclusion_epoch)) &&
           isFiniteNumber(d.frame_gen) &&
           isFiniteNumber(d.display_id) &&
           isFiniteNumber(d.width) &&
@@ -646,6 +704,7 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
                     isBoolean(item.ax_actionable)),
               ))) &&
           (d.roi_rect === undefined || isTuple4Numbers(d.roi_rect)) &&
+          (d.roi_native_1x === undefined || isBoolean(d.roi_native_1x)) &&
           (d.last_pointer_marker === undefined ||
             isTuple2Numbers(d.last_pointer_marker)) &&
           isTuple4Numbers(d.active_display_rect) &&
@@ -683,6 +742,8 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           typeof d.target_bundle_id === "string" &&
           isFiniteNumber(d.target_pid) &&
           isBoolean(d.truncated) &&
+          (d.selected_text === undefined ||
+            typeof d.selected_text === "string") &&
           Array.isArray(d.elements),
         env.type,
         "requires table_id, frame_seq, target_bundle_id, target_pid, truncated, elements",
@@ -718,40 +779,72 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       assertFields(
         isNonEmptyString(d.cmd_id) &&
           isBoolean(d.ok) &&
-          (d.aborted_at === undefined ||
-            (isFiniteNumber(d.aborted_at) &&
-              Number.isInteger(d.aborted_at) &&
-              d.aborted_at >= 0)) &&
+          (d.lease_epoch === undefined ||
+            isNonNegativeSafeInt(d.lease_epoch)) &&
+          (d.aborted_at === undefined || isNonNegativeSafeInt(d.aborted_at)) &&
           (d.post_state === undefined || isRecord(d.post_state)),
         env.type,
         "requires cmd_id and ok",
       );
       return env as unknown as CompanionToHostMessage;
 
-    case "computer.input.nack":
+    case "computer.input.nack": {
       assertFields(
-        VALID_NACK_REASONS.has(d.reason as SkydiveNackReason) &&
+        isNonEmptyString(d.reason) &&
           (d.interruption_revision === undefined ||
             (Number.isSafeInteger(d.interruption_revision) &&
               Number(d.interruption_revision) > 0)) &&
-          Array.isArray(d.held_released),
+          (d.raw_reason === undefined || isNonEmptyString(d.raw_reason)) &&
+          (d.reason !== "unknown_future_reason" ||
+            isNonEmptyString(d.raw_reason)) &&
+          Array.isArray(d.held_released) &&
+          d.held_released.every((entry) => typeof entry === "string") &&
+          (d.cmd_id === undefined || isNonEmptyString(d.cmd_id)) &&
+          (d.correlation_id === undefined ||
+            typeof d.correlation_id === "string") &&
+          (d.lease_epoch === undefined || isNonNegativeSafeInt(d.lease_epoch)),
         env.type,
-        "requires valid reason and held_released[]",
+        "requires non-empty reason (and raw_reason if sentinel) and held_released[]",
       );
-      return env as unknown as CompanionToHostMessage;
+      if (
+        KNOWN_WIRE_NACK_REASONS.has(d.reason as SkydiveNackReason) ||
+        d.reason === "unknown_future_reason"
+      ) {
+        return env as unknown as CompanionToHostMessage;
+      }
+      const normalized: ComputerInputNackData = {
+        ...(d as unknown as ComputerInputNackData),
+        reason: "unknown_future_reason",
+        raw_reason: d.reason,
+      };
+      return {
+        ...env,
+        type: "computer.input.nack",
+        data: normalized,
+      };
+    }
 
-    case "confirm.response":
+    case "confirm.response": {
+      const hasAnyBinding =
+        d.session_id !== undefined ||
+        d.turn_id !== undefined ||
+        d.action_id !== undefined;
       assertFields(
         isNonEmptyString(d.confirm_id) &&
           isBoolean(d.approved) &&
           (!d.approved ||
             (d.source === "tab" &&
               isNonEmptyString(d.cmd_id) &&
-              isNonEmptyString(d.check_id))),
+              isNonEmptyString(d.check_id))) &&
+          (!hasAnyBinding ||
+            (isNonEmptyString(d.session_id) &&
+              isNonEmptyString(d.turn_id) &&
+              isNonEmptyString(d.action_id))),
         env.type,
-        "requires confirm_id and approved",
+        "requires confirm_id, approved, Tab and command/check IDs for approval, and a complete binding tuple when bound",
       );
       return env as unknown as CompanionToHostMessage;
+    }
 
     case "launcher.state":
       assertFields(
@@ -805,6 +898,22 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "capture.state":
+      assertFields(
+        (d.state === "active" ||
+          d.state === "draining" ||
+          d.state === "hibernated") &&
+          isNonNegativeSafeInt(d.generation) &&
+          isNonNegativeSafeInt(d.drained_commands) &&
+          isNonNegativeSafeInt(d.drained_inspects) &&
+          (d.reason === undefined || typeof d.reason === "string") &&
+          (d.request_id === undefined ||
+            (isNonEmptyString(d.request_id) && d.request_id.length <= 128)),
+        env.type,
+        "requires state in {active, draining, hibernated}, safe integer generation, drained_commands, drained_inspects, and optional request_id (1..128 chars)",
+      );
+      return env as unknown as CompanionToHostMessage;
+
     default:
       throw new ProtocolValidationError(
         "UNKNOWN_MESSAGE_TYPE",
@@ -821,9 +930,27 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "session.created":
       assertFields(
         isNonEmptyString(d.session_id) &&
+          (d.host_mic_reservation_id === undefined ||
+            (isNonEmptyString(d.host_mic_reservation_id) &&
+              d.host_mic_reservation_id.length <= 128)) &&
           VALID_MODES.has(d.mode as SkydiveMode) &&
           Array.isArray(d.capabilities) &&
+          d.capabilities.every(isNonEmptyString) &&
+          (d.negotiated_capabilities === undefined ||
+            (Array.isArray(d.negotiated_capabilities) &&
+              d.negotiated_capabilities.every((c) => typeof c === "string"))) &&
+          (d.protocol_version === undefined ||
+            (typeof d.protocol_version === "number" &&
+              Number.isSafeInteger(d.protocol_version) &&
+              d.protocol_version >= 1)) &&
+          (d.protocol_minor === undefined ||
+            isNonNegativeSafeInt(d.protocol_minor)) &&
           Array.isArray(d.protected_bundle_ids) &&
+          d.protected_bundle_ids.every(isNonEmptyString) &&
+          (d.exclusion_epoch === undefined ||
+            isNonNegativeSafeInt(d.exclusion_epoch)) &&
+          (d.excluded_window_ids === undefined ||
+            isWindowIdList(d.excluded_window_ids)) &&
           (d.visible === undefined || isBoolean(d.visible)) &&
           (d.single_display === undefined || isBoolean(d.single_display)) &&
           (d.voice_stt_mode === undefined ||
@@ -832,6 +959,15 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
         env.type,
         "requires session_id, mode, capabilities, protected_bundle_ids",
       );
+      if (
+        d.protocol_version !== undefined &&
+        d.protocol_version !== SKYDIVE_PROTOCOL_VERSION
+      ) {
+        throw new ProtocolValidationError(
+          "UNSUPPORTED_PROTOCOL_VERSION",
+          `Unsupported host protocol_version: ${String(d.protocol_version)}`,
+        );
+      }
       return env as unknown as HostToCompanionMessage;
 
     case "launcher.history":
@@ -870,6 +1006,8 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           VALID_MODES.has(d.mode as SkydiveMode) &&
           isFiniteNumber(d.frame_seq) &&
           isFiniteNumber(d.frame_gen) &&
+          (d.lease_epoch === undefined ||
+            isNonNegativeSafeInt(d.lease_epoch)) &&
           Array.isArray(d.cmds) &&
           validClickPacing(d, d.cmds),
         env.type,
@@ -917,7 +1055,10 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           (d.read_labels === undefined ||
             d.read_labels === false ||
             (d.read_labels === true && isTuple4Numbers(d.rect))) &&
-          (d.rect === undefined || isTuple4Numbers(d.rect)),
+          (d.rect === undefined || isTuple4Numbers(d.rect)) &&
+          (d.roi_native_1x === undefined ||
+            (isBoolean(d.roi_native_1x) &&
+              (!d.roi_native_1x || isTuple4Numbers(d.rect)))),
         env.type,
         "requires request_id, a capture tier, and optional rect[4]",
       );
@@ -943,7 +1084,12 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
       );
       return env as unknown as HostToCompanionMessage;
 
-    case "confirm.request":
+    case "confirm.request": {
+      const hasAnyBinding =
+        d.session_id !== undefined ||
+        d.turn_id !== undefined ||
+        d.action_id !== undefined ||
+        d.expires_at_ms !== undefined;
       assertFields(
         isNonEmptyString(d.confirm_id) &&
           isNonEmptyString(d.cmd_id) &&
@@ -955,13 +1101,25 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           Array.isArray(d.command.args) &&
           isFiniteNumber(d.frame_gen) &&
           VALID_MODES.has(d.mode as SkydiveMode) &&
+          (d.input_capture_pid === undefined ||
+            (isNonNegativeSafeInt(d.input_capture_pid) &&
+              d.input_capture_pid > 0)) &&
+          (d.target_bundle_id === undefined ||
+            isNonEmptyString(d.target_bundle_id)) &&
           typeof d.summary === "string" &&
           isFiniteNumber(d.countdown_s) &&
-          d.countdown_s > 0,
+          d.countdown_s > 0 &&
+          (!hasAnyBinding ||
+            (isNonEmptyString(d.session_id) &&
+              isNonEmptyString(d.turn_id) &&
+              isNonEmptyString(d.action_id) &&
+              isFiniteNumber(d.expires_at_ms) &&
+              d.expires_at_ms > 0)),
         env.type,
-        "requires confirm_id, cmd_id, summary, countdown_s",
+        "requires confirm_id, cmd_id, summary, countdown_s > 0, and complete valid binding tuple when bound",
       );
       return env as unknown as HostToCompanionMessage;
+    }
 
     case "say":
       assertFields(
@@ -1019,6 +1177,8 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "settings.response":
       assertFields(
         isNonEmptyString(d.request_id) &&
+          (d.excluded_window_ids === undefined ||
+            isWindowIdList(d.excluded_window_ids)) &&
           (d.single_display === undefined || isBoolean(d.single_display)) &&
           (d.voice_stt_mode === undefined ||
             d.voice_stt_mode === "native" ||
@@ -1045,10 +1205,54 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "mic.control":
       assertFields(
         typeof d.action === "string" &&
-          VALID_MIC_CONTROL_ACTIONS.has(d.action) &&
-          (d.commit === undefined || isBoolean(d.commit)),
+          ((VALID_MIC_CONTROL_ACTIONS.has(d.action) &&
+            d.reservation_id === undefined &&
+            (d.commit === undefined || isBoolean(d.commit))) ||
+            ((d.action === "reserve_for_host" ||
+              d.action === "release_from_host") &&
+              d.commit === undefined &&
+              isNonEmptyString(d.reservation_id) &&
+              d.reservation_id.length <= 128)),
         env.type,
-        "requires action in {start, stop, mute, unmute}",
+        "requires a mic action or a scoped host reservation",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "session.lease":
+      assertFields(
+        isNonEmptyString(d.session_id) &&
+          isNonEmptyString(d.owner) &&
+          isNonEmptyString(d.lease_id) &&
+          isNonNegativeSafeInt(d.epoch) &&
+          isFiniteNumber(d.expires_at_ms) &&
+          d.expires_at_ms >= 0,
+        env.type,
+        "requires session_id, owner, lease_id, non-negative integer epoch, and expires_at_ms",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "ui.excluded_windows":
+      assertFields(
+        (d.exclusion_epoch === undefined ||
+          isNonNegativeSafeInt(d.exclusion_epoch)) &&
+          isWindowIdList(d.window_ids),
+        env.type,
+        "requires window_ids uint32[]",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "capture.power":
+      assertFields(
+        (d.state === "active" || d.state === "hibernate") &&
+          (d.reason === undefined || typeof d.reason === "string") &&
+          (d.request_id === undefined ||
+            (isNonEmptyString(d.request_id) && d.request_id.length <= 128)) &&
+          (d.drain_timeout_ms === undefined ||
+            (isFiniteNumber(d.drain_timeout_ms) &&
+              d.drain_timeout_ms >= 0 &&
+              d.drain_timeout_ms <= 60_000)),
+        env.type,
+        "requires state in {active, hibernate}, optional request_id (1..128 chars), and optional drain_timeout_ms in 0..60000",
       );
       return env as unknown as HostToCompanionMessage;
 

@@ -533,6 +533,8 @@ describe("Pillar 2: Speech Hold (TurnExecutionQueue Pause/Resume & Seamless Voic
           });
         if (dispatchedCmds.length === 1) {
           holdFirstReceipt = reply;
+        } else if (verb === "release") {
+          reply();
         } else {
           setTimeout(reply, 5);
         }
@@ -567,7 +569,8 @@ describe("Pillar 2: Speech Hold (TurnExecutionQueue Pause/Resume & Seamless Voic
       expect(dispatchedCmds).toHaveLength(2);
       expect(modelCalls).toBe(1);
 
-      // 2. Start turn 2 -> speech_onset holds -> "stop" intent cancels with 0 subsequent dispatches.
+      // 2. Stop while the first receipt is pending. Only release-all cleanup
+      // may follow that move so the actuator can drain before handoff.
       dispatchedCmds.length = 0;
       const turn2 = engine.runTurn("Move twice again", {
         requiresVision: false,
@@ -585,8 +588,17 @@ describe("Pillar 2: Speech Hold (TurnExecutionQueue Pause/Resume & Seamless Voic
       releaseFirstReceipt();
       const res2 = await turn2;
       expect(res2.ok).toBe(false);
-      expect(dispatchedCmds).toHaveLength(1);
       await waitFor(() => hostMsgs.some((m) => m.type === "turn.cancel"));
+      expect(dispatchedCmds.map((cmd) => cmd.verb)).toEqual([
+        "move",
+        "release",
+      ]);
+      const cleanup = hostMsgs
+        .filter((msg) => msg.type === "computer.commands")
+        .at(-1);
+      expect(cleanup?.data.cmds).toEqual([
+        { verb: "release", line: "release all", args: ["all"] },
+      ]);
     } finally {
       await client.close();
       await engine.stop("shutdown");

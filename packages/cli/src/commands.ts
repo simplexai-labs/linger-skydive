@@ -220,6 +220,9 @@ export async function runDemo(
           cmd_id: msg.data.cmd_id,
           source: "tab",
           approved: true,
+          session_id: msg.data.session_id,
+          turn_id: msg.data.turn_id,
+          action_id: msg.data.action_id,
         });
       }
     };
@@ -641,6 +644,7 @@ export async function runServe(
           PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
           SKYDIVE_CONTROL_SOCKET: socketPath,
           SKYDIVE_CONTROL_TOKEN_FD: "0",
+          SKYDIVE_PARENT_PID: String(process.pid),
           SKYDIVE_HIDE_FROM_SCREEN_SHARING:
             env.SKYDIVE_HIDE_FROM_SCREEN_SHARING,
           ...bridge?.environment,

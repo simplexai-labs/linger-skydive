@@ -128,13 +128,58 @@ patch(
         relaunchAfterPermissions:this.#options.relaunchAfterPermissions,
       });`,
 );
+// The pinned acceptance host predates the FD-only control channel. Replace
+// both the old writer and the child launcher, never leave a token on disk.
 patch(
-  "SKYDIVE_CONTROL_TOKEN_FILE: options.tokenFile",
-  "SKYDIVE_CONTROL_TOKEN_FILE: options.tokenFile, ...options.settingsEnv",
+  `function defaultCompanionSpawner(options) {
+  return spawn13(
+    options.executablePath,
+    ["--control-socket", options.socketPath],
+    {
+      env: {
+        ...process.env,
+        SKYDIVE_CONTROL_SOCKET: options.socketPath,
+        SKYDIVE_CONTROL_TOKEN_FILE: options.tokenFile
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    }
+  );
+}`,
+  `function defaultCompanionSpawner(options) {
+  const child = spawn13(
+    options.executablePath,
+    ["--control-socket", options.socketPath, "--parent-pid", String(process.pid)],
+    {
+      env: {
+        HOME:process.env.HOME, TMPDIR:process.env.TMPDIR,
+        USER:process.env.USER, LANG:process.env.LANG,
+        PATH:"/usr/bin:/bin:/usr/sbin:/sbin",
+        SKYDIVE_CONTROL_SOCKET: options.socketPath,
+        SKYDIVE_CONTROL_TOKEN_FD:"3",
+        ...options.settingsEnv
+      },
+      stdio: ["ignore", "pipe", "pipe", "pipe"],
+      windowsHide: true
+    }
+  );
+  const pipe = child.stdio[3];
+  if (!pipe) throw Error("Companion pipe unavailable");
+  pipe.on("error", () => child.kill("SIGTERM"));
+  pipe.end(options.authToken, "utf8");
+  return child;
+}`,
 );
 patch(
-  "child = this.#spawnCompanion({",
-  "child = this.#spawnCompanion({settingsEnv:this.#channel?.environment,",
+  '    const tokenFile = path70.join(path70.dirname(socketPath), "control.token");\n' +
+    "    mkdirSync11(path70.dirname(tokenFile), { recursive: true, mode: 448 });\n" +
+    "    writeFileSync9(tokenFile, `${engine.authToken}\n`, { mode: 384 });\n" +
+    "    this.#tokenFile = tokenFile;",
+  "",
+);
+patch(
+  "        authToken: engine.authToken,\n        tokenFile",
+  "        authToken: engine.authToken,\n        settingsEnv: this.#channel?.environment",
 );
 patch(
   "this.#offLocalServerChanged = void 0;\n    const deadline",

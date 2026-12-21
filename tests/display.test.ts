@@ -117,4 +117,118 @@ describe("MultiDisplayComposition, DisplayFrameFence, and FrameRing", () => {
     expect(ring.size).toBe(0);
     expect(ring.latestAx).toBeUndefined();
   });
+
+  it("preserves full-display pixel dimensions on first-frame ROI meta and requires roiJpeg for waitForRoiFrame", async () => {
+    const comp = new MultiDisplayComposition();
+    const defaultW = comp.pixelWidth;
+    const defaultH = comp.pixelHeight;
+
+    // First-frame ROI crop meta MUST NOT overwrite full-display pixelWidth/pixelHeight.
+    comp.updateFromMeta({
+      seq: 1,
+      frame_gen: 1,
+      display_id: 1,
+      width: 512,
+      height: 512,
+      scale: 2,
+      active_display_rect: [0, 0, 2560, 1440],
+      displays: [{ display_id: 1, rect: [0, 0, 2560, 1440], scale: 2 }],
+      cursor: { x: 100, y: 100 },
+      roi_rect: [100, 100, 256, 256],
+      roi_native_1x: true,
+    });
+    expect(comp.pixelWidth).toBe(defaultW);
+    expect(comp.pixelHeight).toBe(defaultH);
+
+    // Full-screen meta updates pixelWidth/pixelHeight, and subsequent ROI meta keeps them intact.
+    comp.updateFromMeta({
+      seq: 2,
+      frame_gen: 1,
+      display_id: 1,
+      width: 1920,
+      height: 1080,
+      scale: 2,
+      active_display_rect: [0, 0, 2560, 1440],
+      displays: [{ display_id: 1, rect: [0, 0, 2560, 1440], scale: 2 }],
+      cursor: { x: 100, y: 100 },
+    });
+    expect(comp.pixelWidth).toBe(1920);
+    expect(comp.pixelHeight).toBe(1080);
+
+    comp.updateFromMeta({
+      seq: 3,
+      frame_gen: 1,
+      display_id: 1,
+      width: 640,
+      height: 640,
+      scale: 2,
+      active_display_rect: [0, 0, 2560, 1440],
+      displays: [{ display_id: 1, rect: [0, 0, 2560, 1440], scale: 2 }],
+      cursor: { x: 100, y: 100 },
+      roi_rect: [200, 200, 320, 320],
+      roi_native_1x: true,
+    });
+    expect(comp.pixelWidth).toBe(1920);
+    expect(comp.pixelHeight).toBe(1080);
+
+    // waitForRoiFrame MUST ignore legacy full-screen `jpeg` and resolve only on `roiJpeg`.
+    const ring = new FrameRing(4);
+    ring.pushMeta(
+      {
+        seq: 10,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1920,
+        height: 1080,
+        scale: 2,
+        active_display_rect: [0, 0, 2560, 1440],
+        displays: [],
+        cursor: { x: 0, y: 0 },
+        request_id: "roi-stage2-1",
+      },
+      100,
+    );
+    ring.pushJpeg(10, 100, new Uint8Array([0xff, 0xd8, 0x01, 0xff, 0xd9]), 1);
+
+    const legacyWait = await ring.waitForRoiFrame(
+      (f) => f.meta.request_id === "roi-stage2-1",
+      20,
+      new AbortController().signal,
+    );
+    expect(legacyWait).toBeUndefined();
+
+    ring.pushMeta(
+      {
+        seq: 11,
+        frame_gen: 1,
+        display_id: 1,
+        width: 512,
+        height: 512,
+        scale: 2,
+        active_display_rect: [0, 0, 2560, 1440],
+        displays: [],
+        cursor: { x: 0, y: 0 },
+        request_id: "roi-stage2-2",
+        roi_rect: [100, 100, 256, 256],
+        roi_native_1x: true,
+      },
+      120,
+    );
+    ring.pushRoiJpeg(
+      11,
+      120,
+      new Uint8Array([0xff, 0xd8, 0x99, 0xff, 0xd9]),
+      1,
+    );
+
+    const validRoi = await ring.waitForRoiFrame(
+      (f) => f.meta.request_id === "roi-stage2-2",
+      20,
+      new AbortController().signal,
+    );
+    expect(validRoi?.seq).toBe(11);
+    expect(Array.from(validRoi?.roiJpeg ?? [])).toEqual([
+      0xff, 0xd8, 0x99, 0xff, 0xd9,
+    ]);
+  });
 });

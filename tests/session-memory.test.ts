@@ -135,6 +135,28 @@ async function connect(engine: SkydiveEngine) {
   return client;
 }
 
+// These peers intentionally withhold the original action receipt. A distinct
+// successful release-all only proves that no keyboard or pointer input is held.
+function acknowledgeCleanupOnly(client: SkydiveControlClient): void {
+  client.on("message", (msg: HostToCompanionMessage) => {
+    if (
+      msg.type !== "computer.commands" ||
+      msg.data.cmds.length !== 1 ||
+      msg.data.cmds[0]?.line !== "release all"
+    )
+      return;
+    expect(msg.data.stream_updates).toBeUndefined();
+    client.sendJson("computer.command.results", {
+      cmd_id: msg.data.cmd_id,
+      ok: true,
+      status: "succeeded",
+      code: "ok",
+      observed: { via: "release_all" },
+      held_modifiers: [],
+    });
+  });
+}
+
 function leaveUncertainAction(engine: SkydiveEngine) {
   const memory = engine.memory!;
   const original = memory.beginTurn("Original task");
@@ -328,6 +350,7 @@ describe("unverified user override", () => {
       }),
     });
     const client = await connect(engine);
+    acknowledgeCleanupOnly(client);
     try {
       const turn = engine.runTurn("Old", { requiresVision: false });
       await vi.waitFor(() =>
@@ -395,7 +418,11 @@ describe("account-scoped task memory", () => {
     }
   });
 
-  it.each(["turn_timeout", "command_result_timeout", "model_changed"] as const)(
+  it.each([
+    "turn_timeout",
+    "command_result_timeout",
+    "provider_reconfigured",
+  ] as const)(
     "stops native execution on %s without accepting a missing receipt",
     async (reason) => {
       const engine = new SkydiveEngine({
@@ -413,6 +440,7 @@ describe("account-scoped task memory", () => {
         }),
       });
       const client = await connect(engine);
+      acknowledgeCleanupOnly(client);
       const events: string[] = [];
       let commandId: string | undefined;
       client.on("message", (msg: HostToCompanionMessage) => {
@@ -428,7 +456,7 @@ describe("account-scoped task memory", () => {
       try {
         const turn = engine.runTurn("Enter sample", { requiresVision: false });
         await vi.waitFor(() => expect(commandId).toBeDefined());
-        if (reason === "model_changed")
+        if (reason === "provider_reconfigured")
           engine.setModelAdapter(
             new FakeModelAdapter({ scriptedLines: ["done"] }),
           );
@@ -478,6 +506,9 @@ describe("account-scoped task memory", () => {
         if (msg.type === "confirm.request") {
           client.sendJson("confirm.response", {
             confirm_id: msg.data.confirm_id,
+            session_id: msg.data.session_id,
+            turn_id: msg.data.turn_id,
+            action_id: msg.data.action_id,
             cmd_id: msg.data.cmd_id,
             check_id: msg.data.check_id,
             source: "tab",
@@ -842,7 +873,10 @@ describe("account-scoped task memory", () => {
     try {
       await engine.runTurn("Name this color", { requiresVision: false });
       await engine.runTurn("What did you just say?");
-      expect(prompts[1]?.sessionContext).toContain("Sapphire");
+      expect(prompts[1]?.sessionHistory?.[0]?.summary?.value).toBe("Sapphire");
+      const prompt = buildFencedPlannerPrompt(prompts[1]!);
+      expect(prompt.user.match(/Sapphire/g)).toHaveLength(1);
+      expect(prompt.system).not.toContain("Sapphire");
       expect(prompts[1]?.purpose).toBe("answer_only");
     } finally {
       await client.close();
@@ -878,6 +912,7 @@ describe("account-scoped task memory", () => {
         }),
       });
       const client = await connect(engine);
+      acknowledgeCleanupOnly(client);
       const ids: string[] = [];
       let cancel = false;
       client.on("message", (msg: HostToCompanionMessage) => {
@@ -936,6 +971,69 @@ describe("account-scoped task memory", () => {
       }
     },
   );
+
+  it("does not copy a protected answer into history on a mid-answer grant", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((r) => {
+      finish = r;
+    });
+    const inputs: PlannerTurnInput[] = [];
+    const engine = new SkydiveEngine({
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: {
+        provider: "fake",
+        model: "paused",
+        id: "paused",
+        supportsVision: true,
+        async *planStream(input) {
+          inputs.push(input);
+          if (inputs.length === 1) await pending;
+          yield 'done "Private answer"\n';
+        },
+      },
+    });
+    const client = await connect(engine);
+    try {
+      const blocked = once(engine, "inputNack");
+      client.sendJson("computer.input.nack", {
+        reason: "secure_input",
+        held_released: [],
+      });
+      await blocked;
+      const status = once(engine, "permissions");
+      const permissions = {
+        accessibility: "granted",
+        microphone: "granted",
+        relaunch_required: false,
+      } as const;
+      client.sendJson("permissions.status", {
+        ...permissions,
+        screen_recording: "denied",
+        text_only_safe: true,
+      });
+      await status;
+      const first = engine.runTurn("Private question", { fromEditor: true });
+      await vi.waitFor(() => expect(inputs).toHaveLength(1));
+      const frame = once(engine, "frame");
+      client.sendJson("permissions.status", {
+        ...permissions,
+        screen_recording: "granted",
+      });
+      client.sendJson("media.frame.meta", observation(1));
+      client.sendBinary(BINARY_KIND_JPEG, Date.now(), 1, new Uint8Array([1]));
+      await frame;
+      finish();
+      expect((await first).ok).toBe(true);
+      expect((await engine.runTurn("hi", { fromEditor: true })).ok).toBe(true);
+      expect(inputs).toHaveLength(2);
+      expect(inputs[1]?.sessionHistory).toBeUndefined();
+      expect(inputs[1]?.sessionContext).toBeUndefined();
+    } finally {
+      finish();
+      await client.close();
+      await engine.stop();
+    }
+  });
 
   it("accepts only typed answers after an explicit native recheck without screen recording", async () => {
     const inputs: PlannerTurnInput[] = [];

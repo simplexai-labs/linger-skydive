@@ -86,6 +86,7 @@ bundle() {
 <key>NSHighResolutionCapable</key><true/>
 <key>NSMicrophoneUsageDescription</key><string>Use the microphone for spoken instructions.</string>
 <key>NSSpeechRecognitionUsageDescription</key><string>Transcribe your spoken instructions.</string>
+<key>NSAppleEventsUsageDescription</key><string>Control other applications for tasks you request.</string>
 <key>NSScreenCaptureUsageDescription</key><string>Read the active screen to guide and perform your task.</string>
 </dict></plist>
 PLIST

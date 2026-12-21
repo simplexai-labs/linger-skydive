@@ -1,9 +1,13 @@
 import { randomUUID } from "node:crypto";
 
-import type { ModelAdapter } from "../models/adapters.js";
+import type { FetchLike, ModelAdapter } from "../models/adapters.js";
 import { createNoopLogger, type SkydiveLogger } from "../protocol/types.js";
+import { loopbackFetch } from "../transport/loopback-http.js";
 
 const DEFAULT_ROUTER_TIMEOUT_MS = 1_800;
+export const RECOMMENDED_FAST_ROUTER_TIMEOUT_MS = 220 as const;
+export const MIN_FAST_ROUTER_BUDGET_MS = 180 as const;
+export const MAX_FAST_ROUTER_BUDGET_MS = 250 as const;
 const MAX_APP_NAME_CHARS = 120;
 const MAX_DICTATE_CHARS = 4_000;
 
@@ -284,6 +288,139 @@ export function normalizeTranscriptForRouteCache(text: string): string {
   return text.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+export interface LightweightHttpVoiceRouterOptions {
+  readonly id?: string;
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKey?: string;
+  readonly loopbackOnly?: boolean;
+  readonly maxTokens?: number;
+  readonly fetchFn?: FetchLike;
+}
+
+/**
+ * Dedicated zero-DSL-collision lightweight text classifier [D3-04, PR-2A]:
+ * Issues a pure OpenAI-compatible `/chat/completions` JSON classification call
+ * with ONLY `VOICE_ROUTER_SYSTEM_PROMPT` (never mixing Skydive's action-DSL
+ * system prompt or `PlannerTurnInput` framing).
+ */
+export function createLightweightHttpVoiceRouterModel(
+  options: LightweightHttpVoiceRouterOptions,
+): VoiceRouterModel {
+  const normalizedBase = options.baseUrl.trim().replace(/\/+$/, "");
+  const fetchFn =
+    options.fetchFn ?? (options.loopbackOnly ? loopbackFetch : fetch);
+  const maxTokens = Math.max(32, Math.min(256, options.maxTokens ?? 96));
+
+  return {
+    id: options.id ?? `voice-router:${options.model}`,
+    async classify(
+      userPrompt: string,
+      systemPrompt: string,
+      signal?: AbortSignal,
+    ): Promise<string> {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+      };
+      if (options.apiKey && options.apiKey.trim().length > 0) {
+        headers.authorization = `Bearer ${options.apiKey.trim()}`;
+      }
+      const response = await fetchFn(`${normalizedBase}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: options.model,
+          temperature: 0,
+          max_tokens: maxTokens,
+          stream: false,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+        }),
+        signal,
+      });
+      if (!response.ok) {
+        throw new Error(`voice_router_http_${response.status}`);
+      }
+      const json = (await response.json()) as {
+        readonly choices?: readonly {
+          readonly message?: { readonly content?: unknown };
+        }[];
+      };
+      const content = json.choices?.[0]?.message?.content;
+      return typeof content === "string" ? content : "";
+    },
+  };
+}
+
+export interface VoiceRouterBenchmarkStats {
+  readonly sampleCount: number;
+  readonly p50Ms: number;
+  readonly p95Ms: number;
+  readonly recommendedTimeoutMs: number;
+}
+
+/**
+ * Computes empirical `p50` / `p95` classification latency from benchmark
+ * samples and locks the fast-router timeout within the `[180, 250]ms` target
+ * window [D3-04].
+ */
+export function calibrateVoiceRouterTimeoutBudget(
+  latenciesMs: readonly number[],
+): VoiceRouterBenchmarkStats {
+  const valid = latenciesMs
+    .filter((x) => Number.isFinite(x) && x >= 0)
+    .sort((a, b) => a - b);
+  if (valid.length === 0) {
+    return {
+      sampleCount: 0,
+      p50Ms: 0,
+      p95Ms: 0,
+      recommendedTimeoutMs: RECOMMENDED_FAST_ROUTER_TIMEOUT_MS,
+    };
+  }
+  const quantile = (q: number): number => {
+    const idx = Math.min(
+      valid.length - 1,
+      Math.max(0, Math.ceil(q * valid.length) - 1),
+    );
+    return valid[idx]!;
+  };
+  const p50Ms = quantile(0.5);
+  const p95Ms = quantile(0.95);
+  const padded = Math.ceil(p95Ms * 1.15 + 15);
+  const recommendedTimeoutMs = Math.max(
+    MIN_FAST_ROUTER_BUDGET_MS,
+    Math.min(MAX_FAST_ROUTER_BUDGET_MS, padded),
+  );
+  return {
+    sampleCount: valid.length,
+    p50Ms,
+    p95Ms,
+    recommendedTimeoutMs,
+  };
+}
+
+function isPureJsonObjectText(raw: string): boolean {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned.startsWith("{") || !cleaned.endsWith("}")) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    return (
+      Boolean(parsed) && typeof parsed === "object" && !Array.isArray(parsed)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function createVoiceRouterFromModelAdapter(
   adapter: ModelAdapter,
 ): VoiceRouterModel {
@@ -308,6 +445,11 @@ export function createVoiceRouterFromModelAdapter(
         signal,
       )) {
         out += chunk;
+      }
+      // Guard against DSL collision (including mixed DSL + JSON outputs):
+      // accept ONLY a pure standalone JSON object [D3-04, Round-1 P2-3].
+      if (!isPureJsonObjectText(out)) {
+        return '{"intent":"look"}';
       }
       return out;
     },

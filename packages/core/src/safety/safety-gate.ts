@@ -11,7 +11,11 @@ import {
 import {
   activationKey,
   HeuristicFastDecider,
+  buildTargetIdentity,
   type FastDecider,
+  type SkydiveActionProvenance,
+  type SkydiveRiskClass,
+  type SkydiveTargetIdentity,
 } from "./fast-decider.js";
 
 export const RISK_CONFIRM_THRESHOLD = 0.6;
@@ -251,6 +255,8 @@ export interface SafetyContext {
     | "text_already_entered"
     | "replace_before_save"
     | "replace_entire_field";
+  readonly actionId?: string;
+  readonly provenance?: SkydiveActionProvenance;
   readonly frontmostBundleId?: string;
   readonly frontmostApp?: string;
   readonly targetBundleId?: string;
@@ -276,6 +282,10 @@ export interface SafetyVerdict {
     | "rule3_always_confirm"
     | "rule4_fast_decider"
     | "non_acting";
+  readonly riskClass?: SkydiveRiskClass;
+  readonly actionId?: string;
+  readonly provenance?: SkydiveActionProvenance;
+  readonly targetIdentity?: SkydiveTargetIdentity;
 }
 
 export interface SafetyGateOptions {
@@ -371,6 +381,18 @@ export class SafetyGate {
     ctx: SafetyContext,
     signal?: AbortSignal,
   ): Promise<SafetyVerdict> {
+    const targetIdentity = buildTargetIdentity({
+      frontmostBundleId: ctx.frontmostBundleId,
+      frontmostApp: ctx.frontmostApp,
+      targetBundleId: ctx.targetBundleId,
+      targetElement: ctx.targetElement ?? ctx.observedTargetElement,
+    });
+    const baseMeta = {
+      actionId: ctx.actionId,
+      provenance: ctx.provenance,
+      targetIdentity,
+    } as const;
+
     if (
       ctx.mode === "guide" &&
       command.category === "acting" &&
@@ -381,6 +403,8 @@ export class SafetyGate {
         risk: 1,
         reason: "guide_mode_acting_denied",
         rule: "guide_mode",
+        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+        ...baseMeta,
       };
     }
 
@@ -398,6 +422,8 @@ export class SafetyGate {
         risk: 1,
         reason: "protected_app",
         rule: "rule2_protected_app",
+        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+        ...baseMeta,
       };
     }
 
@@ -409,6 +435,8 @@ export class SafetyGate {
           risk: 1,
           reason: schemeDeny,
           rule: "rule1_hard_deny",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
       if (isProtectedOpenTarget(command.text)) {
@@ -417,6 +445,8 @@ export class SafetyGate {
           risk: 1,
           reason: "protected_app",
           rule: "rule2_protected_app",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
     }
@@ -433,6 +463,8 @@ export class SafetyGate {
         risk: 1,
         reason: "secure_input",
         rule: "rule2_secure_input",
+        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+        ...baseMeta,
       };
     }
 
@@ -450,6 +482,8 @@ export class SafetyGate {
             risk: 1,
             reason: "hard_deny_shell_pattern",
             rule: "rule1_hard_deny",
+            riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+            ...baseMeta,
           };
         }
       }
@@ -536,6 +570,8 @@ export class SafetyGate {
         risk: 0,
         reason: "non_acting_command",
         rule: "non_acting",
+        riskClass: "PROVABLY_SAFE_READONLY",
+        ...baseMeta,
       };
     }
 
@@ -557,6 +593,8 @@ export class SafetyGate {
           risk: 0.9,
           reason: `always_confirm_shortcut:${normalizedCombo}`,
           rule: "rule3_always_confirm",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
     }
@@ -599,6 +637,8 @@ export class SafetyGate {
           risk: 0.85,
           reason,
           rule: "rule3_always_confirm",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
       if (
@@ -610,6 +650,8 @@ export class SafetyGate {
           risk: 0.85,
           reason: "high_risk_element_memory",
           rule: "rule3_always_confirm",
+          riskClass: "ELEVATED_MUTATION",
+          ...baseMeta,
         };
       }
     }
@@ -623,6 +665,8 @@ export class SafetyGate {
           risk: 0.85,
           reason: `high_risk_menu_item:${riskMatch}`,
           rule: "rule3_always_confirm",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
     }
@@ -637,6 +681,8 @@ export class SafetyGate {
         risk: 0.9,
         reason: "always_confirm_multiline_type",
         rule: "rule3_always_confirm",
+        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+        ...baseMeta,
       };
     }
 
@@ -656,13 +702,23 @@ export class SafetyGate {
       {
         command,
         mode: ctx.mode,
+        actionId: ctx.actionId,
+        provenance: ctx.provenance,
         frontmostBundleId: ctx.frontmostBundleId,
         frontmostApp: ctx.frontmostApp,
+        targetBundleId: ctx.targetBundleId,
         targetElement: ctx.targetElement,
+        targetIdentity,
         heldModifiers: ctx.heldModifiers,
       },
       signal,
     );
+
+    const resolvedClass: SkydiveRiskClass =
+      decision.riskClass ??
+      (decision.risk >= this.#riskConfirmThreshold
+        ? "ELEVATED_MUTATION"
+        : "INTERACTIVE_STANDARD");
 
     if (decision.risk >= this.#riskConfirmThreshold) {
       this.rememberRiskyElement(ctx.targetElement, bundleId, decision.reason);
@@ -676,6 +732,8 @@ export class SafetyGate {
         risk: decision.risk,
         reason: decision.reason,
         rule: "rule4_fast_decider",
+        riskClass: resolvedClass,
+        ...baseMeta,
       };
     }
 
@@ -684,6 +742,8 @@ export class SafetyGate {
       risk: decision.risk,
       reason: decision.reason,
       rule: "rule4_fast_decider",
+      riskClass: resolvedClass,
+      ...baseMeta,
     };
   }
 }

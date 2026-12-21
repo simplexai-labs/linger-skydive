@@ -6,6 +6,7 @@ import {
   OpenAICompatibleModelAdapter,
   PlannerLoop,
   SafetyGate,
+  resolveModelCapabilities,
   type MediaFrameMetaData,
   type ModelTurnUsage,
   type PlannerTurnInput,
@@ -231,6 +232,20 @@ function run(response: Response, extraction?: object) {
 }
 
 describe("OpenAI-compatible stream completion", () => {
+  it.each([undefined, false, true])(
+    "uses configured Qwen4 thinking state for step budgets (%s)",
+    (enableThinking) => {
+      const adapter = new OpenAICompatibleModelAdapter({
+        model: "Qwen4",
+        baseUrl: "http://localhost/v1",
+        enableThinking,
+      });
+      expect(resolveModelCapabilities(adapter).stepMaxOutputTokens).toBe(
+        enableThinking ? 1024 : 256,
+      );
+    },
+  );
+
   it.each([
     [undefined, undefined, false, 256],
     [false, true, true, 2048],

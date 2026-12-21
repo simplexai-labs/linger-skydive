@@ -456,7 +456,7 @@ private func describeControls(_ surface: Surface, pid: pid_t, reply: String? = n
 private func practiceText(_ name: String, board: Window) throws -> String {
     let data = try Data(contentsOf: URL(fileURLWithPath: "scripts/preview/practice-requests.json"))
     let checksum = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    guard checksum == "ed5050da0ced524a0ba160d624ed33078435ef9a512e105cc4be37210724cbd4",
+    guard checksum == "46e4452a4ef74180c310f79efb8ea090af6d7e3423f80970355f13f1b5dc4541",
           let requests = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let full = requests["full"] as? [String: String],
           let replies = requests["replies"] as? [String: String],

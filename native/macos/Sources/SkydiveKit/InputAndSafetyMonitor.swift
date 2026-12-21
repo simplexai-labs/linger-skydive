@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import CoreGraphics
+import Darwin
 import Foundation
 
 public enum EscapeAction: Equatable, Sendable {
@@ -71,17 +72,17 @@ public final class ChannelQuietTracker: @unchecked Sendable {
         clickMs: Double = ChannelQuietTracker.defaultClickMs
     ) {
         self.quietPeriodMs = [
-            .pointer: max(0.0, min(1_000.0, pointerMs)),
-            .keyboard: max(0.0, min(1_000.0, keyboardMs)),
-            .click: max(0.0, min(1_000.0, clickMs)),
+            .pointer: max(0.0, min(5_000.0, pointerMs)),
+            .keyboard: max(0.0, min(5_000.0, keyboardMs)),
+            .click: max(0.0, min(5_000.0, clickMs)),
         ]
     }
 
     public func updateQuietPeriods(pointerMs: Double? = nil, keyboardMs: Double? = nil, clickMs: Double? = nil) {
         lock.lock()
-        if let p = pointerMs { quietPeriodMs[.pointer] = max(0.0, min(1_000.0, p)) }
-        if let k = keyboardMs { quietPeriodMs[.keyboard] = max(0.0, min(1_000.0, k)) }
-        if let c = clickMs { quietPeriodMs[.click] = max(0.0, min(1_000.0, c)) }
+        if let p = pointerMs { quietPeriodMs[.pointer] = max(0.0, min(5_000.0, p)) }
+        if let k = keyboardMs { quietPeriodMs[.keyboard] = max(0.0, min(5_000.0, k)) }
+        if let c = clickMs { quietPeriodMs[.click] = max(0.0, min(5_000.0, c)) }
         lock.unlock()
     }
 
@@ -227,8 +228,88 @@ public enum HeldInputKind: Hashable, Sendable {
     }
 }
 
-/// Tracks exclusively modifiers, regular keys, and mouse buttons pressed by the AI so
-/// emergency release never disturbs keys physically held by the human user.
+/// Shared with the desktop daemon. Ownership spans a complete command and
+/// any presses that survive its return. ModifierTracker serializes all access.
+final class DesktopActuatorFileLock {
+    private let cachesRoot: URL
+    private var descriptor: Int32 = -1
+    private var parentIdentity: (dev_t, ino_t)?
+    private let directory = "com.simplexai.linger"
+    private let filename = "desktop-actuator.lock"
+
+    init(cachesRoot: URL = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Caches", isDirectory: true)) {
+        self.cachesRoot = cachesRoot
+    }
+
+    deinit { release() }
+
+    // A held key can survive a cache rotation. The old descriptor remains
+    // exclusively locked, but another process can already own the new path.
+    func isCurrent() -> Bool {
+        guard descriptor >= 0, let parentIdentity else { return false }
+        let directoryPath = cachesRoot.appendingPathComponent(directory, isDirectory: true)
+        let parent = Darwin.open(directoryPath.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard parent >= 0 else { return false }
+        defer { Darwin.close(parent) }
+        var dir = stat(), held = stat(), entry = stat()
+        guard fstat(parent, &dir) == 0, dir.st_uid == geteuid(), dir.st_mode & 0o7777 == 0o700,
+              dir.st_dev == parentIdentity.0, dir.st_ino == parentIdentity.1,
+              fstat(descriptor, &held) == 0, held.st_uid == geteuid(), held.st_nlink == 1,
+              held.st_mode & S_IFMT == S_IFREG, held.st_mode & 0o7777 == 0o600,
+              lstat(directoryPath.appendingPathComponent(filename).path, &entry) == 0,
+              entry.st_dev == held.st_dev, entry.st_ino == held.st_ino else { return false }
+        return true
+    }
+
+    func acquire() -> Bool {
+        guard descriptor == -1 else { return isCurrent() }
+        let dirFlags = O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW
+        let root = Darwin.open(cachesRoot.path, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW_ANY)
+        guard root >= 0 else { return false }
+        defer { Darwin.close(root) }
+        var rootStat = stat()
+        guard fstat(root, &rootStat) == 0, rootStat.st_uid == geteuid(),
+              mkdirat(root, directory, 0o700) == 0 || errno == EEXIST else { return false }
+        let parent = openat(root, directory, dirFlags)
+        guard parent >= 0 else { return false }
+        defer { Darwin.close(parent) }
+        var parentStat = stat()
+        guard fstat(parent, &parentStat) == 0, parentStat.st_uid == geteuid(),
+              parentStat.st_mode & 0o7777 == 0o700 else { return false }
+        let fd = openat(parent, filename, O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { return false }
+        var info = stat()
+        var pathInfo = stat()
+        var directoryInfo = stat()
+        guard fstat(fd, &info) == 0, info.st_uid == geteuid(), info.st_nlink == 1,
+              info.st_mode & S_IFMT == S_IFREG, info.st_mode & 0o7777 == 0o600,
+              flock(fd, LOCK_EX | LOCK_NB) == 0,
+              fstatat(parent, filename, &pathInfo, AT_SYMLINK_NOFOLLOW) == 0,
+              pathInfo.st_dev == info.st_dev, pathInfo.st_ino == info.st_ino,
+              fstatat(root, directory, &directoryInfo, AT_SYMLINK_NOFOLLOW) == 0,
+              directoryInfo.st_dev == parentStat.st_dev, directoryInfo.st_ino == parentStat.st_ino else {
+            Darwin.close(fd)
+            return false
+        }
+        descriptor = fd
+        parentIdentity = (parentStat.st_dev, parentStat.st_ino)
+        guard isCurrent() else {
+            release()
+            return false
+        }
+        return true
+    }
+
+    func release() {
+        guard descriptor >= 0 else { return }
+        Darwin.close(descriptor)
+        descriptor = -1
+        parentIdentity = nil
+    }
+}
+
+/// Emergency release never disturbs keys physically held by the human user.
 public final class ModifierTracker: @unchecked Sendable {
     private let lock = NSRecursiveLock()
     struct HoldOwner {
@@ -265,6 +346,8 @@ public final class ModifierTracker: @unchecked Sendable {
     }
 
     private var held: [Press] = []
+    private var actuator: DesktopActuatorFileLock?
+    private var executing = false
     private let releaseSink: (CGEvent, pid_t?) -> Void
     private let releasePermission: () -> Bool
 
@@ -279,6 +362,29 @@ public final class ModifierTracker: @unchecked Sendable {
          releaseSink: @escaping (CGEvent, pid_t?) -> Void) {
         self.releasePermission = releasePermission
         self.releaseSink = releaseSink
+    }
+
+    func useActuator(_ actuator: DesktopActuatorFileLock) {
+        lock.withLock { self.actuator = actuator }
+    }
+
+    func beginActuation(returningPointer: Bool = false) -> Bool {
+        lock.withLock {
+            guard !executing, !returningPointer || held.isEmpty, actuator?.acquire() == true else { return false }
+            executing = true
+            return true
+        }
+    }
+
+    func ownsActuator() -> Bool {
+        lock.withLock { executing && actuator?.isCurrent() == true }
+    }
+
+    func endActuation() {
+        lock.withLock {
+            executing = false
+            if held.isEmpty { actuator?.release() }
+        }
     }
 
     public static func normalizeModifier(_ raw: String) -> String? {
@@ -541,6 +647,7 @@ public final class ModifierTracker: @unchecked Sendable {
                     }
                 }
             }
+            if !executing && held.isEmpty { actuator?.release() }
             return .success(presses.map { $0.kind.label })
         }
     }
@@ -663,9 +770,30 @@ public final class UserInputTap: @unchecked Sendable {
         init(owner: UserInputTap) { self.owner = owner }
     }
 
+    private final class OnceTapBoxReleaser: @unchecked Sendable {
+        private let lock = NSLock()
+        private var unmanaged: Unmanaged<WeakTapBox>?
+
+        init(_ unmanaged: Unmanaged<WeakTapBox>) {
+            self.unmanaged = unmanaged
+        }
+
+        func releaseOnce() {
+            let target = lock.withLock { () -> Unmanaged<WeakTapBox>? in
+                let current = unmanaged
+                unmanaged = nil
+                return current
+            }
+            target?.release()
+        }
+    }
+
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
+    private var tapThread: Thread?
+    private var tapRunLoop: CFRunLoop?
     private var tapBox: WeakTapBox?
+    private var tapBoxReleaser: OnceTapBoxReleaser?
     private var activeTapEnabled = false
     private var activeMode: SkydiveMode = .dryRun
     private var isDrivingTurn = false
@@ -806,8 +934,14 @@ public final class UserInputTap: @unchecked Sendable {
         }
     }
 
+    var withPointerActuator: ((() -> Void) -> Void)?
+
     func finishDrivingPointer(expected: UInt64? = nil) {
         guard !secureInputChecker(), CGPreflightPostEventAccess(), AXIsProcessTrusted() else { return }
+        withPointerActuator? { self.finishPointerReturn(expected: expected) }
+    }
+
+    private func finishPointerReturn(expected: UInt64?) {
         lock.withLock {
             guard isDrivingTurn, activeMode == .drive,
                   let point = returnPosition.take(current: CGEvent(source: nil)?.location, expected: expected) else { return }
@@ -977,7 +1111,9 @@ public final class UserInputTap: @unchecked Sendable {
         }
 
         let box = WeakTapBox(owner: self)
-        let boxPtr = Unmanaged.passRetained(box).toOpaque()
+        let retainedBox = Unmanaged.passRetained(box)
+        let boxPtr = retainedBox.toOpaque()
+        let releaser = OnceTapBoxReleaser(retainedBox)
         let callback: CGEventTapCallBack = { _, type, event, userInfo in
             guard let userInfo else { return Unmanaged.passUnretained(event) }
             let box = Unmanaged<WeakTapBox>.fromOpaque(userInfo).takeUnretainedValue()
@@ -1011,21 +1147,58 @@ public final class UserInputTap: @unchecked Sendable {
             )
         }
         guard let tap = createdTap else {
-            Unmanaged<WeakTapBox>.fromOpaque(boxPtr).release()
+            releaser.releaseOnce()
             return false
         }
 
         let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
-        CGEvent.tapEnable(tap: tap, enable: true)
+        let ready = DispatchSemaphore(value: 0)
+        let worker = Thread { [weak self] in
+            defer {
+                releaser.releaseOnce()
+            }
+            let rl = CFRunLoopGetCurrent()
+            var ctx = CFRunLoopTimerContext()
+            let keepAlive = CFRunLoopTimerCreate(
+                kCFAllocatorDefault,
+                CFAbsoluteTimeGetCurrent() + 3600.0 * 24.0 * 365.0,
+                3600.0 * 24.0 * 365.0,
+                0,
+                0,
+                { _, _ in },
+                &ctx
+            )
+            if let keepAlive {
+                CFRunLoopAddTimer(rl, keepAlive, .commonModes)
+            }
+            if let source {
+                CFRunLoopAddSource(rl, source, .commonModes)
+            }
+            CGEvent.tapEnable(tap: tap, enable: true)
+            self?.lock.withLock {
+                self?.tapRunLoop = rl
+            }
+            ready.signal()
+            CFRunLoopRun()
+            if let keepAlive {
+                CFRunLoopRemoveTimer(rl, keepAlive, .commonModes)
+            }
+        }
+        worker.name = "com.heylinger.skydive.event-tap"
+        worker.qualityOfService = .userInteractive
 
         lock.lock()
         eventTap = tap
         runLoopSource = source
+        tapThread = worker
         tapBox = box
+        tapBoxReleaser = releaser
         activeTapEnabled = usedActiveTap
         lock.unlock()
         quietTracker.reconcileAfterGap()
+
+        worker.start()
+        _ = ready.wait(timeout: .now() + .seconds(1))
         return true
     }
 
@@ -1033,10 +1206,15 @@ public final class UserInputTap: @unchecked Sendable {
         lock.lock()
         let tap = eventTap
         let source = runLoopSource
+        let rl = tapRunLoop
         let box = tapBox
+        let releaser = tapBoxReleaser
         eventTap = nil
         runLoopSource = nil
+        tapThread = nil
+        tapRunLoop = nil
         tapBox = nil
+        tapBoxReleaser = nil
         activeTapEnabled = false
         composerCapturingText = false
         routedKeys = ComposerKeyHolds()
@@ -1049,17 +1227,28 @@ public final class UserInputTap: @unchecked Sendable {
             CGEvent.tapEnable(tap: tap, enable: false)
             CFMachPortInvalidate(tap)
         }
-        if let source {
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
-        }
-        if let box {
-            // Release on the next main runloop turn so any in-flight tap callback
-            // on the main runloop safely reads `box.owner == nil` before deallocation.
-            let retained = Unmanaged.passUnretained(box)
-            DispatchQueue.main.async {
-                retained.release()
+        if let rl {
+            let done = DispatchSemaphore(value: 0)
+            CFRunLoopPerformBlock(rl, CFRunLoopMode.commonModes.rawValue) {
+                if let source {
+                    CFRunLoopRemoveSource(rl, source, .commonModes)
+                }
+                releaser?.releaseOnce()
+                CFRunLoopStop(rl)
+                done.signal()
             }
+            CFRunLoopWakeUp(rl)
+            // Never release `box` on timeout here: if a tap callback blocked >250 ms,
+            // `worker`'s queued block / `defer` will execute `releaser.releaseOnce()`
+            // strictly once after the callback returns, avoiding both UAF and double-release.
+            _ = done.wait(timeout: .now() + .milliseconds(250))
+        } else {
+            releaser?.releaseOnce()
         }
+    }
+
+    public var isRunningOnDedicatedRunLoopForTesting: Bool {
+        lock.withLock { tapRunLoop != nil && tapRunLoop !== CFRunLoopGetMain() }
     }
 
     func handleTapEvent(type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
@@ -1414,6 +1603,8 @@ public final class CommandExecutor: @unchecked Sendable {
     private var placement: SharedPointer.Placement?
     private let stateLock = NSLock()
     private var cancelGeneration: UInt64 = 0
+    // Installed only for the lifetime of the command on the serial executor.
+    private var leaseIsCurrent: (@Sendable () -> Bool)?
     private var interruptionRev: UInt64 = 0
     private var holdEpoch: UInt64 = 0
     private var isHeldBySpeech: Bool = false
@@ -1424,11 +1615,7 @@ public final class CommandExecutor: @unchecked Sendable {
     let guardian = NativeGuardian()
     let clickPacing = ClickPacing()
     var requestReviewPicture: (@Sendable () -> Void)?
-    private var typingSafetyPrefix = ""
     private var activeTypingID: String?
-    // Retain just the stream ID across an interruption, never the input text.
-    private var deliveredTypingID: String?
-    private var activeTypingRev: UInt64 = 0
     private var pointerSpeedMode: PointerSpeedMode = .balanced
     private var lastTargetPID: pid_t?
     private var lastTargetBundleID: String?
@@ -1649,7 +1836,8 @@ public final class CommandExecutor: @unchecked Sendable {
     }
 
     private func isCancelled(_ expectedGeneration: UInt64) -> Bool {
-        stateLock.withLock { cancelGeneration != expectedGeneration }
+        let (cancelled, lease) = stateLock.withLock { (cancelGeneration != expectedGeneration, leaseIsCurrent) }
+        return cancelled || lease?() == false
     }
 
     public struct DragTrajectoryStep: Equatable, Sendable {
@@ -1749,7 +1937,8 @@ public final class CommandExecutor: @unchecked Sendable {
         guard !isPIDProtected(pid) else { return nil }
         let anchor = point ?? cmd.target.map { CGPoint(x: $0.x, y: $0.y) }
         return NativeGuardian.Target.read(frontPID: frontPID, pid: pid, point: anchor,
-                                          defaultAction: NativeGuardian.isDefaultAction(cmd))
+                                          defaultAction: NativeGuardian.isDefaultAction(cmd),
+                                          windowAccess: axBuilder.currentWindowAccess)
     }
 
     func stageConfirmation(_ request: ConfirmRequestPayload) -> Bool {
@@ -1769,15 +1958,14 @@ public final class CommandExecutor: @unchecked Sendable {
 
     public func execute(
         payload: ComputerCommandsPayload,
-        turnGeneration: UInt64? = nil
+        turnGeneration: UInt64? = nil,
+        leaseIsCurrent: (@Sendable () -> Bool)? = nil
     ) -> CommandExecutionOutcome {
+        stateLock.withLock { self.leaseIsCurrent = leaseIsCurrent }
+        defer { stateLock.withLock { self.leaseIsCurrent = nil } }
         // A single receipt covers an entire payload. A failed later operation must
         // not turn an earlier successful mutation into a retryable skipped batch.
-        var didDispatch = stateLock.withLock {
-            guard let id = deliveredTypingID else { return false }
-            guard let step = payload.streamUpdates?.first(where: { $0.commandId == id }) else { return false }
-            return step.op != .begin
-        }
+        var didDispatch = false
         let outcome = executeBatch(payload, turnGeneration: turnGeneration, didDispatch: &didDispatch)
         return !outcome.ok && didDispatch ? outcome.withUnknownEffect() : outcome
     }
@@ -1787,6 +1975,9 @@ public final class CommandExecutor: @unchecked Sendable {
     ) -> CommandExecutionOutcome {
         let permit = guardian.claim(payload)
         if payload.checkId != nil && permit == nil { return guardianDenied() }
+        if let deadline = permit?.request.expiresAtMs, Date().timeIntervalSince1970 * 1000 >= deadline {
+            return guardianDenied()
+        }
         // Never combine timed review with a stream, a permit, or a physical action.
         if payload.cmds.contains(where: { $0.verb.lowercased() == "confirm" }) ||
             payload.streamUpdates?.contains(where: { $0.command?.verb.lowercased() == "confirm" }) == true {
@@ -1819,6 +2010,13 @@ public final class CommandExecutor: @unchecked Sendable {
                 code: .staleDisplayFrame,
                 heldModifiers: modifierTracker.snapshotAIHeldModifiers()
             )
+        }
+
+        // Stream traffic only paints previews or cancels them. A completed,
+        // approved command travels in its own cmds payload, never in ready.
+        if let updates = payload.streamUpdates, !updates.isEmpty,
+           !payload.cmds.isEmpty || updates.contains(where: { $0.command != nil }) {
+            return CommandExecutionOutcome(ok: false, error: "stream_input_denied", status: .skipped)
         }
 
         // A second process can own the same bundle. Check at dispatch, even when
@@ -1886,23 +2084,8 @@ public final class CommandExecutor: @unchecked Sendable {
                         heldModifiers: modifierTracker.snapshotAIHeldModifiers()
                     )
                 }
-                let streamOutcome = executeStreamUpdate(
-                    update,
-                    payload: payload,
-                    frontBundle: frontBundle,
-                    snapshot: fenceSnapshot,
-                    generation: activeGen
-                )
-                if !streamOutcome.ok {
-                    return streamOutcome
-                }
-                if payload.mode != .dryRun {
-                    if update.op == .delta, stateLock.withLock({ deliveredTypingID == update.commandId }) {
-                        didDispatch = true
-                    } else if update.op == .ready, let cmd = update.command, Self.mutatesInput(cmd.verb) {
-                        didDispatch = true
-                    }
-                }
+                let streamOutcome = executeStreamUpdate(update, payload: payload, frontBundle: frontBundle)
+                if !streamOutcome.ok { return streamOutcome }
                 lastOutcome = streamOutcome
             }
         }
@@ -2108,9 +2291,7 @@ public final class CommandExecutor: @unchecked Sendable {
     private func executeStreamUpdate(
         _ update: StreamingCommandUpdate,
         payload: ComputerCommandsPayload,
-        frontBundle: String?,
-        snapshot: DisplayFrameSnapshot,
-        generation: UInt64
+        frontBundle: String?
     ) -> CommandExecutionOutcome {
         let cmdType = (update.commandType ?? "command").lowercased()
         let effectiveBundle = payload.mode == .background
@@ -2169,10 +2350,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     if let current = activeTypingID, current != update.commandId {
                         return false
                     }
-                    typingSafetyPrefix = ""
-                    deliveredTypingID = nil
                     activeTypingID = update.commandId
-                    activeTypingRev = interruptionRev
                     return true
                 }
                 guard acquired else {
@@ -2209,151 +2387,15 @@ public final class CommandExecutor: @unchecked Sendable {
             )
 
         case .delta:
-            let (isActiveTyping, expectedRev) = stateLock.withLock {
-                (activeTypingID == update.commandId, activeTypingRev)
-            }
-            if isActiveTyping || cmdType == "type" {
-                guard isActiveTyping else {
-                    return CommandExecutionOutcome(
-                        ok: false,
-                        error: "live_typing_not_active",
-                        status: .error,
-                        code: .executionFailed,
-                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
-                    )
+            if cmdType == "type" || currentActiveTypingID() == update.commandId {
+                stateLock.withLock { if activeTypingID == update.commandId { activeTypingID = nil } }
+                if payload.mode == .background,
+                   let pid = resolveBackgroundPID(at: nil, preferredBundleID: payload.targetBundleId, capturePID: payload.inputCapturePID),
+                   backgroundSecureFieldChecker(pid) {
+                    return CommandExecutionOutcome(ok: false, error: "secure_input", nackReason: "secure_input",
+                                                   status: .skipped, code: .secureInput)
                 }
-                if currentInterruptionRevision() != expectedRev || isCancelled(generation) {
-                    stateLock.withLock {
-                        if activeTypingID == update.commandId { activeTypingID = nil }
-                    }
-                    return CommandExecutionOutcome(
-                        ok: false,
-                        error: "stale_context",
-                        status: .skipped,
-                        code: .staleContext,
-                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
-                    )
-                }
-                if case .suppressed(let reason) = privacyPolicy.evaluate(
-                    frontmostBundleID: effectiveBundle,
-                    secureInputChecker: secureInputChecker
-                ) {
-                    stateLock.withLock {
-                        if activeTypingID == update.commandId { activeTypingID = nil }
-                    }
-                    return CommandExecutionOutcome(
-                        ok: false,
-                        error: reason.rawValue,
-                        nackReason: reason.rawValue,
-                        status: .error,
-                        code: reason == .protectedApp ? .protectedApp : .secureInput,
-                        heldModifiers: modifierTracker.snapshotAIHeldModifiers()
-                    )
-                }
-                let chunk = update.append ?? ""
-                if !chunk.isEmpty && payload.mode != .dryRun {
-                    let blocked = stateLock.withLock {
-                        let candidate = typingSafetyPrefix + chunk
-                        typingSafetyPrefix = String(candidate.suffix(32))
-                        return chunk.contains("\n") || chunk.contains("\r") || NativeGuardian.isSensitive(candidate)
-                    }
-                    if blocked {
-                        stateLock.withLock { activeTypingID = nil }
-                        return guardianDenied()
-                    }
-                    if payload.mode == .drive, let pid = payload.inputCapturePID ?? frontmostPIDProvider(),
-                       backgroundSecureFieldChecker(pid) {
-                        stateLock.withLock { activeTypingID = nil }
-                        return CommandExecutionOutcome(ok: false, error: "secure_input", nackReason: "secure_input")
-                    }
-                    if !waitForChannelQuiet(.keyboard, generation: generation) {
-                        stateLock.withLock {
-                            if activeTypingID == update.commandId { activeTypingID = nil }
-                        }
-                        return CommandExecutionOutcome(
-                            ok: false,
-                            error: "cancelled",
-                            status: .skipped,
-                            code: .cancelled,
-                            heldModifiers: modifierTracker.snapshotAIHeldModifiers()
-                        )
-                    }
-                    let targetPID: pid_t?
-                    if payload.mode == .background {
-                        guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: payload.targetBundleId, capturePID: payload.inputCapturePID) else {
-                            stateLock.withLock {
-                                if activeTypingID == update.commandId { activeTypingID = nil }
-                            }
-                            return CommandExecutionOutcome(ok: false, error: "no_target_app")
-                        }
-                        if isPIDProtected(pid) {
-                            stateLock.withLock {
-                                if activeTypingID == update.commandId { activeTypingID = nil }
-                            }
-                            return CommandExecutionOutcome(
-                                ok: false,
-                                error: "protected_app",
-                                nackReason: "protected_app",
-                                status: .error,
-                                code: .protectedApp,
-                                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
-                            )
-                        }
-                        if backgroundSecureFieldChecker(pid) {
-                            stateLock.withLock {
-                                if activeTypingID == update.commandId { activeTypingID = nil }
-                            }
-                            return CommandExecutionOutcome(
-                                ok: false,
-                                error: "secure_input",
-                                nackReason: "secure_input",
-                                status: .error,
-                                code: .secureInput,
-                                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
-                            )
-                        }
-                        targetPID = pid
-                    } else {
-                        targetPID = nil
-                    }
-                    let sink = stateLock.withLock { liveTypingSink }
-                    if let sink {
-                        if !canType(targetPID: targetPID, inputPID: payload.inputCapturePID, generation: generation, expectedRev: expectedRev) {
-                            stateLock.withLock {
-                                if activeTypingID == update.commandId { activeTypingID = nil }
-                            }
-                            return CommandExecutionOutcome(
-                                ok: false,
-                                error: "stale_context",
-                                status: .skipped,
-                                code: .staleContext,
-                                heldModifiers: modifierTracker.snapshotAIHeldModifiers()
-                            )
-                        }
-                        sink(chunk, targetPID)
-                    } else {
-                        guard AXIsProcessTrusted() else {
-                            return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
-                        }
-                        let delivery = postUnicodeText(chunk, targetPID: targetPID, inputPID: payload.inputCapturePID,
-                                                       generation: generation, expectedRev: expectedRev)
-                        if let failure = delivery.failure(beforeStart: staleInput()) {
-                            stateLock.withLock {
-                                if activeTypingID == update.commandId { activeTypingID = nil }
-                                if delivery == .partial { deliveredTypingID = update.commandId }
-                            }
-                            return failure
-                        }
-                    }
-                    stateLock.withLock { deliveredTypingID = update.commandId }
-                }
-                return CommandExecutionOutcome(
-                    ok: true,
-                    observed: ["via": "live_typing_delta", "chars": String(chunk.count)],
-                    status: .succeeded,
-                    code: .ok,
-                    heldModifiers: modifierTracker.snapshotAIHeldModifiers()
-                )
+                return CommandExecutionOutcome(ok: false, error: "stream_input_denied", status: .skipped)
             }
             if cmdType == "ink" || cmdType == "label" {
                 visuals?.applyStreamingDelta(
@@ -2372,14 +2414,8 @@ public final class CommandExecutor: @unchecked Sendable {
             )
 
         case .cancelled:
-            let partial = stateLock.withLock {
-                if activeTypingID == update.commandId { activeTypingID = nil }
-                guard deliveredTypingID == update.commandId else { return false }
-                deliveredTypingID = nil
-                return true
-            }
+            stateLock.withLock { if activeTypingID == update.commandId { activeTypingID = nil } }
             visuals?.cancelStreamingAnnotation(commandId: update.commandId)
-            if partial { return cancelledInput().withUnknownEffect() }
             return CommandExecutionOutcome(
                 ok: true,
                 observed: ["via": "stream_cancelled", "command_id": update.commandId],
@@ -2389,73 +2425,12 @@ public final class CommandExecutor: @unchecked Sendable {
             )
 
         case .ready:
-            let (wasTyping, hadDelivery) = stateLock.withLock {
-                let active = activeTypingID == update.commandId
-                let delivered = deliveredTypingID == update.commandId
-                if active { activeTypingID = nil }
-                if delivered { deliveredTypingID = nil }
-                return (active, delivered)
-            }
-            if hadDelivery && !wasTyping { return cancelledInput().withUnknownEffect() }
-            if wasTyping {
-                return CommandExecutionOutcome(
-                    ok: true,
-                    observed: ["via": "live_typing_ready", "command_id": update.commandId],
-                    status: .succeeded,
-                    code: .ok,
-                    heldModifiers: modifierTracker.snapshotAIHeldModifiers()
-                )
+            if cmdType == "type" || currentActiveTypingID() == update.commandId {
+                stateLock.withLock { if activeTypingID == update.commandId { activeTypingID = nil } }
+                return CommandExecutionOutcome(ok: false, error: "stream_input_denied", status: .skipped)
             }
             if cmdType == "ink" || cmdType == "label" {
                 visuals?.finalizeStreamingAnnotation(commandId: update.commandId)
-            }
-            if let cmd = update.command {
-                if let policyError = ModePolicy.validate(mode: payload.mode, command: cmd) {
-                    return CommandExecutionOutcome(ok: false, error: policyError)
-                }
-                let verb = cmd.verb.lowercased()
-                if ModePolicy.actingVerbs.contains(verb) {
-                    if case .suppressed(let reason) = privacyPolicy.evaluate(
-                        frontmostBundleID: effectiveBundle,
-                        secureInputChecker: secureInputChecker
-                    ) {
-                        return CommandExecutionOutcome(
-                            ok: false,
-                            error: reason.rawValue,
-                            nackReason: reason.rawValue,
-                            status: .error,
-                            code: reason == .protectedApp ? .protectedApp : .secureInput,
-                            heldModifiers: modifierTracker.snapshotAIHeldModifiers()
-                        )
-                    }
-                }
-                let captureMono = update.inputCaptureMonotonicMs ?? payload.inputCaptureMonotonicMs
-                let forceRelativeWait = shouldForceRelativeWait(
-                    captureMonotonicMs: captureMono,
-                    frameSeq: payload.frameSeq,
-                    priorActingInBatch: false
-                )
-                let outcome = executeSingle(
-                    cmd,
-                    mode: payload.mode,
-                    targetBundleId: payload.targetBundleId,
-                    inputPID: payload.inputCapturePID,
-                    frameSeq: payload.frameSeq,
-                    batchSeq: update.batchSeq ?? payload.batchSeq,
-                    snapshot: snapshot,
-                    generation: generation,
-                    sleepMode: forceRelativeWait ? "fixed" : (update.sleepMode ?? payload.sleepMode),
-                    captureMonotonicMs: captureMono,
-                    captureNtpMs: update.inputCaptureNtpMs ?? payload.inputCaptureNtpMs
-                )
-                if outcome.ok {
-                    _ = recordActingCommand(
-                        verb: verb,
-                        captureMonotonicMs: captureMono,
-                        frameSeq: payload.frameSeq
-                    )
-                }
-                return outcome
             }
             return CommandExecutionOutcome(
                 ok: true,
@@ -2550,19 +2525,30 @@ public final class CommandExecutor: @unchecked Sendable {
                 guard !inputTap.ownsKeyboard else { return false }
                 if let inputPID, frontmostPIDProvider() != inputPID { return false }
             }
+            let access = axBuilder.currentWindowAccess
+            if let point, ["click", "double", "drag", "scroll", "hold", "press"].contains(verb),
+               access.containsExcludedPoint(point) { return false }
             if let permit {
+                if let deadline = permit.request.expiresAtMs, Date().timeIntervalSince1970 * 1000 >= deadline {
+                    return false
+                }
                 let live = guardianTarget(cmd, mode: mode, inputPID: inputPID, bundle: targetBundleId, at: point)
                 guard let live, !backgroundSecureFieldChecker(live.pid) else { return false }
                 return guardian.isCurrent(permit, target: live, revision: currentInterruptionRevision(),
                                           frame: frameFence.currentSnapshot().frameGen) && canAct()
             }
-            if activatesControl || point != nil,
-               let live = guardianTarget(cmd, mode: mode, inputPID: inputPID, bundle: targetBundleId, at: point) {
-                if live.blocksUnapprovedInput(keyboardActivation: keyboardActivation) { return false }
+            let pid = inputPID ?? (mode == .background ? targetPID : frontmostPIDProvider())
+            let needsWindow = pid.map { access.requiresWindow(for: $0) } ?? false
+            if activatesControl || point != nil || needsWindow {
+                if let live = guardianTarget(cmd, mode: mode, inputPID: inputPID, bundle: targetBundleId, at: point) {
+                    if (activatesControl || point != nil) &&
+                        live.blocksUnapprovedInput(keyboardActivation: keyboardActivation) { return false }
+                } else if needsWindow {
+                    return false
+                }
             }
             if ["type", "set_value", "press", "hold"].contains(verb), cmd.element == nil,
-               let pid = inputPID ?? (mode == .background ? targetPID : frontmostPIDProvider()),
-               backgroundSecureFieldChecker(pid) { return false }
+               let pid, backgroundSecureFieldChecker(pid) { return false }
             return canAct()
         }
         func canDeliver() -> Bool { mayDeliver(at: nil) }
@@ -2688,9 +2674,11 @@ public final class CommandExecutor: @unchecked Sendable {
                 return CommandExecutionOutcome(ok: false, error: "open_app_failed")
             }
             let activate = (mode == .drive)
-            let openResult = openTargetSynchronously(targetKind, activate: activate)
+            let openResult = openTargetSynchronously(targetKind, activate: activate, canDeliver: canDeliver)
             guard openResult.ok else {
-                return CommandExecutionOutcome(ok: false, error: openResult.error ?? "open_app_failed")
+                if openResult.error == "cancelled" { return cancelledInput() }
+                let failed = CommandExecutionOutcome(ok: false, error: openResult.error ?? "open_app_failed")
+                return openResult.error == "open_timeout" ? failed.withUnknownEffect() : failed
             }
             if let pid = openResult.pid {
                 stateLock.withLock {
@@ -3259,7 +3247,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     return focusedByClick ? staleInput().withUnknownEffect() : staleInput()
                 }
                 let delivery = postUnicodeText(text, targetPID: targetPID, inputPID: inputPID ?? owner,
-                                               generation: generation, validate: {
+                                               generation: generation, groupForIME: Self.isIMEInputModeActive(), validate: {
                     canAct() && (permit == nil || canDeliver()) && editor.current()
                 })
                 if let failure = delivery.failure(beforeStart: canAct() ? staleInput() : cancelledInput()) {
@@ -3350,7 +3338,17 @@ public final class CommandExecutor: @unchecked Sendable {
                 return typeWithKeys(text, owner: pid, focus: focus)
             }
             guard canDeliver() else { return guardianDenied() }
-            guard let owner = inputPID ?? frontmostPIDProvider() else { return staleInput() }
+            guard let owner = inputPID ?? frontmostPIDProvider(), owner == frontmostPIDProvider(),
+                  owner > 0, owner != ownPID, !isPIDProtected(owner) else { return staleInput() }
+            // A definitive AX "unsupported" is the only safe reason to fall back
+            // to key events after attempting an insertion via a live IME focus.
+            if !text.isEmpty, !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }),
+               text.unicodeScalars.contains(where: { !$0.isASCII }) || Self.isIMEInputModeActive() {
+                guard let focus = axBuilder.focusedControl(pid: owner) else { return staleInput() }
+                let result = axBuilder.performAXTypeFocused(focus: focus, text: text, canAct: canDeliver)
+                if let outcome = backgroundAXOutcome(result, pid: owner, generation: generation) { return outcome }
+                return typeWithKeys(text, owner: owner, focus: focus)
+            }
             return typeWithKeys(text, owner: owner)
 
         case "focus":
@@ -4121,7 +4119,8 @@ public final class CommandExecutor: @unchecked Sendable {
         return (nil, nil, false, nil)
     }
 
-    private func openTargetSynchronously(_ target: OpenTargetKind, activate: Bool) -> (ok: Bool, pid: pid_t?, bundleID: String?, error: String?) {
+    private func openTargetSynchronously(_ target: OpenTargetKind, activate: Bool,
+                                         canDeliver: @escaping () -> Bool) -> (ok: Bool, pid: pid_t?, bundleID: String?, error: String?) {
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = activate
         let done = DispatchSemaphore(value: 0)
@@ -4134,6 +4133,11 @@ public final class CommandExecutor: @unchecked Sendable {
 
         let launchWork = {
             let ws = NSWorkspace.shared
+            guard canDeliver() else {
+                box.errorMessage = "cancelled"
+                done.signal()
+                return
+            }
             switch target {
             case .app(let appURL):
                 ws.openApplication(at: appURL, configuration: cfg) { app, err in
@@ -4173,7 +4177,9 @@ public final class CommandExecutor: @unchecked Sendable {
         if Thread.isMainThread {
             launchWork()
         } else {
-            DispatchQueue.main.async(execute: launchWork)
+            // Do not leave a queued launch behind when the command times out
+            // and releases its actuator lock. Recheck ownership on main.
+            DispatchQueue.main.sync(execute: launchWork)
         }
 
         if done.wait(timeout: .now() + 5.0) == .timedOut {
@@ -4607,25 +4613,97 @@ public final class CommandExecutor: @unchecked Sendable {
         return !privacyPolicy.isProtectedBundleID(frontmostBundleIDProvider()) && !isCancelled(generation)
     }
 
+    /// Unmapped virtual keycode (`0xFF`) used for `keyboardSetUnicodeString` injection so macOS
+    /// phonetic IMEs (`SCIM` Pinyin / Japanese / Korean) never mistake virtualKey `0` (`kVK_ANSI_A`)
+    /// for a physical `'a'` / candidate-selection keystroke.
+    public static let unicodeInjectionVirtualKey: CGKeyCode = 0xFF
+
+    public enum UnicodeInjectionPiece: Equatable, Sendable {
+        case controlKey(Character)
+        case utf16Chunk([UniChar])
+    }
+
+    /// Splits `text` into control keys (`\n`, `\r`, `\t`) and UTF-16 chunks capped at `maxUnits`
+    /// (`<= 16` UTF-16 code units, never splitting UTF-16 surrogate pairs). Multi-unit chunks
+    /// bypass macOS `IMK` single-key Pinyin composition while respecting `CGEvent` buffer limits.
+    public static func chunkUnicodeForCGEvent(_ text: String, maxUnits: Int = 16) -> [UnicodeInjectionPiece] {
+        let cap = max(1, min(20, maxUnits))
+        var pieces: [UnicodeInjectionPiece] = []
+        var buffer: [UniChar] = []
+        for ch in text {
+            if ch == "\n" || ch == "\r" || ch == "\t" {
+                if !buffer.isEmpty {
+                    pieces.append(.utf16Chunk(buffer))
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                pieces.append(.controlKey(ch))
+                continue
+            }
+            let units = Array(String(ch).utf16)
+            if !buffer.isEmpty && (buffer.count + units.count > cap) {
+                pieces.append(.utf16Chunk(buffer))
+                buffer.removeAll(keepingCapacity: true)
+            }
+            buffer.append(contentsOf: units)
+            if buffer.count >= cap {
+                pieces.append(.utf16Chunk(buffer))
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+        if !buffer.isEmpty {
+            pieces.append(.utf16Chunk(buffer))
+        }
+        return pieces
+    }
+
+    public static func isIMEInputModeActive() -> Bool {
+        let query: () -> Bool = {
+            guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else {
+                return false
+            }
+            if let rawType = TISGetInputSourceProperty(source, kTISPropertyInputSourceType) {
+                let cfType = Unmanaged<CFString>.fromOpaque(rawType).takeUnretainedValue() as String
+                if cfType == (kTISTypeKeyboardInputMode as String) || cfType == (kTISTypeKeyboardInputMethodWithoutModes as String) {
+                    return true
+                }
+            }
+            if let rawID = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) {
+                let sourceID = (Unmanaged<CFString>.fromOpaque(rawID).takeUnretainedValue() as String).lowercased()
+                if sourceID.contains("inputmethod") || sourceID.contains("scim") || sourceID.contains("tcim") || sourceID.contains("kotoeri") {
+                    return true
+                }
+            }
+            return false
+        }
+        return Thread.isMainThread ? query() : DispatchQueue.main.sync(execute: query)
+    }
+
     func postUnicodeText(
         _ text: String, targetPID: pid_t?, inputPID: pid_t?, generation: UInt64, expectedRev: UInt64? = nil,
-        validate: () -> Bool = { true }, send: ((CGEvent, pid_t?) -> Void)? = nil
+        groupForIME: Bool = false, validate: () -> Bool = { true }, send: ((CGEvent, pid_t?) -> Void)? = nil
     ) -> InputDelivery {
         let src = makeEventSource()
         let post = send ?? { self.deliver($0, to: $1) }
         var progress = InputDelivery.notStarted
-        for ch in text {
-            // Allocate a complete pair before posting either event. A control
-            // character is just as consequential as a printable grapheme.
-            let control = ch == "\n" || ch == "\r" || ch == "\t"
-            let code = control ? CGKeyCode(ch == "\t" ? kVK_Tab : kVK_Return) : 0
+        let pieces = groupForIME ? Self.chunkUnicodeForCGEvent(text, maxUnits: expectedRev == nil ? 16 : 2)
+            : text.flatMap { Self.chunkUnicodeForCGEvent(String($0)) }
+        for piece in pieces {
+            let code: CGKeyCode
+            let control: Bool
+            switch piece {
+            case .controlKey(let ch):
+                code = CGKeyCode(ch == "\t" ? kVK_Tab : kVK_Return)
+                control = true
+            case .utf16Chunk:
+                code = Self.unicodeInjectionVirtualKey
+                control = false
+            }
+            // Allocate both events before sending either one, even for controls.
             guard let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
                   let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false) else { return progress }
-            if control {
-                down.flags = []
-                up.flags = []
-            } else {
-                let units = Array(String(ch).utf16)
+            down.flags = []
+            up.flags = []
+            if case .utf16Chunk(let units) = piece {
                 units.withUnsafeBufferPointer { buf in
                     down.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
                     up.keyboardSetUnicodeString(stringLength: buf.count, unicodeString: buf.baseAddress)
@@ -4707,6 +4785,144 @@ public final class CommandExecutor: @unchecked Sendable {
         guard modifierTracker.takePress(main, preferredPID: targetPID, exactPID: true) != nil else { return .partial }
         let released = send(resolved.code, false, completed ? flags : modifierTracker.activeModifierFlags(targetPID: targetPID), targetPID)
         return completed && released ? .complete : .partial
+    }
+}
+
+public struct WatchedProcessIdentity: Equatable, Sendable {
+    public let pid: pid_t
+    public let startTimeSec: Int
+    public let startTimeUsec: Int32
+    public let isZombie: Bool
+
+    public init(pid: pid_t, startTimeSec: Int, startTimeUsec: Int32, isZombie: Bool) {
+        self.pid = pid
+        self.startTimeSec = startTimeSec
+        self.startTimeUsec = startTimeUsec
+        self.isZombie = isZombie
+    }
+}
+
+/// `kqueue` (`EVFILT_PROC` / `NOTE_EXIT` via `DispatchSource.makeProcessSource`) parent-death
+/// watchdog [D4-04]. Guarantees `<200ms` modifier-release & self-exit even if the parent
+/// host process receives `SIGKILL` (`kill -9`), with `sysctl(KERN_PROC_PID)` start-time &
+/// zombie verification before and after `kqueue` registration to defeat PID-reuse TOCTOU.
+public final class ParentDeathWatchdog: @unchecked Sendable {
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.heylinger.skydive.parent-watchdog", qos: .userInteractive)
+    private var processSource: DispatchSourceProcess?
+    private var hasFired = false
+    private var isStopped = false
+
+    public init() {}
+
+    deinit {
+        stop()
+    }
+
+    public static func queryProcessIdentity(pid: pid_t) -> WatchedProcessIdentity? {
+        guard pid > 0 else { return nil }
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        let rc = mib.withUnsafeMutableBufferPointer { mibPtr in
+            Darwin.sysctl(mibPtr.baseAddress, UInt32(mibPtr.count), &info, &size, nil, 0)
+        }
+        guard rc == 0, size > 0, info.kp_proc.p_pid == pid else {
+            return nil
+        }
+        let isZombie = Int32(info.kp_proc.p_stat) == SZOMB
+        return WatchedProcessIdentity(
+            pid: pid,
+            startTimeSec: info.kp_proc.p_starttime.tv_sec,
+            startTimeUsec: info.kp_proc.p_starttime.tv_usec,
+            isZombie: isZombie
+        )
+    }
+
+    /// Starts watching `parentPID` for exit. Validates `expectedIdentity` (process start
+    /// timestamp + non-zombie status) both before and after `EVFILT_PROC` attachment.
+    public func start(
+        parentPID: pid_t,
+        verifyDirectParent: Bool = false,
+        expectedIdentity: WatchedProcessIdentity? = nil,
+        onParentExited: @escaping @Sendable () -> Void
+    ) {
+        guard parentPID > 1 else { return }
+        stop()
+        lock.withLock {
+            isStopped = false
+            hasFired = false
+        }
+
+        let baselineIdentity = expectedIdentity ?? Self.queryProcessIdentity(pid: parentPID)
+        let isAlreadyDead: () -> Bool = {
+            if verifyDirectParent && Darwin.getppid() != parentPID {
+                return true
+            }
+            guard let live = Self.queryProcessIdentity(pid: parentPID), !live.isZombie else {
+                return true
+            }
+            if let expected = baselineIdentity {
+                if expected.isZombie ||
+                    live.startTimeSec != expected.startTimeSec ||
+                    live.startTimeUsec != expected.startTimeUsec {
+                    return true
+                }
+            }
+            return false
+        }
+
+        if isAlreadyDead() {
+            fireOnce(onParentExited)
+            return
+        }
+
+        let src = DispatchSource.makeProcessSource(
+            identifier: parentPID,
+            eventMask: .exit,
+            queue: queue
+        )
+        src.setEventHandler { [weak self] in
+            self?.fireOnce(onParentExited)
+        }
+        lock.withLock {
+            processSource = src
+        }
+        src.resume()
+
+        // Post-registration TOCTOU check: close the microsecond window between initial
+        // liveness check and `EVFILT_PROC` attachment in the kernel.
+        if isAlreadyDead() {
+            fireOnce(onParentExited)
+        }
+    }
+
+    public func stop() {
+        let src = lock.withLock { () -> DispatchSourceProcess? in
+            isStopped = true
+            let existing = processSource
+            processSource = nil
+            return existing
+        }
+        src?.cancel()
+    }
+
+    private func fireOnce(_ callback: @escaping @Sendable () -> Void) {
+        let shouldInvoke = lock.withLock { () -> Bool in
+            guard !isStopped, !hasFired else { return false }
+            hasFired = true
+            return true
+        }
+        guard shouldInvoke else { return }
+        let src = lock.withLock { () -> DispatchSourceProcess? in
+            let existing = processSource
+            processSource = nil
+            return existing
+        }
+        src?.cancel()
+        queue.async {
+            callback()
+        }
     }
 }
 

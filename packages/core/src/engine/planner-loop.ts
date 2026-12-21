@@ -11,6 +11,10 @@ import {
   type CompleteFrame,
   type ResolvedCoordinateSpace,
 } from "../display/composition.js";
+import {
+  refinePointWithRoiCrop,
+  shouldRefineCoordinateWithRoi,
+} from "../display/grounding-refine.js";
 import { AXTreeDiffer } from "../display/ax-differ.js";
 import {
   assertVisionSupport,
@@ -18,9 +22,11 @@ import {
   formatAxElementLine,
   isPokeSurvivorTask,
   MAX_PROMPT_AX_ELEMENTS,
+  resolveModelCapabilities,
   type ModelAdapter,
   type ModelTurnUsage,
   type PlannerTurnInput,
+  type SkydiveSessionHistoryEntry,
   type TurnHistoryEntry,
 } from "../models/adapters.js";
 import { CodexUpdateUnavailable } from "../models/codex-app-server.js";
@@ -68,6 +74,7 @@ import {
   type ConfirmPromptOutcome,
   type SafetyVerdict,
 } from "../safety/safety-gate.js";
+import type { SkydiveActionProvenance } from "../safety/fast-decider.js";
 import type { AppNotesStore } from "../settings/app-notes.js";
 import {
   advancesFollow,
@@ -103,6 +110,13 @@ function requestsConversationalAnswer(text: string): boolean {
   );
 }
 
+export interface ConfirmTokenBinding extends GuardianBinding {
+  readonly sessionId?: string;
+  readonly turnId: string;
+  readonly actionId: string;
+  readonly expiresAtMs: number;
+}
+
 export interface PlannerDispatchSink {
   sendLabelUpdated(
     state: SkydiveBuddyState,
@@ -132,7 +146,7 @@ export interface PlannerDispatchSink {
     cmdId: string,
     summary: string,
     countdownS: number,
-    binding: GuardianBinding,
+    binding: ConfirmTokenBinding,
   ): void;
   sendSay(text: string, speak: boolean): void;
   onResume?(): void;
@@ -179,6 +193,7 @@ export interface StepTiming {
   axWaitMs?: number;
   axFrameSeq?: number;
   replacedByFrameSeq?: number;
+  roiRefined?: boolean;
 }
 
 interface StepObservation {
@@ -204,6 +219,7 @@ export interface TurnTelemetry {
   readonly validationRetryCount: number;
   readonly compactionWindowIndex?: number;
   readonly instantFastPath?: boolean;
+  readonly roiRefinedCount?: number;
 }
 
 /**
@@ -258,6 +274,17 @@ export interface PlannerLoopOptions {
   readonly maxTurns?: number;
   readonly settleTimeoutMs?: number;
   readonly getCompanionCapabilities?: () => ReadonlySet<string>;
+  readonly getSessionId?: () => string | undefined;
+  readonly enableTwoStageRoiRefinement?: boolean;
+  readonly cropRoi?: (
+    roiRect: readonly [number, number, number, number],
+    frame: CompleteFrame,
+  ) => Promise<Uint8Array | undefined> | Uint8Array | undefined;
+  readonly onSecurityBlocked?: (event: {
+    readonly code: string;
+    readonly line: string;
+    readonly turnId: string;
+  }) => void;
   readonly nowMs?: () => number;
 }
 
@@ -265,6 +292,12 @@ interface PendingConfirm {
   readonly checkId: string;
   readonly confirmId: string;
   readonly cmdId: string;
+  readonly sessionId?: string;
+  readonly turnId: string;
+  readonly actionId: string;
+  readonly requiresStrictBinding: boolean;
+  readonly expiresAtMs: number;
+  readonly expiresAtMonoMs: number;
   readonly resolve: (outcome: ConfirmPromptOutcome) => void;
   timer: NodeJS.Timeout | undefined;
 }
@@ -386,7 +419,7 @@ function matchesOpenTarget(
   return lastSegment === req;
 }
 
-function canAcceptDoneLocally(options: {
+export function canAcceptDoneLocally(options: {
   readonly step: number;
   readonly singleActionConfirmed: boolean;
   readonly actingResults: readonly {
@@ -502,14 +535,31 @@ export class PlannerLoop {
   readonly #defaultMaxTurns: number | undefined;
   readonly #settleTimeoutMs: number;
   readonly #getCompanionCapabilities: (() => ReadonlySet<string>) | undefined;
+  readonly #getSessionId: (() => string | undefined) | undefined;
+  readonly #enableTwoStageRoiRefinement: boolean;
+  readonly #cropRoi:
+    | ((
+        roiRect: readonly [number, number, number, number],
+        frame: CompleteFrame,
+      ) => Promise<Uint8Array | undefined> | Uint8Array | undefined)
+    | undefined;
+  readonly #onSecurityBlocked:
+    | ((event: {
+        readonly code: string;
+        readonly line: string;
+        readonly turnId: string;
+      }) => void)
+    | undefined;
   readonly #nowMs: () => number;
   readonly #queue = new TurnExecutionQueue();
 
   #turnCounter = 0;
   #cmdCounter = 0;
+  #actionCounter = 0;
   #batchSeq = 0;
   #inspectCounter = 0;
   #confirmCounter = 0;
+  readonly #consumedConfirmTokens = new Set<string>();
   #holdEpoch = 0;
   #holdStartedAtMs = 0;
   #holdFrameSeq = 0;
@@ -522,6 +572,8 @@ export class PlannerLoop {
   #pendingRelease: PendingInputRelease | undefined;
   #speechHeld = false;
   #speechHoldResolvers: Array<() => void> = [];
+  #idleResolvers: Array<() => void> = [];
+  #commandDrainResolvers: Array<() => void> = [];
   #userInteractionYielded = false;
   #takeoverRevision?: number;
   #lastUserInteractionAtMs = 0;
@@ -542,11 +594,132 @@ export class PlannerLoop {
     this.#defaultMaxTurns = options.maxTurns;
     this.#settleTimeoutMs = options.settleTimeoutMs ?? 1_000;
     this.#getCompanionCapabilities = options.getCompanionCapabilities;
+    this.#getSessionId = options.getSessionId;
+    this.#enableTwoStageRoiRefinement =
+      options.enableTwoStageRoiRefinement ?? true;
+    this.#cropRoi = options.cropRoi;
+    this.#onSecurityBlocked = options.onSecurityBlocked;
     this.#nowMs = options.nowMs ?? (() => performance.now());
+  }
+
+  #rememberConsumedConfirmTokens(...tokens: Array<string | undefined>): void {
+    for (const tok of tokens) {
+      if (!tok) continue;
+      this.#consumedConfirmTokens.delete(tok);
+      this.#consumedConfirmTokens.add(tok);
+      while (this.#consumedConfirmTokens.size > 256) {
+        const oldest = this.#consumedConfirmTokens.values().next().value;
+        if (oldest === undefined) break;
+        this.#consumedConfirmTokens.delete(oldest);
+      }
+    }
   }
 
   get isRunning(): boolean {
     return this.#activeTurn !== undefined;
+  }
+
+  get hasHeldInput(): boolean {
+    return !!this.#activeTurn?.held || !!this.#pendingRelease;
+  }
+
+  /** Reuse the turn-final release receipt before handing the device to another
+   * actuator. Only retry the cleanup, never the interrupted command. */
+  async drainHeldInputs(
+    signal: AbortSignal,
+    orphan?: HeldInputOwner,
+  ): Promise<boolean> {
+    if (this.#pendingRelease?.retry)
+      this.#requestInputRelease(this.#pendingRelease.owner);
+    else if (!this.#pendingRelease && orphan) this.#requestInputRelease(orphan);
+    const pending = this.#pendingRelease;
+    return pending
+      ? this.#waitForRelease(pending, signal)
+      : !this.#activeTurn?.held;
+  }
+
+  get pendingCommandReceiptCount(): number {
+    return this.#pendingResults.size;
+  }
+
+  #notifyIfCommandReceiptsDrained(): void {
+    if (
+      this.#pendingResults.size === 0 &&
+      this.#commandDrainResolvers.length > 0
+    ) {
+      const resolvers = this.#commandDrainResolvers.splice(0);
+      for (const r of resolvers) r();
+    }
+  }
+
+  /**
+   * Deterministically waits for any active turn AND all in-flight command
+   * receipts (including turn-final `release all` and `ActionSettler` receipts)
+   * to settle within `timeoutMs`, never leaving a hanging Promise [D4-08].
+   */
+  async waitForInFlightDrain(timeoutMs = 1_500): Promise<{
+    readonly drained: boolean;
+    readonly remainingCommands: number;
+    readonly turnActive: boolean;
+  }> {
+    const budget = Math.max(1, timeoutMs);
+    const startedAt = performance.now();
+    await this.waitForIdle(budget);
+    if (this.#pendingResults.size > 0) {
+      const rem = Math.max(1, budget - (performance.now() - startedAt));
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const onDrained = (): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          const idx = this.#commandDrainResolvers.indexOf(onDrained);
+          if (idx >= 0) this.#commandDrainResolvers.splice(idx, 1);
+          resolve();
+        }, rem);
+        timer.unref?.();
+        this.#commandDrainResolvers.push(onDrained);
+      });
+    }
+    return {
+      drained: !this.#activeTurn && this.#pendingResults.size === 0,
+      remainingCommands: this.#pendingResults.size,
+      turnActive: this.#activeTurn !== undefined,
+    };
+  }
+
+  /**
+   * Resolves `true` once any active turn finishes unwinding (`#activeTurn === undefined`),
+   * or `false` if `timeoutMs` expires first [D2-07].
+   */
+  async waitForIdle(timeoutMs = 500): Promise<boolean> {
+    if (!this.#activeTurn) return true;
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const onIdle = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(
+        () => {
+          if (settled) return;
+          settled = true;
+          const idx = this.#idleResolvers.indexOf(onIdle);
+          if (idx >= 0) this.#idleResolvers.splice(idx, 1);
+          resolve(!this.#activeTurn);
+        },
+        Math.max(1, timeoutMs),
+      );
+      timer.unref?.();
+      this.#idleResolvers.push(onIdle);
+    });
   }
 
   get hasPendingConfirm(): boolean {
@@ -688,15 +861,41 @@ export class PlannerLoop {
   }
 
   handleConfirmResponse(data: ConfirmResponseData): boolean {
+    if (
+      this.#consumedConfirmTokens.has(data.confirm_id) ||
+      (data.action_id !== undefined &&
+        this.#consumedConfirmTokens.has(data.action_id))
+    ) {
+      return false;
+    }
     const pending = this.#pendingConfirm;
     if (!pending || pending.confirmId !== data.confirm_id) {
       return false;
     }
-    this.#pendingConfirm = undefined;
-    if (pending.timer) {
-      clearTimeout(pending.timer);
+    if (
+      this.#nowMs() >= pending.expiresAtMonoMs ||
+      Date.now() >= pending.expiresAtMs
+    ) {
+      pending.resolve({ approved: false, cancelReason: "confirm_expired" });
+      return false;
     }
-    this.#activeTurn?.timeout.resume();
+    if (
+      pending.requiresStrictBinding &&
+      (!data.turn_id ||
+        !data.action_id ||
+        (pending.sessionId !== undefined && !data.session_id))
+    ) {
+      return false;
+    }
+    if (
+      (data.session_id !== undefined &&
+        pending.sessionId !== undefined &&
+        data.session_id !== pending.sessionId) ||
+      (data.turn_id !== undefined && data.turn_id !== pending.turnId) ||
+      (data.action_id !== undefined && data.action_id !== pending.actionId)
+    ) {
+      return false;
+    }
     const approved =
       data.approved &&
       data.source === "tab" &&
@@ -712,6 +911,7 @@ export class PlannerLoop {
     clearTimeout(pending.timer);
     this.#pendingResults.delete(data.cmd_id);
     pending.resolve(data);
+    this.#notifyIfCommandReceiptsDrained();
     return true;
   }
 
@@ -729,10 +929,7 @@ export class PlannerLoop {
     this.#logger.info("skydive.planner.turn_cancelled", { reason });
 
     if (this.#pendingConfirm) {
-      const pending = this.#pendingConfirm;
-      this.#pendingConfirm = undefined;
-      if (pending.timer) clearTimeout(pending.timer);
-      pending.resolve({ approved: false, cancelReason: reason });
+      this.#pendingConfirm.resolve({ approved: false, cancelReason: reason });
     }
 
     for (const [cmdId, entry] of this.#pendingResults.entries()) {
@@ -741,6 +938,7 @@ export class PlannerLoop {
       this.#pendingResults.delete(cmdId);
       entry.resolve({ cmd_id: cmdId, ok: false, error: reason });
     }
+    this.#notifyIfCommandReceiptsDrained();
 
     this.#queue.cancelAll(reason);
     if (turn) {
@@ -807,6 +1005,8 @@ export class PlannerLoop {
     readonly answerOnly?: boolean;
     readonly readScreen?: boolean;
     readonly memoryTaskId?: number;
+    readonly sessionHistory?: readonly SkydiveSessionHistoryEntry[];
+    readonly provenance?: SkydiveActionProvenance;
     readonly targetBundleId?: string;
     readonly targetPid?: number;
     readonly submittedMonotonicMs?: number;
@@ -858,8 +1058,13 @@ export class PlannerLoop {
       this.#model.model,
     );
     const model = this.#model;
+    const initialCompanionCaps = this.#getCompanionCapabilities?.();
+    const initialModelCaps = resolveModelCapabilities(
+      model,
+      initialCompanionCaps,
+    );
     const observing =
-      model.supportsVision &&
+      initialModelCaps.supportsVision &&
       model.provider !== "fake" &&
       (model.provider === "codex-cli" || params.mode !== "dry-run");
     const needsFrame =
@@ -873,7 +1078,7 @@ export class PlannerLoop {
     const needsVerification =
       needsFrame && (params.mode === "drive" || params.mode === "background");
     const actionTurns = needsVerification
-      ? model.defaultActionTurns
+      ? initialModelCaps.defaultActionTurns
       : undefined;
     // A local instant command can be rejected with stale_context before the
     // native side sends any input. Reserve one bounded re-observation turn so
@@ -885,7 +1090,7 @@ export class PlannerLoop {
           params.maxTurns ??
             this.#defaultMaxTurns ??
             actionTurns ??
-            (model.provider === "fake" ? 1 : 8),
+            initialModelCaps.defaultActionTurns,
         );
     const turnTimeoutMs = isPokeSurvivorTask(params.userText)
       ? Math.max(this.#turnTimeoutMs, 15 * 60_000)
@@ -1024,6 +1229,7 @@ export class PlannerLoop {
     let sawCachedInputTokens = false;
     let emptyActionCount = 0;
     let validationRetryCount = 0;
+    let roiRefinedCount = 0;
     let doneSummary: string | undefined;
     // Persist delivery across model steps. A completion label is status only.
     let turnHasConversationalReply = false;
@@ -1063,6 +1269,7 @@ export class PlannerLoop {
       validationRetryCount,
       compactionWindowIndex: compactor.windowIndex,
       instantFastPath: isInstantFastPath ? true : undefined,
+      ...(roiRefinedCount > 0 ? { roiRefinedCount } : {}),
     });
 
     let userYieldCount = 0;
@@ -1104,13 +1311,8 @@ export class PlannerLoop {
     try {
       // A rejected drain blocks its successor. A later request must retry
       // that same owner's cleanup before it can acquire any new inputs.
-      if (this.#pendingRelease?.retry)
-        this.#requestInputRelease(this.#pendingRelease.owner);
       if (this.#pendingRelease) {
-        const released = await this.#waitForRelease(
-          this.#pendingRelease,
-          turnAbort.signal,
-        );
+        const released = await this.drainHeldInputs(turnAbort.signal);
         if (!released && !turnAbort.signal.aborted && this.#activeTurn === turn)
           this.cancelActiveTurn("input_release_failed");
       }
@@ -1277,12 +1479,17 @@ export class PlannerLoop {
           break;
         }
         // Leave one observation for the model to verify the result.
+        const stepCompanionCaps = this.#getCompanionCapabilities?.();
+        const stepModelCaps = resolveModelCapabilities(
+          model,
+          stepCompanionCaps,
+        );
         const limit = Math.min(12, maxTurns - step);
         const allowFollow =
           needsFrame &&
           awaitCommandResults &&
           params.mode === "drive" &&
-          model.canFollow &&
+          stepModelCaps.canFollow &&
           !instantLines &&
           (follow || (!followUsed && limit >= 2)) &&
           !heldModifiers.size &&
@@ -1494,10 +1701,14 @@ export class PlannerLoop {
           systemPrompt: params.systemPrompt,
           sessionContext: params.sessionContext,
           memoryTaskId: params.memoryTaskId,
+          sessionHistory: params.sessionHistory,
+          nowMs: this.#nowMs(),
           turnNumber: maxTurns > 1 ? step : undefined,
           maxTurns: maxTurns > 1 ? maxTurns : undefined,
           maxOutputTokens:
-            maxTurns > 1 && params.mode !== "guide" ? 256 : undefined,
+            maxTurns > 1 && params.mode !== "guide"
+              ? stepModelCaps.stepMaxOutputTokens
+              : undefined,
           supportedVerbs:
             supportedVerbs && supportedVerbs.size > 0
               ? supportedVerbs
@@ -1540,11 +1751,17 @@ export class PlannerLoop {
           inspectJpeg: pendingInspectJpeg,
           inspectRect: pendingInspectRect,
           roiJpeg:
-            !pendingInspectJpeg && companionCaps?.has("roi_frame")
+            !pendingInspectJpeg &&
+            stepModelCaps.supportsSecondaryRoiImage &&
+            (companionCaps?.has("roi_frame") ||
+              companionCaps?.has("binary.roi_jpeg"))
               ? frame?.roiJpeg
               : undefined,
           roiRect:
-            !pendingInspectJpeg && companionCaps?.has("roi_frame")
+            !pendingInspectJpeg &&
+            stepModelCaps.supportsSecondaryRoiImage &&
+            (companionCaps?.has("roi_frame") ||
+              companionCaps?.has("binary.roi_jpeg"))
               ? frame?.meta?.roi_rect
               : undefined,
           onRateLimited: () => providerRetry(true),
@@ -1635,6 +1852,7 @@ export class PlannerLoop {
         let stepOnlySteerActions = true;
         let stepHadInspect = false;
         let peekDisplay: number | undefined;
+        let stepRoiRefined = false;
         let stepHadOpen = false;
         let stepBatchHalted = false;
         let rejectedDone = false;
@@ -1701,6 +1919,24 @@ export class PlannerLoop {
                 code: outcome.code,
                 error: outcome.error,
               });
+              if (outcome.code === "FORBIDDEN_UNTRUSTED_DELEGATION") {
+                this.#logger.warn(
+                  "skydive.security.untrusted_delegation_blocked",
+                  {
+                    code: outcome.code,
+                    turn_id: turn.turnId,
+                  },
+                );
+                this.#onSecurityBlocked?.({
+                  code: outcome.code,
+                  line: outcome.line,
+                  turnId: turn.turnId,
+                });
+                turn.cancelledReason = "untrusted_delegation_blocked";
+                generation.abort();
+                turn.abort.abort();
+                break;
+              }
               feedback.push(
                 `Parse error (${outcome.code}): ${outcome.error} for line "${outcome.line.slice(0, 80)}"`,
               );
@@ -2003,6 +2239,213 @@ export class PlannerLoop {
               stepHasActingLine = true;
               timing.actionFrameSeq ??= actionMeta?.seq;
             }
+            // Stage-2 1:1 native Retina ROI refinement for coarse 4K / dense-icon /
+            // unlabelled canvas coordinates before safety hit-testing & dispatch.
+            if (
+              this.#enableTwoStageRoiRefinement &&
+              !stepRoiRefined &&
+              !localLines &&
+              !continuation &&
+              frame?.jpeg &&
+              actionMeta &&
+              cmd.targetPoint &&
+              cmd.elementIndex === undefined &&
+              stepModelCaps.supportsSecondaryRoiImage &&
+              (this.#cropRoi !== undefined ||
+                ((companionCaps?.has("roi_frame") ||
+                  companionCaps?.has("binary.roi_jpeg")) &&
+                  this.#sink.sendInspectRequest !== undefined))
+            ) {
+              const coarseGlobal = actionObservation.composition.toGlobalPoint(
+                cmd.targetPoint[0],
+                cmd.targetPoint[1],
+                effectiveSpace,
+              );
+              const coarseHit = actionObservation.ax
+                ? this.#frameRing.findAxElementAtPoint(
+                    coarseGlobal.x,
+                    coarseGlobal.y,
+                    actionObservation.ax,
+                  )
+                : undefined;
+              if (
+                shouldRefineCoordinateWithRoi({
+                  command: cmd,
+                  frameMeta: actionMeta,
+                  hitElement: coarseHit,
+                  alreadyHasSecondaryCrop: Boolean(
+                    stepInput.inspectJpeg || stepInput.roiJpeg,
+                  ),
+                })
+              ) {
+                stepRoiRefined = true;
+                const [dispX, dispY, dispW, dispH] =
+                  actionMeta.active_display_rect;
+                const nativeW = Math.max(
+                  actionMeta.width,
+                  Math.round(dispW * Math.max(1, actionMeta.scale)),
+                );
+                const nativeH = Math.max(
+                  actionMeta.height,
+                  Math.round(dispH * Math.max(1, actionMeta.scale)),
+                );
+                const frameW = Math.max(1, actionMeta.width);
+                const frameH = Math.max(1, actionMeta.height);
+                const coarseForRoi: readonly [number, number] =
+                  effectiveSpace === "pixels"
+                    ? [
+                        Math.round((cmd.targetPoint[0] / frameW) * nativeW),
+                        Math.round((cmd.targetPoint[1] / frameH) * nativeH),
+                      ]
+                    : cmd.targetPoint;
+                const refinedOutcome = await refinePointWithRoiCrop({
+                  adapter: model,
+                  userText: params.userText,
+                  coarsePoint: coarseForRoi,
+                  frameMeta: actionMeta,
+                  nativeSize: [nativeW, nativeH],
+                  coordinateSpace: effectiveSpace,
+                  mode: params.mode,
+                  systemPrompt: params.systemPrompt,
+                  signal: turnAbort.signal,
+                  cropRoi: async (roiRect) => {
+                    if (this.#cropRoi && frame.jpeg) {
+                      return this.#cropRoi(roiRect, {
+                        ...frame,
+                        meta: actionMeta,
+                        jpeg: frame.jpeg,
+                      });
+                    }
+                    if (!this.#sink.sendInspectRequest) {
+                      return frame.roiJpeg;
+                    }
+                    const [rx, ry, rw, rh] = roiRect;
+                    const globalRect: readonly [
+                      number,
+                      number,
+                      number,
+                      number,
+                    ] = [
+                      Math.round((dispX + (rx / nativeW) * dispW) * 100) / 100,
+                      Math.round((dispY + (ry / nativeH) * dispH) * 100) / 100,
+                      Math.round((rw / nativeW) * dispW * 100) / 100,
+                      Math.round((rh / nativeH) * dispH * 100) / 100,
+                    ];
+                    const roiReqId = "roi-stage2-" + ++this.#inspectCounter;
+                    const preSeq = this.#composition.frameSeq;
+                    if (!companionCaps?.has("roi.native_1x")) {
+                      // Explicit legacy fallback when companion has not negotiated `roi.native_1x`:
+                      // request a higher-tier full-display inspect frame and crop locally via `#cropRoi`
+                      // (or use pre-pushed `frame.roiJpeg`), never mistaking a full-screen JPEG for a crop.
+                      if (!this.#cropRoi) {
+                        return frame.roiJpeg;
+                      }
+                      const legacySent = this.#sink.sendInspectRequest({
+                        request_id: roiReqId,
+                        tier: "inspect",
+                        rect: globalRect,
+                        capture_monotonic_ms: stepCaptureMonotonicMs,
+                      });
+                      if (legacySent === false) return frame.roiJpeg;
+                      const legacyFull = await this.#frameRing.waitForFrame(
+                        (f) =>
+                          f.seq > preSeq &&
+                          f.frameGen === turn.frameGen &&
+                          f.meta.request_id === roiReqId,
+                        450,
+                        turnAbort.signal,
+                      );
+                      if (!legacyFull?.jpeg) return frame.roiJpeg;
+                      return this.#cropRoi(roiRect, legacyFull);
+                    }
+                    const sent = this.#sink.sendInspectRequest({
+                      request_id: roiReqId,
+                      tier: "inspect",
+                      rect: globalRect,
+                      roi_native_1x: true,
+                      capture_monotonic_ms: stepCaptureMonotonicMs,
+                    });
+                    if (sent === false) return undefined;
+                    const roiFrame = await this.#frameRing.waitForRoiFrame(
+                      (f) =>
+                        f.seq > preSeq &&
+                        f.frameGen === turn.frameGen &&
+                        f.meta.request_id === roiReqId &&
+                        f.meta.roi_rect !== undefined,
+                      450,
+                      turnAbort.signal,
+                    );
+                    return roiFrame?.roiJpeg;
+                  },
+                });
+                if (
+                  turn.abort.signal.aborted ||
+                  turn.cancelledReason ||
+                  generation.signal.aborted
+                ) {
+                  break;
+                }
+                if (refinedOutcome.stage2Usage) {
+                  totalInputTokens +=
+                    refinedOutcome.stage2Usage.inputTokens ?? 0;
+                  totalOutputTokens +=
+                    refinedOutcome.stage2Usage.outputTokens ?? 0;
+                }
+                if (refinedOutcome.refined) {
+                  const [rawPx, rawPy] = refinedOutcome.point;
+                  const px =
+                    effectiveSpace === "pixels"
+                      ? Math.max(
+                          0,
+                          Math.min(
+                            frameW - 1,
+                            Math.round((rawPx / nativeW) * frameW),
+                          ),
+                        )
+                      : rawPx;
+                  const py =
+                    effectiveSpace === "pixels"
+                      ? Math.max(
+                          0,
+                          Math.min(
+                            frameH - 1,
+                            Math.round((rawPy / nativeH) * frameH),
+                          ),
+                        )
+                      : rawPy;
+                  timing.roiRefined = true;
+                  roiRefinedCount += 1;
+                  const nextArgs = [...cmd.args];
+                  if (
+                    typeof nextArgs[0] === "number" &&
+                    typeof nextArgs[1] === "number"
+                  ) {
+                    nextArgs[0] = px;
+                    nextArgs[1] = py;
+                  }
+                  const nextRect =
+                    cmd.verb === "circle" && cmd.rect
+                      ? ([
+                          px - cmd.rect[2] / 2,
+                          py - cmd.rect[3] / 2,
+                          cmd.rect[2],
+                          cmd.rect[3],
+                        ] as const)
+                      : cmd.rect;
+                  const rebuiltLine = cmd.line.replace(
+                    /^(\s*[a-z_]+\s+)\d+\s+\d+/i,
+                    `$1${px} ${py}`,
+                  );
+                  cmd = {
+                    ...cmd,
+                    line: rebuiltLine,
+                    args: nextArgs,
+                    targetPoint: [px, py],
+                    rect: nextRect,
+                  };
+                }
+              }
+            }
             stepParsedLines.push(cmd.line);
             if (cmd.verb === "done") {
               stepSawDone = true;
@@ -2011,6 +2454,14 @@ export class PlannerLoop {
               stepActingExecuted > 0 ||
               queuedTasks.length > 0 ||
               stepParsedLines.length > 1;
+
+            const stepProvenance: SkydiveActionProvenance =
+              params.provenance ??
+              (continuation
+                ? "follow_continuation"
+                : isInstantFastPath
+                  ? "instant_command"
+                  : "model_turn");
 
             const dispatchParsedCommand = (
               execCmd: ParsedCommand,
@@ -2024,6 +2475,7 @@ export class PlannerLoop {
                 execCmd,
                 {
                   mode: params.mode,
+                  provenance: stepProvenance,
                   observation: actionObservation,
                   binding: opts?.isAutoRelease ? undefined : binding,
                   readLabelsAfter:
@@ -2541,7 +2993,7 @@ export class PlannerLoop {
         const watch = new AbortController();
         if (
           !continuation &&
-          model.canRefreshObservation &&
+          stepModelCaps.canRefreshObservation &&
           needsFrame &&
           (params.mode === "drive" || params.mode === "background") &&
           !refreshedBeforeOutput &&
@@ -2589,7 +3041,8 @@ export class PlannerLoop {
                   replace(
                     newer.seq,
                     // Reserve a clean replan and its verification on update failure.
-                    step + 3 <= maxTurns
+                    stepModelCaps.supportsStatefulCanvasUpdate &&
+                      step + 3 <= maxTurns
                       ? new CanvasReplacement(
                           newer.meta,
                           surface.area,
@@ -3535,6 +3988,10 @@ export class PlannerLoop {
       if (this.#activeTurn === turn) {
         this.#activeTurn = undefined;
       }
+      if (!this.#activeTurn && this.#idleResolvers.length > 0) {
+        const waiters = this.#idleResolvers.splice(0);
+        for (const resolve of waiters) resolve();
+      }
     }
   }
 
@@ -3601,6 +4058,7 @@ export class PlannerLoop {
     command: ParsedCommand,
     params: {
       readonly mode: SkydiveMode;
+      readonly provenance?: SkydiveActionProvenance;
       readonly coordinateSpace: ResolvedCoordinateSpace;
       readonly observation: StepObservation;
       readonly binding?: FollowMatch;
@@ -3626,7 +4084,9 @@ export class PlannerLoop {
     },
   ): Promise<boolean> {
     this.#cmdCounter += 1;
+    this.#actionCounter += 1;
     const cmdId = `cmd-${this.#cmdCounter}`;
+    const actionId = `act-${turn.turnId}-${cmdId}-${this.#actionCounter}`;
     const turnFrameGen = turn.frameGen;
     const { composition, ax } = params.observation;
     const indexedTarget =
@@ -3708,6 +4168,8 @@ export class PlannerLoop {
           command,
           {
             mode: params.mode,
+            actionId,
+            provenance: params.provenance,
             frontmostBundleId: this.#composition.frontmostBundleId,
             frontmostApp: this.#composition.frontmostApp,
             targetBundleId: params.targetBundleId ?? ax?.target_bundle_id,
@@ -3792,10 +4254,28 @@ export class PlannerLoop {
           target_bundle_id: params.targetBundleId,
         };
         this.#confirmCounter += 1;
-        const confirmId = "cfm-" + this.#confirmCounter;
+        const confirmId = `cfm-${this.#confirmCounter}`;
+        const sessionId = this.#getSessionId?.();
+        const currentCaps = this.#getCompanionCapabilities?.();
+        // Pin strict token-binding policy onto `PendingConfirm` at creation time
+        // so capability mutation after `confirm.request` can never downgrade it.
+        const requiresStrictBinding = Boolean(
+          sessionId !== undefined ||
+          currentCaps?.has("auth.fd_token") ||
+          currentCaps?.has("confirm_bound"),
+        );
+        const ttlMs = CONFIRM_COUNTDOWN_SECONDS * 1_000;
+        const expiresAtMs = Date.now() + ttlMs;
+        const expiresAtMonoMs = this.#nowMs() + ttlMs;
         turn.timeout.pause();
         this.#sink.sendLabelUpdated("waiting", "Confirmation required");
-        const request = binding;
+        const request: ConfirmTokenBinding = {
+          ...binding,
+          sessionId,
+          turnId: turn.turnId,
+          actionId,
+          expiresAtMs,
+        };
         const outcome = await new Promise<ConfirmPromptOutcome>((resolve) => {
           const onAbort = (): void => {
             pending.resolve({
@@ -3807,11 +4287,18 @@ export class PlannerLoop {
             confirmId,
             cmdId: id,
             checkId,
+            sessionId,
+            turnId: turn.turnId,
+            actionId,
+            requiresStrictBinding,
+            expiresAtMs,
+            expiresAtMonoMs,
             timer: undefined,
             resolve: (result) => {
               if (this.#pendingConfirm === pending)
                 this.#pendingConfirm = undefined;
               if (pending.timer) clearTimeout(pending.timer);
+              this.#rememberConsumedConfirmTokens(confirmId, actionId);
               signal.removeEventListener("abort", onAbort);
               if (this.#activeTurn === turn && !turn.cancelledReason)
                 turn.timeout.resume();
@@ -3825,9 +4312,9 @@ export class PlannerLoop {
             () =>
               pending.resolve({
                 approved: false,
-                cancelReason: "confirm_timeout",
+                cancelReason: "confirm_expired",
               }),
-            CONFIRM_COUNTDOWN_SECONDS * 1_000,
+            ttlMs,
           );
           pending.timer.unref();
           // Do not put text being typed into the visible/voice confirmation.
@@ -4299,6 +4786,7 @@ export class PlannerLoop {
         this.#pendingResults.delete(cmdId);
         onResultTimeout?.();
         resolve({ cmd_id: cmdId, ok: false, error: "command_result_timeout" });
+        this.#notifyIfCommandReceiptsDrained();
       }, this.#commandResultTimeoutMs + waitMs);
       timer.unref();
       this.#pendingResults.set(cmdId, { cmdId, resolve, timer });
