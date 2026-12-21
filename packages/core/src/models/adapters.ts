@@ -909,7 +909,7 @@ function chessMoveHint(request: string, moved = false) {
   if (!move) return;
   const { from, to, single } = move;
   if (moved)
-    return "The one drag has been sent. Do not act again. Check the board and the move list on the fresh image. If correct, output bare done. Otherwise describe the discrepancy in done.";
+    return "The one drag has been sent. Do not act again. Check the board and the move list on the fresh image. Report only the requested verdict.";
   const deltaX = (to.charCodeAt(0) - from.charCodeAt(0)) * 12.5;
   const deltaY = (Number(from[1]) - Number(to[1])) * 12.5;
   const centers = [from, to].map((square) => {
@@ -1436,7 +1436,7 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
       } else if (input.dragPhase) {
         focusHint =
           input.dragPhase === "verify"
-            ? "One drag and release were sent. Inspect the new image for a drop indicator or changed count. The item may reset. Never repeat the drag. Output bare done if successful. Otherwise describe the discrepancy in done."
+            ? "One drag and release were sent. Inspect the new image for a drop indicator or changed count. The item may reset. Never repeat the drag. Report only the requested verdict."
             : "Locate the source and destination centers in the full image. Send one drag X1 Y1 X2 Y2. It includes the release. Do not click or send another drag.";
       } else if (input.calculatorEqualsSent) {
         focusHint =
@@ -1553,7 +1553,11 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
     );
   }
 
-  if (
+  if (input.dragPhase === "verify" || input.chessMoveSent)
+    userLines.push(
+      'Verify the requested drop on the latest screen only. You must not drag again. Respond with just one line. If the move succeeded return done "verified". If wrong, missing or uncertain return done "unverified". Do not add a description.',
+    );
+  else if (
     input.formatRetry &&
     !input.purpose &&
     (input.mode === "drive" || input.mode === "background")

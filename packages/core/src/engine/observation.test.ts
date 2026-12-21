@@ -2308,6 +2308,43 @@ describe("Command observations and receipts", () => {
       expect(view({ ...axes, ...changes })).not.toContain("Square centers");
   });
 
+  it.each([
+    ['done "verified"', true],
+    ['done "unverified"', false],
+    ['done "unclear"', false],
+  ] as const)(
+    "resolves an ambiguous drop report once with no second gesture (%s)",
+    async (reply, accepted) => {
+      const plans = ["drag 250 500 780 500", 'done "One drop"', reply];
+      const { planner, commands, add } = fixture(
+        async function* () {
+          yield (plans.shift() ?? "done") + "\n";
+        },
+        {
+          sendCommands(d) {
+            commands.push(d);
+            planner.handleCommandResult({
+              cmd_id: d.cmd_id,
+              ok: true,
+              status: "succeeded",
+              completed_monotonic_ms: 205,
+            });
+            add(meta(3));
+            return true;
+          },
+        },
+      );
+      const result = await planner.runTurn({
+        ...params,
+        userText: "Drag to the blue circle and release once.",
+        maxTurns: 5,
+      });
+      expect(result.ok).toBe(accepted);
+      expect(plans).toHaveLength(0);
+      expect(commands).toHaveLength(1);
+    },
+  );
+
   it("keeps a reported miss incomplete after a single drag receipt", async () => {
     const states: string[] = [];
     const { planner, commands, add } = fixture(

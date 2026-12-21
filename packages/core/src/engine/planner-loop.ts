@@ -2053,6 +2053,11 @@ export class PlannerLoop {
             }
 
             let cmd = outcome.command;
+            if (dragSent && stepInput.formatRetry && cmd.verb !== "done") {
+              rejectedDone = true;
+              generation.abort();
+              break;
+            }
             if (
               (dragSent ||
                 (collection && unitReceipts >= collection.limit) ||
@@ -3723,17 +3728,30 @@ export class PlannerLoop {
           !interrupted() &&
           !stepBatchHalted
         ) {
-          // The single-move protocol reserves bare done for verified success.
-          // A drag receipt does not prove the destination accepted the drop.
+          // A gesture receipt is not visual confirmation. Accept bare
+          // success or an explicit verdict. A descriptive response can be
+          // either a recap or a discrepancy. Recheck it once without input.
           if (
             dragSent &&
             finished.command.line.trim().toLowerCase() !== "done"
           ) {
-            incompleteReason = "unverified_result";
-            break;
+            const verdict = finished.command.text?.trim().toLowerCase();
+            if (verdict !== "verified") {
+              incompleteReason = "unverified_result";
+              if (
+                verdict === "unverified" ||
+                validationRetryUsed ||
+                step >= maxTurns
+              )
+                break;
+              validationRetryUsed = true;
+              validationRetryCount++;
+              formatRetryStep = step + 1;
+              continue;
+            }
           }
           records.push(finished);
-          doneSummary = finished.command.text ?? "Done";
+          doneSummary = dragSent ? "Done" : (finished.command.text ?? "Done");
           activeSteeringKeys.clear();
           break;
         }
