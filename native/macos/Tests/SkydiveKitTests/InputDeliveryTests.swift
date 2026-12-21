@@ -279,6 +279,42 @@ final class InputDeliveryTests: XCTestCase {
         }
     }
 
+    func testPermitCanExpireAfterValidationBeforeRegisteringAPress() {
+        let tracker = ModifierTracker { _, _ in XCTFail("unexpected release") }
+        let driver = executor(tracker: tracker)
+        let result = driver.postKeyCombo("cmd+delete", targetPID: 42, generation: driver.currentCancellationGeneration(),
+                                         validate: { true }, permitLive: { false }) { _, _, _, _ in
+            XCTFail("a revoked permit cannot send a key")
+            return true
+        }
+        XCTAssertEqual(result, .notStarted)
+        XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+    }
+
+    func testRevocationOrReplacementDuringDragReleasesOnceWithoutDroppingOnTheNewControl() {
+        let start = CGPoint(x: 70, y: 70), end = CGPoint(x: 120, y: 120)
+        for cancelAtDown in [true, false] {
+            let tracker = ModifierTracker { _, _ in }
+            let driver = executor(tracker: tracker)
+            var active = true
+            var releases = [CGPoint]()
+            var moved = false
+            let result = driver.postMouseDrag(
+                from: start, to: end, generation: driver.currentCancellationGeneration(),
+                targetPID: 42, validate: { true }, validatePoint: { _ in true },
+                permitLive: { active }, validateDrop: { false }
+            ) { event, _, _ in
+                if event.type == .leftMouseDown, cancelAtDown { active = false }
+                if event.type == .leftMouseDragged { moved = true }
+                if event.type == .leftMouseUp { releases.append(event.location) }
+            }
+            XCTAssertEqual(result, .partial)
+            XCTAssertEqual(moved, !cancelAtDown)
+            XCTAssertEqual(releases, [start])
+            XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+        }
+    }
+
     func testDragUsesOnlyTheReceivingApplicationsHeldModifiers() {
         let tracker = ModifierTracker { _, _ in }
         tracker.markModifierDown("shift", targetPID: 42)
@@ -334,6 +370,11 @@ final class InputDeliveryTests: XCTestCase {
         let disguised = StreamingCommandUpdate(op: .ready, commandId: "s", commandType: "label",
             command: .init(line: "type prefix", verb: "type", args: [.string("prefix")]))
         XCTAssertEqual(run([disguised]).error, "stream_input_denied")
+        for verb in ["move", "click", "drag", "scroll", "type", "press", "hold", "steer"] {
+            let preview = StreamingCommandUpdate(op: .ready, commandId: "s", commandType: "label",
+                command: .init(line: verb, verb: verb))
+            XCTAssertEqual(run([preview]).error, "stream_input_denied", verb)
+        }
         executor.recordInterruption(monotonicMs: 100)
         let afterInterruption = run([delta])
         XCTAssertNotEqual(afterInterruption.code, .effectUnknown)

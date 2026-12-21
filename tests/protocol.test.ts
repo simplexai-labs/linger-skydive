@@ -250,6 +250,7 @@ describe("protocol binary & envelope codecs", () => {
       command: { verb: "click", line: "click 1 2", args: [1, 2] },
       mode: "drive",
       frame_gen: 1,
+      frame_seq: 27,
       input_capture_pid: 42,
       target_bundle_id: "com.example.app",
       summary: "Approve",
@@ -271,6 +272,16 @@ describe("protocol binary & envelope codecs", () => {
       });
     expect(send().data).toEqual(request);
     expect(receive().data).toEqual(response);
+    expect(
+      receive({ approved: false, source: "cancel", code: "stale_context" })
+        .data,
+    ).toMatchObject({ approved: false, code: "stale_context" });
+    expect(() => receive({ code: "stale_context" })).toThrow(
+      ProtocolValidationError,
+    );
+    expect(() =>
+      receive({ approved: false, source: "cancel", code: "unknown" }),
+    ).toThrow(ProtocolValidationError);
     for (const invalid of [
       { check_id: undefined },
       { cmd_id: "" },
@@ -283,6 +294,10 @@ describe("protocol binary & envelope codecs", () => {
     }
     for (const invalid of [
       { input_capture_pid: 0 },
+      { frame_seq: undefined },
+      { frame_seq: -1 },
+      { frame_seq: 1.5 },
+      { target_patch_hash: "ffffffffffffffff" },
       { target_bundle_id: "" },
       { expires_at_ms: 0 },
       { expires_at_ms: undefined },
@@ -456,6 +471,7 @@ describe("protocol binary & envelope codecs", () => {
         "timed_key_hold",
         "speech_hold_v2",
         "safety_guardian_v1",
+        "guardian_patch_v1",
         "click_pacing_v1",
         "launcher_history_v1",
       ]),

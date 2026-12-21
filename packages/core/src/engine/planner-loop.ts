@@ -382,6 +382,12 @@ interface ActiveTurnState {
   held?: HeldInputOwner;
   /** A pointer move alone never establishes a keyboard target. */
   hoverWithoutFocus?: boolean;
+  /** The native placement is still checked independently at the actual cursor. */
+  pointerPlacement?: {
+    readonly target: NonNullable<ComputerCommandItem["target"]>;
+    readonly frameGen: number;
+    readonly pid?: number;
+  };
   readonly fieldEntry?: FieldEntry;
   readonly activation: ReturnType<typeof activationRequest>;
   activationStatus?: "sent" | "completed";
@@ -914,6 +920,17 @@ export class PlannerLoop {
       (data.action_id !== undefined && data.action_id !== pending.actionId)
     ) {
       return false;
+    }
+    if (data.code === "stale_context") {
+      if (
+        data.approved ||
+        data.source !== "cancel" ||
+        data.check_id !== pending.checkId ||
+        data.cmd_id !== pending.cmdId
+      )
+        return false;
+      pending.resolve({ approved: false, cancelReason: "stale_context" });
+      return true;
     }
     const approved =
       data.approved &&
@@ -2309,7 +2326,11 @@ export class PlannerLoop {
               }
               const composition = new MultiDisplayComposition();
               composition.updateFromMeta(image.meta);
-              actionObservation = { composition, ax: scan };
+              actionObservation = {
+                composition,
+                ax: scan,
+                visualLabels: image.meta.visual_labels,
+              };
               actionMeta = image.meta;
               this.#sink.sendLabelUpdated(
                 "thinking",
@@ -4451,9 +4472,13 @@ export class PlannerLoop {
       command.elementIndex === undefined
         ? undefined
         : ax?.elements.find((el) => el.n === command.elementIndex);
+    const mouseDown =
+      command.verb === "hold" && command.keys?.[0]?.startsWith("mouse:");
+    let heldPoint: ComputerCommandItem["target"];
     let click: { readonly x: number; readonly y: number } | undefined;
     if (
       command.verb === "click" ||
+      command.verb === "drag" ||
       command.verb === "double" ||
       command.verb === "press"
     ) {
@@ -4474,26 +4499,38 @@ export class PlannerLoop {
       /^(return|enter)$/i.test(command.keys[0] ?? "");
     const isDefault = (el: AxElementEntry) =>
       el.is_default && el.enabled !== false;
-    const observedTargetElement =
+    let observedTargetElement =
       click && ax
         ? this.#frameRing.findAxElementAtPoint(click.x, click.y, ax)
         : activatesDefault
           ? ax?.elements.find(isDefault)
           : undefined;
-    const liveClickTarget = () => {
+    const drop =
+      command.verb === "drag" && command.endPoint
+        ? composition.toGlobalPoint(...command.endPoint, params.coordinateSpace)
+        : undefined;
+    const observedDrop =
+      drop && ax
+        ? this.#frameRing.findAxElementAtPoint(drop.x, drop.y, ax)
+        : undefined;
+    const liveTarget = (
+      point: typeof click,
+      observed: AxElementEntry | undefined,
+    ) => {
       const current = this.#frameRing.latestAx;
       if (
         !current ||
         (composition.capturePid !== undefined &&
           current.target_pid !== composition.capturePid)
       )
-        return observedTargetElement;
+        return observed;
       if (activatesDefault) return current.elements.find(isDefault);
-      return click
-        ? this.#frameRing.findAxElementAtPoint(click.x, click.y, current)
+      return point
+        ? this.#frameRing.findAxElementAtPoint(point.x, point.y, current)
         : undefined;
     };
     let assessedClickTarget: AxElementEntry | undefined;
+    let assessedDrop: AxElementEntry | undefined;
     const checkId = randomUUID();
     let binding: GuardianBinding | undefined;
     const buildItem = (): ComputerCommandItem => {
@@ -4503,6 +4540,7 @@ export class PlannerLoop {
         params.coordinateSpace,
         params.binding?.kind === "element" ? params.binding.source : undefined,
       );
+      if (mouseDown && heldPoint) return { ...item, target: heldPoint };
       return params.readLabelsAfter
         ? { ...item, read_labels_after: true }
         : item;
@@ -4516,7 +4554,35 @@ export class PlannerLoop {
         this.#sink.sendSafetyStarted(id, checkId);
       },
       assess: (signal) => {
-        assessedClickTarget = liveClickTarget();
+        // FIFO assessment runs after the previous move's receipt. Never use a
+        // planned position, the frame's cursor, or a target from another turn.
+        if (mouseDown) {
+          const placement = turn.pointerPlacement;
+          heldPoint =
+            placement &&
+            placement.frameGen === turnFrameGen &&
+            placement.pid === composition.capturePid
+              ? placement.target
+              : undefined;
+          click = heldPoint;
+        } else if (
+          command.verb === "move" &&
+          command.targetPoint &&
+          [...callbacks.heldModifiers].some((key) => key.startsWith("mouse:"))
+        ) {
+          click = composition.toGlobalPoint(
+            ...command.targetPoint,
+            params.coordinateSpace,
+          );
+        }
+        if ((mouseDown || command.verb === "move") && click && ax)
+          observedTargetElement = this.#frameRing.findAxElementAtPoint(
+            click.x,
+            click.y,
+            ax,
+          );
+        assessedClickTarget = liveTarget(click, observedTargetElement);
+        assessedDrop = drop ? liveTarget(drop, observedDrop) : undefined;
         const targetElement = assessedClickTarget ?? indexedTarget;
         const targetIsSecureElement =
           command.elementIndex !== undefined &&
@@ -4536,6 +4602,13 @@ export class PlannerLoop {
             targetElement: targetElement ?? observedTargetElement,
             observedTargetElement,
             targetPoint: click,
+            dragDestination: drop
+              ? {
+                  targetPoint: drop,
+                  targetElement: assessedDrop,
+                  observedTargetElement: observedDrop,
+                }
+              : undefined,
             userRequest: turn.userText,
             activationOnly: !!turn.activation,
             singleClick:
@@ -4599,14 +4672,23 @@ export class PlannerLoop {
         });
       },
       requestConfirm: async (id, cmd, verdict, signal) => {
-        if (!this.#getCompanionCapabilities?.().has("safety_guardian_v1")) {
+        const currentCaps = this.#getCompanionCapabilities?.();
+        const item = buildItem();
+        if (
+          !currentCaps?.has("safety_guardian_v1") ||
+          ((item.target ||
+            command.verb === "drag" ||
+            command.verb === "click") &&
+            !currentCaps.has("guardian_patch_v1"))
+        ) {
           this.#sink.sendSafetyFinished(id, verdict, checkId, "unavailable");
           return { approved: false, cancelReason: "guardian_unavailable" };
         }
         binding = {
           check_id: checkId,
-          command: buildItem(),
+          command: item,
           mode: params.mode,
+          frame_seq: composition.frameSeq,
           frame_gen: turnFrameGen,
           input_capture_pid: composition.capturePid,
           target_bundle_id: params.targetBundleId,
@@ -4614,7 +4696,6 @@ export class PlannerLoop {
         this.#confirmCounter += 1;
         const confirmId = `cfm-${this.#confirmCounter}`;
         const sessionId = this.#getSessionId?.();
-        const currentCaps = this.#getCompanionCapabilities?.();
         // Pin strict token-binding policy onto `PendingConfirm` at creation time
         // so capability mutation after `confirm.request` can never downgrade it.
         const requiresStrictBinding = Boolean(
@@ -4787,10 +4868,13 @@ export class PlannerLoop {
             !ax?.elements.some((el) => el.n === command.elementIndex);
           // A control may be replaced without moving while inference or
           // confirmation is in flight. A coordinate is not an identity.
-          const live = liveClickTarget();
-          const replaced =
-            (isPressTarget(live) && !assessedClickTarget) ||
-            [observedTargetElement, assessedClickTarget].some(
+          const wasReplaced = (
+            live: AxElementEntry | undefined,
+            observed: AxElementEntry | undefined,
+            assessed: AxElementEntry | undefined,
+          ) =>
+            (isPressTarget(live) && !assessed) ||
+            [observed, assessed].some(
               (prior) =>
                 prior &&
                 (isPressTarget(prior) || isPressTarget(live)) &&
@@ -4798,6 +4882,18 @@ export class PlannerLoop {
                   prior.name !== live.name ||
                   live.enabled === false),
             );
+          const replaced =
+            wasReplaced(
+              liveTarget(click, observedTargetElement),
+              observedTargetElement,
+              assessedClickTarget,
+            ) ||
+            (drop &&
+              wasReplaced(
+                liveTarget(drop, observedDrop),
+                observedDrop,
+                assessedDrop,
+              ));
           const expectedOwner = params.observation.canvasOwner;
           const liveFrame = this.#frameRing.latestComplete();
           const liveAx = this.#frameRing.latestAx;
@@ -4852,6 +4948,7 @@ export class PlannerLoop {
               executed: false,
               commandResult: skippedResult,
             });
+            if (binding) this.cancelActiveTurn("stale_context");
             callbacks.onCommandExecuted(skippedResult);
             return;
           }
@@ -4866,6 +4963,8 @@ export class PlannerLoop {
         ) {
           callbacks.onHoldDispatched?.(command.keys);
         }
+        if (command.category === "acting" && command.verb !== "wait")
+          turn.pointerPlacement = undefined;
         const dispatchedAtSeq = this.#composition.frameSeq;
         callbacks.onDispatch();
         let cmdResult = await this.#dispatchCommand(
@@ -4900,6 +4999,19 @@ export class PlannerLoop {
             error: "effect_unknown",
           };
         }
+        if (
+          command.verb === "move" &&
+          item.target &&
+          cmdResult &&
+          commandSucceeded(cmdResult) &&
+          cmdResult.observed?.pointer_clipped !== "true"
+        ) {
+          turn.pointerPlacement = {
+            target: item.target,
+            frameGen: turnFrameGen,
+            pid: composition.capturePid,
+          };
+        }
         if (button && isPressTarget(button))
           callbacks.presses.set(button.n, {
             dispatchedAtSeq,
@@ -4913,6 +5025,13 @@ export class PlannerLoop {
           globalCommand: item,
           commandResult: cmdResult,
         });
+        // A replaced approval may never become an ordinary automatic retry.
+        if (
+          binding &&
+          (cmdResult?.code === "stale_context" ||
+            cmdResult?.error === "guardian_denied")
+        )
+          this.cancelActiveTurn("stale_context");
         callbacks.onCommandExecuted(cmdResult);
       },
     });

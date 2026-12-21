@@ -233,7 +233,7 @@ final class InputOwnershipTests: XCTestCase {
         }
         let checked = payload([release], check: "approval")
         XCTAssertFalse(checked.isHeldInputCleanup)
-        XCTAssertEqual(executor.execute(payload: checked).error, "guardian_denied")
+        XCTAssertEqual(executor.execute(payload: checked).code, .staleContext)
         XCTAssertEqual(tracker.snapshotHeld(), ["key:w"])
     }
 

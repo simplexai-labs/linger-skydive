@@ -123,6 +123,7 @@ async function connect(engine: SkydiveEngine) {
     authToken: engine.authToken,
     capabilities: [
       "safety_guardian_v1",
+      "guardian_patch_v1",
       "click_pacing_v1",
       "turn_cancel",
       "hold_epoch",
@@ -493,6 +494,7 @@ describe("account-scoped task memory", () => {
         },
         modelAdapter: new FakeModelAdapter({
           scriptedLines: [
+            "move 50 50",
             "hold mouse left",
             "move 110 80",
             "release mouse",
@@ -520,7 +522,10 @@ describe("account-scoped task memory", () => {
         const cmd = msg.data.cmds[0];
         if (!cmd) return;
         seen.push(cmd.line);
-        const uncertain = cmd.verb === step && cmd.args?.[0] !== "all";
+        const uncertain =
+          seen.includes("hold mouse left") &&
+          cmd.verb === step &&
+          cmd.args?.[0] !== "all";
         client.sendJson("computer.command.results", {
           cmd_id: msg.data.cmd_id,
           ok: !uncertain,

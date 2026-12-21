@@ -161,16 +161,20 @@ enum SharedPointer {
     // screen-sized frame even though it accepts clicks only on its controls.
     // Ask AppKit which window would actually receive the event. Cross-check
     // its ID against the live process and bounds before binding any events.
+    @MainActor static func hitWindow(at point: CGPoint, alsoCovering others: [CGPoint]) -> CGWindowID? {
+        guard let height = NSScreen.screens.first?.frame.height else { return nil }
+        func number(_ candidate: CGPoint) -> Int {
+            let location = OverlayCoordinateHelper.cgPointToAppKitScreen(candidate, primaryScreenHeight: height)
+            return NSWindow.windowNumber(at: location, belowWindowWithWindowNumber: 0)
+        }
+        let id = number(point)
+        guard id > 0, others.allSatisfy({ number($0) == id }) else { return nil }
+        return CGWindowID(exactly: id)
+    }
+
     static func foreground(at start: CGPoint, to end: CGPoint? = nil, own: pid_t) -> [Window] {
         @MainActor func resolve() -> CGWindowID? {
-            guard let height = NSScreen.screens.first?.frame.height else { return nil }
-            func number(_ point: CGPoint) -> Int {
-                let location = OverlayCoordinateHelper.cgPointToAppKitScreen(point, primaryScreenHeight: height)
-                return NSWindow.windowNumber(at: location, belowWindowWithWindowNumber: 0)
-            }
-            let id = number(start)
-            guard id > 0, end.map({ number($0) == id }) ?? true else { return nil }
-            return CGWindowID(exactly: id)
+            hitWindow(at: start, alsoCovering: end.map { [$0] } ?? [])
         }
         let id = Thread.isMainThread
             ? MainActor.assumeIsolated { resolve() }

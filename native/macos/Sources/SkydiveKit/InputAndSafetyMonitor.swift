@@ -1620,11 +1620,15 @@ public final class CommandExecutor: @unchecked Sendable {
     private weak var visuals: OverlayCommandVisuals?
     private let clickMatches: @Sendable (CGPoint, UInt64) -> Bool
     private let checkBeforeDown: @Sendable (CGPoint, UInt64) -> ClickFrameResult
+    var guardianPatches: (@Sendable ([CGPoint], pid_t, UInt64) -> [GuardianPatch]?)?
     private var cropProvider: (@Sendable (CGRect) -> Data?)?
 
     private var currentCursor: CGPoint = CGPoint(x: 400, y: 400)
     // No hold at the initial animation origin or an unverified destination.
     private var placement: SharedPointer.Placement?
+    // A split drag may complete later. Retain only its last approved destination
+    // until the matching up, never as authority for another press.
+    private var heldDrop: NativeGuardian.Permit?
     private let stateLock = NSLock()
     private var cancelGeneration: UInt64 = 0
     // Installed only for the lifetime of the command on the serial executor.
@@ -1947,7 +1951,8 @@ public final class CommandExecutor: @unchecked Sendable {
     }
 
     private func guardianTarget(_ cmd: ComputerCommand, mode: SkydiveMode, inputPID: pid_t?,
-                                bundle: String?, at point: CGPoint? = nil) -> NativeGuardian.Target? {
+                                bundle: String?, at point: CGPoint? = nil,
+                                pinnedWindow: CGWindowID? = nil) -> NativeGuardian.Target? {
         guard let frontPID = frontmostPIDProvider() else { return nil }
         let pid: pid_t
         if mode == .background {
@@ -1962,18 +1967,61 @@ public final class CommandExecutor: @unchecked Sendable {
         let anchor = point ?? cmd.target.map { CGPoint(x: $0.x, y: $0.y) }
         return NativeGuardian.Target.read(frontPID: frontPID, pid: pid, point: anchor,
                                           defaultAction: NativeGuardian.isDefaultAction(cmd),
-                                          windowAccess: axBuilder.currentWindowAccess)
+                                          windowAccess: axBuilder.currentWindowAccess, pinnedWindow: pinnedWindow)
     }
 
-    func stageConfirmation(_ request: ConfirmRequestPayload) -> Bool {
-        let revision = currentInterruptionRevision()
-        guard !inputTap.menuActive, !secureInputChecker(), !privacyPolicy.isProtectedBundleID(frontmostBundleIDProvider()),
+    // All blocking reads run on the existing serial command queue. A capture is
+    // never made on the event tap, and a wire value cannot supply the pixels.
+    private func guardianEvidence(_ request: ConfirmRequestPayload) -> NativeGuardian.Evidence? {
+        let snapshot = frameFence.currentSnapshot()
+        let command = request.command
+        guard !inputTap.menuActive, !isHeldForVoice(), !secureInputChecker(), AXIsProcessTrusted(),
+              !privacyPolicy.isProtectedBundleID(frontmostBundleIDProvider()),
               !privacyPolicy.isProtectedBundleID(request.targetBundleId),
-              let target = guardianTarget(request.command, mode: request.mode, inputPID: request.inputCapturePID,
-                                          bundle: request.targetBundleId),
-              !backgroundSecureFieldChecker(target.pid), revision == currentInterruptionRevision(),
+              snapshot.frameGen == request.frameGen,
+              command.target?.display == nil || command.target?.display == snapshot.displayID,
+              let points = NativeGuardian.points(for: command) else { return nil }
+        let access = axBuilder.currentWindowAccess
+        func read(_ point: CGPoint?) -> NativeGuardian.Target? {
+            var pinned: CGWindowID?
+            if let point {
+                guard snapshot.displayRect.contains(point), !access.containsExcludedPoint(point) else { return nil }
+                if request.mode == .drive {
+                    guard let hit = pinForeground(at: point, captured: request.inputCapturePID),
+                          access.permits(pid: hit.pid, windowID: hit.windowID) else { return nil }
+                    pinned = hit.windowID
+                }
+            }
+            return guardianTarget(command, mode: request.mode, inputPID: request.inputCapturePID,
+                                  bundle: request.targetBundleId, at: point, pinnedWindow: pinned)
+        }
+        guard let target = read(points.first), !target.secure, !backgroundSecureFieldChecker(target.pid) else { return nil }
+        let destination = points.count == 2 ? read(points[1]) : nil
+        if points.count == 2 {
+            guard let destination, !destination.secure, destination.pid == target.pid else { return nil }
+        }
+        let live = NativeGuardian.Evidence(target, destination: destination)
+        guard !points.isEmpty && live.needsPatch else { return live }
+        guard request.mode == .drive, let seq = request.frameSeq, seq > 0,
+              points.allSatisfy({ clickMatches($0, seq) }),
+              let patches = guardianPatches?(points, target.pid, request.frameGen),
+              patches.count == points.count, access == axBuilder.currentWindowAccess,
+              !secureInputChecker(), !isHeldForVoice() else { return nil }
+        return NativeGuardian.Evidence(target, destination: destination, patches: patches)
+    }
+
+    func stageConfirmation(_ request: ConfirmRequestPayload, ifUnchanged epoch: UInt64) -> Bool {
+        let revision = currentInterruptionRevision()
+        guard guardian.currentEpoch == epoch, let evidence = guardianEvidence(request),
+              revision == currentInterruptionRevision(),
               frameFence.currentSnapshot().frameGen == request.frameGen else { return false }
-        return guardian.stage(request, target: target, revision: revision)
+        return guardian.stage(request, evidence: evidence, revision: revision, ifUnchanged: epoch)
+    }
+
+    func verifyTab(_ permit: NativeGuardian.Permit) -> NativeGuardian.Resolution? {
+        let live = guardian.currentEpoch == permit.epoch ? guardianEvidence(permit.request) : nil
+        return guardian.finishTab(permit, live: live, revision: currentInterruptionRevision(),
+                                  frame: frameFence.currentSnapshot().frameGen)
     }
 
     private func guardianDenied() -> CommandExecutionOutcome {
@@ -1998,9 +2046,9 @@ public final class CommandExecutor: @unchecked Sendable {
         _ payload: ComputerCommandsPayload, turnGeneration: UInt64?, didDispatch: inout Bool
     ) -> CommandExecutionOutcome {
         let permit = guardian.claim(payload)
-        if payload.checkId != nil && permit == nil { return guardianDenied() }
+        if payload.checkId != nil && permit == nil { return staleInput() }
         if let deadline = permit?.request.expiresAtMs, Date().timeIntervalSince1970 * 1000 >= deadline {
-            return guardianDenied()
+            return staleInput()
         }
         // Never combine timed review with a stream, a permit, or a physical action.
         if payload.cmds.contains(where: { $0.verb.lowercased() == "confirm" }) ||
@@ -2023,6 +2071,7 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         if speechBlocks(payload) { return staleInput() }
         if payload.isHeldInputCleanup {
+            heldDrop = nil
             return modifierTracker.releaseForCommand(cleanup: payload) { !self.isCancelled(activeGen) }
         }
         if !frameFence.validate(commandFrameGen: payload.frameGen) {
@@ -2541,6 +2590,14 @@ public final class CommandExecutor: @unchecked Sendable {
             return guardianDenied()
         }
 
+        // A final cheap check under the press ledger lock closes the gap between
+        // screenshot completion and input. It must never perform a blocking AX read.
+        func permitLive() -> Bool {
+            guard let permit else { return true }
+            return guardian.isLive(permit, revision: currentInterruptionRevision(),
+                                   frame: frameFence.currentSnapshot().frameGen)
+        }
+
         // Check after waits, at the AX mutation or immediately before mouse/key down.
         // A changed label/selection or a newly focused password field revokes approval.
         func mayDeliver(at point: CGPoint?) -> Bool {
@@ -2553,12 +2610,10 @@ public final class CommandExecutor: @unchecked Sendable {
             if let point, ["click", "double", "drag", "scroll", "hold", "press"].contains(verb),
                access.containsExcludedPoint(point) { return false }
             if let permit {
-                if let deadline = permit.request.expiresAtMs, Date().timeIntervalSince1970 * 1000 >= deadline {
-                    return false
-                }
-                let live = guardianTarget(cmd, mode: mode, inputPID: inputPID, bundle: targetBundleId, at: point)
-                guard let live, !backgroundSecureFieldChecker(live.pid) else { return false }
-                return guardian.isCurrent(permit, target: live, revision: currentInterruptionRevision(),
+                guard permitLive(), let points = NativeGuardian.points(for: cmd) else { return false }
+                if let point, !points.contains(where: { hypot($0.x - point.x, $0.y - point.y) <= 0.5 }) { return false }
+                let live = guardianEvidence(permit.request)
+                return guardian.isCurrent(permit, live: live, revision: currentInterruptionRevision(),
                                           frame: frameFence.currentSnapshot().frameGen) && canAct()
             }
             let pid = inputPID ?? (mode == .background ? targetPID : frontmostPIDProvider())
@@ -2576,7 +2631,7 @@ public final class CommandExecutor: @unchecked Sendable {
             return canAct()
         }
         func canDeliver() -> Bool { mayDeliver(at: nil) }
-        if permit != nil && !canDeliver() { return guardianDenied() }
+        if permit != nil && !canDeliver() { return staleInput() }
         if mode == .drive || mode == .background, let inputPID, let ref = cmd.element,
            !axBuilder.ownsElement(tableId: ref.tableId, index: ref.index, pid: inputPID) {
             return staleInput()
@@ -2901,13 +2956,14 @@ public final class CommandExecutor: @unchecked Sendable {
                                        display: cmd.target?.display, generation: generation)
                 }
                 guard bound(currentCursor), bound(pt) else { return staleInput() }
-                guard mayDeliver(at: currentCursor), mayDeliver(at: pt) else { return guardianDenied() }
+                guard (permit != nil || mayDeliver(at: currentCursor)), mayDeliver(at: pt) else { return staleInput() }
                 let failure = movePointer(to: pt, duration: moveDur, generation: generation,
                                           frameGen: snapshot.frameGen, interpolate: true, dragging: true) { point in
                     guard bound(point), point != pt || mayDeliver(at: point) else { return false }
-                    return postHeldDrag(hold, to: point)
+                    return postHeldDrag(hold, to: point, permitLive: permitLive)
                 }
                 if let failure { return failure }
+                heldDrop = permit
                 keepHeld = true
                 return CommandExecutionOutcome(ok: true, observed: ["via": hold.mode == .drive ? "hid-events" : "pid-events"])
             }
@@ -2991,7 +3047,7 @@ public final class CommandExecutor: @unchecked Sendable {
                         if let clickPt = validated.center ?? pt {
                             return performCoordinateClick(
                                 at: clickPt, button: button, clickCount: clickCount, mode: mode,
-                                targetBundleId: targetBundleId, preferredPID: validated.pid, inputPID: inputPID, generation: generation, authorize: mayDeliver
+                                targetBundleId: targetBundleId, preferredPID: validated.pid, inputPID: inputPID, generation: generation, authorize: mayDeliver, permitLive: permitLive
                             ) {
                                 self.axBuilder.validatesChoice(elRef, at: clickPt)
                             }
@@ -3021,7 +3077,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 guard let clickPt = pt else {
                     return CommandExecutionOutcome(ok: false, error: "unknown_element_ref")
                 }
-                return performCoordinateClick(at: clickPt, button: button, clickCount: clickCount, mode: mode, targetBundleId: targetBundleId, preferredPID: elInfo?.pid, inputPID: inputPID, generation: generation, authorize: mayDeliver) {
+                return performCoordinateClick(at: clickPt, button: button, clickCount: clickCount, mode: mode, targetBundleId: targetBundleId, preferredPID: elInfo?.pid, inputPID: inputPID, generation: generation, authorize: mayDeliver, permitLive: permitLive) {
                     self.axBuilder.validatesChoice(elRef, at: clickPt, background: mode == .background)
                 }
             }
@@ -3031,7 +3087,7 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             if mode != .dryRun {
                 guard waitForChannelQuiet(.click, generation: generation) else { return cancelledInput() }
-                guard clickMatches(pt, frameSeq) else { return supersededImage() }
+                guard clickMatches(pt, frameSeq) else { return permit == nil ? supersededImage() : staleInput() }
             }
             let clickMoveDur = PointerKinematics.durationSeconds(
                 distancePt: PointerKinematics.distance(currentCursor, pt),
@@ -3044,11 +3100,12 @@ public final class CommandExecutor: @unchecked Sendable {
             var review = ClickFrameResult.valid
             let outcome = performCoordinateClick(
                 at: pt, button: button, clickCount: clickCount, mode: mode,
-                targetBundleId: targetBundleId, preferredPID: nil, inputPID: inputPID, generation: generation, authorize: mayDeliver
+                targetBundleId: targetBundleId, preferredPID: nil, inputPID: inputPID, generation: generation, authorize: mayDeliver, permitLive: permitLive
             ) {
                 review = self.checkBeforeDown(pt, frameSeq)
                 return review == .valid
             }
+            guard permit == nil else { return outcome }
             return checkedClickOutcome(outcome, superseded: review != .valid, generation: generation, review: review)
 
         case "drag":
@@ -3112,9 +3169,26 @@ public final class CommandExecutor: @unchecked Sendable {
             let delivery = postMouseDrag(from: start, to: end, duration: dragDur, generation: generation,
                                          targetPID: targetPID, windowID: targetPID == nil ? nil : destination?.windowID,
                                          validate: {
-                                             pinned(start) && pinned(end) && mayDeliver(at: start) && mayDeliver(at: end)
-                                         }, validatePoint: pinned,
-                                         send: { self.deliver($0, to: $1, at: $2, pinnedWindow: destination?.windowID) })
+                                             // A permit re-reads and compares both endpoints together.
+                                             pinned(start) && pinned(end) && mayDeliver(at: start) &&
+                                                 (permit != nil || mayDeliver(at: end))
+                                         }, validatePoint: pinned, permitLive: permitLive,
+                                         validateDrop: {
+                                             guard let permit else { return true }
+                                             // Dragging can change the source itself. Only the destination
+                                             // must still match at drop, including its own pixel proof.
+                                             guard permitLive(), !self.secureInputChecker(), !self.isHeldForVoice(),
+                                                   let target = permit.evidence.destination,
+                                                   !self.backgroundSecureFieldChecker(target.pid),
+                                                   let live = self.guardianTarget(cmd, mode: mode, inputPID: inputPID,
+                                                       bundle: targetBundleId, at: end, pinnedWindow: endWindow.windowID),
+                                                   target == live else { return false }
+                                             if let original = permit.evidence.patches.last {
+                                                 guard let patch = self.guardianPatches?([end], target.pid, snapshot.frameGen)?.first,
+                                                       original.matches(patch) else { return false }
+                                             }
+                                             return permitLive() && pinned(end)
+                                         }, send: { self.deliver($0, to: $1, at: $2, pinnedWindow: destination?.windowID) })
             if let failure = delivery.failure(beforeStart: canAct() ? staleInput() : cancelledInput()) { return failure }
             recordDeliveredPosition(end, mode: mode, destination: destination,
                                     frameGen: snapshot.frameGen, generation: generation)
@@ -3187,7 +3261,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     switch axBuilder.validateElementTarget(tableId: elRef.tableId, index: elRef.index) {
                     case .success(let validated):
                         if let clickPt = validated.center {
-                            return performCoordinateClick(at: clickPt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: validated.pid, inputPID: inputPID, generation: generation, authorize: mayDeliver) {
+                            return performCoordinateClick(at: clickPt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: validated.pid, inputPID: inputPID, generation: generation, authorize: mayDeliver, permitLive: permitLive) {
                                 self.axBuilder.validatesChoice(elRef, at: clickPt)
                             }
                         }
@@ -3206,7 +3280,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     guard canAct() else { return cancelledInput() }
                     // Fallback to center click on non-AXPress controls (preserves background isolation via postToPid).
                     if let pt = elInfo?.center {
-                        return performCoordinateClick(at: pt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: elInfo?.pid, inputPID: inputPID, generation: generation, authorize: mayDeliver) {
+                        return performCoordinateClick(at: pt, button: "left", clickCount: 1, mode: mode, targetBundleId: targetBundleId, preferredPID: elInfo?.pid, inputPID: inputPID, generation: generation, authorize: mayDeliver, permitLive: permitLive) {
                             self.axBuilder.validatesChoice(elRef, at: pt, background: mode == .background)
                         }
                     }
@@ -3252,7 +3326,8 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             let delivery = postKeyCombo(combo, targetPID: targetPID, generation: generation, validate: {
                 canDeliver() && (backgroundFocus?.current() ?? (mode != .background))
-            }, send: postKey)
+            }, permitLive: permitLive, send: postKey)
+            if delivery == .notStarted, permit != nil { return staleInput() }
             if delivery == .notStarted, let backgroundFocus, !backgroundFocus.current() { return staleInput() }
             if let failure = delivery.failure(beforeStart: canAct() ? CommandExecutionOutcome(ok: false, error: "unknown_key_combo") : cancelledInput()) {
                 return failure
@@ -3324,7 +3399,7 @@ public final class CommandExecutor: @unchecked Sendable {
                               target.pid == elInfo.pid, let pt = target.center else { return staleInput() }
                         let clickRes = performCoordinateClick(at: pt, button: "left", clickCount: 1, mode: mode,
                             targetBundleId: targetBundleId, preferredPID: target.pid, inputPID: inputPID,
-                            generation: generation, authorize: mayDeliver) {
+                            generation: generation, authorize: mayDeliver, permitLive: permitLive) {
                             self.axBuilder.validatesChoice(elRef, at: pt, background: mode == .background)
                         }
                         guard clickRes.ok else { return clickRes }
@@ -3439,10 +3514,11 @@ public final class CommandExecutor: @unchecked Sendable {
                                               destination: destination, displayID: snapshot.displayID,
                                               frameGen: snapshot.frameGen, generation: generation)
                 guard placement?.matches(hold) == true else { return staleInput() }
-                guard mayDeliver(at: currentCursor) else { return guardianDenied() }
+                guard permit != nil, mayDeliver(at: currentCursor) else { return staleInput() }
                 guard mouseHoldIsCurrent(hold, at: currentCursor, mode: mode, captured: inputPID, bundle: targetBundleId,
                                          display: cmd.target?.display, generation: generation),
-                      postHeldDown(hold, owner: holdOwner) else { return canAct() ? staleInput() : cancelledInput() }
+                      postHeldDown(hold, owner: holdOwner, permitLive: permitLive) else { return canAct() ? staleInput() : cancelledInput() }
+                heldDrop = permit
                 return CommandExecutionOutcome(ok: true, observed: ["via": mode == .drive ? "hid-events" : "pid-events"])
             }
             if !waitForChannelQuiet(.keyboard, generation: generation) {
@@ -3476,14 +3552,14 @@ public final class CommandExecutor: @unchecked Sendable {
                     generation: generation, holdEpoch: currentHoldEpoch(),
                     interruption: currentInterruptionRevision(), durationMs: duration,
                     owner: holdOwner, requireFrontmost: mode == .drive,
-                    canDeliver: canDeliver, post: postKey
+                    canDeliver: canDeliver, permitLive: permitLive, post: postKey
                 )
             }
             if let canonical = ModifierTracker.normalizeModifier(key),
                let code = ModifierTracker.keyCodeForModifier(canonical) {
                 let flags = modifierTracker.activeModifierFlags(targetPID: targetPID, adding: canonical)
                 guard beginKeyPress(.modifier(canonical), code: code, flags: flags, targetPID: targetPID,
-                                    generation: generation, owner: holdOwner, send: postKey) else {
+                                    generation: generation, owner: holdOwner, permitLive: permitLive, send: postKey) else {
                     return isCancelled(generation) ? cancelledInput() : staleInput()
                 }
                 return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events"])
@@ -3498,7 +3574,7 @@ public final class CommandExecutor: @unchecked Sendable {
             if let resolved = KeyboardLayout.shared.resolveStroke(normalizedKey) ?? KeyboardLayout.shared.resolveStroke(key) {
                 let flags = modifierTracker.activeModifierFlags(targetPID: targetPID).union(resolved.flags)
                 guard beginKeyPress(.key(normalizedKey), code: resolved.code, flags: flags, targetPID: targetPID,
-                                    generation: generation, owner: holdOwner, send: postKey) else {
+                                    generation: generation, owner: holdOwner, permitLive: permitLive, send: postKey) else {
                     return isCancelled(generation) ? cancelledInput() : staleInput()
                 }
                 return CommandExecutionOutcome(ok: true, observed: ["via": targetPID == nil ? "hid-events" : "pid-events", "key": normalizedKey])
@@ -3538,8 +3614,18 @@ public final class CommandExecutor: @unchecked Sendable {
                 guard trusted else {
                     return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
                 }
+                let review = heldDrop
+                heldDrop = nil
+                func currentDrop() -> Bool {
+                    guard let review else { return mayDeliver(at: point) }
+                    guard let approved = review.request.command.target,
+                          hypot(approved.x - point.x, approved.y - point.y) <= 0.5 else { return false }
+                    let live = guardianEvidence(review.request)
+                    return guardian.isCurrent(review, live: live, revision: currentInterruptionRevision(),
+                                              frame: frameFence.currentSnapshot().frameGen) && canAct()
+                }
                 let valid = mouseHoldIsCurrent(hold, at: point, mode: mode, captured: inputPID, bundle: targetBundleId,
-                                               display: cmd.target?.display, generation: generation) && mayDeliver(at: point)
+                                               display: cmd.target?.display, generation: generation) && currentDrop()
                 guard postHeldUp(hold, at: valid ? point : hold.origin), valid else { return staleInput().withUnknownEffect() }
                 recordDeliveredPosition(point, mode: mode, destination: hold.destination,
                                         frameGen: hold.frameGen, generation: generation)
@@ -3597,6 +3683,7 @@ public final class CommandExecutor: @unchecked Sendable {
         inputPID: pid_t?,
         generation: UInt64,
         authorize: (CGPoint?) -> Bool,
+        permitLive: () -> Bool,
         validate: () -> Bool = { true }
     ) -> CommandExecutionOutcome {
         guard !isCancelled(generation) else { return cancelledInput() }
@@ -3653,7 +3740,7 @@ public final class CommandExecutor: @unchecked Sendable {
         let delivery = postMouseClick(at: pt, button: button, clickCount: clickCount,
                                       inputPID: inputPID, globalWindow: globalWindow,
                                       destination: window, mode: mode, generation: generation,
-                                      validate: { _ in
+                                      permitLive: permitLive, validate: { _ in
                                           (mode == .background || inputPID == nil || self.frontmostPIDProvider() == inputPID)
                                           && validate() && authorize(pt)
                                       })
@@ -3712,7 +3799,7 @@ public final class CommandExecutor: @unchecked Sendable {
         key: String, code: CGKeyCode, flags: CGEventFlags, targetPID: pid_t?,
         generation: UInt64, holdEpoch: UInt64, interruption: UInt64, durationMs: Int,
         owner: ModifierTracker.HoldOwner, requireFrontmost: Bool,
-        canDeliver: () -> Bool,
+        canDeliver: () -> Bool, permitLive: () -> Bool = { true },
         post: (CGKeyCode, Bool, CGEventFlags, pid_t?) -> Bool
     ) -> CommandExecutionOutcome {
         guard (1...10_000).contains(durationMs), !isCancelled(generation),
@@ -3729,7 +3816,7 @@ public final class CommandExecutor: @unchecked Sendable {
             return focused?.current() ?? true
         }
         guard beginKeyPress(.key(key), code: code, flags: flags, targetPID: targetPID,
-                            generation: generation, owner: owner, send: post) else {
+                            generation: generation, owner: owner, permitLive: permitLive, send: post) else {
             return isCancelled(generation) ? cancelledInput() : staleInput()
         }
         let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(durationMs) * 1_000_000
@@ -4343,23 +4430,24 @@ public final class CommandExecutor: @unchecked Sendable {
         return event
     }
 
-    func postHeldDown(_ hold: SharedPointer.Hold, owner: ModifierTracker.HoldOwner? = nil) -> Bool {
+    func postHeldDown(_ hold: SharedPointer.Hold, owner: ModifierTracker.HoldOwner? = nil,
+                      permitLive: () -> Bool = { true }) -> Bool {
         guard let down = heldEvent(hold, type: hold.button.events.down, at: hold.origin) else { return false }
         return modifierTracker.postPress(.mouseButton(hold.button.rawValue), targetPID: hold.delivery?.pid,
                                          windowID: hold.delivery?.windowID, point: hold.origin, mouseHold: hold, owner: owner,
                                          validate: {
             !isCancelled(hold.generation) && inputTap.quietTracker.isQuiet(for: .click)
-                && frameFence.currentSnapshot().frameGen == hold.frameGen
+                && frameFence.currentSnapshot().frameGen == hold.frameGen && permitLive()
         }) {
             if hold.delivery == nil { inputTap.noteSyntheticCursor(hold.origin) }
             modifierTracker.postHeldMouseEvent(down, to: hold.delivery)
         }
     }
 
-    func postHeldDrag(_ hold: SharedPointer.Hold, to point: CGPoint) -> Bool {
+    func postHeldDrag(_ hold: SharedPointer.Hold, to point: CGPoint, permitLive: () -> Bool = { true }) -> Bool {
         guard let drag = heldEvent(hold, type: hold.button.events.drag, at: point) else { return false }
         return modifierTracker.advanceMouseHold(hold, to: point) { previous in
-            guard !isCancelled(hold.generation), inputTap.quietTracker.isQuiet(for: .pointer),
+            guard !isCancelled(hold.generation), permitLive(), inputTap.quietTracker.isQuiet(for: .pointer),
                   frameFence.currentSnapshot().frameGen == hold.frameGen,
                   let dx = Int64(exactly: point.x.rounded() - previous.x.rounded()),
                   let dy = Int64(exactly: point.y.rounded() - previous.y.rounded()) else { return false }
@@ -4380,6 +4468,7 @@ public final class CommandExecutor: @unchecked Sendable {
     }
 
     func cancelHeldMouse(_ hold: SharedPointer.Hold) {
+        heldDrop = nil
         let current = hold.delivery == nil && isCancelled(hold.generation) ? CGEvent(source: nil)?.location : nil
         _ = postHeldUp(hold, at: current ?? hold.origin)
     }
@@ -4394,7 +4483,8 @@ public final class CommandExecutor: @unchecked Sendable {
 
     private func postMouseClick(
         at point: CGPoint, button: String, clickCount: Int, inputPID: pid_t?, globalWindow: SharedPointer.Destination?,
-        destination: SharedPointer.Destination?, mode: SkydiveMode, generation: UInt64, validate: (Int) -> Bool
+        destination: SharedPointer.Destination?, mode: SkydiveMode, generation: UInt64,
+        permitLive: () -> Bool, validate: (Int) -> Bool
     ) -> InputDelivery {
         guard !isCancelled(generation), modifierTracker.currentMouseHold() == nil else { return .notStarted }
         if let destination, !destinationIsCurrent(destination, at: point, mode: mode) { return .notStarted }
@@ -4449,7 +4539,7 @@ public final class CommandExecutor: @unchecked Sendable {
             if let windowID { SharedPointer.bind(down, windowID: windowID) }
             guard modifierTracker.postPress(.mouseButton(button.lowercased()), targetPID: targetPID,
                                              windowID: windowID, point: point,
-                                             validate: { !isCancelled(generation) },
+                                             validate: { !isCancelled(generation) && permitLive() },
                                              post: { deliver(down, to: targetPID) }) else { return false }
             // Finish the matching release even if the user takes over mid-click.
             usleep(28_000)
@@ -4488,7 +4578,8 @@ public final class CommandExecutor: @unchecked Sendable {
     func postMouseDrag(
         from start: CGPoint, to end: CGPoint, duration: TimeInterval = 0.22,
         generation: UInt64, targetPID: pid_t?, windowID: CGWindowID? = nil, validate: () -> Bool,
-        validatePoint: (CGPoint) -> Bool,
+        validatePoint: (CGPoint) -> Bool, permitLive: () -> Bool = { true },
+        validateDrop: () -> Bool = { true },
         send: (CGEvent, pid_t?, CGPoint?) -> Void
     ) -> InputDelivery {
         guard !isCancelled(generation), modifierTracker.currentMouseHold() == nil else { return .notStarted }
@@ -4510,7 +4601,7 @@ public final class CommandExecutor: @unchecked Sendable {
         down.flags = modifierTracker.activeModifierFlags(targetPID: targetPID)
         up.flags = down.flags
         guard modifierTracker.postPress(.mouseButton("left"), targetPID: targetPID, windowID: windowID,
-                                         point: start, validate: { !isCancelled(generation) },
+                                         point: start, validate: { !isCancelled(generation) && permitLive() },
                                          post: { send(down, targetPID, start) }) else { return .notStarted }
 
         // An emergency release may already have drained the press. Rollback is
@@ -4541,7 +4632,7 @@ public final class CommandExecutor: @unchecked Sendable {
             let deadline = pressed + 0.026 + effectiveDuration * Double(index) / Double(steps - 1)
             guard sleepInterruptible(deadline - ProcessInfo.processInfo.systemUptime, generation: generation) else { return .partial }
             let p = step.point
-            guard !isCancelled(generation), validatePoint(p),
+            guard !isCancelled(generation), permitLive(), validatePoint(p),
                   let drag = CGEvent(mouseEventSource: src, mouseType: .leftMouseDragged,
                                      mouseCursorPosition: p, mouseButton: .left) else { return .partial }
             drag.setIntegerValueField(.mouseEventClickState, value: 1)
@@ -4549,7 +4640,7 @@ public final class CommandExecutor: @unchecked Sendable {
             drag.setIntegerValueField(.mouseEventDeltaX, value: step.deltaX)
             drag.setIntegerValueField(.mouseEventDeltaY, value: step.deltaY)
             guard modifierTracker.postDragWhileHeld(targetPID: targetPID, post: {
-                guard !isCancelled(generation), inputTap.quietTracker.isQuiet(for: .pointer) else { return false }
+                guard !isCancelled(generation), permitLive(), inputTap.quietTracker.isQuiet(for: .pointer) else { return false }
                 if targetPID == nil { inputTap.noteSyntheticCursor(p) }
                 send(drag, targetPID, p)
                 return true
@@ -4557,7 +4648,7 @@ public final class CommandExecutor: @unchecked Sendable {
             moved = true
         }
         guard sleepInterruptible(0.003, generation: generation), validatePoint(end),
-              !isCancelled(generation),
+              permitLive(), validateDrop(), permitLive(), !isCancelled(generation),
               modifierTracker.takePress(.mouseButton("left"), preferredPID: targetPID, exactPID: true) != nil else {
             return .partial
         }
@@ -4756,12 +4847,12 @@ public final class CommandExecutor: @unchecked Sendable {
     /// emergency drain. Resolve layout, accessibility and flags before entering.
     func beginKeyPress(
         _ kind: HeldInputKind, code: CGKeyCode, flags: CGEventFlags, targetPID: pid_t?, generation: UInt64,
-        owner: ModifierTracker.HoldOwner? = nil,
+        owner: ModifierTracker.HoldOwner? = nil, permitLive: () -> Bool = { true },
         send: (CGKeyCode, Bool, CGEventFlags, pid_t?) -> Bool
     ) -> Bool {
         var posted = false
         let registered = modifierTracker.postPress(kind, targetPID: targetPID, code: code, owner: owner, validate: {
-            !self.isCancelled(generation) && (targetPID != nil || !self.inputTap.ownsKeyboard)
+            !self.isCancelled(generation) && (targetPID != nil || !self.inputTap.ownsKeyboard) && permitLive()
         }) {
             posted = send(code, true, flags, targetPID)
             if !posted {
@@ -4773,7 +4864,7 @@ public final class CommandExecutor: @unchecked Sendable {
 
     func postKeyCombo(
         _ combo: String, targetPID: pid_t?, generation: UInt64,
-        validate: () -> Bool = { true },
+        validate: () -> Bool = { true }, permitLive: () -> Bool = { true },
         send: (CGKeyCode, Bool, CGEventFlags, pid_t?) -> Bool
     ) -> InputDelivery {
         let parts = combo.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -4796,7 +4887,7 @@ public final class CommandExecutor: @unchecked Sendable {
             if modifierTracker.activeModifiers(targetPID: targetPID).contains(mod) { continue }
             let flags = modifierTracker.activeModifierFlags(targetPID: targetPID, adding: mod)
             guard beginKeyPress(.modifier(mod), code: code, flags: flags, targetPID: targetPID,
-                                generation: generation, send: send) else { return progress }
+                                generation: generation, permitLive: permitLive, send: send) else { return progress }
             temporary.append(mod)
             progress = .partial
         }
@@ -4804,7 +4895,7 @@ public final class CommandExecutor: @unchecked Sendable {
         let main = HeldInputKind.key(mainKey.lowercased())
         guard !isCancelled(generation), validate(),
               beginKeyPress(main, code: resolved.code, flags: flags, targetPID: targetPID,
-                            generation: generation, send: send) else { return progress }
+                            generation: generation, permitLive: permitLive, send: send) else { return progress }
         let completed = sleepInterruptible(0.010, generation: generation)
         guard modifierTracker.takePress(main, preferredPID: targetPID, exactPID: true) != nil else { return .partial }
         let released = send(resolved.code, false, completed ? flags : modifierTracker.activeModifierFlags(targetPID: targetPID), targetPID)

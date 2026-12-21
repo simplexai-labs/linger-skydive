@@ -287,7 +287,10 @@ async function runWithCompanion(
   const client = new SkydiveControlClient({
     socketPath,
     authToken: engine.authToken,
-    capabilities: reply === "old" ? ["confirm"] : ["safety_guardian_v1"],
+    capabilities:
+      reply === "old"
+        ? ["confirm"]
+        : ["safety_guardian_v1", "guardian_patch_v1"],
   });
   const messages: HostToCompanionMessage[] = [];
   client.on("message", (msg: HostToCompanionMessage) => {

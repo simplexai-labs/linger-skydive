@@ -419,6 +419,7 @@ export interface ComputerSafetyEventData {
 }
 
 export interface GuardianBinding {
+  readonly frame_seq: number;
   readonly check_id: string;
   readonly command: ComputerCommandItem;
   readonly mode: SkydiveMode;
@@ -723,6 +724,7 @@ export interface ComputerInputNackData {
 }
 
 export interface ConfirmResponseData {
+  readonly code?: "stale_context";
   readonly check_id?: string;
   readonly cmd_id?: string;
   readonly source?: "tab" | "cancel";

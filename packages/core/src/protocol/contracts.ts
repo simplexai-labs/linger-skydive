@@ -85,6 +85,7 @@ export const SKYDIVE_CAPABILITIES = [
   "timed_key_hold",
   "speech_hold_v2",
   "safety_guardian_v1",
+  "guardian_patch_v1",
   "click_pacing_v1",
   "launcher_history_v1",
 ] as const;
@@ -121,6 +122,7 @@ export const DEFAULT_HOST_CAPABILITIES: readonly SkydiveCapability[] = [
   "timed_key_hold",
   "speech_hold_v2",
   "safety_guardian_v1",
+  "guardian_patch_v1",
   "click_pacing_v1",
   "launcher_history_v1",
 ];
@@ -153,6 +155,7 @@ export const DEFAULT_COMPANION_CAPABILITIES: readonly SkydiveCapability[] = [
   "timed_key_hold",
   "speech_hold_v2",
   "safety_guardian_v1",
+  "guardian_patch_v1",
   "click_pacing_v1",
   "launcher_history_v1",
 ];

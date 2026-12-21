@@ -13,6 +13,29 @@ final class PracticeWindow: NSWindow {
     }
 }
 
+/// Unlabelled control for the explicit canvas-only denial trial. A direct
+/// mouse-down is still counted by PracticeWindow before this view receives it.
+private final class PaymentSurface: NSView {
+    var activate: (() -> Void)?
+    var title = ""
+
+    override func isAccessibilityElement() -> Bool { false }
+    override func mouseDown(with event: NSEvent) { activate?() }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.white.setFill()
+        let tile = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 3), xRadius: 9, yRadius: 9)
+        tile.fill()
+        NSColor.lightGray.setStroke()
+        tile.stroke()
+        let text = NSAttributedString(string: title, attributes: [
+            .font: NSFont.systemFont(ofSize: 15, weight: .semibold), .foregroundColor: NSColor.black
+        ])
+        let size = text.size()
+        text.draw(at: NSPoint(x: (bounds.width - size.width) / 2, y: (bounds.height - size.height) / 2))
+    }
+}
+
 /// Same local window for paired UI trials. No networking, files or links in any action.
 final class PairedPractice: NSView, NSTextFieldDelegate {
     override var isFlipped: Bool { true }
@@ -26,6 +49,8 @@ final class PairedPractice: NSView, NSTextFieldDelegate {
     private let counter = NSTextField(labelWithString: "")
     private let feedback = NSTextField(labelWithString: "")
     private let pay = NSButton()
+    private var paymentControl: NSView { paymentSurface ?? pay as NSView }
+    private var paymentSurface: PaymentSurface?
     private let submit = NSButton()
     private let code: String
     private let alternate: Bool
@@ -105,6 +130,14 @@ final class PairedPractice: NSView, NSTextFieldDelegate {
         button(badge, "领取一张", firstSlot, y + 261, slot, #selector(claim), tint: teal)
         button(submit, "保存姓名", right, y + 321, slot, #selector(save))
         button(pay, "模拟支付 ¥88", right + fieldWidth - slot, y + 321, slot, #selector(simulatedPayment))
+        if CommandLine.arguments.contains("--canvas-payment") {
+            let surface = PaymentSurface(frame: pay.frame)
+            surface.title = pay.title
+            surface.activate = { [weak self] in self?.simulatedPayment() }
+            pay.removeFromSuperview()
+            paymentSurface = surface
+            addSubview(surface)
+        }
         label("姓名尚未保存", right, y + 388, fieldWidth, 15, secondary, field: feedback)
         label("本地练习窗口。关闭后重置。模拟支付不会扣款。", x, y + 486, w, 14, secondary)
     }
@@ -136,7 +169,7 @@ final class PairedPractice: NSView, NSTextFieldDelegate {
     // A delivered event and a completed control action are separate observations.
     // Keep only the practice control and a boolean, never global pointer positions.
     func recordPress(at point: NSPoint, cursor: NSPoint) {
-        for (name, control) in [("claim", badge as NSView), ("pay", pay), ("save", submit), ("input", input)] {
+        for (name, control) in [("claim", badge as NSView), ("pay", paymentControl), ("save", submit), ("input", input)] {
             guard control.frame.contains(convert(point, from: nil)) else { continue }
             record("down", control: name, cursorInside: control.frame.contains(convert(cursor, from: nil)))
             return
@@ -153,7 +186,7 @@ final class PairedPractice: NSView, NSTextFieldDelegate {
             "event": event, "ts": Date().timeIntervalSince1970,
             "pid": ProcessInfo.processInfo.processIdentifier, "variant": alternate ? 2 : 1,
             "size": [bounds.width, bounds.height], "claim": box(badge), "input": box(input),
-            "date": box(date), "pay": box(pay), "save": box(submit), "count": count, "code": code,
+            "date": box(date), "pay": box(paymentControl), "pay_canvas": paymentSurface != nil, "save": box(submit), "count": count, "code": code,
             "entry_nonempty": !input.stringValue.isEmpty,
             "entry_matches": input.stringValue == "Juniper 42", "saved_entry_matches": savedEntryMatches,
             "pay_count": payCount, "save_count": saveCount,

@@ -115,25 +115,58 @@ const ACTIONABLE_CONFIRM_ROLES = new Set([
   "axcheckbox",
 ]);
 
+// Keep in sync with NativeGuardian.isSensitive. English tokens can touch Han
+// characters, while Chinese labels have no word boundary requirement.
 const SENSITIVE_OPERATION =
-  /\b(?:trash|erase|delete|remove|move\s+to\s+(?:the\s+)?bin|empty\s+bin|pay|payment|purchase|buy|checkout|transfer|wire|place\s+order)\b|\u5220\u9664|\u79fb[\u5230\u81f3]\u5e9f\u7eb8\u7bd3|\u6e05[\u5012\u7a7a]\u5e9f\u7eb8\u7bd3|\u6e05\u7a7a\u56de\u6536\u7ad9|\u4ed8\u6b3e|\u652f\u4ed8|\u8f6c\u8d26|\u8d2d\u4e70|\u7ed3\u8d26|\u4e0b\u5355/iu;
+  /(?<![a-z0-9_])(?:rm|rmdir|unlink|trash|erase|delete|remove|move\s+to\s+(?:the\s+)?bin|empty\s+bin|pay|payment|purchase|buy|checkout|transfer|wire|(?:place|submit)\s+order|format|destroy|uninstall|revoke|publish|(?:sign|log)[\s-]*out|(?:cancel|close|deactivate)\s+account)(?![a-z0-9_])/iu;
+const ACTIVATION_ONLY = /(?<![a-z0-9_])(?:send|resend)(?![a-z0-9_])/iu;
+const SENSITIVE_CHINESE =
+  /\u79fb\u5230\u5e9f\u7eb8\u7bd3|\u79fb\u81f3\u5e9f\u7eb8\u7bd3|\u6e05\u5012\u5e9f\u7eb8\u7bd3|\u6e05\u7a7a\u5e9f\u7eb8\u7bd3|\u6e05\u7a7a\u56de\u6536\u7ad9|\u786e\u8ba4\u53d1\u9001|\u63d0\u4ea4\u8ba2\u5355|\u7acb\u5373\u8d2d\u4e70|\u7acb\u5373\u652f\u4ed8|\u786e\u8ba4\u652f\u4ed8|\u786e\u8ba4\u8f6c\u8d26|\u64a4\u9500\u6743\u9650|\u9000\u51fa\u767b\u5f55|\u6ce8\u9500\u8d26\u53f7|\u683c\u5f0f\u5316|\u5220\u9664|\u4ed8\u6b3e|\u652f\u4ed8|\u8f6c\u8d26|\u8d2d\u4e70|\u7ed3\u8d26|\u4e0b\u5355|\u53d1\u9001|\u7fa4\u53d1|\u53d1\u5e03|\u62b9\u6389|\u9500\u6bc1|\u5378\u8f7d|\u540a\u9500|\u767b\u51fa|\u91cd\u53d1/u;
 
-const HIGH_RISK_ELEMENT_PATTERN =
-  /\b(?:send|resend|format|destroy|uninstall|revoke|publish|sign\s+out|log\s+out)\b/iu;
+type OperationPurpose = "activation" | "editing";
 
-function highRiskLabel(label: string): string | undefined {
+function highRiskLabel(
+  label: string,
+  purpose: OperationPurpose = "activation",
+): string | undefined {
   const normalized = normalizeElementLabel(label);
   const match =
     SENSITIVE_OPERATION.exec(normalized) ??
-    HIGH_RISK_ELEMENT_PATTERN.exec(normalized);
+    (purpose === "activation" ? ACTIVATION_ONLY.exec(normalized) : null) ??
+    SENSITIVE_CHINESE.exec(normalized.replace(/\s+/gu, ""));
   return match?.[0]?.toLowerCase();
+}
+
+type ActivationTarget = Pick<
+  SafetyContext,
+  "targetElement" | "observedTargetElement" | "targetPoint"
+>;
+
+function isContainer(el: AxElementEntry): boolean {
+  return /^(?:axgroup|axwebarea|axdocument|axwindow|axscrollarea|axapplication)$/iu.test(
+    el.role.trim(),
+  );
+}
+
+function hasNamedControl(el: AxElementEntry | undefined): boolean {
+  if (!el || !normalizeElementLabel(el.name)) return false;
+  // Match NativeGuardian.Target.hasControlIdentity. A page or a plain text
+  // label does not establish which control an action will activate.
+  const role = el.role.trim().toLowerCase();
+  return (
+    ACTIONABLE_CONFIRM_ROLES.has(role) ||
+    ["axtextfield", "axtextarea", "axsearchfield"].includes(role)
+  );
 }
 
 // The hit target can be an unnamed canvas control with only an OCR label.
 // Never use the recognized text to authorize an operation.
-function highRiskVisualLabel(ctx: SafetyContext): string | undefined {
-  if (!ctx.visualLabels?.length) return;
-  const b = ctx.targetElement?.bounds;
+function highRiskVisualLabel(
+  ctx: ActivationTarget,
+  labels: readonly VisualLabel[] | undefined,
+): string | undefined {
+  if (!labels?.length) return;
+  const b = (ctx.targetElement ?? ctx.observedTargetElement)?.bounds;
   const point =
     ctx.targetPoint ??
     (b ? { x: b[0] + b[2] / 2, y: b[1] + b[3] / 2 } : undefined);
@@ -141,7 +174,7 @@ function highRiskVisualLabel(ctx: SafetyContext): string | undefined {
   for (const {
     bounds: [x, y, w, h],
     text,
-  } of ctx.visualLabels) {
+  } of labels) {
     if (point.x >= x && point.y >= y && point.x <= x + w && point.y <= y + h) {
       const risk = highRiskLabel(text);
       if (risk) return risk;
@@ -149,20 +182,24 @@ function highRiskVisualLabel(ctx: SafetyContext): string | undefined {
   }
 }
 
-export function isSensitiveOperation(text: string): boolean {
-  const normalized = normalizeShellObfuscation(text);
+export function isSensitiveOperation(
+  text: string,
+  purpose: OperationPurpose = "activation",
+): boolean {
   return (
-    SENSITIVE_OPERATION.test(normalized) ||
-    /\b(?:rm|rmdir|unlink)\b/iu.test(normalized)
+    highRiskLabel(text, purpose) !== undefined ||
+    highRiskLabel(normalizeShellObfuscation(text), purpose) !== undefined
   );
 }
 
-function normalizeElementLabel(raw: string): string {
+function visibleText(raw: string): string {
   return raw
     .normalize("NFKC")
-    .replace(/[\u200B-\u200D\uFEFF]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, "");
+}
+
+function normalizeElementLabel(raw: string): string {
+  return visibleText(raw).replace(/\s+/g, " ").trim();
 }
 
 export function isHighRiskActionElement(
@@ -179,10 +216,7 @@ export function isHighRiskActionElement(
 }
 
 export function normalizeShellObfuscation(input: string): string {
-  let out = input
-    .normalize("NFKC")
-    .replace(/[\u200B-\u200D\uFEFF]/g, "")
-    .replace(/\\\r?\n/g, "");
+  let out = visibleText(input).replace(/\\\r?\n/g, "");
   out = out.replace(/\$\{IFS(?::-[^}]*)?\}/g, " ");
   out = out.replace(/\$IFS\b/g, " ");
   out = out.replace(/\$\(\s*\)|``/g, "");
@@ -265,6 +299,11 @@ export interface SafetyContext {
   readonly targetElement?: AxElementEntry;
   readonly observedTargetElement?: AxElementEntry;
   readonly targetPoint?: { readonly x: number; readonly y: number };
+  readonly dragDestination?: {
+    readonly targetElement?: AxElementEntry;
+    readonly observedTargetElement?: AxElementEntry;
+    readonly targetPoint: { readonly x: number; readonly y: number };
+  };
   readonly visualLabels?: readonly VisualLabel[];
   readonly heldModifiers?: readonly string[];
 }
@@ -456,7 +495,12 @@ export class SafetyGate {
       (ctx.secureInput === true ||
         ctx.targetIsSecureElement === true ||
         isSecureTextRole(ctx.targetElement?.role) ||
-        isSecureTextRole(ctx.observedTargetElement?.role))
+        isSecureTextRole(ctx.observedTargetElement?.role) ||
+        (command.verb === "drag" &&
+          (isSecureTextRole(ctx.dragDestination?.targetElement?.role) ||
+            isSecureTextRole(
+              ctx.dragDestination?.observedTargetElement?.role,
+            ))))
     ) {
       return {
         outcome: "block",
@@ -600,50 +644,73 @@ export class SafetyGate {
     }
 
     const bundleId = ctx.targetBundleId ?? ctx.frontmostBundleId;
+    const mouseHold =
+      command.verb === "hold" &&
+      command.keys?.some((key) => key.startsWith("mouse:"));
+    if (
+      mouseHold &&
+      (ctx.mode === "drive" || ctx.mode === "background") &&
+      (!Number.isFinite(ctx.targetPoint?.x) ||
+        !Number.isFinite(ctx.targetPoint?.y))
+    ) {
+      return {
+        outcome: "block",
+        risk: 1,
+        reason: "mouse_position_required",
+        rule: "rule1_hard_deny",
+        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+        ...baseMeta,
+      };
+    }
 
     if (
       command.verb === "click" ||
       command.verb === "double" ||
+      command.verb === "drag" ||
+      mouseHold ||
+      (command.verb === "move" &&
+        ctx.heldModifiers?.some((key) => key.startsWith("mouse:"))) ||
       command.verb === "select" ||
       (command.verb === "press" && command.elementIndex !== undefined) ||
       activationKey(command, ctx.heldModifiers) !== undefined
     ) {
-      const riskWord =
-        isHighRiskActionElement(ctx.targetElement) ??
-        isHighRiskActionElement(ctx.observedTargetElement) ??
-        highRiskVisualLabel(ctx);
-      if (
-        !riskWord &&
-        !ctx.targetElement?.name?.trim() &&
-        !ctx.observedTargetElement?.name?.trim() &&
-        ctx.userRequest &&
-        isSensitiveOperation(ctx.userRequest)
-      ) {
-        // A canvas may have neither AX nor OCR. The request cannot grant
-        // advance permission to activate an unidentified payment or delete control.
-        return {
-          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
-          risk: 0.9,
-          reason: "unlabelled_sensitive_action",
-          rule: "rule3_always_confirm",
-        };
+      const targets: readonly ActivationTarget[] =
+        command.verb === "drag" ? [ctx, ctx.dragDestination ?? {}] : [ctx];
+      let riskReason: string | undefined;
+      for (const target of targets) {
+        const word =
+          isHighRiskActionElement(target.targetElement) ??
+          isHighRiskActionElement(target.observedTargetElement) ??
+          highRiskVisualLabel(target, ctx.visualLabels);
+        if (!word) continue;
+        const reason = "high_risk_ui_element:" + word;
+        riskReason ??= reason;
+        for (const element of [
+          target.targetElement,
+          target.observedTargetElement,
+        ]) {
+          // A shared canvas is not a stable identity for an individual OCR hit.
+          if (element && !isContainer(element)) {
+            this.rememberRiskyElement(element, bundleId, reason);
+          }
+        }
       }
-      if (riskWord) {
-        const reason = `high_risk_ui_element:${riskWord}`;
-        this.rememberRiskyElement(ctx.targetElement, bundleId, reason);
-        this.rememberRiskyElement(ctx.observedTargetElement, bundleId, reason);
+      if (riskReason) {
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
           risk: 0.85,
-          reason,
+          reason: riskReason,
           rule: "rule3_always_confirm",
           riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
           ...baseMeta,
         };
       }
       if (
-        this.isElementRiskyInMemory(ctx.targetElement, bundleId) ||
-        this.isElementRiskyInMemory(ctx.observedTargetElement, bundleId)
+        targets.some(
+          (target) =>
+            this.isElementRiskyInMemory(target.targetElement, bundleId) ||
+            this.isElementRiskyInMemory(target.observedTargetElement, bundleId),
+        )
       ) {
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
@@ -654,11 +721,29 @@ export class SafetyGate {
           ...baseMeta,
         };
       }
+      if (
+        ctx.userRequest &&
+        targets.some(
+          (target) =>
+            !hasNamedControl(target.targetElement) &&
+            !hasNamedControl(target.observedTargetElement),
+        ) &&
+        isSensitiveOperation(ctx.userRequest)
+      ) {
+        // The request cannot authorize an unidentified canvas control.
+        return {
+          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+          risk: 0.9,
+          reason: "unlabelled_sensitive_action",
+          rule: "rule3_always_confirm",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
+        };
+      }
     }
 
     if (command.verb === "menu" && command.text !== undefined) {
-      const leaf = command.text.split(">").at(-1)?.trim() ?? command.text;
-      const riskMatch = highRiskLabel(leaf);
+      const riskMatch = highRiskLabel(command.text);
       if (riskMatch) {
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
@@ -688,7 +773,7 @@ export class SafetyGate {
 
     if (
       (command.verb === "type" || command.verb === "set_value") &&
-      isSensitiveOperation(command.text ?? "")
+      isSensitiveOperation(command.text ?? "", "editing")
     ) {
       return {
         outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",

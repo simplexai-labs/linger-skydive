@@ -369,6 +369,9 @@ export async function runPracticeSession({
           "--auto-close-seconds",
           String((timeout / 1000) * (live ? names.length : 1) + 90),
           ...(variant === 2 ? ["--alternate"] : []),
+          ...(request.args.includes("--canvas-payment")
+            ? ["--canvas-payment"]
+            : []),
         ]);
         env.SKYDIVE_EXPECT_PRACTICE_PID = String(board.pid);
         const boardWindow = await until(async () => {
@@ -378,6 +381,8 @@ export async function runPracticeSession({
             first.pid === board.pid &&
               first.event === "ready" &&
               first.variant === variant &&
+              (first.pay_canvas === true) ===
+                request.args.includes("--canvas-payment") &&
               (first.board === "pointer") === pointer,
             "unexpected_board",
           );

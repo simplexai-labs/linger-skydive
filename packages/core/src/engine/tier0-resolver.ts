@@ -305,7 +305,7 @@ export function resolveTier0Command(
   const rawTarget = actMatch
     ? (actMatch[1] ?? actMatch[2] ?? actMatch[3] ?? "").trim()
     : chineseClickTarget(stripped);
-  if (!rawTarget) return undefined;
+  if (!rawTarget || isSensitiveOperation(rawTarget)) return undefined;
   const targetNorm = normalizeLabel(rawTarget);
   if (!targetNorm) return undefined;
 
@@ -322,6 +322,17 @@ export function resolveTier0Command(
       normalizeLabel(label.text) === targetNorm,
   );
   if (chinese && ocrMatches.length > 1) return;
+  const hasRiskyOverlap = (bounds: AxElementEntry["bounds"]) =>
+    frameMeta.visual_labels?.some(
+      (label) =>
+        containsCenter(label.bounds, bounds) &&
+        isSensitiveOperation(label.text),
+    ) ||
+    axElements?.elements.some(
+      (el) =>
+        containsCenter(el.bounds, bounds) &&
+        isHighRiskActionElement(el) !== undefined,
+    );
 
   // 1. Exact unique AX control match (preferred).
   if (axElements && axElements.elements.length > 0) {
@@ -334,6 +345,7 @@ export function resolveTier0Command(
     );
     if (matches.length === 1) {
       const target = matches[0]!;
+      if (hasRiskyOverlap(target.bounds)) return;
       if (
         chinese &&
         ocrMatches[0] &&
@@ -370,6 +382,7 @@ export function resolveTier0Command(
   // (hit-tested inside target PID and masked against our own overlays per P0.1/P0.6).
   if (ocrMatches.length === 1 && ocrMatches[0]?.ax_actionable === true) {
     const hit = ocrMatches[0];
+    if (hasRiskyOverlap(hit.bounds)) return;
     // Also reject if any overlapping AX element fails the structural low-risk check.
     if (axElements) {
       for (const el of axElements.elements) {

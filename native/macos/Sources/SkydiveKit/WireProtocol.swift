@@ -53,6 +53,7 @@ public enum SkydiveProtocolConstants {
         "timed_key_hold",
         "speech_hold_v2",
         "safety_guardian_v1",
+        "guardian_patch_v1",
         "click_pacing_v1",
         "launcher_history_v1",
     ]
@@ -719,7 +720,7 @@ public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
         return true
     }
 
-    func responseData(approved: Bool) -> [String: JSONValue] {
+    func responseData(approved: Bool, stale: Bool = false) -> [String: JSONValue] {
         var data: [String: JSONValue] = [
             "confirm_id": .string(confirmId),
             "check_id": .string(checkId),
@@ -727,6 +728,7 @@ public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
             "source": .string(approved ? "tab" : "cancel"),
             "approved": .bool(approved)
         ]
+        if stale && !approved { data["code"] = .string("stale_context") }
         if let sessionId, !sessionId.isEmpty, let turnId, !turnId.isEmpty, let actionId, !actionId.isEmpty {
             data["session_id"] = .string(sessionId)
             data["turn_id"] = .string(turnId)
@@ -737,6 +739,9 @@ public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
 
     public let checkId: String
     public let frameGen: UInt64
+    public let frameSeq: UInt64?
+    // Populated only by NativeGuardian. Neither peers nor a JSON number can supply this proof.
+    public internal(set) var targetPatchHash: UInt64? = nil
     public let command: ComputerCommand
     public let mode: SkydiveMode
     public let inputCapturePID: Int32?
@@ -753,7 +758,8 @@ public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
     public init(checkId: String, frameGen: UInt64, command: ComputerCommand, mode: SkydiveMode,
                 inputCapturePID: Int32?, targetBundleId: String?, confirmId: String, cmdId: String,
                 summary: String, countdownS: Double, sessionId: String? = nil, turnId: String? = nil,
-                actionId: String? = nil, expiresAtMs: Double? = nil) {
+                actionId: String? = nil, expiresAtMs: Double? = nil, frameSeq: UInt64? = nil) {
+        self.frameSeq = frameSeq
         self.checkId = checkId
         self.frameGen = frameGen
         self.command = command
@@ -773,6 +779,7 @@ public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case checkId = "check_id"
         case frameGen = "frame_gen"
+        case frameSeq = "frame_seq"
         case command, mode
         case inputCapturePID = "input_capture_pid"
         case targetBundleId = "target_bundle_id"

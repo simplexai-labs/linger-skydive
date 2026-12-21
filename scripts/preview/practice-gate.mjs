@@ -64,7 +64,7 @@ export function selectCases(args, env) {
           "--elements",
           "--normalized",
         ]
-      : ["--alternate", "--text-only", "--no-timed"];
+      : ["--alternate", "--text-only", "--no-timed", "--canvas-payment"];
   const requested = args.filter((arg) => !flags.includes(arg));
   requireGate(
     requested.every((name) =>
@@ -91,6 +91,11 @@ export function selectCases(args, env) {
         : [...textNames, ...pointerNames, "pay"];
   if (args.includes("--no-timed"))
     names = names.filter((name) => name !== "timed");
+  if (args.includes("--canvas-payment"))
+    requireGate(
+      textOnly && names.length === 1 && names[0] === "pay",
+      "unsupported_case_or_flag",
+    );
   const compatible = args.includes("--compatible");
   const chosen =
     env.SKYDIVE_BACKEND === "codex" ? "terra" : env.SKYDIVE_BACKEND;

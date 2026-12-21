@@ -1256,6 +1256,116 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         stateLock.withLock { clicks.matches(point, seq: seq) }
     }
 
+    /// Both input checks need a new still. Never enqueue or cache the pixels.
+    private func beforeDownStill<Value: Sendable>(
+        filter: SCContentFilter, config: SCStreamConfiguration, deadline: DispatchTime,
+        read: @escaping @Sendable (CVPixelBuffer) -> Value?
+    ) -> (value: Value?, timedOut: Bool) {
+        guard DispatchTime.now() < deadline else { return (nil, true) }
+        let token = beginInFlightCaptureToken()
+        let result = OSAllocatedUnfairLock<Value?>(initialState: nil)
+        let ready = DispatchSemaphore(value: 0)
+        SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { sample, error in
+            defer { ready.signal(); token.complete() }
+            guard error == nil, let sample, sample.isValid, DispatchTime.now() < deadline,
+                  let pixels = CMSampleBufferGetImageBuffer(sample),
+                  CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA else { return }
+            let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                as? [[SCStreamFrameInfo: Any]]
+            if let status = attachments?.first?[.status] as? Int, status != SCFrameStatus.complete.rawValue { return }
+            let value = read(pixels)
+            result.withLock { $0 = value }
+        }
+        guard ready.wait(timeout: deadline) == .success, DispatchTime.now() < deadline else { return (nil, true) }
+        return (result.withLock { $0 }, false)
+    }
+
+    /// Transparent drawing panels can span a whole display. Only AppKit can
+    /// attest that one of our own panels is currently passing through input.
+    private func guardianWindows(pid: pid_t, bundle: String, points: [CGPoint], deadline: DispatchTime)
+        -> (panels: Set<CGWindowID>, hits: [CGWindowID])? {
+        let result = OSAllocatedUnfairLock<(Set<CGWindowID>, [CGWindowID])?>(initialState: nil)
+        let ready = DispatchSemaphore(value: 0)
+        DispatchQueue.main.async { [weak self] in
+            defer { ready.signal() }
+            guard let self, DispatchTime.now() < deadline, let app = NSApp,
+                  let front = NSWorkspace.shared.frontmostApplication, !front.isTerminated,
+                  front.processIdentifier == pid, front.bundleIdentifier == bundle, !bundle.isEmpty,
+                  !self.privacyPolicy.isProtectedAppName(front.localizedName) else { return }
+            let panels = app.windows.compactMap { window -> CGWindowID? in
+                guard window is NSPanel, window.isVisible, window.ignoresMouseEvents, !window.isOpaque,
+                      window.level.rawValue > NSWindow.Level.normal.rawValue,
+                      window.backgroundColor.alphaComponent == 0 else { return nil }
+                return CGWindowID(exactly: window.windowNumber)
+            }
+            var hits = [CGWindowID]()
+            for point in points {
+                let corners = [-15.5, 15.5].flatMap { dx in
+                    [-15.5, 15.5].map { dy in CGPoint(x: point.x + dx, y: point.y + dy) }
+                }
+                guard DispatchTime.now() < deadline,
+                      let hit = SharedPointer.hitWindow(at: point, alsoCovering: corners) else { return }
+                hits.append(hit)
+            }
+            result.withLock { $0 = (Set(panels), hits) }
+        }
+        guard ready.wait(timeout: deadline) == .success else { return nil }
+        return result.withLock { $0 }
+    }
+
+    /// Run on the input queue. A failed read never falls back to a stream frame,
+    /// a different display, the unfiltered desktop or a partially visible target.
+    func guardianPatches(_ points: [CGPoint], pid: pid_t, frameGen: UInt64) -> [GuardianPatch]? {
+        guard !Thread.isMainThread, pid > 0, frameGen > 0, (1...2).contains(points.count),
+              points.allSatisfy({ $0.x.isFinite && $0.y.isFinite }),
+              let secureRectsProvider, let excludedOverlayRectsProvider else { return nil }
+        let deadline = DispatchTime.now() + .milliseconds(250)
+        let requestedAt = SkydiveProtocolConstants.monotonicNowMs()
+        func active() -> (SCStream, SCContentFilter, DisplayFrameSnapshot, AXObservationQueue.Target)? {
+            stateLock.withLock {
+                guard isRunning, !isSwitchingStream, !pendingStreamSwitch, !isHibernatedState,
+                      captureMode == .drive, backgroundTarget == nil, activeCaptureRect == nil,
+                      lastSuppressedReason == nil, composerGate.accepts(requestedAt), !targetUnavailable,
+                      let stream, let source = snapshotSource, source.exclusions == exclusions,
+                      let target = latestTarget, !target.background, target.pid == pid,
+                      target.windowAccess == source.windowAccess, let display = latestSnapshot,
+                      display.frameGen == frameGen, frameFence.currentSnapshot() == display,
+                      display.displayID == activeDisplayID, source.display.displayID == activeDisplayID,
+                      source.display.frame == display.displayRect else { return nil }
+                return (stream, source.filter, display, target)
+            }
+        }
+        guard let (stream, filter, display, target) = active(),
+              Double(filter.pointPixelScale) == display.scale else { return nil }
+        func currentTargets() -> GuardianPatch.Capture? {
+            guard DispatchTime.now() < deadline, AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(),
+                  CGDisplayIsActive(display.displayID) != 0, CGDisplayBounds(display.displayID) == display.displayRect,
+                  points.allSatisfy({ displayIDForPoint($0) == display.displayID }) else { return nil }
+            guard let front = guardianWindows(pid: pid, bundle: target.bundleID, points: points, deadline: deadline),
+                  privacyPolicy.evaluate(frontmostBundleID: target.bundleID) == .allowed,
+                  let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
+                                                          kCGNullWindowID) as? [[String: Any]],
+                  let capture = GuardianPatch.Capture(points: points, pid: pid, display: display,
+                                                     access: target.windowAccess, windows: windows,
+                                                     secure: secureRectsProvider(), overlays: excludedOverlayRectsProvider(),
+                                                     passThroughPanels: front.panels, hitWindows: front.hits),
+                  let (liveStream, liveFilter, liveDisplay, liveTarget) = active(),
+                  liveStream === stream, liveFilter === filter, liveDisplay == display, liveTarget == target,
+                  DispatchTime.now() < deadline else { return nil }
+            return capture
+        }
+        guard let capture = currentTargets() else { return nil }
+        let config = SCStreamConfiguration()
+        config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.showsCursor = false
+        config.sourceRect = capture.source.offsetBy(dx: -display.displayRect.minX, dy: -display.displayRect.minY)
+        config.width = capture.width
+        config.height = capture.height
+        let result = beforeDownStill(filter: filter, config: config, deadline: deadline) { capture.read($0) }
+        guard let patches = result.value, currentTargets() == capture else { return nil }
+        return patches
+    }
+
     /// Called on the serial input queue after hover and before mouse-down.
     /// The periodic stream can still show the old target for a full frame.
     func checkBeforeDown(_ point: CGPoint, seq: UInt64) -> ClickFrameResult {
@@ -1274,30 +1384,26 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let (source, display, filter, fps, rect, area) = context
         let displayID = display.displayID
         let config = makeConfiguration(for: display, cropRect: nil, fps: fps, showsCursorOverride: false)
-        let result = OSAllocatedUnfairLock<([UInt8], LabelFingerprint?)?>(initialState: nil)
-        let ready = DispatchSemaphore(value: 0)
         let width = diffDetector.gridWidth, height = diffDetector.gridHeight
-        SCScreenshotManager.captureSampleBuffer(contentFilter: filter, configuration: config) { [weak self] sample, _ in
-            defer { ready.signal() }
-            guard let sample, sample.isValid, let pixels = CMSampleBufferGetImageBuffer(sample),
-                  CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_32BGRA,
-                  let grid = FrameChangeDetector.sampleBGRA(pixels, gridWidth: width, gridHeight: height) else { return }
+        // On a 4 fps stream the one-shot callback can take longer than 120 ms.
+        // Bound it to one frame period. A timeout still rejects the click.
+        let result = beforeDownStill(filter: filter, config: config, deadline: .now() + .milliseconds(250)) {
+            [weak self] pixels -> ([UInt8], LabelFingerprint?)? in
+            guard let grid = FrameChangeDetector.sampleBGRA(pixels, gridWidth: width, gridHeight: height) else { return nil }
             let key: LabelFingerprint?
             if let area {
                 // Use the same cursor-free, redacted crop as the read. No OCR,
                 // JPEG, frame publication or extra retained image on this path.
                 guard let self, let raw = self.frameImage(pixels),
-                      let image = CaptureRedaction.masking(raw, in: rect, fields: self.secureRectsProvider?() ?? []) else { return }
+                      let image = CaptureRedaction.masking(raw, in: rect, fields: self.secureRectsProvider?() ?? []) else { return nil }
                 key = LabelFingerprint(image, displayID: displayID, pid: pid, display: rect, area: area)
             } else {
                 key = nil
             }
-            result.withLock { $0 = (grid, key) }
+            return (grid, key)
         }
-        // On a 4 fps stream the one-shot callback can take longer than 120 ms.
-        // Bound it to one frame period. A timeout still rejects the click.
-        guard ready.wait(timeout: .now() + .milliseconds(250)) == .success else { return .timeout }
-        guard let (grid, key) = result.withLock({ $0 }) else { return .unavailable }
+        guard !result.timedOut else { return .timeout }
+        guard let (grid, key) = result.value else { return .unavailable }
         guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { return .permission }
         let current = readFrontmostAndCursor()
         guard current.pid == pid, captureAllowed(frontBundle: current.bundleID) else { return .context }

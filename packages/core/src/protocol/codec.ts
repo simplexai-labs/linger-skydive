@@ -838,6 +838,12 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       assertFields(
         isNonEmptyString(d.confirm_id) &&
           isBoolean(d.approved) &&
+          (d.code === undefined ||
+            (d.code === "stale_context" &&
+              !d.approved &&
+              d.source === "cancel" &&
+              isNonEmptyString(d.cmd_id) &&
+              isNonEmptyString(d.check_id))) &&
           (!d.approved ||
             (d.source === "tab" &&
               isNonEmptyString(d.cmd_id) &&
@@ -1105,7 +1111,9 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           !isClickPacingCommand(d.command) &&
           typeof d.command.line === "string" &&
           Array.isArray(d.command.args) &&
-          isFiniteNumber(d.frame_gen) &&
+          isNonNegativeSafeInt(d.frame_seq) &&
+          d.target_patch_hash === undefined &&
+          isNonNegativeSafeInt(d.frame_gen) &&
           VALID_MODES.has(d.mode as SkydiveMode) &&
           (d.input_capture_pid === undefined ||
             (isNonNegativeSafeInt(d.input_capture_pid) &&

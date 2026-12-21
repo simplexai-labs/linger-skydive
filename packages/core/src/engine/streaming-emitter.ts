@@ -13,6 +13,27 @@ const STREAM_DANGEROUS_PREFIX_RE =
 const STREAM_ELEVATED_KEYWORD_RE =
   /\b(?:password|passphrase|token|secret|api_key|apikey|transfer|payment|delete|remove|confirm)\b/i;
 
+// Count the same visible characters as the bilingual Guardian. Padding a split
+// keyword with invisible characters must not push its prefix out of the buffer.
+function liveTypingLimit(text: string): number {
+  let start = text.length;
+  let remaining = LIVE_TYPING_LOOKBEHIND_CHARS;
+  while (start > 0 && remaining > 0) {
+    const end = start;
+    const code = text.charCodeAt(--start);
+    if (
+      code >= 0xdc00 &&
+      code <= 0xdfff &&
+      start > 0 &&
+      (text.codePointAt(start - 1) ?? 0) > 0xffff
+    )
+      start--;
+    if (!/[\s\p{Default_Ignorable_Code_Point}]/u.test(text.slice(start, end)))
+      remaining--;
+  }
+  return start;
+}
+
 function isUnsafeForLiveTyping(text: string): boolean {
   if (text.includes("\n") || text.includes("\r")) return true;
   if (isSensitiveOperation(text) || STREAM_ELEVATED_KEYWORD_RE.test(text))
@@ -238,11 +259,7 @@ export class StreamingCommandEmitter {
         return;
       }
 
-      // Hold back the trailing 24-character lookbehind window before emitting deltas.
-      const safeLimit = Math.max(
-        0,
-        this.#active.fullText.length - LIVE_TYPING_LOOKBEHIND_CHARS,
-      );
+      const safeLimit = liveTypingLimit(this.#active.fullText);
       if (safeLimit > this.#active.emittedRawChars) {
         const delta = this.#active.fullText.slice(
           this.#active.emittedRawChars,

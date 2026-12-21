@@ -952,6 +952,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.emitLauncherState()
         }
 
+        commandExecutor.guardianPatches = { [captureManager] points, pid, gen in
+            captureManager.guardianPatches(points, pid: pid, frameGen: gen)
+        }
         commandExecutor.requestReviewPicture = { [weak self] in
             self?.captureManager.requestPostActionFrame(after: SkydiveProtocolConstants.monotonicNowMs())
         }
@@ -961,11 +964,20 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if self.commandExecutor.clickPacing.active && !self.commandExecutor.guardian.isPending {
                 return self.commandExecutor.clickPacing.finish(tab: hardwareTab && visible) && hardwareTab && visible
             }
-            guard let result = self.commandExecutor.guardian.resolve(tab: hardwareTab && visible) else { return false }
-            return self.respond(to: result)
+            let guardian = self.commandExecutor.guardian
+            if hardwareTab && visible, let permit = guardian.beginTab() {
+                self.commandQueue.async { [weak self] in
+                    guard let self, let result = self.commandExecutor.verifyTab(permit) else { return }
+                    self.respond(to: result)
+                }
+                return true
+            }
+            guard let cancelled = guardian.cancel() else { return false }
+            self.respond(to: cancelled)
+            return hardwareTab
         }
         overlayController.onCancelConfirmation = { [weak self] confirmID in
-            guard let self, let result = self.commandExecutor.guardian.resolve(tab: false, id: confirmID) else { return }
+            guard let self, let result = self.commandExecutor.guardian.cancel(id: confirmID) else { return }
             self.respond(to: result)
         }
 
@@ -1356,7 +1368,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         case "computer.safety.finished":
             let outcome = envelope.data["outcome"]?.stringValue
             if outcome != "allowed", let check = envelope.data["check_id"]?.stringValue,
-               let result = commandExecutor.guardian.resolve(tab: false, checkID: check) {
+               let result = commandExecutor.guardian.cancel(checkID: check) {
                 overlayController.cancelPendingConfirm(id: result.request.confirmId)
             }
             if let check = envelope.data["check_id"]?.stringValue ?? envelope.data["cmd_id"]?.stringValue {
@@ -2015,19 +2027,25 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
             return
         }
+        let epoch = commandExecutor.guardian.reserveStage(checkID: request.checkId)
+        commandQueue.async { [weak self] in self?.presentConfirmation(request, epoch: epoch) }
+    }
+
+    private func presentConfirmation(_ request: ConfirmRequestPayload, epoch: UInt64) {
         guard stateLock.withLock({
                 isStarted && isVisible && hasGuardianBinding && !voicePrivacy.blocked &&
                 currentMode == request.mode && request.isBound(to: sessionId, nowMs: Date().timeIntervalSince1970 * 1000)
               }),
               inputTap.isActiveTap, DynamicSPI.shared.isEnabled(),
-              commandExecutor.stageConfirmation(request) else {
-            respond(to: .init(request: request, approved: false))
+              commandExecutor.stageConfirmation(request, ifUnchanged: epoch) else {
+            _ = commandExecutor.guardian.cancel(checkID: request.checkId)
+            respond(to: .init(request: request, approved: false, stale: true))
             return
         }
         overlayController.showConfirmRequest(request) { [weak self] shown in
             guard let self else { return }
             guard shown, !self.inputTap.menuActive, self.stateLock.withLock({ self.isVisible && self.isStarted }) else {
-                if let result = self.commandExecutor.guardian.resolve(tab: false, id: request.confirmId) { self.respond(to: result) }
+                if let result = self.commandExecutor.guardian.cancel(id: request.confirmId) { self.respond(to: result) }
                 return
             }
             if !self.commandExecutor.guardian.didShow(request.confirmId) {
@@ -2044,15 +2062,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 request.isBound(to: sessionId, nowMs: Date().timeIntervalSince1970 * 1000)
         }
         if result.approved && !approved {
-            _ = commandExecutor.guardian.resolve(tab: false, checkID: request.checkId)
+            _ = commandExecutor.guardian.cancel(checkID: request.checkId)
         }
         overlayController.cancelPendingConfirm(id: request.confirmId)
-        socketClient.sendText(type: "confirm.response", data: request.responseData(approved: approved))
+        socketClient.sendText(type: "confirm.response", data: request.responseData(approved: approved, stale: result.stale || result.approved && !approved))
         return approved
     }
 
     private func cancelPendingConfirmIfAny() {
-        if let result = commandExecutor.guardian.resolve(tab: false) { respond(to: result) }
+        if let result = commandExecutor.guardian.cancel() { respond(to: result) }
     }
 
     private func handleInspectRequest(_ data: [String: JSONValue]) {

@@ -4,6 +4,8 @@ import {
   CodexUpdateUnavailable,
   DisplayFrameFence,
   FrameRing,
+  GuardianClassifier,
+  TurnExecutionQueue,
   MultiDisplayComposition,
   PlannerLoop,
   SafetyGate,
@@ -68,6 +70,7 @@ function fixture(
   overrides: Partial<PlannerDispatchSink> = {},
   turnTimeoutMs = 1500,
   capabilities: readonly string[] = [],
+  legacyGuardian = false,
 ) {
   const composition = new MultiDisplayComposition();
   const ring = new FrameRing(6);
@@ -114,7 +117,12 @@ function fixture(
     sink,
     safetyGate: new SafetyGate(),
     getCompanionCapabilities: () =>
-      new Set(["safety_guardian_v1", "post_state", ...capabilities]),
+      new Set([
+        "safety_guardian_v1",
+        ...(legacyGuardian ? [] : ["guardian_patch_v1"]),
+        "post_state",
+        ...capabilities,
+      ]),
     awaitCommandResults: true,
     commandResultTimeoutMs: 120,
     settleTimeoutMs: 100,
@@ -1447,6 +1455,243 @@ describe("Command observations and receipts", () => {
     const result = await planner.runTurn({ ...params, maxTurns: 2 });
     expect(result.ok).toBe(true);
     expect(result.telemetry?.steps?.[0]?.postFrameSeq).toBe(3);
+  });
+
+  it.each([
+    "move 50 50",
+    "click 50 50",
+    "drag 50 50 250 50",
+    "scroll 50 50 0 120",
+    'type "abc"',
+    "press tab",
+    "hold w",
+    "steer w",
+  ])(
+    "keeps %s inside the queue until Guardian finishes and drops a late verdict",
+    async (line) => {
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const gate = new GuardianClassifier();
+      const realAssess = gate.assess.bind(gate);
+      const checker = vi
+        .spyOn(gate, "assess")
+        .mockImplementationOnce(async (...args) => {
+          const verdict = await realAssess(...args);
+          await waiting;
+          return verdict;
+        });
+      const queue = vi.spyOn(TurnExecutionQueue.prototype, "enqueue");
+      const { planner, commands } = fixture(async function* () {
+        yield line + "\n";
+      });
+      planner.setSafetyGate(gate);
+      const turn = planner.runTurn({
+        ...params,
+        userText: "Interact with this panel",
+      });
+      const physical = () =>
+        commands.flatMap((d) => d.cmds).filter((c) => c.verb !== "release");
+      try {
+        await vi.waitFor(() => expect(checker).toHaveBeenCalled(), {
+          interval: 5,
+          timeout: 550,
+        });
+        const verb = line.startsWith("steer") ? "hold" : line.split(" ")[0];
+        expect(queue.mock.calls[0]?.[0].command.verb).toBe(verb);
+        expect(checker.mock.calls[0]?.[0].verb).toBe(verb);
+        expect(physical()).toEqual([]);
+        planner.cancelActiveTurn("user_stop");
+        release();
+        await turn;
+        expect(physical()).toEqual([]);
+        expect(
+          commands
+            .flatMap((d) => d.stream_updates ?? [])
+            .some((u) => u.command),
+        ).toBe(false);
+      } finally {
+        release();
+        queue.mockRestore();
+        await turn;
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "binds a mouse hold to a successful, explicit placement (%s)",
+    async (placed) => {
+      const holds: unknown[] = [];
+      const { planner, commands } = fixture(
+        async function* () {
+          if (placed) yield "move 50 50\n";
+          yield "hold mouse left\nrelease mouse\ndone\n";
+        },
+        {
+          sendConfirmRequest(id, cmd, _summary, _seconds, binding) {
+            if (binding.command.verb === "hold")
+              holds.push(binding.command.target);
+            queueMicrotask(() =>
+              planner.handleConfirmResponse({
+                confirm_id: id,
+                cmd_id: cmd,
+                check_id: binding.check_id,
+                approved: true,
+                source: "tab",
+              }),
+            );
+          },
+        },
+      );
+      const result = await planner.runTurn({
+        ...params,
+        userText: "Hold the mouse there and release it",
+      });
+      const sent = commands.flatMap((c) => c.cmds);
+      if (placed) {
+        expect(holds).toEqual([
+          { x: 125, y: 125, space: "points", display: 2 },
+        ]);
+        expect(sent.find((c) => c.verb === "hold")?.target).toEqual(holds[0]);
+        expect(sent.some((c) => c.verb === "release")).toBe(true);
+      } else {
+        expect(sent.some((c) => c.verb === "hold")).toBe(false);
+        expect(holds).toEqual([]);
+        expect(result.records[0]?.verdict.reason).toBe(
+          "mouse_position_required",
+        );
+      }
+    },
+  );
+
+  it.each(["start", "end"])(
+    "asks before a drag with a risky %s and pins the observed frame",
+    async (side) => {
+      const checks: number[] = [];
+      const { planner, ring, commands } = fixture(
+        async function* () {
+          yield "drag 50 50 250 50\n";
+        },
+        {
+          sendConfirmRequest(id, cmd, _summary, _seconds, binding) {
+            checks.push(binding.frame_seq);
+            queueMicrotask(() =>
+              planner.handleConfirmResponse({
+                confirm_id: id,
+                cmd_id: cmd,
+                check_id: binding.check_id,
+                approved: false,
+              }),
+            );
+          },
+        },
+      );
+      ring.setAxElements({
+        ...table(1),
+        elements: [
+          {
+            ...table(1).elements[0]!,
+            name: "Pay",
+            bounds: [side === "start" ? 100 : 200, 100, 50, 50],
+          },
+        ],
+      });
+      const result = await planner.runTurn({
+        ...params,
+        userText: "Drag the item",
+      });
+      expect(checks).toEqual([1]);
+      expect(result.cancelledReason).toBe("confirm_denied");
+      expect(commands).toHaveLength(0);
+    },
+  );
+
+  it.each(["tab", "down"])(
+    "burns an approval that went stale at %s without asking the model to retry",
+    async (when) => {
+      let plans = 0;
+      const sent: number[] = [];
+      const { planner, ring } = fixture(
+        async function* () {
+          plans++;
+          yield "click 50 50\n";
+        },
+        {
+          sendConfirmRequest(id, cmd, _summary, _seconds, binding) {
+            queueMicrotask(() =>
+              planner.handleConfirmResponse({
+                confirm_id: id,
+                cmd_id: cmd,
+                check_id: binding.check_id,
+                ...(when === "tab"
+                  ? {
+                      approved: false,
+                      source: "cancel" as const,
+                      code: "stale_context" as const,
+                    }
+                  : { approved: true, source: "tab" as const }),
+              }),
+            );
+          },
+          sendCommands(d) {
+            sent.push(d.frame_seq);
+            planner.handleCommandResult({
+              cmd_id: d.cmd_id,
+              ok: false,
+              status: "skipped",
+              code: "stale_context",
+              error: "stale_context",
+              observed: { skipped_before_down: "image_superseded" },
+            });
+            return true;
+          },
+        },
+      );
+      ring.setAxElements({
+        ...table(1),
+        elements: [
+          { ...table(1).elements[0]!, name: "Pay", bounds: [100, 100, 50, 50] },
+        ],
+      });
+      const result = await planner.runTurn({ ...params, maxTurns: 3 });
+      expect(result.cancelledReason).toBe("stale_context");
+      expect(plans).toBe(1);
+      expect(sent).toEqual(when === "tab" ? [] : [1]);
+    },
+  );
+
+  it("refuses a coordinate approval on a legacy companion without a patch check", async () => {
+    const { planner, ring, commands } = fixture(
+      async function* () {
+        yield "click 50 50\n";
+      },
+      {
+        sendConfirmRequest(id, cmd, _summary, _seconds, binding) {
+          queueMicrotask(() =>
+            planner.handleConfirmResponse({
+              confirm_id: id,
+              cmd_id: cmd,
+              check_id: binding.check_id,
+              approved: true,
+              source: "tab",
+            }),
+          );
+        },
+      },
+      1500,
+      [],
+      true,
+    );
+    ring.setAxElements({
+      ...table(1),
+      elements: [
+        { ...table(1).elements[0]!, name: "Pay", bounds: [100, 100, 50, 50] },
+      ],
+    });
+    const result = await planner.runTurn(params);
+    expect(result.cancelledReason).toBe("guardian_unavailable");
+    expect(commands).toHaveLength(0);
   });
 
   it.each(["observed", "current"])(

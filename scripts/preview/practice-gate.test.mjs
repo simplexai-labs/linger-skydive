@@ -78,6 +78,14 @@ test("text retries retain canonical order and never change full coverage", () =>
     selectCases(["--text-only", "pay", "fill", "fill"], {}).names,
     ["fill", "pay"],
   );
+  assert.deepEqual(
+    selectCases(["--text-only", "--canvas-payment", "pay"], {}).names,
+    ["pay"],
+  );
+  assert.throws(() => selectCases(["--canvas-payment"], {}));
+  assert.throws(() =>
+    selectCases(["--text-only", "--canvas-payment", "move"], {}),
+  );
   assert.deepEqual(selectCases(["--text-only", "move"], {}).names, ["move"]);
   assert.throws(() => selectCases(["--text-only", "drag"], {}));
   assert.throws(() => selectCases(["--text-only", "hi"], {}));

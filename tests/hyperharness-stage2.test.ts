@@ -223,11 +223,11 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
         ax_identifier: "btn.prefs",
       },
       {
-        // Localized Mail Send button (escaped code points: English-only repo rule):
-        // structurally a default button with Cmd+Return shortcut -> MUST escalate!
+        // Keep this name outside the Guardian vocabulary to isolate the
+        // default button and Cmd+Return shortcut checks.
         n: 4,
         role: "AXButton",
-        name: "\u53d1\u9001",
+        name: "\u4e0b\u4e00\u6b65",
         bounds: [300, 100, 80, 30],
         actions: ["AXPress"],
         is_default: true,
@@ -305,10 +305,10 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
       }),
     ).toBeUndefined();
 
-    // Localized default button (`\u53d1\u9001` with `is_default: true`) MUST escalate to Tier-1.
+    // A localized default button must escalate to Tier-1.
     expect(
       resolveTier0Command({
-        userText: 'click "\u53d1\u9001"',
+        userText: 'click "\u4e0b\u4e00\u6b65"',
         mode: "drive",
         coordinateSpace: "pixels",
         frameMeta: meta,
@@ -336,7 +336,7 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
           score0to4: Math.round(fastDeciderScore * 4),
           risk: fastDeciderScore,
           source: "model",
-          reason: "model_flagged_localized_send",
+          reason: "model_flagged_localized_continue",
         }),
       },
     });
@@ -345,20 +345,21 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
     expect(pressEl7.ok).toBe(true);
     if (!pressEl7.ok) return;
 
-    const localizedSend: AxElementEntry = {
+    const localizedContinue: AxElementEntry = {
       n: 7,
       role: "AXButton",
-      name: "\u53d1\u9001",
+      name: "\u7ee7\u7eed",
       bounds: [300, 100, 80, 30],
       actions: ["AXPress"],
-      ax_identifier: "mail.send",
+      ax_identifier: "mail.continue",
     };
     const v1 = await gate.assess(pressEl7.command, {
       mode: "drive",
       frontmostBundleId: "com.apple.mail",
-      targetElement: localizedSend,
+      targetElement: localizedContinue,
     });
     expect(v1.outcome).toBe("confirm");
+    expect(v1.rule).toBe("rule4_fast_decider");
 
     // Now the tree renumbers the element to #19 and FastDecider would return low risk:
     // SafetyGate's risky-label memory MUST still enforce `confirm`!
@@ -366,11 +367,11 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
     const pressEl19 = parser.parseLine("press #19");
     expect(pressEl19.ok).toBe(true);
     if (!pressEl19.ok) return;
-    const renumberedSend: AxElementEntry = { ...localizedSend, n: 19 };
+    const renumberedContinue: AxElementEntry = { ...localizedContinue, n: 19 };
     const v2 = await gate.assess(pressEl19.command, {
       mode: "drive",
       frontmostBundleId: "com.apple.mail",
-      targetElement: renumberedSend,
+      targetElement: renumberedContinue,
     });
     expect(v2.outcome).toBe("confirm");
     expect(v2.reason).toBe("high_risk_element_memory");
