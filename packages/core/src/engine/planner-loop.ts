@@ -93,23 +93,10 @@ import {
   type ActiveFollow,
   type FollowMatch,
 } from "./follow.js";
+import { requestsConversationalAnswer } from "./instant-commands.js";
 import { TaskContextState } from "./context-compactor.js";
 import { CHANGE_MODALITY, UIProgress } from "./ui-progress.js";
 import { StreamingCommandEmitter } from "./streaming-emitter.js";
-
-function requestsConversationalAnswer(text: string): boolean {
-  const query = text.trim().toLowerCase();
-  if (!query) return false;
-  return (
-    /[?？]/u.test(query) ||
-    /(?:what|who|where|when|why|how|which|calculate|compute|tell me|explain)\b/u.test(
-      query,
-    ) ||
-    /(?:\u4ec0\u4e48|\u8c01|\u54ea\u91cc|\u54ea\u513f|\u4f55\u65f6|\u4ec0\u4e48\u65f6\u5019|\u4e3a\u4ec0\u4e48|\u4e3a\u4f55|\u600e\u4e48|\u5982\u4f55|\u54ea\u4e2a|\u591a\u5c11|\u51e0|\u8ba1\u7b97|\u7b97\u4e00\u4e0b|\u7ed3\u679c|\u544a\u8bc9\u6211|\u89e3\u91ca)/u.test(
-      query,
-    )
-  );
-}
 
 export interface ConfirmTokenBinding extends GuardianBinding {
   readonly sessionId?: string;
@@ -4202,7 +4189,7 @@ export class PlannerLoop {
           summary &&
           summary !== "Done" &&
           (hadActingCommand
-            ? requestsConversationalAnswer(params.userText)
+            ? requestsConversationalAnswer(params.userText, searchOnly)
             : !hadAnnotationCommand)
         )
           this.#sink.sendSay(

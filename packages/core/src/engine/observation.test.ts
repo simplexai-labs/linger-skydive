@@ -1642,6 +1642,32 @@ describe("Command observations and receipts", () => {
   );
 
   it.each([
+    [
+      "\u70b9\u51fb\u641c\u7d22\u7ed3\u679c",
+      "press tab",
+      "Opened",
+      false,
+      false,
+    ],
+    [
+      "\u6253\u5f00\u8ba1\u7b97\u5668",
+      "press tab",
+      "Calculator opened",
+      false,
+      false,
+    ],
+    ["Show the results", "press tab", "Showing", false, false],
+    ['Type "What is this?"', 'type "What is this?"', "Typed", false, false],
+    [
+      "\u641c\u7d22\u540e\u544a\u8bc9\u6211\u7ed3\u679c",
+      "press tab",
+      "Found",
+      false,
+      true,
+    ],
+    ["\u8ba1\u7b97\u4e00\u4e0b\u603b\u6570", "press tab", "23", false, true],
+    ["Open the page and report the result", "press tab", "Found", false, true],
+    ["Open the page. What is on it?", "press tab", "A map", false, true],
     ["Press W", "press w", "checked", false, false],
     ["What is on the screen?", "", "The button is ready", false, true],
     ["Tell me what happened", "press w", "Moved", true, true],
@@ -2138,66 +2164,75 @@ describe("Command observations and receipts", () => {
     expect(clear).toHaveBeenCalledTimes(1);
   });
 
-  it("waits for a post-submit page change without clicking the departing page", async () => {
-    const seen: number[] = [];
-    const phases: (string | undefined)[] = [];
-    const results = (seq: number, name: string) => ({
-      ...table(seq),
-      elements: [
+  it.each([
+    "Search Google for orchard",
+    "\u5728\u5f53\u524d Google \u7a97\u53e3\u91cc\u641c\u7d22 orchard\uff0c\u7b49\u641c\u7d22\u7ed3\u679c\u51fa\u73b0\u3002",
+  ])(
+    "waits for a post-submit page change without clicking or narrating the departing page (%s)",
+    async (userText) => {
+      const sendSay = vi.fn();
+      const seen: number[] = [];
+      const phases: (string | undefined)[] = [];
+      const results = (seq: number, name: string) => ({
+        ...table(seq),
+        elements: [
+          {
+            ...table(seq).elements[0]!,
+            name,
+            role: name === "Results" ? "AXLink" : "AXComboBox",
+            bounds: [250, 170, 70, 36] as const,
+          },
+        ],
+      });
+      const { planner, add, ring, commands } = fixture(
+        async function* (input) {
+          seen.push(input.frameMeta!.seq);
+          phases.push(input.searchPhase);
+          if (seen.length === 1)
+            yield 'click #1\ntype "orchard"\npress return\nclick #1\n';
+          else if (seen.length === 2)
+            yield 'click #1\ntype "orchard"\npress return\n';
+          else yield 'done "Results loaded"\n';
+        },
         {
-          ...table(seq).elements[0]!,
-          name,
-          role: name === "Results" ? "AXLink" : "AXComboBox",
-          bounds: [250, 170, 70, 36] as const,
+          sendSay,
+          sendCommands(data) {
+            commands.push(data);
+            planner.handleCommandResult({
+              cmd_id: data.cmd_id,
+              ok: true,
+              status: "succeeded",
+              completed_monotonic_ms: 205,
+            });
+            if (data.cmds[0]!.verb === "press") {
+              add(meta(3));
+              ring.setAxElements(results(3, "Suggest"));
+              setTimeout(() => {
+                add(meta(4));
+                ring.setAxElements(results(4, "Results"));
+              }, 70);
+            }
+            return true;
+          },
         },
-      ],
-    });
-    const { planner, add, ring, commands } = fixture(
-      async function* (input) {
-        seen.push(input.frameMeta!.seq);
-        phases.push(input.searchPhase);
-        if (seen.length === 1)
-          yield 'click #1\ntype "orchard"\npress return\nclick #1\n';
-        else if (seen.length === 2)
-          yield 'click #1\ntype "orchard"\npress return\n';
-        else yield "done\n";
-      },
-      {
-        sendCommands(data) {
-          commands.push(data);
-          planner.handleCommandResult({
-            cmd_id: data.cmd_id,
-            ok: true,
-            status: "succeeded",
-            completed_monotonic_ms: 205,
-          });
-          if (data.cmds[0]!.verb === "press") {
-            add(meta(3));
-            ring.setAxElements(results(3, "Suggest"));
-            setTimeout(() => {
-              add(meta(4));
-              ring.setAxElements(results(4, "Results"));
-            }, 70);
-          }
-          return true;
-        },
-      },
-    );
-    ring.setAxElements(results(1, "Search"));
-    const r = await planner.runTurn({
-      ...params,
-      userText: "Search Google for orchard",
-      maxTurns: 3,
-    });
-    expect(r.ok, r.error).toBe(true);
-    expect(commands.flatMap((c) => c.cmds.map((i) => i.verb))).toEqual([
-      "click",
-      "type",
-      "press",
-    ]);
-    expect(seen).toEqual([1, 4, 4]);
-    expect(phases).toEqual(["query", "results", "results"]);
-  });
+      );
+      ring.setAxElements(results(1, "Search"));
+      const r = await planner.runTurn({
+        ...params,
+        userText,
+        maxTurns: 3,
+      });
+      expect(r.ok, r.error).toBe(true);
+      expect(commands.flatMap((c) => c.cmds.map((i) => i.verb))).toEqual([
+        "click",
+        "type",
+        "press",
+      ]);
+      expect(sendSay).not.toHaveBeenCalled();
+      expect(seen).toEqual([1, 4, 4]);
+      expect(phases).toEqual(["query", "results", "results"]);
+    },
+  );
 
   it("keeps a stale game retry on one decision per new frame", async () => {
     const observations: number[] = [];

@@ -119,6 +119,14 @@ describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grou
         "\u5728 Bing \u641c\u7d22\u6811\u6728\u5e76\u6253\u5f00\u7b2c\u4e00\u6761",
       ),
     ).toBe(false);
+    expect(
+      requestsWebSearchOnly(
+        "\u5728 Google \u641c\u7d22\u6811\u6728\u540e\u544a\u8bc9\u6211\u7ed3\u679c",
+      ),
+    ).toBe(false);
+    expect(requestsWebSearchOnly('Search Google for "tell me a story"')).toBe(
+      true,
+    );
     const task = buildFencedPlannerPrompt({
       mode: "drive",
       turnId: "test",

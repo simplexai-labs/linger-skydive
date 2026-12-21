@@ -83,6 +83,43 @@ function instructions(text: string): string {
     );
 }
 
+/** A successful action does not need a status bubble. A quoted search
+ * query or control name is data, not an additional question. */
+export function requestsConversationalAnswer(
+  text: string,
+  searchOnly: boolean,
+): boolean {
+  const query = instructions(text);
+  if (
+    searchOnly ||
+    !query ||
+    /(?:\b(?:do not|don't|never)\s+(?:reply|report|answer)|\b(?:no reply|silently)\b|(?:\u4e0d\u8981|\u65e0\u9700|\u522b)(?:\u56de\u7b54|\u56de\u590d|\u64ad\u62a5|\u544a\u8bc9\u6211))/u.test(
+      query,
+    )
+  )
+    return false;
+  if (
+    /\b(?:tell me|explain|read back|report (?:the|what|how|back))\b|\u544a\u8bc9\u6211|\u89e3\u91ca|\u56de\u7b54|\u6c47\u62a5|\u8bfb\u51fa/u.test(
+      query,
+    )
+  )
+    return true;
+  return (
+    /(?:^|[.!]\s+)(?:is|are|has|have|did|does|was|were|can it|can i)\b.*\?\s*$/u.test(
+      query,
+    ) ||
+    /\b(?:what|who|where|when|why|how|which|calculate|compute)\b/u.test(
+      query,
+    ) ||
+    /(?:\u4ec0\u4e48|\u8c01|\u54ea\u91cc|\u54ea\u513f|\u4f55\u65f6|\u4e3a\u4ec0\u4e48|\u4e3a\u4f55|\u600e\u4e48|\u5982\u4f55|\u54ea\u4e2a|\u591a\u5c11|\u662f\u51e0|\u8ba1\u7b97(?!\u5668|\u673a)|\u7b97\u4e00\u4e0b)/u.test(
+      query,
+    ) ||
+    /(?:\u5417|\u5462|\u7ed3\u679c|\u51e0(?:\u4e2a|\u6b21)?|\b(?:result|total))[?\uff1f]\s*$/u.test(
+      query,
+    )
+  );
+}
+
 /** Keep the pixels for an explicit request to observe. A partial constraint
  * like "fill in the name but don't click Save" can still require input. */
 function asksForReadOnlyScreen(text: string): boolean {

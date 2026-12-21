@@ -269,13 +269,13 @@ export function requestsWebSearchOnly(request: string): boolean {
     )
     .replace(/[\u3002.\uff01!]$/u, "");
   if (
-    /\b(?:and|then|after|click|open|visit|scroll|go to|select|follow|enter|find|read|summarize)\b|[\uff0c,\u3002\uff1b;\n]|\u7136\u540e|\u518d|\u5e76|\u70b9\u51fb|\u6253\u5f00|\u8fdb\u5165|\u9009\u62e9|\u6eda\u52a8|\u7ffb\u9875|\u627e\u51fa|\u603b\u7ed3|\u9605\u8bfb/iu.test(
+    /\b(?:and|then|after|click|open|visit|scroll|go to|select|follow|enter|find|read|summarize|tell me|report back)\b|\u544a\u8bc9\u6211|\u56de\u7b54|\u6c47\u62a5|\u8bfb\u51fa|[\uff0c,\u3002\uff1b;\n]|\u7136\u540e|\u518d|\u5e76|\u70b9\u51fb|\u6253\u5f00|\u8fdb\u5165|\u9009\u62e9|\u6eda\u52a8|\u7ffb\u9875|\u627e\u51fa|\u603b\u7ed3|\u9605\u8bfb/iu.test(
       phrase,
     )
   )
     return false;
   return (
-    /^(?:(?:please|just)\s+)*search (?:on )?(?:google|bing|the web) for\s+\S.+$/iu.test(
+    /^(?:(?:please|just)\s+)*search (?:on )?(?:google|bing|the web) for\s+\S.*$/iu.test(
       phrase,
     ) ||
     /^(?:\u8bf7)?(?:\u5e2e\u6211)?(?:\u5728|\u7528|\u4f7f\u7528)(?:\u5f53\u524d)?\s*(?:google|bing|\u8c37\u6b4c|\u5fc5\u5e94|\u767e\u5ea6)(?:\s*(?:\u7a97\u53e3|\u7f51\u9875|\u9875\u9762|\u6d4f\u89c8\u5668))?[\u91cc\u4e2d\u4e0a]?\s*(?:\u641c\u7d22|\u641c\u4e00\u4e0b|\u641c\u4e00\u641c)(?!\u7ed3\u679c|\u6846)\s*\S/iu.test(
