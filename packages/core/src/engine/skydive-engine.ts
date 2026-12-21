@@ -2770,7 +2770,7 @@ export class SkydiveEngine extends EventEmitter {
       !textOnlyFallback &&
       (effectiveMode === "drive" || effectiveMode === "background")
     ) {
-      const turnLeaseId = `lease-skydive-${++this.#driveLeaseSeq}`;
+      const turnLeaseId = `lease-skydive-${this.#sessionId}-${++this.#driveLeaseSeq}`;
       const acquireRes = this.#actuatorLeaseManager.acquire({
         owner: "skydive",
         leaseId: turnLeaseId,

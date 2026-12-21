@@ -3,7 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   DEFAULT_COMPANION_CAPABILITIES,
@@ -728,6 +728,48 @@ describe("C2A VoiceSessionOwner 3-track mutex, RealtimeVoiceProvider & 16k/24k b
       await new Promise<void>((r) => httpRouterServer.close(() => r()));
     }
   });
+
+  it.each(["openai", "xai"] as const)(
+    "keeps the original %s idle deadline when the callback fires one millisecond early",
+    (provider) => {
+      vi.useFakeTimers();
+      const timer = vi.spyOn(globalThis, "setTimeout");
+      const voice = createRealtimeVoiceProvider(
+        { provider, apiKey: "", idleSleepMs: 1_000 },
+        {
+          sessionId: "idle",
+          generation: 1,
+          getUserMode: () => "drive",
+          onAudioDelta: () => {},
+          onSpeechStarted: () => {},
+          onTranscript: () => {},
+          onAssistantText: () => {},
+          onExecuteTurn: async () => ({
+            turnId: "idle",
+            ok: true,
+            records: [],
+            parseErrors: [],
+          }),
+          onStopRequested: () => {},
+          onError: () => {},
+        },
+      );
+      try {
+        voice.sendMicPcm16(createVoicedPcm16(960));
+        const fire = timer.mock.calls.find(([, ms]) => ms === 1000)?.[0];
+        expect(typeof fire).toBe("function");
+        vi.advanceTimersByTime(999);
+        (fire as () => void)();
+        expect(voice.isHibernatedForIdle).toBe(false);
+        vi.advanceTimersByTime(1);
+        expect(voice.isHibernatedForIdle).toBe(true);
+      } finally {
+        voice.abort();
+        timer.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it("enforces Round-1 security & concurrency invariants: endpoint/proxy pinning, tool whitelist & transcript gate, wake pre-roll, close vs reconfigure, teardown failure recovery, and in-flight tool abort [P1-1..P1-7, P2-2..P2-4]", async () => {
     const noopCallbacks = {

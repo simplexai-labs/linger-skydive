@@ -415,7 +415,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
   #activeResponseId: string | undefined;
   #activeAssistantItemId: string | undefined;
   #emittedAudioBytesForItem = 0;
-  #lastActivityAtMs = Date.now();
+  #lastActivityAtMs = performance.now();
   #idleTimer: ReturnType<typeof setTimeout> | undefined;
   #reconnectAttempts = 0;
   #reconnecting = false;
@@ -1215,23 +1215,25 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
   }
 
   #touchActivity(): void {
-    this.#lastActivityAtMs = Date.now();
+    this.#lastActivityAtMs = performance.now();
     this.#armIdleTimer();
   }
 
-  #armIdleTimer(): void {
+  #armIdleTimer(delayMs = this.#idleSleepMs): void {
     this.#clearIdleTimer();
     this.#idleTimer = setTimeout(() => {
       if (this.#closed || this.hasActiveResponse) {
         if (!this.#closed) this.#armIdleTimer();
         return;
       }
-      if (Date.now() - this.#lastActivityAtMs >= this.#idleSleepMs) {
+      const remaining =
+        this.#idleSleepMs - (performance.now() - this.#lastActivityAtMs);
+      if (remaining <= 0) {
         this.#hibernateForIdle();
       } else {
-        this.#armIdleTimer();
+        this.#armIdleTimer(Math.ceil(remaining));
       }
-    }, this.#idleSleepMs);
+    }, delayMs);
     this.#idleTimer.unref?.();
   }
 
@@ -1275,7 +1277,7 @@ export class XaiRealtimeVoiceProviderAdapter implements RealtimeVoiceProvider {
   #connecting: Promise<void> | undefined;
   #closed = false;
   #hibernated = false;
-  #lastActivityAtMs = Date.now();
+  #lastActivityAtMs = performance.now();
   #idleTimer: ReturnType<typeof setTimeout> | undefined;
   #wakePreRollChunks: Uint8Array[] = [];
   #wakePreRollBytes = 0;
@@ -1567,18 +1569,20 @@ export class XaiRealtimeVoiceProviderAdapter implements RealtimeVoiceProvider {
   }
 
   #touchActivity(): void {
-    this.#lastActivityAtMs = Date.now();
+    this.#lastActivityAtMs = performance.now();
     this.#armIdleTimer();
   }
 
-  #armIdleTimer(): void {
+  #armIdleTimer(delayMs = this.#idleSleepMs): void {
     this.#clearIdleTimer();
     this.#idleTimer = setTimeout(() => {
       if (this.#closed || this.hasActiveResponse) {
         if (!this.#closed) this.#armIdleTimer();
         return;
       }
-      if (Date.now() - this.#lastActivityAtMs >= this.#idleSleepMs) {
+      const remaining =
+        this.#idleSleepMs - (performance.now() - this.#lastActivityAtMs);
+      if (remaining <= 0) {
         this.#hibernated = true;
         const s = this.#session;
         this.#session = undefined;
@@ -1591,9 +1595,9 @@ export class XaiRealtimeVoiceProviderAdapter implements RealtimeVoiceProvider {
         });
         this.#cb.onIdleSleep?.();
       } else {
-        this.#armIdleTimer();
+        this.#armIdleTimer(Math.ceil(remaining));
       }
-    }, this.#idleSleepMs);
+    }, delayMs);
     this.#idleTimer.unref?.();
   }
 

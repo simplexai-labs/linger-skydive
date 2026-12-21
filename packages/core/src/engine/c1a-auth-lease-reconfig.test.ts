@@ -194,6 +194,25 @@ describe("C1A capabilities, socket owner cleanup, actuator lease & serialized re
       expect(contender().ok).toBe(false);
       const confirmIdle = engine.notifyCompanionExited(session);
       expect(contender().ok).toBe(false);
+      const nextAccount = new SkydiveEngine({
+        actuatorLeaseManager: manager,
+        settings: {
+          provider: "fake",
+          mode: "drive",
+          instantCommandsEnabled: false,
+        },
+        modelAdapter: new FakeModelAdapter({ scriptedLines: ["done"] }),
+      });
+      try {
+        const attempt = await nextAccount.runTurn("Click", {
+          mode: "drive",
+          requiresVision: false,
+          maxTurns: 1,
+        });
+        expect(attempt.cancelledReason).toBe("lease_preempted");
+      } finally {
+        await nextAccount.stop();
+      }
       expect(confirmIdle).toBeTypeOf("function");
       expect(confirmIdle!()).toBe(true);
       const daemon = contender();
