@@ -214,7 +214,7 @@ final class NativeGuardian: @unchecked Sendable {
     static func isSensitive(_ value: String) -> Bool {
         let normalized = value.precomposedStringWithCompatibilityMapping
             .replacingOccurrences(of: "[\u{200B}-\u{200D}\u{FEFF}]", with: "", options: .regularExpression)
-        return normalized.range(of: #"\b(rm|rmdir|unlink|erase|trash|delete|remove|move\s+to\s+(?:the\s+)?bin|empty\s+bin|pay|payment|purchase|buy|checkout|transfer|wire|place\s+order)\b|删除|移[到至]废纸篓|清[倒空]废纸篓|清空回收站|付款|支付|转账|购买|结账|下单"#,
+        return normalized.range(of: #"\b(rm|rmdir|unlink|erase|trash|delete|remove|move\s+to\s+(?:the\s+)?bin|empty\s+bin|pay|payment|purchase|buy|checkout|transfer|wire|place\s+order)\b|\#u{5220}\#u{9664}|\#u{79FB}[\#u{5230}\#u{81F3}]\#u{5E9F}\#u{7EB8}\#u{7BD3}|\#u{6E05}[\#u{5012}\#u{7A7A}]\#u{5E9F}\#u{7EB8}\#u{7BD3}|\#u{6E05}\#u{7A7A}\#u{56DE}\#u{6536}\#u{7AD9}|\#u{4ED8}\#u{6B3E}|\#u{652F}\#u{4ED8}|\#u{8F6C}\#u{8D26}|\#u{8D2D}\#u{4E70}|\#u{7ED3}\#u{8D26}|\#u{4E0B}\#u{5355}"#,
                                 options: [.regularExpression, .caseInsensitive]) != nil
     }
 

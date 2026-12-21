@@ -10,11 +10,11 @@ enum GuidePermissionPrompt {
         func matches(_ pattern: String) -> Bool {
             prompt.range(of: pattern, options: .regularExpression) != nil
         }
-        if matches(#"^(?:如何|怎么|为什么|解释|刚才|上一条|之前|how (?:do|can|to)|what did|why |explain )"#) { return false }
-        let action = matches(#"^(?:请|帮我|请帮我|麻烦)?(?:点击|点一下|单击|双击|拖动|滚动|输入|填入|填写|领取|按下|(?:在|把).{0,26}(?:填入|填写|输入|拖到|点击))|^(?:please )?(?:click|tap|double[- ]click|drag|scroll|type|press|fill|enter)\b"#)
+        if matches(#"^(?:\#u{5982}\#u{4F55}|\#u{600E}\#u{4E48}|\#u{4E3A}\#u{4EC0}\#u{4E48}|\#u{89E3}\#u{91CA}|\#u{521A}\#u{624D}|\#u{4E0A}\#u{4E00}\#u{6761}|\#u{4E4B}\#u{524D}|how (?:do|can|to)|what did|why |explain )"#) { return false }
+        let action = matches(#"^(?:\#u{8BF7}|\#u{5E2E}\#u{6211}|\#u{8BF7}\#u{5E2E}\#u{6211}|\#u{9EBB}\#u{70E6})?(?:\#u{70B9}\#u{51FB}|\#u{70B9}\#u{4E00}\#u{4E0B}|\#u{5355}\#u{51FB}|\#u{53CC}\#u{51FB}|\#u{62D6}\#u{52A8}|\#u{6EDA}\#u{52A8}|\#u{8F93}\#u{5165}|\#u{586B}\#u{5165}|\#u{586B}\#u{5199}|\#u{9886}\#u{53D6}|\#u{6309}\#u{4E0B}|(?:\#u{5728}|\#u{628A}).{0,26}(?:\#u{586B}\#u{5165}|\#u{586B}\#u{5199}|\#u{8F93}\#u{5165}|\#u{62D6}\#u{5230}|\#u{70B9}\#u{51FB}))|^(?:please )?(?:click|tap|double[- ]click|drag|scroll|type|press|fill|enter)\b"#)
         if action && permissions.accessibility == "denied" && mode != .guide { return true }
         guard permissions.screenRecording == "denied" else { return false }
-        return action || matches(#"(?:屏幕上|屏幕中|看屏幕|看一下屏幕|当前窗口|请圈出|帮我圈|在屏幕|当前页面)|\b(?:on (?:my |the )?screen|on[- ]screen|current window|circle|highlight|read (?:my |the )?screen)\b"#)
+        return action || matches(#"(?:\#u{5C4F}\#u{5E55}\#u{4E0A}|\#u{5C4F}\#u{5E55}\#u{4E2D}|\#u{770B}\#u{5C4F}\#u{5E55}|\#u{770B}\#u{4E00}\#u{4E0B}\#u{5C4F}\#u{5E55}|\#u{5F53}\#u{524D}\#u{7A97}\#u{53E3}|\#u{8BF7}\#u{5708}\#u{51FA}|\#u{5E2E}\#u{6211}\#u{5708}|\#u{5728}\#u{5C4F}\#u{5E55}|\#u{5F53}\#u{524D}\#u{9875}\#u{9762})|\b(?:on (?:my |the )?screen|on[- ]screen|current window|circle|highlight|read (?:my |the )?screen)\b"#)
     }
 }
 
@@ -46,33 +46,33 @@ enum GuideStep: String, CaseIterable {
     var title: String {
         switch self {
         case .welcome: return "Skydive"
-        case .permissions: return "让 Skydive 看见屏幕"
-        case .shortcut: return "随时唤起 Skydive"
-        case .account: return "确认当前模型"
-        case .microphone: return "说话或打字都可以"
-        case .expenseForm: return "填写报销金额"
-        case .scheduleMeeting: return "选一个共同空档"
-        case .podcastTrim: return "剪掉片头的空白"
-        case .removeDuplicates: return "整理重复记录"
-        case .finish: return "准备好了"
-        case .openingLauncher: return "试试你的快捷键"
-        case .complete: return "开始使用"
+        case .permissions: return "\u{8BA9} Skydive \u{770B}\u{89C1}\u{5C4F}\u{5E55}"
+        case .shortcut: return "\u{968F}\u{65F6}\u{5524}\u{8D77} Skydive"
+        case .account: return "\u{786E}\u{8BA4}\u{5F53}\u{524D}\u{6A21}\u{578B}"
+        case .microphone: return "\u{8BF4}\u{8BDD}\u{6216}\u{6253}\u{5B57}\u{90FD}\u{53EF}\u{4EE5}"
+        case .expenseForm: return "\u{586B}\u{5199}\u{62A5}\u{9500}\u{91D1}\u{989D}"
+        case .scheduleMeeting: return "\u{9009}\u{4E00}\u{4E2A}\u{5171}\u{540C}\u{7A7A}\u{6863}"
+        case .podcastTrim: return "\u{526A}\u{6389}\u{7247}\u{5934}\u{7684}\u{7A7A}\u{767D}"
+        case .removeDuplicates: return "\u{6574}\u{7406}\u{91CD}\u{590D}\u{8BB0}\u{5F55}"
+        case .finish: return "\u{51C6}\u{5907}\u{597D}\u{4E86}"
+        case .openingLauncher: return "\u{8BD5}\u{8BD5}\u{4F60}\u{7684}\u{5FEB}\u{6377}\u{952E}"
+        case .complete: return "\u{5F00}\u{59CB}\u{4F7F}\u{7528}"
         }
     }
 
     var instruction: String {
         switch self {
-        case .welcome: return "看屏、指引和操作，都从一个输入框开始。"
-        case .permissions: return "屏幕录制用于看屏。辅助功能用于点击和输入。"
-        case .shortcut: return "按快捷键打开输入框。点击麦克风可以说话。"
-        case .account: return "模型和语音沿用 Linger 设置。"
-        case .microphone: return "只在使用语音时才需要麦克风。"
-        case .expenseForm: return "读左边的收据，输入实付金额。"
-        case .scheduleMeeting: return "选出两个人都有空的时段。"
-        case .podcastTrim: return "把起点拖到声音开始的第 3 秒。"
-        case .removeDuplicates: return "保留每条记录的第一份。"
-        case .finish: return "移动鼠标或打字就能接管。连按两次 Esc 停止。"
-        case .openingLauncher: return "打开输入框后，说出或输入第一个任务。"
+        case .welcome: return "\u{770B}\u{5C4F}、\u{6307}\u{5F15}\u{548C}\u{64CD}\u{4F5C}，\u{90FD}\u{4ECE}\u{4E00}\u{4E2A}\u{8F93}\u{5165}\u{6846}\u{5F00}\u{59CB}。"
+        case .permissions: return "\u{5C4F}\u{5E55}\u{5F55}\u{5236}\u{7528}\u{4E8E}\u{770B}\u{5C4F}。\u{8F85}\u{52A9}\u{529F}\u{80FD}\u{7528}\u{4E8E}\u{70B9}\u{51FB}\u{548C}\u{8F93}\u{5165}。"
+        case .shortcut: return "\u{6309}\u{5FEB}\u{6377}\u{952E}\u{6253}\u{5F00}\u{8F93}\u{5165}\u{6846}。\u{70B9}\u{51FB}\u{9EA6}\u{514B}\u{98CE}\u{53EF}\u{4EE5}\u{8BF4}\u{8BDD}。"
+        case .account: return "\u{6A21}\u{578B}\u{548C}\u{8BED}\u{97F3}\u{6CBF}\u{7528} Linger \u{8BBE}\u{7F6E}。"
+        case .microphone: return "\u{53EA}\u{5728}\u{4F7F}\u{7528}\u{8BED}\u{97F3}\u{65F6}\u{624D}\u{9700}\u{8981}\u{9EA6}\u{514B}\u{98CE}。"
+        case .expenseForm: return "\u{8BFB}\u{5DE6}\u{8FB9}\u{7684}\u{6536}\u{636E}，\u{8F93}\u{5165}\u{5B9E}\u{4ED8}\u{91D1}\u{989D}。"
+        case .scheduleMeeting: return "\u{9009}\u{51FA}\u{4E24}\u{4E2A}\u{4EBA}\u{90FD}\u{6709}\u{7A7A}\u{7684}\u{65F6}\u{6BB5}。"
+        case .podcastTrim: return "\u{628A}\u{8D77}\u{70B9}\u{62D6}\u{5230}\u{58F0}\u{97F3}\u{5F00}\u{59CB}\u{7684}\u{7B2C} 3 \u{79D2}。"
+        case .removeDuplicates: return "\u{4FDD}\u{7559}\u{6BCF}\u{6761}\u{8BB0}\u{5F55}\u{7684}\u{7B2C}\u{4E00}\u{4EFD}。"
+        case .finish: return "\u{79FB}\u{52A8}\u{9F20}\u{6807}\u{6216}\u{6253}\u{5B57}\u{5C31}\u{80FD}\u{63A5}\u{7BA1}。\u{8FDE}\u{6309}\u{4E24}\u{6B21} Esc \u{505C}\u{6B62}。"
+        case .openingLauncher: return "\u{6253}\u{5F00}\u{8F93}\u{5165}\u{6846}\u{540E}，\u{8BF4}\u{51FA}\u{6216}\u{8F93}\u{5165}\u{7B2C}\u{4E00}\u{4E2A}\u{4EFB}\u{52A1}。"
         case .complete: return ""
         }
     }
@@ -132,15 +132,15 @@ struct GettingStartedView: View {
                 if step != .welcome {
                     Button { model.move(to: step.previous) } label: {
                         Image(systemName: "chevron.left").frame(width: 24, height: 24)
-                    }.buttonStyle(.plain).accessibilityLabel("上一步")
+                    }.buttonStyle(.plain).accessibilityLabel("\u{4E0A}\u{4E00}\u{6B65}")
                 }
                 Spacer()
                 if let index = GuideStep.exercises.firstIndex(of: step) {
-                    Text("本机练习  \(index + 1) / \(GuideStep.exercises.count)")
+                    Text("\u{672C}\u{673A}\u{7EC3}\u{4E60}  \(index + 1) / \(GuideStep.exercises.count)")
                         .monospacedDigit().foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("稍后再试") { model.move(to: .complete) }.buttonStyle(.plain).foregroundStyle(.secondary)
+                Button("\u{7A0D}\u{540E}\u{518D}\u{8BD5}") { model.move(to: .complete) }.buttonStyle(.plain).foregroundStyle(.secondary)
             }
             .frame(height: 32)
             Spacer()
@@ -154,18 +154,18 @@ struct GettingStartedView: View {
             VStack(spacing: 12) {
                 if step.exercise {
                     if model.solved {
-                        Label("完成", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        Label("\u{5B8C}\u{6210}", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                     } else {
-                        Text("练习只影响此窗口。").foregroundStyle(.secondary)
+                        Text("\u{7EC3}\u{4E60}\u{53EA}\u{5F71}\u{54CD}\u{6B64}\u{7A97}\u{53E3}。").foregroundStyle(.secondary)
                     }
                 }
                 HStack(spacing: 18) {
                     if let target = step.skipTarget {
-                        Button(step.exercise ? "跳过练习" : "只用文字") {
+                        Button(step.exercise ? "\u{8DF3}\u{8FC7}\u{7EC3}\u{4E60}" : "\u{53EA}\u{7528}\u{6587}\u{5B57}") {
                             model.move(to: target)
                         }.buttonStyle(.plain).foregroundStyle(.secondary)
                     }
-                    Button(step == .openingLauncher ? "打开 Skydive" : step == .welcome ? "开始" : "继续") {
+                    Button(step == .openingLauncher ? "\u{6253}\u{5F00} Skydive" : step == .welcome ? "\u{5F00}\u{59CB}" : "\u{7EE7}\u{7EED}") {
                         model.move(to: step.next)
                     }
                     .controlSize(.large).buttonStyle(.borderedProminent).buttonBorderShape(.capsule)
@@ -196,23 +196,23 @@ struct GettingStartedView: View {
             }
         case .permissions:
             VStack(spacing: 14) {
-                permissionRow(.screenRecording, "屏幕录制", "rectangle.dashed.badge.record", model.status.screenRecording)
+                permissionRow(.screenRecording, "\u{5C4F}\u{5E55}\u{5F55}\u{5236}", "rectangle.dashed.badge.record", model.status.screenRecording)
                 Divider()
-                permissionRow(.accessibility, "辅助功能", "accessibility", model.status.accessibility)
+                permissionRow(.accessibility, "\u{8F85}\u{52A9}\u{529F}\u{80FD}", "accessibility", model.status.accessibility)
                 if model.status.relaunchRequired {
                     if model.needsManualRestart {
-                        Text("请从宿主重启 Skydive。命令行启动时，请用原命令重新打开原生端。")
+                        Text("\u{8BF7}\u{4ECE}\u{5BBF}\u{4E3B}\u{91CD}\u{542F} Skydive。\u{547D}\u{4EE4}\u{884C}\u{542F}\u{52A8}\u{65F6}，\u{8BF7}\u{7528}\u{539F}\u{547D}\u{4EE4}\u{91CD}\u{65B0}\u{6253}\u{5F00}\u{539F}\u{751F}\u{7AEF}。")
                             .font(.callout).foregroundStyle(.secondary)
                     } else {
-                        Button("重新启动 Skydive") { model.relaunch() }
+                        Button("\u{91CD}\u{65B0}\u{542F}\u{52A8} Skydive") { model.relaunch() }
                     }
                 }
             }.padding(24).frame(width: 405)
         case .microphone:
             VStack(spacing: 24) {
                 Image(systemName: "mic").font(.system(size: 40)).foregroundStyle(.blue)
-                permissionRow(.microphone, "麦克风", "waveform", model.status.microphone)
-                Text("麦克风不会在这里开始录音。").foregroundStyle(.secondary)
+                permissionRow(.microphone, "\u{9EA6}\u{514B}\u{98CE}", "waveform", model.status.microphone)
+                Text("\u{9EA6}\u{514B}\u{98CE}\u{4E0D}\u{4F1A}\u{5728}\u{8FD9}\u{91CC}\u{5F00}\u{59CB}\u{5F55}\u{97F3}。").foregroundStyle(.secondary)
             }.frame(width: 340)
         case .shortcut, .openingLauncher:
             VStack(spacing: 18) {
@@ -224,13 +224,13 @@ struct GettingStartedView: View {
                             .overlay(RoundedRectangle(cornerRadius: 11).stroke(.primary.opacity(0.1)))
                     }
                 }
-                if step == .shortcut { Button("更改快捷键…") { model.openSettings() }.buttonStyle(.link) }
+                if step == .shortcut { Button("\u{66F4}\u{6539}\u{5FEB}\u{6377}\u{952E}…") { model.openSettings() }.buttonStyle(.link) }
             }
         case .account:
             VStack(spacing: 16) {
                 Image(systemName: "cpu").font(.system(size: 40)).foregroundStyle(.blue)
-                Text(model.modelName.isEmpty ? "使用宿主当前模型" : model.modelName).font(.title2).monospaced()
-                Button("模型和语音设置…") { model.openSettings() }.buttonStyle(.link)
+                Text(model.modelName.isEmpty ? "\u{4F7F}\u{7528}\u{5BBF}\u{4E3B}\u{5F53}\u{524D}\u{6A21}\u{578B}" : model.modelName).font(.title2).monospaced()
+                Button("\u{6A21}\u{578B}\u{548C}\u{8BED}\u{97F3}\u{8BBE}\u{7F6E}…") { model.openSettings() }.buttonStyle(.link)
             }
         case .finish, .complete:
             Image(systemName: "checkmark.circle.fill").font(.system(size: 80)).foregroundStyle(.green.gradient)
@@ -245,9 +245,9 @@ struct GettingStartedView: View {
             Text(name).font(.headline)
             Spacer()
             if status == "granted" {
-                Label("已允许", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                Label("\u{5DF2}\u{5141}\u{8BB8}", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
             } else {
-                Button("允许…") { model.grant(kind) }.controlSize(.large)
+                Button("\u{5141}\u{8BB8}…") { model.grant(kind) }.controlSize(.large)
             }
         }
     }

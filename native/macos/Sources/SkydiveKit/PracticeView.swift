@@ -7,7 +7,7 @@ struct PracticeAnswer {
     var cutPoint = 0.0
     var removed: Set<Int> = []
 
-    static let rows = ["海风.m4a", "日落.jpg", "海风.m4a", "海报.pdf", "日落.jpg"]
+    static let rows = ["\u{6D77}\u{98CE}.m4a", "\u{65E5}\u{843D}.jpg", "\u{6D77}\u{98CE}.m4a", "\u{6D77}\u{62A5}.pdf", "\u{65E5}\u{843D}.jpg"]
     static let waveform: [CGFloat] = (0..<64).map { (i: Int) -> CGFloat in
         guard i >= 16 else { return 3 }
         let signal = sin(Double(i) * 0.45) * cos(Double(i) * 1.1)
@@ -44,34 +44,34 @@ struct PracticeView: View {
         case .expenseForm:
             HStack(spacing: 28) {
                 VStack(alignment: .leading, spacing: 11) {
-                    Text("路途咖啡").font(.headline)
+                    Text("\u{8DEF}\u{9014}\u{5496}\u{5561}").font(.headline)
                     Divider()
-                    Text("小计     90.00")
-                    Text("优惠      3.50")
-                    Text("实付     86.50").bold()
+                    Text("\u{5C0F}\u{8BA1}     90.00")
+                    Text("\u{4F18}\u{60E0}      3.50")
+                    Text("\u{5B9E}\u{4ED8}     86.50").bold()
                 }
                 .monospacedDigit().padding(18).frame(width: 168).background(.background)
                 .rotationEffect(.degrees(-4)).shadow(color: .black.opacity(0.09), radius: 8, y: 4)
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("报销金额").font(.headline)
+                    Text("\u{62A5}\u{9500}\u{91D1}\u{989D}").font(.headline)
                     TextField("0.00", text: $answer.amount).textFieldStyle(.roundedBorder)
                 }
             }
         case .scheduleMeeting:
             Grid(horizontalSpacing: 19, verticalSpacing: 16) {
                 GridRow {
-                    Text("时间").foregroundStyle(.secondary)
-                    Text("小林")
-                    Text("小周")
-                    Text("选择").foregroundStyle(.secondary)
+                    Text("\u{65F6}\u{95F4}").foregroundStyle(.secondary)
+                    Text("\u{5C0F}\u{6797}")
+                    Text("\u{5C0F}\u{5468}")
+                    Text("\u{9009}\u{62E9}").foregroundStyle(.secondary)
                 }
                 Divider()
                 ForEach(0..<3) { i in
                     GridRow {
                         Text(["10:00", "13:00", "15:30"][i]).monospacedDigit()
-                        Text(i == 0 ? "忙碌" : "空闲").foregroundStyle(i == 0 ? Color.secondary : Color.green)
-                        Text(i == 1 ? "忙碌" : "空闲").foregroundStyle(i == 1 ? Color.secondary : Color.green)
-                        Button(answer.selected == i ? "已选" : "选择") { answer.selected = i }
+                        Text(i == 0 ? "\u{5FD9}\u{788C}" : "\u{7A7A}\u{95F2}").foregroundStyle(i == 0 ? Color.secondary : Color.green)
+                        Text(i == 1 ? "\u{5FD9}\u{788C}" : "\u{7A7A}\u{95F2}").foregroundStyle(i == 1 ? Color.secondary : Color.green)
+                        Button(answer.selected == i ? "\u{5DF2}\u{9009}" : "\u{9009}\u{62E9}") { answer.selected = i }
                     }
                 }
             }
@@ -84,7 +84,7 @@ struct PracticeView: View {
                     }
                 }.frame(height: 72)
                 Slider(value: $answer.cutPoint, in: 0...12, step: 1)
-                Text("开始于 \(Int(answer.cutPoint)) 秒").monospacedDigit()
+                Text("\u{5F00}\u{59CB}\u{4E8E} \(Int(answer.cutPoint)) \u{79D2}").monospacedDigit()
             }
         case .removeDuplicates:
             VStack(spacing: 9) {
@@ -93,7 +93,7 @@ struct PracticeView: View {
                         Text(String(i + 1)).foregroundStyle(.secondary)
                         Text(PracticeAnswer.rows[i]).strikethrough(answer.removed.contains(i))
                         Spacer()
-                        Button(answer.removed.contains(i) ? "恢复" : "移除") {
+                        Button(answer.removed.contains(i) ? "\u{6062}\u{590D}" : "\u{79FB}\u{9664}") {
                             if !answer.removed.insert(i).inserted { answer.removed.remove(i) }
                         }
                     }

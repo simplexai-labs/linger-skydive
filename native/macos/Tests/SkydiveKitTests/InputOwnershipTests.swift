@@ -507,6 +507,37 @@ final class InputOwnershipTests: XCTestCase {
         }
     }
 
+    func testWebEditorsRequireVerifiedValueWithoutWritingTheSelection() throws {
+        // AXSelectedText can report success on an empty browser textarea
+        // even though no text reaches the page. A lost write must not replay.
+        for applies in [true, false] {
+            var writes: [String] = []
+            var field = ""
+            let input = "\u{9EC4}\u{4EC1}\u{52CB}"
+            let result = AXSnapshotBuilder.insertText(
+                input, webEditor: true, canAct: { true }, isSettable: { _ in true },
+                value: { field }, selection: { nil }, write: { attribute, value in
+                    writes.append(attribute)
+                    if applies && attribute == kAXValueAttribute { field = value }
+                    return .success
+                }
+            )
+            XCTAssertEqual(writes, [kAXValueAttribute])
+            if applies { try result.get(); XCTAssertEqual(field, input) }
+            else { XCTAssertThrowsError(try result.get()) { XCTAssertEqual($0 as? AXExecutionError, .effectUnknown) } }
+        }
+        let nonempty = AXSnapshotBuilder.insertText(
+            "x", webEditor: true, canAct: { true }, isSettable: { _ in true },
+            value: { "draft" }, selection: { nil },
+            write: { _, _ in XCTFail("Do not overwrite an existing rich-text draft"); return .success }
+        )
+        guard case .failure(.actionUnsupported) = nonempty else { return XCTFail("Require bound key delivery") }
+        for role in ["AXTextArea", "AXComboBox", "AXTextField", "AXSearchField"] {
+            XCTAssertTrue(AXSnapshotBuilder.needsValueReadback(role: role, webEditor: true))
+        }
+        XCTAssertFalse(AXSnapshotBuilder.needsValueReadback(role: "AXTextArea", webEditor: false))
+    }
+
     func testTypeRejectsActionControlsWithoutLosingTextAndEditableWebFields() {
         for role in ["AXButton", "AXCheckBox", "AXLink", "AXMenuItem"] {
             XCTAssertEqual(

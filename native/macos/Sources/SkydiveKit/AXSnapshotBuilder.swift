@@ -1683,6 +1683,29 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return FocusedControl(target: target, current: { target.matches(read(), equal: { CFEqual($0, $1) }) })
     }
 
+    // Only inspect roles up to the enclosing document. Do not cross an
+    // exclusion boundary or infer web content from the application name.
+    func isInWebArea(_ element: AXUIElement) -> Bool {
+        let access = currentWindowAccess
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, access.allowsProcess(pid) else { return false }
+        var node: AXUIElement? = element
+        for _ in 0..<24 {
+            var owner: pid_t = 0
+            guard let item = node, currentWindowAccess == access,
+                  AXUIElementGetPid(item, &owner) == .success, owner == pid, access.permits(item, pid: pid),
+                  let role = copyStringAttribute(item, kAXRoleAttribute as CFString) else { return false }
+            if role == "AXWebArea" { return currentWindowAccess == access }
+            if role == "AXWindow" || role == "AXApplication" { return false }
+            node = copyElementAttribute(item, kAXParentAttribute as CFString)
+        }
+        return false
+    }
+
+    static func needsValueReadback(role: String, webEditor: Bool) -> Bool {
+        role == "AXTextField" || role == "AXSearchField" || (webEditor && textRoles.contains(role))
+    }
+
     struct KeyboardTarget {
         let current: () -> Bool
         let verify: (() -> Bool)?
@@ -1703,7 +1726,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                   owner == pid, CFEqual(field, stored.element) else { return nil }
         }
         let current = focus.current
-        guard role == "AXTextField" || role == "AXSearchField" else {
+        guard Self.needsValueReadback(role: role, webEditor: isInWebArea(field)) else {
             return KeyboardTarget(current: current, verify: nil)
         }
         let read = { [self] in copyStringAttribute(field, kAXValueAttribute as CFString) }
@@ -2076,7 +2099,8 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         _ element: AXUIElement, role: String, text: String, canAct: () -> Bool
     ) -> Result<Void, AXExecutionError> {
         Self.insertText(
-            text, singleLine: role == "AXTextField" || role == "AXSearchField", canAct: canAct,
+            text, singleLine: role == "AXTextField" || role == "AXSearchField",
+            webEditor: Self.textRoles.contains(role) && isInWebArea(element), canAct: canAct,
             isSettable: { isAttributeSettable(element, $0 as CFString) },
             value: { copyStringAttribute(element, kAXValueAttribute as CFString) },
             selection: { copySelectedTextRange(element) },
@@ -2085,13 +2109,15 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     }
 
     static func insertText(
-        _ text: String, singleLine: Bool = false, canAct: () -> Bool, isSettable: (String) -> Bool,
+        _ text: String, singleLine: Bool = false, webEditor: Bool = false,
+        canAct: () -> Bool, isSettable: (String) -> Bool,
         value: () -> String?, selection: () -> CFRange?, write: (String, String) -> AXError
     ) -> Result<Void, AXExecutionError> {
-        // Some single-line web fields report success for AXSelectedText
-        // without editing the value. Preserve rich-text formatting elsewhere.
         guard canAct() else { return .failure(.cancelled) }
-        if !singleLine && isSettable(kAXSelectedTextAttribute) {
+        // Browser textareas can acknowledge AXSelectedText without editing
+        // the page. Use the verified value path for an empty web editor.
+        let verifyValue = singleLine || webEditor
+        if !verifyValue && isSettable(kAXSelectedTextAttribute) {
             guard canAct() else { return .failure(.cancelled) }
             let result = write(kAXSelectedTextAttribute, text)
             if result == .success { return .success(()) }
@@ -2105,6 +2131,9 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             return .failure(.actionUnsupported("AXType"))
         }
         guard canAct() else { return .failure(.cancelled) }
+        // Preserve an existing rich-text draft. The caller may use bound
+        // keyboard delivery here because no write has been attempted.
+        if webEditor && !singleLine && !before.isEmpty { return .failure(.actionUnsupported("AXType")) }
         let selected = selection()
         let next: String
         if (before == "\n" || before == "\r\n") && !text.hasPrefix("\n") {
@@ -2119,11 +2148,11 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             next = before + text
         }
         guard canAct() else { return .failure(.cancelled) }
-        if singleLine, value() != before { return .failure(.staleTarget("field_changed")) }
+        if verifyValue, value() != before { return .failure(.staleTarget("field_changed")) }
         guard canAct() else { return .failure(.cancelled) }
         switch write(kAXValueAttribute, next) {
         case .success:
-            guard singleLine else { return .success(()) }
+            guard verifyValue else { return .success(()) }
             // Read back, never reinsert. A slow or silent provider must not
             // release a dependent submit action or trigger a second write.
             for delay in [0, 12_000, 24_000, 48_000] {

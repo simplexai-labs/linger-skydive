@@ -46,11 +46,11 @@ private struct PermissionAccessoryView: View {
                     .accessibilityLabel(appURL.lastPathComponent)
                 Image(systemName: "arrow.right").opacity(pointLeft ? 0 : 1)
             }.foregroundStyle(.tint)
-            Text("打开 \(appURL.deletingPathExtension().lastPathComponent) 的开关。")
+            Text("\u{6253}\u{5F00} \(appURL.deletingPathExtension().lastPathComponent) \u{7684}\u{5F00}\u{5173}。")
                 .font(.subheadline).multilineTextAlignment(.center)
-            Text("若列表里没有应用，请将图标拖进列表。")
+            Text("\u{82E5}\u{5217}\u{8868}\u{91CC}\u{6CA1}\u{6709}\u{5E94}\u{7528}，\u{8BF7}\u{5C06}\u{56FE}\u{6807}\u{62D6}\u{8FDB}\u{5217}\u{8868}。")
                 .font(.caption).multilineTextAlignment(.center).foregroundStyle(.secondary)
-            Button("返回 Skydive", action: back)
+            Button("\u{8FD4}\u{56DE} Skydive", action: back)
         }
         .padding(18).frame(width: 226, height: 246)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 22))
@@ -100,7 +100,7 @@ final class PermissionAccessory {
             pointLeft = left
             let app = ShortcutIdentity.host(of: Bundle.main.bundleURL) ?? Bundle.main.bundleURL
             window.contentView = NSHostingView(rootView:
-                PermissionAccessoryView(name: kind == .accessibility ? "辅助功能" : "屏幕录制",
+                PermissionAccessoryView(name: kind == .accessibility ? "\u{8F85}\u{52A9}\u{529F}\u{80FD}" : "\u{5C4F}\u{5E55}\u{5F55}\u{5236}",
                     appURL: app, pointLeft: left) { [weak self] in self?.close(); self?.back() })
         }
         if window.frame != target {
