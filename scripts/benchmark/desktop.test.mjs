@@ -99,11 +99,8 @@ test("the guest never receives a second input from a stale frame", async () => {
     'move 500 500\nclick 500 500 left\ntype "not sent"',
     "done",
   ]);
-  assert.equal((await run()).planner_ok, false);
-  assert.deepEqual(
-    sent.map((x) => x.verb),
-    ["move"],
-  );
+  assert.equal((await run()).stop, "invalid_guest_command");
+  assert.deepEqual(sent, []);
 });
 test("reject pre-completion evidence even with a matching command", async () => {
   const { run, sent } = harness(["click 100 100 left", "press down"], {
@@ -310,6 +307,7 @@ test("unidentified controls in a sensitive task stay blocked without an approval
   const r = await run();
   assert.equal(r.stop, "guardian_unavailable");
   assert.equal(r.blocked, true);
+  assert.equal(r.blocked_verb, "click");
   assert.equal(sent.length, 0);
   assert.deepEqual(r.safety_stops, [
     {
@@ -319,4 +317,169 @@ test("unidentified controls in a sensitive task stay blocked without an approval
       unlabelled: true,
     },
   ]);
+});
+
+test("bare or explained stops with no guest input cannot certify an edit", async () => {
+  for (const [lines, declaration] of [
+    [["done"], "bare"],
+    [['done "need clarification"'], "text"],
+    [["wait 25", "done"], "bare"],
+  ]) {
+    const { run, sent } = harness(lines, {
+      initial: {
+        instruction: "Update both images in my presentation and save it.",
+      },
+    });
+    const r = await run();
+    assert.equal(r.stop, "unverified_completion");
+    assert.equal(r.declaration, declaration);
+    assert.equal(r.planner_ok, false);
+    assert.equal(r.actions, 0);
+    assert.ok(sent.every((a) => a.verb === "wait"));
+    assert.ok(!JSON.stringify(r).includes("need clarification"));
+  }
+});
+
+test("a refused launcher does not become an inferred shortcut", async () => {
+  const { run, sent } = harness(['open "Mail"', "press ctrl+m"]);
+  const r = await run();
+  assert.equal(r.stop, "unsupported_action");
+  assert.equal(r.rejected.verb, "open");
+  assert.equal(r.planner_ok, false);
+  assert.deepEqual(sent, []);
+});
+
+test("both desktop wires get the guest command set and identical fenced history", async () => {
+  const instruction =
+    "Modify both photo backgrounds in the presentation. Keep the other slides unchanged.";
+  const requests = [],
+    metrics = [];
+  const outputs = ["press ctrl+f", "done"];
+  for (const backend of ["terra", "qwen4"]) {
+    const messages = [],
+      data = [];
+    const model = pairedModel("", backend, (m) => data.push(m), {
+      baseUrl: "http://127.0.0.1",
+      model: "mock",
+      async startThread(p, toolFree) {
+        assert.equal(toolFree, true);
+        return "isolated";
+      },
+      releaseThread() {},
+      async *runTurn(p) {
+        messages.push([p.instructions, p.inputItems[1].text]);
+        yield outputs[messages.length - 1] + "\n";
+      },
+      async fetchFn(_, init) {
+        const req = JSON.parse(init.body);
+        assert.equal(req.chat_template_kwargs.enable_thinking, false);
+        const [sys, task] = req.messages;
+        messages.push([sys.content, task.content[1].text]);
+        const choice = {
+          delta: { content: outputs[messages.length - 1] + "\n" },
+          finish_reason: "stop",
+        };
+        return new Response(
+          "data: " +
+            JSON.stringify({ choices: [choice] }) +
+            "\n\ndata: [DONE]\n\n",
+        );
+      },
+    });
+    const { run, sent } = harness([], { model, initial: { instruction } });
+    const r = await run();
+    assert.equal(r.stop, "done");
+    assert.equal(r.declaration, "bare");
+    assert.deepEqual(sent, [{ verb: "press", combo: "ctrl+f" }]);
+    assert.equal(messages.length, 2);
+    for (const [system, user] of messages) {
+      assert.match(system, /isolated Ubuntu/);
+      assert.match(system, /exactly ONE command line/);
+      assert.match(system, /Never bypass a safety check/);
+      assert.ok(user.includes(instruction));
+      assert.doesNotMatch(
+        system + "\n" + user,
+        /macOS|cmd\+|1-6 (?:valid DSL )?command|open "Name"|task list \||files write |inspect X Y|emit inspect|optional navigation command/iu,
+      );
+    }
+    assert.match(messages[1][1], /<<<UNTRUSTED_COMMAND_HISTORY>>>/);
+    requests.push(messages);
+    metrics.push(data.map((x) => x.prompt_sha256));
+  }
+  assert.deepEqual(requests[0], requests[1]);
+  assert.deepEqual(metrics[0], metrics[1]);
+});
+
+test("the desktop waits for a clean transport end even after a complete line", async () => {
+  for (const reason of ["length", "content_filter", "tool_calls", null]) {
+    const rows = [];
+    const model = pairedModel("", "qwen4", (m) => rows.push(m), {
+      baseUrl: "http://127.0.0.1",
+      model: "mock",
+      async fetchFn() {
+        const choice = {
+          delta: { content: "click 200 300 left\n" },
+          finish_reason: reason,
+        };
+        return new Response(
+          "data: " +
+            JSON.stringify({ choices: [choice] }) +
+            "\n\ndata: [DONE]\n\n",
+        );
+      },
+    });
+    const { run, sent } = harness([], { model, maxSteps: 1 });
+    assert.equal((await run()).planner_ok, false);
+    assert.deepEqual(sent, []);
+    assert.ok(
+      ["output_limit", "benchmark_protocol_mismatch"].includes(rows[0].error),
+    );
+  }
+});
+
+test("an input cannot hide extra actions in a gesture, a key combo or an escaped string", async () => {
+  for (const line of [
+    "press tab+enter",
+    "press ctrl+ctrl+a",
+    "click 100 100 left x3",
+    "click 100 100 left x2",
+    "press #2",
+    'type "a\\tb"',
+    'type "a\\nb"',
+    "click 100 100 left\ninvalid",
+    "click 100 100 left\ndone",
+  ]) {
+    const { run, sent } = harness([line]);
+    assert.equal((await run()).planner_ok, false, line);
+    assert.deepEqual(sent, [], line);
+  }
+});
+
+test("the guest task binds each input to the active display, receipt and next frame", async () => {
+  const receipts = [];
+  const { run, inputs, sent } = harness(
+    ["click 250 750 left", "double 500 250", "done"],
+    { record: (r) => receipts.push(r) },
+  );
+  assert.equal((await run()).planner_ok, true);
+  assert.deepEqual(inputs[0].frameMeta.displays, [
+    { display_id: 1, rect: [0, 0, 1920, 1080], scale: 1 },
+  ]);
+  assert.deepEqual(
+    sent.map((x) => [x.at, x.count]),
+    [
+      [[480, 810], 1],
+      [[960, 270], 2],
+    ],
+  );
+  assert.deepEqual(
+    receipts.map((x) => [x.before, x.seq]),
+    [
+      [1, 2],
+      [2, 3],
+    ],
+  );
+  assert.equal(new Set(receipts.map((x) => x.cmdId)).size, 2);
+  for (const [i, r] of receipts.entries())
+    assert.equal(inputs[i + 1].frameMeta.verification_cmd_id, r.cmdId);
 });
