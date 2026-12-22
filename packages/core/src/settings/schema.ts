@@ -23,6 +23,7 @@ export interface SkydiveSettingsState {
   readonly voiceMode: SkydiveVoiceMode;
   readonly xaiVoice: string;
   readonly speculativeVoicePrefetch: boolean;
+  readonly voiceEarlyActions: boolean;
   readonly enablePrivateSPI: boolean;
   readonly instantCommandsEnabled: boolean;
   readonly displayFrameRate: number;
@@ -52,6 +53,7 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
   voiceMode: "off",
   xaiVoice: "Carina",
   speculativeVoicePrefetch: true,
+  voiceEarlyActions: true,
   enablePrivateSPI: true,
   instantCommandsEnabled: true,
   displayFrameRate: 4,
@@ -360,6 +362,14 @@ export function buildSkydiveSettingsSections(
           enabled: true,
         },
         {
+          id: "voiceEarlyActions",
+          label: "Act While Listening",
+          kind: "toggle",
+          value: String(state.voiceEarlyActions),
+          enabled: state.voiceMode === "local-live",
+          hint: "In Drive, prepare stable local voice commands before the end of speech. Corrections cancel pending steps.",
+        },
+        {
           id: "speculativeVoicePrefetch",
           label: "Speculative Voice Prefetch",
           kind: "toggle",
@@ -512,6 +522,7 @@ export function applySkydiveSettingUpdate(
     case "opensWithVoice":
     case "spokenRepliesEnabled":
     case "sendSystemAudio":
+    case "voiceEarlyActions":
     case "speculativeVoicePrefetch":
     case "enablePrivateSPI":
     case "instantCommandsEnabled":

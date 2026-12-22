@@ -78,6 +78,7 @@ export interface PlannerTurnInput {
   readonly turnNumber?: number;
   readonly maxTurns?: number;
   readonly maxOutputTokens?: number;
+  readonly voicePurpose?: "route" | "step" | "continue";
   /** Optional per-turn thinking toggle override for OpenAI-compatible reasoning servers. */
   readonly enableThinking?: boolean;
   readonly supportedVerbs?: ReadonlySet<string>;
@@ -110,6 +111,7 @@ type PlanningContext = Pick<
 >;
 
 export interface ModelAdapter {
+  readonly supportsVoiceStep?: boolean;
   /** Can abandon an in-flight observation before the first output arrives. */
   readonly canRefreshObservation?: boolean;
   /** Can authorize bounded choices on fresh, verified observations. */
@@ -245,7 +247,7 @@ function buildSystemPrompt(
       'note "text"               (remember a fact for later turns)',
       'done ["answer"]           (task complete; use bare `done` with NO text after UI actions or annotations since the user can see the screen; include a concise answer ONLY when answering a user question, explaining something, or reporting a blocker)',
       "",
-      "Screen annotations (you CAN draw directly on the user's screen; coordinates use the same grid, or use #N element refs):",
+      "Screen annotations (you CAN draw directly on the user's screen; coordinates use the same grid, or use element refs like #3):",
       'circle X Y R ["label"]    (draw a circle around X Y with radius R, or circle #3 ["label"])',
       'box X Y W H ["label"]     (draw a box at X Y of size W H, or box #3 ["label"])',
       'arrow X1 Y1 X2 Y2 ["lbl"] (draw an arrow from start to target)',
@@ -506,7 +508,7 @@ export function buildFencedPlannerPrompt(
 
   if (input.mode === "background") {
     userLines.push(
-      'Mode hint (background): Act inside the target app without moving the user cursor or stealing focus. Use open "App", #N element commands, or coordinates inside the target app window. Never use cmd+space or cmd+tab.',
+      'Mode hint (background): Act inside the target app without moving the user cursor or stealing focus. Use open "App", element commands like click #3, or coordinates inside the target app window. Never use cmd+space or cmd+tab.',
     );
   } else if (input.mode === "dry-run") {
     userLines.push(
@@ -736,7 +738,15 @@ function parseRiskDecisionJson(text: string): {
   return { score0to4: Math.round(candidate), reason };
 }
 
+/** Explicit capability from the local runtime. Never send both control formats. */
+export type LocalThinkingControl =
+  | "qwen_chat_template"
+  | "reasoning_effort_none"
+  | "low"
+  | "inherit";
+
 export interface HttpModelAdapterOptions {
+  readonly localThinkingControl?: LocalThinkingControl;
   readonly id?: string;
   readonly model: string;
   readonly apiKey?: string;
@@ -757,6 +767,8 @@ export class OpenAIModelAdapter implements ModelAdapter {
   readonly #baseUrl: string;
   readonly #maxTokens: number;
   readonly #enableThinking: boolean | undefined;
+  readonly #localControl?: LocalThinkingControl;
+  #unsupportedControl = false;
   readonly #reasoningEffort: string | undefined;
   readonly #fetchFn: FetchLike;
 
@@ -782,8 +794,64 @@ export class OpenAIModelAdapter implements ModelAdapter {
     this.#maxTokens =
       options.maxTokens ?? (provider === "openai-compatible" ? 2048 : 1024);
     this.#enableThinking = options.enableThinking;
+    if (
+      provider === "openai-compatible" &&
+      ["localhost", "127.0.0.1", "[::1]"].includes(
+        URL.parse(this.#baseUrl)?.hostname ?? "",
+      )
+    ) {
+      this.#localControl =
+        options.localThinkingControl ??
+        (options.enableThinking === undefined &&
+        (/qwen[-_ ]?4/i.test(options.model) ||
+          options.reasoningEffort !== undefined)
+          ? "reasoning_effort_none"
+          : "qwen_chat_template");
+    }
     this.#reasoningEffort = options.reasoningEffort;
     this.#fetchFn = options.fetchFn ?? fetch;
+  }
+
+  get supportsVoiceStep(): boolean {
+    return this.supportsVision && this.#localControl !== undefined;
+  }
+
+  #minimumControl(): Record<string, unknown> | undefined {
+    if (!this.#localControl || this.#localControl === "inherit") return;
+    if (this.#unsupportedControl) return {};
+    return this.#localControl === "qwen_chat_template"
+      ? { chat_template_kwargs: { enable_thinking: false } }
+      : { reasoning_effort: this.#localControl === "low" ? "low" : "none" };
+  }
+
+  async #postChat(
+    body: Record<string, unknown>,
+    headers: Record<string, string>,
+    signal: AbortSignal | undefined,
+    minimum?: Record<string, unknown>,
+  ): Promise<Response> {
+    const post = () =>
+      this.#fetchFn(`${this.#baseUrl}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal,
+      });
+    const response = await post();
+    // Remember a rejected extension only if the identical request works without it.
+    if (
+      !minimum ||
+      !Object.keys(minimum).length ||
+      ![400, 422].includes(response.status) ||
+      signal?.aborted
+    )
+      return response;
+    await response.body?.cancel();
+    delete body.chat_template_kwargs;
+    delete body.reasoning_effort;
+    const fallback = await post();
+    if (fallback.ok) this.#unsupportedControl = true;
+    return fallback;
   }
 
   async *planStream(
@@ -791,9 +859,11 @@ export class OpenAIModelAdapter implements ModelAdapter {
     signal?: AbortSignal,
   ): AsyncIterable<string> {
     assertVisionSupport(this, input);
-    const { system, user } = buildFencedPlannerPrompt(input, {
-      omitCompactedSummaryFromUser: true,
-    });
+    const compact =
+      input.voicePurpose === "route" || input.voicePurpose === "step";
+    const { system, user } = compact
+      ? { system: input.systemPrompt ?? "", user: input.userText }
+      : buildFencedPlannerPrompt(input, { omitCompactedSummaryFromUser: true });
     const startedAt = Date.now();
 
     // ContextCompactor bounds recentHistory via hysteresis block compaction
@@ -885,27 +955,28 @@ export class OpenAIModelAdapter implements ModelAdapter {
       stream_options: { include_usage: true },
       messages,
     };
-    const effectiveEnableThinking =
-      input.enableThinking ?? this.#enableThinking;
-    if (
+    const minimum =
+      input.voicePurpose ||
+      (input.enableThinking === undefined &&
+        this.#enableThinking === undefined &&
+        this.#reasoningEffort === undefined)
+        ? this.#minimumControl()
+        : undefined;
+    const thinking = input.enableThinking ?? this.#enableThinking;
+    if (minimum) {
+      Object.assign(body, minimum);
+    } else if (
       this.provider === "openai-compatible" &&
-      effectiveEnableThinking !== undefined
+      thinking !== undefined
     ) {
-      body.chat_template_kwargs = { enable_thinking: effectiveEnableThinking };
+      body.chat_template_kwargs = { enable_thinking: thinking };
+    } else if (this.#reasoningEffort !== undefined) {
+      body.reasoning_effort = this.#reasoningEffort;
     }
     if (this.provider === "openai-compatible") {
       body.stop = ["<tool_call>", "<|im_end|>"];
     }
-    if (this.#reasoningEffort !== undefined) {
-      body.reasoning_effort = this.#reasoningEffort;
-    }
-
-    const response = await this.#fetchFn(`${this.#baseUrl}/chat/completions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(body),
-      signal,
-    });
+    const response = await this.#postChat(body, headers, signal, minimum);
 
     if (!response.ok) {
       throw new SkydiveModelError(
@@ -974,6 +1045,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
     // server exhausted max_tokens inside reasoning_content and emitted 0 content
     // chars, fire one tiny no-thinking extraction call to recover the DSL lines.
     if (
+      !compact &&
       emittedContentChars === 0 &&
       reasoningBuffer.trim().length > 0 &&
       !signal?.aborted &&
@@ -1052,15 +1124,14 @@ export class OpenAIModelAdapter implements ModelAdapter {
       max_tokens: 96,
       messages: [{ role: "user", content: buildRiskDecisionPrompt(request) }],
     };
+    const minimum = this.#minimumControl();
     if (this.provider === "openai-compatible") {
-      decideBody.chat_template_kwargs = { enable_thinking: false };
+      Object.assign(
+        decideBody,
+        minimum ?? { chat_template_kwargs: { enable_thinking: false } },
+      );
     }
-    const response = await this.#fetchFn(`${this.#baseUrl}/chat/completions`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(decideBody),
-      signal,
-    });
+    const response = await this.#postChat(decideBody, headers, signal, minimum);
     if (!response.ok) {
       throw new Error(`OpenAI decide failed with status ${response.status}`);
     }
@@ -1118,19 +1189,26 @@ export class OpenAIModelAdapter implements ModelAdapter {
         },
       ],
     };
-    const enableThinking = options.enableThinking ?? true;
-    if (this.provider === "openai-compatible") {
-      body.chat_template_kwargs = { enable_thinking: enableThinking };
-    }
-    if (this.#reasoningEffort !== undefined) {
+    const minimum =
+      options.enableThinking === undefined ? this.#minimumControl() : undefined;
+    if (minimum) Object.assign(body, minimum);
+    else if (
+      this.provider === "openai-compatible" &&
+      (options.enableThinking !== undefined ||
+        this.#reasoningEffort === undefined)
+    ) {
+      body.chat_template_kwargs = {
+        enable_thinking: options.enableThinking ?? true,
+      };
+    } else if (this.#reasoningEffort !== undefined) {
       body.reasoning_effort = this.#reasoningEffort;
     }
-    const response = await this.#fetchFn(`${this.#baseUrl}/chat/completions`, {
-      method: "POST",
+    const response = await this.#postChat(
+      body,
       headers,
-      body: JSON.stringify(body),
-      signal: options.signal,
-    });
+      options.signal,
+      minimum,
+    );
     if (!response.ok) {
       throw new SkydiveModelError(
         "MODEL_REQUEST_FAILED",
@@ -2161,6 +2239,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
 }
 
 export interface ModelAdapterConfig {
+  readonly localThinkingControl?: LocalThinkingControl;
   readonly provider: SkydiveModelProvider;
   readonly model?: string;
   readonly apiKey?: string;
@@ -2223,6 +2302,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         supportsVision: config.supportsVision ?? true,
         maxTokens: config.maxTokens,
         enableThinking: config.enableThinking,
+        localThinkingControl: config.localThinkingControl,
         reasoningEffort: config.reasoningEffort,
         fetchFn: config.fetchFn,
       });

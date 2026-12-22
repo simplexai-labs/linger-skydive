@@ -336,11 +336,14 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     private var isListening = false
     private var isPausedForTTS = false
     private var generation: UInt64 = 0
+    private var revision: UInt64 = 0
+    private var audioEndMs: Double = 0
     private var latestTranscript: String = ""
     private var submittedForGeneration = false
     private var hadTranscriptInCurrentTask = false
     private var errorRecovery = SpeechErrorRecoveryPolicy()
 
+    public var onSnapshot: (@Sendable (String, UInt64, UInt64, Double, Bool) -> Void)?
     public var onPartialTranscript: TranscriptHandler?
     public var onFinalTranscript: TranscriptHandler?
     public var onUnavailable: UnavailableHandler?
@@ -410,6 +413,9 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     public func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
         let req = lock.withLock { () -> SFSpeechAudioBufferRecognitionRequest? in
             guard isListening, !isPausedForTTS else { return nil }
+            if recognitionRequest != nil, buffer.format.sampleRate > 0 {
+                audioEndMs += 1000 * Double(buffer.frameLength) / buffer.format.sampleRate
+            }
             return recognitionRequest
         }
         req?.append(buffer)
@@ -457,8 +463,8 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     /// and optionally restarts recognition for the next utterance while the mic stays open.
     @discardableResult
     public func finishCurrentUtterance(restartAfter: Bool) -> String? {
-        let (transcript, oldReq, oldTask, oldTimer, shouldRestart) = lock.withLock {
-            () -> (String, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, DispatchWorkItem?, Bool) in
+        let (transcript, oldReq, oldTask, oldTimer, shouldRestart, id, rev, endMs) = lock.withLock {
+            () -> (String, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, DispatchWorkItem?, Bool, UInt64, UInt64, Double) in
             let text = submittedForGeneration
                 ? ""
                 : latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -470,12 +476,13 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
             recognitionTask = nil
             transcriptCommitTimer = nil
             let restart = restartAfter && isListening && !isPausedForTTS
-            return (text, tuple.0, tuple.1, tuple.2, restart)
+            return (text, tuple.0, tuple.1, tuple.2, restart, generation &- 1, revision &+ 1, audioEndMs)
         }
         oldTimer?.cancel()
         oldReq?.endAudio()
         oldTask?.cancel()
         if !transcript.isEmpty {
+            onSnapshot?(transcript, id, rev, endMs, true)
             onFinalTranscript?(transcript)
         }
         if shouldRestart && Self.hasSpeechUsageDescription() && SFSpeechRecognizer.authorizationStatus() == .authorized {
@@ -540,6 +547,8 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
             }
             generation &+= 1
             let g = generation
+            revision = 0
+            audioEndMs = 0
             let prev = (recognitionRequest, recognitionTask)
             let onDevice = rec.supportsOnDeviceRecognition && errorRecovery.preferOnDevice
             recognizer = rec
@@ -573,10 +582,11 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
             if let result {
                 let text = result.bestTranscription.formattedString
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                let (isCurrent, shouldEmitFinal) = self.lock.withLock { () -> (Bool, Bool) in
+                let (isCurrent, shouldEmitFinal, rev, endMs) = self.lock.withLock { () -> (Bool, Bool, UInt64, Double) in
                     guard self.generation == myGen, !self.submittedForGeneration else {
-                        return (false, false)
+                        return (false, false, 0, 0)
                     }
+                    self.revision &+= 1
                     if !text.isEmpty {
                         self.latestTranscript = text
                         self.hadTranscriptInCurrentTask = true
@@ -587,11 +597,12 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
                         self.latestTranscript = ""
                         self.recognitionRequest = nil
                         self.recognitionTask = nil
-                        return (true, true)
+                        return (true, true, self.revision, self.audioEndMs)
                     }
-                    return (true, false)
+                    return (true, false, self.revision, self.audioEndMs)
                 }
                 guard isCurrent else { return }
+                if !text.isEmpty { self.onSnapshot?(text, myGen, rev, endMs, shouldEmitFinal) }
                 if shouldEmitFinal {
                     let oldTimer = self.lock.withLock { () -> DispatchWorkItem? in
                         let t = self.transcriptCommitTimer

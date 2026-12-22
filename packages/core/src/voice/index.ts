@@ -1,4 +1,5 @@
 export * from "./energy-vad.js";
+export * from "./clause-tracker.js";
 export * from "./resampler.js";
 export * from "./stt-adapter.js";
 export * from "./tool-authorizer.js";

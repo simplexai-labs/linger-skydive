@@ -282,6 +282,7 @@ describe("Pillar 2: Speech Hold (TurnExecutionQueue Pause/Resume & Seamless Voic
     const dispatchedCmds: Array<{ cmdId: string; verb: string }> = [];
     const hostMsgs: HostToCompanionMessage[] = [];
     let holdFirstReceipt: (() => void) | undefined;
+    const releaseFirstReceipt = () => holdFirstReceipt?.();
 
     client.on("message", (msg) => {
       hostMsgs.push(msg);
@@ -314,7 +315,7 @@ describe("Pillar 2: Speech Hold (TurnExecutionQueue Pause/Resume & Seamless Voic
       expect(engine.planner.isTurnTimeoutPaused).toBe(true);
 
       // Finish cmd 1 while Speech Hold is active -> cmd 2 MUST stay held.
-      holdFirstReceipt?.();
+      releaseFirstReceipt();
       await new Promise((r) => setTimeout(r, 50));
       expect(dispatchedCmds).toHaveLength(1);
 
@@ -338,8 +339,11 @@ describe("Pillar 2: Speech Hold (TurnExecutionQueue Pause/Resume & Seamless Voic
       await waitFor(() => engine.planner.isHeld);
 
       routeReply = '{"intent":"stop"}';
-      client.sendJson("input.text", { text: "\u505c\u4e00\u4e0b", source: "voice" });
-      holdFirstReceipt?.();
+      client.sendJson("input.text", {
+        text: "\u505c\u4e00\u4e0b",
+        source: "voice",
+      });
+      releaseFirstReceipt();
       const res2 = await turn2;
       expect(res2.ok).toBe(false);
       expect(dispatchedCmds).toHaveLength(1);
@@ -396,7 +400,10 @@ describe("Pillar 3: Speculative ASR + Route Prefetch (Zero-Action & Generation-F
             reject(new Error("aborted"));
           });
         });
-        return { text: callId === 1 ? "first attempt" : "open Calculator" };
+        return {
+          text: callId === 1 ? "first attempt" : "open Calculator",
+          durationMs: 25,
+        };
       },
     };
 

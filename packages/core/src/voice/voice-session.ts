@@ -44,6 +44,8 @@ export interface SkydiveVoiceRuntimeConfig {
   readonly configError?: string;
 }
 
+export type PartialCadence = "verify" | "settled" | "literal";
+
 export interface VoiceSessionControllerOptions {
   readonly sttAdapter?: SttAdapter;
   readonly ttsAdapter?: TtsAdapter;
@@ -66,6 +68,12 @@ export interface VoiceSessionControllerOptions {
   ) => void;
   readonly onSendTtsPcmChunk?: (pcm24k: Uint8Array) => void;
   readonly onTranscript: (text: string) => void;
+  readonly enableLivePartials?: () => boolean;
+  readonly onLivePartial?: (
+    text: string,
+    audioEndMs: number,
+    utterance: number,
+  ) => void | PartialCadence;
   readonly onRealtimeTranscript?: (text: string, isFinal: boolean) => void;
   readonly onAssistantText?: (text: string) => void;
   readonly onSpeechOnset?: (seq: number) => void;
@@ -141,6 +149,12 @@ export class VoiceSessionController {
   readonly #onBargeIn?: () => void;
   readonly #onVoiceError?: (code: string) => void;
 
+  readonly #enableLivePartials: () => boolean;
+  readonly #onLivePartial: VoiceSessionControllerOptions["onLivePartial"];
+  #utterance = 0;
+  #partialAbort?: AbortController;
+  #nextPartialMs = 320;
+  #decodeMs = 0;
   #generation = 1;
   #sessionId = "voice-1";
   #disposed = false;
@@ -192,6 +206,8 @@ export class VoiceSessionController {
     this.#onSendAudioClear = options.onSendAudioClear;
     this.#onSendTtsPcmChunk = options.onSendTtsPcmChunk;
     this.#onTranscript = options.onTranscript;
+    this.#enableLivePartials = options.enableLivePartials ?? (() => false);
+    this.#onLivePartial = options.onLivePartial;
     this.#onRealtimeTranscript = options.onRealtimeTranscript;
     this.#onAssistantText = options.onAssistantText;
     this.#onSpeechOnset = options.onSpeechOnset;
@@ -225,6 +241,10 @@ export class VoiceSessionController {
 
   get ttsAdapter(): TtsAdapter | undefined {
     return this.#ttsAdapter;
+  }
+
+  get sttAdapter(): SttAdapter | undefined {
+    return this.#sttAdapter;
   }
 
   get hasSttAdapter(): boolean {
@@ -338,7 +358,89 @@ export class VoiceSessionController {
     this.#disposed = false;
   }
 
+  get currentUtterance(): number {
+    return this.#utterance;
+  }
+
+  #canDecodePartial(): boolean {
+    return (
+      this.#voiceMode === "local-live" &&
+      this.#handsFree &&
+      this.#recording &&
+      this.#sttAdapter?.isLocalOnly === true &&
+      !!this.#onLivePartial &&
+      this.#enableLivePartials()
+    );
+  }
+
+  #cancelPartial(): void {
+    this.#partialAbort?.abort();
+    this.#partialAbort = undefined;
+  }
+
+  #decodePartial(): void {
+    const adapter = this.#sttAdapter;
+    const ms = this.#vad.voicedSnapshotMs;
+    if (
+      !adapter ||
+      this.#partialAbort ||
+      ms < this.#nextPartialMs ||
+      !this.#canDecodePartial()
+    )
+      return;
+    const utterance = this.#utterance;
+    const abort = new AbortController();
+    this.#partialAbort = abort;
+    const started = performance.now();
+    const rate = adapter.preferredSampleRate ?? this.#sampleRate;
+    const pcm = this.#vad.snapshot();
+    const wav = encodePcm16ToWav(
+      rate === this.#sampleRate
+        ? pcm
+        : resamplePcm16Bytes(pcm, this.#sampleRate, rate),
+      rate,
+      1,
+    );
+    void (async () => {
+      try {
+        const { text } = await adapter.transcribe(wav, {
+          signal: abort.signal,
+        });
+        if (
+          abort.signal.aborted ||
+          utterance !== this.#utterance ||
+          !this.#vad.isActive ||
+          !this.#canDecodePartial()
+        )
+          return;
+        const elapsed = performance.now() - started;
+        this.#decodeMs = this.#decodeMs
+          ? (this.#decodeMs + elapsed) / 2
+          : elapsed;
+        const hint = this.#onLivePartial?.(text.trim(), ms, utterance);
+        if (abort.signal.aborted || utterance !== this.#utterance) return;
+        // Verify a possible action quickly. After a receipt or a dictation
+        // prefix, keep listening for edits without decoding every few frames.
+        const interval =
+          hint === "verify"
+            ? 220
+            : hint === "settled"
+              ? 640
+              : hint === "literal"
+                ? 800
+                : 420;
+        this.#nextPartialMs =
+          ms + Math.min(1200, Math.max(interval, 1.5 * this.#decodeMs));
+      } catch {
+        if (!abort.signal.aborted) this.#nextPartialMs = ms + 1000;
+      } finally {
+        if (this.#partialAbort === abort) this.#partialAbort = undefined;
+      }
+    })();
+  }
+
   handleAudioStart(sampleRate: number): void {
+    this.#cancelPartial();
     if (this.#disposed) return;
     this.#cancelSpeculativePrefetch();
     this.#sampleRate = sampleRate > 0 ? sampleRate : DEFAULT_SAMPLE_RATE;
@@ -369,6 +471,7 @@ export class VoiceSessionController {
       this.#echoConsecutiveSpeechFrames = 0;
       if (!this.#wasEchoGated) {
         this.#wasEchoGated = true;
+        this.#cancelPartial();
         this.#vad.reset();
       }
       return;
@@ -417,6 +520,14 @@ export class VoiceSessionController {
     for (const evt of events) {
       if (this.#disposed || this.#generation !== captureGen) return;
       if (evt.kind === "start") {
+        this.#utterance++;
+        this.#nextPartialMs = 320;
+        this.#decodeMs = 0;
+        this.#cancelPartial();
+        if (this.#canDecodePartial()) {
+          this.#inFlightStt?.abort();
+          this.#cancelSpeculativePrefetch();
+        }
         const allowBargeIn =
           !speakingNow ||
           this.#echoConsecutiveSpeechFrames >= ECHO_BARGE_IN_CONSECUTIVE_FRAMES;
@@ -428,8 +539,13 @@ export class VoiceSessionController {
           } else {
             this.#onBargeIn?.();
           }
+        } else if (allowBargeIn && this.#canDecodePartial()) {
+          this.#onSpeechOnset?.(seq);
         }
+      } else if (evt.kind === "speech") {
+        this.#decodePartial();
       } else if (evt.kind === "speculative_pause") {
+        this.#cancelPartial();
         if (
           this.#speculativePrefetchEnabled &&
           this.#recording &&
@@ -440,6 +556,7 @@ export class VoiceSessionController {
       } else if (evt.kind === "speech_resumed") {
         this.#cancelSpeculativePrefetch();
       } else if (evt.kind === "end" && this.#recording && this.#sttAdapter) {
+        this.#cancelPartial();
         if (this.#handsFree) {
           // In handsFree mode, ONLY VAD segment completion owns submission (P1-03, A12).
           void this.#transcribeAndDispatch(evt.pcm, captureGen);
@@ -480,6 +597,7 @@ export class VoiceSessionController {
   }
 
   handleAudioClear(reason: SkydiveAudioClearReason): void {
+    this.#cancelPartial();
     this.#cancelSpeculativePrefetch();
     this.#clearWatchdog();
     this.#recording = false;
@@ -503,6 +621,7 @@ export class VoiceSessionController {
   }
 
   async handleAudioEnd(commit: boolean): Promise<string | undefined> {
+    this.#cancelPartial();
     if (this.#disposed) return undefined;
     const captureGen = this.#generation;
     this.#clearWatchdog();
@@ -587,6 +706,7 @@ export class VoiceSessionController {
     nextSessionId?: string,
   ): void {
     this.#cancelSpeculativePrefetch();
+    this.#cancelPartial();
     this.#generation += 1;
     this.#sessionId = nextSessionId ?? `voice-${this.#generation}`;
     this.#clearWatchdog();
@@ -816,10 +936,12 @@ export class VoiceSessionController {
 
     // Reuse an in-flight or completed speculative STT prefetch from the same
     // utterance generation (zero extra STT round trip when user didn't resume).
+    const utterance = this.#utterance;
     const pendingSpec = this.#speculativePending;
     if (pendingSpec && pendingSpec.voiceGen === expectedGen) {
       this.#speculativePending = undefined;
       const specText = await pendingSpec.promise;
+      if (utterance !== this.#utterance && this.#handsFree) return undefined;
       if (this.#disposed || this.#generation !== expectedGen) {
         return undefined;
       }
@@ -851,7 +973,8 @@ export class VoiceSessionController {
       if (
         controller.signal.aborted ||
         this.#disposed ||
-        this.#generation !== expectedGen
+        this.#generation !== expectedGen ||
+        (this.#handsFree && this.#utterance !== utterance)
       ) {
         return undefined;
       }

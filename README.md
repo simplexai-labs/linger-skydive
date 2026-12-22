@@ -65,6 +65,8 @@ Running `Linger-Skydive` directly inside **[Linger Desktop](https://github.com/s
 
 ### Option 2: Run Standalone from Source
 
+To try [live voice commands and corrections on macOS](docs/live-voice-actions.md) with a local vision model, run `bash scripts/live-voice.sh` after installing dependencies. The launcher enables Drive mode. Turn on the microphone in the overlay when ready.
+
 Requires **macOS 14+**, **Node.js `>= 22`**, `pnpm`, and Swift.
 
 ```bash

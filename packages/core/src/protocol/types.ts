@@ -231,6 +231,7 @@ export interface SessionCreatedData {
   readonly protocol_version?: number;
   readonly visible?: boolean;
   readonly voice_stt_mode?: SkydiveVoiceSttMode;
+  readonly voice_partial_enabled?: boolean;
   readonly anchor?: SkydiveAnchor;
   readonly frame_rate?: number;
   readonly shows_cursor?: boolean;
@@ -373,6 +374,7 @@ export interface SettingsResponseData {
   readonly sections?: readonly SkydiveSettingsSection[];
   readonly error?: string;
   readonly voice_stt_mode?: SkydiveVoiceSttMode;
+  readonly voice_partial_enabled?: boolean;
   readonly quiet_periods?: SkydiveQuietPeriods;
   readonly pointer_speed_mode?: SkydivePointerSpeedMode;
   readonly enable_private_spi?: boolean;
@@ -428,7 +430,15 @@ export interface AuthData {
   readonly capabilities?: readonly string[];
 }
 
+export interface VoicePartialData {
+  readonly utterance_id: number;
+  readonly revision: number;
+  readonly audio_end_ms: number;
+  readonly text: string;
+}
+
 export interface InputTextData {
+  readonly utterance_id?: number;
   readonly text: string;
   readonly source?: "typed" | "voice";
   readonly mode?: SkydiveMode;
@@ -626,6 +636,8 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"input.text", InputTextData>
   | SkydiveEnvelope<"input.audio.start", InputAudioData>
   | SkydiveEnvelope<"input.audio.end", InputAudioData>
+  | SkydiveEnvelope<"voice.partial", VoicePartialData>
+  | SkydiveEnvelope<"voice.cancel", { readonly utterance_id: number }>
   | SkydiveEnvelope<"voice.speech_onset", VoiceSpeechOnsetData>
   | SkydiveEnvelope<"voice.speculative_pause", VoiceSpeculativePauseData>
   | SkydiveEnvelope<"voice.speech_resumed", VoiceSpeechResumedData>

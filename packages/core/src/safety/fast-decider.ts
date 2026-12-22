@@ -3,7 +3,16 @@ import type { AxElementEntry, SkydiveMode } from "../protocol/types.js";
 
 export const DEFAULT_FAST_DECIDER_TIMEOUT_MS = 2_500;
 
+// A subset of the fixed voice targets. Never match a name, URL or path.
+const LOCAL_VOICE_LAUNCHES = new Set([
+  "com.apple.iCal",
+  "com.apple.Notes",
+  "com.apple.calculator",
+  "com.apple.finder",
+]);
+
 export interface FastDeciderRequest {
+  readonly voiceLaunchBundle?: string;
   readonly command: ParsedCommand;
   readonly mode: SkydiveMode;
   readonly frontmostBundleId?: string;
@@ -307,6 +316,27 @@ export class ModelFastDecider implements FastDecider {
   ): Promise<FastDeciderVerdict> {
     if (request.command.category !== "acting") {
       return this.#fallback.decide(request);
+    }
+
+    const { command, voiceLaunchBundle } = request;
+    if (
+      request.mode === "drive" &&
+      voiceLaunchBundle &&
+      LOCAL_VOICE_LAUNCHES.has(voiceLaunchBundle) &&
+      command.verb === "open" &&
+      command.text === voiceLaunchBundle &&
+      command.args.length === 1 &&
+      command.args[0] === voiceLaunchBundle &&
+      !request.heldModifiers?.length &&
+      !request.targetElement
+    ) {
+      // Keep the ordinary launch score and the gate's confirmation threshold.
+      return {
+        score0to4: 2,
+        risk: normalizeScoreToRisk(2),
+        reason: "fixed_voice_app_launch",
+        source: "fast_path",
+      };
     }
 
     if (isBenignNavigationOrTimingFastPath(request)) {

@@ -784,6 +784,10 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     const executed: Array<{ text: string; mode: string }> = [];
     let activeUserMode: "drive" | "guide" | "dry-run" | "background" = "drive";
     let gateA: (() => void) | undefined;
+    const releaseGateA = () => {
+      gateA?.();
+      gateA = undefined;
+    };
     let playedMs = 0;
     let audioFrames = 0;
 
@@ -820,12 +824,15 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
                 cmdId: "cmd-del",
                 command: {
                   verb: "press",
-                  combo: "cmd+delete",
+                  category: "acting",
+                  args: ["cmd+delete"],
+                  keys: ["cmd", "delete"],
                   line: "press cmd+delete",
                 },
                 verdict: {
                   outcome: "confirm",
-                  risk: "high",
+                  risk: 1,
+                  rule: "rule3_always_confirm",
                   reason: "always_confirm_shortcut:cmd+delete",
                 },
                 executed: false,
@@ -1002,8 +1009,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       });
       await waitFor(() => gateA !== undefined);
       activeUserMode = "guide";
-      gateA?.();
-      gateA = undefined;
+      releaseGateA();
       await waitFor(() =>
         xai.receivedJson.some(
           (m) =>
@@ -1055,8 +1061,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       });
       await waitFor(() => gateA !== undefined);
       session.bargeIn({ localSpeech: false });
-      gateA?.();
-      gateA = undefined;
+      releaseGateA();
       await new Promise((r) => setTimeout(r, 30));
       expect(executed).toEqual([{ text: "gate-a", mode: "drive" }]);
 

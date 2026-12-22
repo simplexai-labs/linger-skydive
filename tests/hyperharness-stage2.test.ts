@@ -304,6 +304,8 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
     const gate = new SafetyGate({
       fastDecider: {
         decide: async () => ({
+          source: "model",
+          score0to4: Math.round(fastDeciderScore * 4),
           risk: fastDeciderScore,
           reason: "model_flagged_localized_send",
         }),

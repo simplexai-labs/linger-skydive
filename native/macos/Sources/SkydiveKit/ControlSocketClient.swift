@@ -419,6 +419,7 @@ public final class ControlSocketClient: @unchecked Sendable {
                     .string("select"),
                     .string("scroll_to"),
                     .string("hold_epoch"),
+                    .string("voice_partial_v1"),
                 ]),
             ]
         )

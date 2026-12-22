@@ -160,6 +160,7 @@ export function normalizeShortcutCombo(keys: readonly string[]): string {
 }
 
 export interface SafetyContext {
+  readonly voiceLaunchBundle?: string;
   readonly mode: SkydiveMode;
   readonly frontmostBundleId?: string;
   readonly frontmostApp?: string;
@@ -456,6 +457,7 @@ export class SafetyGate {
       {
         command,
         mode: ctx.mode,
+        voiceLaunchBundle: ctx.voiceLaunchBundle,
         frontmostBundleId: ctx.frontmostBundleId,
         frontmostApp: ctx.frontmostApp,
         targetElement: ctx.targetElement,
@@ -636,6 +638,15 @@ export class TurnExecutionQueue {
           entry.resolve(false);
           continue;
         }
+        // discardPending may remove this item while assessment is in flight.
+        // Never shift a replacement task off the queue on its behalf.
+        const obsolete = (): boolean => {
+          if (this.#entries[0] !== entry) return true;
+          if (!entry.item.isCancelled?.()) return false;
+          this.#entries.shift();
+          entry.resolve(false);
+          return true;
+        };
         let verdict: SafetyVerdict;
         try {
           // Earlier commands can change the active app, focus, or held modifiers.
@@ -646,6 +657,7 @@ export class TurnExecutionQueue {
             entry.resolve(false);
             break;
           }
+          if (obsolete()) continue;
           this.#entries.shift();
           entry.reject(error);
           this.cancelAll("assessment_failed");
@@ -657,6 +669,7 @@ export class TurnExecutionQueue {
           break;
         }
 
+        if (obsolete()) continue;
         entry.item.onSafetyFinished?.(entry.cmdId, verdict);
 
         if (verdict.outcome === "block") {
@@ -695,6 +708,7 @@ export class TurnExecutionQueue {
               entry.resolve(false);
               break;
             }
+            if (obsolete()) continue;
             this.#entries.shift();
             entry.reject(error);
             continue;
@@ -705,6 +719,7 @@ export class TurnExecutionQueue {
             break;
           }
 
+          if (obsolete()) continue;
           if (!confirmOutcome.approved) {
             this.#entries.shift();
             entry.resolve(false);
@@ -724,12 +739,14 @@ export class TurnExecutionQueue {
           break;
         }
 
+        if (obsolete()) continue;
         try {
           await entry.item.execute(verdict);
           if (epoch !== this.#epoch) {
             entry.resolve(false);
             break;
           }
+          if (this.#entries[0] !== entry) continue;
           this.#entries.shift();
           entry.resolve(true);
         } catch (error) {
@@ -737,6 +754,7 @@ export class TurnExecutionQueue {
             entry.resolve(false);
             break;
           }
+          if (obsolete()) continue;
           this.#entries.shift();
           entry.reject(error);
           this.cancelAll("execution_failed");

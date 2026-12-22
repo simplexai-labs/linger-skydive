@@ -809,10 +809,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 if Self.valueRoles.contains(role) {
                     var valRef: CFTypeRef?
                     let ok = AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success
-                    rawValue = ok ? AXSecurityFilter.sanitizeValue(
-                        Self.truncatedValue(valRef, maxLength: 160),
-                        inSensitiveRow: inheritedSensitiveRow
-                    ) : nil
+                    rawValue = ok ? Self.snapshotValue(valRef, role: role, sensitive: inheritedSensitiveRow) : nil
                 } else {
                     rawValue = nil
                 }
@@ -836,10 +833,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                             kAXEnabledAttribute, kAXChildrenAttribute]
                 if Self.valueRoles.contains(role) { keys.append(kAXValueAttribute) }
                 props = attributes(of: el, keys)
-                rawValue = props.count > 8 ? AXSecurityFilter.sanitizeValue(
-                    Self.truncatedValue(props[8], maxLength: 160),
-                    inSensitiveRow: inheritedSensitiveRow
-                ) : nil
+                rawValue = props.count > 8 ? Self.snapshotValue(props[8], role: role, sensitive: inheritedSensitiveRow) : nil
                 if role == "AXWindow" || role == "AXSheet" || role == "AXDialog" {
                     defaultBtn = copyElementAttribute(el, kAXDefaultButtonAttribute as CFString) ?? inheritedDefault
                     cancelBtn = copyElementAttribute(el, kAXCancelButtonAttribute as CFString) ?? inheritedCancel
@@ -1947,6 +1941,16 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             return nil
         }
         return value
+    }
+
+    // Missing or filtered values are unknown. Preserve observed empty text
+    // separately so a voice command can focus an empty search field.
+    static func snapshotValue(_ raw: CFTypeRef?, role: String, sensitive: Bool) -> String? {
+        if !sensitive, role == "AXSearchField" || role == "AXTextField",
+           let value = raw as? String, value.isEmpty {
+            return ""
+        }
+        return AXSecurityFilter.sanitizeValue(truncatedValue(raw, maxLength: 160), inSensitiveRow: sensitive)
     }
 
     private static func truncatedValue(_ raw: CFTypeRef?, maxLength: Int) -> String? {

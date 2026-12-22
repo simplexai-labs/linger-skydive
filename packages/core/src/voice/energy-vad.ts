@@ -93,6 +93,15 @@ export class EnergyVAD {
     return this.#active;
   }
 
+  // Snapshot only at decode cadence, not on every incoming PCM packet.
+  get voicedSnapshotMs(): number {
+    return this.#active && !this.#silenceMs ? this.#utteranceMs : 0;
+  }
+
+  snapshot(): Uint8Array {
+    return concatChunks(this.#utteranceChunks);
+  }
+
   get noiseFloorDb(): number {
     return this.#noiseDb;
   }

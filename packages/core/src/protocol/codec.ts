@@ -343,9 +343,33 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "voice.cancel":
+    case "voice.partial":
+      assertFields(
+        isFiniteNumber(d.utterance_id) &&
+          Number.isSafeInteger(d.utterance_id) &&
+          d.utterance_id > 0 &&
+          (env.type === "voice.cancel" ||
+            (isFiniteNumber(d.revision) &&
+              Number.isSafeInteger(d.revision) &&
+              d.revision > 0 &&
+              isFiniteNumber(d.audio_end_ms) &&
+              d.audio_end_ms >= 0 &&
+              typeof d.text === "string" &&
+              d.text.length <= 8192)),
+        env.type,
+        "requires valid speech snapshot metadata",
+      );
+      return env as unknown as CompanionToHostMessage;
+
     case "input.text":
       assertFields(
-        typeof d.text === "string" &&
+        (d.utterance_id === undefined ||
+          (d.source === "voice" &&
+            isFiniteNumber(d.utterance_id) &&
+            Number.isSafeInteger(d.utterance_id) &&
+            d.utterance_id > 0)) &&
+          typeof d.text === "string" &&
           (d.source === undefined ||
             d.source === "typed" ||
             d.source === "voice") &&
@@ -647,6 +671,8 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           Array.isArray(d.capabilities) &&
           Array.isArray(d.protected_bundle_ids) &&
           (d.visible === undefined || isBoolean(d.visible)) &&
+          (d.voice_partial_enabled === undefined ||
+            isBoolean(d.voice_partial_enabled)) &&
           (d.voice_stt_mode === undefined ||
             d.voice_stt_mode === "native" ||
             d.voice_stt_mode === "server"),
@@ -781,6 +807,8 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
     case "settings.response":
       assertFields(
         isNonEmptyString(d.request_id) &&
+          (d.voice_partial_enabled === undefined ||
+            isBoolean(d.voice_partial_enabled)) &&
           (d.voice_stt_mode === undefined ||
             d.voice_stt_mode === "native" ||
             d.voice_stt_mode === "server"),

@@ -1,4 +1,9 @@
 import { randomUUID } from "node:crypto";
+import {
+  isVoicePlanCandidate,
+  readVoiceClause,
+  voiceAppBundles,
+} from "./clause-tracker.js";
 
 import type { ModelAdapter } from "../models/adapters.js";
 import {
@@ -64,6 +69,7 @@ export type VoiceRouteDecision =
   | { readonly intent: "look" };
 
 export interface VoiceRouteContext {
+  readonly localLive?: boolean;
   readonly dictationActive?: boolean;
   readonly activeTaskRunning?: boolean;
   readonly frontmostApp?: string;
@@ -170,6 +176,75 @@ function sanitizeDictatedText(
   return text;
 }
 
+// Only accept entire utterances. App openings and corrections use the same
+// grammar as the partial tracker. Keys and dictation are final-only actions.
+const localKeys = new Map([
+  ["\u56de\u8f66", "return"],
+  ["\u7a7a\u683c", "space"],
+  ["\u5236\u8868", "tab"],
+  ["\u4e0a", "up"],
+  ["\u4e0b", "down"],
+  ["\u5de6", "left"],
+  ["\u53f3", "right"],
+]);
+function localVoiceIntent(
+  text: string,
+  directToPlanner: boolean,
+): VoiceRouteDecision | undefined {
+  const clause = readVoiceClause(text);
+  if (clause.control === "stop") return { intent: "stop" };
+  if (clause.control === "hold") return { intent: "ignore" };
+  if (clause.prep?.kind === "app" && !clause.rest)
+    return { intent: "open_app", app: voiceAppBundles[clause.prep.app]! };
+
+  const single = text.replace(/[.!\u3002\uff01]+$/u, "").trim();
+  const keyMatch =
+    /^(?:(?:\u8bf7)?(?:\u6309\u4e0b|\u6309\u4e00\u4e0b|\u6309)\s*([^\s]+?)\u952e?|(?:please\s+)?press\s+(enter|return|escape|esc|space|tab|up|down|left|right))$/iu.exec(
+      single,
+    );
+  if (keyMatch) {
+    if (keyMatch[1]?.length === 1 && !single.endsWith("\u952e")) return;
+    const key = keyMatch[1]
+      ? localKeys.get(keyMatch[1])
+      : normalizeRouterKeyChord(keyMatch[2]!);
+    if (key) return { intent: "press_key", key };
+  }
+  const quoted =
+    /^(?:\u8f93\u5165|\u542c\u5199|type\s+|dictate\s+)\s*(?:\u201c([^\u201c\u201d\r\n]+)\u201d|"([^"\r\n]+)"|\u300c([^\u300c\u300d\r\n]+)\u300d)$/iu.exec(
+      single,
+    );
+  const counted =
+    /^\u8f93\u5165([^\s\r\n]{1,9})\u8fd9([\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d])\u4e2a\u5b57$/u.exec(
+      single,
+    );
+  const literal =
+    quoted?.slice(1).find(Boolean) ??
+    (counted &&
+    [...counted[1]!].length ===
+      "\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d".indexOf(
+        counted[2]!,
+      ) +
+        1
+      ? counted[1]
+      : undefined);
+  if (literal && literal.length <= MAX_DICTATE_CHARS && !literal.includes("\0"))
+    return { intent: "dictate", text: literal };
+
+  // Avoid asking the same planner to first classify an obvious screen task.
+  // An explicitly configured dedicated router still owns these decisions.
+  if (
+    directToPlanner &&
+    (clause.prep?.kind === "search" ||
+      isVoicePlanCandidate(single) ||
+      !!clause.rest ||
+      /^(?:\u8bf7)?(?:\u5e2e\u6211)?(?:\u67e5\u770b|\u67e5\u627e|\u641c\u7d22|\u627e\u4e00\u4e0b|\u67e5|\u70b9\u51fb|\u4e0d\u5bf9|\u6539\u6210|\u6362\u6210).+/u.test(
+        single,
+      ))
+  )
+    return { intent: "look" };
+  return undefined;
+}
+
 function extractFirstJsonObject(raw: string): Record<string, unknown> | undefined {
   const cleaned = raw
     .trim()
@@ -266,6 +341,9 @@ export function createVoiceRouterFromModelAdapter(
       for await (const chunk of adapter.planStream(
         {
           turnId: `route-${randomUUID()}`,
+          voicePurpose: "route",
+          // Dictation can copy a long transcript verbatim.
+          maxOutputTokens: userPrompt.length > 180 ? undefined : 128,
           userText: userPrompt,
           mode: "dry-run",
           coordinateSpace: "norm1000",
@@ -304,6 +382,10 @@ export class VoiceIntentRouter {
     return this.#dictationActive;
   }
 
+  get hasDedicatedModel(): boolean {
+    return this.#model !== undefined;
+  }
+
   get isConfigured(): boolean {
     if (this.#model) return true;
     const fallback = this.#getFallbackAdapter?.();
@@ -334,6 +416,14 @@ export class VoiceIntentRouter {
     const trimmed = transcript.trim();
     if (trimmed.length === 0) {
       return { intent: "ignore" };
+    }
+    if (signal?.aborted) return { intent: "look" };
+    if (
+      context.localLive &&
+      !(context.dictationActive ?? this.#dictationActive)
+    ) {
+      const local = localVoiceIntent(trimmed, !this.#model);
+      if (local) return local;
     }
     const routerModel = this.#resolveRouterModel();
     if (!routerModel) {

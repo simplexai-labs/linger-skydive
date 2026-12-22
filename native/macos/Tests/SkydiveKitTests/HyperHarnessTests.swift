@@ -7,6 +7,13 @@ import XCTest
 
 @available(macOS 14.0, *)
 final class HyperHarnessTests: XCTestCase {
+    func testVoiceSearchDistinguishesEmptyUnknownAndFilteredValues() {
+        XCTAssertEqual(AXSnapshotBuilder.snapshotValue("" as NSString, role: "AXSearchField", sensitive: false), "")
+        XCTAssertNil(AXSnapshotBuilder.snapshotValue(nil, role: "AXSearchField", sensitive: false))
+        XCTAssertNil(AXSnapshotBuilder.snapshotValue("" as NSString, role: "AXTextField", sensitive: true))
+        XCTAssertNil(AXSnapshotBuilder.snapshotValue("" as NSString, role: "AXSecureTextField", sensitive: false))
+    }
+
 
     // MARK: - P0.8 DynamicSPI Hardening & Zero-dlsym Disabled Mode
 

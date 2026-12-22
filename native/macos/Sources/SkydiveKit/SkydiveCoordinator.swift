@@ -68,6 +68,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var currentState: BuddyState = .idle
     private var stoppedByKillswitch = false
     private var isVisible = false
+    private var supportsVoicePartials = false
+    private var voicePartialsEnabled = false
+    private var partialUtterance: UInt64?
     private var isMicStreaming = false
     private var micPausedForTTS = false
     private var voiceSttMode: VoiceSttMode = .native
@@ -344,11 +347,27 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
         }
 
-        nativeTranscriber.onFinalTranscript = { [weak self] transcript in
+        nativeTranscriber.onSnapshot = { [weak self] text, id, revision, endMs, final in
             guard let self else { return }
-            let trimmed = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { return }
-            self.submitUserText(trimmed, source: "voice")
+            let (negotiated, canStream) = self.stateLock.withLock {
+                let enabled = self.supportsVoicePartials && self.voicePartialsEnabled &&
+                    self.currentMode == .drive && self.voiceSttMode == .native &&
+                    self.isMicStreaming && !self.micPausedForTTS
+                if final {
+                    if self.partialUtterance == id { self.partialUtterance = nil }
+                } else if enabled {
+                    self.partialUtterance = id
+                }
+                return (self.supportsVoicePartials, enabled)
+            }
+            if final {
+                self.submitUserText(text, source: "voice", utteranceID: negotiated ? id : nil)
+            } else if canStream && !self.speechManager.isEchoGated() {
+                self.socketClient.sendText(type: "voice.partial", data: [
+                    "utterance_id": .int(Int64(id)), "revision": .int(Int64(revision)),
+                    "audio_end_ms": .double(endMs), "text": .string(text),
+                ])
+            }
         }
 
         nativeTranscriber.onUnavailable = { [weak self] reason in
@@ -699,7 +718,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
-    private func submitUserText(_ text: String, source: String?) {
+    private func submitUserText(_ text: String, source: String?, utteranceID: UInt64? = nil) {
         let mode = stateLock.withLock { currentMode }
         let front = NSWorkspace.shared.frontmostApplication
         if mode == .background && !bindFrontmost(front) {
@@ -710,6 +729,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             "text": .string(text),
             "mode": .string(mode.rawValue),
         ]
+        if let utteranceID { data["utterance_id"] = .int(Int64(utteranceID)) }
         if let source {
             data["source"] = .string(source)
         }
@@ -963,6 +983,11 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func handleSessionCreated(_ data: [String: JSONValue]) {
+        stateLock.withLock {
+            supportsVoicePartials = data["capabilities"]?.arrayValue?.contains { $0.stringValue == "voice_partial_v1" } ?? false
+            voicePartialsEnabled = false
+            partialUtterance = nil
+        }
         let sid = data["session_id"]?.stringValue ?? UUID().uuidString
         let rawMode = data["mode"]?.stringValue ?? "dry-run"
         let mode = SkydiveMode(rawValue: rawMode) ?? .dryRun
@@ -1045,6 +1070,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
 
         let enqueueGen = commandExecutor.currentCancellationGeneration()
+        let enqueueHoldEpoch = commandExecutor.currentHoldEpoch()
         commandQueue.async { [weak self] in
             guard let self else { return }
             let started = SkydiveProtocolConstants.monotonicNowMs()
@@ -1055,6 +1081,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
             let outcome: CommandExecutionOutcome
             if modeAllowed && modeStillAllowed &&
+                self.commandExecutor.currentHoldEpoch() == enqueueHoldEpoch &&
                 self.commandExecutor.currentCancellationGeneration() == enqueueGen {
                 if payload.usesPhysicalHID { self.inputTap.setDrivingTurn(true) }
                 outcome = self.commandExecutor.execute(payload: payload, turnGeneration: enqueueGen)
@@ -1283,6 +1310,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func applyRuntimeSettings(from data: [String: JSONValue]) {
+        if let enabled = data["voice_partial_enabled"]?.boolValue {
+            stateLock.withLock { voicePartialsEnabled = enabled }
+        }
         if let fps = data["frame_rate"]?.intValue {
             captureManager.setFrameRate(fps)
         }
@@ -1556,6 +1586,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         guard wasStreaming else { return }
         if sttMode == .native {
+            if !commit, let id = stateLock.withLock({ () -> UInt64? in
+                defer { partialUtterance = nil }
+                return partialUtterance
+            }) {
+                socketClient.sendText(type: "voice.cancel", data: ["utterance_id": .int(Int64(id))])
+            }
             nativeTranscriber.stopListening(commitPending: commit)
             micCapture.stop(flushRemainder: false)
             overlayController.updateAudioLevel(0.0, micActive: false)

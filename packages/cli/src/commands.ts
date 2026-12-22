@@ -433,6 +433,16 @@ export async function runServe(
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
   const opts = parseServeOptions(args, env);
+  const localThinkingControl = env.SKYDIVE_LOCAL_THINKING;
+  if (
+    localThinkingControl !== undefined &&
+    localThinkingControl !== "qwen_chat_template" &&
+    localThinkingControl !== "reasoning_effort_none" &&
+    localThinkingControl !== "low" &&
+    localThinkingControl !== "inherit"
+  ) {
+    throw new Error("Unsupported SKYDIVE_LOCAL_THINKING value");
+  }
   const logger = createStructuredLogger(true);
 
   const engine = new SkydiveEngine({
@@ -442,6 +452,9 @@ export async function runServe(
     logger,
     settings: {
       mode: opts.mode,
+      ...(env.SKYDIVE_LOCAL_LIVE === "1"
+        ? { voiceMode: "local-live" as const }
+        : {}),
       provider: opts.provider,
       modelName:
         opts.model ?? (opts.provider === "fake" ? "fake-v1" : "gpt-4.1"),
@@ -458,6 +471,7 @@ export async function runServe(
       provider: settings.provider,
       model: settings.modelName,
       apiKey: opts.apiKey,
+      localThinkingControl,
       baseUrl: settings.baseUrl || undefined,
       supportsVision: settings.supportsVision,
     }),
