@@ -24,7 +24,17 @@ function requireQwen(backend, selected) {
 // 118 loopback endpoint. No ambient credentials, fallback or HTTP redirects.
 export function sshPracticeEndpoint(lab, backend, selected) {
   requireQwen(backend, selected);
-  const socketPath = join(lab, "qwen4.sock");
+  return pinnedSocket(lab, selected, "qwen4.sock");
+}
+
+// Gate B runs on the evaluator host. Its private local forwarding socket
+// is separate from the M5 application and cannot be selected by the UI.
+export function benchmarkEndpoint(lab) {
+  return pinnedSocket(lab, qwenPractice, "q4.sock");
+}
+
+function pinnedSocket(lab, selected, file) {
+  const socketPath = join(lab, file);
   const check = () => {
     const dir = lstatSync(lab),
       socket = lstatSync(socketPath);
