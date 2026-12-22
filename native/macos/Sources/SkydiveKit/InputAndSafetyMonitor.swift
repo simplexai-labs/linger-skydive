@@ -2661,6 +2661,8 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         let mail = NativeGuardian.isMail(bundle)
         let mailDelete = mail && NativeGuardian.isDeleteKey(cmd)
+        let mailEdit = (mode == .drive || mode == .background) &&
+            (mail || NativeGuardian.isMail(targetBundleId)) && NativeGuardian.requiresMailEditor(cmd, held: held)
         func isMailTextEdit() -> Bool {
             guard mailDelete, mode == .drive, NativeGuardian.isPlainDelete(cmd, held: held),
                   let inputPID, inputPID == frontmostPIDProvider(), bundle == frontmostBundleIDProvider(),
@@ -2728,8 +2730,16 @@ public final class CommandExecutor: @unchecked Sendable {
                let pid, backgroundSecureFieldChecker(pid) { return false }
             return canAct()
         }
-        func canDeliver() -> Bool { mayDeliver(at: nil) }
-        if permit != nil && !canDeliver() { return staleInput() }
+        func canDeliver() -> Bool {
+            guard mayDeliver(at: nil) else { return false }
+            guard mailEdit else { return true }
+            // Reuse the frame's AX identity after keyboard waits, at every
+            // shortcut key-down and immediately before invoking a menu item.
+            guard mail, let inputPID, axBuilder.isCurrentMailEditor(pid: inputPID, frameSeq: frameSeq),
+                  !secureInputChecker(), canAct() else { return false }
+            return mode != .drive || (!inputTap.ownsKeyboard && frontmostPIDProvider() == inputPID)
+        }
+        if (permit != nil || mailEdit) && !canDeliver() { return staleInput() }
         if mode == .drive || mode == .background, let inputPID, let ref = cmd.element,
            !axBuilder.ownsElement(tableId: ref.tableId, index: ref.index, pid: inputPID) {
             return staleInput()
@@ -2902,8 +2912,11 @@ public final class CommandExecutor: @unchecked Sendable {
             if isPIDProtected(pid) {
                 return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
             }
+            if mailEdit && pid != inputPID { return staleInput() }
             let menuResult = axBuilder.performMenuPath(pid: pid, path: menuPath, canAct: canDeliver)
             switch menuResult {
+            case .failure(.cancelled) where mailEdit && canAct():
+                return staleInput()
             case .success(let resolvedPath):
                 return CommandExecutionOutcome(
                     ok: true,
@@ -3431,7 +3444,7 @@ public final class CommandExecutor: @unchecked Sendable {
             let delivery = postKeyCombo(combo, targetPID: targetPID, generation: generation, validate: {
                 canDeliver() && (backgroundFocus?.current() ?? (mode != .background))
             }, permitLive: permitLive, send: postKey)
-            if delivery == .notStarted, permit != nil || mailDelete { return staleInput() }
+            if delivery == .notStarted, permit != nil || mailDelete || mailEdit { return staleInput() }
             if delivery == .notStarted, let backgroundFocus, !backgroundFocus.current() { return staleInput() }
             if let failure = delivery.failure(beforeStart: canAct() ? CommandExecutionOutcome(ok: false, error: "unknown_key_combo") : cancelledInput()) {
                 return failure
@@ -3634,7 +3647,7 @@ public final class CommandExecutor: @unchecked Sendable {
             if !waitForChannelQuiet(.keyboard, generation: generation) {
                 return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
-            guard canDeliver() else { return guardianDenied() }
+            guard canDeliver() else { return mailEdit && canAct() ? staleInput() : guardianDenied() }
             if cmd.args.count > 1, key.lowercased() != "mouse" {
                 guard cmd.args.count == 2 else {
                     return CommandExecutionOutcome(ok: false, error: "invalid_timed_key_hold")

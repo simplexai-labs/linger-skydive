@@ -40,6 +40,33 @@ final class NativeGuardian: @unchecked Sendable {
             command.element == nil && command.target == nil && command.endTarget == nil
     }
 
+    // An edit shortcut changes the focused editor without going through type.
+    // Keep navigation and send/delete approvals on their existing paths.
+    static func requiresMailEditor(_ command: ComputerCommand, held: [String]) -> Bool {
+        guard let raw = command.args.first?.stringValue else { return false }
+        let verb = command.verb.lowercased()
+        if verb == "menu" {
+            let edits = ["paste", "cut", "\u{7c98}\u{8d34}", "\u{9ecf}\u{8d34}", "\u{8cbc}\u{4e0a}",
+                         "\u{7c98}\u{8cbc}", "\u{9ecf}\u{8cbc}", "\u{526a}\u{5207}", "\u{526a}\u{4e0b}"]
+            return raw.split(separator: ">").contains { segment in
+                let title = segment.lowercased().filter(\.isLetter)
+                return edits.contains { title.hasPrefix($0) }
+            }
+        }
+        guard verb == "hold" || (verb == "press" && command.element == nil) else { return false }
+        let parts = raw.lowercased().split(separator: "+").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard let key = parts.last else { return false }
+        let mods = Set((held + parts.dropLast()).compactMap(ModifierTracker.normalizeModifier))
+        if mods.isDisjoint(with: ["cmd", "ctrl"]) {
+            return key.count == 1 || (key == "insert" && mods.contains("shift"))
+        }
+        if ["v", "x"].contains(key) { return true }
+        guard let stroke = KeyboardLayout.shared.resolveStroke(key) else { return false }
+        return [kVK_ANSI_V, kVK_ANSI_X].contains(Int(stroke.code))
+    }
+
     static func isEditorRole(_ role: String) -> Bool {
         ["AXTextField", "AXTextArea", "AXSearchField"].contains(role)
     }

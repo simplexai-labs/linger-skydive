@@ -220,6 +220,82 @@ final class GuardianTests: XCTestCase {
         XCTAssertFalse(requires("delete", app: "com.apple.TextEdit"))
     }
 
+    func testMailPasteMenuRejectsAnUnobservedEditorBeforeMenuLookup() {
+        let policy = PrivacyPolicy()
+        let fence = DisplayFrameFence()
+        _ = fence.recordFrame(displayID: 1, displayRect: CGRect(x: 0, y: 0, width: 500, height: 500),
+                              frameWidth: 500, frameHeight: 500, scale: 1)
+        // No application or real menu can be addressed by this test.
+        let executor = CommandExecutor(
+            privacyPolicy: policy, frameFence: fence, axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+            modifierTracker: ModifierTracker(), inputTap: UserInputTap(),
+            frontmostBundleIDProvider: { "com.apple.mail" }, frontmostPIDProvider: { pid_t.max },
+            secureInputChecker: { false }, backgroundSecureFieldChecker: { _ in false }
+        )
+        let menu = ComputerCommand(line: "menu \"Edit > Paste\"", verb: "menu", args: [.string("Edit > Paste")])
+        let r = executor.execute(payload: payload(check: nil, frame: 1, pid: pid_t.max,
+                                                   bundle: "com.apple.mail", commands: [menu]))
+        XCTAssertFalse(r.ok)
+        XCTAssertEqual(r.status, .skipped)
+        XCTAssertEqual(r.code, .staleContext)
+        XCTAssertEqual(r.error, "stale_context")
+    }
+
+    func testMailEditRequiresTheFrameEditorEvenWithHeldModifiersOrLocalizedMenus() {
+        func requires(_ arg: String, _ verb: String = "press", held: [String] = []) -> Bool {
+            let item = ComputerCommand(line: verb + " " + arg, verb: verb, args: [.string(arg)])
+            return NativeGuardian.requiresMailEditor(item, held: held)
+        }
+        for key in ["command+v", "meta+SHIFT+v", "cmd+opt+shift+V", "ctrl+v", "cmd+x", "x", "shift+x"] {
+            XCTAssertTrue(requires(key), key)
+        }
+        XCTAssertTrue(requires("v", "hold", held: ["cmd"]))
+        XCTAssertTrue(requires("x", "hold"))
+        for menu in ["Edit > Paste", "Edit > Paste and Match Style", "Edit > Cut", "Edit > Paste > ",
+                     "Edit > Paste Special > Plain Text",
+                     "\u{7f16}\u{8f91} > \u{7c98}\u{8d34}", "\u{7de8}\u{8f2f} > \u{8cbc}\u{4e0a}"] {
+            XCTAssertTrue(requires(menu, "menu"), menu)
+        }
+        for key in ["cmd+f", "command+shift+d", "down", "tab", "ctrl+enter", "return", "delete"] {
+            XCTAssertFalse(requires(key), key)
+        }
+        XCTAssertFalse(requires("Mailbox > Get All New Mail", "menu"))
+        XCTAssertFalse(requires("v", "release", held: ["command"]))
+        XCTAssertFalse(requires("mouse", "hold"))
+    }
+
+    func testPasteRechecksTheOriginalEditorAfterWaitingAndBeforeTheMainKey() throws {
+        let policy = PrivacyPolicy()
+        let cmdKey = try XCTUnwrap(ModifierTracker.keyCodeForModifier("cmd"))
+        let cmd = ComputerCommand(line: "press cmd+v", verb: "press", args: [.string("cmd+v")])
+        let original = AXSnapshotBuilder.FocusIdentity(pid: 42, element: 9, window: 8, role: "AXTextArea",
+                                                      identifier: "compose", secure: false)
+        for switchAfter in [0, 1, 2] {
+            let tracker = ModifierTracker { _, _ in XCTFail("unexpected emergency drain") }
+            let executor = CommandExecutor(privacyPolicy: policy, frameFence: DisplayFrameFence(),
+                                           axBuilder: AXSnapshotBuilder(privacyPolicy: policy),
+                                           modifierTracker: tracker, inputTap: UserInputTap())
+            var downs: [CGKeyCode] = []
+            var ups: [CGKeyCode] = []
+            let result = executor.postKeyCombo("cmd+v", targetPID: nil,
+                                               generation: executor.currentCancellationGeneration(),
+                                               validate: {
+                let active = AXSnapshotBuilder.FocusIdentity(pid: 42, element: 9,
+                                                             window: downs.count < switchAfter ? 8 : 7,
+                                                             role: "AXTextArea", identifier: "compose", secure: false)
+                return !NativeGuardian.requiresMailEditor(cmd, held: []) || original.matches(active, equal: ==)
+            }, send: { code, down, _, _ in
+                if down { downs.append(code) } else { ups.append(code) }
+                return true
+            })
+            XCTAssertEqual(downs.count, switchAfter)
+            if switchAfter == 1 { XCTAssertEqual(downs, [cmdKey]) }
+            XCTAssertEqual(result, [.notStarted, .partial, .complete][switchAfter])
+            XCTAssertEqual(ups, Array(downs.reversed()))
+            XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+        }
+    }
+
     func testMailDeletionAndSendKeysRequireAReviewOutsideAVerifiedEdit() {
         func key(_ combo: String, verb: String = "press") -> ComputerCommand {
             .init(line: "\(verb) \(combo)", verb: verb, args: [.string(combo)])
