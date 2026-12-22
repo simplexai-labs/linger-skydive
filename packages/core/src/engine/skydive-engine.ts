@@ -23,6 +23,7 @@ import {
   isPokeSurvivorTask,
   createTaggedSessionHistoryEntry,
   supportsCodexCommandStream,
+  type MidTurnSteerPolicy,
   type ModelAdapter,
   type ModelAdapterConfig,
   type SkydiveSessionHistoryEntry,
@@ -326,6 +327,8 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   /** Exp 09 rollback flag (defaults to "off"): byte-verified per-task ROI localization cache mode. */
   readonly roiGroundingCacheMode?: RoiGroundingCacheMode;
   readonly roiGroundingCacheOptions?: RoiGroundingCacheOptions;
+  /** Exp 06 rollback flag (defaults to "off"): mid-turn target-swap steer policy. */
+  readonly midTurnSteerPolicy?: MidTurnSteerPolicy;
 }
 
 interface SettingReply {
@@ -969,6 +972,7 @@ export class SkydiveEngine extends EventEmitter {
         this.#memory?.hasPendingActions() ?? false,
       roiGroundingCacheMode: options.roiGroundingCacheMode ?? "off",
       roiGroundingCacheOptions: options.roiGroundingCacheOptions,
+      midTurnSteerPolicy: options.midTurnSteerPolicy ?? "off",
     });
 
     this.#speechHoldTimeoutMs = Math.max(

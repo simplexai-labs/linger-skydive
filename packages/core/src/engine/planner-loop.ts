@@ -32,6 +32,7 @@ import {
 import {
   assertVisionSupport,
   CanvasReplacement,
+  CodexCliModelAdapter,
   InvalidReasoningBoundary,
   formatAxElementLine,
   isPokeSurvivorTask,
@@ -41,12 +42,16 @@ import {
   keypadLookup,
   MAX_PROMPT_AX_ELEMENTS,
   resolveModelCapabilities,
+  type MidTurnSteerPolicy,
   type ModelAdapter,
   type ModelTurnUsage,
   type PlannerTurnInput,
   type SkydiveSessionHistoryEntry,
 } from "../models/adapters.js";
-import { CodexUpdateUnavailable } from "../models/codex-app-server.js";
+import {
+  CodexUpdateUnavailable,
+  type CodexSteerDegradationReason,
+} from "../models/codex-app-server.js";
 import { LineParser, type ParsedCommand } from "../parser/line-parser.js";
 import {
   FieldEntry,
@@ -372,6 +377,21 @@ export type TargetPatchSamplePhase =
   | "after_approve"
   | "before_mouse_down";
 
+export interface MidTurnSteerMetricsSnapshot {
+  readonly policy: MidTurnSteerPolicy;
+  readonly midTurnReplacementsDetected: number;
+  readonly steerAttemptCount: number;
+  readonly steerAcceptedCount: number;
+  readonly steerImageEchoedCount: number;
+  readonly steerRejectedCount: number;
+  readonly turnAlreadyEndedCount: number;
+  readonly turnIdMismatchCount: number;
+  readonly revisedAnswerInvalidCount: number;
+  readonly prewarmedStandbyPromotedCount: number;
+  readonly cancelReopenCount: number;
+  readonly oldCommandsSealedCount: number;
+}
+
 export type InterruptionTimelineEventKind =
   | "fence_closed"
   | "queue_invalidated"
@@ -534,6 +554,8 @@ export interface PlannerLoopOptions {
   /** Exp 09 rollback flag (defaults to "off"): byte-verified per-task ROI localization cache mode. */
   readonly roiGroundingCacheMode?: RoiGroundingCacheMode;
   readonly roiGroundingCacheOptions?: RoiGroundingCacheOptions;
+  /** Exp 06 rollback flag (defaults to "off"): mid-turn target-swap steer policy. */
+  readonly midTurnSteerPolicy?: MidTurnSteerPolicy;
 }
 
 interface PendingConfirm {
@@ -1025,6 +1047,17 @@ export class PlannerLoop {
   readonly #getHasPendingMemoryActions?: () => boolean;
   #roiGroundingCacheMode: RoiGroundingCacheMode;
   readonly #roiGroundingCache: RoiGroundingCache;
+  #midTurnSteerPolicy: MidTurnSteerPolicy;
+  #midTurnReplacementsDetected = 0;
+  #steerAttemptCount = 0;
+  #steerAcceptedCount = 0;
+  #steerImageEchoedCount = 0;
+  #steerRejectedCount = 0;
+  #turnAlreadyEndedCount = 0;
+  #turnIdMismatchCount = 0;
+  #revisedAnswerInvalidCount = 0;
+  #cancelReopenCount = 0;
+  #oldCommandsSealedCount = 0;
   #ephemeralRoiTaskCounter = 0;
   #interruptionRevision = 0;
   #pendingPostCancelReobserveSeq = 0;
@@ -1121,6 +1154,7 @@ export class PlannerLoop {
     this.#roiGroundingCache = new RoiGroundingCache(
       options.roiGroundingCacheOptions,
     );
+    this.#midTurnSteerPolicy = options.midTurnSteerPolicy ?? "off";
     this.#frameRing.setClock(this.#nowMs);
     this.#frameRing.onClearSensitive(() => {
       this.#roiGroundingCache.invalidateAll("clear_sensitive");
@@ -1148,6 +1182,48 @@ export class PlannerLoop {
 
   invalidateRoiGroundingCache(reason: RoiGroundingInvalidationReason): void {
     this.#roiGroundingCache.invalidateAll(reason);
+  }
+
+  get midTurnSteerPolicy(): MidTurnSteerPolicy {
+    return this.#midTurnSteerPolicy;
+  }
+
+  setMidTurnSteerPolicy(policy: MidTurnSteerPolicy): void {
+    this.#midTurnSteerPolicy = policy;
+  }
+
+  getMidTurnSteerMetrics(): MidTurnSteerMetricsSnapshot {
+    const standbyPromotedCount =
+      this.#model instanceof CodexCliModelAdapter
+        ? this.#model.getAdapterSteerMetrics().standbyPromotedCount
+        : 0;
+    return {
+      policy: this.#midTurnSteerPolicy,
+      midTurnReplacementsDetected: this.#midTurnReplacementsDetected,
+      steerAttemptCount: this.#steerAttemptCount,
+      steerAcceptedCount: this.#steerAcceptedCount,
+      steerImageEchoedCount: this.#steerImageEchoedCount,
+      steerRejectedCount: this.#steerRejectedCount,
+      turnAlreadyEndedCount: this.#turnAlreadyEndedCount,
+      turnIdMismatchCount: this.#turnIdMismatchCount,
+      revisedAnswerInvalidCount: this.#revisedAnswerInvalidCount,
+      prewarmedStandbyPromotedCount: standbyPromotedCount,
+      cancelReopenCount: this.#cancelReopenCount,
+      oldCommandsSealedCount: this.#oldCommandsSealedCount,
+    };
+  }
+
+  resetMidTurnSteerMetrics(): void {
+    this.#midTurnReplacementsDetected = 0;
+    this.#steerAttemptCount = 0;
+    this.#steerAcceptedCount = 0;
+    this.#steerImageEchoedCount = 0;
+    this.#steerRejectedCount = 0;
+    this.#turnAlreadyEndedCount = 0;
+    this.#turnIdMismatchCount = 0;
+    this.#revisedAnswerInvalidCount = 0;
+    this.#cancelReopenCount = 0;
+    this.#oldCommandsSealedCount = 0;
   }
 
   get compactionPolicy(): CompactionPolicy {
@@ -1788,6 +1864,7 @@ export class PlannerLoop {
     readonly readScreen?: boolean;
     readonly memoryTaskId?: number;
     readonly compactionPolicy?: CompactionPolicy;
+    readonly midTurnSteerPolicy?: MidTurnSteerPolicy;
     readonly sessionHistory?: readonly SkydiveSessionHistoryEntry[];
     readonly provenance?: SkydiveActionProvenance;
     readonly targetBundleId?: string;
@@ -1831,6 +1908,8 @@ export class PlannerLoop {
     this.#lastUserInteractionScope = "all";
     const effectiveCompactionPolicy =
       params.compactionPolicy ?? this.#compactionPolicy;
+    const effectiveMidTurnSteerPolicy: MidTurnSteerPolicy =
+      params.midTurnSteerPolicy ?? this.#midTurnSteerPolicy;
     this.resetTaskContext(params.memoryTaskId);
     const taskContext =
       this.#taskContext ??
@@ -2211,6 +2290,9 @@ export class PlannerLoop {
     let formatRetryStep = 0;
     let rejectedActivations = 0;
     let refreshedBeforeOutput = false;
+    let midTurnReplacementCount = 0;
+    let minAcceptedObservationSeq = 0;
+    let prevStepWindowChainId: string | undefined;
     let pendingCanvas: CanvasReplacement | undefined;
     let turnAxSelectionTelemetry: TurnTelemetry["axCandidateSelection"];
     let axStaleRereadCount = 0;
@@ -2563,6 +2645,23 @@ export class PlannerLoop {
           // the submitted frame, never borrow a pre-submission board.
           if (chess && !this.#hasCurrentScan())
             await this.#rescan(turnAbort.signal);
+          if (turnAbort.signal.aborted) break;
+          latestFrame =
+            this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
+        }
+        if (
+          effectiveMidTurnSteerPolicy !== "off" &&
+          latestFrame &&
+          !params.answerOnly &&
+          !params.readScreen &&
+          (this.#frameRing.latestAx?.frame_seq ?? 0) < latestFrame.seq
+        ) {
+          const expectedAxSeq = latestFrame.seq;
+          await this.#frameRing.waitForAx(
+            (ax) => ax.frame_seq >= expectedAxSeq,
+            35,
+            turnAbort.signal,
+          );
           if (turnAbort.signal.aborted) break;
           latestFrame =
             this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
@@ -2942,11 +3041,22 @@ export class PlannerLoop {
         const canvasReplacement =
           pendingCanvas &&
           pendingCanvas.frame === frame?.meta &&
-          stepAx?.frame_seq === frame.seq &&
-          drawingSurface(stepAx, frame.meta)?.owner === pendingCanvas.owner
+          (effectiveMidTurnSteerPolicy === "in_turn_steer"
+            ? (!stepAx ||
+                (stepAx.frame_seq === frame.seq &&
+                  (!prevStepWindowChainId ||
+                    !stepAx.chain_id ||
+                    stepAx.chain_id === prevStepWindowChainId))) &&
+              (pendingCanvas.owner === "mid_turn_steer" ||
+                (stepAx !== undefined &&
+                  drawingSurface(stepAx, frame.meta)?.owner ===
+                    pendingCanvas.owner))
+            : stepAx?.frame_seq === frame.seq &&
+              drawingSurface(stepAx, frame.meta)?.owner === pendingCanvas.owner)
             ? pendingCanvas
             : undefined;
         pendingCanvas = undefined;
+        prevStepWindowChainId = stepAx?.chain_id;
         const observation: StepObservation = {
           mailRescanned,
           mailSource:
@@ -3090,7 +3200,8 @@ export class PlannerLoop {
           forceKeyframe: forceKeyframeNext,
         });
         const rotateCodexThread =
-          forceKeyframeNext || (!axRendered.isDelta && step > 1);
+          !canvasReplacement &&
+          (forceKeyframeNext || (!axRendered.isDelta && step > 1));
         forceKeyframeNext = false;
         const hasUnsettledActions = Boolean(
           pendingAction() ||
@@ -3242,6 +3353,27 @@ export class PlannerLoop {
           compactionPolicy: effectiveCompactionPolicy,
           hasUnsettledActions,
           didCompactThisStep: compacted.didCompact || undefined,
+          midTurnSteerPolicy:
+            effectiveMidTurnSteerPolicy !== "off"
+              ? effectiveMidTurnSteerPolicy
+              : undefined,
+          onSteerAccepted: () => {
+            this.#steerAttemptCount += 1;
+            this.#steerAcceptedCount += 1;
+          },
+          onSteerImageEchoed: () => {
+            this.#steerImageEchoedCount += 1;
+          },
+          onSteerDegraded: (reason: CodexSteerDegradationReason) => {
+            this.#steerAttemptCount += 1;
+            if (reason === "steer_rejected") this.#steerRejectedCount += 1;
+            else if (reason === "turn_already_ended")
+              this.#turnAlreadyEndedCount += 1;
+            else if (reason === "turn_id_mismatch")
+              this.#turnIdMismatchCount += 1;
+            else if (reason === "revised_answer_invalid")
+              this.#revisedAnswerInvalidCount += 1;
+          },
           appNotes:
             activeAppName && matchedAppNotes.length > 0
               ? { appName: activeAppName, notes: matchedAppNotes }
@@ -3485,6 +3617,35 @@ export class PlannerLoop {
               generation.signal.aborted
             ) {
               break;
+            }
+            if (
+              effectiveMidTurnSteerPolicy !== "off" &&
+              !stepHasActingLine
+            ) {
+              const liveComplete = this.#frameRing.latestComplete();
+              const liveAxLatest = this.#frameRing.latestAx;
+              const supersededBeforeActing =
+                stepComposition.frameSeq < minAcceptedObservationSeq ||
+                Boolean(
+                  liveComplete &&
+                    liveComplete.seq > stepComposition.frameSeq &&
+                    (liveComplete.meta.replaced_surface_seq !== undefined ||
+                      (stepAx &&
+                        liveAxLatest &&
+                        liveAxLatest.frame_seq >= liveComplete.seq &&
+                        AXTreeDiffer.materiallyChanged(stepAx, liveAxLatest))),
+                );
+              if (supersededBeforeActing) {
+                this.#oldCommandsSealedCount += 1;
+                minAcceptedObservationSeq = Math.max(
+                  minAcceptedObservationSeq,
+                  liveComplete?.seq ?? minAcceptedObservationSeq,
+                );
+                stepBatchHalted = true;
+                timing.replacedByFrameSeq ??= minAcceptedObservationSeq;
+                generation.abort();
+                break;
+              }
             }
             // The provider can keep streaming an old plan after a hold.
             // Unwind only if this interruption did not already drain the
@@ -4197,6 +4358,8 @@ export class PlannerLoop {
                     !hasPriorActingInStep &&
                     heldModifiers.size === 0 &&
                     activeSteeringKeys.size === 0,
+                  midTurnSteerActive: effectiveMidTurnSteerPolicy !== "off",
+                  getMinAcceptedObservationSeq: () => minAcceptedObservationSeq,
                 },
                 execCmd.verb === "done" ? provisionalDone : records,
                 {
@@ -4373,7 +4536,9 @@ export class PlannerLoop {
                         (retryLocal ||
                           (!opening &&
                             !keypadSequence &&
-                            (!hadActingCommand || locateAgain)))
+                            (!hadActingCommand ||
+                              effectiveMidTurnSteerPolicy !== "off" ||
+                              locateAgain)))
                       ) {
                         // A hold reserves keys at dispatch, before the native
                         // receipt. A skipped first hold acquired no keys.
@@ -4382,7 +4547,10 @@ export class PlannerLoop {
                           turn.held = undefined;
                         }
                         if (
-                          (step === 1 || locateAgain || retryLocal) &&
+                          (step === 1 ||
+                            effectiveMidTurnSteerPolicy !== "off" ||
+                            locateAgain ||
+                            retryLocal) &&
                           !followUsed &&
                           (needsFrame || isInstantFastPath)
                         ) {
@@ -4945,6 +5113,122 @@ export class PlannerLoop {
         // only an untouched answer, once per task, leaving room to verify.
         const watch = new AbortController();
         if (
+          effectiveMidTurnSteerPolicy !== "off" &&
+          !continuation &&
+          stepModelCaps.canRefreshObservation &&
+          needsFrame &&
+          (params.mode === "drive" || params.mode === "background") &&
+          midTurnReplacementCount < 3 &&
+          step + 2 <= maxTurns &&
+          !recoveryInspectOnly &&
+          !heldModifiers.size &&
+          frame?.meta &&
+          !stepInput.inspectJpeg &&
+          frame.meta.tile_budget_tier !== "inspect"
+        ) {
+          const signal = AbortSignal.any([turnAbort.signal, watch.signal]);
+          const prior = frame.meta;
+          const replaceMidTurn = (
+            seq?: number,
+            reason?: CanvasReplacement,
+          ): void => {
+            if (seq === undefined || signal.aborted) return;
+            watch.abort();
+            minAcceptedObservationSeq = Math.max(
+              minAcceptedObservationSeq,
+              seq,
+            );
+            midTurnReplacementCount += 1;
+            this.#midTurnReplacementsDetected += 1;
+            if (effectiveMidTurnSteerPolicy === "cancel_reopen") {
+              this.#cancelReopenCount += 1;
+            }
+            stepBatchHalted = true;
+            this.#queue.discardPending();
+            timing.replacedByFrameSeq = seq;
+            pendingCanvas =
+              effectiveMidTurnSteerPolicy === "in_turn_steer"
+                ? reason
+                : undefined;
+            generation.abort(pendingCanvas);
+          };
+          void this.#frameRing
+            .waitForFrame(
+              ({ meta }) =>
+                meta.seq > prior.seq &&
+                meta.frame_gen === prior.frame_gen &&
+                meta.display_id === prior.display_id &&
+                meta.capture_pid === prior.capture_pid &&
+                meta.capture_bundle_id === prior.capture_bundle_id &&
+                meta.frontmost_bundle_id === prior.frontmost_bundle_id &&
+                !meta.secure_input &&
+                !meta.request_id &&
+                meta.tile_budget_tier !== "inspect" &&
+                (meta.capture_monotonic_ms ?? -1) >
+                  (prior.capture_monotonic_ms ?? 0),
+              turnTimeoutMs,
+              signal,
+            )
+            .then(async (newer) => {
+              if (!newer || signal.aborted) return;
+              if (
+                stepAx &&
+                (this.#frameRing.latestAx?.frame_seq ?? 0) < newer.seq &&
+                newer.meta.replaced_surface_seq === undefined
+              ) {
+                await this.#frameRing.waitForAx(
+                  (ax) => ax.frame_seq >= newer.seq,
+                  20,
+                  signal,
+                );
+                if (signal.aborted) return;
+              }
+              const latestNewer =
+                this.#frameRing.latestComplete(
+                  ({ meta }) =>
+                    meta.seq >= newer.seq &&
+                    meta.frame_gen === prior.frame_gen &&
+                    meta.display_id === prior.display_id &&
+                    meta.capture_pid === prior.capture_pid &&
+                    meta.capture_bundle_id === prior.capture_bundle_id &&
+                    meta.frontmost_bundle_id === prior.frontmost_bundle_id &&
+                    !meta.secure_input &&
+                    meta.tile_budget_tier !== "inspect",
+                ) ?? newer;
+              const axForNewer =
+                this.#frameRing.latestAx &&
+                this.#frameRing.latestAx.frame_seq === latestNewer.seq
+                  ? this.#frameRing.latestAx
+                  : undefined;
+              const windowUnchanged =
+                !stepAx?.chain_id ||
+                !axForNewer?.chain_id ||
+                stepAx.chain_id === axForNewer.chain_id;
+              const materiallyUpdated =
+                latestNewer.meta.replaced_surface_seq !== undefined ||
+                !windowUnchanged ||
+                (stepAx && axForNewer
+                  ? AXTreeDiffer.materiallyChanged(stepAx, axForNewer)
+                  : latestNewer.meta.screen_unchanged_after_action !== true);
+              if (!materiallyUpdated) return;
+              const canInTurnSteer =
+                effectiveMidTurnSteerPolicy === "in_turn_steer" &&
+                stepModelCaps.supportsStatefulCanvasUpdate &&
+                windowUnchanged &&
+                step + 2 <= maxTurns;
+              replaceMidTurn(
+                latestNewer.seq,
+                canInTurnSteer
+                  ? new CanvasReplacement(
+                      latestNewer.meta,
+                      surface?.area ?? latestNewer.meta.active_display_rect,
+                      surface?.owner ?? "mid_turn_steer",
+                      prior.seq,
+                    )
+                  : undefined,
+              );
+            });
+        } else if (
           !continuation &&
           stepModelCaps.canRefreshObservation &&
           needsFrame &&
@@ -6855,6 +7139,8 @@ export class PlannerLoop {
       readonly inputCaptureMonotonicMs?: number;
       readonly inputCaptureNtpMs?: number;
       readonly useElapsedCreditForWait?: boolean;
+      readonly midTurnSteerActive?: boolean;
+      readonly getMinAcceptedObservationSeq?: () => number;
     },
     records: ExecutedCommandRecord[],
     callbacks: {
@@ -7677,11 +7963,41 @@ export class PlannerLoop {
               !sameNamedTarget(ax, liveAx, button));
           const changedCanvas =
             expectedOwner !== undefined &&
-            (!liveFrame ||
-              !liveAx ||
-              liveAx.frame_seq !== liveFrame.seq ||
-              drawingSurface(liveAx, liveFrame.meta)?.owner !== expectedOwner);
+            (expectedOwner === "mid_turn_steer"
+              ? !liveFrame ||
+                liveFrame.seq !== composition.frameSeq ||
+                Boolean(
+                  ax &&
+                    (!liveAx ||
+                      liveAx.frame_seq !== liveFrame.seq ||
+                      liveAx.target_pid !== ax.target_pid ||
+                      liveAx.target_bundle_id !== ax.target_bundle_id ||
+                      (ax.chain_id &&
+                        liveAx.chain_id &&
+                        liveAx.chain_id !== ax.chain_id)),
+                )
+              : !liveFrame ||
+                !liveAx ||
+                liveAx.frame_seq !== liveFrame.seq ||
+                drawingSurface(liveAx, liveFrame.meta)?.owner !== expectedOwner);
+          const sealedByMidTurnReplacement =
+            params.midTurnSteerActive === true &&
+            (composition.frameSeq <
+              (params.getMinAcceptedObservationSeq?.() ?? 0) ||
+              Boolean(
+                liveFrame &&
+                  liveFrame.seq > composition.frameSeq &&
+                  (liveFrame.meta.replaced_surface_seq !== undefined ||
+                    (ax &&
+                      liveAx &&
+                      liveAx.frame_seq >= liveFrame.seq &&
+                      AXTreeDiffer.materiallyChanged(ax, liveAx))),
+              ));
+          if (sealedByMidTurnReplacement) {
+            this.#oldCommandsSealedCount += 1;
+          }
           if (
+            sealedByMidTurnReplacement ||
             replaced ||
             swappedWindowOrPatch ||
             (mailChanged && (requireLive || mailKeyboard)) ||

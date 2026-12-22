@@ -26,7 +26,14 @@ import {
   waitForCodex,
   SKYDIVE_CODEX_TOOL_PREAMBLE,
   type CodexAppServerClient,
+  type CodexSteerDegradationReason,
 } from "./codex-app-server.js";
+
+export type MidTurnSteerPolicy =
+  | "off"
+  | "cancel_reopen"
+  | "prewarmed_fresh_b"
+  | "in_turn_steer";
 
 export type SkydiveModelProvider =
   | "openai"
@@ -302,6 +309,16 @@ export interface PlannerTurnInput {
   readonly compactionPolicy?: CompactionPolicy;
   readonly hasUnsettledActions?: boolean;
   readonly didCompactThisStep?: boolean;
+  readonly midTurnSteerPolicy?: MidTurnSteerPolicy;
+  readonly onSteerAccepted?: (info: {
+    readonly threadId: string;
+    readonly turnId: string;
+  }) => void;
+  readonly onSteerImageEchoed?: (info: {
+    readonly threadId: string;
+    readonly turnId: string;
+  }) => void;
+  readonly onSteerDegraded?: (reason: CodexSteerDegradationReason) => void;
   readonly sessionContext?: string;
   readonly memoryTaskId?: number;
   readonly sessionHistory?: readonly SkydiveSessionHistoryEntry[];
@@ -3527,19 +3544,29 @@ export interface CodexCliModelAdapterOptions {
 
 /** The planner transfers only a specific, already observed replacement. */
 export class CanvasReplacement {
+  readonly replacedSeq: number;
+
   constructor(
     readonly frame: MediaFrameMetaData,
     readonly area: AxElementEntry["bounds"],
     readonly owner: string,
-  ) {}
+    replacedSeq?: number,
+  ) {
+    this.replacedSeq = replacedSeq ?? frame.replaced_surface_seq ?? -1;
+  }
 }
 
 interface AstraThread {
-  pending?: { turnId: string; replacement: CanvasReplacement };
+  pending?: {
+    turnId: string;
+    replacement: CanvasReplacement;
+    inTurnSteer?: boolean;
+  };
   readonly instructions: string;
   readonly client: CodexAppServerClient;
   readonly id: Promise<string>;
   task?: AbortSignal;
+  ownerTask?: AbortSignal;
   memoryTaskId?: number;
   turnCount: number;
   bundleId?: string;
@@ -3668,10 +3695,13 @@ export class CodexCliModelAdapter implements ModelAdapter {
   readonly canFollow: boolean;
   readonly #connectionWarmupEnabled: boolean;
   #thread?: AstraThread;
+  #standbyThread?: AstraThread;
   #preparation = 0;
   #deferredSummaryReopen = false;
   #summaryReopenCount = 0;
   #deferredOnPendingReopenCount = 0;
+  #standbyPromotedCount = 0;
+  #revisedAnswerInvalidCount = 0;
 
   constructor(options: CodexCliModelAdapterOptions = {}) {
     this.id = options.id ?? "codex-cli";
@@ -3716,18 +3746,76 @@ export class CodexCliModelAdapter implements ModelAdapter {
       });
   }
 
-  release(task?: AbortSignal): void {
+  #releaseThreadObj(thread: AstraThread | undefined): void {
+    if (!thread) return;
+    void thread.id.then(
+      (id) => thread.client.releaseThread(id, thread.pending?.turnId),
+      () => {},
+    );
+  }
+
+  #releaseStandbyThread(task?: AbortSignal): void {
+    const standby = this.#standbyThread;
+    if (!standby) return;
+    if (task && standby.ownerTask && standby.ownerTask !== task) return;
+    this.#standbyThread = undefined;
+    this.#releaseThreadObj(standby);
+  }
+
+  #releaseActiveThreadOnly(task?: AbortSignal): void {
     if (task && task !== this.#thread?.task) return;
     this.#preparation += 1;
     this.#deferredSummaryReopen = false;
     const thread = this.#thread;
     this.#thread = undefined;
-    if (thread) {
-      void thread.id.then(
-        (id) => thread.client.releaseThread(id, thread.pending?.turnId),
-        () => {},
-      );
+    this.#releaseThreadObj(thread);
+  }
+
+  #ensureStandbyThread(
+    client: CodexAppServerClient,
+    instructions: string,
+    ownerTask?: AbortSignal,
+  ): void {
+    if (
+      this.#standbyThread &&
+      this.#standbyThread.client === client &&
+      this.#standbyThread.instructions === instructions
+    ) {
+      this.#standbyThread.ownerTask = ownerTask;
+      return;
     }
+    this.#releaseStandbyThread();
+    const id = client.startThread(
+      { model: this.model, instructions, effort: this.#reasoningEffort },
+      true,
+    );
+    const standby: AstraThread = {
+      client,
+      instructions,
+      id,
+      ownerTask,
+      turnCount: 0,
+    };
+    this.#standbyThread = standby;
+    void id.catch(() => {
+      if (this.#standbyThread === standby) this.#standbyThread = undefined;
+    });
+  }
+
+  release(task?: AbortSignal): void {
+    this.#releaseStandbyThread(task);
+    if (task && task !== this.#thread?.task) return;
+    this.#releaseActiveThreadOnly(task);
+  }
+
+  getAdapterSteerMetrics(): {
+    readonly standbyPromotedCount: number;
+    readonly revisedAnswerInvalidCount: number;
+  } {
+    return {
+      standbyPromotedCount: this.#standbyPromotedCount,
+      revisedAnswerInvalidCount: this.#revisedAnswerInvalidCount,
+    };
   }
 
   getThreadReopenMetrics(): {
@@ -3753,6 +3841,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
       readonly compactionPolicy?: CompactionPolicy;
       readonly hasUnsettledActions?: boolean;
       readonly didCompactThisStep?: boolean;
+      readonly midTurnSteerPolicy?: MidTurnSteerPolicy;
     },
   ): AstraThread {
     let thread = this.#thread;
@@ -3800,25 +3889,39 @@ export class CodexCliModelAdapter implements ModelAdapter {
       const wasSummaryReopen =
         shouldRotateForCompaction &&
         (summaryReopenPolicy || this.#deferredSummaryReopen);
-      this.release();
+      this.#releaseActiveThreadOnly();
       if (wasSummaryReopen) {
         this.#summaryReopenCount += 1;
       }
-      const id = client.startThread(
-        { model: this.model, instructions, effort: this.#reasoningEffort },
-        true,
-      );
-      thread = {
-        client,
-        instructions,
-        id,
-        turnCount: 0,
-        bundleId: options?.bundleId,
-      };
-      this.#thread = thread;
-      void id.catch(() => {
-        if (this.#thread === thread) this.#thread = undefined;
-      });
+      if (
+        options?.midTurnSteerPolicy === "prewarmed_fresh_b" &&
+        this.#standbyThread &&
+        this.#standbyThread.client === client &&
+        this.#standbyThread.instructions === instructions &&
+        this.#standbyThread.turnCount === 0
+      ) {
+        thread = this.#standbyThread;
+        this.#standbyThread = undefined;
+        thread.bundleId = options.bundleId;
+        this.#thread = thread;
+        this.#standbyPromotedCount += 1;
+      } else {
+        const id = client.startThread(
+          { model: this.model, instructions, effort: this.#reasoningEffort },
+          true,
+        );
+        thread = {
+          client,
+          instructions,
+          id,
+          turnCount: 0,
+          bundleId: options?.bundleId,
+        };
+        this.#thread = thread;
+        void id.catch(() => {
+          if (this.#thread === thread) this.#thread = undefined;
+        });
+      }
     }
     thread!.task = task;
     thread!.memoryTaskId = options?.memoryTaskId;
@@ -3919,32 +4022,42 @@ export class CodexCliModelAdapter implements ModelAdapter {
           this.#thread.pending.replacement.frame !== input.frameMeta ||
           !input.frameJpeg ||
           input.inspectJpeg ||
-          input.turnNumber !== 2)
+          (input.midTurnSteerPolicy !== "in_turn_steer" &&
+            input.turnNumber !== 2))
       )
-        this.release();
+        this.#releaseActiveThreadOnly();
       const currentBundleId =
         input.axElements?.target_bundle_id ??
         input.frameMeta?.frontmost_bundle_id;
+      const instructionsForTurn =
+        input.purpose === "read_screen"
+          ? readScreenInstructions(input)
+          : astraInstructions(input);
       const textThread = task
-        ? this.#textThread(
-            client,
-            input.purpose === "read_screen"
-              ? readScreenInstructions(input)
-              : astraInstructions(input),
-            task,
-            {
-              bundleId: currentBundleId,
-              memoryTaskId: input.memoryTaskId,
-              forceRotate: input.forceThreadRotation,
-              compactionPolicy: input.compactionPolicy,
-              hasUnsettledActions: input.hasUnsettledActions,
-              didCompactThisStep: input.didCompactThisStep,
-            },
-          )
+        ? this.#textThread(client, instructionsForTurn, task, {
+            bundleId: currentBundleId,
+            memoryTaskId: input.memoryTaskId,
+            forceRotate: input.forceThreadRotation,
+            compactionPolicy: input.compactionPolicy,
+            hasUnsettledActions: input.hasUnsettledActions,
+            didCompactThisStep: input.didCompactThisStep,
+            midTurnSteerPolicy: input.midTurnSteerPolicy,
+          })
         : undefined;
+      if (
+        task &&
+        input.midTurnSteerPolicy === "prewarmed_fresh_b" &&
+        !textThread?.pending
+      ) {
+        this.#ensureStandbyThread(client, instructionsForTurn, task);
+      }
       const retained = !!textThread?.turnCount;
+      const inTurnSteerPending = textThread?.pending?.inTurnSteer === true;
       const observation = streaming ? astraObservation(input) : input;
-      const { system, user } = currentPrompt(observation, retained);
+      const { system, user } = currentPrompt(
+        observation,
+        retained || inTurnSteerPending,
+      );
       const inputItems: Array<Record<string, unknown>> = [];
       if (!retained && !textThread?.pending) {
         const history = historyBlocks(input).join("\n\n");
@@ -3971,11 +4084,13 @@ export class CodexCliModelAdapter implements ModelAdapter {
       let tokens: TokenUsage = {};
 
       let completed = false;
+      let turnDispatched = false;
       try {
         const textThreadId = textThread
           ? await waitForCodex(textThread.id, generation)
           : undefined;
         if (generation?.aborted) return;
+        turnDispatched = true;
         const pending = textThread?.pending;
         if (textThread) textThread.pending = undefined;
         let revised = "";
@@ -3984,19 +4099,21 @@ export class CodexCliModelAdapter implements ModelAdapter {
           {
             textThreadId,
             updateTurnId: pending?.turnId,
+            allowFullSteerObservation: pending?.inTurnSteer === true,
             retainUnanswered: (turnId) => {
               const reason = input.generationSignal?.reason;
+              const inTurnSteer = input.midTurnSteerPolicy === "in_turn_steer";
               if (
                 !(reason instanceof CanvasReplacement) ||
-                !input.visualFollow ||
-                input.turnNumber !== 1 ||
+                (!inTurnSteer &&
+                  (!input.visualFollow || input.turnNumber !== 1)) ||
                 !textThread ||
                 task?.aborted ||
                 this.#thread !== textThread ||
-                reason.frame.replaced_surface_seq !== input.frameMeta?.seq
+                reason.replacedSeq !== input.frameMeta?.seq
               )
                 return false;
-              textThread.pending = { turnId, replacement: reason };
+              textThread.pending = { turnId, replacement: reason, inTurnSteer };
               return true;
             },
             instructions: `${SKYDIVE_CODEX_TOOL_PREAMBLE}${system}`,
@@ -4006,6 +4123,9 @@ export class CodexCliModelAdapter implements ModelAdapter {
             turnTimeoutMs: this.#timeoutMs,
             onRateLimited: input.onRateLimited,
             onProviderRetry: input.onProviderRetry,
+            onSteerAccepted: input.onSteerAccepted,
+            onSteerImageEchoed: input.onSteerImageEchoed,
+            onSteerDegraded: input.onSteerDegraded,
             onUsage: (u) => {
               tokens = u;
             },
@@ -4020,31 +4140,63 @@ export class CodexCliModelAdapter implements ModelAdapter {
         }
         if (!generation?.aborted) visible.finish();
         if (pending && !generation?.aborted) {
-          // An image update has no new element table. Accept one coordinate
-          // click on the original canvas, or plan again in a clean thread.
-          const click =
-            /^click[ \t]+(\d{1,5})[ \t]+(\d{1,5})(?:[ \t]+left)?$/.exec(
-              revised.trim(),
-            );
-          const {
-            frame,
-            area: [x, y, w, h],
-          } = pending.replacement;
-          const [ox, oy, sw, sh] = frame.active_display_rect;
-          const ix = Number(click?.[1]),
-            iy = Number(click?.[2]);
-          const px = ox + (ix * sw) / activeImageWidth(frame),
-            py = oy + (iy * sh) / activeImageHeight(frame);
-          if (
-            !click ||
-            ix >= activeImageWidth(frame) ||
-            iy >= activeImageHeight(frame) ||
-            !(px >= x && px < x + w && py >= y && py < y + h)
-          )
-            throw new CodexUpdateUnavailable(
-              "Updated answer needs a full observation",
-            );
-          yield click[0] + "\n";
+          if (pending.inTurnSteer) {
+            const frame = pending.replacement.frame;
+            const maxW =
+              input.coordinateSpace === "norm1000"
+                ? 1000
+                : activeImageWidth(frame);
+            const maxH =
+              input.coordinateSpace === "norm1000"
+                ? 1000
+                : activeImageHeight(frame);
+            const verifyParser = new LineParser({
+              coordinateSpace: input.coordinateSpace,
+              maxWidth: maxW,
+              maxHeight: maxH,
+              allowExtendedAnnotationAliases: true,
+            });
+            const trimmed = revised.trim();
+            const outcomes = trimmed
+              ? [...verifyParser.push(`${trimmed}\n`), ...verifyParser.flush()]
+              : [];
+            if (outcomes.length === 0 || outcomes.some((o) => !o.ok)) {
+              this.#revisedAnswerInvalidCount += 1;
+              input.onSteerDegraded?.("revised_answer_invalid");
+              throw new CodexUpdateUnavailable(
+                "Updated answer needs a full observation",
+                "revised_answer_invalid",
+              );
+            }
+            yield `${trimmed}\n`;
+          } else {
+            // An image update has no new element table. Accept one coordinate
+            // click on the original canvas, or plan again in a clean thread.
+            const click =
+              /^click[ \t]+(\d{1,5})[ \t]+(\d{1,5})(?:[ \t]+left)?$/.exec(
+                revised.trim(),
+              );
+            const {
+              frame,
+              area: [x, y, w, h],
+            } = pending.replacement;
+            const [ox, oy, sw, sh] = frame.active_display_rect;
+            const ix = Number(click?.[1]),
+              iy = Number(click?.[2]);
+            const px = ox + (ix * sw) / activeImageWidth(frame),
+              py = oy + (iy * sh) / activeImageHeight(frame);
+            if (
+              !click ||
+              ix >= activeImageWidth(frame) ||
+              iy >= activeImageHeight(frame) ||
+              !(px >= x && px < x + w && py >= y && py < y + h)
+            )
+              throw new CodexUpdateUnavailable(
+                "Updated answer needs a full observation",
+                "revised_answer_invalid",
+              );
+            yield click[0] + "\n";
+          }
         }
         completed = !generation?.aborted;
         if (completed && textThread) {
@@ -4065,9 +4217,14 @@ export class CodexCliModelAdapter implements ModelAdapter {
           !completed &&
           textThread &&
           !textThread.pending &&
-          this.#thread === textThread
+          this.#thread === textThread &&
+          (turnDispatched ||
+            Boolean(task?.aborted) ||
+            textThread.turnCount > 0 ||
+            input.midTurnSteerPolicy === undefined ||
+            input.midTurnSteerPolicy === "off")
         )
-          this.release(task);
+          this.#releaseActiveThreadOnly(task);
       }
 
       input.onUsage?.({
