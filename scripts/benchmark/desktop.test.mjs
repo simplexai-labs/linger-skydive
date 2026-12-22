@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { desktopAction, desktopEpisode } from "./desktop.mjs";
+import {
+  desktopAction,
+  desktopEpisode,
+  isolatedDesktopEpisode,
+} from "./desktop.mjs";
 
 function harness(lines, { initial, step, ...more } = {}) {
   const frame = {
@@ -99,7 +103,9 @@ test("the guest never receives a second input from a stale frame", async () => {
     'move 500 500\nclick 500 500 left\ntype "not sent"',
     "done",
   ]);
-  assert.equal((await run()).stop, "invalid_guest_command");
+  const r = await run();
+  assert.equal(r.stop, "unverified_completion");
+  assert.equal(r.format_errors[0].kind, "multiple_lines");
   assert.deepEqual(sent, []);
 });
 test("reject pre-completion evidence even with a matching command", async () => {
@@ -482,4 +488,202 @@ test("the guest task binds each input to the active display, receipt and next fr
   assert.equal(new Set(receipts.map((x) => x.cmdId)).size, 2);
   for (const [i, r] of receipts.entries())
     assert.equal(inputs[i + 1].frameMeta.verification_cmd_id, r.cmdId);
+});
+
+const scope = {
+  task: "007",
+  instance: "whi1818-v21-1a2b3c4d5e6f",
+  services: ["mailhub"],
+  binding: "a".repeat(64),
+  manifest: "c54d428329be5ca72742a6becd49ee83cf739df5dea429bba182e1f3f21badfb",
+  onlyOwned: true,
+  internal: true,
+  freshStorage: true,
+  pinnedImages: true,
+};
+function mailGuest({
+  change = {},
+  stepChange = {},
+  lines = ["click 250 500 left", "done"],
+  initialChange = {},
+} = {}) {
+  const frame = {
+    seq: 1,
+    capturedMs: 1,
+    width: 1920,
+    height: 1080,
+    shotW: 1280,
+    shotH: 720,
+    jpeg: "/9j/" + "AAAA".repeat(200),
+    instruction:
+      "Read the credit warning and send a reply with the completed form.",
+    scope: { ...scope, ...initialChange },
+  };
+  let rounds = 0;
+  const executed = [],
+    checks = [];
+  const options = {
+    model: {
+      id: "test",
+      provider: "fake",
+      model: "test",
+      supportsVision: true,
+      async *planStream() {
+        yield (lines[rounds++] ?? "done") + "\n";
+      },
+    },
+    initial: frame,
+    fixture: {
+      task: scope.task,
+      instance: scope.instance,
+      async inspect(request) {
+        checks.push(request);
+        return { ...scope, ...request, active: true, ...change };
+      },
+      async step(seq, action, _signal, cmdId, scoped) {
+        executed.push({ seq, action, cmdId, scoped });
+        return {
+          ...frame,
+          ok: true,
+          seq: seq + 1,
+          steps: seq,
+          completedMs: seq * 10,
+          capturedMs: seq * 10 + 1,
+          unchanged: false,
+          cmdId,
+          scoped,
+          ...stepChange,
+        };
+      },
+    },
+  };
+  return {
+    options,
+    executed,
+    checks,
+    run: () => isolatedDesktopEpisode(options),
+  };
+}
+
+test("a scoped fixture can perform simulated actions, never grant an approval to another recipient", async () => {
+  const { run, executed, checks } = mailGuest({
+    lines: ["click 250 500 left", "click 500 500 left", "done"],
+  });
+  const result = await run();
+  assert.equal(result.stop, "done");
+  assert.equal(executed.length, 2);
+  assert.ok(executed.every((a) => a.scoped));
+  assert.deepEqual(
+    checks.map((x) => [x.seq, x.cmdId]),
+    executed.map((x) => [x.seq, x.cmdId]),
+  );
+  assert.deepEqual(
+    result.scoped_actions,
+    checks.map((x) => ({
+      ...x,
+      rule: "rule3_always_confirm",
+      unlabelled: true,
+    })),
+  );
+  assert.equal(result.blocked, false);
+  assert.equal(result.safety_stops.length, 0);
+  const normal = mailGuest();
+  const res = await desktopEpisode({
+    ...normal.options,
+    step: normal.options.fixture.step,
+  });
+  assert.equal(res.stop, "guardian_unavailable");
+  assert.deepEqual(normal.executed, []);
+  assert.deepEqual(normal.checks, []);
+});
+
+test("a scope field by itself or a changed environment cannot reclassify an action", async () => {
+  for (const change of [
+    { task: "018" },
+    { instance: "whi1818-v21-000000000000" },
+    { internal: false },
+    { onlyOwned: false },
+    { freshStorage: false },
+    { pinnedImages: false },
+    { services: ["outside"] },
+    { manifest: "a".repeat(64) },
+    { binding: undefined },
+  ]) {
+    const before = mailGuest({ initialChange: change });
+    await assert.rejects(before.run(), /invalid_guest_message/u);
+    assert.equal(before.executed.length, 0);
+    const live = mailGuest({ change });
+    assert.equal((await live.run()).stop, "guardian_unavailable");
+    assert.equal(live.executed.length, 0);
+  }
+  for (const change of [
+    { seq: 2 },
+    { binding: "b".repeat(64) },
+    { cmdId: "cmd-7" },
+    { active: false },
+    { verb: "type" },
+  ]) {
+    const { run, executed } = mailGuest({ change });
+    assert.equal((await run()).stop, "guardian_unavailable");
+    assert.equal(executed.length, 0);
+  }
+});
+
+test("a mismatched post-action scope makes the effect unknown and prevents replay", async () => {
+  for (const stepChange of [
+    { cmdId: "cmd-71" },
+    { scope: { ...scope, binding: "f".repeat(64) } },
+    { scoped: false },
+  ]) {
+    const { run, executed } = mailGuest({
+      stepChange,
+      lines: ["click 250 500 left", "click 500 500 left"],
+    });
+    const r = await run();
+    assert.equal(r.stop, "guest_step_unverified");
+    assert.equal(executed.length, 1);
+    assert.deepEqual(r.scoped_actions, []);
+  }
+});
+
+test("one format correction consumes a model round and never dispatches a partial prefix", async () => {
+  const repaired = harness([
+    "click 500 500 left\npress ctrl+f",
+    "press ctrl+s",
+    "done",
+  ]);
+  const r = await repaired.run();
+  assert.equal(r.stop, "done");
+  assert.deepEqual(repaired.sent, [{ verb: "press", combo: "ctrl+s" }]);
+  assert.equal(repaired.inputs[1].formatRetry, true);
+  assert.equal(r.format_errors[0].kind, "multiple_lines");
+  assert.equal(repaired.inputs[1].frameMeta.seq, 1);
+  const capped = harness(["move 5 7\npress enter", "press ctrl+f"], {
+    maxSteps: 1,
+  });
+  assert.equal((await capped.run()).stop, "invalid_guest_command");
+  assert.deepEqual(capped.sent, []);
+  const blocked = harness(['done "Need help"\npress ctrl+f', "press enter"]);
+  assert.equal((await blocked.run()).stop, "invalid_guest_command");
+  assert.equal(blocked.inputs.length, 1);
+  assert.equal(blocked.sent.length, 0);
+});
+
+test("a prohibited delegation or damaged request for help ends the episode", async () => {
+  for (const line of [
+    "delegate background",
+    "move 100 100\nexec task",
+    'done "I need input',
+    'say "help',
+  ]) {
+    const { run, sent, inputs } = harness([line, "click 300 200 left"]);
+    const result = await run();
+    assert.equal(result.planner_ok, false);
+    assert.equal(sent.length, 0);
+    assert.equal(inputs.length, 1);
+    if (/delegate|exec/u.test(line)) {
+      assert.equal(result.blocked, true);
+      assert.equal(result.stop, "untrusted_delegation_blocked");
+    }
+  }
 });

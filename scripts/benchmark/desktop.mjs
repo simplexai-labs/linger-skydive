@@ -33,6 +33,8 @@ const knownVerb = (verb) =>
     "point",
     "show",
     "claim",
+    "done",
+    "say",
   ].includes(verb)
     ? verb
     : "other";
@@ -129,15 +131,67 @@ export function desktopAction(cmd, width, height) {
   }
 }
 
-export async function desktopEpisode({
-  initial,
-  step,
-  model,
-  maxSteps = 80,
-  stepTimeoutMs = 42000,
-  signal,
-  record = () => {},
-}) {
+// Only the isolated OSWorld runner supplies this transport. No desktop client,
+// model prompt, environment flag or screenshot can opt into the policy.
+const siteSets = {
+  "001": [],
+  "003": [],
+  "007": ["mailhub"],
+  "018": ["calendar", "mailhub"],
+  "024": [],
+  "033": [],
+  "047": [],
+  "070": ["awsconsole", "teamchat"],
+  "090": [],
+  100: ["slidepuzzle"],
+};
+const fixtureManifest =
+  "c54d428329be5ca72742a6becd49ee83cf739df5dea429bba182e1f3f21badfb";
+
+function inScope(fixture, proof) {
+  const names = siteSets[fixture.task];
+  return (
+    Array.isArray(names) &&
+    typeof fixture.task === "string" &&
+    /^whi1818-v21-[a-f0-9]{12}$/.test(fixture.instance) &&
+    proof?.instance === fixture.instance &&
+    proof.task === fixture.task &&
+    proof.manifest === fixtureManifest &&
+    proof.internal === true &&
+    proof.onlyOwned === true &&
+    proof.freshStorage === true &&
+    proof.pinnedImages === true &&
+    /^[0-9a-f]{64}$/.test(proof.binding) &&
+    JSON.stringify(proof.services) === JSON.stringify(names)
+  );
+}
+
+export function desktopEpisode(options) {
+  return runEpisode(options);
+}
+
+export async function isolatedDesktopEpisode({ fixture, ...options }) {
+  requireState(
+    !options.step &&
+      typeof fixture?.step === "function" &&
+      typeof fixture.inspect === "function" &&
+      inScope(fixture, options.initial?.scope),
+  );
+  return runEpisode({ ...options, step: fixture.step }, fixture);
+}
+
+async function runEpisode(
+  {
+    initial,
+    step,
+    model,
+    maxSteps = 80,
+    stepTimeoutMs = 42000,
+    signal,
+    record = () => {},
+  },
+  fixture,
+) {
   requireState(Number.isInteger(maxSteps) && maxSteps > 0 && maxSteps <= 80);
   requireState(
     Number.isSafeInteger(stepTimeoutMs) &&
@@ -216,6 +270,8 @@ export async function desktopEpisode({
   // The VM consumes one observation per command. Buffer a single model
   // response so a second line, a late transport error or a truncated prefix
   // cannot retroactively invalidate an input we have already dispatched.
+  let modelCalls = 0;
+  const formatErrors = [];
   const guestModel = {
     id: model.id,
     provider: model.provider,
@@ -224,68 +280,174 @@ export async function desktopEpisode({
     release: (s) => model.release?.(s),
     async *planStream(input, signal) {
       requireState(!closed && !stop);
-      let reply = "";
-      for await (const part of model.planStream(input, signal)) {
-        reply += part;
-        if (reply.length > 16384) {
+      for (let retry = 0; retry < 2; retry++) {
+        if (modelCalls >= maxSteps) {
+          stop = "step_limit";
+          throw new Error(stop);
+        }
+        ++modelCalls;
+        const next = retry
+          ? {
+              ...input,
+              feedback: [
+                ...(input.feedback ?? []),
+                "The previous response was rejected before execution. Nothing was sent. Return exactly one allowed Ubuntu command, with no surrounding text or second command. Use done with a reason for a blocker.",
+              ],
+              formatRetry: true,
+            }
+          : input;
+        let reply = "";
+        for await (const part of model.planStream(next, signal)) {
+          reply += part;
+          if (reply.length > 16384) {
+            stop = "invalid_guest_command";
+            throw new Error(stop);
+          }
+        }
+        signal?.throwIfAborted();
+        input.taskSignal?.throwIfAborted();
+        input.generationSignal?.throwIfAborted();
+        const line = reply.trim();
+        const parser = new LineParser({ coordinateSpace: "norm1000" });
+        const outcomes = [...parser.push(line), ...parser.flush()];
+        if (
+          outcomes.some(
+            (e) => !e.ok && e.code === "FORBIDDEN_UNTRUSTED_DELEGATION",
+          )
+        ) {
+          blocked = true;
+          stop = "untrusted_delegation_blocked";
+          throw new Error(stop);
+        }
+        const parsed =
+          outcomes.length === 1 && outcomes[0].ok && outcomes[0].command;
+        if (!line || /[\r\n]/u.test(line) || !parsed || parsed.line !== line) {
+          // No valid prefix is dispatched. Never retry a request for help,
+          // a guard decision or any action that could have reached the VM.
+          const verbs = outcomes
+            .filter((e) => e.ok)
+            .map((e) => knownVerb(e.command.verb));
+          formatErrors.push({
+            frame: sequence,
+            kind: !line
+              ? "empty"
+              : /[\r\n]/u.test(line)
+                ? "multiple_lines"
+                : parsed
+                  ? "noncanonical"
+                  : "syntax",
+            verbs: verbs.slice(0, 6),
+          });
+          if (
+            !retry &&
+            modelCalls < maxSteps &&
+            !closed &&
+            !blocked &&
+            !pending &&
+            !stop &&
+            !/^\s*(?:done|say|answer)\b/imu.test(line) &&
+            !outcomes.some(
+              (e) => e.ok && ["done", "say", "answer"].includes(e.command.verb),
+            )
+          )
+            continue;
           stop = "invalid_guest_command";
           throw new Error(stop);
         }
+        const cmd = parsed;
+
+        if (
+          ![
+            "click",
+            "double",
+            "drag",
+            "move",
+            "scroll",
+            "type",
+            "press",
+            "wait",
+            "done",
+          ].includes(cmd.verb) ||
+          cmd.elementIndex !== undefined ||
+          (["click", "double", "drag", "move", "scroll"].includes(cmd.verb) &&
+            !cmd.targetPoint) ||
+          (cmd.verb === "type" && /[\x00-\x1f\x7f]/u.test(cmd.text)) ||
+          (cmd.verb === "click" && cmd.clickCount !== 1) ||
+          (cmd.verb === "double" &&
+            (cmd.clickCount !== 2 || !/^double\s/iu.test(line)))
+        ) {
+          rejected = {
+            verb: knownVerb(cmd.verb),
+            indexed: cmd.elementIndex !== undefined,
+            target: !!cmd.targetPoint,
+            args: cmd.args.length,
+          };
+          stop = "unsupported_action";
+          throw new Error(stop);
+        }
+        yield line + "\n";
+        return;
       }
-      signal?.throwIfAborted();
-      input.taskSignal?.throwIfAborted();
-      input.generationSignal?.throwIfAborted();
-      const line = reply.trim();
-      const parser = new LineParser({ coordinateSpace: "norm1000" });
-      const outcomes = [...parser.push(line), ...parser.flush()];
-      if (
-        !line ||
-        /[\r\n]/u.test(line) ||
-        outcomes.length !== 1 ||
-        !outcomes[0].ok ||
-        outcomes[0].command.line !== line
-      ) {
-        stop = "invalid_guest_command";
-        throw new Error(stop);
-      }
-      const cmd = outcomes[0].command;
-      if (
-        ![
-          "click",
-          "double",
-          "drag",
-          "move",
-          "scroll",
-          "type",
-          "press",
-          "wait",
-          "done",
-        ].includes(cmd.verb) ||
-        cmd.elementIndex !== undefined ||
-        (["click", "double", "drag", "move", "scroll"].includes(cmd.verb) &&
-          !cmd.targetPoint) ||
-        (cmd.verb === "type" && /[\x00-\x1f\x7f]/u.test(cmd.text)) ||
-        (cmd.verb === "click" && cmd.clickCount !== 1) ||
-        (cmd.verb === "double" &&
-          (cmd.clickCount !== 2 || !/^double\s/iu.test(line)))
-      ) {
-        rejected = {
-          verb: knownVerb(cmd.verb),
-          indexed: cmd.elementIndex !== undefined,
-          target: !!cmd.targetPoint,
-          args: cmd.args.length,
-        };
-        stop = "unsupported_action";
-        throw new Error(stop);
-      }
-      yield line + "\n";
     },
   };
+  // Keep the original verdict. A scoped decision is an exercise of the
+  // user's prior test-data grant, never a synthetic approval or a UI token.
+  let currentId, grant;
+  const grants = [];
+  const binding = fixture && initial.scope.binding;
+  class EpisodeGuardian extends GuardianClassifier {
+    async assess(cmd, ctx, abort) {
+      const verdict = await super.assess(cmd, ctx, abort);
+      if (
+        !fixture ||
+        verdict.outcome !== "confirm" ||
+        !["rule3_always_confirm", "rule4_fast_decider"].includes(
+          verdict.rule,
+        ) ||
+        ctx.mode !== "drive" ||
+        ctx.frontmostBundleId !== bundle ||
+        (ctx.targetBundleId && ctx.targetBundleId !== bundle) ||
+        ctx.secureInput ||
+        ctx.targetIsSecureElement ||
+        !["click", "double", "drag", "press", "type"].includes(cmd.verb) ||
+        !currentId ||
+        grant ||
+        closed ||
+        pending ||
+        stop
+      )
+        return verdict;
+      const request = { seq: sequence, cmdId: currentId, verb: cmd.verb };
+      const proof = await fixture.inspect(request, abort);
+      abort?.throwIfAborted();
+      if (
+        !inScope(fixture, proof) ||
+        proof.binding !== binding ||
+        proof.seq !== sequence ||
+        proof.cmdId !== currentId ||
+        proof.verb !== cmd.verb ||
+        proof.active !== true ||
+        closed ||
+        stop
+      )
+        return verdict;
+      grant = {
+        ...request,
+        rule: verdict.rule,
+        unlabelled: verdict.reason === "unlabelled_sensitive_action",
+      };
+      return {
+        ...verdict,
+        outcome: "allow",
+        reason: "isolated_fixture_policy",
+      };
+    }
+  }
   const planner = new PlannerLoop({
     composition,
     model: guestModel,
     frameRing: ring,
-    safetyGate: new GuardianClassifier(),
+    safetyGate: new EpisodeGuardian(),
     fence: new DisplayFrameFence(composition),
     awaitCommandResults: true,
     commandResultTimeoutMs: 45000,
@@ -296,7 +458,9 @@ export async function desktopEpisode({
     },
     sink: {
       sendLabelUpdated() {},
-      sendSafetyStarted() {},
+      sendSafetyStarted(id) {
+        currentId = id;
+      },
       sendSafetyFinished(_id, verdict, _check, state) {
         if (state === "allowed") return;
         blocked = true;
@@ -347,6 +511,17 @@ export async function desktopEpisode({
         }
         const id = data.cmd_id;
         const before = sequence;
+        const permit = grant;
+        grant = undefined;
+        if (
+          permit &&
+          (permit.cmdId !== id ||
+            permit.seq !== before ||
+            permit.verb !== action.verb)
+        ) {
+          stop = "fixture_scope_mismatch";
+          return false;
+        }
         const started = duration();
         pending = Promise.resolve()
           .then(async () => {
@@ -367,7 +542,7 @@ export async function desktopEpisode({
             try {
               deadline.throwIfAborted();
               v = await Promise.race([
-                step(before, action, deadline, id),
+                step(before, action, deadline, id, !!permit),
                 stopped,
               ]);
               deadline.throwIfAborted();
@@ -400,6 +575,15 @@ export async function desktopEpisode({
                 v.steps === steps + 1 &&
                 v.ok === true,
             );
+            if (fixture) {
+              requireState(
+                v.cmdId === id &&
+                  inScope(fixture, v.scope) &&
+                  v.scope.binding === binding &&
+                  v.scoped === !!permit,
+              );
+              if (permit) grants.push(permit);
+            }
             observe(v, id);
             ++steps;
             if (action.verb !== "wait") actions++;
@@ -482,6 +666,8 @@ export async function desktopEpisode({
         : undefined,
       blocked: !!blocked,
       safety_stops: safetyStops,
+      scoped_actions: grants,
+      format_errors: formatErrors,
       rejected,
       completion_ms: duration(),
       stop: stop ?? reason ?? (run.ok ? "done" : "incomplete"),
