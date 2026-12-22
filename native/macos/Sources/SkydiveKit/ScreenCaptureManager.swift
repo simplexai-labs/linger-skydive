@@ -927,6 +927,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var postActionFrames = PostActionFrames()
     private var composerGate = ComposerCaptureGate()
     private var activeDisplayID: CGDirectDisplayID = 0
+    private var lastCursorDisplayID: CGDirectDisplayID = 0
+    /// Port D rollback flag (defaults to `true`): follow cursor across displays ONLY when the cursor
+    /// actually moved to a different display since last check, so `peek` / `open` onto Display B
+    /// is never yanked back by a parked hardware cursor on Display A.
+    public var enableMovedCursorOnlyDisplayFollow: Bool = true
     private var targetFPS: Int32 = 4
     private let useDisplayFrameRate: Bool
     private let thumbnailStrip: Int
@@ -1069,9 +1074,53 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
+    public static func shouldFollowCursorDisplay(
+        previousCursorDisplayID: CGDirectDisplayID,
+        currentCursorDisplayID: CGDirectDisplayID,
+        activeDisplayID: CGDirectDisplayID,
+        movedOnly: Bool = true
+    ) -> Bool {
+        guard activeDisplayID != 0, currentCursorDisplayID != 0, currentCursorDisplayID != activeDisplayID else {
+            return false
+        }
+        if movedOnly {
+            return previousCursorDisplayID != 0 && currentCursorDisplayID != previousCursorDisplayID
+        }
+        return true
+    }
+
+    /// Aligns active full-display capture with a newly activated frontmost application's primary window
+    /// when that window opens on another display (`Port D` multi-display handoff parity).
+    @discardableResult
+    public func alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid_t? = nil) -> CGDirectDisplayID? {
+        let pid = frontmostPIDOverride ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard let pid, pid > 0, pid != getpid(),
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for entry in list {
+            guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  (entry[kCGWindowLayer as String] as? Int ?? 0) == 0,
+                  let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.width >= 40, rect.height >= 40 else {
+                continue
+            }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            guard let winDisplayID = displayIDForPoint(center) else { return nil }
+            let gen = stateLock.withLock { frameFence.currentSnapshot().frameGen }
+            _ = peek(displayID: winDisplayID, generation: gen, requestID: "align-window-\(pid)")
+            return winDisplayID
+        }
+        return nil
+    }
+
     func peek(displayID: CGDirectDisplayID, generation: UInt64, requestID: String) -> Bool {
         let cursorDisplay = CGEvent(source: nil).flatMap { displayIDForPoint($0.location) }
         let allowed = stateLock.withLock { () -> Bool in
+            if let cursorDisplay {
+                lastCursorDisplayID = cursorDisplay
+            }
             guard !singleDisplay, isRunning, !isSwitchingStream, !pendingStreamSwitch,
                   lastSuppressedReason == nil, snapshotSource != nil, backgroundTarget == nil,
                   captureMode == .drive || captureMode == .guide,
@@ -1111,12 +1160,20 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         guard let point = cursor ?? CGEvent(source: nil)?.location, let display = displayIDForPoint(point) else {
             return false
         }
+        let movedOnly = enableMovedCursorOnlyDisplayFollow
         let restart = stateLock.withLock { () -> Bool in
+            let prevCursorDisplay = lastCursorDisplayID
+            lastCursorDisplayID = display
             guard isRunning, backgroundTarget == nil, snapshotSource != nil, lastSuppressedReason == nil,
                   !isSwitchingStream, pendingPeek == nil, peekCursorDisplay != display,
                   cachedDisplays.count > 1, cachedDisplays.contains(where: { $0.displayId == display }) else { return false }
             peekCursorDisplay = nil
-            guard display != activeDisplayID else { return false }
+            guard Self.shouldFollowCursorDisplay(
+                previousCursorDisplayID: prevCursorDisplay,
+                currentCursorDisplayID: display,
+                activeDisplayID: activeDisplayID,
+                movedOnly: movedOnly
+            ) else { return false }
             snapshotSource = nil
             clearFrameLocked()
             _ = frameFence.bumpGeneration()
@@ -1888,6 +1945,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         snapshotSource = nil
         postActionFrames = PostActionFrames()
         activeDisplayID = 0
+        lastCursorDisplayID = 0
         lastSuppressedReason = nil
         lastSuppressedBundleID = nil
         clearFrameLocked()
@@ -2692,6 +2750,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
             // The first complete frame may arrive before startCapture returns.
             let descriptors = buildDisplayDescriptors(from: displays, activeID: targetDisplay.displayID)
+            let cursorAtStart = CGEvent(source: nil).flatMap { displayIDForPoint($0.location) } ?? targetDisplay.displayID
             let stillRunning = stateLock.withLock { () -> Bool in
                 guard isRunning, !pendingStreamSwitch, exclusions == filterExclusions,
                       hostParentPID == parentPID else { return false }
@@ -2702,6 +2761,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 stream = newStream
                 snapshotSource = (targetDisplay, filter, filterExclusions, windowAccess)
                 activeDisplayID = targetDisplay.displayID
+                lastCursorDisplayID = cursorAtStart
                 if pendingPeek?.id != activeDisplayID { pendingPeek = nil; peekCursorDisplay = nil }
                 cachedDisplays = descriptors
                 updateDisplayMonitorLocked()

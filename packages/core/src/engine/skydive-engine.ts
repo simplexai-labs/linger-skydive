@@ -222,6 +222,8 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   /** Port C interruption rollback flag (defaults to true): enforce fence-first cancel ordering and post-interrupt fresh re-observation. */
   readonly enforceStrictInterruptionReleaseFence?: boolean;
   readonly requirePostInterruptFreshFrame?: boolean;
+  /** Port D cross-display rollback flag (defaults to true): halt current step and replan on a fresh new-display frame instead of cancelling with `stale_display_frame`. */
+  readonly replanOnMidTurnDisplaySwitch?: boolean;
 }
 
 interface SettingReply {
@@ -815,6 +817,8 @@ export class SkydiveEngine extends EventEmitter {
         options.enforceStrictInterruptionReleaseFence ?? true,
       requirePostInterruptFreshFrame:
         options.requirePostInterruptFreshFrame ?? false,
+      replanOnMidTurnDisplaySwitch:
+        options.replanOnMidTurnDisplaySwitch ?? true,
     });
 
     this.#speechHoldTimeoutMs = Math.max(
@@ -3702,7 +3706,11 @@ export class SkydiveEngine extends EventEmitter {
         const ownerChanged =
           this.#composition.capturePid !== msg.data.capture_pid ||
           this.#composition.frontmostBundleId !== msg.data.frontmost_bundle_id;
-        const { displayChanged } = this.#composition.updateFromMeta(msg.data);
+        const { displayChanged, ignoredStaleGeneration } =
+          this.#composition.updateFromMeta(msg.data);
+        if (ignoredStaleGeneration) {
+          break;
+        }
         if (displayChanged || ownerChanged) {
           this.#cancelSpeculativeRoute();
           if (this.#localSpeechTarget) this.#localSpeechTarget.changed = true;

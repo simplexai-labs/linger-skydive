@@ -491,6 +491,8 @@ export interface PlannerLoopOptions {
   readonly enforceStrictInterruptionReleaseFence?: boolean;
   /** Optional strict post-interrupt fresh-frame requirement (defaults to false for static 1-frame mocks; true rejects pre-interrupt frame_seq on resume). */
   readonly requirePostInterruptFreshFrame?: boolean;
+  /** Port D cross-display rollback flag (defaults to true): halt current step, drop old-display commands, wait for fresh new-display frame, and replan on mid-turn display switch (`false` rolls back to `stale_display_frame` turn cancellation). */
+  readonly replanOnMidTurnDisplaySwitch?: boolean;
 }
 
 interface PendingConfirm {
@@ -695,6 +697,8 @@ interface ActiveTurnState {
   readonly timeout: PausableTimeout;
   frameGen: number;
   readonly screenFreeReply: boolean;
+  readonly readScreen: boolean;
+  haltStepOnDisplayTransition?: () => void;
   speechSeq?: number;
   launch?: AppLaunchObservation;
   peek?: { readonly displayId: number; readonly requestId: string };
@@ -973,6 +977,7 @@ export class PlannerLoop {
   readonly #formatActionLabels: boolean;
   readonly #enforceStrictInterruptionReleaseFence: boolean;
   readonly #requirePostInterruptFreshFrame: boolean;
+  readonly #replanOnMidTurnDisplaySwitch: boolean;
   #interruptionRevision = 0;
   #pendingPostCancelReobserveSeq = 0;
   readonly #interruptionTimeline: InterruptionTimelineEntry[] = [];
@@ -1048,6 +1053,8 @@ export class PlannerLoop {
       options.enforceStrictInterruptionReleaseFence ?? true;
     this.#requirePostInterruptFreshFrame =
       options.requirePostInterruptFreshFrame ?? false;
+    this.#replanOnMidTurnDisplaySwitch =
+      options.replanOnMidTurnDisplaySwitch ?? true;
     this.#frameRing.setClock(this.#nowMs);
   }
 
@@ -1601,6 +1608,20 @@ export class PlannerLoop {
         turn.peek = undefined;
         return;
       }
+      if (
+        this.#replanOnMidTurnDisplaySwitch &&
+        !this.#pendingConfirm &&
+        !turn.held &&
+        !turn.readScreen
+      ) {
+        turn.haltStepOnDisplayTransition?.();
+        this.#queue.cancelAll("stale_display_frame");
+        turn.frameGen = newFrameGen;
+        if (newFrontmostBundleId) {
+          turn.bundleId = newFrontmostBundleId;
+        }
+        return;
+      }
       this.cancelActiveTurn("stale_display_frame");
       return;
     }
@@ -1882,6 +1903,7 @@ export class PlannerLoop {
         !params.readScreen &&
         !awaitSubmission &&
         !isInstantFastPath,
+      readScreen: params.readScreen === true,
       bundleId: turnBundleId,
       cancelledReason: undefined,
     };
@@ -3141,7 +3163,13 @@ export class PlannerLoop {
         let stepHadOpen = false;
         let stepOpenRequestedApp: string | undefined;
         let stepBatchHalted = false;
+        let stepDisplaySwitched = false;
         let blockedRepeat = false;
+        turn.haltStepOnDisplayTransition = () => {
+          stepDisplaySwitched = true;
+          stepBatchHalted = true;
+          generation.abort();
+        };
         const rejectBatch = () => {
           blockedRepeat = true;
           stepBatchHalted = true;
@@ -5544,6 +5572,7 @@ export class PlannerLoop {
         }
 
         // Record multi-turn history so the model advances rather than repeating Turn 1.
+        turn.haltStepOnDisplayTransition = undefined;
         if (stepParsedLines.length > 0) {
           validationRetryUsed = false;
           lastExecutedReceipt = stepBatchHalted
@@ -5590,6 +5619,12 @@ export class PlannerLoop {
             );
           validationRetryUsed = true;
           validationRetryCount += 1;
+          continue;
+        } else if (stepDisplaySwitched && stepParseErrors === 0) {
+          forceKeyframeNext = true;
+          feedback.push(
+            "Active display changed before output; observe the latest screen on the new display and continue.",
+          );
           continue;
         } else if (duplicateSkipped) {
           if (!pixelScroll)
@@ -7088,6 +7123,16 @@ export class PlannerLoop {
             verdict,
             executed: false,
           });
+          if (
+            this.#replanOnMidTurnDisplaySwitch &&
+            !this.#pendingConfirm &&
+            !turn.held &&
+            !turn.readScreen
+          ) {
+            turn.frameGen = fenceResult.currentFrameGen;
+            turn.haltStepOnDisplayTransition?.();
+            return;
+          }
           this.cancelActiveTurn("stale_display_frame");
           return;
         }

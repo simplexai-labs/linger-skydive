@@ -1226,6 +1226,23 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     /// Optional deterministic auto-hide duration override for XCTest timing verification (`nil` uses length-scaled 6.5–14s).
     public var replyAutoHideOverrideSeconds: TimeInterval? = nil
 
+    /// Port D rollback flag (defaults to `true`): enables `FocusCoordinator` focus-lease tracking,
+    /// transient context-menu/popover preservation on summon, external app-switch lease invalidation,
+    /// and prior-app focus restoration on dismiss within this unified `OverlayWindowController`.
+    public var enableFocusLeaseRestore: Bool = true
+    public private(set) lazy var focusCoordinator: FocusCoordinator = FocusCoordinator(
+        canExclusivelySwallowKeys: { [weak self] in
+            guard let self else { return false }
+            return self.isVisible && self.menuPauses.isEmpty && self.canUseVirtualComposerInput?() == true
+        }
+    )
+    public var frontmostAppProvider: (() -> (pid: pid_t?, bundleID: String?))?
+    public var transientPopupDetector: ((pid_t?) -> (windowID: UInt32?, hasTransientPopup: Bool))?
+    public var onRestorePriorAppFocus: ((pid_t) -> Void)?
+    public var lastSummonTarget: TargetFocusSnapshot? {
+        enableFocusLeaseRestore ? focusCoordinator.snapshot : nil
+    }
+
     // Shared control status banner
     private var bannerView: NSVisualEffectView?
     private var bannerLabel: NSTextField?
@@ -3381,6 +3398,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     private func acquireNativeFocus() {
+        if enableFocusLeaseRestore {
+            _ = focusCoordinator.upgradeToNativeFocus()
+        }
         focusGeneration &+= 1
         isComposerVirtualMode = false
         panel?.virtualFocus = false
@@ -3388,6 +3408,11 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         panel?.allowsKeyWindow = true
         panel?.makeKeyAndOrderFront(nil)
         if let field = composerField { panel?.makeFirstResponder(field) }
+    }
+
+    public func handleExternalApplicationActivated(pid: pid_t?) {
+        guard enableFocusLeaseRestore else { return }
+        focusCoordinator.handleExternalApplicationActivated(activatedPID: pid)
     }
 
     func setComposerOpen(_ open: Bool, focus: Bool = true) {
@@ -3399,16 +3424,52 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             reopenLauncherOnFinish = false
             invalidateReview()
         }
+        let wasOpen = isComposerOpen
         isComposerOpen = open
-        setEditorFocused(open && focus)
+        let canRouteVirtual = open && focus && isVisible && menuPauses.isEmpty && canUseVirtualComposerInput?() == true
+        let usingIME = open && focus && needsInputMethod()
+
+        let route: ComposerFocus
+        if enableFocusLeaseRestore {
+            if open && focus {
+                let front: (pid: pid_t?, bundleID: String?) = frontmostAppProvider?() ?? (
+                    pid: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                    bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                )
+                let popup = transientPopupDetector?(front.pid)
+                    ?? FocusCoordinator.detectTransientMenuOrPopover(forPID: front.pid)
+                let leaseDecision = focusCoordinator.beginSummonSession(
+                    frontmostPID: front.pid,
+                    frontmostBundleID: front.bundleID,
+                    frontmostWindowID: popup.windowID,
+                    hasTransientMenuOrPopover: popup.hasTransientPopup,
+                    preferNativeForIMEOrClick: usingIME
+                )
+                switch leaseDecision.mode {
+                case .virtual:
+                    route = canRouteVirtual && !usingIME ? .virtual : (popup.hasTransientPopup ? .none : .native)
+                case .native:
+                    route = .native
+                case .none:
+                    route = .none
+                }
+            } else {
+                route = .none
+            }
+        } else {
+            route = ComposerFocus.resolve(
+                requested: open && focus,
+                canRoute: canRouteVirtual,
+                usingInputMethod: usingIME
+            )
+        }
+
+        setEditorFocused(open && focus && route != .none)
         composerViewport?.isHidden = !open
         stateLabel?.isHidden = open
 
         let confirmVisible = (confirmShadowView?.isHidden == false)
         focusGeneration &+= 1
-        let route = ComposerFocus.resolve(requested: open && focus,
-            canRoute: open && focus && isVisible && menuPauses.isEmpty && canUseVirtualComposerInput?() == true,
-            usingInputMethod: open && focus && needsInputMethod())
         isComposerVirtualMode = route == .virtual
         panel?.virtualFocus = isComposerVirtualMode
         updateCapsuleElevation()
@@ -3428,9 +3489,15 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             acquireNativeFocus()
         case .none:
             onComposerCaptureStateChanged?(false)
-            panel?.allowsKeyWindow = open || confirmVisible
+            panel?.allowsKeyWindow = (open && !enableFocusLeaseRestore) || confirmVisible
             panel?.makeFirstResponder(nil)
             if !confirmVisible { panel?.resignKey() }
+            if !open && wasOpen && enableFocusLeaseRestore {
+                let released = focusCoordinator.releaseFocus()
+                if released.wasNative, let returnPID = released.returnTargetPID {
+                    onRestorePriorAppFocus?(returnPID)
+                }
+            }
         }
         updateSendButtonVisibility()
         updateWorkingPill()
@@ -3816,8 +3883,11 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            guard let self, self.isComposerOpen else { return }
+        ) { [weak self] note in
+            guard let self else { return }
+            let activatedPID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+            self.handleExternalApplicationActivated(pid: activatedPID)
+            guard self.isComposerOpen else { return }
             self.setComposerOpen(false)
         }
         if let panel = self.panel {
@@ -3970,6 +4040,14 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     // MARK: - Port C HUD State Inspection & Snapshot Helpers
+
+    public var isHudVisible: Bool {
+        isVisible
+    }
+
+    public var isComposerExpanded: Bool {
+        isComposerOpen
+    }
 
     public var isReplyBubbleVisible: Bool {
         replyIsPresented && replyShadowView?.isHidden == false

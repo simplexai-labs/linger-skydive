@@ -875,13 +875,21 @@ public final class UserInputTap: @unchecked Sendable {
     public var isPointInsideComposer: (@Sendable (_ cgPoint: CGPoint) -> Bool)?
     public var onIdleEscape: (@Sendable () -> Void)?
 
+    /// Port D rollback flag (defaults to `true`): tracks `userVirtualPoint` separately from AI's
+    /// `agentHardwarePoint` during `Drive`, rewriting the user's first physical click onto `userVirtualPoint`
+    /// (and fail-closed swallowing if warp/rewrite fails so a user click NEVER hits AI's displaced target).
+    public var enableFirstClickUserTargetRewrite: Bool = true
+    public let pointerController: PointerController
+
     public init(
         killswitch: EscKillswitchDetector = EscKillswitchDetector(),
         quietTracker: ChannelQuietTracker = ChannelQuietTracker(),
+        pointerController: PointerController = PointerController(),
         secureInputChecker: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() }
     ) {
         self.killswitch = killswitch
         self.quietTracker = quietTracker
+        self.pointerController = pointerController
         self.secureInputChecker = secureInputChecker
     }
 
@@ -933,22 +941,31 @@ public final class UserInputTap: @unchecked Sendable {
 
     public func setDrivingTurn(_ driving: Bool, initialCursor: CGPoint? = nil) {
         let seededCursor = driving ? (initialCursor ?? CGEvent(source: nil)?.location) : nil
-        lock.lock()
-        if driving && !isDrivingTurn && activeMode == .drive {
-            returnPosition.begin(at: seededCursor)
-        } else if !driving {
-            returnPosition.cancel()
-        }
-        isDrivingTurn = driving
-        if driving {
-            if lastSyntheticCursor == nil {
-                lastSyntheticCursor = seededCursor
+        let shouldEnterPointerControl: Bool = lock.withLock {
+            let enter = driving && !isDrivingTurn && activeMode == .drive
+            if enter {
+                returnPosition.begin(at: seededCursor)
+            } else if !driving {
+                returnPosition.cancel()
             }
-        } else {
-            lastSyntheticCursor = nil
-            recentMoves.removeAll()
+            isDrivingTurn = driving
+            if driving {
+                if lastSyntheticCursor == nil {
+                    lastSyntheticCursor = seededCursor
+                }
+            } else {
+                lastSyntheticCursor = nil
+                recentMoves.removeAll()
+            }
+            return enter
         }
-        lock.unlock()
+        if enableFirstClickUserTargetRewrite {
+            if shouldEnterPointerControl, let pt = seededCursor {
+                _ = pointerController.enterDriveControl(initialPoint: pt)
+            } else if !driving && pointerController.state != .userTakeover && pointerController.state != .idle {
+                pointerController.exitDriveControl()
+            }
+        }
     }
 
     public func setTTSSpeaking(_ speaking: Bool) {
@@ -964,6 +981,9 @@ public final class UserInputTap: @unchecked Sendable {
         lastSyntheticCursor = point
         returnPosition.sent(to: point)
         lock.unlock()
+        if enableFirstClickUserTargetRewrite {
+            pointerController.recordAgentSyntheticMove(to: point)
+        }
     }
 
     func cancelPointerReturn() {
@@ -1501,9 +1521,31 @@ public final class UserInputTap: @unchecked Sendable {
                 quietTracker.recordHumanEvent(channel: .pointer, nowMs: monoMs)
             }
             guard interrupted else { return Unmanaged.passUnretained(event) }
+            if enableFirstClickUserTargetRewrite {
+                let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
+                let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
+                _ = pointerController.handlePhysicalPointerEvent(
+                    type: type, event: event, deltaX: dx, deltaY: dy, nowMonotonicMs: monoMs
+                )
+            }
             onScopedUserTakeover?(.pointer, monoMs, ntpMs)
         } else {
             guard type != .keyUp else { return Unmanaged.passUnretained(event) }
+            var shouldSwallowMisAimedClick = false
+            if driving && enableFirstClickUserTargetRewrite {
+                if type == .keyDown || type == .flagsChanged {
+                    _ = pointerController.handlePhysicalKeyTakeover(nowMonotonicMs: monoMs)
+                } else {
+                    let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
+                    let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
+                    let outcome = pointerController.handlePhysicalPointerEvent(
+                        type: type, event: event, deltaX: dx, deltaY: dy, nowMonotonicMs: monoMs
+                    )
+                    if case .swallowAndAbortDrive = outcome {
+                        shouldSwallowMisAimedClick = true
+                    }
+                }
+            }
             if type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged {
                 lock.withLock { lastHumanPointerPoint = event.location }
             }
@@ -1511,8 +1553,14 @@ public final class UserInputTap: @unchecked Sendable {
                 type, keyCode: keyCode, button: event.getIntegerValueField(.mouseEventButtonNumber),
                 flags: event.flags, nowMs: monoMs
             )
-            guard driving, let activity else { return Unmanaged.passUnretained(event) }
+            guard driving, let activity else {
+                return (shouldSwallowMisAimedClick && activeTap) ? nil : Unmanaged.passUnretained(event)
+            }
             onScopedUserTakeover?(activity.nackScope, monoMs, ntpMs)
+            if shouldSwallowMisAimedClick && activeTap {
+                onUserTakeover?()
+                return nil
+            }
         }
         onUserTakeover?()
         return Unmanaged.passUnretained(event)

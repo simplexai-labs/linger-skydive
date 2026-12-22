@@ -241,7 +241,15 @@ export class MultiDisplayComposition {
 
   updateFromMeta(meta: MediaFrameMetaData): {
     readonly displayChanged: boolean;
+    readonly ignoredStaleGeneration?: boolean;
   } {
+    if (
+      this.#frameGen > 0 &&
+      meta.frame_gen > 0 &&
+      meta.frame_gen < this.#frameGen
+    ) {
+      return { displayChanged: false, ignoredStaleGeneration: true };
+    }
     const prevDisplay = this.#activeDisplayId;
     const prevRect = this.#activeRect;
     const rectChanged =
@@ -400,6 +408,7 @@ export class FrameRing {
   #strippedSecureIndices = new Set<number>();
   #frameVersion = 0;
   #axVersion = 0;
+  #minAcceptedFrameGen = 0;
   #nowMs: (() => number) | undefined;
 
   constructor(capacity = 8) {
@@ -635,6 +644,16 @@ export class FrameRing {
   }
 
   pushMeta(meta: MediaFrameMetaData, ts = Date.now()): void {
+    if (
+      this.#minAcceptedFrameGen > 0 &&
+      meta.frame_gen > 0 &&
+      meta.frame_gen < this.#minAcceptedFrameGen
+    ) {
+      return;
+    }
+    if (meta.frame_gen > this.#minAcceptedFrameGen) {
+      this.#minAcceptedFrameGen = meta.frame_gen;
+    }
     const existing = this.#frames.find((entry) => entry.seq === meta.seq);
     if (existing) {
       const idx = this.#frames.indexOf(existing);
@@ -664,6 +683,16 @@ export class FrameRing {
   }
 
   pushJpeg(seq: number, ts: number, jpeg: Uint8Array, frameGen = 0): void {
+    if (
+      this.#minAcceptedFrameGen > 0 &&
+      frameGen > 0 &&
+      frameGen < this.#minAcceptedFrameGen
+    ) {
+      return;
+    }
+    if (frameGen > this.#minAcceptedFrameGen) {
+      this.#minAcceptedFrameGen = frameGen;
+    }
     this.#frameVersion += 1;
     const existing = this.#frames.find((entry) => entry.seq === seq);
     if (existing) {
