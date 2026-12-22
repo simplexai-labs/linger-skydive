@@ -1,5 +1,18 @@
 import type { ParsedCommand } from "../parser/line-parser.js";
 import type { TurnHistoryEntry } from "../models/adapters.js";
+import type { UIProgressSnapshot } from "./ui-progress.js";
+
+export interface CarriedUIProgressScope {
+  readonly taskId: number;
+  readonly displayId: number;
+  readonly frameGen: number;
+  readonly frontmostBundleId?: string;
+  readonly captureBundleId?: string;
+  readonly capturePid?: number;
+  readonly windowSignature?: string;
+  readonly interruptionRevision?: number;
+  readonly takeoverEpoch: number;
+}
 
 export interface ContextCompactorOptions {
   readonly maxVerbatimTurns?: number;
@@ -164,7 +177,59 @@ export class TaskContextState {
   readonly history: TurnHistoryEntry[] = [];
   readonly notes: string[] = [];
   sideEffectEpoch = 0;
+  #carriedProgress?: {
+    readonly snapshot: UIProgressSnapshot;
+    readonly scope: CarriedUIProgressScope;
+  };
   constructor(readonly taskId?: number) {}
+
+  saveCarriedProgress(
+    snapshot: UIProgressSnapshot,
+    scope: CarriedUIProgressScope,
+  ): void {
+    if (this.taskId === undefined || scope.taskId !== this.taskId) {
+      this.#carriedProgress = undefined;
+      return;
+    }
+    this.#carriedProgress = { snapshot, scope };
+  }
+
+  clearCarriedProgress(): void {
+    this.#carriedProgress = undefined;
+  }
+
+  get hasCarriedProgress(): boolean {
+    return this.#carriedProgress !== undefined;
+  }
+
+  takeMatchingCarriedProgress(
+    current: CarriedUIProgressScope,
+  ): UIProgressSnapshot | undefined {
+    const entry = this.#carriedProgress;
+    this.#carriedProgress = undefined;
+    if (!entry || this.taskId === undefined) return undefined;
+    const prev = entry.scope;
+    const windowMatches =
+      prev.windowSignature === undefined ||
+      current.windowSignature === undefined
+        ? prev.windowSignature === current.windowSignature
+        : prev.windowSignature === current.windowSignature;
+    if (
+      prev.taskId !== this.taskId ||
+      current.taskId !== this.taskId ||
+      prev.displayId !== current.displayId ||
+      prev.frameGen !== current.frameGen ||
+      prev.frontmostBundleId !== current.frontmostBundleId ||
+      prev.captureBundleId !== current.captureBundleId ||
+      prev.capturePid !== current.capturePid ||
+      prev.interruptionRevision !== current.interruptionRevision ||
+      prev.takeoverEpoch !== current.takeoverEpoch ||
+      !windowMatches
+    ) {
+      return undefined;
+    }
+    return entry.snapshot;
+  }
 
   static describe(command: ParsedCommand): string {
     // Use the canonical verb from LineParser, including every typing alias.

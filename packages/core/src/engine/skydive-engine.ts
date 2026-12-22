@@ -209,6 +209,10 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly nowMs?: () => number;
   /** Opt-in connection warm-up toggle (Exp 01; defaults to false for HTTP prewarm / clean rollback). */
   readonly connectionWarmupEnabled?: boolean;
+  /** Opt-in Exp 04 flag (defaults to false): allow 4th+ click only on explicit >3 repeat requests with verified semantic value progression. */
+  readonly allowVerifiedRequestedRepeat?: boolean;
+  /** Opt-in Exp 04 flag (defaults to false): carry UIProgress snapshot across consecutive turns of the same task/window/display. */
+  readonly carryProgressAcrossTaskTurns?: boolean;
 }
 
 interface SettingReply {
@@ -789,6 +793,10 @@ export class SkydiveEngine extends EventEmitter {
       },
       nowMs: this.#nowMs,
       connectionWarmupEnabled: this.#connectionWarmupEnabled === true,
+      allowVerifiedRequestedRepeat:
+        options.allowVerifiedRequestedRepeat ?? false,
+      carryProgressAcrossTaskTurns:
+        options.carryProgressAcrossTaskTurns ?? false,
     });
 
     this.#speechHoldTimeoutMs = Math.max(

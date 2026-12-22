@@ -115,8 +115,15 @@ import {
 import { AppLaunchObservation } from "./app-launch.js";
 import { ItemEditor } from "./item-editor.js";
 import { calculationRequest, verifiedCalculation } from "./calculation.js";
-import { TaskContextState } from "./context-compactor.js";
-import { CHANGE_MODALITY, UIProgress } from "./ui-progress.js";
+import {
+  TaskContextState,
+  type CarriedUIProgressScope,
+} from "./context-compactor.js";
+import {
+  CHANGE_MODALITY,
+  UIProgress,
+  parseExplicitRequestedRepeatCount,
+} from "./ui-progress.js";
 import { StreamingCommandEmitter } from "./streaming-emitter.js";
 
 export interface ConfirmTokenBinding extends GuardianBinding {
@@ -350,6 +357,10 @@ export interface PlannerLoopOptions {
   readonly nowMs?: () => number;
   /** Opt-in connection warm-up toggle (Exp 01; defaults to false for instant rollback). */
   readonly connectionWarmupEnabled?: boolean;
+  /** Opt-in Exp 04 flag (defaults to false): unblock 4th+ click only on explicit >3 repeat request with verified semantic value progression. */
+  readonly allowVerifiedRequestedRepeat?: boolean;
+  /** Opt-in Exp 04 flag (defaults to false): carry UIProgress snapshot across consecutive turns of the same task/window/display until switch or takeover. */
+  readonly carryProgressAcrossTaskTurns?: boolean;
 }
 
 interface PendingConfirm {
@@ -821,6 +832,8 @@ export class PlannerLoop {
     | undefined;
   readonly #nowMs: () => number;
   readonly #connectionWarmupEnabled: boolean;
+  readonly #allowVerifiedRequestedRepeat: boolean;
+  readonly #carryProgressAcrossTaskTurns: boolean;
   readonly #queue = new TurnExecutionQueue();
 
   #turnCounter = 0;
@@ -852,6 +865,7 @@ export class PlannerLoop {
   #commandDrainResolvers: Array<() => void> = [];
   #userInteractionYielded = false;
   #takeoverRevision?: number;
+  #takeoverEpoch = 0;
   #lastUserInteractionAtMs = 0;
   #lastUserInteractionScope = "all";
 
@@ -877,6 +891,10 @@ export class PlannerLoop {
     this.#onSecurityBlocked = options.onSecurityBlocked;
     this.#nowMs = options.nowMs ?? (() => performance.now());
     this.#connectionWarmupEnabled = options.connectionWarmupEnabled ?? false;
+    this.#allowVerifiedRequestedRepeat =
+      options.allowVerifiedRequestedRepeat ?? false;
+    this.#carryProgressAcrossTaskTurns =
+      options.carryProgressAcrossTaskTurns ?? false;
     this.#frameRing.setClock(this.#nowMs);
   }
 
@@ -1157,6 +1175,8 @@ export class PlannerLoop {
   }
 
   recordPhysicalInterrupt(monotonicMs?: number): void {
+    this.#takeoverEpoch += 1;
+    this.#taskContext?.clearCarriedProgress();
     const at =
       monotonicMs ??
       this.#frameRing.latestComplete()?.meta.capture_monotonic_ms;
@@ -1173,6 +1193,8 @@ export class PlannerLoop {
    * PlannerLoop waits for user quiet, re-inspects the screen, and continues.
    */
   notifyUserInteraction(scope?: string, revision?: number): void {
+    this.#takeoverEpoch += 1;
+    this.#taskContext?.clearCarriedProgress();
     if (!this.#activeTurn) return;
     if (this.#pendingConfirm) {
       this.cancelActiveTurn("user_takeover");
@@ -1253,6 +1275,14 @@ export class PlannerLoop {
   }
 
   cancelActiveTurn(reason: string): void {
+    if (
+      reason === "user_takeover" ||
+      reason === "user_barge_in" ||
+      reason === "user_stop"
+    ) {
+      this.#takeoverEpoch += 1;
+      this.#taskContext?.clearCarriedProgress();
+    }
     this.releaseHold();
     const turn = this.#activeTurn;
     if (!turn && !this.#queue.isBusy) return;
@@ -1291,6 +1321,7 @@ export class PlannerLoop {
     requestId?: string,
     meta?: MediaFrameMetaData,
   ): void {
+    this.#taskContext?.clearCarriedProgress();
     const turn = this.#activeTurn;
     if (!turn) return;
     if (turn.launch) {
@@ -1369,6 +1400,8 @@ export class PlannerLoop {
     readonly awaitCommandResults?: boolean;
     readonly enableLiveTyping?: boolean;
     readonly singleActionConfirmed?: boolean;
+    readonly allowVerifiedRequestedRepeat?: boolean;
+    readonly carryProgressAcrossTaskTurns?: boolean;
     readonly scriptedInstantLines?: readonly string[];
     readonly tentativeInstant?: boolean;
     readonly canEscalateInstant?: (
@@ -1726,7 +1759,42 @@ export class PlannerLoop {
     let cycleHits = 0;
     let cycleCooldownTurns = 0;
     const recentFrameHashes: string[] = [];
-    const progress = new UIProgress();
+    const allowVerifiedRepeat =
+      params.allowVerifiedRequestedRepeat ?? this.#allowVerifiedRequestedRepeat;
+    const carryAcrossTurns =
+      params.carryProgressAcrossTaskTurns ?? this.#carryProgressAcrossTaskTurns;
+    if (!carryAcrossTurns) {
+      taskContext.clearCarriedProgress();
+    }
+    const progress = new UIProgress({
+      allowVerifiedRequestedRepeat: allowVerifiedRepeat,
+      requestedRepeatCount: allowVerifiedRepeat
+        ? parseExplicitRequestedRepeatCount(params.userText)
+        : undefined,
+    });
+    let carriedRestoredOnStep1 = false;
+    let turnSawTakeover = false;
+    const initialTakeoverEpoch = this.#takeoverEpoch;
+    let lastCarryScope: CarriedUIProgressScope | undefined;
+    const buildCarryScope = (
+      meta: MediaFrameMetaData,
+      ax: AxElementsData | undefined,
+    ): CarriedUIProgressScope | undefined => {
+      if (!carryAcrossTurns || params.memoryTaskId === undefined) {
+        return undefined;
+      }
+      return {
+        taskId: params.memoryTaskId,
+        displayId: meta.display_id,
+        frameGen: meta.frame_gen,
+        frontmostBundleId: meta.frontmost_bundle_id,
+        captureBundleId: meta.capture_bundle_id,
+        capturePid: meta.capture_pid,
+        windowSignature: ax ? controlSurface(ax) : undefined,
+        interruptionRevision: meta.interruption_revision,
+        takeoverEpoch: this.#takeoverEpoch,
+      };
+    };
     let refusedRepeat = false;
     let validationRetryUsed = false;
     let formatRetryStep = 0;
@@ -2414,6 +2482,29 @@ export class PlannerLoop {
           composition: stepComposition,
           ax: stepAx,
         };
+        if (!carriedRestoredOnStep1) {
+          carriedRestoredOnStep1 = true;
+          if (
+            carryAcrossTurns &&
+            params.memoryTaskId !== undefined &&
+            frame?.meta &&
+            this.#takeoverEpoch === initialTakeoverEpoch &&
+            !interrupted()
+          ) {
+            const step1Scope = buildCarryScope(frame.meta, stepAx);
+            const restored = step1Scope
+              ? taskContext.takeMatchingCarriedProgress(step1Scope)
+              : undefined;
+            if (restored) {
+              progress.restore(restored);
+            }
+          } else {
+            taskContext.clearCarriedProgress();
+          }
+        }
+        if (frame?.meta) {
+          lastCarryScope = buildCarryScope(frame.meta, stepAx);
+        }
         if (turn.launch?.ready) turn.itemEditor?.observe(observation);
         turn.bundleId =
           stepComposition.frontmostBundleId ??
@@ -4751,6 +4842,8 @@ export class PlannerLoop {
         }
 
         if (this.#userInteractionYielded) {
+          turnSawTakeover = true;
+          taskContext.clearCarriedProgress();
           const scope = this.#lastUserInteractionScope;
           turn.timeout.pause();
           try {
@@ -5631,6 +5724,9 @@ export class PlannerLoop {
               ) {
                 noteUiEffectConfirmed();
               }
+              if (evidence?.meta) {
+                lastCarryScope = buildCarryScope(evidence.meta, alignedAX);
+              }
               timing.unchangedSteps = progress.unchangedSteps;
               if (progress.unchangedSteps >= 6) {
                 incompleteReason = "stagnant_ui_loop";
@@ -5690,7 +5786,9 @@ export class PlannerLoop {
               if (
                 progress.unchangedSteps ||
                 progress.requiresAlternative ||
-                (lastPostFrameWasNovel && cycleLen > 0)
+                ((lastPostFrameWasNovel ||
+                  progress.lastObservationVerifiedRepeat) &&
+                  cycleLen > 0)
               ) {
                 cycleHits = 0;
               } else if (cycleLen > 0) {
@@ -5847,6 +5945,26 @@ export class PlannerLoop {
         parseErrors,
       };
     } finally {
+      if (
+        carryAcrossTurns &&
+        params.memoryTaskId !== undefined &&
+        !turnSawTakeover &&
+        this.#takeoverEpoch === initialTakeoverEpoch &&
+        turn.cancelledReason !== "user_takeover" &&
+        turn.cancelledReason !== "user_barge_in" &&
+        turn.cancelledReason !== "user_stop" &&
+        turn.cancelledReason !== "stale_display_frame" &&
+        turn.cancelledReason !== "app_switch" &&
+        turn.cancelledReason !== "capture_target_changed" &&
+        lastCarryScope &&
+        (progress.unchangedSteps > 0 ||
+          progress.requiresAlternative ||
+          progress.clickCount > 0)
+      ) {
+        taskContext.saveCarriedProgress(progress.snapshot(), lastCarryScope);
+      } else {
+        taskContext.clearCarriedProgress();
+      }
       this.#releaseHeldInputs(turn);
       model.release?.(turnAbort.signal);
       turnTimeout.clear();
