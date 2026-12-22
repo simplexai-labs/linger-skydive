@@ -92,8 +92,11 @@ final class WebRTCEchoCancellerTests: XCTestCase {
                 XCTAssertFalse(WebRTCEchoCanceller.isBroadband(tone))
             }
             if frequency >= 140, frequency <= 440 {
-                let voiced = samples.map { phase -> Float in
-                    Float((260 * sin(phase) + 95 * sin(2 * phase) + 46 * sin(3 * phase)).rounded())
+                let voiced = samples.map { (phase: Double) -> Float in
+                    let fundamental = 260.0 * sin(phase)
+                    let second = 95.0 * sin(2.0 * phase)
+                    let third = 46.0 * sin(3.0 * phase)
+                    return Float((fundamental + second + third).rounded())
                 }
                 XCTAssertTrue(WebRTCEchoCanceller.isBroadband(voiced), "\(frequency)")
             }
