@@ -2244,9 +2244,12 @@ export class PlannerLoop {
     newFrontmostBundleId?: string,
     requestId?: string,
     meta?: MediaFrameMetaData,
+    surfaceChanged = true,
   ): void {
-    this.#taskContext?.clearCarriedProgress();
-    this.#roiGroundingCache.invalidateAll("display_change");
+    if (surfaceChanged) {
+      this.#taskContext?.clearCarriedProgress();
+      this.#roiGroundingCache.invalidateAll("display_change");
+    }
     const turn = this.#activeTurn;
     if (!turn) return;
     if (turn.launch) {

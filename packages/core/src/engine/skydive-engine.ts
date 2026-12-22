@@ -3978,6 +3978,7 @@ export class SkydiveEngine extends EventEmitter {
           msg.data.frontmost_bundle_id,
           msg.data.request_id,
           msg.data,
+          displayChanged || ownerChanged,
         );
         break;
       }

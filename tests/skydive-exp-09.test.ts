@@ -407,8 +407,22 @@ describe("Experiment 09 — Byte-verified per-task ROI localization cache with z
     expect(confirmRequests).toBe(2); // Zero SafetyGate confirm bypass!
     expect(t2.records.some((r) => r.executed)).toBe(false); // Blocked by Exp 05 pre-down target-swap guard!
 
-    // FrameRing.clearSensitive() immediately flushes the ROI cache!
+    // Steady-state streamed frames (surfaceChanged === false) preserve the per-task ROI cache,
+    // whereas an actual display or app-owner change (surfaceChanged === true) flushes it immediately!
     expect(plannerRef.getRoiGroundingCache().getTaskEntryCount(901)).toBe(1);
+    const steadyMeta = make4kFrameMeta(composition.frameSeq + 1, {
+      capture_monotonic_ms: nowMono + 10,
+    });
+    plannerRef.onDisplayOrAppStateChanged(
+      1,
+      "com.example.studio",
+      undefined,
+      steadyMeta,
+      false,
+    );
+    expect(plannerRef.getRoiGroundingCache().getTaskEntryCount(901)).toBe(1);
+
+    // FrameRing.clearSensitive() immediately flushes the ROI cache!
     frameRing.clearSensitive();
     expect(plannerRef.getRoiGroundingCache().getTaskEntryCount(901)).toBe(0);
     expect(
