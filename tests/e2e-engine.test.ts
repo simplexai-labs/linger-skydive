@@ -1,6 +1,6 @@
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BINARY_KIND_JPEG,
   FakeModelAdapter,
@@ -48,12 +48,20 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
     const client = new SkydiveControlClient({
       socketPath,
       authToken: engine.authToken,
+      capabilities: ["safety_guardian_v1"],
     });
     const messages: HostToCompanionMessage[] = [];
     client.on("message", (msg) => messages.push(msg));
 
     try {
       await client.connect(true);
+      // The scripted companion represents an authorized desktop.
+      client.sendJson("permissions.status", {
+        screen_recording: "granted",
+        accessibility: "granted",
+        microphone: "denied",
+        relaunch_required: false,
+      });
       await new Promise((r) => setTimeout(r, 20));
 
       // Seed frame_gen = 1
@@ -116,10 +124,18 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
     const client = new SkydiveControlClient({
       socketPath,
       authToken: engine.authToken,
+      capabilities: ["safety_guardian_v1"],
     });
 
     try {
       await client.connect(true);
+      // The scripted companion represents an authorized desktop.
+      client.sendJson("permissions.status", {
+        screen_recording: "granted",
+        accessibility: "granted",
+        microphone: "denied",
+        relaunch_required: false,
+      });
       await new Promise((r) => setTimeout(r, 20));
 
       client.sendJson("media.frame.meta", {
@@ -181,10 +197,18 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
     const client = new SkydiveControlClient({
       socketPath,
       authToken: engine.authToken,
+      capabilities: ["safety_guardian_v1"],
     });
 
     try {
       await client.connect(true);
+      // The scripted companion represents an authorized desktop.
+      client.sendJson("permissions.status", {
+        screen_recording: "granted",
+        accessibility: "granted",
+        microphone: "denied",
+        relaunch_required: false,
+      });
       await new Promise((r) => setTimeout(r, 20));
 
       client.sendJson("media.frame.meta", {
@@ -261,6 +285,7 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
     const client = new SkydiveControlClient({
       socketPath,
       authToken: engine.authToken,
+      capabilities: ["safety_guardian_v1"],
     });
     const messages: HostToCompanionMessage[] = [];
     client.on("message", (msg) => messages.push(msg));
@@ -327,6 +352,9 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
           client.sendJson("confirm.response", {
             confirm_id: msg.data.confirm_id,
             approved: false,
+            session_id: msg.data.session_id,
+            turn_id: msg.data.turn_id,
+            action_id: msg.data.action_id,
           });
         }
       };
@@ -352,6 +380,7 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
     const client = new SkydiveControlClient({
       socketPath,
       authToken: engine.authToken,
+      capabilities: ["safety_guardian_v1"],
     });
     client.on("message", (msg: HostToCompanionMessage) => {
       if (msg.type === "computer.label.updated") {
@@ -375,15 +404,22 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       await client.connect(true);
       await new Promise((r) => setTimeout(r, 20));
 
-      engine.setModelAdapter(
-        new FakeModelAdapter({ scriptedLines: ["click 111 111 left"] }),
-      );
+      engine.setModelAdapter({
+        id: "supersede-fake",
+        provider: "fake",
+        model: "supersede-fake",
+        supportsVision: true,
+        async *planStream(input) {
+          if (input.userText === "turn 1") {
+            yield 'click 111 111 left\ndone "t1"\n';
+          } else {
+            yield 'click 222 222 left\ndone "t2"\n';
+          }
+        },
+      });
       const t1 = engine.runTurn("turn 1", { requiresVision: false });
       await new Promise((r) => setTimeout(r, 25));
 
-      engine.setModelAdapter(
-        new FakeModelAdapter({ scriptedLines: ["click 222 222 left"] }),
-      );
       const t2 = engine.runTurn("turn 2", { requiresVision: false });
 
       const [r1, r2] = await Promise.all([t1, t2]);
@@ -462,7 +498,48 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
         held_released: [],
       });
       await new Promise((r) => setTimeout(r, 20));
-      expect(engine.getBuddyState()).toBe("paused");
+      // Stray physical activity cannot revive a turn after an explicit stop.
+      expect(engine.getBuddyState()).toBe("idle");
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("does not reopen a hidden launcher when work finishes or authorize a microphone during return", async () => {
+    const engine = new SkydiveEngine({
+      settings: { mode: "drive", provider: "fake" },
+    });
+    const client = new SkydiveControlClient({
+      socketPath: await engine.start(),
+      authToken: engine.authToken,
+      capabilities: ["mic_control"],
+    });
+    try {
+      await client.connect(true);
+      client.sendJson("launcher.state", {
+        visible: false,
+        working: true,
+        returning: true,
+        state: "working",
+        settings_ready: true,
+      });
+      await vi.waitFor(() => expect(engine.getStatus().state).toBe("working"));
+      expect(engine.controlCompanionMic("start")).toBe(false);
+      engine.stopSession();
+      expect(engine.getStatus().state).toBe("returning");
+      expect(engine.controlCompanionMic("start")).toBe(false);
+      client.sendJson("launcher.state", {
+        visible: false,
+        working: false,
+        returning: false,
+        state: "done",
+        settings_ready: true,
+      });
+      await vi.waitFor(() => expect(engine.getStatus().state).toBe("closed"));
+      engine.open();
+      expect(engine.getStatus().state).toBe("visible");
+      expect(engine.controlCompanionMic("start")).toBe(true);
     } finally {
       await client.close();
       await engine.stop("shutdown");
@@ -710,7 +787,7 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
     }
   });
 
-  it("retries empty model output instead of exiting on turn 1 and forwards multi-turn history", async () => {
+  it("retries one empty model output and then forwards multi-turn history", async () => {
     const observedHistoryLengths: number[] = [];
     const observedFeedback: Array<readonly string[] | undefined> = [];
     let callCount = 0;
@@ -753,10 +830,74 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       expect(callCount).toBe(3);
       expect(observedHistoryLengths).toEqual([0, 0, 1]);
       expect(
-        observedFeedback[1]?.some((msg) =>
-          msg.includes("No DSL commands were emitted"),
-        ),
+        observedFeedback[1]?.some((msg) => msg.includes("empty_action")),
       ).toBe(true);
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("stops after the single empty-action validation retry", async () => {
+    let callCount = 0;
+    const engine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: () => {
+          callCount += 1;
+          return [""];
+        },
+      }),
+    });
+
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    try {
+      await client.connect(true);
+      const result = await engine.runTurn("Test repeated empty output", {
+        requiresVision: false,
+        maxTurns: 5,
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.errorCode).toBe("empty_response");
+      expect(callCount).toBe(2);
+      expect(result.telemetry?.emptyActionCount).toBe(2);
+      expect(result.telemetry?.validationRetryCount).toBe(1);
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("repairs an unquoted done word without enabling any acting command", async () => {
+    const engine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settings: { mode: "drive", provider: "fake" },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: ["done Q7M4"],
+      }),
+    });
+    const socketPath = await engine.start();
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: engine.authToken,
+    });
+    try {
+      await client.connect(true);
+      const result = await engine.runTurn("read the code", {
+        requiresVision: false,
+        maxTurns: 1,
+      });
+      expect(result.ok).toBe(true);
+      expect(result.doneSummary).toBe("Q7M4");
+      expect(result.records.map((record) => record.command.verb)).toEqual([
+        "done",
+      ]);
     } finally {
       await client.close();
       await engine.stop("shutdown");
@@ -817,13 +958,25 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
     let sawFallbackNotice = false;
     const engine = new SkydiveEngine({
       awaitCommandResults: false,
-      settings: { mode: "drive", provider: "fake", opensWithVoice: true, voiceMode: "off" },
+      settings: {
+        mode: "drive",
+        provider: "fake",
+        opensWithVoice: true,
+        voiceMode: "off",
+      },
       modelAdapter: new FakeModelAdapter({
         scriptedLines: (input) => {
-          if (input.systemPrompt?.includes("Screen Recording permission is currently not granted")) {
+          if (
+            input.systemPrompt?.includes(
+              "Screen Recording permission is currently not granted",
+            )
+          ) {
             sawFallbackNotice = true;
           }
-          return ['say "Hello! Grant Screen Recording to let me see your screen."', 'done "Replied without screen"'];
+          return [
+            'say "Hello! Grant Screen Recording to let me see your screen."',
+            'done "Replied without screen"',
+          ];
         },
       }),
     });
@@ -841,7 +994,11 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
 
     try {
       await client.connect(true);
-      await new Promise((r) => setTimeout(r, 25));
+      await vi.waitFor(() =>
+        expect(hostMsgs.some((msg) => msg.type === "session.created")).toBe(
+          true,
+        ),
+      );
 
       // Truthful initial state: closed on connect (not lying "visible"), Option+Space & voice_stt_mode: "native"
       expect(engine.getStatus().state).toBe("closed");
@@ -896,7 +1053,7 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
     }
   });
 
-  it("falls back to text-only reply during secure_input/protected_app suppression, exposes reused Linger xAI key hint, and surfaces voice errors to the HUD", async () => {
+  it("pauses locally without model requests during secure_input/protected_app suppression, exposes reused Linger xAI key hint, and surfaces voice errors to the HUD", async () => {
     const observedSystemPrompts: string[] = [];
     const engine = new SkydiveEngine({
       awaitCommandResults: false,
@@ -910,7 +1067,10 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       modelAdapter: new FakeModelAdapter({
         scriptedLines: (input) => {
           observedSystemPrompts.push(input.systemPrompt ?? "");
-          return ['say "Click outside the password field to continue."', 'done "Privacy pause explained"'];
+          return [
+            'say "Click outside the password field to continue."',
+            'done "Privacy pause explained"',
+          ];
         },
       }),
     });
@@ -975,9 +1135,9 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
         targetPid: 4321,
         submittedMonotonicMs: 999_999,
       });
-      expect(secureRes.ok).toBe(true);
-      expect(secureRes.doneSummary).toBe("Privacy pause explained");
-      expect(observedSystemPrompts[0]).toContain("password or secure text field");
+      expect(secureRes.cancelledReason).toBe("secure_input");
+      expect(secureRes.error).toContain("password field");
+      expect(observedSystemPrompts).toEqual([]);
 
       // Simulate protected_app suppression (System Settings frontmost).
       client.sendJson("media.frame.meta", {
@@ -996,8 +1156,9 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
       await new Promise((r) => setTimeout(r, 25));
 
       const protectedRes = await engine.runTurn("Can you see my screen?");
-      expect(protectedRes.ok).toBe(true);
-      expect(observedSystemPrompts[1]).toContain("protected system window");
+      expect(protectedRes.cancelledReason).toBe("protected_app");
+      expect(protectedRes.error).toContain("protected app");
+      expect(observedSystemPrompts).toEqual([]);
     } finally {
       await client.close();
       await engine.stop("shutdown");

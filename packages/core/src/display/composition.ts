@@ -8,9 +8,73 @@ import {
   type SkydiveCoordinateSpace,
 } from "../protocol/index.js";
 
+type FrameGeometry = Pick<MediaFrameMetaData, "width" | "height" | "tiles">;
+
+/** The first tile is the working view. The remaining JPEG area is never desktop input. */
+export function activeImageWidth(meta: FrameGeometry): number {
+  return meta.tiles?.[0]?.pixel_rect[2] ?? meta.width;
+}
+
+export function activeImageHeight(meta: FrameGeometry): number {
+  return meta.tiles?.[0]?.pixel_rect[3] ?? meta.height;
+}
+
+export function activeImageExtent(
+  meta: FrameGeometry,
+  space: ResolvedCoordinateSpace,
+): readonly [number, number] {
+  const w = activeImageWidth(meta),
+    h = activeImageHeight(meta);
+  return space === "pixels"
+    ? [w, h]
+    : [
+        (1000 * w) / Math.max(1, meta.width),
+        (1000 * h) / Math.max(1, meta.height),
+      ];
+}
+
+/** Convert fractions of the active display to the model's full JPEG grid. */
+export function projectActivePoint(
+  meta: FrameGeometry,
+  nx: number,
+  ny: number,
+  space: ResolvedCoordinateSpace,
+): readonly [number, number] {
+  const [w, h] = activeImageExtent(meta, space);
+  // A rounded edge on the smaller view could otherwise navigate to a thumbnail.
+  const project = (n: number, extent: number) =>
+    Math.max(0, Math.min(Math.ceil(extent) - 1, Math.round(n * extent)));
+  return [project(nx, w), project(ny, h)];
+}
+
+export function thumbnailAt(
+  meta: MediaFrameMetaData,
+  x: number,
+  y: number,
+  space: ResolvedCoordinateSpace,
+): number | undefined {
+  if (!meta.tiles) return undefined;
+  const px = space === "norm1000" ? (x * meta.width) / 1000 : x;
+  const py = space === "norm1000" ? (y * meta.height) / 1000 : y;
+  if (
+    px >= 0 &&
+    px < activeImageWidth(meta) &&
+    py >= 0 &&
+    py < activeImageHeight(meta)
+  )
+    return undefined;
+  for (const tile of meta.tiles.slice(1)) {
+    const [left, top, width, height] = tile.pixel_rect;
+    if (px >= left && px < left + width && py >= top && py < top + height)
+      return tile.display_id === meta.display_id ? 0 : tile.display_id;
+  }
+  // A gap between thumbnails isn't a point on the desktop either.
+  return 0;
+}
+
 // Hidden rows can share a zero-height rectangle at a scroll boundary.
 export function isInActiveImage(
-  el: AxElementEntry,
+  el: Pick<AxElementEntry, "bounds">,
   meta: MediaFrameMetaData,
 ): boolean {
   const [left, top, width, height] = meta.active_display_rect;
@@ -82,11 +146,19 @@ export type ResolvedCoordinateSpace = "pixels" | "norm1000";
 export function resolveEffectiveCoordinateSpace(
   space: SkydiveCoordinateSpace,
   provider?: string,
+  model?: string,
 ): ResolvedCoordinateSpace {
   if (space === "pixels" || space === "norm1000") {
     return space;
   }
   if (provider === "gemini" || provider === "fake") {
+    return "norm1000";
+  }
+  // These vision models use normalized locations even on non-square images.
+  if (
+    provider === "openai-compatible" &&
+    /(?:^|\/)(?:ornith-1\.5-9b|qwen4-35b-a3b)(?:$|[-.:])/i.test(model ?? "")
+  ) {
     return "norm1000";
   }
   return "pixels";
@@ -97,8 +169,7 @@ export class MultiDisplayComposition {
   #frameSeq = 0;
   #activeDisplayId = 0;
   #activeRect: readonly [number, number, number, number] = [0, 0, 1440, 900];
-  #pixelWidth = 1440;
-  #pixelHeight = 900;
+  #image: FrameGeometry = { width: 1440, height: 900 };
   #scale = 1;
   #displays: readonly DisplayInfo[] = [];
   #capturePid: number | undefined;
@@ -123,11 +194,11 @@ export class MultiDisplayComposition {
   }
 
   get pixelWidth(): number {
-    return this.#pixelWidth;
+    return this.#image.width;
   }
 
   get pixelHeight(): number {
-    return this.#pixelHeight;
+    return this.#image.height;
   }
 
   get scale(): number {
@@ -152,8 +223,7 @@ export class MultiDisplayComposition {
     this.#displays = [];
     this.#activeDisplayId = 0;
     this.#activeRect = [0, 0, 1440, 900];
-    this.#pixelWidth = this.#activeRect[2];
-    this.#pixelHeight = this.#activeRect[3];
+    this.#image = { width: this.#activeRect[2], height: this.#activeRect[3] };
     this.#scale = 1;
   }
 
@@ -182,11 +252,18 @@ export class MultiDisplayComposition {
     const displayChanged =
       this.#frameSeq > 0 && (meta.display_id !== prevDisplay || rectChanged);
 
-    this.#frameSeq = meta.seq;
+    const isRoiCropOnly =
+      meta.roi_native_1x === true || meta.roi_rect !== undefined;
+    this.#frameSeq = Math.max(this.#frameSeq, meta.seq);
     this.#activeDisplayId = meta.display_id;
     this.#activeRect = meta.active_display_rect;
-    this.#pixelWidth = Math.max(1, meta.width);
-    this.#pixelHeight = Math.max(1, meta.height);
+    if (!isRoiCropOnly) {
+      this.#image = {
+        width: Math.max(1, meta.width),
+        height: Math.max(1, meta.height),
+        tiles: meta.tiles,
+      };
+    }
     this.#scale = meta.scale > 0 ? meta.scale : 1;
     this.#displays = meta.displays;
     this.#capturePid = meta.capture_pid;
@@ -211,23 +288,15 @@ export class MultiDisplayComposition {
     const effective: ResolvedCoordinateSpace =
       space === "pixels" ? "pixels" : "norm1000";
     const [rx, ry, rw, rh] = this.#activeRect;
-    if (effective === "norm1000") {
-      const px = (x / 1000) * this.#pixelWidth;
-      const py = (y / 1000) * this.#pixelHeight;
-      const gx = rx + (px / this.#pixelWidth) * rw;
-      const gy = ry + (py / this.#pixelHeight) * rh;
-      return {
-        x: Math.round(gx * 100) / 100,
-        y: Math.round(gy * 100) / 100,
-        displayId: this.#activeDisplayId,
-      };
-    }
-
-    const gx = rx + (x / this.#pixelWidth) * rw;
-    const gy = ry + (y / this.#pixelHeight) * rh;
+    const [w, h] = activeImageExtent(this.#image, effective);
+    const gx = rx + (x / w) * rw;
+    const gy = ry + (y / h) * rh;
+    // The model's grid includes the edge. The desktop uses half-open rectangles.
+    // Do not round the last point onto a neighboring display.
+    const multiple = this.#displays.length > 1;
     return {
-      x: Math.round(gx * 100) / 100,
-      y: Math.round(gy * 100) / 100,
+      x: Math.round((multiple ? Math.min(gx, rx + rw - 1) : gx) * 100) / 100,
+      y: Math.round((multiple ? Math.min(gy, ry + rh - 1) : gy) * 100) / 100,
       displayId: this.#activeDisplayId,
     };
   }
@@ -242,13 +311,11 @@ export class MultiDisplayComposition {
     const safeH = Math.max(1, rh);
     const nx = Math.max(0, Math.min(1, (gx - rx) / safeW));
     const ny = Math.max(0, Math.min(1, (gy - ry) / safeH));
-    if (space === "norm1000") {
-      return [Math.round(nx * 1000), Math.round(ny * 1000)];
+    if (!this.#image.tiles) {
+      const [w, h] = activeImageExtent(this.#image, space);
+      return [Math.round(nx * w), Math.round(ny * h)];
     }
-    return [
-      Math.round(nx * this.#pixelWidth),
-      Math.round(ny * this.#pixelHeight),
-    ];
+    return projectActivePoint(this.#image, nx, ny, space);
   }
 
   toGlobalRect(
@@ -262,20 +329,12 @@ export class MultiDisplayComposition {
       space === "pixels" ? "pixels" : "norm1000";
     const origin = this.toGlobalPoint(x, y, effective);
     const [, , rw, rh] = this.#activeRect;
-    if (effective === "norm1000") {
-      return {
-        x: origin.x,
-        y: origin.y,
-        width: Math.round((w / 1000) * rw * 100) / 100,
-        height: Math.round((h / 1000) * rh * 100) / 100,
-        displayId: this.#activeDisplayId,
-      };
-    }
+    const [viewWidth, viewHeight] = activeImageExtent(this.#image, effective);
     return {
       x: origin.x,
       y: origin.y,
-      width: Math.round((w / this.#pixelWidth) * rw * 100) / 100,
-      height: Math.round((h / this.#pixelHeight) * rh * 100) / 100,
+      width: Math.round((w / viewWidth) * rw * 100) / 100,
+      height: Math.round((h / viewHeight) * rh * 100) / 100,
       displayId: this.#activeDisplayId,
     };
   }
@@ -323,9 +382,16 @@ export interface CompleteFrame extends BufferedFrame {
   readonly roiJpeg?: Uint8Array;
 }
 
+export interface CompleteRoiFrame extends BufferedFrame {
+  readonly meta: MediaFrameMetaData;
+  readonly roiJpeg: Uint8Array;
+}
+
 export class FrameRing {
   readonly #arrivals = new Set<(frame: CompleteFrame) => void>();
+  readonly #roiArrivals = new Set<(frame: CompleteRoiFrame) => void>();
   readonly #axArrivals = new Set<(ax: AxElementsData) => void>();
+  readonly #drainWaiters = new Set<() => void>();
   readonly #capacity: number;
   readonly #frames: BufferedFrame[] = [];
   #latestAx: AxElementsData | undefined;
@@ -350,6 +416,33 @@ export class FrameRing {
 
   get axVersion(): number {
     return this.#axVersion;
+  }
+
+  get pendingWaiterCount(): number {
+    return this.#arrivals.size + this.#roiArrivals.size + this.#axArrivals.size;
+  }
+
+  async waitForWaitersDrained(timeoutMs = 1_500): Promise<boolean> {
+    if (this.pendingWaiterCount === 0) return true;
+    const budget = Math.max(1, timeoutMs);
+    return await new Promise<boolean>((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#drainWaiters.delete(onDrained);
+        resolve(this.pendingWaiterCount === 0);
+      };
+      const onDrained = (): void => {
+        if (this.pendingWaiterCount === 0) {
+          finish();
+        }
+      };
+      const timer = setTimeout(finish, budget);
+      timer.unref?.();
+      this.#drainWaiters.add(onDrained);
+    });
   }
 
   get latestFrame(): BufferedFrame | undefined {
@@ -400,6 +493,32 @@ export class FrameRing {
     );
   }
 
+  latestCompleteRoi(
+    match?: (frame: CompleteRoiFrame) => boolean,
+  ): CompleteRoiFrame | undefined {
+    for (let i = this.#frames.length - 1; i >= 0; i--) {
+      const frame = this.#frames[i]!;
+      if (!frame.meta || !frame.roiJpeg?.byteLength) continue;
+      const complete = frame as CompleteRoiFrame;
+      if (!match || match(complete)) return complete;
+    }
+    return undefined;
+  }
+
+  async waitForRoiFrame(
+    match: (frame: CompleteRoiFrame) => boolean,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<CompleteRoiFrame | undefined> {
+    return this.#waitFor(
+      this.#roiArrivals,
+      this.latestCompleteRoi(match),
+      match,
+      timeoutMs,
+      signal,
+    );
+  }
+
   async waitForAx(
     match: (ax: AxElementsData) => boolean,
     timeoutMs: number,
@@ -420,9 +539,18 @@ export class FrameRing {
     meta: MediaFrameMetaData,
     timeoutMs: number,
     signal: AbortSignal,
+    requireChange?: "new_link",
   ): Promise<AxElementsData | undefined> {
     const targets = pressTargets(previous, meta);
-    if (!targets.size) return undefined;
+    const links =
+      requireChange === "new_link"
+        ? new Set(
+            previous.elements
+              .filter((e) => e.role === "AXLink")
+              .map((e) => e.name),
+          )
+        : undefined;
+    if (!targets.size && !links) return undefined;
     return this.waitForAx(
       (next) => {
         if (
@@ -441,6 +569,10 @@ export class FrameRing {
               (meta.capture_monotonic_ms ?? 0),
         );
         if (!changedFrame) return false;
+        if (links)
+          return next.elements.some(
+            (e) => e.role === "AXLink" && e.name.trim() && !links.has(e.name),
+          );
         const current = pressTargets(next, changedFrame.meta);
         for (const key of targets) if (!current.has(key)) return true;
         return false;
@@ -464,6 +596,11 @@ export class FrameRing {
         clearTimeout(timer);
         listeners.delete(onItem);
         signal.removeEventListener("abort", onAbort);
+        if (this.pendingWaiterCount === 0 && this.#drainWaiters.size > 0) {
+          for (const waiter of [...this.#drainWaiters]) {
+            waiter();
+          }
+        }
         resolve(item);
       };
       const onAbort = (): void => finish();
@@ -478,7 +615,11 @@ export class FrameRing {
   }
 
   #notify(frame: BufferedFrame): void {
-    if (!frame.meta || !frame.jpeg?.byteLength) return;
+    if (!frame.meta) return;
+    if (frame.roiJpeg?.byteLength) {
+      for (const onRoi of this.#roiArrivals) onRoi(frame as CompleteRoiFrame);
+    }
+    if (!frame.jpeg?.byteLength) return;
     for (const onFrame of this.#arrivals) onFrame(frame as CompleteFrame);
   }
 
@@ -529,6 +670,7 @@ export class FrameRing {
     if (existing) {
       const idx = this.#frames.indexOf(existing);
       this.#frames[idx] = { ...existing, roiJpeg, ts };
+      this.#notify(this.#frames[idx]);
       return;
     }
     this.#push({

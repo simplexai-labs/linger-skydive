@@ -1,7 +1,206 @@
+import AppKit
 import CommonCrypto
 import Foundation
 import Network
 import Security
+
+/// 3-tier outbound priority scheduler for UDS WebSocket framing [D2-06]:
+/// - `.control` (0): JSON control envelopes, NACKs, receipts, mic audio, and pinned settled frames (NEVER dropped).
+/// - `.roi` (1): 1:1 Retina `.roiJPEG` + paired `media.frame.meta` (NEVER dropped, behind control).
+/// - `.video` (2): Live `.screenJPEG` + paired `media.frame.meta` (sheds stale older unpinned frames under backpressure).
+public enum OutboundFramePriority: Int, Comparable, Sendable {
+    case control = 0
+    case roi = 1
+    case video = 2
+
+    public static func < (lhs: OutboundFramePriority, rhs: OutboundFramePriority) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+public struct OutboundScheduledUnit: Sendable, Equatable {
+    public struct WireChunk: Sendable, Equatable {
+        public let opcode: UInt8
+        public let payload: Data
+
+        public init(opcode: UInt8, payload: Data) {
+            self.opcode = opcode
+            self.payload = payload
+        }
+    }
+
+    public let priority: OutboundFramePriority
+    public let frameSeq: UInt32?
+    public let chunks: [WireChunk]
+
+    public init(priority: OutboundFramePriority, frameSeq: UInt32? = nil, chunks: [WireChunk]) {
+        self.priority = priority
+        self.frameSeq = frameSeq
+        self.chunks = chunks
+    }
+}
+
+public enum PinVideoFrameResult: Equatable, Sendable {
+    case alreadyTransmitted(UInt32)
+    case promoted(UInt32)
+    case substituted(UInt32)
+    case unavailable
+}
+
+public struct OutboundFrameScheduler: Sendable {
+    public let maxInFlightUnits: Int
+    public let maxQueuedVideoUnits: Int
+
+    public private(set) var inFlightUnits: Int = 0
+    public private(set) var droppedVideoFrames: UInt64 = 0
+
+    private var controlQueue: [OutboundScheduledUnit] = []
+    private var roiQueue: [OutboundScheduledUnit] = []
+    private var videoQueue: [OutboundScheduledUnit] = []
+    private var recentTransmittedSeqs: [UInt32] = []
+
+    public init(maxInFlightUnits: Int = 2, maxQueuedVideoUnits: Int = 1) {
+        self.maxInFlightUnits = max(1, maxInFlightUnits)
+        self.maxQueuedVideoUnits = max(1, maxQueuedVideoUnits)
+    }
+
+    public var queuedControlCount: Int { controlQueue.count }
+    public var queuedROICount: Int { roiQueue.count }
+    public var queuedVideoCount: Int { videoQueue.count }
+
+    mutating func invalidateCapture() {
+        // Control contains receipts, mic data and promoted screen frames.
+        // Keep unrelated traffic and preserve the actual in-flight count.
+        controlQueue.removeAll { $0.frameSeq != nil }
+        roiQueue.removeAll()
+        videoQueue.removeAll()
+        recentTransmittedSeqs.removeAll()
+    }
+
+    // AX cannot overtake its own metadata and pixels. If the source video
+    // was already shed, a newer sequence must never inherit this AX table.
+    mutating func enqueueAX(_ payload: Data, after seq: UInt32) -> Bool {
+        let chunk = OutboundScheduledUnit.WireChunk(opcode: 0x1, payload: payload)
+        if let i = videoQueue.firstIndex(where: { $0.frameSeq == seq }) {
+            let video = videoQueue.remove(at: i)
+            controlQueue.append(.init(priority: .control, frameSeq: seq, chunks: video.chunks + [chunk]))
+        } else if let i = controlQueue.firstIndex(where: { $0.frameSeq == seq }) {
+            let video = controlQueue[i]
+            controlQueue[i] = .init(priority: .control, frameSeq: seq, chunks: video.chunks + [chunk])
+        } else {
+            guard recentTransmittedSeqs.contains(seq) else { return false }
+            controlQueue.append(.init(priority: .control, frameSeq: seq, chunks: [chunk]))
+        }
+        return true
+    }
+
+    public mutating func reset() {
+        inFlightUnits = 0
+        controlQueue.removeAll()
+        roiQueue.removeAll()
+        videoQueue.removeAll()
+        recentTransmittedSeqs.removeAll()
+    }
+
+    public mutating func enqueue(_ unit: OutboundScheduledUnit) {
+        switch unit.priority {
+        case .control:
+            controlQueue.append(unit)
+        case .roi:
+            roiQueue.append(unit)
+        case .video:
+            if videoQueue.count >= maxQueuedVideoUnits {
+                let overflow = (videoQueue.count - maxQueuedVideoUnits) + 1
+                let dropCount = min(overflow, videoQueue.count)
+                if dropCount > 0 {
+                    videoQueue.removeFirst(dropCount)
+                    droppedVideoFrames &+= UInt64(dropCount)
+                }
+            }
+            videoQueue.append(unit)
+        }
+    }
+
+    /// Ensures a settled frame reference can NEVER point at a video frame dropped by backpressure:
+    /// - `.promoted(seq)` if `seq` was waiting in `videoQueue` (moved into `controlQueue` ahead of receipts),
+    /// - `.alreadyTransmitted(seq)` if `seq` is already transmitted or in `controlQueue`,
+    /// - `.substituted(newerSeq)` if `seq` was shed in favor of a fresher `newerSeq > seq` (promoting `newerSeq` if queued),
+    /// - `.unavailable` if no frame `>= seq` was retained or transmitted.
+    public mutating func resolveOrPinSettledVideoFrame(seq: UInt32) -> PinVideoFrameResult {
+        if let idx = videoQueue.firstIndex(where: { $0.frameSeq == seq }) {
+            let unit = videoQueue.remove(at: idx)
+            controlQueue.append(
+                OutboundScheduledUnit(priority: .control, frameSeq: unit.frameSeq, chunks: unit.chunks)
+            )
+            return .promoted(seq)
+        }
+        if controlQueue.contains(where: { $0.frameSeq == seq }) ||
+            recentTransmittedSeqs.contains(seq) {
+            return .alreadyTransmitted(seq)
+        }
+        if let newestIdx = videoQueue.indices.last,
+           let newestSeq = videoQueue[newestIdx].frameSeq,
+           newestSeq > seq {
+            let unit = videoQueue.remove(at: newestIdx)
+            controlQueue.append(
+                OutboundScheduledUnit(priority: .control, frameSeq: unit.frameSeq, chunks: unit.chunks)
+            )
+            return .substituted(newestSeq)
+        }
+        if let newestSent = recentTransmittedSeqs.last(where: { $0 > seq }) {
+            return .substituted(newestSent)
+        }
+        return .unavailable
+    }
+
+    @discardableResult
+    public mutating func pinVideoFrame(seq: UInt32) -> Bool {
+        if case .promoted = resolveOrPinSettledVideoFrame(seq: seq) {
+            return true
+        }
+        return false
+    }
+
+    private mutating func noteTransmitted(_ unit: OutboundScheduledUnit) {
+        guard unit.priority != .roi, let seq = unit.frameSeq,
+              unit.chunks.contains(where: { $0.opcode == 0x2 }) else { return }
+        recentTransmittedSeqs.append(seq)
+        if recentTransmittedSeqs.count > 64 {
+            recentTransmittedSeqs.removeFirst(recentTransmittedSeqs.count - 64)
+        }
+    }
+
+    public mutating func popNextForSend() -> OutboundScheduledUnit? {
+        guard inFlightUnits < maxInFlightUnits else {
+            return nil
+        }
+        if !controlQueue.isEmpty {
+            inFlightUnits += 1
+            let unit = controlQueue.removeFirst()
+            noteTransmitted(unit)
+            return unit
+        }
+        if !roiQueue.isEmpty {
+            inFlightUnits += 1
+            let unit = roiQueue.removeFirst()
+            noteTransmitted(unit)
+            return unit
+        }
+        if !videoQueue.isEmpty {
+            inFlightUnits += 1
+            let unit = videoQueue.removeFirst()
+            noteTransmitted(unit)
+            return unit
+        }
+        return nil
+    }
+
+    public mutating func didCompleteSend() {
+        if inFlightUnits > 0 {
+            inFlightUnits -= 1
+        }
+    }
+}
 
 public final class ControlSocketClient: @unchecked Sendable {
     public typealias TextHandler = @Sendable (WireEnvelope) -> Void
@@ -21,6 +220,7 @@ public final class ControlSocketClient: @unchecked Sendable {
     private var readBuffer = Data()
     private var fragmentedOpcode: UInt8?
     private var fragmentedPayload = Data()
+    private var scheduler = OutboundFrameScheduler(maxInFlightUnits: 1, maxQueuedVideoUnits: 1)
 
     public var onTextFrame: TextHandler?
     public var onBinaryFrame: BinaryHandler?
@@ -40,6 +240,7 @@ public final class ControlSocketClient: @unchecked Sendable {
         readBuffer.removeAll()
         fragmentedOpcode = nil
         fragmentedPayload.removeAll()
+        scheduler.reset()
         lock.unlock()
 
         let tcpOptions = NWProtocolTCP.Options()
@@ -64,6 +265,7 @@ public final class ControlSocketClient: @unchecked Sendable {
         isStopped = true
         let conn = connection
         connection = nil
+        scheduler.reset()
         lock.unlock()
 
         if !alreadyStopped, let conn {
@@ -83,67 +285,226 @@ public final class ControlSocketClient: @unchecked Sendable {
         return outgoingSeq
     }
 
-    public func sendText(type: String, id: String = UUID().uuidString, data: [String: JSONValue]) {
+    public func droppedVideoFrameCount() -> UInt64 {
+        lock.withLock { scheduler.droppedVideoFrames }
+    }
+
+    public func resolveOrPinSettledVideoFrame(seq: UInt32) -> PinVideoFrameResult {
+        let outcome = lock.withLock { scheduler.resolveOrPinSettledVideoFrame(seq: seq) }
+        switch outcome {
+        case .promoted, .substituted:
+            drainOutboundQueue()
+        case .alreadyTransmitted, .unavailable:
+            break
+        }
+        return outcome
+    }
+
+    func invalidateQueuedCapture() {
+        lock.withLock { scheduler.invalidateCapture() }
+    }
+
+    @discardableResult
+    public func pinVideoFrame(seq: UInt32) -> Bool {
+        if case .promoted = resolveOrPinSettledVideoFrame(seq: seq) {
+            return true
+        }
+        return false
+    }
+
+    public func sendText(
+        type: String,
+        id: String = UUID().uuidString,
+        data: [String: JSONValue],
+        correlationId: String? = nil
+    ) {
         let envelope = WireEnvelope(
             type: type,
             id: id,
             seq: nextSeq(),
             ts: Date().timeIntervalSince1970 * 1000.0,
-            data: data
+            data: data,
+            correlationId: correlationId
         )
         guard let encoded = try? WireEnvelope.encode(envelope) else {
             return
         }
-        sendWebSocketFrame(opcode: 0x1, payload: encoded)
+        enqueueScheduledUnit(
+            OutboundScheduledUnit(
+                priority: .control,
+                chunks: [.init(opcode: 0x1, payload: encoded)]
+            )
+        )
+    }
+
+    @discardableResult
+    func sendAXElements(_ data: [String: JSONValue]) -> Bool {
+        guard let seq = data["frame_seq"]?.intValue.flatMap(UInt32.init(exactly:)) else { return false }
+        let envelope = WireEnvelope(type: "ax.elements", id: UUID().uuidString, seq: nextSeq(),
+                                    ts: Date().timeIntervalSince1970 * 1_000, data: data)
+        guard let payload = try? WireEnvelope.encode(envelope) else { return false }
+        let queued = lock.withLock {
+            !isStopped && handshakeComplete && connection != nil && scheduler.enqueueAX(payload, after: seq)
+        }
+        if queued { drainOutboundQueue() }
+        return queued
     }
 
     public func sendBinary(_ frame: MediaFrame) {
         guard let encoded = try? MediaFrameCodec.encode(frame) else {
             return
         }
-        sendWebSocketFrame(opcode: 0x2, payload: encoded)
+        let priority: OutboundFramePriority
+        switch frame.kind {
+        case .micPCM16, .ttsPCM16:
+            priority = .control
+        case .roiJPEG:
+            priority = .roi
+        case .screenJPEG:
+            priority = .video
+        }
+        enqueueScheduledUnit(
+            OutboundScheduledUnit(
+                priority: priority,
+                frameSeq: frame.kind == .screenJPEG ? frame.seq : nil,
+                chunks: [.init(opcode: 0x2, payload: encoded)]
+            )
+        )
     }
 
-    private func sendWebSocketFrame(opcode: UInt8, payload: Data) {
-        lock.lock()
-        let conn = connection
-        let stopped = isStopped
-        let ready = handshakeComplete
-        lock.unlock()
-        guard !stopped, ready, let conn else {
+    /// Atomically pairs `media.frame.meta` + `.screenJPEG` as a single unit so shedding
+    /// a stale video frame under UDS backpressure never orphans `media.frame.meta`.
+    public func sendScreenFrame(meta: [String: JSONValue], frame: MediaFrame, pinned: Bool = false) {
+        let envelope = WireEnvelope(
+            type: "media.frame.meta",
+            id: UUID().uuidString,
+            seq: nextSeq(),
+            ts: Date().timeIntervalSince1970 * 1000.0,
+            data: meta
+        )
+        guard let metaBytes = try? WireEnvelope.encode(envelope),
+              let mediaBytes = try? MediaFrameCodec.encode(frame) else {
             return
         }
-        let wire = encodeWebSocketFrame(opcode: opcode, payload: payload)
-        conn.send(content: wire, completion: .contentProcessed { [weak self] error in
-            if let error {
-                self?.notifyDisconnected(error)
+        enqueueScheduledUnit(
+            OutboundScheduledUnit(
+                priority: pinned ? .control : .video,
+                frameSeq: frame.seq,
+                chunks: [
+                    .init(opcode: 0x1, payload: metaBytes),
+                    .init(opcode: 0x2, payload: mediaBytes),
+                ]
+            )
+        )
+    }
+
+    /// Atomically pairs `media.frame.meta` + `.roiJPEG` on the non-droppable `.roi` tier.
+    public func sendROIFrame(meta: [String: JSONValue]?, frame: MediaFrame) {
+        // Feature crops without their own metadata depend on the matching
+        // full image. Inspect crops carry an independent metadata envelope.
+        if meta == nil {
+            switch resolveOrPinSettledVideoFrame(seq: frame.seq) {
+            case .alreadyTransmitted, .promoted: break
+            case .substituted, .unavailable: return
             }
+        }
+        guard let mediaBytes = try? MediaFrameCodec.encode(frame) else {
+            return
+        }
+        var chunks: [OutboundScheduledUnit.WireChunk] = []
+        if let meta {
+            let envelope = WireEnvelope(
+                type: "media.frame.meta",
+                id: UUID().uuidString,
+                seq: nextSeq(),
+                ts: Date().timeIntervalSince1970 * 1000.0,
+                data: meta
+            )
+            guard let metaBytes = try? WireEnvelope.encode(envelope) else {
+                return
+            }
+            chunks.append(.init(opcode: 0x1, payload: metaBytes))
+        }
+        chunks.append(.init(opcode: 0x2, payload: mediaBytes))
+        enqueueScheduledUnit(
+            OutboundScheduledUnit(
+                priority: .roi,
+                frameSeq: frame.seq,
+                chunks: chunks
+            )
+        )
+    }
+
+    private func enqueueScheduledUnit(_ unit: OutboundScheduledUnit) {
+        let shouldDrain = lock.withLock { () -> Bool in
+            guard !isStopped, handshakeComplete, connection != nil else {
+                return false
+            }
+            scheduler.enqueue(unit)
+            return true
+        }
+        if shouldDrain {
+            drainOutboundQueue()
+        }
+    }
+
+    private func drainOutboundQueue() {
+        let next: (NWConnection, Data)? = lock.withLock {
+            guard !isStopped, handshakeComplete, let conn = connection else {
+                return nil
+            }
+            guard let unit = scheduler.popNextForSend() else {
+                return nil
+            }
+            var combined = Data()
+            for chunk in unit.chunks {
+                combined.append(encodeWebSocketFrame(opcode: chunk.opcode, payload: chunk.payload))
+            }
+            return (conn, combined)
+        }
+        guard let (conn, wireBytes) = next else {
+            return
+        }
+        conn.send(content: wireBytes, completion: .contentProcessed { [weak self] error in
+            guard let self else { return }
+            if let error {
+                self.notifyDisconnected(error, from: conn)
+                return
+            }
+            self.lock.withLock {
+                guard self.connection === conn else { return }
+                self.scheduler.didCompleteSend()
+            }
+            self.drainOutboundQueue()
         })
     }
 
     private func handleState(_ state: NWConnection.State, for conn: NWConnection) {
+        guard lock.withLock({ connection === conn && !isStopped }) else { return }
         switch state {
         case .ready:
             startWebSocketHandshake(on: conn)
         case .failed(let error):
-            notifyDisconnected(error)
+            notifyDisconnected(error, from: conn)
         case .cancelled:
-            notifyDisconnected(nil)
+            notifyDisconnected(nil, from: conn)
         case .waiting(let error):
             if case .posix(let code) = error, code == .ENOENT || code == .ECONNREFUSED {
-                notifyDisconnected(error)
+                notifyDisconnected(error, from: conn)
             }
         default:
             break
         }
     }
 
-    private func notifyDisconnected(_ error: Error?) {
+    private func notifyDisconnected(_ error: Error?, from source: NWConnection) {
         lock.lock()
+        guard connection === source else { lock.unlock(); return }
         let stopped = isStopped
         isStopped = true
         let conn = connection
         connection = nil
+        scheduler.reset()
         lock.unlock()
         conn?.cancel()
         if !stopped {
@@ -158,6 +519,7 @@ public final class ControlSocketClient: @unchecked Sendable {
         let accept = computeAcceptKey(clientKey)
 
         lock.lock()
+        guard connection === conn && !isStopped else { lock.unlock(); return }
         expectedAcceptKey = accept
         lock.unlock()
 
@@ -174,7 +536,7 @@ public final class ControlSocketClient: @unchecked Sendable {
 
         conn.send(content: Data(request.utf8), completion: .contentProcessed { [weak self] error in
             if let error {
-                self?.notifyDisconnected(error)
+                self?.notifyDisconnected(error, from: conn)
                 return
             }
             self?.receiveLoop(on: conn)
@@ -183,19 +545,17 @@ public final class ControlSocketClient: @unchecked Sendable {
 
     private func receiveLoop(on conn: NWConnection) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 256 * 1024) { [weak self] content, _, isComplete, error in
-            guard let self else { return }
+            guard let self, self.lock.withLock({ self.connection === conn && !self.isStopped }) else { return }
             if let error {
-                self.notifyDisconnected(error)
+                self.notifyDisconnected(error, from: conn)
                 return
             }
-            let stopped = self.lock.withLock { self.isStopped }
-            if stopped { return }
 
             if let content, !content.isEmpty {
                 self.processIncomingBytes(content, on: conn)
             }
             if isComplete {
-                self.notifyDisconnected(nil)
+                self.notifyDisconnected(nil, from: conn)
                 return
             }
             self.receiveLoop(on: conn)
@@ -208,6 +568,7 @@ public final class ControlSocketClient: @unchecked Sendable {
         var closeRequested = false
 
         lock.lock()
+        guard connection === conn && !isStopped else { lock.unlock(); return }
         readBuffer.append(data)
 
         if !handshakeComplete {
@@ -222,7 +583,7 @@ public final class ControlSocketClient: @unchecked Sendable {
             guard let headerStr = String(data: headerData, encoding: .utf8),
                   validateHandshakeResponse(headerStr, expectedAccept: expectedAcceptKey) else {
                 lock.unlock()
-                notifyDisconnected(NWError.posix(.EPROTO))
+                notifyDisconnected(NWError.posix(.EPROTO), from: conn)
                 return
             }
             handshakeComplete = true
@@ -250,6 +611,7 @@ public final class ControlSocketClient: @unchecked Sendable {
         }
 
         for item in framesToHandle {
+            guard lock.withLock({ connection === conn && !isStopped }) else { return }
             if item.opcode == 0x1 {
                 if let envelope = try? WireEnvelope.decode(item.payload) {
                     onTextFrame?(envelope)
@@ -262,7 +624,7 @@ public final class ControlSocketClient: @unchecked Sendable {
         }
 
         if closeRequested {
-            notifyDisconnected(nil)
+            notifyDisconnected(nil, from: conn)
         }
     }
 
@@ -399,27 +761,28 @@ public final class ControlSocketClient: @unchecked Sendable {
         return Data(digest).base64EncodedString()
     }
 
+    // Launch Services resolves the handler locally without opening a URL.
+    // Never expose an arbitrary app path or a user-defined bundle name.
+    private static func defaultBrowser() -> [String] {
+        guard let url = URL(string: "https://example.invalid/"),
+              let app = NSWorkspace.shared.urlForApplication(toOpen: url) else { return [] }
+        switch Bundle(url: app)?.bundleIdentifier {
+        case "com.google.Chrome": return ["browser.chrome"]
+        case "com.apple.Safari": return ["browser.safari"]
+        default: return []
+        }
+    }
+
     private func sendAuthFrame() {
         sendText(
             type: "auth",
             data: [
                 "token": .string(authToken),
                 "protocol_version": .int(Int64(SkydiveProtocolConstants.protocolVersion)),
+                "protocol_minor": .int(Int64(SkydiveProtocolConstants.protocolMinorVersion)),
                 "app_version": .string(appVersion),
                 "pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
-                "capabilities": .array([
-                    .string("mic_control"),
-                    .string("playback_state"),
-                    .string("turn_cancel"),
-                    .string("post_state"),
-                    .string("ax_delta_stable_ids"),
-                    .string("roi_frame"),
-                    .string("menu"),
-                    .string("set_value"),
-                    .string("select"),
-                    .string("scroll_to"),
-                    .string("hold_epoch"),
-                ]),
+                "capabilities": .array((SkydiveProtocolConstants.companionCapabilities + Self.defaultBrowser()).map { .string($0) }),
             ]
         )
     }

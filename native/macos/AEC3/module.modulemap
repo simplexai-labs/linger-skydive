@@ -1,0 +1,4 @@
+module SkydiveAEC3 {
+  header "SkydiveAEC3.h"
+  export *
+}

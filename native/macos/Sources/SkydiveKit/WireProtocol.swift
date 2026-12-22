@@ -3,6 +3,14 @@ import Foundation
 
 public enum SkydiveProtocolConstants {
     public static let protocolVersion = 1
+    public static let protocolMinorVersion = 1
+    public static let protocolVersionString = "1.1"
+    public static let hostBundleIdentifier = "com.simplexai.linger.desktop.preview"
+    public static let companionAppName = "LingerSkydive.app"
+    public static let companionBundleIdentifier = "com.heylinger.skydive"
+    public static let companionExecutableName = "linger-skydive"
+    public static let packagedExecutableRelativePath =
+        "Contents/Resources/skydive/LingerSkydive.app/Contents/MacOS/linger-skydive"
     public static let maxScreenFrameBytes = 8 * 1024 * 1024
     public static let mediaHeaderSize = 13
     public static let syntheticEventMagic: Int64 = 0x534B5944 // "SKYD"
@@ -14,7 +22,45 @@ public enum SkydiveProtocolConstants {
         "protected_app",
         "secure_input",
         "tcc_denied",
+        "lease_preempted",
+        "stale_lease_epoch",
     ]
+    public static let companionCapabilities: [String] = [
+        "protocol.v1.1",
+        "binary.roi_jpeg",
+        "roi.native_1x",
+        "settler.atomic_frame_seq",
+        "nack.correlated",
+        "auth.fd_token",
+        "lease.actuator_epoch",
+        "watchdog.kqueue_parent",
+        "audio.playback_gen",
+        "voice.dual_track",
+        "voice.host_mic_reservation",
+        "capture.idle_hibernate",
+        "capture.exclusion_epoch",
+        "mic_control",
+        "playback_state",
+        "turn_cancel",
+        "post_state",
+        "ax_delta_stable_ids",
+        "roi_frame",
+        "menu",
+        "set_value",
+        "select",
+        "scroll_to",
+        "hold_epoch",
+        "timed_key_hold",
+        "speech_hold_v2",
+        "voice.partial_stop_v1",
+        "safety_guardian_v1",
+        "guardian_patch_v1",
+        "browser_address_focus_v1",
+        "item_editor_focus_v1",
+        "speech_focus_v1",
+        "click_pacing_v1",
+        "launcher_history_v1",
+    ] + (WebRTCEchoCanceller.isAvailable ? ["audio.aec3_verified_v1"] : [])
 
     /// Monotonic uptime in milliseconds for cross-component freshness checks.
     public static func monotonicNowMs() -> Double {
@@ -56,6 +102,8 @@ public enum CommandResultCode: String, Codable, Sendable, Equatable {
     case tccDenied = "tcc_denied"
     case protectedApp = "protected_app"
     case secureInput = "secure_input"
+    case leasePreempted = "lease_preempted"
+    case staleLeaseEpoch = "stale_lease_epoch"
     case executionFailed = "execution_failed"
 }
 
@@ -176,22 +224,25 @@ public enum MediaFrameCodec {
 public enum ControlTokenError: Error, Equatable {
     case missingToken
     case unreadableFD(Int32, Int32)
+    case invalidTokenFD(Int32)
+    case tokenTooLarge(Int)
     case unreadableFile(String)
 }
 
 public enum ControlTokenLoader {
+    public static let maxTokenBytes = 4096
     /// Reads the control socket auth token in priority order:
     /// 1. `SKYDIVE_CONTROL_TOKEN_FD` (inherited pipe FD, read to EOF and closed)
     /// 2. `SKYDIVE_CONTROL_TOKEN_FILE` (`0600` file, unlinked immediately after reading)
     /// 3. `SKYDIVE_CONTROL_TOKEN` environment fallback
     public static func load(environment: [String: String] = ProcessInfo.processInfo.environment) throws -> String {
-        if let rawFD = environment["SKYDIVE_CONTROL_TOKEN_FD"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawFD.isEmpty,
-           let fd = Int32(rawFD), fd >= 0 {
+        if let rawFD = environment["SKYDIVE_CONTROL_TOKEN_FD"]?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            guard let fd = Int32(rawFD), fd >= 0 else { throw ControlTokenError.invalidTokenFD(-1) }
             let token = try readAndCloseFD(fd)
-            if !token.isEmpty {
-                return token
-            }
+            // A broken inherited channel cannot authenticate with a stale
+            // fallback left over from a different launcher or session.
+            guard !token.isEmpty else { throw ControlTokenError.missingToken }
+            return token
         }
 
         if let filePath = environment["SKYDIVE_CONTROL_TOKEN_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -212,6 +263,13 @@ public enum ControlTokenLoader {
 
     private static func readAndCloseFD(_ fd: Int32) throws -> String {
         defer { _ = Darwin.close(fd) }
+        var st = Darwin.stat()
+        if Darwin.fstat(fd, &st) == 0 {
+            let fileType = st.st_mode & S_IFMT
+            if fileType == S_IFDIR {
+                throw ControlTokenError.invalidTokenFD(fd)
+            }
+        }
         var collected = Data()
         var buffer = [UInt8](repeating: 0, count: 1024)
         while true {
@@ -219,6 +277,9 @@ public enum ControlTokenLoader {
                 Darwin.read(fd, ptr.baseAddress, ptr.count)
             }
             if n > 0 {
+                if collected.count + n > maxTokenBytes {
+                    throw ControlTokenError.tokenTooLarge(collected.count + n)
+                }
                 collected.append(contentsOf: buffer[0..<n])
             } else if n == 0 {
                 break
@@ -342,13 +403,30 @@ public struct WireEnvelope: Codable, Equatable, Sendable {
     public let seq: UInt64
     public let ts: Double
     public let data: [String: JSONValue]
+    public let v: String?
+    public let correlationId: String?
 
-    public init(type: String, id: String, seq: UInt64, ts: Double, data: [String: JSONValue]) {
+    enum CodingKeys: String, CodingKey {
+        case type, id, seq, ts, data, v
+        case correlationId = "correlation_id"
+    }
+
+    public init(
+        type: String,
+        id: String,
+        seq: UInt64,
+        ts: Double,
+        data: [String: JSONValue],
+        v: String? = nil,
+        correlationId: String? = nil
+    ) {
         self.type = type
         self.id = id
         self.seq = seq
         self.ts = ts
         self.data = data
+        self.v = v
+        self.correlationId = correlationId
     }
 
     public static func encode(_ envelope: WireEnvelope) throws -> Data {
@@ -404,6 +482,8 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
     public let verb: String
     public let args: [JSONValue]
     public let element: ElementRef?
+    /// Requires the observed address field or item editor. Never retargets or moves focus.
+    public let inputFocus: ElementRef?
     public let target: CommandTargetPoint?
     public let endTarget: CommandTargetPoint?
     public let clickCount: Int?
@@ -414,6 +494,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         case verb
         case args
         case element
+        case inputFocus = "input_focus"
         case target
         case endTarget = "end_target"
         case clickCount = "click_count"
@@ -425,6 +506,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         verb: String,
         args: [JSONValue] = [],
         element: ElementRef? = nil,
+        inputFocus: ElementRef? = nil,
         target: CommandTargetPoint? = nil,
         endTarget: CommandTargetPoint? = nil,
         clickCount: Int? = nil,
@@ -434,6 +516,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         self.verb = verb
         self.args = args
         self.element = element
+        self.inputFocus = inputFocus
         self.target = target
         self.endTarget = endTarget
         self.clickCount = clickCount
@@ -492,11 +575,14 @@ public struct StreamingCommandUpdate: Codable, Equatable, Sendable {
 }
 
 public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
+    public let checkId: String?
     public let cmdId: String
     public let mode: SkydiveMode
     public let frameSeq: UInt64
     public let frameGen: UInt64
+    public let leaseEpoch: Int64?
     public let inputCapturePID: Int32?
+    public let inputSpeechSeq: UInt64?
     public let targetBundleId: String?
     public let cmds: [ComputerCommand]
     public let batchSeq: UInt64?
@@ -506,11 +592,14 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
     public let streamUpdates: [StreamingCommandUpdate]?
 
     enum CodingKeys: String, CodingKey {
+        case checkId = "check_id"
         case cmdId = "cmd_id"
         case mode
         case frameSeq = "frame_seq"
         case frameGen = "frame_gen"
+        case leaseEpoch = "lease_epoch"
         case inputCapturePID = "input_capture_pid"
+        case inputSpeechSeq = "input_speech_seq"
         case targetBundleId = "target_bundle_id"
         case cmds
         case batchSeq = "batch_seq"
@@ -522,11 +611,14 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.checkId = try c.decodeIfPresent(String.self, forKey: .checkId)
         self.cmdId = try c.decode(String.self, forKey: .cmdId)
         self.mode = try c.decode(SkydiveMode.self, forKey: .mode)
         self.frameSeq = try c.decodeIfPresent(UInt64.self, forKey: .frameSeq) ?? 0
         self.frameGen = try c.decodeIfPresent(UInt64.self, forKey: .frameGen) ?? 0
+        self.leaseEpoch = try c.decodeIfPresent(Int64.self, forKey: .leaseEpoch)
         self.inputCapturePID = try c.decodeIfPresent(Int32.self, forKey: .inputCapturePID)
+        self.inputSpeechSeq = try c.decodeIfPresent(UInt64.self, forKey: .inputSpeechSeq)
         self.targetBundleId = try c.decodeIfPresent(String.self, forKey: .targetBundleId)
         self.cmds = try c.decodeIfPresent([ComputerCommand].self, forKey: .cmds) ?? []
         self.batchSeq = try c.decodeIfPresent(UInt64.self, forKey: .batchSeq)
@@ -538,10 +630,13 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
 
     public init(
         cmdId: String,
+        checkId: String? = nil,
         mode: SkydiveMode,
         frameSeq: UInt64,
         frameGen: UInt64,
+        leaseEpoch: Int64? = nil,
         inputCapturePID: Int32? = nil,
+        inputSpeechSeq: UInt64? = nil,
         targetBundleId: String? = nil,
         cmds: [ComputerCommand] = [],
         batchSeq: UInt64? = nil,
@@ -550,11 +645,14 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         sleepMode: String? = nil,
         streamUpdates: [StreamingCommandUpdate]? = nil
     ) {
+        self.checkId = checkId
         self.cmdId = cmdId
         self.mode = mode
         self.frameSeq = frameSeq
         self.frameGen = frameGen
+        self.leaseEpoch = leaseEpoch
         self.inputCapturePID = inputCapturePID
+        self.inputSpeechSeq = inputSpeechSeq
         self.targetBundleId = targetBundleId
         self.cmds = cmds
         self.batchSeq = batchSeq
@@ -570,7 +668,10 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
     public let tier: TileBudgetTier
     public let readLabels: Bool?
     public let axFrameSeq: UInt64?
+    public let peekDisplayID: UInt32?
+    public let sourceFrameGen: UInt64?
     public let rect: [Double]?
+    public let roiNative1x: Bool?
     public let captureMonotonicMs: Double?
 
     enum CodingKeys: String, CodingKey {
@@ -578,7 +679,10 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         case tier
         case readLabels = "read_labels"
         case axFrameSeq = "ax_frame_seq"
+        case peekDisplayID = "peek_display_id"
+        case sourceFrameGen = "source_frame_gen"
         case rect
+        case roiNative1x = "roi_native_1x"
         case captureMonotonicMs = "capture_monotonic_ms"
     }
 
@@ -588,6 +692,9 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         rect: [Double]? = nil,
         readLabels: Bool? = nil,
         axFrameSeq: UInt64? = nil,
+        peekDisplayID: UInt32? = nil,
+        sourceFrameGen: UInt64? = nil,
+        roiNative1x: Bool? = nil,
         captureMonotonicMs: Double? = nil
     ) {
         self.requestId = requestId
@@ -595,6 +702,9 @@ public struct ComputerInspectRequestPayload: Codable, Equatable, Sendable {
         self.rect = rect
         self.readLabels = readLabels
         self.axFrameSeq = axFrameSeq
+        self.peekDisplayID = peekDisplayID
+        self.sourceFrameGen = sourceFrameGen
+        self.roiNative1x = roiNative1x
         self.captureMonotonicMs = captureMonotonicMs
     }
 }
@@ -615,17 +725,126 @@ public struct AudioClearPayload: Codable, Equatable, Sendable {
 }
 
 public struct ConfirmRequestPayload: Codable, Equatable, Sendable {
+    func isBound(to session: String?, nowMs: Double) -> Bool {
+        guard let session, sessionId == session, !session.isEmpty,
+              let turnId, !turnId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let actionId, !actionId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let expiresAtMs, expiresAtMs.isFinite, nowMs < expiresAtMs,
+              countdownS > 0, countdownS <= 30 else { return false }
+        return true
+    }
+
+    func responseData(approved: Bool, stale: Bool = false) -> [String: JSONValue] {
+        var data: [String: JSONValue] = [
+            "confirm_id": .string(confirmId),
+            "check_id": .string(checkId),
+            "cmd_id": .string(cmdId),
+            "source": .string(approved ? "tab" : "cancel"),
+            "approved": .bool(approved)
+        ]
+        if stale && !approved { data["code"] = .string("stale_context") }
+        if let sessionId, !sessionId.isEmpty, let turnId, !turnId.isEmpty, let actionId, !actionId.isEmpty {
+            data["session_id"] = .string(sessionId)
+            data["turn_id"] = .string(turnId)
+            data["action_id"] = .string(actionId)
+        }
+        return data
+    }
+
+    public let checkId: String
+    public let frameGen: UInt64
+    public let frameSeq: UInt64?
+    // Populated only by NativeGuardian. Neither peers nor a JSON number can supply this proof.
+    public internal(set) var targetPatchHash: UInt64? = nil
+    public let command: ComputerCommand
+    public let mode: SkydiveMode
+    public let inputCapturePID: Int32?
+    public let targetBundleId: String?
     public let confirmId: String
     public let cmdId: String
     public let summary: String
     public let countdownS: Double
+    public let sessionId: String?
+    public let turnId: String?
+    public let actionId: String?
+    public let expiresAtMs: Double?
+
+    public init(checkId: String, frameGen: UInt64, command: ComputerCommand, mode: SkydiveMode,
+                inputCapturePID: Int32?, targetBundleId: String?, confirmId: String, cmdId: String,
+                summary: String, countdownS: Double, sessionId: String? = nil, turnId: String? = nil,
+                actionId: String? = nil, expiresAtMs: Double? = nil, frameSeq: UInt64? = nil) {
+        self.frameSeq = frameSeq
+        self.checkId = checkId
+        self.frameGen = frameGen
+        self.command = command
+        self.mode = mode
+        self.inputCapturePID = inputCapturePID
+        self.targetBundleId = targetBundleId
+        self.confirmId = confirmId
+        self.cmdId = cmdId
+        self.summary = summary
+        self.countdownS = countdownS
+        self.sessionId = sessionId
+        self.turnId = turnId
+        self.actionId = actionId
+        self.expiresAtMs = expiresAtMs
+    }
 
     enum CodingKeys: String, CodingKey {
+        case checkId = "check_id"
+        case frameGen = "frame_gen"
+        case frameSeq = "frame_seq"
+        case command, mode
+        case inputCapturePID = "input_capture_pid"
+        case targetBundleId = "target_bundle_id"
         case confirmId = "confirm_id"
         case cmdId = "cmd_id"
         case summary
         case countdownS = "countdown_s"
+        case sessionId = "session_id"
+        case turnId = "turn_id"
+        case actionId = "action_id"
+        case expiresAtMs = "expires_at_ms"
     }
+}
+
+public struct ActuatorLeaseSnapshot: Codable, Equatable, Sendable {
+    public let sessionId: String
+    public let owner: String
+    public let leaseId: String
+    public let epoch: Int64
+    public let expiresAtMs: Double
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case owner
+        case leaseId = "lease_id"
+        case epoch
+        case expiresAtMs = "expires_at_ms"
+    }
+
+    public init(sessionId: String, owner: String, leaseId: String, epoch: Int64, expiresAtMs: Double) {
+        self.sessionId = sessionId
+        self.owner = owner
+        self.leaseId = leaseId
+        self.epoch = epoch
+        self.expiresAtMs = expiresAtMs
+    }
+}
+
+public enum SkydiveTCCMatrix {
+    public static let requiredCompanionUsageKeys: Set<String> = [
+        "NSScreenCaptureUsageDescription",
+        "NSMicrophoneUsageDescription",
+        "NSSpeechRecognitionUsageDescription",
+        "NSAppleEventsUsageDescription",
+    ]
+    public static let requiredOuterUsageKeys: Set<String> = [
+        "NSScreenCaptureUsageDescription",
+        "NSMicrophoneUsageDescription",
+        "NSSpeechRecognitionUsageDescription",
+        "NSAppleEventsUsageDescription",
+    ]
 }
 
 public struct InkDrawPayload: Codable, Equatable, Sendable {
@@ -636,8 +855,13 @@ public struct InkDrawPayload: Codable, Equatable, Sendable {
     public let text: String?
     public let ttlMs: Int
     public let clip: [Double]?
+    public var points: [[Double]]? = nil
+    public var angles: [Double]? = nil
+    public var tool: String? = nil
+    public var gesture: String? = nil
 
     enum CodingKeys: String, CodingKey {
+        case points, angles, tool, gesture
         case shape
         case rect
         case end
@@ -754,6 +978,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
     public let isCancel: Bool?
     public let inDialog: Bool?
     public let shortcut: String?
+    public let isSelectableRow: Bool?
+    public let isFocusedEditable: Bool?
 
     enum CodingKeys: String, CodingKey {
         case n, role, name, value, enabled, bounds, actions
@@ -762,6 +988,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         case isCancel = "is_cancel"
         case inDialog = "in_dialog"
         case shortcut
+        case isSelectableRow = "is_selectable_row"
+        case isFocusedEditable = "is_focused_editable"
     }
 
     public init(
@@ -776,7 +1004,9 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         isDefault: Bool? = nil,
         isCancel: Bool? = nil,
         inDialog: Bool? = nil,
-        shortcut: String? = nil
+        shortcut: String? = nil,
+        isSelectableRow: Bool? = nil,
+        isFocusedEditable: Bool? = nil
     ) {
         self.n = n
         self.role = role
@@ -790,6 +1020,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         self.isCancel = isCancel
         self.inDialog = inDialog
         self.shortcut = shortcut
+        self.isSelectableRow = isSelectableRow
+        self.isFocusedEditable = isFocusedEditable
     }
 }
 

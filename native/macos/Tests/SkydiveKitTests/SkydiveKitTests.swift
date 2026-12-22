@@ -84,6 +84,27 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertThrowsError(try ControlTokenLoader.load(environment: [:]))
     }
 
+    func testOnlyDirectHostLaunchAcceptsInheritedSettings() {
+        let fixture = ["SKYDIVE_SETTINGS_SOCKET": "/tmp/example/settings.sock",
+                       "SKYDIVE_SETTINGS_TOKEN": String(repeating: "a", count: 64)]
+        XCTAssertNotNil(HostSettingsSocket(environment: fixture, parentPID: 123))
+        XCTAssertNil(HostSettingsSocket(environment: fixture, parentPID: 1))
+        XCTAssertNil(HostSettingsSocket(environment: [:], parentPID: 123))
+        XCTAssertNil(HostSettingsSocket(environment: ["SKYDIVE_SETTINGS_SOCKET": "/tmp/example/settings.sock"],
+                                        parentPID: 123))
+    }
+
+    func testLockedSessionBlocksOrdinaryAndBackgroundSurfacesEvenWithoutSecureInput() {
+        XCTAssertTrue(PrivacyPolicy.unavailable(nil))
+        XCTAssertTrue(PrivacyPolicy.unavailable([kCGSessionOnConsoleKey: false]))
+        XCTAssertTrue(PrivacyPolicy.unavailable([kCGSessionOnConsoleKey: true, "CGSSessionScreenIsLocked": true]))
+        XCTAssertFalse(PrivacyPolicy.unavailable([kCGSessionOnConsoleKey: true]))
+        let policy = PrivacyPolicy(sessionBlocked: { true })
+        for id in ["com.apple.TextEdit", "test.preview"] {
+            XCTAssertEqual(policy.evaluate(frontmostBundleID: id, secureInputChecker: { false }), .suppressed(.secureInput))
+        }
+    }
+
     func testPrivacyPolicyProtectedBundleIDsAndSecureInput() {
         let policy = PrivacyPolicy(additionalBundleIDs: ["com.1password.1password"])
         XCTAssertEqual(
@@ -1122,10 +1143,11 @@ final class SkydiveKitTests: XCTestCase {
                 recorder.lock.lock()
                 recorder.typedChunks.append(chunk)
                 recorder.lock.unlock()
-            }
+            },
+            backgroundSecureFieldChecker: { _ in false }
         )
 
-        // 1. LiveTyping begin -> delta -> overlap rejected -> delta -> ready
+        // 1. A typing preview may begin. No prefix ever reaches a keyboard.
         let beginRes = executor.execute(payload: ComputerCommandsPayload(
             cmdId: "cmd-s1",
             mode: .drive,
@@ -1133,7 +1155,6 @@ final class SkydiveKitTests: XCTestCase {
             frameGen: 1,
             streamUpdates: [
                 StreamingCommandUpdate(op: .begin, commandId: "lt-1", commandType: "type"),
-                StreamingCommandUpdate(op: .delta, commandId: "lt-1", commandType: "type", append: "hel"),
             ]
         ))
         XCTAssertTrue(beginRes.ok)
@@ -1155,7 +1176,7 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertEqual(overlapRes.error, "overlapping_live_typing")
         XCTAssertEqual(overlapRes.code, .overlappingLiveTyping)
 
-        // Complete lt-1
+        // A ready marker cannot authorize an unreviewed prefix.
         let readyRes = executor.execute(payload: ComputerCommandsPayload(
             cmdId: "cmd-s3",
             mode: .drive,
@@ -1166,12 +1187,13 @@ final class SkydiveKitTests: XCTestCase {
                 StreamingCommandUpdate(op: .ready, commandId: "lt-1", commandType: "type"),
             ]
         ))
-        XCTAssertTrue(readyRes.ok)
+        XCTAssertFalse(readyRes.ok)
+        XCTAssertEqual(readyRes.error, "stream_input_denied")
         XCTAssertNil(executor.currentActiveTypingID())
         recorder.lock.lock()
         let chunks = recorder.typedChunks
         recorder.lock.unlock()
-        XCTAssertEqual(chunks, ["hel", "lo"])
+        XCTAssertTrue(chunks.isEmpty)
 
         // 2. Streaming ink begin -> delta -> cancelled & finalize
         let inkRes = executor.execute(payload: ComputerCommandsPayload(
@@ -1323,7 +1345,7 @@ final class SkydiveKitTests: XCTestCase {
             500.0,
             accuracy: 0.001
         )
-        // NTP fallback when monotonic timestamp is absent
+        // Network time alone cannot shorten the requested wait.
         XCTAssertEqual(
             CommandExecutor.computeRemainingSleepMs(
                 requestedMs: 600,
@@ -1332,7 +1354,7 @@ final class SkydiveKitTests: XCTestCase {
                 captureNtpMs: 5000.0,
                 nowNtpMs: 5400.0
             ),
-            200.0,
+            600.0,
             accuracy: 0.001
         )
 
@@ -1425,23 +1447,24 @@ final class SkydiveKitTests: XCTestCase {
     }
 
     func testWave4ChannelQuietTrackerAndSelectiveAIModifierRelease() {
-        // 3 independent channels: pointer (150ms), keyboard (80ms), click (120ms)
+        // Human motion only delays clicks and drag starts.
         let tracker = ChannelQuietTracker(pointerMs: 150, keyboardMs: 80, clickMs: 120)
         tracker.recordHumanEvent(channel: .pointer, nowMs: 1000.0)
-        XCTAssertEqual(tracker.remainingQuietMs(for: .pointer, nowMs: 1050.0), 100.0, accuracy: 0.001)
-        XCTAssertFalse(tracker.isQuiet(for: .pointer, nowMs: 1050.0))
-        // Keyboard and click remain completely unblocked!
-        XCTAssertEqual(tracker.remainingQuietMs(for: .keyboard, nowMs: 1050.0), 0.0, accuracy: 0.001)
+        XCTAssertTrue(tracker.isQuiet(for: .pointer, nowMs: 1050.0))
         XCTAssertTrue(tracker.isQuiet(for: .keyboard, nowMs: 1050.0))
-        XCTAssertEqual(tracker.remainingQuietMs(for: .click, nowMs: 1050.0), 0.0, accuracy: 0.001)
-        XCTAssertTrue(tracker.isQuiet(for: .click, nowMs: 1050.0))
-        // Expires cleanly after 150ms
-        XCTAssertTrue(tracker.isQuiet(for: .pointer, nowMs: 1150.0))
+        XCTAssertEqual(tracker.remainingQuietMs(for: .click, nowMs: 1050.0), 100.0, accuracy: 0.001)
+        XCTAssertTrue(tracker.isQuiet(for: .click, nowMs: 1150.0))
 
         tracker.recordHumanEvent(channel: .keyboard, nowMs: 2000.0)
         XCTAssertEqual(tracker.remainingQuietMs(for: .keyboard, nowMs: 2030.0), 50.0, accuracy: 0.001)
         XCTAssertTrue(tracker.isQuiet(for: .pointer, nowMs: 2030.0))
-        XCTAssertTrue(tracker.isQuiet(for: .click, nowMs: 2030.0))
+        XCTAssertEqual(tracker.remainingQuietMs(for: .click, nowMs: 2030.0), 50.0, accuracy: 0.001)
+
+        tracker.recordHumanEvent(channel: .click, nowMs: 2100)
+        for action in InputChannel.allCases {
+            XCTAssertEqual(tracker.remainingQuietMs(for: action, nowMs: 2150), 70)
+            XCTAssertTrue(tracker.isQuiet(for: action, nowMs: 2220))
+        }
 
         tracker.updateQuietPeriods(pointerMs: 220, keyboardMs: 60, clickMs: 180)
         let updated = tracker.currentPeriods()
@@ -1599,21 +1622,32 @@ final class SkydiveKitTests: XCTestCase {
                 "A"
             )
         }
+    }
 
-        // Log-distance calibrated pointer kinematics (5200 / 2600 pt/s, ref = 600pt)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 150, mode: .balanced), 0.045, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .balanced), 0.1154, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: .balanced), 0.1829, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1800, mode: .balanced), 0.2308, accuracy: 0.005)
-
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 150, mode: .deliberate), 0.0743, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .deliberate), 0.2308, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: .deliberate), 0.3658, accuracy: 0.005)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1800, mode: .deliberate), 0.4500, accuracy: 0.005)
-
+    func testPointerSpeedPresetsExplicitThresholdAndHeldButtons() {
+        for (distance, seconds) in [(1.5, 0.00088283), (150, 0.05433234), (600, 0.11538462),
+                                    (1200, 0.15209114), (1800, 0.17459334)] {
+            XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: distance, mode: .balanced),
+                           seconds, accuracy: 0.000001)
+            XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: distance, mode: .deliberate),
+                           seconds * 2, accuracy: 0.000001)
+        }
         XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .fast), 0.0)
         XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 600, mode: .balanced, reduceMotion: true), 0.0)
-        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1.5, mode: .balanced), 0.0)
+        XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: .deliberate, dragging: true),
+                       1200.0 / 2600, accuracy: 0.000001)
+        for mode in PointerSpeedMode.allCases {
+            for speed in [1.0, 99.5, 5199, 5200] {
+                XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: mode,
+                                                               explicitSpeedPtPerSec: speed),
+                               1200 / speed, accuracy: 0.000001)
+            }
+            XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: mode,
+                                                           explicitSpeedPtPerSec: 5201), 0)
+            XCTAssertEqual(PointerKinematics.durationSeconds(distancePt: 1200, mode: mode,
+                                                           explicitSpeedPtPerSec: 6000, dragging: true),
+                           0.2, accuracy: 0.000001)
+        }
     }
 
     func testWave4AudioChunkerVoiceProcessingSafetyAndCoordinatorWire() throws {
@@ -1759,11 +1793,11 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .waiting))
         XCTAssertTrue(OverlayWindowController.shouldShowStopButton(for: .paused))
 
-        // Unified capsule widths: idle compact < active compact < expanded inline composer
+        // The stop control uses the existing trailing space of the compact bar.
         let idleW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .idle)
         let activeW = OverlayWindowController.capsuleWidth(isComposerOpen: false, state: .working)
         let expandedW = OverlayWindowController.capsuleWidth(isComposerOpen: true, state: .idle)
-        XCTAssertLessThan(idleW, activeW)
+        XCTAssertEqual(idleW, activeW)
         XCTAssertLessThan(activeW, expandedW)
 
         // Send arrow icon hidden when composer closed or empty; visible only when non-empty
@@ -2746,6 +2780,113 @@ final class SkydiveKitTests: XCTestCase {
         XCTAssertEqual(emitted.last?.0, false)
         XCTAssertEqual(emitted.last?.1, .speaker)
         XCTAssertEqual(emitted.last?.2, 0)
+    }
+
+    func testProtocolV11GoldenFixturesPathLockAndTCCMatrix() throws {
+        // [D4-05] Canonical single companion path lock (never Contents/Helpers)
+        XCTAssertEqual(
+            SkydiveProtocolConstants.packagedExecutableRelativePath,
+            "Contents/Resources/skydive/LingerSkydive.app/Contents/MacOS/linger-skydive"
+        )
+        XCTAssertFalse(SkydiveProtocolConstants.packagedExecutableRelativePath.contains("Contents/Helpers"))
+        XCTAssertEqual(SkydiveProtocolConstants.protocolVersion, 1)
+        XCTAssertEqual(SkydiveProtocolConstants.protocolMinorVersion, 1)
+        XCTAssertEqual(SkydiveProtocolConstants.protocolVersionString, "1.1")
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("protocol.v1.1"))
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("binary.roi_jpeg"))
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("auth.fd_token"))
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("lease.actuator_epoch"))
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("audio.playback_gen"))
+
+        // [D1-06] TCC usage key matrix parity
+        XCTAssertEqual(
+            SkydiveTCCMatrix.requiredCompanionUsageKeys,
+            [
+                "NSScreenCaptureUsageDescription",
+                "NSMicrophoneUsageDescription",
+                "NSSpeechRecognitionUsageDescription",
+                "NSAppleEventsUsageDescription",
+            ]
+        )
+
+        // [D3-01] Golden ROI_JPEG binary frame round-trip (kind=4, seq=0x00010203)
+        let roiFrame = MediaFrame(
+            kind: .roiJPEG,
+            timestamp: 1766200000.5,
+            seq: 0x00010203,
+            payload: Data([0xFF, 0xD8, 0xFF, 0xD9])
+        )
+        let encodedRoi = try MediaFrameCodec.encode(roiFrame)
+        XCTAssertEqual(encodedRoi[0], 4)
+        XCTAssertEqual(Array(encodedRoi[9..<13]), [0x00, 0x01, 0x02, 0x03])
+        XCTAssertEqual(try MediaFrameCodec.decode(encodedRoi), roiFrame)
+
+        // [D3-01] WireEnvelope v1.1 decodes optional v/correlation_id and ignores unknown future keys
+        let v11Json = """
+        {
+          "type": "computer.commands",
+          "id": "srv-cmd-7",
+          "seq": 7,
+          "ts": 1766200000250,
+          "v": "1.1",
+          "correlation_id": "turn-42",
+          "future_envelope_hint": "ignored",
+          "data": {
+            "cmd_id": "cmd-42",
+            "mode": "drive",
+            "frame_seq": 10,
+            "frame_gen": 1,
+            "lease_epoch": 3,
+            "future_cmd_field": true,
+            "cmds": [
+              { "line": "wait 50", "verb": "wait", "args": [50], "future_item_field": "ignored" }
+            ]
+          }
+        }
+        """
+        let decodedEnv = try WireEnvelope.decode(Data(v11Json.utf8))
+        XCTAssertEqual(decodedEnv.type, "computer.commands")
+        XCTAssertEqual(decodedEnv.v, "1.1")
+        XCTAssertEqual(decodedEnv.correlationId, "turn-42")
+        let payloadData = try JSONEncoder().encode(decodedEnv.data)
+        let cmdPayload = try JSONDecoder().decode(ComputerCommandsPayload.self, from: payloadData)
+        XCTAssertEqual(cmdPayload.cmdId, "cmd-42")
+        XCTAssertEqual(cmdPayload.leaseEpoch, 3)
+        XCTAssertEqual(cmdPayload.cmds.count, 1)
+
+        // [D1-05] v1.1 correlation fields never replace the native action binding
+        let confirmJson = """
+        {
+          "confirm_id": "cfm-1",
+          "cmd_id": "cmd-42",
+          "summary": "Submit form",
+          "countdown_s": 30,
+          "session_id": "sess-1",
+          "turn_id": "turn-42",
+          "action_id": "act-99",
+          "expires_at_ms": 1766200030000
+        }
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(ConfirmRequestPayload.self, from: Data(confirmJson.utf8)))
+        var bound = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(confirmJson.utf8)) as? [String: Any])
+        bound["check_id"] = "check-42"
+        bound["frame_gen"] = 1
+        bound["mode"] = "drive"
+        bound["command"] = ["line": "press enter", "verb": "press", "args": ["enter"]] as [String: Any]
+        let confirm = try JSONDecoder().decode(ConfirmRequestPayload.self, from: JSONSerialization.data(withJSONObject: bound))
+        XCTAssertEqual(confirm.actionId, "act-99")
+        XCTAssertEqual(confirm.turnId, "turn-42")
+        XCTAssertTrue(confirm.isBound(to: "sess-1", nowMs: 1_766_200_029_999))
+        XCTAssertFalse(confirm.isBound(to: "sess-1", nowMs: 1_766_200_030_000))
+        XCTAssertFalse(confirm.isBound(to: "sess-2", nowMs: 1_766_200_029_999))
+        for approved in [true, false] {
+            let reply = confirm.responseData(approved: approved)
+            XCTAssertEqual(reply["source"], .string(approved ? "tab" : "cancel"))
+            XCTAssertEqual(reply["session_id"], .string("sess-1"))
+            XCTAssertEqual(reply["check_id"], .string("check-42"))
+            XCTAssertEqual(reply["turn_id"], .string("turn-42"))
+            XCTAssertEqual(reply["action_id"], .string("act-99"))
+        }
     }
 
     private static func encodeServerWSFrame(opcode: UInt8, payload: Data) -> Data {

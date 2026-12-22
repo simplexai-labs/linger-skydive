@@ -33,8 +33,10 @@ public final class PrivacyPolicy: @unchecked Sendable {
 
     private let lock = NSLock()
     private var protectedBundleIDs: Set<String>
+    private let sessionBlocked: @Sendable () -> Bool
 
-    public init(additionalBundleIDs: [String] = []) {
+    public init(additionalBundleIDs: [String] = [], sessionBlocked: @escaping @Sendable () -> Bool = { false }) {
+        self.sessionBlocked = sessionBlocked
         var combined = Self.defaultProtectedBundleIDs
         for item in additionalBundleIDs {
             let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -86,10 +88,19 @@ public final class PrivacyPolicy: @unchecked Sendable {
         if isProtectedBundleID(frontmostBundleID) {
             return .suppressed(.protectedApp)
         }
-        if secureInputChecker() {
+        if sessionBlocked() || secureInputChecker() {
             return .suppressed(.secureInput)
         }
         return .allowed
+    }
+
+    static func unavailable(_ session: [String: Any]?) -> Bool {
+        guard let session, session[kCGSessionOnConsoleKey] as? Bool == true else { return true }
+        return session["CGSSessionScreenIsLocked"] as? Bool == true
+    }
+
+    static func desktopUnavailable() -> Bool {
+        unavailable(CGSessionCopyCurrentDictionary() as? [String: Any])
     }
 }
 
@@ -100,6 +111,17 @@ public struct DisplayFrameSnapshot: Equatable, Sendable {
     public let frameWidth: Int
     public let frameHeight: Int
     public let scale: Double
+}
+
+extension ComputerCommandsPayload {
+    // The host's final drain has no observation or action target. A bundle can
+    // identify the original hold, but cannot select a recipient for the up.
+    var isHeldInputCleanup: Bool {
+        (mode == .drive || mode == .background) && !cmdId.isEmpty &&
+        checkId == nil && inputCapturePID == nil && inputCaptureMonotonicMs == nil &&
+        inputCaptureNtpMs == nil && sleepMode == nil && streamUpdates?.isEmpty != false &&
+        cmds == [ComputerCommand(line: "release all", verb: "release", args: [.string("all")])]
+    }
 }
 
 public final class DisplayFrameFence: @unchecked Sendable {

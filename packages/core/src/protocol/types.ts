@@ -4,6 +4,7 @@ export const AUTH_TIMEOUT_MS = 5_000;
 export const BINARY_HEADER_BYTES = 13;
 export const MAX_JPEG_BYTES = 8 * 1024 * 1024;
 export const MAX_WAIT_MS = 10_000;
+export const MAX_CLICK_PACING_MS = 10_000;
 export const CONFIRM_COUNTDOWN_SECONDS = 30;
 export const SKYDIVE_EVENT_SOURCE_USER_DATA = 0x534b5944;
 
@@ -33,7 +34,11 @@ export type SkydiveMicState =
   | "paused"
   | "unavailable";
 export type SkydiveMicControlAction = "start" | "stop" | "mute" | "unmute";
-export type SkydiveLauncherState = "closed" | "visible" | "working";
+export type SkydiveLauncherState =
+  | "closed"
+  | "returning"
+  | "visible"
+  | "working";
 export type SkydiveBuddyState =
   | "idle"
   | "listening"
@@ -66,7 +71,10 @@ export type SkydiveNackReason =
   | "tcc_denied"
   | "user_stop"
   | "shutdown"
-  | "update_if_idle";
+  | "update_if_idle"
+  | "lease_preempted"
+  | "stale_lease_epoch"
+  | "unknown_future_reason";
 
 export type SkydivePermissionValue = "granted" | "denied" | "not_determined";
 export type SkydiveBinaryPermissionValue = "granted" | "denied";
@@ -77,6 +85,12 @@ export type SkydivePermissionName =
 export type SkydivePermissionAction = "prompt" | "open_settings" | "relaunch";
 
 export type SkydiveInkShape =
+  | "line"
+  | "fill"
+  | "polyline"
+  | "arc"
+  | "ink"
+  | "platter"
   | "circle"
   | "highlight"
   | "arrow"
@@ -103,6 +117,8 @@ export type SkydiveCommandResultCode =
   | "tcc_denied"
   | "protected_app"
   | "secure_input"
+  | "lease_preempted"
+  | "stale_lease_epoch"
   | "execution_failed";
 export type SkydiveAudioClearReason =
   | "user_barge_in"
@@ -188,6 +204,8 @@ export interface SkydiveAnchor {
 }
 
 export interface SkydivePermissionsStatus {
+  /** A one-shot native privacy recheck. Never authorizes desktop input or audio. */
+  readonly text_only_safe?: boolean;
   readonly screen_recording: SkydivePermissionValue;
   readonly accessibility: SkydiveBinaryPermissionValue;
   readonly microphone: SkydivePermissionValue;
@@ -213,6 +231,8 @@ export interface SkydiveEnvelope<
   readonly seq: number;
   readonly ts: number;
   readonly data: TData;
+  readonly v?: string;
+  readonly correlation_id?: string;
 }
 
 export interface SkydiveBinaryFrame {
@@ -223,21 +243,41 @@ export interface SkydiveBinaryFrame {
 }
 
 export interface SessionCreatedData {
+  /** A running host audio track survives companion restarts. */
+  readonly host_mic_reservation_id?: string;
   readonly launcher_shortcut?: string;
   readonly session_id: string;
   readonly mode: SkydiveMode;
   readonly capabilities: readonly string[];
+  readonly negotiated_capabilities?: readonly string[];
   readonly protected_bundle_ids: readonly string[];
   readonly protocol_version?: number;
+  readonly protocol_minor?: number;
   readonly visible?: boolean;
   readonly voice_stt_mode?: SkydiveVoiceSttMode;
   readonly anchor?: SkydiveAnchor;
   readonly frame_rate?: number;
   readonly shows_cursor?: boolean;
+  readonly single_display?: boolean;
   readonly target_bundle_id?: string;
   readonly quiet_periods?: SkydiveQuietPeriods;
   readonly pointer_speed_mode?: SkydivePointerSpeedMode;
   readonly enable_private_spi?: boolean;
+  readonly exclusion_epoch?: number;
+  readonly excluded_window_ids?: readonly number[];
+}
+
+export interface SessionLeaseData {
+  readonly session_id: string;
+  readonly owner: string;
+  readonly lease_id: string;
+  readonly epoch: number;
+  readonly expires_at_ms: number;
+}
+
+export interface UiExcludedWindowsData {
+  readonly exclusion_epoch?: number;
+  readonly window_ids: readonly number[];
 }
 
 export interface ComputerLabelUpdatedData {
@@ -266,11 +306,43 @@ export interface ComputerCommandTargetPoint {
   readonly space?: "points" | "norm1000" | "pixels";
 }
 
+/** A display-only pause. The separate Guardian protocol owns approvals. */
+export type ClickPacingArgs =
+  | readonly ["cancel"]
+  | readonly [ms: number, x: number, y: number, action: string];
+
+export function isClickPacingAction(value: unknown): value is string {
+  return (
+    typeof value === "string" && /^\p{L}[\p{L}\p{M} '’-]{0,31}$/u.test(value)
+  );
+}
+
+export function isClickPacingArgs(value: unknown): value is ClickPacingArgs {
+  if (!Array.isArray(value)) return false;
+  if (value.length === 1) return value[0] === "cancel";
+  if (value.length !== 4) return false;
+  const [ms, x, y, action] = value;
+  return (
+    Number.isFinite(ms) &&
+    ms > 0 &&
+    ms <= MAX_CLICK_PACING_MS &&
+    Number.isFinite(x) &&
+    x >= 0 &&
+    x <= 32768 &&
+    Number.isFinite(y) &&
+    y >= 0 &&
+    y <= 32768 &&
+    isClickPacingAction(action)
+  );
+}
+
 export interface ComputerCommandItem {
   readonly line: string;
   readonly verb: string;
   readonly args: readonly (string | number)[];
   readonly element?: ComputerCommandElementRef;
+  /** Require this editor to still be focused before inserting or submitting a browser query. */
+  readonly input_focus?: ComputerCommandElementRef;
   readonly target?: ComputerCommandTargetPoint;
   readonly end_target?: ComputerCommandTargetPoint;
   readonly click_count?: number;
@@ -292,11 +364,15 @@ export interface StreamingCommandUpdate {
 }
 
 export interface ComputerCommandsData {
+  /** A focus-relative first keyboard action must still address the speech-onset control. */
+  readonly input_speech_seq?: number;
+  readonly check_id?: string;
   readonly input_capture_pid?: number;
   readonly cmd_id: string;
   readonly mode: SkydiveMode;
   readonly frame_seq: number;
   readonly frame_gen: number;
+  readonly lease_epoch?: number;
   readonly target_bundle_id?: string;
   readonly cmds: readonly ComputerCommandItem[];
   readonly batch_seq?: number;
@@ -307,17 +383,22 @@ export interface ComputerCommandsData {
 }
 
 export interface ComputerHoldData {
+  readonly speech_seq?: number;
   readonly hold_epoch: number;
   readonly held: boolean;
 }
 
 export interface ComputerInspectRequestData {
+  /** Switch the observed view only. This must never synthesize pointer input. */
+  readonly peek_display_id?: number;
+  readonly source_frame_gen?: number;
   readonly request_id: string;
   readonly tier: SkydiveTileBudgetTier;
   readonly read_labels?: boolean;
   /** Repeat the accessibility scan only while this frame is still current. */
   readonly ax_frame_seq?: number;
   readonly rect?: readonly [number, number, number, number];
+  readonly roi_native_1x?: boolean;
   readonly capture_monotonic_ms?: number;
 }
 
@@ -326,18 +407,40 @@ export interface AudioClearData {
   readonly cleared_before_seq?: number;
 }
 
+export type GuardianOutcome =
+  | "allowed"
+  | "blocked"
+  | "cancelled"
+  | "unavailable";
+
 export interface ComputerSafetyEventData {
+  readonly check_id?: string;
   readonly cmd_id: string;
-  readonly outcome: SkydiveSafetyOutcome;
+  readonly outcome?: SkydiveSafetyOutcome | GuardianOutcome;
+  readonly explanation?: string;
   readonly risk?: number;
   readonly reason?: string;
 }
 
-export interface ConfirmRequestData {
+export interface GuardianBinding {
+  readonly frame_seq: number;
+  readonly check_id: string;
+  readonly command: ComputerCommandItem;
+  readonly mode: SkydiveMode;
+  readonly frame_gen: number;
+  readonly input_capture_pid?: number;
+  readonly target_bundle_id?: string;
+}
+
+export interface ConfirmRequestData extends GuardianBinding {
   readonly confirm_id: string;
   readonly cmd_id: string;
   readonly summary: string;
   readonly countdown_s: number;
+  readonly session_id?: string;
+  readonly turn_id?: string;
+  readonly action_id?: string;
+  readonly expires_at_ms?: number;
 }
 
 export interface SayData {
@@ -347,6 +450,10 @@ export interface SayData {
 
 export interface InkDrawData {
   readonly shape: SkydiveInkShape;
+  readonly points?: readonly (readonly [number, number])[];
+  readonly angles?: readonly [number, number];
+  readonly tool?: string;
+  readonly gesture?: string;
   readonly rect: readonly [number, number, number, number];
   readonly end?: readonly [number, number];
   readonly color?: string;
@@ -362,6 +469,7 @@ export interface InkClearData {
 export interface UiVisibilityData {
   readonly visible: boolean;
   readonly open_composer?: boolean;
+  readonly focus_composer?: boolean;
   readonly anchor?: SkydiveAnchor;
 }
 
@@ -369,6 +477,7 @@ export interface SettingsResponseData {
   readonly mode?: SkydiveMode;
   readonly frame_rate?: number;
   readonly shows_cursor?: boolean;
+  readonly single_display?: boolean;
   readonly request_id: string;
   readonly sections?: readonly SkydiveSettingsSection[];
   readonly error?: string;
@@ -376,6 +485,7 @@ export interface SettingsResponseData {
   readonly quiet_periods?: SkydiveQuietPeriods;
   readonly pointer_speed_mode?: SkydivePointerSpeedMode;
   readonly enable_private_spi?: boolean;
+  readonly excluded_window_ids?: readonly number[];
 }
 
 export interface PermissionsCommandData {
@@ -394,12 +504,21 @@ export interface TurnCancelData {
   readonly interrupt_ntp_ms?: number;
 }
 
-export interface MicControlData {
-  readonly action: SkydiveMicControlAction;
-  readonly commit?: boolean;
-}
+export type MicControlData =
+  | {
+      readonly action: SkydiveMicControlAction;
+      readonly commit?: boolean;
+      readonly reservation_id?: never;
+    }
+  | {
+      readonly action: "reserve_for_host" | "release_from_host";
+      readonly reservation_id: string;
+      readonly commit?: never;
+    };
 
 export interface MicStateData {
+  readonly reservation_id?: string;
+  readonly reserved_for_host?: boolean;
   readonly state: SkydiveMicState;
   readonly reason?: string;
 }
@@ -412,17 +531,21 @@ export interface AudioPlaybackStateData {
   readonly playback_gen: number;
   readonly route?: SkydiveAudioOutputRoute;
   readonly tail_ms?: number;
+  readonly aec_full_duplex?: boolean;
 }
 
 export interface AudioPlaybackRouteStateData {
   readonly playing: boolean;
   readonly route?: SkydiveAudioOutputRoute;
   readonly tail_ms?: number;
+  readonly playback_gen?: number;
+  readonly aec_full_duplex?: boolean;
 }
 
 export interface AuthData {
   readonly token: string;
   readonly protocol_version: number;
+  readonly protocol_minor?: number;
   readonly app_version: string;
   readonly pid: number;
   readonly capabilities?: readonly string[];
@@ -440,14 +563,26 @@ export interface InputTextData {
 export interface InputAudioData {
   readonly sample_rate: number;
   readonly commit: boolean;
+  /** Held launcher gesture. Mid-sentence silence must not submit it. */
+  readonly until_release?: boolean;
 }
 
 export interface VoiceSpeechOnsetData {
   readonly seq: number;
+  /** An emergency pointer rollback is not an approved drop. Never replay it. */
+  readonly release_status?: "effect_unknown" | "release_failed";
+  readonly monotonic_ms?: number;
+}
+
+/** Recognition snapshot for the current speech_onset. Never a task or tool grant. */
+export interface VoicePartialTranscriptData {
+  readonly seq: number;
+  readonly partial_text: string;
   readonly monotonic_ms?: number;
 }
 
 export interface VoiceSpeculativePauseData {
+  readonly onset_seq?: number;
   readonly seq: number;
   readonly pause_ms: number;
   readonly monotonic_ms?: number;
@@ -480,15 +615,44 @@ export interface VisualLabel {
   readonly text: string;
   readonly bounds: readonly [number, number, number, number];
   readonly ax_actionable?: boolean;
+  /** Current-frame AX hit, never an index into the control table. */
+  readonly ax_target?: VisualLabelTarget;
+}
+
+export type VisualLabelTarget = Pick<
+  AxElementEntry,
+  "role" | "name" | "bounds" | "actions" | "ax_identifier"
+> &
+  Required<
+    Pick<
+      AxElementEntry,
+      "enabled" | "is_default" | "is_cancel" | "in_dialog" | "shortcut"
+    >
+  > & { readonly pid: number };
+
+export interface DisplayTile {
+  readonly display_id: number;
+  /** Top-left pixel coordinates in the JPEG. Tile zero is the working view. */
+  readonly pixel_rect: readonly [number, number, number, number];
 }
 
 export interface MediaFrameMetaData {
+  readonly exclusion_epoch?: number;
+  /** Large view then unique navigation targets along the right or bottom edge. Omit the active preview. */
+  readonly tiles?: readonly DisplayTile[];
+  readonly interruption_revision?: number;
+  /** Native capture clock is past every outstanding human quiet period. */
+  readonly resume_ready?: boolean;
   readonly can_read_labels?: boolean;
   readonly can_verify_choice?: boolean;
   /** A live frame superseded a pinned, initially unlabelled surface. */
   readonly replaced_surface_seq?: number;
+  /** Only set together on standard frames compared with a pre-action luma grid. */
+  readonly verification_cmd_id?: string;
+  readonly screen_unchanged_after_action?: boolean;
   readonly visual_labels?: readonly VisualLabel[];
   readonly roi_rect?: readonly [number, number, number, number];
+  readonly roi_native_1x?: boolean;
   /** Frame-pixel coordinates where the companion drew an in-memory post-action crosshair. */
   readonly last_pointer_marker?: readonly [number, number];
   readonly capture_pid?: number;
@@ -512,6 +676,10 @@ export interface MediaFrameMetaData {
   readonly tile_count?: number;
 }
 
+export function isSecureTextRole(role: string | undefined): boolean {
+  return /^(?:ax|ns)securetextfield$/i.test(role?.trim() ?? "");
+}
+
 export interface AxElementEntry {
   readonly n: number;
   readonly role: string;
@@ -521,6 +689,9 @@ export interface AxElementEntry {
   readonly bounds: readonly [number, number, number, number];
   readonly actions: readonly string[];
   readonly ax_identifier?: string;
+  /** Native-only proof for the current snapshot, never derived from model text. */
+  readonly is_focused_editable?: boolean;
+  readonly is_selectable_row?: boolean;
   readonly is_default?: boolean;
   readonly is_cancel?: boolean;
   readonly in_dialog?: boolean;
@@ -563,27 +734,41 @@ export interface ComputerCommandResultsData {
   readonly held_modifiers?: readonly string[];
   readonly aborted_at?: number;
   readonly post_state?: CommandPostState;
+  readonly lease_epoch?: number;
   readonly received_monotonic_ms?: number;
   readonly started_monotonic_ms?: number;
   readonly completed_monotonic_ms?: number;
 }
 
 export interface ComputerInputNackData {
+  readonly interruption_revision?: number;
   readonly reason: SkydiveNackReason;
+  readonly raw_reason?: string;
   readonly held_released: readonly string[];
   readonly scope?: SkydiveInterruptScope;
+  readonly cmd_id?: string;
+  readonly correlation_id?: string;
+  readonly lease_epoch?: number;
   readonly interrupt_monotonic_ms?: number;
   readonly interrupt_ntp_ms?: number;
 }
 
 export interface ConfirmResponseData {
+  readonly code?: "stale_context";
+  readonly check_id?: string;
+  readonly cmd_id?: string;
+  readonly source?: "tab" | "cancel";
   readonly confirm_id: string;
   readonly approved: boolean;
+  readonly session_id?: string;
+  readonly turn_id?: string;
+  readonly action_id?: string;
 }
 
 export interface LauncherStateData {
   readonly visible: boolean;
   readonly working: boolean;
+  readonly returning?: boolean;
   readonly state: SkydiveBuddyState;
   readonly settings_ready: boolean;
 }
@@ -591,6 +776,26 @@ export interface LauncherStateData {
 export interface UiActionData {
   readonly action: "open_settings" | "toggle_mode" | "stop";
   readonly payload?: Record<string, unknown>;
+}
+
+export type SkydiveCapturePowerTarget = "active" | "hibernate";
+
+export type SkydiveCaptureLifecycleState = "active" | "draining" | "hibernated";
+
+export interface CapturePowerData {
+  readonly state: SkydiveCapturePowerTarget;
+  readonly reason?: string;
+  readonly drain_timeout_ms?: number;
+  readonly request_id?: string;
+}
+
+export interface CaptureStateData {
+  readonly state: SkydiveCaptureLifecycleState;
+  readonly generation: number;
+  readonly drained_commands: number;
+  readonly drained_inspects: number;
+  readonly reason?: string;
+  readonly request_id?: string;
 }
 
 export interface SettingsRequestData {
@@ -601,6 +806,7 @@ export interface SettingsRequestData {
 
 export type HostToCompanionMessage =
   | SkydiveEnvelope<"session.created", SessionCreatedData>
+  | SkydiveEnvelope<"launcher.history", { prompts: readonly string[] }>
   | SkydiveEnvelope<"computer.label.updated", ComputerLabelUpdatedData>
   | SkydiveEnvelope<"computer.commands", ComputerCommandsData>
   | SkydiveEnvelope<"computer.hold", ComputerHoldData>
@@ -619,6 +825,9 @@ export type HostToCompanionMessage =
   | SkydiveEnvelope<"permissions.relaunch", PermissionsCommandData>
   | SkydiveEnvelope<"turn.cancel", TurnCancelData>
   | SkydiveEnvelope<"mic.control", MicControlData>
+  | SkydiveEnvelope<"session.lease", SessionLeaseData>
+  | SkydiveEnvelope<"ui.excluded_windows", UiExcludedWindowsData>
+  | SkydiveEnvelope<"capture.power", CapturePowerData>
   | SkydiveEnvelope<"session.stop", SessionStopData>;
 
 export type CompanionToHostMessage =
@@ -627,6 +836,7 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"input.audio.start", InputAudioData>
   | SkydiveEnvelope<"input.audio.end", InputAudioData>
   | SkydiveEnvelope<"voice.speech_onset", VoiceSpeechOnsetData>
+  | SkydiveEnvelope<"voice.partial_transcript", VoicePartialTranscriptData>
   | SkydiveEnvelope<"voice.speculative_pause", VoiceSpeculativePauseData>
   | SkydiveEnvelope<"voice.speech_resumed", VoiceSpeechResumedData>
   | SkydiveEnvelope<"audio.clear", AudioClearData>
@@ -643,4 +853,5 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"permissions.status", SkydivePermissionsStatus>
   | SkydiveEnvelope<"permissions.request", SkydivePermissionsStatus>
   | SkydiveEnvelope<"settings.get", SettingsRequestData>
-  | SkydiveEnvelope<"settings.set", SettingsRequestData>;
+  | SkydiveEnvelope<"settings.set", SettingsRequestData>
+  | SkydiveEnvelope<"capture.state", CaptureStateData>;

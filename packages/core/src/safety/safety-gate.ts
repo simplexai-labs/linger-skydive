@@ -2,11 +2,21 @@ import path from "node:path";
 import type { ParsedCommand } from "../parser/line-parser.js";
 import {
   isProtectedBundleId,
+  isSecureTextRole,
   type AxElementEntry,
   type SkydiveMode,
   type SkydiveSafetyOutcome,
+  type VisualLabel,
 } from "../protocol/types.js";
-import { HeuristicFastDecider, type FastDecider } from "./fast-decider.js";
+import {
+  activationKey,
+  HeuristicFastDecider,
+  buildTargetIdentity,
+  type FastDecider,
+  type SkydiveActionProvenance,
+  type SkydiveRiskClass,
+  type SkydiveTargetIdentity,
+} from "./fast-decider.js";
 
 export const RISK_CONFIRM_THRESHOLD = 0.6;
 
@@ -79,15 +89,44 @@ const HARD_DENY_PATTERNS: readonly RegExp[] = [
   /\breg\s+delete\s+hk(?:lm|cu)\b/,
 ];
 
-const ALWAYS_CONFIRM_SHORTCUTS = new Set([
-  "cmd+delete",
-  "cmd+shift+delete",
-  "cmd+option+delete",
-  "shift+forwarddelete",
-  "cmd+return",
-  "cmd+enter",
-  "cmd+shift+d",
-]);
+function requiresShortcutApproval(
+  normalized: string,
+  inFinder = false,
+): boolean {
+  const parts = normalized.split("+");
+  const command = parts.includes("cmd");
+  const shift = parts.includes("shift");
+  return (
+    ((command || parts.includes("ctrl")) &&
+      (parts.includes("return") || parts.includes("enter"))) ||
+    (command && shift && parts.includes("d")) ||
+    (parts.some(isDeleteKey) &&
+      (command || inFinder || (shift && parts.includes("forwarddelete"))))
+  );
+}
+
+function isDeleteKey(key: string): boolean {
+  return /^(?:delete|backspace|del|forwarddelete)$/iu.test(key.trim());
+}
+
+// The companion verifies the focused element and window again before input.
+// Web pages and app names cannot opt in by imitating a mail control label.
+export function isMailBundle(bundleId: string | undefined): boolean {
+  return /^(?:com\.apple\.mail|org\.mozilla\.thunderbird|com\.microsoft\.outlook)$/iu.test(
+    bundleId ?? "",
+  );
+}
+
+export function isMailDeletion(
+  command: ParsedCommand,
+  bundleId: string | undefined,
+): boolean {
+  return (
+    isMailBundle(bundleId) &&
+    (command.verb === "press" || command.verb === "hold") &&
+    !!command.keys?.some(isDeleteKey)
+  );
+}
 
 const ACTIONABLE_CONFIRM_ROLES = new Set([
   "axbutton",
@@ -99,14 +138,168 @@ const ACTIONABLE_CONFIRM_ROLES = new Set([
   "axcheckbox",
 ]);
 
-const HIGH_RISK_ELEMENT_PATTERN =
-  /\b(?:send|resend|delete|erase|trash|empty\s+trash|format|pay|purchase|buy\s+now|checkout|transfer|wire|destroy|uninstall|revoke|publish|sign\s+out|log\s+out)\b/i;
+// Keep in sync with NativeGuardian.isSensitive. English tokens can touch Han
+// characters, while Chinese labels have no word boundary requirement.
+const SENSITIVE_OPERATION =
+  /(?<![a-z0-9_])(?:rm|rmdir|unlink|trash|erase|delete|remove|move\s+to\s+(?:the\s+)?bin|empty\s+bin|pay|payment|purchase|buy|checkout|transfer|wire|(?:place|submit)\s+order|format|destroy|uninstall|revoke|publish|(?:sign|log)[\s-]*out|(?:cancel|close|deactivate)\s+account)(?![a-z0-9_])/iu;
+const ACTIVATION_ONLY = /(?<![a-z0-9_])(?:send|resend)(?![a-z0-9_])/iu;
+const SENSITIVE_CHINESE =
+  /\u79fb\u5230\u5e9f\u7eb8\u7bd3|\u79fb\u81f3\u5e9f\u7eb8\u7bd3|\u6e05\u5012\u5e9f\u7eb8\u7bd3|\u6e05\u7a7a\u5e9f\u7eb8\u7bd3|\u6e05\u7a7a\u56de\u6536\u7ad9|\u786e\u8ba4\u53d1\u9001|\u63d0\u4ea4\u8ba2\u5355|\u7acb\u5373\u8d2d\u4e70|\u7acb\u5373\u652f\u4ed8|\u786e\u8ba4\u652f\u4ed8|\u786e\u8ba4\u8f6c\u8d26|\u64a4\u9500\u6743\u9650|\u9000\u51fa\u767b\u5f55|\u6ce8\u9500\u8d26\u53f7|\u683c\u5f0f\u5316|\u5220\u9664|\u4ed8\u6b3e|\u652f\u4ed8|\u8f6c\u8d26|\u8d2d\u4e70|\u7ed3\u8d26|\u4e0b\u5355|\u53d1\u9001|\u7fa4\u53d1|\u53d1\u5e03|\u62b9\u6389|\u9500\u6bc1|\u5378\u8f7d|\u540a\u9500|\u767b\u51fa|\u91cd\u53d1/u;
+
+type OperationPurpose = "activation" | "editing";
+
+function highRiskLabel(
+  label: string,
+  purpose: OperationPurpose = "activation",
+): string | undefined {
+  const normalized = normalizeElementLabel(label);
+  const match =
+    SENSITIVE_OPERATION.exec(normalized) ??
+    (purpose === "activation" ? ACTIVATION_ONLY.exec(normalized) : null) ??
+    SENSITIVE_CHINESE.exec(normalized.replace(/\s+/gu, ""));
+  return match?.[0]?.toLowerCase();
+}
+
+type ActivationTarget = Pick<
+  SafetyContext,
+  "targetElement" | "observedTargetElement" | "targetPoint"
+>;
+
+function isContainer(el: AxElementEntry): boolean {
+  return /^(?:axgroup|axwebarea|axdocument|axwindow|axscrollarea|axapplication)$/iu.test(
+    el.role.trim(),
+  );
+}
+
+function hasNamedControl(el: AxElementEntry | undefined): boolean {
+  if (!el || el.enabled === false || !normalizeElementLabel(el.name))
+    return false;
+  // Match NativeGuardian.Target.hasControlIdentity. A page or a plain text
+  // label does not establish which control an action will activate.
+  const role = el.role.trim().toLowerCase();
+  return (
+    (ACTIONABLE_CONFIRM_ROLES.has(role) && !el.is_default && !el.in_dialog) ||
+    ["axtextfield", "axtextarea", "axsearchfield"].includes(role)
+  );
+}
+
+function isMailPreparation(
+  command: ParsedCommand,
+  ctx: SafetyContext,
+): boolean {
+  const el = ctx.targetElement;
+  if (
+    !el ||
+    ctx.mode !== "drive" ||
+    !isMailBundle(ctx.frontmostBundleId) ||
+    (ctx.targetBundleId && ctx.targetBundleId !== ctx.frontmostBundleId) ||
+    ctx.heldModifiers?.length ||
+    el.enabled !== true ||
+    el.in_dialog ||
+    el.is_default ||
+    el.is_cancel
+  )
+    return false;
+  if (command.verb === "select") {
+    return (
+      command.elementIndex === el.n &&
+      el.is_selectable_row === true &&
+      (el.role === "AXRow" || el.role === "AXCell") &&
+      !!normalizeElementLabel(el.name) &&
+      !isSensitiveOperation(el.name)
+    );
+  }
+  return (
+    command.verb === "press" &&
+    command.keys?.length === 1 &&
+    isDeleteKey(command.keys[0]!) &&
+    el.is_focused_editable === true &&
+    /^AX(?:TextField|TextArea|SearchField)$/u.test(el.role)
+  );
+}
+
+function activatesTarget(
+  command: ParsedCommand,
+  held?: readonly string[],
+): boolean {
+  return (
+    isControlActivation(command) ||
+    command.verb === "drag" ||
+    command.verb === "select" ||
+    (command.verb === "hold" &&
+      !!command.keys?.some((k) => k.startsWith("mouse:"))) ||
+    (command.verb === "move" && !!held?.some((k) => k.startsWith("mouse:"))) ||
+    activationKey(command, held) !== undefined
+  );
+}
+
+export function requiresCurrentTarget(
+  command: ParsedCommand,
+  bundle: string | undefined,
+  request: string | undefined,
+  held?: readonly string[],
+): boolean {
+  return (
+    isMailDeletion(command, bundle) ||
+    (activatesTarget(command, held) &&
+      (isMailBundle(bundle) || isSensitiveOperation(request ?? "")))
+  );
+}
+
+export function hasVerifiedTarget(
+  command: ParsedCommand,
+  ctx: SafetyContext,
+): boolean {
+  return (
+    isMailPreparation(command, ctx) ||
+    (!isMailDeletion(command, ctx.targetBundleId ?? ctx.frontmostBundleId) &&
+      hasNamedControl(ctx.targetElement) &&
+      (command.verb !== "drag" ||
+        hasNamedControl(ctx.dragDestination?.targetElement)))
+  );
+}
+
+// The hit target can be an unnamed canvas control with only an OCR label.
+// Never use the recognized text to authorize an operation.
+function highRiskVisualLabel(
+  ctx: ActivationTarget,
+  labels: readonly VisualLabel[] | undefined,
+): string | undefined {
+  if (!labels?.length) return;
+  const b = (ctx.targetElement ?? ctx.observedTargetElement)?.bounds;
+  const point =
+    ctx.targetPoint ??
+    (b ? { x: b[0] + b[2] / 2, y: b[1] + b[3] / 2 } : undefined);
+  if (!point) return;
+  for (const {
+    bounds: [x, y, w, h],
+    text,
+  } of labels) {
+    if (point.x >= x && point.y >= y && point.x <= x + w && point.y <= y + h) {
+      const risk = highRiskLabel(text);
+      if (risk) return risk;
+    }
+  }
+}
+
+export function isSensitiveOperation(
+  text: string,
+  purpose: OperationPurpose = "activation",
+): boolean {
+  return (
+    highRiskLabel(text, purpose) !== undefined ||
+    highRiskLabel(normalizeShellObfuscation(text), purpose) !== undefined
+  );
+}
+
+function visibleText(raw: string): string {
+  return raw
+    .normalize("NFKC")
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, "");
+}
 
 function normalizeElementLabel(raw: string): string {
-  return raw
-    .replace(/[\u200B-\u200D\uFEFF]/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  return visibleText(raw).replace(/\s+/g, " ").trim();
 }
 
 export function isHighRiskActionElement(
@@ -117,15 +310,13 @@ export function isHighRiskActionElement(
   const isActionable =
     ACTIONABLE_CONFIRM_ROLES.has(role) ||
     element.actions.some((a) => a.toLowerCase() === "axpress");
-  if (!isActionable) return undefined;
-  const label = normalizeElementLabel(element.name);
-  if (label.length === 0) return undefined;
-  const match = HIGH_RISK_ELEMENT_PATTERN.exec(label);
-  return match?.[0]?.toLowerCase();
+  // A hit-test can identify the label inside the button.
+  if (!isActionable && role !== "axstatictext") return undefined;
+  return highRiskLabel(element.name);
 }
 
 export function normalizeShellObfuscation(input: string): string {
-  let out = input.replace(/\\\r?\n/g, "");
+  let out = visibleText(input).replace(/\\\r?\n/g, "");
   out = out.replace(/\$\{IFS(?::-[^}]*)?\}/g, " ");
   out = out.replace(/\$IFS\b/g, " ");
   out = out.replace(/\$\(\s*\)|``/g, "");
@@ -151,7 +342,7 @@ export function normalizeShortcutCombo(keys: readonly string[]): string {
     } else if (k === "fn") {
       if (!modifiers.includes("fn")) modifiers.push("fn");
     } else {
-      primary.push(k);
+      primary.push(k === "del" ? "forwarddelete" : k);
     }
   }
   const modOrder = ["cmd", "ctrl", "option", "shift", "fn"];
@@ -159,8 +350,47 @@ export function normalizeShortcutCombo(keys: readonly string[]): string {
   return [...modifiers, ...primary].join("+");
 }
 
+export function isControlActivation(command: ParsedCommand) {
+  return (
+    command.verb === "click" ||
+    command.verb === "double" ||
+    (command.verb === "press" && command.elementIndex !== undefined)
+  );
+}
+
+// A pure button task does not require focusing an unrelated text editor.
+// Clicking a named field remains valid. This filter cannot grant approval.
+function unrelatedEditor(request: string, el: AxElementEntry | undefined) {
+  if (!el || !/^AX(?:TextField|TextArea|SearchField)$/.test(el.role))
+    return false;
+  const label = el.name.trim().normalize("NFKC").toLowerCase();
+  return !(
+    /\b(?:field|box|input|editor|search|textarea|text area|address bar)\b|\u8f93\u5165|\u6846|\u641c\u7d22|\u7f16\u8f91\u5668|\u6587\u672c|\u680f|\u5b57\u6bb5/iu.test(
+      request,
+    ) ||
+    (label && request.normalize("NFKC").toLowerCase().includes(label))
+  );
+}
+
 export interface SafetyContext {
   readonly mode: SkydiveMode;
+  /** Only raises risk for an unlabelled control. Never authorizes an input. */
+  readonly userRequest?: string;
+  readonly activationOnly?: boolean;
+  readonly singleClick?: "ready" | "completed";
+  /** Absent before a focus action, true after a move, false after focus. */
+  readonly hoverWithoutFocus?: boolean;
+  readonly fieldIssue?:
+    | "wrong_activation_target"
+    | "primary_click_required"
+    | "save_complete"
+    | "field_not_focused"
+    | "wrong_entry_field"
+    | "text_already_entered"
+    | "replace_before_save"
+    | "replace_entire_field";
+  readonly actionId?: string;
+  readonly provenance?: SkydiveActionProvenance;
   readonly frontmostBundleId?: string;
   readonly frontmostApp?: string;
   readonly targetBundleId?: string;
@@ -168,6 +398,13 @@ export interface SafetyContext {
   readonly targetIsSecureElement?: boolean;
   readonly targetElement?: AxElementEntry;
   readonly observedTargetElement?: AxElementEntry;
+  readonly targetPoint?: { readonly x: number; readonly y: number };
+  readonly dragDestination?: {
+    readonly targetElement?: AxElementEntry;
+    readonly observedTargetElement?: AxElementEntry;
+    readonly targetPoint: { readonly x: number; readonly y: number };
+  };
+  readonly visualLabels?: readonly VisualLabel[];
   readonly heldModifiers?: readonly string[];
 }
 
@@ -177,12 +414,17 @@ export interface SafetyVerdict {
   readonly reason: string;
   readonly rule:
     | "guide_mode"
+    | "text_focus"
     | "rule1_hard_deny"
     | "rule2_protected_app"
     | "rule2_secure_input"
     | "rule3_always_confirm"
     | "rule4_fast_decider"
     | "non_acting";
+  readonly riskClass?: SkydiveRiskClass;
+  readonly actionId?: string;
+  readonly provenance?: SkydiveActionProvenance;
+  readonly targetIdentity?: SkydiveTargetIdentity;
 }
 
 export interface SafetyGateOptions {
@@ -196,7 +438,7 @@ export function isAlwaysConfirmShortcut(raw: string): boolean {
     .split(/\s*\+\s*|\s+/)
     .filter((p) => p.length > 0);
   if (parts.length === 0) return false;
-  return ALWAYS_CONFIRM_SHORTCUTS.has(normalizeShortcutCombo(parts));
+  return requiresShortcutApproval(normalizeShortcutCombo(parts));
 }
 
 const MAX_RISKY_MEMORY_ENTRIES = 256;
@@ -278,6 +520,18 @@ export class SafetyGate {
     ctx: SafetyContext,
     signal?: AbortSignal,
   ): Promise<SafetyVerdict> {
+    const targetIdentity = buildTargetIdentity({
+      frontmostBundleId: ctx.frontmostBundleId,
+      frontmostApp: ctx.frontmostApp,
+      targetBundleId: ctx.targetBundleId,
+      targetElement: ctx.targetElement ?? ctx.observedTargetElement,
+    });
+    const baseMeta = {
+      actionId: ctx.actionId,
+      provenance: ctx.provenance,
+      targetIdentity,
+    } as const;
+
     if (
       ctx.mode === "guide" &&
       command.category === "acting" &&
@@ -288,13 +542,14 @@ export class SafetyGate {
         risk: 1,
         reason: "guide_mode_acting_denied",
         rule: "guide_mode",
+        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+        ...baseMeta,
       };
     }
 
     // Verbal reply and turn completion (`say` / `done`) never inject OS input or
     // draw over protected windows, so allow Skydive to explain a privacy pause.
-    const isVerbalReplyOnly =
-      command.verb === "say" || command.verb === "done";
+    const isVerbalReplyOnly = command.verb === "say" || command.verb === "done";
 
     if (
       !isVerbalReplyOnly &&
@@ -306,13 +561,12 @@ export class SafetyGate {
         risk: 1,
         reason: "protected_app",
         rule: "rule2_protected_app",
+        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+        ...baseMeta,
       };
     }
 
-    if (
-      command.verb === "open" &&
-      command.text !== undefined
-    ) {
+    if (command.verb === "open" && command.text !== undefined) {
       const schemeDeny = isDisallowedOpenUriScheme(command.text);
       if (schemeDeny) {
         return {
@@ -320,6 +574,8 @@ export class SafetyGate {
           risk: 1,
           reason: schemeDeny,
           rule: "rule1_hard_deny",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
       if (isProtectedOpenTarget(command.text)) {
@@ -328,6 +584,8 @@ export class SafetyGate {
           risk: 1,
           reason: "protected_app",
           rule: "rule2_protected_app",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
     }
@@ -336,15 +594,21 @@ export class SafetyGate {
       !isVerbalReplyOnly &&
       (ctx.secureInput === true ||
         ctx.targetIsSecureElement === true ||
-        ctx.targetElement?.role.trim().toLowerCase() === "axsecuretextfield" ||
-        ctx.observedTargetElement?.role.trim().toLowerCase() ===
-          "axsecuretextfield")
+        isSecureTextRole(ctx.targetElement?.role) ||
+        isSecureTextRole(ctx.observedTargetElement?.role) ||
+        (command.verb === "drag" &&
+          (isSecureTextRole(ctx.dragDestination?.targetElement?.role) ||
+            isSecureTextRole(
+              ctx.dragDestination?.observedTargetElement?.role,
+            ))))
     ) {
       return {
         outcome: "block",
         risk: 1,
         reason: "secure_input",
         rule: "rule2_secure_input",
+        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+        ...baseMeta,
       };
     }
 
@@ -362,79 +626,227 @@ export class SafetyGate {
             risk: 1,
             reason: "hard_deny_shell_pattern",
             rule: "rule1_hard_deny",
+            riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+            ...baseMeta,
           };
         }
       }
     }
 
-    if (command.category !== "acting") {
+    if (
+      ctx.activationOnly &&
+      ctx.mode !== "dry-run" &&
+      (command.verb === "type" ||
+        command.verb === "set_value" ||
+        (command.verb === "press" && command.elementIndex === undefined) ||
+        command.verb === "hold" ||
+        command.verb === "steer")
+    ) {
+      return {
+        outcome: "block",
+        risk: 1,
+        reason: "entry_not_requested",
+        rule: "text_focus",
+      };
+    }
+    if (
+      ctx.activationOnly &&
+      ctx.mode !== "dry-run" &&
+      (isControlActivation(command) || command.verb === "focus") &&
+      unrelatedEditor(
+        ctx.userRequest ?? "",
+        ctx.targetElement ?? ctx.observedTargetElement,
+      )
+    ) {
+      return {
+        outcome: "block",
+        risk: 1,
+        rule: "text_focus",
+        reason: "entry_not_requested",
+      };
+    }
+    if (
+      ctx.singleClick &&
+      ctx.mode !== "dry-run" &&
+      isControlActivation(command) &&
+      (ctx.singleClick === "completed" ||
+        command.verb === "double" ||
+        (command.clickCount ?? 1) > 1 ||
+        command.followCount !== undefined)
+    ) {
+      return {
+        outcome: "block",
+        risk: 1,
+        rule: "text_focus",
+        reason:
+          ctx.singleClick === "completed"
+            ? "single_click_complete"
+            : "single_click_required",
+      };
+    }
+    if (ctx.fieldIssue && ctx.mode !== "dry-run") {
+      return {
+        outcome: "block",
+        risk: 1,
+        reason: ctx.fieldIssue,
+        rule: "text_focus",
+      };
+    }
+    if (
+      command.verb === "type" &&
+      command.elementIndex === undefined &&
+      ctx.mode !== "dry-run" &&
+      ctx.hoverWithoutFocus
+    ) {
+      return {
+        outcome: "block",
+        risk: 1,
+        reason: "move_does_not_focus",
+        rule: "text_focus",
+      };
+    }
+
+    // ClickPacing only displays a timed pause. A subsequent click or
+    // keystroke still receives an independent decision in the same queue.
+    if (command.category !== "acting" || command.verb === "confirm") {
       return {
         outcome: "allow",
         risk: 0,
         reason: "non_acting_command",
         rule: "non_acting",
+        riskClass: "PROVABLY_SAFE_READONLY",
+        ...baseMeta,
       };
     }
 
-    if (command.verb === "press" && command.keys && command.keys.length > 0) {
+    if (
+      (command.verb === "press" ||
+        command.verb === "hold" ||
+        command.verb === "steer") &&
+      command.keys &&
+      command.keys.length > 0
+    ) {
       const combinedKeys = [...(ctx.heldModifiers ?? []), ...command.keys];
       const normalizedCombo = normalizeShortcutCombo(combinedKeys);
-      if (ALWAYS_CONFIRM_SHORTCUTS.has(normalizedCombo)) {
+      const inFinder = /^(?:com\.apple\.finder|finder)$/i.test(
+        ctx.targetBundleId ?? ctx.frontmostBundleId ?? ctx.frontmostApp ?? "",
+      );
+      if (
+        requiresShortcutApproval(normalizedCombo, inFinder) ||
+        (isMailDeletion(command, ctx.targetBundleId ?? ctx.frontmostBundleId) &&
+          !isMailPreparation(command, ctx))
+      ) {
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
           risk: 0.9,
           reason: `always_confirm_shortcut:${normalizedCombo}`,
           rule: "rule3_always_confirm",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
     }
 
     const bundleId = ctx.targetBundleId ?? ctx.frontmostBundleId;
-
+    const mouseHold =
+      command.verb === "hold" &&
+      command.keys?.some((key) => key.startsWith("mouse:"));
     if (
-      command.verb === "click" ||
-      command.verb === "double" ||
-      command.verb === "select" ||
-      (command.verb === "press" && command.elementIndex !== undefined)
+      mouseHold &&
+      (ctx.mode === "drive" || ctx.mode === "background") &&
+      (!Number.isFinite(ctx.targetPoint?.x) ||
+        !Number.isFinite(ctx.targetPoint?.y))
     ) {
-      const riskWord =
-        isHighRiskActionElement(ctx.targetElement) ??
-        isHighRiskActionElement(ctx.observedTargetElement);
-      if (riskWord) {
-        const reason = `high_risk_ui_element:${riskWord}`;
-        this.rememberRiskyElement(ctx.targetElement, bundleId, reason);
-        this.rememberRiskyElement(ctx.observedTargetElement, bundleId, reason);
+      return {
+        outcome: "block",
+        risk: 1,
+        reason: "mouse_position_required",
+        rule: "rule1_hard_deny",
+        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+        ...baseMeta,
+      };
+    }
+
+    if (activatesTarget(command, ctx.heldModifiers)) {
+      const targets: readonly ActivationTarget[] =
+        command.verb === "drag" ? [ctx, ctx.dragDestination ?? {}] : [ctx];
+      let riskReason: string | undefined;
+      for (const target of targets) {
+        const word =
+          isHighRiskActionElement(target.targetElement) ??
+          isHighRiskActionElement(target.observedTargetElement) ??
+          highRiskVisualLabel(target, ctx.visualLabels);
+        if (!word) continue;
+        const reason = "high_risk_ui_element:" + word;
+        riskReason ??= reason;
+        for (const element of [
+          target.targetElement,
+          target.observedTargetElement,
+        ]) {
+          // A shared canvas is not a stable identity for an individual OCR hit.
+          if (element && !isContainer(element)) {
+            this.rememberRiskyElement(element, bundleId, reason);
+          }
+        }
+      }
+      if (riskReason) {
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
           risk: 0.85,
-          reason,
+          reason: riskReason,
           rule: "rule3_always_confirm",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
       if (
-        this.isElementRiskyInMemory(ctx.targetElement, bundleId) ||
-        this.isElementRiskyInMemory(ctx.observedTargetElement, bundleId)
+        targets.some(
+          (target) =>
+            this.isElementRiskyInMemory(target.targetElement, bundleId) ||
+            this.isElementRiskyInMemory(target.observedTargetElement, bundleId),
+        )
       ) {
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
           risk: 0.85,
           reason: "high_risk_element_memory",
           rule: "rule3_always_confirm",
+          riskClass: "ELEVATED_MUTATION",
+          ...baseMeta,
+        };
+      }
+      if (
+        requiresCurrentTarget(
+          command,
+          bundleId,
+          ctx.userRequest,
+          ctx.heldModifiers,
+        ) &&
+        !hasVerifiedTarget(command, ctx)
+      ) {
+        // An old label can raise risk. Only a current control can establish
+        // what this input will activate.
+        return {
+          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+          risk: 0.9,
+          reason: "unlabelled_sensitive_action",
+          rule: "rule3_always_confirm",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
     }
 
     if (command.verb === "menu" && command.text !== undefined) {
-      const leaf = command.text.split(">").at(-1)?.trim() ?? command.text;
-      const riskMatch = HIGH_RISK_ELEMENT_PATTERN.exec(
-        normalizeElementLabel(leaf),
-      );
-      if (riskMatch?.[0]) {
+      const riskMatch = highRiskLabel(command.text);
+      if (riskMatch) {
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
           risk: 0.85,
-          reason: `high_risk_menu_item:${riskMatch[0].toLowerCase()}`,
+          reason: `high_risk_menu_item:${riskMatch}`,
           rule: "rule3_always_confirm",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
         };
       }
     }
@@ -449,6 +861,20 @@ export class SafetyGate {
         risk: 0.9,
         reason: "always_confirm_multiline_type",
         rule: "rule3_always_confirm",
+        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+        ...baseMeta,
+      };
+    }
+
+    if (
+      (command.verb === "type" || command.verb === "set_value") &&
+      isSensitiveOperation(command.text ?? "", "editing")
+    ) {
+      return {
+        outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+        risk: 0.9,
+        reason: "sensitive_operation",
+        rule: "rule3_always_confirm",
       };
     }
 
@@ -456,13 +882,23 @@ export class SafetyGate {
       {
         command,
         mode: ctx.mode,
+        actionId: ctx.actionId,
+        provenance: ctx.provenance,
         frontmostBundleId: ctx.frontmostBundleId,
         frontmostApp: ctx.frontmostApp,
+        targetBundleId: ctx.targetBundleId,
         targetElement: ctx.targetElement,
+        targetIdentity,
         heldModifiers: ctx.heldModifiers,
       },
       signal,
     );
+
+    const resolvedClass: SkydiveRiskClass =
+      decision.riskClass ??
+      (decision.risk >= this.#riskConfirmThreshold
+        ? "ELEVATED_MUTATION"
+        : "INTERACTIVE_STANDARD");
 
     if (decision.risk >= this.#riskConfirmThreshold) {
       this.rememberRiskyElement(ctx.targetElement, bundleId, decision.reason);
@@ -476,6 +912,8 @@ export class SafetyGate {
         risk: decision.risk,
         reason: decision.reason,
         rule: "rule4_fast_decider",
+        riskClass: resolvedClass,
+        ...baseMeta,
       };
     }
 
@@ -484,7 +922,16 @@ export class SafetyGate {
       risk: decision.risk,
       reason: decision.reason,
       rule: "rule4_fast_decider",
+      riskClass: resolvedClass,
+      ...baseMeta,
     };
+  }
+}
+
+/** The engine never delegates desktop authorization to a model provider. */
+export class GuardianClassifier extends SafetyGate {
+  constructor() {
+    super({ fastDecider: new HeuristicFastDecider() });
   }
 }
 
@@ -519,6 +966,7 @@ interface InternalQueueEntry {
 
 export class TurnExecutionQueue {
   #entries: InternalQueueEntry[] = [];
+  #executing: InternalQueueEntry | undefined;
   #draining = false;
   #held = false;
   #holdResolvers: Array<() => void> = [];
@@ -561,7 +1009,18 @@ export class TurnExecutionQueue {
    * or screen change) without aborting the turn epoch so replanning can proceed.
    */
   discardPending(): number {
-    const dropped = this.#entries.splice(0);
+    // An operation already handed to the native client still owns its
+    // receipt. Losing that outcome can turn a replan into a second click.
+    const keep = this.#executing && this.#entries[0] === this.#executing;
+    const dropped = this.#entries.splice(keep ? 1 : 0);
+    if (!keep && dropped.length) {
+      const previous = this.#abortController;
+      const cancelPrompt = this.#pendingCancelHook;
+      this.#abortController = new AbortController();
+      this.#pendingCancelHook = undefined;
+      previous.abort(new Error("observation_changed"));
+      cancelPrompt?.("observation_changed");
+    }
     for (const entry of dropped) {
       entry.resolve(false);
     }
@@ -632,6 +1091,7 @@ export class TurnExecutionQueue {
         }
         const entry = this.#entries[0]!;
         if (entry.item.isCancelled?.()) {
+          if (this.#entries[0] !== entry) continue;
           this.#entries.shift();
           entry.resolve(false);
           continue;
@@ -640,8 +1100,10 @@ export class TurnExecutionQueue {
         try {
           // Earlier commands can change the active app, focus, or held modifiers.
           entry.item.onSafetyStarted?.(entry.cmdId);
+          if (this.#entries[0] !== entry) continue;
           verdict = await entry.item.assess(this.#abortController.signal);
         } catch (error) {
+          if (this.#entries[0] !== entry) continue;
           if (epoch !== this.#epoch) {
             entry.resolve(false);
             break;
@@ -657,7 +1119,9 @@ export class TurnExecutionQueue {
           break;
         }
 
+        if (this.#entries[0] !== entry) continue;
         entry.item.onSafetyFinished?.(entry.cmdId, verdict);
+        if (this.#entries[0] !== entry) continue;
 
         if (verdict.outcome === "block") {
           this.#entries.shift();
@@ -670,9 +1134,10 @@ export class TurnExecutionQueue {
           try {
             confirmOutcome = await new Promise<ConfirmPromptOutcome>(
               (resolve, reject) => {
-                this.#pendingCancelHook = (reason: string): void => {
+                const cancel = (reason: string): void => {
                   resolve({ approved: false, cancelReason: reason });
                 };
+                this.#pendingCancelHook = cancel;
                 entry.item
                   .requestConfirm(
                     entry.cmdId,
@@ -681,16 +1146,19 @@ export class TurnExecutionQueue {
                     this.#abortController.signal,
                   )
                   .then((res) => {
-                    this.#pendingCancelHook = undefined;
+                    if (this.#pendingCancelHook === cancel)
+                      this.#pendingCancelHook = undefined;
                     resolve(res);
                   })
                   .catch((err) => {
-                    this.#pendingCancelHook = undefined;
+                    if (this.#pendingCancelHook === cancel)
+                      this.#pendingCancelHook = undefined;
                     reject(err);
                   });
               },
             );
           } catch (error) {
+            if (this.#entries[0] !== entry) continue;
             if (epoch !== this.#epoch) {
               entry.resolve(false);
               break;
@@ -705,6 +1173,7 @@ export class TurnExecutionQueue {
             break;
           }
 
+          if (this.#entries[0] !== entry) continue;
           if (!confirmOutcome.approved) {
             this.#entries.shift();
             entry.resolve(false);
@@ -724,7 +1193,9 @@ export class TurnExecutionQueue {
           break;
         }
 
+        if (this.#entries[0] !== entry) continue;
         try {
+          this.#executing = entry;
           await entry.item.execute(verdict);
           if (epoch !== this.#epoch) {
             entry.resolve(false);
@@ -741,6 +1212,8 @@ export class TurnExecutionQueue {
           entry.reject(error);
           this.cancelAll("execution_failed");
           break;
+        } finally {
+          this.#executing = undefined;
         }
       }
     } finally {

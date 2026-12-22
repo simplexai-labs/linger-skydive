@@ -44,7 +44,7 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
   baseUrl: "",
   supportsVision: true,
   launcherShortcut: "Option+Space",
-  stopShortcut: "Esc x 2",
+  stopShortcut: "Command+Shift+Period",
   opensWithVoice: false,
   spokenRepliesEnabled: false,
   sendSystemAudio: false,
@@ -58,9 +58,9 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
   singleDisplay: true,
   compositeVideoCursor: true,
   showInputStatusHUD: true,
-  pointerQuietPeriodMs: 600,
-  clickQuietPeriodMs: 1000,
-  keyboardQuietPeriodMs: 800,
+  pointerQuietPeriodMs: 0,
+  clickQuietPeriodMs: 0,
+  keyboardQuietPeriodMs: 0,
   pointerSpeedMode: "balanced",
   coordinateSpace: "auto",
   systemPrompt: "",
@@ -68,6 +68,7 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
 
 export interface SkydiveSettingsExtraInfo {
   readonly activeDisplayLabel?: string;
+  readonly dryRunCheck?: "passed" | "failed";
   readonly availableProviders?: readonly SkydiveModelProvider[];
   readonly providerChoices?: readonly SkydiveControlOption[];
   readonly modelChoices?: readonly SkydiveControlOption[];
@@ -75,6 +76,13 @@ export interface SkydiveSettingsExtraInfo {
   readonly reusedVoiceKeyProvider?: "xai" | "openai";
   readonly reusedByokSummary?: string;
 }
+
+const SYSTEM_AUDIO_UNAVAILABLE =
+  "System audio capture is unavailable. Voice input uses the microphone only.";
+const STOP_SHORTCUT_HINT =
+  "The stop shortcut is fixed. If unavailable, press Esc twice within one second.";
+const INPUT_STATUS_HINT =
+  "The companion automatically shows input and permission messages. This setting is read-only.";
 
 export function createSkydiveSettingsState(
   overrides: Partial<SkydiveSettingsState> = {},
@@ -102,6 +110,10 @@ export function createSkydiveSettingsState(
 
   return {
     ...merged,
+    // Older profiles could store true even though the capture path is mic-only.
+    sendSystemAudio: false,
+    stopShortcut: DEFAULT_SKYDIVE_SETTINGS.stopShortcut,
+    showInputStatusHUD: DEFAULT_SKYDIVE_SETTINGS.showInputStatusHUD,
     voiceMode: effectiveVoiceMode,
     voiceSttEnabled: effectiveVoiceMode !== "off",
   };
@@ -182,22 +194,23 @@ export function buildSkydiveSettingsSections(
           kind: "shortcut",
           value: state.launcherShortcut,
           enabled: true,
-          hint: "Tap to toggle composer; hold for push-to-talk.",
+          hint: "Press to open or hide the composer.",
         },
         {
           id: "stopShortcut",
           label: "Emergency Killswitch",
           kind: "info",
-          value: state.stopShortcut,
-          enabled: true,
-          hint: "Press Esc twice within 1.0 s to abort turns and release modifiers.",
+          value: DEFAULT_SKYDIVE_SETTINGS.stopShortcut,
+          enabled: false,
+          hint: STOP_SHORTCUT_HINT,
         },
         {
           id: "showInputStatusHUD",
-          label: "Show Input Status Banner",
-          kind: "toggle",
-          value: String(state.showInputStatusHUD),
-          enabled: true,
+          label: "Input Status Banners",
+          kind: "info",
+          value: "Automatic",
+          enabled: false,
+          hint: INPUT_STATUS_HINT,
         },
       ],
     },
@@ -349,8 +362,9 @@ export function buildSkydiveSettingsSections(
           id: "sendSystemAudio",
           label: "Include System Audio",
           kind: "toggle",
-          value: String(state.sendSystemAudio),
-          enabled: true,
+          value: "false",
+          enabled: false,
+          hint: SYSTEM_AUDIO_UNAVAILABLE,
         },
         {
           id: "voiceSttEnabled",
@@ -437,9 +451,11 @@ export function buildSkydiveSettingsSections(
           id: "runDryRunCheck",
           label: "Run Dry-Run Check",
           kind: "action",
-          value: "ready",
+          value: extras.dryRunCheck ?? "ready",
           enabled: true,
-          hint: "Executes a deterministic non-invasive check turn.",
+          hint: extras.dryRunCheck
+            ? `Dry-run check ${extras.dryRunCheck}.`
+            : "Tests simulated actions without using the desktop or microphone.",
         },
       ],
     },
@@ -506,12 +522,16 @@ export function applySkydiveSettingUpdate(
       }
       return { ok: true, nextState: { ...state, launcherShortcut: trimmed } };
     }
+    case "sendSystemAudio":
+      return { ok: false, nextState: state, error: SYSTEM_AUDIO_UNAVAILABLE };
+    case "stopShortcut":
+      return { ok: false, nextState: state, error: STOP_SHORTCUT_HINT };
     case "showInputStatusHUD":
+      return { ok: false, nextState: state, error: INPUT_STATUS_HINT };
     case "singleDisplay":
     case "compositeVideoCursor":
     case "opensWithVoice":
     case "spokenRepliesEnabled":
-    case "sendSystemAudio":
     case "speculativeVoicePrefetch":
     case "enablePrivateSPI":
     case "instantCommandsEnabled":

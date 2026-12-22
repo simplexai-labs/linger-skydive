@@ -62,6 +62,7 @@ public final class AXObserverMonitor: @unchecked Sendable {
         (kAXMenuOpenedNotification as CFString, .menuOpened),
         (kAXMenuClosedNotification as CFString, .menuClosed),
         (kAXFocusedUIElementChangedNotification as CFString, .focusChanged),
+        (kAXFocusedWindowChangedNotification as CFString, .focusChanged),
         (kAXValueChangedNotification as CFString, .valueChanged),
         (kAXUIElementDestroyedNotification as CFString, .uiElementDestroyed),
     ]
@@ -79,8 +80,12 @@ public final class AXObserverMonitor: @unchecked Sendable {
     /// Sets the target element used to filter noisy `ValueChanged` notifications (P1.6).
     public func setActionTargetElement(_ element: AXUIElement?) {
         lock.withLock {
-            targetElement = element
+            targetElement = isStopped ? nil : element
         }
+    }
+
+    func matchesActionTarget(_ element: AXUIElement) -> Bool {
+        lock.withLock { targetElement.map { CFEqual($0, element) } ?? false }
     }
 
     /// Arms or re-arms the `AXObserver` on the dedicated RunLoop thread for `pid`.
@@ -103,6 +108,7 @@ public final class AXObserverMonitor: @unchecked Sendable {
     }
 
     public func detachObserver() {
+        setActionTargetElement(nil)
         guard let rl = lock.withLock({ workerRunLoop }) else {
             return
         }
@@ -244,14 +250,8 @@ public final class AXObserverMonitor: @unchecked Sendable {
             return
         }
         // Filter noisy ValueChanged notifications to the action's own target element (P1.6).
-        let matchesTarget: Bool = lock.withLock {
-            guard kind == .valueChanged else { return true }
-            guard let expected = targetElement else { return false }
-            return CFEqual(expected, element)
-        }
-        if kind == .valueChanged && !matchesTarget {
-            return
-        }
+        let matchesTarget = kind != .valueChanged || matchesActionTarget(element)
+        guard matchesTarget else { return }
         let event = ObservedAXEvent(
             pid: pid,
             kind: kind,
@@ -262,6 +262,46 @@ public final class AXObserverMonitor: @unchecked Sendable {
     }
 }
 
+/// Command-local evidence only. Never persist a URL, a field value, or a
+/// reusable page identifier. A missing property is not proof of a change.
+struct WebActionState: Equatable, Sendable {
+    private let documentID: Int?
+    private let selected: Bool?
+    private let expanded: Bool?
+    private let enabled: Bool?
+
+    init(document: URL? = nil, selected: Bool? = nil, expanded: Bool? = nil, enabled: Bool? = nil) {
+        if let document, let scheme = document.scheme?.lowercased(), ["http", "https"].contains(scheme),
+           let host = document.host, !host.isEmpty, document.user == nil, document.password == nil {
+            var digest = Hasher()
+            digest.combine(scheme)
+            digest.combine(host.lowercased())
+            digest.combine(document.port)
+            digest.combine(document.path)
+            documentID = digest.finalize()
+        } else {
+            documentID = nil
+        }
+        self.selected = selected
+        self.expanded = expanded
+        self.enabled = enabled
+    }
+
+    func changed(from previous: Self) -> Bool {
+        func differs<T: Equatable>(_ a: T?, _ b: T?) -> Bool {
+            guard let a, let b else { return false }
+            return a != b
+        }
+        return differs(documentID, previous.documentID) || differs(selected, previous.selected) ||
+            differs(expanded, previous.expanded) || differs(enabled, previous.enabled)
+    }
+}
+
+struct WebActionProbe {
+    let initial: WebActionState
+    let read: () -> WebActionState?
+}
+
 public enum SettleReason: String, Codable, Sendable, Equatable {
     case axAndFrames = "ax_and_frames"
     case framesStable = "frames_stable"
@@ -270,6 +310,7 @@ public enum SettleReason: String, Codable, Sendable, Equatable {
 
 public enum ActionSettleDecision: Equatable, Sendable {
     case pending
+    case timedOut(elapsed: Double)
     case settled(reason: SettleReason, settledFrameSeq: UInt64, settleMs: Double)
 }
 
@@ -280,7 +321,7 @@ public enum ActionSettleDecision: Equatable, Sendable {
 public struct ActionSettlerStateMachine: Sendable {
     public let baselineGrid: [UInt8]
     public let targetPID: pid_t
-    public let startedAtMs: Double
+    public private(set) var startedAtMs: Double
     public let timeoutMs: Double
     public let requiredStableFrames: Int
     public let changeThresholdMeanDelta: Double
@@ -294,7 +335,8 @@ public struct ActionSettlerStateMachine: Sendable {
     public private(set) var observedMenuOpened: Bool = false
     public private(set) var stableCount: Int = 0
     private var previousFrameGrid: [UInt8]?
-    private var lastFrameSeq: UInt64 = 0
+    fileprivate private(set) var lastFrameSeq: UInt64 = 0
+    private var lastCaptureMs: Double = -.infinity
 
     /// Dynamic timeout ceilings per action verb and surface (P1.6):
     /// >= 350 ms for clicks inside `AXWebArea`, 650 ms for `open`, 180 ms for native actions.
@@ -303,7 +345,7 @@ public struct ActionSettlerStateMachine: Sendable {
         if v == "open" {
             return 650.0
         }
-        if isWebArea && (v == "click" || v == "double" || v == "select") {
+        if isWebArea && ["click", "double", "select", "press"].contains(v) {
             return 380.0
         }
         return 180.0
@@ -327,8 +369,19 @@ public struct ActionSettlerStateMachine: Sendable {
         self.stableThresholdMeanDelta = stableThresholdMeanDelta
     }
 
+    fileprivate mutating func beginPostActionFrames(at timestamp: Double) {
+        startedAtMs = timestamp
+    }
+
+    fileprivate mutating func startWebPair() {
+        sawRelevantAXEvent = true
+        sawBaselineChange = false
+        stableCount = 0
+        previousFrameGrid = nil
+    }
+
     public mutating func recordAXEvent(_ event: ObservedAXEvent) {
-        guard targetPID == 0 || event.pid == targetPID else { return }
+        guard event.timestampMs >= startedAtMs, targetPID == 0 || event.pid == targetPID else { return }
         switch event.kind {
         case .windowCreated, .sheetCreated:
             sawRelevantAXEvent = true
@@ -353,7 +406,11 @@ public struct ActionSettlerStateMachine: Sendable {
         nowMs: Double
     ) -> ActionSettleDecision {
         let elapsed = max(0.0, nowMs - startedAtMs)
+        guard elapsed < timeoutMs else { return .timedOut(elapsed: elapsed) }
+        guard nowMs >= startedAtMs, nowMs > lastCaptureMs, frameSeq > lastFrameSeq,
+              !grid.isEmpty, grid.count == baselineGrid.count else { return .pending }
         lastFrameSeq = frameSeq
+        lastCaptureMs = nowMs
 
         if !sawBaselineChange {
             let deltaFromBaseline = Self.meanAbsoluteDelta(baselineGrid, grid)
@@ -380,9 +437,6 @@ public struct ActionSettlerStateMachine: Sendable {
                     stableCount = 1
                 }
             }
-            if elapsed >= timeoutMs {
-                return .settled(reason: .timeout, settledFrameSeq: frameSeq, settleMs: elapsed)
-            }
             return .pending
         }
 
@@ -407,16 +461,13 @@ public struct ActionSettlerStateMachine: Sendable {
             stableCount = 1
         }
 
-        if elapsed >= timeoutMs {
-            return .settled(reason: .timeout, settledFrameSeq: frameSeq, settleMs: elapsed)
-        }
         return .pending
     }
 
     public func checkTimeout(nowMs: Double) -> ActionSettleDecision {
         let elapsed = max(0.0, nowMs - startedAtMs)
         if elapsed >= timeoutMs {
-            return .settled(reason: .timeout, settledFrameSeq: lastFrameSeq, settleMs: elapsed)
+            return .timedOut(elapsed: elapsed)
         }
         return .pending
     }
@@ -428,6 +479,207 @@ public struct ActionSettlerStateMachine: Sendable {
             sum += abs(Int(a[i]) - Int(b[i]))
         }
         return Double(sum) / Double(a.count)
+    }
+}
+
+/// Pre-execution armed settler context [D2-01].
+/// Captures the pre-action luma baseline and begins recording `AXObserver` notifications
+/// BEFORE `commandExecutor.execute(...)` runs, while deferring the 2-stable-frame
+/// completion gate until physical/AX execution finishes so `computer.command.results`
+/// carries an authoritative post-action `settled_frame_seq`.
+public struct PreArmedActionSettler: Sendable {
+    public let cmdId: String
+    public let cancelGeneration: UInt64
+    public let preActionFrameSeq: UInt64
+    public let timeoutMs: Double
+    public private(set) var isExecutionCompleted: Bool = false
+    public private(set) var executionCompletedAtMs: Double = 0
+    public private(set) var latestPostActionFrameSeq: UInt64 = 0
+    public private(set) var stateMachine: ActionSettlerStateMachine
+
+    public init(
+        cmdId: String,
+        cancelGeneration: UInt64,
+        preActionFrameSeq: UInt64,
+        baselineGrid: [UInt8],
+        targetPID: pid_t,
+        armedAtMs: Double,
+        timeoutMs: Double,
+        requiredStableFrames: Int = 2
+    ) {
+        self.cmdId = cmdId
+        self.cancelGeneration = cancelGeneration
+        self.preActionFrameSeq = preActionFrameSeq
+        self.timeoutMs = max(50.0, timeoutMs)
+        self.stateMachine = ActionSettlerStateMachine(
+            baselineGrid: baselineGrid,
+            targetPID: targetPID,
+            startedAtMs: armedAtMs,
+            timeoutMs: timeoutMs,
+            requiredStableFrames: requiredStableFrames
+        )
+    }
+
+    public mutating func recordAXEvent(_ event: ObservedAXEvent) {
+        stateMachine.recordAXEvent(event)
+    }
+
+    fileprivate mutating func startWebPair() {
+        stateMachine.startWebPair()
+    }
+
+    public mutating func markExecutionCompleted(at completedAtMs: Double) {
+        guard !isExecutionCompleted else { return }
+        isExecutionCompleted = true
+        executionCompletedAtMs = completedAtMs
+        // Frames are ignored while armed, so there is no stability state to reset.
+        // Keep the original AX event facts and start the image deadline after input.
+        stateMachine.beginPostActionFrames(at: completedAtMs)
+    }
+
+    public mutating func ingestFrame(grid: [UInt8], frameSeq: UInt64, nowMs: Double) -> ActionSettleDecision {
+        guard isExecutionCompleted else { return .pending }
+        guard frameSeq > preActionFrameSeq else { return stateMachine.checkTimeout(nowMs: nowMs) }
+        let result = stateMachine.ingestFrame(grid: grid, frameSeq: frameSeq, nowMs: nowMs)
+        latestPostActionFrameSeq = stateMachine.lastFrameSeq
+        return result
+    }
+
+    public func enrichPostState(_ existing: CommandPostState?, decision: ActionSettleDecision) -> CommandPostState {
+        var post = existing ?? CommandPostState()
+        if stateMachine.observedWindowOpened && post.windowOpened == nil {
+            post.windowOpened = true
+        }
+        if stateMachine.observedFocusChanged && post.focusChanged == nil {
+            post.focusChanged = true
+        }
+        if stateMachine.observedValueChanged && post.valueChanged == nil {
+            post.valueChanged = true
+        }
+        if stateMachine.observedMenuOpened && post.menuInvoked == nil {
+            post.menuInvoked = true
+        }
+        if case .settled(let reason, let settledSeq, let settleMs) = decision {
+            if settledSeq > 0 {
+                post.settledFrameSeq = settledSeq
+            }
+            post.settleMs = (settleMs * 100.0).rounded() / 100.0
+            post.settleReason = reason.rawValue
+        }
+        if case .timedOut(let elapsed) = decision {
+            post.settledFrameSeq = nil
+            post.settleMs = elapsed
+            post.settleReason = SettleReason.timeout.rawValue
+        }
+        return post
+    }
+}
+
+/// One waiter belongs to exactly one command on the serial command queue.
+/// The capture queue never blocks and only wakes this command after publishing its JPEG.
+final class ActionReceiptWaiter: @unchecked Sendable {
+    let commandID: String
+    let frameGen: UInt64
+    private let lock = NSLock()
+    private let ready = DispatchSemaphore(value: 0)
+    private var settler: PreArmedActionSettler
+    private var decision = ActionSettleDecision.pending
+    private var cancelled = false
+
+    private let web: WebActionProbe?
+    private var lastWebState: WebActionState?
+    private var lastWebSeq: UInt64 = 0
+    private var lastWebTime: Double = -.infinity
+    var webPID: pid_t? { web == nil ? nil : lock.withLock { settler.stateMachine.targetPID } }
+
+    init(frameGen: UInt64, settler: PreArmedActionSettler, web: WebActionProbe? = nil) {
+        self.commandID = settler.cmdId
+        self.frameGen = frameGen
+        self.settler = settler
+        self.web = web
+    }
+
+    convenience init(commandID: String, frameGen: UInt64, machine: ActionSettlerStateMachine) {
+        var arm = PreArmedActionSettler(cmdId: commandID, cancelGeneration: 0, preActionFrameSeq: 0,
+            baselineGrid: machine.baselineGrid, targetPID: machine.targetPID, armedAtMs: machine.startedAtMs,
+            timeoutMs: machine.timeoutMs, requiredStableFrames: machine.requiredStableFrames)
+        arm.markExecutionCompleted(at: machine.startedAtMs)
+        self.init(frameGen: frameGen, settler: arm)
+    }
+
+    func completed(at time: Double) {
+        lock.withLock { settler.markExecutionCompleted(at: time) }
+    }
+
+    func enrich(_ post: CommandPostState?, decision: ActionSettleDecision) -> CommandPostState {
+        lock.withLock { settler.enrichPostState(post, decision: decision) }
+    }
+
+    func observe(_ event: ObservedAXEvent) {
+        lock.withLock {
+            guard !cancelled, decision == .pending else { return }
+            settler.recordAXEvent(event)
+        }
+    }
+
+    func cancel() {
+        lock.withLock { cancelled = true }
+        ready.signal()
+    }
+
+    func publish(grid: [UInt8], seq: UInt64, generation: UInt64, capturedAt: Double) -> Bool {
+        guard generation == frameGen else { cancel(); return false }
+        // The web read runs on the existing AX queue. Do not hold the waiter
+        // lock across IPC: Escape and session teardown must remain immediate.
+        if let web {
+            guard lock.withLock({
+                guard !cancelled, decision == .pending, settler.isExecutionCompleted,
+                      seq > max(lastWebSeq, settler.preActionFrameSeq), capturedAt > lastWebTime,
+                      capturedAt >= settler.executionCompletedAtMs,
+                      capturedAt < settler.executionCompletedAtMs + settler.timeoutMs,
+                      !grid.isEmpty, grid.count == settler.stateMachine.baselineGrid.count else { return false }
+                lastWebSeq = seq
+                lastWebTime = capturedAt
+                return true
+            }) else { return false }
+            let current = web.read()
+            guard lock.withLock({
+                guard !cancelled, decision == .pending, lastWebSeq == seq else { return false }
+                guard let current, current.changed(from: web.initial) || settler.stateMachine.observedValueChanged else {
+                    lastWebState = nil
+                    return false
+                }
+                if lastWebState != current { settler.startWebPair() }
+                lastWebState = current
+                return true
+            }) else { return false }
+        }
+        return lock.withLock {
+            guard !cancelled, decision == .pending else { return false }
+            guard web == nil || lastWebSeq == seq else { return false }
+            let previous = settler.latestPostActionFrameSeq
+            decision = settler.ingestFrame(grid: grid, frameSeq: seq, nowMs: capturedAt)
+            guard decision == .pending else {
+                ready.signal()
+                return false
+            }
+            // An idle screen produces no second stream callback. Sample once more
+            // when a baseline change or a target event actually needs confirmation.
+            return settler.latestPostActionFrameSeq != previous && settler.stateMachine.stableCount == 1
+        }
+    }
+
+    func wait() -> ActionSettleDecision {
+        let deadline = lock.withLock { settler.executionCompletedAtMs + settler.timeoutMs }
+        let delay = max(0, deadline - SkydiveProtocolConstants.monotonicNowMs())
+        _ = ready.wait(timeout: .now() + delay / 1000)
+        return lock.withLock {
+            guard !cancelled else { return .pending }
+            if decision == .pending {
+                decision = settler.stateMachine.checkTimeout(nowMs: max(deadline, SkydiveProtocolConstants.monotonicNowMs()))
+            }
+            return decision
+        }
     }
 }
 

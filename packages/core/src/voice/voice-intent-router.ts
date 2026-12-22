@@ -1,14 +1,107 @@
 import { randomUUID } from "node:crypto";
 
-import type { ModelAdapter } from "../models/adapters.js";
-import {
-  createNoopLogger,
-  type SkydiveLogger,
-} from "../protocol/types.js";
+import type { FetchLike, ModelAdapter } from "../models/adapters.js";
+import { createNoopLogger, type SkydiveLogger } from "../protocol/types.js";
+import { loopbackFetch } from "../transport/loopback-http.js";
 
 const DEFAULT_ROUTER_TIMEOUT_MS = 1_800;
+export const RECOMMENDED_FAST_ROUTER_TIMEOUT_MS = 220 as const;
+export const MIN_FAST_ROUTER_BUDGET_MS = 180 as const;
+export const MAX_FAST_ROUTER_BUDGET_MS = 250 as const;
 const MAX_APP_NAME_CHARS = 120;
 const MAX_DICTATE_CHARS = 4_000;
+
+/** Exact spoken commands only. Allow repetitions and a clipped or
+ * misrecognized final syllable of "stop the current task" while busy.
+ * Do not pick up negations, quoted instructions or embedded verbs. */
+export function isSpokenStop(text: string, busy: boolean): boolean {
+  if (text.length > 128) return false;
+  const parts = text
+    .trim()
+    .split(/[.!,\u3002\uff01\uff0c]+/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return (
+    parts.length > 0 &&
+    parts.every((part) => {
+      if (
+        /^(?:stop\s+skydive|cancel\s+that)$/iu.test(part) ||
+        /^(?:please |skydive )?(?:stop|cancel|abort|halt)(?: now| (?:this|the current) task)?$/iu.test(
+          part,
+        )
+      )
+        return true;
+      const phrase = part.replace(/\s+/gu, "");
+      return (
+        /^\u8bf7?(?:\u505c(?:\u6b62|\u4e0b|\u4e00\u4e0b)?|\u53d6\u6d88)(?:(?:\u5f53\u524d|\u8fd9\u4e2a)?\u4efb\u52a1)?$/u.test(
+          phrase,
+        ) ||
+        (busy &&
+          /^\u8bf7?\u505c\u6b62\u5f53\u524d\u4efb\p{Script=Han}?$/u.test(
+            phrase,
+          ))
+      );
+    })
+  );
+}
+
+/** A retracted launch must not turn back into an open_app shortcut. */
+export function retractsSpokenLaunch(text: string): boolean {
+  if (text.length > 256) return false;
+  const phrase = text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[,.!?\s\u2026\u3002\u3001]+/gu, " ")
+    .trim();
+  // Dictation frequently drops punctuation or repeats the original target.
+  // A second destination is a distinct instruction, not a cancellation.
+  const compact = phrase.replaceAll(" ", "");
+  if (
+    /^(?:\u8bf7)?(?:\u6253\u5f00|\u542f\u52a8).+?(?:\u7b97\u4e86|\u53d6\u6d88(?:\u64cd\u4f5c)?|\u4e0d\u7528\u4e86|\u522b\u5f00\u4e86)$/u.test(
+      compact,
+    ) ||
+    /^(?:please )?(?:open|launch) .+ (?:cancel(?: that)?|never ?mind|forget it)$/u.test(
+      phrase,
+    )
+  )
+    return true;
+  const zh =
+    /^\u8bf7?(?:(?:\u6253\u5f00|\u542f\u52a8)(.*?)(?:\u4e0d|\u7b49\u7b49)?)?(?:\u5148)?(?:\u522b|\u4e0d\u8981)(?:\u6253\u5f00|\u542f\u52a8)(.*)$/u.exec(
+      compact,
+    );
+  if (zh) {
+    const target = zh[2]!.replace(/\u4e86$/u, "");
+    return !zh[1]
+      ? !/(?:\u6253\u5f00|\u542f\u52a8)/u.test(target)
+      : !target || target === "\u5b83" || target === zh[1];
+  }
+  const en =
+    /^(?:please )?(?:(?:open|launch) (.*?)(?: no)? )?(?:do not|don['\u2019]t) (?:open|launch)(?: (.+))?$/u.exec(
+      phrase,
+    );
+  if (!en) return false;
+  const target = en[2] ?? "";
+  return en[1] === undefined
+    ? !/\b(?:open|launch)\b/u.test(target)
+    : !target || target === "it" || target === "that" || target === en[1];
+}
+
+/** Only an explicit, complete correction can release a speech hold. */
+export function isSpokenContinue(text: string): boolean {
+  if (text.length > 128) return false;
+  const spoken = text
+    .trim()
+    .replace(/[.!\u3002\uff01]+$/u, "")
+    .trim();
+  return (
+    /^(?:please )?(?:(?:do not|don['\u2019]t) stop(?:,? (?:continue|keep going))?|continue|keep going|resume)$/iu.test(
+      spoken,
+    ) ||
+    /^(?:\u8bf7)?(?:(?:\u4e0d\u8981|\u522b)\u505c(?:\u6b62)?(?:[,\uff0c]?\u7ee7\u7eed)?|\u7ee7\u7eed(?:\u6267\u884c)?|\u6062\u590d\u6267\u884c)$/u.test(
+      spoken.replace(/\s+/gu, ""),
+    )
+  );
+}
 
 const MODIFIER_ALIASES: Readonly<Record<string, string>> = {
   cmd: "cmd",
@@ -67,6 +160,8 @@ export interface VoiceRouteContext {
   readonly dictationActive?: boolean;
   readonly activeTaskRunning?: boolean;
   readonly frontmostApp?: string;
+  /** Diagnostic only. Never forwarded to the model. */
+  readonly prefetch?: boolean;
 }
 
 export interface VoiceRouterModel {
@@ -161,7 +256,10 @@ function sanitizeDictatedText(
       prefix.length > 0 &&
       text.toLowerCase().startsWith(prefix.toLowerCase())
     ) {
-      text = text.slice(prefix.length).replace(/^[\s:,-]+/, "").trim();
+      text = text
+        .slice(prefix.length)
+        .replace(/^[\s:,-]+/, "")
+        .trim();
     }
   }
   if (text.length === 0 || text.length > MAX_DICTATE_CHARS) {
@@ -170,7 +268,9 @@ function sanitizeDictatedText(
   return text;
 }
 
-function extractFirstJsonObject(raw: string): Record<string, unknown> | undefined {
+function extractFirstJsonObject(
+  raw: string,
+): Record<string, unknown> | undefined {
   const cleaned = raw
     .trim()
     .replace(/^```(?:json)?\s*/i, "")
@@ -232,10 +332,7 @@ export function routeDecisionToScriptedLines(
         `done ${JSON.stringify(`Opened ${decision.app}`)}`,
       ];
     case "dictate":
-      return [
-        `type ${JSON.stringify(decision.text)}`,
-        'done "Dictated text"',
-      ];
+      return [`type ${JSON.stringify(decision.text)}`, 'done "Dictated text"'];
     case "press_key":
       return [
         `press ${decision.key}`,
@@ -249,7 +346,141 @@ export function routeDecisionToScriptedLines(
 }
 
 export function normalizeTranscriptForRouteCache(text: string): string {
-  return text.trim().replace(/\s+/g, " ").toLowerCase();
+  // Dictation can intentionally differ only in case or internal spacing.
+  return text.trim();
+}
+
+export interface LightweightHttpVoiceRouterOptions {
+  readonly id?: string;
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKey?: string;
+  readonly loopbackOnly?: boolean;
+  readonly maxTokens?: number;
+  readonly fetchFn?: FetchLike;
+}
+
+/**
+ * Dedicated zero-DSL-collision lightweight text classifier [D3-04, PR-2A]:
+ * Issues a pure OpenAI-compatible `/chat/completions` JSON classification call
+ * with ONLY `VOICE_ROUTER_SYSTEM_PROMPT` (never mixing Skydive's action-DSL
+ * system prompt or `PlannerTurnInput` framing).
+ */
+export function createLightweightHttpVoiceRouterModel(
+  options: LightweightHttpVoiceRouterOptions,
+): VoiceRouterModel {
+  const normalizedBase = options.baseUrl.trim().replace(/\/+$/, "");
+  const fetchFn =
+    options.fetchFn ?? (options.loopbackOnly ? loopbackFetch : fetch);
+  const maxTokens = Math.max(32, Math.min(256, options.maxTokens ?? 96));
+
+  return {
+    id: options.id ?? `voice-router:${options.model}`,
+    async classify(
+      userPrompt: string,
+      systemPrompt: string,
+      signal?: AbortSignal,
+    ): Promise<string> {
+      const headers: Record<string, string> = {
+        "content-type": "application/json",
+      };
+      if (options.apiKey && options.apiKey.trim().length > 0) {
+        headers.authorization = `Bearer ${options.apiKey.trim()}`;
+      }
+      const response = await fetchFn(`${normalizedBase}/chat/completions`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: options.model,
+          temperature: 0,
+          max_tokens: maxTokens,
+          stream: false,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+        }),
+        signal,
+      });
+      if (!response.ok) {
+        throw new Error(`voice_router_http_${response.status}`);
+      }
+      const json = (await response.json()) as {
+        readonly choices?: readonly {
+          readonly message?: { readonly content?: unknown };
+        }[];
+      };
+      const content = json.choices?.[0]?.message?.content;
+      return typeof content === "string" ? content : "";
+    },
+  };
+}
+
+export interface VoiceRouterBenchmarkStats {
+  readonly sampleCount: number;
+  readonly p50Ms: number;
+  readonly p95Ms: number;
+  readonly recommendedTimeoutMs: number;
+}
+
+/**
+ * Computes empirical `p50` / `p95` classification latency from benchmark
+ * samples and locks the fast-router timeout within the `[180, 250]ms` target
+ * window [D3-04].
+ */
+export function calibrateVoiceRouterTimeoutBudget(
+  latenciesMs: readonly number[],
+): VoiceRouterBenchmarkStats {
+  const valid = latenciesMs
+    .filter((x) => Number.isFinite(x) && x >= 0)
+    .sort((a, b) => a - b);
+  if (valid.length === 0) {
+    return {
+      sampleCount: 0,
+      p50Ms: 0,
+      p95Ms: 0,
+      recommendedTimeoutMs: RECOMMENDED_FAST_ROUTER_TIMEOUT_MS,
+    };
+  }
+  const quantile = (q: number): number => {
+    const idx = Math.min(
+      valid.length - 1,
+      Math.max(0, Math.ceil(q * valid.length) - 1),
+    );
+    return valid[idx]!;
+  };
+  const p50Ms = quantile(0.5);
+  const p95Ms = quantile(0.95);
+  const padded = Math.ceil(p95Ms * 1.15 + 15);
+  const recommendedTimeoutMs = Math.max(
+    MIN_FAST_ROUTER_BUDGET_MS,
+    Math.min(MAX_FAST_ROUTER_BUDGET_MS, padded),
+  );
+  return {
+    sampleCount: valid.length,
+    p50Ms,
+    p95Ms,
+    recommendedTimeoutMs,
+  };
+}
+
+function isPureJsonObjectText(raw: string): boolean {
+  const cleaned = raw
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned.startsWith("{") || !cleaned.endsWith("}")) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(cleaned) as unknown;
+    return (
+      Boolean(parsed) && typeof parsed === "object" && !Array.isArray(parsed)
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function createVoiceRouterFromModelAdapter(
@@ -266,6 +497,7 @@ export function createVoiceRouterFromModelAdapter(
       for await (const chunk of adapter.planStream(
         {
           turnId: `route-${randomUUID()}`,
+          purpose: "voice_intent",
           userText: userPrompt,
           mode: "dry-run",
           coordinateSpace: "norm1000",
@@ -275,6 +507,11 @@ export function createVoiceRouterFromModelAdapter(
         signal,
       )) {
         out += chunk;
+      }
+      // Guard against DSL collision (including mixed DSL + JSON outputs):
+      // accept ONLY a pure standalone JSON object [D3-04, Round-1 P2-3].
+      if (!isPureJsonObjectText(out)) {
+        return '{"intent":"look"}';
       }
       return out;
     },
@@ -296,7 +533,10 @@ export class VoiceIntentRouter {
   constructor(options: VoiceIntentRouterOptions = {}) {
     this.#model = options.model;
     this.#getFallbackAdapter = options.getFallbackAdapter;
-    this.#timeoutMs = Math.max(150, options.timeoutMs ?? DEFAULT_ROUTER_TIMEOUT_MS);
+    this.#timeoutMs = Math.max(
+      150,
+      options.timeoutMs ?? DEFAULT_ROUTER_TIMEOUT_MS,
+    );
     this.#logger = options.logger ?? createNoopLogger();
   }
 
@@ -340,15 +580,37 @@ export class VoiceIntentRouter {
       return { intent: "look" };
     }
 
+    // An undecided interruption must not replace an active task with ambient speech.
+    const active = Boolean(context.activeTaskRunning);
+    const prefetch = context.prefetch === true;
+    let timedOut = false;
+    const fallback = (): VoiceRouteDecision => {
+      // Provider errors and cancellation reasons may include user text.
+      // Attribute the first abort even if the adapter settles much later.
+      const reason = timedOut
+        ? "timeout"
+        : signal?.aborted
+          ? "cancelled"
+          : "provider_error";
+      const level = reason === "cancelled" ? "info" : "warn";
+      this.#logger[level]("skydive.voice.router_fallback", {
+        reason,
+        prefetch,
+        active,
+      });
+      return active ? { intent: "ignore" } : { intent: "look" };
+    };
     const payload = JSON.stringify({
       transcript: trimmed,
       dictation_active: context.dictationActive ?? this.#dictationActive,
-      active_task_running: Boolean(context.activeTaskRunning),
+      active_task_running: active,
       ...(context.frontmostApp ? { frontmost_app: context.frontmostApp } : {}),
     });
 
     const timeoutAbort = new AbortController();
     const timer = setTimeout(() => {
+      if (timeoutAbort.signal.aborted) return;
+      timedOut = true;
       timeoutAbort.abort(new Error("voice_router_timeout"));
     }, this.#timeoutMs);
     timer.unref?.();
@@ -358,7 +620,7 @@ export class VoiceIntentRouter {
     };
     if (signal?.aborted) {
       clearTimeout(timer);
-      return { intent: "look" };
+      return fallback();
     }
     signal?.addEventListener("abort", onExternalAbort, { once: true });
 
@@ -368,15 +630,10 @@ export class VoiceIntentRouter {
         VOICE_ROUTER_SYSTEM_PROMPT,
         timeoutAbort.signal,
       );
-      if (timeoutAbort.signal.aborted) {
-        return { intent: "look" };
-      }
+      if (timeoutAbort.signal.aborted) return fallback();
       return parseVoiceRouteResponse(raw);
-    } catch (error) {
-      this.#logger.warn("skydive.voice.router_fallback", {
-        reason: error instanceof Error ? error.message : String(error),
-      });
-      return { intent: "look" };
+    } catch {
+      return fallback();
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onExternalAbort);

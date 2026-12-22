@@ -14,6 +14,107 @@ function parseSingle(line: string) {
 }
 
 describe("SafetyGate & TurnExecutionQueue", () => {
+  it.each(["assessment", "confirmation", "execution"])(
+    "keeps the right receipt when replanning during %s",
+    async (phase) => {
+      const queue = new TurnExecutionQueue();
+      const calls: string[] = [];
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      let release!: () => void;
+      const blocked = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const submit = (cmdId: string) =>
+        queue.enqueue({
+          cmdId,
+          command: parseSingle("click 20 20"),
+          assess: async (signal) => {
+            if (cmdId === "old" && phase === "assessment") {
+              entered();
+              await blocked;
+              expect(signal.aborted).toBe(true);
+            }
+            return {
+              outcome:
+                cmdId === "old" && phase === "confirmation"
+                  ? "confirm"
+                  : "allow",
+              risk: 0.25,
+              reason: "ok",
+              rule: "rule4_fast_decider",
+            };
+          },
+          requestConfirm: async () => {
+            entered();
+            await blocked;
+            return { approved: true };
+          },
+          execute: async () => {
+            calls.push(cmdId);
+            if (cmdId === "old" && phase === "execution") {
+              entered();
+              await blocked;
+            }
+          },
+        });
+      const old = submit("old");
+      const waiting = submit("waiting");
+      await started;
+      queue.hold();
+      const executing = phase === "execution";
+      expect(queue.discardPending()).toBe(executing ? 1 : 2);
+      const next = submit("new");
+      queue.releaseHold();
+      release();
+      expect(await Promise.all([old, waiting, next])).toEqual([
+        executing,
+        false,
+        true,
+      ]);
+      await queue.waitForIdle();
+      expect(calls).toEqual(executing ? ["old", "new"] : ["new"]);
+    },
+  );
+
+  it("treats confirm as a pause without authorizing the next input", async () => {
+    const gate = new SafetyGate();
+    const ctx = {
+      mode: "drive" as const,
+      targetElement: {
+        n: 1,
+        role: "AXButton",
+        name: "Send",
+        bounds: [0, 0, 100, 20] as const,
+        actions: ["AXPress"],
+      },
+    };
+    const pause = parseSingle("confirm 500 20,10 : Send");
+    for (const command of [pause, parseSingle("confirm cancel")]) {
+      expect(await gate.assess(command, ctx)).toMatchObject({
+        outcome: "allow",
+        rule: "non_acting",
+      });
+    }
+    expect((await gate.assess(parseSingle("click 20 10"), ctx)).outcome).toBe(
+      "confirm",
+    );
+    expect((await gate.assess(pause, { mode: "guide" })).outcome).toBe("block");
+    expect(
+      (await gate.assess(pause, { ...ctx, secureInput: true })).outcome,
+    ).toBe("block");
+    expect(
+      (
+        await gate.assess(pause, {
+          ...ctx,
+          frontmostBundleId: "com.apple.KeychainAccess",
+        })
+      ).outcome,
+    ).toBe("block");
+  });
+
   it("enforces Rule 1 hard deny after $IFS, line continuation, subshell, separated flags, and escape obfuscation normalization", async () => {
     const gate = new SafetyGate();
     const obfuscated = [

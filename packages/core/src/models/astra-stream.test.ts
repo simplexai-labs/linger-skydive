@@ -41,7 +41,11 @@ function nextTick() {
   return new Promise<void>((resolve) => setImmediate(resolve));
 }
 
-function connected(defer?: string, model = "gpt-6.3-astra") {
+function connected(
+  defer?: string,
+  model = "gpt-6.3-astra",
+  selectedModel = model,
+) {
   let delayed: JsonRpcMessage | undefined;
   const sent: JsonRpcMessage[] = [];
   let receive!: (message: JsonRpcMessage) => void;
@@ -55,7 +59,7 @@ function connected(defer?: string, model = "gpt-6.3-astra") {
         if (request.id === undefined || !request.method) return;
         const result =
           request.method === "thread/start"
-            ? { thread: { id: "t" + ++thread }, model }
+            ? { thread: { id: "t" + ++thread }, model: selectedModel }
             : request.method === "turn/start"
               ? { turn: { id: "a" + ++turn } }
               : request.method === "turn/steer"
@@ -110,6 +114,284 @@ function connected(defer?: string, model = "gpt-6.3-astra") {
     },
   };
 }
+
+describe("Codex observation prefixes", () => {
+  it("rotates on a memory task or observation purpose change even with one shared signal", async () => {
+    const { adapter, sent, emit, finish, item } = connected();
+    const task = new AbortController();
+    const onUsage = vi.fn();
+    for (const step of [
+      { memoryTaskId: 31 },
+      { memoryTaskId: 32 },
+      { memoryTaskId: 32, purpose: "read_screen" as const },
+    ]) {
+      const pending = adapter.planStream(
+        { ...input, ...step, onUsage },
+        task.signal,
+      );
+      const stream = pending[Symbol.asyncIterator]();
+      const first = stream.next();
+      await nextTick();
+      emit("item/started", { item });
+      emit("thread/tokenUsage/updated", {
+        turnId: "earlier",
+        tokenUsage: { last: { inputTokens: 50, cachedInputTokens: 20 } },
+      });
+      emit("thread/tokenUsage/updated", {
+        tokenUsage: { total: { inputTokens: 1000, cachedInputTokens: 800 } },
+      });
+      finish("done");
+      await first;
+      await stream.next();
+    }
+    adapter.release(task.signal);
+    await nextTick();
+    expect(
+      sent
+        .filter((m) => m.method === "turn/start")
+        .map((m) => m.params?.threadId),
+    ).toEqual(["t1", "t2", "t3"]);
+    expect(sent.filter((m) => m.method === "thread/unsubscribe")).toHaveLength(
+      3,
+    );
+    expect(
+      sent.filter((m) => m.method === "thread/start").at(-1)?.params
+        ?.baseInstructions,
+    ).toContain("Never operate the computer");
+    expect(onUsage).toHaveBeenCalledTimes(3);
+    for (const [usage] of onUsage.mock.calls) {
+      expect(usage).not.toHaveProperty("cachedInputTokens");
+      expect(usage).not.toHaveProperty("inputTokens");
+    }
+  });
+
+  it("seeds each fresh thread once, sends later instructions and accounts only the last turn", async () => {
+    const { adapter, sent, emit, finish, item } = connected();
+    const task = new AbortController();
+    const onUsage = vi.fn();
+    const history = [
+      { assistantLines: "click 22 15 left", outcome: "prior result" },
+    ];
+    for (const i of [1, 2, 3]) {
+      const pending = adapter.planStream(
+        {
+          ...input,
+          turnId: "turn-" + i,
+          turnNumber: i,
+          userText: "current request " + i,
+          frameJpeg: new Uint8Array([i]),
+          compactedSummary: "folded summary",
+          history,
+          axElements: {
+            target_bundle_id: "test",
+            target_pid: 1,
+            table_id: "current",
+            frame_seq: i,
+            truncated: false,
+            elements: [
+              {
+                n: 1,
+                role: "AXButton",
+                name: "full control",
+                bounds: [0, 0, 20, 15],
+                actions: ["AXPress"],
+              },
+            ],
+          },
+          axRendered: {
+            body: "only changed rows",
+            headerSuffix: "delta",
+            isDelta: true,
+          },
+          executedLinesReceipt: "accepted batch",
+          forceThreadRotation: i === 3,
+          onUsage,
+        },
+        task.signal,
+      );
+      const stream = pending[Symbol.asyncIterator]();
+      const first = stream.next();
+      await nextTick();
+      emit("item/started", { item });
+      emit("thread/tokenUsage/updated", {
+        tokenUsage: {
+          total: { inputTokens: 9999, cachedInputTokens: 8888 },
+          last: { inputTokens: 30, cachedInputTokens: i, outputTokens: 2 },
+        },
+      });
+      finish("done");
+      await first;
+      await stream.next();
+    }
+    adapter.release(task.signal);
+    const turns = sent.filter((request) => request.method === "turn/start");
+    expect(turns.map((turn) => turn.params?.threadId)).toEqual([
+      "t1",
+      "t1",
+      "t2",
+    ]);
+    for (const [index, turn] of turns.entries()) {
+      const body = JSON.stringify(turn.params?.input);
+      expect(body).toContain("current request " + (index + 1));
+      expect(body.match(/data:image/g)).toHaveLength(1);
+      if (index === 1) {
+        expect(body).not.toMatch(/folded summary|prior result|full control/);
+        expect(body).toContain("accepted batch");
+        expect(body).toContain("only changed rows");
+      } else {
+        expect(body).toContain("full control");
+        expect(body).not.toContain("only changed rows");
+        expect(body.indexOf("folded summary")).toBeLessThan(
+          body.indexOf("prior result"),
+        );
+        expect(body.indexOf("prior result")).toBeLessThan(
+          body.indexOf("data:image"),
+        );
+      }
+      expect(onUsage).toHaveBeenNthCalledWith(
+        index + 1,
+        expect.objectContaining({
+          inputTokens: 30,
+          cachedInputTokens: index + 1,
+          outputTokens: 2,
+        }),
+      );
+    }
+  });
+});
+
+describe("Backpressure from the Codex CLI", () => {
+  it("reports a 429 once and consumes the original turn without resending input", async () => {
+    const { adapter, emit, finish, sent, item } = connected();
+    const onRateLimited = vi.fn();
+    const onProviderRetry = vi.fn();
+    const stream = adapter.planStream(
+      { ...input, onRateLimited, onProviderRetry },
+      new AbortController().signal,
+    );
+    const streamed = stream[Symbol.asyncIterator]();
+    const first = streamed.next();
+    await nextTick();
+    const retry = {
+      willRetry: true,
+      error: {
+        codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 429 } },
+      },
+    };
+    emit("error", { ...retry, turnId: "previous" });
+    emit("error", {
+      willRetry: true,
+      error: { message: "received 429 of 1024 bytes" },
+    });
+    emit("error", { willRetry: true, error: { httpStatusCode: 503 } });
+    emit("error", { willRetry: true, error: { message: "network error" } });
+    await nextTick();
+    expect(onProviderRetry).toHaveBeenCalledTimes(1);
+    expect(onRateLimited).not.toHaveBeenCalled();
+    emit("error", retry);
+    emit("error", retry);
+    emit("item/started", { item });
+    finish("done");
+    expect((await first).value).toContain("done");
+    expect((await streamed.next()).done).toBe(true);
+    expect(onRateLimited).toHaveBeenCalledTimes(1);
+    expect(sent.filter((m) => m.method === "turn/start")).toHaveLength(1);
+  });
+});
+
+describe("Codex read-only answers", () => {
+  it.each(["gpt-6.1-terra", "gpt-6.3-astra"])(
+    "answers without desktop tools or visual context on %s",
+    async (model) => {
+      const { adapter, sent, emit, item, finish } = connected(undefined, model);
+      const onUsage = vi.fn();
+      const onProviderRetry = vi.fn();
+      const pending = adapter.planStream(
+        {
+          ...input,
+          frameJpeg: undefined,
+          purpose: "answer_only",
+          userText: "89+89",
+          mode: "guide",
+          onUsage,
+          onProviderRetry,
+        },
+        new AbortController().signal,
+      );
+      const stream = pending[Symbol.asyncIterator]();
+      const first = stream.next();
+      await nextTick();
+      const start = sent.find((m) => m.method === "thread/start")?.params;
+      expect(start).toMatchObject({
+        model,
+        dynamicTools: [],
+        environments: [],
+        allowProviderModelFallback: false,
+        baseInstructions: expect.stringContaining('done "the answer"'),
+      });
+      expect(JSON.stringify(start)).not.toContain("89+89");
+      emit("error", { willRetry: true, error: { httpStatusCode: 503 } });
+      emit("item/started", { item });
+      finish('done "178"');
+      expect((await first).value?.trim()).toBe('done "178"');
+      expect((await stream.next()).done).toBe(true);
+      expect(onUsage).toHaveBeenCalledWith(
+        expect.objectContaining({ ttftMs: expect.any(Number) }),
+      );
+      expect(onProviderRetry).toHaveBeenCalledOnce();
+      expect(
+        sent.filter((m) => m.method === "thread/unsubscribe"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each(["failed", "completed"] as const)(
+    "never shows an unsealed prefix or inline reasoning (%s)",
+    async (status) => {
+      const { adapter, emit, item } = connected(undefined, "gpt-6.1-terra");
+      const pending = adapter.planStream(
+        {
+          ...input,
+          frameJpeg: undefined,
+          purpose: "answer_only",
+          mode: "guide",
+          userText: "hi",
+        },
+        new AbortController().signal,
+      );
+      const stream = pending[Symbol.asyncIterator]();
+      const first = stream.next();
+      await nextTick();
+      emit("item/started", { item });
+      const text = "<think>private</think>\nHi there!";
+      emit("item/agentMessage/delta", {
+        itemId: item.id,
+        delta: text.slice(0, 6),
+      });
+      emit("item/completed", { item: { ...item, text } });
+      emit("turn/completed", { turn: { id: "a1", status } });
+      if (status === "failed") await expect(first).rejects.toThrow();
+      else expect((await first).value).toBe('done "Hi there!"');
+      await stream.return?.(undefined);
+    },
+  );
+
+  it.each(["other", ""])(
+    "refuses an unverified Terra selection before sending the desktop (%s)",
+    async (actual) => {
+      const { adapter, sent } = connected(undefined, "gpt-6.1-terra", actual);
+      const task = new AbortController();
+      const pending = adapter.planStream(input, task.signal);
+      const stream = pending[Symbol.asyncIterator]();
+      const failure = expect(stream.next()).rejects.toThrow(/did not select/);
+      await nextTick();
+      task.abort();
+      await failure;
+      expect(sent[0]?.params?.allowProviderModelFallback).toBe(false);
+      expect(sent.some((m) => m.method === "turn/start")).toBe(false);
+    },
+  );
+});
 
 describe("Codex tool fallback", () => {
   it("excludes commentary when the model returns text without using the tool", async () => {
@@ -481,7 +763,10 @@ describe("Astra command transport", () => {
       emit("item/started", { item });
       finish('done "Checked"');
       const finished = await result;
-      expect(finished.ok).toBe(true);
+      // Replanning must still start after the fresh frame. A check alone
+      // cannot turn a rejected Tab into a successful input receipt.
+      expect(finished.ok).toBe(validPrefix);
+      if (!validPrefix) expect(finished.errorCode).toBe("command_failed");
       expect(finished.records[0]?.executed).toBe(validPrefix);
       expect(finished.parseErrors).toHaveLength(validPrefix ? 1 : 0);
       expect(commands).toHaveLength(1);
@@ -908,5 +1193,49 @@ describe("Shared Codex process lifetime", () => {
     expect(directory).toContain("skydive-codex-app-");
     expect(existsSync(directory)).toBe(false);
     expect((await getSharedCodexAppServer(binary)).isReusable).toBe(true);
+  });
+});
+
+describe("Astra voice routing alongside visual planning", () => {
+  it("classifies on a separate text thread without releasing or steering the visual turn", async () => {
+    const { adapter, begin, sent, finish, emit, item } = connected();
+    const session = new AbortController();
+    const { first, stream } = await begin(session.signal);
+    const { createVoiceRouterFromModelAdapter } =
+      await import("../voice/voice-intent-router.js");
+    emit("item/started", { item });
+    const route = createVoiceRouterFromModelAdapter(adapter).classify(
+      "hello",
+      "Return JSON only",
+      new AbortController().signal,
+    );
+    await nextTick();
+    const threads = sent.filter((m) => m.method === "thread/start");
+    expect(threads).toHaveLength(2);
+    expect(threads[1]?.params).toMatchObject({
+      baseInstructions: "Return JSON only",
+      dynamicTools: [],
+    });
+    emit("item/started", { item });
+    finish('{"intent":"ignore"}');
+    expect(await route).toContain("ignore");
+    expect(
+      sent
+        .filter((m) => m.method === "thread/unsubscribe")
+        .map((m) => m.params),
+    ).toEqual([{ threadId: "t2" }]);
+    emit("item/completed", {
+      threadId: "t1",
+      turnId: "a1",
+      item: { ...item, text: "click 80 20" },
+    });
+    emit("turn/completed", {
+      threadId: "t1",
+      turnId: "a1",
+      turn: { id: "a1", status: "completed" },
+    });
+    expect((await first).value).toContain("click 80 20");
+    await stream.next();
+    adapter.release(session.signal);
   });
 });

@@ -1,0 +1,148 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+import {
+  VoiceIntentRouter,
+  type VoiceRouterModel,
+} from "./voice-intent-router.js";
+
+function fixture(classify: VoiceRouterModel["classify"]) {
+  const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const router = new VoiceIntentRouter({
+    model: { classify },
+    timeoutMs: 150,
+    logger,
+  });
+  return { router, logger };
+}
+
+describe("voice routing diagnostics", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("records an enum without the provider message, app or transcript", async () => {
+    const { router, logger } = fixture(async () => {
+      throw new Error("voice_router_timeout");
+    });
+    expect(
+      await router.classify("sample utterance", { frontmostApp: "sample app" }),
+    ).toEqual({ intent: "look" });
+    expect(logger.warn.mock.calls).toEqual([
+      [
+        "skydive.voice.router_fallback",
+        { reason: "provider_error", prefetch: false, active: false },
+      ],
+    ]);
+    expect(logger.info).not.toHaveBeenCalled();
+    expect(logger.error).not.toHaveBeenCalled();
+  });
+
+  it("identifies the router deadline independently of the adapter error", async () => {
+    vi.useFakeTimers();
+    const { router, logger } = fixture(
+      (_input, _prompt, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () =>
+            reject(new Error("adapter aborted")),
+          );
+        }),
+    );
+    const pending = router.classify("sample", { activeTaskRunning: true });
+    await vi.advanceTimersByTimeAsync(150);
+    expect(await pending).toEqual({ intent: "ignore" });
+    expect(logger.warn.mock.calls).toEqual([
+      [
+        "skydive.voice.router_fallback",
+        { reason: "timeout", prefetch: false, active: true },
+      ],
+    ]);
+    expect(logger.info).not.toHaveBeenCalled();
+  });
+
+  it.each(["cancelled", "timeout"] as const)(
+    "keeps the first cause when an adapter resolves late: %s",
+    async (reason) => {
+      vi.useFakeTimers();
+      const controller = new AbortController();
+      let finish!: (text: string) => void;
+      const { router, logger } = fixture(
+        () =>
+          new Promise((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const pending = router.classify(
+        "sample",
+        { activeTaskRunning: true, prefetch: true },
+        controller.signal,
+      );
+      if (reason === "cancelled")
+        controller.abort(new Error("voice_router_timeout"));
+      await vi.advanceTimersByTimeAsync(150);
+      controller.abort();
+      finish('{"intent":"stop"}');
+      expect(await pending).toEqual({ intent: "ignore" });
+      const [expected, other] =
+        reason === "cancelled"
+          ? ([logger.info, logger.warn] as const)
+          : ([logger.warn, logger.info] as const);
+      expect(expected.mock.calls).toEqual([
+        [
+          "skydive.voice.router_fallback",
+          { reason, prefetch: true, active: true },
+        ],
+      ]);
+      expect(other).not.toHaveBeenCalled();
+    },
+  );
+
+  it("skips a cancelled prefetch without reporting a provider failure", async () => {
+    const classify = vi.fn(async () => '{"intent":"stop"}');
+    const { router, logger } = fixture(classify);
+    expect(
+      await router.classify("sample", { prefetch: true }, AbortSignal.abort()),
+    ).toEqual({ intent: "look" });
+    expect(classify).not.toHaveBeenCalled();
+    expect(logger.info.mock.calls).toEqual([
+      [
+        "skydive.voice.router_fallback",
+        { reason: "cancelled", prefetch: true, active: false },
+      ],
+    ]);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("does not forward the reason when a final classification is interrupted", async () => {
+    const controller = new AbortController();
+    const reason = new Error("private cancellation detail");
+    const { router, logger } = fixture(
+      (_input, _prompt, signal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(reason));
+        }),
+    );
+    const pending = router.classify("sample", {}, controller.signal);
+    controller.abort(reason);
+    expect(await pending).toEqual({ intent: "look" });
+    expect(logger.info.mock.calls).toEqual([
+      [
+        "skydive.voice.router_fallback",
+        { reason: "cancelled", prefetch: false, active: false },
+      ],
+    ]);
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("keeps diagnostics out of the prompt and leaves valid decisions alone", async () => {
+    const classify = vi.fn(async (_payload: string) => '{"intent":"ignore"}');
+    const { router, logger } = fixture(classify);
+    expect(await router.classify("sample", { prefetch: true })).toEqual({
+      intent: "ignore",
+    });
+    expect(JSON.parse(classify.mock.calls[0]![0])).not.toHaveProperty(
+      "prefetch",
+    );
+    expect(logger.info).not.toHaveBeenCalled();
+    expect(logger.warn).not.toHaveBeenCalled();
+  });
+});

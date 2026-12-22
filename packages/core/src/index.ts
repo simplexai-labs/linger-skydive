@@ -7,3 +7,7 @@ export * from "./models/index.js";
 export * from "./settings/index.js";
 export * from "./voice/index.js";
 export * from "./engine/index.js";
+export * from "./host-bridge/settings-socket.js";
+export * from "./storage/session-memory.js";
+export * from "./storage/virtual-files.js";
+export type { AccountStorageOptions } from "./storage/account-database.js";
