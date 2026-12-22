@@ -374,6 +374,8 @@ export interface BufferedFrame {
   readonly meta?: MediaFrameMetaData;
   readonly jpeg?: Uint8Array;
   readonly roiJpeg?: Uint8Array;
+  readonly arrivedMonoMs?: number;
+  readonly arrivedClockRef?: () => number;
 }
 
 export interface CompleteFrame extends BufferedFrame {
@@ -398,12 +400,17 @@ export class FrameRing {
   #strippedSecureIndices = new Set<number>();
   #frameVersion = 0;
   #axVersion = 0;
+  #nowMs: (() => number) | undefined;
 
   constructor(capacity = 8) {
     if (!Number.isInteger(capacity) || capacity < 1) {
       throw new RangeError("FrameRing capacity must be >= 1");
     }
     this.#capacity = capacity;
+  }
+
+  setClock(nowMs: () => number): void {
+    this.#nowMs = nowMs;
   }
 
   get size(): number {
@@ -631,7 +638,20 @@ export class FrameRing {
     const existing = this.#frames.find((entry) => entry.seq === meta.seq);
     if (existing) {
       const idx = this.#frames.indexOf(existing);
-      this.#frames[idx] = { ...existing, meta, frameGen: meta.frame_gen, ts };
+      const clock = this.#nowMs;
+      const stamped =
+        existing.jpeg?.byteLength &&
+        clock &&
+        existing.arrivedMonoMs === undefined
+          ? { arrivedMonoMs: clock(), arrivedClockRef: clock }
+          : {};
+      this.#frames[idx] = {
+        ...existing,
+        meta,
+        frameGen: meta.frame_gen,
+        ts,
+        ...stamped,
+      };
       this.#notify(this.#frames[idx]);
       return;
     }
@@ -648,7 +668,15 @@ export class FrameRing {
     const existing = this.#frames.find((entry) => entry.seq === seq);
     if (existing) {
       const idx = this.#frames.indexOf(existing);
-      this.#frames[idx] = { ...existing, jpeg, ts };
+      const clock = this.#nowMs;
+      const stamped =
+        existing.meta &&
+        jpeg.byteLength &&
+        clock &&
+        existing.arrivedMonoMs === undefined
+          ? { arrivedMonoMs: clock(), arrivedClockRef: clock }
+          : {};
+      this.#frames[idx] = { ...existing, jpeg, ts, ...stamped };
       this.#notify(this.#frames[idx]);
       return;
     }

@@ -177,12 +177,39 @@ export interface ExecutedCommandRecord {
   readonly commandResult?: ComputerCommandResultsData;
 }
 
+export type MonotonicClockDomain =
+  | "engine_monotonic_ms"
+  | "companion_monotonic_ms";
+
+export type AppLaunchTimeoutClassification =
+  | "app_not_launched"
+  | "screenshot_timeout"
+  | "target_mismatch";
+
 export interface StepTiming {
   source?: "model" | "instant" | "follow";
+  clockDomain?: MonotonicClockDomain;
   followLimit?: number;
   labelReadMs?: number;
   actionFrameSeq?: number;
   readonly frameSeq: number;
+  stepStartMonoMs?: number;
+  screenReadyMonoMs?: number;
+  modelFirstChunkMonoMs?: number;
+  candidateSelectedMonoMs?: number;
+  nativeDispatchMonoMs?: number;
+  receiptMonoMs?: number;
+  uiEffectConfirmedMonoMs?: number;
+  companionClockDomain?: "companion_monotonic_ms";
+  companionFrameCaptureMonoMs?: number;
+  companionReceivedMonoMs?: number;
+  companionStartedMonoMs?: number;
+  companionCompletedMonoMs?: number;
+  frameAgeAtDispatchMs?: number;
+  frameAgeClockDomain?: MonotonicClockDomain;
+  launchTimeoutClassification?: AppLaunchTimeoutClassification;
+  refreshFrameOnly?: boolean;
+  connectionCold?: boolean;
   inputReadyMs?: number;
   firstDeltaMs?: number;
   finishReason?: ModelTurnUsage["finishReason"];
@@ -219,6 +246,23 @@ interface StepObservation {
 }
 
 export interface TurnTelemetry {
+  readonly clockDomain?: MonotonicClockDomain;
+  readonly speechStoppedMonoMs?: number;
+  readonly finalTranscriptMonoMs?: number;
+  readonly planStartMonoMs?: number;
+  readonly screenReadyMonoMs?: number;
+  readonly modelFirstChunkMonoMs?: number;
+  readonly candidateSelectedMonoMs?: number;
+  readonly nativeDispatchMonoMs?: number;
+  readonly receiptMonoMs?: number;
+  readonly uiEffectConfirmedMonoMs?: number;
+  readonly uiEffectConfirmedMs?: number;
+  readonly frameAgeAtDispatchMs?: number;
+  readonly frameAgeClockDomain?: MonotonicClockDomain;
+  readonly companionSubmittedMonoMs?: number;
+  readonly launchTimeoutClassification?: AppLaunchTimeoutClassification;
+  readonly refreshFrameOnly?: boolean;
+  readonly connectionCold?: boolean;
   readonly rateLimited?: boolean;
   readonly steps?: readonly StepTiming[];
   readonly turnsUsed: number;
@@ -304,6 +348,8 @@ export interface PlannerLoopOptions {
     readonly turnId: string;
   }) => void;
   readonly nowMs?: () => number;
+  /** Opt-in connection warm-up toggle (Exp 01; defaults to false for instant rollback). */
+  readonly connectionWarmupEnabled?: boolean;
 }
 
 interface PendingConfirm {
@@ -560,6 +606,88 @@ function matchesOpenTarget(
   return lastSegment === req;
 }
 
+export function classifyAppLaunchTimeout(options: {
+  readonly expectedBundleId?: string;
+  readonly expectedApp?: string;
+  readonly receipt?: ComputerCommandResultsData;
+  readonly observedFrameMeta?: MediaFrameMetaData;
+  readonly liveFrontmostBundleId?: string;
+  readonly liveCapturePid?: number;
+}): AppLaunchTimeoutClassification {
+  const {
+    expectedBundleId,
+    expectedApp,
+    receipt,
+    observedFrameMeta,
+    liveFrontmostBundleId,
+    liveCapturePid,
+  } = options;
+  if (
+    !receipt ||
+    !commandSucceeded(receipt) ||
+    receipt.aborted_at !== undefined
+  ) {
+    const wrongOpen =
+      (expectedBundleId &&
+        receipt?.observed?.open &&
+        receipt.observed.open !== expectedBundleId) ||
+      (expectedBundleId &&
+        receipt?.post_state?.app_activated &&
+        receipt.post_state.app_activated !== expectedBundleId);
+    return wrongOpen ? "target_mismatch" : "app_not_launched";
+  }
+  const openBundle = receipt.observed?.open;
+  const activated = receipt.post_state?.app_activated;
+  if (expectedBundleId) {
+    const pid = Number(receipt.observed?.open_pid);
+    if (
+      (openBundle !== undefined && openBundle !== expectedBundleId) ||
+      (activated !== undefined && activated !== expectedBundleId)
+    ) {
+      return "target_mismatch";
+    }
+    if (
+      openBundle === undefined ||
+      activated === undefined ||
+      !Number.isSafeInteger(pid) ||
+      pid <= 1 ||
+      String(pid) !== receipt.observed?.open_pid
+    ) {
+      return "app_not_launched";
+    }
+    if (!observedFrameMeta) {
+      return "screenshot_timeout";
+    }
+    if (
+      observedFrameMeta.capture_pid !== pid ||
+      observedFrameMeta.capture_bundle_id !== expectedBundleId ||
+      observedFrameMeta.frontmost_bundle_id !== expectedBundleId ||
+      (liveFrontmostBundleId !== undefined &&
+        liveFrontmostBundleId !== expectedBundleId) ||
+      (liveCapturePid !== undefined && liveCapturePid !== pid)
+    ) {
+      return "target_mismatch";
+    }
+    return "screenshot_timeout";
+  }
+  if (expectedApp) {
+    if (activated !== undefined && !matchesOpenTarget(expectedApp, activated)) {
+      return "target_mismatch";
+    }
+    if (!observedFrameMeta) {
+      return "screenshot_timeout";
+    }
+    const frontMatch =
+      matchesOpenTarget(expectedApp, observedFrameMeta.frontmost_bundle_id) ||
+      matchesOpenTarget(expectedApp, observedFrameMeta.frontmost_app) ||
+      matchesOpenTarget(expectedApp, observedFrameMeta.capture_bundle_id);
+    if (!frontMatch) {
+      return "target_mismatch";
+    }
+  }
+  return "screenshot_timeout";
+}
+
 export function canAcceptDoneLocally(options: {
   readonly step: number;
   readonly singleActionConfirmed: boolean;
@@ -692,6 +820,7 @@ export class PlannerLoop {
       }) => void)
     | undefined;
   readonly #nowMs: () => number;
+  readonly #connectionWarmupEnabled: boolean;
   readonly #queue = new TurnExecutionQueue();
 
   #turnCounter = 0;
@@ -747,6 +876,28 @@ export class PlannerLoop {
     this.#cropRoi = options.cropRoi;
     this.#onSecurityBlocked = options.onSecurityBlocked;
     this.#nowMs = options.nowMs ?? (() => performance.now());
+    this.#connectionWarmupEnabled = options.connectionWarmupEnabled ?? false;
+    this.#frameRing.setClock(this.#nowMs);
+  }
+
+  warmupConnection(context?: {
+    readonly mode?: SkydiveMode;
+    readonly coordinateSpace?: SkydiveCoordinateSpace;
+    readonly systemPrompt?: string;
+  }): boolean {
+    if (!this.#connectionWarmupEnabled || this.#activeTurn) return false;
+    const mode = context?.mode ?? "drive";
+    const coordinateSpace = resolveEffectiveCoordinateSpace(
+      context?.coordinateSpace ?? "auto",
+      this.#model.provider,
+      this.#model.model,
+    );
+    this.#model.prepare?.({
+      mode,
+      coordinateSpace,
+      systemPrompt: context?.systemPrompt,
+    });
+    return true;
   }
 
   #rememberConsumedConfirmTokens(...tokens: Array<string | undefined>): void {
@@ -1211,6 +1362,8 @@ export class PlannerLoop {
     readonly targetBundleId?: string;
     readonly targetPid?: number;
     readonly submittedMonotonicMs?: number;
+    readonly speechStoppedMonoMs?: number;
+    readonly finalTranscriptMonoMs?: number;
     readonly maxTurns?: number;
     readonly settleTimeoutMs?: number;
     readonly awaitCommandResults?: boolean;
@@ -1232,7 +1385,8 @@ export class PlannerLoop {
       this.cancelActiveTurn("superseded_by_new_turn");
     }
 
-    const startedAtMs = Date.now();
+    const planStartMonoMs = this.#nowMs();
+    const startedAtMs = planStartMonoMs;
     this.#turnCounter += 1;
     const turnId = `turn-${this.#turnCounter}`;
     this.#safetyGate.beginTurn();
@@ -1524,6 +1678,19 @@ export class PlannerLoop {
     let firstTtftMs: number | undefined;
     let firstOutputAtMs: number | undefined;
     let firstActionAtMs: number | undefined;
+    let firstScreenReadyMonoMs: number | undefined;
+    let firstModelChunkMonoMs: number | undefined;
+    let firstCandidateSelectedMonoMs: number | undefined;
+    let firstNativeDispatchMonoMs: number | undefined;
+    let firstReceiptMonoMs: number | undefined;
+    let firstUiEffectConfirmedMonoMs: number | undefined;
+    let firstFrameAgeAtDispatchMs: number | undefined;
+    let firstFrameAgeClockDomain: MonotonicClockDomain | undefined;
+    let turnLaunchTimeoutClassification:
+      | AppLaunchTimeoutClassification
+      | undefined;
+    let turnRefreshFrameOnly: boolean | undefined;
+    let turnConnectionCold: boolean | undefined;
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let totalCachedInputTokens = 0;
@@ -1568,6 +1735,26 @@ export class PlannerLoop {
     let pendingCanvas: CanvasReplacement | undefined;
 
     const buildTelemetry = (): TurnTelemetry => ({
+      clockDomain: "engine_monotonic_ms",
+      speechStoppedMonoMs: params.speechStoppedMonoMs,
+      finalTranscriptMonoMs: params.finalTranscriptMonoMs,
+      planStartMonoMs,
+      screenReadyMonoMs: firstScreenReadyMonoMs,
+      modelFirstChunkMonoMs: firstModelChunkMonoMs,
+      candidateSelectedMonoMs: firstCandidateSelectedMonoMs,
+      nativeDispatchMonoMs: firstNativeDispatchMonoMs,
+      receiptMonoMs: firstReceiptMonoMs,
+      uiEffectConfirmedMonoMs: firstUiEffectConfirmedMonoMs,
+      uiEffectConfirmedMs:
+        firstUiEffectConfirmedMonoMs !== undefined
+          ? Math.max(0, firstUiEffectConfirmedMonoMs - planStartMonoMs)
+          : undefined,
+      frameAgeAtDispatchMs: firstFrameAgeAtDispatchMs,
+      frameAgeClockDomain: firstFrameAgeClockDomain,
+      companionSubmittedMonoMs: params.submittedMonotonicMs,
+      launchTimeoutClassification: turnLaunchTimeoutClassification,
+      refreshFrameOnly: turnRefreshFrameOnly,
+      connectionCold: turnConnectionCold,
       steps,
       turnsUsed,
       ttftMs: firstTtftMs,
@@ -1580,7 +1767,7 @@ export class PlannerLoop {
         firstActionAtMs !== undefined
           ? Math.max(0, firstActionAtMs - startedAtMs)
           : undefined,
-      totalMs: Math.max(0, Date.now() - startedAtMs),
+      totalMs: Math.max(0, this.#nowMs() - startedAtMs),
       inputTokens: totalInputTokens,
       outputTokens: totalOutputTokens,
       inputTokensReported: sawInputTokens && !missingInputTokens,
@@ -1665,7 +1852,7 @@ export class PlannerLoop {
         if (turnAbort.signal.aborted || turn.cancelledReason) break;
 
         turnsUsed = step;
-        const stepStarted = Date.now();
+        const stepStarted = this.#nowMs();
         const firstSubmission = step === 1 && awaitSubmission;
         const resumeAfterSpeech = turn.refreshAfterSpeech === true;
         if (resumeAfterSpeech) {
@@ -1867,7 +2054,7 @@ export class PlannerLoop {
             this.#frameRing.latestAx,
           );
           if (read) {
-            const began = Date.now();
+            const began = this.#nowMs();
             const inspected = await this.#requestLabelFrame(
               read.rect,
               turnAbort.signal,
@@ -1897,7 +2084,7 @@ export class PlannerLoop {
               incompleteReason = "instant_target_unavailable";
               break;
             }
-            labelReadMs = Date.now() - began;
+            labelReadMs = Math.max(0, this.#nowMs() - began);
             latestFrame = inspected;
             minAxFrame = inspected.seq;
           }
@@ -1909,14 +2096,14 @@ export class PlannerLoop {
               ? drawingSurface(ax, latestFrame.meta)
               : undefined;
           if (area && area.owner === follow.match.owner) {
-            const began = Date.now();
+            const began = this.#nowMs();
             visual = await this.#readSurface(
               area,
               turnAbort.signal,
               follow.match,
               follow.recheck,
             );
-            labelReadMs = Date.now() - began;
+            labelReadMs = Math.max(0, this.#nowMs() - began);
             if (turnAbort.signal.aborted) break;
             latestFrame =
               this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
@@ -2232,21 +2419,37 @@ export class PlannerLoop {
           stepComposition.frontmostBundleId ??
           this.#composition.frontmostBundleId;
         let reportedUsage = false;
+        const stepCaptureMonotonicMs = frame?.meta?.capture_monotonic_ms;
+        const stepCaptureNtpMs = frame?.meta?.capture_ntp_ms;
+        const screenReadyMonoMs = this.#nowMs();
+        firstScreenReadyMonoMs ??= screenReadyMonoMs;
         const timing: StepTiming = {
           source: continuation
             ? "follow"
             : isInstantFastPath || opening
               ? "instant"
               : "model",
+          clockDomain: "engine_monotonic_ms",
+          stepStartMonoMs: stepStarted,
+          screenReadyMonoMs,
+          ...(stepCaptureMonotonicMs !== undefined
+            ? {
+                companionClockDomain: "companion_monotonic_ms" as const,
+                companionFrameCaptureMonoMs: stepCaptureMonotonicMs,
+              }
+            : {}),
           frameSeq: stepComposition.frameSeq,
           labelReadMs,
           axFrameSeq: stepAx?.frame_seq,
         };
         steps.push(timing);
+        const noteUiEffectConfirmed = () => {
+          const confirmedMono = this.#nowMs();
+          timing.uiEffectConfirmedMonoMs ??= confirmedMono;
+          firstUiEffectConfirmedMonoMs ??= confirmedMono;
+        };
         let completedAt: number | undefined;
         let lastDispatchSeq = this.#composition.frameSeq;
-        const stepCaptureMonotonicMs = frame?.meta?.capture_monotonic_ms;
-        const stepCaptureNtpMs = frame?.meta?.capture_ntp_ms;
 
         const activeAppName =
           params.mode === "background"
@@ -2468,6 +2671,10 @@ export class PlannerLoop {
             timing.rawResponsePresent = usage.rawResponsePresent;
             timing.rawFirstDeltaMs = usage.rawFirstDeltaMs;
             timing.reasoningExtractionCount = usage.reasoningExtractionCount;
+            if (usage.connectionCold !== undefined) {
+              timing.connectionCold = usage.connectionCold;
+              turnConnectionCold ??= usage.connectionCold;
+            }
             if (firstTtftMs === undefined && usage.ttftMs !== undefined) {
               firstTtftMs = usage.ttftMs;
             }
@@ -2543,6 +2750,7 @@ export class PlannerLoop {
         let peekDisplay: number | undefined;
         let stepRoiRefined = false;
         let stepHadOpen = false;
+        let stepOpenRequestedApp: string | undefined;
         let stepBatchHalted = false;
         let blockedRepeat = false;
         const rejectBatch = () => {
@@ -2836,7 +3044,10 @@ export class PlannerLoop {
               generation.abort();
               break;
             }
-            timing.firstLineMs ??= Date.now() - stepStarted;
+            const candidateMono = this.#nowMs();
+            timing.candidateSelectedMonoMs ??= candidateMono;
+            firstCandidateSelectedMonoMs ??= candidateMono;
+            timing.firstLineMs ??= Math.max(0, candidateMono - stepStarted);
             if (frame?.meta?.tiles) {
               const preview = (point: readonly [number, number] | undefined) =>
                 point
@@ -2964,9 +3175,9 @@ export class PlannerLoop {
                 cmd.targetPoint &&
                 !stepParsedLines.length
               ) {
-                const began = Date.now();
+                const began = this.#nowMs();
                 const read = await this.#readSurface(surface, turnAbort.signal);
-                timing.labelReadMs = Date.now() - began;
+                timing.labelReadMs = Math.max(0, this.#nowMs() - began);
                 if (turnAbort.signal.aborted) break;
                 const pointsAt = (
                   point: readonly [number, number],
@@ -3413,7 +3624,25 @@ export class PlannerLoop {
                       scrollDispatched = true;
                     lastDispatchSeq = this.#composition.frameSeq;
                     if (execCmd.verb !== "wait" && execCmd.verb !== "confirm") {
-                      timing.firstDispatchMs ??= Date.now() - stepStarted;
+                      const dispatchMono = this.#nowMs();
+                      timing.nativeDispatchMonoMs ??= dispatchMono;
+                      firstNativeDispatchMonoMs ??= dispatchMono;
+                      timing.firstDispatchMs ??= Math.max(
+                        0,
+                        dispatchMono - stepStarted,
+                      );
+                      if (
+                        timing.frameAgeAtDispatchMs === undefined &&
+                        frame?.arrivedMonoMs !== undefined &&
+                        frame.arrivedClockRef === this.#nowMs &&
+                        dispatchMono >= frame.arrivedMonoMs
+                      ) {
+                        const arrivalAge = dispatchMono - frame.arrivedMonoMs;
+                        timing.frameAgeAtDispatchMs = arrivalAge;
+                        timing.frameAgeClockDomain = "engine_monotonic_ms";
+                        firstFrameAgeAtDispatchMs ??= arrivalAge;
+                        firstFrameAgeClockDomain ??= "engine_monotonic_ms";
+                      }
                     }
                   },
                   onResultTimeout: () => {
@@ -3761,9 +3990,29 @@ export class PlannerLoop {
                           )
                             lastActivation = undefined;
                         }
-                        firstActionAtMs ??= Date.now();
+                        const ackMono = this.#nowMs();
+                        firstActionAtMs ??= ackMono;
                         if (cmdResult) {
-                          timing.firstAckMs ??= Date.now() - stepStarted;
+                          timing.receiptMonoMs ??= ackMono;
+                          firstReceiptMonoMs ??= ackMono;
+                          timing.firstAckMs ??= Math.max(
+                            0,
+                            ackMono - stepStarted,
+                          );
+                          if (
+                            cmdResult.received_monotonic_ms !== undefined ||
+                            cmdResult.started_monotonic_ms !== undefined ||
+                            cmdResult.completed_monotonic_ms !== undefined
+                          ) {
+                            timing.companionClockDomain =
+                              "companion_monotonic_ms";
+                            timing.companionReceivedMonoMs ??=
+                              cmdResult.received_monotonic_ms;
+                            timing.companionStartedMonoMs ??=
+                              cmdResult.started_monotonic_ms;
+                            timing.companionCompletedMonoMs ??=
+                              cmdResult.completed_monotonic_ms;
+                          }
                           // Only subtract timestamps produced by the companion clock.
                           const queued = cmdResult.received_monotonic_ms;
                           if (
@@ -3773,6 +4022,33 @@ export class PlannerLoop {
                           ) {
                             timing.captureToQueueMs ??=
                               queued - actionMeta.capture_monotonic_ms;
+                          }
+                          const t5Companion =
+                            cmdResult.started_monotonic_ms ??
+                            cmdResult.received_monotonic_ms;
+                          if (
+                            t5Companion !== undefined &&
+                            actionMeta?.capture_monotonic_ms !== undefined &&
+                            t5Companion >= actionMeta.capture_monotonic_ms
+                          ) {
+                            const companionFrameAge =
+                              t5Companion - actionMeta.capture_monotonic_ms;
+                            if (
+                              timing.frameAgeClockDomain !==
+                              "companion_monotonic_ms"
+                            ) {
+                              timing.frameAgeAtDispatchMs = companionFrameAge;
+                              timing.frameAgeClockDomain =
+                                "companion_monotonic_ms";
+                              if (
+                                firstFrameAgeClockDomain !==
+                                "companion_monotonic_ms"
+                              ) {
+                                firstFrameAgeAtDispatchMs = companionFrameAge;
+                                firstFrameAgeClockDomain =
+                                  "companion_monotonic_ms";
+                              }
+                            }
                           }
                         }
                       }
@@ -3808,6 +4084,7 @@ export class PlannerLoop {
                     }
                     if (execCmd.verb === "open") {
                       stepHadOpen = true;
+                      stepOpenRequestedApp = execCmd.text;
                     }
                     if (execCmd.verb === "hold" && execCmd.keys) {
                       if (
@@ -4109,7 +4386,7 @@ export class PlannerLoop {
           }
         }
 
-        timing.inputReadyMs = Date.now() - stepStarted;
+        timing.inputReadyMs = Math.max(0, this.#nowMs() - stepStarted);
         let previousDeltaMs: number | undefined;
         let localLines = opening
           ? ["open " + JSON.stringify(opening.app)]
@@ -4127,6 +4404,11 @@ export class PlannerLoop {
           );
           localLines = [`click ${point.join(" ")}`];
         }
+        if (localLines?.length) {
+          const candidateMono = this.#nowMs();
+          timing.candidateSelectedMonoMs ??= candidateMono;
+          firstCandidateSelectedMonoMs ??= candidateMono;
+        }
         const sourceChunks: AsyncIterable<string> = localLines
           ? (async function* () {
               yield `${localLines.join("\n")}\n`;
@@ -4142,11 +4424,13 @@ export class PlannerLoop {
             )
               break;
             if (chunk.length && !localLines) {
-              const now = Date.now();
+              const now = this.#nowMs();
               if (previousDeltaMs === undefined) {
                 watch.abort();
                 firstOutputAtMs ??= now;
-                timing.firstDeltaMs = now - stepStarted;
+                timing.modelFirstChunkMonoMs ??= now;
+                firstModelChunkMonoMs ??= now;
+                timing.firstDeltaMs = Math.max(0, now - stepStarted);
               } else {
                 timing.maxDeltaGapMs = Math.max(
                   timing.maxDeltaGapMs ?? 0,
@@ -4221,7 +4505,7 @@ export class PlannerLoop {
           if (!localLines)
             timing.modelMs = Math.max(
               0,
-              Date.now() - stepStarted - (timing.labelReadMs ?? 0),
+              this.#nowMs() - stepStarted - (timing.labelReadMs ?? 0),
             );
           emitStreamUpdates(streamEmitter.cancelActive(streamCtx()));
         }
@@ -4293,12 +4577,25 @@ export class PlannerLoop {
             this.#pendingConfirm ||
             !transition.bind(actingReceipt)
           ) {
+            if (!staleInput) {
+              const diag = classifyAppLaunchTimeout({
+                expectedBundleId: opening.bundleId,
+                expectedApp: opening.app,
+                receipt: actingReceipt,
+                liveFrontmostBundleId: this.#composition.frontmostBundleId,
+                liveCapturePid: this.#composition.capturePid,
+              });
+              timing.launchTimeoutClassification = diag;
+              turnLaunchTimeoutClassification = diag;
+            }
             incompleteReason = staleInput
               ? "stale_context"
               : "app_launch_unconfirmed";
             break;
           }
           let requestId = "";
+          let refreshSent = false;
+          let lastNonMatchingFrame: MediaFrameMetaData | undefined;
           let afterSeq = Math.max(lastDispatchSeq, this.#composition.frameSeq);
           const activatedPid = Number(actingReceipt.observed?.open_pid);
           // A capture begun across a foreground change is discarded natively.
@@ -4324,6 +4621,7 @@ export class PlannerLoop {
               }) === false
             )
               break;
+            refreshSent = true;
             const observed = await this.#frameRing.waitForFrame(
               (f) =>
                 f.meta.request_id === requestId ||
@@ -4345,8 +4643,10 @@ export class PlannerLoop {
               !transition.observe(observed.meta) ||
               this.#composition.capturePid !== activatedPid ||
               this.#composition.frameSeq !== observed.seq
-            )
+            ) {
+              lastNonMatchingFrame = observed.meta;
               break;
+            }
             afterSeq = observed.seq;
           }
           if (turnAbort.signal.aborted) break;
@@ -4364,9 +4664,32 @@ export class PlannerLoop {
               completedAt,
             )
           ) {
+            const candidatePostFrame =
+              launchFrame?.meta ??
+              lastNonMatchingFrame ??
+              this.#frameRing.latestComplete(
+                (f) =>
+                  f.seq > afterSeq &&
+                  (f.meta.capture_monotonic_ms ?? -1) >= completed,
+              )?.meta;
+            const diag = classifyAppLaunchTimeout({
+              expectedBundleId: opening.bundleId,
+              expectedApp: opening.app,
+              receipt: actingReceipt,
+              observedFrameMeta: candidatePostFrame,
+              liveFrontmostBundleId: this.#composition.frontmostBundleId,
+              liveCapturePid: this.#composition.capturePid,
+            });
+            timing.launchTimeoutClassification = diag;
+            turnLaunchTimeoutClassification = diag;
+            if (refreshSent) {
+              timing.refreshFrameOnly = true;
+              turnRefreshFrameOnly = true;
+            }
             incompleteReason = "app_launch_unconfirmed";
             break;
           }
+          noteUiEffectConfirmed();
           keypadStep = step + 1;
           turn.frameGen = launchFrame.frameGen;
           turn.bundleId = opening.bundleId;
@@ -4626,6 +4949,7 @@ export class PlannerLoop {
               sawAnswerVerb: stepSawAnswer,
             })
           ) {
+            noteUiEffectConfirmed();
             this.#cmdCounter += 1;
             provisionalDone.push({
               cmdId: `cmd-${this.#cmdCounter}`,
@@ -4934,7 +5258,7 @@ export class PlannerLoop {
               pendingInspectJpeg = undefined;
               pendingInspectRect = undefined;
             }
-            const waitStart = Date.now();
+            const waitStart = this.#nowMs();
             const afterDispatch = (f: CompleteFrame) =>
               f.frameGen === turn.frameGen &&
               f.seq > lastDispatchSeq &&
@@ -4977,6 +5301,7 @@ export class PlannerLoop {
             if (!postFrame && needsFrame) {
               // Older companions may suppress an unchanged screen. Request a real refresh.
               const requestId = "refresh-" + ++this.#inspectCounter;
+              let refreshRequested = false;
               if (
                 this.#sink.sendInspectRequest &&
                 this.#sink.sendInspectRequest({
@@ -4985,6 +5310,7 @@ export class PlannerLoop {
                   capture_monotonic_ms: completedAt,
                 }) !== false
               ) {
+                refreshRequested = true;
                 postFrame = await this.#frameRing.waitForFrame(
                   (f) =>
                     afterDispatch(f) &&
@@ -4999,9 +5325,43 @@ export class PlannerLoop {
                   pendingInspectFrame = postFrame;
               }
               if (!postFrame) {
+                if (refreshRequested) {
+                  timing.refreshFrameOnly = true;
+                  turnRefreshFrameOnly = true;
+                }
+                if (stepHadOpen) {
+                  const diag = classifyAppLaunchTimeout({
+                    expectedApp: stepOpenRequestedApp,
+                    receipt: actingReceipt,
+                    liveFrontmostBundleId: this.#composition.frontmostBundleId,
+                    liveCapturePid: this.#composition.capturePid,
+                  });
+                  timing.launchTimeoutClassification = diag;
+                  turnLaunchTimeoutClassification = diag;
+                }
                 incompleteReason = "no_post_action_frame";
                 break;
               }
+            }
+            if (
+              stepHadOpen &&
+              stepOpenRequestedApp &&
+              postFrame &&
+              !matchesOpenTarget(
+                stepOpenRequestedApp,
+                postFrame.meta.frontmost_bundle_id,
+              ) &&
+              !matchesOpenTarget(
+                stepOpenRequestedApp,
+                postFrame.meta.frontmost_app,
+              ) &&
+              !matchesOpenTarget(
+                stepOpenRequestedApp,
+                postFrame.meta.capture_bundle_id,
+              )
+            ) {
+              timing.launchTimeoutClassification = "target_mismatch";
+              turnLaunchTimeoutClassification = "target_mismatch";
             }
             if (scrollConfirmed && postFrame) {
               if (!scrollTarget?.(postFrame.meta)) {
@@ -5114,7 +5474,7 @@ export class PlannerLoop {
               ) {
                 // A short AX scan often lands just after the JPEG. Never carry a
                 // pre-action table into the next decision if the scan is slow.
-                const axStart = Date.now();
+                const axStart = this.#nowMs();
                 const latest = await this.#frameRing.waitForAx(
                   (ax) => ax.target_pid === pid && ax.frame_seq >= minAxFrame,
                   launchFrame ||
@@ -5140,10 +5500,10 @@ export class PlannerLoop {
                     turnAbort.signal,
                   );
                 }
-                timing.axWaitMs = Date.now() - axStart;
+                timing.axWaitMs = Math.max(0, this.#nowMs() - axStart);
               }
             }
-            timing.settleMs = Date.now() - waitStart;
+            timing.settleMs = Math.max(0, this.#nowMs() - waitStart);
             timing.postFrameSeq = postFrame?.seq;
             if (
               completedAt !== undefined &&
@@ -5197,6 +5557,7 @@ export class PlannerLoop {
               if (checked) {
                 // The fresh AX readback verifies the effect. Do not ask a
                 // model to narrate or submit a second, already proven input.
+                noteUiEffectConfirmed();
                 doneSummary = "Done";
                 break;
               }
@@ -5264,6 +5625,12 @@ export class PlannerLoop {
                 receipt,
                 tail,
               );
+              if (
+                timing.screenUnchangedAfterAction === false &&
+                timing.launchTimeoutClassification === undefined
+              ) {
+                noteUiEffectConfirmed();
+              }
               timing.unchangedSteps = progress.unchangedSteps;
               if (progress.unchangedSteps >= 6) {
                 incompleteReason = "stagnant_ui_loop";

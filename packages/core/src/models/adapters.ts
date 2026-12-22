@@ -73,6 +73,7 @@ export interface ModelTurnUsage extends TokenUsage {
   readonly rawResponsePresent?: boolean;
   readonly rawFirstDeltaMs?: number;
   readonly reasoningExtractionCount?: number;
+  readonly connectionCold?: boolean;
 }
 
 export interface TurnHistoryEntry {
@@ -1878,6 +1879,11 @@ export interface HttpModelAdapterOptions {
   readonly reasoningEffort?: string;
   readonly capabilities?: Partial<SkydiveModelCapabilities>;
   readonly fetchFn?: FetchLike;
+  readonly nowMs?: () => number;
+  /** Opt-in connection warm-up toggle (Exp 01; defaults to false for instant rollback). */
+  readonly connectionWarmupEnabled?: boolean;
+  readonly warmupPath?: string;
+  readonly warmupFn?: (signal?: AbortSignal) => Promise<void> | void;
 }
 
 interface ChatCompletion {
@@ -2084,6 +2090,12 @@ export class OpenAIModelAdapter implements ModelAdapter {
   readonly #enableThinking: boolean | undefined;
   readonly #reasoningEffort: string | undefined;
   readonly #fetchFn: FetchLike;
+  readonly #nowMs: () => number;
+  readonly #connectionWarmupEnabled: boolean;
+  readonly #warmupPath: string;
+  readonly #warmupFn?: (signal?: AbortSignal) => Promise<void> | void;
+  #connectionWarmed = false;
+  #warmupAbort?: AbortController;
 
   constructor(
     options: HttpModelAdapterOptions,
@@ -2115,6 +2127,56 @@ export class OpenAIModelAdapter implements ModelAdapter {
     this.#enableThinking = options.enableThinking;
     this.#reasoningEffort = options.reasoningEffort;
     this.#fetchFn = options.fetchFn ?? fetch;
+    this.#nowMs = options.nowMs ?? (() => performance.now());
+    this.#connectionWarmupEnabled = options.connectionWarmupEnabled ?? false;
+    this.#warmupPath = options.warmupPath ?? "/models";
+    this.#warmupFn = options.warmupFn;
+  }
+
+  get isConnectionWarmed(): boolean {
+    return this.#connectionWarmed;
+  }
+
+  prepare(_context: PlanningContext): void {
+    if (
+      !this.#connectionWarmupEnabled ||
+      this.#connectionWarmed ||
+      this.#warmupAbort
+    ) {
+      return;
+    }
+    const abort = new AbortController();
+    this.#warmupAbort = abort;
+    const headers: Record<string, string> = {};
+    if (this.#apiKey.length > 0) {
+      headers.authorization = `Bearer ${this.#apiKey}`;
+    }
+    const task = this.#warmupFn
+      ? Promise.resolve(this.#warmupFn(abort.signal))
+      : this.#fetchFn(`${this.#baseUrl}${this.#warmupPath}`, {
+          method: "HEAD",
+          headers,
+          signal: abort.signal,
+        }).then(() => undefined);
+    void task
+      .then(() => {
+        if (this.#warmupAbort === abort && !abort.signal.aborted) {
+          this.#connectionWarmed = true;
+          this.#warmupAbort = undefined;
+        }
+      })
+      .catch(() => {
+        if (this.#warmupAbort === abort) {
+          this.#warmupAbort = undefined;
+        }
+      });
+  }
+
+  release(task?: AbortSignal): void {
+    if (task) return;
+    this.#warmupAbort?.abort();
+    this.#warmupAbort = undefined;
+    this.#connectionWarmed = false;
   }
 
   async *planStream(
@@ -2123,7 +2185,8 @@ export class OpenAIModelAdapter implements ModelAdapter {
   ): AsyncIterable<string> {
     assertVisionSupport(this, input);
     const { system, user } = currentPrompt(input);
-    const startedAt = Date.now();
+    const startedAt = this.#nowMs();
+    const connectionCold = !this.#connectionWarmed;
     const userContent: Array<Record<string, unknown>> = [];
     for (const image of [input.frameJpeg, secondaryImage(input)]) {
       if (!image?.length) continue;
@@ -2215,6 +2278,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
           `OpenAI chat request failed with status ${response.status}`,
         );
       }
+      this.#connectionWarmed = true;
 
       for await (const evt of readSseEvents(response, signal)) {
         signal?.throwIfAborted();
@@ -2250,7 +2314,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
           (typeof delta === "string" && delta) ||
           (typeof reasoningDelta === "string" && reasoningDelta)
         )
-          rawFirstDeltaMs ??= Date.now() - startedAt;
+          rawFirstDeltaMs ??= Math.max(0, this.#nowMs() - startedAt);
         if (parsed.usage) tokens = { ...tokens, ...chatTokens(parsed.usage) };
         const stopped = checkChatCompletion(parsed);
         if (
@@ -2272,7 +2336,8 @@ export class OpenAIModelAdapter implements ModelAdapter {
             (compatible && ttftMs === undefined && !visible.trim())
           )
             continue;
-          if (ttftMs === undefined) ttftMs = Date.now() - startedAt;
+          if (ttftMs === undefined)
+            ttftMs = Math.max(0, this.#nowMs() - startedAt);
           if (readOnly) reply += visible;
           else yield visible;
         }
@@ -2318,7 +2383,8 @@ export class OpenAIModelAdapter implements ModelAdapter {
       if (compatible || succeeded)
         input.onUsage?.({
           ttftMs,
-          totalMs: Date.now() - startedAt,
+          totalMs: Math.max(0, this.#nowMs() - startedAt),
+          connectionCold,
           ...reportedTokens(
             tokens.inputTokens,
             tokens.outputTokens,
@@ -3011,6 +3077,7 @@ export interface CodexCliModelAdapterOptions {
   readonly supportsVision?: boolean;
   readonly runner?: CodexCliRunner;
   readonly appServerClient?: CodexAppServerClient;
+  readonly connectionWarmupEnabled?: boolean;
 }
 
 /** The planner transfers only a specific, already observed replacement. */
@@ -3154,6 +3221,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
   readonly retainsAxHistory: boolean;
   readonly canRefreshObservation: boolean;
   readonly canFollow: boolean;
+  readonly #connectionWarmupEnabled: boolean;
   #thread?: AstraThread;
   #preparation = 0;
 
@@ -3168,6 +3236,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
     this.#runner = options.runner;
     this.#appServerClient = options.appServerClient;
     this.#streamText = !this.#runner && supportsCodexCommandStream(this.model);
+    this.#connectionWarmupEnabled = options.connectionWarmupEnabled ?? true;
     this.retainsAxHistory = this.#streamText;
     // A changing target can require one model turn per action plus verification.
     // Keep the same wall-clock deadline and all existing early-stop guards.
@@ -3177,7 +3246,12 @@ export class CodexCliModelAdapter implements ModelAdapter {
   }
 
   prepare(context: PlanningContext): void {
-    if (!this.#streamText || this.#thread?.task) return;
+    if (
+      !this.#connectionWarmupEnabled ||
+      !this.#streamText ||
+      this.#thread?.task
+    )
+      return;
     const instructions = astraInstructions(context);
     const generation = ++this.#preparation;
     const client = this.#appServerClient
@@ -3579,6 +3653,7 @@ export interface ModelAdapterConfig {
   readonly timeoutMs?: number;
   readonly capabilities?: Partial<SkydiveModelCapabilities>;
   readonly fetchFn?: FetchLike;
+  readonly connectionWarmupEnabled?: boolean;
   readonly scriptedLines?:
     | readonly string[]
     | ((input: PlannerTurnInput) => readonly string[]);
@@ -3602,6 +3677,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         reasoningEffort: config.reasoningEffort,
         capabilities: config.capabilities,
         fetchFn: config.fetchFn,
+        connectionWarmupEnabled: config.connectionWarmupEnabled,
       });
     case "anthropic":
       return new AnthropicModelAdapter({
@@ -3613,6 +3689,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         reasoningEffort: config.reasoningEffort,
         capabilities: config.capabilities,
         fetchFn: config.fetchFn,
+        connectionWarmupEnabled: config.connectionWarmupEnabled,
       });
     case "gemini":
       return new GeminiModelAdapter({
@@ -3623,6 +3700,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         maxTokens: config.maxTokens,
         capabilities: config.capabilities,
         fetchFn: config.fetchFn,
+        connectionWarmupEnabled: config.connectionWarmupEnabled,
       });
     case "openai-compatible":
       return new OpenAICompatibleModelAdapter({
@@ -3635,6 +3713,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         reasoningEffort: config.reasoningEffort,
         capabilities: config.capabilities,
         fetchFn: config.fetchFn,
+        connectionWarmupEnabled: config.connectionWarmupEnabled,
       });
     case "codex-cli":
       return new CodexCliModelAdapter({
@@ -3644,6 +3723,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         reasoningEffort: config.reasoningEffort,
         timeoutMs: config.timeoutMs,
         supportsVision: config.supportsVision ?? true,
+        connectionWarmupEnabled: config.connectionWarmupEnabled,
       });
   }
 }

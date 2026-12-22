@@ -207,6 +207,8 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
    */
   readonly allowHardwareVerifiedSpeakerFullDuplex?: boolean;
   readonly nowMs?: () => number;
+  /** Opt-in connection warm-up toggle (Exp 01; defaults to false for HTTP prewarm / clean rollback). */
+  readonly connectionWarmupEnabled?: boolean;
 }
 
 interface SettingReply {
@@ -242,6 +244,7 @@ function isReleaseAllCleanup(data: ComputerCommandsData): boolean {
 export class SkydiveEngine extends EventEmitter {
   readonly #logger: SkydiveLogger;
   readonly #nowMs: () => number;
+  readonly #connectionWarmupEnabled: boolean | undefined;
   readonly #server: SkydiveCompanionTransport;
   readonly #udsServer: SkydiveControlServer | undefined;
   readonly #idleCaptureHibernateMs: number;
@@ -384,6 +387,7 @@ export class SkydiveEngine extends EventEmitter {
   #activeTurnAllowSpokenReply = false;
   #nativeSpeechSeq?: number;
   #latestNativeOnset = -1;
+  #lastSpeechStoppedMonoMs?: number;
   // Local ASR supplies text without the native input.text target envelope.
   // Retain identity only, never a frame, a control handle or a prior approval.
   #localSpeechTarget?: {
@@ -421,6 +425,7 @@ export class SkydiveEngine extends EventEmitter {
     super();
     this.#logger = options.logger ?? createNoopLogger();
     this.#nowMs = options.nowMs ?? (() => performance.now());
+    this.#connectionWarmupEnabled = options.connectionWarmupEnabled;
     this.#enabled = options.enabled ?? true;
     if (options.storagePath !== undefined || options.dbPath !== undefined) {
       this.#storage = {
@@ -783,6 +788,7 @@ export class SkydiveEngine extends EventEmitter {
         });
       },
       nowMs: this.#nowMs,
+      connectionWarmupEnabled: this.#connectionWarmupEnabled === true,
     });
 
     this.#speechHoldTimeoutMs = Math.max(
@@ -2635,6 +2641,8 @@ export class SkydiveEngine extends EventEmitter {
       readonly targetPid?: number;
       readonly speechSeq?: number;
       readonly submittedMonotonicMs?: number;
+      readonly speechStoppedMonoMs?: number;
+      readonly finalTranscriptMonoMs?: number;
       readonly maxTurns?: number;
       readonly settleTimeoutMs?: number;
       readonly enableLiveTyping?: boolean;
@@ -2937,6 +2945,8 @@ export class SkydiveEngine extends EventEmitter {
         submittedMonotonicMs: textOnlyFallback
           ? undefined
           : options.submittedMonotonicMs,
+        speechStoppedMonoMs: options.speechStoppedMonoMs,
+        finalTranscriptMonoMs: options.finalTranscriptMonoMs,
         maxTurns: textOnlyFallback ? 1 : gameMaxTurns,
         settleTimeoutMs: options.settleTimeoutMs,
         enableLiveTyping:
@@ -3015,12 +3025,32 @@ export class SkydiveEngine extends EventEmitter {
       },
     });
     const stats = result.telemetry;
+    const firstModelStep = stats?.steps?.find((s) => s.source === "model");
+    const firstAckStep = stats?.steps?.find((s) => s.firstAckMs !== undefined);
     this.#logger.info("skydive.turn_finished", {
       ok: result.ok,
+      clock_domain: stats?.clockDomain,
       cancelled: result.cancelledReason !== undefined,
       turns: stats?.turnsUsed,
       first_delta_ms: stats?.firstOutputMs,
+      raw_first_delta_ms: firstModelStep?.rawFirstDeltaMs,
       first_action_ms: stats?.ttfaMs,
+      first_receipt_ms: firstAckStep?.firstAckMs,
+      ui_effect_confirmed_ms: stats?.uiEffectConfirmedMs,
+      frame_age_at_dispatch_ms: stats?.frameAgeAtDispatchMs,
+      frame_age_clock_domain: stats?.frameAgeClockDomain,
+      speech_stopped_mono_ms: stats?.speechStoppedMonoMs,
+      final_transcript_mono_ms: stats?.finalTranscriptMonoMs,
+      plan_start_mono_ms: stats?.planStartMonoMs,
+      screen_ready_mono_ms: stats?.screenReadyMonoMs,
+      model_first_chunk_mono_ms: stats?.modelFirstChunkMonoMs,
+      candidate_selected_mono_ms: stats?.candidateSelectedMonoMs,
+      native_dispatch_mono_ms: stats?.nativeDispatchMonoMs,
+      receipt_mono_ms: stats?.receiptMonoMs,
+      ui_effect_confirmed_mono_ms: stats?.uiEffectConfirmedMonoMs,
+      launch_timeout_classification: stats?.launchTimeoutClassification,
+      refresh_frame_only: stats?.refreshFrameOnly,
+      connection_cold: stats?.connectionCold,
       total_ms: stats?.totalMs,
       parse_errors: stats?.parseErrorCount,
       empty_action_count: stats?.emptyActionCount,
@@ -3050,6 +3080,9 @@ export class SkydiveEngine extends EventEmitter {
           return [];
         return [
           {
+            clock_domain: "companion_monotonic_ms" as const,
+            started_monotonic_ms: receipt.started_monotonic_ms,
+            completed_monotonic_ms: receipt.completed_monotonic_ms,
             queue_ms:
               receipt.started_monotonic_ms - receipt.received_monotonic_ms,
             execution_ms:
@@ -3059,6 +3092,7 @@ export class SkydiveEngine extends EventEmitter {
       }),
       steps: stats?.steps?.map((step) => ({
         source: step.source,
+        clock_domain: step.clockDomain,
         follow_limit: step.followLimit,
         label_read_ms: step.labelReadMs,
         action_frame: step.actionFrameSeq,
@@ -3084,6 +3118,20 @@ export class SkydiveEngine extends EventEmitter {
         settle_ms: step.settleMs,
         ax_wait_ms: step.axWaitMs,
         capture_after_action_ms: step.captureAfterAckMs,
+        screen_ready_mono_ms: step.screenReadyMonoMs,
+        model_first_chunk_mono_ms: step.modelFirstChunkMonoMs,
+        candidate_selected_mono_ms: step.candidateSelectedMonoMs,
+        native_dispatch_mono_ms: step.nativeDispatchMonoMs,
+        receipt_mono_ms: step.receiptMonoMs,
+        ui_effect_confirmed_mono_ms: step.uiEffectConfirmedMonoMs,
+        companion_clock_domain: step.companionClockDomain,
+        companion_started_mono_ms: step.companionStartedMonoMs,
+        companion_completed_mono_ms: step.companionCompletedMonoMs,
+        frame_age_at_dispatch_ms: step.frameAgeAtDispatchMs,
+        frame_age_clock_domain: step.frameAgeClockDomain,
+        launch_timeout_classification: step.launchTimeoutClassification,
+        refresh_frame_only: step.refreshFrameOnly,
+        connection_cold: step.connectionCold,
       })),
     });
     if (result.ok && this.#launcher.visible) this.#prepareModel();
@@ -3175,6 +3223,7 @@ export class SkydiveEngine extends EventEmitter {
 
   #prepareModel(): void {
     if (
+      this.#connectionWarmupEnabled === false ||
       !this.#enabled ||
       this.#retiring ||
       this.#changingBackend ||
@@ -3204,7 +3253,13 @@ export class SkydiveEngine extends EventEmitter {
 
   #buildModelFromSettings(settings: SkydiveSettingsState): ModelAdapter {
     if (this.#modelConfigResolver) {
-      return createModelAdapter(this.#modelConfigResolver(settings));
+      const resolved = this.#modelConfigResolver(settings);
+      return createModelAdapter({
+        ...resolved,
+        connectionWarmupEnabled:
+          resolved.connectionWarmupEnabled ??
+          (this.#connectionWarmupEnabled === true ? true : undefined),
+      });
     }
     if (settings.provider === "fake") {
       return new FakeModelAdapter({
@@ -3217,6 +3272,8 @@ export class SkydiveEngine extends EventEmitter {
       model: settings.modelName,
       baseUrl: settings.baseUrl || undefined,
       supportsVision: settings.supportsVision,
+      connectionWarmupEnabled:
+        this.#connectionWarmupEnabled === true ? true : undefined,
     });
   }
 
@@ -3841,11 +3898,13 @@ export class SkydiveEngine extends EventEmitter {
 
       case "input.audio.end": {
         if (!msg.data.commit) {
+          this.#lastSpeechStoppedMonoMs = undefined;
           this.#cancelUnsubmittedVoice();
           void this.#voice.handleAudioEnd(false);
           break;
         }
         if (this.#privacyHold || this.#micSuppressed()) break;
+        this.#lastSpeechStoppedMonoMs = this.#nowMs();
         // Recognition starts at key-up. Do not inherit the remaining
         // milliseconds of the timeout that began on the first syllable.
         if (this.#voice.waitsForRelease && this.#planner.isHeld)
@@ -4442,9 +4501,20 @@ export class SkydiveEngine extends EventEmitter {
       readonly targetPid?: number;
       readonly speechSeq?: number;
       readonly submittedMonotonicMs?: number;
+      readonly speechStoppedMonoMs?: number;
+      readonly finalTranscriptMonoMs?: number;
     } = {},
     changedTarget = false,
   ): Promise<void> {
+    const finalTranscriptMonoMs =
+      options.finalTranscriptMonoMs ?? this.#nowMs();
+    const speechStoppedMonoMs =
+      options.speechStoppedMonoMs ?? this.#lastSpeechStoppedMonoMs;
+    this.#lastSpeechStoppedMonoMs = undefined;
+    const voiceTimings = {
+      speechStoppedMonoMs,
+      finalTranscriptMonoMs,
+    };
     if (
       !this.#enabled ||
       this.#retiring ||
@@ -4527,6 +4597,7 @@ export class SkydiveEngine extends EventEmitter {
         this.#cancelTurnWithCompanion("voice_correction");
       const result = await this.runTurn(trimmed, {
         ...options,
+        ...voiceTimings,
         fromSpeech: true,
       });
       this.emit("turnCompleted", result);
@@ -4619,6 +4690,7 @@ export class SkydiveEngine extends EventEmitter {
         }
         const result = await this.runTurn(trimmed, {
           ...options,
+          ...voiceTimings,
           fromSpeech: true,
           requiresVision: false,
           maxTurns: 1,

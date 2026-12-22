@@ -80,6 +80,66 @@ test("turn logs distinguish zero and false from unavailable metrics without copy
     input_tokens: 0,
     compactions: [],
   });
+  const milestoneEvent = encode({
+    clock_domain: "engine_monotonic_ms",
+    raw_first_delta_ms: 0,
+    first_receipt_ms: 12,
+    ui_effect_confirmed_ms: 48,
+    frame_age_at_dispatch_ms: 0,
+    frame_age_clock_domain: "companion_monotonic_ms",
+    launch_timeout_classification: "screenshot_timeout",
+    refresh_frame_only: true,
+    connection_cold: false,
+    prompt: "secret-prompt",
+    screenshot: "secret-bytes",
+    commands: [
+      {
+        clock_domain: "companion_monotonic_ms",
+        started_monotonic_ms: 100,
+        completed_monotonic_ms: 108,
+        queue_ms: 0,
+        execution_ms: 8,
+        line: "type secret",
+      },
+    ],
+    steps: [
+      {
+        clock_domain: "engine_monotonic_ms",
+        companion_clock_domain: "companion_monotonic_ms",
+        companion_started_mono_ms: 100,
+        companion_completed_mono_ms: 108,
+        frame_age_at_dispatch_ms: 0,
+        frame_age_clock_domain: "companion_monotonic_ms",
+        launch_timeout_classification: "invalid_untrusted_text",
+        refresh_frame_only: true,
+        connection_cold: false,
+      },
+    ],
+  });
+  assert.equal(milestoneEvent.prompt, undefined);
+  assert.equal(milestoneEvent.screenshot, undefined);
+  assert.equal(milestoneEvent.rawFirstDelta, 0);
+  assert.equal(milestoneEvent.frameAgeAtDispatch, 0);
+  assert.equal(milestoneEvent.clock_domain, "engine_monotonic_ms");
+  assert.equal(
+    milestoneEvent.launch_timeout_classification,
+    "screenshot_timeout",
+  );
+  assert.equal(milestoneEvent.refresh_frame_only, true);
+  assert.equal(milestoneEvent.connection_cold, false);
+  assert.deepEqual(milestoneEvent.command_timings, [
+    {
+      clock_domain: "companion_monotonic_ms",
+      started_monotonic_ms: 100,
+      completed_monotonic_ms: 108,
+      queue_ms: 0,
+      execution_ms: 8,
+    },
+  ]);
+  assert.equal(
+    milestoneEvent.timings[0].launch_timeout_classification,
+    undefined,
+  );
 });
 
 function temporaryProfile(t) {
