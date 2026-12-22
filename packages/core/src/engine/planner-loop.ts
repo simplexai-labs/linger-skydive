@@ -12,8 +12,13 @@ import {
   type ResolvedCoordinateSpace,
 } from "../display/composition.js";
 import {
+  RoiGroundingCache,
   refinePointWithRoiCrop,
   shouldRefineCoordinateWithRoi,
+  type RoiGroundingCacheMetrics,
+  type RoiGroundingCacheMode,
+  type RoiGroundingCacheOptions,
+  type RoiGroundingInvalidationReason,
 } from "../display/grounding-refine.js";
 import { AXTreeDiffer } from "../display/ax-differ.js";
 import {
@@ -305,6 +310,8 @@ export interface TurnTelemetry {
   readonly sideEffectEpoch?: number;
   readonly instantFastPath?: boolean;
   readonly roiRefinedCount?: number;
+  readonly roiCacheHitCount?: number;
+  readonly roiShadowHitCount?: number;
   readonly axCandidateSelection?: {
     readonly mode: AxCandidateSelectorMode;
     readonly modelMode: AxCandidateSelectionResult["modelMode"];
@@ -524,6 +531,9 @@ export interface PlannerLoopOptions {
   /** Exp 02 rollback flag (defaults to "baseline_12_to_6"): cross-turn history compaction policy. */
   readonly compactionPolicy?: CompactionPolicy;
   readonly getHasPendingMemoryActions?: () => boolean;
+  /** Exp 09 rollback flag (defaults to "off"): byte-verified per-task ROI localization cache mode. */
+  readonly roiGroundingCacheMode?: RoiGroundingCacheMode;
+  readonly roiGroundingCacheOptions?: RoiGroundingCacheOptions;
 }
 
 interface PendingConfirm {
@@ -1013,6 +1023,9 @@ export class PlannerLoop {
   readonly #axCandidateSelector: AXCandidateSelector;
   #compactionPolicy: CompactionPolicy;
   readonly #getHasPendingMemoryActions?: () => boolean;
+  #roiGroundingCacheMode: RoiGroundingCacheMode;
+  readonly #roiGroundingCache: RoiGroundingCache;
+  #ephemeralRoiTaskCounter = 0;
   #interruptionRevision = 0;
   #pendingPostCancelReobserveSeq = 0;
   readonly #interruptionTimeline: InterruptionTimelineEntry[] = [];
@@ -1035,8 +1048,15 @@ export class PlannerLoop {
   #taskContext?: TaskContextState;
 
   resetTaskContext(nextTaskId?: number): void {
-    if (nextTaskId === undefined || nextTaskId !== this.#taskContext?.taskId)
+    const prevTaskId = this.#taskContext?.taskId;
+    if (nextTaskId === undefined || nextTaskId !== prevTaskId) {
+      if (prevTaskId !== undefined) {
+        this.#roiGroundingCache.invalidateTask(prevTaskId, "task_switch");
+      } else {
+        this.#roiGroundingCache.invalidateAll("task_switch");
+      }
       this.#taskContext = undefined;
+    }
   }
   #pendingConfirm: PendingConfirm | undefined;
   #pendingResults = new Map<string, PendingCommandResult>();
@@ -1097,7 +1117,37 @@ export class PlannerLoop {
     });
     this.#compactionPolicy = options.compactionPolicy ?? "baseline_12_to_6";
     this.#getHasPendingMemoryActions = options.getHasPendingMemoryActions;
+    this.#roiGroundingCacheMode = options.roiGroundingCacheMode ?? "off";
+    this.#roiGroundingCache = new RoiGroundingCache(
+      options.roiGroundingCacheOptions,
+    );
     this.#frameRing.setClock(this.#nowMs);
+    this.#frameRing.onClearSensitive(() => {
+      this.#roiGroundingCache.invalidateAll("clear_sensitive");
+    });
+  }
+
+  get roiGroundingCacheMode(): RoiGroundingCacheMode {
+    return this.#roiGroundingCacheMode;
+  }
+
+  setRoiGroundingCacheMode(mode: RoiGroundingCacheMode): void {
+    this.#roiGroundingCacheMode = mode;
+    if (mode === "off") {
+      this.#roiGroundingCache.invalidateAll("manual");
+    }
+  }
+
+  getRoiGroundingCache(): RoiGroundingCache {
+    return this.#roiGroundingCache;
+  }
+
+  getRoiGroundingCacheMetrics(): RoiGroundingCacheMetrics {
+    return this.#roiGroundingCache.getMetrics();
+  }
+
+  invalidateRoiGroundingCache(reason: RoiGroundingInvalidationReason): void {
+    this.#roiGroundingCache.invalidateAll(reason);
   }
 
   get compactionPolicy(): CompactionPolicy {
@@ -1393,6 +1443,7 @@ export class PlannerLoop {
     if (this.#model !== model) {
       this.cancelActiveTurn("model_changed");
       this.#model.release?.();
+      this.#roiGroundingCache.invalidateAll("manual");
       this.#model = model;
     }
   }
@@ -1404,6 +1455,7 @@ export class PlannerLoop {
   recordPhysicalInterrupt(monotonicMs?: number): void {
     this.#takeoverEpoch += 1;
     this.#taskContext?.clearCarriedProgress();
+    this.#roiGroundingCache.invalidateAll("user_takeover");
     const at =
       monotonicMs ??
       this.#frameRing.latestComplete()?.meta.capture_monotonic_ms;
@@ -1422,6 +1474,7 @@ export class PlannerLoop {
   notifyUserInteraction(scope?: string, revision?: number): void {
     this.#takeoverEpoch += 1;
     this.#taskContext?.clearCarriedProgress();
+    this.#roiGroundingCache.invalidateAll("user_takeover");
     if (!this.#activeTurn) return;
     if (this.#pendingConfirm) {
       this.cancelActiveTurn("user_takeover");
@@ -1653,6 +1706,7 @@ export class PlannerLoop {
     meta?: MediaFrameMetaData,
   ): void {
     this.#taskContext?.clearCarriedProgress();
+    this.#roiGroundingCache.invalidateAll("display_change");
     const turn = this.#activeTurn;
     if (!turn) return;
     if (turn.launch) {
@@ -2101,6 +2155,11 @@ export class PlannerLoop {
     let emptyActionCount = 0;
     let validationRetryCount = 0;
     let roiRefinedCount = 0;
+    let roiCacheHitCount = 0;
+    let roiShadowHitCount = 0;
+    const roiTaskScopeId: number | string =
+      params.memoryTaskId ?? `ephemeral-turn-${++this.#ephemeralRoiTaskCounter}`;
+    let prevStepAxForRoiCache: AxElementsData | undefined;
     let doneSummary: string | undefined;
     // Persist delivery across model steps. A completion label is status only.
     let turnHasConversationalReply = false;
@@ -2215,6 +2274,8 @@ export class PlannerLoop {
       compactionPolicy: effectiveCompactionPolicy,
       instantFastPath: isInstantFastPath ? true : undefined,
       ...(roiRefinedCount > 0 ? { roiRefinedCount } : {}),
+      ...(roiCacheHitCount > 0 ? { roiCacheHitCount } : {}),
+      ...(roiShadowHitCount > 0 ? { roiShadowHitCount } : {}),
       ...(turnAxSelectionTelemetry
         ? { axCandidateSelection: turnAxSelectionTelemetry }
         : {}),
@@ -2964,6 +3025,23 @@ export class PlannerLoop {
               stepAx?.target_bundle_id ??
               frame?.meta?.frontmost_app)
             : (frame?.meta?.frontmost_app ?? frame?.meta?.frontmost_bundle_id);
+
+        if (
+          prevStepAxForRoiCache &&
+          stepAx &&
+          AXTreeDiffer.materiallyChanged(prevStepAxForRoiCache, stepAx)
+        ) {
+          const prevFocus = prevStepAxForRoiCache.elements.find(
+            (e) => e.is_focused_editable,
+          )?.n;
+          const nextFocus = stepAx.elements.find(
+            (e) => e.is_focused_editable,
+          )?.n;
+          this.#roiGroundingCache.invalidateAll(
+            prevFocus !== nextFocus ? "focus_change" : "ax_or_layout_change",
+          );
+        }
+        prevStepAxForRoiCache = stepAx;
 
         const compacted = compactor.compactIfNeeded(
           history,
@@ -3910,6 +3988,9 @@ export class PlannerLoop {
                         Math.round((cmd.targetPoint[1] / frameH) * nativeH),
                       ]
                     : cmd.targetPoint;
+                const roiWindowSignature = actionObservation.ax
+                  ? controlSurface(actionObservation.ax)
+                  : `display:${actionMeta.display_id}:pid:${actionMeta.capture_pid ?? 0}`;
                 const refinedOutcome = await refinePointWithRoiCrop({
                   adapter: model,
                   userText: params.userText,
@@ -3920,6 +4001,10 @@ export class PlannerLoop {
                   mode: params.mode,
                   systemPrompt: params.systemPrompt,
                   signal: turnAbort.signal,
+                  cache: this.#roiGroundingCache,
+                  cacheMode: this.#roiGroundingCacheMode,
+                  taskId: roiTaskScopeId,
+                  windowId: roiWindowSignature,
                   cropRoi: async (roiRect) => {
                     if (this.#cropRoi && frame.jpeg) {
                       return this.#cropRoi(roiRect, {
@@ -3999,6 +4084,12 @@ export class PlannerLoop {
                 }
                 if (refinedOutcome.stage2Usage) {
                   recordUsage(refinedOutcome.stage2Usage);
+                }
+                if (refinedOutcome.fromRoiCache) {
+                  roiCacheHitCount += 1;
+                }
+                if (refinedOutcome.shadowRoiCacheHit) {
+                  roiShadowHitCount += 1;
                 }
                 if (refinedOutcome.refined) {
                   const [rawPx, rawPy] = refinedOutcome.point;
@@ -4705,6 +4796,9 @@ export class PlannerLoop {
               );
             };
 
+            if (cmd.verb === "scroll" || cmd.verb === "scroll_to") {
+              this.#roiGroundingCache.invalidateAll("scroll");
+            }
             if (cmd.verb === "steer") {
               stepUsedSteer = true;
               if (params.mode === "guide") {

@@ -12,6 +12,11 @@ import {
 } from "../display/composition.js";
 import type { CompactionPolicy } from "./context-compactor.js";
 import { AXTreeDiffer } from "../display/ax-differ.js";
+import type {
+  RoiGroundingCacheMetrics,
+  RoiGroundingCacheMode,
+  RoiGroundingCacheOptions,
+} from "../display/grounding-refine.js";
 import {
   FakeModelAdapter,
   createModelAdapter,
@@ -318,6 +323,9 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly enableIdlePersistentMotionFilter?: boolean;
   /** Exp 03 rollback flag (defaults to false): optional 80 ms ActionSettler post-AX quiet window (baseline 120 ms). */
   readonly enable80msSettlerQuietWindow?: boolean;
+  /** Exp 09 rollback flag (defaults to "off"): byte-verified per-task ROI localization cache mode. */
+  readonly roiGroundingCacheMode?: RoiGroundingCacheMode;
+  readonly roiGroundingCacheOptions?: RoiGroundingCacheOptions;
 }
 
 interface SettingReply {
@@ -959,6 +967,8 @@ export class SkydiveEngine extends EventEmitter {
       compactionPolicy: options.compactionPolicy ?? "baseline_12_to_6",
       getHasPendingMemoryActions: () =>
         this.#memory?.hasPendingActions() ?? false,
+      roiGroundingCacheMode: options.roiGroundingCacheMode ?? "off",
+      roiGroundingCacheOptions: options.roiGroundingCacheOptions,
     });
 
     this.#speechHoldTimeoutMs = Math.max(
@@ -1237,6 +1247,18 @@ export class SkydiveEngine extends EventEmitter {
 
   setEnable80msSettlerQuietWindow(enabled: boolean): void {
     this.#enable80msSettlerQuietWindow = enabled;
+  }
+
+  get roiGroundingCacheMode(): RoiGroundingCacheMode {
+    return this.#planner.roiGroundingCacheMode;
+  }
+
+  setRoiGroundingCacheMode(mode: RoiGroundingCacheMode): void {
+    this.#planner.setRoiGroundingCacheMode(mode);
+  }
+
+  getRoiGroundingCacheMetrics(): RoiGroundingCacheMetrics {
+    return this.#planner.getRoiGroundingCacheMetrics();
   }
 
   setSpeculativeControlPreselectMode(
@@ -4109,7 +4131,14 @@ export class SkydiveEngine extends EventEmitter {
           status.screen_recording !== "granted" &&
           (this.#permissions.screen_recording === "granted" ||
             this.#frameRing.latestComplete() !== undefined);
+        const permissionsChanged =
+          status.screen_recording !== this.#permissions.screen_recording ||
+          status.accessibility !== this.#permissions.accessibility ||
+          status.microphone !== this.#permissions.microphone;
         this.#permissions = status;
+        if (permissionsChanged) {
+          this.#planner.invalidateRoiGroundingCache("permission_change");
+        }
         this.#screenSuspended = status.screen_recording !== "granted";
         if (this.#screenSuspended) this.#frameRing.clearSensitive();
         if (lostScreen) {
