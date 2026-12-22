@@ -275,6 +275,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var lastSentPermissions: PermissionsSnapshot?
     private var workspaceObserver: NSObjectProtocol?
     private var sessionObserver: NSObjectProtocol?
+    /// Port C rollback flag (defaults to `true`): resets cached AX observations and requests
+    /// a fresh post-interrupt frame immediately upon cancel/stop so resuming tasks never plan on stale state.
+    public var enforcePostInterruptReobservation: Bool = true
+
     private var lockObserver: NSObjectProtocol?
     private var unlockObserver: NSObjectProtocol?
     private var sessionActiveObserver: NSObjectProtocol?
@@ -1041,7 +1045,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 _ = self.modifierTracker.releaseIfPermitted()
                 self.socketClient.sendText(type: "ui.action", data: ["action": .string("stop")])
             }
+            self.commandExecutor.clickPacing.finish(tab: false)
             self.cancelPendingConfirmIfAny()
+            if self.enforcePostInterruptReobservation {
+                self.stateLock.withLock { self.axObservations.reset() }
+                self.captureManager.requestPostActionFrame(after: SkydiveProtocolConstants.monotonicNowMs())
+            }
             if self.stateLock.withLock({ self.isMicStreaming }) {
                 self.emitAudioClear(reason: .stop)
             }
@@ -2650,8 +2659,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         inputTap.setMode(baseSessionMode)
         overlayController.updateMode(baseSessionMode)
         releaseHeldInputsAtTurnBoundary()
+        commandExecutor.clickPacing.finish(tab: false)
         cancelPendingConfirmIfAny()
         overlayController.clearInk()
+        if enforcePostInterruptReobservation && !pauseForSpeech {
+            stateLock.withLock { axObservations.reset() }
+            captureManager.requestPostActionFrame(after: SkydiveProtocolConstants.monotonicNowMs())
+        }
     }
 
     private func suppressDesktop(_ reason: PrivacySuppressionReason, bundle: String?) {

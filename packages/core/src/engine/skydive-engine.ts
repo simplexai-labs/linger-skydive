@@ -217,6 +217,11 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly enforceTargetSwapPreDownGuard?: boolean;
   /** Port B rollback flag (defaults to true): enable extended annotation aliases & named colors in LineParser. */
   readonly allowExtendedAnnotationAliases?: boolean;
+  /** Port C overlay rollback flag (defaults to true): emit human-readable action captions (`Opening ...`, `Clicking ...`) instead of raw DSL verbs. */
+  readonly formatActionLabels?: boolean;
+  /** Port C interruption rollback flag (defaults to true): enforce fence-first cancel ordering and post-interrupt fresh re-observation. */
+  readonly enforceStrictInterruptionReleaseFence?: boolean;
+  readonly requirePostInterruptFreshFrame?: boolean;
 }
 
 interface SettingReply {
@@ -805,6 +810,11 @@ export class SkydiveEngine extends EventEmitter {
         options.enforceTargetSwapPreDownGuard ?? false,
       allowExtendedAnnotationAliases:
         options.allowExtendedAnnotationAliases ?? true,
+      formatActionLabels: options.formatActionLabels ?? true,
+      enforceStrictInterruptionReleaseFence:
+        options.enforceStrictInterruptionReleaseFence ?? true,
+      requirePostInterruptFreshFrame:
+        options.requirePostInterruptFreshFrame ?? false,
     });
 
     this.#speechHoldTimeoutMs = Math.max(

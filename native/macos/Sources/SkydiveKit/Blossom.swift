@@ -135,6 +135,7 @@ final class WorkingPill: NSView {
     private var rawText = ""
     private var active = false
     private var level = 0.0
+    var captionText: String { label.stringValue }
 
     override init(frame: CGRect) {
         super.init(frame: frame)

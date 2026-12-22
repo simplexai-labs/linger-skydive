@@ -340,6 +340,100 @@ export type TargetPatchSamplePhase =
   | "after_approve"
   | "before_mouse_down";
 
+export type InterruptionTimelineEventKind =
+  | "fence_closed"
+  | "queue_invalidated"
+  | "release_dispatched"
+  | "confirm_cancelled"
+  | "model_aborted"
+  | "fresh_reobserved";
+
+export interface InterruptionTimelineEntry {
+  readonly event: InterruptionTimelineEventKind;
+  readonly revision: number;
+  readonly monoMs: number;
+  readonly reason?: string;
+  readonly frameSeq?: number;
+}
+
+function truncateActionLabelInline(raw: string, maxLen = 22): string {
+  const clean = raw.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}\u2026`;
+}
+
+/**
+ * Formats a concise human-readable action progress caption for the bottom
+ * floating `WorkingPill` (Port C `command-dispatcher.ts` parity).
+ */
+export function formatActionProgressLabel(
+  command: ParsedCommand,
+  ax?: AxElementsData,
+): string | undefined {
+  const el =
+    command.elementIndex !== undefined
+      ? ax?.elements.find((e) => e.n === command.elementIndex)
+      : undefined;
+  const elName = el?.name?.trim();
+  switch (command.verb) {
+    case "open": {
+      const target =
+        typeof command.args[0] === "string"
+          ? command.args[0].trim()
+          : command.text?.trim();
+      return target
+        ? `Opening ${truncateActionLabelInline(target, 20)}`
+        : "Opening app";
+    }
+    case "type":
+    case "set_value": {
+      if (el?.role === "AXSecureTextField") return "Typing";
+      const text = command.text?.trim();
+      return text
+        ? `Typing "${truncateActionLabelInline(text, 16)}"`
+        : "Typing";
+    }
+    case "press": {
+      if (elName) return `Pressing "${truncateActionLabelInline(elName, 16)}"`;
+      const combo = command.keys?.join("+");
+      return combo
+        ? `Pressing ${truncateActionLabelInline(combo, 18)}`
+        : "Pressing key";
+    }
+    case "click":
+      return elName
+        ? `Clicking "${truncateActionLabelInline(elName, 16)}"`
+        : "Clicking";
+    case "double":
+      return elName
+        ? `Double-clicking "${truncateActionLabelInline(elName, 12)}"`
+        : "Double-clicking";
+    case "focus":
+      return elName
+        ? `Focusing "${truncateActionLabelInline(elName, 16)}"`
+        : "Focusing";
+    case "drag":
+      return "Dragging";
+    case "scroll":
+    case "scroll_to":
+      return "Scrolling";
+    case "move":
+      return "Moving pointer";
+    case "inspect":
+      return "Inspecting screen";
+    case "menu": {
+      const item = command.text?.trim();
+      return item
+        ? `Menu ${truncateActionLabelInline(item, 20)}`
+        : "Opening menu";
+    }
+    case "wait":
+      return "Waiting";
+    default:
+      return undefined;
+  }
+}
+
 export interface TargetPatchSampleRequest {
   readonly phase: TargetPatchSamplePhase;
   readonly frameSeq: number;
@@ -391,6 +485,12 @@ export interface PlannerLoopOptions {
   readonly targetPatchVerifyOptions?: VerifyTargetLumaPatchOptions;
   /** Port B rollback flag (defaults to true): enable extended annotation aliases & named colors in LineParser. */
   readonly allowExtendedAnnotationAliases?: boolean;
+  /** Port C overlay rollback flag (defaults to true): emit human-readable action captions (`Opening ...`, `Clicking ...`) instead of raw DSL verbs. */
+  readonly formatActionLabels?: boolean;
+  /** Port C interruption rollback flag (defaults to true): enforce fence-first cancel ordering (`fence -> queue -> release -> confirm -> abort`) and post-interrupt fresh re-observation request. */
+  readonly enforceStrictInterruptionReleaseFence?: boolean;
+  /** Optional strict post-interrupt fresh-frame requirement (defaults to false for static 1-frame mocks; true rejects pre-interrupt frame_seq on resume). */
+  readonly requirePostInterruptFreshFrame?: boolean;
 }
 
 interface PendingConfirm {
@@ -870,6 +970,12 @@ export class PlannerLoop {
   ) => TargetLumaPatch | undefined;
   readonly #targetPatchVerifyOptions?: VerifyTargetLumaPatchOptions;
   readonly #allowExtendedAnnotationAliases: boolean;
+  readonly #formatActionLabels: boolean;
+  readonly #enforceStrictInterruptionReleaseFence: boolean;
+  readonly #requirePostInterruptFreshFrame: boolean;
+  #interruptionRevision = 0;
+  #pendingPostCancelReobserveSeq = 0;
+  readonly #interruptionTimeline: InterruptionTimelineEntry[] = [];
   readonly #queue = new TurnExecutionQueue();
 
   #turnCounter = 0;
@@ -937,6 +1043,11 @@ export class PlannerLoop {
     this.#targetPatchVerifyOptions = options.targetPatchVerifyOptions;
     this.#allowExtendedAnnotationAliases =
       options.allowExtendedAnnotationAliases ?? true;
+    this.#formatActionLabels = options.formatActionLabels ?? true;
+    this.#enforceStrictInterruptionReleaseFence =
+      options.enforceStrictInterruptionReleaseFence ?? true;
+    this.#requirePostInterruptFreshFrame =
+      options.requirePostInterruptFreshFrame ?? false;
     this.#frameRing.setClock(this.#nowMs);
   }
 
@@ -1316,6 +1427,32 @@ export class PlannerLoop {
     return true;
   }
 
+  get interruptionRevision(): number {
+    return this.#interruptionRevision;
+  }
+
+  getInterruptionTimeline(): readonly InterruptionTimelineEntry[] {
+    return [...this.#interruptionTimeline];
+  }
+
+  #recordInterruptionEvent(
+    event: InterruptionTimelineEventKind,
+    revision: number,
+    reason?: string,
+    frameSeq?: number,
+  ): void {
+    this.#interruptionTimeline.push({
+      event,
+      revision,
+      monoMs: this.#nowMs(),
+      ...(reason !== undefined ? { reason } : {}),
+      ...(frameSeq !== undefined ? { frameSeq } : {}),
+    });
+    while (this.#interruptionTimeline.length > 64) {
+      this.#interruptionTimeline.shift();
+    }
+  }
+
   cancelActiveTurn(reason: string): void {
     if (
       reason === "user_takeover" ||
@@ -1328,6 +1465,66 @@ export class PlannerLoop {
     this.releaseHold();
     const turn = this.#activeTurn;
     if (!turn && !this.#queue.isBusy) return;
+
+    const revision = ++this.#interruptionRevision;
+    if (this.#enforceStrictInterruptionReleaseFence) {
+      const latestSeq = Math.max(
+        this.#composition.frameSeq,
+        this.#frameRing.latestComplete()?.seq ?? 0,
+      );
+      if (latestSeq > 0) {
+        this.#pendingPostCancelReobserveSeq = Math.max(
+          this.#pendingPostCancelReobserveSeq,
+          latestSeq,
+        );
+      }
+      const hadPendingConfirm = this.#pendingConfirm !== undefined;
+      // 1. Block new actions FIRST: close turn fence & invalidate queued items synchronously
+      // before resolving any promises or releasing held inputs.
+      if (turn) {
+        const alreadyCancelled = !!turn.cancelledReason;
+        turn.cancelledReason = reason;
+        if (!alreadyCancelled) this.#sink.sendTurnCancel?.(reason);
+      }
+      this.#recordInterruptionEvent("fence_closed", revision, reason, latestSeq);
+      this.#queue.cancelAll(reason);
+      this.#recordInterruptionEvent("queue_invalidated", revision, reason);
+      this.#logger.info("skydive.planner.turn_cancelled", {
+        reason,
+        interruption_revision: revision,
+      });
+
+      // 2. Release held keys & mouse buttons immediately after closing the fence.
+      if (turn) {
+        turn.timeout.clear();
+        const hadHeld = Boolean(turn.held);
+        this.#releaseHeldInputs(turn);
+        if (hadHeld) {
+          this.#recordInterruptionEvent("release_dispatched", revision, reason);
+        }
+      }
+
+      // 3. Invalidate pending confirmation prompts, receipt waiters, and late model stream replies.
+      if (this.#pendingConfirm) {
+        this.#pendingConfirm.resolve({ approved: false, cancelReason: reason });
+      }
+      if (hadPendingConfirm) {
+        this.#recordInterruptionEvent("confirm_cancelled", revision, reason);
+      }
+      for (const [cmdId, entry] of this.#pendingResults.entries()) {
+        if (cmdId === this.#pendingRelease?.cmdId) continue;
+        clearTimeout(entry.timer);
+        this.#pendingResults.delete(cmdId);
+        entry.resolve({ cmd_id: cmdId, ok: false, error: reason });
+      }
+      this.#notifyIfCommandReceiptsDrained();
+      if (turn) {
+        turn.abort.abort(new Error(reason));
+        this.#recordInterruptionEvent("model_aborted", revision, reason);
+      }
+      return;
+    }
+
     if (turn) {
       // The old native input generation must stop before releasing held keys
       // or handing a new turn to the companion, including internal deadlines.
@@ -2054,8 +2251,57 @@ export class PlannerLoop {
               (params.submittedMonotonicMs === undefined ||
                 (f.meta.capture_monotonic_ms ?? -1) >=
                   params.submittedMonotonicMs)));
+        const postCancelBarrierSeq =
+          this.#enforceStrictInterruptionReleaseFence &&
+          step === 1 &&
+          needsFrame
+            ? this.#pendingPostCancelReobserveSeq
+            : 0;
         let latestFrame =
-          pendingInspectFrame ?? this.#frameRing.latestComplete(matchesFrame);
+          pendingInspectFrame ??
+          (postCancelBarrierSeq > 0
+            ? this.#frameRing.latestComplete(
+                (f) => f.seq > postCancelBarrierSeq && matchesFrame(f),
+              )
+            : this.#frameRing.latestComplete(matchesFrame));
+        if (postCancelBarrierSeq > 0 && !latestFrame && !turnAbort.signal.aborted) {
+          const requestedRefresh =
+            this.#sink.sendInspectRequest?.({
+              request_id: "post-interrupt-" + ++this.#inspectCounter,
+              tier: "standard",
+            }) === true;
+          if (requestedRefresh || this.#requirePostInterruptFreshFrame) {
+            latestFrame = await this.#frameRing.waitForFrame(
+              (f) => f.seq > postCancelBarrierSeq && matchesFrame(f),
+              this.#requirePostInterruptFreshFrame ? 2_000 : 25,
+              turnAbort.signal,
+            );
+          }
+          if (!latestFrame && !this.#requirePostInterruptFreshFrame) {
+            latestFrame = this.#frameRing.latestComplete(matchesFrame);
+          }
+        }
+        if (
+          postCancelBarrierSeq > 0 &&
+          latestFrame &&
+          latestFrame.seq > postCancelBarrierSeq
+        ) {
+          this.#pendingPostCancelReobserveSeq = 0;
+          minAxFrame = Math.max(minAxFrame, latestFrame.seq);
+          this.#recordInterruptionEvent(
+            "fresh_reobserved",
+            this.#interruptionRevision,
+            undefined,
+            latestFrame.seq,
+          );
+        } else if (
+          postCancelBarrierSeq > 0 &&
+          this.#requirePostInterruptFreshFrame &&
+          !latestFrame
+        ) {
+          if (turnAbort.signal.aborted) break;
+          throw new Error("No fresh post-interrupt screen frame available");
+        }
         pendingInspectFrame = undefined;
         if (
           (resumeAfterSpeech ||
@@ -7552,7 +7798,10 @@ export class PlannerLoop {
         return undefined;
       }
       default: {
-        this.#sink.sendLabelUpdated("working", command.verb);
+        const progressLabel = this.#formatActionLabels
+          ? (formatActionProgressLabel(command, ax) ?? command.verb)
+          : command.verb;
+        this.#sink.sendLabelUpdated("working", progressLabel);
         this.#batchSeq += 1;
         const payload: ComputerCommandsData = {
           cmd_id: cmdId,
