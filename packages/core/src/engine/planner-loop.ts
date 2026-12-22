@@ -1487,6 +1487,24 @@ export class PlannerLoop {
     return this.#interruptionRevision;
   }
 
+  get turnGeneration(): number {
+    return this.#turnCounter;
+  }
+
+  get takeoverEpoch(): number {
+    return this.#takeoverEpoch;
+  }
+
+  get currentSideEffectEpoch(): number {
+    return this.#taskContext?.sideEffectEpoch ?? 0;
+  }
+
+  releaseHeldInputs(): boolean {
+    if (!this.#activeTurn?.held) return false;
+    this.#releaseHeldInputs(this.#activeTurn);
+    return true;
+  }
+
   getInterruptionTimeline(): readonly InterruptionTimelineEntry[] {
     return [...this.#interruptionTimeline];
   }

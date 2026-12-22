@@ -531,7 +531,7 @@ function isPureNonControlSelectionPrompt(userText: string): boolean {
   const norm = normalizeText(userText);
   if (!norm) return true;
   if (/^(?:scroll|swipe)\s+(?:up|down|left|right)\b/u.test(norm)) return true;
-  if (/^(?:drag)\b/u.test(norm)) return true;
+  if (/^(?:drag|hold|release|steer)\b/u.test(norm)) return true;
   if (/^(?:wait|sleep)\b/u.test(norm)) return true;
   if (
     /^(?:type|dictate|enter\s+text)\b/u.test(norm) &&

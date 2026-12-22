@@ -58,6 +58,23 @@ export interface SkydiveVoiceRuntimeConfig {
   readonly configError?: string;
 }
 
+export type SpeculativeCancelReason =
+  | "speech_resumed"
+  | "spoken_stop"
+  | "user_takeover"
+  | "superseded"
+  | "audio_clear"
+  | "disabled";
+
+export interface VoiceSpeculativePauseMetrics {
+  readonly pauseSignalsReceived: number;
+  readonly speculativeSttStarted: number;
+  readonly speculativeTranscriptsEmitted: number;
+  readonly cancelledCount: number;
+  readonly cancelledOnSpeechResume: number;
+  readonly stopPreemptions: number;
+}
+
 export interface VoiceSessionControllerOptions {
   readonly sttAdapter?: SttAdapter;
   readonly ttsAdapter?: TtsAdapter;
@@ -89,7 +106,10 @@ export interface VoiceSessionControllerOptions {
   readonly onConversation?: (user: string, reply: string) => void;
   readonly onSpeechOnset?: (seq: number) => void;
   readonly onSpeculativeTranscript?: (text: string, generation: number) => void;
-  readonly onSpeculativeCancelled?: (generation: number) => void;
+  readonly onSpeculativeCancelled?: (
+    generation: number,
+    reason?: SpeculativeCancelReason,
+  ) => void;
   readonly onExecuteDelegatedTurn?: (
     request: XaiDelegatedTurnRequest,
   ) => Promise<TurnRunResult>;
@@ -139,7 +159,9 @@ export class VoiceSessionController {
   readonly #onSpeculativeTranscript:
     | ((text: string, generation: number) => void)
     | undefined;
-  readonly #onSpeculativeCancelled: ((generation: number) => void) | undefined;
+  readonly #onSpeculativeCancelled:
+    | ((generation: number, reason?: SpeculativeCancelReason) => void)
+    | undefined;
   readonly #onExecuteDelegatedTurn:
     | ((request: XaiDelegatedTurnRequest) => Promise<TurnRunResult>)
     | undefined;
@@ -181,6 +203,12 @@ export class VoiceSessionController {
     readonly voiceGen: number;
     readonly promise: Promise<string | undefined>;
   };
+  #pauseSignalsReceived = 0;
+  #speculativeSttStarted = 0;
+  #speculativeTranscriptsEmitted = 0;
+  #speculativeCancelledCount = 0;
+  #speculativeCancelledOnResume = 0;
+  #speculativeStopPreemptions = 0;
 
   constructor(options: VoiceSessionControllerOptions) {
     this.#sttAdapter = options.sttAdapter;
@@ -383,8 +411,28 @@ export class VoiceSessionController {
   setSpeculativePrefetchEnabled(enabled: boolean): void {
     this.#speculativePrefetchEnabled = enabled;
     if (!enabled) {
-      this.#cancelSpeculativePrefetch();
+      this.#cancelSpeculativePrefetch(true, "disabled");
     }
+  }
+
+  getSpeculativePauseMetrics(): VoiceSpeculativePauseMetrics {
+    return {
+      pauseSignalsReceived: this.#pauseSignalsReceived,
+      speculativeSttStarted: this.#speculativeSttStarted,
+      speculativeTranscriptsEmitted: this.#speculativeTranscriptsEmitted,
+      cancelledCount: this.#speculativeCancelledCount,
+      cancelledOnSpeechResume: this.#speculativeCancelledOnResume,
+      stopPreemptions: this.#speculativeStopPreemptions,
+    };
+  }
+
+  resetSpeculativePauseMetrics(): void {
+    this.#pauseSignalsReceived = 0;
+    this.#speculativeSttStarted = 0;
+    this.#speculativeTranscriptsEmitted = 0;
+    this.#speculativeCancelledCount = 0;
+    this.#speculativeCancelledOnResume = 0;
+    this.#speculativeStopPreemptions = 0;
   }
 
   /** The only effect permitted from an incomplete utterance is a stop. */
@@ -397,6 +445,8 @@ export class VoiceSessionController {
       !isSpokenStop(text, true)
     )
       return false;
+    this.#speculativeStopPreemptions += 1;
+    this.#cancelSpeculativePrefetch(true, "spoken_stop");
     this.#onStopRequested("user_stop");
     return true;
   }
@@ -412,12 +462,19 @@ export class VoiceSessionController {
     partialText?: string,
   ): void {
     if (this.#disposed || this.#isSpeakerEchoGated()) return;
+    this.#pauseSignalsReceived += 1;
     const trimmed = partialText?.trim();
     if (trimmed && this.handleStopPartial(trimmed)) return;
+    if (trimmed && isSpokenStop(trimmed, false)) {
+      this.#speculativeStopPreemptions += 1;
+      this.#cancelSpeculativePrefetch(true, "spoken_stop");
+      return;
+    }
     if (!this.#speculativePrefetchEnabled || this.waitsForRelease) return;
     if (trimmed) {
-      this.#cancelSpeculativePrefetch(false);
+      this.#cancelSpeculativePrefetch(false, "superseded");
       this.#speculativeGen += 1;
+      this.#speculativeTranscriptsEmitted += 1;
       this.#onSpeculativeTranscript?.(trimmed, this.#speculativeGen);
       return;
     }
@@ -445,8 +502,8 @@ export class VoiceSessionController {
   handleSpeechResumed(_seq?: number): void {
     // A recognizer may finish after the user resumes, even without prefetch.
     // Preserve the live VAD buffer and the current realtime input item.
-    if (this.#inFlightStt) this.supersedePendingRecognition();
-    else this.#cancelSpeculativePrefetch();
+    if (this.#inFlightStt) this.supersedePendingRecognition("speech_resumed");
+    else this.#cancelSpeculativePrefetch(true, "speech_resumed");
   }
 
   resetSession(sessionId?: string): void {
@@ -455,10 +512,20 @@ export class VoiceSessionController {
   }
 
   /** A native onset can arrive after the first PCM packets. Preserve them. */
-  supersedePendingRecognition(reason?: SkydiveAudioClearReason): void {
+  supersedePendingRecognition(
+    reason?: SkydiveAudioClearReason | "speech_resumed" | "user_takeover",
+  ): void {
     if (this.#voiceMode === "xai-live") return;
     this.#generation++;
-    this.#cancelSpeculativePrefetch();
+    const cancelReason: SpeculativeCancelReason =
+      reason === "speech_resumed"
+        ? "speech_resumed"
+        : reason === "user_takeover"
+          ? "user_takeover"
+          : reason === "stop" || reason === "escape"
+            ? "spoken_stop"
+            : "audio_clear";
+    this.#cancelSpeculativePrefetch(true, cancelReason);
     this.#inFlightStt?.abort(
       reason ? new Error(`audio_clear:${reason}`) : undefined,
     );
@@ -468,12 +535,17 @@ export class VoiceSessionController {
   /** Resume and cooperative takeover retain the already accepted turn. */
   supersedeRecognition(reason?: "continue" | "user_takeover"): void {
     if (this.#voiceMode === "xai-live") {
-      this.#cancelSpeculativePrefetch();
+      this.#cancelSpeculativePrefetch(
+        true,
+        reason === "user_takeover" ? "user_takeover" : "superseded",
+      );
       this.#consecutiveVoicedSamples = 0;
       this.#realtimeProvider?.invalidatePendingInput(reason);
       return;
     }
-    this.supersedePendingRecognition();
+    this.supersedePendingRecognition(
+      reason === "user_takeover" ? "user_takeover" : undefined,
+    );
     this.#zeroAndClearManualChunks();
     this.#vad.reset();
     this.#voicedSamplesInCurrentRecording = 0;
@@ -993,15 +1065,27 @@ export class VoiceSessionController {
     }
   }
 
-  #cancelSpeculativePrefetch(notify = true): void {
+  #cancelSpeculativePrefetch(
+    notify = true,
+    reason: SpeculativeCancelReason = "superseded",
+  ): void {
+    const hadActive =
+      this.#speculativeAbort !== undefined ||
+      this.#speculativePending !== undefined;
     this.#speculativeGen += 1;
     if (this.#speculativeAbort) {
       this.#speculativeAbort.abort(new Error("speculative_cancelled"));
       this.#speculativeAbort = undefined;
     }
     this.#speculativePending = undefined;
+    if (hadActive) {
+      this.#speculativeCancelledCount += 1;
+      if (reason === "speech_resumed") {
+        this.#speculativeCancelledOnResume += 1;
+      }
+    }
     if (notify) {
-      this.#onSpeculativeCancelled?.(this.#speculativeGen);
+      this.#onSpeculativeCancelled?.(this.#speculativeGen, reason);
     }
   }
 
@@ -1016,7 +1100,8 @@ export class VoiceSessionController {
     ) {
       return;
     }
-    this.#cancelSpeculativePrefetch(false);
+    this.#cancelSpeculativePrefetch(false, "superseded");
+    this.#speculativeSttStarted += 1;
     const specGen = this.#speculativeGen;
     const controller = new AbortController();
     this.#speculativeAbort = controller;
@@ -1047,6 +1132,12 @@ export class VoiceSessionController {
           this.handleStopPartial(text)
         )
           return undefined;
+        if (isSpokenStop(text, false)) {
+          this.#speculativeStopPreemptions += 1;
+          this.#onSpeculativeCancelled?.(specGen, "spoken_stop");
+          return text;
+        }
+        this.#speculativeTranscriptsEmitted += 1;
         this.#onSpeculativeTranscript?.(text, specGen);
         return text;
       } catch {
