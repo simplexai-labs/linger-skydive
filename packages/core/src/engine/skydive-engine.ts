@@ -215,6 +215,8 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly carryProgressAcrossTaskTurns?: boolean;
   /** Opt-in Exp 05 flag (defaults to false): enforce strict 3-phase target-swap and 16x16 luma-patch verification. */
   readonly enforceTargetSwapPreDownGuard?: boolean;
+  /** Port B rollback flag (defaults to true): enable extended annotation aliases & named colors in LineParser. */
+  readonly allowExtendedAnnotationAliases?: boolean;
 }
 
 interface SettingReply {
@@ -801,6 +803,8 @@ export class SkydiveEngine extends EventEmitter {
         options.carryProgressAcrossTaskTurns ?? false,
       enforceTargetSwapPreDownGuard:
         options.enforceTargetSwapPreDownGuard ?? false,
+      allowExtendedAnnotationAliases:
+        options.allowExtendedAnnotationAliases ?? true,
     });
 
     this.#speechHoldTimeoutMs = Math.max(
@@ -3048,6 +3052,8 @@ export class SkydiveEngine extends EventEmitter {
       raw_first_delta_ms: firstModelStep?.rawFirstDeltaMs,
       first_action_ms: stats?.ttfaMs,
       first_receipt_ms: firstAckStep?.firstAckMs,
+      first_correct_command_ms: stats?.firstCorrectCommandMs,
+      page_hit_ms: stats?.pageHitMs,
       ui_effect_confirmed_ms: stats?.uiEffectConfirmedMs,
       frame_age_at_dispatch_ms: stats?.frameAgeAtDispatchMs,
       frame_age_clock_domain: stats?.frameAgeClockDomain,

@@ -268,6 +268,8 @@ export interface TurnTelemetry {
   readonly receiptMonoMs?: number;
   readonly uiEffectConfirmedMonoMs?: number;
   readonly uiEffectConfirmedMs?: number;
+  readonly firstCorrectCommandMs?: number;
+  readonly pageHitMs?: number;
   readonly frameAgeAtDispatchMs?: number;
   readonly frameAgeClockDomain?: MonotonicClockDomain;
   readonly companionSubmittedMonoMs?: number;
@@ -387,6 +389,8 @@ export interface PlannerLoopOptions {
     request: TargetPatchSampleRequest,
   ) => TargetLumaPatch | undefined;
   readonly targetPatchVerifyOptions?: VerifyTargetLumaPatchOptions;
+  /** Port B rollback flag (defaults to true): enable extended annotation aliases & named colors in LineParser. */
+  readonly allowExtendedAnnotationAliases?: boolean;
 }
 
 interface PendingConfirm {
@@ -865,6 +869,7 @@ export class PlannerLoop {
     request: TargetPatchSampleRequest,
   ) => TargetLumaPatch | undefined;
   readonly #targetPatchVerifyOptions?: VerifyTargetLumaPatchOptions;
+  readonly #allowExtendedAnnotationAliases: boolean;
   readonly #queue = new TurnExecutionQueue();
 
   #turnCounter = 0;
@@ -930,6 +935,8 @@ export class PlannerLoop {
       options.enforceTargetSwapPreDownGuard ?? false;
     this.#sampleTargetLumaPatch = options.sampleTargetLumaPatch;
     this.#targetPatchVerifyOptions = options.targetPatchVerifyOptions;
+    this.#allowExtendedAnnotationAliases =
+      options.allowExtendedAnnotationAliases ?? true;
     this.#frameRing.setClock(this.#nowMs);
   }
 
@@ -1849,6 +1856,14 @@ export class PlannerLoop {
       receiptMonoMs: firstReceiptMonoMs,
       uiEffectConfirmedMonoMs: firstUiEffectConfirmedMonoMs,
       uiEffectConfirmedMs:
+        firstUiEffectConfirmedMonoMs !== undefined
+          ? Math.max(0, firstUiEffectConfirmedMonoMs - planStartMonoMs)
+          : undefined,
+      firstCorrectCommandMs:
+        firstCandidateSelectedMonoMs !== undefined
+          ? Math.max(0, firstCandidateSelectedMonoMs - planStartMonoMs)
+          : undefined,
+      pageHitMs:
         firstUiEffectConfirmedMonoMs !== undefined
           ? Math.max(0, firstUiEffectConfirmedMonoMs - planStartMonoMs)
           : undefined,
@@ -2819,6 +2834,7 @@ export class PlannerLoop {
             effectiveSpace === "norm1000" ? 1000 : stepComposition.pixelWidth,
           maxHeight:
             effectiveSpace === "norm1000" ? 1000 : stepComposition.pixelHeight,
+          allowExtendedAnnotationAliases: this.#allowExtendedAnnotationAliases,
         });
         const streamEmitter = new StreamingCommandEmitter(parser);
         let typingPreview = false;

@@ -744,7 +744,7 @@ public final class ModifierTracker: @unchecked Sendable {
 
 public enum ModePolicy {
     public static let guideVerbs: Set<String> = [
-        "say", "point", "circle", "arrow", "highlight", "box", "step", "label", "answer", "clear", "note", "done", "inspect",
+        "say", "point", "circle", "arrow", "line", "highlight", "box", "rect", "fill", "step", "label", "answer", "clear", "note", "done", "inspect",
     ]
 
     public static let actingVerbs: Set<String> = [
@@ -2826,7 +2826,7 @@ public final class CommandExecutor: @unchecked Sendable {
             visuals?.clearInk()
             return CommandExecutionOutcome(ok: true, observed: ["via": "overlay"])
 
-        case "point", "circle", "arrow", "highlight", "box", "step", "label":
+        case "point", "circle", "arrow", "line", "highlight", "box", "rect", "fill", "step", "label":
             if let draw = buildInkPayload(from: cmd, snapshot: snapshot) {
                 visuals?.drawInk(payload: draw)
             }
@@ -4221,11 +4221,11 @@ public final class CommandExecutor: @unchecked Sendable {
                 ttlMs: 3500,
                 clip: nil
             )
-        case "arrow":
+        case "arrow", "line":
             guard let start = resolvePoint(cmd: cmd, snapshot: snapshot, argOffset: 0),
                   let end = resolveEndPoint(cmd: cmd, snapshot: snapshot) else { return nil }
             return InkDrawPayload(
-                shape: "arrow",
+                shape: verb,
                 rect: [Double(start.x), Double(start.y), 0, 0],
                 end: [Double(end.x), Double(end.y)],
                 color: "#6E56CF",
@@ -4233,15 +4233,16 @@ public final class CommandExecutor: @unchecked Sendable {
                 ttlMs: 3500,
                 clip: nil
             )
-        case "highlight", "box":
+        case "highlight", "box", "rect", "fill":
             guard let x = cmd.args.count > 0 ? cmd.args[0].doubleValue : nil,
                   let y = cmd.args.count > 1 ? cmd.args[1].doubleValue : nil,
                   let w = cmd.args.count > 2 ? cmd.args[2].doubleValue : nil,
                   let h = cmd.args.count > 3 ? cmd.args[3].doubleValue : nil else { return nil }
             let space = CoordinateSpace(rawValue: cmd.target?.space ?? "points") ?? .points
             let rect = CoordinateMapper.toGlobalRect(x: x, y: y, width: w, height: h, space: space, snapshot: snapshot)
+            let shape = verb == "box" ? "highlight" : verb
             return InkDrawPayload(
-                shape: "highlight",
+                shape: shape,
                 rect: [Double(rect.origin.x), Double(rect.origin.y), Double(rect.width), Double(rect.height)],
                 end: nil,
                 color: "#6E56CF",

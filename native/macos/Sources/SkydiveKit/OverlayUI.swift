@@ -654,7 +654,7 @@ public final class InkLayerView: NSView {
         let shape = payload.shape.lowercased()
         let ttl = Double(payload.ttlMs) / 1000
         var anchor = CGPoint(x: payload.rect[0] + payload.rect[2] / 2, y: payload.rect[1] + payload.rect[3] / 2)
-        if let end = payload.end, end.count == 2, shape == "arrow" {
+        if let end = payload.end, end.count == 2, (shape == "arrow" || shape == "line") {
             anchor = CGPoint(x: end[0], y: end[1])
         } else if let first = payload.points?.first, first.count == 2 {
             anchor = CGPoint(x: first[0], y: first[1])
@@ -787,7 +787,13 @@ public final class InkLayerView: NSView {
         }
         if !caption.isEmpty {
             let pill = CALayer()
-            let frame = InkCaption.frame(text: caption, target: viewRect, display: clipRect ?? bounds)
+            let captionTarget: CGRect
+            if (shape == "arrow" || shape == "line"), let endPoint {
+                captionTarget = CGRect(x: endPoint.x, y: endPoint.y, width: 1, height: 1)
+            } else {
+                captionTarget = viewRect
+            }
+            let frame = InkCaption.frame(text: caption, target: captionTarget, display: clipRect ?? bounds)
             pill.frame = frame
             pill.backgroundColor = strokeColor.withAlphaComponent(0.94).cgColor
             pill.cornerRadius = min(12, frame.height / 2)

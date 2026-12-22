@@ -101,6 +101,14 @@ export interface LineParserOptions {
       }
     | { readonly visual: true; readonly limit: number }
     | { readonly path: true; readonly limit: number };
+  /**
+   * Enables Port B extended annotation verb aliases (`box`, `clearAnnotations`,
+   * `clear_annotations`, `rectangle`, `callout`, `clear_ink`, `erase_all`) and
+   * trailing/penultimate named-color stripping while preserving first-class
+   * `rect` and `line` verbs. Defaults to `true` (`false` cleanly rolls back to
+   * raw canonical annotation verbs and `#RRGGBB`-only colors).
+   */
+  readonly allowExtendedAnnotationAliases?: boolean;
 }
 
 interface Token {
@@ -373,7 +381,21 @@ const ANNOTATION_COLORS = new Map([
   ["black", "#000000"],
 ]);
 
-const VERB_ALIASES: Readonly<Record<string, string>> = {
+const EXTENDED_ANNOTATION_COLORS = new Map([
+  ...ANNOTATION_COLORS,
+  ["cyan", "#00ffff"],
+  ["magenta", "#ff00ff"],
+  ["teal", "#008080"],
+  ["gray", "#808080"],
+  ["grey", "#808080"],
+  ["gold", "#ffd700"],
+  ["amber", "#ffbf00"],
+  ["lime", "#00ff00"],
+  ["indigo", "#4b0082"],
+  ["violet", "#ee82ee"],
+]);
+
+const CORE_VERB_ALIASES: Readonly<Record<string, string>> = {
   double_click: "double",
   doubleclick: "double",
   dblclick: "double",
@@ -393,9 +415,17 @@ const VERB_ALIASES: Readonly<Record<string, string>> = {
   complete: "done",
   launch: "open",
   switch: "open",
+};
+
+const EXTENDED_ANNOTATION_ALIASES: Readonly<Record<string, string>> = {
   box: "highlight",
+  rectangle: "rect",
+  callout: "platter",
   clearannotations: "clear",
   clear_annotations: "clear",
+  clearink: "clear",
+  clear_ink: "clear",
+  erase_all: "clear",
 };
 
 export class LineParser {
@@ -405,6 +435,7 @@ export class LineParser {
   readonly #maxWidth: number;
   readonly #maxHeight: number;
   readonly #follow: LineParserOptions["follow"];
+  readonly #allowExtendedAnnotationAliases: boolean;
 
   constructor(options: LineParserOptions = {}) {
     this.#follow = options.follow;
@@ -414,6 +445,8 @@ export class LineParser {
     this.#maxHeight =
       options.maxHeight ??
       (this.#coordinateSpace === "norm1000" ? 1000 : 16384);
+    this.#allowExtendedAnnotationAliases =
+      options.allowExtendedAnnotationAliases ?? true;
   }
 
   push(chunk: string): LineParseOutcome[] {
@@ -527,23 +560,36 @@ export class LineParser {
         error: `Background delegation cannot be authorized by planner/VLM output (${rawVerb}); structured verified_user_turn DelegationRequest required [D1-02]`,
       };
     }
-    const verb = VERB_ALIASES[rawVerb] ?? rawVerb;
+    const verb =
+      CORE_VERB_ALIASES[rawVerb] ??
+      (this.#allowExtendedAnnotationAliases
+        ? EXTENDED_ANNOTATION_ALIASES[rawVerb]
+        : undefined) ??
+      rawVerb;
     try {
       const last = tokens.at(-1);
       // Strip a named color before parsing coordinates. A fourth numeric
       // argument to circle denotes bounds, while a quoted color is a label.
-      if (/^(circle|arrow|line|rect|fill|highlight)$/.test(verb)) {
-        const colorIndex = tokens.length - (last?.quoted ? 2 : 1);
-        const token = tokens[colorIndex];
-        const inkColor =
-          colorIndex > 1 && token && !token.quoted
-            ? ANNOTATION_COLORS.get(token.value.toLowerCase())
-            : undefined;
-        if (inkColor) {
-          const args = tokens.slice(1);
-          args.splice(colorIndex - 1, 1);
-          const command = this.#parseCommand(line, verb, args);
-          return { ok: true, command: { ...command, inkColor } };
+      if (
+        this.#allowExtendedAnnotationAliases &&
+        /^(circle|arrow|line|rect|fill|highlight|point|step|label)$/.test(verb)
+      ) {
+        const minColorIndex = verb === "step" ? 3 : 2;
+        const candidateIndices = last?.quoted
+          ? [tokens.length - 2]
+          : [tokens.length - 1];
+        for (const colorIndex of candidateIndices) {
+          const token = tokens[colorIndex];
+          const inkColor =
+            colorIndex >= minColorIndex && token && !token.quoted
+              ? EXTENDED_ANNOTATION_COLORS.get(token.value.toLowerCase())
+              : undefined;
+          if (inkColor) {
+            const args = tokens.slice(1);
+            args.splice(colorIndex - 1, 1);
+            const command = this.#parseCommand(line, verb, args);
+            return { ok: true, command: { ...command, inkColor } };
+          }
         }
       }
       const colored =
