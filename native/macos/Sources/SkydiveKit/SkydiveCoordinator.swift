@@ -2169,12 +2169,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func presentConfirmation(_ request: ConfirmRequestPayload, epoch: UInt64) {
-        guard stateLock.withLock({
+        func current() -> Bool {
+            stateLock.withLock {
                 isStarted && isVisible && hasGuardianBinding && !voicePrivacy.blocked &&
                 currentMode == request.mode && request.isBound(to: sessionId, nowMs: Date().timeIntervalSince1970 * 1000)
-              }),
-              inputTap.isActiveTap, DynamicSPI.shared.isEnabled(),
-              commandExecutor.stageConfirmation(request, ifUnchanged: epoch) else {
+            } && inputTap.isActiveTap && DynamicSPI.shared.isEnabled()
+        }
+        // The evidence read may cross a privacy, session or expiry boundary.
+        guard current(), commandExecutor.stageConfirmation(request, ifUnchanged: epoch), current() else {
             _ = commandExecutor.guardian.cancel(checkID: request.checkId)
             respond(to: .init(request: request, approved: false, stale: true))
             return

@@ -1267,8 +1267,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         [screen, window].allSatisfy { (0...250).contains(now - $0) }
     }
 
-    /// Start first, wait later so paired proofs sample the same display
-    /// interval. The callback only retains the derived value, never pixels.
+    /// The callback retains only the derived value and the sample time, never pixels.
     private func beginBeforeDownStill<Value: Sendable>(
         filter: SCContentFilter, config: SCStreamConfiguration, deadline: DispatchTime,
         read: @escaping @Sendable (CVPixelBuffer, Double) -> Value?
@@ -1402,12 +1401,6 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return capture
         }
         guard let capture = currentTargets() else { return nil }
-        let config = SCStreamConfiguration()
-        config.pixelFormat = kCVPixelFormatType_32BGRA
-        config.showsCursor = false
-        config.sourceRect = capture.source.offsetBy(dx: -display.displayRect.minX, dy: -display.displayRect.minY)
-        config.width = capture.width
-        config.height = capture.height
         var windowFilter: SCContentFilter?
         if capture.needsWindowProof {
             guard let verified = guardianWindowFilter(capture, display: display, deadline: deadline),
@@ -1418,16 +1411,24 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             deadline = .now() + .milliseconds(500)
         }
         typealias Proof = (patches: [GuardianPatch], time: Double)
-        func start(_ source: SCContentFilter) -> () -> (value: Proof?, timedOut: Bool) {
-            beginBeforeDownStill(filter: source, config: config, deadline: deadline) { buffer, time in
+        func read(_ source: SCContentFilter) -> Proof? {
+            let config = SCStreamConfiguration()
+            config.pixelFormat = kCVPixelFormatType_32BGRA
+            config.showsCursor = false
+            config.sourceRect = capture.source.offsetBy(dx: -display.displayRect.minX, dy: -display.displayRect.minY)
+            config.width = capture.width
+            config.height = capture.height
+            let finish = beginBeforeDownStill(filter: source, config: config, deadline: deadline) { buffer, time in
                 capture.read(buffer).map { ($0, time) }
             }
+            return finish().value
         }
-        let displayRead = start(filter)
-        let windowRead = windowFilter.map(start)
-        guard let composed = displayRead().value else { return nil }
-        guard let windowRead else { return currentTargets() == capture ? composed.patches : nil }
-        guard let raw = windowRead().value, raw.patches.count == composed.patches.count,
+        // Concurrent requests can leave a sampled window waiting in
+        // ScreenCaptureKit's delivery queue. Request it only after the
+        // display read completes. Both proofs must still be fresh together.
+        guard let composed = read(filter), currentTargets() == capture else { return nil }
+        guard let windowFilter else { return composed.patches }
+        guard let raw = read(windowFilter), raw.patches.count == composed.patches.count,
               currentTargets() == capture else { return nil }
         let bound = zip(composed.patches, raw.patches).compactMap { $0.bindingWindow($1) }
         guard bound.count == composed.patches.count, DispatchTime.now() < deadline,
