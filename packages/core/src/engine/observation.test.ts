@@ -3090,6 +3090,93 @@ describe("Command observations and receipts", () => {
     },
   );
 
+  it("locates a single link on a new frame after scrolling, even for one streamed chunk", async () => {
+    const observations: number[] = [];
+    const { planner, add, ring, commands } = fixture(
+      async function* (input) {
+        observations.push(input.frameMeta!.seq);
+        if (observations.length === 1) {
+          yield "scroll 200 300 0 120\nclick 220 300\ndone\n";
+        } else if (observations.length === 2) {
+          yield "click 530 420\n";
+        } else yield "done\n";
+      },
+      {
+        sendCommands(data) {
+          commands.push(data);
+          const seq = commands.length + 1;
+          planner.handleCommandResult({
+            cmd_id: data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 100 * seq - 15,
+          });
+          add(meta(seq));
+          ring.setAxElements({
+            ...table(seq),
+            elements: [
+              {
+                ...table(seq).elements[0]!,
+                role: "AXLink",
+                name: "Page " + seq,
+              },
+            ],
+          });
+          return true;
+        },
+      },
+    );
+    const result = await planner.runTurn({
+      ...params,
+      userText: "Click the reference link in this tab",
+      maxTurns: 3,
+    });
+    expect(commands.flatMap((d) => d.cmds.map((c) => c.line))).toEqual([
+      "scroll 200 300 0 120",
+      "click 530 420",
+    ]);
+    expect(observations).toEqual([1, 2, 3]);
+    expect(result.ok, result.error).toBe(true);
+  });
+
+  it("does not use a pre-scroll frame or a claimed completion to follow a link", async () => {
+    const plans = vi.fn();
+    const { planner, add, commands } = fixture(
+      async function* () {
+        plans();
+        yield "scroll 200 300 0 120\n";
+        yield "click 220 300\ndone\n";
+      },
+      {
+        sendCommands(data) {
+          commands.push(data);
+          planner.handleCommandResult({
+            cmd_id: data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 205,
+          });
+          add(meta(2)); // A later delivery, acquired 5 ms before the receipt.
+          return true;
+        },
+      },
+    );
+    const result = await planner.runTurn({
+      ...params,
+      userText:
+        "\u8bf7\u70b9\u51fb\u6587\u7ae0\u7684\u4ecb\u7ecd\u94fe\u63a5\uff0c\u7559\u5728\u5f53\u524d\u7a97\u53e3\u3002",
+      maxTurns: 3,
+    });
+    expect(result).toMatchObject({
+      ok: false,
+      errorCode: "no_post_action_frame",
+    });
+    expect(plans).toHaveBeenCalledTimes(1);
+    expect(commands.flatMap((d) => d.cmds.map((c) => c.line))).toEqual([
+      "scroll 200 300 0 120",
+    ]);
+  });
+
   it("observes again after an invalid answer during link verification without sending another click", async () => {
     let attempts = 0;
     const { planner, commands, add, ring } = fixture(

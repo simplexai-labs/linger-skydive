@@ -3745,7 +3745,8 @@ export class PlannerLoop {
                     actionObservation.composition.frontmostBundleId,
                   )) ||
                 unitActivation ||
-                (linkOnly && isControlActivation(cmd)) ||
+                (linkOnly &&
+                  (cmd.verb === "scroll" || isControlActivation(cmd))) ||
                 (singleDrag && cmd.verb === "drag") ||
                 (pixelScroll && cmd.verb === "scroll") ||
                 endsCalculation(cmd) ||
