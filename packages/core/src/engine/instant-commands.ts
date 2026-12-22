@@ -5,6 +5,8 @@ import {
 import type { AxElementsData, MediaFrameMetaData } from "../protocol/types.js";
 import { isSensitiveOperation } from "../safety/safety-gate.js";
 
+import { calculationRequest } from "./calculation.js";
+
 const NOTCH_PX = 120;
 const PAGE_FRACTION = 0.85;
 const REPEAT_SCROLL_WINDOW_MS = 15_000;
@@ -15,11 +17,17 @@ const MAX_INSTANT_CHARS = 200;
 export function isStandaloneConversation(text: string): boolean {
   const query = text.trim();
   if (!query || query.length > MAX_INSTANT_CHARS) return false;
+  const spokenExpression =
+    /^(.+?)(?:\u7b49\u4e8e|\u662f)(?:\u591a\u5c11|\u51e0)\s*[?\uff1f\u3002]?$/u.exec(
+      query,
+    )?.[1];
+  if (spokenExpression && calculationRequest("\u8ba1\u7b97" + spokenExpression))
+    return true;
   return (
     /^(?:hi|hello|hey|\u4f60\u597d|\u60a8\u597d|\u55e8|\u54c8\u55bd|\u54c8\u7f57)[\s.!,?\u3002\uff01\uff1f\uff0c]*$/iu.test(
       query,
     ) ||
-    /^\d+(?:\.\d+)?(?:\s*[+\-*/\u00d7\u00f7\uff0b]\s*\d+(?:\.\d+)?)+\s*[=?\uff1f]*$/u.test(
+    /^\d+(?:\.\d+)?(?:\s*[+\-*/\u00d7\u00f7\uff0b]\s*\d+(?:\.\d+)?)+\s*(?:(?:\u7b49\u4e8e|\u662f)(?:\u591a\u5c11|\u51e0))?\s*[=?\uff1f]*$/u.test(
       query,
     )
   );
@@ -84,6 +92,20 @@ function instructions(text: string): string {
     );
 }
 
+// Match status-only lines narrowly. Never hide a clarification, error or
+// approval just because a previous command had a successful receipt.
+export function isActionRecap(text: string): boolean {
+  if (
+    /^(?:pressed (?:tab|return|enter|escape|space|backspace|delete|(?:left|right|up|down) arrow)|(?:\u8ba1\u7b97)?\u7ed3\u679c(?:\u4e3a|\u662f)[\uff1a:\s]*[-+]?\d[\d,]*(?:\.\d+)?)[.!\u3002\uff01]*$/iu.test(
+      text.trim(),
+    )
+  )
+    return true;
+  return /^(?:done|all done|completed?|success(?:ful(?:ly)?)?|finished|(?:task|action|operation) (?:completed|finished)(?: successfully)?|opened|typed|saved|submitted|clicked|pressed|sent|(?:calculator|notes|calendar|reminders|safari|(?:google )?chrome) opened|opened (?:calculator|notes|calendar|reminders|safari|(?:google )?chrome)|(?:\u5df2\u7ecf|\u5df2)?(?:\u5b8c\u6210|\u64cd\u4f5c\u5b8c\u6210|\u4efb\u52a1\u5b8c\u6210|\u8f93\u5165\u5b8c\u6210|\u6253\u5f00(?:\u8ba1\u7b97\u5668|\u65e5\u5386|\u5907\u5fd8\u5f55|\u6d4f\u89c8\u5668)?|\u4fdd\u5b58|\u70b9\u51fb|\u63d0\u4ea4|\u53d1\u9001)|\u597d\u4e86)[.!\u3002\uff01]*$/iu.test(
+    text.trim(),
+  );
+}
+
 /** A successful action does not need a status bubble. A quoted search
  * query or control name is data, not an additional question. */
 export function requestsConversationalAnswer(
@@ -93,6 +115,8 @@ export function requestsConversationalAnswer(
   const query = instructions(text);
   if (
     searchOnly ||
+    requestedAppLaunch(text)?.app === "Calculator" ||
+    calculationRequest(text) ||
     !query ||
     /(?:\b(?:do not|don't|never)\s+(?:reply|report|answer)|\b(?:no reply|silently)\b|(?:\u4e0d\u8981|\u65e0\u9700|\u522b)(?:\u56de\u7b54|\u56de\u590d|\u64ad\u62a5|\u544a\u8bc9\u6211))/u.test(
       query,
@@ -130,7 +154,7 @@ function asksForReadOnlyScreen(text: string): boolean {
     /(?:\u4e0d\u8981|\u7981\u6b62|\u65e0\u9700|\u522b|\u8bf7\u52ff)(?:\u8fdb\u884c|\u6267\u884c)?(?:\u4efb\u4f55)?\u64cd\u4f5c|\b(?:(?:do not|don['’]t|without)\s+(?:act|interact|operate|(?:do|doing) anything|(?:take|taking|perform|performing) (?:any )?actions?)|no actions?)\b/u;
   if (noAction.test(query)) return true;
   const followedByAction =
-    /\b(?:then|afterwards)\b|(?:\band\b|[,;.!?])\s*(?:click|type|press|open|save|send|submit|fill)\b|\u7136\u540e|\u63a5\u7740|(?:\u518d|[，。；])\s*(?:\u70b9|\u586b|\u8f93|\u6309\u4e0b|\u6253\u5f00|\u4fdd\u5b58|\u63d0\u4ea4|\u53d1\u9001)/u;
+    /\b(?:then|afterwards)\b|(?:\band\b|[,;.!?])\s*(?:click|type|press|open|save|send|submit|fill)\b|\u7136\u540e|\u63a5\u7740|(?:\u518d|[\uff0c\u3002；])\s*(?:\u70b9|\u586b|\u8f93|\u6309\u4e0b|\u6253\u5f00|\u4fdd\u5b58|\u63d0\u4ea4|\u53d1\u9001)/u;
   if (followedByAction.test(query)) return false;
   const onlyRead =
     /^(?:\u8bf7)?\u53ea(?:\u9700\u8981|\u9700|\u8981)?(?:\u544a\u8bc9\u6211|\u8bfb\u51fa|\u56de\u7b54|\u770b|\u8bf4\u51fa|\u63cf\u8ff0)|^(?:(?:only|just) (?:tell me|read|describe|say)|read[- ]only)\b/u;
@@ -378,6 +402,165 @@ function isExplicitStructuralOpenTarget(rawTarget: string): boolean {
   return true;
 }
 
+const LAUNCH_BUNDLES = new Map([
+  ["Calculator", "com.apple.calculator"],
+  ["Google Chrome", "com.google.Chrome"],
+  ["Safari", "com.apple.Safari"],
+  ["Calendar", "com.apple.iCal"],
+  ["Notes", "com.apple.Notes"],
+  ["Reminders", "com.apple.reminders"],
+]);
+const LAUNCH_NAMES = [
+  ...Array.from(
+    LAUNCH_BUNDLES.keys(),
+    (app) => [app.toLowerCase(), app] as const,
+  ),
+  ...LOCALIZED_APPS,
+  ["chrome", "Google Chrome"],
+  ["the browser", ""],
+  ["browser", ""],
+  ["\u6d4f\u89c8\u5668", ""],
+] as const;
+
+// A launch may contain a search *and* a request about the result.
+// Only the exact, single query can end with submission at the address bar.
+export function browserLaunchQuery(remainder: string): string | undefined {
+  const task = remainder
+    .replace(/[.!\u3002\uff01]$/u, "")
+    .replace(/^(?:\u8bf7\s*)?(?:\u5e2e\u6211\s*)?/u, "");
+  const query = task.replace(
+    /^(?:\u641c\u7d22(?:\s*\u4e00\u4e0b)?|\u641c\u4e00\u4e0b|\u641c\u4e00\u641c|search(?:\s+for)?\b)\s*/iu,
+    "",
+  );
+  if (
+    query === task ||
+    !/^(?!\u7ed3\u679c|\u680f|\u6846)[\p{L}\p{N}]/u.test(query) ||
+    /\b(?:tell me|read|explain|summari[sz]e|answer|describe|report|circle|highlight|select|find|follow|visit|scroll|go to)\b|\u544a\u8bc9\u6211|\u56de\u7b54|\u6c47\u62a5|\u89e3\u91ca|\u8bfb\u51fa|\u63cf\u8ff0|\u5708\u9009|\u5708\u51fa|\u6807\u51fa|\u9009\u62e9|\u8fdb\u5165|\u6eda\u52a8|\u7ffb\u9875|\u627e\u51fa|\u603b\u7ed3|\u9605\u8bfb/iu.test(
+      query,
+    )
+  )
+    return;
+  return query;
+}
+
+// Only a single, explicit continuation belongs to this app. Keep all other
+// requests intact for the planner, including negation and changes of mind.
+function matchesAppTask(app: string, remainder: string): boolean {
+  const task = remainder
+    .replace(/[.!\u3002\uff01]$/u, "")
+    .replace(/^(?:\u8bf7\s*)?(?:\u5e2e\u6211\s*)?/u, "");
+  if (app === "Calculator") {
+    if (calculationRequest(task)) return true;
+    const expression =
+      /^(?:\u8ba1\u7b97(?:\u4e00\u4e0b)?|\u7b97\u4e00\u4e0b|\u7b97\u4e00\u7b97|(?:calculate|compute)\s+)\s*(\d[^?\uff1f]*)$/iu.exec(
+        task,
+      )?.[1];
+    return (
+      !!expression &&
+      /^[\d. +*/\u00d7\u00f7\uff0b-]+$/u.test(expression) &&
+      isStandaloneConversation(expression)
+    );
+  }
+  if (
+    !/^[\p{L}\p{N} :-]+$/u.test(task) ||
+    /\b(?:no|not|never|without|instead|unless|if|when|provided|before|after|only|or|and|then|also|but|wait|cancel|stop|background|open|launch|click|submit|share|invite|run|execute)\b/iu.test(
+      task.normalize("NFKC"),
+    ) ||
+    /[\u4e0d\u522b\u52ff\u82e5\u6216\u5e76\u518d\u5417\u5462]|\u5982\u679c|\u5047\u5982|\u8981\u662f|\u524d\u63d0|\u662f\u5426|\u540e\u53f0|\u6539\u6210|\u6539\u4e3a|\u6539\u7528|\u6362\u6210|\u8fd8\u662f|\u53d6\u6d88|\u7b97\u4e86|\u7b49\u4e0b|\u7136\u540e|\u4e4b\u540e|\u63a5\u7740|\u6253\u5f00|\u542f\u52a8|\u70b9\u51fb|\u63d0\u4ea4|\u5206\u4eab|\u53d1\u7ed9|\u9080\u8bf7|\u6267\u884c|\u8fd0\u884c/u.test(
+      task.replace(/\s+/gu, ""),
+    )
+  )
+    return false;
+  if (app === "Google Chrome" || app === "Safari")
+    return browserLaunchQuery(remainder) !== undefined;
+  if (app === "Notes") {
+    const content = task.replace(
+      /^(?:\u5199[\u4e0b\u5165]?|\u8bb0\u5f55|(?:write|draft)\b)\s*/iu,
+      "",
+    );
+    return content !== task && /^[\p{L}\p{N}]/u.test(content);
+  }
+  if (
+    app === "Reminders" &&
+    /^(?:\u63d0\u9192\u6211\s*|remind\s+me\s+to\s+)[\p{L}\p{N}]/iu.test(task)
+  )
+    return true;
+
+  const item =
+    /^(?:(?:\u5728?\s*(?:\u4eca\u5929|\u660e\u5929|\u540e\u5929|\d{1,2}\s*\u6708\s*\d{1,2}\s*[\u65e5\u53f7])\s*)?(?:\u8bbe\u7f6e|\u6dfb\u52a0|\u65b0\u589e|\u521b\u5efa|\u65b0\u5efa|\u5b89\u6392|\u52a0)(?:\u4e00[\u4e2a\u6761\u573a])?\s*|(?:add|create|schedule|set)\s+(?:(?:a|an)\s+)?(?:new\s+)?)(.+)$/iu.exec(
+      task,
+    )?.[1];
+  if (!item) return false;
+  return app === "Calendar"
+    ? /^(?:\u65e5\u7a0b|\u4e8b\u9879|\u4e8b\u4ef6|\u4f1a\u8bae|\u5907\u5fd8|\u63d0\u9192|(?:meeting|appointment|event|reminder)\b)/iu.test(
+        item,
+      )
+    : /^(?:\u63d0\u9192|\u4e8b\u9879|(?:reminder|task)\b)/iu.test(item);
+}
+
+// A classifier may return "open_app" for the first few words of a longer
+// utterance. A shortcut cannot represent the rest of that assignment.
+export function hasLaunchContinuation(text: string) {
+  return /^(?:(?:please\s+)?(?:open|launch)\s+.+(?:\s+(?:and|then|to|but|if|without|before|after|search|write|calculate|compute|tell|read|click|type)\b|[,;?])|(?:\u8bf7\s*)?(?:\u5e2e\u6211\s*)?(?:\u6253\u5f00|\u542f\u52a8).+?(?:[\uff0c,\uff1b;\uff1f?]|\u8ba1\u7b97(?!\u5668)|\u7b97\u4e00\u4e0b|\u7136\u540e|\u63a5\u7740|\u518d|\u5e76|\u5e2e\u6211|\u641c|\u67e5\u627e|\u5199|\u521b\u5efa|\u65b0\u5efa|\u6dfb\u52a0|\u8f93\u5165|\u70b9\u51fb|\u544a\u8bc9|\u5708\u9009|\u5982\u679c|\u522b|\u4e0d\u8981))/iu.test(
+    text.trim(),
+  );
+}
+
+/** Recognize the initial launch only. The rest must still be planned on a
+ * fresh observation of the requested application. */
+export function requestedAppLaunch(
+  userText: string,
+  capabilities?: ReadonlySet<string>,
+):
+  | {
+      app: string;
+      bundleId: string;
+      remainder: string;
+    }
+  | undefined {
+  if (
+    userText.length > MAX_INSTANT_CHARS ||
+    /[\p{Cc}\p{Default_Ignorable_Code_Point}\u2028\u2029]/u.test(userText)
+  )
+    return;
+  const body =
+    /^(?:(?:please\s+)?open\s+|(?:\u8bf7\s*)?(?:\u5e2e\u6211\s*)?\u6253\u5f00\s*)(.+)$/iu.exec(
+      userText.trim(),
+    )?.[1];
+  if (!body) return;
+  const lower = body.toLowerCase();
+  const target = LAUNCH_NAMES.find(([name]) => lower.startsWith(name));
+  if (!target) return;
+  const [name, explicit] = target;
+  // A generic "browser" is ambiguous unless the local companion can
+  // attribute the default HTTPS handler to one supported application.
+  const chrome = !!capabilities?.has("browser.chrome");
+  const safari = !!capabilities?.has("browser.safari");
+  const app =
+    explicit || (chrome === safari ? "" : chrome ? "Google Chrome" : "Safari");
+  const bundleId = LAUNCH_BUNDLES.get(app);
+  if (!bundleId || !isExplicitStructuralOpenTarget(app)) return;
+  const tail = body.slice(name.length);
+  if (/^\s*[.!\u3002\uff01]?$/u.test(tail))
+    return { app, bundleId, remainder: "" };
+  // Adjacent Han verbs need no space. English clauses need a separator.
+  if (/^[a-z]/iu.test(tail)) return;
+  const remainder = tail
+    .trimStart()
+    .replace(
+      /^(?:[,\uff0c]\s*)?(?:(?:and(?:\s+then)?|then)\s+|(?:\u7136\u540e|\u5e76\u4e14?|\u518d)\s*)?/iu,
+      "",
+    );
+  if (
+    !remainder ||
+    (/^[a-z]/iu.test(remainder) && remainder === tail.trimStart()) ||
+    isSensitiveOperation(remainder) ||
+    !matchesAppTask(app, remainder)
+  )
+    return;
+  return { app, bundleId, remainder };
+}
+
 const MODIFIER_ALIASES: Readonly<Record<string, string>> = {
   cmd: "cmd",
   command: "cmd",
@@ -513,6 +696,11 @@ function normalizeKeyChord(raw: string): string | undefined {
 }
 
 export class InstantCommandMatcher {
+  readonly #capabilities?: () => ReadonlySet<string>;
+  constructor(capabilities?: () => ReadonlySet<string>) {
+    this.#capabilities = capabilities;
+  }
+
   #lastScroll: { readonly dy: number; readonly atMs: number } | undefined;
 
   reset(): void {
@@ -769,6 +957,8 @@ export class InstantCommandMatcher {
     const localizedOpen = /^\u6253\u5f00\s*(.+)$/u.exec(localized);
     const openMatch = localizedOpen ?? /^open\s+(.+)$/i.exec(stripped);
     if (openMatch?.[1]) {
+      const launch = requestedAppLaunch(rawInput, this.#capabilities?.());
+      if (launch?.remainder) return null;
       const name = openMatch[1].trim();
       const quoted =
         /^(?:"([^"]+)"|'([^']+)'|\u201c([^\u201d]+)\u201d|\u300c([^\u300d]+)\u300d|\u300e([^\u300f]+)\u300f)$/u.exec(
@@ -781,7 +971,8 @@ export class InstantCommandMatcher {
         )
       )
         return null;
-      const rawTarget = LOCALIZED_APPS.get(unwrapped) ?? unwrapped;
+      const rawTarget =
+        launch?.app ?? LOCALIZED_APPS.get(unwrapped) ?? unwrapped;
       if (localizedOpen && !/^[A-Za-z0-9 ._-]+$/.test(rawTarget)) return null;
       if (rawTarget.length > 0 && isExplicitStructuralOpenTarget(rawTarget)) {
         return {

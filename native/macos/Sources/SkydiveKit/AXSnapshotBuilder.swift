@@ -746,6 +746,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         let chainID: String
         let indices: [Int]
         let elements: [Int: TableElement<Handle>]
+        var input: (index: Int, focus: FocusIdentity<Handle>, value: String?)? = nil
 
         func corroboratesMailRow(from source: Self, index: Int, original: Handle, frame: UInt64,
                                  equal: (Handle, Handle) -> Bool) -> Bool {
@@ -1303,9 +1304,13 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         var elementMap: [Int: StoredElement] = [:]
         entries.reserveCapacity(selected.count)
 
-        // These two hints are published only for a complete, non-modal mail
-        // window. The original AX handles stay in this observation's table.
+        // A field needs an unbroken path to the front window. An item editor
+        // also needs a complete observation to distinguish new and old items.
         let mailFocus = !truncated && NativeGuardian.isMail(bundleID) ? currentMailFocus(pid: pid) : nil
+        let browser = Self.browserBundles.contains(bundleID)
+        let itemApp = !truncated && Self.itemEditorBundles.contains(bundleID)
+        let inputFocus = browser || itemApp ? currentWindowFocus(pid: pid) : nil
+        var input: (index: Int, focus: FocusIdentity<AXUIElement>, value: String?)?
         let rowCounts = mailFocus == nil ? [:] : Dictionary(
             selected.filter { $0.role == "AXRow" || $0.role == "AXCell" }
                 .map { ($0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), 1) },
@@ -1315,6 +1320,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             let n = stableIDs[idx]
             var selectable = false
             var editable = false
+            var value = item.value
             if let focus = mailFocus, item.enabled, !item.isDefault, !item.isCancel, !item.inDialog,
                selectionAllowed.contains(item.element), selectionAllowed.contains(focus.element) {
                 let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1325,13 +1331,29 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                           CFEqual(focus.element, item.element) {
                     editable = NativeGuardian.canEditMailText(item.element, role: item.role)
                 }
+            } else if let focus = inputFocus, item.enabled, !item.isDefault, !item.isCancel,
+                      !item.inDialog, selectionAllowed.contains(item.element),
+                      CFEqual(item.element, focus.element), item.role == focus.role,
+                      item.identifier == focus.identifier {
+                if browser && Self.addressLabel(bundleID, name: item.name, identifier: item.identifier) &&
+                    isNativeInput(focus, bundleID: bundleID, access: access) {
+                    editable = true
+                } else if itemApp, item.bounds[2] > 0, item.bounds[3] > 0,
+                          isNativeInput(focus, bundleID: bundleID, access: access),
+                          let checked = Self.itemEditorValue(observed: item.value,
+                              live: copyStringAttribute(item.element, kAXValueAttribute as CFString)) {
+                    // Only a verified, readable empty field can carry value: "".
+                    value = checked
+                    editable = true
+                }
+                if editable { input = (n, focus, value) }
             }
             entries.append(
                 AXElementEntry(
                     n: n,
                     role: item.role,
                     name: item.promptName ?? item.name,
-                    value: item.value,
+                    value: value,
                     enabled: item.enabled,
                     bounds: item.bounds,
                     actions: item.actions,
@@ -1377,7 +1399,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
               privacyPolicy.evaluate(frontmostBundleID: bundleID) == .allowed,
               currentWindowAccess == access, shouldPublish(result),
               storeTable(tableId: tableId, table: ElementTable(pid: pid, bundleID: bundleID,
-                         chainID: chainId, indices: stableIDs, elements: elementMap),
+                         chainID: chainId, indices: stableIDs, elements: elementMap, input: input),
                          revision: revision) else { return nil }
         return result
     }
@@ -1609,6 +1631,10 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     }
 
     func currentMailFocus(pid: pid_t, allowDialog: Bool = false) -> FocusIdentity<AXUIElement>? {
+        currentWindowFocus(pid: pid, allowDialog: allowDialog)
+    }
+
+    private func currentWindowFocus(pid: pid_t, allowDialog: Bool = false) -> FocusIdentity<AXUIElement>? {
         guard let focus = focusedControl(pid: pid)?.target, !focus.secure,
               let window = focus.window, currentWindowAccess.permits(window, pid: pid) else { return nil }
         let app = AXUIElementCreateApplication(pid)
@@ -1620,6 +1646,142 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
               !Self.isInDialog(role: "AXWindow", subrole: info[1] as? String,
                                modal: info[2] as? Bool, inherited: false) else { return nil }
         return focus
+    }
+
+    static let browserBundles: Set<String> = ["com.google.Chrome", "com.apple.Safari"]
+    static let itemEditorBundles: Set<String> = ["com.apple.Notes", "com.apple.reminders", "com.apple.iCal"]
+
+    static func addressLabel(_ bundle: String, name: String, identifier: String?) -> Bool {
+        let label = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch bundle {
+        case "com.google.Chrome":
+            return ["address and search bar", "address and search",
+                    "\u{5730}\u{5740}\u{680f}\u{548c}\u{641c}\u{7d22}\u{680f}"].contains(label)
+        case "com.apple.Safari":
+            return identifier == "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD" ||
+                ["smart search field", "\u{667a}\u{80fd}\u{641c}\u{7d22}\u{680f}",
+                 "\u{667a}\u{80fd}\u{641c}\u{7d22}\u{5b57}\u{6bb5}"].contains(label)
+        default: return false
+        }
+    }
+
+    // AXValue is omitted for both empty and redacted fields. Never reconstruct
+    // missing text, or accept a truncated prefix as a complete editable value.
+    static func itemEditorValue(observed: String?, live: String?) -> String? {
+        guard let live, live.count <= 160, live == (observed ?? ""),
+              live.isEmpty || AXSecurityFilter.sanitizeValue(live, inSensitiveRow: false) == live else { return nil }
+        return live
+    }
+
+    static func itemEditorLabel(_ bundle: String, role: String, subrole: String?, labels: [String]) -> Bool {
+        guard role == "AXTextField" || role == "AXTextArea",
+              !AXSecurityFilter.isSecureNode(role: role, subrole: subrole) else { return false }
+        let names = (labels + [subrole ?? ""]).map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        let excluded = ["search", "find", "filter", "\u{641c}", "\u{67e5}\u{627e}",
+                        "\u{7b5b}\u{9009}", "\u{5c0b}\u{627e}", "\u{7be9}\u{9078}"]
+        guard !names.contains(where: { name in excluded.contains(where: name.contains) }) else { return false }
+        switch bundle {
+        case "com.apple.Notes":
+            return role == "AXTextArea"
+        case "com.apple.reminders":
+            return !Set(names).isDisjoint(with: ["title", "reminder", "new reminder", "reminder title",
+                                                  "\u{6807}\u{9898}", "\u{63d0}\u{9192}\u{4e8b}\u{9879}",
+                                                  "\u{65b0}\u{63d0}\u{9192}\u{4e8b}\u{9879}"])
+        case "com.apple.iCal":
+            return !Set(names).isDisjoint(with: ["title", "event title", "new event", "quick event",
+                                                  "create quick event", "\u{6807}\u{9898}", "\u{65b0}\u{4e8b}\u{4ef6}",
+                                                  "\u{5feb}\u{901f}\u{521b}\u{5efa}\u{4e8b}\u{4ef6}"])
+        default: return false
+        }
+    }
+
+    // Missing ancestors are ambiguous. Require an unbroken path to the exact
+    // focused window. Neither web content nor toolbar search can be an editor.
+    static func nativeInputPath<Handle: Equatable>(from field: Handle, to window: Handle, bundle: String,
+                                                   parent: (Handle) -> (Handle, String)?) -> Bool {
+        let browser = browserBundles.contains(bundle)
+        guard browser || itemEditorBundles.contains(bundle) else { return false }
+        var node = field
+        var toolbar = false
+        var scrollArea = false
+        for _ in 0..<AXTraversal.maxDepth {
+            guard let (next, role) = parent(node) else { return false }
+            switch role {
+            case "AXWindow": return next == window && (!browser || toolbar) &&
+                (bundle != "com.apple.Notes" || scrollArea)
+            case "AXToolbar" where browser: toolbar = true
+            case "AXToolbarItem" where browser: break
+            case "AXScrollArea" where !browser: scrollArea = true
+            case "AXPopover" where bundle == "com.apple.iCal": break
+            case "AXRow", "AXCell", "AXTable", "AXOutline", "AXList":
+                guard bundle == "com.apple.reminders" else { return false }
+            case "AXGroup", "AXSplitGroup": break
+            default: return false
+            }
+            node = next
+        }
+        return false
+    }
+
+    private func isNativeInput(_ focus: FocusIdentity<AXUIElement>, bundleID: String,
+                               access: AXWindowAccess) -> Bool {
+        guard let window = focus.window, !focus.secure,
+              let app = NSRunningApplication(processIdentifier: focus.pid), app.isActive,
+              app.bundleIdentifier == bundleID, currentWindowAccess == access,
+              NativeGuardian.canEditMailText(focus.element, role: focus.role) else { return false }
+        if Self.browserBundles.contains(bundleID) {
+            guard focus.role == "AXTextField" || focus.role == "AXSearchField" else { return false }
+        } else {
+            let fields = attributes(of: focus.element, [kAXSubroleAttribute, kAXTitleAttribute,
+                kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXIdentifierAttribute])
+            guard Self.itemEditorLabel(bundleID, role: focus.role, subrole: fields[0] as? String,
+                                      labels: fields.dropFirst().compactMap { $0 as? String }) else { return false }
+        }
+        return Self.nativeInputPath(from: focus.element, to: window, bundle: bundleID) { child in
+            var pid: pid_t = 0
+            guard currentWindowAccess == access,
+                  let parent = copyElementAttribute(child, kAXParentAttribute as CFString),
+                  AXUIElementGetPid(parent, &pid) == .success, pid == focus.pid,
+                  access.permits(parent, pid: pid) else { return nil }
+            let data = attributes(of: parent, [kAXRoleAttribute, kAXSubroleAttribute])
+            guard let role = data[0] as? String,
+                  !AXSecurityFilter.isSecureNode(role: role, subrole: data[1] as? String) else { return nil }
+            return (parent, role)
+        }
+    }
+
+    static func addressValueMatches(observed: String?, live: String?, selected: CFRange?, submit: Bool) -> Bool {
+        guard let live, live == (observed ?? "") else { return false }
+        if submit { return !live.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        // Cmd+L must have selected the complete old URL. Never append a query.
+        return live.isEmpty || (selected?.location == 0 && selected?.length == live.utf16.count)
+    }
+
+    func isCurrentInput(_ ref: ElementRef, pid: pid_t, bundle: String, frameSeq: UInt64, submit: Bool,
+                        expected: FocusIdentity<AXUIElement>? = nil) -> Bool {
+        let access = currentWindowAccess
+        guard frameSeq > 0, ref.tableId != "latest", ref.cueIndex == nil,
+              let table = lock.withLock({ tables[ref.tableId] }), table.pid == pid, table.bundleID == bundle,
+              let input = table.input, input.index == ref.index, input.focus.pid == pid,
+              case .success(let target) = validatedElement(tableId: ref.tableId, index: ref.index),
+              target.pid == pid, target.bundleID == table.bundleID, target.stored.frameSeq == frameSeq,
+              CFEqual(target.stored.element, input.focus.element),
+              expected.map({ input.focus.matches($0, equal: { CFEqual($0, $1) }) }) != false,
+              isNativeInput(input.focus, bundleID: bundle, access: access),
+              input.focus.matches(currentWindowFocus(pid: pid), equal: { CFEqual($0, $1) }) else { return false }
+        let live = copyStringAttribute(input.focus.element, kAXValueAttribute as CFString)
+        if Self.browserBundles.contains(bundle) {
+            guard Self.addressValueMatches(observed: input.value, live: live,
+                  selected: submit ? nil : copySelectedTextRange(input.focus.element), submit: submit) else { return false }
+        } else {
+            guard let observed = input.value, let value = Self.itemEditorValue(observed: observed, live: live),
+                  submit ? !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty : value.isEmpty
+            else { return false }
+        }
+        guard currentWindowAccess == access, stillAllowed(target) else { return false }
+        return lock.withLock { tables[ref.tableId] != nil }
     }
 
     private func mailRowSelection(_ row: AXUIElement, in focus: FocusIdentity<AXUIElement>,
@@ -2402,11 +2564,13 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         performAXTypeFocused(focus: focusedControl(pid: pid), text: text, canAct: canAct)
     }
 
-    func performAXTypeFocused(focus: FocusedControl?, text: String, canAct: () -> Bool) -> AXBackgroundActionResult {
+    func performAXTypeFocused(focus: FocusedControl?, text: String, emptyEditorOnly: Bool = false,
+                              canAct: () -> Bool) -> AXBackgroundActionResult {
         guard let focus else { return .failed(.staleTarget("missing_focus")) }
         if focus.target.secure { return .secureElement }
         guard !text.isEmpty, Self.textRoles.contains(focus.target.role) else { return .unsupported }
-        let result = insertTextIntoAXElement(focus.target.element, role: focus.target.role, text: text) {
+        let result = insertTextIntoAXElement(focus.target.element, role: focus.target.role, text: text,
+                                             emptyEditorOnly: emptyEditorOnly) {
             canAct() && focus.current()
         }
         switch result {
@@ -2531,11 +2695,12 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     }
 
     private func insertTextIntoAXElement(
-        _ element: AXUIElement, role: String, text: String, canAct: () -> Bool
+        _ element: AXUIElement, role: String, text: String, emptyEditorOnly: Bool = false, canAct: () -> Bool
     ) -> Result<Void, AXExecutionError> {
         Self.insertText(
             text, singleLine: role == "AXTextField" || role == "AXSearchField",
-            webEditor: Self.textRoles.contains(role) && isInWebArea(element), canAct: canAct,
+            webEditor: Self.textRoles.contains(role) && isInWebArea(element),
+            emptyEditorOnly: emptyEditorOnly, canAct: canAct,
             isSettable: { isAttributeSettable(element, $0 as CFString) },
             value: { copyStringAttribute(element, kAXValueAttribute as CFString) },
             selection: { copySelectedTextRange(element) },
@@ -2544,11 +2709,22 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     }
 
     static func insertText(
-        _ text: String, singleLine: Bool = false, webEditor: Bool = false,
+        _ text: String, singleLine: Bool = false, webEditor: Bool = false, emptyEditorOnly: Bool = false,
         canAct: () -> Bool, isSettable: (String) -> Bool,
         value: () -> String?, selection: () -> CFRange?, write: (String, String) -> AXError
     ) -> Result<Void, AXExecutionError> {
         guard canAct() else { return .failure(.cancelled) }
+        if emptyEditorOnly {
+            // A stale or inaccessible field must not become AXValue replacement.
+            guard !webEditor, isSettable(kAXSelectedTextAttribute), value() == "", canAct()
+            else { return .failure(.staleTarget("field_changed")) }
+            switch write(kAXSelectedTextAttribute, text) {
+            case .success:
+                return awaitValue(text, canAct: canAct, read: value) ? .success(()) : .failure(.effectUnknown)
+            case .cannotComplete: return .failure(.effectUnknown)
+            default: return .failure(.actionUnsupported("AXType"))
+            }
+        }
         // Browser textareas can acknowledge AXSelectedText without editing
         // the page. Use the verified value path for an empty web editor.
         let verifyValue = singleLine || webEditor

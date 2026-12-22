@@ -63,10 +63,10 @@ final class LauncherGestureTests: XCTestCase {
 
     func testFinalAfterReleaseWinsOnceAndDoesNotCrossStopOrAnotherGesture() {
         var held = HeldDictation(untilRelease: true)
-        _ = held.accept("Open")
+        held.appendFinal("Open")
         held.waitForFinal(generation: 8)
         XCTAssertNil(held.resolve(generation: 7, partial: "earlier", commit: true))
-        _ = held.accept("Calendar")
+        held.appendFinal("Calendar")
         XCTAssertEqual(held.resolve(generation: 8, partial: "", commit: true), "Open Calendar")
         XCTAssertNil(held.resolve(generation: 8, partial: "stale", commit: true))
         held.waitForFinal(generation: 9)
@@ -78,15 +78,18 @@ final class LauncherGestureTests: XCTestCase {
 
     func testNativeSpeechCommitsAllHeldSegmentsOnlyOnceAndDropsCancelledText() {
         var press = HeldDictation(untilRelease: true)
-        XCTAssertNil(press.accept("Open"))
-        XCTAssertNil(press.accept("the calendar"))
+        press.appendFinal("Open")
+        press.appendFinal("the calendar")
         XCTAssertEqual(press.finish(commit: true), "Open the calendar")
         XCTAssertNil(press.finish(commit: true))
-        XCTAssertNil(press.accept("Private"))
+        press.appendFinal("Private")
         XCTAssertNil(press.finish(commit: false))
         XCTAssertNil(press.finish(commit: true))
         var live = HeldDictation()
-        XCTAssertEqual(live.accept("Open"), "Open")
+        live.appendFinal("Open")
+        XCTAssertTrue(live.hasBufferedWords)
+        live.waitForFinal(generation: 11)
+        XCTAssertEqual(live.resolve(generation: 11, partial: "", commit: true), "Open")
         XCTAssertNil(live.finish(commit: true))
     }
 

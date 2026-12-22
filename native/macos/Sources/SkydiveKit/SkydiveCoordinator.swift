@@ -102,6 +102,42 @@ extension ComputerCommandsPayload {
     }
 }
 
+/// LaunchServices can route an app, URL or folder to a process other than the
+/// one that owned the planning frame. Never inherit that process's AX events.
+struct WorkspaceOpenTarget: Sendable {
+    let pid: pid_t
+    private let completed: Double
+    private let frameGen: UInt64
+    private let cmdID: String
+
+    init?(payload: ComputerCommandsPayload, outcome: CommandExecutionOutcome) {
+        guard payload.settlingCommand?.verb == "open", outcome.ok,
+              outcome.observed["via"] == "workspace", let raw = outcome.observed["open_pid"],
+              let pid = pid_t(raw), pid > 0, String(pid) == raw else { return nil }
+        if payload.mode == .drive {
+            guard let bundle = outcome.observed["open"], !bundle.isEmpty,
+                  outcome.postState?.appActivated == bundle else { return nil }
+        }
+        self.pid = pid
+        completed = outcome.completedMonotonicMs
+        frameGen = payload.frameGen
+        cmdID = payload.cmdId
+    }
+
+    func accepts(_ capturePID: Int?) -> Bool { capturePID == Int(pid) }
+
+    func waiter(baseline: ActionFrameBaseline, generation: UInt64) -> ActionReceiptWaiter? {
+        guard baseline.cmdID == cmdID, baseline.snapshot.frameGen == frameGen else { return nil }
+        let arm = PreArmedActionSettler(
+            cmdId: cmdID, cancelGeneration: generation, preActionFrameSeq: baseline.seq,
+            baselineGrid: baseline.grid, targetPID: pid, armedAtMs: completed,
+            timeoutMs: ActionSettlerStateMachine.recommendedTimeoutMs(verb: "open"))
+        let waiter = ActionReceiptWaiter(frameGen: frameGen, settler: arm)
+        waiter.completed(at: completed)
+        return waiter
+    }
+}
+
 // Mutated only under the coordinator's stateLock. Command traffic is never a
 // lease grant. A stale command cannot switch owners or advance the watermark.
 struct SessionActuatorLease {
@@ -216,12 +252,17 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var voiceSttMode: VoiceSttMode = .native
     private var vadDetector = VoiceActivityEndpointDetector()
     private var voiceEventSeq: UInt64 = 0
+    // Keep a single local AX identity. No window title, selected text or
+    // content crosses the wire. All access is serialized by stateLock.
+    private var speechFocusEpoch: UInt64 = 0
+    private var speechFocus: SpeechFocus<AXUIElement>?
     private var captureEnabledFromSession = false
     private var isStarted = false
     private var audioSeq: UInt32 = 0
     private var lastObservedFrameGen: UInt64 = 0
     private var axObservations = AXObservationQueue()
     private var activeSettler: ActionReceiptWaiter?
+    private var activeOpen: WorkspaceOpenTarget?
     private var activeCommandId: String?
     private var activeCommandCorrelationId: String?
     private var commandDrainCallbacks: [@Sendable () -> Void] = []
@@ -429,6 +470,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     private func resetSessionLocked() {
         sessionId = nil
+        invalidateSpeechFocusLocked()
         hostMicrophone.cancelStart()
         hasGuardianBinding = false
         hasSpeechHoldV2 = false
@@ -572,15 +614,20 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                let waiter = self.stateLock.withLock({ self.activeSettler }),
                meta["verification_cmd_id"]?.stringValue.map({ $0 == waiter.commandID }) ?? true,
                let grid = self.captureManager.latestLumaGrid() {
+                let capturePID = meta["capture_pid"]?.intValue
                 let publish: @Sendable () -> Void = { [weak self, weak waiter] in
-                    guard let self, let waiter,
-                          self.stateLock.withLock({ self.activeSettler === waiter && !self.voicePrivacy.blocked }) else { return }
+                    guard let self, let waiter else { return }
+                    let (current, opened) = self.stateLock.withLock {
+                        (self.activeSettler === waiter && !self.voicePrivacy.blocked, self.activeOpen)
+                    }
+                    guard current, opened?.accepts(capturePID) ?? true else { return }
                     if let pid = waiter.webPID {
                         guard self.captureManager.observationTarget(for: seq)?.pid == pid,
                               self.captureManager.acceptsCapture(captureMs), CGPreflightScreenCaptureAccess() else { return }
                     }
                     if waiter.publish(grid: grid, seq: UInt64(seq), generation: frameGenNow, capturedAt: captureMs) {
-                        self.captureManager.requestPostActionFrame(after: captureMs + 1, continuationOf: UInt64(seq))
+                        self.captureManager.requestPostActionFrame(after: captureMs + 1, owner: opened?.pid,
+                                                                   continuationOf: UInt64(seq))
                     }
                 }
                 if waiter.webPID != nil { self.axQueue.async(execute: publish) } else { publish() }
@@ -638,7 +685,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         axObserverMonitor.onEvent = { [weak self] event in
             guard let self else { return }
-            self.stateLock.withLock { self.activeSettler }?.observe(event)
+            self.stateLock.withLock {
+                if event.kind == .focusChanged || event.kind == .sheetCreated || event.kind == .windowCreated {
+                    self.invalidateSpeechFocusLocked()
+                }
+                return self.activeSettler
+            }?.observe(event)
             if (event.kind == .focusChanged || event.kind == .sheetCreated),
                self.stateLock.withLock({ self.voicePrivacy.textOnlySurface?.pid == event.pid }) {
                 self.textPrivacyQueue.async { [weak self] in self?.checkTextOnlyPrivacy() }
@@ -726,6 +778,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             )
             let (streaming, native) = self.stateLock.withLock {
                 if state != .listening {
+                    self.invalidateSpeechFocusLocked()
                     self.vadDetector.reset()
                     self.speechStop = SpeechStopWindow()
                 }
@@ -1166,7 +1219,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             if sttMode == .native {
                 let active = stateLock.withLock { hasPartialStop && !Self.isTerminalTurnState(taskState) }
                 guard current() else { return }
-                if !nativeTranscriber.appendPCM16(effectivePCM, listenForStop: active) {
+                let voiced = stateLock.withLock { vadDetector.containsSpeech(level) }
+                if !nativeTranscriber.appendPCM16(effectivePCM, listenForStop: active, containsSpeech: voiced) {
                     // Discard startup silence. A missing voiced block might
                     // contain the negation governing the following command.
                     if let epoch, stateLock.withLock({ vadDetector.requiresDelivery(level) }) {
@@ -1213,6 +1267,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             }
             onset["lab_held_after"] = .int(Int64(modifierTracker.snapshotHeld().count))
             #endif
+            if sttMode == .server { rememberSpeechFocus(sequence: eventSeq) }
             socketClient.sendText(type: "voice.speech_onset", data: onset)
             // Keep the verified speaker state visible to the host until it sees this onset.
             stateLock.withLock { speechStop.begin(eventSeq) }
@@ -1255,7 +1310,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             stateLock.withLock { speechStop.end() }
             if sttMode == .native {
                 let stillActive = stateLock.withLock { isMicStreaming && !micPausedForTTS }
-                nativeTranscriber.finishCurrentUtterance(restartAfter: stillActive)
+                nativeTranscriber.finishCurrentUtterance(restartAfter: stillActive, idleReset: vadEvent == .idleReset)
             }
         case .none:
             break
@@ -1824,6 +1879,47 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         stateLock.withLock { (actuatorLease.snapshot?.owner, actuatorLease.snapshot?.epoch ?? 0) }
     }
 
+    private func invalidateSpeechFocusLocked() {
+        speechFocusEpoch &+= 1
+        speechFocus = nil
+    }
+
+    private func rememberSpeechFocus(sequence: UInt64) {
+        let epoch = stateLock.withLock { () -> UInt64 in
+            invalidateSpeechFocusLocked()
+            return speechFocusEpoch
+        }
+        // Never wait for Accessibility on the audio callback.
+        commandQueue.async { [weak self] in
+            guard let self,
+                  self.stateLock.withLock({ self.speechFocusEpoch == epoch && self.isMicStreaming &&
+                      !self.voicePrivacy.blocked && self.currentMode == .drive }),
+                  let app = NSWorkspace.shared.frontmostApplication,
+                  self.privacyPolicy.evaluate(frontmostBundleID: app.bundleIdentifier) == .allowed,
+                  let target = self.axBuilder.focusedControl(pid: app.processIdentifier)?.target,
+                  !target.secure, target.window != nil else { return }
+            self.stateLock.withLock {
+                if self.speechFocusEpoch == epoch && !self.voicePrivacy.blocked {
+                    self.speechFocus = SpeechFocus(sequence: sequence, target: target)
+                }
+            }
+        }
+    }
+
+    private func speechTargetMatches(_ payload: ComputerCommandsPayload) -> Bool {
+        guard let seq = payload.inputSpeechSeq else { return true }
+        guard payload.mode == .drive, let pid = payload.inputCapturePID, pid > 1,
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
+              let original = stateLock.withLock({ speechFocus }),
+              original.matches(sequence: seq, live: axBuilder.focusedControl(pid: pid)?.target,
+                               equal: { CFEqual($0, $1) }) else { return false }
+        return stateLock.withLock {
+            guard speechFocus?.sequence == seq, !voicePrivacy.blocked else { return false }
+            invalidateSpeechFocusLocked()
+            return true
+        }
+    }
+
     private func handleComputerCommands(_ data: [String: JSONValue], correlationId: String? = nil) {
         let received = SkydiveProtocolConstants.monotonicNowMs()
         guard let payload = decodeDictionary(data, as: ComputerCommandsPayload.self) else {
@@ -1895,6 +1991,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         self.commandExecutor.currentCancellationGeneration() != enqueueGen {
                 outcome = CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped,
                     code: .cancelled, heldModifiers: self.modifierTracker.snapshotAIHeldModifiers())
+            } else if !self.speechTargetMatches(payload) {
+                outcome = CommandExecutionOutcome(ok: false, error: "stale_context", status: .skipped, code: .staleContext)
             } else if requiresActuator && !self.modifierTracker.beginActuation() {
                 outcome = CommandExecutionOutcome(ok: false, error: "lease_preempted", nackReason: "lease_preempted",
                     status: .skipped, code: .leasePreempted, heldModifiers: self.modifierTracker.snapshotAIHeldModifiers())
@@ -1902,7 +2000,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 defer { if requiresActuator { self.modifierTracker.endActuation() } }
                 // Arm before dispatch to retain synchronous AX changes. Key
                 // holds, live previews and label clicks have separate pacing.
-                if let command = payload.settlingCommand, let baseline = verification {
+                if let command = payload.settlingCommand, command.verb != "open", let baseline = verification {
                     let target = command.element.flatMap {
                         self.axBuilder.actionObservation(for: $0, expectedPID: payload.inputCapturePID ?? baseline.pid,
                             checkWeb: ["click", "double", "select", "press"].contains(command.verb))
@@ -2036,9 +2134,17 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 }
 
                 self.stateLock.withLock { self.axObservations.didAct(at: outcome.completedMonotonicMs) }
+                let opened = WorkspaceOpenTarget(payload: payload, outcome: outcome)
+                if let opened, let baseline = verification {
+                    waiter = opened.waiter(baseline: baseline, generation: enqueueGen)
+                    self.stateLock.withLock {
+                        self.activeOpen = opened
+                        self.activeSettler = waiter
+                    }
+                }
                 self.captureManager.requestPostActionFrame(
                     after: outcome.completedMonotonicMs,
-                    readingFrom: readNext ? payload.frameSeq : nil, owner: payload.inputCapturePID,
+                    readingFrom: readNext ? payload.frameSeq : nil, owner: opened?.pid ?? payload.inputCapturePID,
                     verification: verification
                 )
                 if outcome.ok, let waiter {
@@ -2061,6 +2167,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.socketClient.sendText(type: "computer.command.results", data: resultObj, correlationId: correlationId)
                 return self.stateLock.withLock {
                     self.activeSettler = nil
+                    self.activeOpen = nil
                     self.activeCommandId = nil
                     self.activeCommandCorrelationId = nil
                     self.activeCommandLeaseEpoch = nil
@@ -3560,6 +3667,17 @@ private extension NSLock {
 }
 
 /// A partial can stop the current utterance, never submit a new instruction.
+struct SpeechFocus<Handle> {
+    let sequence: UInt64
+    let target: AXSnapshotBuilder.FocusIdentity<Handle>
+
+    func matches(sequence: UInt64, live: AXSnapshotBuilder.FocusIdentity<Handle>?,
+                 equal: (Handle, Handle) -> Bool) -> Bool {
+        sequence > 0 && self.sequence == sequence && target.window != nil &&
+            target.matches(live, equal: equal)
+    }
+}
+
 struct SpeechStopWindow {
     private(set) var onset: UInt64?
     private(set) var consumed = false

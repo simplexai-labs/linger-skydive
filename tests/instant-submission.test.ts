@@ -92,6 +92,159 @@ const original = buttons(1, ["Next", "Back"]);
 
 describe("Instant commands on submission", () => {
   it.each([
+    "\u6253\u5f00\u8ba1\u7b97\u5668\u8ba1\u7b97 98 *98",
+    "\u6253\u5f00\u8ba1\u7b97\u5668\u8ba1\u7b97\u4e5d\u5341\u516b\u4e58\u4ee5\u4e5d\u5341\u516b",
+    "Open Calculator and calculate 98*98",
+    "98\u00d798 \u7b49\u4e8e\u591a\u5c11\uff1f",
+    "九十八乘以九十八等于多少",
+    "98乘以98等于多少？",
+  ])(
+    "submits the entire spoken operation or question once, never a partial: %s",
+    async (text) => {
+      const { engine, sent } = instantEngine(
+        '{"intent":"open_app","app":"Calculator"}',
+      );
+      const classify = vi.spyOn(engine.voiceRouter, "classify");
+      const run = vi.spyOn(engine, "runTurn").mockResolvedValue({
+        ok: true,
+        turnId: "speech",
+        records: [],
+        parseErrors: [],
+      });
+      observe(engine, frame(1, 10, 40), original);
+      engine.server.emit("message", {
+        type: "voice.speculative_pause",
+        data: { seq: 1, pause_ms: 360, partial_text: text },
+      });
+      expect(run).not.toHaveBeenCalled();
+      expect(sent).toHaveLength(0);
+      const finished = once(engine, "turnCompleted");
+      engine.server.emit("message", {
+        type: "input.text",
+        data: {
+          text,
+          source: "voice",
+          target_pid: 42,
+          submitted_monotonic_ms: 150,
+        },
+      });
+      await finished;
+      expect(classify).not.toHaveBeenCalled();
+      expect(run).toHaveBeenCalledExactlyOnceWith(
+        text,
+        expect.objectContaining({ fromSpeech: true, targetPid: 42 }),
+      );
+      expect(run.mock.calls[0]?.[1]?.scriptedInstantLines).toBeUndefined();
+    },
+  );
+  it.each([
+    "打开不要打开计算器",
+    "打开计算器算了",
+    "打开计算器取消",
+    "打开计算器。不，别打开。",
+    "Open Calculator, no, don't open it",
+    "Open Calculator, never mind",
+  ])("rejects a withdrawn launch before intent routing: %s", async (text) => {
+    const { engine, sent } = instantEngine(
+      '{"intent":"open_app","app":"Calculator"}',
+    );
+    const classify = vi.spyOn(engine.voiceRouter, "classify");
+    const execute = vi.spyOn(engine, "runTurn").mockResolvedValue({
+      ok: true,
+      turnId: "ignored",
+      records: [],
+      parseErrors: [],
+    });
+    engine.server.emit("message", {
+      type: "voice.speculative_pause",
+      data: { seq: 1, pause_ms: 360, partial_text: text },
+    });
+    engine.server.emit("message", {
+      type: "input.text",
+      data: { text, source: "voice" },
+    });
+    await Promise.resolve();
+    expect(classify).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+  });
+  it.each(["same", "changed", "no-frame", "no-onset"])(
+    "pins the local microphone target through recognition, condition=%s",
+    async (condition) => {
+      const engine = new SkydiveEngine({
+        settings: { provider: "fake", mode: "drive", voiceMode: "local-live" },
+        sttAdapter: {
+          id: "microphone",
+          async transcribe() {
+            return { text: "打开计算器计算98*98", durationMs: 10 };
+          },
+        },
+      });
+      onTestFinished(() => engine.stop());
+      const run = vi.spyOn(engine, "runTurn").mockResolvedValue({
+        ok: true,
+        turnId: "unit",
+        records: [],
+        parseErrors: [],
+      });
+      if (condition !== "no-frame") observe(engine, frame(1, 10, 40));
+      engine.voice.handleAudioStart(24_000);
+      if (condition !== "no-onset")
+        engine.server.emit("message", {
+          type: "voice.speech_onset",
+          data: { seq: 3, monotonic_ms: 110 },
+        });
+      const pcm = new Uint8Array(new Int16Array(960).fill(11000).buffer);
+      for (let i = 0; i < 15; i++) engine.voice.handleMicPcm16(pcm, i + 1);
+      engine.server.emit("message", {
+        type: "voice.speculative_pause",
+        data: { seq: 4, onset_seq: 3, pause_ms: 360, monotonic_ms: 175 },
+      });
+      observe(engine, {
+        ...frame(2, 12, 44),
+        capture_pid: condition === "changed" ? 77 : 42,
+      });
+      await engine.voice.handleAudioEnd(true);
+      if (condition !== "same") expect(run).not.toHaveBeenCalled();
+      else
+        expect(run).toHaveBeenCalledExactlyOnceWith(
+          "打开计算器计算98*98",
+          expect.objectContaining({
+            fromSpeech: true,
+            targetPid: 42,
+            targetBundleId: "com.example.editor",
+            submittedMonotonicMs: 175,
+          }),
+        );
+    },
+  );
+
+  it("does not discard a follow-up even if a voice shortcut returns open_app", async () => {
+    const text =
+      "\u6253\u5f00\u6d4f\u89c8\u5668\u641c\u7d22\u5929\u6c14\u544a\u8bc9\u6211\u7ed3\u679c";
+    const { engine, sent } = instantEngine(
+      '{"intent":"open_app","app":"Safari"}',
+    );
+    const run = vi.spyOn(engine, "runTurn").mockResolvedValue({
+      ok: true,
+      turnId: "speech",
+      records: [],
+      parseErrors: [],
+    });
+    const finished = once(engine, "turnCompleted");
+    engine.server.emit("message", {
+      type: "input.text",
+      data: { text, source: "voice" },
+    });
+    await finished;
+    expect(run).toHaveBeenCalledExactlyOnceWith(
+      text,
+      expect.objectContaining({ fromSpeech: true }),
+    );
+    expect(run.mock.calls[0]?.[1]?.scriptedInstantLines).toBeUndefined();
+    expect(sent).toHaveLength(0);
+  });
+  it.each([
     ["\u70b9\u51fb\u201cNext\u201d", true],
     ["\u5708\u51fa\u201cNext\u201d", false],
     ["Highlight Next", false],

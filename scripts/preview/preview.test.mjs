@@ -14,7 +14,39 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { SessionMemory } from "../../packages/core/dist/index.js";
-import { previewStoragePath, previewTurnMetrics } from "./preview.mjs";
+import {
+  previewStoragePath,
+  previewTurnMetrics,
+  microphoneSample,
+} from "./preview.mjs";
+test("microphone trials admit only complete acoustic fixtures, unchanged", () => {
+  const pairs = [
+    ["打开计算器，计算九十八乘以九十八。", "compound"],
+    ["打开 Calculator 计算 98 乘以 98", "mixed"],
+    ["open calculator", "english"],
+    ["计算98×98", "operation"],
+    ["98乘以98等于多少？", "question"],
+    ["打开计算器，不，别打开", "retract"],
+    ["打开计算器别打开", "retract"],
+    ["打开计算器。不，别打开。", "retract"],
+    ["打开计算器，不要打开计算器", "retract"],
+    ["停止", "stop"],
+  ];
+  for (const [text, sample] of pairs)
+    assert.equal(microphoneSample(text), sample);
+  for (const text of [
+    "计算9.8×98",
+    "hi open calculator",
+    "打开计算器并启动终端",
+    "打开计算器不要",
+    "打开计算器别打开邮件",
+    "打开计算器别打开计算器打开邮件",
+    "计算 98 * 98\n",
+    "打开计算器，计算 98",
+    null,
+  ])
+    assert.equal(microphoneSample(text), undefined);
+});
 
 test("turn logs distinguish zero and false from unavailable metrics without copying text", () => {
   const encode = (fields) =>

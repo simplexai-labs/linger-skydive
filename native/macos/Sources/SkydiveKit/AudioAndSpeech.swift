@@ -5,6 +5,13 @@ import Darwin
 import Foundation
 import Speech
 
+#if SKYDIVE_VOICE_LAB
+import OSLog
+
+// Acoustic trials need endpoint timing, never audio or transcribed words.
+private let endpointTrace = Logger(subsystem: "com.heylinger.skydive.codexpreview", category: "SpeechEndpoint")
+#endif
+
 public enum AudioOutputRoute: String, Codable, Sendable, Equatable {
     case speaker
     case headphones
@@ -215,10 +222,13 @@ public struct VoiceActivityEndpointDetector: Sendable {
         inSpeech || speechOnsetChunks > 0 || level >= max(speechContinueThreshold, noiseFloor + 0.06)
     }
 
+    func containsSpeech(_ level: Double) -> Bool {
+        level >= max(speechContinueThreshold, min(0.65, noiseFloor + 0.06))
+    }
+
     public mutating func processLevel(_ level: Double) -> VADEvent {
         let clamped = max(0.0, min(1.0, level))
         let effectiveStart = max(speechStartThreshold, min(0.75, noiseFloor + 0.12))
-        let effectiveContinue = max(speechContinueThreshold, min(0.65, noiseFloor + 0.06))
 
         if !inSpeech {
             if clamped >= effectiveStart {
@@ -251,7 +261,7 @@ public struct VoiceActivityEndpointDetector: Sendable {
             reset()
             return .utteranceEnded(reason: "max_utterance")
         }
-        if clamped < effectiveContinue {
+        if !containsSpeech(clamped) {
             trailingSilenceChunks += 1
             if trailingSilenceChunks >= silenceCommitChunks {
                 reset()
@@ -327,32 +337,129 @@ public struct SpeechErrorRecoveryPolicy: Sendable {
 /// Guards TCC access behind `NSSpeechRecognitionUsageDescription` so unsigned/CLI runs
 /// without an app bundle never crash, prefers on-device Apple Silicon recognition with
 /// automatic fallback when offline assets are absent, and deduplicates final utterances.
-/// Apple Speech may finalize several segments during a single held shortcut.
+/// Apple Speech may finalize several segments before the microphone's endpoint.
 /// This buffer is owned by the recognizer lock, just like its generation.
 struct HeldDictation {
+    // Only already gated 24 kHz mono audio may cross a decoder handoff.
+    // Retain a short quiet attack, then at most 24 x 40 ms (46,080 bytes).
+    struct Handoff {
+        struct Packet {
+            let data: Data
+            let time: Double
+        }
+        private(set) var packets = [Packet]()
+        private var bytes = 0
+        private(set) var hasSpeech = false
+        var restartAfterEnd: Bool?
+
+        func fresh(at ms: Double) -> Bool {
+            guard let first = packets.first else { return true }
+            return (0...960).contains(ms - first.time)
+        }
+
+        mutating func append(_ pcm: Data, speech: Bool, at ms: Double) -> Bool {
+            guard !pcm.isEmpty, pcm.count.isMultiple(of: 2), pcm.count <= PCMChunker.defaultChunkBytes,
+                  ms.isFinite, ms >= (packets.last?.time ?? ms) else { return false }
+            if !hasSpeech {
+                while !fresh(at: ms) || (!speech && packets.count == 3) { bytes -= packets.removeFirst().data.count }
+            }
+            guard fresh(at: ms), packets.count < 24, bytes + pcm.count <= 24 * PCMChunker.defaultChunkBytes else { return false }
+            hasSpeech = hasSpeech || speech
+            packets.append(Packet(data: pcm, time: ms))
+            bytes += pcm.count
+            return true
+        }
+    }
+
     let untilRelease: Bool
     private var parts = [String]()
     private(set) var pending: UInt64?
+    private(set) var handoff: Handoff?
+    private(set) var confirmedEnd = false
+    private(set) var hasVoicedInput = false
+    private var idleReset = false
 
     init(untilRelease: Bool = false) { self.untilRelease = untilRelease }
 
     var hasBufferedWords: Bool { !parts.isEmpty }
 
-    mutating func accept(_ text: String) -> String? {
-        guard !text.isEmpty else { return nil }
-        guard untilRelease || pending != nil else { return text }
+    mutating func noteVoicedInput() { hasVoicedInput = true }
+
+    // Only a successful blank result on a genuinely silent request can
+    // wait for the next onset without consuming the decoder's error budget.
+    mutating func recoverEmptyRequest(failed: Bool, hadTranscript: Bool, usedOnDevice: Bool,
+                                      policy: inout SpeechErrorRecoveryPolicy) -> SpeechRecoveryAction? {
+        guard !hasVoicedInput, !hadTranscript, !hasBufferedWords else {
+            _ = finish(commit: false)
+            return .stopUnavailable("speech_unconfirmed")
+        }
+        guard failed else {
+            startHandoff()
+            return nil
+        }
+        return policy.evaluateError(hadTranscriptInTask: false, usedOnDevice: usedOnDevice)
+    }
+
+    mutating func appendFinal(_ text: String) {
+        guard !text.isEmpty else { return }
         parts.append(text)
-        return nil
+        confirmedEnd = true
+        if pending == nil { handoff = Handoff() }
+    }
+
+    func preview(_ partial: String) -> String {
+        (parts + (partial.isEmpty ? [] : [partial])).joined(separator: " ")
+    }
+
+    enum Delivery: Equatable { case active, queued, restart, gap }
+
+    mutating func deliver(_ pcm: Data, speech: Bool, at ms: Double) -> Delivery {
+        guard let hadSpeech = handoff?.hasSpeech else { return .active }
+        guard handoff?.append(pcm, speech: speech, at: ms) == true else {
+            _ = finish(commit: false)
+            return .gap
+        }
+        return pending == nil && !hadSpeech && speech ? .restart : .queued
+    }
+
+    mutating func startHandoff() { handoff = Handoff() }
+
+    mutating func deferEnd(restartAfter: Bool) {
+        guard handoff?.restartAfterEnd != false else { return }
+        handoff?.restartAfterEnd = restartAfter
+    }
+
+    mutating func resumeIfSpoken(generation: UInt64, confirmed: Bool, hadTranscript: Bool) -> Bool {
+        guard pending == generation, handoff?.hasSpeech == true else { return false }
+        // A watchdog rotation has no command to confirm. Audio received
+        // after endAudio belongs exclusively to the next request.
+        let silent = idleReset && !hasVoicedInput && !hadTranscript && !hasBufferedWords
+        guard (confirmed && confirmedEnd) || silent else { return false }
+        pending = nil
+        idleReset = false
+        return true
+    }
+
+    mutating func takeHandoff() -> Handoff? {
+        defer { handoff = nil }
+        hasVoicedInput = handoff?.hasSpeech == true
+        if hasVoicedInput { confirmedEnd = false }
+        return handoff
     }
 
     mutating func finish(commit: Bool) -> String? {
-        defer { parts.removeAll(); pending = nil }
-        guard commit, !parts.isEmpty else { return nil }
+        defer {
+            parts.removeAll(); pending = nil; handoff = nil
+            confirmedEnd = false; hasVoicedInput = false; idleReset = false
+        }
+        guard commit, confirmedEnd, !parts.isEmpty, handoff?.hasSpeech != true else { return nil }
         return parts.joined(separator: " ")
     }
 
-    mutating func waitForFinal(generation: UInt64) {
+    mutating func waitForFinal(generation: UInt64, idleReset: Bool = false) {
         pending = generation
+        self.idleReset = idleReset
+        if handoff == nil { handoff = Handoff() }
     }
 
     mutating func resolve(generation: UInt64, partial: String, commit: Bool) -> String? {
@@ -370,6 +477,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     private let lock = NSLock()
     private let timerQueue = DispatchQueue(label: "com.heylinger.skydive.speech.timer", qos: .userInitiated)
     private var recognizer: SFSpeechRecognizer?
+    private var dictationLocale: Locale?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var isListening = false
@@ -430,6 +538,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         lock.lock()
         generation &+= 1
         let started = generation
+        dictationLocale = nil
         dictation = HeldDictation(untilRelease: untilRelease)
         isListening = true
         isPausedForTTS = false
@@ -475,10 +584,33 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     }
 
     @discardableResult
-    func appendPCM16(_ pcm: Data, listenForStop: Bool) -> Bool {
+    func appendPCM16(_ pcm: Data, listenForStop: Bool, containsSpeech: Bool? = nil) -> Bool {
         guard let buffer = Self.pcmBuffer(pcm) else { return false }
-        let request = lock.withLock { () -> SFSpeechAudioBufferRecognitionRequest? in
-            guard isListening, !isPausedForTTS, !submittedForGeneration, dictation.pending == nil, let recognitionRequest else { return nil }
+        // A manual release may flush a short final packet outside the VAD loop.
+        let voiced = containsSpeech ?? (PCMChunker.normalizedRmsLevel(pcm16: pcm) >= VoiceActivityEndpointDetector().speechContinueThreshold)
+        var restart: UInt64?
+        let accepted = lock.withLock { () -> Bool in
+            guard isListening, !isPausedForTTS else { return false }
+            switch dictation.deliver(pcm, speech: voiced, at: SkydiveProtocolConstants.monotonicNowMs()) {
+            case .active:
+                guard !submittedForGeneration, let recognitionRequest else { return false }
+                if voiced { dictation.noteVoicedInput() }
+                recognitionRequest.append(buffer)
+            case .queued: break
+            case .restart:
+                #if SKYDIVE_VOICE_LAB
+                endpointTrace.notice("handoff gen=\(self.generation) buffered=\(self.dictation.hasBufferedWords)")
+                #endif
+                restart = generation
+            case .gap:
+                #if SKYDIVE_VOICE_LAB
+                endpointTrace.notice("gap gen=\(self.generation)")
+                #endif
+                generation &+= 1
+                submittedForGeneration = true
+                releaseCheck = nil
+                return false
+            }
             if !listenForStop || pcm.count != PCMChunker.defaultChunkSamples * 2 {
                 discardAlternateStop()
             } else if let alternateStop {
@@ -488,11 +620,10 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
                 if onsetPackets.count >= 7 { onsetPackets.removeFirst() }
                 onsetPackets.append(pcm)
             }
-            return recognitionRequest
+            return true
         }
-        guard let request else { return false }
-        request.append(buffer)
-        return true
+        if let restart { beginRecognitionTask(ifCurrent: restart) }
+        return accepted
     }
 
     // All decoder state is scoped to the primary request under its lock.
@@ -504,16 +635,16 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
 
     func recognizeAlternateStop(sequence: UInt64) {
         lock.withLock {
-            guard isListening, !isPausedForTTS, !submittedForGeneration,
-                  let primary = recognizer?.locale, recognitionRequest != nil,
+            guard isListening, !isPausedForTTS, let primary = recognizer?.locale,
+                  recognitionRequest != nil || dictation.handoff != nil,
                   !onsetPackets.isEmpty, alternateStop == nil else { return }
             let token = generation
             alternateStop = AlternateStopRecognition(primary: primary, sequence: sequence) { [weak self] text in
                 guard let self else { return }
                 let current = self.lock.withLock {
                     guard self.generation == token, self.alternateStop?.sequence == sequence,
-                          self.isListening, !self.isPausedForTTS, !self.submittedForGeneration,
-                          self.recognitionRequest != nil else { return false }
+                          self.isListening, !self.isPausedForTTS,
+                          self.recognitionRequest != nil || self.dictation.handoff != nil else { return false }
                     self.alternateText = text
                     return true
                 }
@@ -534,7 +665,9 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
 
     public func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
         let req = lock.withLock { () -> SFSpeechAudioBufferRecognitionRequest? in
-            guard isListening, !isPausedForTTS else { return nil }
+            guard isListening, !isPausedForTTS, recognitionRequest != nil, dictation.pending == nil else { return nil }
+            // Untagged buffers cannot establish that the request was silent.
+            dictation.noteVoicedInput()
             return recognitionRequest
         }
         req?.append(buffer)
@@ -549,9 +682,10 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     /// Returns the latest non-empty partial transcript for the active utterance, if any.
     public func currentPartialTranscript(alternateFor sequence: UInt64? = nil) -> String? {
         lock.withLock {
-            guard isListening, !isPausedForTTS, !submittedForGeneration else { return nil }
+            guard isListening, !isPausedForTTS else { return nil }
             if let sequence { return alternateStop?.sequence == sequence ? alternateText : nil }
-            let text = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard dictation.pending == nil, dictation.handoff?.hasSpeech != true else { return nil }
+            let text = dictation.preview(latestTranscript).trimmingCharacters(in: .whitespacesAndNewlines)
             return text.isEmpty ? nil : text
         }
     }
@@ -560,6 +694,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         let (oldReq, oldTask) = lock.withLock {
             () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) in
             isPausedForTTS = true
+            if dictation.handoff?.restartAfterEnd == false { isListening = false }
             _ = dictation.finish(commit: false)
             releaseCheck = nil
             generation &+= 1
@@ -586,12 +721,23 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     }
 
     /// Silence ends audio, not recognition. A partial may still be corrected.
-    public func finishCurrentUtterance(restartAfter: Bool, canSubmit: @escaping @Sendable () -> Bool = { true }) {
-        _ = requestFinalOnRelease(restartAfter: restartAfter, canSubmit: canSubmit)
+    public func finishCurrentUtterance(restartAfter: Bool, idleReset: Bool = false,
+                                       canSubmit: @escaping @Sendable () -> Bool = { true }) {
+        _ = requestFinalOnRelease(restartAfter: restartAfter, idleReset: idleReset, canSubmit: canSubmit)
     }
 
-    private func requestFinalOnRelease(restartAfter: Bool, canSubmit: @escaping @Sendable () -> Bool) -> Bool {
-        let pending = lock.withLock { () -> (UInt64, SFSpeechAudioBufferRecognitionRequest?)? in
+    private func requestFinalOnRelease(restartAfter: Bool, idleReset: Bool = false,
+                                       canSubmit: @escaping @Sendable () -> Bool) -> Bool {
+        let pending = lock.withLock { () -> (UInt64, SFSpeechAudioBufferRecognitionRequest?, Bool)? in
+            guard !isPausedForTTS, !restartAfter || !dictation.untilRelease else { return nil }
+            if isListening, dictation.handoff?.hasSpeech == true {
+                // The user released during a decoder transition. Seal only
+                // after those audio packets have reached the next request.
+                dictation.deferEnd(restartAfter: restartAfter)
+                let previous = releaseCheck
+                releaseCheck = { previous?() != false && canSubmit() }
+                return (generation, nil, false)
+            }
             if let token = dictation.pending {
                 // A manual stop may follow the silence endpoint for the same utterance.
                 if !restartAfter {
@@ -599,33 +745,45 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
                     let previous = releaseCheck
                     releaseCheck = { previous?() == true && canSubmit() }
                 }
-                return (token, nil)
+                return (token, nil, false)
             }
-            guard isListening, !isPausedForTTS, !submittedForGeneration,
-                  !restartAfter || !dictation.untilRelease,
-                  let request = recognitionRequest else { return nil }
+            guard isListening else { return nil }
+            let confirmed = dictation.confirmedEnd && dictation.handoff != nil
+            guard confirmed || (!submittedForGeneration && recognitionRequest != nil) else { return nil }
             discardAlternateStop()
-            dictation.waitForFinal(generation: generation)
+            #if SKYDIVE_VOICE_LAB
+            endpointTrace.notice("seal gen=\(self.generation) idle=\(idleReset) confirmed=\(confirmed) partial=\(self.hadTranscriptInCurrentTask)")
+            #endif
+            dictation.waitForFinal(generation: generation, idleReset: idleReset && restartAfter)
             releaseCheck = canSubmit
             isListening = restartAfter
-            return (generation, request)
+            return (generation, recognitionRequest, confirmed)
         }
-        guard let (token, request) = pending else { return false }
+        guard let (token, request, confirmed) = pending else { return false }
+        if confirmed {
+            resolveRelease(token, confirmed: true)
+            return true
+        }
         guard let request else { return true }
+        endRequest(request, generation: token)
+        return true
+    }
+
+    private func endRequest(_ request: SFSpeechAudioBufferRecognitionRequest, generation token: UInt64) {
         request.endAudio()
         timerQueue.asyncAfter(deadline: .now() + 0.75) { [weak self] in
             self?.resolveRelease(token, confirmed: false)
         }
-        return true
     }
 
     public func cancelPendingRelease(discardCurrentRequest: Bool = false) {
         // Cancellation races both a pending decoder and a confirmed final
         // already queued on main. Retire either under the same lock.
         let retired = lock.withLock { () -> (SFSpeechRecognitionTask?, UInt64?)? in
-            guard dictation.pending != nil || submittedForGeneration || dictation.hasBufferedWords ||
+            guard dictation.handoff != nil || submittedForGeneration || dictation.hasVoicedInput || dictation.hasBufferedWords ||
                     hadTranscriptInCurrentTask || (discardCurrentRequest && recognitionRequest != nil)
             else { return nil }
+            if dictation.handoff?.restartAfterEnd == false { isListening = false }
             generation &+= 1
             _ = dictation.finish(commit: false)
             latestTranscript = ""
@@ -645,57 +803,65 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
 
     /// A timeout or decoder error is never permission to submit buffered words.
     private func resolveRelease(_ token: UInt64, confirmed: Bool) {
+        DispatchQueue.main.async { [weak self] in self?.completeRelease(token, confirmed: confirmed) }
+    }
+
+    private func completeRelease(_ token: UInt64, confirmed: Bool) {
+        var resume = false
         let resolution = lock.withLock { () -> (String?, SFSpeechRecognitionTask?, (@Sendable () -> Bool)?, UInt64, Bool)? in
             guard generation == token, dictation.pending == token else { return nil }
+            if latestTranscript.isEmpty, dictation.resumeIfSpoken(
+                generation: token, confirmed: confirmed, hadTranscript: hadTranscriptInCurrentTask
+            ) {
+                resume = true
+                return nil
+            }
+            let report = hadTranscriptInCurrentTask || !latestTranscript.isEmpty ||
+                dictation.hasBufferedWords || dictation.handoff?.hasSpeech == true
+            if dictation.handoff?.restartAfterEnd == false { isListening = false }
             let text = dictation.resolve(generation: token, partial: latestTranscript, commit: confirmed)
-            let report = hadTranscriptInCurrentTask || !latestTranscript.isEmpty
+            #if SKYDIVE_VOICE_LAB
+            endpointTrace.notice("resolve gen=\(token) confirmed=\(confirmed) ready=\(text != nil) report=\(report)")
+            #endif
             generation &+= 1
+            if isListening { dictation.startHandoff() }
             latestTranscript = ""
             submittedForGeneration = true
             recognitionRequest = nil
             defer { recognitionTask = nil; releaseCheck = nil }
             return (text, recognitionTask, releaseCheck, generation, report)
         }
+        if resume { beginRecognitionTask(ifCurrent: token); return }
         guard let (text, task, check, current, report) = resolution else { return }
         task?.cancel()
-        publishFinal(text, generation: current, canSubmit: check, report: report)
-    }
-
-    /// Stop, audio loss, privacy changes and new sessions supersede callbacks
-    /// that were already leaving the recognizer when the boundary changed.
-    private func publishFinal(_ text: String?, generation token: UInt64,
-                              canSubmit: (@Sendable () -> Bool)? = nil, report: Bool = false) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.lock.withLock({ self.generation == token }) else { return }
-            if canSubmit?() != false {
-                if let text { self.onFinalTranscript?(text) }
-                else if report { self.onUnavailable?("speech_unconfirmed") }
-            }
-            if self.lock.withLock({ self.generation == token && self.isListening && !self.isPausedForTTS }) {
-                self.beginRecognitionTask(ifCurrent: token)
-            }
+        // On main, recheck cancellation after the host's privacy check.
+        if check?() == true, lock.withLock({ generation == current }) {
+            if let text { onFinalTranscript?(text) }
+            else if report { onUnavailable?("speech_unconfirmed") }
+        }
+        if lock.withLock({ generation == current && isListening && !isPausedForTTS }) {
+            beginRecognitionTask(ifCurrent: current)
         }
     }
 
     public func stopListening(commitPending: Bool, canSubmit: @escaping @Sendable () -> Bool = { true }) {
         if commitPending && requestFinalOnRelease(restartAfter: false, canSubmit: canSubmit) { return }
-        let (oldReq, oldTask, held, token) = lock.withLock {
-            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, String?, UInt64) in
+        let (oldReq, oldTask) = lock.withLock {
+            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) in
             isListening = false
             isPausedForTTS = false
             generation &+= 1
-            let complete = latestTranscript.isEmpty
             latestTranscript = ""
             submittedForGeneration = true
             let tuple = (recognitionRequest, recognitionTask)
             recognitionRequest = nil
             recognitionTask = nil
             releaseCheck = nil
-            return (tuple.0, tuple.1, dictation.finish(commit: commitPending && complete), generation)
+            _ = dictation.finish(commit: false)
+            return tuple
         }
         oldReq?.endAudio()
         oldTask?.cancel()
-        if let held { publishFinal(held, generation: token, canSubmit: canSubmit) }
     }
 
     /// An audio cap can cut off a correction. Drop the partial now, but let
@@ -711,7 +877,14 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
 
     private func beginRecognitionTask(ifCurrent expected: UInt64? = nil) {
         if let expected, !lock.withLock({ generation == expected && isListening && !isPausedForTTS }) { return }
-        let locale = Self.preferredLocale()
+        // Input source services require the main thread. Freeze the selected
+        // language for one listening session, including recognition restarts.
+        let token = lock.withLock { generation }
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { [weak self] in self?.beginRecognitionTask(ifCurrent: expected ?? token) }
+            return
+        }
+        let locale = lock.withLock { dictationLocale } ?? DictationLanguage.current() ?? Self.preferredLocale()
         guard let rec = SFSpeechRecognizer(locale: locale), rec.isAvailable else {
             onUnavailable?("speech_recognizer_unavailable")
             return
@@ -719,7 +892,8 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
 
         let (myGen, useOnDevice, oldReq, oldTask) = lock.withLock {
             () -> (UInt64, Bool, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) in
-            guard isListening, !isPausedForTTS, expected == nil || expected == generation else {
+            guard isListening, !isPausedForTTS, dictation.pending == nil,
+                  expected == generation || (expected == nil && dictation.handoff == nil) else {
                 return (0, false, nil, nil)
             }
             generation &+= 1
@@ -727,6 +901,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
             let prev = (recognitionRequest, recognitionTask)
             let onDevice = rec.supportsOnDeviceRecognition && errorRecovery.preferOnDevice
             recognizer = rec
+            dictationLocale = locale
             recognitionRequest = nil
             recognitionTask = nil
             latestTranscript = ""
@@ -749,72 +924,109 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
             return
         }
         request.requiresOnDeviceRecognition = true
+        let chinese = rec.locale.language.languageCode?.identifier == "zh"
+        endpointTrace.notice("begin gen=\(myGen) chinese=\(chinese)")
         #else
         request.requiresOnDeviceRecognition = useOnDevice
         #endif
         if #available(macOS 14.0, *) {
-            request.addsPunctuation = true
+            // Preserve literal command boundaries. Punctuation may turn an
+            // imperative into a question before intent classification.
+            request.addsPunctuation = false
         }
 
+        var seal = false
+        var missingAudio = false
         let stillCurrent = lock.withLock { () -> Bool in
             guard generation == myGen, isListening, !isPausedForTTS else { return false }
+            if let queued = dictation.takeHandoff() {
+                // Drain under the same lock as live delivery, in arrival order.
+                let buffers = queued.packets.compactMap { Self.pcmBuffer($0.data) }
+                guard queued.fresh(at: SkydiveProtocolConstants.monotonicNowMs()),
+                      buffers.count == queued.packets.count else {
+                    missingAudio = true
+                    _ = dictation.finish(commit: false)
+                    return false
+                }
+                for buffer in buffers { request.append(buffer) }
+                if let restart = queued.restartAfterEnd {
+                    seal = true
+                    dictation.waitForFinal(generation: myGen)
+                    isListening = restart
+                }
+            }
             recognitionRequest = request
             return true
         }
+        if missingAudio { discardOverlongUtterance() }
         guard stillCurrent else { return }
 
         let task = rec.recognitionTask(with: request) { [weak self] result, error in
             guard let self else { return }
-            if let result {
+            if let result, error == nil {
                 let text = result.bestTranscription.formattedString
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                let (isCurrent, shouldEmitFinal, submission) = self.lock.withLock { () -> (Bool, Bool, String?) in
-                    guard self.generation == myGen, !self.submittedForGeneration else {
-                        return (false, false, nil)
-                    }
-                    if !text.isEmpty {
+                if !text.isEmpty {
+                    let preview = self.lock.withLock { () -> String? in
+                        guard self.generation == myGen, !self.submittedForGeneration else { return nil }
+                        #if SKYDIVE_VOICE_LAB
+                        if !self.hadTranscriptInCurrentTask || result.isFinal {
+                            endpointTrace.notice("words gen=\(myGen) final=\(result.isFinal)")
+                        }
+                        #endif
                         self.latestTranscript = text
                         self.hadTranscriptInCurrentTask = true
                         self.errorRecovery.noteTranscriptReceived()
+                        if result.isFinal {
+                            self.discardAlternateStop()
+                            self.submittedForGeneration = true
+                            self.latestTranscript = ""
+                            self.recognitionRequest = nil
+                            self.recognitionTask = nil
+                            self.dictation.appendFinal(text)
+                            if self.dictation.pending == myGen {
+                                self.resolveRelease(myGen, confirmed: true)
+                                return nil
+                            }
+                        }
+                        guard self.dictation.pending == nil else { return nil }
+                        return self.dictation.preview(self.latestTranscript)
                     }
-                    if result.isFinal && !text.isEmpty {
-                        self.discardAlternateStop()
-                        self.submittedForGeneration = true
-                        self.latestTranscript = ""
-                        self.recognitionRequest = nil
-                        self.recognitionTask = nil
-                        return (true, true, self.dictation.accept(text))
-                    }
-                    return (true, false, nil)
-                }
-                guard isCurrent else { return }
-                if shouldEmitFinal {
-                    if self.lock.withLock({ self.dictation.pending == myGen }) {
-                        self.resolveRelease(myGen, confirmed: true)
-                    } else {
-                        self.publishFinal(submission, generation: myGen)
-                    }
-                } else if !text.isEmpty {
-                    self.onPartialTranscript?(text)
+                    // Even an early final can be a stop word. Only the VAD or
+                    // manual endpoint can publish a command to the host.
+                    if let preview { self.onPartialTranscript?(preview) }
+                    return
                 }
             }
-            if error != nil {
-                self.resolveRelease(myGen, confirmed: false)
+            if error != nil || result?.isFinal == true {
                 let recovery: SpeechRecoveryAction? = self.lock.withLock { () -> SpeechRecoveryAction? in
                     guard self.generation == myGen, !self.submittedForGeneration else { return nil }
+                    #if SKYDIVE_VOICE_LAB
+                    let code = (error as NSError?)?.code ?? 0
+                    let segments = result?.bestTranscription.segments.count ?? 0
+                    let alternatives = result?.transcriptions.count ?? 0
+                    endpointTrace.notice("empty gen=\(myGen) error=\(code) partial=\(self.hadTranscriptInCurrentTask) buffered=\(self.dictation.hasBufferedWords) segments=\(segments) alternatives=\(alternatives)")
+                    #endif
+                    // A failed callback may carry text. It is evidence against
+                    // silence, never a transcript to publish.
+                    if error != nil, let result,
+                       !result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.hadTranscriptInCurrentTask = true
+                    }
+                    self.submittedForGeneration = true
+                    if self.dictation.pending == myGen {
+                        self.resolveRelease(myGen, confirmed: false)
+                        return nil
+                    }
                     self.discardAlternateStop()
                     self.recognitionRequest = nil
                     self.recognitionTask = nil
                     guard self.isListening && !self.isPausedForTTS else { return nil }
-                    if !self.latestTranscript.isEmpty {
-                        self.isListening = false
-                        return .stopUnavailable("speech_unconfirmed")
-                    }
-                    let action = self.errorRecovery.evaluateError(
-                        hadTranscriptInTask: self.hadTranscriptInCurrentTask,
-                        usedOnDevice: useOnDevice
+                    let action = self.dictation.recoverEmptyRequest(
+                        failed: error != nil, hadTranscript: self.hadTranscriptInCurrentTask || !self.latestTranscript.isEmpty,
+                        usedOnDevice: useOnDevice, policy: &self.errorRecovery
                     )
-                    if case .stopUnavailable = action {
+                    if case .stopUnavailable? = action {
                         self.isListening = false
                     }
                     return action
@@ -835,13 +1047,16 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
             }
         }
 
-        lock.withLock {
-            if generation == myGen {
+        let installed = lock.withLock { () -> Bool in
+            if generation == myGen, !submittedForGeneration {
                 recognitionTask = task
+                return true
             } else {
-                task.cancel()
+                return false
             }
         }
+        if !installed { task.cancel() }
+        else if seal { endRequest(request, generation: myGen) }
     }
 }
 

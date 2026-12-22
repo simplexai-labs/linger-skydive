@@ -2,10 +2,49 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   modelId,
+  initialVoiceMode,
+  speechServiceReady,
   resilientLocalVoice,
   restoreLocalPreferences,
 } from "./local-runtime.mjs";
 
+test("prefer local voice only for an equipped new profile and keep saved choices", () => {
+  assert.equal(initialVoiceMode({}, true), "local-live");
+  assert.equal(initialVoiceMode({}, false), "off");
+  for (const voiceMode of ["off", "local-live", "push-to-talk", "xai-live"])
+    for (const installed of [true, false])
+      assert.equal(initialVoiceMode({ voiceMode }, installed), voiceMode);
+  assert.equal(initialVoiceMode({ voiceModeExplicit: true }, true), "off");
+  assert.equal(
+    initialVoiceMode({ voiceSttEnabled: true }, true),
+    "push-to-talk",
+  );
+  assert.equal(initialVoiceMode({ voiceSttEnabled: false }, true), "off");
+  assert.equal(initialVoiceMode({ voiceMode: undefined }, true), "off");
+});
+test("local speech requires the expected active service on each port", () => {
+  assert.equal(
+    speechServiceReady("speech", {
+      status: "ok",
+      active_model: "qwen3-asr-0.6b",
+    }),
+    true,
+  );
+  assert.equal(
+    speechServiceReady("tts", {
+      status: "ok",
+      active_model: "moss-tts-nano-100m",
+    }),
+    true,
+  );
+  for (const d of [
+    null,
+    {},
+    { status: "ok", active_model: "moss-tts-nano-100m" },
+    { status: "loading", active_model: "qwen3-asr-0.6b" },
+  ])
+    assert.equal(speechServiceReady("speech", d), false);
+});
 function savedSettings() {
   let skydive = {
     provider: "openai-compatible",

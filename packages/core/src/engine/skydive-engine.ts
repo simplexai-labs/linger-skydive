@@ -115,6 +115,8 @@ import {
 } from "./host-event-bus.js";
 import {
   InstantCommandMatcher,
+  requestedAppLaunch,
+  hasLaunchContinuation,
   asksOnlyForAnnotation,
   isStandaloneConversation,
   observationRequest,
@@ -122,6 +124,7 @@ import {
 } from "./instant-commands.js";
 import { requestsFieldEntry, activationRequest } from "./single-activation.js";
 import { prepareTier0Plan } from "./tier0-resolver.js";
+import { calculationRequest } from "./calculation.js";
 import {
   PlannerLoop,
   type PlannerDispatchSink,
@@ -276,7 +279,9 @@ export class SkydiveEngine extends EventEmitter {
   readonly #receiptTimeoutMs: number;
   #hasPendingTakeover = false;
   readonly #settingsDefaults: SkydiveSettingsState;
-  readonly #instantMatcher = new InstantCommandMatcher();
+  readonly #instantMatcher = new InstantCommandMatcher(
+    () => this.#companionCapabilities,
+  );
   readonly #voiceRouter: VoiceIntentRouter;
   readonly #speechHoldTimeoutMs: number;
   readonly #voice: VoiceSessionController;
@@ -379,6 +384,16 @@ export class SkydiveEngine extends EventEmitter {
   #activeTurnAllowSpokenReply = false;
   #nativeSpeechSeq?: number;
   #latestNativeOnset = -1;
+  // Local ASR supplies text without the native input.text target envelope.
+  // Retain identity only, never a frame, a control handle or a prior approval.
+  #localSpeechTarget?: {
+    readonly seq: number;
+    readonly targetPid: number;
+    readonly targetBundleId: string;
+    readonly frameGen: number;
+    submittedMonotonicMs?: number;
+    changed: boolean;
+  };
   #speechHoldTimer: ReturnType<typeof setTimeout> | undefined;
   #speculativeRoute:
     | {
@@ -847,7 +862,26 @@ export class SkydiveEngine extends EventEmitter {
       onTranscript: (text) => {
         if (this.#privacyHold) return;
         this.emit("voiceTranscript", text);
-        void this.#handleVoiceUtterance(text);
+        const target = this.#localSpeechTarget;
+        const changed =
+          this.#settings.mode === "drive" &&
+          this.#voice.voiceMode === "local-live" &&
+          (!target ||
+            target.changed ||
+            target.frameGen !== this.#composition.frameGen ||
+            target.targetPid !== this.#composition.capturePid ||
+            target.targetBundleId !== this.#composition.frontmostBundleId ||
+            this.#composition.secureInput);
+        void this.#handleVoiceUtterance(
+          text,
+          target && {
+            speechSeq: target.seq,
+            targetPid: target.targetPid,
+            targetBundleId: target.targetBundleId,
+            submittedMonotonicMs: target.submittedMonotonicMs,
+          },
+          changed,
+        );
       },
       onRealtimeTranscript: (text, isFinal) => {
         if (this.#privacyHold) return;
@@ -2595,6 +2629,7 @@ export class SkydiveEngine extends EventEmitter {
       readonly requiresVision?: boolean;
       readonly targetBundleId?: string;
       readonly targetPid?: number;
+      readonly speechSeq?: number;
       readonly submittedMonotonicMs?: number;
       readonly maxTurns?: number;
       readonly settleTimeoutMs?: number;
@@ -2869,6 +2904,10 @@ export class SkydiveEngine extends EventEmitter {
       result = await this.#planner.runTurn({
         userText: prompt,
         fromSpeech: options.fromSpeech,
+        speechSeq:
+          options.fromSpeech && effectiveMode === "drive"
+            ? options.speechSeq
+            : undefined,
         mode: effectiveMode,
         // Live sessions with durable storage always require native receipts.
         awaitCommandResults: requireReceipts ? true : undefined,
@@ -2896,7 +2935,10 @@ export class SkydiveEngine extends EventEmitter {
           : options.submittedMonotonicMs,
         maxTurns: textOnlyFallback ? 1 : gameMaxTurns,
         settleTimeoutMs: options.settleTimeoutMs,
-        enableLiveTyping: options.enableLiveTyping ?? this.#enableLiveTyping,
+        enableLiveTyping:
+          options.speechSeq !== undefined
+            ? false
+            : (options.enableLiveTyping ?? this.#enableLiveTyping),
         singleActionConfirmed: !verifyPreviousAction && singleActionConfirmed,
         ...(verifyPreviousAction ? undefined : instant),
       });
@@ -3181,6 +3223,7 @@ export class SkydiveEngine extends EventEmitter {
       this.#companionConnected = true;
       this.#captureFramesClosed = false;
       this.#nativeSpeechSeq = undefined;
+      this.#localSpeechTarget = undefined;
       this.#latestNativeOnset = -1;
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
       this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
@@ -3336,6 +3379,7 @@ export class SkydiveEngine extends EventEmitter {
   }
 
   #advanceInput(): AbortSignal {
+    this.#localSpeechTarget = undefined;
     this.#nativeSpeechSeq = undefined;
     this.#pendingVoiceDecision = undefined;
     this.#latestInput.abort();
@@ -3406,6 +3450,7 @@ export class SkydiveEngine extends EventEmitter {
   /** Closing a microphone invalidates unsubmitted speech, not a typed or
    * already accepted turn. An unresolved interruption must not let actions resume. */
   #cancelUnsubmittedVoice(): void {
+    this.#localSpeechTarget = undefined;
     if (this.#pendingVoiceDecision === this.#latestInput.signal)
       this.#advanceInput();
     this.#cancelSpeculativeRoute();
@@ -3567,15 +3612,17 @@ export class SkydiveEngine extends EventEmitter {
           this.#composition.capturePid !== msg.data.capture_pid ||
           this.#composition.frontmostBundleId !== msg.data.frontmost_bundle_id;
         const { displayChanged } = this.#composition.updateFromMeta(msg.data);
-        if (displayChanged || ownerChanged) this.#cancelSpeculativeRoute();
-        this.#frameRing.pushMeta(msg.data, msg.ts);
-        if (displayChanged || msg.data.frontmost_bundle_id) {
-          this.#planner.onDisplayOrAppStateChanged(
-            this.#composition.frameGen,
-            msg.data.frontmost_bundle_id,
-            msg.data.request_id,
-          );
+        if (displayChanged || ownerChanged) {
+          this.#cancelSpeculativeRoute();
+          if (this.#localSpeechTarget) this.#localSpeechTarget.changed = true;
         }
+        this.#frameRing.pushMeta(msg.data, msg.ts);
+        this.#planner.onDisplayOrAppStateChanged(
+          this.#composition.frameGen,
+          msg.data.frontmost_bundle_id,
+          msg.data.request_id,
+          msg.data,
+        );
         break;
       }
 
@@ -3825,6 +3872,23 @@ export class SkydiveEngine extends EventEmitter {
           this.#cancelTurnWithCompanion(msg.data.release_status);
         }
         this.#handleVoiceSpeechOnset(msg.data.seq);
+        if (
+          this.#voice.voiceMode === "local-live" &&
+          this.#settings.mode === "drive" &&
+          this.#nativeSpeechSeq === msg.data.seq
+        ) {
+          const app = this.#composition.frontmostBundleId;
+          const pid = this.#composition.capturePid;
+          if (app && pid && !this.#composition.secureInput)
+            this.#localSpeechTarget = {
+              seq: msg.data.seq,
+              targetPid: pid,
+              targetBundleId: app,
+              frameGen: this.#composition.frameGen,
+              submittedMonotonicMs: msg.data.monotonic_ms,
+              changed: false,
+            };
+        }
         break;
       }
 
@@ -3856,6 +3920,15 @@ export class SkydiveEngine extends EventEmitter {
         if (this.#isSpeakerEchoGated()) {
           break;
         }
+        if (
+          this.#localSpeechTarget &&
+          msg.data.onset_seq === this.#nativeSpeechSeq &&
+          msg.data.monotonic_ms !== undefined
+        )
+          this.#localSpeechTarget.submittedMonotonicMs = Math.max(
+            this.#localSpeechTarget.submittedMonotonicMs ?? 0,
+            msg.data.monotonic_ms,
+          );
         this.#voice.handleSpeculativePause(
           msg.data.seq,
           msg.data.pause_ms,
@@ -4275,10 +4348,23 @@ export class SkydiveEngine extends EventEmitter {
     if (instant) return { instant, provenance: "tier0_resolver" as const };
   }
 
+  // A classifier shortcut such as open_app would truncate the rest of a
+  // compound request. Keep the full, finalized text on the ordinary turn path.
+  #directSpokenTurn(text: string): boolean {
+    return !!(
+      isStandaloneConversation(text) ||
+      (this.#settings.mode === "drive" &&
+        (requestedAppLaunch(text, this.#companionCapabilities)?.remainder ||
+          (this.#composition.frontmostBundleId === "com.apple.calculator" &&
+            calculationRequest(text))))
+    );
+  }
+
   #startSpeculativeRoute(text: string, gen: number): void {
     this.#cancelSpeculativeRoute();
     if (
       retractsSpokenLaunch(text) ||
+      this.#directSpokenTurn(text) ||
       !this.#settings.speculativeVoicePrefetch ||
       !this.#voiceRouter.isConfigured
     ) {
@@ -4322,6 +4408,7 @@ export class SkydiveEngine extends EventEmitter {
     const promise = this.#voiceRouter.classify(
       text,
       {
+        prefetch: true,
         activeTaskRunning: this.#planner.isRunning,
         frontmostApp: this.#composition.frontmostApp,
       },
@@ -4343,8 +4430,10 @@ export class SkydiveEngine extends EventEmitter {
     options: {
       readonly targetBundleId?: string;
       readonly targetPid?: number;
+      readonly speechSeq?: number;
       readonly submittedMonotonicMs?: number;
     } = {},
+    changedTarget = false,
   ): Promise<void> {
     if (
       !this.#enabled ||
@@ -4367,15 +4456,13 @@ export class SkydiveEngine extends EventEmitter {
 
     // Keep the hold watchdog armed until a decision releases or cancels
     // the turn. A provider can ignore its own classification abort.
+    const target =
+      options.speechSeq !== undefined ? this.#localSpeechTarget : undefined;
     const request = this.#advanceInput();
+    this.#localSpeechTarget = target;
     this.#pendingVoiceDecision = request;
     if (retractsSpokenLaunch(trimmed)) {
       this.#cancelUnsubmittedVoice();
-      return;
-    }
-    if (this.#planner.isHeld && isSpokenContinue(trimmed)) {
-      this.#cancelSpeculativeRoute();
-      this.#releaseSpeechHold(true);
       return;
     }
     // A short, unambiguous spoken stop must survive an offline classifier.
@@ -4387,19 +4474,41 @@ export class SkydiveEngine extends EventEmitter {
       return;
     }
 
+    const refuseChangedTarget = () => {
+      this.#cancelUnsubmittedVoice();
+      this.#server.sendJson("computer.label.updated", {
+        state: "error",
+        label: "The target changed while listening. Please try again.",
+      });
+      this.emit("turnCompleted", {
+        turnId: randomUUID(),
+        ok: false,
+        cancelledReason: "capture_target_changed",
+        records: [],
+        parseErrors: [],
+      } satisfies TurnRunResult);
+    };
+    if (changedTarget && !isStandaloneConversation(trimmed))
+      return refuseChangedTarget();
+    if (this.#planner.isHeld && isSpokenContinue(trimmed)) {
+      this.#cancelSpeculativeRoute();
+      this.#releaseSpeechHold(true);
+      return;
+    }
     // Stage 1: preflight both local routes before any model classification.
     if (
       !(
         this.#settings.mode === "background" && options.targetPid !== undefined
       ) &&
-      this.#prepareLocalCommand(
-        trimmed,
-        this.#settings.mode,
-        true,
-        this.#settings.mode,
-        undefined,
-        false,
-      )
+      (this.#directSpokenTurn(trimmed) ||
+        this.#prepareLocalCommand(
+          trimmed,
+          this.#settings.mode,
+          true,
+          this.#settings.mode,
+          undefined,
+          false,
+        ))
     ) {
       this.#cancelSpeculativeRoute();
       this.#voiceRouter.setDictationActive(false);
@@ -4453,6 +4562,16 @@ export class SkydiveEngine extends EventEmitter {
         );
         if (request.aborted) return;
       }
+      if (
+        target &&
+        route.intent !== "stop" &&
+        (target.changed ||
+          target.targetPid !== this.#composition.capturePid ||
+          target.frameGen !== this.#composition.frameGen ||
+          target.targetBundleId !== this.#composition.frontmostBundleId ||
+          this.#composition.secureInput)
+      )
+        return refuseChangedTarget();
       // Dictation writes to the existing insertion point. A named destination
       // requires a fresh observation even if the user was dictating before.
       const shortcut =
@@ -4460,7 +4579,8 @@ export class SkydiveEngine extends EventEmitter {
         route.intent === "press_key" ||
         route.intent === "open_app";
       const decision = this.#voiceRouter.commitDecision(
-        (shortcut && observationRequest(trimmed)) ||
+        (shortcut &&
+          (observationRequest(trimmed) || hasLaunchContinuation(trimmed))) ||
           (route.intent === "dictate" &&
             (requestsFieldEntry(trimmed) || activationRequest(trimmed)))
           ? { intent: "look" }

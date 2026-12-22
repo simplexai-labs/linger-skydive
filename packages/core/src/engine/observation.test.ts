@@ -138,6 +138,671 @@ function fixture(
   return { add, ring, planner, commands };
 }
 
+function calculatorControls(value: string): AxElementEntry[] {
+  return [
+    ...["All Clear", "9", "8", "Multiply", "Equals"].map((name, i) => ({
+      n: i + 1,
+      name,
+      role: "AXButton",
+      actions: ["AXPress"],
+      bounds: [160 + i * 50, 210, 40, 32] as const,
+    })),
+    ...["\u200e98\u200e\u00d7\u200e98", value].map((value, i) => ({
+      n: i + 11,
+      name: "",
+      value,
+      role: "AXStaticText",
+      actions: [],
+      bounds: [160, 125 + i * 30, 120, 26] as const,
+    })),
+  ];
+}
+
+describe("confirmed application transition", () => {
+  const calculator = "com.apple.calculator";
+  const request = {
+    ...params,
+    userText: "\u5e2e\u6211\u6253\u5f00\u8ba1\u7b97\u5668\u8ba1\u7b97 98*98",
+    targetPid: 10,
+    targetBundleId: "test",
+    maxTurns: 4,
+  };
+  function launch(
+    options: {
+      receipt?: "no_pid" | "wrong_pid" | "wrong_app" | "skipped" | "unfocused";
+      wrongFrame?: Partial<MediaFrameMetaData>;
+      early?: boolean;
+      delayedCapture?: boolean;
+      keypad?: boolean;
+      skipAt?: number;
+      app?: string;
+      editor?:
+        | "valid"
+        | "search"
+        | "old"
+        | "missing"
+        | "wrongDate"
+        | "changed"
+        | "unsupported";
+      userText?: string;
+      plans?: string[];
+      browser?: "success" | "replaced" | "unsupported" | "lost";
+
+      plan?: string;
+      switchedBack?: boolean;
+      takeover?: boolean;
+    } = {},
+  ) {
+    const sent: ComputerCommandsData[] = [];
+    const inputs: number[] = [];
+    const captures: string[] = [];
+    const destination = options.browser
+      ? "com.google.Chrome"
+      : (options.app ?? calculator);
+    const metaFor = (seq: number, override?: Partial<MediaFrameMetaData>) =>
+      meta(seq, {
+        frame_gen: 2,
+        capture_pid: 20,
+        capture_bundle_id: destination,
+        frontmost_bundle_id: destination,
+        tile_budget_tier: "standard",
+        ...override,
+      });
+    function observe(m: MediaFrameMetaData) {
+      add(m);
+      planner.onDisplayOrAppStateChanged(
+        m.frame_gen,
+        m.frontmost_bundle_id,
+        m.request_id,
+        m,
+      );
+      ring.setAxElements({
+        ...table(m.seq, m.capture_pid),
+        target_bundle_id: m.capture_bundle_id!,
+        ...(options.browser
+          ? {
+              elements: [
+                {
+                  role: "AXTextField",
+                  n: 7,
+                  enabled: true,
+                  name: "Address and search bar",
+                  actions: [],
+                  is_focused_editable:
+                    sent.length > 1 && options.browser !== "lost",
+                  value:
+                    sent.length >= 3
+                      ? options.browser === "replaced"
+                        ? "Different"
+                        : "Ada Lovelace"
+                      : "",
+                  bounds: [160, 140, 425, 28] as const,
+                },
+              ],
+            }
+          : {}),
+        ...(options.editor && options.editor !== "missing"
+          ? {
+              chain_id: "draft-1",
+              elements:
+                sent.length === 1 && options.editor !== "old"
+                  ? table(m.seq).elements
+                  : [
+                      {
+                        n: 6,
+                        name:
+                          sent.length >= 4
+                            ? options.editor === "wrongDate"
+                              ? "Meeting December 24"
+                              : String(sent[2]?.cmds[0]?.args[0] ?? "")
+                            : options.editor === "search"
+                              ? "Search"
+                              : "Title",
+                        value:
+                          sent.length >= 3 && sent.length < 4
+                            ? options.editor === "changed"
+                              ? "different"
+                              : String(sent[2]?.cmds[0]?.args[0] ?? "")
+                            : "",
+                        role:
+                          sent.length >= 4
+                            ? "AXRow"
+                            : destination === "com.apple.Notes"
+                              ? "AXTextArea"
+                              : "AXTextField",
+                        is_focused_editable: sent.length < 4,
+                        enabled: true,
+                        actions: [],
+                        bounds: [120, 200, 290, 40] as const,
+                      },
+                    ],
+            }
+          : {}),
+        ...(options.keypad
+          ? {
+              elements: calculatorControls(
+                sent.length === (options.skipAt ? 9 : 8) ? "9,604" : "0",
+              ),
+            }
+          : {}),
+      });
+    }
+    const { planner, add, ring } = fixture(
+      async function* (input) {
+        inputs.push(input.frameMeta!.seq);
+        if (options.switchedBack) observe(meta(6, { frame_gen: 2 }));
+        yield options.plans?.[inputs.length - 1] ??
+          options.plan ??
+          (inputs.length === 1 ? "press return\n" : "done\n");
+      },
+      {
+        sendCommands(data) {
+          sent.push(data);
+          const opened = data.cmds[0]!.verb === "open";
+          if (opened && options.early) observe(metaFor(2));
+          if (opened && options.takeover)
+            planner.cancelActiveTurn("user_takeover");
+          const ok =
+            (!opened || options.receipt !== "skipped") &&
+            sent.length !== options.skipAt;
+          planner.handleCommandResult({
+            cmd_id: data.cmd_id,
+            ok,
+            status: ok ? "succeeded" : "skipped",
+            code: ok ? undefined : "stale_context",
+            observed: opened
+              ? {
+                  open:
+                    options.receipt === "wrong_app" ? "another" : destination,
+                  ...(options.receipt === "no_pid"
+                    ? {}
+                    : {
+                        open_pid: options.receipt === "wrong_pid" ? "21" : "20",
+                      }),
+                }
+              : undefined,
+            post_state:
+              opened && options.receipt !== "unfocused"
+                ? { app_activated: destination }
+                : {},
+            completed_monotonic_ms: opened ? 212 : 240 + sent.length * 100,
+          });
+          if (!opened && ok) observe(metaFor(3 + sent.length));
+          return true;
+        },
+        sendInspectRequest(msg) {
+          if (msg.request_id.startsWith("retry-") && options.skipAt) {
+            if (sent.length === 1)
+              observe(meta(3, { request_id: msg.request_id }));
+            else
+              observe(metaFor(3 + sent.length, { request_id: msg.request_id }));
+            return true;
+          }
+          if (!msg.request_id.startsWith("launch-")) return false;
+          expect(msg.tier).toBe("standard");
+          captures.push(msg.request_id);
+          if (options.delayedCapture && captures.length === 1) {
+            // macOS discarded the still taken across the foreground transition.
+            observe(metaFor(3));
+            return true;
+          }
+          observe(
+            metaFor(4, { request_id: msg.request_id, ...options.wrongFrame }),
+          );
+          return true;
+        },
+      },
+      1400,
+      options.browser && options.browser !== "unsupported"
+        ? ["browser_address_focus_v1"]
+        : options.editor !== "unsupported"
+          ? ["item_editor_focus_v1"]
+          : [],
+    );
+    return {
+      run: () =>
+        planner.runTurn({
+          ...request,
+          userText: options.browser
+            ? "Open Chrome and search for Ada Lovelace"
+            : (options.userText ?? request.userText),
+          maxTurns: options.browser || options.app ? 6 : request.maxTurns,
+        }),
+      sent,
+      inputs,
+      captures,
+    };
+  }
+  it.each([true, false])(
+    "opens once and plans only on a verified new target, early frame = %s",
+    async (early) => {
+      const { run, sent, inputs } = launch({ early, keypad: true });
+      const result = await run();
+      expect(sent[0]?.cmds[0]?.verb).toBe("open");
+      expect(sent.slice(1).map((d) => d.cmds[0]!.element?.index)).toEqual([
+        1, 2, 3, 4, 2, 3, 5,
+      ]);
+      expect(sent[1]).toMatchObject({
+        input_capture_pid: 20,
+        target_bundle_id: calculator,
+        frame_gen: 2,
+        frame_seq: 4,
+      });
+      expect(inputs).toEqual([]);
+      expect(result.ok).toBe(true);
+    },
+  );
+  it("reissues only the still if the first target frame arrives during a cold launch", async () => {
+    const { run, sent, captures } = launch({
+      keypad: true,
+      delayedCapture: true,
+    });
+    const result = await run();
+    expect(result.ok, result.error).toBe(true);
+    expect(new Set(captures).size).toBe(2);
+    expect(sent.filter((d) => d.cmds[0]?.verb === "open")).toHaveLength(1);
+    expect(sent.slice(1).map((d) => d.cmds[0]?.element?.index)).toEqual([
+      1, 2, 3, 4, 2, 3, 5,
+    ]);
+    expect(sent[1]?.frame_seq).toBe(4);
+  });
+  it.each([1, 2, 3])(
+    "rebinds only an unapplied launch or first key, skip at %s",
+    async (skipAt) => {
+      const { run, sent } = launch({ keypad: true, skipAt });
+      const result = await run();
+      expect(result.ok, result.error).toBe(skipAt < 3);
+      expect(sent.filter((d) => d.cmds[0]?.verb === "open")).toHaveLength(
+        skipAt === 1 ? 2 : 1,
+      );
+      expect(
+        sent
+          .filter((d) => d.cmds[0]?.verb === "press")
+          .map((d) => d.cmds[0]?.element?.index),
+      ).toEqual(
+        skipAt === 1
+          ? [1, 2, 3, 4, 2, 3, 5]
+          : skipAt === 2
+            ? [1, 1, 2, 3, 4, 2, 3, 5]
+            : [1, 2],
+      );
+    },
+  );
+  it.each(["success", "unsupported", "replaced", "lost"] as const)(
+    "binds each browser query step to its current editor: %s",
+    async (browser) => {
+      const { run, sent } = launch({
+        browser,
+        plans: [
+          'press cmd+l\ntype "Ada Lovelace"\npress return\n',
+          'type "Ada Lovelace"\npress return\n',
+          "press return\n",
+          "done\n",
+        ],
+        plan: "done\n",
+      });
+      const result = await run();
+      expect(result.ok, result.error).toBe(browser === "success");
+      if (browser === "unsupported") {
+        expect(sent).toHaveLength(0);
+        return;
+      }
+      const actions = sent.map((d) => d.cmds[0]!);
+      expect(actions.map((a) => a.verb)).toEqual(
+        ["open", "press", "type", "press"].slice(
+          0,
+          browser === "success" ? 4 : browser === "lost" ? 2 : 3,
+        ),
+      );
+      expect(actions[1]?.input_focus).toBeUndefined();
+      if (browser !== "lost")
+        expect(actions[2]?.input_focus).toEqual({
+          table_id: "table-5",
+          index: 7,
+        });
+      if (browser === "success")
+        expect(actions[3]?.input_focus).toEqual({
+          table_id: "table-6",
+          index: 7,
+        });
+    },
+  );
+  it.each(["com.apple.iCal", "com.apple.reminders"])(
+    "rejects typing into search as proof of a new item in %s",
+    async (app) => {
+      const userText =
+        app === "com.apple.iCal"
+          ? "open Calendar and create a meeting on December 23"
+          : "open Reminders and add a reminder to call Pat";
+      const { run } = launch({
+        app,
+        userText,
+        plans: ['type "Meeting"\n', "done\n"],
+      });
+      expect((await run()).ok).toBe(false);
+    },
+  );
+  it.each([
+    [
+      "com.apple.iCal",
+      "Open Calendar and create a meeting on December 23",
+      true,
+    ],
+    [
+      "com.apple.reminders",
+      "Open Reminders and add a reminder to call Pat",
+      true,
+    ],
+    ["com.apple.Notes", "Open Notes and write a short poem", false],
+  ] as const)(
+    "requires a new editor and the requested commit for %s",
+    async (app, userText, commit) => {
+      const content =
+        app === "com.apple.iCal"
+          ? "Meeting December 23"
+          : app === "com.apple.reminders"
+            ? "Call Pat"
+            : "Clouds gather. Rain falls.";
+      const { run, sent } = launch({
+        app,
+        userText,
+        editor: "valid",
+        plans: [
+          "press cmd+n\n",
+          'type "' + content + '"\n',
+          ...(commit ? ["press return\n"] : []),
+          "done\n",
+        ],
+      });
+      const result = await run();
+      expect(result.ok, result.error).toBe(true);
+      expect(sent[2]?.cmds[0]?.input_focus).toEqual({
+        table_id: "table-5",
+        index: 6,
+      });
+      if (commit)
+        expect(sent[3]?.cmds[0]?.input_focus).toEqual({
+          table_id: "table-6",
+          index: 6,
+        });
+      expect(sent.map((d) => d.cmds[0]?.verb)).toEqual([
+        "open",
+        "press",
+        "type",
+        ...(commit ? ["press"] : []),
+      ]);
+    },
+  );
+  it.each([
+    "unsupported",
+    "search",
+    "old",
+    "missing",
+    "changed",
+    "wrongDate",
+    "wrongContent",
+  ] as const)(
+    "refuses a new event without a verified editor, title and date: %s",
+    async (reason) => {
+      const { run, sent } = launch({
+        app: "com.apple.iCal",
+        editor: reason === "wrongContent" ? "valid" : reason,
+        userText: "Open Calendar and create a meeting on December 23",
+        plans: [
+          "press cmd+n\n",
+          reason === "wrongContent"
+            ? 'type "Other December 24"\n'
+            : 'type "Meeting December 23"\n',
+          "press return\n",
+          "done\n",
+        ],
+      });
+      const result = await run();
+      expect(result.ok).toBe(false);
+      expect(sent.filter((d) => d.cmds[0]?.verb === "type")).toHaveLength(
+        ["changed", "wrongDate"].includes(reason) ? 1 : 0,
+      );
+      if (reason !== "wrongDate")
+        expect(sent.some((d) => d.cmds[0]?.args[0] === "return")).toBe(false);
+    },
+  );
+  it("does not accept Return alone as a calculation", async () => {
+    const { run, sent } = launch();
+    expect((await run()).ok).toBe(false);
+    expect(sent.filter((d) => d.cmds[0]?.verb === "open")).toHaveLength(1);
+  });
+  it.each([
+    "no_pid",
+    "wrong_pid",
+    "wrong_app",
+    "skipped",
+    "unfocused",
+  ] as const)("does not transfer on %s", async (receipt) => {
+    const { run, sent, inputs } = launch({ receipt, early: true });
+    expect((await run()).ok).toBe(false);
+    expect(sent.map((d) => d.cmds[0]!.verb)).toEqual(["open"]);
+    expect(inputs).toHaveLength(0);
+  });
+  it.each([
+    { display_id: 3 },
+    { scale: 1 },
+    { secure_input: true },
+    { exclusion_epoch: 5 },
+    { capture_pid: 87 },
+    { frontmost_bundle_id: "another" },
+    { capture_bundle_id: "another" },
+    { active_display_rect: [110, 100, 800, 450] as const },
+    { interruption_revision: 3 },
+    { capture_monotonic_ms: 200 },
+    { request_id: "other" },
+    { tile_budget_tier: "inspect" as const },
+  ])(
+    "keeps the original fence if the target or observation is inconsistent, %j",
+    async (wrongFrame) => {
+      const { run, sent, inputs } = launch({ wrongFrame, early: true });
+      expect((await run()).ok).toBe(false);
+      expect(sent.map((d) => d.cmds[0]!.verb)).toEqual(["open"]);
+      expect(inputs).toHaveLength(0);
+    },
+  );
+  it.each([
+    { takeover: true },
+    { switchedBack: true },
+    { plan: "done\n" },
+    { plan: 'open "Calculator"\ndone\n' },
+  ])(
+    "doesn't replay open or finish the rest of the task prematurely, %j",
+    async (options) => {
+      const { run, sent } = launch(options);
+      expect((await run()).ok).toBe(false);
+      expect(sent.map((d) => d.cmds[0]!.verb)).toEqual(["open"]);
+    },
+  );
+});
+
+describe("failed input receipts", () => {
+  it("bounds repeated failed clicks even when no input was delivered", async () => {
+    const sent: string[] = [];
+    const { planner, add } = fixture(
+      async function* () {
+        yield "click #1\n";
+      },
+      {
+        sendCommands(data) {
+          sent.push(data.cmd_id);
+          planner.handleCommandResult({
+            cmd_id: data.cmd_id,
+            ok: false,
+            status: "error",
+            code: "execution_failed",
+            error: "screen_edge",
+            completed_monotonic_ms: sent.length * 100 + 10,
+          });
+          add(meta(sent.length + 1));
+          return true;
+        },
+      },
+    );
+    const result = await planner.runTurn({ ...params, maxTurns: 10 });
+    expect(result.ok).toBe(false);
+    expect(sent.length).toBeGreaterThan(0);
+    expect(sent.length).toBeLessThanOrEqual(3);
+  });
+  it("never turns an explicit unverified verdict into success", async () => {
+    const { planner } = fixture(async function* () {
+      yield 'done "unverified"\n';
+    });
+    expect(await planner.runTurn(params)).toMatchObject({
+      ok: false,
+      errorCode: "unverified_result",
+    });
+  });
+});
+
+describe("Calculator receipt and display verification", () => {
+  const app = "com.apple.calculator";
+  it("refuses completion after one digit when the clear control is missing", async () => {
+    let calls = 0;
+    let count = 0;
+    const { planner, add, ring } = fixture(
+      async function* () {
+        yield calls++ === 0 ? "press #2\n" : "done\n";
+      },
+      {
+        sendCommands(d) {
+          count++;
+          planner.handleCommandResult({
+            cmd_id: d.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 215,
+          });
+          render(3);
+          return true;
+        },
+      },
+    );
+    function render(seq: number) {
+      add(meta(seq, { capture_bundle_id: app, frontmost_bundle_id: app }));
+      ring.setAxElements({
+        ...table(seq),
+        target_bundle_id: app,
+        elements: calculatorControls("9").slice(1),
+      });
+    }
+    render(2);
+    const result = await planner.runTurn({
+      ...params,
+      userText: "\u8ba1\u7b9798*98",
+      maxTurns: 3,
+    });
+    expect(count).toBe(1);
+    expect(result.ok).toBe(false);
+  });
+  it("rescans a stale keypad before a spoken calculation and never reuses old handles", async () => {
+    const sent: number[] = [];
+    const { planner, add, ring } = fixture(
+      async function* () {
+        yield 'done "unverified"\n';
+      },
+      {
+        sendInspectRequest(data) {
+          if (data.ax_frame_seq !== 3) return false;
+          render(3, false);
+          return true;
+        },
+        sendCommands(d) {
+          sent.push(d.cmds[0]!.element!.index);
+          planner.handleCommandResult({
+            cmd_id: d.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 100 * (sent.length + 2) + 10,
+          });
+          render(3 + sent.length, true);
+          return true;
+        },
+      },
+    );
+    function render(seq: number, pixels: boolean) {
+      if (pixels)
+        add(meta(seq, { capture_bundle_id: app, frontmost_bundle_id: app }));
+      ring.setAxElements({
+        ...table(seq),
+        target_bundle_id: app,
+        elements: calculatorControls(sent.length === 7 ? "9604" : "0"),
+      });
+    }
+    render(2, true);
+    add(meta(3, { capture_bundle_id: app, frontmost_bundle_id: app }));
+    const result = await planner.runTurn({
+      ...params,
+      userText: "\u8ba1\u7b97 98 \u4e58\u4ee5 98",
+      fromSpeech: true,
+      maxTurns: 3,
+    });
+    expect(result.ok, result.error).toBe(true);
+    expect(sent).toEqual([1, 2, 3, 4, 2, 3, 5]);
+  });
+  it.each([
+    ["\u8ba1\u7b97 98*98", true],
+    [
+      "\u8ba1\u7b97\u4e5d\u5341\u516b\u4e58\u4ee5\u4e5d\u5341\u516b\u3002",
+      true,
+    ],
+    ["compute 98 \u00d7 98", true],
+    ["calculate 98*98", false],
+  ] as const)(
+    "binds %s to a fresh calculator readback, match=%s",
+    async (userText, match) => {
+      const replies: string[] = [];
+      const presses: number[] = [];
+      let calls = 0;
+      const { planner, add, ring } = fixture(
+        async function* () {
+          calls++;
+          yield "done\n";
+        },
+        {
+          sendSay(text) {
+            replies.push(text);
+          },
+          sendCommands(d) {
+            const button = d.cmds[0]!.element?.index;
+            if (button) presses.push(button);
+            planner.handleCommandResult({
+              cmd_id: d.cmd_id,
+              ok: true,
+              status: "succeeded",
+              completed_monotonic_ms: 100 * (presses.length + 1) + 10,
+            });
+            render(presses.length + 2);
+            return true;
+          },
+        },
+      );
+      function render(seq: number) {
+        add(meta(seq, { capture_bundle_id: app, frontmost_bundle_id: app }));
+        ring.setAxElements({
+          ...table(seq),
+          target_bundle_id: app,
+          elements: calculatorControls(match ? "\u200e9,604" : "0"),
+        });
+      }
+      render(2);
+      const result = await planner.runTurn({
+        ...params,
+        userText,
+        maxTurns: 4,
+      });
+      expect(presses).toEqual([1, 2, 3, 4, 2, 3, 5]);
+      expect(result.ok).toBe(match);
+      expect(replies).toEqual([]);
+      if (match) expect(calls).toBe(0);
+    },
+  );
+});
+
 describe("current mail targets", () => {
   const app = "com.apple.mail";
   const request = "Read the first message in my inbox and send a reply.";
@@ -2659,6 +3324,15 @@ describe("Command observations and receipts", () => {
     ["\u8ba1\u7b97\u4e00\u4e0b\u603b\u6570", "press tab", "23", false, true],
     ["Open the page and report the result", "press tab", "Found", false, true],
     ["Open the page. What is on it?", "press tab", "A map", false, true],
+    ["\u8ba1\u7b97 98 *98", "press return", "9604", true, false],
+    ["Calculate 98 * 98", "press return", "9604", false, false],
+    [
+      "\u8ba1\u7b97\u5b8c\u544a\u8bc9\u6211\u7ed3\u679c",
+      "press return",
+      "9604",
+      false,
+      true,
+    ],
     ["Press W", "press w", "checked", false, false],
     ["What is on the screen?", "", "The button is ready", false, true],
     ["Tell me what happened", "press w", "Moved", true, true],
@@ -2706,6 +3380,46 @@ describe("Command observations and receipts", () => {
       expect(replies).toEqual(
         shouldReply ? [[summary, fromSpeech && !command]] : [],
       );
+    },
+  );
+
+  it.each([
+    ['say "Done"', 0],
+    ['say "Pressed Tab."', 0],
+    ['answer "\u8ba1\u7b97\u7ed3\u679c\u4e3a9604"', 0],
+    ['answer "Completed."', 0],
+    ['say "\u5df2\u5b8c\u6210\u3002"', 0],
+    ['say "Which field?"', 1],
+    ['say "Unable to confirm the result."', 1],
+  ] as const)(
+    "filters only status replies after an action: %s",
+    async (line, count) => {
+      const replies: string[] = [];
+      const { planner, add } = fixture(
+        async function* (input) {
+          yield input.turnNumber === 1 ? "press tab\n" : line + "\ndone\n";
+        },
+        {
+          sendCommands(d) {
+            planner.handleCommandResult({
+              cmd_id: d.cmd_id,
+              ok: true,
+              status: "succeeded",
+              completed_monotonic_ms: 110,
+            });
+            add(meta(2));
+            return true;
+          },
+          sendSay(t) {
+            replies.push(t);
+          },
+          sendInkDraw(d) {
+            if (d.shape === "answer") replies.push(d.text ?? "");
+          },
+        },
+      );
+      await planner.runTurn({ ...params, userText: "Press Tab", maxTurns: 2 });
+      expect(replies).toHaveLength(count);
     },
   );
 
@@ -3599,6 +4313,78 @@ describe("Command observations and receipts", () => {
     expect(seen).toEqual([2]);
   });
 
+  it.each(["success", "legacy", "lost"] as const)(
+    "binds only the initial unqualified key to the spoken focus: %s",
+    async (status) => {
+      const { planner, commands, add } = fixture(
+        async function* (input) {
+          yield input.turnNumber === 1 ? "press tab\n" : "done\n";
+        },
+        {
+          sendCommands(d) {
+            commands.push(d);
+            planner.handleCommandResult({
+              cmd_id: d.cmd_id,
+              ok: status === "success",
+              status: status === "success" ? "succeeded" : "skipped",
+              code: status === "success" ? undefined : "stale_context",
+              completed_monotonic_ms: 130,
+            });
+            add(meta(2));
+            return true;
+          },
+        },
+        1400,
+        status === "legacy" ? [] : ["speech_focus_v1"],
+      );
+      const result = await planner.runTurn({
+        ...params,
+        userText: "Press Tab",
+        maxTurns: 2,
+        fromSpeech: true,
+        speechSeq: 13,
+      });
+      expect(commands.map((c) => c.input_speech_seq)).toEqual(
+        status === "legacy" ? [] : [13],
+      );
+      expect(result.ok).toBe(status === "success");
+    },
+  );
+  it("does not silently pass a link blocked by a sign-in page", async () => {
+    const labels: string[] = [];
+    const { planner, add, ring } = fixture(
+      async function* (input) {
+        yield input.linkPhase === "locate"
+          ? "click 242 145\n"
+          : 'done "Sign-in required"\n';
+      },
+      {
+        sendLabelUpdated(state) {
+          labels.push(state);
+        },
+        sendCommands(d) {
+          planner.handleCommandResult({
+            cmd_id: d.cmd_id,
+            ok: true,
+            status: "succeeded",
+            completed_monotonic_ms: 225,
+          });
+          add(meta(3));
+          return true;
+        },
+      },
+    );
+    ring.clearSensitive();
+    add(meta(2));
+    const result = await planner.runTurn({
+      ...params,
+      userText: "Click the reference link in this tab",
+      maxTurns: 3,
+    });
+    expect(result.ok).toBe(false);
+    expect(result.errorCode).toBe("unverified_result");
+    expect(labels.at(-1)).toBe("error");
+  });
   it("only observes after following a link, even when loading changes its index", async () => {
     const clear = vi.fn();
     const phases: (string | undefined)[] = [];

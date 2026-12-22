@@ -55,6 +55,9 @@ public enum SkydiveProtocolConstants {
         "voice.partial_stop_v1",
         "safety_guardian_v1",
         "guardian_patch_v1",
+        "browser_address_focus_v1",
+        "item_editor_focus_v1",
+        "speech_focus_v1",
         "click_pacing_v1",
         "launcher_history_v1",
     ] + (WebRTCEchoCanceller.isAvailable ? ["audio.aec3_verified_v1"] : [])
@@ -479,6 +482,8 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
     public let verb: String
     public let args: [JSONValue]
     public let element: ElementRef?
+    /// Requires the observed address field or item editor. Never retargets or moves focus.
+    public let inputFocus: ElementRef?
     public let target: CommandTargetPoint?
     public let endTarget: CommandTargetPoint?
     public let clickCount: Int?
@@ -489,6 +494,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         case verb
         case args
         case element
+        case inputFocus = "input_focus"
         case target
         case endTarget = "end_target"
         case clickCount = "click_count"
@@ -500,6 +506,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         verb: String,
         args: [JSONValue] = [],
         element: ElementRef? = nil,
+        inputFocus: ElementRef? = nil,
         target: CommandTargetPoint? = nil,
         endTarget: CommandTargetPoint? = nil,
         clickCount: Int? = nil,
@@ -509,6 +516,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         self.verb = verb
         self.args = args
         self.element = element
+        self.inputFocus = inputFocus
         self.target = target
         self.endTarget = endTarget
         self.clickCount = clickCount
@@ -574,6 +582,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
     public let frameGen: UInt64
     public let leaseEpoch: Int64?
     public let inputCapturePID: Int32?
+    public let inputSpeechSeq: UInt64?
     public let targetBundleId: String?
     public let cmds: [ComputerCommand]
     public let batchSeq: UInt64?
@@ -590,6 +599,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         case frameGen = "frame_gen"
         case leaseEpoch = "lease_epoch"
         case inputCapturePID = "input_capture_pid"
+        case inputSpeechSeq = "input_speech_seq"
         case targetBundleId = "target_bundle_id"
         case cmds
         case batchSeq = "batch_seq"
@@ -608,6 +618,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.frameGen = try c.decodeIfPresent(UInt64.self, forKey: .frameGen) ?? 0
         self.leaseEpoch = try c.decodeIfPresent(Int64.self, forKey: .leaseEpoch)
         self.inputCapturePID = try c.decodeIfPresent(Int32.self, forKey: .inputCapturePID)
+        self.inputSpeechSeq = try c.decodeIfPresent(UInt64.self, forKey: .inputSpeechSeq)
         self.targetBundleId = try c.decodeIfPresent(String.self, forKey: .targetBundleId)
         self.cmds = try c.decodeIfPresent([ComputerCommand].self, forKey: .cmds) ?? []
         self.batchSeq = try c.decodeIfPresent(UInt64.self, forKey: .batchSeq)
@@ -625,6 +636,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         frameGen: UInt64,
         leaseEpoch: Int64? = nil,
         inputCapturePID: Int32? = nil,
+        inputSpeechSeq: UInt64? = nil,
         targetBundleId: String? = nil,
         cmds: [ComputerCommand] = [],
         batchSeq: UInt64? = nil,
@@ -640,6 +652,7 @@ public struct ComputerCommandsPayload: Codable, Equatable, Sendable {
         self.frameGen = frameGen
         self.leaseEpoch = leaseEpoch
         self.inputCapturePID = inputCapturePID
+        self.inputSpeechSeq = inputSpeechSeq
         self.targetBundleId = targetBundleId
         self.cmds = cmds
         self.batchSeq = batchSeq

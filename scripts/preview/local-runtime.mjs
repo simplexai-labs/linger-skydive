@@ -23,6 +23,22 @@ export const speechServices = {
   tts: { model: "moss-tts-nano-100m", port: "28191", voice: "Xiaoyu" },
 };
 
+// Existing profiles can predate voiceModeExplicit. A saved "off" is
+// system dictation. Preserve it and the legacy push-to-talk preference.
+export function initialVoiceMode(settings, installed) {
+  if (Object.hasOwn(settings, "voiceMode")) return settings.voiceMode ?? "off";
+  if (settings.voiceModeExplicit) return "off";
+  if (Object.hasOwn(settings, "voiceSttEnabled"))
+    return settings.voiceSttEnabled ? "push-to-talk" : "off";
+  return installed ? "local-live" : "off";
+}
+export function speechServiceReady(kind, health) {
+  return (
+    health?.status === "ok" &&
+    health.active_model === speechServices[kind].model
+  );
+}
+
 // This kit reports active_model. The pinned desktop bridge reads model,
 // otherwise it defaults to whisper-1 / tts-1 and the local services reject it.
 export function bindSpeechModels(state) {
@@ -145,7 +161,27 @@ export function isolatedRuntime(resources, kit) {
     statSync(p).uid === process.getuid();
   const available = () => [root, home, binary, weights, projector].every(owned);
   const hasVoice = () =>
-    !!kit && [root, home, kit.path, kit.python].every(owned);
+    !!kit &&
+    [
+      root,
+      home,
+      kit.path,
+      kit.python,
+      join(models, "speech", speechServices.speech.model, "encoder.int8.onnx"),
+      join(models, "speech", speechServices.speech.model, "decoder.int8.onnx"),
+      join(
+        models,
+        "tts",
+        speechServices.tts.model,
+        "moss_tts_decode_step.onnx",
+      ),
+      join(
+        models,
+        "tts",
+        speechServices.tts.model,
+        "moss_audio_tokenizer_decode_step.onnx",
+      ),
+    ].every(owned);
   let child, endpoint, starting, startingSpeech;
   async function start() {
     if (!available()) throw Error("验收目录缺少本地模型。");
@@ -265,6 +301,12 @@ export function isolatedRuntime(resources, kit) {
           ],
           { env, timeout: 50000, cwd: root },
         );
+        const res = await fetch("http://" + local + ":" + port + "/health", {
+          signal: AbortSignal.timeout(2500),
+          redirect: "error",
+        });
+        if (!res.ok || !speechServiceReady(kind, await res.json()))
+          throw Error("Model unavailable");
       } catch {
         throw Error("本地语音服务启动失败，请检查验收目录。");
       }

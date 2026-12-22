@@ -673,6 +673,257 @@ final class HyperHarnessTests: XCTestCase {
 
     // MARK: - Strict http/https URL support in `open`
 
+    func testAddressFieldRequiresNativeToolbarAndExactWindow() {
+        typealias AX = AXSnapshotBuilder
+        XCTAssertTrue(AX.addressLabel("com.google.Chrome", name: "Address and search bar", identifier: nil))
+        XCTAssertTrue(AX.addressLabel("com.apple.Safari", name: "", identifier: "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD"))
+        XCTAssertFalse(AX.addressLabel("com.apple.mail", name: "Address and search bar", identifier: nil))
+        XCTAssertFalse(AX.addressLabel("com.google.Chrome", name: "Search this site", identifier: nil))
+        func matches(_ roles: [String], window: Int? = nil) -> Bool {
+            AX.nativeInputPath(from: 0, to: window ?? roles.count, bundle: "com.google.Chrome") { index in
+                index < roles.count ? (index + 1, roles[index]) : nil
+            }
+        }
+        let path = ["AXGroup", "AXToolbar", "AXGroup", "AXWindow"]
+        XCTAssertTrue(matches(path))
+        XCTAssertFalse(matches(path, window: 9))
+        XCTAssertFalse(matches(["AXGroup", "AXWindow"]))
+        XCTAssertFalse(matches(["AXToolbar"]))
+        for role in ["AXWebArea", "AXSheet", "AXDialog", "AXApplication", "AXSecureTextField", ""] {
+            XCTAssertFalse(matches(["AXToolbar", role, "AXWindow"]))
+        }
+        XCTAssertFalse(AX.nativeInputPath(from: 0, to: 1, bundle: "com.apple.Safari") { _ in (0, "AXToolbar") })
+    }
+
+    func testAddressInputRequiresFullReplacementAndExactSubmitReadback() {
+        typealias AX = AXSnapshotBuilder
+        let old = "https://example.com/\u{1f30e}"
+        let all = CFRange(location: 0, length: old.utf16.count)
+        let partial = CFRange(location: 0, length: old.utf16.count - 1)
+        XCTAssertTrue(AX.addressValueMatches(observed: old, live: old, selected: all, submit: false))
+        XCTAssertTrue(AX.addressValueMatches(observed: nil, live: "", selected: nil, submit: false))
+        XCTAssertFalse(AX.addressValueMatches(observed: old, live: old, selected: partial, submit: false))
+        XCTAssertFalse(AX.addressValueMatches(observed: old, live: old, selected: nil, submit: false))
+        XCTAssertFalse(AX.addressValueMatches(observed: nil, live: old, selected: all, submit: false))
+        XCTAssertTrue(AX.addressValueMatches(observed: "query", live: "query", selected: nil, submit: true))
+        for live in ["query extra", "different", "", nil] {
+            XCTAssertFalse(AX.addressValueMatches(observed: "query", live: live, selected: nil, submit: true))
+        }
+        XCTAssertFalse(AX.addressValueMatches(observed: nil, live: "", selected: nil, submit: true))
+    }
+
+    func testBoundBrowserInputsRequireSinglePlainCommandAndExactFrame() throws {
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("browser_address_focus_v1"))
+        let ref = ElementRef(tableId: "ax-123", index: 1)
+        let raw = #"{"verb":"type","line":"type test","args":["test"],"input_focus":{"table_id":"ax-123","index":1}}"#
+        let typed = try JSONDecoder().decode(ComputerCommand.self, from: Data(raw.utf8))
+        XCTAssertEqual(typed.inputFocus, ref)
+        XCTAssertNil(typed.element)
+        func valid(_ commands: [ComputerCommand], mode: SkydiveMode = .drive, pid: pid_t? = 7,
+                   app: String = "com.google.Chrome", frame: UInt64 = 9) -> Bool {
+            CommandExecutor.isBoundInput(.init(cmdId: "input", mode: mode, frameSeq: frame,
+                                               frameGen: 1, inputCapturePID: pid, targetBundleId: app,
+                                               cmds: commands))
+        }
+        let submit = ComputerCommand(line: "press return", verb: "press", args: [.string("return")], inputFocus: ref)
+        XCTAssertTrue(valid([typed]))
+        XCTAssertTrue(valid([submit], app: "com.apple.Safari"))
+        XCTAssertFalse(valid([typed, submit]))
+        XCTAssertFalse(valid([typed], mode: .background))
+        XCTAssertFalse(valid([typed], pid: nil))
+        XCTAssertFalse(valid([typed], app: "com.apple.mail"))
+        XCTAssertFalse(valid([submit], frame: 0))
+        XCTAssertFalse(valid([ComputerCommand(line: "", verb: "press", args: [.string("cmd+return")], inputFocus: ref)]))
+        XCTAssertFalse(valid([ComputerCommand(line: "", verb: "type", args: [.string("a\nb")], inputFocus: ref)]))
+        XCTAssertFalse(valid([ComputerCommand(line: "", verb: "type", args: [.string("a")], element: ref, inputFocus: ref)]))
+        let builder = AXSnapshotBuilder(privacyPolicy: PrivacyPolicy())
+        XCTAssertFalse(builder.isCurrentInput(ref, pid: 7, bundle: "com.google.Chrome", frameSeq: 9, submit: true))
+    }
+
+    func testItemEditorRequiresRecognizableNativeFieldOutsideSearch() {
+        typealias AX = AXSnapshotBuilder
+        XCTAssertTrue(SkydiveProtocolConstants.companionCapabilities.contains("item_editor_focus_v1"))
+        let notes = "com.apple.Notes", reminders = "com.apple.reminders", calendar = "com.apple.iCal"
+        func editor(_ bundle: String, _ role: String, _ labels: [String], subrole: String? = nil) -> Bool {
+            AX.itemEditorLabel(bundle, role: role, subrole: subrole, labels: labels)
+        }
+        XCTAssertTrue(editor(notes, "AXTextArea", []))
+        XCTAssertTrue(editor(reminders, "AXTextField", ["New Reminder"]))
+        XCTAssertTrue(editor(calendar, "AXTextField", ["Event Title"]))
+        XCTAssertFalse(editor(notes, "AXTextField", ["Title"]))
+        XCTAssertFalse(editor(calendar, "AXTextField", []))
+        XCTAssertFalse(editor(reminders, "AXTextField", ["Location"]))
+        XCTAssertFalse(editor("com.example.app", "AXTextArea", ["Title"]))
+        for app in [notes, reminders, calendar] {
+            XCTAssertFalse(editor(app, "AXSearchField", ["Title"]))
+            XCTAssertFalse(editor(app, "AXTextArea", ["Title"], subrole: "AXSearchField"))
+            XCTAssertFalse(editor(app, "AXTextArea", ["Title"], subrole: "AXSecureTextField"))
+            XCTAssertFalse(editor(app, "AXTextArea", ["Title", "Search all"]))
+            XCTAssertFalse(editor(app, "AXTextArea", ["Title", "\u{641c}\u{7d22}"]))
+        }
+        func matches(_ bundle: String, _ roles: [String], _ window: Int? = nil) -> Bool {
+            AX.nativeInputPath(from: 0, to: window ?? roles.count, bundle: bundle) { index in
+                index < roles.count ? (index + 1, roles[index]) : nil
+            }
+        }
+        XCTAssertTrue(matches(notes, ["AXScrollArea", "AXGroup", "AXWindow"]))
+        XCTAssertTrue(matches(calendar, ["AXPopover", "AXWindow"]))
+        XCTAssertTrue(matches(reminders, ["AXCell", "AXRow", "AXOutline", "AXWindow"]))
+        XCTAssertFalse(matches(notes, ["AXGroup", "AXWindow"]))
+        XCTAssertFalse(matches(notes, ["AXScrollArea", "AXWindow"], 5))
+        for role in ["AXToolbar", "AXWebArea", "AXDialog", "AXSheet", "AXSearchField", ""] {
+            for app in [notes, reminders, calendar] {
+                XCTAssertFalse(matches(app, ["AXScrollArea", role, "AXWindow"]))
+            }
+        }
+    }
+
+    func testItemEditorRefusesUnknownRedactedAndIncompleteValues() {
+        typealias AX = AXSnapshotBuilder
+        XCTAssertEqual(AX.itemEditorValue(observed: nil, live: ""), "")
+        XCTAssertEqual(AX.itemEditorValue(observed: "New", live: "New"), "New")
+        XCTAssertNil(AX.itemEditorValue(observed: nil, live: nil))
+        XCTAssertNil(AX.itemEditorValue(observed: nil, live: "Existing draft"))
+        XCTAssertNil(AX.itemEditorValue(observed: "Old", live: ""))
+        XCTAssertNil(AX.itemEditorValue(observed: "Old", live: "Changed"))
+        let long = String(repeating: "a", count: 161)
+        XCTAssertNil(AX.itemEditorValue(observed: long, live: long))
+        let filtered = String(repeating: "x1", count: 14)
+        XCTAssertNil(AX.itemEditorValue(observed: filtered, live: filtered))
+    }
+
+    func testBoundItemCommandsPermitOnlySingleInsertionOrPlainReturn() {
+        let ref = ElementRef(tableId: "ax-fixed", index: 4)
+        func valid(_ app: String, _ verb: String, _ text: String) -> Bool {
+            let command = ComputerCommand(line: "", verb: verb, args: [.string(text)], inputFocus: ref)
+            return CommandExecutor.isBoundInput(.init(cmdId: "item", mode: .drive, frameSeq: 3, frameGen: 1,
+                                                       inputCapturePID: 7, targetBundleId: app, cmds: [command]))
+        }
+        for app in ["com.apple.Notes", "com.apple.reminders", "com.apple.iCal"] {
+            XCTAssertTrue(valid(app, "type", "Call Pat"))
+            XCTAssertTrue(valid(app, "press", "return"))
+            XCTAssertTrue(valid(app, "press", "enter"))
+            XCTAssertFalse(valid(app, "press", "cmd+return"))
+            XCTAssertFalse(valid(app, "set_value", "Title"))
+            XCTAssertFalse(valid(app, "type", "a\tb"))
+            XCTAssertFalse(valid(app, "type", "a\rb"))
+            XCTAssertFalse(valid(app, "type", String(repeating: "x", count: 161)))
+            XCTAssertEqual(valid(app, "type", "a\nb"), app == "com.apple.Notes")
+        }
+    }
+
+    func testNewItemInsertsOnceAndChecksReadbackWithoutReplacingAField() throws {
+        var field: String? = "Previous draft"
+        var writes = 0
+        func insert(_ result: AXError, writeThrough: Bool = true) -> Result<Void, AXExecutionError> {
+            AXSnapshotBuilder.insertText("one\ntwo", emptyEditorOnly: true, canAct: { true }, isSettable: { _ in true },
+                value: { field }, selection: { nil }, write: { attribute, text in
+                    XCTAssertEqual(attribute, kAXSelectedTextAttribute)
+                    writes += 1
+                    if writeThrough { field = text }
+                    return result
+                })
+        }
+        XCTAssertThrowsError(try insert(.success).get())
+        field = nil
+        XCTAssertThrowsError(try insert(.success).get())
+        XCTAssertEqual(writes, 0)
+        field = ""
+        try insert(.success).get()
+        XCTAssertEqual(field, "one\ntwo")
+        XCTAssertEqual(writes, 1)
+        field = ""
+        XCTAssertThrowsError(try insert(.cannotComplete).get()) { error in
+            XCTAssertEqual(error as? AXExecutionError, .effectUnknown)
+        }
+        XCTAssertEqual(writes, 2)
+        field = ""
+        XCTAssertThrowsError(try insert(.success, writeThrough: false).get()) { error in
+            XCTAssertEqual(error as? AXExecutionError, .effectUnknown)
+        }
+        XCTAssertEqual(writes, 3)
+    }
+
+    func testWorkspaceOpenUsesTheReturnedProcessWithoutInventingAWindow() {
+        let browser = WorkspaceOpenReceipt(application: "browser", pid: 527, bundleID: "com.google.Chrome")
+        let opened = browser.outcome(currentPID: 527, activate: true, previous: "other", foreground: "browser")
+        XCTAssertEqual(opened.observed, ["via": "workspace", "open_pid": "527", "open": "com.google.Chrome"])
+        XCTAssertEqual(opened.postState?.appActivated, "com.google.Chrome")
+        XCTAssertEqual(opened.postState?.focusChanged, true)
+        XCTAssertNil(opened.postState?.windowOpened)
+        for prior in ["browser", nil] {
+            let same = browser.outcome(currentPID: 527, activate: true, previous: prior, foreground: "browser")
+            XCTAssertEqual(same.postState?.appActivated, "com.google.Chrome")
+            XCTAssertNil(same.postState?.focusChanged)
+            XCTAssertNil(same.postState?.windowOpened)
+        }
+        // Another instance with the same bundle name is not this callback's process.
+        for foreground in ["second browser", "other", nil] {
+            let other = browser.outcome(currentPID: 527, activate: true, previous: "other", foreground: foreground)
+            XCTAssertFalse(other.ok)
+            XCTAssertEqual(other.status, .error)
+            XCTAssertEqual(other.code, .effectUnknown)
+            XCTAssertNil(other.postState)
+            XCTAssertTrue(other.observed.isEmpty)
+        }
+        for foreground in ["browser", "other", nil] {
+            let background = browser.outcome(currentPID: 527, activate: false, previous: "other", foreground: foreground)
+            XCTAssertTrue(background.ok)
+            XCTAssertEqual(background.observed, opened.observed)
+            XCTAssertNil(background.postState)
+            XCTAssertTrue(background.changesBatchSurface(verb: "open"))
+        }
+        XCTAssertFalse(CommandExecutionOutcome(ok: true).changesBatchSurface(verb: "press"))
+    }
+
+    func testWorkspaceOpenDoesNotSubstituteTheRequestedNameOrReuseADeadPID() {
+        let unnamed = WorkspaceOpenReceipt(application: 3, pid: 71, bundleID: nil)
+        let result = unnamed.outcome(currentPID: 71, activate: true, previous: 3, foreground: 3)
+        XCTAssertEqual(result.observed, ["via": "workspace", "open_pid": "71"])
+        XCTAssertNil(result.postState)
+        for pid: pid_t? in [nil, 0, 72] {
+            let stale = unnamed.outcome(currentPID: pid, activate: true, previous: nil, foreground: 3)
+            XCTAssertFalse(stale.ok)
+            XCTAssertEqual(stale.code, .effectUnknown)
+            XCTAssertTrue(stale.observed.isEmpty)
+        }
+        let missing = WorkspaceOpenReceipt(application: 4, pid: -1, bundleID: "com.apple.finder")
+        XCTAssertEqual(missing.outcome(currentPID: -1, activate: true, previous: 3, foreground: 4).code, .effectUnknown)
+    }
+
+    func testWorkspaceOpenBindsSettlementToTheVerifiedHandler() throws {
+        let snapshot = DisplayFrameFence().recordFrame(displayID: 1, displayRect: CGRect(x: 0, y: 0, width: 8, height: 8),
+                                                       frameWidth: 8, frameHeight: 8, scale: 1).snapshot
+        let baseline = ActionFrameBaseline(cmdID: "open", seq: 9, snapshot: snapshot, pid: 41,
+                                           grid: [UInt8](repeating: 30, count: 64), epoch: 2)
+        func payload(_ mode: SkydiveMode = .drive, _ name: String = "\u{8ba1}\u{7b97}\u{5668}") -> ComputerCommandsPayload {
+            ComputerCommandsPayload(cmdId: "open", mode: mode, frameSeq: 9, frameGen: snapshot.frameGen,
+                                    inputCapturePID: 41, cmds: [ComputerCommand(line: "open", verb: "open", args: [.string(name)])])
+        }
+        let app = WorkspaceOpenReceipt(application: 2, pid: 74, bundleID: "com.apple.calculator")
+        let launch = app.outcome(currentPID: 74, activate: true, previous: 1, foreground: 2)
+        let target = try XCTUnwrap(WorkspaceOpenTarget(payload: payload(), outcome: launch))
+        XCTAssertEqual(target.pid, 74)
+        XCTAssertTrue(target.accepts(74))
+        XCTAssertFalse(target.accepts(41))
+        XCTAssertFalse(target.accepts(nil))
+        let waiter = try XCTUnwrap(target.waiter(baseline: baseline, generation: 1))
+        let time = launch.completedMonotonicMs
+        waiter.observe(.init(pid: 41, kind: .windowCreated, timestampMs: time + 1))
+        waiter.observe(.init(pid: 74, kind: .windowCreated, timestampMs: time - 1))
+        XCTAssertNil(waiter.enrich(launch.postState, decision: .pending).windowOpened)
+        waiter.observe(.init(pid: 74, kind: .windowCreated, timestampMs: time + 2))
+        XCTAssertEqual(waiter.enrich(launch.postState, decision: .pending).windowOpened, true)
+        let inactive = app.outcome(currentPID: 74, activate: true, previous: 1, foreground: 1)
+        XCTAssertNil(WorkspaceOpenTarget(payload: payload(), outcome: inactive))
+        XCTAssertNil(WorkspaceOpenTarget(payload: payload(.dryRun), outcome: launch))
+        let url = WorkspaceOpenReceipt(application: 3, pid: 88, bundleID: "com.apple.Safari")
+        let browser = url.outcome(currentPID: 88, activate: false, previous: nil, foreground: nil)
+        let urlRequest = payload(.background, "https://example.com")
+        XCTAssertEqual(WorkspaceOpenTarget(payload: urlRequest, outcome: browser)?.pid, 88)
+        XCTAssertNil(browser.postState)
+    }
+
     func testOpenTargetResolvesStrictHttpAndHttpsURLsAndRejectsDangerousSchemes() {
         let fence = DisplayFrameFence()
         _ = fence.recordFrame(displayID: 1, displayRect: CGRect(x: 0, y: 0, width: 1440, height: 900), frameWidth: 1440, frameHeight: 900, scale: 2.0)
@@ -708,6 +959,20 @@ final class HyperHarnessTests: XCTestCase {
         XCTAssertTrue(validOutcome.ok)
         XCTAssertEqual(validOutcome.postState?.windowOpened, true)
         XCTAssertNotNil(validOutcome.postState?.appActivated)
+
+        // Cleanup and waits may follow an open. Neither may clear its input barrier.
+        let batch = ComputerCommandsPayload(
+            cmdId: "cmd-open-url-batch", mode: .dryRun, frameSeq: 1, frameGen: 1,
+            cmds: validPayload.cmds + [
+                ComputerCommand(line: "wait 0", verb: "wait", args: [.int(0)]),
+                ComputerCommand(line: "release all", verb: "release", args: [.string("all")]),
+                ComputerCommand(line: "press return", verb: "press", args: [.string("return")]),
+            ]
+        )
+        let blocked = executor.execute(payload: batch)
+        XCTAssertFalse(blocked.ok)
+        XCTAssertEqual(blocked.error, "surface_changed")
+        XCTAssertEqual(blocked.abortedAt, 3)
 
         // Dangerous / non-http(s) schemes MUST fail closed both in resolveOpenTarget and execute (even dry-run).
         for bad in ["javascript:alert(1)", "file:///etc/passwd", "ssh://user@host", "data:text/html,hi", "ftp://example.com/a", "https://", "http:///missing-host"] {

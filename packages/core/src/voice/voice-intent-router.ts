@@ -56,13 +56,22 @@ export function retractsSpokenLaunch(text: string): boolean {
   // Dictation frequently drops punctuation or repeats the original target.
   // A second destination is a distinct instruction, not a cancellation.
   const compact = phrase.replaceAll(" ", "");
+  if (
+    /^(?:\u8bf7)?(?:\u6253\u5f00|\u542f\u52a8).+?(?:\u7b97\u4e86|\u53d6\u6d88(?:\u64cd\u4f5c)?|\u4e0d\u7528\u4e86|\u522b\u5f00\u4e86)$/u.test(
+      compact,
+    ) ||
+    /^(?:please )?(?:open|launch) .+ (?:cancel(?: that)?|never ?mind|forget it)$/u.test(
+      phrase,
+    )
+  )
+    return true;
   const zh =
     /^\u8bf7?(?:(?:\u6253\u5f00|\u542f\u52a8)(.*?)(?:\u4e0d|\u7b49\u7b49)?)?(?:\u5148)?(?:\u522b|\u4e0d\u8981)(?:\u6253\u5f00|\u542f\u52a8)(.*)$/u.exec(
       compact,
     );
   if (zh) {
     const target = zh[2]!.replace(/\u4e86$/u, "");
-    return zh[1] === undefined
+    return !zh[1]
       ? !/(?:\u6253\u5f00|\u542f\u52a8)/u.test(target)
       : !target || target === "\u5b83" || target === zh[1];
   }
@@ -151,6 +160,8 @@ export interface VoiceRouteContext {
   readonly dictationActive?: boolean;
   readonly activeTaskRunning?: boolean;
   readonly frontmostApp?: string;
+  /** Diagnostic only. Never forwarded to the model. */
+  readonly prefetch?: boolean;
 }
 
 export interface VoiceRouterModel {
@@ -570,18 +581,36 @@ export class VoiceIntentRouter {
     }
 
     // An undecided interruption must not replace an active task with ambient speech.
-    const fallback: VoiceRouteDecision = context.activeTaskRunning
-      ? { intent: "ignore" }
-      : { intent: "look" };
+    const active = Boolean(context.activeTaskRunning);
+    const prefetch = context.prefetch === true;
+    let timedOut = false;
+    const fallback = (): VoiceRouteDecision => {
+      // Provider errors and cancellation reasons may include user text.
+      // Attribute the first abort even if the adapter settles much later.
+      const reason = timedOut
+        ? "timeout"
+        : signal?.aborted
+          ? "cancelled"
+          : "provider_error";
+      const level = reason === "cancelled" ? "info" : "warn";
+      this.#logger[level]("skydive.voice.router_fallback", {
+        reason,
+        prefetch,
+        active,
+      });
+      return active ? { intent: "ignore" } : { intent: "look" };
+    };
     const payload = JSON.stringify({
       transcript: trimmed,
       dictation_active: context.dictationActive ?? this.#dictationActive,
-      active_task_running: Boolean(context.activeTaskRunning),
+      active_task_running: active,
       ...(context.frontmostApp ? { frontmost_app: context.frontmostApp } : {}),
     });
 
     const timeoutAbort = new AbortController();
     const timer = setTimeout(() => {
+      if (timeoutAbort.signal.aborted) return;
+      timedOut = true;
       timeoutAbort.abort(new Error("voice_router_timeout"));
     }, this.#timeoutMs);
     timer.unref?.();
@@ -591,7 +620,7 @@ export class VoiceIntentRouter {
     };
     if (signal?.aborted) {
       clearTimeout(timer);
-      return fallback;
+      return fallback();
     }
     signal?.addEventListener("abort", onExternalAbort, { once: true });
 
@@ -601,15 +630,10 @@ export class VoiceIntentRouter {
         VOICE_ROUTER_SYSTEM_PROMPT,
         timeoutAbort.signal,
       );
-      if (timeoutAbort.signal.aborted) {
-        return fallback;
-      }
+      if (timeoutAbort.signal.aborted) return fallback();
       return parseVoiceRouteResponse(raw);
-    } catch (error) {
-      this.#logger.warn("skydive.voice.router_fallback", {
-        reason: error instanceof Error ? error.message : String(error),
-      });
-      return fallback;
+    } catch {
+      return fallback();
     } finally {
       clearTimeout(timer);
       signal?.removeEventListener("abort", onExternalAbort);

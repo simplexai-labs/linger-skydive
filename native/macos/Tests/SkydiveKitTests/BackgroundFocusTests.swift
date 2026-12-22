@@ -21,6 +21,22 @@ final class BackgroundFocusTests: XCTestCase {
         XCTAssertFalse(start.matches(target(secure: true), equal: ==))
     }
 
+    func testSpeechFocusBindsWindowAndControlToOneUtterance() throws {
+        let payload = ComputerCommandsPayload(cmdId: "speech", mode: .drive, frameSeq: 2, frameGen: 2,
+            inputCapturePID: 42, inputSpeechSeq: 17)
+        let decoded = try JSONDecoder().decode(ComputerCommandsPayload.self, from: JSONEncoder().encode(payload))
+        let sequence = try XCTUnwrap(decoded.inputSpeechSeq)
+        let start = SpeechFocus(sequence: sequence, target: target())
+        XCTAssertTrue(start.matches(sequence: 17, live: target(), equal: ==))
+        XCTAssertFalse(start.matches(sequence: 18, live: target(), equal: ==))
+        XCTAssertFalse(start.matches(sequence: 17, live: target(window: "other"), equal: ==))
+        XCTAssertFalse(start.matches(sequence: 17, live: target("replacement"), equal: ==))
+        XCTAssertFalse(start.matches(sequence: 17, live: target(secure: true), equal: ==))
+        XCTAssertFalse(start.matches(sequence: 17, live: nil, equal: ==))
+        let noWindow = SpeechFocus(sequence: sequence, target: target(window: nil))
+        XCTAssertFalse(noWindow.matches(sequence: 17, live: target(window: nil), equal: ==))
+    }
+
     func testOnlyExplicitCurrentPlanCanWriteWhenTheAppHasNoLiveFocus() {
         func allows(_ table: String = "t1", plan: String? = "t1", window: CGWindowID? = 101,
                     live: CGWindowID? = 101, focused: Bool? = nil) -> Bool {

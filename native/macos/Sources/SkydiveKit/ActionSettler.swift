@@ -62,6 +62,7 @@ public final class AXObserverMonitor: @unchecked Sendable {
         (kAXMenuOpenedNotification as CFString, .menuOpened),
         (kAXMenuClosedNotification as CFString, .menuClosed),
         (kAXFocusedUIElementChangedNotification as CFString, .focusChanged),
+        (kAXFocusedWindowChangedNotification as CFString, .focusChanged),
         (kAXValueChangedNotification as CFString, .valueChanged),
         (kAXUIElementDestroyedNotification as CFString, .uiElementDestroyed),
     ]

@@ -1,3 +1,4 @@
+import AppKit
 import CommonCrypto
 import Foundation
 import Network
@@ -760,6 +761,18 @@ public final class ControlSocketClient: @unchecked Sendable {
         return Data(digest).base64EncodedString()
     }
 
+    // Launch Services resolves the handler locally without opening a URL.
+    // Never expose an arbitrary app path or a user-defined bundle name.
+    private static func defaultBrowser() -> [String] {
+        guard let url = URL(string: "https://example.invalid/"),
+              let app = NSWorkspace.shared.urlForApplication(toOpen: url) else { return [] }
+        switch Bundle(url: app)?.bundleIdentifier {
+        case "com.google.Chrome": return ["browser.chrome"]
+        case "com.apple.Safari": return ["browser.safari"]
+        default: return []
+        }
+    }
+
     private func sendAuthFrame() {
         sendText(
             type: "auth",
@@ -769,7 +782,7 @@ public final class ControlSocketClient: @unchecked Sendable {
                 "protocol_minor": .int(Int64(SkydiveProtocolConstants.protocolMinorVersion)),
                 "app_version": .string(appVersion),
                 "pid": .int(Int64(ProcessInfo.processInfo.processIdentifier)),
-                "capabilities": .array(SkydiveProtocolConstants.companionCapabilities.map { .string($0) }),
+                "capabilities": .array((SkydiveProtocolConstants.companionCapabilities + Self.defaultBrowser()).map { .string($0) }),
             ]
         )
     }

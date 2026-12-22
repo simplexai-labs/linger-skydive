@@ -21,6 +21,7 @@ import {
 } from "./compatible.mjs";
 import {
   isolatedRuntime,
+  initialVoiceMode,
   bindSpeechModels,
   modelId,
   resilientLocalVoice,
@@ -120,6 +121,39 @@ export function previewTurnMetrics(fields) {
   };
 }
 
+// The interactive microphone trial has the same allowlist on both sides of
+// the speech bridge. Keep the actual recognition, never substitute a fixture.
+export function microphoneSample(text) {
+  if (
+    typeof text !== "string" ||
+    text.length > 90 ||
+    /[\p{Cc}\p{Default_Ignorable_Code_Point}]/u.test(text)
+  )
+    return;
+  const heard = text
+    .normalize("NFKC")
+    .trim()
+    .replace(/\s+/gu, "")
+    .replace(/[.。!]$/u, "");
+  return [
+    ["launch", /^打开计算器$/u],
+    ["compound", /^打开计算器,?计算(?:98|九十八)(?:乘以?|×|\*)(?:98|九十八)$/u],
+    [
+      "mixed",
+      /^打开Calculator,?计算(?:98|九十八)(?:乘以?|×|\*)(?:98|九十八)$/iu,
+    ],
+    ["operation", /^计算(?:98|九十八)(?:乘以?|×|\*)(?:98|九十八)$/u],
+    ["question", /^(?:98|九十八)(?:乘以?|×|\*)(?:98|九十八)等于多少\??$/u],
+    ["english", /^open(?:the)?calculator$/iu],
+    ["greeting", /^(?:你好|hello|hi)$/iu],
+    [
+      "retract",
+      /^打开(?:计算器)?[,。.]?(?:不[,。.]?)?(?:不要|别)打开(?:计算器)?$/u,
+    ],
+    ["stop", /^(?:停止|停下|停|stop|cancel)$/iu],
+  ].find(([, pattern]) => pattern.test(heard))?.[0];
+}
+
 export async function launchPreview({
   SkydiveModule,
   SkydiveModelBridge,
@@ -141,6 +175,21 @@ export async function launchPreview({
   const backend = option("--practice-backend");
   const timing = process.argv.includes("--practice-timing");
   const voiceTrial = option("--practice-voice");
+  const microphoneTrial = process.argv.includes("--practice-microphone");
+  const speechRoute = option("--practice-speech");
+  const playbackTrial = process.argv.includes("--practice-playback");
+  if (playbackTrial && !microphoneTrial)
+    throw Error("Playback checks require an isolated microphone trial");
+  if (
+    speechRoute !== undefined &&
+    (!microphoneTrial || !["off", "local-live"].includes(speechRoute))
+  )
+    throw Error("Speech checks require an isolated microphone trial");
+  if (
+    microphoneTrial &&
+    (!run || acceptance || !timing || voiceTrial || backend !== "terra")
+  )
+    throw Error("Microphone checks require an isolated, interactive run");
   if (
     voiceTrial !== undefined &&
     (!run || acceptance || !timing || backend !== "terra")
@@ -203,6 +252,19 @@ export async function launchPreview({
       }) + "\n",
       { mode: 0o600 },
     );
+  function acceptedSpeech(text, event) {
+    const sample = microphoneSample(text);
+    log(event, {
+      sample,
+      accepted: !!sample,
+      chinese: /\p{Script=Han}/u.test(text),
+      digits: /\d/u.test(text),
+      length: Math.min(200, text?.length ?? 0),
+      calculator: /计算器|calculator/iu.test(text),
+      numberCount: Math.min(3, (text.match(/98|九十八/gu) ?? []).length),
+    });
+    return !!sample;
+  }
   const previewShortcut = "Command+Shift+Space";
   const config = new ConfigStore(join(profile, "config.json"), {
     skydive: {
@@ -210,8 +272,10 @@ export async function launchPreview({
       ...selected,
       ...(run ? { coordinateSpace: "norm1000" } : {}),
       mode: "drive",
-      voiceMode: "off",
-      voiceModeExplicit: true,
+      ...(speechRoute
+        ? { voiceMode: speechRoute, voiceModeExplicit: true }
+        : {}),
+      ...(microphoneTrial ? { spokenRepliesEnabled: true } : {}),
       launcherShortcut: previewShortcut,
       supportsVision: true,
     },
@@ -226,6 +290,14 @@ export async function launchPreview({
       "无法读取验收副本的设置。为保留已选模型，未使用默认值启动。",
     );
     return app.quit();
+  }
+  const storedVoice = config.get().skydive ?? {};
+  if (!Object.hasOwn(storedVoice, "voiceMode")) {
+    const voiceMode = initialVoiceMode(
+      storedVoice,
+      !verify && !voiceTrial && !acceptance && local.hasVoice,
+    );
+    config.update({ skydive: { ...storedVoice, voiceMode } });
   }
   const viaTerra = process.argv.includes("--practice-terra-ssh");
   const tunnel = process.argv.includes("--practice-ssh");
@@ -287,11 +359,12 @@ export async function launchPreview({
         { probeSidecarHealth: true, healthTimeoutMs: 1500 },
       );
       if (!cfg.sttAdapter?.isLocalOnly) throw Error("本地语音识别服务未就绪。");
+      if (!cfg.ttsAdapter?.isLocalOnly) throw Error("本地语音播报服务未就绪。");
     }
     async resolveVoiceConfigAsync(settings, options) {
       if (settings.voiceMode !== "local-live")
         return super.resolveVoiceConfigAsync(settings, options);
-      return resilientLocalVoice(
+      const cfg = await resilientLocalVoice(
         () =>
           super.resolveVoiceConfigAsync(settings, {
             ...options,
@@ -299,6 +372,53 @@ export async function launchPreview({
           }),
         () => local.speech(),
       );
+      if (!microphoneTrial) return cfg;
+      const stt = cfg.sttAdapter,
+        tts = cfg.ttsAdapter;
+      return {
+        ...cfg,
+        sttAdapter: {
+          ...stt,
+          async transcribe(wav, options) {
+            const start = Date.now();
+            log("lab.asr.start", { bytes: wav.byteLength });
+            try {
+              const res = await stt.transcribe(wav, options);
+              if (options?.signal?.aborted) return { text: "" };
+              if (!acceptedSpeech(res?.text ?? "", "lab.asr.recognized"))
+                return { text: "" };
+              return res;
+            } finally {
+              log("lab.asr.end", {
+                ms: Date.now() - start,
+                cancelled: !!options?.signal?.aborted,
+              });
+            }
+          },
+        },
+        ttsAdapter: {
+          ...tts,
+          async *synthesizeStream(text, options) {
+            let bytes = 0;
+            const start = Date.now();
+            log("lab.tts.start");
+            try {
+              for await (const chunk of tts.synthesizeStream(text, options)) {
+                if (!bytes && chunk.byteLength)
+                  log("lab.tts.first", { ms: Date.now() - start });
+                bytes += chunk.byteLength;
+                yield chunk;
+              }
+            } finally {
+              log("lab.tts.end", {
+                bytes,
+                ms: Date.now() - start,
+                cancelled: !!options?.signal?.aborted,
+              });
+            }
+          },
+        },
+      };
     }
     discoverLocalState() {
       const state = bindSpeechModels(super.discoverLocalState());
@@ -841,6 +961,16 @@ export async function launchPreview({
       app.exit(0);
     });
   });
+  const routeFallback = (fields) => {
+    const reason = ["timeout", "cancelled", "provider_error"].find(
+      (v) => v === fields?.reason,
+    );
+    log("skydive.voice.router_fallback", {
+      reason,
+      prefetch: fields?.prefetch === true,
+      active: fields?.active === true,
+    });
+  };
   await sky.start({
     config,
     bus,
@@ -848,6 +978,15 @@ export async function launchPreview({
       info: (evt, fields) => {
         if (evt === "skydive.turn_finished")
           log(evt, previewTurnMetrics(fields));
+        else if (evt === "skydive.voice.router_fallback") routeFallback(fields);
+        else if (
+          run &&
+          [
+            "skydive.voice.speech_release_incomplete",
+            "skydive.voice.speech_hold_timeout",
+          ].includes(evt)
+        )
+          log(evt);
       },
       warn: (evt, fields) => {
         // Record the parser category only, never a model line or a prompt.
@@ -862,6 +1001,7 @@ export async function launchPreview({
           ].includes(fields?.code)
         )
           log(evt, { code: fields.code });
+        else if (evt === "skydive.voice.router_fallback") routeFallback(fields);
         else log(evt);
       },
       error: (evt) => log(evt),
@@ -938,11 +1078,115 @@ export async function launchPreview({
       );
     let frames = 0;
     let submission = 0;
+    // Real acoustic checks use the production speech and execution paths.
+    // Discard incidental room speech before any history, logging or network
+    // use. Never replace recognized words with the requested test phrase.
+    if (microphoneTrial) {
+      // Play the same neutral reference through the companion on both
+      // routes. The interrupting command must arrive through the microphone.
+      let armed = true;
+      let listening = false;
+      if (playbackTrial)
+        engine.on("micState", ({ state }) => {
+          listening = state === "listening";
+          if (state === "off") armed = true;
+          if (!armed || !listening) return;
+          armed = false;
+          setTimeout(() => {
+            if (!listening || !engine.server.isClientConnected) return;
+            log("lab.microphone.reference");
+            engine.server.sendJson("say", {
+              text: "We are walking along the river and watching the boats return to the harbor. ".repeat(
+                2,
+              ),
+              speak: true,
+            });
+          }, 400).unref();
+        });
+      const emit = engine.server.emit.bind(engine.server);
+      engine.server.emit = (event, ...args) => {
+        if (event === "message") {
+          const { type, data } = args[0] ?? {};
+          if (
+            type === "input.text" &&
+            (data?.source !== "voice" ||
+              !acceptedSpeech(data.text, "lab.microphone.final"))
+          )
+            return false;
+          if (
+            type === "voice.speculative_pause" &&
+            data?.partial_text &&
+            !microphoneSample(data.partial_text)
+          )
+            args[0] = {
+              ...args[0],
+              data: { ...data, partial_text: undefined },
+            };
+          if (type === "ui.action" && data?.action === "stop")
+            log("lab.microphone.stop");
+          if (
+            type === "audio.playback.state" ||
+            type === "audio.playback_state"
+          )
+            log("lab.microphone.playback", {
+              playing: data?.playing === true || data?.speaking === true,
+              speaker: data?.route === "speaker",
+              duplex: data?.aec_full_duplex === true,
+            });
+        }
+        return emit(event, ...args);
+      };
+    }
+    if (run)
+      engine.on("voiceRouteDecision", (decision) => {
+        const intent = [
+          "stop",
+          "ignore",
+          "look",
+          "open_app",
+          "press_key",
+          "dictate",
+        ].find((v) => v === decision.intent);
+        log("lab.voice.decision", { intent });
+      });
     const gameCommands = new Map();
     let confirmation;
     let replyRequest,
       replyParts,
       visibleMessages = 0;
+    function markInput(data) {
+      // A stop or retraction is an input boundary, not a new task. Keep
+      // recording any actual commands and completions independently.
+      if (
+        microphoneTrial &&
+        ["stop", "retract"].includes(microphoneSample(data.text))
+      )
+        return;
+      submission++;
+      gameCommands.clear();
+      confirmation = undefined;
+      replyRequest = requestName(data.text);
+      visibleMessages = 0;
+      replyParts =
+        requests && Object.hasOwn(requests.replies, replyRequest)
+          ? []
+          : undefined;
+      log("practice.submitted", {
+        ...sample(),
+        request: replyRequest,
+        source: data.source === "voice" ? "voice" : "editor",
+        targetPid: data.target_pid,
+        submittedMs: data.submitted_monotonic_ms,
+      });
+    }
+    if (microphoneTrial)
+      engine.on("voiceTranscript", (text) => {
+        if (engine.voice.voiceMode === "local-live") {
+          if (!acceptedSpeech(text, "lab.microphone.final"))
+            throw Error("Unfiltered local trial input");
+          markInput({ text, source: "voice" });
+        }
+      });
     const labelSample = () => {
       if (!requests || !Object.hasOwn(requests.tier0, replyRequest)) return {};
       const frame = engine.frameRing.latestComplete()?.meta;
@@ -998,6 +1242,31 @@ export async function launchPreview({
     engine.server.prependListener("message", ({ type, data }) => {
       if (
         run &&
+        [
+          "mic.state",
+          "voice.speech_onset",
+          "voice.speech_resumed",
+          "voice.speculative_pause",
+          "input.audio.start",
+          "input.audio.end",
+        ].includes(type)
+      ) {
+        log("lab.voice", {
+          kind: type,
+          state: [
+            "listening",
+            "off",
+            "muted",
+            "unavailable",
+            "paused",
+            "connecting",
+          ].find((v) => v === data?.state),
+          commit: typeof data?.commit === "boolean" ? data.commit : undefined,
+          seq: Number.isSafeInteger(data?.seq) ? data.seq : undefined,
+        });
+      }
+      if (
+        run &&
         type === "ax.elements" &&
         Number.isSafeInteger(data.frame_seq)
       ) {
@@ -1032,6 +1301,12 @@ export async function launchPreview({
           );
           log("lab.capture", {
             frame: data.seq,
+            gen: data.frame_gen,
+            foreground: data.capture_bundle_id === data.frontmost_bundle_id,
+            revision: data.interruption_revision,
+            exclusion: data.exclusion_epoch,
+            launch: data.request_id?.startsWith("launch-") || undefined,
+            captureMs: data.capture_monotonic_ms,
             still: data.lab_still === true,
             verifying: !!data.verification_cmd_id,
             sampleMs,
@@ -1042,23 +1317,7 @@ export async function launchPreview({
           });
         }
       }
-      if (type === "input.text") {
-        submission++;
-        gameCommands.clear();
-        confirmation = undefined;
-        replyRequest = requestName(data.text);
-        visibleMessages = 0;
-        replyParts =
-          requests && Object.hasOwn(requests.replies, replyRequest)
-            ? []
-            : undefined;
-        log("practice.submitted", {
-          ...sample(),
-          request: replyRequest,
-          targetPid: data.target_pid,
-          submittedMs: data.submitted_monotonic_ms,
-        });
-      }
+      if (type === "input.text") markInput(data);
       if (run && type === "confirm.response") {
         log("practice.decision", {
           submission,
@@ -1117,11 +1376,39 @@ export async function launchPreview({
         try {
           if (
             sent &&
+            type === "computer.label.updated" &&
+            [
+              "done",
+              "error",
+              "idle",
+              "paused",
+              "working",
+              "thinking",
+              "acting",
+              "waiting",
+            ].includes(data.state)
+          ) {
+            log("lab.label", { state: data.state, submission });
+          }
+          if (
+            sent &&
             (type === "say" || (type === "ink.draw" && data.shape === "answer"))
           ) {
             visibleMessages++;
+            if (microphoneTrial)
+              log("lab.microphone.reply", {
+                submission,
+                matched: /(?:^|[^0-9])9,?604(?:$|[^0-9])|九千六百零四/u.test(
+                  data.text,
+                ),
+              });
             replyParts?.push(data.text.trim());
           }
+          if (microphoneTrial && sent && type === "computer.commands")
+            log("lab.microphone.dispatch", {
+              submission,
+              actions: data.cmds.length,
+            });
           if (sent && type === "computer.commands" && data.cmds.length === 1) {
             const cmd = data.cmds[0];
             if (
@@ -1232,6 +1519,20 @@ export async function launchPreview({
         visibleMessages,
         turn: result.turnId,
         reason: result.cancelledReason,
+        failure: [
+          "app_launch_unconfirmed",
+          "stale_context",
+          "command_failed",
+          "no_post_action_frame",
+          "no_inspect_frame",
+          "capture_target_changed",
+          "effect_unknown",
+          "command_result_timeout",
+          "stagnant_ui_loop",
+          "action_mode_required",
+          "unverified_result",
+          "instant_target_unavailable",
+        ].find((v) => v === result.errorCode),
         modelSteps: result.telemetry?.steps?.filter(
           (step) => step.source === "model",
         ).length,
@@ -1255,6 +1556,33 @@ export async function launchPreview({
             verb: command.verb,
             executed,
             ok: commandResult?.ok,
+            status: commandResult?.status,
+            abortedAt: commandResult?.aborted_at,
+            completedMs: commandResult?.completed_monotonic_ms,
+            startedMs: commandResult?.started_monotonic_ms,
+            focusChanged: commandResult?.post_state?.focus_changed,
+            activated:
+              command.verb === "open"
+                ? !!commandResult?.post_state?.app_activated
+                : undefined,
+            indexed: command.elementIndex !== undefined,
+            failure: [
+              "screen_edge",
+              "pointer_position_required",
+              "missing_target_point",
+              "unknown_element",
+              "guardian_denied",
+              "open_app_failed",
+              "stale_context",
+              "stale_display_frame",
+              "review_in_progress",
+              "app_not_found",
+              "effect_unknown",
+              "unsupported_action",
+              "secure_input",
+              "target_changed",
+              "permission_denied",
+            ].find((v) => v === commandResult?.error),
             requestedMs: command.verb === "hold" ? command.waitMs : undefined,
             timedRelease: commandResult?.observed?.timed_release === "space",
             ...(run && requests && replyRequest
@@ -1349,6 +1677,12 @@ export async function launchPreview({
   const status = {
     ...(run ? actualBackend() : {}),
     media: sky.getStatus().companionConnected,
+    voiceMode: engine.getSettingsState().voiceMode,
+    voiceChosen: config.get().skydive?.voiceModeExplicit === true,
+    actualVoice: engine.voice.voiceMode,
+    stt: engine.voice.hasSttAdapter,
+    tts: !!engine.voice.ttsAdapter,
+    handsFree: engine.voice.isHandsFree,
     settings: sky.verificationChannel.connected,
     nativeBuild,
     engineDigest: spec.engineDigest,
@@ -1363,6 +1697,21 @@ export async function launchPreview({
     sqlite: !!engine.memory?.path,
     core: engine instanceof PreviewCore.SkydiveEngine,
   };
+  if (
+    microphoneTrial &&
+    ((speechRoute && status.voiceMode !== speechRoute) ||
+      status.actualVoice !== status.voiceMode ||
+      (status.voiceMode === "local-live" &&
+        !(status.stt && status.tts && status.handsFree)))
+  ) {
+    log("lab.microphone.unavailable", {
+      voiceMode: status.voiceMode,
+      actualVoice: status.actualVoice,
+      stt: status.stt,
+      tts: status.tts,
+    });
+    throw Error("Microphone route mismatch");
+  }
   log("ready", status);
   if (voiceTrial) {
     try {

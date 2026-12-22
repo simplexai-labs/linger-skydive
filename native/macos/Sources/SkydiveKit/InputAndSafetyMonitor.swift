@@ -1589,6 +1589,13 @@ public struct CommandExecutionOutcome: Sendable {
              completedMonotonicMs: completedMonotonicMs, abortedAt: abortedAt, postState: postState)
     }
 
+    // A background open can rebind the target without activating a window.
+    // Later inputs must wait for a new observation even with no post_state.
+    func changesBatchSurface(verb: String) -> Bool {
+        ok && (verb == "open" || postState?.windowOpened == true ||
+               postState?.menuInvoked == true || postState?.appActivated != nil)
+    }
+
     private static func inferCode(ok: Bool, error: String?, nackReason: String?) -> CommandResultCode {
         if ok { return .ok }
         let key = error ?? nackReason ?? ""
@@ -1615,6 +1622,34 @@ public enum OpenTargetKind: Equatable, Sendable {
     case app(URL)
     case folder(URL)
     case webURL(URL)
+}
+
+/// Preserve the process returned by LaunchServices. App names, paths and URLs
+/// are requests, not evidence of a particular handler or a newly opened window.
+struct WorkspaceOpenReceipt<Process: Equatable> {
+    let application: Process
+    let pid: pid_t
+    let bundleID: String?
+
+    func outcome(currentPID: pid_t?, activate: Bool, previous: Process?, foreground: Process?) -> CommandExecutionOutcome {
+        guard pid > 0, currentPID == pid else {
+            return CommandExecutionOutcome(ok: false).withUnknownEffect()
+        }
+        var observed = ["via": "workspace", "open_pid": String(pid)]
+        if let bundleID, !bundleID.isEmpty { observed["open"] = bundleID }
+        var post = CommandPostState()
+        // NSRunningApplication equality compares instances even across PID reuse.
+        if activate {
+            // LaunchServices may have opened the target even if it failed to
+            // become frontmost. Never retry or bind input to that foreground.
+            guard foreground == application else {
+                return CommandExecutionOutcome(ok: false).withUnknownEffect()
+            }
+            post.appActivated = observed["open"]
+            if let previous, previous != application { post.focusChanged = true }
+        }
+        return CommandExecutionOutcome(ok: true, observed: observed, postState: post.isEmpty ? nil : post)
+    }
 }
 
 /// Tracks actual input events, not preparatory cursor movement or time spent waiting.
@@ -2097,6 +2132,30 @@ public final class CommandExecutor: @unchecked Sendable {
         CommandExecutionOutcome(ok: false, error: "guardian_denied", status: .skipped, code: .executionFailed)
     }
 
+    // A focus reference can only narrow a single plain input. It is neither
+    // an instruction to focus a control nor a substitute for Guardian.
+    static func isBoundInput(_ payload: ComputerCommandsPayload) -> Bool {
+        guard payload.mode == .drive, payload.frameSeq > 0, let pid = payload.inputCapturePID, pid > 1,
+              let bundle = payload.targetBundleId,
+              AXSnapshotBuilder.browserBundles.contains(bundle) || AXSnapshotBuilder.itemEditorBundles.contains(bundle),
+              payload.cmds.count == 1, let command = payload.cmds.first,
+              let ref = command.inputFocus, !ref.tableId.isEmpty, ref.tableId != "latest",
+              ref.index > 0, ref.cueIndex == nil, command.element == nil, command.target == nil,
+              command.endTarget == nil, command.clickCount == nil,
+              command.args.count == 1, let input = command.args[0].stringValue
+        else { return false }
+        switch command.verb {
+        case "type":
+            guard !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, input.count <= 160 else { return false }
+            var forbidden = CharacterSet.controlCharacters.union(.newlines)
+            if bundle == "com.apple.Notes" { forbidden.remove(charactersIn: "\n") }
+            return input.rangeOfCharacter(from: forbidden) == nil &&
+                (!AXSnapshotBuilder.itemEditorBundles.contains(bundle) || !AXSecurityFilter.isHighEntropyToken(input))
+        case "press": return ["return", "enter"].contains(input.lowercased())
+        default: return false
+        }
+    }
+
     public func execute(
         payload: ComputerCommandsPayload,
         turnGeneration: UInt64? = nil,
@@ -2116,6 +2175,9 @@ public final class CommandExecutor: @unchecked Sendable {
     ) -> CommandExecutionOutcome {
         let permit = guardian.claim(payload)
         if payload.checkId != nil && permit == nil { return staleInput() }
+        if payload.cmds.contains(where: { $0.inputFocus != nil }), !Self.isBoundInput(payload) {
+            return staleInput()
+        }
         if let deadline = permit?.request.expiresAtMs, Date().timeIntervalSince1970 * 1000 >= deadline {
             return staleInput()
         }
@@ -2376,10 +2438,8 @@ public final class CommandExecutor: @unchecked Sendable {
                 if let sf = ps.settledFrameSeq { accumulatedPostState.settledFrameSeq = sf }
                 if let sm = ps.settleMs { accumulatedPostState.settleMs = sm }
                 if let sr = ps.settleReason { accumulatedPostState.settleReason = sr }
-                if ps.windowOpened == true || ps.menuInvoked == true || ps.appActivated != nil {
-                    previousChangedSurface = true
-                }
             }
+            if stepResult.changesBatchSurface(verb: verb) { previousChangedSurface = true }
             if let markerPt = stepResult.lastPointerPoint {
                 batchLastPointerPoint = markerPt
             }
@@ -2732,6 +2792,12 @@ public final class CommandExecutor: @unchecked Sendable {
         }
         func canDeliver() -> Bool {
             guard mayDeliver(at: nil) else { return false }
+            if let ref = cmd.inputFocus, verb == "press" {
+                guard let inputPID, held.isEmpty, let targetBundleId, targetBundleId == frontmostBundleIDProvider(),
+                      axBuilder.isCurrentInput(ref, pid: inputPID, bundle: targetBundleId, frameSeq: frameSeq, submit: true)
+                else { return false }
+                return frontmostPIDProvider() == inputPID && !secureInputChecker() && canAct()
+            }
             guard mailEdit else { return true }
             // Reuse the frame's AX identity after keyboard waits, at every
             // shortcut key-down and immediately before invoking a menu item.
@@ -2851,7 +2917,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     ok: true,
                     observed: ["via": "dry-run"],
                     postState: CommandPostState(
-                        appActivated: resolved.bundleID ?? appName,
+                        appActivated: resolved.bundleID,
                         focusChanged: true,
                         windowOpened: true
                     )
@@ -2861,33 +2927,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 return CommandExecutionOutcome(ok: false, error: "open_app_failed")
             }
             let activate = (mode == .drive)
-            let openResult = openTargetSynchronously(targetKind, activate: activate, canDeliver: canDeliver)
-            guard openResult.ok else {
-                if openResult.error == "cancelled" { return cancelledInput() }
-                let failed = CommandExecutionOutcome(ok: false, error: openResult.error ?? "open_app_failed")
-                return openResult.error == "open_timeout" ? failed.withUnknownEffect() : failed
-            }
-            if let pid = openResult.pid {
-                stateLock.withLock {
-                    lastTargetPID = pid
-                    if let bid = openResult.bundleID ?? resolved.bundleID {
-                        lastTargetBundleID = bid
-                    }
-                }
-            }
-            if activate {
-                Thread.sleep(forTimeInterval: 0.25)
-            }
-            let activatedName = openResult.bundleID ?? resolved.bundleID ?? appName
-            return CommandExecutionOutcome(
-                ok: true,
-                observed: ["via": "workspace", "open": activatedName],
-                postState: CommandPostState(
-                    appActivated: activatedName,
-                    focusChanged: activate,
-                    windowOpened: true
-                )
-            )
+            return openTargetSynchronously(targetKind, activate: activate, canDeliver: canDeliver)
 
         case "menu":
             guard let menuPath = cmd.args.first?.stringValue, !menuPath.isEmpty else {
@@ -3444,7 +3484,7 @@ public final class CommandExecutor: @unchecked Sendable {
             let delivery = postKeyCombo(combo, targetPID: targetPID, generation: generation, validate: {
                 canDeliver() && (backgroundFocus?.current() ?? (mode != .background))
             }, permitLive: permitLive, send: postKey)
-            if delivery == .notStarted, permit != nil || mailDelete || mailEdit { return staleInput() }
+            if delivery == .notStarted, permit != nil || mailDelete || mailEdit || cmd.inputFocus != nil { return staleInput() }
             if delivery == .notStarted, let backgroundFocus, !backgroundFocus.current() { return staleInput() }
             if let failure = delivery.failure(beforeStart: canAct() ? CommandExecutionOutcome(ok: false, error: "unknown_key_combo") : cancelledInput()) {
                 return failure
@@ -3543,6 +3583,12 @@ public final class CommandExecutor: @unchecked Sendable {
             let text = cmd.args.first?.stringValue ?? ""
             func typingFocus(_ pid: pid_t) -> AXSnapshotBuilder.FocusedControl? {
                 guard let focus = axBuilder.focusedControl(pid: pid) else { return nil }
+                if let ref = cmd.inputFocus {
+                    guard held.isEmpty, let targetBundleId, targetBundleId == frontmostBundleIDProvider(),
+                          axBuilder.isCurrentInput(ref, pid: pid, bundle: targetBundleId, frameSeq: frameSeq,
+                                                   submit: false, expected: focus.target),
+                          frontmostPIDProvider() == pid, focus.current() else { return nil }
+                }
                 if mail || NativeGuardian.isMail(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) {
                     guard axBuilder.isCurrentMailEditor(pid: pid, frameSeq: frameSeq, expected: focus.target),
                           focus.current() else { return nil }
@@ -3565,6 +3611,12 @@ public final class CommandExecutor: @unchecked Sendable {
             guard let owner = inputPID ?? frontmostPIDProvider(), owner == frontmostPIDProvider(),
                   owner > 0, owner != ownPID, !isPIDProtected(owner) else { return staleInput() }
             guard let focus = typingFocus(owner) else { return staleInput() }
+            if cmd.inputFocus != nil, let targetBundleId, AXSnapshotBuilder.itemEditorBundles.contains(targetBundleId) {
+                // An item body is one AX insertion. In particular a newline in
+                // Notes must never turn into a Return in a different field.
+                let result = axBuilder.performAXTypeFocused(focus: focus, text: text, emptyEditorOnly: true, canAct: canDeliver)
+                return backgroundAXOutcome(result, pid: owner, generation: generation) ?? staleInput()
+            }
             // A definitive AX "unsupported" is the only safe reason to fall back
             // to key events after attempting an insertion via a live IME focus.
             if !text.isEmpty, !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }),
@@ -4356,16 +4408,25 @@ public final class CommandExecutor: @unchecked Sendable {
     }
 
     private func openTargetSynchronously(_ target: OpenTargetKind, activate: Bool,
-                                         canDeliver: @escaping () -> Bool) -> (ok: Bool, pid: pid_t?, bundleID: String?, error: String?) {
+                                         canDeliver: @escaping () -> Bool) -> CommandExecutionOutcome {
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = activate
         let done = DispatchSemaphore(value: 0)
         final class OpenBox: @unchecked Sendable {
-            var pid: pid_t?
-            var bundleID: String?
+            var previous: NSRunningApplication?
+            var receipt: WorkspaceOpenReceipt<NSRunningApplication>?
             var errorMessage: String?
         }
         let box = OpenBox()
+        let completion: @Sendable (NSRunningApplication?, Error?) -> Void = { app, error in
+            defer { done.signal() }
+            if let app {
+                box.receipt = WorkspaceOpenReceipt(application: app, pid: app.processIdentifier,
+                                                   bundleID: app.bundleIdentifier)
+            }
+            // A localized workspace error can contain a URL or filesystem path.
+            if error != nil { box.errorMessage = "open_app_failed" }
+        }
 
         let launchWork = {
             let ws = NSWorkspace.shared
@@ -4374,39 +4435,19 @@ public final class CommandExecutor: @unchecked Sendable {
                 done.signal()
                 return
             }
+            if activate { box.previous = ws.frontmostApplication }
             switch target {
             case .app(let appURL):
-                ws.openApplication(at: appURL, configuration: cfg) { app, err in
-                    box.pid = app?.processIdentifier
-                    box.bundleID = app?.bundleIdentifier
-                    if let err {
-                        box.errorMessage = err.localizedDescription
-                    }
-                    done.signal()
-                }
+                ws.openApplication(at: appURL, configuration: cfg, completionHandler: completion)
             case .folder(let folderURL):
                 guard let finderURL = ws.urlForApplication(withBundleIdentifier: "com.apple.finder") else {
                     box.errorMessage = "finder_not_found"
                     done.signal()
                     return
                 }
-                ws.open([folderURL], withApplicationAt: finderURL, configuration: cfg) { app, err in
-                    box.pid = app?.processIdentifier
-                    box.bundleID = app?.bundleIdentifier ?? "com.apple.finder"
-                    if let err {
-                        box.errorMessage = err.localizedDescription
-                    }
-                    done.signal()
-                }
+                ws.open([folderURL], withApplicationAt: finderURL, configuration: cfg, completionHandler: completion)
             case .webURL(let webURL):
-                ws.open(webURL, configuration: cfg) { app, err in
-                    box.pid = app?.processIdentifier
-                    box.bundleID = app?.bundleIdentifier
-                    if let err {
-                        box.errorMessage = err.localizedDescription
-                    }
-                    done.signal()
-                }
+                ws.open(webURL, configuration: cfg, completionHandler: completion)
             }
         }
 
@@ -4419,12 +4460,30 @@ public final class CommandExecutor: @unchecked Sendable {
         }
 
         if done.wait(timeout: .now() + 5.0) == .timedOut {
-            return (false, nil, nil, "open_timeout")
+            return CommandExecutionOutcome(ok: false).withUnknownEffect()
         }
         if let err = box.errorMessage {
-            return (false, nil, nil, err)
+            if err == "cancelled" { return cancelledInput() }
+            let failure = CommandExecutionOutcome(ok: false, error: err)
+            return box.receipt == nil ? failure : failure.withUnknownEffect()
         }
-        return (true, box.pid, box.bundleID, nil)
+        guard let receipt = box.receipt else { return CommandExecutionOutcome(ok: false).withUnknownEffect() }
+        if activate { Thread.sleep(forTimeInterval: 0.25) }
+        let foreground = activate ? Self.frontApplication() : nil
+        let app = receipt.application
+        guard !privacyPolicy.isProtectedBundleID(receipt.bundleID), !privacyPolicy.isProtectedAppName(app.localizedName) else {
+            // The default URL handler can change between resolution and launch.
+            return CommandExecutionOutcome(ok: false, nackReason: "protected_app").withUnknownEffect()
+        }
+        let outcome = receipt.outcome(currentPID: app.isTerminated ? nil : app.processIdentifier,
+                                      activate: activate, previous: box.previous, foreground: foreground)
+        if outcome.ok {
+            stateLock.withLock {
+                lastTargetPID = receipt.pid
+                lastTargetBundleID = receipt.bundleID
+            }
+        }
+        return outcome
     }
 
     private func makeEventSource() -> CGEventSource? {

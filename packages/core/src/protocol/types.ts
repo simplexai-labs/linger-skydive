@@ -341,6 +341,8 @@ export interface ComputerCommandItem {
   readonly verb: string;
   readonly args: readonly (string | number)[];
   readonly element?: ComputerCommandElementRef;
+  /** Require this editor to still be focused before inserting or submitting a browser query. */
+  readonly input_focus?: ComputerCommandElementRef;
   readonly target?: ComputerCommandTargetPoint;
   readonly end_target?: ComputerCommandTargetPoint;
   readonly click_count?: number;
@@ -362,6 +364,8 @@ export interface StreamingCommandUpdate {
 }
 
 export interface ComputerCommandsData {
+  /** A focus-relative first keyboard action must still address the speech-onset control. */
+  readonly input_speech_seq?: number;
   readonly check_id?: string;
   readonly input_capture_pid?: number;
   readonly cmd_id: string;

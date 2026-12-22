@@ -3,6 +3,186 @@ import XCTest
 @testable import SkydiveKit
 
 final class SpeechHoldTests: XCTestCase {
+    func testEarlyFinalDuringAShortPauseKeepsTheCorrectionInOneUtterance() throws {
+        var vad = VoiceActivityEndpointDetector()
+        var held = HeldDictation()
+        let audio = Data(repeating: 1, count: PCMChunker.defaultChunkBytes)
+        let quiet = Data(repeating: 0, count: PCMChunker.defaultChunkBytes)
+        for _ in 0..<3 { _ = vad.processLevel(0.9) }
+        XCTAssertTrue(vad.inSpeech)
+        held.appendFinal("open Notes")
+        for i in 0..<10 {
+            // The coordinator checks delivery before advancing the VAD.
+            XCTAssertTrue(vad.requiresDelivery(0))
+            XCTAssertEqual(held.deliver(quiet, speech: vad.containsSpeech(0), at: Double(i * 40)), .queued)
+            let event = vad.processLevel(0)
+            if i == 9 { XCTAssertEqual(event, .speculativePause(pauseMs: 400)) }
+        }
+        XCTAssertNil(held.pending)
+        XCTAssertEqual(held.deliver(audio, speech: vad.containsSpeech(0.9), at: 400), .restart)
+        XCTAssertEqual(vad.processLevel(0.9), .speechResumed)
+        XCTAssertEqual(held.deliver(audio, speech: true, at: 440), .queued)
+        XCTAssertEqual(try XCTUnwrap(held.takeHandoff()).packets.map(\.data), [quiet, quiet, quiet, audio, audio])
+        XCTAssertFalse(held.confirmedEnd)
+        XCTAssertEqual(held.preview("no"), "open Notes no")
+        _ = vad.processLevel(0.9)
+        for _ in 0..<29 { _ = vad.processLevel(0) }
+        XCTAssertEqual(vad.processLevel(0), .utteranceEnded(reason: "silence"))
+        held.waitForFinal(generation: 2)
+        held.appendFinal("no, do not open it")
+        XCTAssertEqual(held.resolve(generation: 2, partial: "", commit: true), "open Notes no, do not open it")
+        XCTAssertNil(held.resolve(generation: 2, partial: "", commit: true))
+    }
+
+    func testEarlyFinalWithOnlyTrailingSilenceDoesNotRequireAnotherTranscript() {
+        var held = HeldDictation()
+        held.appendFinal("read the heading")
+        let silence = Data(repeating: 0, count: PCMChunker.defaultChunkBytes)
+        for i in 0..<30 {
+            XCTAssertEqual(held.deliver(silence, speech: false, at: Double(i * 40)), .queued)
+        }
+        XCTAssertTrue(held.confirmedEnd)
+        XCTAssertEqual(held.handoff?.packets.count, 3)
+        held.waitForFinal(generation: 6)
+        XCTAssertFalse(held.resumeIfSpoken(generation: 6, confirmed: true, hadTranscript: true))
+        XCTAssertEqual(held.resolve(generation: 6, partial: "", commit: true), "read the heading")
+        XCTAssertNil(held.handoff)
+    }
+
+    func testLateFinalWithSpeechResumingBeforeReleaseWaitsForTheNewDecoder() throws {
+        var held = HeldDictation()
+        held.waitForFinal(generation: 11)
+        let correction = Data(repeating: 1, count: 160)
+        XCTAssertEqual(held.deliver(correction, speech: true, at: 20), .queued)
+        held.deferEnd(restartAfter: false)
+        // A late VAD callback cannot reopen a microphone the user closed.
+        held.deferEnd(restartAfter: true)
+        held.appendFinal("turn it on")
+        XCTAssertFalse(held.resumeIfSpoken(generation: 10, confirmed: true, hadTranscript: true))
+        XCTAssertTrue(held.resumeIfSpoken(generation: 11, confirmed: true, hadTranscript: true))
+        XCTAssertNil(held.resolve(generation: 11, partial: "", commit: true))
+        let handoff = try XCTUnwrap(held.takeHandoff())
+        XCTAssertEqual(handoff.packets.map(\.data), [correction])
+        XCTAssertEqual(handoff.restartAfterEnd, false)
+        held.waitForFinal(generation: 12)
+        held.appendFinal("actually leave it off")
+        XCTAssertEqual(held.resolve(generation: 12, partial: "", commit: true), "turn it on actually leave it off")
+        XCTAssertNil(held.resolve(generation: 12, partial: "", commit: true))
+    }
+
+    func testSilentWatchdogKeepsNewOnsetAcrossAnEmptyResultErrorOrTimeout() throws {
+        var vad = VoiceActivityEndpointDetector()
+        for _ in 0..<499 { XCTAssertEqual(vad.processLevel(0), .none) }
+        let end = vad.processLevel(0)
+        XCTAssertEqual(end, .idleReset)
+        var held = HeldDictation()
+        held.waitForFinal(generation: 3, idleReset: end == .idleReset)
+        let attack = Data(repeating: 1, count: PCMChunker.defaultChunkBytes)
+        for i in 0..<18 {
+            XCTAssertEqual(held.deliver(attack, speech: true, at: Double(i * 40)), .queued)
+            let event = vad.processLevel(0.8)
+            if i == 2 { XCTAssertEqual(event, .speechStarted) }
+        }
+        // Blank final, decoder error and 750 ms timeout all have confirmed=false.
+        XCTAssertTrue(held.resumeIfSpoken(generation: 3, confirmed: false, hadTranscript: false))
+        XCTAssertNil(held.resolve(generation: 3, partial: "", commit: true))
+        let handoff = try XCTUnwrap(held.takeHandoff())
+        XCTAssertTrue(handoff.fresh(at: 750))
+        XCTAssertEqual(handoff.packets.map(\.data), Array(repeating: attack, count: 18))
+        XCTAssertTrue(held.hasVoicedInput)
+        XCTAssertFalse(held.confirmedEnd)
+        held.waitForFinal(generation: 4)
+        held.appendFinal("open Notes")
+        XCTAssertEqual(held.resolve(generation: 4, partial: "", commit: true), "open Notes")
+    }
+
+    func testWatchdogCannotResumeAfterUnconfirmedSpeechOrARealGap() {
+        for reason in ["endpoint", "voice", "words", "partial", "gap", "cancel"] {
+            var held = HeldDictation()
+            if reason == "voice" { held.noteVoicedInput() }
+            if reason == "words" { held.appendFinal("open") }
+            held.waitForFinal(generation: 7, idleReset: reason != "endpoint")
+            XCTAssertEqual(held.deliver(Data([1, 0]), speech: true, at: 0), .queued)
+            if reason == "gap" { XCTAssertEqual(held.deliver(Data([1, 0]), speech: true, at: 961), .gap) }
+            if reason == "cancel" { _ = held.finish(commit: false) }
+            XCTAssertFalse(held.resumeIfSpoken(generation: 7, confirmed: false, hadTranscript: reason == "partial"), reason)
+            XCTAssertNil(held.resolve(generation: 7, partial: "", commit: false))
+            XCTAssertNil(held.handoff)
+        }
+    }
+
+    func testBlankIdleFinalDoesNotConsumeOnDeviceRetriesButRealErrorsDo() {
+        var policy = SpeechErrorRecoveryPolicy()
+        var held = HeldDictation()
+        for _ in 0..<5 {
+            XCTAssertNil(held.recoverEmptyRequest(failed: false, hadTranscript: false, usedOnDevice: true, policy: &policy))
+            XCTAssertNotNil(held.takeHandoff())
+        }
+        XCTAssertTrue(policy.preferOnDevice)
+        XCTAssertEqual(policy.consecutiveImmediateErrors, 0)
+        for i in 1...4 {
+            let recovery = held.recoverEmptyRequest(failed: true, hadTranscript: false, usedOnDevice: i == 1, policy: &policy)
+            XCTAssertFalse(policy.preferOnDevice)
+            XCTAssertEqual(policy.consecutiveImmediateErrors, i)
+            if i == 4 { XCTAssertEqual(recovery, .stopUnavailable("speech_recognition_error")) }
+        }
+    }
+
+    func testEmptyFinalCannotLoseSpeechAndRunOnlyTheNextWords() {
+        var policy = SpeechErrorRecoveryPolicy()
+        for reason in ["voice", "partial", "words", "errorWithText"] {
+            var held = HeldDictation()
+            if reason == "voice" { held.noteVoicedInput() }
+            if reason == "words" { held.appendFinal("do not") }
+            XCTAssertEqual(held.recoverEmptyRequest(failed: reason == "errorWithText",
+                                                    hadTranscript: reason == "partial" || reason == "errorWithText",
+                                                    usedOnDevice: true, policy: &policy),
+                           .stopUnavailable("speech_unconfirmed"), reason)
+            XCTAssertNil(held.handoff)
+            XCTAssertNil(held.finish(commit: true))
+        }
+    }
+
+    func testAConfirmedPrefixCannotOutliveAnUnconfirmedTailOrCancellation() {
+        for partial in ["", "don't"] {
+            var held = HeldDictation()
+            held.appendFinal("open Notes")
+            XCTAssertEqual(held.deliver(Data([1, 0]), speech: true, at: 0), .restart)
+            XCTAssertNotNil(held.takeHandoff())
+            held.waitForFinal(generation: 8)
+            XCTAssertNil(held.resolve(generation: 8, partial: partial, commit: true))
+            XCTAssertFalse(held.hasBufferedWords)
+        }
+        var cancelled = HeldDictation()
+        cancelled.appendFinal("stop")
+        XCTAssertEqual(cancelled.preview(""), "stop")
+        cancelled.waitForFinal(generation: 5)
+        _ = cancelled.deliver(Data([1, 0]), speech: true, at: 0)
+        XCTAssertNil(cancelled.finish(commit: false))
+        XCTAssertNil(cancelled.handoff)
+        XCTAssertNil(cancelled.resolve(generation: 5, partial: "", commit: true))
+    }
+
+    func testDecoderHandoffRejectsExpiredExcessOrMalformedAudioInsteadOfDroppingWords() {
+        let packet = Data(repeating: 1, count: PCMChunker.defaultChunkBytes)
+        var held = HeldDictation()
+        held.appendFinal("open")
+        XCTAssertEqual(held.deliver(packet, speech: true, at: 0), .restart)
+        for i in 1..<24 {
+            XCTAssertEqual(held.deliver(packet, speech: false, at: Double(i * 40)), .queued)
+        }
+        XCTAssertEqual(held.handoff?.packets.count, 24)
+        XCTAssertEqual(held.deliver(packet, speech: true, at: 960), .gap)
+        XCTAssertNil(held.finish(commit: true))
+        for (data, time) in [(packet, 961.0), (packet + Data([1, 1]), 40.0), (Data([1]), 40.0)] {
+            held.appendFinal("open")
+            XCTAssertEqual(held.deliver(packet, speech: true, at: 0), .restart)
+            XCTAssertEqual(held.deliver(data, speech: true, at: time), .gap)
+            XCTAssertFalse(held.hasBufferedWords)
+            XCTAssertNil(held.handoff)
+        }
+    }
+
     func testAlternateLocaleOnlyRecognizesExactStopRequestsInTheOtherLanguage() {
         let chinese = AlternateStopRecognition.locale(for: Locale(identifier: "en-CN"))
         XCTAssertEqual(chinese, "zh_CN")
@@ -20,7 +200,7 @@ final class SpeechHoldTests: XCTestCase {
         var live = HeldDictation()
         live.waitForFinal(generation: 8)
         XCTAssertEqual(live.pending, 8)
-        XCTAssertNil(live.accept("open Notes, no, do not open it"))
+        live.appendFinal("open Notes, no, do not open it")
         XCTAssertNil(live.resolve(generation: 7, partial: "", commit: true))
         XCTAssertEqual(live.resolve(generation: 8, partial: "", commit: true), "open Notes, no, do not open it")
         XCTAssertNil(live.resolve(generation: 8, partial: "", commit: true))
@@ -28,7 +208,7 @@ final class SpeechHoldTests: XCTestCase {
         XCTAssertNil(live.resolve(generation: 10, partial: "open Notes", commit: true))
         XCTAssertNil(live.finish(commit: true))
         live.waitForFinal(generation: 11)
-        XCTAssertNil(live.accept("open Notes"))
+        live.appendFinal("open Notes")
         XCTAssertNil(live.resolve(generation: 11, partial: "", commit: false))
         XCTAssertNil(live.resolve(generation: 11, partial: "", commit: true))
     }
@@ -74,7 +254,7 @@ final class SpeechHoldTests: XCTestCase {
         XCTAssertFalse(detector.requiresDelivery(0))
 
         var held = HeldDictation(untilRelease: true)
-        XCTAssertNil(held.accept("Open mail"))
+        held.appendFinal("Open mail")
         XCTAssertTrue(held.hasBufferedWords)
         held.waitForFinal(generation: 12)
         XCTAssertNil(held.finish(commit: false))

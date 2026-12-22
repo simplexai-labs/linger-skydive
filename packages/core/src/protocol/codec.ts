@@ -75,6 +75,7 @@ function validClickPacing(
     typeof pause.line !== "string" ||
     /[\r\n]/.test(pause.line) ||
     pause.element !== undefined ||
+    pause.input_focus !== undefined ||
     pause.end_target !== undefined ||
     pause.click_count !== undefined ||
     !isClickPacingArgs(pause.args)
@@ -1078,6 +1079,12 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           VALID_MODES.has(d.mode as SkydiveMode) &&
           isFiniteNumber(d.frame_seq) &&
           isFiniteNumber(d.frame_gen) &&
+          (d.input_speech_seq === undefined ||
+            (d.mode === "drive" &&
+              isNonNegativeSafeInt(d.input_speech_seq) &&
+              d.input_speech_seq > 0 &&
+              isNonNegativeSafeInt(d.input_capture_pid) &&
+              d.input_capture_pid > 1)) &&
           (d.lease_epoch === undefined ||
             isNonNegativeSafeInt(d.lease_epoch)) &&
           Array.isArray(d.cmds) &&

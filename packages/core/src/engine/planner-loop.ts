@@ -106,7 +106,15 @@ import {
   type ActiveFollow,
   type FollowMatch,
 } from "./follow.js";
-import { requestsConversationalAnswer } from "./instant-commands.js";
+import {
+  browserLaunchQuery,
+  isActionRecap,
+  requestedAppLaunch,
+  requestsConversationalAnswer,
+} from "./instant-commands.js";
+import { AppLaunchObservation } from "./app-launch.js";
+import { ItemEditor } from "./item-editor.js";
+import { calculationRequest, verifiedCalculation } from "./calculation.js";
 import { TaskContextState } from "./context-compactor.js";
 import { CHANGE_MODALITY, UIProgress } from "./ui-progress.js";
 import { StreamingCommandEmitter } from "./streaming-emitter.js";
@@ -500,6 +508,8 @@ interface ActiveTurnState {
   readonly timeout: PausableTimeout;
   frameGen: number;
   readonly screenFreeReply: boolean;
+  speechSeq?: number;
+  launch?: AppLaunchObservation;
   peek?: { readonly displayId: number; readonly requestId: string };
   bundleId: string | undefined;
   cancelledReason: string | undefined;
@@ -515,6 +525,7 @@ interface ActiveTurnState {
     readonly pid?: number;
   };
   fieldEntry?: FieldEntry;
+  itemEditor?: ItemEditor;
   readonly activation: ReturnType<typeof activationRequest>;
   activationStatus?: "sent" | "completed";
 }
@@ -1127,9 +1138,23 @@ export class PlannerLoop {
     newFrameGen: number,
     newFrontmostBundleId?: string,
     requestId?: string,
+    meta?: MediaFrameMetaData,
   ): void {
     const turn = this.#activeTurn;
     if (!turn) return;
+    if (turn.launch) {
+      if (
+        !meta ||
+        !turn.launch.observe(meta) ||
+        newFrameGen !== meta.frame_gen
+      ) {
+        this.cancelActiveTurn("capture_target_changed");
+        return;
+      }
+      // No pending input, held key, approval or old coordinate may cross
+      // this boundary. Adoption happens after a separate fresh capture.
+      if (!turn.launch.ready && !turn.held && !this.#pendingConfirm) return;
+    }
     // Closing the composer can change the crop while a text-only reply is
     // streaming. There is no screen observation or input target to invalidate.
     if (
@@ -1171,6 +1196,7 @@ export class PlannerLoop {
   async runTurn(params: {
     readonly userText: string;
     readonly fromSpeech?: boolean;
+    readonly speechSeq?: number;
     readonly mode: SkydiveMode;
     readonly coordinateSpace: SkydiveCoordinateSpace;
     readonly requiresVision?: boolean;
@@ -1344,11 +1370,41 @@ export class PlannerLoop {
         this.cancelActiveTurn("turn_timeout");
       }
     });
+    const requestedLaunch =
+      !isInstantFastPath &&
+      !params.verifyPreviousAction &&
+      !params.readScreen &&
+      params.mode === "drive" &&
+      needsVerification &&
+      awaitCommandResults &&
+      initialCompanionCaps?.has("post_state")
+        ? requestedAppLaunch(params.userText, initialCompanionCaps)
+        : undefined;
+    const launch = requestedLaunch?.remainder ? requestedLaunch : undefined;
+    const calculation =
+      params.mode === "drive" &&
+      !params.readScreen &&
+      needsVerification &&
+      awaitCommandResults &&
+      !params.verifyPreviousAction &&
+      !params.answerOnly
+        ? calculationRequest(launch?.remainder ?? params.userText)
+        : undefined;
+    const browserQuery =
+      launch?.app === "Google Chrome" || launch?.app === "Safari"
+        ? browserLaunchQuery(launch.remainder)
+        : undefined;
+    const newItem =
+      launch?.app === "Calendar" ||
+      launch?.app === "Reminders" ||
+      launch?.app === "Notes";
+
+    let failedClicks = 0;
     let searchOnly =
       !isInstantFastPath &&
       needsVerification &&
       params.mode === "drive" &&
-      requestsWebSearchOnly(params.userText);
+      (browserQuery !== undefined || requestsWebSearchOnly(params.userText));
     let searchSubmitted = false;
     // A single requested move or drop authorizes one gesture. A new
     // screenshot, including a reset animation, cannot authorize a replay.
@@ -1363,13 +1419,31 @@ export class PlannerLoop {
     let scrollDispatched = false;
     let scrollConfirmed = false;
     let calculatorEqualsSent = false;
+    let calculatorInput = false;
+    let localRetry: "open" | "keypad" | undefined;
+    let localRetryUsed = false;
+    let keypadStep = launch ? 0 : 1;
     const turn: ActiveTurnState = {
       turnId,
       activation: activationRequest(params.userText),
-      fieldEntry:
-        searchOnly ||
-        (!isInstantFastPath && requestsFieldEntry(params.userText))
-          ? new FieldEntry(params.userText)
+      speechSeq:
+        params.fromSpeech && params.mode === "drive"
+          ? params.speechSeq
+          : undefined,
+      itemEditor:
+        newItem && launch
+          ? new ItemEditor(launch.bundleId, launch.remainder)
+          : undefined,
+      fieldEntry: newItem
+        ? undefined
+        : searchOnly ||
+            (!isInstantFastPath && requestsFieldEntry(params.userText))
+          ? new FieldEntry(
+              params.userText,
+              browserQuery
+                ? { browserAddress: true, query: browserQuery }
+                : undefined,
+            )
           : undefined,
       userText: params.userText,
       abort: turnAbort,
@@ -1415,6 +1489,16 @@ export class PlannerLoop {
         turn.activationStatus !== "completed") ||
         (singleDrag && !dragSent) ||
         (pixelScroll && !scrollConfirmed) ||
+        (calculation &&
+          (turn.bundleId === "com.apple.calculator" || calculatorEqualsSent) &&
+          (!calculatorInput || !calculatorEqualsSent)) ||
+        (launch &&
+          (!turn.launch?.ready ||
+            (launch.app === "Calculator"
+              ? !calculatorInput || !calculatorEqualsSent
+              : searchOnly
+                ? !searchSubmitted
+                : turn.itemEditor?.pending))) ||
         turn.fieldEntry?.pending);
     const interrupted = () =>
       this.#userInteractionYielded || this.#holdStaleInvalidated;
@@ -1626,6 +1710,10 @@ export class PlannerLoop {
             break;
           }
         }
+        const activePid = turn.launch?.pid ?? params.targetPid;
+        const actionBundle = turn.launch?.ready
+          ? turn.launch.bundleId
+          : params.targetBundleId;
         let refreshedFrom: CompleteFrame | undefined;
         const matchesFrame = (f: CompleteFrame): boolean =>
           f.meta.tile_budget_tier !== "inspect" &&
@@ -1638,8 +1726,7 @@ export class PlannerLoop {
           f.frameGen === this.#composition.frameGen &&
           (!resumeAfterSpeech ||
             ((turn.frameGen === 0 || f.frameGen === turn.frameGen) &&
-              (params.targetPid === undefined ||
-                f.meta.capture_pid === params.targetPid) &&
+              (activePid === undefined || f.meta.capture_pid === activePid) &&
               (this.#takeoverRevision === undefined ||
                 (f.meta.resume_ready === true &&
                   f.meta.interruption_revision === this.#takeoverRevision)))) &&
@@ -1648,9 +1735,9 @@ export class PlannerLoop {
               f.meta.capture_monotonic_ms !== undefined &&
               f.meta.capture_monotonic_ms > (priorCaptureMs ?? -1) &&
               f.meta.capture_monotonic_ms >= this.#lastInterruptMonotonicMs &&
-              (!params.targetBundleId ||
+              (!actionBundle ||
                 (f.meta.capture_bundle_id ?? f.meta.frontmost_bundle_id) ===
-                  params.targetBundleId))) &&
+                  actionBundle))) &&
           (!lastObservedAction ||
             (f.seq >= lastObservedAction.seq &&
               (lastObservedAction.completedAt === undefined ||
@@ -1853,7 +1940,23 @@ export class PlannerLoop {
           latestFrame.seq === this.#composition.frameSeq &&
           !latestFrame.meta.secure_input,
         );
-        if (mailRescanned) {
+        const needsControlScan = Boolean(
+          latestFrame &&
+          params.mode === "drive" &&
+          !params.readScreen &&
+          !params.answerOnly &&
+          !latestFrame.meta.secure_input &&
+          latestFrame.seq === this.#composition.frameSeq &&
+          latestFrame.meta.capture_bundle_id ===
+            latestFrame.meta.frontmost_bundle_id &&
+          (!lastScan || lastScan.frame_seq < latestFrame.seq) &&
+          ((calculation &&
+            latestFrame.meta.frontmost_bundle_id === "com.apple.calculator") ||
+            ((browserQuery || turn.itemEditor) &&
+              turn.launch?.ready &&
+              latestFrame.meta.frontmost_bundle_id === launch?.bundleId)),
+        );
+        if (mailRescanned || needsControlScan) {
           await this.#rescan(turnAbort.signal);
           if (turnAbort.signal.aborted) break;
           latestFrame =
@@ -1906,11 +2009,28 @@ export class PlannerLoop {
           (frame?.meta?.capture_pid === undefined ||
             latestAx.target_pid === frame.meta.capture_pid) &&
           latestAx.frame_seq >= minAxFrame &&
-          ((!mailRescanned && follow?.match.kind !== "element") ||
+          ((!mailRescanned &&
+            !needsControlScan &&
+            follow?.match.kind !== "element") ||
             latestAx.frame_seq === frame?.seq) &&
           (!frame?.meta || latestAx.frame_seq <= frame.seq)
             ? latestAx
             : undefined;
+        const opening = (step === 1 || localRetry === "open") && launch;
+        if (
+          turn.itemEditor &&
+          !this.#getCompanionCapabilities?.()?.has("item_editor_focus_v1")
+        ) {
+          incompleteReason = "unverified_result";
+          break;
+        }
+        if (
+          browserQuery &&
+          !this.#getCompanionCapabilities?.()?.has("browser_address_focus_v1")
+        ) {
+          incompleteReason = "browser_focus_unavailable";
+          break;
+        }
         // Element numbers are local to the selected observation.
         const instantLines = isInstantFastPath
           ? params.resolveInstantLines
@@ -2107,6 +2227,7 @@ export class PlannerLoop {
           composition: stepComposition,
           ax: stepAx,
         };
+        if (turn.launch?.ready) turn.itemEditor?.observe(observation);
         turn.bundleId =
           stepComposition.frontmostBundleId ??
           this.#composition.frontmostBundleId;
@@ -2114,7 +2235,7 @@ export class PlannerLoop {
         const timing: StepTiming = {
           source: continuation
             ? "follow"
-            : isInstantFastPath
+            : isInstantFastPath || opening
               ? "instant"
               : "model",
           frameSeq: stepComposition.frameSeq,
@@ -2304,6 +2425,7 @@ export class PlannerLoop {
           timedKeyReleased:
             (timedKeyFinished && !heldModifiers.size && !inputFailed) ||
             undefined,
+          browserAddress: !!browserQuery || undefined,
           searchPhase: searchOnly
             ? searchSubmitted
               ? "results"
@@ -2398,7 +2520,7 @@ export class PlannerLoop {
             frame_seq: stepComposition.frameSeq,
             frame_gen: turn.frameGen,
             input_capture_pid: stepComposition.capturePid,
-            target_bundle_id: params.targetBundleId,
+            target_bundle_id: actionBundle,
             cmds: [],
             batch_seq: this.#batchSeq,
             input_capture_monotonic_ms: stepCaptureMonotonicMs,
@@ -2462,13 +2584,41 @@ export class PlannerLoop {
         let stepActingExecuted = 0;
         let stepGuideExecuted = 0;
         let timedKeyQueued = false;
-        const equalsHandle = awaitCommandResults
-          ? keypadLookup(stepInput)?.equals
-          : undefined;
+        const keypad =
+          awaitCommandResults && !opening
+            ? keypadLookup(stepInput, calculation?.expression)
+            : undefined;
+        const equalsHandle = keypad?.equals;
+        // This is a literal, user-authored calculation on the visible keypad.
+        // Resolve all controls from this observation, then use the same queue,
+        // per-press validation and takeover checks as a model proposal.
+        const keypadSequence =
+          calculation &&
+          !continuation &&
+          !turn.refreshAfterSpeech &&
+          !interrupted() &&
+          !pendingInspectFrame &&
+          (step === keypadStep || localRetry === "keypad") &&
+          (!launch || turn.launch?.ready) &&
+          !heldModifiers.size &&
+          step < maxTurns &&
+          stepInput.axElements?.frame_seq === this.#composition.frameSeq
+            ? keypad?.sequence
+            : undefined;
+        if (localRetry === "keypad" && !keypadSequence) {
+          incompleteReason = "stale_context";
+          break;
+        }
+        localRetry = undefined;
+        if (keypadSequence) timing.source = "instant";
         const endsCalculation = (candidate: ParsedCommand) =>
-          equalsHandle !== undefined &&
-          candidate.verb === "press" &&
-          candidate.elementIndex === equalsHandle;
+          (equalsHandle !== undefined &&
+            candidate.verb === "press" &&
+            candidate.elementIndex === equalsHandle) ||
+          ((launch?.app === "Calculator" || calculation) &&
+            expectedApp === "com.apple.calculator" &&
+            candidate.verb === "press" &&
+            /^(?:enter|return|=)$/i.test(candidate.keys?.join("+") ?? ""));
         let suppressedTimedReplay = false;
         // Each step has its own frozen control table. Both coordinates and
         // numbered commands resolve to the same entry within that table.
@@ -2602,7 +2752,8 @@ export class PlannerLoop {
               break;
             }
             if (
-              (dragSent ||
+              ((turn.launch?.ready && cmd.verb === "open") ||
+                dragSent ||
                 scrollDispatched ||
                 (collection && unitReceipts >= collection.limit) ||
                 calculatorEqualsSent ||
@@ -2739,6 +2890,13 @@ export class PlannerLoop {
               break;
             }
             if (cmd.verb === "answer" || cmd.verb === "say") {
+              if (
+                (hadActingCommand || stepHasActingLine) &&
+                !inputFailed &&
+                !requestsConversationalAnswer(params.userText, searchOnly) &&
+                isActionRecap(cmd.text ?? "")
+              )
+                continue;
               stepSawAnswer = true;
             }
             // A newer screenshot alone does not turn a failed input into a
@@ -2903,6 +3061,19 @@ export class PlannerLoop {
             ) {
               feedback.push(
                 "The target may move. Select just one item with a single primary click or press and verify its effect.",
+              );
+              rejectedUnit = true;
+              generation.abort();
+              break;
+            }
+            if (
+              turn.launch?.ready &&
+              turn.itemEditor?.issue(cmd, actionObservation, effectiveSpace, [
+                ...heldModifiers,
+              ])
+            ) {
+              feedback.push(
+                'Never type into an existing item or search field. A new editor, exact content and any date must be visible on fresh observations. If uncertain return done "unverified".',
               );
               rejectedUnit = true;
               generation.abort();
@@ -3163,7 +3334,7 @@ export class PlannerLoop {
               effectiveProvenance ??
               (continuation
                 ? "follow_continuation"
-                : isInstantFastPath
+                : isInstantFastPath || opening || keypadSequence
                   ? "instant_command"
                   : "model_turn");
 
@@ -3189,7 +3360,7 @@ export class PlannerLoop {
                     (follow?.acknowledged ?? 0) + 1 <
                       (execCmd.followCount ?? follow?.limit ?? 0),
                   coordinateSpace: effectiveSpace,
-                  targetBundleId: params.targetBundleId,
+                  targetBundleId: actionBundle,
                   awaitCommandResults,
                   inputCaptureMonotonicMs: actionMeta?.capture_monotonic_ms,
                   inputCaptureNtpMs: actionMeta?.capture_ntp_ms,
@@ -3220,7 +3391,7 @@ export class PlannerLoop {
                     ) {
                       turn.held ??= {
                         mode: params.mode,
-                        targetBundleId: params.targetBundleId,
+                        targetBundleId: actionBundle,
                         awaitCommandResults,
                       };
                     }
@@ -3233,6 +3404,11 @@ export class PlannerLoop {
                       params.mode === "dry-run"
                     )
                       return;
+                    if (opening && execCmd.verb === "open" && frame?.meta)
+                      turn.launch = new AppLaunchObservation(
+                        frame.meta,
+                        opening.bundleId,
+                      );
                     if (pixelScroll && execCmd.verb === "scroll")
                       scrollDispatched = true;
                     lastDispatchSeq = this.#composition.frameSeq;
@@ -3263,9 +3439,10 @@ export class PlannerLoop {
                       )
                         inputFailed = true;
                       textFocusDenied = true;
-                      focusFeedback =
-                        textEntryFeedback[verdict.reason] ??
-                        textEntryFeedback.move_does_not_focus!;
+                      focusFeedback = browserQuery
+                        ? "No input sent. Recheck the browser address bar on a fresh image. Never click a page field or repeat the query."
+                        : (textEntryFeedback[verdict.reason] ??
+                          textEntryFeedback.move_does_not_focus!);
                       stepErrors.push(focusFeedback);
                       return;
                     }
@@ -3292,6 +3469,16 @@ export class PlannerLoop {
                     }
                     if (cmdResult && !commandSucceeded(cmdResult)) {
                       staleInput ||= cmdResult.code === "stale_context";
+                      if (
+                        needsVerification &&
+                        cmdResult.code === "execution_failed" &&
+                        (execCmd.verb === "click" || execCmd.verb === "double")
+                      ) {
+                        failedClicks++;
+                        feedback.push(
+                          "The click failed. Do not retry that target. To launch an application use open with the application name, never its Dock icon. Otherwise locate a different accessible control.",
+                        );
+                      }
                       // Scrolling may reveal a link that moves again while the
                       // model plans. Re-locate once, only after native proof
                       // that no button went down. Never retry an approval.
@@ -3319,11 +3506,27 @@ export class PlannerLoop {
                                 record.command.verb,
                               ),
                           );
+                      const retryLocal =
+                        (opening || keypadSequence) &&
+                        !localRetryUsed &&
+                        !stepActingResults.length &&
+                        !inputFailed &&
+                        !calculatorInput &&
+                        !interrupted() &&
+                        !turn.cancelledReason &&
+                        !turn.held &&
+                        !this.#pendingConfirm &&
+                        records.at(-1)?.verdict.outcome === "allow" &&
+                        cmdResult.completed_monotonic_ms !== undefined &&
+                        !resumeAfterSpeech;
                       if (
                         cmdResult.code === "stale_context" &&
                         cmdResult.status === "skipped" &&
                         (cmdResult.aborted_at ?? 0) === 0 &&
-                        (!hadActingCommand || locateAgain)
+                        (retryLocal ||
+                          (!opening &&
+                            !keypadSequence &&
+                            (!hadActingCommand || locateAgain)))
                       ) {
                         // A hold reserves keys at dispatch, before the native
                         // receipt. A skipped first hold acquired no keys.
@@ -3332,10 +3535,14 @@ export class PlannerLoop {
                           turn.held = undefined;
                         }
                         if (
-                          (step === 1 || locateAgain) &&
+                          (step === 1 || locateAgain || retryLocal) &&
                           !followUsed &&
                           (needsFrame || isInstantFastPath)
                         ) {
+                          if (retryLocal) {
+                            localRetryUsed = true;
+                            localRetry = opening ? "open" : "keypad";
+                          }
                           needsRetryFrame = true;
                           forceKeyframeNext = true;
                           if (params.maxTurns === undefined)
@@ -3454,6 +3661,34 @@ export class PlannerLoop {
                           dragSent = true;
                         }
                         if (
+                          (calculation || launch?.app === "Calculator") &&
+                          expectedApp === "com.apple.calculator" &&
+                          cmdResult &&
+                          cmdResult.aborted_at === undefined
+                        ) {
+                          const key =
+                            execCmd.verb === "press"
+                              ? execCmd.elementIndex !== undefined
+                                ? stepAx?.elements
+                                    .find((el) => el.n === execCmd.elementIndex)
+                                    ?.name.trim()
+                                : execCmd.keys?.join("+")
+                              : undefined;
+                          if (
+                            (key && /^\d$/.test(key)) ||
+                            (execCmd.verb === "type" &&
+                              /\d/.test(execCmd.text ?? ""))
+                          )
+                            calculatorInput = true;
+                          else if (
+                            key &&
+                            /^(?:ac|all clear|\u5168\u90e8\u6e05\u9664|escape)$/iu.test(
+                              key,
+                            )
+                          )
+                            calculatorInput = false;
+                        }
+                        if (
                           endsCalculation(execCmd) &&
                           cmdResult &&
                           cmdResult.aborted_at === undefined
@@ -3486,7 +3721,21 @@ export class PlannerLoop {
                           cmdResult.aborted_at === undefined &&
                           !["release", "move", "hold"].includes(execCmd.verb)
                         ) {
-                          inputFailed = false;
+                          if (
+                            !["wait", "inspect", "confirm"].includes(
+                              execCmd.verb,
+                            )
+                          ) {
+                            inputFailed = false;
+                            failedClicks = 0;
+                          }
+                          if (turn.launch?.ready)
+                            turn.itemEditor?.record(
+                              execCmd,
+                              actionObservation,
+                              effectiveSpace,
+                              [...heldModifiers],
+                            );
                           focusFeedback = undefined;
                           submittedText ||=
                             lastWasTextEntry &&
@@ -3750,6 +3999,8 @@ export class PlannerLoop {
                 (singleDrag && cmd.verb === "drag") ||
                 (pixelScroll && cmd.verb === "scroll") ||
                 endsCalculation(cmd) ||
+                ((turn.itemEditor || browserQuery) &&
+                  (cmd.verb === "type" || cmd.verb === "press")) ||
                 (searchOnly &&
                   cmd.verb === "press" &&
                   /^(?:enter|return)$/i.test(cmd.keys?.join("+") ?? ""))
@@ -3784,7 +4035,7 @@ export class PlannerLoop {
             !stepBatchHalted,
           protectedApp:
             isProtectedBundleId(this.#composition.frontmostBundleId) ||
-            isProtectedBundleId(params.targetBundleId),
+            isProtectedBundleId(actionBundle),
           secureInput: this.#composition.secureInput,
           hasHeldModifiers: heldModifiers.size > 0,
           batchSeq: this.#batchSeq + 1,
@@ -3860,7 +4111,11 @@ export class PlannerLoop {
 
         timing.inputReadyMs = Date.now() - stepStarted;
         let previousDeltaMs: number | undefined;
-        let localLines = instantLines;
+        let localLines = opening
+          ? ["open " + JSON.stringify(opening.app)]
+          : keypadSequence
+            ? keypadSequence.map((n) => "press #" + n)
+            : instantLines;
         if (continuation?.kind === "element")
           localLines = [`click #${continuation.button}`];
         if (continuation?.kind === "visual") {
@@ -3997,6 +4252,133 @@ export class PlannerLoop {
         if (unknownEffect) {
           incompleteReason = unknownEffect;
           break;
+        }
+
+        if (
+          keypadSequence &&
+          !needsRetryFrame &&
+          (interrupted() ||
+            stepBatchHalted ||
+            !calculatorEqualsSent ||
+            stepActingResults.length !== keypadSequence.length ||
+            !stepActingResults.every(
+              ({ command, result }, i) =>
+                command.elementIndex === keypadSequence[i] &&
+                result &&
+                commandSucceeded(result) &&
+                result.aborted_at === undefined,
+            ))
+        ) {
+          // A partially entered expression is not replayable.
+          incompleteReason = staleInput ? "stale_context" : "command_failed";
+          break;
+        }
+        if (failedClicks >= 3) {
+          incompleteReason = "action_mode_required";
+          break;
+        }
+        let launchFrame: CompleteFrame | undefined;
+        if (opening && needsRetryFrame) turn.launch = undefined;
+        if (opening && !needsRetryFrame) {
+          const transition = turn.launch;
+          if (
+            !transition ||
+            !actingReceipt ||
+            !stepHadOpen ||
+            stepBatchHalted ||
+            interrupted() ||
+            stepActingExecuted !== 1 ||
+            completedAt === undefined ||
+            turn.held ||
+            this.#pendingConfirm ||
+            !transition.bind(actingReceipt)
+          ) {
+            incompleteReason = staleInput
+              ? "stale_context"
+              : "app_launch_unconfirmed";
+            break;
+          }
+          let requestId = "";
+          let afterSeq = Math.max(lastDispatchSeq, this.#composition.frameSeq);
+          const activatedPid = Number(actingReceipt.observed?.open_pid);
+          // A capture begun across a foreground change is discarded natively.
+          // A regular frame can authorize ONE new read, never a command or a
+          // successful launch. Still require a correlated post-receipt image.
+          const completed = completedAt;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            if (
+              turnAbort.signal.aborted ||
+              interrupted() ||
+              turn.held ||
+              this.#pendingConfirm ||
+              this.#activeTurn !== turn ||
+              !this.#sink.sendInspectRequest
+            )
+              break;
+            requestId = "launch-" + ++this.#inspectCounter;
+            if (
+              this.#sink.sendInspectRequest({
+                request_id: requestId,
+                tier: "standard",
+                capture_monotonic_ms: completed,
+              }) === false
+            )
+              break;
+            const observed = await this.#frameRing.waitForFrame(
+              (f) =>
+                f.meta.request_id === requestId ||
+                (attempt === 0 &&
+                  f.meta.request_id === undefined &&
+                  f.seq > afterSeq &&
+                  f.meta.capture_pid === activatedPid &&
+                  f.meta.frontmost_bundle_id === opening.bundleId &&
+                  f.meta.capture_bundle_id === opening.bundleId &&
+                  (f.meta.capture_monotonic_ms ?? -1) >= completed),
+              1800,
+              turnAbort.signal,
+            );
+            if (!observed || observed.meta.request_id === requestId) {
+              launchFrame = observed;
+              break;
+            }
+            if (
+              !transition.observe(observed.meta) ||
+              this.#composition.capturePid !== activatedPid ||
+              this.#composition.frameSeq !== observed.seq
+            )
+              break;
+            afterSeq = observed.seq;
+          }
+          if (turnAbort.signal.aborted) break;
+          if (
+            !launchFrame ||
+            interrupted() ||
+            this.#activeTurn !== turn ||
+            launchFrame.frameGen !== this.#composition.frameGen ||
+            launchFrame.meta.capture_pid !== this.#composition.capturePid ||
+            this.#composition.frontmostBundleId !== opening.bundleId ||
+            !transition.accept(
+              launchFrame.meta,
+              requestId,
+              afterSeq,
+              completedAt,
+            )
+          ) {
+            incompleteReason = "app_launch_unconfirmed";
+            break;
+          }
+          keypadStep = step + 1;
+          turn.frameGen = launchFrame.frameGen;
+          turn.bundleId = opening.bundleId;
+          turn.pointerPlacement = undefined;
+          turn.hoverWithoutFocus = false;
+          turn.fieldEntry?.clearFocus();
+          forceKeyframeNext = true;
+          feedback.push(
+            newItem
+              ? 'The requested app is in front. Create a single new item with press cmd+n and check the editor before entering content. Never write into an existing item or the search field. Verify the requested content and any date and time on the new screen before returning bare done. If uncertain, return done "unverified".'
+              : "The requested app is now in front. Do not open it again. Finish the remaining instruction in the current app. Verify the actual result before finishing.",
+          );
         }
 
         if (scrollDispatched && !scrollConfirmed) {
@@ -4383,6 +4765,17 @@ export class PlannerLoop {
           !interrupted() &&
           !stepBatchHalted
         ) {
+          if (
+            needsVerification &&
+            (finished.command.text?.trim().toLowerCase() === "unverified" ||
+              (linkOnly &&
+                turn.activationStatus === "completed" &&
+                finished.command.line.trim().toLowerCase() !== "done" &&
+                finished.command.text?.trim().toLowerCase() !== "verified"))
+          ) {
+            incompleteReason = "unverified_result";
+            break;
+          }
           // A gesture receipt is not visual confirmation. Accept bare
           // success or an explicit verdict. A descriptive response can be
           // either a recap or a discrepancy. Recheck it once without input.
@@ -4571,6 +4964,7 @@ export class PlannerLoop {
             // for a fresh standard frame now and keep the same target fence.
             const focusOnly = textFocusDenied && stepActingExecuted === 0;
             let postFrame =
+              launchFrame ??
               preSettled ??
               (focusOnly && this.#sink.sendInspectRequest && needsFrame
                 ? this.#frameRing.latestComplete(regularFrame)
@@ -4700,15 +5094,17 @@ export class PlannerLoop {
               // The companion can send duplicate pixels without repeating the AX scan.
               // Use the latest image but accept scans from the first eligible frame.
               minAxFrame =
+                launchFrame?.seq ??
                 this.#frameRing.earliestComplete(
                   (f) =>
                     regularFrame(f) &&
                     f.seq <= postSeq &&
                     f.meta.capture_pid === pid &&
                     f.meta.capture_bundle_id === bundleId,
-                )?.seq ?? postSeq;
+                )?.seq ??
+                postSeq;
               if (
-                (stepAx || linkOnly) &&
+                (stepAx || linkOnly || launchFrame) &&
                 pid !== undefined &&
                 !(
                   activeSteeringKeys.size > 0 &&
@@ -4721,7 +5117,14 @@ export class PlannerLoop {
                 const axStart = Date.now();
                 const latest = await this.#frameRing.waitForAx(
                   (ax) => ax.target_pid === pid && ax.frame_seq >= minAxFrame,
-                  follow ? 120 : 55,
+                  launchFrame ||
+                    keypadSequence ||
+                    browserQuery ||
+                    turn.itemEditor
+                    ? 300
+                    : follow
+                      ? 120
+                      : 55,
                   turnAbort.signal,
                 );
                 if (
@@ -4748,6 +5151,58 @@ export class PlannerLoop {
             ) {
               timing.captureAfterAckMs =
                 postFrame.meta.capture_monotonic_ms - completedAt;
+            }
+            if (
+              calculatorEqualsSent &&
+              calculation &&
+              calculatorInput &&
+              actingReceipt &&
+              completedAt !== undefined &&
+              postFrame &&
+              stepAx &&
+              !interrupted() &&
+              !stepBatchHalted &&
+              !turnAbort.signal.aborted
+            ) {
+              const checkDisplay = () => {
+                const current = this.#frameRing.latestComplete();
+                if (
+                  !current ||
+                  current.seq !== this.#composition.frameSeq ||
+                  current.seq < postFrame.seq ||
+                  !regularFrame(current)
+                )
+                  return undefined;
+                return verifiedCalculation(
+                  calculation,
+                  current.meta,
+                  this.#frameRing.latestAx,
+                  stepAx.target_pid,
+                );
+              };
+              const firstCheck = checkDisplay();
+              if (!firstCheck) await this.#rescan(turnAbort.signal, false);
+              if (turnAbort.signal.aborted || interrupted()) {
+                incompleteReason = "stale_context";
+                break;
+              }
+              const checked = checkDisplay();
+              if (
+                checked === false ||
+                (firstCheck === false && checked === undefined)
+              ) {
+                incompleteReason = "unverified_result";
+                break;
+              }
+              if (checked) {
+                // The fresh AX readback verifies the effect. Do not ask a
+                // model to narrate or submit a second, already proven input.
+                doneSummary = "Done";
+                break;
+              }
+              feedback.push(
+                'The calculation has been entered. Check the visible expression and result only. Return bare done if both are correct, otherwise done "unverified". Never enter it again.',
+              );
             }
             if (actingReceipt && !turnAbort.signal.aborted) {
               // A wait/release tail can have its own verification id. It
@@ -4936,6 +5391,17 @@ export class PlannerLoop {
                 ? "\u672a\u786e\u8ba4\u843d\u5b50\uff0c\u8bf7\u6838\u5bf9\u68cb\u76d8\u3002"
                 : "Move unconfirmed. Check the board.",
             );
+          else if (
+            incompleteReason === "unverified_result" &&
+            linkOnly &&
+            turn.activationStatus === "completed"
+          )
+            this.#sink.sendLabelUpdated(
+              "error",
+              /\p{Script=Han}/u.test(params.userText)
+                ? "\u5df2\u70b9\u51fb\u94fe\u63a5\u3002\u672a\u80fd\u786e\u8ba4\u76ee\u6807\u9875\u9762\uff0c\u8bf7\u68c0\u67e5\u9875\u9762\u6216\u767b\u5f55\u72b6\u6001\u3002"
+                : "Link clicked. Check the destination or sign-in status before continuing.",
+            );
           else if (incompleteReason === "stale_context")
             this.#sink.sendLabelUpdated(
               "error",
@@ -4945,6 +5411,8 @@ export class PlannerLoop {
             );
           else if (
             incompleteReason === "effect_unknown" ||
+            incompleteReason === "app_launch_unconfirmed" ||
+            incompleteReason === "unverified_result" ||
             incompleteReason === "command_result_timeout"
           )
             this.#sink.sendLabelUpdated(
@@ -5313,6 +5781,21 @@ export class PlannerLoop {
         params.binding?.kind === "element" ? params.binding.source : undefined,
       );
       if (mouseDown && heldPoint) return { ...item, target: heldPoint };
+      if (
+        ax &&
+        (command.verb === "type" ||
+          (command.verb === "press" &&
+            /^(?:return|enter)$/i.test(command.keys?.join("+") ?? "")))
+      ) {
+        const editor =
+          turn.itemEditor?.focusedEditor(params.observation) ??
+          turn.fieldEntry?.addressEditor(params.observation);
+        if (editor)
+          return {
+            ...item,
+            input_focus: { table_id: ax.table_id, index: editor.n },
+          };
+      }
       return params.readLabelsAfter
         ? { ...item, read_labels_after: true }
         : item;
@@ -5415,12 +5898,19 @@ export class PlannerLoop {
                     params.observation,
                     params.coordinateSpace,
                   )
-                : turn.fieldEntry?.issue(
-                    command,
-                    params.observation,
-                    params.coordinateSpace,
-                    held,
-                  ),
+                : turn.itemEditor && turn.launch?.ready
+                  ? turn.itemEditor.issue(
+                      command,
+                      params.observation,
+                      params.coordinateSpace,
+                      held,
+                    )
+                  : turn.fieldEntry?.issue(
+                      command,
+                      params.observation,
+                      params.coordinateSpace,
+                      held,
+                    ),
             visualLabels: params.observation.visualLabels,
             heldModifiers: held,
           };
@@ -5760,6 +6250,23 @@ export class PlannerLoop {
 
         const useElapsedCredit = params.useElapsedCreditForWait === true;
         const item = binding?.command ?? buildItem();
+        // An unqualified key or dictation depends on the insertion point at
+        // speech onset, even when another window has the same PID and bounds.
+        const relativeSpeech =
+          !item.element &&
+          !item.input_focus &&
+          ["type", "press", "hold", "key_down"].includes(command.verb)
+            ? turn.speechSeq
+            : undefined;
+        if (
+          relativeSpeech !== undefined &&
+          (!this.#getCompanionCapabilities?.()?.has("speech_focus_v1") ||
+            !composition.capturePid ||
+            !params.awaitCommandResults)
+        ) {
+          this.cancelActiveTurn("capture_target_changed");
+          return skipStale(verdict);
+        }
         if (
           command.verb === "hold" &&
           command.keys &&
@@ -5787,7 +6294,23 @@ export class PlannerLoop {
           params.inputCaptureNtpMs,
           useElapsedCredit,
           binding?.check_id,
+          relativeSpeech,
         );
+        if (
+          relativeSpeech !== undefined &&
+          (!cmdResult || !commandSucceeded(cmdResult))
+        )
+          this.cancelActiveTurn("capture_target_changed");
+        if (
+          turn.speechSeq !== undefined &&
+          cmdResult &&
+          commandSucceeded(cmdResult) &&
+          command.category === "acting" &&
+          !["wait", "move", "inspect", "release", "confirm"].includes(
+            command.verb,
+          )
+        )
+          turn.speechSeq = undefined;
         if (
           command.verb === "hold" &&
           command.waitMs !== undefined &&
@@ -6119,6 +6642,7 @@ export class PlannerLoop {
     inputCaptureNtpMs?: number,
     useElapsedCreditForWait = true,
     checkId?: string,
+    speechSeq?: number,
   ): Promise<ComputerCommandResultsData | undefined> {
     switch (command.verb) {
       case "say":
@@ -6305,6 +6829,7 @@ export class PlannerLoop {
         const payload: ComputerCommandsData = {
           cmd_id: cmdId,
           check_id: checkId,
+          ...(speechSeq === undefined ? {} : { input_speech_seq: speechSeq }),
           mode,
           frame_seq: composition.frameSeq,
           frame_gen: frameGen,

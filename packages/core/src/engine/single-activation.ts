@@ -3,7 +3,11 @@ import type {
   ResolvedCoordinateSpace,
 } from "../display/composition.js";
 import type { ParsedCommand } from "../parser/line-parser.js";
-import type { AxElementsData, VisualLabel } from "../protocol/types.js";
+import type {
+  AxElementEntry,
+  AxElementsData,
+  VisualLabel,
+} from "../protocol/types.js";
 import { isPressTarget } from "../display/composition.js";
 import {
   isControlActivation,
@@ -332,6 +336,42 @@ function targetOf(
   };
 }
 
+// A search box can accept the same words as an event or reminder title.
+// A write receipt alone cannot establish that a new item was created.
+export function itemEditorAction(
+  cmd: ParsedCommand,
+  frame: Observation,
+  space: ResolvedCoordinateSpace,
+  held: readonly string[],
+) {
+  if (held.length || (cmd.verb === "click" && cmd.args.at(-1) !== "left"))
+    return;
+  if (cmd.verb === "press" && cmd.keys?.length) {
+    const combo = normalizeShortcutCombo(cmd.keys);
+    if (combo === "cmd+n") return "new";
+    if (/^(?:enter|return|cmd\+s)$/.test(combo)) return "commit";
+  }
+  const label =
+    cmd.verb === "menu"
+      ? cmd.text?.split(/[>/]/u).at(-1)?.trim()
+      : isControlActivation(cmd)
+        ? targetOf(cmd, frame, space, "control")?.label
+        : undefined;
+  if (!label) return;
+  if (
+    /^(?:(?:new|create|add) (?:event|reminder|note)|quick event|(?:\u65b0\u5efa|\u521b\u5efa|\u6dfb\u52a0)(?:\u65e5\u7a0b|\u4e8b\u4ef6|\u63d0\u9192\u4e8b\u9879|\u5907\u5fd8\u5f55))$/iu.test(
+      label,
+    )
+  )
+    return "new";
+  if (
+    /^(?:save|add|create|done|\u4fdd\u5b58|\u6dfb\u52a0|\u521b\u5efa|\u5b8c\u6210)$/iu.test(
+      label,
+    )
+  )
+    return "commit";
+}
+
 export function sameActivation(
   a: Activation | undefined,
   b: Activation,
@@ -498,6 +538,23 @@ function submissionKind(
   if (label && submission.test(label)) return "submit";
 }
 
+// A page can label a text box like the browser's address bar. The companion
+// must also prove native focus outside web content on this exact frame.
+function isAddressBar(app: string, editor: AxElementEntry) {
+  const name = editor.name.trim();
+  if (app === "com.google.Chrome")
+    return /^(?:address and search(?: bar)?|\u5730\u5740\u680f\u548c\u641c\u7d22\u680f)$/iu.test(
+      name,
+    );
+  return (
+    app === "com.apple.Safari" &&
+    (editor.ax_identifier === "WEB_BROWSER_ADDRESS_AND_SEARCH_FIELD" ||
+      /^(?:smart search field|\u667a\u80fd\u641c\u7d22(?:\u680f|\u5b57\u6bb5))$/iu.test(
+        name,
+      ))
+  );
+}
+
 // Scope insertion receipts to one form request. A fresh turn, a different
 // target, or a deliberate editing shortcut may legitimately enter the same text.
 export class FieldEntry {
@@ -508,10 +565,29 @@ export class FieldEntry {
   readonly #request: string;
   readonly #replace: boolean;
   readonly #requiresSave: boolean;
+  readonly #addressQuery?: string;
+  #address?: {
+    app: string;
+    pid: number;
+    gen: number;
+    afterSeq: number;
+    target?: Pick<
+      AxElementEntry,
+      "n" | "name" | "role" | "bounds" | "ax_identifier"
+    > & {
+      chain?: string;
+    };
+  };
   // Focus can be revoked without losing receipts for completed commands.
-  #progress: "needs_entry" | "needs_save" | "complete" = "needs_entry";
+  #progress: "needs_entry" | "needs_save" | "needs_submit" | "complete" =
+    "needs_entry";
 
-  constructor(request: string) {
+  constructor(
+    request: string,
+    options?: { browserAddress?: boolean; query?: string },
+  ) {
+    if (options?.browserAddress)
+      this.#addressQuery = options.query?.trim() ?? "";
     this.#request = " " + fieldName(request) + " ";
     this.#replace =
       replaceEnglishField.test(request) || replaceChineseField.test(request);
@@ -541,7 +617,7 @@ export class FieldEntry {
   get state() {
     if (this.#progress === "complete" && this.#requiresSave) return "save_sent";
     if (this.#progress !== "needs_entry") return "entered";
-    return this.#anchor ? "focused" : "needs_focus";
+    return this.#anchor || this.#address ? "focused" : "needs_focus";
   }
 
   get pending() {
@@ -549,6 +625,8 @@ export class FieldEntry {
   }
 
   hasFocus({ composition, ax }: Observation) {
+    if (this.#addressQuery !== undefined)
+      return !!this.addressEditor({ composition, ax });
     return (
       !!this.#anchor &&
       this.#anchor.app ===
@@ -557,17 +635,123 @@ export class FieldEntry {
     );
   }
 
+  addressEditor({ composition, ax }: Observation) {
+    const prior = this.#address;
+    if (
+      !prior ||
+      !ax ||
+      composition.secureInput ||
+      composition.frontmostBundleId !== prior.app ||
+      composition.capturePid !== prior.pid ||
+      composition.frameGen !== prior.gen ||
+      ax.target_bundle_id !== prior.app ||
+      ax.target_pid !== prior.pid ||
+      ax.frame_seq !== composition.frameSeq ||
+      ax.frame_seq <= prior.afterSeq ||
+      ax.elements.some((el) => el.in_dialog)
+    )
+      return;
+    // This native proof is independent of truncation in the web content.
+    const editors = ax.elements.filter((el) => el.is_focused_editable === true);
+    const editor = editors[0];
+    if (
+      !editor ||
+      editors.length !== 1 ||
+      editor.enabled === false ||
+      !/^AX(?:TextField|SearchField)$/.test(editor.role) ||
+      !isAddressBar(prior.app, editor)
+    )
+      return;
+    const [x, y, w, h] = editor.bounds;
+    const [left, top, width, height] = composition.activeRect;
+    if (
+      w <= 0 ||
+      h <= 0 ||
+      x + w / 2 < left ||
+      y + h / 2 < top ||
+      x + w / 2 >= left + width ||
+      y + h / 2 >= top + height
+    )
+      return;
+    const target = prior.target;
+    if (
+      target &&
+      (editor.value !== this.#addressQuery ||
+        // An id change in one chain contradicts identity. An id match alone
+        // cannot establish focus or authorize a keystroke.
+        (target.chain &&
+          target.chain === ax.chain_id &&
+          target.n !== editor.n) ||
+        target.name !== editor.name ||
+        target.role !== editor.role ||
+        target.ax_identifier !== editor.ax_identifier ||
+        target.bounds.some((v, i) => v !== editor.bounds[i]))
+    )
+      return;
+    return editor;
+  }
+
+  #addressIssue(
+    cmd: ParsedCommand,
+    frame: Observation,
+    combo: string,
+    held: readonly string[],
+  ) {
+    if (
+      cmd.category !== "acting" ||
+      ["wait", "inspect", "release", "confirm"].includes(cmd.verb)
+    )
+      return;
+    if (this.#progress === "complete") return "save_complete";
+    if (
+      cmd.verb === "open" &&
+      !this.#address &&
+      this.#progress === "needs_entry"
+    )
+      return;
+    if (held.length || cmd.elementIndex !== undefined || !this.#addressQuery)
+      return "wrong_entry_field";
+    if (cmd.verb === "press" && combo === "cmd+l") {
+      const { composition, ax } = frame;
+      if (this.#progress !== "needs_entry") return "text_already_entered";
+      if (
+        this.#address ||
+        composition.secureInput ||
+        (composition.capturePid ?? 0) <= 1 ||
+        !["com.google.Chrome", "com.apple.Safari"].includes(
+          composition.frontmostBundleId ?? "",
+        ) ||
+        (ax &&
+          (ax.target_pid !== composition.capturePid ||
+            ax.target_bundle_id !== composition.frontmostBundleId ||
+            ax.frame_seq !== composition.frameSeq ||
+            ax.elements.some((el) => el.in_dialog)))
+      )
+        return "field_not_focused";
+      return;
+    }
+    if (cmd.verb === "type") {
+      if (this.#progress !== "needs_entry") return "text_already_entered";
+      if (cmd.text !== this.#addressQuery) return "wrong_entry_field";
+    } else if (cmd.verb === "press" && /^(?:return|enter)$/.test(combo)) {
+      if (this.#progress !== "needs_submit") return "replace_before_save";
+    } else return "wrong_entry_field";
+    return this.addressEditor(frame) ? undefined : "field_not_focused";
+  }
+
   issue(
     cmd: ParsedCommand,
     frame: Observation,
     space: ResolvedCoordinateSpace,
     held: readonly string[],
   ) {
-    this.#rememberName(frame.ax);
     const combo =
       cmd.keys && cmd.verb !== "release"
         ? normalizeShortcutCombo([...held, ...cmd.keys])
         : "";
+    if (this.#addressQuery !== undefined)
+      return this.#addressIssue(cmd, frame, combo, held);
+    this.#rememberName(frame.ax);
     const writes = cmd.verb === "type" || cmd.verb === "set_value";
     const edits = editsField(combo);
     if (!writes && !edits) {
@@ -616,6 +800,7 @@ export class FieldEntry {
 
   clearFocus() {
     this.#anchor = undefined;
+    this.#address = undefined;
     this.#readyToReplace = false;
   }
   record(
@@ -624,6 +809,36 @@ export class FieldEntry {
     space: ResolvedCoordinateSpace,
     held: readonly string[] = [],
   ) {
+    if (this.#addressQuery !== undefined) {
+      const combo = normalizeShortcutCombo(cmd.keys ?? []);
+      if (this.#addressIssue(cmd, frame, combo, held)) return;
+      const { composition } = frame;
+      if (cmd.verb === "press" && combo === "cmd+l") {
+        this.#address = {
+          app: composition.frontmostBundleId!,
+          pid: composition.capturePid!,
+          gen: composition.frameGen,
+          afterSeq: composition.frameSeq,
+        };
+      } else if (cmd.verb === "type" && this.#address) {
+        const { n, name, role, bounds, ax_identifier } =
+          this.addressEditor(frame)!;
+        this.#address.afterSeq = composition.frameSeq;
+        this.#address.target = {
+          n,
+          name,
+          role,
+          bounds,
+          ax_identifier,
+          chain: frame.ax?.chain_id,
+        };
+        this.#progress = "needs_submit";
+      } else if (cmd.verb === "press" && /^(?:return|enter)$/.test(combo)) {
+        this.#progress = "complete";
+        this.clearFocus();
+      }
+      return;
+    }
     if (
       (cmd.verb === "type" || cmd.verb === "set_value") &&
       cmd.text !== undefined
