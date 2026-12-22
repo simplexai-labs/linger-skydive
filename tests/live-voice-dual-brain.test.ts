@@ -1820,12 +1820,15 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
         type: "response.created",
         response: { id: "resp-headphones-1" },
       });
+      // The provider and companion use different sockets. Wait for the new
+      // response before simulating its playback and interrupting it.
+      await flushVoiceEvents(xai);
+      expect(transcripts).toEqual(["Hello"]);
       client.sendJson("audio.playback_state", {
         playing: true,
         route: "headphones",
         tail_ms: 0,
       });
-      await new Promise((r) => setTimeout(r, 20));
       expect(ttsFrames).toHaveLength(framesAfterTyped);
 
       const bytesBeforeHeadphones = xai.receivedBinaryBytes();
@@ -1847,6 +1850,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
           xai.receivedJson.filter((m) => m.type === "response.cancel").length >
             cancelsBeforeHeadphones,
       );
+      expect(ttsFrames).toHaveLength(framesAfterTyped);
     } finally {
       await client.close();
       await engine.stop();
