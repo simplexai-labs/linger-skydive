@@ -253,6 +253,10 @@ export class VoiceSessionController {
     return this.#sttAdapter !== undefined;
   }
 
+  get localSpeechUnavailable(): boolean {
+    return this.#voiceMode === "local-live" && this.activeTrack === "off";
+  }
+
   get xaiSession(): XaiRealtimeVoiceSession | undefined {
     if (this.#realtimeProvider instanceof XaiRealtimeVoiceProviderAdapter) {
       return this.#realtimeProvider.rawXaiSession;
@@ -302,7 +306,8 @@ export class VoiceSessionController {
     if (config.sttAdapter) {
       return "local-sidecar";
     }
-    return "native";
+    // An absent local service is not permission to start system dictation.
+    return config.voiceMode === "local-live" ? "off" : "native";
   }
 
   /**
@@ -476,6 +481,10 @@ export class VoiceSessionController {
 
   handleAudioStart(sampleRate: number, untilRelease = false): void {
     if (this.#disposed || this.#owner.isSwitching) return;
+    if (this.localSpeechUnavailable) {
+      this.#onVoiceError?.("local_voice_sidecar_unavailable");
+      return;
+    }
     this.#untilRelease = untilRelease && this.#voiceMode !== "xai-live";
     this.handleSpeechResumed();
     this.#sampleRate = sampleRate > 0 ? sampleRate : DEFAULT_SAMPLE_RATE;
@@ -510,6 +519,8 @@ export class VoiceSessionController {
   }
 
   handleMicPcm16(pcm: Uint8Array, seq: number): void {
+    // A voice onset may still interrupt speech or a pending confirmation
+    // even if transcription has gone offline. No adapter means no dispatch.
     if (this.#disposed || pcm.byteLength < 2) return;
     this.#lastAudioSeq = seq;
     const captureGen = this.#generation;
@@ -1125,11 +1136,17 @@ export class VoiceSessionController {
       }
       this.#onTranscript(text);
       return text;
-    } catch (error) {
-      if (!controller.signal.aborted && !this.#disposed) {
-        this.#logger.warn("skydive.voice.stt_failed", {
-          code: error instanceof Error ? error.message : "stt_error",
-        });
+    } catch {
+      if (
+        !controller.signal.aborted &&
+        !this.#disposed &&
+        this.#generation === expectedGen
+      ) {
+        // Transport errors can include service payloads. Only expose a stable code.
+        if (this.#voiceMode === "local-live")
+          this.#onVoiceError?.("local_voice_transcription_failed");
+        else
+          this.#logger.warn("skydive.voice.stt_failed", { code: "stt_error" });
       }
       return undefined;
     } finally {

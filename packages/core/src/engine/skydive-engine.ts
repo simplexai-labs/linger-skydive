@@ -967,6 +967,9 @@ export class SkydiveEngine extends EventEmitter {
         this.#handleVoiceSpeechOnset();
       },
       onVoiceError: (code) => {
+        if (code === "local_voice_sidecar_unavailable") {
+          this.controlCompanionMic("stop", false);
+        }
         this.#logger.warn("skydive.voice.error", { code });
         this.#lastError = code;
         if (this.#server.isClientConnected) {
@@ -1229,6 +1232,7 @@ export class SkydiveEngine extends EventEmitter {
   #resolvedVoiceSttMode(): SkydiveVoiceSttMode {
     if (
       this.#voice.voiceMode === "xai-live" ||
+      this.#voice.localSpeechUnavailable ||
       (this.#voice.voiceMode !== "off" && this.#voice.hasSttAdapter)
     ) {
       return "server";
@@ -3159,7 +3163,9 @@ export class SkydiveEngine extends EventEmitter {
       case "xai_session_timeout":
         return "Could not reach xAI Live Voice";
       case "local_voice_sidecar_unavailable":
-        return "Local voice sidecar is not running";
+        return "Local speech is unavailable. Check Voice settings.";
+      case "local_voice_transcription_failed":
+        return "Local transcription failed. Check Voice settings and try again.";
       case "ptt_stt_unconfigured":
         return "Configure a speech provider in Voice settings";
       default:
@@ -4080,7 +4086,11 @@ export class SkydiveEngine extends EventEmitter {
           this.emit("turnCompleted", this.#backendBusy());
           return;
         }
-        if (msg.data.source === "voice" && this.#micSuppressed()) return;
+        if (
+          msg.data.source === "voice" &&
+          (this.#micSuppressed() || this.#voice.localSpeechUnavailable)
+        )
+          return;
         if (
           (this.#privacyHold &&
             (!this.#privacyHold.textOnlySafe || msg.data.source === "voice")) ||

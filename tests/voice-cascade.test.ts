@@ -498,8 +498,17 @@ describe("Pillar 1: Language-Agnostic Text-Only VoiceIntentRouter", () => {
   });
 
   it("never restarts a released microphone during a voice provider switch", async () => {
+    let transcriptions = 0;
     const engine = new SkydiveEngine({
       settings: { provider: "fake", voiceMode: "local-live" },
+      sttAdapter: {
+        id: "local-before-switch",
+        isLocalOnly: true,
+        async transcribe() {
+          transcriptions++;
+          return { text: "", durationMs: 0 };
+        },
+      },
     });
     const client = new SkydiveControlClient({
       authToken: engine.authToken,
@@ -523,6 +532,7 @@ describe("Pillar 1: Language-Agnostic Text-Only VoiceIntentRouter", () => {
       await engine.reconfigureVoice({ voiceMode: "push-to-talk" });
       await waitFor(() => actions.includes("stop"));
       expect(actions).not.toContain("start");
+      expect(transcriptions).toBe(0);
       expect(engine.voice.isRecording).toBe(false);
     } finally {
       await client.close();

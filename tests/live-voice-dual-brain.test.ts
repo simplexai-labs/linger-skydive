@@ -771,6 +771,109 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     }
   });
 
+  it("keeps a missing local speech service out of system dictation unless native fallback was requested", async () => {
+    const engine = new SkydiveEngine({
+      dbPath: ":memory:",
+      modelAdapter: new FakeModelAdapter({ scriptedLines: ["done"] }),
+      settings: { voiceMode: "local-live" },
+      voiceConfigResolver: () => ({
+        voiceMode: "local-live",
+        handsFree: true,
+        configError: "local_voice_sidecar_unavailable",
+      }),
+    });
+    const client = new SkydiveControlClient({
+      socketPath: await engine.start(),
+      authToken: engine.authToken,
+      capabilities: ["mic_control"],
+    });
+    const events: SkydiveEnvelope[] = [];
+    client.on("message", (e: SkydiveEnvelope) => events.push(e));
+    const heard: string[] = [];
+    engine.on("voiceTranscript", (s) => heard.push(s));
+    try {
+      await client.connect(true);
+      await waitFor(() => events.some((e) => e.type === "session.created"));
+      expect(events.find((e) => e.type === "session.created")).toMatchObject({
+        data: { voice_stt_mode: "server" },
+      });
+      expect(engine.getActiveVoiceTrack()).toBe("off");
+      expect(engine.getVoiceOwnerSnapshot().activeTrack).toBe("off");
+      client.sendJson("input.audio.start", {
+        sample_rate: 24000,
+        commit: true,
+      });
+      client.sendJson("input.text", {
+        source: "voice",
+        text: "Late dictation",
+      });
+      await waitFor(() =>
+        events.some((e) => e.type === "computer.label.updated"),
+      );
+      expect(events).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            type: "mic.control",
+            data: expect.objectContaining({ action: "stop", commit: false }),
+          }),
+          expect.objectContaining({
+            type: "computer.label.updated",
+            data: expect.objectContaining({ state: "error" }),
+          }),
+        ]),
+      );
+      expect(engine.voice.isRecording).toBe(false);
+      await engine.reconfigureVoice({
+        voiceMode: "local-live",
+        handsFree: true,
+        fallbackTrack: "native",
+      });
+      await waitFor(() =>
+        events.some(
+          (e) =>
+            e.type === "settings.response" &&
+            e.data.voice_stt_mode === "native",
+        ),
+      );
+      expect(engine.getActiveVoiceTrack()).toBe("native");
+      expect(heard).toEqual([]);
+      expect(engine.history()).toEqual([]);
+    } finally {
+      await client.close();
+      await engine.stop();
+    }
+  });
+
+  it("reports a failed local utterance without submitting it or echoing service error text", async () => {
+    let calls = 0;
+    const engine = new SkydiveEngine({
+      dbPath: ":memory:",
+      modelAdapter: new FakeModelAdapter({ scriptedLines: ["done"] }),
+      settings: { voiceMode: "local-live" },
+      sttAdapter: new FakeSttAdapter(
+        () => {
+          calls++;
+          throw new Error("internal transport diagnostics");
+        },
+        "broken-local",
+        { isLocalOnly: true },
+      ),
+    });
+    try {
+      engine.voice.handleAudioStart(24000);
+      let seq = 1;
+      for (const chunk of sliceFrames(makeSinePcm16(400))) {
+        engine.voice.handleMicPcm16(chunk, seq++);
+      }
+      expect(await engine.voice.handleAudioEnd(true)).toBeUndefined();
+      expect(calls).toBe(1);
+      expect(engine.getStatus().error).toBe("local_voice_transcription_failed");
+      expect(engine.history()).toEqual([]);
+    } finally {
+      await engine.stop();
+    }
+  });
+
   it("A08, A12, P1-04: prevents pre-swap audio leak on provider switch, prevents hands-free double-submit, and drops post-dispose frames", async () => {
     const localCalls: number[] = [];
     const cloudCalls: number[] = [];
