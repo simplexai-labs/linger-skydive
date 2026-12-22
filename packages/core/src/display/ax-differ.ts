@@ -85,6 +85,31 @@ export class AXTreeDiffer {
     });
   }
 
+  /**
+   * Exp 03 guard: returns `true` ONLY when AX positively confirms that no
+   * controls were added/removed, focus did not change, neither snapshot was
+   * truncated, and the AX scan covers at least `candidateFrameSeq`.
+   * Any uncertainty returns `false` so the new frame is retained.
+   */
+  static canConfirmIdleUnchanged(
+    before: AxElementsData | undefined,
+    after: AxElementsData | undefined,
+    candidateFrameSeq?: number,
+  ): boolean {
+    if (!before || !after) return false;
+    if (before.truncated || after.truncated) return false;
+    if (before.elements.length === 0 || after.elements.length === 0) {
+      return false;
+    }
+    if (
+      candidateFrameSeq !== undefined &&
+      after.frame_seq < candidateFrameSeq
+    ) {
+      return false;
+    }
+    return !AXTreeDiffer.materiallyChanged(before, after);
+  }
+
   get consecutiveDeltas(): number {
     return this.#consecutiveDeltas;
   }

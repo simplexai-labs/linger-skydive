@@ -314,6 +314,10 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly speculativeControlPreselectMode?: SpeculativeControlPreselectMode;
   /** Exp 02 rollback flag (defaults to "baseline_12_to_6"): cross-turn history compaction policy. */
   readonly compactionPolicy?: CompactionPolicy;
+  /** Exp 03 rollback flag (defaults to false): gated idle persistent-motion region mask. */
+  readonly enableIdlePersistentMotionFilter?: boolean;
+  /** Exp 03 rollback flag (defaults to false): optional 80 ms ActionSettler post-AX quiet window (baseline 120 ms). */
+  readonly enable80msSettlerQuietWindow?: boolean;
 }
 
 interface SettingReply {
@@ -516,6 +520,8 @@ export class SkydiveEngine extends EventEmitter {
       }
     | undefined;
   #speculativeControlPreselectMode: SpeculativeControlPreselectMode;
+  #enableIdlePersistentMotionFilter: boolean;
+  #enable80msSettlerQuietWindow: boolean;
   #speculativeControl:
     | {
         readonly gen: number;
@@ -557,6 +563,10 @@ export class SkydiveEngine extends EventEmitter {
     this.#connectionWarmupEnabled = options.connectionWarmupEnabled;
     this.#speculativeControlPreselectMode =
       options.speculativeControlPreselectMode ?? "off";
+    this.#enableIdlePersistentMotionFilter =
+      options.enableIdlePersistentMotionFilter ?? false;
+    this.#enable80msSettlerQuietWindow =
+      options.enable80msSettlerQuietWindow ?? false;
     this.#enabled = options.enabled ?? true;
     if (options.storagePath !== undefined || options.dbPath !== undefined) {
       this.#storage = {
@@ -1211,6 +1221,22 @@ export class SkydiveEngine extends EventEmitter {
 
   setCompactionPolicy(policy: CompactionPolicy): void {
     this.#planner.setCompactionPolicy(policy);
+  }
+
+  get enableIdlePersistentMotionFilter(): boolean {
+    return this.#enableIdlePersistentMotionFilter;
+  }
+
+  setEnableIdlePersistentMotionFilter(enabled: boolean): void {
+    this.#enableIdlePersistentMotionFilter = enabled;
+  }
+
+  get enable80msSettlerQuietWindow(): boolean {
+    return this.#enable80msSettlerQuietWindow;
+  }
+
+  setEnable80msSettlerQuietWindow(enabled: boolean): void {
+    this.#enable80msSettlerQuietWindow = enabled;
   }
 
   setSpeculativeControlPreselectMode(

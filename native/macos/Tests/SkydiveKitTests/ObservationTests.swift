@@ -709,4 +709,244 @@ final class ObservationTests: XCTestCase {
         XCTAssertEqual(guide.fps, 7)
         XCTAssertFalse(guide.cursor)
     }
+
+    func testExp03IdlePersistentMotionMaskFiltersOnlyConfirmedIdleMotionAndNeverMissesPopupOrVerification() {
+        var mask = IdlePersistentMotionMask(
+            gridWidth: 8,
+            gridHeight: 8,
+            cellDeltaCutoff: 8,
+            persistenceStreakThreshold: 3,
+            maxMaskedAreaFraction: 0.35
+        )
+        let base = [UInt8](repeating: 40, count: 64)
+        var prev = base
+
+        // Blinking cursor at cell 9 + moving subtitle at cells 50..52 (4 cells / 64 = 6.25% <= 35%)
+        func animatedGrid(step: Int, withPopup: Bool = false) -> [UInt8] {
+            var g = base
+            let lum: UInt8 = (step % 2 == 1) ? 220 : 40
+            g[9] = lum
+            g[50] = lum
+            g[51] = lum
+            g[52] = lum
+            if withPopup {
+                // Single small popup cell at index 28 outside persistent region
+                g[28] = 245
+            }
+            return g
+        }
+
+        // 1. Default OFF (`enabled: false`): NEVER suppresses even after 5 consecutive blinks
+        for step in 1...5 {
+            let cur = animatedGrid(step: step)
+            let suppressed = mask.shouldSuppressIdleFrame(
+                enabled: false,
+                previousGrid: prev,
+                currentGrid: cur,
+                isIdleBranch: true,
+                isExplicitRequest: false,
+                displayID: 1,
+                frameGen: 1,
+                ownerPID: 42,
+                axConfirmedUnchanged: true
+            )
+            XCTAssertFalse(suppressed)
+            prev = cur
+        }
+        XCTAssertEqual(mask.suppressedIdleFrameCount, 0)
+
+        // 2. Enabled (`enabled: true`) on idle branch: warms streak across steps 1..2, suppresses on step >= 3
+        mask.reset()
+        prev = base
+        for step in 1...2 {
+            let cur = animatedGrid(step: step)
+            XCTAssertFalse(mask.shouldSuppressIdleFrame(
+                enabled: true,
+                previousGrid: prev,
+                currentGrid: cur,
+                isIdleBranch: true,
+                isExplicitRequest: false,
+                displayID: 1,
+                frameGen: 1,
+                ownerPID: 42,
+                axConfirmedUnchanged: true
+            ))
+            prev = cur
+        }
+        let step3 = animatedGrid(step: 3)
+        XCTAssertTrue(mask.shouldSuppressIdleFrame(
+            enabled: true,
+            previousGrid: prev,
+            currentGrid: step3,
+            isIdleBranch: true,
+            isExplicitRequest: false,
+            displayID: 1,
+            frameGen: 1,
+            ownerPID: 42,
+            axConfirmedUnchanged: true
+        ))
+        prev = step3
+        XCTAssertEqual(mask.suppressedIdleFrameCount, 1)
+
+        // 3. Small 1-cell popup coexisting with blinking cursor/subtitles -> MUST NOT suppress (0 misses!)
+        let popupGrid = animatedGrid(step: 4, withPopup: true)
+        XCTAssertFalse(mask.shouldSuppressIdleFrame(
+            enabled: true,
+            previousGrid: prev,
+            currentGrid: popupGrid,
+            isIdleBranch: true,
+            isExplicitRequest: false,
+            displayID: 1,
+            frameGen: 1,
+            ownerPID: 42,
+            axConfirmedUnchanged: true
+        ))
+        prev = popupGrid
+
+        // 4. AX unconfirmed or changed -> MUST NOT suppress
+        let step5 = animatedGrid(step: 5)
+        XCTAssertFalse(mask.shouldSuppressIdleFrame(
+            enabled: true,
+            previousGrid: prev,
+            currentGrid: step5,
+            isIdleBranch: true,
+            isExplicitRequest: false,
+            displayID: 1,
+            frameGen: 1,
+            ownerPID: 42,
+            axConfirmedUnchanged: false
+        ))
+        prev = step5
+
+        // 5. Explicit inspect request, command-bound post-action verification (`isIdleBranch == false`),
+        //    and display switch (`frameGen: 2`) -> ALL pass straight through!
+        let step6 = animatedGrid(step: 6)
+        XCTAssertFalse(mask.shouldSuppressIdleFrame(
+            enabled: true,
+            previousGrid: prev,
+            currentGrid: step6,
+            isIdleBranch: true,
+            isExplicitRequest: true,
+            displayID: 1,
+            frameGen: 1,
+            ownerPID: 42,
+            axConfirmedUnchanged: true
+        ))
+        prev = step6
+
+        let step7 = animatedGrid(step: 7)
+        XCTAssertFalse(mask.shouldSuppressIdleFrame(
+            enabled: true,
+            previousGrid: prev,
+            currentGrid: step7,
+            isIdleBranch: false,
+            isExplicitRequest: false,
+            displayID: 1,
+            frameGen: 1,
+            ownerPID: 42,
+            axConfirmedUnchanged: true
+        ))
+        prev = step7
+
+        let step8 = animatedGrid(step: 8)
+        XCTAssertFalse(mask.shouldSuppressIdleFrame(
+            enabled: true,
+            previousGrid: prev,
+            currentGrid: step8,
+            isIdleBranch: true,
+            isExplicitRequest: false,
+            displayID: 2,
+            frameGen: 2,
+            ownerPID: 42,
+            axConfirmedUnchanged: true
+        ))
+    }
+
+    func testExp03ActionSettlerArrivalRateAnd80msQuietWindowSeparateWebLoadAnimationAndZeroNotification() {
+        let base = [UInt8](repeating: 30, count: 64)
+        var changed = base
+        for i in 0..<16 { changed[i] = 180 }
+
+        var tracker = ActionSettlerArrivalTracker()
+
+        // Case A: Standard AX notification arrives at t=15ms; 80ms quiet window settles at t=96ms (< 120ms baseline)
+        var fastMachine = ActionSettlerStateMachine(
+            baselineGrid: base,
+            targetPID: 99,
+            startedAtMs: 0,
+            timeoutMs: 300,
+            enable80msSettlerQuietWindow: true
+        )
+        XCTAssertEqual(fastMachine.quietWindowMs, 80.0)
+        fastMachine.recordAXEvent(ObservedAXEvent(pid: 99, kind: .focusChanged, timestampMs: 15))
+        XCTAssertEqual(fastMachine.ingestFrame(grid: changed, frameSeq: 2, nowMs: 50), .pending)
+        let fastDecision = fastMachine.ingestFrame(grid: changed, frameSeq: 3, nowMs: 96)
+        XCTAssertEqual(fastDecision, .settled(reason: .axQuietWindow, settledFrameSeq: 3, settleMs: 96))
+        XCTAssertEqual(fastMachine.caseCategory, .standardAX)
+        XCTAssertTrue(fastMachine.verifiedActionEffect)
+        tracker.recordCompletedMachine(fastMachine, decision: fastDecision)
+
+        // Case B: Web-load hold (`isWebLoading == true`) blocks premature 80ms settle until load finishes
+        var webMachine = ActionSettlerStateMachine(
+            baselineGrid: base,
+            targetPID: 99,
+            startedAtMs: 0,
+            timeoutMs: 500,
+            enable80msSettlerQuietWindow: true
+        )
+        webMachine.setWebLoading(true)
+        webMachine.recordAXEvent(ObservedAXEvent(pid: 99, kind: .valueChanged, timestampMs: 10))
+        XCTAssertEqual(webMachine.ingestFrame(grid: changed, frameSeq: 2, nowMs: 110), .pending)
+        webMachine.setWebLoading(false)
+        let webDecision = webMachine.ingestFrame(grid: changed, frameSeq: 3, nowMs: 140)
+        XCTAssertEqual(webDecision, .settled(reason: .axQuietWindow, settledFrameSeq: 3, settleMs: 140))
+        XCTAssertEqual(webMachine.caseCategory, .webLoad)
+        tracker.recordCompletedMachine(webMachine, decision: webDecision)
+
+        // Case C: Continuous animation caps cleanly at `noisyAnimationCapMs` rather than hanging forever
+        var animMachine = ActionSettlerStateMachine(
+            baselineGrid: base,
+            targetPID: 99,
+            startedAtMs: 0,
+            timeoutMs: 800,
+            enable80msSettlerQuietWindow: true,
+            noisyAnimationCapMs: 220
+        )
+        animMachine.recordAXEvent(ObservedAXEvent(pid: 99, kind: .windowCreated, timestampMs: 20))
+        var frameA = changed
+        var frameB = changed
+        for i in 16..<32 { frameA[i] = 10; frameB[i] = 240 }
+        XCTAssertEqual(animMachine.ingestFrame(grid: frameA, frameSeq: 2, nowMs: 110), .pending)
+        XCTAssertEqual(animMachine.ingestFrame(grid: frameB, frameSeq: 3, nowMs: 170), .pending)
+        let animDecision = animMachine.ingestFrame(grid: frameA, frameSeq: 4, nowMs: 245)
+        XCTAssertEqual(animDecision, .settled(reason: .axQuietWindow, settledFrameSeq: 4, settleMs: 245))
+        XCTAssertTrue(animMachine.continuousAnimationCapped)
+        XCTAssertEqual(animMachine.caseCategory, .continuousAnimation)
+        tracker.recordCompletedMachine(animMachine, decision: animDecision)
+
+        // Case D: Zero AX notifications AND zero pixel change (`quiet != success`!) -> MUST NOT settle, times out!
+        var silentNoOp = ActionSettlerStateMachine(
+            baselineGrid: base,
+            targetPID: 99,
+            startedAtMs: 0,
+            timeoutMs: 180,
+            enable80msSettlerQuietWindow: true
+        )
+        XCTAssertEqual(silentNoOp.ingestFrame(grid: base, frameSeq: 2, nowMs: 90), .pending)
+        XCTAssertEqual(silentNoOp.ingestFrame(grid: base, frameSeq: 3, nowMs: 150), .pending)
+        let silentDecision = silentNoOp.ingestFrame(grid: base, frameSeq: 4, nowMs: 185)
+        XCTAssertEqual(silentDecision, .timedOut(elapsed: 185))
+        XCTAssertFalse(silentNoOp.verifiedActionEffect)
+        XCTAssertEqual(silentNoOp.caseCategory, .zeroAXNotification)
+        tracker.recordCompletedMachine(silentNoOp, decision: silentDecision)
+
+        XCTAssertEqual(tracker.totalActions, 4)
+        XCTAssertEqual(tracker.actionsWithAXNotifications, 3)
+        XCTAssertEqual(tracker.arrivalRate, 0.75, accuracy: 0.0001)
+        XCTAssertEqual(tracker.webLoadCases, 1)
+        XCTAssertEqual(tracker.continuousAnimationCases, 1)
+        XCTAssertEqual(tracker.zeroAXNotificationCases, 1)
+        XCTAssertEqual(tracker.standardAXCases, 1)
+        XCTAssertEqual(tracker.unverifiedQuietRejections, 1)
+    }
 }

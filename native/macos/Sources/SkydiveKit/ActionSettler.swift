@@ -304,8 +304,58 @@ struct WebActionProbe {
 
 public enum SettleReason: String, Codable, Sendable, Equatable {
     case axAndFrames = "ax_and_frames"
+    case axQuietWindow = "ax_quiet_window"
     case framesStable = "frames_stable"
     case timeout
+}
+
+public enum SettlerCaseCategory: String, Codable, Sendable, Equatable {
+    case standardAX = "standard_ax"
+    case webLoad = "web_load"
+    case continuousAnimation = "continuous_animation"
+    case zeroAXNotification = "zero_ax_notification"
+}
+
+public struct ActionSettlerArrivalTracker: Sendable, Equatable {
+    public private(set) var totalActions: Int = 0
+    public private(set) var actionsWithAXNotifications: Int = 0
+    public private(set) var totalAXNotifications: Int = 0
+    public private(set) var webLoadCases: Int = 0
+    public private(set) var continuousAnimationCases: Int = 0
+    public private(set) var zeroAXNotificationCases: Int = 0
+    public private(set) var standardAXCases: Int = 0
+    public private(set) var unverifiedQuietRejections: Int = 0
+
+    public init() {}
+
+    public var arrivalRate: Double {
+        guard totalActions > 0 else { return 0.0 }
+        return Double(actionsWithAXNotifications) / Double(totalActions)
+    }
+
+    public mutating func recordCompletedMachine(
+        _ machine: ActionSettlerStateMachine,
+        decision: ActionSettleDecision
+    ) {
+        totalActions += 1
+        if machine.axNotificationCount > 0 {
+            actionsWithAXNotifications += 1
+            totalAXNotifications += machine.axNotificationCount
+        }
+        switch machine.caseCategory {
+        case .webLoad:
+            webLoadCases += 1
+        case .continuousAnimation:
+            continuousAnimationCases += 1
+        case .zeroAXNotification:
+            zeroAXNotificationCases += 1
+        case .standardAX:
+            standardAXCases += 1
+        }
+        if case .timedOut = decision, !machine.verifiedActionEffect {
+            unverifiedQuietRejections += 1
+        }
+    }
 }
 
 public enum ActionSettleDecision: Equatable, Sendable {
@@ -326,6 +376,12 @@ public struct ActionSettlerStateMachine: Sendable {
     public let requiredStableFrames: Int
     public let changeThresholdMeanDelta: Double
     public let stableThresholdMeanDelta: Double
+    /// Exp 03 rollback flag (defaults to `false` -> baseline `120 ms` / 2-stable-frame behavior;
+    /// `true` enables the Skyfall-inspired `80 ms` post-AX-notification quiet window while keeping
+    /// web-load hold, continuous-animation cap, and `quiet != success` invariants intact).
+    public let enable80msSettlerQuietWindow: Bool
+    public let quietWindowMs: Double
+    public let noisyAnimationCapMs: Double
 
     public private(set) var sawBaselineChange: Bool = false
     public private(set) var sawRelevantAXEvent: Bool = false
@@ -333,7 +389,26 @@ public struct ActionSettlerStateMachine: Sendable {
     public private(set) var observedFocusChanged: Bool = false
     public private(set) var observedValueChanged: Bool = false
     public private(set) var observedMenuOpened: Bool = false
+    public private(set) var axNotificationCount: Int = 0
+    public private(set) var firstAXEventAtMs: Double?
+    public private(set) var lastAXEventAtMs: Double?
+    public private(set) var isWebLoading: Bool = false
+    public private(set) var sawWebLoading: Bool = false
+    public private(set) var sawContinuousAnimation: Bool = false
+    public private(set) var continuousAnimationCapped: Bool = false
     public private(set) var stableCount: Int = 0
+
+    /// Quiet silence alone NEVER proves an action succeeded (`quiet != success`).
+    public var verifiedActionEffect: Bool {
+        sawBaselineChange || sawRelevantAXEvent
+    }
+
+    public var caseCategory: SettlerCaseCategory {
+        if sawWebLoading { return .webLoad }
+        if sawContinuousAnimation { return .continuousAnimation }
+        if axNotificationCount == 0 { return .zeroAXNotification }
+        return .standardAX
+    }
     private var previousFrameGrid: [UInt8]?
     fileprivate private(set) var lastFrameSeq: UInt64 = 0
     private var lastCaptureMs: Double = -.infinity
@@ -358,7 +433,9 @@ public struct ActionSettlerStateMachine: Sendable {
         timeoutMs: Double,
         requiredStableFrames: Int = 2,
         changeThresholdMeanDelta: Double = 2.0,
-        stableThresholdMeanDelta: Double = 1.2
+        stableThresholdMeanDelta: Double = 1.2,
+        enable80msSettlerQuietWindow: Bool = false,
+        noisyAnimationCapMs: Double = 600.0
     ) {
         self.baselineGrid = baselineGrid
         self.targetPID = targetPID
@@ -367,6 +444,16 @@ public struct ActionSettlerStateMachine: Sendable {
         self.requiredStableFrames = max(1, requiredStableFrames)
         self.changeThresholdMeanDelta = changeThresholdMeanDelta
         self.stableThresholdMeanDelta = stableThresholdMeanDelta
+        self.enable80msSettlerQuietWindow = enable80msSettlerQuietWindow
+        self.quietWindowMs = enable80msSettlerQuietWindow ? 80.0 : 120.0
+        self.noisyAnimationCapMs = max(120.0, noisyAnimationCapMs)
+    }
+
+    public mutating func setWebLoading(_ loading: Bool) {
+        if loading {
+            sawWebLoading = true
+        }
+        isWebLoading = loading
     }
 
     fileprivate mutating func beginPostActionFrames(at timestamp: Double) {
@@ -382,21 +469,30 @@ public struct ActionSettlerStateMachine: Sendable {
 
     public mutating func recordAXEvent(_ event: ObservedAXEvent) {
         guard event.timestampMs >= startedAtMs, targetPID == 0 || event.pid == targetPID else { return }
+        var relevant = false
         switch event.kind {
         case .windowCreated, .sheetCreated:
-            sawRelevantAXEvent = true
+            relevant = true
             observedWindowOpened = true
         case .menuOpened:
-            sawRelevantAXEvent = true
+            relevant = true
             observedMenuOpened = true
         case .focusChanged:
-            sawRelevantAXEvent = true
+            relevant = true
             observedFocusChanged = true
         case .valueChanged where event.matchesActionTarget:
-            sawRelevantAXEvent = true
+            relevant = true
             observedValueChanged = true
         case .menuClosed, .uiElementDestroyed, .valueChanged:
             break
+        }
+        if relevant {
+            sawRelevantAXEvent = true
+            axNotificationCount += 1
+            if firstAXEventAtMs == nil {
+                firstAXEventAtMs = event.timestampMs
+            }
+            lastAXEventAtMs = max(lastAXEventAtMs ?? event.timestampMs, event.timestampMs)
         }
     }
 
@@ -411,6 +507,45 @@ public struct ActionSettlerStateMachine: Sendable {
               !grid.isEmpty, grid.count == baselineGrid.count else { return .pending }
         lastFrameSeq = frameSeq
         lastCaptureMs = nowMs
+
+        // Hold settling while a web document reports `isWebLoading == true`.
+        if isWebLoading {
+            previousFrameGrid = grid
+            stableCount = 0
+            return .pending
+        }
+
+        let stepDeltaFromPrev = previousFrameGrid.map { Self.meanAbsoluteDelta($0, grid) } ?? 0.0
+        if previousFrameGrid != nil && stepDeltaFromPrev > stableThresholdMeanDelta {
+            sawContinuousAnimation = true
+        }
+
+        if enable80msSettlerQuietWindow,
+           sawRelevantAXEvent,
+           let firstAck = firstAXEventAtMs,
+           let lastAck = lastAXEventAtMs {
+            let quietElapsed = nowMs - lastAck
+            let sinceFirstAck = nowMs - firstAck
+            if previousFrameGrid != nil && quietElapsed >= quietWindowMs && stepDeltaFromPrev <= stableThresholdMeanDelta {
+                let deltaFromBase = Self.meanAbsoluteDelta(baselineGrid, grid)
+                if deltaFromBase >= changeThresholdMeanDelta {
+                    sawBaselineChange = true
+                }
+                return .settled(
+                    reason: .axQuietWindow,
+                    settledFrameSeq: frameSeq,
+                    settleMs: elapsed
+                )
+            }
+            if sawContinuousAnimation && sinceFirstAck >= min(noisyAnimationCapMs, timeoutMs) {
+                continuousAnimationCapped = true
+                return .settled(
+                    reason: .axQuietWindow,
+                    settledFrameSeq: frameSeq,
+                    settleMs: elapsed
+                )
+            }
+        }
 
         if !sawBaselineChange {
             let deltaFromBaseline = Self.meanAbsoluteDelta(baselineGrid, grid)
@@ -505,7 +640,8 @@ public struct PreArmedActionSettler: Sendable {
         targetPID: pid_t,
         armedAtMs: Double,
         timeoutMs: Double,
-        requiredStableFrames: Int = 2
+        requiredStableFrames: Int = 2,
+        enable80msSettlerQuietWindow: Bool = false
     ) {
         self.cmdId = cmdId
         self.cancelGeneration = cancelGeneration
@@ -516,7 +652,8 @@ public struct PreArmedActionSettler: Sendable {
             targetPID: targetPID,
             startedAtMs: armedAtMs,
             timeoutMs: timeoutMs,
-            requiredStableFrames: requiredStableFrames
+            requiredStableFrames: requiredStableFrames,
+            enable80msSettlerQuietWindow: enable80msSettlerQuietWindow
         )
     }
 
