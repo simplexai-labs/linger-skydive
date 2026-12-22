@@ -566,7 +566,7 @@ describe("First-turn on-demand Tier 0 OCR", () => {
       const f = setup();
       f.observe(1);
       f.inspect = ({ request_id }) => {
-        f.observe(3, { request_id, visual_labels: [label], ...change });
+        f.observe(3, { request_id, ...change });
         return true;
       };
       const run = f.engine.runTurn(click, target);

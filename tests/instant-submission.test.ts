@@ -303,7 +303,7 @@ describe("Instant commands on submission", () => {
     const labels: string[] = [];
     const sent: string[] = [];
     let seq = 1;
-    client.on("message", (msg) => {
+    client.on("message", (msg: HostToCompanionMessage) => {
       if (msg.type === "computer.label.updated" && msg.data.state === "error")
         labels.push(msg.data.label);
       if (msg.type !== "computer.commands") return;
@@ -348,7 +348,9 @@ describe("Instant commands on submission", () => {
         if (
           type === "computer.label.updated" &&
           "state" in data &&
-          data.state === "done"
+          data.state === "done" &&
+          "label" in data &&
+          typeof data.label === "string"
         )
           labels.push(data.label);
         if (type === "computer.commands")
@@ -393,7 +395,9 @@ describe("Instant commands on submission", () => {
       if (
         type === "computer.label.updated" &&
         "state" in data &&
-        data.state === "done"
+        data.state === "done" &&
+        "label" in data &&
+        typeof data.label === "string"
       )
         labels.push(data.label);
       return true;
@@ -482,7 +486,9 @@ describe("Instant commands on submission", () => {
       if (
         type === "computer.label.updated" &&
         "state" in data &&
-        data.state === "done"
+        data.state === "done" &&
+        "label" in data &&
+        typeof data.label === "string"
       )
         labels.push(data.label);
       return true;
