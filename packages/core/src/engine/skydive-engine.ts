@@ -10,6 +10,7 @@ import {
   resolveEffectiveCoordinateSpace,
   type CompleteFrame,
 } from "../display/composition.js";
+import type { CompactionPolicy } from "./context-compactor.js";
 import { AXTreeDiffer } from "../display/ax-differ.js";
 import {
   FakeModelAdapter,
@@ -311,6 +312,8 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly axCandidateSelectorOptions?: AxCandidateSelectorConfig;
   /** Exp 08A rollback flag (defaults to "off"): chain speculative voice pause into 3-way-verified 01A AX control pre-selection. */
   readonly speculativeControlPreselectMode?: SpeculativeControlPreselectMode;
+  /** Exp 02 rollback flag (defaults to "baseline_12_to_6"): cross-turn history compaction policy. */
+  readonly compactionPolicy?: CompactionPolicy;
 }
 
 interface SettingReply {
@@ -943,6 +946,9 @@ export class SkydiveEngine extends EventEmitter {
         options.replanOnMidTurnDisplaySwitch ?? true,
       axCandidateSelectorMode: options.axCandidateSelectorMode ?? "off",
       axCandidateSelectorOptions: options.axCandidateSelectorOptions,
+      compactionPolicy: options.compactionPolicy ?? "baseline_12_to_6",
+      getHasPendingMemoryActions: () =>
+        this.#memory?.hasPendingActions() ?? false,
     });
 
     this.#speechHoldTimeoutMs = Math.max(
@@ -1197,6 +1203,14 @@ export class SkydiveEngine extends EventEmitter {
 
   get speculativeControlPreselectMode(): SpeculativeControlPreselectMode {
     return this.#speculativeControlPreselectMode;
+  }
+
+  get compactionPolicy(): CompactionPolicy {
+    return this.#planner.compactionPolicy;
+  }
+
+  setCompactionPolicy(policy: CompactionPolicy): void {
+    this.#planner.setCompactionPolicy(policy);
   }
 
   setSpeculativeControlPreselectMode(

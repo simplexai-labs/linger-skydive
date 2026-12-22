@@ -18,6 +18,7 @@ import {
 } from "../display/composition.js";
 import { LineParser } from "../parser/line-parser.js";
 import { reportedTokens, tokenCount, type TokenUsage } from "./token-usage.js";
+import type { CompactionPolicy } from "../engine/context-compactor.js";
 import type { FastDeciderRequest } from "../safety/fast-decider.js";
 import {
   CodexUpdateUnavailable,
@@ -298,6 +299,9 @@ export interface PlannerTurnInput {
   readonly notes?: readonly string[];
   readonly history?: readonly TurnHistoryEntry[];
   readonly compactedSummary?: string;
+  readonly compactionPolicy?: CompactionPolicy;
+  readonly hasUnsettledActions?: boolean;
+  readonly didCompactThisStep?: boolean;
   readonly sessionContext?: string;
   readonly memoryTaskId?: number;
   readonly sessionHistory?: readonly SkydiveSessionHistoryEntry[];
@@ -1095,10 +1099,25 @@ function historyBlocks(input: PlannerTurnInput): string[] {
 // Keep alternating roles without promoting old output to an assistant
 // instruction or allowing a remote page to add a synthetic user request.
 function historyMessages(input: PlannerTurnInput) {
+  if (input.compactionPolicy === "stable_prefix_ablation") {
+    return [];
+  }
   return historyBlocks(input).flatMap((content) => [
     { role: "user", content },
     { role: "assistant", content: "Acknowledged." },
   ]);
+}
+
+function applyCompactionUserPromptLayout(
+  input: PlannerTurnInput,
+  user: string,
+): string {
+  if (input.compactionPolicy !== "stable_prefix_ablation") {
+    return user;
+  }
+  const blocks = historyBlocks(input);
+  if (blocks.length === 0) return user;
+  return [user, ...blocks].join("\n\n");
 }
 
 function secondaryImage(input: PlannerTurnInput): Uint8Array | undefined {
@@ -2387,14 +2406,15 @@ export class OpenAIModelAdapter implements ModelAdapter {
 
     // Qwen's vision template expects the image parts before the text in
     // this final message. No image participates in the reusable prefix.
+    const effectiveUserText = applyCompactionUserPromptLayout(input, user);
     const messages = [
       { role: "system", content: system },
       ...historyMessages(input),
       {
         role: "user",
         content: userContent.length
-          ? [...userContent, { type: "text", text: user }]
-          : user,
+          ? [...userContent, { type: "text", text: effectiveUserText }]
+          : effectiveUserText,
       },
     ];
     const effectiveMaxTokens =
@@ -3084,7 +3104,10 @@ export class AnthropicModelAdapter implements ModelAdapter {
         },
       });
     }
-    content.push({ type: "text", text: user });
+    content.push({
+      type: "text",
+      text: applyCompactionUserPromptLayout(input, user),
+    });
     const messages = [...historyMessages(input), { role: "user", content }];
     const requestBody: Record<string, unknown> = {
       model: this.model,
@@ -3349,7 +3372,9 @@ export class GeminiModelAdapter implements ModelAdapter {
     assertVisionSupport(this, input);
     const { system, user } = currentPrompt(input);
     const startedAt = Date.now();
-    const parts: Array<Record<string, unknown>> = [{ text: user }];
+    const parts: Array<Record<string, unknown>> = [
+      { text: applyCompactionUserPromptLayout(input, user) },
+    ];
     for (const image of [input.frameJpeg, secondaryImage(input)]) {
       if (!image?.length) continue;
       parts.push({
@@ -3644,6 +3669,9 @@ export class CodexCliModelAdapter implements ModelAdapter {
   readonly #connectionWarmupEnabled: boolean;
   #thread?: AstraThread;
   #preparation = 0;
+  #deferredSummaryReopen = false;
+  #summaryReopenCount = 0;
+  #deferredOnPendingReopenCount = 0;
 
   constructor(options: CodexCliModelAdapterOptions = {}) {
     this.id = options.id ?? "codex-cli";
@@ -3691,6 +3719,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
   release(task?: AbortSignal): void {
     if (task && task !== this.#thread?.task) return;
     this.#preparation += 1;
+    this.#deferredSummaryReopen = false;
     const thread = this.#thread;
     this.#thread = undefined;
     if (thread) {
@@ -3701,6 +3730,18 @@ export class CodexCliModelAdapter implements ModelAdapter {
     }
   }
 
+  getThreadReopenMetrics(): {
+    readonly summaryReopenCount: number;
+    readonly deferredOnPendingReopenCount: number;
+    readonly deferredSummaryReopenPending: boolean;
+  } {
+    return {
+      summaryReopenCount: this.#summaryReopenCount,
+      deferredOnPendingReopenCount: this.#deferredOnPendingReopenCount,
+      deferredSummaryReopenPending: this.#deferredSummaryReopen,
+    };
+  }
+
   #textThread(
     client: CodexAppServerClient,
     instructions: string,
@@ -3709,6 +3750,9 @@ export class CodexCliModelAdapter implements ModelAdapter {
       readonly bundleId?: string;
       readonly memoryTaskId?: number;
       readonly forceRotate?: boolean;
+      readonly compactionPolicy?: CompactionPolicy;
+      readonly hasUnsettledActions?: boolean;
+      readonly didCompactThisStep?: boolean;
     },
   ): AstraThread {
     let thread = this.#thread;
@@ -3716,19 +3760,50 @@ export class CodexCliModelAdapter implements ModelAdapter {
       Boolean(thread?.bundleId) &&
       Boolean(options?.bundleId) &&
       thread?.bundleId !== options?.bundleId;
-    const hitRotationCap = (thread?.turnCount ?? 0) >= 8;
-    if (
+    const hardScopeChanged =
       !thread ||
       thread.client !== client ||
       thread.instructions !== instructions ||
-      (thread.task &&
-        (thread.task !== task ||
-          thread.memoryTaskId !== options?.memoryTaskId)) ||
-      options?.forceRotate === true ||
-      appSwitched ||
-      hitRotationCap
-    ) {
+      Boolean(
+        thread.task &&
+          (thread.task !== task ||
+            thread.memoryTaskId !== options?.memoryTaskId),
+      ) ||
+      appSwitched;
+    const hasUnsettled =
+      options?.hasUnsettledActions === true || Boolean(thread?.pending);
+    const summaryReopenPolicy =
+      options?.compactionPolicy === "summary_reopen_idle";
+    const hitRotationCap = summaryReopenPolicy
+      ? (thread?.turnCount ?? 0) >= 6
+      : (thread?.turnCount ?? 0) >= 8;
+    const wantsSummaryOrCapRotate =
+      !hardScopeChanged &&
+      Boolean(
+        (thread?.turnCount ?? 0) > 0 &&
+          (options?.forceRotate === true ||
+            hitRotationCap ||
+            (summaryReopenPolicy &&
+              (options?.didCompactThisStep === true ||
+                this.#deferredSummaryReopen))),
+      );
+    let shouldRotateForCompaction = false;
+    if (wantsSummaryOrCapRotate) {
+      if (hasUnsettled) {
+        this.#deferredSummaryReopen = true;
+        this.#deferredOnPendingReopenCount += 1;
+      } else {
+        shouldRotateForCompaction = true;
+      }
+    }
+    if (hardScopeChanged || shouldRotateForCompaction) {
+      const wasSummaryReopen =
+        shouldRotateForCompaction &&
+        (summaryReopenPolicy || this.#deferredSummaryReopen);
       this.release();
+      if (wasSummaryReopen) {
+        this.#summaryReopenCount += 1;
+      }
       const id = client.startThread(
         { model: this.model, instructions, effort: this.#reasoningEffort },
         true,
@@ -3745,12 +3820,12 @@ export class CodexCliModelAdapter implements ModelAdapter {
         if (this.#thread === thread) this.#thread = undefined;
       });
     }
-    thread.task = task;
-    thread.memoryTaskId = options?.memoryTaskId;
+    thread!.task = task;
+    thread!.memoryTaskId = options?.memoryTaskId;
     if (options?.bundleId) {
-      thread.bundleId = options.bundleId;
+      thread!.bundleId = options.bundleId;
     }
-    return thread;
+    return thread!;
   }
 
   async *planStream(
@@ -3861,6 +3936,9 @@ export class CodexCliModelAdapter implements ModelAdapter {
               bundleId: currentBundleId,
               memoryTaskId: input.memoryTaskId,
               forceRotate: input.forceThreadRotation,
+              compactionPolicy: input.compactionPolicy,
+              hasUnsettledActions: input.hasUnsettledActions,
+              didCompactThisStep: input.didCompactThisStep,
             },
           )
         : undefined;

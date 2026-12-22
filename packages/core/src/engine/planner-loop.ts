@@ -129,6 +129,7 @@ import { calculationRequest, verifiedCalculation } from "./calculation.js";
 import {
   TaskContextState,
   type CarriedUIProgressScope,
+  type CompactionPolicy,
 } from "./context-compactor.js";
 import {
   CHANGE_MODALITY,
@@ -299,6 +300,7 @@ export interface TurnTelemetry {
   readonly validationRetryCount: number;
   readonly compactionWindowIndex?: number;
   readonly compactions?: readonly { step: number; window: number }[];
+  readonly compactionPolicy?: CompactionPolicy;
   readonly inputTokensReported?: boolean;
   readonly sideEffectEpoch?: number;
   readonly instantFastPath?: boolean;
@@ -519,6 +521,9 @@ export interface PlannerLoopOptions {
   /** Exp 01A rollback flag (defaults to "off"): Skyfall 51+none AX candidate selector mode. */
   readonly axCandidateSelectorMode?: AxCandidateSelectorMode;
   readonly axCandidateSelectorOptions?: AxCandidateSelectorConfig;
+  /** Exp 02 rollback flag (defaults to "baseline_12_to_6"): cross-turn history compaction policy. */
+  readonly compactionPolicy?: CompactionPolicy;
+  readonly getHasPendingMemoryActions?: () => boolean;
 }
 
 interface PendingConfirm {
@@ -1006,6 +1011,8 @@ export class PlannerLoop {
   readonly #replanOnMidTurnDisplaySwitch: boolean;
   #axCandidateSelectorMode: AxCandidateSelectorMode;
   readonly #axCandidateSelector: AXCandidateSelector;
+  #compactionPolicy: CompactionPolicy;
+  readonly #getHasPendingMemoryActions?: () => boolean;
   #interruptionRevision = 0;
   #pendingPostCancelReobserveSeq = 0;
   readonly #interruptionTimeline: InterruptionTimelineEntry[] = [];
@@ -1088,7 +1095,18 @@ export class PlannerLoop {
       ...options.axCandidateSelectorOptions,
       nowMs: options.axCandidateSelectorOptions?.nowMs ?? this.#nowMs,
     });
+    this.#compactionPolicy = options.compactionPolicy ?? "baseline_12_to_6";
+    this.#getHasPendingMemoryActions = options.getHasPendingMemoryActions;
     this.#frameRing.setClock(this.#nowMs);
+  }
+
+  get compactionPolicy(): CompactionPolicy {
+    return this.#compactionPolicy;
+  }
+
+  setCompactionPolicy(policy: CompactionPolicy): void {
+    this.#compactionPolicy = policy;
+    this.#taskContext?.setCompactionPolicy(policy);
   }
 
   get axCandidateSelectorMode(): AxCandidateSelectorMode {
@@ -1715,6 +1733,7 @@ export class PlannerLoop {
     readonly answerOnly?: boolean;
     readonly readScreen?: boolean;
     readonly memoryTaskId?: number;
+    readonly compactionPolicy?: CompactionPolicy;
     readonly sessionHistory?: readonly SkydiveSessionHistoryEntry[];
     readonly provenance?: SkydiveActionProvenance;
     readonly targetBundleId?: string;
@@ -1756,9 +1775,13 @@ export class PlannerLoop {
     this.#takeoverRevision = undefined;
     this.#lastUserInteractionAtMs = 0;
     this.#lastUserInteractionScope = "all";
+    const effectiveCompactionPolicy =
+      params.compactionPolicy ?? this.#compactionPolicy;
     this.resetTaskContext(params.memoryTaskId);
     const taskContext =
-      this.#taskContext ?? new TaskContextState(params.memoryTaskId);
+      this.#taskContext ??
+      new TaskContextState(params.memoryTaskId, effectiveCompactionPolicy);
+    taskContext.setCompactionPolicy(effectiveCompactionPolicy);
     if (params.memoryTaskId !== undefined) this.#taskContext = taskContext;
     // The provider's retained AX chain lives only until release(turnSignal).
     // A new request needs a full first table even when text history survives.
@@ -2189,6 +2212,7 @@ export class PlannerLoop {
       emptyActionCount,
       validationRetryCount,
       compactionWindowIndex: compactor.windowIndex,
+      compactionPolicy: effectiveCompactionPolicy,
       instantFastPath: isInstantFastPath ? true : undefined,
       ...(roiRefinedCount > 0 ? { roiRefinedCount } : {}),
       ...(turnAxSelectionTelemetry
@@ -2990,6 +3014,16 @@ export class PlannerLoop {
         const rotateCodexThread =
           forceKeyframeNext || (!axRendered.isDelta && step > 1);
         forceKeyframeNext = false;
+        const hasUnsettledActions = Boolean(
+          pendingAction() ||
+            this.#pendingConfirm !== undefined ||
+            heldModifiers.size > 0 ||
+            turn.held !== undefined ||
+            this.#pendingRelease !== undefined ||
+            this.#pendingResults.size > 0 ||
+            this.#queue.isBusy ||
+            (this.#getHasPendingMemoryActions?.() ?? false),
+        );
 
         const generation = new AbortController();
         let delayed = false;
@@ -3127,6 +3161,9 @@ export class PlannerLoop {
               ? compacted.recentHistory
               : undefined,
           compactedSummary: compacted.compactedSummary,
+          compactionPolicy: effectiveCompactionPolicy,
+          hasUnsettledActions,
+          didCompactThisStep: compacted.didCompact || undefined,
           appNotes:
             activeAppName && matchedAppNotes.length > 0
               ? { appName: activeAppName, notes: matchedAppNotes }
