@@ -1263,8 +1263,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         return presentation
     }
 
-    static func approvalSamplesAreFresh(_ screen: Double, _ window: Double, now: Double) -> Bool {
-        [screen, window].allSatisfy { (0...250).contains(now - $0) }
+    static func approvalSamplesAreFresh(_ screen: Double, _ window: Double,
+                                        notification: Double? = nil, now: Double) -> Bool {
+        func fresh(_ time: Double) -> Bool { (0...250).contains(now - time) }
+        return fresh(screen) && fresh(window) && (notification.map(fresh) ?? true)
     }
 
     /// The callback retains only the derived value and the sample time, never pixels.
@@ -1296,11 +1298,154 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
+    // A foreground or composer transition can clear the frame and resume
+    // within one power generation. Use both existing invalidation counters.
+    var approvalEpoch: (power: UInt64, frames: UInt64) {
+        stateLock.withLock { (powerGeneration, thumbnailEpoch) }
+    }
+
+    /// One alpha-only read of the verified system window. The regular capture
+    /// stream can be scaled and its previous frame is never approval evidence.
+    final class NotificationSample: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+        typealias Result = (clearance: GuardianPatch.Capture.Clearance, time: Double, presentation: Double)
+        let queue = DispatchQueue(label: "Skydive.NotificationSample", qos: .userInitiated)
+        private let capture: GuardianPatch.Capture
+        private let start = SkydiveProtocolConstants.monotonicNowMs()
+        private let deadline: DispatchTime
+        private let authorized: @Sendable () -> Bool
+        private let ready = DispatchSemaphore(value: 0)
+        // Only accessed on queue. A later sample can revoke, never renew.
+        private var result: Result?
+        private var lastPresentation: Double?
+        private var closed = false
+
+        init(_ capture: GuardianPatch.Capture, deadline: DispatchTime, authorized: @escaping @Sendable () -> Bool) {
+            self.capture = capture
+            self.deadline = deadline
+            self.authorized = authorized
+        }
+
+        func stream(_ stream: SCStream, didStopWithError error: Error) {
+            queue.async { self.reject() }
+        }
+
+        private func reject() {
+            if !closed && result == nil { ready.signal() }
+            result = nil
+            closed = true
+        }
+
+        // ScreenCaptureKit may enqueue a buffer before the scheduled refresh.
+        // Never approve before it was displayed. Age the proof from the earlier
+        // of receipt and presentation, even when the callback arrived early.
+        static func frameTime(start: Double, presentation: Double, received: Double, by end: Double) -> Double? {
+            guard presentation.isFinite, presentation >= start, received >= start,
+                  presentation <= end, received <= end else { return nil }
+            return min(presentation, received)
+        }
+
+        func record(_ time: Double, read: () -> GuardianPatch.Capture.Clearance?) {
+            dispatchPrecondition(condition: .onQueue(queue))
+            guard !closed else { return }
+            guard let stamp = Self.frameTime(start: lastPresentation ?? start, presentation: time,
+                                            received: SkydiveProtocolConstants.monotonicNowMs(),
+                                            by: Double(deadline.uptimeNanoseconds) / 1_000_000),
+                  DispatchTime.now() < deadline, authorized(), let proof = read() else { return reject() }
+            lastPresentation = time
+            if result == nil {
+                result = (proof, stamp, time)
+                ready.signal()
+            }
+        }
+
+        func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer,
+                    of type: SCStreamOutputType) {
+            guard type == .screen, !closed else { return }
+            guard sample.isValid,
+                  let info = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false)
+                    as? [[SCStreamFrameInfo: Any]],
+                  let status = info.first?[.status] as? Int else { return reject() }
+            if status == SCFrameStatus.idle.rawValue { return }
+            guard status == SCFrameStatus.complete.rawValue,
+                  let ticks = info.first?[.displayTime] as? NSNumber else { return reject() }
+            let time = CMClockMakeHostTimeFromSystemUnits(ticks.uint64Value).seconds * 1_000
+            record(time) {
+                guard let buffer = CMSampleBufferGetImageBuffer(sample) else { return nil }
+                return capture.clearNotification(buffer)
+            }
+        }
+
+        func finish(started: Bool, validating: () -> Bool) -> Result? {
+            let valid = started && ready.wait(timeout: deadline) == .success && validating()
+            // Drain any obstruction received while waiting for the raw window
+            // or checking hit targets. No callback can read pixels after this.
+            return queue.sync {
+                defer { closed = true }
+                guard valid, !closed, DispatchTime.now() < deadline, authorized(),
+                      let result, result.presentation <= SkydiveProtocolConstants.monotonicNowMs() else { return nil }
+                // Only the first displayed sample grants clearance. Later
+                // callbacks (even for an upcoming refresh) can only veto it.
+                return result
+            }
+        }
+    }
+
+    /// The extra read never modifies the desktop or contributes a model frame.
+    /// Serial screenshot requests can make the first sample expire. Start this
+    /// short-lived crop alongside the raw window proof, using the same deadline.
+    private func beginNotificationSample(filter: SCContentFilter, config: SCStreamConfiguration,
+                                         capture: GuardianPatch.Capture,
+                                         epoch: (power: UInt64, frames: UInt64), deadline: DispatchTime)
+        -> (() -> Bool) -> NotificationSample.Result? {
+        guard DispatchTime.now() < deadline else { return { _ in nil } }
+        let token = beginInFlightCaptureToken()
+        config.shouldBeOpaque = false
+        let output = NotificationSample(capture, deadline: deadline) { [weak self] in
+            guard let self else { return false }
+            return self.stateLock.withLock {
+                (self.powerGeneration, self.thumbnailEpoch) == epoch && self.isRunning && !self.isHibernatedState &&
+                    !self.isSwitchingStream && !self.pendingStreamSwitch && self.captureMode == .drive &&
+                    self.lastSuppressedReason == nil && !self.targetUnavailable
+            }
+        }
+        let source = SCStream(filter: filter, configuration: config, delegate: output)
+        do {
+            try source.addStreamOutput(output, type: .screen, sampleHandlerQueue: output.queue)
+        } catch {
+            token.complete()
+            return { _ in nil }
+        }
+        let started = DispatchGroup()
+        let ok = OSAllocatedUnfairLock(initialState: false)
+        started.enter()
+        source.startCapture { error in
+            ok.withLock { $0 = error == nil }
+            started.leave()
+        }
+        return { [self] validate in
+            defer {
+                // If startup is late, do not race stop against it. Drain the same
+                // token and retry failed stops through the normal teardown path.
+                started.notify(queue: .global(qos: .userInitiated)) { [self] in
+                    try? source.removeStreamOutput(output, type: .screen)
+                    guard ok.withLock({ $0 }) else { token.complete(); return }
+                    let stopping = launchStreamStopTask(source)
+                    Task {
+                        _ = await stopping.value
+                        token.complete()
+                    }
+                }
+            }
+            let running = started.wait(timeout: deadline) == .success && ok.withLock({ $0 })
+            return output.finish(started: running, validating: validate)
+        }
+    }
+
     /// Transparent drawing panels can span a whole display. Only AppKit can
     /// attest that one of our own panels is currently passing through input.
     private func guardianWindows(pid: pid_t, bundle: String, points: [CGPoint], deadline: DispatchTime)
-        -> (panels: Set<CGWindowID>, hits: [CGWindowID], dockPID: pid_t?)? {
-        let result = OSAllocatedUnfairLock<(Set<CGWindowID>, [CGWindowID], pid_t?)?>(initialState: nil)
+        -> (panels: Set<CGWindowID>, hits: [CGWindowID], dockPID: pid_t?, notificationPID: pid_t?)? {
+        let result = OSAllocatedUnfairLock<(Set<CGWindowID>, [CGWindowID], pid_t?, pid_t?)?>(initialState: nil)
         let ready = DispatchSemaphore(value: 0)
         DispatchQueue.main.async { [weak self] in
             defer { ready.signal() }
@@ -1326,18 +1471,28 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let dock = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first {
                 !$0.isTerminated && $0.executableURL?.path == "/System/Library/CoreServices/Dock.app/Contents/MacOS/Dock"
             }
-            let proof = (Set(panels), hits, dock?.processIdentifier)
+            let notices = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.notificationcenterui").filter {
+                !$0.isTerminated && $0.executableURL?.path ==
+                    "/System/Library/CoreServices/NotificationCenter.app/Contents/MacOS/NotificationCenter"
+            }
+            let proof = (Set(panels), hits, dock?.processIdentifier,
+                         notices.count == 1 ? notices[0].processIdentifier : nil)
             result.withLock { $0 = proof }
         }
         guard ready.wait(timeout: deadline) == .success else { return nil }
         return result.withLock { $0 }
     }
 
-    // Only the foreground windows already authorized by currentTargets can
-    // contribute to this second proof. Never substitute it for the display.
+    // Keep target-window pixels and notification alpha in independent filters.
+    // Neither can replace the current filtered display proof.
+    private struct GuardianFilters {
+        let raw: SCContentFilter
+        let notification: SCContentFilter?
+    }
+
     private func guardianWindowFilter(_ capture: GuardianPatch.Capture, display: DisplayFrameSnapshot,
-                                      deadline: DispatchTime) -> SCContentFilter? {
-        let result = OSAllocatedUnfairLock<SCContentFilter?>(initialState: nil)
+                                      deadline: DispatchTime) -> GuardianFilters? {
+        let result = OSAllocatedUnfairLock<GuardianFilters?>(initialState: nil)
         let ready = DispatchSemaphore(value: 0)
         SCShareableContent.getExcludingDesktopWindows(true, onScreenWindowsOnly: true) { content, error in
             defer { ready.signal() }
@@ -1352,7 +1507,24 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             guard !windows.isEmpty, Set(windows.map(\.windowID)) == capture.windowIDs else { return }
             let filter = SCContentFilter(display: screen, including: windows)
             guard Double(filter.pointPixelScale) == display.scale else { return }
-            result.withLock { $0 = filter }
+            var notification: SCContentFilter?
+            if let expected = capture.notificationWindow {
+                guard #available(macOS 15.2, *) else { return }
+                let matching = content.windows.filter { window in
+                    guard window.isOnScreen, let owner = window.owningApplication,
+                          owner.bundleIdentifier == "com.apple.notificationcenterui" else { return false }
+                    return expected.matches(id: window.windowID, pid: owner.processID,
+                                            layer: window.windowLayer, bounds: window.frame)
+                }
+                guard matching.count == 1 else { return }
+                let notice = SCContentFilter(display: screen, including: matching)
+                guard notice.includedWindows.map(\.windowID) == [expected.id],
+                      Double(notice.pointPixelScale) == display.scale,
+                      Set(filter.includedWindows.map(\.windowID)) == capture.windowIDs else { return }
+                notification = notice
+            }
+            let filters = GuardianFilters(raw: filter, notification: notification)
+            result.withLock { $0 = filters }
         }
         guard ready.wait(timeout: deadline) == .success, DispatchTime.now() < deadline else { return nil }
         return result.withLock { $0 }
@@ -1366,9 +1538,11 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
               let secureRectsProvider, let excludedOverlayRectsProvider else { return nil }
         var deadline = DispatchTime.now() + .milliseconds(250)
         let requestedAt = SkydiveProtocolConstants.monotonicNowMs()
+        let epoch = approvalEpoch
         func active() -> (SCStream, SCContentFilter, DisplayFrameSnapshot, AXObservationQueue.Target)? {
             stateLock.withLock {
-                guard isRunning, !isSwitchingStream, !pendingStreamSwitch, !isHibernatedState,
+                guard (powerGeneration, thumbnailEpoch) == epoch, isRunning,
+                      !isSwitchingStream, !pendingStreamSwitch, !isHibernatedState,
                       captureMode == .drive, backgroundTarget == nil, activeCaptureRect == nil,
                       lastSuppressedReason == nil, composerGate.accepts(requestedAt), !targetUnavailable,
                       let stream, let source = snapshotSource, source.exclusions == exclusions,
@@ -1394,14 +1568,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                                                      access: target.windowAccess, windows: windows,
                                                      secure: secureRectsProvider(), overlays: excludedOverlayRectsProvider(),
                                                      passThroughPanels: front.panels, hitWindows: front.hits,
-                                                     dockPID: front.dockPID),
+                                                     dockPID: front.dockPID, notificationPID: front.notificationPID),
                   let (liveStream, liveFilter, liveDisplay, liveTarget) = active(),
                   liveStream === stream, liveFilter === filter, liveDisplay == display, liveTarget == target,
                   DispatchTime.now() < deadline else { return nil }
             return capture
         }
         guard let capture = currentTargets() else { return nil }
-        var windowFilter: SCContentFilter?
+        var windowFilter: GuardianFilters?
         if capture.needsWindowProof {
             guard let verified = guardianWindowFilter(capture, display: display, deadline: deadline),
                   currentTargets() == capture else { return nil }
@@ -1411,14 +1585,17 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             deadline = .now() + .milliseconds(500)
         }
         typealias Proof = (patches: [GuardianPatch], time: Double)
-        func read(_ source: SCContentFilter) -> Proof? {
+        func configuration() -> SCStreamConfiguration {
             let config = SCStreamConfiguration()
             config.pixelFormat = kCVPixelFormatType_32BGRA
             config.showsCursor = false
             config.sourceRect = capture.source.offsetBy(dx: -display.displayRect.minX, dy: -display.displayRect.minY)
             config.width = capture.width
             config.height = capture.height
-            let finish = beginBeforeDownStill(filter: source, config: config, deadline: deadline) { buffer, time in
+            return config
+        }
+        func read(_ source: SCContentFilter) -> Proof? {
+            let finish = beginBeforeDownStill(filter: source, config: configuration(), deadline: deadline) { buffer, time in
                 capture.read(buffer).map { ($0, time) }
             }
             return finish().value
@@ -1427,13 +1604,26 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         // ScreenCaptureKit's delivery queue. Request it only after the
         // display read completes. Both proofs must still be fresh together.
         guard let composed = read(filter), currentTargets() == capture else { return nil }
-        guard let windowFilter else { return composed.patches }
-        guard let raw = read(windowFilter), raw.patches.count == composed.patches.count,
-              currentTargets() == capture else { return nil }
-        let bound = zip(composed.patches, raw.patches).compactMap { $0.bindingWindow($1) }
+        guard let windowFilter else { return approvalEpoch == epoch ? composed.patches : nil }
+        let finish = windowFilter.notification.map {
+            beginNotificationSample(filter: $0, config: configuration(), capture: capture,
+                                    epoch: epoch, deadline: deadline)
+        }
+        let window = read(windowFilter.raw)
+        let notice: NotificationSample.Result?
+        if let finish {
+            notice = finish { window != nil && currentTargets() == capture }
+        } else {
+            guard currentTargets() == capture else { return nil }
+            notice = nil
+        }
+        guard let raw = window, raw.patches.count == composed.patches.count,
+              (capture.notificationWindow != nil) == (notice != nil) else { return nil }
+        let bound = zip(composed.patches, raw.patches).compactMap { $0.bindingWindow($1, clearance: notice?.clearance) }
         guard bound.count == composed.patches.count, DispatchTime.now() < deadline,
-              Self.approvalSamplesAreFresh(composed.time, raw.time, now: SkydiveProtocolConstants.monotonicNowMs())
-        else { return nil }
+              Self.approvalSamplesAreFresh(composed.time, raw.time, notification: notice?.time,
+                                           now: SkydiveProtocolConstants.monotonicNowMs()),
+              approvalEpoch == epoch else { return nil }
         return bound
     }
 

@@ -19,12 +19,13 @@ final class GuardianPatchTests: XCTestCase {
     private func capture(_ points: [CGPoint]? = nil, pid: pid_t = 42, scale: Double = 2,
                          frame: UInt64 = 4, display: UInt32 = 5, access: AXWindowAccess? = nil,
                          windows: [[String: Any]]? = nil, secure: [CGRect] = [], overlays: [CGRect] = [],
-                         panels: Set<CGWindowID> = [], hits: [CGWindowID]? = nil, dockPID: pid_t? = nil) -> Capture? {
+                         panels: Set<CGWindowID> = [], hits: [CGWindowID]? = nil, dockPID: pid_t? = nil,
+                         notificationPID: pid_t? = nil) -> Capture? {
         let snapshot = DisplayFrameSnapshot(frameGen: frame, displayID: display, displayRect: screen,
                                             frameWidth: 280, frameHeight: 210, scale: scale)
         return Capture(points: points ?? [point], pid: pid, display: snapshot, access: access ?? self.access,
                        windows: windows ?? [window()], secure: secure, overlays: overlays, passThroughPanels: panels, hitWindows: hits,
-                       dockPID: dockPID)
+                       dockPID: dockPID, notificationPID: notificationPID)
     }
 
     private func image(_ capture: Capture, color: Pixel = (0, 0, 0, 255),
@@ -174,7 +175,7 @@ final class GuardianPatchTests: XCTestCase {
 
     func testDelayedWindowCallbackCannotExtendTheLifeOfEitherProof() {
         let sample = ScreenCaptureManager.approvalSampleTime
-        let fresh = ScreenCaptureManager.approvalSamplesAreFresh
+        let fresh = { ScreenCaptureManager.approvalSamplesAreFresh($0, $1, now: $2) }
         let display = sample(10, 120, 137), window = sample(10, 215, 314)
         XCTAssertTrue(fresh(display, window, 321))
         XCTAssertTrue(fresh(display, window, 370))
@@ -185,6 +186,197 @@ final class GuardianPatchTests: XCTestCase {
             let fallback = sample(10, invalid, 314)
             XCTAssertEqual(fallback, 10)
             XCTAssertFalse(fresh(fallback, window, 321))
+        }
+    }
+
+    private func banner(_ id: Int = 81) -> [String: Any] {
+        var data = window(id, pid: 44)
+        data[kCGWindowLayer as String] = 21
+        return data
+    }
+
+    func testNotificationClearanceDoesNotRenewAnExpiredSample() {
+        XCTAssertTrue(ScreenCaptureManager.approvalSamplesAreFresh(100, 102, notification: 103, now: 350))
+        XCTAssertFalse(ScreenCaptureManager.approvalSamplesAreFresh(99, 102, notification: 349, now: 350))
+        XCTAssertFalse(ScreenCaptureManager.approvalSamplesAreFresh(102, 348, notification: 99, now: 350))
+        XCTAssertFalse(ScreenCaptureManager.approvalSamplesAreFresh(102, 348, notification: 351, now: 350))
+        XCTAssertFalse(ScreenCaptureManager.approvalSamplesAreFresh(102, 348, notification: .nan, now: 350))
+    }
+
+    func testNotificationFrameCannotBeRenewedOrClearedAfterAnObstruction() throws {
+        let c = try XCTUnwrap(capture(windows: [banner(), window()], hits: [31], notificationPID: 44))
+        let clear = try image(c, color: (0, 0, 0, 0))
+        let covered = try image(c, color: (0, 0, 0, 0), edit: (0, 0, (0, 0, 0, 1)))
+        for obstructed in [false, true] {
+            let sample = ScreenCaptureManager.NotificationSample(c, deadline: .now() + .seconds(1)) { true }
+            let time = SkydiveProtocolConstants.monotonicNowMs()
+            sample.queue.sync { sample.record(time) { c.clearNotification(clear) } }
+            let result = sample.finish(started: true) {
+                sample.queue.sync {
+                    if obstructed { sample.record(time) { c.clearNotification(covered) } }
+                    sample.record(SkydiveProtocolConstants.monotonicNowMs()) { c.clearNotification(clear) }
+                }
+                return true
+            }
+            if obstructed { XCTAssertNil(result) } else { XCTAssertEqual(result?.time, time) }
+            sample.queue.sync {
+                sample.record(time) { XCTFail("read after closing"); return nil }
+            }
+        }
+    }
+
+    func testReopeningTheComposerDuringValidationRevokesTheNotificationProof() throws {
+        let manager = ScreenCaptureManager(privacyPolicy: PrivacyPolicy(), frameFence: DisplayFrameFence())
+        for delivered in [false, true] {
+            let epoch = manager.approvalEpoch
+            let c = try XCTUnwrap(capture(windows: [banner(), window()], hits: [31], notificationPID: 44))
+            let clear = try image(c, color: (0, 0, 0, 0))
+            let sample = ScreenCaptureManager.NotificationSample(c, deadline: .now() + .seconds(1)) {
+                manager.approvalEpoch == epoch
+            }
+            sample.queue.sync {
+                sample.record(SkydiveProtocolConstants.monotonicNowMs()) { c.clearNotification(clear) }
+            }
+            XCTAssertNil(sample.finish(started: true) {
+                XCTAssertTrue(manager.setComposerPause(.composing, active: true))
+                XCTAssertTrue(manager.setComposerPause(.composing, active: false))
+                XCTAssertEqual(manager.approvalEpoch.power, epoch.power)
+                XCTAssertNotEqual(manager.approvalEpoch.frames, epoch.frames)
+                guard delivered else { return true }
+                sample.queue.sync {
+                    sample.record(SkydiveProtocolConstants.monotonicNowMs()) {
+                        XCTFail("read after privacy boundary"); return nil
+                    }
+                }
+                return true
+            })
+        }
+    }
+
+    func testScheduledFramesMayRevokeButCannotProvideTheInitialProof() throws {
+        let c = try XCTUnwrap(capture(windows: [banner(), window()], hits: [31], notificationPID: 44))
+        let clear = try image(c, color: (0, 0, 0, 0))
+        let covered = try image(c, color: (0, 0, 0, 0), edit: (0, 0, (0, 0, 0, 1)))
+        for hasDisplayedProof in [true, false] {
+            for obstructed in [false, true] {
+                let sample = ScreenCaptureManager.NotificationSample(c, deadline: .now() + .seconds(1)) { true }
+                let first = SkydiveProtocolConstants.monotonicNowMs()
+                sample.queue.sync {
+                    if hasDisplayedProof {
+                        for _ in 0..<5 { sample.record(first) { c.clearNotification(clear) } }
+                    }
+                    sample.record(first + 100) { c.clearNotification(obstructed ? covered : clear) }
+                }
+                let result = sample.finish(started: true) { true }
+                if hasDisplayedProof && !obstructed {
+                    XCTAssertEqual(result?.time, first)
+                } else {
+                    XCTAssertNil(result)
+                }
+            }
+        }
+    }
+
+    func testEarlyCallbackRequiresActualDisplayByFinalCheck() {
+        let valid = ScreenCaptureManager.NotificationSample.frameTime
+        // ScreenCaptureKit on M5 delivered the frame 4.7 ms before presentation.
+        XCTAssertEqual(valid(100, 201.1, 196.4, 205), 196.4)
+        XCTAssertNil(valid(100, 201.1, 196.4, 201))
+        XCTAssertEqual(valid(100, 190, 196.4, 205), 190)
+        XCTAssertNil(valid(100, 99, 196.4, 205))
+        XCTAssertNil(valid(100, .nan, 196.4, 205))
+        XCTAssertNil(valid(100, 190, 206, 205))
+    }
+
+    func testNotificationStreamRejectsInvalidClockAndLateOrRevokedReads() throws {
+        let c = try XCTUnwrap(capture(windows: [banner(), window()], hits: [31], notificationPID: 44))
+        func check(_ deadline: DispatchTime, _ authorized: Bool, _ time: Double?) {
+            let sample = ScreenCaptureManager.NotificationSample(c, deadline: deadline) { authorized }
+            sample.queue.sync {
+                sample.record(time ?? SkydiveProtocolConstants.monotonicNowMs()) {
+                    XCTFail("invalid notification frame read"); return nil
+                }
+            }
+            XCTAssertNil(sample.finish(started: true) { true })
+        }
+        for invalid in [0, Double.nan, .infinity, SkydiveProtocolConstants.monotonicNowMs() + 10_000] {
+            check(.now() + .seconds(1), true, invalid)
+        }
+        check(.now(), true, nil)
+        check(.now() + .seconds(1), false, nil)
+    }
+
+    func testNotificationCenterNeedsTheActualClearLayerBeforeBinding() throws {
+        var tint = window(83, pid: 45)
+        tint[kCGWindowLayer as String] = 25
+        tint[kCGWindowAlpha as String] = 0.5
+        var dock = window(11, pid: 43)
+        dock[kCGWindowLayer as String] = 20
+        let scene = [tint, banner(), dock, window()]
+        let c = try XCTUnwrap(capture(windows: scene, hits: [31], dockPID: 43, notificationPID: 44))
+        XCTAssertTrue(c.needsWindowProof)
+        let layer = try XCTUnwrap(c.notificationWindow)
+        XCTAssertEqual(layer.id, 81)
+        XCTAssertEqual(layer.pid, 44)
+        XCTAssertTrue(layer.matches(id: 81, pid: 44, layer: 21, bounds: screen))
+        XCTAssertFalse(layer.matches(id: 80, pid: 44, layer: 21, bounds: screen))
+        XCTAssertFalse(layer.matches(id: 81, pid: 45, layer: 21, bounds: screen))
+        XCTAssertFalse(layer.matches(id: 81, pid: 44, layer: 20, bounds: screen))
+        XCTAssertFalse(layer.matches(id: 81, pid: 44, layer: 21, bounds: screen.offsetBy(dx: 1, dy: 0)))
+        let composed = try XCTUnwrap(c.read(image(c))?.first)
+        let raw = try XCTUnwrap(c.read(image(c, color: (64, 32, 16, 255)))?.first)
+        XCTAssertNil(composed.bindingWindow(raw))
+        let clear = try XCTUnwrap(c.clearNotification(image(c, color: (0, 0, 0, 0))))
+        let bound = try XCTUnwrap(composed.bindingWindow(raw, clearance: clear))
+        XCTAssertTrue(bound.matches(try XCTUnwrap(composed.bindingWindow(raw, clearance: clear))))
+        let changed = try XCTUnwrap(c.read(image(c, color: (64, 32, 17, 255)))?.first)
+        XCTAssertFalse(bound.matches(try XCTUnwrap(composed.bindingWindow(changed, clearance: clear))))
+        let other = try XCTUnwrap(capture(windows: [tint, banner(82), dock, window()], hits: [31],
+                                           dockPID: 43, notificationPID: 44))
+        let changedLayer = try XCTUnwrap(other.clearNotification(image(other, color: (0, 0, 0, 0))))
+        XCTAssertNil(composed.bindingWindow(raw, clearance: changedLayer))
+        XCTAssertNil(capture(windows: [tint, tint, banner(), window()], hits: [31], notificationPID: 44))
+    }
+
+    func testNotificationCenterDoesNotExemptUnverifiedOrHiddenWindows() throws {
+        let scene = [banner(), window()]
+        XCTAssertNil(capture(windows: scene, hits: [31]))
+        XCTAssertNil(capture(windows: scene, hits: [31], notificationPID: 45))
+        XCTAssertNil(capture(windows: scene, notificationPID: 44))
+        XCTAssertNil(capture(windows: scene, hits: [81], notificationPID: 44))
+        XCTAssertNil(capture(windows: [banner(), banner(82), window()], hits: [31], notificationPID: 44))
+        let excluded = AXWindowAccess(excludedIDs: [81], owners: [81: 44])
+        XCTAssertNil(capture(access: excluded, windows: scene, hits: [31], notificationPID: 44))
+        var layer = banner()
+        layer[kCGWindowSharingState as String] = 0
+        XCTAssertNil(capture(windows: [layer, window()], hits: [31], notificationPID: 44))
+        layer = banner()
+        layer[kCGWindowLayer as String] = 25
+        XCTAssertNil(capture(windows: [layer, window()], hits: [31], notificationPID: 44))
+        layer = banner()
+        layer[kCGWindowBounds as String] = screen.insetBy(dx: 1, dy: 1).dictionaryRepresentation
+        XCTAssertNil(capture(windows: [layer, window()], hits: [31], notificationPID: 44))
+        var extra = window(88, pid: 46)
+        extra[kCGWindowLayer as String] = 25
+        XCTAssertNil(capture(windows: [extra, banner(), window()], hits: [31], notificationPID: 44))
+        let ordinary = try XCTUnwrap(capture())
+        XCTAssertNil(ordinary.clearNotification(try image(ordinary, color: (0, 0, 0, 0))))
+    }
+
+    func testNotificationClearanceChecksFractionalEdgesAndBothDragPoints() throws {
+        let a = CGPoint(x: -170.5, y: -30.5)
+        let b = CGPoint(x: -40.5, y: 6.5)
+        let transparent: Pixel = (0, 0, 0, 0)
+        let faint: Pixel = (0, 0, 0, 1)
+        for scale in [1.0, 2.0] {
+            let c = try XCTUnwrap(capture([a, b], scale: scale, windows: [banner(), window()],
+                                         hits: [31, 31], notificationPID: 44))
+            XCTAssertNotNil(c.clearNotification(try image(c, color: transparent)))
+            XCTAssertNil(c.clearNotification(try image(c, color: transparent, edit: (0, 0, faint))))
+            XCTAssertNil(c.clearNotification(try image(c, color: transparent, edit: (c.width-1, c.height-1, faint))))
+            XCTAssertNil(c.clearNotification(try image(c)))
+            let other = try XCTUnwrap(capture())
+            XCTAssertNil(c.clearNotification(try image(other, color: transparent)))
         }
     }
 

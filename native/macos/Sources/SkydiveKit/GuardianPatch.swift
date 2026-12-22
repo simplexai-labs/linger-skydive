@@ -12,8 +12,11 @@ struct GuardianPatch: Equatable, Sendable {
 
     // A pass-through overlay can hide a repaint of the window receiving the
     // click. Bind both the composited display and the window under the pointer.
-    func bindingWindow(_ raw: Self) -> Self? {
+    func bindingWindow(_ raw: Self, clearance: Capture.Clearance? = nil) -> Self? {
         guard let target, target == raw.target, raw.windowPixels == nil else { return nil }
+        if target.notification != nil {
+            guard clearance?.capture.covers(self) == true else { return nil }
+        }
         var result = self
         if !target.overlays.isEmpty { result.windowPixels = raw.pixels }
         return result
@@ -26,8 +29,19 @@ struct GuardianPatch: Equatable, Sendable {
         let alpha: Double
     }
 
+    struct NotificationWindow: Equatable, Sendable {
+        let id: CGWindowID
+        let pid: pid_t
+        let bounds: CGRect
+
+        func matches(id: CGWindowID, pid: pid_t, layer: Int, bounds: CGRect) -> Bool {
+            self.id == id && self.pid == pid && layer == 21 && self.bounds == bounds
+        }
+    }
+
     private struct Target: Equatable, Sendable {
         let overlays: [Overlay]
+        let notification: NotificationWindow?
         let point: CGPoint
         let pid: pid_t
         let window: CGWindowID
@@ -65,6 +79,16 @@ struct GuardianPatch: Equatable, Sendable {
         private let targets: [Target]
         private let scale: Int
 
+        struct Clearance: Sendable {
+            fileprivate let capture: Capture
+        }
+
+        fileprivate func covers(_ patch: GuardianPatch) -> Bool {
+            guard let target = patch.target else { return false }
+            return targets.contains(target)
+        }
+
+        var notificationWindow: NotificationWindow? { targets.first?.notification }
         var needsWindowProof: Bool { targets.contains { !$0.overlays.isEmpty } }
 
         func permitsWindow(id: CGWindowID, owner: pid_t, bounds: CGRect) -> Bool {
@@ -75,7 +99,8 @@ struct GuardianPatch: Equatable, Sendable {
 
         init?(points: [CGPoint], pid: pid_t, display: DisplayFrameSnapshot, access: AXWindowAccess,
               windows: [[String: Any]], secure: [CGRect], overlays: [CGRect],
-              passThroughPanels: Set<CGWindowID> = [], hitWindows: [CGWindowID]? = nil, dockPID: pid_t? = nil) {
+              passThroughPanels: Set<CGWindowID> = [], hitWindows: [CGWindowID]? = nil, dockPID: pid_t? = nil,
+              notificationPID: pid_t? = nil) {
             guard hitWindows == nil || hitWindows?.count == points.count,
                   (1...2).contains(points.count), access.allowsProcess(pid),
                   display.frameGen > 0, display.displayID != 0,
@@ -93,6 +118,7 @@ struct GuardianPatch: Equatable, Sendable {
                 let area = CGRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32).integral
                 let hit = hitWindows?[index]
                 var layers = [Overlay]()
+                var notification: NotificationWindow?
                 var above = true
                 var transmission = 1.0
                 // The Dock and full-display overlays can cover the screen in
@@ -110,9 +136,17 @@ struct GuardianPatch: Equatable, Sendable {
                           (0...1).contains(alpha),
                           let bounds = item[kCGWindowBounds as String] as? NSDictionary,
                           CGRect(dictionaryRepresentation: bounds) == display.displayRect else { return true }
-                    // Only the system Dock may report an opaque display-sized
-                    // surface. Bound the combined opacity of all other layers.
-                    if owner != dockPID || layer != 20 {
+                    // A system banner can occupy just a small part of an opaque-reported
+                    // full-display window. Require independent alpha proof for every target.
+                    if owner == notificationPID && layer == 21 {
+                        guard id != 0, alpha == 1, notification == nil,
+                              let sharing = item[kCGWindowSharingState as String] as? NSNumber,
+                              sharing.intValue > 0 else {
+                            transmission = 0
+                            return true
+                        }
+                        notification = NotificationWindow(id: id, pid: owner, bounds: display.displayRect)
+                    } else if owner != dockPID || layer != 20 {
                         transmission *= 1 - alpha
                         guard transmission >= 0.5 else { return true }
                     }
@@ -132,7 +166,9 @@ struct GuardianPatch: Equatable, Sendable {
                       let sharing = window[kCGWindowSharingState as String] as? NSNumber, sharing.intValue > 0,
                       let bounds = window[kCGWindowBounds as String] as? NSDictionary,
                       let rect = CGRect(dictionaryRepresentation: bounds) else { return nil }
-                result.append(Target(overlays: layers, point: point, pid: pid, window: id, bounds: rect,
+                if let previous = result.first, previous.notification != notification { return nil }
+                result.append(Target(overlays: layers, notification: notification, point: point,
+                                     pid: pid, window: id, bounds: rect,
                                      display: display, filter: access.generation))
                 region = region.union(area)
             }
@@ -145,7 +181,28 @@ struct GuardianPatch: Equatable, Sendable {
             scale = Int(display.scale)
         }
 
-        func read(_ buffer: CVPixelBuffer) -> [GuardianPatch]? {
+        // Inspect only alpha, including the conservatively rounded outer pixels of
+        // each endpoint. Never read the notification's text or retain a frame.
+        func clearNotification(_ buffer: CVPixelBuffer) -> Clearance? {
+            guard notificationWindow != nil else { return nil }
+            return withPixels(buffer) { bytes, stride in
+                for target in targets {
+                    let rect = CGRect(x: target.point.x - 16, y: target.point.y - 16,
+                                      width: 32, height: 32).integral
+                    let left = Int(rect.minX - source.minX) * scale
+                    let top = Int(rect.minY - source.minY) * scale
+                    let right = left + Int(rect.width) * scale
+                    let bottom = top + Int(rect.height) * scale
+                    guard left >= 0, top >= 0, right <= width, bottom <= height else { return nil }
+                    for y in top..<bottom {
+                        for x in left..<right where bytes[y * stride + x * 4 + 3] != 0 { return nil }
+                    }
+                }
+                return Clearance(capture: self)
+            }
+        }
+
+        private func withPixels<T>(_ buffer: CVPixelBuffer, _ body: (UnsafePointer<UInt8>, Int) -> T?) -> T? {
             guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA,
                   CVPixelBufferGetWidth(buffer) == width, CVPixelBufferGetHeight(buffer) == height,
                   CVPixelBufferLockBaseAddress(buffer, .readOnly) == kCVReturnSuccess else { return nil }
@@ -153,6 +210,14 @@ struct GuardianPatch: Equatable, Sendable {
             let stride = CVPixelBufferGetBytesPerRow(buffer)
             guard stride / 4 >= width, CVPixelBufferGetDataSize(buffer) / stride >= height,
                   let bytes = CVPixelBufferGetBaseAddress(buffer)?.assumingMemoryBound(to: UInt8.self) else { return nil }
+            return body(UnsafePointer(bytes), stride)
+        }
+
+        func read(_ buffer: CVPixelBuffer) -> [GuardianPatch]? {
+            withPixels(buffer, readTargetPixels)
+        }
+
+        private func readTargetPixels(_ bytes: UnsafePointer<UInt8>, _ stride: Int) -> [GuardianPatch]? {
             let edge = 32 * scale, cell = 2 * scale
             var result: [GuardianPatch] = []
             for target in targets {
