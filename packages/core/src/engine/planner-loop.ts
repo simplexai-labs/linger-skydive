@@ -83,10 +83,13 @@ import {
   isMailDeletion,
   requiresCurrentTarget,
   TurnExecutionQueue,
+  verifyTargetLumaPatch,
   type ConfirmPromptOutcome,
   type SafetyContext,
   type SafetyVerdict,
-} from "../safety/safety-gate.js";
+  type TargetLumaPatch,
+  type VerifyTargetLumaPatchOptions,
+} from "../safety/index.js";
 import type { SkydiveActionProvenance } from "../safety/fast-decider.js";
 import type { AppNotesStore } from "../settings/app-notes.js";
 import {
@@ -247,6 +250,7 @@ interface StepObservation {
   /** Compare snapshots before display filtering. Only ax supplies handles. */
   readonly mailSource?: AxElementsData;
   readonly visualLabels?: MediaFrameMetaData["visual_labels"];
+  readonly frameMeta?: MediaFrameMetaData;
   readonly canvasOwner?: string;
   readonly composition: MultiDisplayComposition;
   readonly ax?: AxElementsData;
@@ -328,6 +332,22 @@ export interface TurnRunResult {
   }[];
 }
 
+export type TargetPatchSamplePhase =
+  | "plan"
+  | "before_confirm"
+  | "after_approve"
+  | "before_mouse_down";
+
+export interface TargetPatchSampleRequest {
+  readonly phase: TargetPatchSamplePhase;
+  readonly frameSeq: number;
+  readonly point: { readonly x: number; readonly y: number };
+  readonly endpoint: "start" | "end";
+  readonly command: ParsedCommand;
+  readonly frameMeta?: MediaFrameMetaData;
+  readonly ax?: AxElementsData;
+}
+
 export interface PlannerLoopOptions {
   readonly model: ModelAdapter;
   readonly safetyGate: SafetyGate;
@@ -361,6 +381,12 @@ export interface PlannerLoopOptions {
   readonly allowVerifiedRequestedRepeat?: boolean;
   /** Opt-in Exp 04 flag (defaults to false): carry UIProgress snapshot across consecutive turns of the same task/window/display until switch or takeover. */
   readonly carryProgressAcrossTaskTurns?: boolean;
+  /** Opt-in Exp 05 flag (defaults to false): enforce strict 3-phase target-swap and 16x16 luma-patch verification before confirm, after approve, and before mouseDown. */
+  readonly enforceTargetSwapPreDownGuard?: boolean;
+  readonly sampleTargetLumaPatch?: (
+    request: TargetPatchSampleRequest,
+  ) => TargetLumaPatch | undefined;
+  readonly targetPatchVerifyOptions?: VerifyTargetLumaPatchOptions;
 }
 
 interface PendingConfirm {
@@ -834,6 +860,11 @@ export class PlannerLoop {
   readonly #connectionWarmupEnabled: boolean;
   readonly #allowVerifiedRequestedRepeat: boolean;
   readonly #carryProgressAcrossTaskTurns: boolean;
+  readonly #enforceTargetSwapPreDownGuard: boolean;
+  readonly #sampleTargetLumaPatch?: (
+    request: TargetPatchSampleRequest,
+  ) => TargetLumaPatch | undefined;
+  readonly #targetPatchVerifyOptions?: VerifyTargetLumaPatchOptions;
   readonly #queue = new TurnExecutionQueue();
 
   #turnCounter = 0;
@@ -895,6 +926,10 @@ export class PlannerLoop {
       options.allowVerifiedRequestedRepeat ?? false;
     this.#carryProgressAcrossTaskTurns =
       options.carryProgressAcrossTaskTurns ?? false;
+    this.#enforceTargetSwapPreDownGuard =
+      options.enforceTargetSwapPreDownGuard ?? false;
+    this.#sampleTargetLumaPatch = options.sampleTargetLumaPatch;
+    this.#targetPatchVerifyOptions = options.targetPatchVerifyOptions;
     this.#frameRing.setClock(this.#nowMs);
   }
 
@@ -2478,6 +2513,7 @@ export class PlannerLoop {
               ? table
               : undefined,
           visualLabels: frame?.meta?.visual_labels,
+          frameMeta: frame?.meta,
           canvasOwner: canvasReplacement?.owner,
           composition: stepComposition,
           ax: stepAx,
@@ -6238,6 +6274,151 @@ export class PlannerLoop {
     };
     let assessedClickTarget: AxElementEntry | undefined;
     let assessedDrop: AxElementEntry | undefined;
+    let plannedStartPatch: TargetLumaPatch | undefined;
+    let plannedDropPatch: TargetLumaPatch | undefined;
+    let sampledPlanPatches = false;
+    const capturePlannedPatches = () => {
+      if (
+        !this.#enforceTargetSwapPreDownGuard ||
+        !this.#sampleTargetLumaPatch ||
+        sampledPlanPatches
+      ) {
+        return;
+      }
+      if (!click && !drop) return;
+      sampledPlanPatches = true;
+      const planMeta = params.observation.frameMeta;
+      if (click) {
+        plannedStartPatch = this.#sampleTargetLumaPatch({
+          phase: "plan",
+          frameSeq: composition.frameSeq,
+          point: click,
+          endpoint: "start",
+          command,
+          frameMeta: planMeta,
+          ax: observedTable,
+        });
+      }
+      if (drop) {
+        plannedDropPatch = this.#sampleTargetLumaPatch({
+          phase: "plan",
+          frameSeq: composition.frameSeq,
+          point: drop,
+          endpoint: "end",
+          command,
+          frameMeta: planMeta,
+          ax: observedTable,
+        });
+      }
+    };
+    capturePlannedPatches();
+    const sampleLivePatchesOk = (phase: TargetPatchSamplePhase): boolean => {
+      if (
+        !this.#enforceTargetSwapPreDownGuard ||
+        !this.#sampleTargetLumaPatch
+      ) {
+        return true;
+      }
+      const liveFrame = this.#frameRing.latestComplete();
+      const liveSeq = liveFrame?.seq ?? this.#composition.frameSeq;
+      const liveMeta = liveFrame?.meta;
+      const liveAxNow = this.#frameRing.latestAx;
+      if (click) {
+        const liveStart = this.#sampleTargetLumaPatch({
+          phase,
+          frameSeq: liveSeq,
+          point: click,
+          endpoint: "start",
+          command,
+          frameMeta: liveMeta,
+          ax: liveAxNow,
+        });
+        if (
+          !verifyTargetLumaPatch(
+            plannedStartPatch,
+            liveStart,
+            this.#targetPatchVerifyOptions,
+          ).ok
+        ) {
+          return false;
+        }
+      }
+      if (drop) {
+        const liveEnd = this.#sampleTargetLumaPatch({
+          phase,
+          frameSeq: liveSeq,
+          point: drop,
+          endpoint: "end",
+          command,
+          frameMeta: liveMeta,
+          ax: liveAxNow,
+        });
+        if (
+          !verifyTargetLumaPatch(
+            plannedDropPatch,
+            liveEnd,
+            this.#targetPatchVerifyOptions,
+          ).ok
+        ) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const hasLiveTargetOrWindowSwap = (strictBinding: boolean): boolean => {
+      const liveAxNow = this.#frameRing.latestAx;
+      const strict = requireLive || strictBinding;
+      const checkReplaced = (
+        live: AxElementEntry | undefined,
+        observed: AxElementEntry | undefined,
+        assessed: AxElementEntry | undefined,
+      ) =>
+        (isPressTarget(live) && !assessed) ||
+        [observed, assessed].some(
+          (prior) =>
+            prior &&
+            (isPressTarget(prior) || isPressTarget(live)) &&
+            (prior.role !== live?.role ||
+              prior.name !== live.name ||
+              (strict &&
+                ((ax?.chain_id && prior.n !== live.n) ||
+                  prior.ax_identifier !== live.ax_identifier ||
+                  prior.is_default !== live.is_default ||
+                  prior.in_dialog !== live.in_dialog ||
+                  prior.bounds.some((v, i) => live.bounds[i] !== v))) ||
+              live.enabled === false),
+        );
+      if (
+        checkReplaced(
+          liveTarget(click),
+          observedTargetElement,
+          assessedClickTarget,
+        ) ||
+        (drop && checkReplaced(liveTarget(drop), observedDrop, assessedDrop))
+      ) {
+        return true;
+      }
+      if (
+        strict &&
+        this.#enforceTargetSwapPreDownGuard &&
+        observedTable &&
+        (!liveAxNow ||
+          liveAxNow.target_pid !== observedTable.target_pid ||
+          liveAxNow.target_bundle_id !== observedTable.target_bundle_id ||
+          controlSurface(observedTable, !!observedTable.chain_id) !==
+            controlSurface(liveAxNow, !!observedTable.chain_id))
+      ) {
+        return true;
+      }
+      if (
+        strict &&
+        this.#enforceTargetSwapPreDownGuard &&
+        currentFrame()?.seq !== composition.frameSeq
+      ) {
+        return true;
+      }
+      return false;
+    };
     const checkId = randomUUID();
     let binding: GuardianBinding | undefined;
     const skipStale = (verdict: SafetyVerdict) => {
@@ -6420,6 +6601,7 @@ export class PlannerLoop {
           await this.#rescan(signal);
           ctx = context();
         }
+        capturePlannedPatches();
         return this.#safetyGate.assess(command, ctx, signal);
       },
       onSafetyFinished: (id, verdict) => {
@@ -6457,6 +6639,14 @@ export class PlannerLoop {
         });
       },
       requestConfirm: async (id, cmd, verdict, signal) => {
+        if (
+          this.#enforceTargetSwapPreDownGuard &&
+          (hasLiveTargetOrWindowSwap(true) ||
+            !sampleLivePatchesOk("before_confirm"))
+        ) {
+          this.#sink.sendSafetyFinished(id, verdict, checkId, "cancelled");
+          return { approved: false, cancelReason: "stale_context" };
+        }
         if (
           mailInput &&
           (mailChanged ||
@@ -6664,6 +6854,8 @@ export class PlannerLoop {
             !ax?.elements.some((el) => el.n === command.elementIndex);
           // A control may be replaced without moving while inference or
           // confirmation is in flight. A coordinate is not an identity.
+          const strictApprovedGuard =
+            this.#enforceTargetSwapPreDownGuard && !!binding;
           const wasReplaced = (
             live: AxElementEntry | undefined,
             observed: AxElementEntry | undefined,
@@ -6676,7 +6868,7 @@ export class PlannerLoop {
                 (isPressTarget(prior) || isPressTarget(live)) &&
                 (prior.role !== live?.role ||
                   prior.name !== live.name ||
-                  (requireLive &&
+                  ((requireLive || strictApprovedGuard) &&
                     ((ax?.chain_id && prior.n !== live.n) ||
                       prior.ax_identifier !== live.ax_identifier ||
                       prior.is_default !== live.is_default ||
@@ -6691,6 +6883,10 @@ export class PlannerLoop {
               assessedClickTarget,
             ) ||
             (drop && wasReplaced(liveTarget(drop), observedDrop, assessedDrop));
+          const swappedWindowOrPatch =
+            this.#enforceTargetSwapPreDownGuard &&
+            (hasLiveTargetOrWindowSwap(!!binding) ||
+              !sampleLivePatchesOk("after_approve"));
           const expectedOwner = params.observation.canvasOwner;
           const liveFrame = this.#frameRing.latestComplete();
           const liveAx = this.#frameRing.latestAx;
@@ -6712,6 +6908,7 @@ export class PlannerLoop {
               drawingSurface(liveAx, liveFrame.meta)?.owner !== expectedOwner);
           if (
             replaced ||
+            swappedWindowOrPatch ||
             (mailChanged && (requireLive || mailKeyboard)) ||
             ((requireLive ||
               mailKeyboard ||
@@ -6761,6 +6958,36 @@ export class PlannerLoop {
         }
         if (command.category === "acting" && command.verb !== "wait")
           turn.pointerPlacement = undefined;
+        if (
+          this.#enforceTargetSwapPreDownGuard &&
+          params.mode !== "dry-run" &&
+          command.category === "acting" &&
+          (hasLiveTargetOrWindowSwap(!!binding) ||
+            !sampleLivePatchesOk("before_mouse_down"))
+        ) {
+          const preDownSkipped: ComputerCommandResultsData = {
+            cmd_id: cmdId,
+            ok: false,
+            status: "skipped",
+            code: "stale_context",
+            error: "stale_context",
+            aborted_at: 0,
+            observed: {
+              skipped_before_down: "image_superseded",
+              pixel_check: "changed",
+            },
+          };
+          records.push({
+            cmdId,
+            command,
+            verdict,
+            executed: false,
+            commandResult: preDownSkipped,
+          });
+          if (binding) this.cancelActiveTurn("stale_context");
+          callbacks.onCommandExecuted(preDownSkipped);
+          return;
+        }
         const dispatchedAtSeq = this.#composition.frameSeq;
         callbacks.onDispatch();
         let cmdResult = await this.#dispatchCommand(

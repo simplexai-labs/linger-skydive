@@ -213,6 +213,8 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly allowVerifiedRequestedRepeat?: boolean;
   /** Opt-in Exp 04 flag (defaults to false): carry UIProgress snapshot across consecutive turns of the same task/window/display. */
   readonly carryProgressAcrossTaskTurns?: boolean;
+  /** Opt-in Exp 05 flag (defaults to false): enforce strict 3-phase target-swap and 16x16 luma-patch verification. */
+  readonly enforceTargetSwapPreDownGuard?: boolean;
 }
 
 interface SettingReply {
@@ -797,6 +799,8 @@ export class SkydiveEngine extends EventEmitter {
         options.allowVerifiedRequestedRepeat ?? false,
       carryProgressAcrossTaskTurns:
         options.carryProgressAcrossTaskTurns ?? false,
+      enforceTargetSwapPreDownGuard:
+        options.enforceTargetSwapPreDownGuard ?? false,
     });
 
     this.#speechHoldTimeoutMs = Math.max(
