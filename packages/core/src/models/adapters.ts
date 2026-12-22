@@ -320,12 +320,45 @@ type PlanningContext = Pick<
   "mode" | "coordinateSpace" | "systemPrompt"
 >;
 
+export type AxCandidateSelectionModelMode =
+  | "logprob_batch"
+  | "constrained_index";
+
+export interface CandidateLogprobScoreRequest {
+  readonly systemPrompt: string;
+  readonly userPrompt: string;
+  readonly candidateTargets: readonly string[];
+  readonly purpose?: "ax_candidate" | "route_candidate";
+  readonly onUsage?: (usage: ModelTurnUsage) => void;
+}
+
+export interface CandidateLogprobScoreResult {
+  readonly logprobsByTarget: Readonly<Record<string, number>>;
+  readonly rawTopToken?: string;
+  readonly latencyMs?: number;
+}
+
+export interface ConstrainedCandidateIndexRequest {
+  readonly systemPrompt: string;
+  readonly userPrompt: string;
+  readonly allowedTokens: readonly string[];
+  readonly onUsage?: (usage: ModelTurnUsage) => void;
+}
+
+export interface ConstrainedCandidateIndexResult {
+  readonly selectedToken: string | undefined;
+  readonly rawText: string;
+  readonly rejectedSelfReportedConfidence?: boolean;
+  readonly latencyMs?: number;
+}
+
 export interface SkydiveModelCapabilities {
   readonly supportsVision: boolean;
   readonly supportsSecondaryRoiImage: boolean;
   readonly supportsRiskDecider: boolean;
   readonly supportsNativePointGrounding: boolean;
   readonly supportsStatefulCanvasUpdate: boolean;
+  readonly supportsCandidateLogprobs: boolean;
   readonly canRefreshObservation: boolean;
   readonly canFollow: boolean;
   readonly defaultActionTurns: number;
@@ -339,6 +372,8 @@ export interface ModelAdapter {
   readonly retainsAxHistory?: boolean;
   /** Can authorize bounded choices on fresh, verified observations. */
   readonly canFollow?: boolean;
+  /** True only when the endpoint exposes real token log-likelihoods for candidate scoring (never prose confidence). */
+  readonly supportsCandidateLogprobs?: boolean;
   /** Suggested limit for visual action loops when the caller has not set one. */
   readonly defaultActionTurns?: number;
   /** Explicit capability overrides for runtime handshake negotiation [D3-04]. */
@@ -361,6 +396,14 @@ export interface ModelAdapter {
     request: FastDeciderRequest,
     signal?: AbortSignal,
   ): Promise<{ readonly score0to4: number; readonly reason: string }>;
+  scoreCandidateLogprobs?(
+    request: CandidateLogprobScoreRequest,
+    signal?: AbortSignal,
+  ): Promise<CandidateLogprobScoreResult>;
+  selectConstrainedCandidate?(
+    request: ConstrainedCandidateIndexRequest,
+    signal?: AbortSignal,
+  ): Promise<ConstrainedCandidateIndexResult>;
 }
 
 function isVerifiedFollowCapableModel(
@@ -459,6 +502,12 @@ export function resolveModelCapabilities(
     adapter.usesReasoningTokens ?? isReasoningModelName(adapter.model);
   const stepMaxOutputTokens =
     overrides?.stepMaxOutputTokens ?? (usesReasoning ? 1024 : 256);
+  const supportsCandidateLogprobs = Boolean(
+    (overrides?.supportsCandidateLogprobs ??
+      adapter.supportsCandidateLogprobs ??
+      false) &&
+      typeof adapter.scoreCandidateLogprobs === "function",
+  );
 
   return {
     supportsVision,
@@ -466,6 +515,7 @@ export function resolveModelCapabilities(
     supportsRiskDecider,
     supportsNativePointGrounding,
     supportsStatefulCanvasUpdate,
+    supportsCandidateLogprobs,
     canRefreshObservation,
     canFollow,
     defaultActionTurns,
@@ -1890,6 +1940,17 @@ export interface HttpModelAdapterOptions {
   readonly warmupFn?: (signal?: AbortSignal) => Promise<void> | void;
   /** Opt-in reasoning-empty rescue toggle (Port B; defaults to false for strict stream safety & instant rollback). */
   readonly enableReasoningEmptyRescue?: boolean;
+  /** Opt-in candidate token logprob capability flag (Exp 01A; defaults to false unless verified endpoint supports top_logprobs). */
+  readonly supportsCandidateLogprobs?: boolean;
+}
+
+interface ChatLogprobTokenEntry {
+  readonly token?: string;
+  readonly logprob?: number;
+  readonly top_logprobs?: ReadonlyArray<{
+    readonly token?: string;
+    readonly logprob?: number;
+  }>;
 }
 
 interface ChatCompletion {
@@ -1914,7 +1975,114 @@ interface ChatCompletion {
       readonly reasoning?: string;
     };
     readonly message?: { readonly content?: string };
+    readonly logprobs?: {
+      readonly content?: ReadonlyArray<ChatLogprobTokenEntry> | null;
+    } | null;
   }>;
+}
+
+function normalizeLogprobCandidateToken(raw: string): string {
+  return raw.trim().replace(/^#/, "").toLowerCase();
+}
+
+/**
+ * Extracts real token log-likelihoods (`logprobs.content[i].top_logprobs`)
+ * for the requested candidate targets. Never reads numeric confidence from
+ * prose or JSON in `message.content`.
+ */
+export function extractCandidateLogprobsFromCompletion(
+  reply: ChatCompletion,
+  candidateTargets: readonly string[],
+): Readonly<Record<string, number>> {
+  const contentEntries = reply.choices?.[0]?.logprobs?.content;
+  if (!Array.isArray(contentEntries) || contentEntries.length === 0) {
+    return {};
+  }
+  const canonicalByNorm = new Map<string, string>();
+  for (const target of candidateTargets) {
+    const norm = normalizeLogprobCandidateToken(target);
+    if (norm.length > 0 && !canonicalByNorm.has(norm)) {
+      canonicalByNorm.set(norm, target);
+    }
+  }
+  const firstPos = contentEntries[0];
+  const inspectEntry =
+    firstPos?.token?.trim() === "#" && contentEntries.length > 1
+      ? contentEntries[1]
+      : firstPos;
+  if (!inspectEntry) return {};
+
+  const out: Record<string, number> = {};
+  const recordScore = (rawToken: string | undefined, lp: number | undefined) => {
+    if (typeof rawToken !== "string" || typeof lp !== "number") return;
+    if (!Number.isFinite(lp) || lp > 1e-6) return;
+    const clampedLp = Math.min(0, lp);
+    const canonical = canonicalByNorm.get(
+      normalizeLogprobCandidateToken(rawToken),
+    );
+    if (!canonical) return;
+    const prev = out[canonical];
+    if (prev === undefined || clampedLp > prev) {
+      out[canonical] = clampedLp;
+    }
+  };
+
+  recordScore(inspectEntry.token, inspectEntry.logprob);
+  if (Array.isArray(inspectEntry.top_logprobs)) {
+    for (const alt of inspectEntry.top_logprobs) {
+      recordScore(alt.token, alt.logprob);
+    }
+  }
+  return out;
+}
+
+/**
+ * Strictly validates a Mode B (`constrained_index`) response against
+ * `allowedTokens` (`#1..#K` or `none`), rejecting any prose/JSON self-reported
+ * confidence numbers masquerading as probability.
+ */
+export function parseConstrainedCandidateToken(
+  rawText: string,
+  allowedTokens: readonly string[],
+): {
+  readonly selectedToken: string | undefined;
+  readonly rejectedSelfReportedConfidence: boolean;
+} {
+  const trimmed = rawText.trim();
+  if (trimmed.length === 0) {
+    return { selectedToken: undefined, rejectedSelfReportedConfidence: false };
+  }
+  if (
+    trimmed.includes("{") ||
+    trimmed.includes("}") ||
+    /\b(?:confidence|prob|probability|certainty|score)\b/i.test(trimmed) ||
+    /(?:^|\s)(?:0\.\d+|1\.0+|\d+(?:\.\d+)?%)(?:\s|$|[),.;])/i.test(trimmed)
+  ) {
+    return { selectedToken: undefined, rejectedSelfReportedConfidence: true };
+  }
+  const canonicalByLower = new Map<string, string>();
+  for (const allowed of allowedTokens) {
+    canonicalByLower.set(allowed.trim().toLowerCase(), allowed.trim());
+  }
+  const cleaned = trimmed.replace(/^`+|`+$/g, "").trim();
+  if (/\s/.test(cleaned)) {
+    const hasTrailingNumber = /\d/.test(cleaned.split(/\s+/).slice(1).join(" "));
+    return {
+      selectedToken: undefined,
+      rejectedSelfReportedConfidence: hasTrailingNumber,
+    };
+  }
+  const direct = canonicalByLower.get(cleaned.toLowerCase());
+  if (direct) {
+    return { selectedToken: direct, rejectedSelfReportedConfidence: false };
+  }
+  if (/^[1-9]\d*$/.test(cleaned)) {
+    const withHash = canonicalByLower.get(`#${cleaned}`);
+    if (withHash) {
+      return { selectedToken: withHash, rejectedSelfReportedConfidence: false };
+    }
+  }
+  return { selectedToken: undefined, rejectedSelfReportedConfidence: false };
 }
 
 function chatTokens(usage: NonNullable<ChatCompletion["usage"]>): TokenUsage {
@@ -2088,6 +2256,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
   readonly provider: SkydiveModelProvider = "openai";
   readonly model: string;
   readonly supportsVision: boolean;
+  readonly supportsCandidateLogprobs: boolean;
   readonly usesReasoningTokens: boolean;
   readonly capabilities?: Partial<SkydiveModelCapabilities>;
   readonly #apiKey: string;
@@ -2118,6 +2287,10 @@ export class OpenAIModelAdapter implements ModelAdapter {
     this.id = options.id ?? `${provider}:${options.model}`;
     this.model = options.model;
     this.supportsVision = options.supportsVision ?? true;
+    this.supportsCandidateLogprobs =
+      options.supportsCandidateLogprobs ??
+      options.capabilities?.supportsCandidateLogprobs ??
+      false;
     this.usesReasoningTokens =
       provider === "openai-compatible"
         ? options.enableThinking === true
@@ -2516,6 +2689,171 @@ export class OpenAIModelAdapter implements ModelAdapter {
     return parseRiskDecisionJson(text);
   }
 
+  async scoreCandidateLogprobs(
+    request: CandidateLogprobScoreRequest,
+    signal?: AbortSignal,
+  ): Promise<CandidateLogprobScoreResult> {
+    if (!this.supportsCandidateLogprobs) {
+      throw new SkydiveModelError(
+        "MODEL_CONFIG_ERROR",
+        `Adapter ${this.id} does not enable supportsCandidateLogprobs`,
+      );
+    }
+    const startedAt = this.#nowMs();
+    const connectionCold = !this.#connectionWarmed;
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+    };
+    if (this.#apiKey.length > 0) {
+      headers.authorization = `Bearer ${this.#apiKey}`;
+    }
+    const topLogprobsCount = Math.min(
+      20,
+      Math.max(5, request.candidateTargets.length),
+    );
+    const body: Record<string, unknown> = {
+      model: this.model,
+      stream: false,
+      temperature: 0,
+      max_tokens: 2,
+      logprobs: true,
+      top_logprobs: topLogprobsCount,
+      messages: [
+        { role: "system", content: request.systemPrompt },
+        { role: "user", content: request.userPrompt },
+      ],
+    };
+    if (this.provider === "openai-compatible") {
+      body.chat_template_kwargs = { enable_thinking: false };
+    }
+    const response = await this.#fetchFn(`${this.#baseUrl}/chat/completions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!response.ok) {
+      throw new SkydiveModelError(
+        "MODEL_REQUEST_FAILED",
+        `OpenAI candidate logprob request failed with status ${response.status}`,
+      );
+    }
+    this.#connectionWarmed = true;
+    const json = (await response.json()) as ChatCompletion;
+    const choice = json.choices?.[0];
+    if (
+      json.error != null ||
+      choice?.error != null ||
+      json.type === "error" ||
+      json.object === "error"
+    ) {
+      throw new SkydiveModelError(
+        "MODEL_REQUEST_FAILED",
+        "Model reported an error during candidate logprob scoring",
+      );
+    }
+    const latencyMs = Math.max(0, this.#nowMs() - startedAt);
+    if (json.usage && request.onUsage) {
+      const tok = chatTokens(json.usage);
+      request.onUsage({
+        ttftMs: latencyMs,
+        totalMs: latencyMs,
+        connectionCold,
+        ...reportedTokens(
+          tok.inputTokens,
+          tok.outputTokens,
+          tok.cachedInputTokens,
+        ),
+      });
+    }
+    return {
+      logprobsByTarget: extractCandidateLogprobsFromCompletion(
+        json,
+        request.candidateTargets,
+      ),
+      rawTopToken: choice?.message?.content,
+      latencyMs,
+    };
+  }
+
+  async selectConstrainedCandidate(
+    request: ConstrainedCandidateIndexRequest,
+    signal?: AbortSignal,
+  ): Promise<ConstrainedCandidateIndexResult> {
+    const startedAt = this.#nowMs();
+    const connectionCold = !this.#connectionWarmed;
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+    };
+    if (this.#apiKey.length > 0) {
+      headers.authorization = `Bearer ${this.#apiKey}`;
+    }
+    const body: Record<string, unknown> = {
+      model: this.model,
+      stream: false,
+      temperature: 0,
+      max_tokens: 16,
+      messages: [
+        { role: "system", content: request.systemPrompt },
+        { role: "user", content: request.userPrompt },
+      ],
+    };
+    if (this.provider === "openai-compatible") {
+      body.chat_template_kwargs = { enable_thinking: false };
+    }
+    const response = await this.#fetchFn(`${this.#baseUrl}/chat/completions`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!response.ok) {
+      throw new SkydiveModelError(
+        "MODEL_REQUEST_FAILED",
+        `OpenAI constrained candidate request failed with status ${response.status}`,
+      );
+    }
+    this.#connectionWarmed = true;
+    const json = (await response.json()) as ChatCompletion;
+    const choice = json.choices?.[0];
+    if (
+      json.error != null ||
+      choice?.error != null ||
+      json.type === "error" ||
+      json.object === "error"
+    ) {
+      throw new SkydiveModelError(
+        "MODEL_REQUEST_FAILED",
+        "Model reported an error during constrained candidate selection",
+      );
+    }
+    const latencyMs = Math.max(0, this.#nowMs() - startedAt);
+    if (json.usage && request.onUsage) {
+      const tok = chatTokens(json.usage);
+      request.onUsage({
+        ttftMs: latencyMs,
+        totalMs: latencyMs,
+        connectionCold,
+        ...reportedTokens(
+          tok.inputTokens,
+          tok.outputTokens,
+          tok.cachedInputTokens,
+        ),
+      });
+    }
+    const rawText = choice?.message?.content ?? "";
+    const parsed = parseConstrainedCandidateToken(
+      rawText,
+      request.allowedTokens,
+    );
+    return {
+      selectedToken: parsed.selectedToken,
+      rawText,
+      rejectedSelfReportedConfidence: parsed.rejectedSelfReportedConfidence,
+      latencyMs,
+    };
+  }
+
   /**
    * High-precision normalized 0-1000 visual target grounding using native
    * `{"point_2d": [x, y]}` / `{"refusal": true}` structured JSON without
@@ -2688,6 +3026,7 @@ export class AnthropicModelAdapter implements ModelAdapter {
   readonly provider = "anthropic" as const;
   readonly model: string;
   readonly supportsVision: boolean;
+  readonly supportsCandidateLogprobs = false;
   readonly usesReasoningTokens: boolean;
   readonly capabilities?: Partial<SkydiveModelCapabilities>;
   readonly #apiKey: string;
@@ -2975,6 +3314,7 @@ export class GeminiModelAdapter implements ModelAdapter {
   readonly provider = "gemini" as const;
   readonly model: string;
   readonly supportsVision: boolean;
+  readonly supportsCandidateLogprobs = false;
   readonly usesReasoningTokens: boolean;
   readonly capabilities?: Partial<SkydiveModelCapabilities>;
   readonly #apiKey: string;
@@ -3735,6 +4075,7 @@ export interface ModelAdapterConfig {
   readonly fetchFn?: FetchLike;
   readonly connectionWarmupEnabled?: boolean;
   readonly enableReasoningEmptyRescue?: boolean;
+  readonly supportsCandidateLogprobs?: boolean;
   readonly scriptedLines?:
     | readonly string[]
     | ((input: PlannerTurnInput) => readonly string[]);
@@ -3760,6 +4101,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         fetchFn: config.fetchFn,
         connectionWarmupEnabled: config.connectionWarmupEnabled,
         enableReasoningEmptyRescue: config.enableReasoningEmptyRescue,
+        supportsCandidateLogprobs: config.supportsCandidateLogprobs,
       });
     case "anthropic":
       return new AnthropicModelAdapter({
@@ -3773,6 +4115,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         fetchFn: config.fetchFn,
         connectionWarmupEnabled: config.connectionWarmupEnabled,
         enableReasoningEmptyRescue: config.enableReasoningEmptyRescue,
+        supportsCandidateLogprobs: config.supportsCandidateLogprobs,
       });
     case "gemini":
       return new GeminiModelAdapter({
@@ -3785,6 +4128,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         fetchFn: config.fetchFn,
         connectionWarmupEnabled: config.connectionWarmupEnabled,
         enableReasoningEmptyRescue: config.enableReasoningEmptyRescue,
+        supportsCandidateLogprobs: config.supportsCandidateLogprobs,
       });
     case "openai-compatible":
       return new OpenAICompatibleModelAdapter({
@@ -3799,6 +4143,7 @@ export function createModelAdapter(config: ModelAdapterConfig): ModelAdapter {
         fetchFn: config.fetchFn,
         connectionWarmupEnabled: config.connectionWarmupEnabled,
         enableReasoningEmptyRescue: config.enableReasoningEmptyRescue,
+        supportsCandidateLogprobs: config.supportsCandidateLogprobs,
       });
     case "codex-cli":
       return new CodexCliModelAdapter({

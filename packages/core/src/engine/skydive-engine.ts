@@ -130,6 +130,11 @@ import {
   type PlannerDispatchSink,
   type TurnRunResult,
 } from "./planner-loop.js";
+import type {
+  AxCandidateSelectorConfig,
+  AxCandidateSelectorMetricsSnapshot,
+  AxCandidateSelectorMode,
+} from "./ax-candidate-selector.js";
 
 const DEFAULT_SPEAKER_ECHO_TAIL_MS = 450;
 const PCM16_24K_BYTES_PER_MS = 48;
@@ -224,6 +229,9 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly requirePostInterruptFreshFrame?: boolean;
   /** Port D cross-display rollback flag (defaults to true): halt current step and replan on a fresh new-display frame instead of cancelling with `stale_display_frame`. */
   readonly replanOnMidTurnDisplaySwitch?: boolean;
+  /** Exp 01A rollback flag (defaults to "off"): Skyfall 51+none AX candidate selector mode. */
+  readonly axCandidateSelectorMode?: AxCandidateSelectorMode;
+  readonly axCandidateSelectorOptions?: AxCandidateSelectorConfig;
 }
 
 interface SettingReply {
@@ -819,6 +827,8 @@ export class SkydiveEngine extends EventEmitter {
         options.requirePostInterruptFreshFrame ?? false,
       replanOnMidTurnDisplaySwitch:
         options.replanOnMidTurnDisplaySwitch ?? true,
+      axCandidateSelectorMode: options.axCandidateSelectorMode ?? "off",
+      axCandidateSelectorOptions: options.axCandidateSelectorOptions,
     });
 
     this.#speechHoldTimeoutMs = Math.max(
@@ -1060,6 +1070,14 @@ export class SkydiveEngine extends EventEmitter {
 
   get planner(): PlannerLoop {
     return this.#planner;
+  }
+
+  setAxCandidateSelectorMode(mode: AxCandidateSelectorMode): void {
+    this.#planner.setAxCandidateSelectorMode(mode);
+  }
+
+  getAxCandidateSelectorMetrics(): AxCandidateSelectorMetricsSnapshot {
+    return this.#planner.getAxCandidateSelectorMetrics();
   }
 
   get appNotes(): AppNotesStore {

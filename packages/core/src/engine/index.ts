@@ -6,3 +6,4 @@ export * from "./context-compactor.js";
 export * from "./ui-progress.js";
 export * from "./streaming-emitter.js";
 export * from "./host-event-bus.js";
+export * from "./ax-candidate-selector.js";

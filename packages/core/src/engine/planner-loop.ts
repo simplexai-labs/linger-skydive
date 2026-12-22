@@ -17,6 +17,14 @@ import {
 } from "../display/grounding-refine.js";
 import { AXTreeDiffer } from "../display/ax-differ.js";
 import {
+  AXCandidateSelector,
+  verifyCandidateBinding,
+  type AxCandidateSelectionResult,
+  type AxCandidateSelectorConfig,
+  type AxCandidateSelectorMetricsSnapshot,
+  type AxCandidateSelectorMode,
+} from "./ax-candidate-selector.js";
+import {
   assertVisionSupport,
   CanvasReplacement,
   InvalidReasoningBoundary,
@@ -295,6 +303,21 @@ export interface TurnTelemetry {
   readonly sideEffectEpoch?: number;
   readonly instantFastPath?: boolean;
   readonly roiRefinedCount?: number;
+  readonly axCandidateSelection?: {
+    readonly mode: AxCandidateSelectorMode;
+    readonly modelMode: AxCandidateSelectionResult["modelMode"];
+    readonly status: AxCandidateSelectionResult["status"];
+    readonly selectedSlot?: number;
+    readonly selectedElementN?: number;
+    readonly probability?: number;
+    readonly orderShuffleTested: boolean;
+    readonly orderShuffleConsistent?: boolean;
+    readonly twinDisambiguated: boolean;
+    readonly staleRereadCount: number;
+    readonly preDispatchInvalidationReason?: string;
+    readonly overheadMs: number;
+    readonly fromSpeculativePreselect?: boolean;
+  };
 }
 
 /**
@@ -493,6 +516,9 @@ export interface PlannerLoopOptions {
   readonly requirePostInterruptFreshFrame?: boolean;
   /** Port D cross-display rollback flag (defaults to true): halt current step, drop old-display commands, wait for fresh new-display frame, and replan on mid-turn display switch (`false` rolls back to `stale_display_frame` turn cancellation). */
   readonly replanOnMidTurnDisplaySwitch?: boolean;
+  /** Exp 01A rollback flag (defaults to "off"): Skyfall 51+none AX candidate selector mode. */
+  readonly axCandidateSelectorMode?: AxCandidateSelectorMode;
+  readonly axCandidateSelectorOptions?: AxCandidateSelectorConfig;
 }
 
 interface PendingConfirm {
@@ -978,6 +1004,8 @@ export class PlannerLoop {
   readonly #enforceStrictInterruptionReleaseFence: boolean;
   readonly #requirePostInterruptFreshFrame: boolean;
   readonly #replanOnMidTurnDisplaySwitch: boolean;
+  #axCandidateSelectorMode: AxCandidateSelectorMode;
+  readonly #axCandidateSelector: AXCandidateSelector;
   #interruptionRevision = 0;
   #pendingPostCancelReobserveSeq = 0;
   readonly #interruptionTimeline: InterruptionTimelineEntry[] = [];
@@ -1055,7 +1083,28 @@ export class PlannerLoop {
       options.requirePostInterruptFreshFrame ?? false;
     this.#replanOnMidTurnDisplaySwitch =
       options.replanOnMidTurnDisplaySwitch ?? true;
+    this.#axCandidateSelectorMode = options.axCandidateSelectorMode ?? "off";
+    this.#axCandidateSelector = new AXCandidateSelector({
+      ...options.axCandidateSelectorOptions,
+      nowMs: options.axCandidateSelectorOptions?.nowMs ?? this.#nowMs,
+    });
     this.#frameRing.setClock(this.#nowMs);
+  }
+
+  get axCandidateSelectorMode(): AxCandidateSelectorMode {
+    return this.#axCandidateSelectorMode;
+  }
+
+  setAxCandidateSelectorMode(mode: AxCandidateSelectorMode): void {
+    this.#axCandidateSelectorMode = mode;
+  }
+
+  getAxCandidateSelector(): AXCandidateSelector {
+    return this.#axCandidateSelector;
+  }
+
+  getAxCandidateSelectorMetrics(): AxCandidateSelectorMetricsSnapshot {
+    return this.#axCandidateSelector.getMetricsSnapshot();
   }
 
   warmupConnection(context?: {
@@ -1673,6 +1722,7 @@ export class PlannerLoop {
       frameMeta: MediaFrameMetaData | undefined,
       axElements?: AxElementsData,
     ) => readonly string[] | undefined;
+    readonly preselectedAxCandidate?: AxCandidateSelectionResult;
   }): Promise<TurnRunResult> {
     if (this.#activeTurn) {
       this.cancelActiveTurn("superseded_by_new_turn");
@@ -2062,6 +2112,8 @@ export class PlannerLoop {
     let rejectedActivations = 0;
     let refreshedBeforeOutput = false;
     let pendingCanvas: CanvasReplacement | undefined;
+    let turnAxSelectionTelemetry: TurnTelemetry["axCandidateSelection"];
+    let axStaleRereadCount = 0;
 
     const buildTelemetry = (): TurnTelemetry => ({
       clockDomain: "engine_monotonic_ms",
@@ -2121,6 +2173,9 @@ export class PlannerLoop {
       compactionWindowIndex: compactor.windowIndex,
       instantFastPath: isInstantFastPath ? true : undefined,
       ...(roiRefinedCount > 0 ? { roiRefinedCount } : {}),
+      ...(turnAxSelectionTelemetry
+        ? { axCandidateSelection: turnAxSelectionTelemetry }
+        : {}),
     });
 
     let userYieldCount = 0;
@@ -4821,10 +4876,240 @@ export class PlannerLoop {
           );
           localLines = [`click ${point.join(" ")}`];
         }
+        let shadowSelectionForStep: AxCandidateSelectionResult | undefined;
+        let usedAxCandidateActiveLines = false;
+        const selectorMode = this.#axCandidateSelectorMode;
+        const priorActingExecuted = records.some(
+          (r) => r.executed && r.command.category === "acting",
+        );
+        const canRunAxSelector =
+          !localLines &&
+          !priorActingExecuted &&
+          !params.answerOnly &&
+          !params.readScreen &&
+          params.mode !== "guide" &&
+          frame?.meta !== undefined &&
+          stepAx !== undefined &&
+          (selectorMode !== "off" ||
+            (step === 1 && params.preselectedAxCandidate !== undefined));
+
+        if (canRunAxSelector && frame?.meta && stepAx) {
+          if (selectorMode === "shadow" && !params.preselectedAxCandidate) {
+            // Shadow mode: zero action injection; records candidateHit & overhead after model step completes.
+            shadowSelectionForStep = await this.#axCandidateSelector.select({
+              userText: params.userText,
+              mode: params.mode,
+              frameMeta: frame.meta,
+              axElements: stepAx,
+              adapter: model,
+              signal: turnAbort.signal,
+              alwaysVerifyShuffle: true,
+            });
+            turnAxSelectionTelemetry = {
+              mode: "shadow",
+              modelMode: shadowSelectionForStep.modelMode,
+              status: shadowSelectionForStep.status,
+              selectedSlot: shadowSelectionForStep.selectedSlot,
+              selectedElementN: shadowSelectionForStep.selectedElement?.n,
+              probability: shadowSelectionForStep.probability,
+              orderShuffleTested: shadowSelectionForStep.orderShuffleTested,
+              orderShuffleConsistent:
+                shadowSelectionForStep.orderShuffleConsistent,
+              twinDisambiguated: shadowSelectionForStep.twinDisambiguated,
+              staleRereadCount: axStaleRereadCount,
+              overheadMs: shadowSelectionForStep.overheadMs,
+            };
+          } else if (
+            selectorMode === "active" ||
+            (step === 1 && params.preselectedAxCandidate !== undefined)
+          ) {
+            const preselected =
+              step === 1 ? params.preselectedAxCandidate : undefined;
+            const fromSpeculative = preselected !== undefined;
+            const selResult =
+              preselected ??
+              (await this.#axCandidateSelector.select({
+                userText: params.userText,
+                mode: params.mode,
+                frameMeta: frame.meta,
+                axElements: stepAx,
+                adapter: model,
+                signal: turnAbort.signal,
+                onUsage: stepInput.onUsage,
+              }));
+
+            if (turnAbort.signal.aborted || turn.cancelledReason) {
+              watch.abort();
+              break;
+            }
+
+            if (
+              selResult.status === "selected" &&
+              selResult.selectedElement &&
+              selResult.commandLine &&
+              selResult.table
+            ) {
+              const liveFrameNow = this.#frameRing.latestComplete();
+              const liveAxNow = this.#frameRing.latestAx;
+              const liveVerify = verifyCandidateBinding(
+                selResult.table,
+                liveFrameNow?.meta,
+                liveAxNow,
+                selResult.selectedElement.n,
+              );
+              if (!liveVerify.valid) {
+                this.#axCandidateSelector.recordPreDispatchInvalidation(
+                  selResult.modelMode,
+                  liveVerify.reason,
+                );
+                watch.abort();
+                if (
+                  liveVerify.reason === "window_changed" ||
+                  liveVerify.reason === "display_changed" ||
+                  liveVerify.reason === "secure_or_protected"
+                ) {
+                  turnAxSelectionTelemetry = {
+                    mode: "active",
+                    modelMode: selResult.modelMode,
+                    status: "window_changed",
+                    selectedSlot: selResult.selectedSlot,
+                    selectedElementN: selResult.selectedElement.n,
+                    probability: selResult.probability,
+                    orderShuffleTested: selResult.orderShuffleTested,
+                    orderShuffleConsistent: selResult.orderShuffleConsistent,
+                    twinDisambiguated: selResult.twinDisambiguated,
+                    staleRereadCount: axStaleRereadCount,
+                    preDispatchInvalidationReason: liveVerify.reason,
+                    overheadMs: selResult.overheadMs,
+                    fromSpeculativePreselect: fromSpeculative || undefined,
+                  };
+                  incompleteReason = "capture_target_changed";
+                  break;
+                }
+                // List scrolled or AX tree/frame updated before click: invalidate old #N
+                // and re-read fresh controls on the next step before clicking (0 stale clicks).
+                if (axStaleRereadCount < 2) {
+                  axStaleRereadCount += 1;
+                  const neededTurns = step + 1 + (needsFrame ? 1 : 0);
+                  if (maxTurns < neededTurns) {
+                    maxTurns = neededTurns;
+                    effectiveMaxTurns = Math.max(
+                      effectiveMaxTurns,
+                      neededTurns,
+                    );
+                  }
+                  const targetSeq = Math.max(
+                    liveFrameNow?.seq ?? 0,
+                    liveAxNow?.frame_seq ?? 0,
+                    frame.seq,
+                  );
+                  minAxFrame = Math.max(minAxFrame, targetSeq);
+                  if (liveFrameNow && liveFrameNow.seq >= targetSeq) {
+                    pendingInspectFrame = liveFrameNow;
+                  }
+                  forceKeyframeNext = true;
+                  turnAxSelectionTelemetry = {
+                    mode: "active",
+                    modelMode: selResult.modelMode,
+                    status: "stale_invalidated",
+                    selectedSlot: selResult.selectedSlot,
+                    selectedElementN: selResult.selectedElement.n,
+                    probability: selResult.probability,
+                    orderShuffleTested: selResult.orderShuffleTested,
+                    orderShuffleConsistent: selResult.orderShuffleConsistent,
+                    twinDisambiguated: selResult.twinDisambiguated,
+                    staleRereadCount: axStaleRereadCount,
+                    preDispatchInvalidationReason: liveVerify.reason,
+                    overheadMs: selResult.overheadMs,
+                    fromSpeculativePreselect: fromSpeculative || undefined,
+                  };
+                  continue;
+                }
+                incompleteReason = "stale_context";
+                break;
+              }
+
+              usedAxCandidateActiveLines = true;
+              const emitSingleStepDone =
+                !needsFrame ||
+                params.mode === "dry-run" ||
+                step >= effectiveMaxTurns;
+              localLines = emitSingleStepDone
+                ? [selResult.commandLine, "done"]
+                : [selResult.commandLine];
+              const nowMono = this.#nowMs();
+              firstOutputAtMs ??= nowMono;
+              timing.modelFirstChunkMonoMs ??= nowMono;
+              firstModelChunkMonoMs ??= nowMono;
+              timing.modelMs = selResult.overheadMs;
+              turnAxSelectionTelemetry = {
+                mode: "active",
+                modelMode: selResult.modelMode,
+                status: "selected",
+                selectedSlot: selResult.selectedSlot,
+                selectedElementN: selResult.selectedElement.n,
+                probability: selResult.probability,
+                orderShuffleTested: selResult.orderShuffleTested,
+                orderShuffleConsistent: selResult.orderShuffleConsistent,
+                twinDisambiguated: selResult.twinDisambiguated,
+                staleRereadCount: axStaleRereadCount,
+                overheadMs: selResult.overheadMs,
+                fromSpeculativePreselect: fromSpeculative || undefined,
+              };
+            } else if (
+              selResult.status === "ambiguous" &&
+              this.#axCandidateSelector.ambiguousPolicy === "ask"
+            ) {
+              usedAxCandidateActiveLines = true;
+              const clarifyText =
+                "Multiple matching controls are visible; please specify which row or item to select.";
+              localLines = [
+                `say ${JSON.stringify(clarifyText)}`,
+                `done ${JSON.stringify(clarifyText)}`,
+              ];
+              reportedUsage = true;
+              const nowMono = this.#nowMs();
+              firstOutputAtMs ??= nowMono;
+              timing.modelFirstChunkMonoMs ??= nowMono;
+              firstModelChunkMonoMs ??= nowMono;
+              timing.modelMs = selResult.overheadMs;
+              turnAxSelectionTelemetry = {
+                mode: "active",
+                modelMode: selResult.modelMode,
+                status: "ambiguous",
+                probability: selResult.probability,
+                orderShuffleTested: selResult.orderShuffleTested,
+                orderShuffleConsistent: selResult.orderShuffleConsistent,
+                twinDisambiguated: false,
+                staleRereadCount: axStaleRereadCount,
+                overheadMs: selResult.overheadMs,
+                fromSpeculativePreselect: fromSpeculative || undefined,
+              };
+            } else {
+              // "none", "below_threshold", "no_candidates", "route_bypass", or visual_fallback ->
+              // fall back cleanly to existing visual grounding / model.planStream.
+              turnAxSelectionTelemetry = {
+                mode: "active",
+                modelMode: selResult.modelMode,
+                status: selResult.status,
+                probability: selResult.probability,
+                orderShuffleTested: selResult.orderShuffleTested,
+                orderShuffleConsistent: selResult.orderShuffleConsistent,
+                twinDisambiguated: selResult.twinDisambiguated,
+                staleRereadCount: axStaleRereadCount,
+                overheadMs: selResult.overheadMs,
+                fromSpeculativePreselect: fromSpeculative || undefined,
+              };
+            }
+          }
+        }
         if (localLines?.length) {
           const candidateMono = this.#nowMs();
           timing.candidateSelectedMonoMs ??= candidateMono;
           firstCandidateSelectedMonoMs ??= candidateMono;
+        }
+        if (usedAxCandidateActiveLines) {
+          watch.abort();
         }
         const sourceChunks: AsyncIterable<string> = localLines
           ? (async function* () {
@@ -4931,6 +5216,40 @@ export class PlannerLoop {
         await Promise.all(queuedTasks);
         if (!turnAbort.signal.aborted && !turn.cancelledReason) {
           await this.#queue.waitForIdle();
+        }
+
+        if (shadowSelectionForStep && stepAx) {
+          let stepActingRec: ExecutedCommandRecord | undefined;
+          for (let idx = records.length - 1; idx >= 0; idx -= 1) {
+            const candidateRec = records[idx];
+            if (candidateRec?.command.category === "acting") {
+              stepActingRec = candidateRec;
+              break;
+            }
+          }
+          let actualElementN: number | undefined;
+          if (stepActingRec) {
+            if (stepActingRec.command.elementIndex !== undefined) {
+              actualElementN = stepActingRec.command.elementIndex;
+            } else if (stepActingRec.globalCommand?.target) {
+              const hitEl = this.#frameRing.findAxElementAtPoint(
+                stepActingRec.globalCommand.target.x,
+                stepActingRec.globalCommand.target.y,
+                stepAx,
+              );
+              actualElementN = hitEl?.n;
+            }
+          }
+          const candidateHit =
+            shadowSelectionForStep.status === "selected"
+              ? actualElementN !== undefined &&
+                shadowSelectionForStep.selectedElement?.n === actualElementN
+              : actualElementN === undefined;
+          this.#axCandidateSelector.recordShadowComparison(
+            shadowSelectionForStep,
+            candidateHit,
+            actualElementN,
+          );
         }
 
         // A native key-up may precede recognition by several hundred
