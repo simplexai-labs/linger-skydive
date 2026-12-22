@@ -286,7 +286,7 @@ final class GuardianTests: XCTestCase {
             ComputerCommand(line: "press #3", verb: "press", args: [.string("#3")],
                             element: .init(tableId: "ax-mail", index: 3), target: point),
             ComputerCommand(line: "menu", verb: "menu", args: [.string("Message > Delete")]),
-            ComputerCommand(line: "menu", verb: "menu", args: [.string("邮件 > 删除")]),
+            ComputerCommand(line: "menu", verb: "menu", args: [.string("\u{90ae}\u{4ef6} > \u{5220}\u{9664}")]),
             command,
         ]
         for item in requests {

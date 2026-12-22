@@ -260,7 +260,7 @@ final class NativeGuardian: @unchecked Sendable {
                     ? target.label + " " + (destination?.label ?? "") : "")
             let removal = label.precomposedStringWithCompatibilityMapping
                 .replacingOccurrences(of: #"\p{Default_Ignorable_Code_Point}|\s+"#, with: "", options: .regularExpression)
-                .range(of: #"delete|remove|trash|archive|discard|erase|moveto(?:the)?bin|删除|移除|废纸篓|回收站|归档|丢弃|清空"#,
+                .range(of: "delete|remove|trash|archive|discard|erase|moveto(?:the)?bin|\u{5220}\u{9664}|\u{79fb}\u{9664}|\u{5e9f}\u{7eb8}\u{7bd3}|\u{56de}\u{6536}\u{7ad9}|\u{5f52}\u{6863}|\u{4e22}\u{5f03}|\u{6e05}\u{7a7a}",
                        options: [.regularExpression, .caseInsensitive]) != nil
             var rows: [AXUIElement] = []
             var identities: [[String?]] = []
