@@ -13,6 +13,7 @@ import {
   writeFileSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   statSync,
 } from "node:fs";
@@ -37,6 +38,8 @@ import {
   scoreCase,
   observeLive,
   selectCases,
+  soakIntervalMs,
+  ownsPracticeWindow,
   validateReady,
   validateSummary,
 } from "./practice-gate.mjs";
@@ -63,6 +66,34 @@ function lines(value) {
 }
 const readLog = (path) =>
   existsSync(path) ? lines(readFileSync(path, "utf8")) : [];
+
+// The capture log grows throughout the same session. Do not repeatedly
+// parse earlier turns or the incomplete line preceding this byte offset.
+export function readPracticeTail(path, offset) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const size = fstatSync(fd).size;
+    requireGate(
+      Number.isSafeInteger(offset) && offset >= 0 && size >= offset,
+      "log_replaced",
+    );
+    const start = Math.max(0, offset - 1);
+    const buf = Buffer.alloc(size - start);
+    let n = 0;
+    while (n < buf.length) {
+      const read = readSync(fd, buf, n, buf.length - n, start + n);
+      requireGate(read > 0, "log_replaced");
+      n += read;
+    }
+    const skip = offset === 0 ? 0 : buf.indexOf(10) + 1;
+    if (offset !== 0 && !skip) return [];
+    return lines(buf.subarray(skip).toString("utf8")).filter((r) =>
+      r.event.startsWith("practice."),
+    );
+  } finally {
+    closeSync(fd);
+  }
+}
 
 function verifyInstallation(lab, signer) {
   const host = join(lab, "Linger Codex.app");
@@ -147,6 +178,7 @@ export async function runPracticeSession({
   captureTarget,
   clearPracticeInk,
   bindDispatchGuard,
+  sessionCurrent,
   stop,
 }) {
   process.umask(0o077);
@@ -174,7 +206,7 @@ export async function runPracticeSession({
       owner > 1,
     "stale_process",
   );
-  const { names, variant, live, tier0 } = selectCases(request.args, {
+  const { names, variant, live, soak } = selectCases(request.args, {
     SKYDIVE_BACKEND: backend,
   });
   const host = process;
@@ -356,13 +388,25 @@ export async function runPracticeSession({
       enableThinking: ready.enableThinking,
       transport: ready.transport,
     });
+    let firstCompleted;
     for (const [index, name] of names.entries()) {
       current = name;
       const base = practiceCase(name);
+      const tier0 = base !== name;
+      if (soak) {
+        if (index > 0) {
+          const remaining =
+            firstCompleted + index * soakIntervalMs - performance.now();
+          if (remaining > 0) await wait(Math.ceil(remaining));
+        }
+        checkOwner();
+        requireGate(!interrupted && sessionCurrent(), "soak_session_lost");
+      }
       const checkRing = tier0 && base === "mark";
       const submission = index + 1;
       image = beforeImage = undefined;
-      const boardLog = join(evidence, (live ? "backdrop" : name) + ".jsonl");
+      const label = soak ? "s" + submission : name;
+      const boardLog = join(evidence, (live ? "backdrop" : label) + ".jsonl");
       if (!board) {
         const pointer = pointerNames.includes(base);
         if (tier0 && !pointer) env.SKYDIVE_LABEL_WINDOW = "1";
@@ -410,12 +454,13 @@ export async function runPracticeSession({
           : { id: Number(env.SKYDIVE_EXPECT_PRACTICE_WINDOW), pid: board.pid };
       let verifiedBatches = 0;
       let lostTarget = false;
-      if (task && name !== "launch") {
+      if (soak || (task && name !== "launch")) {
         bindDispatchGuard((data) => {
           if (!needsWindowCheck(data)) return true;
           if (
             lostTarget ||
             interrupted ||
+            (soak && !sessionCurrent()) ||
             name === "paragraph" ||
             name === "photo"
           ) {
@@ -424,7 +469,7 @@ export async function runPracticeSession({
           }
           const check = spawnSync(
             installation.pair,
-            ["check-trial", "preview"],
+            soak ? ["status"] : ["check-trial", "preview"],
             {
               cwd: lab,
               env,
@@ -435,8 +480,15 @@ export async function runPracticeSession({
           const verified = check.status === 0 && lines(check.stdout)[0];
           if (
             !verified ||
-            verified.verified !== boardWindow ||
-            verified.pid !== targetPid
+            (soak
+              ? !ownsPracticeWindow(
+                  verified,
+                  hostPid,
+                  previewPid,
+                  targetPid,
+                  boardWindow,
+                )
+              : verified.verified !== boardWindow || verified.pid !== targetPid)
           ) {
             lostTarget = true;
             return false;
@@ -480,7 +532,7 @@ export async function runPracticeSession({
       let panels = 0;
       const takeSnapshot = async (prefix = "") => {
         const snapshot = () =>
-          probe("snapshot", "preview", run + "-" + prefix + name);
+          probe("snapshot", "preview", run + "-" + prefix + label);
         const [image] = await snapshot().catch(async (err) => {
           if (
             name !== "article" ||
@@ -570,7 +622,8 @@ export async function runPracticeSession({
         "unsettled_display",
         8000,
       );
-      const offset = readLog(verification).length;
+      if (soak) requireGate(sessionCurrent(), "soak_session_lost");
+      const offset = statSync(verification).size;
       const [dispatch] = await probe("submit", "preview", name);
       requireGate(
         dispatch.boardWindow === boardWindow &&
@@ -578,10 +631,7 @@ export async function runPracticeSession({
           dispatch.targetPid === previewPid,
         "wrong_dispatch",
       );
-      const practice = () =>
-        readLog(verification)
-          .slice(offset)
-          .filter((r) => r.event.startsWith("practice."));
+      const practice = () => readPracticeTail(verification, offset);
       const scenes = new Set();
       const rows = await until(
         async () => {
@@ -751,6 +801,31 @@ export async function runPracticeSession({
             before,
             after,
           });
+      let firstStartedMs;
+      if (soak) {
+        requireGate(
+          sessionCurrent() && verifiedBatches > 0,
+          "soak_session_lost",
+        );
+        const actual = finished.receipts.filter(
+          (r) => r.executed && !["wait", "done", "say"].includes(r.verb),
+        );
+        requireGate(
+          actual.length > 0 &&
+            actual.every(
+              (r) =>
+                r.ok &&
+                r.heldCount === 0 &&
+                Number.isFinite(r.startedMs) &&
+                r.startedMs >= submitted.submittedMs &&
+                Number.isFinite(r.completedMs) &&
+                r.completedMs >= r.startedMs,
+            ),
+          "soak_unverified_receipt",
+        );
+        firstStartedMs = actual[0].startedMs;
+        firstCompleted ??= performance.now();
+      }
       if (name === "article" && verifiedBatches)
         task.confirmNavigation(details);
       record({
@@ -760,6 +835,8 @@ export async function runPracticeSession({
         captureRetry,
         panels,
         verifiedBatches,
+        firstStartedMs,
+        sameSession: soak ? sessionCurrent() : undefined,
         submission,
         turn: finished.turn,
         dispatch,
@@ -810,6 +887,7 @@ export async function runPracticeSession({
   } finally {
     // Never remove the target of a still-running turn. No signal or forced quit.
     try {
+      const sameSession = soak ? sessionCurrent() : undefined;
       await stop();
       try {
         await task?.close();
@@ -819,6 +897,7 @@ export async function runPracticeSession({
       const total = names.filter((name) => name !== "pay").length;
       record({
         event: "summary",
+        sameSession,
         passed,
         observed: live ? observed : undefined,
         total,

@@ -33,7 +33,25 @@ const liveTrials = {
   survivor: ["survivor"],
 };
 
+export const soakIntervalMs = 10000;
+const soakDurationMs = 30 * 60 * 1000;
+const soakNames = Array.from(
+  { length: soakDurationMs / soakIntervalMs + 1 },
+  (_, i) =>
+    i % 30 === 0
+      ? "hold"
+      : ["zhclaim", "enscroll", "enclaim", "zhscroll"][i % 4],
+);
+
 export function selectCases(args, env) {
+  if (args[0] === "--soak") {
+    const options = selectCases([], env);
+    requireGate(
+      args.length === 1 && options.backends.length === 1,
+      "select_one_soak_backend",
+    );
+    return { ...options, soak: true, names: [...soakNames] };
+  }
   if (args[0] === "--tier0") {
     requireGate(args.length === 1, "unsupported_case_or_flag");
     return {
@@ -166,6 +184,74 @@ export function validateSummary(rows, expected) {
       summary.total === total &&
       summary.pay === (names.includes("pay") ? true : undefined),
     "incomplete_acceptance",
+  );
+  if (!expected.soak) return;
+  const times = cases.map((r) => r.dispatch?.monotonicMs);
+  const starts = cases.map((r) => r.firstStartedMs);
+  function continuous(series) {
+    return (
+      series.at(-1) - series[0] >= soakDurationMs &&
+      series.every(
+        (v, i) =>
+          Number.isFinite(v) &&
+          v > 0 &&
+          (!i || (v > series[i - 1] && v - series[i - 1] <= 60000)),
+      )
+    );
+  }
+  requireGate(
+    summary.sameSession === true &&
+      cases.length === soakNames.length &&
+      new Set(cases.map((r) => r.turn)).size === cases.length &&
+      continuous(times) &&
+      continuous(starts) &&
+      cases.every((row, i) => {
+        const id = row.dispatch?.boardPid;
+        return (
+          row.name === soakNames[i] &&
+          !!row.turn &&
+          row.sameSession === true &&
+          row.image === "ui-preview-" + run + "-s" + row.submission + ".png" &&
+          row.dispatch?.targetPid === ready.previewPid &&
+          Number.isSafeInteger(id) &&
+          id > 0 &&
+          id === row.targetFrame?.pid &&
+          Number.isSafeInteger(row.targetFrame?.seq) &&
+          row.targetFrame.seq > 0 &&
+          row.verifiedBatches > 0 &&
+          starts[i] >= times[i] &&
+          (row.name === "hold"
+            ? row.modelSteps > 0 &&
+              row.instantSteps === 0 &&
+              Number.isFinite(row.details?.heldMs) &&
+              row.details.heldMs >= 450 &&
+              row.details.heldMs <= 650
+            : row.modelSteps === 0 &&
+              row.instantSteps === 1 &&
+              row.details?.instantOnly === true)
+        );
+      }),
+    "incomplete_soak",
+  );
+}
+
+// Only a focused, unique board from this signed run may receive a soak input.
+export function ownsPracticeWindow(state, host, preview, board, window) {
+  return (
+    state?.hostPid === host &&
+    state.previewPid === preview &&
+    state.practicePid === board &&
+    state.practiceWindow === window &&
+    window > 0 &&
+    state.front === "practice" &&
+    state.displays === 1 &&
+    state.unlocked === true &&
+    state.screen === true &&
+    state.accessibility === true &&
+    state.postEvents === true &&
+    state.secure === false &&
+    state.conflicting === false &&
+    state.systemAlert === false
   );
 }
 

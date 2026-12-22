@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import {
   readFileSync,
+  writeFileSync,
   chmodSync,
   mkdtempSync,
   rmSync,
@@ -15,6 +16,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { qwenPractice, sshPracticeEndpoint } from "./compatible.mjs";
 import test from "node:test";
+import { readPracticeTail } from "./practice-runner.mjs";
 import { permitVoiceHold } from "./voice-trial.mjs";
 import { needsWindowCheck } from "./live-trial.mjs";
 import {
@@ -22,6 +24,7 @@ import {
   validateReady,
   scoreCase,
   observeLive,
+  ownsPracticeWindow,
   validateSummary,
 } from "./practice-gate.mjs";
 
@@ -992,4 +995,164 @@ test("signed voice key trial permits only the single bounded hold in its own fre
     ].map((data) => ({ data: { ...request.data, ...data } })),
   ])
     assert.equal(permitVoiceHold({ ...request, ...change }), false);
+});
+
+test("one half-hour lab probe needs fresh receipts and the same connected session on every turn", () => {
+  for (const args of [
+    ["--soak", "pay"],
+    ["--tier0", "--soak"],
+    ["--soak", "--live", "web"],
+    ["--pointer", "--soak"],
+  ])
+    assert.throws(() => selectCases(args, {}));
+  assert.throws(() => selectCases(["--soak"], {}));
+  const options = {
+    ...selectCases(["--soak"], { SKYDIVE_BACKEND: "qwen4" }),
+    run: "one",
+    backend: "qwen4",
+    identity: "issuer",
+    digests,
+  };
+  assert.deepEqual(options.backends, ["qwen4"]);
+  assert.equal(options.names.length, 181);
+  assert.equal(options.names.filter((n) => n === "hold").length, 7);
+  assert.deepEqual([...new Set(options.names)].sort(), [
+    "enclaim",
+    "enscroll",
+    "hold",
+    "zhclaim",
+    "zhscroll",
+  ]);
+  const rows = [
+    {
+      event: "preflight",
+      variant: 1,
+      signingIdentity: "issuer",
+      digests,
+      probe: { hostPid: 12, previewPid: 13 },
+    },
+    { event: "ready", hostPid: 12, previewPid: 13 },
+    ...options.names.map((name, i) => ({
+      event: "pass",
+      name,
+      submission: i + 1,
+      turn: "turn-" + i,
+      image: "ui-preview-one-s" + (i + 1) + ".png",
+      sameSession: true,
+      firstStartedMs: 500 + i * 10000,
+      verifiedBatches: 1,
+      dispatch: {
+        targetPid: 13,
+        boardPid: 500 + i,
+        monotonicMs: 100 + i * 10000,
+      },
+      targetFrame: { pid: 500 + i, seq: i + 1 },
+      instantSteps: name === "hold" ? 0 : 1,
+      modelSteps: name === "hold" ? 2 : 0,
+      details: name === "hold" ? { heldMs: 501 } : { instantOnly: true },
+    })),
+    { event: "summary", total: 181, passed: 181, sameSession: true },
+  ].map((r) => ({ ...r, run: "one", backend: "qwen4" }));
+  validateSummary(rows, options);
+  for (const [index, overrides] of [
+    [2, { firstStartedMs: 501 }],
+    [22, { verifiedBatches: 0 }],
+    [2, { details: { heldMs: 1 } }],
+    [32, { details: {} }],
+    [5, { modelSteps: 1 }],
+    [4, { sameSession: false }],
+    [183, { sameSession: false }],
+    [52, { image: rows[2].image }],
+    [77, { turn: rows[4].turn }],
+    [24, { dispatch: { ...rows[24].dispatch, targetPid: 14 } }],
+    [182, { dispatch: { ...rows[182].dispatch, monotonicMs: 1800099 } }],
+    [14, { dispatch: { ...rows[14].dispatch, monotonicMs: NaN } }],
+    [36, { targetFrame: rows[35].targetFrame }],
+  ]) {
+    assert.throws(() =>
+      validateSummary(
+        rows.map((r, i) => (i === index ? { ...r, ...overrides } : r)),
+        options,
+      ),
+    );
+  }
+  const idle = rows.map((r) =>
+    r.submission && r.submission >= 41
+      ? {
+          ...r,
+          dispatch: {
+            ...r.dispatch,
+            monotonicMs: r.dispatch.monotonicMs + 300000,
+          },
+        }
+      : r,
+  );
+  assert.throws(() => validateSummary(idle, options));
+});
+
+test("soak guard never targets an unrelated or obscured board", () => {
+  const state = {
+    hostPid: 1,
+    previewPid: 2,
+    practicePid: 3,
+    practiceWindow: 42,
+    displays: 1,
+    front: "practice",
+    unlocked: true,
+    screen: true,
+    accessibility: true,
+    postEvents: true,
+    secure: false,
+    conflicting: false,
+    systemAlert: false,
+  };
+  assert.ok(ownsPracticeWindow(state, 1, 2, 3, 42));
+  for (const k of Object.keys(state)) {
+    assert.equal(
+      ownsPracticeWindow(
+        {
+          ...state,
+          [k]: typeof state[k] === "boolean" ? !state[k] : undefined,
+        },
+        1,
+        2,
+        3,
+        42,
+      ),
+      false,
+    );
+  }
+  assert.equal(
+    ownsPracticeWindow({ ...state, practiceWindow: 43 }, 1, 2, 3, 42),
+    false,
+  );
+});
+
+test("read only completed entries submitted after this turn's byte offset", () => {
+  const d = mkdtempSync(join(tmpdir(), "skydive-practice-"));
+  const path = join(d, "events.jsonl");
+  const before = '{"event":"practice.finished","v":"\u6628"}\n';
+  const current =
+    '{"event":"practice.submitted"}\n{"event":"lab.capture"}\n{"event":"practice.fini';
+  try {
+    writeFileSync(path, before + current);
+    assert.deepEqual(readPracticeTail(path, Buffer.byteLength(before)), [
+      { event: "practice.submitted" },
+    ]);
+    assert.deepEqual(readPracticeTail(path, Buffer.byteLength(before) - 4), [
+      { event: "practice.submitted" },
+    ]);
+    assert.deepEqual(
+      readPracticeTail(path, Buffer.byteLength(before + current)),
+      [],
+    );
+    assert.equal(readPracticeTail(path, 0).length, 2);
+    assert.throws(() =>
+      readPracticeTail(path, Buffer.byteLength(before + current) + 1),
+    );
+    symlinkSync(path, path + ".link");
+    assert.throws(() => readPracticeTail(path + ".link", 0));
+  } finally {
+    rmSync(d, { force: true, recursive: true });
+  }
 });

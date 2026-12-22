@@ -900,6 +900,7 @@ export async function launchPreview({
     };
   }
   let checkLiveDispatch;
+  let sessionStopped = false;
   if (timing) {
     // Identify only accepted fixture requests. Never record arbitrary input.
     const requests = run
@@ -1101,6 +1102,11 @@ export async function launchPreview({
       });
       const send = engine.server.sendJson.bind(engine.server);
       engine.server.sendJson = (type, data, id) => {
+        if (
+          type === "session.stop" ||
+          (type === "audio.clear" && ["escape", "stop"].includes(data?.reason))
+        )
+          sessionStopped = true;
         if (
           checkLiveDispatch &&
           type === "computer.commands" &&
@@ -1390,24 +1396,43 @@ export async function launchPreview({
     // app. Remote login and the regular desktop client need no extra access.
     try {
       const { runPracticeSession } = await import("./practice-runner.mjs");
-      await runPracticeSession({
-        lab: join(process.resourcesPath, "../../.."),
-        run,
-        backend,
-        identity: spec.signingIdentity,
-        openComposer: () => engine.open(),
-        clearPracticeInk: () => engine.server.sendJson("ink.clear", {}),
-        bindDispatchGuard: (guard) => {
-          checkLiveDispatch = guard;
-        },
-        captureTarget: () => {
-          const f = engine.frameRing.latestComplete();
-          return (
-            f && { pid: f.meta.capture_pid, generation: f.frameGen, seq: f.seq }
-          );
-        },
-        stop,
-      });
+      const initialSession = engine.sessionId;
+      sessionStopped = false;
+      const disconnected = () => {
+        sessionStopped = true;
+      };
+      engine.server.once("disconnected", disconnected);
+      try {
+        await runPracticeSession({
+          sessionCurrent: () =>
+            !sessionStopped &&
+            !!initialSession &&
+            engine.sessionId === initialSession &&
+            engine.getStatus().companionConnected,
+          lab: join(process.resourcesPath, "../../.."),
+          run,
+          backend,
+          identity: spec.signingIdentity,
+          openComposer: () => engine.open(),
+          clearPracticeInk: () => engine.server.sendJson("ink.clear", {}),
+          bindDispatchGuard: (guard) => {
+            checkLiveDispatch = guard;
+          },
+          captureTarget: () => {
+            const f = engine.frameRing.latestComplete();
+            return (
+              f && {
+                pid: f.meta.capture_pid,
+                generation: f.frameGen,
+                seq: f.seq,
+              }
+            );
+          },
+          stop,
+        });
+      } finally {
+        engine.server.off("disconnected", disconnected);
+      }
     } catch {
       log("practice.aborted");
     } finally {
