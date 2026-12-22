@@ -236,23 +236,30 @@ export function validateSummary(rows, expected) {
 }
 
 // Only a focused, unique board from this signed run may receive a soak input.
-export function ownsPracticeWindow(state, host, preview, board, window) {
-  return (
-    state?.hostPid === host &&
-    state.previewPid === preview &&
-    state.practicePid === board &&
-    state.practiceWindow === window &&
-    window > 0 &&
-    state.front === "practice" &&
-    state.displays === 1 &&
-    state.unlocked === true &&
-    state.screen === true &&
-    state.accessibility === true &&
-    state.postEvents === true &&
-    state.secure === false &&
-    state.conflicting === false &&
-    state.systemAlert === false
-  );
+export function practiceWindowMismatch(state, host, preview, board, window) {
+  if (
+    ![host, preview, board, window].every(
+      (id) => Number.isSafeInteger(id) && id > 0,
+    )
+  )
+    return "unbound";
+  const expected = {
+    hostPid: host,
+    previewPid: preview,
+    practicePid: board,
+    practiceWindow: window,
+    front: "practice",
+    displays: 1,
+    unlocked: true,
+    screen: true,
+    accessibility: true,
+    postEvents: true,
+    secure: false,
+    conflicting: false,
+    systemAlert: false,
+  };
+  // Report the first failed predicate only. Never persist raw desktop state.
+  return Object.keys(expected).find((key) => state?.[key] !== expected[key]);
 }
 
 function validateProfile(row, { pid, run, backend }) {

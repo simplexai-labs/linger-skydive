@@ -24,7 +24,7 @@ import {
   validateReady,
   scoreCase,
   observeLive,
-  ownsPracticeWindow,
+  practiceWindowMismatch,
   validateSummary,
 } from "./practice-gate.mjs";
 
@@ -1106,10 +1106,12 @@ test("soak guard never targets an unrelated or obscured board", () => {
     conflicting: false,
     systemAlert: false,
   };
-  assert.ok(ownsPracticeWindow(state, 1, 2, 3, 42));
+  assert.equal(practiceWindowMismatch(state, 1, 2, 3, 42), undefined);
+  assert.equal(practiceWindowMismatch(undefined, 1, 2, 3, 42), "hostPid");
+  assert.equal(practiceWindowMismatch(state, 1, 2, 3, 0), "unbound");
   for (const k of Object.keys(state)) {
     assert.equal(
-      ownsPracticeWindow(
+      practiceWindowMismatch(
         {
           ...state,
           [k]: typeof state[k] === "boolean" ? !state[k] : undefined,
@@ -1119,12 +1121,12 @@ test("soak guard never targets an unrelated or obscured board", () => {
         3,
         42,
       ),
-      false,
+      k,
     );
   }
   assert.equal(
-    ownsPracticeWindow({ ...state, practiceWindow: 43 }, 1, 2, 3, 42),
-    false,
+    practiceWindowMismatch({ ...state, practiceWindow: 43 }, 1, 2, 3, 42),
+    "practiceWindow",
   );
 });
 

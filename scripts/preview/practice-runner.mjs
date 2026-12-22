@@ -39,7 +39,7 @@ import {
   observeLive,
   selectCases,
   soakIntervalMs,
-  ownsPracticeWindow,
+  practiceWindowMismatch,
   validateReady,
   validateSummary,
 } from "./practice-gate.mjs";
@@ -453,18 +453,22 @@ export async function runPracticeSession({
           ? await task.bind()
           : { id: Number(env.SKYDIVE_EXPECT_PRACTICE_WINDOW), pid: board.pid };
       let verifiedBatches = 0;
-      let lostTarget = false;
+      let dispatchMismatch;
       if (soak || (task && name !== "launch")) {
         bindDispatchGuard((data) => {
           if (!needsWindowCheck(data)) return true;
           if (
-            lostTarget ||
+            dispatchMismatch ||
             interrupted ||
             (soak && !sessionCurrent()) ||
             name === "paragraph" ||
             name === "photo"
           ) {
-            lostTarget = true;
+            dispatchMismatch ??= interrupted
+              ? "interrupted"
+              : soak
+                ? "session"
+                : "annotation";
             return false;
           }
           const check = spawnSync(
@@ -478,21 +482,26 @@ export async function runPracticeSession({
             },
           );
           const verified = check.status === 0 && lines(check.stdout)[0];
-          if (
-            !verified ||
-            (soak
-              ? !ownsPracticeWindow(
-                  verified,
-                  hostPid,
-                  previewPid,
-                  targetPid,
-                  boardWindow,
-                )
-              : verified.verified !== boardWindow || verified.pid !== targetPid)
+          if (!verified) {
+            dispatchMismatch =
+              check.error?.code === "ETIMEDOUT"
+                ? "probe_timeout"
+                : "probe_unavailable";
+          } else if (soak) {
+            dispatchMismatch = practiceWindowMismatch(
+              verified,
+              hostPid,
+              previewPid,
+              targetPid,
+              boardWindow,
+            );
+          } else if (
+            verified.verified !== boardWindow ||
+            verified.pid !== targetPid
           ) {
-            lostTarget = true;
-            return false;
+            dispatchMismatch = "trial_window";
           }
+          if (dispatchMismatch) return false;
           verifiedBatches++;
           return true;
         });
@@ -745,7 +754,9 @@ export async function runPracticeSession({
         if (name === "article") await task.waitForPage();
         image = await takeSnapshot();
       }
-      requireGate(!lostTarget, "changed_dispatch_target");
+      if (dispatchMismatch) {
+        throw new GateFailure("changed_dispatch_target:" + dispatchMismatch);
+      }
       const trace = practice();
       const [submitted, ...rest] = trace;
       const finished = rest.pop();
