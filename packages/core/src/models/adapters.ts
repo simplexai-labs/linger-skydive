@@ -50,6 +50,12 @@ export class SkydiveModelError extends Error {
   }
 }
 
+export class InvalidReasoningBoundary extends SkydiveModelError {
+  constructor() {
+    super("MODEL_REQUEST_FAILED", "Invalid reasoning boundary");
+  }
+}
+
 export interface ModelTurnUsage extends TokenUsage {
   readonly ttftMs?: number;
   readonly totalMs?: number;
@@ -818,6 +824,51 @@ export function keypadLookup(input: PlannerTurnInput) {
   };
 }
 
+const SQUARE_MARGIN = 0.34;
+
+function squareCenter(name: string, rotate: boolean) {
+  const file = name.charCodeAt(0) - 96.5;
+  const rank = Number(name[1]) - 0.5;
+  return rotate ? ([8 - file, rank] as const) : ([file, 8 - rank] as const);
+}
+
+// Without a unique AX board we can reject impossible geometry, never infer
+// a move. Both points must fit one fully visible board at the same scale.
+export function fitsChessDrag(
+  move: { from: string; to: string },
+  rect: readonly [number, number, number, number],
+  from: { x: number; y: number },
+  to: { x: number; y: number },
+): boolean {
+  const [left, top, width, height] = rect;
+  return [false, true].some((rotate) => {
+    const a = squareCenter(move.from, rotate);
+    const b = squareCenter(move.to, rotate);
+    let min = 0,
+      max = Math.min(width, height) / 8;
+    for (const [p, q, u, v, extent] of [
+      [from.x - left, to.x - left, a[0], b[0], width],
+      [from.y - top, to.y - top, a[1], b[1], height],
+    ] as const) {
+      max = Math.min(
+        max,
+        p / (u - SQUARE_MARGIN),
+        q / (v - SQUARE_MARGIN),
+        (extent - p) / (8 - u - SQUARE_MARGIN),
+        (extent - q) / (8 - v - SQUARE_MARGIN),
+      );
+      const cells = Math.abs(v - u);
+      const distance = Math.abs(q - p);
+      min = Math.max(min, distance / (cells + 2 * SQUARE_MARGIN));
+      if (cells) {
+        if ((v - u) * (q - p) <= 0) return false;
+        max = Math.min(max, distance / (cells - 2 * SQUARE_MARGIN));
+      }
+    }
+    return max > 0 && min <= max;
+  });
+}
+
 // The AX tree may expose the board but redact the lettering. Use a
 // unique, visible square only to check proposals, never to choose a move.
 export function chessSquares(input: PlannerTurnInput) {
@@ -862,9 +913,8 @@ export function chessSquares(input: PlannerTurnInput) {
       input.coordinateSpace === "pixels" ? "pixels" : "norm1000",
     );
   const square = (name: string, rotate: boolean) => {
-    const file = name.charCodeAt(0) - 96.5,
-      rank = Number(name[1]) - 0.5;
-    return rotate ? project(8 - file, rank) : project(file, 8 - rank);
+    const [file, rank] = squareCenter(name, rotate);
+    return project(file, rank);
   };
   const options = [false, true].map((rotate) => ({
     corner: rotate ? "h8" : "a1",
@@ -879,7 +929,8 @@ export function chessSquares(input: PlannerTurnInput) {
   ) =>
     !!point &&
     center.every(
-      (v, i) => Math.abs(point[i]! - v) <= 0.34 * (unit[i]! - origin[i]!),
+      (v, i) =>
+        Math.abs(point[i]! - v) <= SQUARE_MARGIN * (unit[i]! - origin[i]!),
     );
   return {
     hint:
@@ -1481,9 +1532,12 @@ function currentPrompt(input: PlannerTurnInput, retained = false) {
           : input.activationOnly
             ? "Only press the requested controls. Ignore unrelated form fields. " +
               (buttons?.length && buttons.length <= 16
-                ? "Match the visible label to an enabled button or link (" +
+                ? "If an enabled button or link matches (" +
                   buttons.join(", ") +
-                  "). Use its current number, one click at a time. "
+                  "), use its current number, one click at a time. "
+                : "") +
+              (input.frameJpeg?.length && input.mode === "drive"
+                ? "A custom control may be unlisted. Use a single center click only for a unique, clearly visible and enabled match in the current image. Never act on a disabled or ambiguous target. "
                 : "") +
               'Stop as soon as the requested result is visible. If asked to verify or report it, use done "observed result". Otherwise use bare done.'
             : fields?.length
@@ -1761,7 +1815,7 @@ function parseRiskDecisionJson(text: string): {
   readonly score0to4: number;
   readonly reason: string;
 } {
-  const match = /\{[\s\S]*\}/.exec(text);
+  const match = /\{[\s\S]*\}/.exec(visibleAnswer(text));
   if (!match) {
     throw new Error("Decider response did not contain JSON");
   }
@@ -1834,20 +1888,6 @@ function chatTokens(usage: NonNullable<ChatCompletion["usage"]>): TokenUsage {
   );
 }
 
-// Extraction is a second request. Do not present a partial count as the total.
-function combinedChatTokens(first: TokenUsage, second: TokenUsage): TokenUsage {
-  const sum = (key: keyof TokenUsage) => {
-    const a = first[key];
-    const b = second[key];
-    return a !== undefined && b !== undefined ? a + b : undefined;
-  };
-  return reportedTokens(
-    sum("inputTokens"),
-    sum("outputTokens"),
-    sum("cachedInputTokens"),
-  );
-}
-
 function checkChatCompletion(reply: ChatCompletion): boolean {
   const choice = reply.choices?.[0];
   if (
@@ -1873,18 +1913,13 @@ function checkChatCompletion(reply: ChatCompletion): boolean {
 // A server can split either tag across any number of deltas, or interleave
 // tagged content with a separate reasoning channel. Never combine fragments
 // from opposite sides of a reasoning block into a new executable line.
-class CompatibleContent {
+class VisibleContent {
   #partialTag = "";
   #depth = 0;
   #lineStarted = false;
-  #reasoning = "";
-  #reasoningSource?: "field" | "tag";
 
-  appendReasoning(text: string, source: "field" | "tag"): void {
-    if (this.#lineStarted) this.#invalidBoundary();
-    const boundary = this.#reasoningSource === source ? "" : "\n";
-    this.#reasoning = (this.#reasoning + boundary + text).slice(-16_384);
-    this.#reasoningSource = source;
+  reasoningBoundary(): void {
+    if (this.#lineStarted || this.#partialTag) this.#invalidBoundary();
   }
 
   push(delta: string): string {
@@ -1895,15 +1930,13 @@ class CompatibleContent {
       if (input[i] === "<") {
         const tag = input.slice(i, i + "</think>".length).toLowerCase();
         if (tag.startsWith("<think>")) {
-          if (this.#lineStarted) this.#invalidBoundary();
-          this.#reasoningSource = undefined;
+          this.reasoningBoundary();
           this.#depth++;
           i += "<think>".length;
           continue;
         }
         if (tag === "</think>") {
           if (!this.#depth) this.#invalidBoundary();
-          this.#reasoningSource = undefined;
           this.#depth--;
           i += tag.length;
           continue;
@@ -1915,8 +1948,7 @@ class CompatibleContent {
       }
       const next = input.indexOf("<", i + 1);
       const part = input.slice(i, next < 0 ? input.length : next);
-      if (this.#depth) this.appendReasoning(part, "tag");
-      else {
+      if (!this.#depth) {
         const newline = part.lastIndexOf("\n");
         this.#lineStarted =
           (newline < 0 && this.#lineStarted) ||
@@ -1928,17 +1960,20 @@ class CompatibleContent {
     return visible;
   }
 
-  finish(): string {
+  finish(): void {
     if (this.#depth || this.#partialTag) this.#invalidBoundary();
-    return this.#reasoning.trim().slice(-1_600);
   }
 
   #invalidBoundary(): never {
-    throw new SkydiveModelError(
-      "MODEL_REQUEST_FAILED",
-      "Invalid reasoning boundary",
-    );
+    throw new InvalidReasoningBoundary();
   }
+}
+
+function visibleAnswer(text: string): string {
+  const content = new VisibleContent();
+  const answer = content.push(text);
+  content.finish();
+  return answer;
 }
 
 // Some compatible endpoints answer in plain language, or prepend commentary
@@ -2116,7 +2151,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
       body.reasoning_effort = this.#reasoningEffort;
     }
 
-    const content = compatible ? new CompatibleContent() : undefined;
+    const content = new VisibleContent();
     const readOnly =
       compatible &&
       (input.purpose === "answer_only" || input.purpose === "read_screen");
@@ -2132,8 +2167,6 @@ export class OpenAIModelAdapter implements ModelAdapter {
     let tokens: TokenUsage = {};
     let rawFirstDeltaMs: number | undefined;
     let finishReason: ModelTurnUsage["finishReason"];
-    let reasoningExtractionCount = 0;
-    let emittedContentChars = 0;
     let completed = false;
     let succeeded = false;
 
@@ -2195,9 +2228,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
         const stopped = checkChatCompletion(parsed);
         if (
           (delta != null && typeof delta !== "string") ||
-          (compatible &&
-            reasoningDelta != null &&
-            typeof reasoningDelta !== "string") ||
+          (reasoningDelta != null && typeof reasoningDelta !== "string") ||
           (completed && (delta || reasoningDelta))
         ) {
           throw new SkydiveModelError(
@@ -2206,16 +2237,15 @@ export class OpenAIModelAdapter implements ModelAdapter {
           );
         }
         if (stopped) completed = true;
-        if (reasoningDelta) content?.appendReasoning(reasoningDelta, "field");
+        if (reasoningDelta) content.reasoningBoundary();
         if (delta) {
-          const visible = content?.push(delta) ?? delta;
+          const visible = content.push(delta);
           if (
             !visible ||
-            (compatible && !emittedContentChars && !visible.trim())
+            (compatible && ttftMs === undefined && !visible.trim())
           )
             continue;
           if (ttftMs === undefined) ttftMs = Date.now() - startedAt;
-          emittedContentChars += visible.length;
           if (readOnly) reply += visible;
           else yield visible;
         }
@@ -2232,75 +2262,10 @@ export class OpenAIModelAdapter implements ModelAdapter {
         );
       }
 
-      const tailReasoning = content?.finish();
+      // Blank output uses the planner's bounded retry with the original task.
+      // Never retain, re-prompt or synthesize commands from hidden thoughts.
+      content.finish();
       if (readOnly && reply.trim()) yield compatibleReply(reply);
-      // A voice classifier and a read-only answer must never use an action prompt.
-      if (
-        emittedContentChars === 0 &&
-        tailReasoning &&
-        input.purpose === undefined &&
-        (input.mode === "drive" || input.mode === "background")
-      ) {
-        try {
-          const rescueBody: Record<string, unknown> = {
-            model: this.model,
-            stream: false,
-            temperature: 0,
-            max_tokens: 128,
-            chat_template_kwargs: { enable_thinking: false },
-            messages: [
-              {
-                role: "system",
-                content:
-                  "Output ONLY the final executable Skydive DSL command line(s) from the reasoning below. No explanation, no prose, no markdown fences.",
-              },
-              {
-                role: "user",
-                content: tailReasoning,
-              },
-            ],
-          };
-          reasoningExtractionCount++;
-          const rescueResponse = await this.#fetchFn(
-            `${this.#baseUrl}/chat/completions`,
-            {
-              method: "POST",
-              headers,
-              body: JSON.stringify(rescueBody),
-              signal,
-            },
-          );
-          if (!rescueResponse.ok) {
-            throw new SkydiveModelError(
-              "MODEL_REQUEST_FAILED",
-              "Model extraction failed",
-            );
-          }
-          const rescueJson = (await rescueResponse.json()) as ChatCompletion;
-          signal?.throwIfAborted();
-          checkChatCompletion(rescueJson);
-          tokens = combinedChatTokens(
-            tokens,
-            chatTokens(rescueJson.usage ?? {}),
-          );
-          const extraction = new CompatibleContent();
-          const rescued = extraction
-            .push(rescueJson.choices?.[0]?.message?.content ?? "")
-            .trim();
-          extraction.finish();
-          if (rescued.length > 0) {
-            if (ttftMs === undefined) ttftMs = Date.now() - startedAt;
-            yield `${rescued}\n`;
-          }
-        } catch (error) {
-          signal?.throwIfAborted();
-          if (error instanceof SkydiveModelError) throw error;
-          throw new SkydiveModelError(
-            "MODEL_REQUEST_FAILED",
-            "Model extraction failed",
-          );
-        }
-      }
 
       succeeded = true;
     } catch (error) {
@@ -2337,7 +2302,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
                 finishReason: finishReason ?? "cancelled",
                 rawResponsePresent: rawFirstDeltaMs !== undefined,
                 rawFirstDeltaMs,
-                reasoningExtractionCount,
+                reasoningExtractionCount: 0,
               }
             : {}),
         });
@@ -2372,11 +2337,8 @@ export class OpenAIModelAdapter implements ModelAdapter {
     if (!response.ok) {
       throw new Error(`OpenAI decide failed with status ${response.status}`);
     }
-    const json = (await response.json()) as {
-      readonly choices?: ReadonlyArray<{
-        readonly message?: { readonly content?: string };
-      }>;
-    };
+    const json = (await response.json()) as ChatCompletion;
+    checkChatCompletion(json);
     const text = json.choices?.[0]?.message?.content ?? "";
     return parseRiskDecisionJson(text);
   }
@@ -2450,12 +2412,9 @@ export class OpenAIModelAdapter implements ModelAdapter {
         `OpenAI groundTarget failed with status ${response.status}`,
       );
     }
-    const json = (await response.json()) as {
-      readonly choices?: ReadonlyArray<{
-        readonly message?: { readonly content?: string };
-      }>;
-    };
-    const raw = (json.choices?.[0]?.message?.content ?? "").trim();
+    const json = (await response.json()) as ChatCompletion;
+    checkChatCompletion(json);
+    const raw = visibleAnswer(json.choices?.[0]?.message?.content ?? "").trim();
     const parsed = parseGroundedPointJson(raw);
     return {
       point: parsed.point,
@@ -2542,6 +2501,13 @@ export class OpenAICompatibleModelAdapter extends OpenAIModelAdapter {
       "openai-compatible",
     );
   }
+}
+
+function invalidProviderStream(): never {
+  throw new SkydiveModelError(
+    "MODEL_REQUEST_FAILED",
+    "Incomplete or invalid model stream",
+  );
 }
 
 export class AnthropicModelAdapter implements ModelAdapter {
@@ -2646,11 +2612,26 @@ export class AnthropicModelAdapter implements ModelAdapter {
     let outputTokens: number | undefined;
     let cachedInputTokens: number | undefined;
 
+    const visible = new VisibleContent();
+    let ended = false;
+    let completed = false;
+    let block: string | undefined;
     for await (const evt of readSseEvents(response, signal)) {
+      signal?.throwIfAborted();
+      if (evt.event === "error") invalidProviderStream();
       if (evt.data === "[DONE]") break;
       const parsed = parseSseJson<{
         readonly type?: string;
-        readonly delta?: { readonly type?: string; readonly text?: string };
+        readonly error?: unknown;
+        readonly content_block?: {
+          readonly type?: string;
+          readonly text?: string;
+        };
+        readonly delta?: {
+          readonly type?: string;
+          readonly text?: string;
+          readonly stop_reason?: string | null;
+        };
         readonly message?: {
           readonly usage?: {
             readonly input_tokens?: number;
@@ -2660,6 +2641,13 @@ export class AnthropicModelAdapter implements ModelAdapter {
         };
         readonly usage?: { readonly output_tokens?: number };
       }>(evt.data, this.provider);
+      if (parsed.error != null || parsed.type === "error")
+        invalidProviderStream();
+      if (parsed.type === "message_stop") {
+        completed = ended && block === undefined;
+        break;
+      }
+      if (ended && parsed.type !== "ping") invalidProviderStream();
       if (parsed.type === "message_start" && parsed.message?.usage) {
         // Anthropic bills three disjoint input groups. Only reads are hits.
         const usage = parsed.message.usage;
@@ -2674,24 +2662,43 @@ export class AnthropicModelAdapter implements ModelAdapter {
           inputTokens = fresh + (written ?? 0) + (cachedInputTokens ?? 0);
         }
       }
-      if (
-        parsed.type === "message_delta" &&
-        typeof parsed.usage?.output_tokens === "number"
-      ) {
-        outputTokens = parsed.usage.output_tokens;
+      if (parsed.type === "message_delta") {
+        const reason = parsed.delta?.stop_reason;
+        if (reason != null && reason !== "end_turn") invalidProviderStream();
+        ended = reason === "end_turn";
+        if (typeof parsed.usage?.output_tokens === "number")
+          outputTokens = parsed.usage.output_tokens;
       }
-      if (
-        parsed.type === "content_block_delta" &&
-        parsed.delta?.type === "text_delta" &&
-        typeof parsed.delta.text === "string"
-      ) {
-        if (ttftMs === undefined && parsed.delta.text.length > 0) {
-          ttftMs = Date.now() - startedAt;
-        }
-        yield parsed.delta.text;
+      let text: string | undefined;
+      if (parsed.type === "content_block_start") {
+        if (block !== undefined) invalidProviderStream();
+        visible.reasoningBoundary();
+        block = parsed.content_block?.type;
+        if (block === "text") text = parsed.content_block?.text;
+      } else if (parsed.type === "content_block_stop") {
+        block = undefined;
+      } else if (parsed.type === "content_block_delta") {
+        if (parsed.delta?.type === "text_delta") {
+          if (
+            (block && block !== "text") ||
+            typeof parsed.delta.text !== "string"
+          )
+            invalidProviderStream();
+          text = parsed.delta.text;
+        } else visible.reasoningBoundary();
+      }
+      if (text) {
+        const part = visible.push(text);
+        if (!part) continue;
+        ttftMs ??= Date.now() - startedAt;
+        yield part;
       }
     }
 
+    // Only a normal end_turn sealed by message_stop may flush a final line.
+    signal?.throwIfAborted();
+    if (!completed) invalidProviderStream();
+    visible.finish();
     input.onUsage?.({
       ttftMs,
       totalMs: Date.now() - startedAt,
@@ -2722,9 +2729,15 @@ export class AnthropicModelAdapter implements ModelAdapter {
       throw new Error(`Anthropic decide failed with status ${response.status}`);
     }
     const json = (await response.json()) as {
-      readonly content?: ReadonlyArray<{ readonly text?: string }>;
+      readonly stop_reason?: string;
+      readonly content?: ReadonlyArray<{
+        readonly type?: string;
+        readonly text?: string;
+      }>;
     };
-    const text = json.content?.[0]?.text ?? "";
+    if (json.stop_reason != null && json.stop_reason !== "end_turn")
+      invalidProviderStream();
+    const text = json.content?.find((part) => part.type === "text")?.text ?? "";
     return parseRiskDecisionJson(text);
   }
 }
@@ -2746,6 +2759,42 @@ function buildGeminiGenerationConfig(
     cfg.thinkingConfig = { thinkingLevel: "minimal" };
   }
   return cfg;
+}
+
+interface GeminiCandidate {
+  readonly index?: number;
+  readonly finishReason?: string;
+  readonly content?: {
+    readonly parts?: ReadonlyArray<{
+      readonly text?: string;
+      readonly thought?: boolean;
+    }>;
+  };
+}
+
+function geminiText(
+  candidate: GeminiCandidate | undefined,
+  visible: VisibleContent,
+): string {
+  if (
+    (candidate?.index ?? 0) !== 0 ||
+    (candidate?.finishReason != null && candidate.finishReason !== "STOP")
+  )
+    invalidProviderStream();
+  let text = "";
+  for (const part of candidate?.content?.parts ?? []) {
+    if (part.thought === true || part.text === undefined) {
+      visible.reasoningBoundary();
+      continue;
+    }
+    if (
+      typeof part.text !== "string" ||
+      (part.thought !== undefined && part.thought !== false)
+    )
+      invalidProviderStream();
+    text += visible.push(part.text);
+  }
+  return text;
 }
 
 export class GeminiModelAdapter implements ModelAdapter {
@@ -2834,14 +2883,15 @@ export class GeminiModelAdapter implements ModelAdapter {
     let outputTokens: number | undefined;
     let cachedInputTokens: number | undefined;
 
+    const visible = new VisibleContent();
+    let completed = false;
     for await (const evt of readSseEvents(response, signal)) {
+      signal?.throwIfAborted();
+      if (evt.event === "error") invalidProviderStream();
       if (evt.data === "[DONE]") break;
       const parsed = parseSseJson<{
-        readonly candidates?: ReadonlyArray<{
-          readonly content?: {
-            readonly parts?: ReadonlyArray<{ readonly text?: string }>;
-          };
-        }>;
+        readonly error?: unknown;
+        readonly candidates?: readonly GeminiCandidate[];
         readonly usageMetadata?: {
           readonly promptTokenCount?: number;
           readonly candidatesTokenCount?: number;
@@ -2859,13 +2909,20 @@ export class GeminiModelAdapter implements ModelAdapter {
           outputTokens = parsed.usageMetadata.candidatesTokenCount;
         }
       }
-      const text = parsed.candidates?.[0]?.content?.parts?.[0]?.text;
-      if (typeof text === "string" && text.length > 0) {
-        if (ttftMs === undefined) ttftMs = Date.now() - startedAt;
+      const candidate = parsed.candidates?.[0];
+      if (parsed.error != null || (completed && candidate))
+        invalidProviderStream();
+      const text = geminiText(candidate, visible);
+      if (candidate?.finishReason === "STOP") completed = true;
+      if (text) {
+        ttftMs ??= Date.now() - startedAt;
         yield text;
       }
     }
 
+    signal?.throwIfAborted();
+    if (!completed) invalidProviderStream();
+    visible.finish();
     input.onUsage?.({
       ttftMs,
       totalMs: Date.now() - startedAt,
@@ -2897,13 +2954,11 @@ export class GeminiModelAdapter implements ModelAdapter {
       throw new Error(`Gemini decide failed with status ${response.status}`);
     }
     const json = (await response.json()) as {
-      readonly candidates?: ReadonlyArray<{
-        readonly content?: {
-          readonly parts?: ReadonlyArray<{ readonly text?: string }>;
-        };
-      }>;
+      readonly candidates?: readonly GeminiCandidate[];
     };
-    const text = json.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
+    const visible = new VisibleContent();
+    const text = geminiText(json.candidates?.[0], visible);
+    visible.finish();
     return parseRiskDecisionJson(text);
   }
 }
@@ -3252,9 +3307,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
           }
           // Do not display an unsealed prefix if the provider aborts.
           if (reply.trim() && !generation?.aborted) {
-            const content = new CompatibleContent();
-            const answer = content.push(reply).trim();
-            content.finish();
+            const answer = visibleAnswer(reply).trim();
             if (answer) yield compatibleReply(answer);
           }
         } finally {
@@ -3327,6 +3380,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
         const pending = textThread?.pending;
         if (textThread) textThread.pending = undefined;
         let revised = "";
+        const visible = new VisibleContent();
         for await (const chunk of client.runTurn(
           {
             textThreadId,
@@ -3359,12 +3413,13 @@ export class CodexCliModelAdapter implements ModelAdapter {
           },
           generation,
         )) {
-          if (chunk.length > 0) {
-            if (ttftMs === undefined) ttftMs = Date.now() - startedAt;
-            if (pending) revised += chunk;
-            else yield chunk;
-          }
+          const text = visible.push(chunk);
+          if (!text) continue;
+          ttftMs ??= Date.now() - startedAt;
+          if (pending) revised += text;
+          else yield text;
         }
+        if (!generation?.aborted) visible.finish();
         if (pending && !generation?.aborted) {
           // An image update has no new element table. Accept one coordinate
           // click on the original canvas, or plan again in a clean thread.
@@ -3454,6 +3509,7 @@ export class CodexCliModelAdapter implements ModelAdapter {
       }
 
       let ttftMs: number | undefined;
+      const visible = new VisibleContent();
       for await (const chunk of this.#runner(
         combinedPrompt,
         {
@@ -3464,11 +3520,12 @@ export class CodexCliModelAdapter implements ModelAdapter {
         },
         signal,
       )) {
-        if (chunk.length > 0) {
-          if (ttftMs === undefined) ttftMs = Date.now() - startedAt;
-          yield chunk;
-        }
+        const text = visible.push(chunk);
+        if (!text) continue;
+        ttftMs ??= Date.now() - startedAt;
+        yield text;
       }
+      if (!signal?.aborted) visible.finish();
       input.onUsage?.({
         ttftMs,
         totalMs: Date.now() - startedAt,

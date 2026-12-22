@@ -43,7 +43,15 @@ if [[ -n "${SKYDIVE_PREVIEW_SIGNER:-}" ]]; then
     { echo "Expected a private preview signer and keychain" >&2; exit 2; }
   (( (8#$(stat -f %Lp "$signer") & 8#022) == 0 )) || exit 2
 fi
-swift build --package-path "$native" -c release --jobs "${SWIFT_JOBS:-2}"
+arch=$(uname -m)
+aec_root="$native/.build/aec3-2.1"
+aec="$aec_root/$arch"
+/usr/bin/python3 -I "$native/AEC3/build-aec3.py" --arch "$arch" --output "$aec" --cache "$aec_root/sources"
+lab_flags=()
+if [[ "$profile" == preview ]]; then lab_flags+=(-Xswiftc -DSKYDIVE_VOICE_LAB); fi
+swift build --package-path "$native" -c release ${lab_flags[@]+"${lab_flags[@]}"} --jobs "${SWIFT_JOBS:-2}" \
+  -Xswiftc -DSKYDIVE_REQUIRE_AEC3 -Xswiftc -I -Xswiftc "$aec" \
+  -Xlinker "$aec/libSkydiveAEC3.a" -Xlinker -lc++
 bin=$(swift build --package-path "$native" -c release --show-bin-path)
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
@@ -94,6 +102,7 @@ PLIST
 }
 main="$stage/$app.app"
 bundle "$main" "$executable" OpenSkydiveOverlay "$identifier" true
+install -m 644 "$aec/SkydiveAEC3-NOTICES.txt" "$main/Contents/Resources/"
 mkdir -p "$main/Contents/Resources/VoiceSounds"
 swift "$root/scripts/voice-cues.swift" "$main/Contents/Resources/VoiceSounds"
 bundle "$stage/FixtureApp.app" FixtureApp FixtureApp "$identifier.fixture" false

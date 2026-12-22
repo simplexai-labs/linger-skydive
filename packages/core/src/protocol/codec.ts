@@ -24,6 +24,7 @@ import {
   type GuardianOutcome,
   type SkydiveSafetyOutcome,
   type SkydiveStopReason,
+  type VisualLabelTarget,
 } from "./types.js";
 
 export class ProtocolValidationError extends Error {
@@ -216,6 +217,35 @@ function isTuple4Numbers(
     Array.isArray(value) &&
     value.length === 4 &&
     value.every((entry) => isFiniteNumber(entry))
+  );
+}
+
+export function isVisualLabelTarget(
+  value: unknown,
+): value is VisualLabelTarget {
+  return (
+    isRecord(value) &&
+    isNonNegativeSafeInt(value.pid) &&
+    value.pid > 0 &&
+    isNonEmptyString(value.role) &&
+    value.role.length <= 64 &&
+    typeof value.name === "string" &&
+    value.name.length <= 240 &&
+    (value.ax_identifier === undefined ||
+      (isNonEmptyString(value.ax_identifier) &&
+        value.ax_identifier.length <= 240)) &&
+    isTuple4Numbers(value.bounds) &&
+    value.bounds[2] > 0 &&
+    value.bounds[3] > 0 &&
+    Array.isArray(value.actions) &&
+    value.actions.length === 1 &&
+    value.actions[0] === "AXPress" &&
+    isBoolean(value.enabled) &&
+    isBoolean(value.is_default) &&
+    isBoolean(value.is_cancel) &&
+    isBoolean(value.in_dialog) &&
+    typeof value.shortcut === "string" &&
+    value.shortcut.length <= 64
   );
 }
 
@@ -577,7 +607,10 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
 
     case "voice.speech_onset":
       assertFields(
-        isFiniteNumber(d.seq) &&
+        (d.release_status === undefined ||
+          d.release_status === "release_failed" ||
+          d.release_status === "effect_unknown") &&
+          isFiniteNumber(d.seq) &&
           d.seq >= 0 &&
           (d.monotonic_ms === undefined ||
             (isFiniteNumber(d.monotonic_ms) && d.monotonic_ms >= 0)),
@@ -586,9 +619,28 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
-    case "voice.speculative_pause":
+    case "voice.partial_transcript":
       assertFields(
         isFiniteNumber(d.seq) &&
+          Number.isSafeInteger(d.seq) &&
+          d.seq >= 0 &&
+          typeof d.partial_text === "string" &&
+          d.partial_text.length > 0 &&
+          d.partial_text.length <= 128 &&
+          (d.monotonic_ms === undefined ||
+            (isFiniteNumber(d.monotonic_ms) && d.monotonic_ms >= 0)),
+        env.type,
+        "requires speech onset sequence and bounded partial text",
+      );
+      return env as unknown as CompanionToHostMessage;
+
+    case "voice.speculative_pause":
+      assertFields(
+        (d.onset_seq === undefined ||
+          (isFiniteNumber(d.onset_seq) &&
+            Number.isSafeInteger(d.onset_seq) &&
+            d.onset_seq >= 0)) &&
+          isFiniteNumber(d.seq) &&
           d.seq >= 0 &&
           isFiniteNumber(d.pause_ms) &&
           d.pause_ms >= 0 &&
@@ -707,7 +759,10 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
                   item.text.length <= 160 &&
                   isTuple4Numbers(item.bounds) &&
                   (item.ax_actionable === undefined ||
-                    isBoolean(item.ax_actionable)),
+                    isBoolean(item.ax_actionable)) &&
+                  (item.ax_target === undefined ||
+                    (item.ax_actionable === true &&
+                      isVisualLabelTarget(item.ax_target))),
               ))) &&
           (d.roi_rect === undefined || isTuple4Numbers(d.roi_rect)) &&
           (d.roi_native_1x === undefined || isBoolean(d.roi_native_1x)) &&

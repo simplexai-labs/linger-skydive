@@ -50,6 +50,51 @@ function makeFrameMeta(
 }
 
 describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grounding", () => {
+  it("distinguishes a visible unlisted control from a disabled one without weakening image-free plans", () => {
+    const prompt = (image: boolean) =>
+      buildFencedPlannerPrompt({
+        turnId: "canvas",
+        mode: "drive",
+        turnNumber: 1,
+        maxTurns: 4,
+        userText: 'Click "Preview"',
+        coordinateSpace: "norm1000",
+        activationOnly: true,
+        frameMeta: makeFrameMeta(),
+        ...(image
+          ? { frameJpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]) }
+          : {}),
+        axElements: {
+          table_id: "a",
+          target_pid: 1,
+          target_bundle_id: "web",
+          frame_seq: 1,
+          truncated: false,
+          elements: [
+            {
+              n: 1,
+              name: "Save",
+              role: "AXButton",
+              bounds: [100, 120, 32, 40],
+              actions: ["AXPress"],
+            },
+            {
+              n: 2,
+              name: "Send",
+              role: "AXButton",
+              bounds: [160, 120, 32, 40],
+              actions: ["AXPress"],
+              enabled: false,
+            },
+          ],
+        },
+      }).user;
+    expect(prompt(true)).toContain("unlisted");
+    expect(prompt(true)).toContain("disabled");
+    expect(prompt(true)).not.toContain("(#1, #2)");
+    expect(prompt(false)).not.toContain("unlisted");
+  });
+
   it("keeps visual regions out of unrelated form and button indices", () => {
     const view = (userText: string) =>
       buildFencedPlannerPrompt({
@@ -85,6 +130,18 @@ describe("Prompt Concrete Refs, URL Open Safety, Format Rescue & 2-Stage 4K Grou
       expect(task.user).not.toContain("circle #42");
     }
     expect(view("Circle Close").user).toContain("circle #42");
+  });
+
+  it.each([
+    ["1", "single"],
+    ["11", "controls"],
+    ["21", "controls"],
+    ["\u5341\u4e00", "controls"],
+    ["\u4e00", "single"],
+  ])("reads the whole repeat count %s", (count, expected) => {
+    expect(activationRequest("\u70b9\u51fb A " + count + "\u6b21")).toBe(
+      expected,
+    );
   });
 
   it("identifies a single link despite window instructions", () => {

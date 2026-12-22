@@ -71,7 +71,7 @@ const observation =
 const entryCue =
   /\b(?:fill|type|enter|paste|write|set|using|search|input|edit|insert|append|prepend|replace|rename|update|log in|sign in|navigate)\b|[\u586b\u5199\u641c]|\u8f93\u5165|\u7c98\u8d34|\u8bbe\u7f6e|\u8ffd\u52a0|\u63d2\u5165|\u66ff\u6362|\u7f16\u8f91|\u4fee\u6539|\u6539\u4e3a|\u6539\u6210|\u767b\u5f55|\u7f51\u5740/iu;
 const clickOnce =
-  /\b(?:once|one click|single[- ]click|one time)\b|\u5355\u51fb|(?:\u70b9\u51fb?|\u6309\u4e0b?)\s*(?:\u4e00|1)(?:\u6b21|\u4e0b)|\u70b9\u51fb.+(?:\u4e00|1)(?:\u6b21|\u4e0b)$/iu;
+  /\b(?:once|one click|single[- ]click|one time)\b|\u5355\u51fb|(?:\u70b9\u51fb?|\u6309\u4e0b?)\s*(?:\u4e00|1)(?:\u6b21|\u4e0b)|\u70b9\u51fb.+(?<![\p{N}\u4e00\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u5343\u4e07\u96f6])(?:\u4e00|1)(?:\u6b21|\u4e0b)$/iu;
 const singleReminder =
   /^(?:(?:please )?(?:just |only )?(?:click |tap )?once|(?:\u8bf7)?(?:\u53ea|\u4ec5|\u5c31)?(?:\u70b9\u51fb?|\u6309\u4e0b?)?(?:\u4e00|1)(?:\u6b21|\u4e0b))$/iu;
 const noRepeat =

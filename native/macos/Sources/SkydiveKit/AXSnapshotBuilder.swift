@@ -701,6 +701,14 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         "AXGenericElement", "AXApplication", "AXWindow", "AXWebArea",
     ]
 
+    /// Both the table walk and the point hit must establish an ordinary
+    /// non-modal window before accepting its controls for local activation.
+    static func isInDialog(role: String, subrole: String?, modal: Bool?, inherited: Bool) -> Bool {
+        inherited || role == "AXSheet" || role == "AXDialog" ||
+            subrole == "AXDialog" || subrole == "AXSystemDialog" || subrole == "AXSheet" ||
+            (role == "AXWindow" && (modal != false || subrole != "AXStandardWindow"))
+    }
+
     private struct StoredElement {
         let element: AXUIElement
         let identifier: String?
@@ -1003,7 +1011,11 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             } else {
                 effectiveWindowBounds = inheritedWindowBounds
             }
-            let effectiveInDialog = inheritedInDialog || role == "AXSheet" || role == "AXDialog"
+            // The bulk hierarchy may omit AXModal. Only query actual windows.
+            let modal = role == "AXWindow" ? attributes(of: el, [kAXModalAttribute])[0] as? Bool : nil
+            let effectiveInDialog = Self.isInDialog(
+                role: role, subrole: subrole, modal: modal, inherited: inheritedInDialog
+            )
             let actions = copyActionNames(el)
             // Some toolkits duplicate a secure sibling's content into a nearby text label.
             let name = rowContainsSecure && role == "AXStaticText" ? "" : Self.elementName(props[2...5])
@@ -1569,43 +1581,119 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return err == .success ? .success(()) : .failure(.axFailure(err.rawValue))
     }
 
-    /// Verifies that an OCR visual hit resolves via `AXUIElementCopyElementAtPosition`
-    /// to an actionable, non-secure element inside `pid` containing `box` (P0.6).
-    public func isPointActionableInPID(pid: pid_t, point: CGPoint, box: CGRect) -> Bool {
+    /// An actionable hit alone cannot establish that a control is safe to press.
+    public func visualLabelHit(pid: pid_t, point: CGPoint, box: CGRect) -> VisualLabelHit {
         let access = currentWindowAccess
-        guard AXIsProcessTrusted(), access.allowsProcess(pid) else { return false }
+        guard AXIsProcessTrusted(), access.allowsProcess(pid) else { return .text }
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.08)
         var hit: AXUIElement?
         guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success,
               let el = hit else {
-            return false
+            return .text
+        }
+        func permitted(_ node: AXUIElement) -> Bool {
+            var owner: pid_t = 0
+            AXUIElementSetMessagingTimeout(node, 0.08)
+            return AXUIElementGetPid(node, &owner) == .success && owner == pid &&
+                access.permits(node, pid: pid) && currentWindowAccess == access
         }
         var current: AXUIElement? = el
         for _ in 0..<4 {
             guard let node = current else { break }
-            guard access.permits(node, pid: pid), currentWindowAccess == access else { return false }
+            guard permitted(node) else { return .unverifiedControl }
             let identity = attributes(of: node, [kAXRoleAttribute, kAXSubroleAttribute])
-            let role = identity[0] as? String ?? ""
+            guard let role = identity[0] as? String else { return .unverifiedControl }
             let subrole = identity[1] as? String
             if AXSecurityFilter.isSecureNode(role: role, subrole: subrole) {
-                return false
+                return .unverifiedControl
             }
             let actions = copyActionNames(node)
             let actionable = Self.pressRoles.contains(role) || Self.textRoles.contains(role) ||
                 actions.contains(kAXPressAction as String)
             if actionable {
                 let b = elementBounds(node)
-                if b.count == 4, b[2] > 0, b[3] > 0 {
-                    let rect = CGRect(x: b[0], y: b[1], width: b[2], height: b[3]).insetBy(dx: -8, dy: -8)
-                    if rect.intersects(box) {
-                        return true
-                    }
+                guard Self.pressRoles.contains(role), actions.contains(kAXPressAction as String),
+                      b.count == 4, b.allSatisfy({ $0.isFinite }), b[2] > 0, b[3] > 0 else {
+                    return .unverifiedControl
                 }
+                let rect = CGRect(x: b[0], y: b[1], width: b[2], height: b[3])
+                guard rect.contains(point), rect.intersects(box) else { return .unverifiedControl }
+                return (try? visualControl(node, role: role, bounds: b, pid: pid, permitted: permitted))
+                    ?? .unverifiedControl
             }
             current = copyElementAttribute(node, kAXParentAttribute as CFString)
         }
-        return false
+        return .text
+    }
+
+    /// Read the same control's structural evidence without storing an AX reference
+    /// or reading its value. An AX error must never synthesize a negative flag.
+    private func visualControl(
+        _ node: AXUIElement, role: String, bounds: [Double], pid: pid_t,
+        permitted: (AXUIElement) -> Bool
+    ) throws -> VisualLabelHit {
+        let unavailable = AXExecutionError.staleTarget("incomplete_visual_control")
+        func read(_ element: AXUIElement, _ key: String, optional: Bool = false) throws -> CFTypeRef? {
+            var value: CFTypeRef?
+            switch AXUIElementCopyAttributeValue(element, key as CFString, &value) {
+            case .success:
+                guard let value else { throw unavailable }
+                return value
+            case .noValue: return nil
+            case .attributeUnsupported where optional: return nil
+            default: throw unavailable
+            }
+        }
+        var ancestor = node
+        var inDialog = false
+        var window: AXUIElement?
+        for _ in 0..<16 {
+            guard let parent = copyElementAttribute(ancestor, kAXParentAttribute as CFString),
+                  permitted(parent) else { throw unavailable }
+            let identity = attributes(of: parent, [kAXRoleAttribute, kAXSubroleAttribute])
+            let subrole = identity[1] as? String
+            guard let parentRole = identity[0] as? String,
+                  !AXSecurityFilter.isSecureNode(role: parentRole, subrole: subrole) else { throw unavailable }
+            let modal = parentRole == "AXWindow" ? (try read(parent, kAXModalAttribute) as? Bool) : nil
+            inDialog = Self.isInDialog(role: parentRole, subrole: subrole, modal: modal, inherited: inDialog)
+            if parentRole == "AXWindow" {
+                guard modal != nil else { throw unavailable }
+                window = parent
+                break
+            }
+            ancestor = parent
+        }
+        guard let window, permitted(node) else { throw unavailable }
+        func matches(_ key: String) throws -> Bool {
+            guard let button = try read(window, key) else { return false }
+            guard CFGetTypeID(button) == AXUIElementGetTypeID() else { throw unavailable }
+            return CFEqual(button, node)
+        }
+        let isDefault = try matches(kAXDefaultButtonAttribute)
+        let isCancel = try matches(kAXCancelButtonAttribute)
+        var shortcut = ""
+        if let raw = try read(node, kAXMenuItemCmdCharAttribute, optional: true) {
+            guard let key = raw as? String, key.rangeOfCharacter(from: .controlCharacters) == nil,
+                  let mods = try read(node, kAXMenuItemCmdModifiersAttribute) as? NSNumber,
+                  let formatted = Self.formatShortcut(cmdChar: key, cmdModifiers: mods.intValue),
+                  formatted.utf16.count <= 64 else { throw unavailable }
+            shortcut = formatted
+        } else {
+            // A virtual key or glyph alone cannot be decoded as a safe shortcut.
+            guard try read(node, "AXMenuItemCmdVirtualKey", optional: true) == nil,
+                  try read(node, "AXMenuItemCmdGlyph", optional: true) == nil else { throw unavailable }
+        }
+        let props = attributes(of: node, [kAXEnabledAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXIdentifierAttribute])
+        guard let enabled = props[0] as? Bool, permitted(node),
+              props[1...3].compactMap({ $0 as? String }).allSatisfy({
+                  $0.utf16.count <= 240 && !NativeGuardian.isSensitive($0)
+              }) else { throw unavailable }
+        return .control(pid: pid, AXElementEntry(
+            n: 0, role: role, name: Self.elementName(props[1...2]), enabled: enabled,
+            bounds: bounds, actions: [kAXPressAction as String], axIdentifier: props[3] as? String,
+            isDefault: isDefault, isCancel: isCancel, inDialog: inDialog, shortcut: shortcut
+        ))
     }
 
     /// Verifies whether `point` hits the target element or one of its non-press descendants

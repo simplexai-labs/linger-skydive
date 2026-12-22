@@ -29,8 +29,13 @@ else
   SWIFT_TARGET="x86_64-apple-macos14.0"
 fi
 
-echo "==> [1/5] Running Swift unit tests..."
-swift test --package-path "$NATIVE_DIR" --jobs "${SWIFT_JOBS:-2}"
+echo "==> [1/5] Building/reusing SkydiveAEC3 and running Swift unit tests..."
+AEC_ROOT="$NATIVE_DIR/.build/aec3-2.1"
+AEC_DIR="$AEC_ROOT/$ARCH"
+/usr/bin/python3 -I "$NATIVE_DIR/AEC3/build-aec3.py" --arch "$ARCH" --output "$AEC_DIR" --cache "$AEC_ROOT/sources"
+swift test --package-path "$NATIVE_DIR" --jobs "${SWIFT_JOBS:-2}" \
+  -Xswiftc -DSKYDIVE_REQUIRE_AEC3 -Xswiftc -I -Xswiftc "$AEC_DIR" \
+  -Xlinker "$AEC_DIR/libSkydiveAEC3.a" -Xlinker -lc++
 
 WORK_DIR="$(mktemp -d /tmp/skydive-smoke.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT

@@ -565,10 +565,20 @@ export interface InputAudioData {
 
 export interface VoiceSpeechOnsetData {
   readonly seq: number;
+  /** An emergency pointer rollback is not an approved drop. Never replay it. */
+  readonly release_status?: "effect_unknown" | "release_failed";
+  readonly monotonic_ms?: number;
+}
+
+/** Recognition snapshot for the current speech_onset. Never a task or tool grant. */
+export interface VoicePartialTranscriptData {
+  readonly seq: number;
+  readonly partial_text: string;
   readonly monotonic_ms?: number;
 }
 
 export interface VoiceSpeculativePauseData {
+  readonly onset_seq?: number;
   readonly seq: number;
   readonly pause_ms: number;
   readonly monotonic_ms?: number;
@@ -601,7 +611,20 @@ export interface VisualLabel {
   readonly text: string;
   readonly bounds: readonly [number, number, number, number];
   readonly ax_actionable?: boolean;
+  /** Current-frame AX hit, never an index into the control table. */
+  readonly ax_target?: VisualLabelTarget;
 }
+
+export type VisualLabelTarget = Pick<
+  AxElementEntry,
+  "role" | "name" | "bounds" | "actions" | "ax_identifier"
+> &
+  Required<
+    Pick<
+      AxElementEntry,
+      "enabled" | "is_default" | "is_cancel" | "in_dialog" | "shortcut"
+    >
+  > & { readonly pid: number };
 
 export interface DisplayTile {
   readonly display_id: number;
@@ -806,6 +829,7 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"input.audio.start", InputAudioData>
   | SkydiveEnvelope<"input.audio.end", InputAudioData>
   | SkydiveEnvelope<"voice.speech_onset", VoiceSpeechOnsetData>
+  | SkydiveEnvelope<"voice.partial_transcript", VoicePartialTranscriptData>
   | SkydiveEnvelope<"voice.speculative_pause", VoiceSpeculativePauseData>
   | SkydiveEnvelope<"voice.speech_resumed", VoiceSpeechResumedData>
   | SkydiveEnvelope<"audio.clear", AudioClearData>

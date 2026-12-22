@@ -84,6 +84,8 @@ export const SKYDIVE_CAPABILITIES = [
   "hold_epoch",
   "timed_key_hold",
   "speech_hold_v2",
+  "voice.partial_stop_v1",
+  "audio.aec3_verified_v1",
   "safety_guardian_v1",
   "guardian_patch_v1",
   "click_pacing_v1",
@@ -121,6 +123,8 @@ export const DEFAULT_HOST_CAPABILITIES: readonly SkydiveCapability[] = [
   "hold_epoch",
   "timed_key_hold",
   "speech_hold_v2",
+  "voice.partial_stop_v1",
+  "audio.aec3_verified_v1",
   "safety_guardian_v1",
   "guardian_patch_v1",
   "click_pacing_v1",
@@ -154,6 +158,8 @@ export const DEFAULT_COMPANION_CAPABILITIES: readonly SkydiveCapability[] = [
   "hold_epoch",
   "timed_key_hold",
   "speech_hold_v2",
+  "voice.partial_stop_v1",
+  "audio.aec3_verified_v1",
   "safety_guardian_v1",
   "guardian_patch_v1",
   "click_pacing_v1",
@@ -768,9 +774,12 @@ export class DesktopActuatorLeaseManager {
     const delayMs = Math.max(1, Math.ceil(lease.expiresAtMs - nowMs));
     const expectedEpoch = lease.epoch;
     this.#expiryTimer = setTimeout(() => {
-      if (this.#active?.epoch === expectedEpoch) {
-        this.#expireIfNeeded(this.#now());
-      }
+      const active = this.#active;
+      if (active?.epoch !== expectedEpoch) return;
+      const now = this.#now();
+      // Timer ticks may precede the fractional monotonic deadline.
+      // Re-arm for the remainder, even when the owner has gone idle.
+      if (!this.#expireIfNeeded(now)) this.#scheduleExpiryTimer(active, now);
     }, delayMs);
     this.#expiryTimer.unref?.();
   }

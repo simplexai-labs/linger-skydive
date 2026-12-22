@@ -17,6 +17,11 @@ final class InputDeliveryTests: XCTestCase {
         )
     }
 
+    private func compositeHold(_ executor: CommandExecutor, from origin: CGPoint, mode: SkydiveMode = .background) -> SharedPointer.Hold {
+        SharedPointer.Hold(button: .left, origin: origin, mode: mode, owner: 42, destination: .init(pid: 42, windowID: 12),
+                           displayID: 1, frameGen: 1, generation: executor.currentCancellationGeneration())
+    }
+
     func testHeldKeyIsEitherDeliveredBeforeTheDrainOrNeverRegistered() {
         var releases: [CGKeyCode] = []
         let tracker = ModifierTracker { event, _ in
@@ -110,6 +115,102 @@ final class InputDeliveryTests: XCTestCase {
             return chunks == 1
         }, .partial)
         XCTAssertEqual(chunks, 2)
+    }
+
+    func testSpeechReleasesOwnedInputsBeforeAnyHostReplyAndDoesNotRepeat() {
+        var released = [CGEventType]()
+        let tracker = ModifierTracker(releasePermission: { true }) { event, pid in
+            XCTAssertEqual(pid, 42)
+            released.append(event.type)
+        }
+        let exec = executor(tracker: tracker)
+        tracker.markKeyDown("w", code: 13, targetPID: 42)
+        tracker.markMouseDown("left", at: .zero, targetPID: 42, windowID: 71)
+        exec.bumpHoldEpochForSpeechOnset(sequence: 7)
+        XCTAssertTrue(exec.awaitsSpeechReply(7))
+        XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+        XCTAssertEqual(released.filter { $0 == .keyUp }.count, 1)
+        XCTAssertEqual(released.filter { $0 == .leftMouseUp }.count, 1)
+        exec.bumpHoldEpochForSpeechOnset(sequence: 8)
+        XCTAssertEqual(released.count, 2)
+    }
+
+    func testSpeechDoesNotCommitAnUnverifiedForegroundDrag() throws {
+        for takenOver in [false, true] {
+            var posted = [CGEvent]()
+            let tracker = ModifierTracker(releasePermission: { true }) { event, _ in posted.append(event) }
+            let exec = executor(tracker: tracker)
+            let origin = CGPoint(x: 34, y: 37)
+            let drag = SharedPointer.Hold(button: .left, origin: origin, mode: .drive, owner: 42,
+                                          destination: .init(pid: 42, windowID: 472), displayID: 1, frameGen: 1,
+                                          generation: exec.currentCancellationGeneration())
+            XCTAssertTrue(exec.postHeldDown(drag))
+            XCTAssertTrue(exec.postHeldDrag(drag, to: CGPoint(x: 135, y: 155)))
+            if takenOver { _ = exec.recordInterruption() }
+            var result: CommandResultCode?
+            exec.bumpHoldEpochForSpeechOnset(sequence: 11, onUncertainRelease: { result = $0 })
+            XCTAssertEqual(result, .effectUnknown)
+            XCTAssertEqual(posted.filter { $0.type == .leftMouseUp }.count, 1)
+            XCTAssertEqual(posted.filter { $0.type == .mouseMoved }.count, takenOver ? 0 : 1)
+            if !takenOver { XCTAssertEqual(posted.last?.location, origin) }
+            XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+        }
+    }
+
+    func testSpeechAtCompositeDropDoesNotDeliverToAnUnverifiedTarget() {
+        for takenOver in [false, true] {
+            var emergency = [CGEvent]()
+            let tracker = ModifierTracker(releasePermission: { true }) { event, _ in emergency.append(event) }
+            let exec = executor(tracker: tracker)
+            let origin = CGPoint(x: 34, y: 37), end = CGPoint(x: 135, y: 155)
+            var uncertain: CommandResultCode?
+            var ordinary = [CGEventType]()
+            let result = exec.postMouseDrag(
+                compositeHold(exec, from: origin, mode: .drive), to: end,
+                validate: { true }, validatePoint: { _ in true },
+                validateDrop: {
+                    XCTAssertEqual(ordinary.last, .leftMouseDragged)
+                    if takenOver { _ = exec.recordInterruption() }
+                    exec.bumpHoldEpochForSpeechOnset(sequence: 13, onUncertainRelease: { uncertain = $0 })
+                    return false
+                }
+            ) { event, _, _ in ordinary.append(event.type) }
+            XCTAssertEqual(result, .partial)
+            XCTAssertEqual(uncertain, .effectUnknown)
+            XCTAssertFalse(ordinary.contains(.leftMouseUp))
+            XCTAssertEqual(emergency.filter { $0.type == .leftMouseUp }.count, 1)
+            XCTAssertEqual(emergency.filter { $0.type == .mouseMoved }.count, takenOver ? 0 : 1)
+            if !takenOver { XCTAssertEqual(emergency.last?.location, origin) }
+            XCTAssertTrue(tracker.snapshotHeld().isEmpty)
+        }
+    }
+
+    func testSpeechDuringDragCannotUseDeferredMouseUpAfterPermissionLoss() {
+        let tracker = ModifierTracker(releasePermission: { false }) { _, _ in XCTFail("lost permission") }
+        let exec = executor(tracker: tracker)
+        let hold = compositeHold(exec, from: CGPoint(x: 30, y: 40), mode: .drive)
+        var uncertain: CommandResultCode?
+        let result = exec.postMouseDrag(hold, to: CGPoint(x: 100, y: 120),
+            validate: { true }, validatePoint: { _ in true }
+        ) { event, _, _ in
+            if event.type == .leftMouseDown {
+                exec.bumpHoldEpochForSpeechOnset(sequence: 15, onUncertainRelease: { uncertain = $0 })
+            }
+            XCTAssertNotEqual(event.type, .leftMouseUp)
+        }
+        XCTAssertEqual(result, .partial)
+        XCTAssertEqual(uncertain, .executionFailed)
+        XCTAssertEqual(tracker.currentMouseHold(), hold)
+        _ = tracker.releaseAIHeldOnly(postEvents: false)
+    }
+
+    func testSpeechCannotReleaseAfterLosingPermission() {
+        let tracker = ModifierTracker(releasePermission: { false }) { _, _ in XCTFail("lost lease") }
+        let exec = executor(tracker: tracker)
+        tracker.markKeyDown("w", code: 13, targetPID: 42)
+        exec.bumpHoldEpochForSpeechOnset(sequence: 9)
+        XCTAssertFalse(tracker.snapshotHeld().isEmpty)
+        XCTAssertTrue(exec.awaitsSpeechReply(9))
     }
 
     func testReleaseAllRevalidatesTheActualRollbackAndAlwaysDrainsStaleMouseHolds() throws {
@@ -281,8 +382,7 @@ final class InputDeliveryTests: XCTestCase {
         let executor = executor(tracker: tracker)
         var events: [CGEventType] = []
         let result = executor.postMouseDrag(
-            from: CGPoint(x: 70, y: 70), to: CGPoint(x: 120, y: 120),
-            generation: executor.currentCancellationGeneration(), targetPID: 42, windowID: 12,
+            compositeHold(executor, from: CGPoint(x: 70, y: 70)), to: CGPoint(x: 120, y: 120),
             validate: { true }, validatePoint: { _ in !events.contains(.leftMouseDown) }
         ) { event, _, _ in events.append(event.type) }
         XCTAssertEqual(result, .partial)
@@ -306,8 +406,7 @@ final class InputDeliveryTests: XCTestCase {
             }
             let executor = executor(tracker: tracker)
             let result = executor.postMouseDrag(
-                from: start, to: end, generation: executor.currentCancellationGeneration(),
-                targetPID: 42, validate: { true }, validatePoint: { _ in true }
+                compositeHold(executor, from: start), to: end, validate: { true }, validatePoint: { _ in true }
             ) { event, pid, _ in
                 XCTAssertEqual(pid, 42)
                 let interrupt = stop == event.type && !events.contains(event.type)
@@ -347,8 +446,7 @@ final class InputDeliveryTests: XCTestCase {
             var releases = [CGPoint]()
             var moved = false
             let result = driver.postMouseDrag(
-                from: start, to: end, generation: driver.currentCancellationGeneration(),
-                targetPID: 42, validate: { true }, validatePoint: { _ in true },
+                compositeHold(driver, from: start), to: end, validate: { true }, validatePoint: { _ in true },
                 permitLive: { active }, validateDrop: { false }
             ) { event, _, _ in
                 if event.type == .leftMouseDown, cancelAtDown { active = false }
@@ -369,8 +467,7 @@ final class InputDeliveryTests: XCTestCase {
         let driver = executor(tracker: tracker)
         var actions = [CGEventType]()
         let result = driver.postMouseDrag(
-            from: CGPoint(x: 60, y: 30), to: CGPoint(x: 170, y: 90),
-            generation: driver.currentCancellationGeneration(), targetPID: 42,
+            compositeHold(driver, from: CGPoint(x: 60, y: 30)), to: CGPoint(x: 170, y: 90),
             validate: { true }, validatePoint: { _ in true }
         ) { event, _, _ in
             guard event.type != .mouseMoved else { return }

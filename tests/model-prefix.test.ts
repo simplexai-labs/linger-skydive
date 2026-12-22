@@ -32,12 +32,18 @@ const observation: PlannerTurnInput = {
   roiRect: [5, 10, 20, 30],
 };
 
+const event = (value: unknown) => "data: " + JSON.stringify(value) + "\n\n";
+const anthropicEnd =
+  event({ type: "message_delta", delta: { stop_reason: "end_turn" } }) +
+  event({ type: "message_stop" });
+const geminiEnd = event({ candidates: [{ finishReason: "STOP" }] });
+
 function fixture(
   Adapter:
     | typeof OpenAIModelAdapter
     | typeof AnthropicModelAdapter
     | typeof GeminiModelAdapter,
-  events: readonly unknown[] = [],
+  events: readonly unknown[] | Response = [],
 ) {
   interface Message {
     role: string;
@@ -59,11 +65,14 @@ function fixture(
       if (typeof init?.body !== "string")
         throw new Error("Expected a JSON body");
       requests.push(JSON.parse(init.body));
-      return new Response(
-        events
-          .map((event) => "data: " + JSON.stringify(event) + "\n\n")
-          .join("") + "data: [DONE]\n\n",
-      );
+      if (events instanceof Response) return events;
+      const end =
+        Adapter === AnthropicModelAdapter
+          ? anthropicEnd
+          : Adapter === GeminiModelAdapter
+            ? geminiEnd
+            : "data: [DONE]\n\n";
+      return new Response(events.map(event).join("") + end);
     },
   });
   async function send(input: PlannerTurnInput) {
@@ -82,7 +91,7 @@ function fixture(
       usage: usage.at(-1)!,
     };
   }
-  return send;
+  return Object.assign(send, { adapter });
 }
 
 describe("Planner message layout", () => {
@@ -284,56 +293,26 @@ describe("Calculator keypad grounding", () => {
 });
 
 describe("Reported token usage", () => {
-  it("sums Qwen extraction tokens once and never assumes an unknown cache hit count", async () => {
+  it("reports the original usage when Qwen returns only thoughts", async () => {
     for (const cached of [2, undefined]) {
-      const values: ModelTurnUsage[] = [];
-      let calls = 0;
-      const adapter = new OpenAICompatibleModelAdapter({
-        model: "fixture",
-        baseUrl: "https://example.invalid",
-        fetchFn: async () => {
-          calls++;
-          if (calls === 1)
-            return new Response(
-              "data: " +
-                JSON.stringify({
-                  choices: [
-                    { delta: { reasoning_content: "click 44 23 left" } },
-                  ],
-                  usage: {
-                    input_tokens: 20,
-                    output_tokens: 8,
-                    input_tokens_details: { cached_tokens: 10 },
-                  },
-                }) +
-                "\n\ndata: [DONE]\n\n",
-            );
-          return Response.json({
-            choices: [{ message: { content: "click 44 23 left" } }],
-            usage: {
-              prompt_tokens: 5,
-              completion_tokens: 2,
-              prompt_tokens_details: { cached_tokens: cached },
-            },
-          });
+      const { usage } = await fixture(OpenAICompatibleModelAdapter, [
+        {
+          choices: [{ delta: { reasoning_content: "click 44 23 left" } }],
+          usage: {
+            input_tokens: 20,
+            output_tokens: 8,
+            input_tokens_details: { cached_tokens: cached },
+          },
         },
+      ])(observation);
+      expect(usage).toMatchObject({
+        inputTokens: 20,
+        outputTokens: 8,
+        rawResponsePresent: true,
+        reasoningExtractionCount: 0,
       });
-      for await (const _ of adapter.planStream({
-        ...observation,
-        onUsage: (u) => values.push(u),
-      })) {
-        // Drain the extraction.
-      }
-      expect(calls).toBe(2);
-      expect(values).toHaveLength(1);
-      expect(values[0]).toMatchObject({
-        inputTokens: 25,
-        outputTokens: 10,
-        reasoningExtractionCount: 1,
-      });
-      expect(values[0]?.cachedInputTokens).toBe(
-        cached === undefined ? undefined : 12,
-      );
+      expect(usage.cachedInputTokens).toBe(cached);
+      expect(usage.ttftMs).toBeUndefined();
     }
   });
 
@@ -393,4 +372,181 @@ describe("Reported token usage", () => {
     expect(usage).not.toHaveProperty("inputTokens");
     expect(usage).not.toHaveProperty("cachedInputTokens");
   });
+});
+
+describe("Provider stream boundaries", () => {
+  const anthropic = (text: string) =>
+    event({ type: "content_block_delta", delta: { type: "text_delta", text } });
+  const thinking = event({
+    type: "content_block_delta",
+    delta: { type: "thinking_delta", thinking: "click 20 30\n" },
+  });
+  const gemini = (text: string, thought = false) =>
+    event({ candidates: [{ content: { parts: [{ text, thought }] } }] });
+  const error = "event: error\ndata: {}\n\n";
+  const short = "click 123 16";
+  const request: PlannerTurnInput = {
+    turnId: "cut",
+    userText: "Choose the button",
+    mode: "drive",
+    coordinateSpace: "pixels",
+  };
+  it.each([
+    [AnthropicModelAdapter, anthropic(short)],
+    [AnthropicModelAdapter, anthropic(short) + event({ type: "message_stop" })],
+    [
+      AnthropicModelAdapter,
+      event({
+        type: "content_block_start",
+        content_block: { type: "thinking" },
+      }) +
+        anthropic("click 1 2\n") +
+        event({ type: "content_block_stop" }) +
+        anthropicEnd,
+    ],
+    [
+      AnthropicModelAdapter,
+      anthropic(short) +
+        event({ type: "message_delta", delta: { stop_reason: "end_turn" } }),
+    ],
+    [
+      AnthropicModelAdapter,
+      anthropic(short) +
+        event({ type: "message_delta", delta: { stop_reason: "max_tokens" } }) +
+        event({ type: "message_stop" }),
+    ],
+    [AnthropicModelAdapter, anthropic(short) + error + anthropicEnd],
+    [
+      AnthropicModelAdapter,
+      anthropic(short) + thinking + anthropic("4\n") + anthropicEnd,
+    ],
+    [GeminiModelAdapter, gemini(short)],
+    [
+      GeminiModelAdapter,
+      event({
+        candidates: [
+          {
+            finishReason: "MAX_TOKENS",
+            content: { parts: [{ text: "click 1 2\n" }] },
+          },
+        ],
+      }),
+    ],
+    [
+      GeminiModelAdapter,
+      gemini(short) + event({ candidates: [{ finishReason: "MAX_TOKENS" }] }),
+    ],
+    [GeminiModelAdapter, gemini(short) + event({ error: {} }) + geminiEnd],
+    [
+      GeminiModelAdapter,
+      gemini(short) + gemini("hidden", true) + gemini("4\n") + geminiEnd,
+    ],
+    [GeminiModelAdapter, gemini(short) + geminiEnd + gemini("4\n")],
+    [
+      OpenAIModelAdapter,
+      event({ choices: [{ delta: { content: short } }] }) +
+        event({ choices: [{ delta: { reasoning: "hidden" } }] }) +
+        event({
+          choices: [{ delta: { content: "4\n" }, finish_reason: "stop" }],
+        }),
+    ],
+  ] as const)(
+    "never seals a partial coordinate on error, EOF or an invalid boundary %#",
+    async (Adapter, wire) => {
+      const { adapter } = fixture(Adapter, new Response(wire));
+      const drain = async () => {
+        for await (const text of adapter.planStream(request)) {
+          expect(text).not.toContain("\n");
+        }
+      };
+      await expect(drain()).rejects.toMatchObject({
+        code: "MODEL_REQUEST_FAILED",
+      });
+    },
+  );
+
+  it.each([
+    [
+      AnthropicModelAdapter,
+      event({
+        type: "content_block_start",
+        content_block: { type: "thinking" },
+      }) +
+        thinking +
+        event({ type: "content_block_stop" }) +
+        event({
+          type: "content_block_start",
+          content_block: { type: "text", text: "" },
+        }) +
+        anthropic("move 1 2\n") +
+        anthropic(short) +
+        anthropic("4") +
+        event({ type: "content_block_stop" }) +
+        anthropicEnd,
+    ],
+    [
+      GeminiModelAdapter,
+      event({
+        candidates: [
+          {
+            content: {
+              parts: [
+                { thought: true, text: "click 1 1\n" },
+                { text: "move 1 2\n" },
+                { text: short },
+              ],
+            },
+          },
+        ],
+      }) +
+        gemini("4") +
+        geminiEnd,
+    ],
+  ] as const)(
+    "streams complete lines and accepts the last coordinate only on success %#",
+    async (Adapter, wire) => {
+      const { adapter } = fixture(Adapter, new Response(wire));
+      let text = "";
+      for await (const chunk of adapter.planStream(request)) text += chunk;
+      expect(text).toBe("move 1 2\nclick 123 164");
+    },
+  );
+
+  it.each([
+    [
+      GeminiModelAdapter,
+      {
+        candidates: [
+          {
+            content: { parts: [{ text: '{"score":0}', thought: true }] },
+            finishReason: "STOP",
+          },
+        ],
+      },
+    ],
+    [
+      AnthropicModelAdapter,
+      { content: [{ type: "thinking", text: '{"score":0}' }] },
+    ],
+    [
+      OpenAICompatibleModelAdapter,
+      { choices: [{ message: { content: '<think>{"score":0}</think>' } }] },
+    ],
+  ] as const)(
+    "refuses risk decisions from hidden thoughts %#",
+    async (Adapter, reply) => {
+      const { adapter } = fixture(Adapter, Response.json(reply));
+      await expect(
+        adapter.decide({
+          mode: "drive",
+          command: {
+            category: "acting",
+            line: "click 30 10",
+            verb: "click",
+            args: [30, 10],
+          },
+        }),
+      ).rejects.toThrow();
+    },
+  );
 });

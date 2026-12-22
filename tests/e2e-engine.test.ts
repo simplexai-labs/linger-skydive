@@ -994,7 +994,11 @@ describe("SkydiveEngine E2E, invariants, and CLI checks", () => {
 
     try {
       await client.connect(true);
-      await new Promise((r) => setTimeout(r, 25));
+      await vi.waitFor(() =>
+        expect(hostMsgs.some((msg) => msg.type === "session.created")).toBe(
+          true,
+        ),
+      );
 
       // Truthful initial state: closed on connect (not lying "visible"), Option+Space & voice_stt_mode: "native"
       expect(engine.getStatus().state).toBe("closed");

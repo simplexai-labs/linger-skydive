@@ -6,6 +6,8 @@ const requests = JSON.parse(
 );
 export const pointerNames = Object.keys(requests.pointer);
 export const replyNames = Object.keys(requests.replies);
+export const practiceCase = (name) =>
+  Object.hasOwn(requests.tier0, name) ? name.slice(2) : name;
 const textNames = ["read", "mark", "claim", "move", "fill"];
 const models = {
   terra: { provider: "codex-cli", model: "gpt-6.1-terra" },
@@ -32,6 +34,14 @@ const liveTrials = {
 };
 
 export function selectCases(args, env) {
+  if (args[0] === "--tier0") {
+    requireGate(args.length === 1, "unsupported_case_or_flag");
+    return {
+      ...selectCases([], env),
+      tier0: true,
+      names: Object.keys(requests.tier0),
+    };
+  }
   if (args[0] === "--live") {
     const live = args[1];
     requireGate(
@@ -141,7 +151,14 @@ export function validateSummary(rows, expected) {
         (row, i) =>
           row.event === (expected.live ? "observed" : "pass") &&
           row.name === names[i] &&
-          row.submission === i + 1,
+          row.submission === i + 1 &&
+          (!expected.tier0 ||
+            (row.modelSteps === 0 &&
+              row.instantSteps === 1 &&
+              row.details?.instantOnly === true &&
+              row.image &&
+              (practiceCase(row.name) !== "mark" ||
+                (row.beforeImage && row.details.visibleRing)))),
       ) &&
       summary?.event === "summary" &&
       summary.passed === (expected.live ? 0 : total) &&
@@ -226,6 +243,82 @@ export function reviewShown(controls) {
         r.control === "Cancel",
     )
   );
+}
+
+// Compare only the signed practice window's fixed date. The companion draws a
+// two-point stroke around the text. Require changes along every side, while
+// the middle of the label remains stable across the two screenshots.
+function visibleDateRing(before, after, size, rect) {
+  const { width, height } = before ?? {};
+  requireGate(
+    Number.isSafeInteger(width) &&
+      width > 0 &&
+      Number.isSafeInteger(height) &&
+      height > 0 &&
+      after?.width === width &&
+      after.height === height &&
+      [before, after].every(
+        (image) => image.bytes?.length === width * height * 4,
+      ) &&
+      size?.length === 2 &&
+      size.every((v) => Number.isFinite(v) && v > 0) &&
+      rect?.length === 4 &&
+      rect.every(Number.isFinite),
+    "missing_mark_images",
+  );
+  const [x, y, w, h] = rect;
+  requireGate(
+    x >= 3 &&
+      y >= 3 &&
+      w > 0 &&
+      h > 0 &&
+      x + w + 3 <= size[0] &&
+      y + h + 3 <= size[1],
+    "invalid_mark_geometry",
+  );
+  // NativeImage yields BGRA. Allow antialiasing around the default gold
+  // stroke (#ffd644), but never count a disappearing stroke as a new mark.
+  const gold = (bytes, i) => {
+    const b = bytes[i],
+      g = bytes[i + 1],
+      r = bytes[i + 2];
+    return r >= 155 && g >= 130 && r - b >= 64 && g - b >= 50 && r + 15 >= g;
+  };
+  const changed = (px, py, stroke = true) => {
+    const i =
+      4 *
+      (Math.floor((py * height) / size[1]) * width +
+        Math.floor((px * width) / size[0]));
+    if (stroke && (gold(before.bytes, i) || !gold(after.bytes, i)))
+      return false;
+    return [0, 1, 2].some(
+      (channel) =>
+        Math.abs(before.bytes[i + channel] - after.bytes[i + channel]) >= 40,
+    );
+  };
+  const sides = [0, 0, 0, 0];
+  let center = 0;
+  const samples = 16;
+  for (let i = 0; i < samples; i++) {
+    const t = 0.25 + (i + 0.5) / (samples * 2);
+    const px = x + w * t,
+      py = y + h * t;
+    if (changed(px, y + h / 2, false)) center++;
+    for (const [side, limit, hit] of [
+      [0, h * 0.2, (d) => changed(px, y + d)],
+      [1, h * 0.2, (d) => changed(px, y + h - d)],
+      [2, w * 0.15, (d) => changed(x + d, py)],
+      [3, w * 0.15, (d) => changed(x + w - d, py)],
+    ]) {
+      for (let d = -2; d <= limit; d += 0.5)
+        if (hit(d)) {
+          sides[side]++;
+          break;
+        }
+    }
+  }
+  requireGate(center <= 2 && sides.every((n) => n >= 10), "mark_not_visible");
+  return { samples, sides, center };
 }
 
 function scorePointer({ name, board, dispatch, controls }, actions) {
@@ -555,6 +648,8 @@ export function scoreCase(trace) {
     previewPid,
     boardPid,
   } = trace;
+  const base = practiceCase(name);
+  const instantOnly = base !== name;
   validateProfile(submitted, profile);
   validateProfile(finished, profile);
   requireGate(
@@ -586,7 +681,7 @@ export function scoreCase(trace) {
         (r) =>
           (name === "pay" &&
             ["practice.confirm", "practice.decision"].includes(r.event)) ||
-          (name === "mark" && r.event === "practice.mark"),
+          (base === "mark" && r.event === "practice.mark"),
       ),
     "incomplete_turn",
   );
@@ -624,7 +719,57 @@ export function scoreCase(trace) {
       ),
     "failed_receipt",
   );
-  return pointerNames.includes(name)
-    ? scorePointer(trace, actions)
-    : scoreText(trace, actions);
+  if (instantOnly) {
+    requireGate(
+      finished.instantFastPath === true &&
+        finished.modelSteps === 0 &&
+        finished.instantSteps === 1 &&
+        finished.totalSteps === 1,
+      "not_instant_only",
+    );
+    // The composer may still own focus before submission. Check the frame
+    // used for resolution, not a stale or unrelated pre-submission sample.
+    if (base !== "scroll")
+      requireGate(
+        Number.isSafeInteger(finished.instantFrame) &&
+          finished.instantFrame > 0 &&
+          finished.instantAxFrame === finished.instantFrame &&
+          Number.isFinite(finished.instantCapturedMs) &&
+          finished.instantCapturedMs >= submitted.submittedMs &&
+          finished.instantPid === boardPid,
+        "unbound_instant_label",
+      );
+    const verbs = finished.receipts.map((r) => r.verb);
+    requireGate(
+      verbs.length === 2 &&
+        verbs[1] === "done" &&
+        (base === "claim"
+          ? ["press", "click"].includes(verbs[0])
+          : verbs[0] === (base === "mark" ? "circle" : "scroll")),
+      "unexpected_instant_command",
+    );
+  }
+  const trial = instantOnly ? { ...trace, name: base } : trace;
+  const details = pointerNames.includes(base)
+    ? scorePointer(trial, actions)
+    : scoreText(trial, actions);
+  if (!instantOnly) return details;
+  const visibleRing =
+    base === "mark"
+      ? visibleDateRing(
+          trace.before,
+          trace.after,
+          board[0].size,
+          events[0].rect,
+        )
+      : undefined;
+  return {
+    ...details,
+    instantOnly,
+    instantFrame: finished.instantFrame,
+    instantAxFrame: finished.instantAxFrame,
+    instantCapturedMs: finished.instantCapturedMs,
+    instantPid: finished.instantPid,
+    visibleRing,
+  };
 }

@@ -432,7 +432,7 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
     expect(usages[1]?.cachedInputTokens).toBe(1050);
   });
 
-  it("A3: OpenAICompatibleModelAdapter rescues empty content when reasoning_content is present", async () => {
+  it("A3: OpenAICompatibleModelAdapter never converts reasoning into commands", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const adapter = new OpenAICompatibleModelAdapter({
       baseUrl: "http://127.0.0.1:9999/v1",
@@ -443,33 +443,22 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
           typeof init?.body === "string" ? init.body : "{}",
         ) as Record<string, unknown>;
         requests.push(body);
-        if (requests.length === 1) {
-          return makeSseResponse([
-            JSON.stringify({
-              choices: [
-                {
-                  delta: {
-                    reasoning_content:
-                      "The Start button is at normalized (520, 380). I should click 520 380 left.",
-                  },
-                },
-              ],
-            }),
-            "[DONE]",
-          ]);
-        }
-        return new Response(
+        return makeSseResponse([
           JSON.stringify({
-            choices: [{ message: { content: "click 520 380 left" } }],
+            choices: [
+              {
+                delta: { reasoning_content: "I should click 520 380 left." },
+              },
+            ],
           }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        );
+          "[DONE]",
+        ]);
       },
     });
 
     let output = "";
     for await (const chunk of adapter.planStream({
-      turnId: "rescue-1",
+      turnId: "reasoning-only",
       userText: "click start",
       mode: "drive",
       coordinateSpace: "norm1000",
@@ -477,13 +466,8 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
       output += chunk;
     }
 
-    expect(requests).toHaveLength(2);
-    expect(requests[1]!.stream).toBe(false);
-    expect(requests[1]!.max_tokens).toBe(128);
-    expect(requests[1]!.chat_template_kwargs).toEqual({
-      enable_thinking: false,
-    });
-    expect(output.trim()).toBe("click 520 380 left");
+    expect(requests).toHaveLength(1);
+    expect(output).toBe("");
   });
 
   it("A3: LineParser normalizes 0..1 fractional coords, strips DSML tags, and strips trailing # comments preserving #N and #RRGGBB", () => {
@@ -525,12 +509,16 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
     }
 
     // `#N` refs, `#RRGGBB`, and `#` inside double quotes are strictly preserved.
-    const axRefWithComment = normParser.parseLine("click #4 left # submit form");
+    const axRefWithComment = normParser.parseLine(
+      "click #4 left # submit form",
+    );
     expect(axRefWithComment.ok).toBe(true);
     if (axRefWithComment.ok) {
       expect(axRefWithComment.command.elementIndex).toBe(4);
     }
-    const quotedHash = normParser.parseLine('say "Step #1 complete" # trailing');
+    const quotedHash = normParser.parseLine(
+      'say "Step #1 complete" # trailing',
+    );
     expect(quotedHash.ok).toBe(true);
     if (quotedHash.ok) {
       expect(quotedHash.command.text).toBe("Step #1 complete");
@@ -598,7 +586,9 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
       },
     );
     const modelSection = sections.find((s) => s.title === "Model & Brain");
-    const providerCtrl = modelSection?.controls.find((c) => c.id === "provider");
+    const providerCtrl = modelSection?.controls.find(
+      (c) => c.id === "provider",
+    );
     const baseUrlCtrl = modelSection?.controls.find((c) => c.id === "baseUrl");
     expect(providerCtrl?.hint).toBe(
       "[Reusing Linger BYOK] gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl",

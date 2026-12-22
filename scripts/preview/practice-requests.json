@@ -19,6 +19,14 @@
     "scroll": "只在滚动区域向下滚动 240 像素。",
     "hold": "点一下键盘区域，按住空格半秒再松开。"
   },
+  "tier0": {
+    "zhmark": "\u5708\u51fa\u201c7 \u6708 16 \u65e5\u201d",
+    "zhclaim": "\u70b9\u51fb\u201c\u9886\u53d6\u4e00\u5f20\u201d",
+    "zhscroll": "\u518d\u5f80\u4e0b\u4e00\u70b9",
+    "enclaim": "Click \"\u9886\u53d6\u4e00\u5f20\"",
+    "enscroll": "Scroll down a little",
+    "enmark": "Circle \"7 \u6708 16 \u65e5\""
+  },
   "spoken": {
     "read": "告诉我屏幕上的入场码",
     "memory": "刚才你读到的入场码是什么",

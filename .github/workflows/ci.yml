@@ -37,7 +37,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash -n scripts/e2e-macos-smoke.sh
-      - run: swift test --package-path native/macos
+      - name: Build SkydiveAEC3 and run Swift unit tests (with AEC3 + fallback)
+        run: |
+          arch="$(uname -m)"
+          aec="native/macos/.build/aec3-2.1/${arch}"
+          /usr/bin/python3 -I native/macos/AEC3/build-aec3.py --arch "${arch}" --output "${aec}" --cache native/macos/.build/aec3-2.1/sources
+          swift test --package-path native/macos -Xswiftc -DSKYDIVE_REQUIRE_AEC3 -Xswiftc -I -Xswiftc "${PWD}/${aec}" -Xlinker "${PWD}/${aec}/libSkydiveAEC3.a" -Xlinker -lc++
+          swift test --package-path native/macos --filter WebRTCEchoCancellerTests
       - run: swift build -c release --package-path native/macos
       - name: Verify flat zero-dependency swiftc build
         run: |

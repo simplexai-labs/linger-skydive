@@ -116,6 +116,8 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
       fetchFn: async () =>
         sseResponse([
           'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"say \\"hi\\"\\n"}}\n\n',
+          'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+          'data: {"type":"message_stop"}\n\n',
         ]),
     });
     const gemini = new GeminiModelAdapter({
@@ -123,7 +125,7 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
       apiKey: "test-key",
       fetchFn: async () =>
         sseResponse([
-          'data: {"candidates":[{"content":{"parts":[{"text":"clear\\n"}]}}]}\n\n',
+          'data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"clear\\n"}]}}]}\n\n',
         ]),
     });
     const codex = new CodexCliModelAdapter({

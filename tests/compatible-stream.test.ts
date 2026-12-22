@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  CodexCliModelAdapter,
   DisplayFrameFence,
   FrameRing,
   MultiDisplayComposition,
@@ -27,7 +28,6 @@ function probe(
   stream: string,
   input: Partial<PlannerTurnInput> = {},
   enableThinking?: boolean,
-  extraction = 'done "recovered"',
 ) {
   const requests: Record<string, unknown>[] = [];
   const usages: ModelTurnUsage[] = [];
@@ -44,8 +44,7 @@ function probe(
           unknown
         >,
       );
-      if (requests.length === 1) return new Response(stream);
-      return Response.json({ choices: [{ message: { content: extraction } }] });
+      return new Response(stream);
     },
   });
   const drain = async () => {
@@ -60,7 +59,7 @@ function probe(
       chunks.push(chunk);
     return chunks.join("");
   };
-  return { drain, requests, usages, chunks };
+  return { drain, requests, usages, chunks, adapter };
 }
 
 describe("compatible read-only responses", () => {
@@ -171,16 +170,15 @@ describe("compatible read-only responses", () => {
   });
 });
 
-function run(response: Response, extraction?: object) {
+function run(response: Response, maxTurns = 1) {
   const sent: string[] = [];
-  let requests = 0;
+  const bodies: string[] = [];
   const model = new OpenAICompatibleModelAdapter({
     model: "test",
     baseUrl: "http://localhost/v1",
-    fetchFn: async () => {
-      requests++;
-      if (requests === 1) return response;
-      if (extraction && requests === 2) return Response.json(extraction);
+    fetchFn: async (_, init) => {
+      bodies.push(typeof init?.body === "string" ? init.body : "");
+      if (bodies.length === 1) return response;
       return new Response(content('done "finished"') + done);
     },
   });
@@ -226,9 +224,9 @@ function run(response: Response, extraction?: object) {
     userText: "Choose the button",
     mode: "drive",
     coordinateSpace: "pixels",
-    maxTurns: 1,
+    maxTurns,
   });
-  return { result, sent, requests: () => requests };
+  return { result, sent, bodies, requests: () => bodies.length };
 }
 
 describe("OpenAI-compatible stream completion", () => {
@@ -305,57 +303,56 @@ describe("OpenAI-compatible stream completion", () => {
 
   const reasoning =
     'data: {"choices":[{"delta":{"reasoning_content":"click 123 16"}}]}\n\n';
-  it("extracts once from mixed reasoning despite whitespace and filters the extraction", async () => {
-    const stream = probe(
-      reasoning +
-        content(" \n<th") +
-        content("ink>private</th") +
-        content("ink>\n ") +
-        done,
-      {},
-      false,
-      '<think>hidden</think>done "recovered"',
+  it.each([
+    reasoning,
+    content("<thi") + content("nk>click 123 16</thi") + content("nk>"),
+    reasoning + content(" \n<th") + content("ink>private</think>\n "),
+    content("<think>click 123 16</think><think>4</think>"),
+  ])(
+    "discards reasoning and retries the original observation only %#",
+    async (data) => {
+      const turn = run(new Response(data + done), 2);
+      const result = await turn.result;
+      expect(turn.sent).toEqual([]);
+      expect(turn.requests()).toBe(2);
+      expect(result.telemetry).toMatchObject({
+        emptyActionCount: 1,
+        validationRetryCount: 1,
+      });
+      const retry = JSON.parse(turn.bodies[1]!);
+      expect(retry).toMatchObject({ stream: true, temperature: 0 });
+      const prompt = JSON.stringify(retry.messages.at(-1));
+      expect(prompt).toContain("Choose the button");
+      expect(prompt).toContain("empty_action");
+      expect(prompt).toContain("data:image/jpeg;base64,");
+      expect(turn.bodies[1]).not.toMatch(/click 123 16|private/);
+    },
+  );
+
+  it("does not request or dispatch another action from trailing thoughts", async () => {
+    const turn = run(
+      new Response(
+        content("click 123 164\n") +
+          reasoning +
+          content("<think>click 99 99</think>") +
+          done,
+      ),
     );
-    expect((await stream.drain()).trim()).toBe('done "recovered"');
-    expect(stream.requests).toHaveLength(2);
-    expect(stream.requests[1]).toMatchObject({
-      stream: false,
-      chat_template_kwargs: { enable_thinking: false },
-      messages: [{}, { content: "click 123 16\nprivate" }],
-    });
-    expect(stream.usages).toMatchObject([
-      { rawResponsePresent: true, reasoningExtractionCount: 1 },
-    ]);
-    expect(JSON.stringify(stream.usages)).not.toMatch(
-      /click|private|hidden|recovered/,
-    );
+    await turn.result;
+    expect(turn.requests()).toBe(1);
+    expect(turn.sent).toEqual(["click 123 164"]);
   });
 
-  it("never splices the reasoning in adjacent blocks into a new coordinate", async () => {
-    const stream = probe(
-      content("<think>click 123 16</think><think>4</think>") + done,
-    );
-    expect((await stream.drain()).trim()).toBe('done "recovered"');
-    expect(stream.requests[1]?.messages).toMatchObject([
-      {},
-      { content: "click 123 16\n4" },
-    ]);
-  });
-
-  it("cancels only the current generation without consuming a late extraction", async () => {
+  it("cancels only the current generation without consuming a late reply", async () => {
     const task = new AbortController();
     const generation = new AbortController();
     const usages: ModelTurnUsage[] = [];
-    let calls = 0;
     const adapter = new OpenAICompatibleModelAdapter({
       model: "test",
       baseUrl: "http://localhost/v1",
       fetchFn: async () => {
-        if (++calls === 1) return new Response(reasoning + done);
         generation.abort();
-        return Response.json({
-          choices: [{ message: { content: "click 1 2" } }],
-        });
+        return new Response(reasoning + content("click 1 2\n") + done);
       },
     });
     const stream = adapter.planStream({
@@ -372,7 +369,7 @@ describe("OpenAI-compatible stream completion", () => {
     });
     expect(task.signal.aborted).toBe(false);
     expect(usages).toMatchObject([
-      { finishReason: "cancelled", reasoningExtractionCount: 1 },
+      { finishReason: "cancelled", reasoningExtractionCount: 0 },
     ]);
   });
 
@@ -400,6 +397,8 @@ describe("OpenAI-compatible stream completion", () => {
     { purpose: "answer_only", mode: "drive" },
     { purpose: "read_screen", mode: "drive" },
     { mode: "guide" },
+    { mode: "drive" },
+    { mode: "background" },
   ] as const)("does not extract desktop actions for %o", async (input) => {
     const stream = probe(reasoning + done, input);
     expect(await stream.drain()).toBe("");
@@ -416,6 +415,8 @@ describe("OpenAI-compatible stream completion", () => {
     content("<think>private</thi"),
     content("click 123 16<thi"),
     content("</think>click 1 2"),
+    reasoning + content("</thi") + content("nk>\nclick 1 2\n"),
+    content("<thi") + reasoning + content("nk>hidden</think>click 1 2\n"),
   ])(
     "rejects malformed reasoning boundaries without joining actions %#",
     async (data) => {
@@ -428,15 +429,43 @@ describe("OpenAI-compatible stream completion", () => {
     },
   );
 
-  it.each(["<think>hidden", "click 1 2<think>hidden</think>3"])(
-    "rejects a malformed reasoning boundary during extraction %#",
-    async (response) => {
-      const stream = probe(reasoning + done, {}, false, response);
-      await expect(stream.drain()).rejects.toMatchObject({
-        code: "MODEL_REQUEST_FAILED",
+  it("isolates thoughts in Codex text before the planner sees a partial coordinate", async () => {
+    const adapter = new CodexCliModelAdapter({
+      runner: async function* () {
+        yield "click 123 16<thi";
+        yield "nk>hidden</think>4\n";
+      },
+    });
+    const read = async () => {
+      for await (const chunk of adapter.planStream({
+        turnId: "split",
+        mode: "drive",
+        coordinateSpace: "pixels",
+        userText: "Choose the button",
+      })) {
+        expect(chunk).not.toContain("\n");
+      }
+    };
+    await expect(read()).rejects.toMatchObject({
+      code: "MODEL_REQUEST_FAILED",
+    });
+  });
+
+  it.each([
+    ['<think>{"point_2d":[111,222]}</think>', null],
+    ['<think>{"point_2d":[111,222]}</think>{"point_2d":[33,44]}', [33, 44]],
+  ] as const)(
+    "grounds only an explicit visible answer %#",
+    async (reply, expected) => {
+      const { adapter } = probe(
+        JSON.stringify({ choices: [{ message: { content: reply } }] }),
+      );
+      const result = await adapter.groundTarget({
+        instruction: "Choose the button",
+        frameJpeg: Uint8Array.of(1),
       });
-      expect(stream.requests).toHaveLength(2);
-      expect(stream.chunks).toEqual([]);
+      expect(result.point).toEqual(expected);
+      expect(result.raw).not.toContain("111");
     },
   );
 
@@ -579,24 +608,14 @@ describe("OpenAI-compatible stream completion", () => {
     ]);
   });
 
-  const extraction = { choices: [{ message: { content: "click 123 16" } }] };
   it.each([
     ["EOF", ""],
     ["error", serverError + done],
     ["truncation", finish("length") + done],
   ])("does not retry or extract reasoning after %s", async (_, tail) => {
-    const turn = run(new Response(reasoning + tail), extraction);
+    const turn = run(new Response(reasoning + tail));
     expect((await turn.result).ok).toBe(false);
     expect(turn.requests()).toBe(1);
     expect(turn.sent).toEqual([]);
-  });
-
-  it("rejects a truncated non-streaming extraction", async () => {
-    const turn = run(new Response(reasoning + done), {
-      choices: [{ ...extraction.choices[0], finish_reason: "length" }],
-    });
-    expect((await turn.result).ok).toBe(false);
-    expect(turn.sent).toEqual([]);
-    expect(turn.requests()).toBe(2);
   });
 });

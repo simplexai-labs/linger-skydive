@@ -211,6 +211,10 @@ public struct VoiceActivityEndpointDetector: Sendable {
         idleChunks = 0
     }
 
+    func requiresDelivery(_ level: Double) -> Bool {
+        inSpeech || speechOnsetChunks > 0 || level >= max(speechContinueThreshold, noiseFloor + 0.06)
+    }
+
     public mutating func processLevel(_ level: Double) -> VADEvent {
         let clamped = max(0.0, min(1.0, level))
         let effectiveStart = max(speechStartThreshold, min(0.75, noiseFloor + 0.12))
@@ -332,9 +336,11 @@ struct HeldDictation {
 
     init(untilRelease: Bool = false) { self.untilRelease = untilRelease }
 
+    var hasBufferedWords: Bool { !parts.isEmpty }
+
     mutating func accept(_ text: String) -> String? {
         guard !text.isEmpty else { return nil }
-        guard untilRelease else { return text }
+        guard untilRelease || pending != nil else { return text }
         parts.append(text)
         return nil
     }
@@ -346,7 +352,7 @@ struct HeldDictation {
     }
 
     mutating func waitForFinal(generation: UInt64) {
-        if untilRelease { pending = generation }
+        pending = generation
     }
 
     mutating func resolve(generation: UInt64, partial: String, commit: Bool) -> String? {
@@ -366,11 +372,14 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     private var recognizer: SFSpeechRecognizer?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
-    private var transcriptCommitTimer: DispatchWorkItem?
-    private let transcriptSilenceTimeout: TimeInterval = 1.35
     private var isListening = false
     private var isPausedForTTS = false
-    private var generation: UInt64 = 0
+    private var generation: UInt64 = 0 {
+        didSet { discardAlternateStop() }
+    }
+    private var alternateStop: AlternateStopRecognition?
+    private var alternateText: String?
+    private var onsetPackets: [Data] = []
     private var latestTranscript: String = ""
     private var submittedForGeneration = false
     private var hadTranscriptInCurrentTask = false
@@ -378,6 +387,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
     private var dictation = HeldDictation()
     private var releaseCheck: (@Sendable () -> Bool)?
 
+    var onAlternateStop: (@Sendable (String, UInt64) -> Void)?
     public var onPartialTranscript: TranscriptHandler?
     public var onFinalTranscript: TranscriptHandler?
     public var onUnavailable: UnavailableHandler?
@@ -418,6 +428,8 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         }
 
         lock.lock()
+        generation &+= 1
+        let started = generation
         dictation = HeldDictation(untilRelease: untilRelease)
         isListening = true
         isPausedForTTS = false
@@ -431,10 +443,12 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         case .notDetermined:
             SFSpeechRecognizer.requestAuthorization { [weak self] status in
                 guard let self else { return }
-                let stillListening = self.lock.withLock { self.isListening && !self.isPausedForTTS }
+                let stillListening = self.lock.withLock {
+                    self.generation == started && self.isListening && !self.isPausedForTTS
+                }
                 guard stillListening else { return }
                 if status == .authorized {
-                    self.beginRecognitionTask()
+                    self.beginRecognitionTask(ifCurrent: started)
                 } else {
                     self.onUnavailable?("speech_recognition_denied")
                 }
@@ -446,6 +460,78 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         }
     }
 
+    // Feed the same post-gate signal used by VAD. Never tee the original
+    // hardware tap into recognition during speaker playback.
+    static func pcmBuffer(_ pcm: Data) -> AVAudioPCMBuffer? {
+        guard !pcm.isEmpty, pcm.count % 2 == 0,
+              let n = AVAudioFrameCount(exactly: pcm.count / 2),
+              let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000,
+                                         channels: 1, interleaved: false),
+              let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: n),
+              let dst = buffer.int16ChannelData?[0] else { return nil }
+        buffer.frameLength = n
+        pcm.copyBytes(to: UnsafeMutableRawBufferPointer(start: dst, count: pcm.count))
+        return buffer
+    }
+
+    @discardableResult
+    func appendPCM16(_ pcm: Data, listenForStop: Bool) -> Bool {
+        guard let buffer = Self.pcmBuffer(pcm) else { return false }
+        let request = lock.withLock { () -> SFSpeechAudioBufferRecognitionRequest? in
+            guard isListening, !isPausedForTTS, !submittedForGeneration, dictation.pending == nil, let recognitionRequest else { return nil }
+            if !listenForStop || pcm.count != PCMChunker.defaultChunkSamples * 2 {
+                discardAlternateStop()
+            } else if let alternateStop {
+                alternateStop.append(pcm)
+            } else {
+                // Include the attack preceding the three 40 ms VAD chunks.
+                if onsetPackets.count >= 7 { onsetPackets.removeFirst() }
+                onsetPackets.append(pcm)
+            }
+            return recognitionRequest
+        }
+        guard let request else { return false }
+        request.append(buffer)
+        return true
+    }
+
+    // All decoder state is scoped to the primary request under its lock.
+    private func discardAlternateStop() {
+        alternateStop = nil
+        alternateText = nil
+        onsetPackets.removeAll()
+    }
+
+    func recognizeAlternateStop(sequence: UInt64) {
+        lock.withLock {
+            guard isListening, !isPausedForTTS, !submittedForGeneration,
+                  let primary = recognizer?.locale, recognitionRequest != nil,
+                  !onsetPackets.isEmpty, alternateStop == nil else { return }
+            let token = generation
+            alternateStop = AlternateStopRecognition(primary: primary, sequence: sequence) { [weak self] text in
+                guard let self else { return }
+                let current = self.lock.withLock {
+                    guard self.generation == token, self.alternateStop?.sequence == sequence,
+                          self.isListening, !self.isPausedForTTS, !self.submittedForGeneration,
+                          self.recognitionRequest != nil else { return false }
+                    self.alternateText = text
+                    return true
+                }
+                if current { self.onAlternateStop?(text, sequence) }
+            }
+            for packet in onsetPackets { alternateStop?.append(packet) }
+            onsetPackets.removeAll()
+        }
+    }
+
+    func cancelAlternateStop() {
+        lock.withLock { discardAlternateStop() }
+    }
+
+    func finishAlternateStopInput() {
+        lock.withLock { alternateStop?.finishInput() }
+    }
+
     public func appendAudioBuffer(_ buffer: AVAudioPCMBuffer) {
         let req = lock.withLock { () -> SFSpeechAudioBufferRecognitionRequest? in
             guard isListening, !isPausedForTTS else { return nil }
@@ -454,29 +540,36 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         req?.append(buffer)
     }
 
+    var hasUnsubmittedSpeech: Bool {
+        lock.withLock {
+            dictation.pending != nil || (isListening && (hadTranscriptInCurrentTask || dictation.hasBufferedWords))
+        }
+    }
+
     /// Returns the latest non-empty partial transcript for the active utterance, if any.
-    public func currentPartialTranscript() -> String? {
+    public func currentPartialTranscript(alternateFor sequence: UInt64? = nil) -> String? {
         lock.withLock {
             guard isListening, !isPausedForTTS, !submittedForGeneration else { return nil }
+            if let sequence { return alternateStop?.sequence == sequence ? alternateText : nil }
             let text = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
             return text.isEmpty ? nil : text
         }
     }
 
     public func pauseForTTS() {
-        let (oldReq, oldTask, oldTimer) = lock.withLock {
-            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, DispatchWorkItem?) in
+        let (oldReq, oldTask) = lock.withLock {
+            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) in
             isPausedForTTS = true
+            _ = dictation.finish(commit: false)
+            releaseCheck = nil
             generation &+= 1
             latestTranscript = ""
             submittedForGeneration = true
-            let tuple = (recognitionRequest, recognitionTask, transcriptCommitTimer)
+            let tuple = (recognitionRequest, recognitionTask)
             recognitionRequest = nil
             recognitionTask = nil
-            transcriptCommitTimer = nil
             return tuple
         }
-        oldTimer?.cancel()
         oldReq?.endAudio()
         oldTask?.cancel()
     }
@@ -492,108 +585,117 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         }
     }
 
-    /// Finalizes the current spoken utterance (e.g., on VAD silence or manual stop)
-    /// and optionally restarts recognition for the next utterance while the mic stays open.
-    @discardableResult
-    public func finishCurrentUtterance(restartAfter: Bool) -> String? {
-        let (transcript, oldReq, oldTask, oldTimer, shouldRestart) = lock.withLock {
-            () -> (String, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, DispatchWorkItem?, Bool) in
-            guard dictation.pending == nil, !restartAfter || !dictation.untilRelease else {
-                return ("", nil, nil, nil, false)
-            }
-            let text = submittedForGeneration
-                ? ""
-                : latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
-            submittedForGeneration = true
-            latestTranscript = ""
-            generation &+= 1
-            let tuple = (recognitionRequest, recognitionTask, transcriptCommitTimer)
-            recognitionRequest = nil
-            recognitionTask = nil
-            transcriptCommitTimer = nil
-            let restart = restartAfter && isListening && !isPausedForTTS
-            return (dictation.accept(text) ?? "", tuple.0, tuple.1, tuple.2, restart)
-        }
-        oldTimer?.cancel()
-        oldReq?.endAudio()
-        oldTask?.cancel()
-        if !transcript.isEmpty {
-            onFinalTranscript?(transcript)
-        }
-        if shouldRestart && Self.hasSpeechUsageDescription() && SFSpeechRecognizer.authorizationStatus() == .authorized {
-            beginRecognitionTask()
-        }
-        return transcript.isEmpty ? nil : transcript
+    /// Silence ends audio, not recognition. A partial may still be corrected.
+    public func finishCurrentUtterance(restartAfter: Bool, canSubmit: @escaping @Sendable () -> Bool = { true }) {
+        _ = requestFinalOnRelease(restartAfter: restartAfter, canSubmit: canSubmit)
     }
 
-    /// End the audio input before consuming the last hypotheses. Cancelling
-    /// the task on key-up loses the last word, especially for short commands.
-    private func requestFinalOnRelease(canSubmit: @escaping @Sendable () -> Bool) -> Bool {
-        let pending = lock.withLock { () -> (UInt64, SFSpeechAudioBufferRecognitionRequest)? in
-            guard dictation.untilRelease, isListening, !submittedForGeneration,
+    private func requestFinalOnRelease(restartAfter: Bool, canSubmit: @escaping @Sendable () -> Bool) -> Bool {
+        let pending = lock.withLock { () -> (UInt64, SFSpeechAudioBufferRecognitionRequest?)? in
+            if let token = dictation.pending {
+                // A manual stop may follow the silence endpoint for the same utterance.
+                if !restartAfter {
+                    isListening = false
+                    let previous = releaseCheck
+                    releaseCheck = { previous?() == true && canSubmit() }
+                }
+                return (token, nil)
+            }
+            guard isListening, !isPausedForTTS, !submittedForGeneration,
+                  !restartAfter || !dictation.untilRelease,
                   let request = recognitionRequest else { return nil }
+            discardAlternateStop()
             dictation.waitForFinal(generation: generation)
             releaseCheck = canSubmit
-            isListening = false
-            transcriptCommitTimer?.cancel()
-            transcriptCommitTimer = nil
+            isListening = restartAfter
             return (generation, request)
         }
         guard let (token, request) = pending else { return false }
+        guard let request else { return true }
         request.endAudio()
         timerQueue.asyncAfter(deadline: .now() + 0.75) { [weak self] in
-            self?.resolveRelease(token, commit: true)
+            self?.resolveRelease(token, confirmed: false)
         }
         return true
     }
 
-    public func cancelPendingRelease() {
-        if let token = lock.withLock({ dictation.pending }) {
-            resolveRelease(token, commit: false)
+    public func cancelPendingRelease(discardCurrentRequest: Bool = false) {
+        // Cancellation races both a pending decoder and a confirmed final
+        // already queued on main. Retire either under the same lock.
+        let retired = lock.withLock { () -> (SFSpeechRecognitionTask?, UInt64?)? in
+            guard dictation.pending != nil || submittedForGeneration || dictation.hasBufferedWords ||
+                    hadTranscriptInCurrentTask || (discardCurrentRequest && recognitionRequest != nil)
+            else { return nil }
+            generation &+= 1
+            _ = dictation.finish(commit: false)
+            latestTranscript = ""
+            hadTranscriptInCurrentTask = false
+            submittedForGeneration = true
+            recognitionRequest = nil
+            releaseCheck = nil
+            discardAlternateStop()
+            defer { recognitionTask = nil }
+            return (recognitionTask, isListening && !isPausedForTTS ? generation : nil)
+        }
+        retired?.0?.cancel()
+        if let token = retired?.1 {
+            DispatchQueue.main.async { [weak self] in self?.beginRecognitionTask(ifCurrent: token) }
         }
     }
 
-    private func resolveRelease(_ token: UInt64, commit: Bool) {
-        let (text, task, check) = lock.withLock { () -> (String?, SFSpeechRecognitionTask?, (@Sendable () -> Bool)?) in
-            guard generation == token, dictation.pending == token else { return (nil, nil, nil) }
-            let text = dictation.resolve(generation: token, partial: latestTranscript, commit: commit)
+    /// A timeout or decoder error is never permission to submit buffered words.
+    private func resolveRelease(_ token: UInt64, confirmed: Bool) {
+        let resolution = lock.withLock { () -> (String?, SFSpeechRecognitionTask?, (@Sendable () -> Bool)?, UInt64, Bool)? in
+            guard generation == token, dictation.pending == token else { return nil }
+            let text = dictation.resolve(generation: token, partial: latestTranscript, commit: confirmed)
+            let report = hadTranscriptInCurrentTask || !latestTranscript.isEmpty
             generation &+= 1
             latestTranscript = ""
             submittedForGeneration = true
             recognitionRequest = nil
             defer { recognitionTask = nil; releaseCheck = nil }
-            return (text, recognitionTask, releaseCheck)
+            return (text, recognitionTask, releaseCheck, generation, report)
         }
+        guard let (text, task, check, current, report) = resolution else { return }
         task?.cancel()
-        guard commit, check?() == true else { return }
-        if let text { onFinalTranscript?(text) }
-        else { onUnavailable?("speech_unconfirmed") }
+        publishFinal(text, generation: current, canSubmit: check, report: report)
+    }
+
+    /// Stop, audio loss, privacy changes and new sessions supersede callbacks
+    /// that were already leaving the recognizer when the boundary changed.
+    private func publishFinal(_ text: String?, generation token: UInt64,
+                              canSubmit: (@Sendable () -> Bool)? = nil, report: Bool = false) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lock.withLock({ self.generation == token }) else { return }
+            if canSubmit?() != false {
+                if let text { self.onFinalTranscript?(text) }
+                else if report { self.onUnavailable?("speech_unconfirmed") }
+            }
+            if self.lock.withLock({ self.generation == token && self.isListening && !self.isPausedForTTS }) {
+                self.beginRecognitionTask(ifCurrent: token)
+            }
+        }
     }
 
     public func stopListening(commitPending: Bool, canSubmit: @escaping @Sendable () -> Bool = { true }) {
-        if commitPending && requestFinalOnRelease(canSubmit: canSubmit) { return }
-        if commitPending, lock.withLock({ !dictation.untilRelease }) {
-            _ = finishCurrentUtterance(restartAfter: false)
-        }
-        let (oldReq, oldTask, oldTimer, held) = lock.withLock {
-            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, DispatchWorkItem?, String?) in
+        if commitPending && requestFinalOnRelease(restartAfter: false, canSubmit: canSubmit) { return }
+        let (oldReq, oldTask, held, token) = lock.withLock {
+            () -> (SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?, String?, UInt64) in
             isListening = false
             isPausedForTTS = false
             generation &+= 1
             let complete = latestTranscript.isEmpty
             latestTranscript = ""
             submittedForGeneration = true
-            let tuple = (recognitionRequest, recognitionTask, transcriptCommitTimer)
+            let tuple = (recognitionRequest, recognitionTask)
             recognitionRequest = nil
             recognitionTask = nil
-            transcriptCommitTimer = nil
             releaseCheck = nil
-            return (tuple.0, tuple.1, tuple.2, dictation.finish(commit: commitPending && complete))
+            return (tuple.0, tuple.1, dictation.finish(commit: commitPending && complete), generation)
         }
-        oldTimer?.cancel()
         oldReq?.endAudio()
         oldTask?.cancel()
-        if let held, canSubmit() { onFinalTranscript?(held) }
+        if let held { publishFinal(held, generation: token, canSubmit: canSubmit) }
     }
 
     /// An audio cap can cut off a correction. Drop the partial now, but let
@@ -607,28 +709,8 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
         }
     }
 
-    private func scheduleTranscriptInactivityCommit(for expectedGen: UInt64) {
-        guard lock.withLock({ !dictation.untilRelease && generation == expectedGen }) else { return }
-        let item = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            let shouldCommit = self.lock.withLock {
-                self.generation == expectedGen && !self.submittedForGeneration && !self.latestTranscript.isEmpty
-            }
-            if shouldCommit {
-                let keepListening = self.lock.withLock { self.isListening && !self.isPausedForTTS }
-                _ = self.finishCurrentUtterance(restartAfter: keepListening)
-            }
-        }
-        let prev = lock.withLock { () -> DispatchWorkItem? in
-            let old = transcriptCommitTimer
-            transcriptCommitTimer = item
-            return old
-        }
-        prev?.cancel()
-        timerQueue.asyncAfter(deadline: .now() + transcriptSilenceTimeout, execute: item)
-    }
-
-    private func beginRecognitionTask() {
+    private func beginRecognitionTask(ifCurrent expected: UInt64? = nil) {
+        if let expected, !lock.withLock({ generation == expected && isListening && !isPausedForTTS }) { return }
         let locale = Self.preferredLocale()
         guard let rec = SFSpeechRecognizer(locale: locale), rec.isAvailable else {
             onUnavailable?("speech_recognizer_unavailable")
@@ -637,7 +719,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
 
         let (myGen, useOnDevice, oldReq, oldTask) = lock.withLock {
             () -> (UInt64, Bool, SFSpeechAudioBufferRecognitionRequest?, SFSpeechRecognitionTask?) in
-            guard isListening, !isPausedForTTS else {
+            guard isListening, !isPausedForTTS, expected == nil || expected == generation else {
                 return (0, false, nil, nil)
             }
             generation &+= 1
@@ -658,7 +740,18 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
+        request.contextualStrings = ["Stop", "Cancel", "\u{505c}", "\u{505c}\u{6b62}", "\u{505c}\u{4e0b}",
+                                     "\u{53d6}\u{6d88}", "Don't stop", "\u{4e0d}\u{8981}\u{505c}"]
+        #if SKYDIVE_VOICE_LAB
+        // The acoustic trial must never send room audio to a remote service.
+        guard rec.supportsOnDeviceRecognition else {
+            onUnavailable?("speech_recognizer_unavailable")
+            return
+        }
+        request.requiresOnDeviceRecognition = true
+        #else
         request.requiresOnDeviceRecognition = useOnDevice
+        #endif
         if #available(macOS 14.0, *) {
             request.addsPunctuation = true
         }
@@ -685,6 +778,7 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
                         self.errorRecovery.noteTranscriptReceived()
                     }
                     if result.isFinal && !text.isEmpty {
+                        self.discardAlternateStop()
                         self.submittedForGeneration = true
                         self.latestTranscript = ""
                         self.recognitionRequest = nil
@@ -695,31 +789,24 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
                 }
                 guard isCurrent else { return }
                 if shouldEmitFinal {
-                    let oldTimer = self.lock.withLock { () -> DispatchWorkItem? in
-                        let t = self.transcriptCommitTimer
-                        self.transcriptCommitTimer = nil
-                        return t
-                    }
-                    oldTimer?.cancel()
-                    self.resolveRelease(myGen, commit: true)
-                    if let submission { self.onFinalTranscript?(submission) }
-                    let stillActive = self.lock.withLock { self.isListening && !self.isPausedForTTS }
-                    if stillActive {
-                        self.beginRecognitionTask()
+                    if self.lock.withLock({ self.dictation.pending == myGen }) {
+                        self.resolveRelease(myGen, confirmed: true)
+                    } else {
+                        self.publishFinal(submission, generation: myGen)
                     }
                 } else if !text.isEmpty {
                     self.onPartialTranscript?(text)
-                    self.scheduleTranscriptInactivityCommit(for: myGen)
                 }
             }
             if error != nil {
-                self.resolveRelease(myGen, commit: true)
+                self.resolveRelease(myGen, confirmed: false)
                 let recovery: SpeechRecoveryAction? = self.lock.withLock { () -> SpeechRecoveryAction? in
-                    guard self.generation == myGen else { return nil }
+                    guard self.generation == myGen, !self.submittedForGeneration else { return nil }
+                    self.discardAlternateStop()
                     self.recognitionRequest = nil
                     self.recognitionTask = nil
                     guard self.isListening && !self.isPausedForTTS else { return nil }
-                    if self.dictation.untilRelease, !self.latestTranscript.isEmpty {
+                    if !self.latestTranscript.isEmpty {
                         self.isListening = false
                         return .stopUnavailable("speech_unconfirmed")
                     }
@@ -735,10 +822,13 @@ public final class NativeSpeechTranscriber: @unchecked Sendable {
                 switch recovery {
                 case .retry(_, let delay):
                     DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [weak self] in
-                        self?.beginRecognitionTask()
+                        self?.beginRecognitionTask(ifCurrent: myGen)
                     }
                 case .stopUnavailable(let reason):
-                    self.onUnavailable?(reason)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.lock.withLock({ self.generation == myGen }) else { return }
+                        self.onUnavailable?(reason)
+                    }
                 case nil:
                     break
                 }
@@ -825,6 +915,8 @@ public final class PCMChunker: @unchecked Sendable {
         self.chunkBytes = max(2, chunkSamples * MemoryLayout<Int16>.size)
     }
 
+    var pendingSamples: Int { lock.withLock { buffer.count / MemoryLayout<Int16>.size } }
+
     public func append(_ data: Data) -> [Data] {
         guard !data.isEmpty else { return [] }
         lock.lock()
@@ -854,8 +946,20 @@ public final class PCMChunker: @unchecked Sendable {
         lock.unlock()
     }
 
-    /// Computes RMS dBFS normalized into `0.0 ... 1.0` using Accelerate `vDSP_rmsqv`
-    /// (`(dB + 50) / 50`) for low-overhead real-time SpeechBoundary detection.
+    /// Restore quiet near-end speech after WebRTC suppression. Limit the
+    /// gain by the actual peak and never amplify an unverified dry signal.
+    static func normalizedVerifiedSpeech(_ pcm: Data) -> Data {
+        guard !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return Data() }
+        var samples = [Int16](repeating: 0, count: pcm.count / 2)
+        _ = samples.withUnsafeMutableBytes { pcm.copyBytes(to: $0) }
+        let peak = samples.reduce(0) { max($0, abs(Int($1))) }
+        guard peak > 0, peak < 30_000 else { return pcm }
+        let factor = min(2.5, 30_000.0 / Double(peak))
+        for i in samples.indices { samples[i] = Int16((Double(samples[i]) * factor).rounded()) }
+        return samples.withUnsafeBytes { Data($0) }
+    }
+
+    /// Map RMS dBFS to 0...1 with (dB + 50) / 50.
     public static func normalizedRmsLevel(pcm16 data: Data) -> Double {
         let sampleCount = data.count / MemoryLayout<Int16>.size
         guard sampleCount > 0 else { return 0.0 }
@@ -900,15 +1004,52 @@ struct MicSampleWindow {
     private(set) var epoch: UInt64 = 0
     private var resumedAt: UInt64?
     private(set) var resetConverter = false
+    private var pending = 0
+    private(set) var interrupted = false
+
+    mutating func enqueue(_ count: Int) { pending += count }
+
+    mutating func delivered(epoch: UInt64) {
+        if self.epoch == epoch && pending > 0 { pending -= 1 }
+    }
+
+    mutating func drop(epoch: UInt64) -> Bool {
+        guard self.epoch == epoch, resumedAt != nil, !interrupted else { return false }
+        interrupted = true
+        return true
+    }
+
+    // Seal before turning off the streaming flag. Late conversions cannot
+    // append a suffix and no tap or main thread waits for the delivery queue.
+    mutating func seal() -> Bool {
+        let complete = resumedAt != nil && !interrupted && pending == 0
+        epoch &+= 1
+        resumedAt = nil
+        return complete
+    }
 
     mutating func transition(to state: MicAudioState, now: UInt64 = mach_absolute_time()) {
         epoch &+= 1
         resumedAt = state == .listening ? now : nil
+        pending = 0
+        interrupted = false
         resetConverter = true
     }
 
+    // An observed application or mode change must retire queued samples
+    // without reopening a muted, sealed or already interrupted recording.
+    mutating func retarget(now: UInt64 = mach_absolute_time()) -> Bool {
+        guard accepts(epoch) else { return false }
+        transition(to: .listening, now: now)
+        return true
+    }
+
+    func accepts(_ epoch: UInt64) -> Bool {
+        self.epoch == epoch && resumedAt != nil && !interrupted
+    }
+
     mutating func begin(at hostTime: UInt64?) -> (epoch: UInt64, reset: Bool)? {
-        guard let resumedAt, let hostTime, hostTime >= resumedAt else { return nil }
+        guard !interrupted, let resumedAt, let hostTime, hostTime >= resumedAt else { return nil }
         defer { resetConverter = false }
         return (epoch, resetConverter)
     }
@@ -1592,6 +1733,14 @@ public struct HardwareAEC3VerificationGate: Sendable, Equatable {
         return true
     }
 
+    fileprivate mutating func recordVerifiedPlayback(device: String) {
+        guard CoreAudioLatencyEstimator.isValidDeviceProfileID(device) else { return }
+        verifiedDeviceProfiles = [device]
+        lastFallbackReason = nil
+    }
+
+    fileprivate mutating func endPlayback() { verifiedDeviceProfiles.removeAll() }
+
     public mutating func tripRuntimeSafetyFallback(deviceProfileId: String? = nil, reason: String) {
         if let id = deviceProfileId {
             verifiedDeviceProfiles.remove(id)
@@ -1840,6 +1989,10 @@ public final class MicAudioCapture: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let lock = NSLock()
     private let recoveryQueue = DispatchQueue(label: "com.heylinger.skydive.mic.recovery", qos: .userInitiated)
+    // Never stop a player from AVFAudio's tap queue. Even a synchronous
+    // dispatch to another queue may execute inline on that same audio thread.
+    private let deliveryQueue = DispatchQueue(label: "com.heylinger.skydive.mic.delivery", qos: .userInitiated)
+    private let deliverySlots = DispatchSemaphore(value: 6)
     private let micQueueSpecificKey = DispatchSpecificKey<Bool>()
     private let micOwnerThreadLock = NSLock()
     private var micQueueOwnerThread: pthread_t?
@@ -1848,6 +2001,7 @@ public final class MicAudioCapture: @unchecked Sendable {
     private var micState: MicAudioState = .off
     private var gate = MicrophoneGate()
     private var sampleWindow = MicSampleWindow()
+    private var remainderStartMs: Double?
     private var tapInstalled = false
     private var converter: AVAudioConverter?
     private var converterSourceSampleRate: Double = 0.0
@@ -1863,7 +2017,40 @@ public final class MicAudioCapture: @unchecked Sendable {
     )!
 
     public var onAudioChunk: ChunkHandler?
-    public var onRawAudioBuffer: (@Sendable (AVAudioPCMBuffer) -> Void)?
+    var onCapturedChunk: (@Sendable (Data, Double?, UInt64) -> Void)?
+    var onAudioGap: (@Sendable () -> Void)?
+    var onInputDeviceReset: (@Sendable () -> Void)?
+
+    func sealInput() -> Bool {
+        lock.withLock { sampleWindow.seal() }
+    }
+
+    func acceptsChunk(epoch: UInt64) -> Bool {
+        lock.withLock { sampleWindow.accepts(epoch) && micState == .listening }
+    }
+
+    var interrupted: Bool { lock.withLock { sampleWindow.interrupted } }
+
+    func retireQueuedInput() {
+        lock.withLock {
+            if micState == .listening && sampleWindow.retarget() { chunker.reset() }
+        }
+    }
+
+    func invalidateInput() {
+        let epoch = lock.withLock { sampleWindow.epoch }
+        reportGap(epoch: epoch)
+    }
+
+    func reportGap(epoch: UInt64) {
+        guard lock.withLock({ sampleWindow.drop(epoch: epoch) }) else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lock.withLock({
+                self.sampleWindow.epoch == epoch && self.sampleWindow.interrupted
+            }) else { return }
+            self.onAudioGap?()
+        }
+    }
     public var onLevelChanged: LevelHandler?
     public var onStateChanged: StateHandler?
 
@@ -2030,6 +2217,9 @@ public final class MicAudioCapture: @unchecked Sendable {
             return micState
         }
         guard let preservedState else { return nil }
+        // An utterance cannot span physical input devices. Invalidate the
+        // recognition immediately, before starting a replacement tap.
+        if preservedState == .listening { onInputDeviceReset?() }
 
         teardownInputTapOnQueue()
         chunker.reset()
@@ -2041,6 +2231,7 @@ public final class MicAudioCapture: @unchecked Sendable {
         // `recoveryQueue` is strictly serial with `stop()`, so `micState` cannot have raced,
         // and we preserve exact pre-swap logical state (`.listening`, `.muted`, or `.paused`).
         _ = setMicStateLocked(preservedState)
+        if preservedState == .listening, onInputDeviceReset != nil { invalidateInput() }
         return preservedState
     }
 
@@ -2132,6 +2323,18 @@ public final class MicAudioCapture: @unchecked Sendable {
     }
 
     public func stop(flushRemainder: Bool = false, onFlush: ChunkHandler? = nil) {
+        if let onFlush {
+            stopCapture(flushRemainder: flushRemainder) { pcm, _ in
+                onFlush(pcm)
+                return true
+            }
+        } else {
+            stopCapture(flushRemainder: flushRemainder, onFlush: nil)
+        }
+    }
+
+    @discardableResult
+    func stopCapture(flushRemainder: Bool, onFlush: (@Sendable (Data, Double?) -> Bool)?) -> Bool {
         performOnMicQueueSync {
             let (active, wasListening) = lock.withLock { () -> (Bool, Bool) in
                 let act = (micState == .starting || micState == .listening || micState == .muted || micState == .paused)
@@ -2144,6 +2347,7 @@ public final class MicAudioCapture: @unchecked Sendable {
                 converterSourceChannels = 0
                 return (act, list)
             }
+            var accepted = flushRemainder && wasListening
             let remainderToEmit: Data?
             if flushRemainder && wasListening, let flushed = chunker.flush(), !flushed.isEmpty {
                 remainderToEmit = flushed
@@ -2157,10 +2361,15 @@ public final class MicAudioCapture: @unchecked Sendable {
             if let remainder = remainderToEmit {
                 let level = PCMChunker.normalizedRmsLevel(pcm16: remainder)
                 onLevelChanged?(level)
-                (onFlush ?? onAudioChunk)?(remainder)
+                if let onFlush {
+                    accepted = onFlush(remainder, remainderStartMs)
+                } else {
+                    onAudioChunk?(remainder)
+                }
             }
             onLevelChanged?(0.0)
             onStateChanged?(.off)
+            return accepted
         }
     }
 
@@ -2203,9 +2412,17 @@ public final class MicAudioCapture: @unchecked Sendable {
     }
 
     private func processInputBuffer(_ buffer: AVAudioPCMBuffer, hostTime: UInt64?) {
-        guard let (epoch, reset) = lock.withLock({ sampleWindow.begin(at: hostTime) }) else { return }
+        guard let (epoch, reset) = lock.withLock({
+            let sample = sampleWindow.begin(at: hostTime)
+            if sample != nil { sampleWindow.enqueue(1) }
+            return sample
+        }) else { return }
+        defer { lock.withLock { sampleWindow.delivered(epoch: epoch) } }
         let bufFormat = buffer.format
-        guard bufFormat.sampleRate > 0, bufFormat.channelCount > 0 else { return }
+        guard bufFormat.sampleRate > 0, bufFormat.channelCount > 0 else {
+            reportGap(epoch: epoch)
+            return
+        }
         let (conv, failedWhileListening) = lock.withLock { () -> (AVAudioConverter?, Bool) in
             guard micState == .listening, sampleWindow.epoch == epoch else { return (nil, false) }
             if converter == nil ||
@@ -2222,6 +2439,7 @@ public final class MicAudioCapture: @unchecked Sendable {
             return (converter, false)
         }
         if failedWhileListening {
+            reportGap(epoch: epoch)
             recoveryQueue.async { [weak self] in
                 guard let self else { return }
                 let stillActive = self.lock.withLock {
@@ -2240,11 +2458,11 @@ public final class MicAudioCapture: @unchecked Sendable {
         guard let conv else { return }
         if reset { conv.reset() }
         guard lock.withLock({ sampleWindow.epoch == epoch && micState == .listening }) else { return }
-        onRawAudioBuffer?(buffer)
 
         let ratio = targetFormat.sampleRate / max(1.0, buffer.format.sampleRate)
         let capacity = AVAudioFrameCount(max(256, Int((Double(buffer.frameLength) * ratio).rounded(.up))))
         guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
+            reportGap(epoch: epoch)
             return
         }
 
@@ -2264,20 +2482,53 @@ public final class MicAudioCapture: @unchecked Sendable {
               error == nil,
               outBuffer.frameLength > 0,
               let int16Ptr = outBuffer.int16ChannelData?[0] else {
+            reportGap(epoch: epoch)
             return
         }
 
         let sampleCount = Int(outBuffer.frameLength)
         let byteCount = sampleCount * MemoryLayout<Int16>.size
         let rawData = Data(bytes: int16Ptr, count: byteCount)
-        let chunks = lock.withLock {
-            sampleWindow.epoch == epoch && micState == .listening ? chunker.append(rawData) : []
+        let captureEnd = hostTime.map {
+            AVAudioTime.seconds(forHostTime: $0) * 1_000 + Double(buffer.frameLength) * 1_000 / bufFormat.sampleRate
         }
-        for chunk in chunks {
+        let (chunks, endMs) = lock.withLock { () -> ([Data], Double?) in
+            guard sampleWindow.epoch == epoch && micState == .listening else { return ([], nil) }
+            let prior = chunker.pendingSamples
+            let chunks = chunker.append(rawData)
+            sampleWindow.enqueue(chunks.count)
+            let pending = chunker.pendingSamples
+            let end = captureEnd.map { $0 - Double(pending) / 24 }
+            if prior == 0 || !chunks.isEmpty { remainderStartMs = pending > 0 ? end : nil }
+            return (chunks, end)
+        }
+        // An input tap may deliver multiple 40 ms chunks at once. Wall-clock
+        // callback time would assign all of them to the same speaker samples.
+        for (index, chunk) in chunks.enumerated() {
             guard lock.withLock({ sampleWindow.epoch == epoch && micState == .listening }) else { return }
-            let level = PCMChunker.normalizedRmsLevel(pcm16: chunk)
-            onLevelChanged?(level)
-            onAudioChunk?(chunk)
+            let remainingSamples = (chunks.count - 1 - index) * chunk.count / 2
+            let chunkEndMs = endMs.map { $0 - Double(remainingSamples) / 24 }
+            guard deliverySlots.wait(timeout: .now()) == .success else {
+                reportGap(epoch: epoch)
+                return
+            }
+            deliveryQueue.async { [weak self, deliverySlots] in
+                defer { deliverySlots.signal() }
+                guard let self, self.acceptsChunk(epoch: epoch) else { return }
+                defer { self.lock.withLock { self.sampleWindow.delivered(epoch: epoch) } }
+                if let chunkEndMs, SkydiveProtocolConstants.monotonicNowMs() - chunkEndMs >= 250 {
+                    self.reportGap(epoch: epoch)
+                    return
+                }
+                self.onLevelChanged?(PCMChunker.normalizedRmsLevel(pcm16: chunk))
+                // A level observer can stop and re-open the input synchronously.
+                guard self.acceptsChunk(epoch: epoch) else { return }
+                if let onCapturedChunk = self.onCapturedChunk {
+                    onCapturedChunk(chunk, chunkEndMs, epoch)
+                } else {
+                    self.onAudioChunk?(chunk)
+                }
+            }
         }
     }
 }
@@ -2294,6 +2545,7 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
         var phase: PlaybackLifecyclePhase = .idle
         var engineReconfigCount: Int = 0
         var playerNodeFlushCount: Int = 0
+        var rawCaptureBlockedUntilMs: Double = -.infinity
     }
 
     private let synthesizer = AVSpeechSynthesizer()
@@ -2312,9 +2564,15 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
     private var stateMachine: PlaybackGenerationStateMachine
     private var aecProcessor: ReferenceAlignedAEC3Processor
     private var aecGate: HardwareAEC3VerificationGate
+    private var playbackReference: PlaybackReference?
+    private var webRTC: WebRTCEchoCanceller?
+    private var simulatedPlayback = false
+    private var lastFilteredCaptureMs: Double?
+    private var interruptedTail: InterruptedPlaybackTail?
     private var snapshot: PlaybackSnapshot
     private var tailWorkItem: DispatchWorkItem?
     private var utteranceGenerations: [ObjectIdentifier: UInt64] = [:]
+    private var renderingUtterance: ObjectIdentifier?
 
     private let playbackEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
@@ -2457,8 +2715,13 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
     }
 
     private func publishSnapshotOnQueue(engineReconfigDelta: Int = 0, playerFlushDelta: Int = 0) {
-        let (reconfigCount, flushCount) = snapshotLock.withLock {
-            (snapshot.engineReconfigCount + engineReconfigDelta, snapshot.playerNodeFlushCount + playerFlushDelta)
+        let prior = snapshotLock.withLock { snapshot }
+        let reconfigCount = prior.engineReconfigCount + engineReconfigDelta
+        let flushCount = prior.playerNodeFlushCount + playerFlushDelta
+        var rawCaptureBlockedUntilMs = prior.rawCaptureBlockedUntilMs
+        if prior.speaking && prior.route == .speaker &&
+            (!stateMachine.isSpeaking || stateMachine.currentRoute != .speaker) {
+            rawCaptureBlockedUntilMs = max(rawCaptureBlockedUntilMs, monotonicClock() + stateMachine.tailMs)
         }
         let next = PlaybackSnapshot(
             playbackGeneration: stateMachine.playbackGeneration,
@@ -2470,7 +2733,8 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             echoGate: stateMachine.echoGate,
             phase: stateMachine.phase,
             engineReconfigCount: reconfigCount,
-            playerNodeFlushCount: flushCount
+            playerNodeFlushCount: flushCount,
+            rawCaptureBlockedUntilMs: rawCaptureBlockedUntilMs
         )
         snapshotLock.withLock { snapshot = next }
     }
@@ -2541,6 +2805,16 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
         }
     }
 
+    // A short final packet is not a complete AEC3 processing block. It must
+    // not use a full-duplex grant intended only for filtered samples.
+    func permitsRawRemainder(startMs: Double?) -> Bool {
+        let now = monotonicClock()
+        guard let startMs, startMs.isFinite, (-10...250).contains(now - startMs) else { return false }
+        let snap = snapshotLock.withLock { snapshot }
+        return startMs > snap.rawCaptureBlockedUntilMs &&
+            !(snap.speaking && (snap.route == .speaker || outputRouteProvider() == .speaker))
+    }
+
     public func currentEchoGateForTesting() -> AcousticEchoGate {
         snapshotLock.withLock { snapshot.echoGate }
     }
@@ -2588,6 +2862,9 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
         let (unlocked, route, gen, nowSpeaking, shouldReleaseGate) = performOnAudioQueueSync {
             () -> (Bool, AudioOutputRoute, UInt64, Bool, Bool) in
             let liveProfile = deviceProfileProvider()
+            guard simulatedPlayback else {
+                return (false, outputRouteProvider(), stateMachine.playbackGeneration, stateMachine.isSpeaking, false)
+            }
             let liveTelemetry = aecProcessor.telemetry()
             let ok = aecGate.recordHardwareVerificationFromTelemetry(
                 deviceProfileId: liveProfile,
@@ -2616,55 +2893,163 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
         return unlocked
     }
 
-    /// Feeds near-end 24 kHz mono PCM16 mic capture through the 10 ms reference-aligned
-    /// AEC3 processor and returns whether speaker echo protection should gate the frame [D2-04].
+    private func resetLiveEchoOnQueue() {
+        playbackReference = nil
+        lastFilteredCaptureMs = nil
+        webRTC = nil
+        aecGate.endPlayback()
+        simulatedPlayback = false
+    }
+
+    /// Only actual player time can unlock a hardware playback generation.
+    /// Lost clocks, changed routes and gaps require a new convergence window.
+    private func filterRenderedAudioOnQueue(
+        _ pcm: Data, captureEndMs: Double?, route: AudioOutputRoute
+    ) -> (cleaned: Data, erle: Double, verified: Bool) {
+        func reject(_ reason: String) -> (Data, Double, Bool) {
+            webRTC = nil
+            liveEchoStats.rejected += 1
+            liveEchoStats.lastRejection = reason
+            return (Data(), 0, false)
+        }
+        guard route == .speaker, stateMachine.isSpeaking, playbackReference != nil,
+              let captureEndMs else { return reject("missing_reference") }
+        guard playbackReference?.device == deviceProfileProvider(),
+              playbackReference?.generation == stateMachine.playbackGeneration else {
+            playbackReference = nil
+            return reject("route_changed")
+        }
+        guard playerNode.isPlaying, let when = playerNode.lastRenderTime, when.isHostTimeValid,
+              let position = playerNode.playerTime(forNodeTime: when),
+              position.isSampleTimeValid, position.sampleRate == 24_000,
+              let rendered = Int(exactly: position.sampleTime), rendered >= 0 else {
+            return reject("player_clock")
+        }
+        let renderMs = AVAudioTime.seconds(forHostTime: when.hostTime) * 1_000
+        #if SKYDIVE_VOICE_LAB
+        if liveEchoStats.snapshots.count < 8, let ref = playbackReference,
+           liveEchoStats.rejected < 5 || liveEchoStats.rejected % 25 == 0 && liveEchoStats.frames == 0 {
+            let delta = Int((renderMs - captureEndMs).rounded())
+            let age = Int((monotonicClock() - captureEndMs).rounded())
+            liveEchoStats.snapshots.append("\(rendered)/\(ref.scheduled)/\(delta)/\(age)/\(ref.discarded)")
+        }
+        #endif
+        guard let far = playbackReference?.take(count: pcm.count / 2, rendered: rendered,
+                                                 renderMs: renderMs, captureEndMs: captureEndMs,
+                                                 nowMs: monotonicClock()) else {
+            return reject("reference_gap")
+        }
+        if webRTC == nil { webRTC = WebRTCEchoCanceller() }
+        guard let webRTC else { return reject("unavailable") }
+        let delay = Int(aecProcessor.estimatedHardwareDelayMs.rounded())
+        guard webRTC.render(far), let out = webRTC.capture(pcm, delayMs: delay, clockedRender: true),
+              out.cleanedPCM16.count == pcm.count else { return reject("filter") }
+        let filtered = out.cleanedPCM16, verified = out.verified, erle = out.measuredErleDb
+        liveEchoStats.frames += pcm.count / 480
+        liveEchoStats.windowFrames = out.windowFrames
+        liveEchoStats.delayMs = out.delayMs
+        liveEchoStats.erleDb = erle
+        #if SKYDIVE_VOICE_LAB
+        if liveEchoStats.levels.count < 400, let start = liveEchoStats.startedMs {
+            func level(_ data: Data) -> Int { Int((PCMChunker.normalizedRmsLevel(pcm16: data) * 100).rounded()) }
+            let ms = Int((captureEndMs - start).rounded())
+            liveEchoStats.levels.append("\(ms)/\(level(far))/\(level(pcm))/\(level(filtered))/\(verified ? 1 : 0)/\(liveEchoStats.windowFrames)/\(webRTC.labPath)/\(webRTC.labDrop)")
+        }
+        #endif
+        lastFilteredCaptureMs = captureEndMs
+        if verified { liveEchoStats.verifiedFrames += pcm.count / 480 }
+        return (filtered, erle, verified)
+    }
+
+    /// Signal measurements only. Never retain microphone samples or text.
+    struct LiveEchoStats: Sendable {
+        #if SKYDIVE_VOICE_LAB
+        var snapshots = [String]()
+        var levels = [String]()
+        var startedMs: Double?
+        #endif
+        var frames = 0
+        var verifiedFrames = 0
+        var windowFrames = 0
+        var delayMs: Int?
+        var erleDb = 0.0
+        var rejected = 0
+        var lastRejection: String?
+    }
+    private var liveEchoStats = LiveEchoStats()
+
+    func echoStats() -> LiveEchoStats { performOnAudioQueueSync { liveEchoStats } }
+
     public func processMicCapturePCM16(
         _ pcm16: Data,
         captureTimestampMs: Double? = nil
     ) -> (cleanedPCM16: Data, shouldGateMic: Bool, measuredErleDb: Double, trippedFallback: Bool) {
-        let nowMs = captureTimestampMs ?? monotonicClock()
-        let (cleaned, shouldGate, erleDb, tripped, gen, route) = performOnAudioQueueSync {
-            () -> (Data, Bool, Double, Bool, UInt64, AudioOutputRoute) in
+        let (cleaned, shouldGate, erleDb, tripped, changed, gen, route, active) = performOnAudioQueueSync {
+            () -> (Data, Bool, Double, Bool, Bool, UInt64, AudioOutputRoute, Bool) in
             let route = outputRouteProvider()
-            let liveFullDuplex = isFullDuplexActiveOnQueue(for: route)
-            if stateMachine.aecFullDuplexActive != liveFullDuplex || stateMachine.currentRoute != route {
-                _ = stateMachine.handleRouteOrEngineChange(
-                    newRoute: route,
-                    aecFullDuplex: liveFullDuplex,
-                    engineStopped: false
-                )
+            let now = simulatedPlayback ? captureTimestampMs ?? monotonicClock() : monotonicClock()
+            if interruptedTail != nil {
+                if !stateMachine.isSpeaking,
+                   interruptedTail?.includes(end: captureTimestampMs, samples: pcm16.count / 2, now: now) == true {
+                    let tail = interruptedTail?.process(pcm16, end: captureTimestampMs, profile: deviceProfileProvider(),
+                                                        delay: Int(aecProcessor.estimatedHardwareDelayMs.rounded()))
+                    return (tail.map(PCMChunker.normalizedVerifiedSpeech) ?? Data(), tail == nil,
+                            0, false, false, stateMachine.playbackGeneration, route, false)
+                }
+                interruptedTail = nil
+            }
+            // A delayed delivery can cross a playback completion, clear or
+            // route change. Judge it by capture time, not delivery time.
+            if !simulatedPlayback, let end = captureTimestampMs,
+               end - Double(pcm16.count) / 48 <= snapshotLock.withLock({ snapshot.rawCaptureBlockedUntilMs }),
+               !stateMachine.isSpeaking || route != .speaker {
+                return (Data(), true, 0, false, false, stateMachine.playbackGeneration, route, false)
+            }
+            let previous = stateMachine.aecFullDuplexActive && stateMachine.currentRoute == .speaker
+            var out = pcm16
+            var erle = 0.0
+            var tripped = false
+            if simulatedPlayback {
+                // Deterministic calibration exercises the legacy drift and safety
+                // model. A real schedule always resets this isolated state.
+                let sim = aecProcessor.processNearEndCapture(pcm16: pcm16, captureTimestampMs: now)
+                if sim.selfExcitationTripped {
+                    aecGate.tripRuntimeSafetyFallback(reason: "aec3_self_excitation")
+                    tripped = true
+                }
+                out = sim.cleanedPCM16
+                erle = sim.measuredErleDb
+            } else if stateMachine.isSpeaking && route == .speaker {
+                let result = filterRenderedAudioOnQueue(pcm16, captureEndMs: captureTimestampMs, route: route)
+                let device = deviceProfileProvider()
+                if result.verified, let ref = playbackReference, ref.device == device {
+                    aecGate.recordVerifiedPlayback(device: device)
+                } else if previous {
+                    aecGate.tripRuntimeSafetyFallback(reason: "aec3_verification_lost")
+                    tripped = true
+                }
+                out = result.verified ? PCMChunker.normalizedVerifiedSpeech(result.cleaned) : Data()
+                erle = result.erle
+            } else if playbackReference != nil {
+                resetLiveEchoOnQueue()
+            }
+            let active = isFullDuplexActiveOnQueue(for: route)
+            let changed = stateMachine.aecFullDuplexActive != active || stateMachine.currentRoute != route
+            if changed {
+                _ = stateMachine.handleRouteOrEngineChange(newRoute: route, aecFullDuplex: active, engineStopped: false)
                 publishSnapshotOnQueue()
             }
-            let result = aecProcessor.processNearEndCapture(pcm16: pcm16, captureTimestampMs: nowMs)
-            var didTrip = false
-            if result.selfExcitationTripped {
-                let profile = deviceProfileProvider()
-                let wasUnlocked = aecGate.isSpeakerFullDuplexUnlocked(deviceProfileId: profile)
-                aecGate.tripRuntimeSafetyFallback(deviceProfileId: profile, reason: "aec3_self_excitation")
-                didTrip = wasUnlocked || result.selfExcitationTripped
-                _ = stateMachine.handleRouteOrEngineChange(
-                    newRoute: route,
-                    aecFullDuplex: false,
-                    engineStopped: false
-                )
-                publishSnapshotOnQueue()
-            }
-            let gated = stateMachine.shouldGateMicInput(route: route, nowMs: nowMs)
-            let outData = (route == .speaker && stateMachine.aecFullDuplexActive && !gated)
-                ? result.cleanedPCM16
-                : pcm16
-            return (outData, gated, result.measuredErleDb, didTrip, stateMachine.playbackGeneration, route)
+            let gated = stateMachine.shouldGateMicInput(route: route, nowMs: now)
+            let data = gated ? Data() : (route == .speaker && active ? out : pcm16)
+            return (data, gated, erle, tripped, changed, stateMachine.playbackGeneration, route, active)
         }
-        if tripped {
-            if shouldGate {
-                onEchoGateStateChanged?(true, gen)
-            }
-            onPlaybackRouteStateChangedWithGen?(isSpeaking, route, 0, gen, false)
+        if changed {
+            onEchoGateStateChanged?(shouldGate, gen)
+            onPlaybackRouteStateChangedWithGen?(isSpeaking, route, 0, gen, active)
         }
         return (cleaned, shouldGate, erleDb, tripped)
     }
-
-    public func speak(_ text: String) {
+    public func speak(_ text: String, listening: Bool = false) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -2673,7 +3058,14 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             cancelTailTimerOnQueue()
             let prevSpeaking = stateMachine.isSpeaking
             let r = outputRouteProvider()
+            resetLiveEchoOnQueue()
             let fd = isFullDuplexActiveOnQueue(for: r)
+            renderingUtterance = nil
+            utteranceGenerations.removeAll()
+            #if SKYDIVE_VOICE_LAB
+            liveEchoStats = LiveEchoStats()
+            liveEchoStats.startedMs = monotonicClock()
+            #endif
             let gen = stateMachine.beginSynthUtterance(route: r, aecFullDuplex: fd)
             let flushed = flushPlayerNodeBuffersOnQueue(detachWhenStopped: false)
             publishSnapshotOnQueue(playerFlushDelta: flushed ? 1 : 0)
@@ -2694,24 +3086,69 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             guard let self else { return }
             let utterance = AVSpeechUtterance(string: trimmed)
             utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+            let renderPCM = route == .speaker && WebRTCEchoCanceller.isAvailable
+            let key = ObjectIdentifier(utterance)
             let stillCurrent = self.performOnAudioQueueSync { () -> Bool in
                 guard self.stateMachine.playbackGeneration == utteranceGen else { return false }
-                self.utteranceGenerations[ObjectIdentifier(utterance)] = utteranceGen
+                self.utteranceGenerations[key] = utteranceGen
+                self.renderingUtterance = renderPCM ? key : nil
                 return true
             }
             guard stillCurrent else { return }
             if self.synthesizer.isSpeaking {
                 self.synthesizer.stopSpeaking(at: .immediate)
             }
-            self.synthesizer.speak(utterance)
+            guard renderPCM else {
+                self.synthesizer.speak(utterance)
+                return
+            }
+            let converter = MonoPCM16Converter()
+            self.synthesizer.write(utterance) { [weak self] buffer in
+                guard let self else { return }
+                self.performOnAudioQueueSync {
+                    guard self.stateMachine.playbackGeneration == utteranceGen,
+                          self.renderingUtterance == key, self.utteranceGenerations[key] == utteranceGen else { return }
+                    guard let input = buffer as? AVAudioPCMBuffer, input.frameLength > 0,
+                          let data = converter.convert(input) else {
+                        self.handleSynthesizerUtteranceEnded(utterance, fromWriter: true)
+                        return
+                    }
+                    self.schedulePCM(data, scheduleOnAudioHardware: true, synthesized: true, listening: listening)
+                }
+            }
         }
     }
 
     public func enqueuePCM16Audio(
         _ pcmData: Data,
-        scheduleOnAudioHardware: Bool = true
+        scheduleOnAudioHardware: Bool = true, listening: Bool = false
     ) {
-        guard !pcmData.isEmpty else { return }
+        schedulePCM(pcmData, scheduleOnAudioHardware: scheduleOnAudioHardware, synthesized: false, listening: listening)
+    }
+
+    // Leave headroom for a near-end voice on an open microphone. Apply gain
+    // before splitting playback and reference, never to the system volume.
+    static func speakerSamples(_ input: Data, listening: Bool, route: AudioOutputRoute) -> Data {
+        guard listening, route == .speaker, input.count.isMultiple(of: 2) else { return input }
+        var samples = [Int16](repeating: 0, count: input.count / 2)
+        _ = samples.withUnsafeMutableBytes { input.copyBytes(to: $0) }
+        for i in samples.indices { samples[i] /= 4 }
+        // Quantization noise in speech pauses can invalidate a known
+        // reference. Convert complete 10 ms blocks below -60 dBFS to
+        // silence in BOTH the speaker samples and the matching reference.
+        for i in stride(from: 0, to: samples.count, by: 240) where i + 240 <= samples.count {
+            let block = i..<(i + 240)
+            if samples[block].allSatisfy({ abs(Int($0)) <= 32 }) {
+                for j in block { samples[j] = 0 }
+            }
+        }
+        return samples.withUnsafeBytes { Data($0) }
+    }
+
+    private func schedulePCM(_ input: Data, scheduleOnAudioHardware: Bool, synthesized: Bool, listening: Bool) {
+        guard !input.isEmpty, input.count.isMultiple(of: 2) else { return }
+        let pcmData = listening && scheduleOnAudioHardware && WebRTCEchoCanceller.isAvailable
+            ? Self.speakerSamples(input, listening: true, route: outputRouteProvider()) : input
         let sampleCount = pcmData.count / MemoryLayout<Int16>.size
         guard sampleCount > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: pcmFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
@@ -2731,11 +3168,35 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             cancelTailTimerOnQueue()
             let prevSpeaking = stateMachine.isSpeaking
             let r = outputRouteProvider()
-            let fd = isFullDuplexActiveOnQueue(for: r)
+            if !prevSpeaking || simulatedPlayback == scheduleOnAudioHardware {
+                resetLiveEchoOnQueue()
+                simulatedPlayback = !scheduleOnAudioHardware
+                aecProcessor.reset(estimatedHardwareDelayMs: aecProcessor.estimatedHardwareDelayMs)
+            }
             let ready = scheduleOnAudioHardware ? ensurePlaybackStartedOnQueue() : false
+            let fd = isFullDuplexActiveOnQueue(for: r)
             let (g, first) = stateMachine.schedulePCMBuffer(route: r, aecFullDuplex: fd)
-            aecProcessor.enqueueFarEndReference(pcm16: pcmData, renderTimestampMs: monotonicClock())
+            if simulatedPlayback {
+                aecProcessor.enqueueFarEndReference(pcm16: pcmData, renderTimestampMs: monotonicClock())
+            }
             if ready {
+                if first {
+                    // stop resets the sample clock, including any previous silent interval.
+                    if playerNode.isPlaying { playerNode.stop() }
+                    let profile = deviceProfileProvider()
+                    if r == .speaker && WebRTCEchoCanceller.isAvailable &&
+                        CoreAudioLatencyEstimator.isValidDeviceProfileID(profile) {
+                        playbackReference = PlaybackReference(device: profile, generation: g)
+                    }
+                }
+                if playbackReference != nil {
+                    let rendered = playerNode.lastRenderTime
+                        .flatMap { playerNode.playerTime(forNodeTime: $0) }
+                        .flatMap { Int(exactly: $0.sampleTime) }
+                    // A player scheduled ahead of its first output quantum reports
+                    // negative sample time. No reference has been rendered yet.
+                    playbackReference?.schedule(pcmData, rendered: first ? 0 : max(0, rendered ?? 0))
+                }
                 // Always hop asynchronously onto `audioStateQueue` from `AVAudioPlayerNode`'s hardware
                 // completion callback: `-[AVAudioPlayerNode stop]` drains pending completion handlers
                 // synchronously via AVFAudio's internal barrier queue while `clearAudio()` already owns
@@ -2754,9 +3215,9 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             return (g, first, prevSpeaking, r, fd, gated, ready)
         }
 
-        if wasFirstBuffer {
+        if wasFirstBuffer && !synthesized {
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.synthesizer.isSpeaking else { return }
+                guard let self, self.currentPlaybackGeneration == gen, self.synthesizer.isSpeaking else { return }
                 self.synthesizer.stopSpeaking(at: .immediate)
             }
         }
@@ -2787,6 +3248,10 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             () -> (accepted: Bool, finished: Bool, tailDelayMs: Double, playedMs: Double, route: AudioOutputRoute, fullDuplex: Bool, gatedAfter: Bool) in
             let nowMs = monotonicClock()
             let r = outputRouteProvider()
+            // No raw audio during the physical tail after the final sample.
+            if generation == stateMachine.playbackGeneration && stateMachine.pendingPCMCount == 1 {
+                resetLiveEchoOnQueue()
+            }
             let fd = isFullDuplexActiveOnQueue(for: r)
             let res = stateMachine.completePCMBuffer(
                 generation: generation,
@@ -2808,9 +3273,7 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             let tailInt = Int(outcome.tailDelayMs.rounded())
             onPlaybackRouteStateChanged?(false, outcome.route, tailInt)
             onPlaybackRouteStateChangedWithGen?(false, outcome.route, tailInt, generation, outcome.fullDuplex)
-            if !outcome.gatedAfter {
-                onEchoGateStateChanged?(false, generation)
-            }
+            onEchoGateStateChanged?(outcome.gatedAfter, generation)
             onPlaybackProgressChanged?(false, outcome.playedMs, generation)
         } else {
             onPlaybackProgressChanged?(true, outcome.playedMs, generation)
@@ -2825,9 +3288,26 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             cancelTailTimerOnQueue()
             let prevSpeaking = stateMachine.isSpeaking
             let r = outputRouteProvider()
+            if prevSpeaking, r == .speaker, !simulatedPlayback {
+                // A queued utterance can be cancelled before the player is
+                // attached. AVAudioNode raises an exception on lastRenderTime
+                // for detached nodes, even when clear is called immediately.
+                let attached = playbackReference != nil && playerAttached && playerNode.engine === playbackEngine &&
+                    playbackEngine.attachedNodes.contains(playerNode)
+                let position = attached ? playerNode.lastRenderTime
+                    .flatMap { playerNode.playerTime(forNodeTime: $0) }
+                    .flatMap { Int(exactly: $0.sampleTime) } : nil
+                let rendered = position.flatMap { playbackReference?.remainingRendered(through: $0) }
+                let device = deviceProfileProvider()
+                let verified = device == playbackReference?.device && isFullDuplexActiveOnQueue(for: .speaker)
+                interruptedTail = InterruptedPlaybackTail(at: monotonicClock(), duration: stateMachine.tailMs,
+                    device: device, filter: verified ? webRTC : nil, reference: rendered, lastCapture: lastFilteredCaptureMs)
+            }
+            resetLiveEchoOnQueue()
             let fd = isFullDuplexActiveOnQueue(for: r)
             let cleared = stateMachine.clearImmediate(route: r, aecFullDuplex: fd)
             utteranceGenerations.removeAll()
+            renderingUtterance = nil
             aecProcessor.reset(estimatedHardwareDelayMs: aecProcessor.estimatedHardwareDelayMs)
             let flushed = flushPlayerNodeBuffersOnQueue(detachWhenStopped: false)
             publishSnapshotOnQueue(playerFlushDelta: flushed ? 1 : 0)
@@ -2843,7 +3323,7 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
         onPlaybackProgressChanged?(false, playedMs, nextPlaybackGen)
 
         let stopSynth = { [weak self] in
-            guard let self else { return }
+            guard let self, self.currentPlaybackGeneration == nextPlaybackGen else { return }
             if self.synthesizer.isSpeaking {
                 self.synthesizer.stopSpeaking(at: .immediate)
             }
@@ -2878,12 +3358,14 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
             let prevSpeaking = stateMachine.isSpeaking
             let prevGated = stateMachine.shouldGateMicInput(nowMs: nowMs)
             let newRoute = outputRouteProvider()
+            resetLiveEchoOnQueue()
             let fd = isFullDuplexActiveOnQueue(for: newRoute)
 
             var flushedDelta = 0
             if engineStopped {
                 cancelTailTimerOnQueue()
                 utteranceGenerations.removeAll()
+                renderingUtterance = nil
                 if playbackEngine.isRunning {
                     playbackEngine.stop()
                 }
@@ -2942,18 +3424,23 @@ public final class SpeechManager: NSObject, @unchecked Sendable, AVSpeechSynthes
     }
 
     public func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        handleSynthesizerUtteranceEnded(utterance)
+        handleSynthesizerUtteranceEnded(utterance, fromWriter: true)
     }
 
-    private func handleSynthesizerUtteranceEnded(_ utterance: AVSpeechUtterance) {
+    private func handleSynthesizerUtteranceEnded(_ utterance: AVSpeechUtterance, fromWriter: Bool = false) {
         let key = ObjectIdentifier(utterance)
         audioStateQueue.async { [weak self] in
             guard let self else { return }
+            guard fromWriter || self.renderingUtterance != key else { return }
+            if self.renderingUtterance == key { self.renderingUtterance = nil }
             guard let boundGen = self.utteranceGenerations.removeValue(forKey: key) else {
                 return
             }
             let nowMs = self.monotonicClock()
             let r = self.outputRouteProvider()
+            if boundGen == self.stateMachine.playbackGeneration && self.stateMachine.pendingPCMCount == 0 {
+                self.resetLiveEchoOnQueue()
+            }
             let fd = self.isFullDuplexActiveOnQueue(for: r)
             let res = self.stateMachine.completeSynthUtterance(
                 generation: boundGen,

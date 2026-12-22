@@ -158,6 +158,17 @@ async function startMockXaiRealtimeServer(): Promise<MockXaiServer> {
   };
 }
 
+// A pong proves all prior provider events crossed the same socket.
+async function flushVoiceEvents(
+  server: Awaited<ReturnType<typeof startMockXaiRealtimeServer>>,
+): Promise<void> {
+  const pongs = () =>
+    server.receivedJson.filter((event) => event.type === "pong").length;
+  const before = pongs();
+  server.sendServerEvent({ type: "ping" });
+  await waitFor(() => pongs() > before);
+}
+
 async function waitFor(
   predicate: () => boolean,
   timeoutMs = 2500,
@@ -267,9 +278,152 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
     }
   });
 
+  it.each(["muted", "paused", "unavailable"] as const)(
+    "retires an input when the native mic becomes %s, including a late completion after resume",
+    async (state) => {
+      const xai = await startMockXaiRealtimeServer();
+      const executedTurns: string[] = [];
+      const model: ModelAdapter = {
+        id: "test",
+        provider: "fake",
+        model: "scripted",
+        supportsVision: true,
+        async *planStream(input: PlannerTurnInput): AsyncIterable<string> {
+          executedTurns.push(input.userText);
+          yield "done\n";
+        },
+      };
+      const engine = new SkydiveEngine({
+        modelAdapter: model,
+        settings: {
+          mode: "dry-run",
+          voiceMode: "xai-live",
+          spokenRepliesEnabled: true,
+        },
+        xaiConfig: {
+          apiKey: randomUUID(),
+          webSocketUrl: xai.url,
+          loopbackTestToken: SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
+        },
+      });
+      const socketPath = await engine.start();
+      const client = new SkydiveControlClient({
+        socketPath,
+        authToken: engine.authToken,
+      });
+      await client.connect();
+
+      try {
+        client.sendJson("input.audio.start", {
+          sample_rate: 24000,
+          commit: true,
+        });
+        await waitFor(() =>
+          xai.receivedJson.some((m) => m.type === "session.update"),
+        );
+
+        const transcripts: string[] = [];
+        engine.on("voiceTranscript", (text) => transcripts.push(text));
+        let seq = 0;
+        const freshAudio = async (audio = makeSinePcm16(40)) => {
+          const before = xai.receivedBinaryBytes();
+          client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), ++seq, audio);
+          await waitFor(() => xai.receivedBinaryBytes() > before);
+        };
+        const sendTurn = (item: string) => {
+          xai.sendServerEvent({
+            type: "conversation.item.input_audio_transcription.completed",
+            item_id: item,
+            transcript: "Move the pointer beside the calendar",
+          });
+          xai.sendServerEvent({
+            type: "response.created",
+            response: { id: item },
+          });
+          xai.sendServerEvent({
+            type: "response.function_call_arguments.done",
+            response_id: item,
+            call_id: "call-" + item,
+            name: "skydive_act",
+            arguments: JSON.stringify({
+              instruction: "Move the pointer beside the calendar",
+              user_requested_action: true,
+            }),
+          });
+        };
+        await freshAudio();
+        let heard = false;
+        client.on("message", (m: SkydiveEnvelope) => {
+          if (
+            m.type === "computer.label.updated" &&
+            m.data.state === "listening"
+          )
+            heard = true;
+        });
+        xai.sendServerEvent({
+          type: "input_audio_buffer.speech_started",
+          item_id: "before",
+        });
+        xai.sendServerEvent({
+          type: "conversation.item.input_audio_transcription.updated",
+          item_id: "before",
+          transcript: "Move",
+        });
+        await waitFor(() => heard);
+        let observed = false;
+        engine.on("micState", (event) => {
+          if (event.state === state) observed = true;
+        });
+        client.sendJson("mic.state", { state });
+        await waitFor(() => observed);
+        sendTurn("before");
+        await flushVoiceEvents(xai);
+        expect(transcripts).toEqual([]);
+        expect(executedTurns).toHaveLength(0);
+        xai.sendServerEvent({
+          type: "input_audio_buffer.speech_started",
+          item_id: "while",
+        });
+        sendTurn("while");
+        await flushVoiceEvents(xai);
+        expect(executedTurns).toHaveLength(0);
+        expect(
+          xai.receivedJson.some((m) => m.type === "input_audio_buffer.clear"),
+        ).toBe(true);
+        expect(transcripts).toEqual([]);
+        client.sendJson("mic.state", { state: "listening" });
+        await freshAudio(makeSilencePcm16(40));
+        xai.sendServerEvent({
+          type: "input_audio_buffer.speech_started",
+          item_id: "during-silence",
+        });
+        sendTurn("during-silence");
+        await flushVoiceEvents(xai);
+        expect(executedTurns).toHaveLength(0);
+        expect(transcripts).toEqual([]);
+        await freshAudio();
+        sendTurn("while");
+        sendTurn("no-boundary");
+        xai.sendServerEvent({
+          type: "input_audio_buffer.speech_started",
+          item_id: "new",
+        });
+        sendTurn("new");
+        await waitFor(() => executedTurns.length > 0);
+        expect(executedTurns).toHaveLength(1);
+        expect(transcripts).toEqual(["Move the pointer beside the calendar"]);
+      } finally {
+        await client.close();
+        await engine.stop();
+        await xai.close();
+      }
+    },
+  );
+
   it("A01-A05, A11, A15: enforces final-transcript tool auth, per-turn mode clamping, FIFO tool serialization, markup silencing, and Escape cancel on xai-live", async () => {
     const xai = await startMockXaiRealtimeServer();
     const executedTurns: Array<{ text: string; mode: string }> = [];
+    let virtualNowMs = 10_000;
 
     const model: ModelAdapter = {
       id: "scripted-vlm",
@@ -293,6 +447,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
 
     const engine = new SkydiveEngine({
       modelAdapter: model,
+      nowMs: () => virtualNowMs,
       settings: {
         mode: "drive",
         voiceMode: "xai-live",
@@ -345,6 +500,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       });
       xai.sendServerEvent({
         type: "response.function_call_arguments.done",
+        response_id: "resp-noise",
         call_id: "call-noise",
         name: "skydive_act",
         arguments: JSON.stringify({ instruction: "Click submit" }),
@@ -371,6 +527,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       });
       xai.sendServerEvent({
         type: "response.function_call_arguments.done",
+        response_id: "resp-interim",
         call_id: "call-interim",
         name: "skydive_act",
         arguments: JSON.stringify({ instruction: "open calculator" }),
@@ -395,6 +552,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       });
       xai.sendServerEvent({
         type: "response.function_call_arguments.done",
+        response_id: "resp-bg",
         call_id: "call-bg",
         name: "skydive_act",
         arguments: JSON.stringify({ instruction: "press 5" }),
@@ -426,20 +584,24 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       const cleanPcm = Buffer.alloc(2000, 0x11);
       xai.sendServerEvent({
         type: "response.output_audio.delta",
+        response_id: "resp-real",
         delta: cleanPcm.toString("base64"),
       });
       xai.sendServerEvent({
         type: "response.output_audio.done",
+        response_id: "resp-real",
       });
       // Issue 2 tool calls in the same response -> must serialize FIFO without killing call 1!
       xai.sendServerEvent({
         type: "response.function_call_arguments.done",
+        response_id: "resp-real",
         call_id: "call-guide-1",
         name: "skydive_guide",
         arguments: JSON.stringify({ instruction: "Highlight target" }),
       });
       xai.sendServerEvent({
         type: "response.function_call_arguments.done",
+        response_id: "resp-real",
         call_id: "call-act-2",
         name: "skydive_act",
         arguments: JSON.stringify({
@@ -480,7 +642,22 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       expect(ttsFrames.length).toBeGreaterThan(0);
 
       // A05: Switch user mode to dry-run -> skydive_act({ mode: "drive" }) MUST clamp to dry-run
+      // The next human turn starts after the 2,000-byte reply and its acoustic tail.
+      virtualNowMs += 500;
+      const beforeModeChange = xai.receivedBinaryBytes();
+      const clears = () =>
+        xai.receivedJson.filter((m) => m.type === "input_audio_buffer.clear")
+          .length;
+      const beforeModeClears = clears();
       engine.updateSetting("mode", "dry-run");
+      await waitFor(() => clears() > beforeModeClears);
+      client.sendBinary(
+        BINARY_KIND_MIC_PCM16,
+        Date.now(),
+        1,
+        makeSinePcm16(40),
+      );
+      await waitFor(() => xai.receivedBinaryBytes() > beforeModeChange);
       xai.sendServerEvent({
         type: "input_audio_buffer.speech_started",
         item_id: "in-dry",
@@ -496,6 +673,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       });
       xai.sendServerEvent({
         type: "response.function_call_arguments.done",
+        response_id: "resp-dry",
         call_id: "call-dry",
         name: "skydive_act",
         arguments: JSON.stringify({
@@ -518,6 +696,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
 
       // A15: Escape / commit:false MUST clear input buffer (NOT append 700ms silence) and revoke auth
       const bytesBeforeAbort = xai.receivedBinaryBytes();
+      const clearsBeforeAbort = clears();
       xai.sendServerEvent({
         type: "input_audio_buffer.speech_started",
         item_id: "in-aborted",
@@ -528,9 +707,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
         transcript: "Do something cancelled",
       });
       client.sendJson("input.audio.end", { sample_rate: 24000, commit: false });
-      await waitFor(() =>
-        xai.receivedJson.some((m) => m.type === "input_audio_buffer.clear"),
-      );
+      await waitFor(() => clears() > clearsBeforeAbort);
       expect(xai.receivedBinaryBytes()).toBe(bytesBeforeAbort);
     } finally {
       await client.close();
@@ -1016,25 +1193,23 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
           user_requested_action: true,
         }),
       });
-      await waitFor(() =>
+      await flushVoiceEvents(xai);
+      expect(
         xai.receivedJson.some(
           (m) =>
             m.type === "conversation.item.create" &&
             (m.item as { call_id?: string })?.call_id === "call-after-esc-1",
         ),
-      );
+      ).toBe(false);
       expect(executed).toHaveLength(0);
 
       // 1b. R2-P0-02 (Post-speech_started Escape): new mic audio resumes, speech_started arrives FIRST, then Escape, then late transcription.completed -> ZERO execution!
       session.sendMicPcm16(makeSinePcm16(40));
-      let sawSpeechStarted = false;
       xai.sendServerEvent({
         type: "input_audio_buffer.speech_started",
         item_id: "in-esc-2",
       });
-      await new Promise((r) => setTimeout(r, 15));
-      sawSpeechStarted = true;
-      expect(sawSpeechStarted).toBe(true);
+      await flushVoiceEvents(xai);
       session.handleAudioEnd(false);
       xai.sendServerEvent({
         type: "conversation.item.input_audio_transcription.completed",
@@ -1055,13 +1230,14 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
           user_requested_action: true,
         }),
       });
-      await waitFor(() =>
+      await flushVoiceEvents(xai);
+      expect(
         xai.receivedJson.some(
           (m) =>
             m.type === "conversation.item.create" &&
             (m.item as { call_id?: string })?.call_id === "call-after-esc-2",
         ),
-      );
+      ).toBe(false);
       expect(executed).toHaveLength(0);
 
       // Resume microphone for subsequent test cases
@@ -1485,6 +1661,8 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       await new Promise((r) => setTimeout(r, 20));
 
       const bytesBeforeSpeaker = xai.receivedBinaryBytes();
+      const transcripts: string[] = [];
+      engine.on("voiceTranscript", (text) => transcripts.push(text));
       const clearsBeforeSpeaker = hostMessages.filter(
         (m) => m.type === "audio.clear",
       ).length;
@@ -1500,6 +1678,11 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
       xai.sendServerEvent({
         type: "input_audio_buffer.speech_started",
         item_id: "spurious-echo-1",
+      });
+      xai.sendServerEvent({
+        type: "conversation.item.input_audio_transcription.updated",
+        item_id: "spurious-echo-1",
+        transcript: "stop",
       });
       await new Promise((r) => setTimeout(r, 40));
 
@@ -1543,6 +1726,13 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
           bytesBeforeSpeaker + expectedResumedBytes,
       );
 
+      // A completion for a suppressed speaker echo is still invalid after the tail.
+      xai.sendServerEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "spurious-echo-1",
+        transcript: "stop",
+      });
+
       // 3. Defensive TS-side guard (even without companion audio.playback_state):
       // streaming output audio gates speaker echo for audio duration + 450ms tail.
       const prevTtsCount = ttsFrames.length;
@@ -1555,6 +1745,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
         ),
       });
       await waitFor(() => ttsFrames.length > prevTtsCount);
+      expect(transcripts).toEqual([]);
       for (const chunk of sliceFrames(makeSinePcm16(160, 24_000, 24_000))) {
         client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), micSeq++, chunk);
       }
@@ -1595,7 +1786,36 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
             cancelsBeforeTyped,
       );
 
-      // 5. Headphones route keeps full-duplex instant barge-in wide open!
+      // A queued packet for the canceled speaker reply must not replay.
+      const framesAfterTyped = ttsFrames.length;
+      xai.sendServerEvent({
+        type: "response.output_audio.delta",
+        response_id: "resp-speaker-1",
+        delta: Buffer.from(makeSinePcm16(160, 24_000, 10_000)).toString(
+          "base64",
+        ),
+      });
+
+      // 5. A fresh microphone turn on headphones still supports barge-in.
+      client.sendJson("audio.playback_state", {
+        playing: false,
+        route: "headphones",
+        tail_ms: 0,
+      });
+      const beforeNewInput = xai.receivedBinaryBytes();
+      for (const chunk of sliceFrames(makeSinePcm16(40, 24_000, 18_000))) {
+        client.sendBinary(BINARY_KIND_MIC_PCM16, Date.now(), micSeq++, chunk);
+      }
+      await waitFor(() => xai.receivedBinaryBytes() > beforeNewInput);
+      xai.sendServerEvent({
+        type: "input_audio_buffer.committed",
+        item_id: "headphones-user",
+      });
+      xai.sendServerEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "headphones-user",
+        transcript: "Hello",
+      });
       xai.sendServerEvent({
         type: "response.created",
         response: { id: "resp-headphones-1" },
@@ -1606,6 +1826,7 @@ describe("Skydive Dual-Brain Live Voice & Adversarial Acceptance (A01-A24)", () 
         tail_ms: 0,
       });
       await new Promise((r) => setTimeout(r, 20));
+      expect(ttsFrames).toHaveLength(framesAfterTyped);
 
       const bytesBeforeHeadphones = xai.receivedBinaryBytes();
       const clearsBeforeHeadphones = hostMessages.filter(

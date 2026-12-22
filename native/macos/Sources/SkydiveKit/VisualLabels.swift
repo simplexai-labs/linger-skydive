@@ -3,6 +3,14 @@ import CryptoKit
 import Foundation
 import Vision
 
+/// The hit belongs to this capture only. No AX handle or text-field value
+/// survives the native lookup, and no hit is stored in PreparedLabels.
+public enum VisualLabelHit: Sendable {
+    case text
+    case unverifiedControl
+    case control(pid: pid_t, AXElementEntry)
+}
+
 /// On-demand, local-only text boxes inside the selected drawing surface.
 struct VisualLabels {
     var entries: [JSONValue] = []
@@ -54,7 +62,7 @@ struct VisualLabels {
         area: CGRect,
         prepared: [Recognition]? = nil,
         excludedWindowRects: [CGRect] = [],
-        axActionableChecker: ((CGPoint, CGRect) -> Bool)? = nil
+        axActionableChecker: ((CGPoint, CGRect) -> VisualLabelHit)? = nil
     ) -> Self {
         guard let crop = crop(image, display: display, area: area) else { return Self() }
         let sx = CGFloat(image.width) / display.width
@@ -82,7 +90,29 @@ struct VisualLabels {
             ]
             if let checker = axActionableChecker {
                 let center = CGPoint(x: rect.midX, y: rect.midY)
-                entry["ax_actionable"] = .bool(checker(center, rect))
+                switch checker(center, rect) {
+                case .text:
+                    entry["ax_actionable"] = .bool(false)
+                case .unverifiedControl:
+                    // Retain the original hit bit. It grants no permission.
+                    entry["ax_actionable"] = .bool(true)
+                case let .control(pid, item):
+                    entry["ax_actionable"] = .bool(true)
+                    if let enabled = item.enabled, let isDefault = item.isDefault,
+                       let isCancel = item.isCancel, let inDialog = item.inDialog,
+                       let shortcut = item.shortcut {
+                        var target: [String: JSONValue] = [
+                            "pid": .int(Int64(pid)), "role": .string(item.role), "name": .string(item.name),
+                            "bounds": .array(item.bounds.map { .double($0) }),
+                            "actions": .array(item.actions.map { .string($0) }),
+                            "enabled": .bool(enabled), "is_default": .bool(isDefault),
+                            "is_cancel": .bool(isCancel), "in_dialog": .bool(inDialog),
+                            "shortcut": .string(shortcut),
+                        ]
+                        if let id = item.axIdentifier, !id.isEmpty { target["ax_identifier"] = .string(id) }
+                        entry["ax_target"] = .object(target)
+                    }
+                }
             }
             labels.entries.append(.object(entry))
         }

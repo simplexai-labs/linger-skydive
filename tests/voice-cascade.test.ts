@@ -13,6 +13,7 @@ import {
   VoiceIntentRouter,
   VoiceSessionController,
   parseVoiceRouteResponse,
+  isSpokenContinue,
   isSpokenStop,
   type HostToCompanionMessage,
   type SttAdapter,
@@ -64,6 +65,30 @@ async function waitFor(
 }
 
 describe("Pillar 1: Language-Agnostic Text-Only VoiceIntentRouter", () => {
+  it("uses only complete, standalone commands to resume a paused turn", () => {
+    for (const phrase of [
+      "don't stop",
+      "Don't stop, keep going!",
+      "Continue.",
+      "Resume",
+      "\u4e0d\u8981\u505c\uff0c\u7ee7\u7eed",
+      "\u522b\u505c",
+      "\u7ee7\u7eed\u6267\u884c",
+    ])
+      expect(isSpokenContinue(phrase)).toBe(true);
+    for (const phrase of [
+      "stop",
+      "please resume?",
+      "don't continue",
+      "resume payment",
+      "\u4e0d\u8981\u7ee7\u7eed",
+      "\u7ee7\u7eed\u4ed8\u6b3e",
+      "continue, stop",
+      "continue typing",
+    ])
+      expect(isSpokenContinue(phrase)).toBe(false);
+  });
+
   it("accepts repeated stops but never matches quoted, negated or compound requests", () => {
     expect(isSpokenStop("请停止当前任务。请停止当前任务。", true)).toBe(true);
     expect(isSpokenStop("请停止当前任幕。", true)).toBe(true);
@@ -78,6 +103,289 @@ describe("Pillar 1: Language-Agnostic Text-Only VoiceIntentRouter", () => {
     ]) {
       expect(isSpokenStop(text, true)).toBe(false);
     }
+  });
+
+  it.each([
+    "stop",
+    "cancel",
+    "\u505c",
+    "\u505c\u6b62",
+    "\u505c\u4e0b",
+    "\u53d6\u6d88",
+    "effect_unknown",
+    "release_failed",
+  ])(
+    "stops on a live partial or uncertain release before endpointing: %s",
+    async (text) => {
+      const engine = new SkydiveEngine({
+        settings: {
+          mode: "drive",
+          provider: "fake",
+          speculativeVoicePrefetch: false,
+        },
+        modelAdapter: new FakeModelAdapter({
+          scriptedLines: ["move 15 12", "move 22 38", "done"],
+        }),
+        awaitCommandResults: true,
+      });
+      const client = new SkydiveControlClient({
+        authToken: engine.authToken,
+        socketPath: await engine.start(),
+        capabilities: [
+          "speech_hold_v2",
+          "hold_epoch",
+          "turn_cancel",
+          "voice.partial_stop_v1",
+        ],
+      });
+      const messages: HostToCompanionMessage[] = [];
+      client.on("message", (msg: HostToCompanionMessage) => {
+        messages.push(msg);
+        if (
+          msg.type === "computer.commands" &&
+          msg.data.cmds[0]?.verb === "release"
+        )
+          client.sendJson("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+          });
+      });
+      try {
+        const ready = once(engine, "companionAuthenticated");
+        await client.connect(true);
+        await ready;
+        const turn = engine.runTurn("move twice", {
+          requiresVision: false,
+          maxTurns: 1,
+        });
+        await waitFor(() =>
+          messages.some((m) => m.type === "computer.commands"),
+        );
+        if (text === "effect_unknown" || text === "release_failed") {
+          client.sendJson("voice.speech_onset", {
+            seq: 5,
+            release_status: text,
+          });
+          expect((await turn).cancelledReason).toBe(text);
+          await waitFor(() => messages.some((m) => m.type === "turn.cancel"));
+          expect(engine.planner.isHeld).toBe(false);
+          expect(
+            messages
+              .filter((m) => m.type === "computer.commands")
+              .flatMap((m) => m.data.cmds)
+              .filter((c) => c.verb !== "release"),
+          ).toHaveLength(1);
+          return;
+        }
+        client.sendJson("voice.speech_onset", { seq: 5 });
+        await waitFor(() => engine.planner.isHeld);
+        client.sendJson("voice.partial_transcript", {
+          seq: 4,
+          partial_text: "stop",
+        });
+        client.sendJson("voice.partial_transcript", {
+          seq: 5,
+          partial_text: "don't stop",
+        });
+        client.sendJson("voice.partial_transcript", {
+          seq: 5,
+          partial_text: "\u4e0d\u8981\u505c",
+        });
+        await new Promise((r) => setTimeout(r, 20));
+        expect(engine.planner.isHeld).toBe(true);
+        const before = performance.now();
+        client.sendJson("voice.partial_transcript", {
+          seq: 5,
+          partial_text: text,
+        });
+        await waitFor(
+          () => messages.some((m) => m.type === "turn.cancel"),
+          320,
+        );
+        expect(performance.now() - before).toBeLessThan(350);
+        expect((await turn).ok).toBe(false);
+        expect(engine.planner.isHeld).toBe(false);
+        expect(
+          messages
+            .filter((m) => m.type === "computer.commands")
+            .flatMap((m) => m.data.cmds)
+            .filter((c) => c.verb !== "release"),
+        ).toHaveLength(1);
+      } finally {
+        await client.close();
+        await engine.stop();
+      }
+    },
+  );
+
+  it.each(["stop", "resume", "stalled"])(
+    "keeps an interrupted timed key attached to the speech decision: %s",
+    async (decision) => {
+      const engine = new SkydiveEngine({
+        settings: {
+          mode: "drive",
+          provider: "fake",
+          speculativeVoicePrefetch: false,
+        },
+        modelAdapter: new FakeModelAdapter({
+          scriptedLines: ["hold space", "done"],
+        }),
+        ...(decision === "stalled"
+          ? {
+              speechHoldTimeoutMs: 1000,
+              voiceRouterTimeoutMs: 5000,
+              voiceRouterModel: {
+                classify: () => new Promise<string>(() => {}),
+              },
+            }
+          : {}),
+        awaitCommandResults: true,
+      });
+      const client = new SkydiveControlClient({
+        authToken: engine.authToken,
+        socketPath: await engine.start(),
+        capabilities: [
+          "timed_key_hold",
+          "speech_hold_v2",
+          "hold_epoch",
+          "turn_cancel",
+          "voice.partial_stop_v1",
+        ],
+      });
+      const messages: HostToCompanionMessage[] = [];
+      client.on("message", (msg: HostToCompanionMessage) => {
+        messages.push(msg);
+        if (
+          msg.type === "computer.commands" &&
+          msg.data.cmds[0]?.verb === "release"
+        )
+          client.sendJson("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+          });
+      });
+      try {
+        const ready = once(engine, "companionAuthenticated");
+        await client.connect(true);
+        await ready;
+        const turn = engine.runTurn("Hold space for 5 seconds", {
+          requiresVision: false,
+          maxTurns: 1,
+          scriptedInstantLines: ["hold space"],
+        });
+        await waitFor(() =>
+          messages.some((m) => m.type === "computer.commands"),
+        );
+        const press = messages.find((m) => m.type === "computer.commands");
+        if (press?.type !== "computer.commands")
+          throw new Error("missing hold");
+        expect(press.data.cmds[0]?.args).toEqual(["space", 5000]);
+        client.sendJson("voice.speech_onset", { seq: 8 });
+        await waitFor(() => engine.planner.isHeld);
+        client.sendJson("computer.command.results", {
+          cmd_id: press.data.cmd_id,
+          ok: false,
+          code: "effect_unknown",
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        expect(engine.planner.isRunning).toBe(true);
+        expect(engine.planner.isHeld).toBe(true);
+        if (decision === "stop") {
+          client.sendJson("voice.partial_transcript", {
+            seq: 8,
+            partial_text: "\u505c",
+          });
+        } else if (decision === "stalled") {
+          client.sendJson("input.text", {
+            text: "I was wondering",
+            source: "voice",
+          });
+          await waitFor(() => !engine.planner.isHeld, 1800);
+        } else engine.planner.releaseHold(true);
+        const result = await turn;
+        expect(result.ok).toBe(false);
+        if (decision !== "resume")
+          expect(result.cancelledReason).toBe("user_stop");
+        else expect(result.error).toContain("effect_unknown");
+        expect(engine.planner.isHeld).toBe(false);
+        expect(
+          messages.filter(
+            (m) =>
+              m.type === "computer.commands" &&
+              m.data.cmds[0]?.verb !== "release",
+          ),
+        ).toHaveLength(1);
+      } finally {
+        engine.stopSession("user_stop");
+        await client.close();
+        await engine.stop();
+      }
+    },
+  );
+
+  it.each([10, 20, 40, 60])(
+    "holds at 120 ms of sustained verified speech with %i ms packets",
+    (ms) => {
+      const onsets: number[] = [],
+        clears: string[] = [];
+      let gated = true;
+      const voice = new VoiceSessionController({
+        isAgentBusy: () => true,
+        isAgentSpeaking: () => true,
+        isSpeakerEchoGated: () => gated,
+        onSendAudioClear: (reason) => clears.push(reason),
+        onTranscript: () => {},
+        onStopRequested: () => {
+          throw new Error("not a stop");
+        },
+        onSpeechOnset: (seq) => onsets.push(seq),
+        voiceMode: "local-live",
+        sttAdapter: {
+          id: "hold-only",
+          async transcribe() {
+            throw new Error("no transcript");
+          },
+        },
+      });
+      voice.handleAudioStart(24_000);
+      const tone = makePcm16Tone(ms);
+      for (let i = 0; i < 240 / ms; i++) voice.handleMicPcm16(tone, i);
+      expect(onsets).toEqual([]);
+      gated = false;
+      for (let i = 1; i < 120 / ms; i++) voice.handleMicPcm16(tone, i);
+      voice.handleMicPcm16(makePcm16Silence(ms), 0);
+      for (let i = 1; i < 120 / ms; i++) voice.handleMicPcm16(tone, i);
+      expect(clears).toEqual([]);
+      voice.handleMicPcm16(tone, 99);
+      voice.handleMicPcm16(tone, 100);
+      expect(onsets).toEqual([99]);
+      expect(clears).toEqual(["user_barge_in"]);
+      voice.dispose();
+    },
+  );
+
+  it("recognizes a speculative stop with prefetch disabled even while waiting for release", () => {
+    let stops = 0;
+    let suppressed = true;
+    const session = new VoiceSessionController({
+      isAgentBusy: () => true,
+      isSpeakerEchoGated: () => suppressed,
+      speculativePrefetchEnabled: false,
+      onSendAudioClear: () => {},
+      onTranscript: () => {},
+      onStopRequested: () => {
+        stops += 1;
+      },
+      voiceMode: "push-to-talk",
+    });
+    session.handleAudioStart(24000, true);
+    session.handleSpeculativePause(1, 360, "cancel");
+    suppressed = false;
+    session.handleSpeculativePause(2, 360, "do not cancel");
+    expect(stops).toBe(0);
+    session.handleSpeculativePause(3, 360, "\u505c\u4e0b");
+    expect(stops).toBe(1);
+    session.dispose();
   });
 
   it("preserves the native utterance across PCM detection and long mid-phrase silence", async () => {
@@ -865,6 +1173,104 @@ describe("Local recognition lifecycle", () => {
     },
   );
 
+  it.each(["resumed", "next recording"] as const)(
+    "invalidates late non-prefetched recognition on %s without losing the next audio",
+    async (event) => {
+      const { voice, requests, record, transcripts, stops } =
+        delayedRecognition(false);
+      try {
+        record();
+        const earlier = voice.handleAudioEnd(true);
+        expect(requests).toHaveLength(1);
+        if (event === "resumed") voice.handleSpeechResumed();
+        else record(true);
+        requests[0]!.finish("open Notes");
+        expect(await earlier).toBeUndefined();
+        expect(requests[0]!.signal?.aborted).toBe(true);
+        if (event === "resumed") record(true);
+        const next = voice.handleAudioEnd(true);
+        requests[1]!.finish("do not open it");
+        await next;
+        expect(transcripts).toEqual(["do not open it"]);
+        expect(stops).toEqual([]);
+      } finally {
+        voice.dispose();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "never submits or retries the first clause after resumed speech with completed=%s",
+    async (completed) => {
+      const {
+        voice,
+        requests,
+        record,
+        pause,
+        transcripts,
+        stops,
+        speculative,
+      } = delayedRecognition(true);
+      try {
+        record();
+        pause(200);
+        expect(requests).toHaveLength(1);
+        const first = "\u6253\u5f00";
+        if (completed) {
+          requests[0]!.finish(first);
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(speculative).toEqual([first]);
+        }
+        const pending = voice.handleAudioEnd(true);
+        voice.handleSpeechResumed();
+        if (!completed) requests[0]!.finish(first);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(requests).toHaveLength(1);
+        expect(transcripts).toEqual([]);
+        expect(stops).toEqual([]);
+        expect(await pending).toBeUndefined();
+        record(true);
+        const next = voice.handleAudioEnd(true);
+        const edited = first + "\u2026\u4e0d\uff0c\u522b\u6253\u5f00";
+        requests[1]!.finish(edited);
+        expect(await next).toBe(edited);
+        expect(transcripts).toEqual([edited]);
+      } finally {
+        voice.dispose();
+      }
+    },
+  );
+
+  it.each([
+    ["Stop?", false],
+    ["Cancel that?", false],
+    ["Don't stop!", false],
+    ["\u4e0d\u8981\u505c\u6b62", false],
+    ["Stop Skydive!", true],
+    ["Cancel that.", true],
+    ["\u505c\u4e0b", true],
+    ["\u53d6\u6d88", true],
+  ] as const)(
+    "checks final and prefetched stops consistently for %s",
+    async (phrase, expected) => {
+      for (const prefetch of [false, true]) {
+        const { voice, requests, record, pause, transcripts, stops } =
+          delayedRecognition(prefetch);
+        try {
+          record();
+          if (prefetch) pause(200);
+          const final = voice.handleAudioEnd(true);
+          requests[0]!.finish(phrase);
+          await final;
+          expect(stops).toEqual(expected ? ["user_stop"] : []);
+          expect(transcripts).toEqual(expected ? [] : [phrase]);
+        } finally {
+          voice.dispose();
+        }
+      }
+    },
+  );
+
   it("drops a completed prefetch cleared between the VAD endpoint and dispatch", async () => {
     const { voice, requests, record, pause, transcripts, speculative } =
       delayedRecognition(true);
@@ -1029,6 +1435,165 @@ describe("Pillar 3: Speculative ASR + Route Prefetch (Zero-Action & Generation-F
     expect(transcripts).toEqual(["open Calculator"]);
     controller.dispose();
   });
+
+  it("discards in-flight speech recognition on physical takeover before classification", async () => {
+    const heard: string[] = [];
+    let signal: AbortSignal | undefined;
+    let finish!: (text: string) => void;
+    const pending = new Promise<string>((resolve) => {
+      finish = resolve;
+    });
+    const engine = new SkydiveEngine({
+      settings: {
+        mode: "drive",
+        provider: "fake",
+        voiceMode: "local-live",
+        instantCommandsEnabled: false,
+        speculativeVoicePrefetch: false,
+      },
+      sttAdapter: {
+        id: "takeover",
+        async transcribe(_wav, options) {
+          signal = options?.signal;
+          return { text: await pending, durationMs: 320 };
+        },
+      },
+      modelAdapter: new FakeModelAdapter({ scriptedLines: ["done"] }),
+    });
+    const client = new SkydiveControlClient({
+      socketPath: await engine.start(),
+      authToken: engine.authToken,
+    });
+    engine.on("voiceTranscript", (t) => heard.push(t));
+    try {
+      const ready = once(engine, "companionAuthenticated");
+      await client.connect(true);
+      await ready;
+      client.sendJson("input.audio.start", {
+        sample_rate: 24000,
+        until_release: true,
+      });
+      let seq = 0;
+      for (const chunk of slice40ms(makePcm16Tone(320)))
+        client.sendBinary(
+          BINARY_KIND_MIC_PCM16,
+          Date.now() / 1000,
+          ++seq,
+          chunk,
+        );
+      client.sendJson("input.audio.end", { sample_rate: 24000, commit: true });
+      await waitFor(() => !!signal);
+      const took = once(engine, "inputNack");
+      client.sendJson("computer.input.nack", {
+        reason: "user_takeover",
+        held_released: [],
+      });
+      await took;
+      finish("open Notes");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(heard).toEqual([]);
+      expect(signal?.aborted).toBe(true);
+    } finally {
+      finish("");
+      await client.close();
+      await engine.stop();
+    }
+  });
+
+  it.each(["retraction", "resumed", "display", "takeover"] as const)(
+    "retires the read-only voice candidate on %s without dispatch",
+    async (event) => {
+      let calls = 0;
+      let release!: () => void;
+      const waiting = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const signals: (AbortSignal | undefined)[] = [];
+      const engine = new SkydiveEngine({
+        awaitCommandResults: false,
+        settings: {
+          mode: "drive",
+          provider: "fake",
+          instantCommandsEnabled: false,
+          speculativeVoicePrefetch: true,
+        },
+        voiceRouterModel: {
+          async classify(_input, _system, signal) {
+            calls++;
+            signals.push(signal);
+            await waiting;
+            return JSON.stringify({ intent: "open_app", app: "Notes" });
+          },
+        },
+      });
+      const socketPath = await engine.start();
+      const client = new SkydiveControlClient({
+        socketPath,
+        authToken: engine.authToken,
+      });
+      let dispatched = 0,
+        decisions = 0;
+      client.on("message", (m) => {
+        if (m.type === "computer.commands" && m.data.cmds.length) dispatched++;
+      });
+      engine.on("voiceRouteDecision", () => {
+        decisions++;
+      });
+      const first = "\u6253\u5f00\u5907\u5fd8\u5f55";
+      try {
+        await client.connect(true);
+        client.sendJson("voice.speculative_pause", {
+          seq: 1,
+          pause_ms: 360,
+          partial_text: first,
+        });
+        await waitFor(() => calls === 1);
+        if (event === "display") {
+          client.sendJson("media.frame.meta", {
+            seq: 1,
+            frame_gen: 2,
+            display_id: 2,
+            width: 1440,
+            height: 900,
+            scale: 2,
+            active_display_rect: [0, 0, 1440, 900],
+            displays: [],
+            frontmost_bundle_id: "com.example.target",
+            cursor: { x: 1, y: 1 },
+          });
+        } else if (event === "takeover") {
+          client.sendJson("computer.input.nack", {
+            reason: "user_takeover",
+            held_released: [],
+          });
+        } else if (event === "retraction") {
+          client.sendJson("input.text", {
+            source: "voice",
+            text: first + "\u2026\u4e0d\uff0c\u522b\u6253\u5f00",
+          });
+        } else {
+          const final = once(engine, "voiceTranscript");
+          client.sendJson("input.text", { source: "voice", text: first });
+          await final;
+          client.sendJson("voice.speech_resumed", { seq: 2 });
+        }
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        const cancelled = signals[0]?.aborted;
+        release();
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        expect({ cancelled, calls, decisions, dispatched }).toEqual({
+          cancelled: true,
+          calls: 1,
+          decisions: 0,
+          dispatched: 0,
+        });
+      } finally {
+        release();
+        await client.close();
+        await engine.stop("shutdown");
+      }
+    },
+  );
 
   it("prefetches zero-action VoiceIntentRouter on voice.speculative_pause, discards on voice.speech_resumed, and reuses on final voice input.text", async () => {
     let routerCalls = 0;

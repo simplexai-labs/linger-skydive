@@ -52,11 +52,12 @@ public enum SkydiveProtocolConstants {
         "hold_epoch",
         "timed_key_hold",
         "speech_hold_v2",
+        "voice.partial_stop_v1",
         "safety_guardian_v1",
         "guardian_patch_v1",
         "click_pacing_v1",
         "launcher_history_v1",
-    ]
+    ] + (WebRTCEchoCanceller.isAvailable ? ["audio.aec3_verified_v1"] : [])
 
     /// Monotonic uptime in milliseconds for cross-component freshness checks.
     public static func monotonicNowMs() -> Double {

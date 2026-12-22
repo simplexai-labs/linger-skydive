@@ -203,8 +203,25 @@ const rightStrip: MediaFrameMetaData = {
     { display_id: 3, pixel_rect: [1014, 140, 100, 56] },
   ],
   cursor: { x: -400, y: 125 },
+  capture_pid: 42,
   visual_labels: [
-    { text: "Next", bounds: [-410, 115, 20, 20], ax_actionable: true },
+    {
+      text: "Next",
+      bounds: [-410, 115, 20, 20],
+      ax_actionable: true,
+      ax_target: {
+        pid: 42,
+        role: "AXButton",
+        name: "Next",
+        bounds: [-410, 115, 20, 20],
+        actions: ["AXPress"],
+        enabled: true,
+        is_default: false,
+        is_cancel: false,
+        in_dialog: false,
+        shortcut: "",
+      },
+    },
     { text: "Other", bounds: [20, 115, 20, 20], ax_actionable: true },
   ],
 };

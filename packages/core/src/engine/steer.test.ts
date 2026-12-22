@@ -56,7 +56,10 @@ function makeFakeJpeg(seed: number): Uint8Array {
 
 function createSteerFixture(
   scriptedSteps: readonly (readonly string[])[],
-  options: { readonly freezeFrames?: boolean } = {},
+  options: {
+    readonly freezeFrames?: boolean;
+    readonly speech?: "resume" | "no_release";
+  } = {},
 ) {
   const composition = new MultiDisplayComposition();
   const ring = new FrameRing(12);
@@ -85,6 +88,11 @@ function createSteerFixture(
     sendSay() {},
     sendInkClear() {},
     sendInkDraw() {},
+    sendInspectRequest() {
+      if (!options.speech) return true;
+      pushFrame();
+      return true;
+    },
     sendCommands(payload) {
       rawDispatches.push(payload);
       for (const item of payload.cmds) {
@@ -93,11 +101,22 @@ function createSteerFixture(
       const nextSeq = pushFrame();
       planner.handleCommandResult({
         cmd_id: payload.cmd_id,
-        ok: true,
-        status: "succeeded",
+        ok: !(
+          options.speech === "no_release" &&
+          payload.cmds[0]?.line === "release all"
+        ),
+        status:
+          options.speech === "no_release" &&
+          payload.cmds[0]?.line === "release all"
+            ? "error"
+            : "succeeded",
         received_monotonic_ms: nextSeq * 100 - 10,
         completed_monotonic_ms: nextSeq * 100,
       });
+      if (options.speech && dispatchedLines.length === 1) {
+        planner.holdExecution("speech_onset", 4);
+        planner.releaseHold();
+      }
       return true;
     },
   };
@@ -199,6 +218,41 @@ describe("steer DSL parsing and safety", () => {
 });
 
 describe("PlannerLoop continuous steering", () => {
+  it.each(["resume", "no_release"] as const)(
+    "rechecks the same direction after speech: %s",
+    async (speech) => {
+      const { planner, dispatchedLines, rawDispatches } = createSteerFixture(
+        [["steer w"], ["steer w"], ['done "finished"']],
+        { speech },
+      );
+      const result = await planner.runTurn({
+        userText: "Walk forward",
+        mode: "drive",
+        coordinateSpace: "norm1000",
+        requiresVision: true,
+        maxTurns: 4,
+      });
+      expect(dispatchedLines.slice(0, 2)).toEqual(["hold w", "release all"]);
+      if (speech === "resume") {
+        expect(result.ok).toBe(true);
+        expect(dispatchedLines).toEqual([
+          "hold w",
+          "release all",
+          "hold w",
+          "release all",
+        ]);
+        expect(rawDispatches[2]?.frame_seq).toBeGreaterThan(
+          rawDispatches[1]!.frame_seq,
+        );
+      } else {
+        expect(result.ok).toBe(false);
+        expect(
+          dispatchedLines.filter((line) => line === "hold w"),
+        ).toHaveLength(1);
+      }
+    },
+  );
+
   it("applies differential hold/release transitions without releasing shared keys and auto-releases before press", async () => {
     const { planner, dispatchedLines } = createSteerFixture([
       ["steer w d"],
@@ -328,7 +382,8 @@ describe("AnthropicModelAdapter reasoningEffort", () => {
       ) as Record<string, unknown>;
       const sse =
         'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"steer w d\\n"}}\n\n' +
-        "data: [DONE]\n\n";
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n' +
+        'data: {"type":"message_stop"}\n\n';
       return new Response(sse, {
         status: 200,
         headers: { "content-type": "text/event-stream" },
@@ -366,7 +421,8 @@ describe("AnthropicModelAdapter reasoningEffort", () => {
       ) as Record<string, unknown>;
       const sse =
         'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"done \\"ok\\"\\n"}}\n\n' +
-        "data: [DONE]\n\n";
+        'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n' +
+        'data: {"type":"message_stop"}\n\n';
       return new Response(sse, {
         status: 200,
         headers: { "content-type": "text/event-stream" },

@@ -130,6 +130,15 @@ describe("C2B audio.playback_gen capability & monotonic playbackGeneration wire 
       client.sendJson("audio.playback.state", {
         speaking: true,
         played_ms: 40,
+        playback_gen: 4,
+        aec_full_duplex: true,
+      });
+      await delay(25);
+      expect(engine.isCompanionAecFullDuplexActive()).toBe(false);
+
+      client.sendJson("audio.playback.state", {
+        speaking: true,
+        played_ms: 40,
         playback_gen: 5,
         route: "speaker",
       });
@@ -146,7 +155,9 @@ describe("C2B audio.playback_gen capability & monotonic playbackGeneration wire 
       const client2 = new SkydiveControlClient({
         socketPath,
         authToken: engine.authToken,
-        capabilities: [...DEFAULT_COMPANION_CAPABILITIES],
+        capabilities: DEFAULT_COMPANION_CAPABILITIES.filter(
+          (cap) => cap !== "audio.aec3_verified_v1",
+        ),
       });
       await client2.connect();
       client2.sendJson("audio.playback.state", {
@@ -154,8 +165,10 @@ describe("C2B audio.playback_gen capability & monotonic playbackGeneration wire 
         played_ms: 40,
         playback_gen: 1,
         route: "speaker",
+        aec_full_duplex: true,
       });
       await delay(30);
+      expect(engine.isCompanionAecFullDuplexActive()).toBe(false);
       expect(engine.getCompanionPlaybackGeneration()).toBe(1);
       await client2.close();
     } finally {

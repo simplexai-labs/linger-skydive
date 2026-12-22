@@ -179,6 +179,13 @@ final class PairedPractice: NSView, NSTextFieldDelegate {
     func record(_ event: String, frames: [String: [Int]] = [:], control: String? = nil, cursorInside: Bool? = nil) {
         // Record only the fixture predicate, never arbitrary field values.
         func box(_ view: NSView) -> [CGFloat] {
+            // A titled window sits below the menu bar. Ink uses global
+            // top-left screen points, not the content view's local origin.
+            if let window, window.styleMask.contains(.fullSizeContentView),
+               let screen = NSScreen.screens.first {
+                let rect = window.convertToScreen(view.convert(view.bounds, to: nil))
+                return [rect.minX, screen.frame.maxY - rect.maxY, rect.width, rect.height]
+            }
             let rect = view.convert(view.bounds, to: self)
             return [rect.minX, rect.minY, rect.width, rect.height]
         }

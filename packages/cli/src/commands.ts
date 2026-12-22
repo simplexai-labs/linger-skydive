@@ -583,6 +583,8 @@ export async function runServe(
 
   const engine = new SkydiveEngine({
     ...serveStorage(env),
+    allowHardwareVerifiedSpeakerFullDuplex:
+      !!companion && process.platform === "darwin",
     socketPath: opts.socketPath,
     authToken: opts.authToken,
     awaitCommandResults: true,

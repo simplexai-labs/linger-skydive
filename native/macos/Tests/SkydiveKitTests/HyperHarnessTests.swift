@@ -99,10 +99,10 @@ final class HyperHarnessTests: XCTestCase {
         XCTAssertFalse(DynamicSPI.validateHierarchyShape([appEl: [kAXDescriptionAttribute as String: ["error": -25212]]], rootElement: appEl))
     }
 
-    func testDynamicSPILiveCopySafeHierarchyDoesNotCrashTargetAppAndUnwrapsRoles() {
+    func testDynamicSPILiveCopySafeHierarchyDoesNotCrashTargetAppAndUnwrapsRoles() throws {
         guard AXIsProcessTrusted(),
               let finder = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == "com.apple.finder" && !$0.isTerminated }) else {
-            return
+            throw XCTSkip("Requires Accessibility access and a running Finder")
         }
         let spi = DynamicSPI(config: SkydiveSPIConfig(enablePrivateSPI: true))
         let appEl = AXUIElementCreateApplication(finder.processIdentifier)

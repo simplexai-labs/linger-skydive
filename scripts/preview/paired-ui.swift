@@ -186,7 +186,7 @@ private struct Window {
               abs(size.width-rect.width)<3, abs(size.height-rect.height)<3 else { return false }
         return true
     }
-    static func practice(for target: Surface, capture: (([Window]) -> Void)? = nil) throws -> Window {
+    @MainActor static func practice(for target: Surface, capture: (([Window]) -> Void)? = nil) throws -> Window {
         guard unlocked() else { throw Check.locked }
         guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier,
               let surface = Surface.of(front) else { throw Check.targetChanged }
@@ -226,8 +226,21 @@ private struct Window {
             throw Check.wrongWindow
         }
         guard surface == .practice || surface == target else { throw Check.targetChanged }
-        let bounds = CGDisplayBounds(CGMainDisplayID())
+        var bounds = CGDisplayBounds(CGMainDisplayID())
         let all = visible()
+        let env = ProcessInfo.processInfo.environment
+        if env["SKYDIVE_LABEL_WINDOW"] == "1" {
+            // Only the reserved menu strip may be uncovered by the titled
+            // board. Keep the full display check for all other trials.
+            guard target == .preview, NSScreen.screens.count == 1, let screen = NSScreen.screens.first,
+                  let host = labHost(), host.processIdentifier == getppid(),
+                  let owner = Surface.practice.app?.processIdentifier,
+                  env["SKYDIVE_EXPECT_PRACTICE_PID"] == String(owner),
+                  env["SKYDIVE_EXPECT_PRACTICE_WINDOW"] != nil else { throw Check.wrongOwner }
+            let top = screen.frame.maxY - screen.visibleFrame.maxY
+            guard top >= 0, top <= 64 else { throw Check.noPractice }
+            bounds = bounds.divided(atDistance: top, from: .minYEdge).remainder
+        }
         guard let board = all.first(where: {
             $0.surface == .practice && $0.level == 0 && $0.rect.contains(bounds.insetBy(dx: 2, dy: 2))
         }) else { throw Check.noPractice }
@@ -461,10 +474,10 @@ private func describeControls(_ surface: Surface, pid: pid_t, reply: String? = n
     emit(["ok":true, "step":step])
 }
 
-private func practiceText(_ name: String, board: Window) throws -> String {
+private func practiceText(_ name: String, board: Window, scrollAnchor: ((CGPoint) -> Void)? = nil) throws -> String {
     let data = try Data(contentsOf: URL(fileURLWithPath: "scripts/preview/practice-requests.json"))
     let checksum = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    guard checksum == "46e4452a4ef74180c310f79efb8ea090af6d7e3423f80970355f13f1b5dc4541",
+    guard checksum == "0b12de4e222cfa67aad71a3c25d6331801399f22a632add46a64a76f6d032971",
           let requests = try JSONSerialization.jsonObject(with: data) as? [String: Any],
           let full = requests["full"] as? [String: String],
           let replies = requests["replies"] as? [String: String],
@@ -482,20 +495,45 @@ private func practiceText(_ name: String, board: Window) throws -> String {
     AXUIElementSetMessagingTimeout(root, 0.15)
     var budget = 120
     var found = Set<String>()
+    var scrollControls = [AXUIElement]()
     func visit(_ node: AXUIElement, _ depth: Int) {
         guard depth < 10, budget > 0 else { return }
         budget -= 1
         if let id = attribute(node, kAXIdentifierAttribute) as? String, id.hasPrefix("pointer-") {
             found.insert(id)
+            if id == "pointer-scroll" { scrollControls.append(node) }
         }
         if attribute(node, kAXRoleAttribute) as? String == "AXButton",
            attribute(node, kAXTitleAttribute) as? String == "领取一张" { found.insert("badge") }
         for child in attribute(node, kAXChildrenAttribute) as? [AXUIElement] ?? [] { visit(child, depth + 1) }
     }
     for window in attribute(root, kAXWindowsAttribute) as? [AXUIElement] ?? [] { visit(window, 0) }
+    let isPointer = found.isSuperset(of: ["pointer-source", "pointer-drag", "pointer-scroll", "pointer-keyboard"]) &&
+        !found.contains("badge")
+    if let tier0 = requests["tier0"] as? [String: String], let prompt = tier0[name] {
+        guard labHost()?.processIdentifier == getppid(), budget > 0,
+              ProcessInfo.processInfo.environment["SKYDIVE_EXPECT_PRACTICE_WINDOW"] == String(board.id),
+              ProcessInfo.processInfo.environment["SKYDIVE_EXPECT_PRACTICE_PID"] == String(board.pid)
+        else { throw Check.targetChanged }
+        if ["zhscroll", "enscroll"].contains(name) {
+            var point = CGPoint.zero, size = CGSize.zero
+            var owner: pid_t = -1
+            guard isPointer, scrollControls.count == 1, let pad = scrollControls.first,
+                  AXUIElementGetPid(pad, &owner) == .success, owner == board.pid,
+                  let p = attribute(pad, kAXPositionAttribute), CFGetTypeID(p) == AXValueGetTypeID(),
+                  let s = attribute(pad, kAXSizeAttribute), CFGetTypeID(s) == AXValueGetTypeID(),
+                  AXValueGetValue(p as! AXValue, .cgPoint, &point), AXValueGetValue(s as! AXValue, .cgSize, &size),
+                  size.width > 0, size.height > 0, board.rect.contains(CGRect(origin: point, size: size))
+            else { throw Check.noPractice }
+            scrollAnchor?(CGPoint(x: point.x + size.width / 2, y: point.y + size.height / 2))
+            return prompt
+        }
+        guard ["zhclaim", "enclaim", "zhmark", "enmark"].contains(name), found == ["badge"]
+        else { throw Check.noPractice }
+        return prompt
+    }
     if found == ["badge"], let prompt = full[name] ?? replies[name] { return prompt }
-    if found.isSuperset(of: ["pointer-source", "pointer-drag", "pointer-scroll", "pointer-keyboard"]),
-       !found.contains("badge"), let prompt = pointer[name] { return prompt }
+    if isPointer, let prompt = pointer[name] { return prompt }
     throw Check.noPractice
 }
 
@@ -626,9 +664,11 @@ private func editor(_ pid: pid_t, requireFocus: Bool = true) throws -> AXUIEleme
         emit(["ok": result == .success, "close": result.rawValue])
         return
     case "hover-editor" where args.count == 3, "tap-editor" where args.count == 3,
+         "hover-scroll" where args.count == 3,
          "leave-editor" where args.count == 3, "hover-answer" where args.count == 3:
         let field = try editor(pid, requireFocus: false)
-        let request = try practiceText(args[2], board: board)
+        var scrollPoint: CGPoint?
+        let request = try practiceText(args[2], board: board) { scrollPoint = $0 }
         guard let value = attribute(field, kAXValueAttribute) as? String, value.isEmpty || value == request,
               let pos = attribute(field, kAXPositionAttribute), CFGetTypeID(pos) == AXValueGetTypeID() else { throw Check.unverifiedDraft }
         var point = CGPoint.zero
@@ -636,6 +676,11 @@ private func editor(_ pid: pid_t, requireFocus: Bool = true) throws -> AXUIEleme
         point.x += 12
         point.y += 10
         if args[0] != "tap-editor" {
+            if args[0] == "hover-scroll" {
+                guard let scrollPoint, target == .preview, value == request, !systemAlertVisible()
+                else { throw Check.unverifiedDraft }
+                point = scrollPoint
+            }
             if args[0] == "leave-editor" { point = CGPoint(x: board.rect.midX - 200, y: board.rect.minY + 265) }
             if args[0] == "hover-answer" { point = CGPoint(x: board.rect.midX, y: board.rect.minY + 145) }
             NSApplication.shared.setActivationPolicy(.prohibited)
@@ -647,6 +692,13 @@ private func editor(_ pid: pid_t, requireFocus: Bool = true) throws -> AXUIEleme
             guard Window.visible().contains(where: {
                 Int($0.id) == windowID && ($0.pid == pid || $0.id == board.id) && $0.rect.contains(point)
             }) else { throw Check.targetChanged }
+            if args[0] == "hover-scroll" {
+                var hit: AXUIElement?
+                var owner: pid_t = -1
+                guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y), &hit) == .success,
+                      let hit, AXUIElementGetPid(hit, &owner) == .success, owner == board.pid
+                else { throw Check.targetChanged }
+            }
             move.post(tap: .cghidEventTap)
             usleep(90_000)
             guard let hit = CGEvent(source: nil)?.location, hypot(hit.x - point.x, hit.y - point.y) < 1
@@ -676,7 +728,8 @@ private func editor(_ pid: pid_t, requireFocus: Bool = true) throws -> AXUIEleme
         return
     case "enter", "submit", "submit-reopen":
         guard args.count == 3 else { throw Check.invalidArguments }
-        let prompt = try practiceText(args[2], board: board)
+        var scrollPoint: CGPoint?
+        let prompt = try practiceText(args[2], board: board) { scrollPoint = $0 }
         let field = try editor(pid)
         let draft = attribute(field, kAXValueAttribute) as? String
         if args[0] == "enter" {
@@ -684,10 +737,24 @@ private func editor(_ pid: pid_t, requireFocus: Bool = true) throws -> AXUIEleme
             try check()
             guard AXUIElementSetAttributeValue(field, kAXSelectedTextAttribute as CFString, prompt as CFString) == .success,
                   attribute(field, kAXValueAttribute) as? String == prompt else { throw Check.unverifiedDraft }
-            emit(["ok": true, "operation": "enter", "request": args[2], "target": target.rawValue])
+            var result: [String: Any] = ["ok": true, "operation": "enter", "request": args[2], "target": target.rawValue]
+            if board.surface == .practice && ["zhclaim", "enclaim", "zhmark", "enmark"].contains(args[2]) {
+                let app = AXUIElementCreateApplication(board.pid)
+                AXUIElementSetMessagingTimeout(app, 0.3)
+                guard let wins = attribute(app, kAXWindowsAttribute) as? [AXUIElement],
+                      wins.count == 1, let win = wins.first, board.matches(win) else { throw Check.noPractice }
+                result["standard"] = attribute(win, kAXSubroleAttribute) as? String == "AXStandardWindow"
+                result["nonModal"] = attribute(win, kAXModalAttribute) as? Bool == false
+            }
+            emit(result)
             return
         }
         guard draft == prompt, attribute(field, kAXFocusedAttribute) as? Bool == true else { throw Check.unverifiedDraft }
+        if let scrollPoint {
+            guard args[0] == "submit", target == .preview, let cursor = CGEvent(source: nil)?.location,
+                  hypot(cursor.x - scrollPoint.x, cursor.y - scrollPoint.y) < 1
+            else { throw Check.targetChanged }
+        }
         if ProcessInfo.processInfo.environment["SKYDIVE_LIVE_REQUEST"] != nil {
             guard args[0] == "submit", target == .preview else { throw Check.invalidArguments }
             let root = AXUIElementCreateApplication(pid)
@@ -766,7 +833,22 @@ private func editor(_ pid: pid_t, requireFocus: Bool = true) throws -> AXUIEleme
                     !$0.isTerminated && !selected.contains($0.processIdentifier)
                 }
             }
+            let windows = Window.visible()
+            let practice = windows.filter { $0.surface == .practice }
+            var focusedPractice: CGWindowID = 0
+            if practice.count == 1, let board = practice.first, board.level == 0,
+               front == board.pid, AXIsProcessTrusted(), !conflicting {
+                let root = AXUIElementCreateApplication(board.pid)
+                AXUIElementSetMessagingTimeout(root, 0.2)
+                if let focused = attribute(root, kAXFocusedWindowAttribute),
+                   CFGetTypeID(focused) == AXUIElementGetTypeID(),
+                   board.matches(focused as! AXUIElement),
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier == board.pid {
+                    focusedPractice = board.id
+                }
+            }
             emit(["unlocked": unlocked(), "accessibility": AXIsProcessTrusted(),
+                  "practiceWindow": focusedPractice,
                   "hostPid": host, "conflicting": conflicting, "systemAlert": systemAlertVisible(),
                   "previewPid": Surface.preview.app?.processIdentifier ?? -1,
                   "practicePid": Surface.practice.app?.processIdentifier ?? -1,
@@ -775,7 +857,7 @@ private func editor(_ pid: pid_t, requireFocus: Bool = true) throws -> AXUIEleme
                   "postEvents": CGPreflightPostEventAccess(),
                   "screen": CGPreflightScreenCaptureAccess(), "available": available,
                   "front": unlocked() ? Surface.of(front)?.rawValue ?? "other" : "locked"])
-            for w in Window.visible() {
+            for w in windows {
                 let eligible = w.surface == .task && w.level == 0 && front == w.pid &&
                     ProcessInfo.processInfo.environment["SKYDIVE_EXPECT_TASK_WINDOW"] == String(w.id)
                 let main = eligible ? taskMainWindow(w) : nil
@@ -793,6 +875,34 @@ private func editor(_ pid: pid_t, requireFocus: Bool = true) throws -> AXUIEleme
         guard unlocked() else { throw Check.locked }
         guard args.count >= 2, let target = Surface(rawValue: args[1]) else { throw Check.invalidArguments }
         guard target != .task else { throw Check.invalidArguments }
+        if args == ["voice-start", "preview"] {
+            guard labHost()?.processIdentifier == getppid(), AXIsProcessTrusted(), !systemAlertVisible(),
+                  !IsSecureEventInputEnabled(), let pid = Surface.preview.app?.processIdentifier else { throw Check.targetChanged }
+            let app = AXUIElementCreateApplication(pid)
+            AXUIElementSetMessagingTimeout(app, 0.2)
+            var buttons = [AXUIElement]()
+            var budget = 180
+            func isStart(_ item: AXUIElement) -> Bool {
+                attribute(item, kAXRoleAttribute) as? String == "AXButton" &&
+                attribute(item, kAXEnabledAttribute) as? Bool == true &&
+                [kAXTitleAttribute, kAXDescriptionAttribute].contains { attribute(item, $0) as? String == "Speak to Skydive" }
+            }
+            func find(_ item: AXUIElement, _ depth: Int) {
+                guard depth < 10, budget > 0 else { return }
+                budget -= 1
+                if isStart(item) { buttons.append(item) }
+                for child in attribute(item, kAXChildrenAttribute) as? [AXUIElement] ?? [] { find(child, depth + 1) }
+            }
+            for window in attribute(app, kAXWindowsAttribute) as? [AXUIElement] ?? [] { find(window, 0) }
+            var owner: pid_t = -1
+            guard budget > 0, buttons.count == 1, isStart(buttons[0]),
+                  AXUIElementGetPid(buttons[0], &owner) == .success, owner == pid,
+                  Surface.preview.app?.processIdentifier == pid, labHost()?.processIdentifier == getppid(),
+                  unlocked(), !systemAlertVisible(), !IsSecureEventInputEnabled(),
+                  AXUIElementPerformAction(buttons[0], kAXPressAction as CFString) == .success else { throw Check.targetChanged }
+            emit(["ok": true])
+            return
+        }
         let board = try Window.practice(for: target)
         if board.surface == .task {
             guard target == .preview, ["enter", "submit", "controls", "snapshot", "close-trial", "check-trial"].contains(args[0]),
@@ -851,7 +961,7 @@ private func editor(_ pid: pid_t, requireFocus: Bool = true) throws -> AXUIEleme
             try guide(process.processIdentifier, step: args[2])
             return
         }
-        if ["shortcut", "focus", "hover-editor", "leave-editor", "hover-answer", "tap-editor",
+        if ["shortcut", "focus", "hover-editor", "leave-editor", "hover-answer", "hover-scroll", "tap-editor",
             "close-editor", "enter", "submit", "submit-reopen", "cancel", "expand", "deny"].contains(args[0]) {
             try operate(args, target: target, pid: process.processIdentifier, board: board)
             return

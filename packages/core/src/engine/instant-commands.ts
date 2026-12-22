@@ -3,6 +3,7 @@ import {
   projectActivePoint,
 } from "../display/composition.js";
 import type { AxElementsData, MediaFrameMetaData } from "../protocol/types.js";
+import { isSensitiveOperation } from "../safety/safety-gate.js";
 
 const NOTCH_PX = 120;
 const PAGE_FRACTION = 0.85;
@@ -64,7 +65,7 @@ export function asksAboutPreviousReply(text: string): boolean {
 }
 
 const CONJUNCTION_OR_PUNCT_RE =
-  /\b(?:and|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]/i;
+  /\b(?:and|or|not|without|never|then|in|into|on|onto|to|with|for|from|at|about|after|before|until|so|that|which|if)\b|[,;:!?]/i;
 
 const POLITE_PREFIX_RE =
   /^(?:(?:hey\s+skydive|skydive|please|can\s+you|could\s+you|would\s+you)\s+)+/i;
@@ -179,6 +180,14 @@ export function asksOnlyForAnnotation(text: string): boolean {
 }
 
 const RESERVED_OPEN_NOUNS = new Set([
+  "no",
+  "nothing",
+  "anything",
+  "any",
+  "everything",
+  "app",
+  "application",
+  "browser",
   "a",
   "an",
   "the",
@@ -253,6 +262,60 @@ const RESERVED_OPEN_NOUNS = new Set([
   "current",
 ]);
 
+// Map unambiguous localized names to the same open targets as English. In
+// particular, protected names must reach SafetyGate under their canonical name.
+const LOCALIZED_APPS = new Map([
+  ["\u8ba1\u7b97\u5668", "Calculator"],
+  ["\u8bbf\u8fbe", "Finder"],
+  ["\u6587\u672c\u7f16\u8f91", "TextEdit"],
+  ["\u5907\u5fd8\u5f55", "Notes"],
+  ["\u65e5\u5386", "Calendar"],
+  ["\u63d0\u9192\u4e8b\u9879", "Reminders"],
+  ["\u9884\u89c8", "Preview"],
+  ["\u7ec8\u7aef", "Terminal"],
+  ["\u90ae\u4ef6", "Mail"],
+  ["\u7167\u7247", "Photos"],
+  ["\u5730\u56fe", "Maps"],
+  ["\u65f6\u949f", "Clock"],
+  ["\u6d3b\u52a8\u76d1\u89c6\u5668", "Activity Monitor"],
+  ["\u78c1\u76d8\u5de5\u5177", "Disk Utility"],
+  ["\u8bed\u97f3\u5907\u5fd8\u5f55", "Voice Memos"],
+  ["\u8c37\u6b4c\u6d4f\u89c8\u5668", "Google Chrome"],
+  ["\u7cfb\u7edf\u8bbe\u7f6e", "System Settings"],
+  ["\u7cfb\u7edf\u504f\u597d\u8bbe\u7f6e", "System Preferences"],
+  ["\u94a5\u5319\u4e32\u8bbf\u95ee", "Keychain Access"],
+  ["\u5bc6\u7801", "Passwords"],
+]);
+
+const INSTANT_PHRASES = new Map([
+  ["next page", "page down"],
+  ["previous page", "page up"],
+  ["\u653e\u5927", "zoom in"],
+  ["\u7f29\u5c0f", "zoom out"],
+  ["\u4e0b\u4e00\u4e2a\u6807\u7b7e\u9875", "next tab"],
+  ["\u4e0a\u4e00\u4e2a\u6807\u7b7e\u9875", "previous tab"],
+  ["\u4e0b\u4e00\u4e2a\u6807\u7b7e", "next tab"],
+  ["\u4e0a\u4e00\u4e2a\u6807\u7b7e", "previous tab"],
+  ["\u4e0b\u4e00\u9875", "page down"],
+  ["\u4e0a\u4e00\u9875", "page up"],
+]);
+
+// Only translate a complete instruction, never a fragment or a quoted body.
+function instantPhrase(text: string): string | undefined {
+  const fixed = INSTANT_PHRASES.get(text.toLowerCase());
+  if (fixed) return fixed;
+  const scroll =
+    /^(?:\u518d)?(?:\u5411|\u5f80)([\u4e0a\u4e0b])(?:(?:\u6eda\u52a8?|\u6ed1\u52a8?)(\u4e00\u70b9(?:\u70b9)?|\u4e00\u4e9b)?|(\u4e00\u70b9(?:\u70b9)?))$/u.exec(
+      text,
+    );
+  if (!scroll) return;
+  return (
+    "scroll " +
+    (scroll[1] === "\u4e0b" ? "down" : "up") +
+    (scroll[2] || scroll[3] ? " a little" : "")
+  );
+}
+
 const CANONICAL_MULTIWORD_MACOS_APPS = new Set([
   "activity monitor",
   "app store",
@@ -292,9 +355,12 @@ function isExplicitStructuralOpenTarget(rawTarget: string): boolean {
   if (/^[a-z0-9-]+(?:\.[a-z0-9-]+){2,}$/i.test(rawTarget)) {
     return true;
   }
-  // Reject non-ASCII / natural-language phrases so ambiguous localized UI requests
-  // never bypass AX / VLM resolution [D1-03].
-  if (!/^[A-Za-z0-9 ._-]+$/.test(rawTarget)) {
+  // Unrecognized localized names and ambiguous UI requests stay visual.
+  if (
+    !/^[A-Za-z0-9 ._-]+$/.test(rawTarget) ||
+    !/[A-Za-z]/.test(rawTarget) ||
+    isSensitiveOperation(rawTarget)
+  ) {
     return false;
   }
   const words = rawTarget.split(/\s+/).filter((w) => w.length > 0);
@@ -503,10 +569,15 @@ export class InstantCommandMatcher {
       };
     }
 
-    const stripped = trimmed
+    const original = trimmed
       .replace(POLITE_PREFIX_RE, "")
       .replace(/\.+$/g, "")
       .trim();
+    const localized = original
+      .replace(/^(?:\u8bf7\s*)?(?:\u5e2e\u6211\s*)?/u, "")
+      .replace(/[\u3002\uff01]$/u, "")
+      .trim();
+    const stripped = instantPhrase(localized) ?? original;
     if (stripped.length === 0) return null;
 
     const lower = stripped.toLowerCase();
@@ -695,9 +766,23 @@ export class InstantCommandMatcher {
     }
 
     // 6. Open explicit structural app, bundle ID, path, or http(s) URL [D1-03]
-    const openMatch = /^open\s+(.+)$/i.exec(stripped);
+    const localizedOpen = /^\u6253\u5f00\s*(.+)$/u.exec(localized);
+    const openMatch = localizedOpen ?? /^open\s+(.+)$/i.exec(stripped);
     if (openMatch?.[1]) {
-      const rawTarget = openMatch[1].replace(/^["']|["']$/g, "").trim();
+      const name = openMatch[1].trim();
+      const quoted =
+        /^(?:"([^"]+)"|'([^']+)'|\u201c([^\u201d]+)\u201d|\u300c([^\u300d]+)\u300d|\u300e([^\u300f]+)\u300f)$/u.exec(
+          name,
+        );
+      const unwrapped = quoted?.slice(1).find(Boolean)?.trim() ?? name;
+      if (
+        /["'\u201c\u201d\u300c\u300d\u300e\u300f\p{Default_Ignorable_Code_Point}]/u.test(
+          unwrapped,
+        )
+      )
+        return null;
+      const rawTarget = LOCALIZED_APPS.get(unwrapped) ?? unwrapped;
+      if (localizedOpen && !/^[A-Za-z0-9 ._-]+$/.test(rawTarget)) return null;
       if (rawTarget.length > 0 && isExplicitStructuralOpenTarget(rawTarget)) {
         return {
           kind: "open",

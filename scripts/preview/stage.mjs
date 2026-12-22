@@ -94,6 +94,7 @@ patch(
 patch(
   "const engine = new SkydiveEngine({",
   `const engine = new PreviewCore.SkydiveEngine({
+      allowHardwareVerifiedSpeakerFullDuplex: true,
       storagePath: this.#options.storagePath,`,
 );
 patch(

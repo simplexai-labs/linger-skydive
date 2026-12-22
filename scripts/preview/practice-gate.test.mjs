@@ -15,6 +15,7 @@ import { createServer } from "node:http";
 import { once } from "node:events";
 import { qwenPractice, sshPracticeEndpoint } from "./compatible.mjs";
 import test from "node:test";
+import { permitVoiceHold } from "./voice-trial.mjs";
 import { needsWindowCheck } from "./live-trial.mjs";
 import {
   selectCases,
@@ -153,6 +154,88 @@ test("the full gate separates payment and defaults to both models", () => {
   );
 });
 
+test("Tier 0 is a separate, sealed bilingual suite with no payment or live window", () => {
+  const options = selectCases(["--tier0"], {});
+  assert.deepEqual(options.backends, ["terra", "qwen4"]);
+  assert.equal(options.variant, 1);
+  assert.deepEqual(options.names.sort(), [
+    "enclaim",
+    "enmark",
+    "enscroll",
+    "zhclaim",
+    "zhmark",
+    "zhscroll",
+  ]);
+  assert.deepEqual([...Object.keys(requests.tier0)].sort(), options.names);
+  const all = ["full", "replies", "pointer", "live", "tier0"].flatMap((k) =>
+    Object.values(requests[k]),
+  );
+  assert.equal(new Set(all).size, all.length);
+  for (const flag of [
+    "pay",
+    "--text-only",
+    "--pointer",
+    "--live",
+    "--alternate",
+    "--tier0",
+  ]) {
+    assert.throws(() => selectCases(["--tier0", flag], {}));
+  }
+  assert.throws(() => selectCases(["--text-only", "zhclaim"], {}));
+  assert.throws(() => selectCases(["--pointer", "enscroll"], {}));
+});
+
+test("Tier 0 summaries cannot pass on omitted evidence or substitute for the nine cases", () => {
+  const options = {
+    ...selectCases(["--tier0"], {}),
+    run: "t0",
+    backend: "terra",
+    identity: "issuer",
+    digests,
+  };
+  const rows = [
+    {
+      event: "preflight",
+      variant: 1,
+      signingIdentity: "issuer",
+      digests,
+      probe: { hostPid: 12, previewPid: 13 },
+    },
+    { event: "ready", hostPid: 12, previewPid: 13 },
+    ...options.names.map((name, i) => ({
+      event: "pass",
+      name,
+      submission: i + 1,
+      modelSteps: 0,
+      instantSteps: 1,
+      image: name + ".png",
+      beforeImage: "b" + name + ".png",
+      details: {
+        instantOnly: true,
+        visibleRing: { samples: 16, sides: [12, 14, 16, 13], center: 0 },
+      },
+    })),
+    { event: "summary", total: 6, passed: 6 },
+  ].map((row) => ({ ...row, run: "t0", backend: "terra" }));
+  validateSummary(rows, options);
+  assert.throws(() =>
+    validateSummary(rows, { ...options, ...selectCases([], {}) }),
+  );
+  for (const invalid of [
+    { modelSteps: 1 },
+    { instantSteps: undefined },
+    { beforeImage: undefined },
+    { details: { instantOnly: true } },
+  ]) {
+    assert.throws(() =>
+      validateSummary(
+        rows.map((r) => (r.name === "zhmark" ? { ...r, ...invalid } : r)),
+        options,
+      ),
+    );
+  }
+});
+
 const profile = {
   run: "run1",
   pid: 50,
@@ -284,6 +367,123 @@ function trace(name, actions, records) {
     },
   };
 }
+function instantTrace(language, name, events, verb) {
+  const t = trace(name, events, [verb, "done"]);
+  t.name = t.submitted.request = language + name;
+  Object.assign(t.finished, {
+    modelSteps: 0,
+    instantSteps: 1,
+    totalSteps: 1,
+    instantFastPath: true,
+    instantFrame: 15,
+    instantAxFrame: 15,
+    instantCapturedMs: 990,
+    instantPid: 60,
+  });
+  return t;
+}
+
+test("Tier 0 needs one local planner step and one real effect in each language", () => {
+  for (const lang of ["zh", "en"]) {
+    const t = instantTrace(
+      lang,
+      "claim",
+      [
+        { event: "claimed", count: 1 },
+        { event: "moved", count: 1 },
+      ],
+      "press",
+    );
+    assert.equal(scoreCase(t).claimed, 1);
+    for (const edit of [
+      { modelSteps: 1 },
+      { modelSteps: undefined },
+      { instantSteps: 0 },
+      { instantSteps: 2 },
+      { instantFastPath: false },
+      { instantFrame: undefined },
+      { instantFrame: 16 },
+      { instantAxFrame: undefined },
+      { instantAxFrame: 14 },
+      { instantCapturedMs: 986 },
+      { instantCapturedMs: undefined },
+      { instantPid: 61 },
+      { totalSteps: 2 },
+      { receipts: [] },
+      {
+        receipts: [
+          ...t.finished.receipts,
+          { verb: "move", executed: true, ok: true },
+        ],
+      },
+    ])
+      assert.throws(() =>
+        scoreCase({ ...t, finished: { ...t.finished, ...edit } }),
+      );
+    t.board.pop();
+    assert.throws(() => scoreCase(t));
+    const scroll = instantTrace(
+      lang,
+      "scroll",
+      [
+        {
+          event: "scroll",
+          control: "scroll",
+          direction: "down",
+          dx: 0,
+          dy: 240,
+          x_total: 0,
+          y_total: 240,
+          scroll_count: 1,
+        },
+      ],
+      "scroll",
+    );
+    assert.equal(scoreCase(scroll).pixels, 240);
+    scroll.board.at(-1).control = "outside";
+    assert.throws(() => scoreCase(scroll));
+    scroll.board.at(-1).control = "scroll";
+    scroll.board.at(-1).y_total = 120;
+    assert.throws(() => scoreCase(scroll));
+  }
+});
+
+test("Tier 0 requires a new visible ring at the date, not just a sent mark", () => {
+  const blank = () => ({
+    width: 400,
+    height: 180,
+    bytes: Buffer.alloc(400 * 180 * 4),
+  });
+  for (const lang of ["zh", "en"]) {
+    const t = instantTrace(lang, "mark", [], "circle");
+    t.board[0].size = [400, 180];
+    t.events.push({
+      event: "practice.mark",
+      shape: "circle",
+      rect: [146, 38, 148, 39],
+    });
+    assert.throws(() => scoreCase(t));
+    t.before = blank();
+    t.after = blank();
+    assert.throws(() => scoreCase(t));
+    t.after.bytes.fill(160);
+    assert.throws(() => scoreCase(t));
+    t.after = blank();
+    for (let y = 0; y < 180; y++)
+      for (let x = 0; x < 400; x++) {
+        const r = Math.hypot((x - 220) / 74, (y - 57.5) / 19.5);
+        if (Math.abs(r - 1) < 0.045)
+          t.after.bytes.set([68, 214, 255, 255], (y * 400 + x) * 4);
+      }
+    const result = scoreCase(t);
+    assert.ok(result.visibleRing);
+    assert.throws(() => scoreCase({ ...t, before: t.after }));
+    assert.throws(() => scoreCase({ ...t, before: t.after, after: t.before }));
+    t.after.bytes.fill(0, 0, 55 * 400 * 4);
+    assert.throws(() => scoreCase(t));
+  }
+});
+
 test("visible replies require a matching complete bubble or expanded reader, with zero actions", () => {
   assert.deepEqual(selectCases(["--replies"], {}).names, [
     "hi",
@@ -724,4 +924,72 @@ test("A calculator result left by a previous run cannot pass without new input",
   assert.throws(() => observeLive(t), /calculator_no_input/);
   t.finished.receipts.unshift({ verb: "press", ok: true, executed: true });
   assert.equal(observeLive(t).ok, true);
+});
+
+test("signed voice key trial permits only the single bounded hold in its own fresh foreground board", () => {
+  const request = {
+    pid: 930,
+    hostPid: 900,
+    used: false,
+    state: {
+      unlocked: true,
+      conflicting: false,
+      secure: false,
+      systemAlert: false,
+      screen: true,
+      accessibility: true,
+      postEvents: true,
+      hostPid: 900,
+      practicePid: 930,
+      practiceWindow: 65,
+      front: "practice",
+    },
+    frame: { seq: 21, frameGen: 3, meta: { capture_pid: 930 } },
+    ready: {
+      event: "ready",
+      board: "pointer",
+      pid: 930,
+      window_id: 65,
+      keyboard_armed: true,
+      key_held: false,
+      key_count: 0,
+    },
+    data: {
+      input_capture_pid: 930,
+      frame_seq: 21,
+      frame_gen: 3,
+      cmds: [{ verb: "hold", args: ["space", 5000] }],
+    },
+  };
+  assert.equal(permitVoiceHold(request), true);
+  for (const change of [
+    { used: true },
+    { pid: 931 },
+    { frame: undefined },
+    ...[
+      { systemAlert: true },
+      { unlocked: false },
+      { conflicting: true },
+      { secure: true },
+      { hostPid: 890 },
+      { postEvents: false },
+      { front: "other" },
+      { practiceWindow: 66 },
+      { practiceWindow: undefined },
+      { practicePid: 929 },
+    ].map((state) => ({ state: { ...request.state, ...state } })),
+    ...[{ keyboard_armed: false }, { key_held: true }, { key_count: 1 }].map(
+      (ready) => ({ ready: { ...request.ready, ...ready } }),
+    ),
+    ...[
+      { input_capture_pid: undefined },
+      { frame_seq: 20 },
+      { frame_gen: 1 },
+      { cmds: [...request.data.cmds, ...request.data.cmds] },
+      ...[["space"], ["space", 5010], ["return", 5000], ["space", 5000, 1]].map(
+        (args) => ({ cmds: [{ verb: "hold", args }] }),
+      ),
+    ].map((data) => ({ data: { ...request.data, ...data } })),
+  ])
+    assert.equal(permitVoiceHold({ ...request, ...change }), false);
 });

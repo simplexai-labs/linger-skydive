@@ -30,6 +30,7 @@ import {
 import {
   GateFailure,
   pointerNames,
+  practiceCase,
   replyNames,
   requireGate,
   reviewShown,
@@ -144,6 +145,7 @@ export async function runPracticeSession({
   identity,
   openComposer,
   captureTarget,
+  clearPracticeInk,
   bindDispatchGuard,
   stop,
 }) {
@@ -172,7 +174,7 @@ export async function runPracticeSession({
       owner > 1,
     "stale_process",
   );
-  const { names, variant, live } = selectCases(request.args, {
+  const { names, variant, live, tier0 } = selectCases(request.args, {
     SKYDIVE_BACKEND: backend,
   });
   const host = process;
@@ -356,14 +358,19 @@ export async function runPracticeSession({
     });
     for (const [index, name] of names.entries()) {
       current = name;
+      const base = practiceCase(name);
+      const checkRing = tier0 && base === "mark";
       const submission = index + 1;
       image = beforeImage = undefined;
       const boardLog = join(evidence, (live ? "backdrop" : name) + ".jsonl");
       if (!board) {
-        const pointer = pointerNames.includes(name);
+        const pointer = pointerNames.includes(base);
+        if (tier0 && !pointer) env.SKYDIVE_LABEL_WINDOW = "1";
+        else delete env.SKYDIVE_LABEL_WINDOW;
         requireGate((await status()).state.practicePid === -1, "board_in_use");
         board = launch(installation.fixture, [
           pointer ? "--pointer-practice" : "--practice",
+          ...(tier0 && !pointer ? ["--standard-window"] : []),
           "--log",
           boardLog,
           "--auto-close-seconds",
@@ -520,7 +527,19 @@ export async function runPracticeSession({
           60000,
         );
       }
-      await probe("enter", "preview", name);
+      const [draft] = await probe("enter", "preview", name);
+      if (tier0 && base !== "scroll") {
+        requireGate(draft?.standard === true, "nonstandard_label_window");
+        requireGate(draft?.nonModal === true, "unverified_modal_state");
+      }
+      if (tier0 && base === "scroll") {
+        const [hover] = await probe("hover-scroll", "preview", name);
+        requireGate(
+          hover?.ok && hover.sent === "hover-scroll",
+          "missing_scroll_anchor",
+        );
+      }
+      if (checkRing) beforeImage = await takeSnapshot("b");
       if (live)
         await until(
           async () =>
@@ -545,7 +564,8 @@ export async function runPracticeSession({
             candidate = current;
             return false;
           }
-          return performance.now() - since >= 420 && current;
+          if (performance.now() - since < 420) return false;
+          return current;
         },
         "unsettled_display",
         8000,
@@ -670,6 +690,8 @@ export async function runPracticeSession({
         if (name === "drag") ui = await probe("controls", "practice");
         if (name === "launch") await task.bind();
         if (live) await wait(350);
+        // The overlay's stroke animation can take up to 800 ms.
+        if (checkRing) await wait(900);
         if (name === "article") await task.waitForPage();
         image = await takeSnapshot();
       }
@@ -687,6 +709,23 @@ export async function runPracticeSession({
         "ambiguous_turn",
       );
       turns.add(finished.turn);
+      let before, after;
+      if (checkRing) {
+        const { nativeImage } = await import("electron");
+        const bitmap = (file, prefix) => {
+          requireGate(
+            file === "ui-preview-" + run + "-" + prefix + name + ".png",
+            "unexpected_snapshot",
+          );
+          const png = nativeImage.createFromBuffer(
+            readFileSync(join(lab, "evidence", file)),
+          );
+          requireGate(!png.isEmpty(), "missing_mark_images");
+          return { ...png.getSize(), bytes: png.toBitmap() };
+        };
+        before = bitmap(beforeImage, "b");
+        after = bitmap(image, "");
+      }
       const details = live
         ? observeLive({
             profile,
@@ -709,6 +748,8 @@ export async function runPracticeSession({
             variant,
             previewPid,
             boardPid: board.pid,
+            before,
+            after,
           });
       if (name === "article" && verifiedBatches)
         task.confirmNavigation(details);
@@ -745,6 +786,9 @@ export async function runPracticeSession({
         requireGate(finished.ok && !finished.cancelled, "live_turn_failed");
         continue;
       }
+      // A circle persists for five minutes. Only clear this lab's own ink
+      // after the two images and real receipts have been checked and saved.
+      if (checkRing) requireGate(clearPracticeInk(), "ink_clear_failed");
       if (name === "pay") pay = true;
       else passed++;
       console.log(backend, name, "PASS");
@@ -936,6 +980,9 @@ export async function runAcceptance(args) {
           row.name,
           "PASS",
           row.elapsedMs,
+          ...(options.tier0
+            ? ["modelSteps", row.modelSteps, "instantSteps", row.instantSteps]
+            : []),
           ...(row.rateLimitRecovered ? ["rate_limit_recovered"] : []),
         );
     }

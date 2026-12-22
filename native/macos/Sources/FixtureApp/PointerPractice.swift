@@ -272,6 +272,17 @@ final class PointerPractice: NSView {
         record("key_up", event, result)
     }
 
+    #if SKYDIVE_VOICE_LAB
+    // Only the explicit acoustic fixture starts in its own keyboard area.
+    // The normal pointer trial always requires an actual first click.
+    func focusForVoiceTrial() -> Bool {
+        guard let window, window.makeFirstResponder(self), window.firstResponder === self else { return false }
+        armed = true
+        keyState.stringValue = "已聚焦"
+        return true
+    }
+    #endif
+
     func record(_ name: String, _ event: NSEvent? = nil, _ extra: [String: Any] = [:]) {
         sequence += 1
         var row: [String: Any] = [

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   BINARY_HEADER_BYTES,
   BINARY_KIND_JPEG,
@@ -683,6 +683,31 @@ describe("protocol binary & envelope codecs", () => {
     );
   });
 
+  it("re-arms an early active lease timer without expiring before the deadline", () => {
+    vi.useFakeTimers();
+    let clock = 0;
+    const releases: string[] = [];
+    const leases = new DesktopActuatorLeaseManager({
+      now: () => clock,
+      defaultTtlMs: 500,
+      enableExpiryTimer: true,
+      onLeaseReleased: (ev) => releases.push(ev.reason),
+    });
+    try {
+      expect(leases.acquire({ owner: "skydive" }).ok).toBe(true);
+      clock = 499.8;
+      vi.advanceTimersByTime(500);
+      expect(releases).toEqual([]);
+      clock = 500.8;
+      vi.advanceTimersByTime(1);
+      expect(releases).toEqual(["ttl_expired"]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      leases.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("blocks re-entrant acquire inside onLeaseReleased and actively expires idle leases via timer [D2-02]", async () => {
     let reentrantAttempt: unknown;
     const leases = new DesktopActuatorLeaseManager({
@@ -828,7 +853,7 @@ describe("Display navigation and annotation payloads", () => {
   const envelope = { id: "test", ts: 1, seq: 1 };
   const active = { display_id: 2, pixel_rect: [0, 0, 1000, 500] };
   const other = { display_id: 3, pixel_rect: [360, 510, 180, 80] };
-  const frame = (tiles: unknown[]) =>
+  const frame = (tiles: unknown[], visual_labels?: unknown[]) =>
     validateCompanionMessage({
       ...envelope,
       type: "media.frame.meta",
@@ -843,8 +868,43 @@ describe("Display navigation and annotation payloads", () => {
         cursor: { x: 20, y: 40 },
         displays: [{ display_id: 2 }, { display_id: 3 }, { display_id: 4 }],
         tiles,
+        visual_labels,
       },
     });
+  it("keeps legacy OCR data readable but rejects incomplete hit evidence", () => {
+    const label = {
+      text: "Details",
+      bounds: [5, 6, 24, 16],
+      ax_actionable: true,
+    };
+    const hit = {
+      pid: 12,
+      role: "AXButton",
+      name: "Details",
+      bounds: [0, 0, 32, 30],
+      actions: ["AXPress"],
+      enabled: true,
+      is_default: false,
+      is_cancel: false,
+      in_dialog: false,
+      shortcut: "",
+    };
+    const read = (ax_target: unknown) =>
+      frame([active, other], [{ ...label, ax_target }]);
+    expect(read(undefined).type).toBe("media.frame.meta");
+    expect(read(hit).type).toBe("media.frame.meta");
+    for (const key of Object.keys(hit))
+      expect(() => read({ ...hit, [key]: undefined }), key).toThrow();
+    for (const state of [
+      { pid: 0 },
+      { bounds: [0, 0, 0, 0] },
+      { enabled: "true" },
+      { in_dialog: null },
+      { actions: "AXPress" },
+    ]) {
+      expect(() => read({ ...hit, ...state })).toThrow();
+    }
+  });
   it("rejects a thumbnail that overlaps the primary image, escapes the frame or repeats an id", () => {
     expect(frame([active, other]).type).toBe("media.frame.meta");
     expect(

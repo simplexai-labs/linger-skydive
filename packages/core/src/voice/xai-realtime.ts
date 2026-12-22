@@ -9,9 +9,11 @@ import { Pcm16FrameChunker } from "./resampler.js";
 import {
   VoiceToolAuthorizer,
   VoiceToolExecutionQueue,
-  clampVoiceToolMode,
 } from "./tool-authorizer.js";
-import { summarizeVoiceTurnResult } from "./realtime-provider.js";
+import {
+  RealtimeInputTranscript,
+  summarizeVoiceTurnResult,
+} from "./realtime-provider.js";
 
 export const XAI_DEFAULT_REALTIME_URL = "wss://api.x.ai/v1/realtime";
 export const XAI_DEFAULT_MODEL = "grok-voice-3.0";
@@ -82,6 +84,7 @@ export interface XaiRealtimeVoiceSessionOptions {
   readonly getPlayedMs?: () => number | undefined;
   readonly onAudioDelta: (pcm24k: Uint8Array) => void;
   readonly onAudioDone?: () => void;
+  readonly isInputSuppressed?: () => boolean;
   readonly onSpeechStarted?: () => void;
   readonly onTranscript?: (text: string, isFinal: boolean) => void;
   readonly onAssistantText?: (text: string) => void;
@@ -319,7 +322,7 @@ export class XaiRealtimeVoiceSession {
   #playingItemEmittedBytes = 0;
   #lastInputId: string | undefined;
   #conversationInput?: { id: string; text: string };
-  readonly #completedInputs = new Set<string>();
+  readonly #input = new RealtimeInputTranscript();
   readonly #pendingCallsByResponse = new Map<string, Set<string>>();
   readonly #writtenCalls = new Set<string>();
   readonly #respondedCallIds = new Set<string>();
@@ -336,7 +339,6 @@ export class XaiRealtimeVoiceSession {
     | undefined;
   #localSpeechActive = false;
   #silenceAfterEditSamples = 0;
-  #suppressInputAuthUntilMicResume = false;
 
   constructor(options: XaiRealtimeVoiceSessionOptions) {
     this.#options = options;
@@ -385,12 +387,12 @@ export class XaiRealtimeVoiceSession {
     if (this.#closed || this.#muted || !this.#client?.isOpen) return;
     const evenBytes = pcm24k.byteLength & ~1;
     if (evenBytes < 2) return;
-    this.#suppressInputAuthUntilMicResume = false;
     const payload =
       evenBytes === pcm24k.byteLength ? pcm24k : pcm24k.subarray(0, evenBytes);
 
     const hasVoicedEnergy =
       computePcm16Dbfs(payload) >= SILENCE_RELEASE_THRESHOLD_DBFS;
+    this.#input.resumeMic(hasVoicedEnergy);
     this.#localSpeechActive = hasVoicedEnergy;
     if (hasVoicedEnergy) {
       this.#silenceAfterEditSamples = 0;
@@ -427,8 +429,9 @@ export class XaiRealtimeVoiceSession {
     }
     // Tombstone active & in-flight pre-clear server VAD/transcription events
     // until new microphone audio is explicitly sent (`R2-P0-02`).
-    this.#suppressInputAuthUntilMicResume = true;
+    this.#input.clear();
     this.#authorizer.cancelActiveInput(this.#lastInputId);
+    this.#lastInputId = undefined;
     this.#toolQueue.cancelAllPending();
     if (this.#response) {
       this.#toolQueue.cancelResponse(this.#response.id);
@@ -439,9 +442,26 @@ export class XaiRealtimeVoiceSession {
     }
   }
 
+  invalidatePendingInput(reason?: "continue" | "user_takeover"): void {
+    if (this.#closed) return;
+    this.handleAudioEnd(false);
+    this.#response = undefined;
+    this.#playingItemId = undefined;
+    this.#playingItemBaseMs = 0;
+    this.#playingItemEmittedBytes = 0;
+    if (reason !== "continue" && reason !== "user_takeover")
+      this.#abortInFlightTools("voice_input_superseded");
+  }
+
   setMuted(muted: boolean): void {
     if (this.#closed || this.#muted === muted) return;
     this.#muted = muted;
+    if (muted) {
+      this.#input.clear();
+      this.#authorizer.cancelActiveInput(this.#lastInputId);
+      this.#conversationInput = undefined;
+      this.#toolQueue.cancelAllPending();
+    }
     if (!this.#client?.isOpen) return;
     if (muted) {
       this.#localSpeechActive = false;
@@ -459,6 +479,8 @@ export class XaiRealtimeVoiceSession {
     this.#chunker.reset();
     this.#audioCarry = Buffer.alloc(0);
 
+    // Revoke the old grant while preserving the incoming user item.
+    this.#authorizer.revokeAll();
     // Always cancel ALL queued/pending tools across `response.done` boundaries (`R2-P0-04`).
     this.#responseEpoch += 1;
     this.#conversationInput = undefined;
@@ -548,20 +570,38 @@ export class XaiRealtimeVoiceSession {
     });
   }
 
-  abort(): void {
-    this.#closed = true;
+  #resetSocketState(reason: string): void {
+    this.#input.resetSocket();
+    this.#lastInputId = undefined;
     this.#responseEpoch += 1;
+    this.#response = undefined;
     this.#conversationInput = undefined;
     this.#pendingFollowUpResponse = false;
     this.#pendingInputEdit = undefined;
-    this.#authorizer.rotateSession("", -1);
-    this.#toolQueue.rotateSession("", -1);
-    for (const ac of this.#inFlightToolAborts) {
-      ac.abort(new Error("voice_session_aborted"));
-    }
-    this.#inFlightToolAborts.clear();
+    this.#playingItemId = undefined;
+    this.#playingItemBaseMs = 0;
+    this.#playingItemEmittedBytes = 0;
+    this.#audioCarry = Buffer.alloc(0);
     this.#pendingCallsByResponse.clear();
     this.#chunker.reset();
+    if (this.#closed) {
+      this.#authorizer.rotateSession("", -1);
+      this.#toolQueue.rotateSession("", -1);
+    } else {
+      this.#authorizer.revokeAll();
+      this.#toolQueue.cancelAllPending();
+    }
+    this.#abortInFlightTools(reason);
+  }
+
+  #abortInFlightTools(reason: string): void {
+    for (const ac of this.#inFlightToolAborts) ac.abort(new Error(reason));
+    this.#inFlightToolAborts.clear();
+  }
+
+  abort(): void {
+    this.#closed = true;
+    this.#resetSocketState("voice_session_aborted");
     this.#connectAbort?.abort();
     this.#pendingClient?.abort();
     this.#pendingClient = undefined;
@@ -572,18 +612,7 @@ export class XaiRealtimeVoiceSession {
   async close(timeoutMs = 200): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
-    this.#responseEpoch += 1;
-    this.#conversationInput = undefined;
-    this.#pendingFollowUpResponse = false;
-    this.#pendingInputEdit = undefined;
-    this.#authorizer.rotateSession("", -1);
-    this.#toolQueue.rotateSession("", -1);
-    for (const ac of this.#inFlightToolAborts) {
-      ac.abort(new Error("voice_session_closed"));
-    }
-    this.#inFlightToolAborts.clear();
-    this.#pendingCallsByResponse.clear();
-    this.#chunker.reset();
+    this.#resetSocketState("voice_session_closed");
     this.#connectAbort?.abort();
     const pendingClient = this.#pendingClient;
     this.#pendingClient = undefined;
@@ -670,16 +699,18 @@ export class XaiRealtimeVoiceSession {
     this.#pendingClient = undefined;
     this.#client = client;
     client.on("text", (raw: string) => {
+      if (this.#client !== client) return;
       this.#handleServerText(raw);
     });
     client.on("error", () => {
-      if (!this.#closed) {
+      if (!this.#closed && this.#client === client) {
         this.#emitError(new XaiRealtimeError("xai_socket_closed", true));
       }
     });
     client.on("close", () => {
-      if (!this.#closed) {
-        this.#authorizer.revokeAll();
+      if (!this.#closed && this.#client === client) {
+        this.#client = undefined;
+        this.#resetSocketState("voice_socket_closed");
         this.#emitError(new XaiRealtimeError("xai_socket_closed", true));
       }
     });
@@ -806,90 +837,75 @@ export class XaiRealtimeVoiceSession {
         this.#client?.sendJson({ type: "pong" });
         return;
 
-      case "input_audio_buffer.speech_started": {
-        const itemId = str("item_id");
-        this.#releasePendingInputEdit();
-        // Raw VAD speech_started ONLY signals interruption; NEVER authorizes tools (P0-01).
-        if (this.#suppressInputAuthUntilMicResume) {
-          this.#authorizer.cancelActiveInput(itemId);
+      case "input_audio_buffer.speech_started":
+      case "input_audio_buffer.committed":
+      case "conversation.item.input_audio_transcription.updated":
+      case "conversation.item.input_audio_transcription.failed":
+      case "conversation.item.input_audio_transcription.completed": {
+        const input = this.#input.accept(
+          event,
+          this.#muted || this.#options.isInputSuppressed?.() === true,
+        );
+        if (!input) return;
+        if (input.kind === "suppressed") {
+          this.#authorizer.revokeAll();
           return;
         }
-        this.#conversationInput = undefined;
-        this.#authorizer.onSpeechStarted(itemId);
-        this.#lastInputId = itemId;
-        this.#options.onSpeechStarted?.();
-        return;
-      }
-
-      case "input_audio_buffer.committed": {
-        const itemId = str("item_id");
-        if (itemId) {
-          this.#lastInputId = itemId;
-        }
-        return;
-      }
-
-      case "conversation.item.input_audio_transcription.updated": {
-        const itemId = str("item_id");
-        if (this.#completedInputs.has(itemId)) return;
-        const transcript = str("transcript");
-        if (transcript) {
-          this.#options.onTranscript?.(transcript, false);
-        }
-        return;
-      }
-
-      case "conversation.item.input_audio_transcription.completed": {
-        const itemId = str("item_id");
-        if (this.#completedInputs.has(itemId)) return;
-        const transcript = str("transcript");
-        const isInterim = event.status === "in_progress";
-        if (isInterim) {
-          // Interim completions must NOT grant tool authorization (P0-01, A02).
-          if (transcript) {
-            this.#options.onTranscript?.(transcript, false);
+        if (input.kind === "start" || input.kind === "commit") {
+          if (input.kind === "commit" && !input.startsInput) return;
+          this.#conversationInput = undefined;
+          this.#toolQueue.cancelAllPending();
+          this.#authorizer.onSpeechStarted(input.id);
+          this.#lastInputId = input.id;
+          if (input.kind === "start") {
+            this.#releasePendingInputEdit();
+            this.#options.onSpeechStarted?.();
           }
           return;
         }
-        this.#completedInputs.add(itemId);
-        if (this.#suppressInputAuthUntilMicResume) {
-          this.#authorizer.cancelActiveInput(itemId);
+        if (input.kind === "partial") {
+          this.#options.onTranscript?.(input.text, false);
           return;
         }
         const granted = this.#authorizer.grantFromFinalHumanTranscript({
           sessionId: this.#options.sessionId,
           generation: this.#options.generation,
-          inputItemId: itemId,
-          transcript,
-          isInterim: false,
+          inputItemId: input.id,
+          transcript: input.text,
         });
+        if (!granted) return;
+        if (this.#lastInputId !== input.id) {
+          this.#toolQueue.cancelAllPending();
+          this.#conversationInput = undefined;
+        }
         if (
-          granted &&
           this.#response &&
           !this.#response.canceled &&
-          !this.#response.isBackgroundUpdate &&
-          (!this.#response.inputId || this.#response.inputId === itemId)
+          this.#response.toolsAllowed &&
+          this.#response.inputId === input.id
         ) {
-          this.#authorizer.bindActiveGrantToResponse(this.#response.id, itemId);
+          this.#authorizer.bindActiveGrantToResponse(
+            this.#response.id,
+            input.id,
+          );
         }
-        if (granted && transcript.trim().length > 0) {
-          if (this.#options.onConversation && itemId === this.#lastInputId)
-            this.#conversationInput = { id: itemId, text: transcript.trim() };
-          this.#options.onTranscript?.(transcript.trim(), true);
-        }
+        if (this.#options.onConversation && input.id === this.#lastInputId)
+          this.#conversationInput = { id: input.id, text: input.text };
+        this.#lastInputId = input.id;
+        this.#options.onTranscript?.(input.text, true);
         return;
       }
 
       case "response.created": {
-        this.#releasePendingInputEdit();
         const resp = event.response as Record<string, unknown> | undefined;
+        const respId = this.#input.claimResponseId(resp?.id);
+        if (!respId) return;
+        this.#releasePendingInputEdit();
         const metadata = resp?.metadata as Record<string, unknown> | undefined;
-        const respId =
-          typeof resp?.id === "string" ? resp.id : `resp-${Date.now()}`;
         const isUpdate = typeof metadata?.update_id === "string";
         const toolsAllowed = metadata?.tools !== "none" && !isUpdate;
         const boundInputId = isUpdate ? undefined : this.#lastInputId;
-        if (toolsAllowed) {
+        if (toolsAllowed && boundInputId) {
           this.#authorizer.bindActiveGrantToResponse(respId, boundInputId);
         }
         this.#audioCarry = Buffer.alloc(0);
@@ -963,7 +979,10 @@ export class XaiRealtimeVoiceSession {
       case "response.output_audio_transcript.delta":
       case "response.output_text.delta":
       case "response.text.delta": {
-        const resp = this.#activeOutputResponse(str("response_id"));
+        // Text may contain a written tool call, so it needs the same owner.
+        const responseId = str("response_id");
+        if (!responseId) return;
+        const resp = this.#activeOutputResponse(responseId);
         const delta = str("delta");
         if (!resp || !delta) return;
         this.#screenTextDelta(resp, delta);
@@ -971,12 +990,14 @@ export class XaiRealtimeVoiceSession {
       }
 
       case "response.function_call_arguments.done": {
-        const resp = this.#activeOutputResponse(str("response_id"));
+        const responseId = str("response_id");
+        if (!responseId) return;
+        const resp = this.#activeOutputResponse(responseId);
         if (!resp) return;
-        const callId = str("call_id");
+        const callId = str("call_id").trim();
         const name = str("name");
         const argsJson = str("arguments") || "{}";
-        if (!callId || !name) return;
+        if (!callId || !name || this.#respondedCallIds.has(callId)) return;
         this.#dispatchToolCall(resp, callId, name, argsJson, false);
         return;
       }
@@ -989,12 +1010,9 @@ export class XaiRealtimeVoiceSession {
           typeof doneRespObj?.id === "string"
             ? doneRespObj.id
             : str("response_id");
-        if (doneRespId && this.#response && doneRespId !== this.#response.id) {
-          return;
-        }
         const resp = this.#response;
-        this.#response = undefined;
-        if (resp && this.#pendingInputEdit?.responseId === resp.id) {
+        if (!resp || !doneRespId || doneRespId !== resp.id) return;
+        if (this.#pendingInputEdit?.responseId === resp.id) {
           if (this.#localSpeechActive) {
             this.#pendingInputEdit.responseDone = true;
           } else {
@@ -1003,13 +1021,16 @@ export class XaiRealtimeVoiceSession {
         }
         const status = (event.response as Record<string, unknown> | undefined)
           ?.status;
-        const canceled = resp?.canceled === true || status === "cancelled";
+        const canceled =
+          resp.canceled ||
+          (!resp.isBackgroundUpdate && resp.inputId !== this.#lastInputId) ||
+          (status !== undefined && status !== "completed");
         // Only pair the final, authenticated utterance with its own completed
         // free-form reply. Delegated actions already own a planner history row.
         const input = this.#conversationInput;
-        if (input && input.id === resp?.inputId)
+        if (input && input.id === resp.inputId)
           this.#conversationInput = undefined;
-        if (resp && !canceled) {
+        if (!canceled) {
           if (resp.markupBuf !== undefined) {
             const parsed = parseWrittenToolCall(resp.markupBuf);
             resp.markupBuf = undefined;
@@ -1034,7 +1055,12 @@ export class XaiRealtimeVoiceSession {
           }
           const hasPendingTools =
             (this.#pendingCallsByResponse.get(resp.id)?.size ?? 0) > 0;
-          this.#authorizer.onReplyCompleted(hasPendingTools);
+          if (
+            resp.toolsAllowed &&
+            resp.inputId &&
+            resp.inputId === this.#lastInputId
+          )
+            this.#authorizer.onReplyCompleted(hasPendingTools);
           if (
             input &&
             input.id === resp.inputId &&
@@ -1052,6 +1078,8 @@ export class XaiRealtimeVoiceSession {
             );
           }
         }
+        if (this.#response !== resp) return;
+        this.#response = undefined;
         if (this.#pendingFollowUpResponse) {
           this.#pendingFollowUpResponse = false;
           if (!canceled && !this.#closed && this.#client?.isOpen) {
@@ -1067,12 +1095,14 @@ export class XaiRealtimeVoiceSession {
   }
 
   #activeOutputResponse(
-    eventResponseId?: string,
+    eventResponseId: string,
   ): ActiveXaiResponse | undefined {
     const resp =
       this.#response && !this.#response.canceled ? this.#response : undefined;
     if (!resp) return undefined;
-    if (eventResponseId && eventResponseId !== resp.id) return undefined;
+    if (eventResponseId !== resp.id) return undefined;
+    if (!resp.isBackgroundUpdate && resp.inputId !== this.#lastInputId)
+      return undefined;
     return resp;
   }
 
@@ -1088,6 +1118,7 @@ export class XaiRealtimeVoiceSession {
       this.#playingItemId = resp.itemId;
     }
     for (const frame of this.#chunker.push(pcmBytes)) {
+      if (this.#activeOutputResponse(resp.id) !== resp) return;
       resp.emittedPcmBytes += frame.byteLength;
       this.#playingItemEmittedBytes = resp.emittedPcmBytes;
       this.#options.onAudioDelta(frame);
@@ -1226,13 +1257,38 @@ export class XaiRealtimeVoiceSession {
       parsedArgs.user_requested_action === true ||
       parsedArgs.user_requested_action === "true";
 
+    // Native and written calls must belong to the response's original input.
+    if (this.#response !== resp || resp.canceled) return;
+    if (resp.toolsAllowed && resp.inputId !== this.#lastInputId) return;
+    if (
+      !resp.toolsAllowed ||
+      !resp.inputId ||
+      !this.#authorizer.bindActiveGrantToResponse(resp.id, resp.inputId)
+    ) {
+      this.#sendSingleToolOutput(
+        resp.id,
+        callId,
+        JSON.stringify({
+          ok: false,
+          status: "denied",
+          code: resp.toolsAllowed
+            ? "missing_final_human_transcript"
+            : "background_update_unauthorized",
+        }),
+        "",
+        wasWrittenMarkup,
+        toolName,
+      );
+      return;
+    }
+    const approvedUserMode = this.#options.getUserMode();
     const decision = this.#authorizer.authorize({
       sessionId: this.#options.sessionId,
       generation: this.#options.generation,
       responseId: resp.id,
       callId,
       toolName,
-      userMode: this.#options.getUserMode(),
+      userMode: approvedUserMode,
       requestedMode,
       userRequestedAction,
       isBackgroundUpdate: resp.isBackgroundUpdate || !resp.toolsAllowed,
@@ -1266,6 +1322,7 @@ export class XaiRealtimeVoiceSession {
 
     resp.called = true;
     if (decision.toolName === "skydive_stop") {
+      this.#authorizer.revokeAll();
       this.#options.onStopRequested("user_stop");
       this.#sendSingleToolOutput(
         resp.id,
@@ -1312,23 +1369,21 @@ export class XaiRealtimeVoiceSession {
       callId,
     };
 
-    const authorizedToolName = decision.toolName;
+    const effectiveMode = decision.effectiveMode;
     const dispatchedEpoch = this.#responseEpoch;
     void this.#toolQueue
       .enqueue(ticket, async () => {
-        // Re-evaluate live userMode at actual dequeue/execution time (`R2-P0-03`).
-        const liveEffectiveMode = clampVoiceToolMode(
-          this.#options.getUserMode(),
-          authorizedToolName,
-          requestedMode,
-        );
-        if (!liveEffectiveMode) {
+        // Never reinterpret a queued dry run as an action in a newer mode.
+        if (
+          !effectiveMode ||
+          this.#options.getUserMode() !== approvedUserMode
+        ) {
           return {
             turnId: `denied-${callId}`,
             ok: false,
             records: [],
             parseErrors: [],
-            error: "guide_mode_acting_denied",
+            error: "mode_changed",
           };
         }
         const toolAbort = new AbortController();
@@ -1336,7 +1391,7 @@ export class XaiRealtimeVoiceSession {
         try {
           return await this.#options.onExecuteTurn({
             instruction,
-            mode: liveEffectiveMode,
+            mode: effectiveMode,
             callId,
             signal: toolAbort.signal,
           });

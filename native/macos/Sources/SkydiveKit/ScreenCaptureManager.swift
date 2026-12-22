@@ -1029,7 +1029,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     public var onBackgroundTargetUnavailable: (@Sendable () -> Void)?
     public var onError: ErrorHandler?
     public var excludedOverlayRectsProvider: (@Sendable () -> [CGRect])?
-    public var axActionableChecker: (@Sendable (_ pid: pid_t, _ point: CGPoint, _ box: CGRect) -> Bool)?
+    public var axActionableChecker: (@Sendable (_ pid: pid_t, _ point: CGPoint, _ box: CGRect) -> VisualLabelHit)?
 
     public static func computePaddedWindowCrop(
         windowRects: [CGRect],
@@ -3046,6 +3046,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let height = CVPixelBufferGetHeight(pixelBuffer)
         guard width > 0, height > 0 else { return }
 
+        #if SKYDIVE_VOICE_LAB
+        let rasterStarted = SkydiveProtocolConstants.monotonicNowMs()
+        #endif
         let quality = Self.jpegQuality(tier)
         guard let original = frameImage(pixelBuffer),
               let rawImage = CaptureRedaction.masking(original, in: displayRect,
@@ -3071,10 +3074,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         let mosaic = mosaicIfNeeded(stream: stream, currentDisplayID: currentDisplayID, displays: displays,
                                     primary: imageForJPEG, tier: tier, now: receivedAt)
         let publishedImage = mosaic?.image ?? imageForJPEG
+        #if SKYDIVE_VOICE_LAB
+        let encodingStarted = SkydiveProtocolConstants.monotonicNowMs()
+        #endif
         guard let jpegData = Self.encodeJPEG(cgImage: publishedImage, quality: quality),
               jpegData.count <= SkydiveProtocolConstants.maxScreenFrameBytes else {
             return
         }
+        #if SKYDIVE_VOICE_LAB
+        let encodingFinished = SkydiveProtocolConstants.monotonicNowMs()
+        #endif
         let encoded = (data: jpegData, image: rawImage)
 
         // The first live image can win the race against the fallback still.
@@ -3244,6 +3253,18 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 self.stream === stream && snapshotSource != nil && latestSnapshot != nil && frameSeq == seq &&
                     thumbnailEpoch == epoch && composerGate.accepts(captureMonoMs) && lastSuppressedReason == nil
             }) else { return }
+            #if SKYDIVE_VOICE_LAB
+            // ScreenCaptureKit scales at the source. For a stream sample
+            // the first interval includes display age, not request latency.
+            meta["lab_frame_ms"] = .array([
+                .double(receivedAt - captureMonoMs),
+                .double(rasterStarted - receivedAt),
+                .double(encodingStarted - rasterStarted),
+                .double(encodingFinished - encodingStarted),
+                .double(SkydiveProtocolConstants.monotonicNowMs() - encodingFinished),
+            ])
+            meta["lab_still"] = .bool(requestedAt != nil)
+            #endif
             onFrameReady?(jpegData, meta, seq)
             onLumaGridSampled?(lumaGrid, UInt64(seq), captureMonoMs)
         }

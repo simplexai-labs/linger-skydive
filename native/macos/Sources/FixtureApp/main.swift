@@ -59,7 +59,17 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             let compact = args.contains("--compact") && argValue("--practice-session", in: args) != nil
             let windowFrame = compact ? NSRect(x: 0, y: 0, width: 1024, height: 768)
                 : NSScreen.screens.first?.frame ?? NSRect(x: 0, y: 0, width: 1512, height: 982)
-            let win = PracticeWindow(contentRect: windowFrame, styleMask: .borderless, backing: .buffered, defer: false)
+            // Borderless windows have a nonstandard AX subrole. Keep those
+            // for the general board, and exercise local labels in a genuine
+            // standard, nonmodal window with the same full-screen backdrop.
+            let standard = !pointer && args.contains("--standard-window")
+            let style: NSWindow.StyleMask = standard ? [.titled, .closable, .fullSizeContentView] : .borderless
+            let win = PracticeWindow(contentRect: windowFrame, styleMask: style, backing: .buffered, defer: false)
+            if standard {
+                win.titlebarAppearsTransparent = true
+                win.titleVisibility = .hidden
+                win.setFrame(windowFrame, display: false)
+            }
             win.title = "Skydive Practice"
             let record: (String) -> Void
             let snapshot: (String) throws -> Void
@@ -97,6 +107,11 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             win.makeKeyAndOrderFront(nil)
             NSApplication.shared.activate(ignoringOtherApps: true)
             win.makeFirstResponder(nil)
+            #if SKYDIVE_VOICE_LAB
+            if args.contains("--voice-key") {
+                guard let board = win.contentView as? PointerPractice, board.focusForVoiceTrial() else { exit(2) }
+            }
+            #endif
             record("ready")
             let duration = autoCloseSeconds ?? 600
             if duration > 0 {

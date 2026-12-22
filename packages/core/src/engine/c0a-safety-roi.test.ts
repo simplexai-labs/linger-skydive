@@ -351,11 +351,14 @@ describe("C0A: Typed RiskClass fast-path, bound confirm tokens, 2-stage Retina R
     expect(executedCmds).toHaveLength(1);
   });
 
-  it("[D1-03] InstantCommandMatcher accepts explicit structural open targets and rejects ambiguous natural-language or non-ASCII UI phrases", () => {
+  it("[D1-03] InstantCommandMatcher accepts explicit app targets and rejects ambiguous UI phrases", () => {
     const matcher = new InstantCommandMatcher();
     const ctx = { coordinateSpace: "norm1000" as const, nowMs: 1_000 };
 
     expect(matcher.match("open Calculator", ctx)?.lines[0]).toBe(
+      'open "Calculator"',
+    );
+    expect(matcher.match("\u6253\u5f00\u8ba1\u7b97\u5668", ctx)?.lines[0]).toBe(
       'open "Calculator"',
     );
     expect(
@@ -382,7 +385,7 @@ describe("C0A: Typed RiskClass fast-path, bound confirm tokens, 2-stage Retina R
       'open "System Preferences"',
     );
 
-    // Ambiguous UI phrases (including Capitalized multi-word phrases) and localized natural-language commands MUST NOT match
+    // Ambiguous UI phrases must not match in either language.
     for (const ambiguous of [
       "open recent invoice",
       "open developer tools",
@@ -394,7 +397,8 @@ describe("C0A: Typed RiskClass fast-path, bound confirm tokens, 2-stage Retina R
       "open settings",
       "open account profile",
       "open \u8bbe\u7f6e",
-      "\u6253\u5f00\u8ba1\u7b97\u5668",
+      "\u6253\u5f00\u6700\u8fd1\u7684\u53d1\u7968",
+      "\u6253\u5f00\u8bbe\u7f6e",
     ]) {
       expect(matcher.match(ambiguous, ctx)).toBeNull();
     }

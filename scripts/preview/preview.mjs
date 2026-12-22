@@ -140,6 +140,12 @@ export async function launchPreview({
   const run = option("--practice-run");
   const backend = option("--practice-backend");
   const timing = process.argv.includes("--practice-timing");
+  const voiceTrial = option("--practice-voice");
+  if (
+    voiceTrial !== undefined &&
+    (!run || acceptance || !timing || backend !== "terra")
+  )
+    throw Error("Acoustic trials require an isolated, single run");
   if (
     (acceptance || run !== undefined || backend !== undefined) &&
     (!timing ||
@@ -909,6 +915,7 @@ export async function launchPreview({
       [
         ...Object.keys(requests.replies),
         ...Object.keys(requests.live),
+        ...Object.keys(requests.tier0),
         "read",
         "mark",
         "claim",
@@ -925,6 +932,7 @@ export async function launchPreview({
           (requests.pointer[name] ??
             requests.full[name] ??
             requests.replies[name] ??
+            requests.tier0[name] ??
             requests.live[name]),
       );
     let frames = 0;
@@ -934,7 +942,50 @@ export async function launchPreview({
     let replyRequest,
       replyParts,
       visibleMessages = 0;
+    const labelSample = () => {
+      if (!requests || !Object.hasOwn(requests.tier0, replyRequest)) return {};
+      const frame = engine.frameRing.latestComplete()?.meta;
+      const ax = engine.frameRing.latestAx;
+      const literal = requests.tier0[replyRequest].split(/["\u201c\u201d]/u)[1];
+      return {
+        labelProbe: {
+          revision: frame?.interruption_revision,
+          exclusion: frame?.exclusion_epoch,
+          gen: frame?.frame_gen,
+          foreground: frame?.capture_bundle_id === frame?.frontmost_bundle_id,
+          samePid: ax?.target_pid === frame?.capture_pid,
+          truncated: ax?.truncated,
+          readable: frame?.can_read_labels,
+          count: ax?.elements.length,
+          display: frame?.display_id,
+          area: frame?.active_display_rect,
+          staticHits: literal
+            ? ax?.elements
+                .filter(
+                  (el) => el.role === "AXStaticText" && el.value === literal,
+                )
+                .map((el) => ({
+                  named: !!el.name,
+                  enabled: el.enabled,
+                  dialog: el.in_dialog,
+                }))
+            : undefined,
+          dialogs: ax?.elements.filter((el) => el.in_dialog).length,
+          exact: ax?.elements.filter((el) => el.name === literal).length,
+          vision: frame?.visual_labels?.filter((el) => el.text === literal)
+            .length,
+          resolvable: !!PreviewCore.resolveTier0Command?.({
+            frameMeta: frame,
+            axElements: ax,
+            mode: "drive",
+            coordinateSpace: "norm1000",
+            userText: requests.tier0[replyRequest],
+          }),
+        },
+      };
+    };
     const sample = () => ({
+      ...labelSample(),
       frames,
       frame: engine.frameRing.latestComplete()?.seq,
       controls: engine.frameRing.latestAx?.frame_seq,
@@ -944,6 +995,52 @@ export async function launchPreview({
       frames++;
     });
     engine.server.prependListener("message", ({ type, data }) => {
+      if (
+        run &&
+        type === "ax.elements" &&
+        Number.isSafeInteger(data.frame_seq)
+      ) {
+        // Measure table arrival against the frame, without capturing any AX
+        // contents, application identifiers, bounds or screenshots.
+        const frame = data.frame_seq;
+        queueMicrotask(() => {
+          const ax = engine.frameRing.latestAx;
+          log("lab.controls", {
+            frame,
+            current: engine.frameRing.latestComplete()?.seq,
+            accepted: ax?.frame_seq === frame && ax.table_id === data.table_id,
+            truncated: data.truncated === true,
+            elementCount: data.elements?.length,
+          });
+        });
+      }
+      if (
+        run &&
+        type === "media.frame.meta" &&
+        Number.isSafeInteger(data.seq)
+      ) {
+        const ms = data.lab_frame_ms;
+        // Include timings only, never paths, labels, coordinates or images.
+        if (
+          Array.isArray(ms) &&
+          ms.length === 5 &&
+          ms.every((v) => Number.isFinite(v) && v >= 0)
+        ) {
+          const [sampleMs, inspectMs, rasterMs, jpegMs, publishMs] = ms.map(
+            (v) => Math.round(v * 1000) / 1000,
+          );
+          log("lab.capture", {
+            frame: data.seq,
+            still: data.lab_still === true,
+            verifying: !!data.verification_cmd_id,
+            sampleMs,
+            inspectMs,
+            rasterMs,
+            jpegMs,
+            publishMs,
+          });
+        }
+      }
       if (type === "input.text") {
         submission++;
         gameCommands.clear();
@@ -1117,6 +1214,12 @@ export async function launchPreview({
             leak: /<\/?think\b/i.test(body),
           }
         : undefined;
+      const instantFrame =
+        requests && Object.hasOwn(requests.tier0, replyRequest)
+          ? engine.frameRing.latestComplete(
+              (f) => f.seq === result.telemetry?.steps?.[0]?.frameSeq,
+            )
+          : undefined;
       log("practice.finished", {
         ...sample(),
         reply,
@@ -1129,6 +1232,18 @@ export async function launchPreview({
         instantSteps: result.telemetry?.steps?.filter(
           (step) => step.source === "instant",
         ).length,
+        ...(requests && Object.hasOwn(requests.tier0, replyRequest)
+          ? {
+              instantFastPath: result.telemetry?.instantFastPath === true,
+              instantUnavailable:
+                result.errorCode === "instant_target_unavailable",
+              instantFrame: instantFrame?.seq,
+              instantCapturedMs: instantFrame?.meta.capture_monotonic_ms,
+              instantPid: instantFrame?.meta.capture_pid,
+              instantAxFrame: result.telemetry?.steps?.[0]?.axFrameSeq,
+              totalSteps: result.telemetry?.steps?.length,
+            }
+          : {}),
         receipts: result.records.map(
           ({ command, commandResult, executed }) => ({
             verb: command.verb,
@@ -1243,6 +1358,18 @@ export async function launchPreview({
     core: engine instanceof PreviewCore.SkydiveEngine,
   };
   log("ready", status);
+  if (voiceTrial) {
+    try {
+      const { runVoiceTrial } = await import("./voice-trial.mjs");
+      await runVoiceTrial(engine, voiceTrial, log, permissions);
+    } catch {
+      log("acoustic", { phase: "error" });
+    } finally {
+      await stop();
+      app.quit();
+    }
+    return;
+  }
   if (run && !acceptance && process.argv.includes("--practice-permissions")) {
     // Let the operator decide in the system dialog. Never change consent,
     // prompt for microphone access or run trials in this process.
@@ -1269,6 +1396,7 @@ export async function launchPreview({
         backend,
         identity: spec.signingIdentity,
         openComposer: () => engine.open(),
+        clearPracticeInk: () => engine.server.sendJson("ink.clear", {}),
         bindDispatchGuard: (guard) => {
           checkLiveDispatch = guard;
         },

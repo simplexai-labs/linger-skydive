@@ -108,6 +108,34 @@ final class TakeoverTests: XCTestCase {
         XCTAssertEqual(recorder.keys, [51, 51, 51])
     }
 
+    func testSpeechPreservesOnlyTheLatestPhysicalRevisionAndRequiresANewerQuietFrame() {
+        let tracker = ChannelQuietTracker(keyboardMs: 60, clickMs: 40)
+        let gate = Takeover()
+        let first = gate.begin(at: 100)
+        gate.pauseForSpeech()
+        _ = tracker.recordPhysicalInput(.leftMouseDown, nowMs: 120)
+        let latest = gate.begin(at: 120)
+        _ = tracker.recordPhysicalInput(.leftMouseUp, nowMs: 150)
+        XCTAssertNil(gate.remaining(for: latest, tracker: tracker, now: 220))
+        var meta: [String: JSONValue] = ["capture_monotonic_ms": .double(221)]
+        gate.stamp(&meta, tracker: tracker)
+        XCTAssertEqual(meta["resume_ready"], .bool(false))
+        XCTAssertEqual(gate.resumeAfterSpeech(at: 240), latest)
+        XCTAssertNil(gate.resumeAfterSpeech(at: 250))
+        XCTAssertNil(gate.remaining(for: first, tracker: tracker, now: 250))
+        XCTAssertEqual(gate.remaining(for: latest, tracker: tracker, now: 250), 0)
+        gate.stamp(&meta, tracker: tracker)
+        XCTAssertEqual(meta["resume_ready"], .bool(false))
+        meta["capture_monotonic_ms"] = .double(241)
+        gate.stamp(&meta, tracker: tracker)
+        XCTAssertEqual(meta["resume_ready"], .bool(true))
+        XCTAssertEqual(meta["interruption_revision"], .int(latest))
+        gate.pauseForSpeech()
+        gate.cancel()
+        XCTAssertNil(gate.resumeAfterSpeech(at: 270))
+        XCTAssertNil(gate.remaining(for: latest, tracker: tracker, now: 290))
+    }
+
     func testGapRecoversOnlyMissingReleasesAndRequiresFreshFrame() {
         let tracker = ChannelQuietTracker(keyboardMs: 60, clickMs: 40)
         let gate = Takeover()

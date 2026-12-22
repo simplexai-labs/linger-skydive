@@ -3,6 +3,153 @@ import XCTest
 @testable import SkydiveKit
 
 final class SpeechHoldTests: XCTestCase {
+    func testAlternateLocaleOnlyRecognizesExactStopRequestsInTheOtherLanguage() {
+        let chinese = AlternateStopRecognition.locale(for: Locale(identifier: "en-CN"))
+        XCTAssertEqual(chinese, "zh_CN")
+        XCTAssertEqual(AlternateStopRecognition.locale(for: Locale(identifier: "zh-Hans")), "en_US")
+        XCTAssertNil(AlternateStopRecognition.locale(for: Locale(identifier: "de-DE")))
+        XCTAssertTrue(AlternateStopRecognition.matches("Stop!", locale: "en_US"))
+        XCTAssertTrue(AlternateStopRecognition.matches("\u{505C}\u{6B62}", locale: "zh_CN"))
+        XCTAssertFalse(AlternateStopRecognition.matches("Stop!", locale: "zh_CN"))
+        XCTAssertFalse(AlternateStopRecognition.matches("Please don't stop", locale: "en_US"))
+        XCTAssertFalse(AlternateStopRecognition.matches("\u{4E0D}\u{8981}\u{505C}", locale: "zh_CN"))
+        XCTAssertFalse(AlternateStopRecognition.matches("cancel the meeting", locale: "en_US"))
+    }
+
+    func testOrdinaryReleaseWaitsForTheCorrectedFinalAndDiscardsAnUnconfirmedSuffix() {
+        var live = HeldDictation()
+        live.waitForFinal(generation: 8)
+        XCTAssertEqual(live.pending, 8)
+        XCTAssertNil(live.accept("open Notes, no, do not open it"))
+        XCTAssertNil(live.resolve(generation: 7, partial: "", commit: true))
+        XCTAssertEqual(live.resolve(generation: 8, partial: "", commit: true), "open Notes, no, do not open it")
+        XCTAssertNil(live.resolve(generation: 8, partial: "", commit: true))
+        live.waitForFinal(generation: 10)
+        XCTAssertNil(live.resolve(generation: 10, partial: "open Notes", commit: true))
+        XCTAssertNil(live.finish(commit: true))
+        live.waitForFinal(generation: 11)
+        XCTAssertNil(live.accept("open Notes"))
+        XCTAssertNil(live.resolve(generation: 11, partial: "", commit: false))
+        XCTAssertNil(live.resolve(generation: 11, partial: "", commit: true))
+    }
+
+    func testAppAndModeSwitchRetireSpeechWithoutReopeningInterruptedCapture() {
+        var window = MicSampleWindow()
+        window.transition(to: .listening, now: 5)
+        let old = window.epoch
+        window.enqueue(1)
+        XCTAssertTrue(window.retarget(now: 9))
+        XCTAssertNil(window.begin(at: 8))
+        XCTAssertFalse(window.accepts(old))
+        XCTAssertTrue(window.accepts(window.epoch))
+        XCTAssertTrue(window.drop(epoch: window.epoch))
+        XCTAssertFalse(window.retarget(now: 10))
+        XCTAssertNil(window.begin(at: 11))
+        window.transition(to: .listening, now: 12)
+        XCTAssertTrue(window.seal())
+        XCTAssertFalse(window.retarget(now: 13))
+        window.transition(to: .muted, now: 14)
+        XCTAssertFalse(window.retarget(now: 15))
+    }
+
+    func testInputRouteChangeBetweenMeterAndDeliveryRetiresTheBlock() {
+        var window = MicSampleWindow()
+        window.transition(to: .listening, now: 1)
+        let old = window.epoch
+        XCTAssertTrue(window.accepts(old))
+        window.transition(to: .off, now: 2)
+        window.transition(to: .listening, now: 3)
+        XCTAssertFalse(window.accepts(old))
+        XCTAssertFalse(window.drop(epoch: old))
+        XCTAssertTrue(window.accepts(window.epoch))
+        XCTAssertTrue(window.drop(epoch: window.epoch))
+        XCTAssertFalse(window.accepts(window.epoch))
+
+        var detector = VoiceActivityEndpointDetector()
+        XCTAssertFalse(detector.requiresDelivery(0))
+        XCTAssertTrue(detector.requiresDelivery(0.93))
+        _ = detector.processLevel(0.93)
+        XCTAssertTrue(detector.requiresDelivery(0))
+        detector.reset()
+        XCTAssertFalse(detector.requiresDelivery(0))
+
+        var held = HeldDictation(untilRelease: true)
+        XCTAssertNil(held.accept("Open mail"))
+        XCTAssertTrue(held.hasBufferedWords)
+        held.waitForFinal(generation: 12)
+        XCTAssertNil(held.finish(commit: false))
+        XCTAssertNil(held.resolve(generation: 12, partial: "", commit: true))
+        XCTAssertFalse(held.hasBufferedWords)
+    }
+
+    func testDroppedOrLateAudioCannotBecomeAnEarlierCommandOnRelease() {
+        var window = MicSampleWindow()
+        window.transition(to: .listening, now: 10)
+        let first = window.epoch
+        window.enqueue(2)
+        window.delivered(epoch: first)
+        XCTAssertFalse(window.seal(), "A queued correction is still missing")
+        XCTAssertNil(window.begin(at: 13))
+        window.transition(to: .listening, now: 20)
+        window.enqueue(1)
+        window.delivered(epoch: first)
+        XCTAssertFalse(window.seal(), "A stale acknowledgement cannot drain the new recording")
+        window.transition(to: .listening, now: 30)
+        let second = window.epoch
+        XCTAssertTrue(window.drop(epoch: second))
+        XCTAssertFalse(window.drop(epoch: second))
+        XCTAssertNil(window.begin(at: 35), "Do not bridge VAD across missing audio")
+        XCTAssertFalse(window.seal())
+        window.transition(to: .listening, now: 40)
+        window.enqueue(2)
+        window.delivered(epoch: window.epoch)
+        window.delivered(epoch: window.epoch)
+        XCTAssertFalse(window.drop(epoch: second))
+        XCTAssertTrue(window.seal())
+        XCTAssertFalse(window.seal())
+    }
+
+    func testResumedSpeechRevokesAlternateEvenAfterItReadTheOldResult() {
+        var window = SpeechStopWindow()
+        window.begin(4)
+        window.resume()
+        XCTAssertFalse(window.claim("stop", current: "stop", sequence: 4, alternate: true))
+        XCTAssertFalse(window.claim("stop", current: "don't stop", sequence: 4))
+        XCTAssertFalse(window.consumed)
+        XCTAssertTrue(window.claim("stop!", current: "stop!", sequence: 4))
+        window.begin(6)
+        XCTAssertTrue(window.claim("\u{505c}", current: "\u{505c}", sequence: 6, alternate: true))
+        window.resume()
+        XCTAssertTrue(window.consumed)
+        XCTAssertFalse(window.claim("stop!", current: "stop!", sequence: 6))
+    }
+
+    func testPartialStopOnlyClaimsOneCurrentWholeUtterance() {
+        for text in ["stop!", "Cancel", "stop, STOP", "\u{505c}", "\u{505c}\u{6b62}",
+                     "\u{505c}\u{4e0b}", "\u{53d6}\u{6d88}\u{3002}"] {
+            var window = SpeechStopWindow()
+            XCTAssertFalse(window.claim(text, current: text, sequence: 7))
+            window.begin(7)
+            XCTAssertFalse(window.claim(text, current: nil, sequence: 7))
+            XCTAssertFalse(window.claim(text, current: "no", sequence: 7))
+            XCTAssertFalse(window.claim(text, current: text, sequence: 6))
+            XCTAssertTrue(window.claim(text, current: text, sequence: 7))
+            XCTAssertFalse(window.claim(text, current: text, sequence: 7))
+            window.end()
+            XCTAssertTrue(window.consumed)
+            window.begin(11)
+            XCTAssertFalse(window.consumed)
+            XCTAssertFalse(window.claim(text, current: text, sequence: 7))
+            window.end()
+            XCTAssertFalse(window.claim(text, current: text, sequence: 11))
+        }
+        for phrase in ["", "...", "cancel my order", "do not stop", "bus stop", "unstoppable",
+                       "\u{4e0d}\u{8981}\u{505c}", "\u{53d6}\u{6d88}\u{8ba2}\u{5355}", "stop?",
+                       String(repeating: "stop, ", count: 32)] {
+            XCTAssertFalse(SpeechStopWindow.isStop(phrase))
+        }
+    }
+
     @MainActor
     func testDiscardingOverlongSpeechDoesNotStopALaterConversation() {
         let old = NativeSpeechTranscriber()
@@ -52,6 +199,19 @@ final class SpeechHoldTests: XCTestCase {
         }
         XCTAssertTrue(exec.execute(payload: waitCommand(101)).ok)
         XCTAssertEqual(exec.execute(payload: waitCommand(nil, ntp: 1001)).code, .staleContext)
+    }
+
+    func testFirstDisplayFrameIsUsableButPhysicalInterruptWinsTies() {
+        let exec = executor()
+        exec.recordDisplayBoundary(firstCaptureMs: 100)
+        XCTAssertTrue(exec.isStaleContext(captureMonotonicMs: 100.0.nextDown, captureNtpMs: nil))
+        XCTAssertFalse(exec.isStaleContext(captureMonotonicMs: 100, captureNtpMs: nil))
+        XCTAssertTrue(exec.isStaleContext(captureMonotonicMs: nil, captureNtpMs: 10000))
+        exec.recordInterruption(monotonicMs: 100)
+        XCTAssertTrue(exec.isStaleContext(captureMonotonicMs: 100, captureNtpMs: nil))
+        XCTAssertFalse(exec.isStaleContext(captureMonotonicMs: 100.0.nextUp, captureNtpMs: nil))
+        exec.recordDisplayBoundary(firstCaptureMs: 100)
+        XCTAssertTrue(exec.isStaleContext(captureMonotonicMs: 100, captureNtpMs: nil))
     }
 
     func testFutureNetworkTimeCannotBypassInterrupt() {

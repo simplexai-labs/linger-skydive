@@ -7,6 +7,7 @@ import { join } from "node:path";
 // The launcher and the sealed GUI must verify the same acceptance code.
 export const previewFiles = Object.freeze([
   "preview.mjs",
+  "voice-trial.mjs",
   "local-runtime.mjs",
   "compatible.mjs",
   "practice-runner.mjs",

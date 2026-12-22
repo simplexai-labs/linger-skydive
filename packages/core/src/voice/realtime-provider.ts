@@ -200,7 +200,9 @@ export interface RealtimeVoiceProviderCallbacks {
   readonly getUserMode: () => SkydiveMode;
   readonly getPlayedMs?: () => number | undefined;
   readonly onAudioDelta: (pcm24k: Uint8Array) => void;
+  readonly isInputSuppressed?: () => boolean;
   readonly onSpeechStarted: () => void;
+  /** Non-final callbacks carry the full prefix for one current user item. */
   readonly onTranscript: (text: string, isFinal: boolean) => void;
   readonly onAssistantText: (text: string) => void;
   readonly onConversation?: (user: string, reply: string) => void;
@@ -227,6 +229,8 @@ export interface RealtimeVoiceProvider {
   connect(): Promise<void>;
   sendMicPcm16(pcm24k: Uint8Array): void;
   handleAudioEnd(commit: boolean): void;
+  /** Retire input and reply. An explicit resume preserves the running tool. */
+  invalidatePendingInput(reason?: "continue" | "user_takeover"): void;
   bargeIn(options?: { readonly localSpeech?: boolean }): void;
   note(text: string): void;
   shouldForwardVisualFrame(lumaDiffRatio: number): boolean;
@@ -239,6 +243,160 @@ const MAX_MEDIA_DELTA_EVENT_IDS = 2_048;
 const MAX_CONTROL_EVENT_IDS = 65_536;
 const MAX_DISPATCHED_CALL_IDS = 65_536;
 const MAX_WAKE_PREROLL_BYTES = 24_000 * 2 * 5; // 5 seconds @ 24 kHz PCM16
+
+/**
+ * One active user item per socket. Append only deltas from that exact item.
+ * A snapshot replaces the prefix. Retired IDs contain no transcript text.
+ * @internal
+ */
+export class RealtimeInputTranscript {
+  readonly #finished = new Set<string>();
+  readonly #createdResponses = new Set<string>();
+  #item = "";
+  #text: string | undefined = "";
+  #awaitingMic = false;
+  #requiresBoundary = false;
+  #deferResponses = false;
+
+  // The first response.created determines its input. A replay
+  // with a fresh event ID must never transfer ownership to a newer utterance.
+  claimResponseId(raw: unknown): string | undefined {
+    if (
+      typeof raw !== "string" ||
+      !raw ||
+      raw.trim() !== raw ||
+      this.#createdResponses.has(raw)
+    )
+      return;
+    this.#createdResponses.add(raw);
+    if (this.#createdResponses.size > MAX_CONTROL_EVENT_IDS) {
+      const first = this.#createdResponses.values().next().value;
+      if (first !== undefined) this.#createdResponses.delete(first);
+    }
+    return this.#deferResponses ? undefined : raw;
+  }
+
+  #retire(id: string): void {
+    if (!id) return;
+    if (this.#item === id) {
+      this.#item = "";
+      this.#text = "";
+    }
+    this.#finished.add(id);
+    if (this.#finished.size > MAX_DISPATCHED_CALL_IDS) {
+      const first = this.#finished.values().next().value;
+      if (first !== undefined) this.#finished.delete(first);
+    }
+  }
+
+  clear(): void {
+    this.#deferResponses = true;
+    this.#retire(this.#item);
+    this.#requiresBoundary = true;
+    this.#awaitingMic = true;
+  }
+
+  // Microphone transport can keep streaming silence across takeover.
+  // Reopen the input gate only for a new voiced block, then require VAD.
+  resumeMic(voiced: boolean): void {
+    if (voiced) this.#awaitingMic = false;
+  }
+
+  // A reconnect cannot undo a local clear while waiting for the next turn.
+  resetSocket(): void {
+    this.#retire(this.#item);
+    this.#requiresBoundary = this.#deferResponses || this.#awaitingMic;
+  }
+
+  accept(
+    event: Record<string, unknown>,
+    suppressed: boolean,
+  ):
+    | { kind: "suppressed" }
+    | { kind: "start"; id: string }
+    | { kind: "commit"; id: string; startsInput: boolean }
+    | { kind: "partial" | "final"; id: string; text: string }
+    | undefined {
+    const id = typeof event.item_id === "string" ? event.item_id.trim() : "";
+    if (this.#finished.has(id)) return;
+    if (suppressed || this.#awaitingMic) {
+      // Echo must not borrow an unconsumed grant from the preceding user.
+      // Invalidate the input without interrupting playback or active work.
+      this.#retire(this.#item);
+      this.#retire(id);
+      this.#requiresBoundary = true;
+      return { kind: "suppressed" };
+    }
+    if (event.type === "input_audio_buffer.speech_started") {
+      // Replayed VAD must not remove a negation from an unfinished phrase.
+      if (id && this.#item === id) return;
+      this.#retire(this.#item);
+      this.#requiresBoundary = true;
+      this.#item = id;
+      if (id) this.#deferResponses = false;
+      return { kind: "start", id };
+    }
+    if (!id) {
+      // Never use an event ID as an utterance ID or restart on a suffix.
+      if (this.#item) this.#text = undefined;
+      return;
+    }
+    if (this.#item && this.#item !== id) {
+      this.#retire(id);
+      return;
+    }
+    if (event.type === "input_audio_buffer.committed") {
+      const startsInput = !this.#item;
+      this.#requiresBoundary = true;
+      this.#item = id;
+      this.#deferResponses = false;
+      return { kind: "commit", id, startsInput };
+    }
+    if (
+      event.type === "conversation.item.input_audio_transcription.failed" ||
+      (event.content_index !== undefined && event.content_index !== 0)
+    ) {
+      this.#retire(id);
+      return;
+    }
+    const complete =
+      event.type === "conversation.item.input_audio_transcription.completed";
+    const transcript =
+      typeof event.transcript === "string" ? event.transcript : "";
+    if (complete && event.status !== "in_progress") {
+      const valid = this.#item === id || !this.#requiresBoundary;
+      this.#retire(id);
+      if (
+        valid &&
+        transcript.trim() &&
+        (event.status === undefined || event.status === "completed")
+      ) {
+        return { kind: "final", id, text: transcript.trim() };
+      }
+      return;
+    }
+    // If text precedes its input boundary, a later commit cannot prove
+    // that a following fragment is the beginning of this utterance.
+    if (!this.#item) {
+      this.#retire(id);
+      return;
+    }
+    if (this.#text === undefined) return;
+    const delta =
+      event.type === "conversation.item.input_audio_transcription.delta";
+    const value = delta ? event.delta : transcript;
+    if (
+      typeof value !== "string" ||
+      (delta ? this.#text.length : 0) + value.length > 4096
+    ) {
+      this.#text = undefined;
+      return;
+    }
+    if (!value || (!delta && this.#text === value)) return;
+    this.#text = delta ? this.#text + value : value;
+    return { kind: "partial", id, text: this.#text };
+  }
+}
 
 function computeDbfs(pcm16: Uint8Array): number {
   const sampleCount = pcm16.byteLength >> 1;
@@ -401,8 +559,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
   readonly #seenMediaDeltaEventOrder: string[] = [];
   readonly #dispatchedCallIds = new Set<string>();
   readonly #dispatchedCallOrder: string[] = [];
-  readonly #completedTranscriptItemIds = new Set<string>();
-  readonly #completedTranscriptItemOrder: string[] = [];
+  readonly #input = new RealtimeInputTranscript();
   readonly #inFlightToolAborts = new Set<AbortController>();
   readonly #idleSleepMs: number;
   readonly #frameDiffThreshold: number;
@@ -413,6 +570,8 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
   #closed = false;
   #hibernated = false;
   #activeResponseId: string | undefined;
+  #responseInputId: string | undefined;
+  #lastInputId: string | undefined;
   #activeAssistantItemId: string | undefined;
   #emittedAudioBytesForItem = 0;
   #lastActivityAtMs = performance.now();
@@ -556,7 +715,12 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
       return;
     }
     if (!commit) {
-      this.#authorizer.cancelActiveInput();
+      this.#input.clear();
+      this.#latestUserTranscript = "";
+      this.#authorizer.cancelActiveInput(this.#lastInputId);
+      this.#lastInputId = undefined;
+      this.#toolQueue.cancelAllPending();
+      this.bargeIn({ localSpeech: false });
       this.#zeroWakePreRoll();
       this.#pendingWakeCommit = undefined;
       this.#chunker.reset();
@@ -575,6 +739,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
     }
     const tail = this.#chunker.flush();
     if (tail && tail.byteLength >= 2) {
+      this.#input.resumeMic(computeDbfs(tail) >= SILENCE_DBFS_THRESHOLD);
       this.#sendEvent({
         type: "input_audio_buffer.append",
         audio: Buffer.from(
@@ -589,14 +754,24 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
     this.#sendEvent({ type: "response.create" });
   }
 
+  invalidatePendingInput(reason?: "continue" | "user_takeover"): void {
+    if (this.#closed) return;
+    this.handleAudioEnd(false);
+    if (reason !== "continue" && reason !== "user_takeover")
+      this.#abortInFlightTools("voice_input_superseded");
+  }
+
   bargeIn(_options?: { readonly localSpeech?: boolean }): void {
     if (this.#closed || !this.#client?.isOpen) return;
     this.#touchActivity();
+    // Invalidate assistant tools without retiring the incoming user item.
+    this.#authorizer.revokeAll();
     this.#toolQueue.cancelAllPending();
     if (this.#activeResponseId) {
       this.#toolQueue.cancelResponse(this.#activeResponseId);
-      this.#sendEvent({ type: "response.cancel" });
       this.#activeResponseId = undefined;
+      this.#responseInputId = undefined;
+      this.#sendEvent({ type: "response.cancel" });
     }
     if (this.#activeAssistantItemId) {
       const emittedMs = Math.round(
@@ -641,10 +816,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
     this.#clearIdleTimer();
     this.#zeroWakePreRoll();
     this.#pendingWakeCommit = undefined;
-    this.#chunker.reset();
-    this.#authorizer.revokeAll();
-    this.#toolQueue.cancelAllPending();
-    this.#abortInFlightTools("voice_provider_aborted");
+    this.#disconnectInput("voice_provider_aborted");
     const c = this.#client;
     this.#client = undefined;
     c?.abort();
@@ -655,10 +827,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
     this.#clearIdleTimer();
     this.#zeroWakePreRoll();
     this.#pendingWakeCommit = undefined;
-    this.#chunker.reset();
-    this.#authorizer.revokeAll();
-    this.#toolQueue.cancelAllPending();
-    this.#abortInFlightTools("voice_provider_closed");
+    this.#disconnectInput("voice_provider_closed");
     const c = this.#client;
     this.#client = undefined;
     if (c) {
@@ -714,6 +883,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
   #appendPcmFramesToOpenSocket(slice: Uint8Array): void {
     if (!this.#client?.isOpen) return;
     for (const frame of this.#chunker.push(slice)) {
+      this.#input.resumeMic(computeDbfs(frame) >= SILENCE_DBFS_THRESHOLD);
       this.#sendEvent({
         type: "input_audio_buffer.append",
         audio: Buffer.from(
@@ -781,6 +951,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
     ws.on("close", (info: { readonly code?: number }) => {
       if (this.#client !== ws) return;
       this.#client = undefined;
+      this.#disconnectInput();
       if (!this.#closed && !this.#hibernated && info?.code !== 1000) {
         void this.#scheduleReconnect();
       }
@@ -881,17 +1052,26 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
     return true;
   }
 
-  #recordCompletedTranscriptItemId(itemId: string): boolean {
-    if (this.#completedTranscriptItemIds.has(itemId)) {
-      return false;
-    }
-    this.#completedTranscriptItemIds.add(itemId);
-    this.#completedTranscriptItemOrder.push(itemId);
-    if (this.#completedTranscriptItemOrder.length > MAX_DISPATCHED_CALL_IDS) {
-      const oldest = this.#completedTranscriptItemOrder.shift();
-      if (oldest) this.#completedTranscriptItemIds.delete(oldest);
-    }
-    return true;
+  #disconnectInput(reason = "voice_socket_closed"): void {
+    this.#input.resetSocket();
+    this.#activeResponseId = undefined;
+    this.#activeAssistantItemId = undefined;
+    this.#emittedAudioBytesForItem = 0;
+    this.#responseInputId = undefined;
+    this.#lastInputId = undefined;
+    this.#latestUserTranscript = "";
+    this.#chunker.reset();
+    this.#authorizer.revokeAll();
+    this.#toolQueue.cancelAllPending();
+    this.#abortInFlightTools(reason);
+  }
+
+  #isCurrentOutput(responseId: unknown): boolean {
+    return (
+      typeof responseId === "string" &&
+      responseId === this.#activeResponseId &&
+      this.#responseInputId === this.#lastInputId
+    );
   }
 
   #handleServerText(raw: string): void {
@@ -916,58 +1096,71 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
     }
 
     switch (type) {
-      case "input_audio_buffer.speech_started": {
-        this.#touchActivity();
-        this.#authorizer.onSpeechStarted(
-          typeof evt.item_id === "string" ? evt.item_id : undefined,
-        );
-        this.#cb.onSpeechStarted();
-        break;
-      }
-      case "conversation.item.input_audio_transcription.delta": {
-        const delta = typeof evt.delta === "string" ? evt.delta : "";
-        if (delta) {
-          this.#cb.onTranscript(delta, false);
-        }
-        break;
-      }
+      case "input_audio_buffer.speech_started":
+      case "input_audio_buffer.committed":
+      case "conversation.item.input_audio_transcription.delta":
+      case "conversation.item.input_audio_transcription.failed":
       case "conversation.item.input_audio_transcription.completed": {
-        const transcript =
-          typeof evt.transcript === "string" ? evt.transcript.trim() : "";
-        if (transcript) {
-          const itemId =
-            typeof evt.item_id === "string" && evt.item_id.trim().length > 0
-              ? evt.item_id.trim()
-              : undefined;
-          const eventId =
-            typeof evt.event_id === "string" && evt.event_id.trim().length > 0
-              ? evt.event_id.trim()
-              : undefined;
-          const dedupKey = itemId ?? eventId;
-          // Fail-closed when BOTH item_id and event_id are absent so unidentifiable
-          // transcript frames can never bypass replay deduplication [Round-2 P2-2].
-          if (!dedupKey || !this.#recordCompletedTranscriptItemId(dedupKey)) {
-            break;
-          }
-          this.#latestUserTranscript = transcript;
-          this.#authorizer.grantFromFinalHumanTranscript({
+        const input = this.#input.accept(
+          evt,
+          this.#cb.isInputSuppressed?.() === true,
+        );
+        if (!input) return;
+        if (input.kind === "suppressed") {
+          this.#authorizer.revokeAll();
+          this.#latestUserTranscript = "";
+          return;
+        }
+        if (input.kind === "start" || input.kind === "commit") {
+          if (input.kind === "commit" && !input.startsInput) return;
+          this.#touchActivity();
+          this.#toolQueue.cancelAllPending();
+          this.#latestUserTranscript = "";
+          this.#lastInputId = input.id;
+          this.#authorizer.onSpeechStarted(input.id);
+          if (input.kind === "start") this.#cb.onSpeechStarted();
+          return;
+        }
+        if (input.kind === "final") {
+          const granted = this.#authorizer.grantFromFinalHumanTranscript({
             sessionId: this.#cb.sessionId,
             generation: this.#cb.generation,
-            inputItemId: dedupKey,
-            transcript,
+            inputItemId: input.id,
+            transcript: input.text,
           });
-          this.#cb.onTranscript(transcript, true);
+          if (!granted) return;
+          if (this.#lastInputId !== input.id)
+            this.#toolQueue.cancelAllPending();
+          // Some services create the response after commit but before final.
+          if (this.#activeResponseId && this.#responseInputId === input.id) {
+            this.#authorizer.bindActiveGrantToResponse(
+              this.#activeResponseId,
+              input.id,
+            );
+          }
+          this.#lastInputId = input.id;
+          this.#latestUserTranscript = input.text;
         }
-        break;
+        this.#cb.onTranscript(input.text, input.kind === "final");
+        return;
       }
       case "response.created": {
         const resp = evt.response as Record<string, unknown> | undefined;
-        if (resp && typeof resp.id === "string") {
-          this.#activeResponseId = resp.id;
+        const id = this.#input.claimResponseId(resp?.id);
+        if (!id) return;
+        this.#activeResponseId = id;
+        const metadata = resp?.metadata as Record<string, unknown> | undefined;
+        this.#responseInputId =
+          metadata?.tools === "none" || typeof metadata?.update_id === "string"
+            ? undefined
+            : this.#lastInputId;
+        if (this.#responseInputId) {
+          this.#authorizer.bindActiveGrantToResponse(id, this.#responseInputId);
         }
         break;
       }
       case "response.output_item.added": {
+        if (!this.#isCurrentOutput(evt.response_id)) return;
         const item = evt.item as Record<string, unknown> | undefined;
         if (item && item.type === "message" && typeof item.id === "string") {
           this.#activeAssistantItemId = item.id;
@@ -977,6 +1170,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
       }
       case "response.audio.delta":
       case "response.output_audio.delta": {
+        if (!this.#isCurrentOutput(evt.response_id)) return;
         const b64 = typeof evt.delta === "string" ? evt.delta : "";
         if (!b64) break;
         this.#touchActivity();
@@ -996,6 +1190,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
       case "response.audio_transcript.done":
       case "response.output_audio_transcript.done":
       case "response.text.done": {
+        if (!this.#isCurrentOutput(evt.response_id)) return;
         const text =
           typeof evt.transcript === "string"
             ? evt.transcript.trim()
@@ -1012,10 +1207,9 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
         const callId =
           typeof evt.call_id === "string" ? evt.call_id.trim() : "";
         const name = typeof evt.name === "string" ? evt.name.trim() : "";
-        const respId =
-          typeof evt.response_id === "string" && evt.response_id.trim()
-            ? evt.response_id.trim()
-            : (this.#activeResponseId ?? `resp-${callId}`);
+        const respId = evt.response_id;
+        if (typeof respId !== "string" || respId !== this.#activeResponseId)
+          return;
         const argsRaw =
           typeof evt.arguments === "string" ? evt.arguments : "{}";
         if (callId && name && this.#recordCallId(callId)) {
@@ -1024,7 +1218,11 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
         break;
       }
       case "response.done": {
+        const resp = evt.response as Record<string, unknown> | undefined;
+        const id = resp?.id ?? evt.response_id;
+        if (!id || id !== this.#activeResponseId) return;
         this.#activeResponseId = undefined;
+        this.#responseInputId = undefined;
         break;
       }
       case "error": {
@@ -1088,13 +1286,34 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
       name === "skydive_guide"
         ? true
         : parsedArgs.user_requested_action === true;
+    // Never let authorize bind a later user's grant to a previous response,
+    // including stop, which the shared authorizer treats specially.
+    const inputId = this.#responseInputId;
+    if (responseId !== this.#activeResponseId || inputId !== this.#lastInputId)
+      return;
+    if (
+      !inputId ||
+      !this.#authorizer.bindActiveGrantToResponse(responseId, inputId)
+    ) {
+      this.#sendToolOutput(
+        callId,
+        JSON.stringify({
+          ok: false,
+          status: "rejected_unsolicited_tool_call",
+          reason: "missing_final_human_transcript",
+        }),
+      );
+      return;
+    }
+    const approvedUserMode = this.#cb.getUserMode();
     const auth = this.#authorizer.authorize({
       sessionId: this.#cb.sessionId,
       generation: this.#cb.generation,
       responseId,
+      inputItemId: inputId,
       callId,
       toolName: name,
-      userMode: this.#cb.getUserMode(),
+      userMode: approvedUserMode,
       requestedMode:
         typeof parsedArgs.mode === "string"
           ? (parsedArgs.mode as SkydiveMode)
@@ -1113,20 +1332,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
       return;
     }
 
-    // Require an active final human transcript even for `skydive_stop` so an
-    // unsolicited/injected tool call before human speech cannot DoS-stop [P1-2].
     if (name === "skydive_stop") {
-      if (auth.latestWords.trim().length === 0) {
-        this.#sendToolOutput(
-          callId,
-          JSON.stringify({
-            ok: false,
-            status: "rejected_unsolicited_tool_call",
-            reason: "missing_final_human_transcript",
-          }),
-        );
-        return;
-      }
       this.#authorizer.revokeAll();
       this.#cb.onStopRequested("user_stop");
       this.#sendToolOutput(callId, JSON.stringify({ ok: true, stopped: true }));
@@ -1166,6 +1372,16 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
         callId,
       },
       async () => {
+        // A queued tool is scoped to the user's original mode, even on upgrades.
+        if (this.#cb.getUserMode() !== approvedUserMode) {
+          return {
+            turnId: `denied-${callId}`,
+            ok: false,
+            records: [],
+            parseErrors: [],
+            error: "mode_changed",
+          };
+        }
         const toolAbort = new AbortController();
         this.#inFlightToolAborts.add(toolAbort);
         try {
@@ -1222,7 +1438,11 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
   #armIdleTimer(delayMs = this.#idleSleepMs): void {
     this.#clearIdleTimer();
     this.#idleTimer = setTimeout(() => {
-      if (this.#closed || this.hasActiveResponse) {
+      if (
+        this.#closed ||
+        this.hasActiveResponse ||
+        this.#inFlightToolAborts.size > 0
+      ) {
         if (!this.#closed) this.#armIdleTimer();
         return;
       }
@@ -1249,6 +1469,7 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
     this.#hibernated = true;
     const c = this.#client;
     this.#client = undefined;
+    this.#disconnectInput();
     if (c) {
       void c.close(1000, 150).catch(() => c.abort());
     }
@@ -1425,6 +1646,13 @@ export class XaiRealtimeVoiceProviderAdapter implements RealtimeVoiceProvider {
     this.#session.handleAudioEnd(true);
   }
 
+  invalidatePendingInput(reason?: "continue" | "user_takeover"): void {
+    if (this.#closed) return;
+    this.#zeroWakePreRoll();
+    this.#pendingWakeCommit = undefined;
+    this.#session?.invalidatePendingInput(reason);
+  }
+
   bargeIn(options?: { readonly localSpeech?: boolean }): void {
     if (this.#closed) return;
     this.#touchActivity();
@@ -1525,6 +1753,8 @@ export class XaiRealtimeVoiceProviderAdapter implements RealtimeVoiceProvider {
         this.#touchActivity();
         this.#cb.onAudioDelta(pcm);
       },
+      isInputSuppressed: () =>
+        !isCurrent() || this.#cb.isInputSuppressed?.() === true,
       onSpeechStarted: () => {
         if (!isCurrent()) return;
         this.#touchActivity();

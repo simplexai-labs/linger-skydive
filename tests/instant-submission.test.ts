@@ -91,6 +91,46 @@ const submission = { submittedMonotonicMs: 150, targetPid: 42 };
 const original = buttons(1, ["Next", "Back"]);
 
 describe("Instant commands on submission", () => {
+  it.each([
+    ["\u70b9\u51fb\u201cNext\u201d", true],
+    ["\u5708\u51fa\u201cNext\u201d", false],
+    ["Highlight Next", false],
+  ] as const)(
+    "does not prefetch or classify the local voice command %s",
+    async (text, clicks) => {
+      const { engine, sent, seen } = instantEngine(
+        '{"intent":"press_key","key":"return"}',
+      );
+      const classify = vi.spyOn(engine.voiceRouter, "classify");
+      observe(engine, frame(1, 10, 40), original);
+      engine.server.emit("message", {
+        type: "voice.speculative_pause",
+        data: { seq: 1, pause_ms: 360, partial_text: text },
+      });
+      expect(sent).toHaveLength(0);
+      const finished = once(engine, "turnCompleted");
+      engine.server.emit("message", {
+        type: "input.text",
+        data: {
+          text,
+          source: "voice",
+          target_pid: 42,
+          submitted_monotonic_ms: 150,
+        },
+      });
+      observe(engine, frame(2, 40, 60), buttons(2, ["Back", "Next"]));
+      expect((await finished)[0]).toMatchObject({ ok: true });
+      expect(classify).not.toHaveBeenCalled();
+      expect(seen).toHaveLength(0);
+      expect(sent).toHaveLength(clicks ? 1 : 0);
+      if (clicks)
+        expect(sent[0]).toMatchObject({
+          frame_seq: 2,
+          cmds: [{ line: "press #2", element: { table_id: "table-2" } }],
+        });
+    },
+  );
+
   it("reports stale game input as terminal so the next draft can be sent", async () => {
     const engine = new SkydiveEngine({
       awaitCommandResults: true,
@@ -357,7 +397,23 @@ describe("Instant commands on submission", () => {
       return {
         ...frame(seq, 10, 40),
         visual_labels: [
-          { text: "Next", bounds: [x, 100, 100, 40], ax_actionable: true },
+          {
+            text: "Next",
+            bounds: [x, 100, 100, 40],
+            ax_actionable: true,
+            ax_target: {
+              pid: 42,
+              role: "AXButton",
+              name: "Next",
+              bounds: [x, 100, 100, 40],
+              actions: ["AXPress"],
+              enabled: true,
+              is_default: false,
+              is_cancel: false,
+              in_dialog: false,
+              shortcut: "",
+            },
+          },
         ],
       };
     }
@@ -706,4 +762,176 @@ describe("Instant commands on submission", () => {
       "click 799 399 right",
     );
   });
+});
+
+describe("Bilingual instant commands", () => {
+  it.each([
+    ["\u5411\u4e0b\u6eda\u52a8", "scroll down", "scroll 40 80 0 360"],
+    ["\u5f80\u4e0a\u6eda", "scroll up", "scroll 40 80 0 -360"],
+    ["\u4e0b\u4e00\u9875", "page down", "scroll 40 80 0 340"],
+    ["\u4e0a\u4e00\u9875", "page up", "scroll 40 80 0 -340"],
+    ["\u4e0b\u4e00\u9875", "next page", "scroll 40 80 0 340"],
+    ["\u4e0a\u4e00\u9875", "previous page", "scroll 40 80 0 -340"],
+    [
+      "\u518d\u5f80\u4e0b\u4e00\u70b9",
+      "scroll down a little",
+      "scroll 40 80 0 240",
+    ],
+    [
+      "\u8bf7\u5e2e\u6211\u5411\u4e0a\u6eda\u52a8\u4e00\u70b9\u3002",
+      "scroll up a little",
+      "scroll 40 80 0 -240",
+    ],
+    ["\u4e0b\u4e00\u4e2a\u6807\u7b7e\u9875", "next tab", "press ctrl+tab"],
+    [
+      "\u4e0a\u4e00\u4e2a\u6807\u7b7e\u9875",
+      "previous tab",
+      "press ctrl+shift+tab",
+    ],
+    ["\u653e\u5927", "zoom in", "press cmd+="],
+    ["\u7f29\u5c0f", "zoom out", "press cmd+-"],
+    ["\u6253\u5f00\u8ba1\u7b97\u5668", "open Calculator", 'open "Calculator"'],
+    [
+      "\u8bf7\u6253\u5f00\u201c\u6d3b\u52a8\u76d1\u89c6\u5668\u201d\u3002",
+      "open Activity Monitor",
+      'open "Activity Monitor"',
+    ],
+    ["\u6253\u5f00 Safari", "open Safari", 'open "Safari"'],
+    [
+      "\u6253\u5f00 Google Chrome",
+      "open Google Chrome",
+      'open "Google Chrome"',
+    ],
+    ["\u6253\u5f00\u8bbf\u8fbe", "open Finder", 'open "Finder"'],
+    [
+      "\u6253\u5f00\u6587\u672c\u7f16\u8f91",
+      "open TextEdit",
+      'open "TextEdit"',
+    ],
+  ])("reuses one instant action for %s and %s", (zh, en, expected) => {
+    const matcher = new InstantCommandMatcher();
+    const execute = (text: string) => {
+      const plan = matcher.prepare(text, "pixels");
+      return (
+        plan?.scriptedInstantLines ??
+        plan?.resolveInstantLines?.(frame(1, 80, 160))
+      );
+    };
+    expect(execute(zh)).toEqual([expected, expect.stringMatching(/^done /)]);
+    expect(execute(zh)).toEqual(execute(en));
+  });
+
+  it("rejects ambiguous app names, negations, extra actions and off-screen anchors", () => {
+    const matcher = new InstantCommandMatcher();
+    for (const input of [
+      "\u6253\u5f00",
+      "\u6253\u5f00\u8bbe\u7f6e",
+      "\u6253\u5f00\u6587\u4ef6\u5939",
+      "\u6253\u5f00\u6d4f\u89c8\u5668",
+      "\u6253\u5f00\u4efb\u610f\u5e94\u7528",
+      "\u6253\u5f00 Calculator or Notes",
+      "\u6253\u5f00\u201c\u8ba1\u7b97\u5668\u201d\u7136\u540e\u653e\u5927",
+      "\u6253\u5f00\u6700\u8fd1\u7684\u6587\u6863",
+      "\u6253\u5f00 Not",
+      "\u6253\u5f00\u5220\u9664",
+      "\u6253\u5f00 123",
+      "\u6253\u5f00 Search",
+      "open Safari.app or Notes.app",
+      "\u6253\u5f00 Safari.app or Notes.app",
+      "\u6253\u5f00 https://example.invalid",
+      "\u8bf7\u52ff\u5411\u4e0b\u6eda\u52a8",
+      "\u4e0d\u8981\u653e\u5927",
+      "\u5411\u4e0b\u6eda\u52a8\u518d\u4e0a\u4e00\u9875",
+      "\u5411\u4e0b\u6eda\u52a8\uff1f",
+      "\u653e\u5927\u6216\u7f29\u5c0f",
+      "\u4e0a\u4e00\u9875\uff0c\u6253\u5f00\u8ba1\u7b97\u5668",
+      "\u4e0a\u4e00\u4e2a\u6807\u7b7e\u9875\n\u653e\u5927",
+      "\u6253\u5f00\u8ba1\u7b97\u5668\u4e24\u6b21",
+      "open not",
+      "open Delete",
+      'open "Calculator',
+      "Open Calculator then zoom in",
+      "do not scroll down",
+    ])
+      expect(matcher.prepare(input, "pixels"), input).toBeUndefined();
+    for (const input of [
+      "\u518d\u5f80\u4e0b\u4e00\u70b9",
+      "\u4e0b\u4e00\u9875",
+    ]) {
+      const plan = matcher.prepare(input, "pixels");
+      expect(plan?.resolveInstantLines?.(undefined)).toBeUndefined();
+      expect(plan?.resolveInstantLines?.(frame(1, -50, 30))).toBeUndefined();
+    }
+  });
+
+  it.each([
+    "\u6253\u5f00\u94a5\u5319\u4e32\u8bbf\u95ee",
+    "\u6253\u5f00\u7cfb\u7edf\u8bbe\u7f6e",
+    "\u6253\u5f00\u7cfb\u7edf\u504f\u597d\u8bbe\u7f6e",
+    "\u6253\u5f00\u5bc6\u7801",
+    "open Keychain Access",
+  ])("blocks %s in the normal application safety gate", async (text) => {
+    const { engine, sent, seen } = instantEngine();
+    const result = await engine.runTurn(text, { requiresVision: false });
+    expect(result.telemetry?.instantFastPath).toBe(true);
+    expect(result.records[0]?.verdict).toMatchObject({
+      outcome: "block",
+      reason: "protected_app",
+    });
+    expect(seen).toHaveLength(0);
+    expect(sent).toHaveLength(0);
+  });
+
+  it("uses the submitted frame for a Chinese click without model planning", async () => {
+    const { engine, sent, seen } = instantEngine();
+    observe(engine, frame(1, 40, 60), buttons(1, ["\u8be6\u60c5"]));
+    const run = engine.runTurn(
+      "\u70b9\u51fb\u201c\u8be6\u60c5\u201d",
+      submission,
+    );
+    expect(sent).toHaveLength(0);
+    observe(
+      engine,
+      frame(2, 40, 60),
+      buttons(2, ["\u9996\u9875", "\u8be6\u60c5"]),
+    );
+    expect((await run).telemetry?.instantFastPath).toBe(true);
+    expect(seen).toHaveLength(0);
+    expect(sent).toMatchObject([
+      {
+        frame_seq: 2,
+        cmds: [{ line: "press #2", element: { table_id: "table-2" } }],
+      },
+    ]);
+  });
+
+  it.each([
+    ["\u5708\u51fa\u201c\u8be6\u60c5\u201d", "circle", [253, 198, 114, 42]],
+    ["\u9ad8\u4eae\u201c\u8be6\u60c5\u201d", "highlight", [260, 200, 100, 38]],
+    ["\u6307\u51fa\u201c\u8be6\u60c5\u201d", "label", [310, 219, 1, 1]],
+  ] as const)(
+    "renders %s in the guide channel with no model call or desktop input",
+    async (text, shape, rect) => {
+      const { engine, sent, seen } = instantEngine();
+      observe(engine, frame(1, 40, 60), buttons(1, ["\u8be6\u60c5"]));
+      const run = engine.runTurn(text, submission);
+      observe(
+        engine,
+        frame(2, 40, 60),
+        buttons(2, ["\u9996\u9875", "\u8be6\u60c5"]),
+      );
+      const result = await run;
+      expect(result).toMatchObject({
+        ok: true,
+        telemetry: { instantFastPath: true },
+      });
+      expect(seen).toHaveLength(0);
+      expect(sent).toHaveLength(0);
+      const draws = vi
+        .mocked(engine.server.sendJson)
+        .mock.calls.filter(([type]) => type === "ink.draw");
+      expect(draws).toHaveLength(1);
+      expect(draws[0]?.[1]).toMatchObject({ shape, rect });
+    },
+  );
 });

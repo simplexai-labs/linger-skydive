@@ -200,11 +200,24 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
 
   it("P0.6: Tier-0 resolves low-risk unique AX/OCR hits, escalates localized default/dialog/shortcut controls to Tier-1, and SafetyGate risky-label LRU raises risk monotonically across renumbering", async () => {
     const meta = makeFrameMeta(1, {
+      capture_pid: 1234,
       visual_labels: [
         {
           text: "Play as guest",
           bounds: [500, 400, 140, 40],
           ax_actionable: true,
+          ax_target: {
+            pid: 1234,
+            role: "AXButton",
+            name: "Play as guest",
+            bounds: [500, 400, 140, 40],
+            actions: ["AXPress"],
+            enabled: true,
+            is_default: false,
+            is_cancel: false,
+            in_dialog: false,
+            shortcut: "",
+          },
         },
         {
           text: "Unverified Banner",
@@ -254,7 +267,7 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
     expect(okAx?.source).toBe("tier0_ax");
     expect(okAx?.lines[0]).toBe("press #3");
 
-    // Low-risk `ax_actionable: true` OCR hit resolves locally in Tier-0.
+    // The current-frame hit includes enabled, dialog and shortcut evidence.
     const okOcr = resolveTier0Command({
       userText: 'click "Play as guest"',
       mode: "drive",

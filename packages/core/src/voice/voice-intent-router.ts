@@ -25,6 +25,7 @@ export function isSpokenStop(text: string, busy: boolean): boolean {
     parts.length > 0 &&
     parts.every((part) => {
       if (
+        /^(?:stop\s+skydive|cancel\s+that)$/iu.test(part) ||
         /^(?:please |skydive )?(?:stop|cancel|abort|halt)(?: now| (?:this|the current) task)?$/iu.test(
           part,
         )
@@ -41,6 +42,55 @@ export function isSpokenStop(text: string, busy: boolean): boolean {
           ))
       );
     })
+  );
+}
+
+/** A retracted launch must not turn back into an open_app shortcut. */
+export function retractsSpokenLaunch(text: string): boolean {
+  if (text.length > 256) return false;
+  const phrase = text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[,.!?\s\u2026\u3002\u3001]+/gu, " ")
+    .trim();
+  // Dictation frequently drops punctuation or repeats the original target.
+  // A second destination is a distinct instruction, not a cancellation.
+  const compact = phrase.replaceAll(" ", "");
+  const zh =
+    /^\u8bf7?(?:(?:\u6253\u5f00|\u542f\u52a8)(.*?)(?:\u4e0d|\u7b49\u7b49)?)?(?:\u5148)?(?:\u522b|\u4e0d\u8981)(?:\u6253\u5f00|\u542f\u52a8)(.*)$/u.exec(
+      compact,
+    );
+  if (zh) {
+    const target = zh[2]!.replace(/\u4e86$/u, "");
+    return zh[1] === undefined
+      ? !/(?:\u6253\u5f00|\u542f\u52a8)/u.test(target)
+      : !target || target === "\u5b83" || target === zh[1];
+  }
+  const en =
+    /^(?:please )?(?:(?:open|launch) (.*?)(?: no)? )?(?:do not|don['\u2019]t) (?:open|launch)(?: (.+))?$/u.exec(
+      phrase,
+    );
+  if (!en) return false;
+  const target = en[2] ?? "";
+  return en[1] === undefined
+    ? !/\b(?:open|launch)\b/u.test(target)
+    : !target || target === "it" || target === "that" || target === en[1];
+}
+
+/** Only an explicit, complete correction can release a speech hold. */
+export function isSpokenContinue(text: string): boolean {
+  if (text.length > 128) return false;
+  const spoken = text
+    .trim()
+    .replace(/[.!\u3002\uff01]+$/u, "")
+    .trim();
+  return (
+    /^(?:please )?(?:(?:do not|don['\u2019]t) stop(?:,? (?:continue|keep going))?|continue|keep going|resume)$/iu.test(
+      spoken,
+    ) ||
+    /^(?:\u8bf7)?(?:(?:\u4e0d\u8981|\u522b)\u505c(?:\u6b62)?(?:[,\uff0c]?\u7ee7\u7eed)?|\u7ee7\u7eed(?:\u6267\u884c)?|\u6062\u590d\u6267\u884c)$/u.test(
+      spoken.replace(/\s+/gu, ""),
+    )
   );
 }
 
@@ -285,7 +335,8 @@ export function routeDecisionToScriptedLines(
 }
 
 export function normalizeTranscriptForRouteCache(text: string): string {
-  return text.trim().replace(/\s+/g, " ").toLowerCase();
+  // Dictation can intentionally differ only in case or internal spacing.
+  return text.trim();
 }
 
 export interface LightweightHttpVoiceRouterOptions {

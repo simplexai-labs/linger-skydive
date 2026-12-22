@@ -507,8 +507,13 @@ describe("C2A VoiceSessionOwner 3-track mutex, RealtimeVoiceProvider & 16k/24k b
 
       // Function call `skydive_act` must receive `done_summary` and `answer`!
       serverSendJson!({
+        type: "response.created",
+        response: { id: "resp_qa" },
+      });
+      serverSendJson!({
         event_id: "evt_fn_1",
         type: "response.function_call_arguments.done",
+        response_id: "resp_qa",
         call_id: "call_qa_1",
         name: "skydive_act",
         arguments: JSON.stringify({
@@ -534,6 +539,11 @@ describe("C2A VoiceSessionOwner 3-track mutex, RealtimeVoiceProvider & 16k/24k b
         '"answer":"Total revenue shown on screen is $4.2M."',
       );
 
+      serverSendJson!({
+        type: "response.done",
+        response: { id: "resp_qa", status: "completed" },
+      });
+
       // Stream 800ms of assistant audio, then bargeIn at clientPlayedMs=320ms -> conversation.item.truncate!
       serverSendJson!({
         event_id: "evt_resp_1",
@@ -544,6 +554,7 @@ describe("C2A VoiceSessionOwner 3-track mutex, RealtimeVoiceProvider & 16k/24k b
       serverSendJson!({
         event_id: "evt_aud_1",
         type: "response.audio.delta",
+        response_id: "resp_1",
         item_id: "item_asst_1",
         delta: Buffer.from(assistantPcm800ms).toString("base64"),
       });
@@ -1029,11 +1040,20 @@ describe("C2A VoiceSessionOwner 3-track mutex, RealtimeVoiceProvider & 16k/24k b
 
       // P1-2a: Unsolicited `skydive_stop` BEFORE any final human transcript must be rejected!
       sendConn0({
+        type: "response.created",
+        response: { id: "resp_unauth" },
+      });
+      sendConn0({
         event_id: "e_unsolicited_stop",
         type: "response.function_call_arguments.done",
+        response_id: "resp_unauth",
         call_id: "call_stop_unauth",
         name: "skydive_stop",
         arguments: "{}",
+      });
+      sendConn0({
+        type: "response.done",
+        response: { id: "resp_unauth", status: "completed" },
       });
       await delay(30);
       expect(stopCount).toBe(0);
@@ -1046,8 +1066,13 @@ describe("C2A VoiceSessionOwner 3-track mutex, RealtimeVoiceProvider & 16k/24k b
         transcript: "Check screen",
       });
       sendConn0({
+        type: "response.created",
+        response: { id: "resp_unknown" },
+      });
+      sendConn0({
         event_id: "e_unknown_tool",
         type: "response.function_call_arguments.done",
+        response_id: "resp_unknown",
         call_id: "call_unknown_1",
         name: "undeclared_tool",
         arguments: JSON.stringify({
@@ -1069,6 +1094,11 @@ describe("C2A VoiceSessionOwner 3-track mutex, RealtimeVoiceProvider & 16k/24k b
       expect(typeof unknownOutVal === "string" ? unknownOutVal : "").toContain(
         "rejected_unknown_tool",
       );
+
+      sendConn0({
+        type: "response.done",
+        response: { id: "resp_unknown", status: "completed" },
+      });
 
       // P2-2: Churn >4,500 audio.delta events (> 4,096!), then replay `e_utt_1` (without item_id) AND
       // send an unidentifiable transcript missing BOTH event_id & item_id -> both rejected/deduplicated!
@@ -1132,8 +1162,13 @@ describe("C2A VoiceSessionOwner 3-track mutex, RealtimeVoiceProvider & 16k/24k b
         transcript: "Run a long check",
       });
       sendConn1({
+        type: "response.created",
+        response: { id: "resp_long" },
+      });
+      sendConn1({
         event_id: "e_long_fn",
         type: "response.function_call_arguments.done",
+        response_id: "resp_long",
         call_id: "call_long_1",
         name: "skydive_act",
         arguments: JSON.stringify({

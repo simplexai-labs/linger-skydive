@@ -101,6 +101,40 @@ final class ObservationTests: XCTestCase {
         XCTAssertNil(frames.takeVerification(seq: 6))
     }
 
+    func testDialogScopeReachesNonDefaultButtonInTheAXTable() throws {
+        let cases: [(String, String?, Bool?, Bool)] = [
+            ("AXWindow", "AXStandardWindow", false, false),
+            ("AXWindow", "AXDialog", false, true),
+            ("AXWindow", "AXSystemDialog", false, true),
+            ("AXWindow", "AXStandardWindow", true, true),
+            ("AXWindow", "AXStandardWindow", nil, true),
+            ("AXWindow", nil, false, true),
+            ("AXSheet", nil, nil, true),
+            ("AXDialog", nil, nil, true),
+            ("AXGroup", "AXDialog", nil, true),
+        ]
+        for (role, subrole, modal, expected) in cases {
+            let dialog = AXSnapshotBuilder.isInDialog(
+                role: role, subrole: subrole, modal: modal, inherited: false
+            )
+            let button = AXElementEntry(
+                n: 1, role: "AXButton", name: "\u{7EE7}\u{7EED}", enabled: true,
+                bounds: [20, 32, 42, 15], actions: ["AXPress"], isDefault: false, isCancel: false,
+                inDialog: AXSnapshotBuilder.isInDialog(
+                    role: "AXButton", subrole: nil, modal: nil, inherited: dialog
+                )
+            )
+            let table = AXSnapshotResult(
+                tableId: "table", frameSeq: 1, targetBundleID: "app", targetPID: 21,
+                truncated: false, elements: [button]
+            )
+            let entry = try XCTUnwrap(table.toJSONObject()["elements"]?.arrayValue?.first?.objectValue)
+            XCTAssertEqual(entry["in_dialog"]?.boolValue ?? false, expected, "\(role) \(subrole ?? "")")
+            XCTAssertNil(entry["is_default"])
+            XCTAssertNil(entry["is_cancel"])
+        }
+    }
+
     func testRecognitionCacheRequiresCurrentWindowAndNeverReusesActionability() throws {
         let image = try frame(changedAt: 1)
         let rect = CGRect(x: 0, y: 0, width: 32, height: 32)
@@ -117,13 +151,37 @@ final class ObservationTests: XCTestCase {
         }
         XCTAssertNil(cached.matching(key(), nowMs: 2_011))
         let hit = try XCTUnwrap(cached.matching(key(), nowMs: 20))
+        let button = AXElementEntry(
+            n: 0, role: "AXButton", name: "A", value: "never include", enabled: false,
+            bounds: [8, 8, 16, 16], actions: ["AXPress"], axIdentifier: "details",
+            isDefault: true, isCancel: false, inDialog: true, shortcut: "Cmd+Delete"
+        )
         for allowed in [true, false] {
-            let labels = VisualLabels.read(image, display: rect, area: rect, prepared: hit) { _, _ in allowed }
+            let labels = VisualLabels.read(image, display: rect, area: rect, prepared: hit) { _, _ in
+                allowed ? .control(pid: 6, button) : .text
+            }
             XCTAssertEqual(labels.entries.first?.objectValue?["ax_actionable"]?.boolValue, allowed)
+            let target = labels.entries.first?.objectValue?["ax_target"]?.objectValue
+            if allowed {
+                XCTAssertEqual(target?["pid"], .int(6))
+                XCTAssertEqual(target?["enabled"], .bool(false))
+                XCTAssertEqual(target?["is_default"], .bool(true))
+                XCTAssertEqual(target?["is_cancel"], .bool(false))
+                XCTAssertEqual(target?["in_dialog"], .bool(true))
+                XCTAssertEqual(target?["shortcut"], .string("Cmd+Delete"))
+                XCTAssertEqual(target?["ax_identifier"], .string("details"))
+                XCTAssertNil(target?["value"])
+                XCTAssertNil(target?["n"])
+            } else {
+                XCTAssertNil(target)
+            }
         }
+        let unverified = VisualLabels.read(image, display: rect, area: rect, prepared: hit) { _, _ in .unverifiedControl }
+        XCTAssertEqual(unverified.entries.first?.objectValue?["ax_actionable"], .bool(true))
+        XCTAssertNil(unverified.entries.first?.objectValue?["ax_target"])
         let hidden = VisualLabels.read(image, display: rect, area: rect, prepared: hit, excludedWindowRects: [rect]) { _, _ in
             XCTFail("never check obscured labels")
-            return true
+            return .text
         }
         XCTAssertTrue(hidden.entries.isEmpty)
         let window: [String: Any] = [
