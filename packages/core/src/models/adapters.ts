@@ -541,6 +541,8 @@ export function formatAxElementLine(
   if (el.enabled === false) {
     parts.push("(disabled)");
   }
+  if (el.is_selectable_row) parts.push("(selectable row)");
+  if (el.is_focused_editable) parts.push("(focused editor)");
   parts.push(`@${sx},${sy}`);
   if (el.actions.length > 0) {
     parts.push(`[${el.actions.slice(0, 3).join(",")}]`);
@@ -664,7 +666,10 @@ function buildSystemPrompt(
         );
       }
       if (supportedVerbs.has("select")) {
-        lines.push("select #5                 (select element #5 directly)");
+        lines.push(
+          "select #5                 (select element #5 directly)",
+          "To read mail, use select with the exact number of a matching selectable row. Recheck the new screen before continuing. Do not click a control inside the row.",
+        );
       }
       if (supportedVerbs.has("scroll_to")) {
         lines.push(

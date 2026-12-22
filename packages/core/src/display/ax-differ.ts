@@ -72,6 +72,8 @@ export class AXTreeDiffer {
         prior.name !== next.name ||
         prior.value !== next.value ||
         prior.enabled !== next.enabled ||
+        prior.is_focused_editable !== next.is_focused_editable ||
+        prior.is_selectable_row !== next.is_selectable_row ||
         prior.in_dialog !== next.in_dialog ||
         prior.is_default !== next.is_default ||
         prior.is_cancel !== next.is_cancel ||

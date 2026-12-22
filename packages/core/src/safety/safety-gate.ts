@@ -94,14 +94,37 @@ function requiresShortcutApproval(
   inFinder = false,
 ): boolean {
   const parts = normalized.split("+");
-  const key = parts.at(-1);
   const command = parts.includes("cmd");
   const shift = parts.includes("shift");
-  if (key === "delete" || key === "backspace" || key === "forwarddelete") {
-    return command || inFinder || (shift && key === "forwarddelete");
-  }
   return (
-    command && (key === "return" || key === "enter" || (shift && key === "d"))
+    ((command || parts.includes("ctrl")) &&
+      (parts.includes("return") || parts.includes("enter"))) ||
+    (command && shift && parts.includes("d")) ||
+    (parts.some(isDeleteKey) &&
+      (command || inFinder || (shift && parts.includes("forwarddelete"))))
+  );
+}
+
+function isDeleteKey(key: string): boolean {
+  return /^(?:delete|backspace|del|forwarddelete)$/iu.test(key.trim());
+}
+
+// The companion verifies the focused element and window again before input.
+// Web pages and app names cannot opt in by imitating a mail control label.
+export function isMailBundle(bundleId: string | undefined): boolean {
+  return /^(?:com\.apple\.mail|org\.mozilla\.thunderbird|com\.microsoft\.outlook)$/iu.test(
+    bundleId ?? "",
+  );
+}
+
+export function isMailDeletion(
+  command: ParsedCommand,
+  bundleId: string | undefined,
+): boolean {
+  return (
+    isMailBundle(bundleId) &&
+    (command.verb === "press" || command.verb === "hold") &&
+    !!command.keys?.some(isDeleteKey)
   );
 }
 
@@ -149,13 +172,90 @@ function isContainer(el: AxElementEntry): boolean {
 }
 
 function hasNamedControl(el: AxElementEntry | undefined): boolean {
-  if (!el || !normalizeElementLabel(el.name)) return false;
+  if (!el || el.enabled === false || !normalizeElementLabel(el.name))
+    return false;
   // Match NativeGuardian.Target.hasControlIdentity. A page or a plain text
   // label does not establish which control an action will activate.
   const role = el.role.trim().toLowerCase();
   return (
-    ACTIONABLE_CONFIRM_ROLES.has(role) ||
+    (ACTIONABLE_CONFIRM_ROLES.has(role) && !el.is_default && !el.in_dialog) ||
     ["axtextfield", "axtextarea", "axsearchfield"].includes(role)
+  );
+}
+
+function isMailPreparation(
+  command: ParsedCommand,
+  ctx: SafetyContext,
+): boolean {
+  const el = ctx.targetElement;
+  if (
+    !el ||
+    ctx.mode !== "drive" ||
+    !isMailBundle(ctx.frontmostBundleId) ||
+    (ctx.targetBundleId && ctx.targetBundleId !== ctx.frontmostBundleId) ||
+    ctx.heldModifiers?.length ||
+    el.enabled !== true ||
+    el.in_dialog ||
+    el.is_default ||
+    el.is_cancel
+  )
+    return false;
+  if (command.verb === "select") {
+    return (
+      command.elementIndex === el.n &&
+      el.is_selectable_row === true &&
+      (el.role === "AXRow" || el.role === "AXCell") &&
+      !!normalizeElementLabel(el.name) &&
+      !isSensitiveOperation(el.name)
+    );
+  }
+  return (
+    command.verb === "press" &&
+    command.keys?.length === 1 &&
+    isDeleteKey(command.keys[0]!) &&
+    el.is_focused_editable === true &&
+    /^AX(?:TextField|TextArea|SearchField)$/u.test(el.role)
+  );
+}
+
+function activatesTarget(
+  command: ParsedCommand,
+  held?: readonly string[],
+): boolean {
+  return (
+    isControlActivation(command) ||
+    command.verb === "drag" ||
+    command.verb === "select" ||
+    (command.verb === "hold" &&
+      !!command.keys?.some((k) => k.startsWith("mouse:"))) ||
+    (command.verb === "move" && !!held?.some((k) => k.startsWith("mouse:"))) ||
+    activationKey(command, held) !== undefined
+  );
+}
+
+export function requiresCurrentTarget(
+  command: ParsedCommand,
+  bundle: string | undefined,
+  request: string | undefined,
+  held?: readonly string[],
+): boolean {
+  return (
+    isMailDeletion(command, bundle) ||
+    (activatesTarget(command, held) &&
+      (isMailBundle(bundle) || isSensitiveOperation(request ?? "")))
+  );
+}
+
+export function hasVerifiedTarget(
+  command: ParsedCommand,
+  ctx: SafetyContext,
+): boolean {
+  return (
+    isMailPreparation(command, ctx) ||
+    (!isMailDeletion(command, ctx.targetBundleId ?? ctx.frontmostBundleId) &&
+      hasNamedControl(ctx.targetElement) &&
+      (command.verb !== "drag" ||
+        hasNamedControl(ctx.dragDestination?.targetElement)))
   );
 }
 
@@ -631,7 +731,11 @@ export class SafetyGate {
       const inFinder = /^(?:com\.apple\.finder|finder)$/i.test(
         ctx.targetBundleId ?? ctx.frontmostBundleId ?? ctx.frontmostApp ?? "",
       );
-      if (requiresShortcutApproval(normalizedCombo, inFinder)) {
+      if (
+        requiresShortcutApproval(normalizedCombo, inFinder) ||
+        (isMailDeletion(command, ctx.targetBundleId ?? ctx.frontmostBundleId) &&
+          !isMailPreparation(command, ctx))
+      ) {
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
           risk: 0.9,
@@ -663,17 +767,7 @@ export class SafetyGate {
       };
     }
 
-    if (
-      command.verb === "click" ||
-      command.verb === "double" ||
-      command.verb === "drag" ||
-      mouseHold ||
-      (command.verb === "move" &&
-        ctx.heldModifiers?.some((key) => key.startsWith("mouse:"))) ||
-      command.verb === "select" ||
-      (command.verb === "press" && command.elementIndex !== undefined) ||
-      activationKey(command, ctx.heldModifiers) !== undefined
-    ) {
+    if (activatesTarget(command, ctx.heldModifiers)) {
       const targets: readonly ActivationTarget[] =
         command.verb === "drag" ? [ctx, ctx.dragDestination ?? {}] : [ctx];
       let riskReason: string | undefined;
@@ -722,15 +816,16 @@ export class SafetyGate {
         };
       }
       if (
-        ctx.userRequest &&
-        targets.some(
-          (target) =>
-            !hasNamedControl(target.targetElement) &&
-            !hasNamedControl(target.observedTargetElement),
+        requiresCurrentTarget(
+          command,
+          bundleId,
+          ctx.userRequest,
+          ctx.heldModifiers,
         ) &&
-        isSensitiveOperation(ctx.userRequest)
+        !hasVerifiedTarget(command, ctx)
       ) {
-        // The request cannot authorize an unidentified canvas control.
+        // An old label can raise risk. Only a current control can establish
+        // what this input will activate.
         return {
           outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
           risk: 0.9,

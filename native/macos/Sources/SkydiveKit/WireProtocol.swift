@@ -965,6 +965,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
     public let isCancel: Bool?
     public let inDialog: Bool?
     public let shortcut: String?
+    public let isSelectableRow: Bool?
+    public let isFocusedEditable: Bool?
 
     enum CodingKeys: String, CodingKey {
         case n, role, name, value, enabled, bounds, actions
@@ -973,6 +975,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         case isCancel = "is_cancel"
         case inDialog = "in_dialog"
         case shortcut
+        case isSelectableRow = "is_selectable_row"
+        case isFocusedEditable = "is_focused_editable"
     }
 
     public init(
@@ -987,7 +991,9 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         isDefault: Bool? = nil,
         isCancel: Bool? = nil,
         inDialog: Bool? = nil,
-        shortcut: String? = nil
+        shortcut: String? = nil,
+        isSelectableRow: Bool? = nil,
+        isFocusedEditable: Bool? = nil
     ) {
         self.n = n
         self.role = role
@@ -1001,6 +1007,8 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         self.isCancel = isCancel
         self.inDialog = inDialog
         self.shortcut = shortcut
+        self.isSelectableRow = isSelectableRow
+        self.isFocusedEditable = isFocusedEditable
     }
 }
 

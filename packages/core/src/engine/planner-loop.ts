@@ -76,9 +76,14 @@ import {
 } from "../protocol/index.js";
 import {
   SafetyGate,
+  hasVerifiedTarget,
   isControlActivation,
+  isMailBundle,
+  isMailDeletion,
+  requiresCurrentTarget,
   TurnExecutionQueue,
   type ConfirmPromptOutcome,
+  type SafetyContext,
   type SafetyVerdict,
 } from "../safety/safety-gate.js";
 import type { SkydiveActionProvenance } from "../safety/fast-decider.js";
@@ -195,6 +200,9 @@ export interface StepTiming {
 }
 
 interface StepObservation {
+  readonly mailRescanned?: boolean;
+  /** Compare snapshots before display filtering. Only ax supplies handles. */
+  readonly mailSource?: AxElementsData;
   readonly visualLabels?: MediaFrameMetaData["visual_labels"];
   readonly canvasOwner?: string;
   readonly composition: MultiDisplayComposition;
@@ -350,9 +358,32 @@ function lowRiskPress(verdict: SafetyVerdict): boolean {
   );
 }
 
+// A control label or number alone cannot establish the containing window.
+function controlSurface(table: AxElementsData, stableIds = false): string {
+  return JSON.stringify(
+    table.elements
+      .filter(
+        (el) =>
+          el.role === "AXWindow" ||
+          el.role === "AXWebArea" ||
+          el.role === "AXSheet" ||
+          el.role === "AXDialog" ||
+          el.role === "AXMenu",
+      )
+      .map((el) => [
+        el.role,
+        el.name,
+        el.value,
+        el.ax_identifier,
+        el.bounds,
+        stableIds ? el.n : undefined,
+      ]),
+  );
+}
+
 // Never transfer a repeated press to a look-alike control in another
 // window, page or sheet. The planner can re-observe a changed surface.
-function sameRepeatTarget(
+function sameNamedTarget(
   before: AxElementsData,
   after: AxElementsData,
   button: AxElementEntry,
@@ -360,7 +391,6 @@ function sameRepeatTarget(
   if (
     before.truncated ||
     after.truncated ||
-    button.role !== "AXButton" ||
     button.in_dialog ||
     !button.name.trim() ||
     before.target_pid !== after.target_pid ||
@@ -384,21 +414,30 @@ function sameRepeatTarget(
       next.bounds.every((value, i) => value === button.bounds[i])
     );
   }
-  function scope(table: AxElementsData): string {
-    return JSON.stringify(
-      table.elements
-        .filter(
-          (el) =>
-            el.role === "AXWindow" ||
-            el.role === "AXWebArea" ||
-            el.role === "AXSheet" ||
-            el.role === "AXDialog" ||
-            el.role === "AXMenu",
-        )
-        .map((el) => [el.role, el.name, el.value, el.ax_identifier, el.bounds]),
-    );
-  }
-  return unique(before) && unique(after) && scope(before) === scope(after);
+  return (
+    unique(before) &&
+    unique(after) &&
+    controlSurface(before) === controlSurface(after)
+  );
+}
+
+// AXStableIDMapper does not reuse retired numbers within a chain. A new
+// draft can have the same title, controls and bounds as the preceding one.
+function sameMailSnapshot(
+  before: AxElementsData,
+  after: AxElementsData,
+): boolean {
+  return (
+    !!before.chain_id?.trim() &&
+    before.chain_id === after.chain_id &&
+    !before.truncated &&
+    !after.truncated &&
+    !AXTreeDiffer.materiallyChanged(before, after) &&
+    before.elements.every((el, i) => {
+      const next = after.elements[i]!;
+      return el.n === next.n && el.bounds.every((v, j) => next.bounds[j] === v);
+    })
+  );
 }
 
 function isPostPressFrame(
@@ -1729,6 +1768,30 @@ export class PlannerLoop {
               this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
           }
         }
+        // The companion can suppress duplicate AX tables while still
+        // publishing new pictures. Request matching handles before the model
+        // picks an index, never remap an index after the model has picked it.
+        const lastScan =
+          params.answerOnly || params.readScreen
+            ? undefined
+            : this.#frameRing.latestAx;
+        const mailRescanned = Boolean(
+          params.mode === "drive" &&
+          latestFrame &&
+          lastScan &&
+          lastScan.frame_seq < latestFrame.seq &&
+          isMailBundle(lastScan.target_bundle_id) &&
+          lastScan.target_bundle_id === latestFrame.meta.frontmost_bundle_id &&
+          lastScan.target_pid === latestFrame.meta.capture_pid &&
+          latestFrame.seq === this.#composition.frameSeq &&
+          !latestFrame.meta.secure_input,
+        );
+        if (mailRescanned) {
+          await this.#rescan(turnAbort.signal);
+          if (turnAbort.signal.aborted) break;
+          latestFrame =
+            this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
+        }
         const frame = params.answerOnly
           ? undefined
           : (latestFrame ?? this.#frameRing.latestFrame);
@@ -1763,7 +1826,7 @@ export class PlannerLoop {
           (frame?.meta?.capture_pid === undefined ||
             latestAx.target_pid === frame.meta.capture_pid) &&
           latestAx.frame_seq >= minAxFrame &&
-          (follow?.match.kind !== "element" ||
+          ((!mailRescanned && follow?.match.kind !== "element") ||
             latestAx.frame_seq === frame?.seq) &&
           (!frame?.meta || latestAx.frame_seq <= frame.seq)
             ? latestAx
@@ -1922,6 +1985,11 @@ export class PlannerLoop {
             : undefined;
         pendingCanvas = undefined;
         const observation: StepObservation = {
+          mailRescanned,
+          mailSource:
+            stepAx && stepAx !== table && isMailBundle(stepAx.target_bundle_id)
+              ? table
+              : undefined,
           visualLabels: frame?.meta?.visual_labels,
           canvasOwner: canvasReplacement?.owner,
           composition: stepComposition,
@@ -3512,6 +3580,11 @@ export class PlannerLoop {
               dispatchParsedCommand(cmd);
               if (
                 cmd.verb === "confirm" ||
+                (cmd.verb === "select" &&
+                  params.mode === "drive" &&
+                  isMailBundle(
+                    actionObservation.composition.frontmostBundleId,
+                  )) ||
                 unitActivation ||
                 (linkOnly && isControlActivation(cmd)) ||
                 (singleDrag && cmd.verb === "drag") ||
@@ -4865,6 +4938,7 @@ export class PlannerLoop {
     const actionId = `act-${turn.turnId}-${cmdId}-${this.#actionCounter}`;
     const turnFrameGen = turn.frameGen;
     const { composition, ax } = params.observation;
+    const observedTable = params.observation.mailSource ?? ax;
     const indexedTarget =
       command.elementIndex === undefined
         ? undefined
@@ -4896,12 +4970,23 @@ export class PlannerLoop {
       /^(return|enter)$/i.test(command.keys[0] ?? "");
     const isDefault = (el: AxElementEntry) =>
       el.is_default && el.enabled !== false;
+    const bundle =
+      params.targetBundleId ??
+      ax?.target_bundle_id ??
+      composition.frontmostBundleId;
+    const mailDelete = isMailDeletion(command, bundle);
+    const editor = (table?: AxElementsData) => {
+      const focused = table?.elements.filter((el) => el.is_focused_editable);
+      return focused?.length === 1 ? focused[0] : undefined;
+    };
     let observedTargetElement =
       click && ax
         ? this.#frameRing.findAxElementAtPoint(click.x, click.y, ax)
         : activatesDefault
           ? ax?.elements.find(isDefault)
-          : undefined;
+          : mailDelete
+            ? editor(ax)
+            : indexedTarget;
     const drop =
       command.verb === "drag" && command.endPoint
         ? composition.toGlobalPoint(...command.endPoint, params.coordinateSpace)
@@ -4910,26 +4995,132 @@ export class PlannerLoop {
       drop && ax
         ? this.#frameRing.findAxElementAtPoint(drop.x, drop.y, ax)
         : undefined;
-    const liveTarget = (
-      point: typeof click,
-      observed: AxElementEntry | undefined,
-    ) => {
+    let requireLive = false;
+    let assessedTable: AxElementsData | undefined;
+    const mailInput =
+      (params.mode === "drive" || params.mode === "background") &&
+      isMailBundle(bundle) &&
+      command.category === "acting";
+    // Text, paste and ordinary keystrokes need the same mail focus even
+    // when they do not activate a control. Always let a held key unwind.
+    const mailKeyboard =
+      mailInput &&
+      (command.verb === "type" ||
+        command.verb === "set_value" ||
+        command.verb === "focus" ||
+        command.verb === "menu" ||
+        ((command.verb === "press" || command.verb === "hold") &&
+          !mouseDown &&
+          !!command.keys?.length));
+    let mailChanged = false;
+    const mailControl =
+      params.mode === "drive" &&
+      isMailBundle(bundle) &&
+      indexedTarget &&
+      !click &&
+      ((command.verb === "select" && indexedTarget.is_selectable_row) ||
+        (command.verb === "press" &&
+          ["AXButton", "AXLink"].includes(indexedTarget.role)))
+        ? indexedTarget
+        : undefined;
+    const currentFrame = () => {
+      const frame = this.#frameRing.latestComplete();
+      return !!bundle &&
+        !!composition.capturePid &&
+        frame &&
+        frame.seq >= composition.frameSeq &&
+        frame.frameGen === turnFrameGen &&
+        frame.meta.capture_pid === composition.capturePid &&
+        (!frame.meta.capture_bundle_id ||
+          frame.meta.capture_bundle_id === bundle) &&
+        this.#composition.frameSeq === frame.seq &&
+        this.#composition.capturePid === composition.capturePid &&
+        this.#composition.frameGen === turnFrameGen &&
+        (params.mode !== "drive" ||
+          this.#composition.frontmostBundleId === bundle)
+        ? frame
+        : undefined;
+    };
+    const currentTable = () => {
       const current = this.#frameRing.latestAx;
       if (
         !current ||
+        (bundle && current.target_bundle_id !== bundle) ||
         (composition.capturePid !== undefined &&
           current.target_pid !== composition.capturePid)
       )
-        return observed;
+        return;
+      if (requireLive) {
+        const frame = currentFrame();
+        if (
+          !frame ||
+          !current.table_id ||
+          current.truncated ||
+          ((mailDelete ||
+            (command.verb === "select" && isMailBundle(bundle))) &&
+            !current.chain_id?.trim()) ||
+          (ax && ax.chain_id !== current.chain_id) ||
+          current.frame_seq !== frame.seq
+        )
+          return;
+        // The image can advance while the model is reading. Retain only
+        // the original native handle and require an unchanged control and
+        // window in the latest complete scan. Never transfer a key or point.
+        if (
+          mailControl &&
+          observedTable &&
+          observedTable !== current &&
+          observedTable.frame_seq === composition.frameSeq &&
+          sameMailSnapshot(observedTable, current) &&
+          sameNamedTarget(observedTable, current, mailControl)
+        )
+          return current;
+        if (
+          frame.seq !== composition.frameSeq ||
+          (observedTable &&
+            observedTable !== current &&
+            controlSurface(observedTable, !!observedTable.chain_id) !==
+              controlSurface(current, !!observedTable.chain_id)) ||
+          ((command.elementIndex !== undefined || mailDelete) &&
+            current.table_id !== ax?.table_id) ||
+          (indexedTarget && !current.elements.includes(indexedTarget)) ||
+          (mailDelete && editor(current) !== observedTargetElement)
+        )
+          return;
+      }
+      return current;
+    };
+    const liveTarget = (point: typeof click) => {
+      const current = currentTable();
+      if (!current) return;
+      if (mailDelete) return editor(current);
       if (activatesDefault) return current.elements.find(isDefault);
       return point
         ? this.#frameRing.findAxElementAtPoint(point.x, point.y, current)
-        : undefined;
+        : indexedTarget;
     };
     let assessedClickTarget: AxElementEntry | undefined;
     let assessedDrop: AxElementEntry | undefined;
     const checkId = randomUUID();
     let binding: GuardianBinding | undefined;
+    const skipStale = (verdict: SafetyVerdict) => {
+      const skippedResult: ComputerCommandResultsData = {
+        cmd_id: cmdId,
+        ok: false,
+        status: "skipped",
+        code: "stale_context",
+        error: "stale_context",
+      };
+      records.push({
+        cmdId,
+        command,
+        verdict,
+        executed: false,
+        commandResult: skippedResult,
+      });
+      if (binding) this.cancelActiveTurn("stale_context");
+      callbacks.onCommandExecuted(skippedResult);
+    };
     const buildItem = (): ComputerCommandItem => {
       const item = this.#buildCommandItem(
         params.observation,
@@ -4950,7 +5141,7 @@ export class PlannerLoop {
       onSafetyStarted: (id) => {
         this.#sink.sendSafetyStarted(id, checkId);
       },
-      assess: (signal) => {
+      assess: async (signal) => {
         // FIFO assessment runs after the previous move's receipt. Never use a
         // planned position, the frame's cursor, or a target from another turn.
         if (mouseDown) {
@@ -4978,16 +5169,33 @@ export class PlannerLoop {
             click.y,
             ax,
           );
-        assessedClickTarget = liveTarget(click, observedTargetElement);
-        assessedDrop = drop ? liveTarget(drop, observedDrop) : undefined;
-        const targetElement = assessedClickTarget ?? indexedTarget;
+        const held = [...callbacks.heldModifiers];
+        requireLive =
+          (params.mode === "drive" || params.mode === "background") &&
+          requiresCurrentTarget(command, bundle, turn.userText, held);
         const targetIsSecureElement =
           command.elementIndex !== undefined &&
           ax !== undefined &&
           getStrippedSecureIndices(ax).has(command.elementIndex);
-        return this.#safetyGate.assess(
-          command,
-          {
+        const context = (): SafetyContext => {
+          assessedTable = this.#frameRing.latestAx;
+          // Never let the assessment or its optional rescan silently
+          // substitute a different draft for the one the model observed.
+          if (mailInput && observedTable !== assessedTable) {
+            mailChanged ||= !observedTable
+              ? mailKeyboard
+              : !assessedTable ||
+                assessedTable.target_pid !== observedTable.target_pid ||
+                assessedTable.target_bundle_id !==
+                  observedTable.target_bundle_id ||
+                assessedTable.chain_id !== observedTable.chain_id ||
+                assessedTable.truncated ||
+                ((mailKeyboard || observedTable.elements.length > 0) &&
+                  !sameMailSnapshot(observedTable, assessedTable));
+          }
+          assessedClickTarget = liveTarget(click);
+          assessedDrop = drop ? liveTarget(drop) : undefined;
+          return {
             mode: params.mode,
             actionId,
             provenance: params.provenance,
@@ -4996,7 +5204,7 @@ export class PlannerLoop {
             targetBundleId: params.targetBundleId ?? ax?.target_bundle_id,
             secureInput: this.#composition.secureInput,
             targetIsSecureElement,
-            targetElement: targetElement ?? observedTargetElement,
+            targetElement: assessedClickTarget,
             observedTargetElement,
             targetPoint: click,
             dragDestination: drop
@@ -5027,13 +5235,33 @@ export class PlannerLoop {
                     command,
                     params.observation,
                     params.coordinateSpace,
-                    [...callbacks.heldModifiers],
+                    held,
                   ),
             visualLabels: params.observation.visualLabels,
-            heldModifiers: [...callbacks.heldModifiers],
-          },
-          signal,
-        );
+            heldModifiers: held,
+          };
+        };
+        let ctx = context();
+        // Only a read can precede this decision. Never refresh an approval
+        // or rebind a model-selected number to a different control table.
+        if (
+          requireLive &&
+          !mailChanged &&
+          !params.observation.mailRescanned &&
+          params.mode === "drive" &&
+          !signal.aborted &&
+          !ctx.secureInput &&
+          !targetIsSecureElement &&
+          !isProtectedBundleId(bundle) &&
+          !hasVerifiedTarget(command, ctx) &&
+          (mailControl
+            ? !!currentFrame()
+            : currentFrame()?.seq === composition.frameSeq)
+        ) {
+          await this.#rescan(signal);
+          ctx = context();
+        }
+        return this.#safetyGate.assess(command, ctx, signal);
       },
       onSafetyFinished: (id, verdict) => {
         if (verdict.outcome !== "confirm") {
@@ -5059,6 +5287,7 @@ export class PlannerLoop {
         }
       },
       onRejected: (verdict, reason) => {
+        if (reason === "stale_context" && !binding) return skipStale(verdict);
         if (turn === this.#activeTurn)
           this.cancelActiveTurn(reason ?? "confirm_denied");
         records.push({
@@ -5069,6 +5298,17 @@ export class PlannerLoop {
         });
       },
       requestConfirm: async (id, cmd, verdict, signal) => {
+        if (
+          mailInput &&
+          (mailChanged ||
+            assessedTable !== this.#frameRing.latestAx ||
+            (assessedTable &&
+              assessedTable.frame_seq !== composition.frameSeq) ||
+            currentFrame()?.seq !== composition.frameSeq)
+        ) {
+          this.#sink.sendSafetyFinished(id, verdict, checkId, "cancelled");
+          return { approved: false, cancelReason: "stale_context" };
+        }
         const currentCaps = this.#getCompanionCapabilities?.();
         const item = buildItem();
         if (
@@ -5277,20 +5517,21 @@ export class PlannerLoop {
                 (isPressTarget(prior) || isPressTarget(live)) &&
                 (prior.role !== live?.role ||
                   prior.name !== live.name ||
+                  (requireLive &&
+                    ((ax?.chain_id && prior.n !== live.n) ||
+                      prior.ax_identifier !== live.ax_identifier ||
+                      prior.is_default !== live.is_default ||
+                      prior.in_dialog !== live.in_dialog ||
+                      prior.bounds.some((v, i) => live.bounds[i] !== v))) ||
                   live.enabled === false),
             );
           const replaced =
             wasReplaced(
-              liveTarget(click, observedTargetElement),
+              liveTarget(click),
               observedTargetElement,
               assessedClickTarget,
             ) ||
-            (drop &&
-              wasReplaced(
-                liveTarget(drop, observedDrop),
-                observedDrop,
-                assessedDrop,
-              ));
+            (drop && wasReplaced(liveTarget(drop), observedDrop, assessedDrop));
           const expectedOwner = params.observation.canvasOwner;
           const liveFrame = this.#frameRing.latestComplete();
           const liveAx = this.#frameRing.latestAx;
@@ -5302,7 +5543,8 @@ export class PlannerLoop {
               !liveAx ||
               !this.#hasCurrentScan() ||
               !lowRiskPress(verdict) ||
-              !sameRepeatTarget(ax, liveAx, button));
+              button.role !== "AXButton" ||
+              !sameNamedTarget(ax, liveAx, button));
           const changedCanvas =
             expectedOwner !== undefined &&
             (!liveFrame ||
@@ -5311,6 +5553,13 @@ export class PlannerLoop {
               drawingSurface(liveAx, liveFrame.meta)?.owner !== expectedOwner);
           if (
             replaced ||
+            (mailChanged && (requireLive || mailKeyboard)) ||
+            ((requireLive ||
+              mailKeyboard ||
+              (binding && isMailBundle(bundle))) &&
+              (assessedTable !== liveAx ||
+                currentFrame()?.seq !== composition.frameSeq) &&
+              (binding || !mailControl || !currentTable())) ||
             repeatChanged ||
             changedCanvas ||
             (params.binding && !this.#bindingIsCurrent(params.binding)) ||
@@ -5321,23 +5570,7 @@ export class PlannerLoop {
             this.#composition.secureInput ||
             isProtectedBundleId(this.#composition.frontmostBundleId)
           ) {
-            const skippedResult: ComputerCommandResultsData = {
-              cmd_id: cmdId,
-              ok: false,
-              status: "skipped",
-              code: "stale_context",
-              error: "stale_context",
-            };
-            records.push({
-              cmdId,
-              command,
-              verdict,
-              executed: false,
-              commandResult: skippedResult,
-            });
-            if (binding) this.cancelActiveTurn("stale_context");
-            callbacks.onCommandExecuted(skippedResult);
-            return;
+            return skipStale(verdict);
           }
         }
 

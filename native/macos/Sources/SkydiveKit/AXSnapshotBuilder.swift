@@ -520,7 +520,7 @@ public struct AXSnapshotResult: Sendable {
         parts.reserveCapacity(elements.count + 2)
         for el in elements {
             let bx = el.bounds.count >= 4 ? "\(Int(el.bounds[0].rounded())),\(Int(el.bounds[1].rounded())),\(Int(el.bounds[2].rounded())),\(Int(el.bounds[3].rounded()))" : ""
-            parts.append("\(el.n)|\(el.role)|\(el.name)|\(el.value ?? "")|\(el.enabled ?? true)|\(bx)")
+            parts.append("\(el.n)|\(el.role)|\(el.name)|\(el.value ?? "")|\(el.enabled ?? true)|\(bx)|\(el.isSelectableRow == true)|\(el.isFocusedEditable == true)")
         }
         return parts.joined(separator: "\n")
     }
@@ -555,6 +555,8 @@ public struct AXSnapshotResult: Sendable {
             if let shortcut = item.shortcut, !shortcut.isEmpty {
                 obj["shortcut"] = .string(shortcut)
             }
+            if item.isSelectableRow == true { obj["is_selectable_row"] = .bool(true) }
+            if item.isFocusedEditable == true { obj["is_focused_editable"] = .bool(true) }
             return .object(obj)
         }
         var out: [String: JSONValue] = [
@@ -709,12 +711,51 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             (role == "AXWindow" && (modal != false || subrole != "AXStandardWindow"))
     }
 
-    private struct StoredElement {
-        let element: AXUIElement
+    private typealias StoredElement = TableElement<AXUIElement>
+
+    struct TableElement<Handle> {
+        let element: Handle
         let identifier: String?
         let role: String
         let name: String
         let bounds: [Double]
+        let mailFocus: FocusIdentity<Handle>?
+        let frameSeq: UInt64
+
+        // A scan can corroborate an original handle, but never supply a replacement.
+        func matchesMailRow<S: Sequence>(in rows: S, pid: pid_t, frame: UInt64,
+                                         equal: (Handle, Handle) -> Bool) -> Bool where S.Element == Self {
+            guard frame > 0, frameSeq == frame, role == "AXRow" || role == "AXCell",
+                  let focus = mailFocus, focus.pid == pid, focus.window != nil,
+                  !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  bounds.count == 4, bounds.allSatisfy(\.isFinite), bounds[2] > 0, bounds[3] > 0 else { return false }
+            var matched = false
+            for row in rows where equal(row.element, element) {
+                guard !matched, row.frameSeq >= frameSeq, role == row.role, name == row.name,
+                      identifier == row.identifier, bounds == row.bounds,
+                      focus.matches(row.mailFocus, equal: equal) else { return false }
+                matched = true
+            }
+            return matched
+        }
+    }
+
+    struct ElementTable<Handle> {
+        let pid: pid_t
+        let bundleID: String
+        let chainID: String
+        let indices: [Int]
+        let elements: [Int: TableElement<Handle>]
+
+        func corroboratesMailRow(from source: Self, index: Int, original: Handle, frame: UInt64,
+                                 equal: (Handle, Handle) -> Bool) -> Bool {
+            guard pid == source.pid, bundleID == source.bundleID,
+                  !chainID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  chainID == source.chainID, indices == source.indices, indices.contains(index),
+                  let row = source.elements[index], equal(row.element, original),
+                  let current = elements[index], equal(current.element, original) else { return false }
+            return row.matchesMailRow(in: elements.values, pid: pid, frame: frame, equal: equal)
+        }
     }
 
     private struct CandidateNode {
@@ -741,7 +782,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     private let lock = NSLock()
     private var tableRevision: UInt64 = 0
     private var tableGeneration: UUID?
-    private var tables: [String: (pid: pid_t, bundleID: String, elements: [Int: StoredElement])] = [:]
+    private var tables: [String: ElementTable<AXUIElement>] = [:]
     private var tableOrder: [String] = []
     // Keep only geometry, never the value or the handle of a password field.
     private var guardedRects: [pid_t: [CGRect]] = [:]
@@ -1262,8 +1303,29 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         var elementMap: [Int: StoredElement] = [:]
         entries.reserveCapacity(selected.count)
 
+        // These two hints are published only for a complete, non-modal mail
+        // window. The original AX handles stay in this observation's table.
+        let mailFocus = !truncated && NativeGuardian.isMail(bundleID) ? currentMailFocus(pid: pid) : nil
+        let rowCounts = mailFocus == nil ? [:] : Dictionary(
+            selected.filter { $0.role == "AXRow" || $0.role == "AXCell" }
+                .map { ($0.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), 1) },
+            uniquingKeysWith: +
+        )
         for (idx, item) in selected.enumerated() {
             let n = stableIDs[idx]
+            var selectable = false
+            var editable = false
+            if let focus = mailFocus, item.enabled, !item.isDefault, !item.isCancel, !item.inDialog,
+               selectionAllowed.contains(item.element), selectionAllowed.contains(focus.element) {
+                let name = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (item.role == "AXRow" || item.role == "AXCell"), !name.isEmpty,
+                   rowCounts[name.lowercased()] == 1, !NativeGuardian.isSensitive(item.promptName ?? name) {
+                    selectable = mailRowSelection(item.element, in: focus) != nil
+                } else if NativeGuardian.isEditorRole(item.role), focus.role == item.role,
+                          CFEqual(focus.element, item.element) {
+                    editable = NativeGuardian.canEditMailText(item.element, role: item.role)
+                }
+            }
             entries.append(
                 AXElementEntry(
                     n: n,
@@ -1277,7 +1339,9 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                     isDefault: item.isDefault ? true : nil,
                     isCancel: item.isCancel ? true : nil,
                     inDialog: item.inDialog ? true : nil,
-                    shortcut: item.shortcut
+                    shortcut: item.shortcut,
+                    isSelectableRow: selectable ? true : nil,
+                    isFocusedEditable: editable ? true : nil
                 )
             )
             elementMap[n] = StoredElement(
@@ -1285,7 +1349,9 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 identifier: item.identifier,
                 role: item.role,
                 name: item.name,
-                bounds: item.bounds
+                bounds: item.bounds,
+                mailFocus: selectable || editable ? mailFocus : nil,
+                frameSeq: frameSeq
             )
         }
 
@@ -1310,7 +1376,8 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         guard current.pid == pid, current.bundleID == bundleID,
               privacyPolicy.evaluate(frontmostBundleID: bundleID) == .allowed,
               currentWindowAccess == access, shouldPublish(result),
-              storeTable(tableId: tableId, pid: pid, bundleID: bundleID, elements: elementMap,
+              storeTable(tableId: tableId, table: ElementTable(pid: pid, bundleID: bundleID,
+                         chainID: chainId, indices: stableIDs, elements: elementMap),
                          revision: revision) else { return nil }
         return result
     }
@@ -1541,10 +1608,112 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return .success(text)
     }
 
-    /// Selects a row/tab/radio/item cleanly via `AXSelected`, `AXConfirm`, or `AXPress` (Pillar 4).
+    func currentMailFocus(pid: pid_t, allowDialog: Bool = false) -> FocusIdentity<AXUIElement>? {
+        guard let focus = focusedControl(pid: pid)?.target, !focus.secure,
+              let window = focus.window, currentWindowAccess.permits(window, pid: pid) else { return nil }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        guard copyElementAttribute(app, kAXFocusedWindowAttribute as CFString) == window else { return nil }
+        if allowDialog { return focus }
+        let info = attributes(of: window, [kAXRoleAttribute, kAXSubroleAttribute, kAXModalAttribute])
+        guard info[0] as? String == "AXWindow",
+              !Self.isInDialog(role: "AXWindow", subrole: info[1] as? String,
+                               modal: info[2] as? Bool, inherited: false) else { return nil }
+        return focus
+    }
+
+    private func mailRowSelection(_ row: AXUIElement, in focus: FocusIdentity<AXUIElement>,
+                                  expected: StoredElement? = nil) -> Bool? {
+        guard let window = focus.window, isAttributeSettable(row, kAXSelectedAttribute as CFString) else { return nil }
+        let data = attributes(of: row, [kAXRoleAttribute, kAXSubroleAttribute, kAXEnabledAttribute,
+                                       kAXSelectedAttribute, kAXTitleAttribute, kAXDescriptionAttribute,
+                                       kAXPlaceholderValueAttribute, kAXIdentifierAttribute,
+                                       kAXPositionAttribute, kAXSizeAttribute, kAXWindowAttribute])
+        guard let role = data[0] as? String, role == "AXRow" || role == "AXCell",
+              !AXSecurityFilter.isSecureNode(role: role, subrole: data[1] as? String),
+              data[2] as? Bool == true, let selected = data[3] as? Bool,
+              let liveWindow = data[10], CFGetTypeID(liveWindow) == AXUIElementGetTypeID(),
+              CFEqual(window, liveWindow),
+              NativeGuardian.hasMailRowLabel(title: data[4] as? String, description: data[5] as? String),
+              data[4...7].compactMap({ $0 as? String }).allSatisfy({ !NativeGuardian.isSensitive($0) })
+        else { return nil }
+        if let expected {
+            let live = StoredElement(element: row, identifier: data[7] as? String, role: role,
+                                     name: Self.elementName(data[4...7]),
+                                     bounds: Self.bounds(position: data[8], size: data[9]),
+                                     mailFocus: focus, frameSeq: expected.frameSeq)
+            guard expected.matchesMailRow(in: [live], pid: focus.pid, frame: expected.frameSeq,
+                                          equal: { CFEqual($0, $1) }) else { return nil }
+        }
+        return selected
+    }
+
+    // An unmodified Delete or unindexed insertion must reach the writable
+    // field identified on this frame, in this window. Capture the handle once
+    // so that an unsupported AX operation cannot fall back to a new editor.
+    func isCurrentMailEditor(pid: pid_t, frameSeq: UInt64,
+                             expected: FocusIdentity<AXUIElement>? = nil) -> Bool {
+        let access = currentWindowAccess
+        let editor = lock.withLock { () -> (String, FocusIdentity<AXUIElement>)? in
+            guard frameSeq > 0, tableGeneration == access.generation, let id = tableOrder.last,
+                  let table = tables[id], table.pid == pid, NativeGuardian.isMail(table.bundleID) else { return nil }
+            func editorFocus(_ elements: [Int: StoredElement]) -> FocusIdentity<AXUIElement>? {
+                let matches = elements.values.filter {
+                    $0.frameSeq == frameSeq && $0.mailFocus != nil && NativeGuardian.isEditorRole($0.role)
+                }
+                return matches.count == 1 ? matches.first?.mailFocus : nil
+            }
+            guard let focus = editorFocus(table.elements) else { return nil }
+            // A forced AX rescan can replace focus without replacing the image.
+            // Never transfer a key intent between editors sharing one frame.
+            for previous in tables.values where previous.pid == pid &&
+                previous.elements.values.first?.frameSeq == frameSeq {
+                guard focus.matches(editorFocus(previous.elements), equal: { CFEqual($0, $1) }) else { return nil }
+            }
+            return (id, focus)
+        }
+        guard let (id, focus) = editor,
+              expected.map({ focus.matches($0, equal: { CFEqual($0, $1) }) }) != false,
+              NativeGuardian.canEditMailText(focus.element, role: focus.role),
+              focus.matches(currentMailFocus(pid: pid), equal: { CFEqual($0, $1) }),
+              currentWindowAccess == access else { return false }
+        return lock.withLock { tableOrder.last == id && tableGeneration == access.generation }
+    }
+
+    private func mailTable(_ ref: ElementRef, pid: pid_t, frameSeq: UInt64, original: AXUIElement) -> String? {
+        let generation = currentWindowAccess.generation
+        return lock.withLock {
+            guard ref.tableId != "latest", generation == tableGeneration,
+                  let source = tables[ref.tableId], source.pid == pid, NativeGuardian.isMail(source.bundleID),
+                  let id = tableOrder.last, let latest = tables[id],
+                  latest.corroboratesMailRow(from: source, index: ref.index, original: original,
+                                             frame: frameSeq, equal: { CFEqual($0, $1) }) else { return nil }
+            return id
+        }
+    }
+
+    func isSelectableMailRow(_ ref: ElementRef, pid: pid_t, frameSeq: UInt64) -> Bool {
+        guard let (_, _, row) = lookupElement(tableId: ref.tableId, index: ref.index) else { return false }
+        return mailTable(ref, pid: pid, frameSeq: frameSeq, original: row.element) != nil
+    }
+
+    static func selectMailRow(validate: () -> Bool?, write: () -> AXError,
+                              readSelected: () -> Bool) -> Result<Void, AXExecutionError> {
+        guard let selected = validate() else { return .failure(.staleTarget("mail_row_changed")) }
+        if selected { return .success(()) }
+        let status = write()
+        if status == .cannotComplete { return .failure(.effectUnknown) }
+        guard status == .success else { return .failure(.axFailure(status.rawValue)) }
+        guard readSelected() else { return .failure(.effectUnknown) }
+        return .success(())
+    }
+
+    /// Selecting a verified mail row must never invoke its primary action.
     public func performSelect(
         tableId: String,
         index: Int,
+        mailFrameSeq: UInt64? = nil,
+        mayCommit: () -> Bool = { true },
         canAct: () -> Bool = { true }
     ) -> Result<Void, AXExecutionError> {
         let target: ValidatedElement
@@ -1554,10 +1723,35 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         }
         let el = target.stored.element
         AXUIElementSetMessagingTimeout(el, 0.5)
+        if NativeGuardian.isMail(target.bundleID) && ["AXRow", "AXCell"].contains(target.stored.role) {
+            let ref = ElementRef(tableId: tableId, index: index)
+            guard let mailFrameSeq, let focus = target.stored.mailFocus,
+                  let latest = mailTable(ref, pid: target.pid, frameSeq: mailFrameSeq, original: el) else {
+                return .failure(.staleTarget("mail_row_changed"))
+            }
+            return Self.selectMailRow(validate: {
+                guard canAct(), stillAllowed(target),
+                      focus.matches(currentMailFocus(pid: target.pid), equal: { CFEqual($0, $1) }),
+                      let selected = mailRowSelection(el, in: focus, expected: target.stored),
+                      mayCommit() else { return nil }
+                let generation = currentWindowAccess.generation
+                guard lock.withLock({
+                    tableRevision == target.revision && tableGeneration == generation &&
+                    tables[tableId] != nil && tableOrder.last == latest
+                }) else { return nil }
+                return selected
+            }, write: {
+                AXUIElementSetAttributeValue(el, kAXSelectedAttribute as CFString, kCFBooleanTrue)
+            }, readSelected: {
+                stillAllowed(target) && currentMailFocus(pid: target.pid)?.window == focus.window &&
+                    mailRowSelection(el, in: focus, expected: target.stored) == true && mayCommit()
+            })
+        }
         if isAttributeSettable(el, kAXSelectedAttribute as CFString) {
             guard canAct(), stillAllowed(target) else { return .failure(.cancelled) }
             let err = AXUIElementSetAttributeValue(el, kAXSelectedAttribute as CFString, kCFBooleanTrue)
             if err == .success { return .success(()) }
+            if err == .cannotComplete { return .failure(.effectUnknown) }
         }
         return performPress(tableId: tableId, index: index, canAct: canAct)
     }
@@ -2506,12 +2700,12 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         forceNextKeyframeFlag = true
     }
 
-    private func storeTable(tableId: String, pid: pid_t, bundleID: String, elements: [Int: StoredElement],
+    private func storeTable(tableId: String, table: ElementTable<AXUIElement>,
                             revision: UInt64) -> Bool {
         lock.lock()
         defer { lock.unlock() }
         guard revision == tableRevision else { return false }
-        tables[tableId] = (pid, bundleID, elements)
+        tables[tableId] = table
         tableOrder.append(tableId)
         while tableOrder.count > maxCachedTables {
             // A clock or animation can churn through the cache during a single

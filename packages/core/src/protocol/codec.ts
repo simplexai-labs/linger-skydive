@@ -816,10 +816,15 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
             isFiniteNumber(el.n) &&
             typeof el.role === "string" &&
             typeof el.name === "string" &&
+            (el.enabled === undefined || isBoolean(el.enabled)) &&
             isTuple4Numbers(el.bounds) &&
             Array.isArray(el.actions) &&
             (el.ax_identifier === undefined ||
               typeof el.ax_identifier === "string") &&
+            (el.is_focused_editable === undefined ||
+              isBoolean(el.is_focused_editable)) &&
+            (el.is_selectable_row === undefined ||
+              isBoolean(el.is_selectable_row)) &&
             (el.is_default === undefined || isBoolean(el.is_default)) &&
             (el.is_cancel === undefined || isBoolean(el.is_cancel)) &&
             (el.in_dialog === undefined || isBoolean(el.in_dialog)) &&

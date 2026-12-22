@@ -220,6 +220,219 @@ final class GuardianTests: XCTestCase {
         XCTAssertFalse(requires("delete", app: "com.apple.TextEdit"))
     }
 
+    func testMailDeletionAndSendKeysRequireAReviewOutsideAVerifiedEdit() {
+        func key(_ combo: String, verb: String = "press") -> ComputerCommand {
+            .init(line: "\(verb) \(combo)", verb: verb, args: [.string(combo)])
+        }
+        for bundle in ["com.apple.mail", "org.mozilla.thunderbird", "com.microsoft.Outlook"] {
+            for alias in ["delete", "BackSpace", "del", "forwarddelete"] {
+                XCTAssertTrue(NativeGuardian.requiresApproval(key(alias), bundle: bundle, held: []))
+                XCTAssertTrue(NativeGuardian.isPlainDelete(key(alias), held: []))
+                XCTAssertFalse(NativeGuardian.isPlainDelete(key(alias), held: ["shift"]))
+                XCTAssertFalse(NativeGuardian.isPlainDelete(key(alias, verb: "hold"), held: []))
+                XCTAssertFalse(NativeGuardian.isPlainDelete(key("ctrl+" + alias), held: []))
+            }
+            XCTAssertTrue(NativeGuardian.requiresApproval(key("delete+x"), bundle: bundle, held: []))
+            XCTAssertFalse(NativeGuardian.isPlainDelete(key("delete+x"), held: []))
+            XCTAssertFalse(NativeGuardian.requiresApproval(key("down"), bundle: bundle, held: []))
+            XCTAssertFalse(NativeGuardian.requiresApproval(key("cmd+f"), bundle: bundle, held: []))
+        }
+        for combo in ["ctrl+enter", "CONTROL+Return", "cmd+return", "ctrl+shift+enter", "ctrl+\nreturn"] {
+            XCTAssertTrue(NativeGuardian.requiresApproval(key(combo), bundle: "test.app", held: []))
+        }
+        let forged = ComputerCommand(line: "hold delete", verb: "hold", args: [.string("delete")],
+                                     element: .init(tableId: "ax-mail", index: 1),
+                                     target: .init(x: 12, y: 12, display: 1, space: "points"))
+        XCTAssertTrue(NativeGuardian.requiresApproval(forged, bundle: "com.apple.mail", held: []))
+        XCTAssertNil(NativeGuardian.points(for: forged))
+        XCTAssertTrue(NativeGuardian.requiresApproval(key("return"), bundle: "test.app", held: ["control"]))
+        XCTAssertFalse(NativeGuardian.requiresApproval(key("delete"), bundle: "com.apple.TextEdit", held: []))
+        XCTAssertFalse(NativeGuardian.requiresApproval(key("delete"), bundle: "com.apple.mail.other", held: []))
+        XCTAssertFalse(NativeGuardian.isEditorRole("AXRow"))
+        XCTAssertFalse(NativeGuardian.isEditorRole("AXWebArea"))
+        XCTAssertFalse(NativeGuardian.isEditorRole("AXSecureTextField"))
+    }
+
+    private func mailReview(_ command: ComputerCommand, label: String = "Delete",
+                            focusRole: String = "AXTable", focusID: String = "messages",
+                            owner: AXUIElement? = nil, row: String? = "Message A",
+                            secure: Bool = false) -> NativeGuardian.Evidence? {
+        let target = NativeGuardian.Target(frontPID: 42, pid: 42, role: "AXButton", label: label,
+                                           element: element, selected: [], secure: false)
+        let window = owner ?? element
+        let focus = AXSnapshotBuilder.FocusIdentity(pid: 42, element: element, window: window,
+                                                    role: focusRole, identifier: focusID, secure: secure)
+        return NativeGuardian.Evidence.review(command, target: target, destination: nil, bundle: "com.apple.mail",
+            focus: { focus }, window: { _ in window }, selection: { _, _, _ in
+                guard let row else { return nil }
+                return ([self.element], [["AXRow", nil, row, nil, "row-1"]])
+            })
+    }
+
+    func testMailReviewRejectsRowsIdentifiedOnlyByAReusableIdentifier() {
+        // The simulated list reuses the same native row and row-1 identifier.
+        for label in ["", "   ", "\u{200B}", "\u{2060} \u{200F}"] {
+            XCTAssertNil(mailReview(command, row: label))
+        }
+        XCTAssertNotNil(mailReview(command, row: "Message A"))
+        XCTAssertTrue(NativeGuardian.hasMailRowLabel(title: nil, description: "Inbox"))
+        XCTAssertFalse(NativeGuardian.hasMailRowLabel(title: nil, description: nil))
+    }
+
+    func testMailReviewBindsTheWindowAndReusedRowIdentityBeforeAndAfterTab() throws {
+        let point = CommandTargetPoint(x: 60, y: 35, display: 1, space: "points")
+        let requests = [
+            ComputerCommand(line: "click 60 35", verb: "click", target: point),
+            ComputerCommand(line: "press #3", verb: "press", args: [.string("#3")],
+                            element: .init(tableId: "ax-mail", index: 3), target: point),
+            ComputerCommand(line: "menu", verb: "menu", args: [.string("Message > Delete")]),
+            ComputerCommand(line: "menu", verb: "menu", args: [.string("邮件 > 删除")]),
+            command,
+        ]
+        for item in requests {
+            let review = ConfirmRequestPayload(checkId: "check", frameGen: 2, command: item,
+                mode: .drive, inputCapturePID: 42, targetBundleId: "com.apple.mail",
+                confirmId: "confirm", cmdId: "c1", summary: "Delete", countdownS: 5, frameSeq: 10)
+            let original = try XCTUnwrap(mailReview(item))
+            XCTAssertEqual(original.mail?.selected.count, 1)
+            XCTAssertFalse(guardian.stage(review, evidence: .init(original.target), revision: 8))
+            XCTAssertNil(mailReview(item, row: nil))
+            XCTAssertNil(mailReview(item, secure: true))
+            XCTAssertNil(mailReview(item, focusRole: "AXGroup", row: nil))
+            let changedWindow = try XCTUnwrap(mailReview(item, owner: AXUIElementCreateSystemWide()))
+            let recycledRow = try XCTUnwrap(mailReview(item, row: "Message B"))
+            let changedFocus = try XCTUnwrap(mailReview(item, focusID: "drafts"))
+            for changed in [changedWindow, recycledRow, changedFocus] {
+                let before = try reserve(review, original)
+                let result = try XCTUnwrap(guardian.finishTab(before, live: changed, revision: 8, frame: 2, now: 1))
+                XCTAssertFalse(result.approved)
+                XCTAssertNil(guardian.claim(payload(bundle: "com.apple.mail", commands: [item]), now: 2))
+
+                let valid = try reserve(review, original)
+                XCTAssertTrue(try XCTUnwrap(guardian.finishTab(valid, live: original, revision: 8,
+                                                             frame: 2, now: 1)).approved)
+                let after = try XCTUnwrap(guardian.claim(payload(bundle: "com.apple.mail", commands: [item]), now: 2))
+                XCTAssertFalse(guardian.isCurrent(after, live: changed, revision: 8, frame: 2, now: 3))
+            }
+        }
+    }
+
+    func testMailDefaultSendBindsBothTheButtonAndTheIndependentEditor() throws {
+        let enter = ComputerCommand(line: "press return", verb: "press", args: [.string("return")])
+        let original = try XCTUnwrap(mailReview(enter, label: "Send", focusRole: "AXTextArea", row: nil))
+        XCTAssertEqual(original.mail?.focus.role, "AXTextArea")
+        XCTAssertEqual(original.target.role, "AXButton")
+        XCTAssertFalse(original.matches(try XCTUnwrap(mailReview(enter, label: "Send", focusRole: "AXTextArea",
+                                                               focusID: "other-draft", row: nil))))
+        XCTAssertFalse(original.matches(try XCTUnwrap(mailReview(enter, label: "Send", focusRole: "AXTextArea",
+                                                               owner: AXUIElementCreateSystemWide(), row: nil))))
+        XCTAssertFalse(original.matches(try XCTUnwrap(mailReview(enter, label: "Resend", focusRole: "AXTextArea", row: nil))))
+        XCTAssertNil(mailReview(enter, label: "Delete", focusRole: "AXTextArea", row: nil))
+        XCTAssertNil(NativeGuardian.Evidence.review(enter, target: original.target, destination: nil,
+            bundle: "org.mozilla.thunderbird", focus: { original.mail?.focus },
+            window: { _ in AXUIElementCreateSystemWide() }, selection: { _, _, _ in nil }))
+    }
+
+    func testMailRescanCorroboratesOnlyOneUnchangedOriginalHandle() {
+        typealias Row = AXSnapshotBuilder.TableElement<Int>
+        func row(_ handle: Int = 7, frame: UInt64 = 3, pid: pid_t = 42,
+                 window: Int? = 20, focus: Int = 12, secure: Bool = false,
+                 name: String = "Inbox", identifier: String = "inbox", role: String = "AXRow",
+                 x: Double = 5, selectable: Bool = true) -> Row {
+            let editor = AXSnapshotBuilder.FocusIdentity(pid: pid, element: focus, window: window,
+                                                         role: "AXOutline", identifier: "mailboxes", secure: secure)
+            return Row(element: handle, identifier: identifier, role: role, name: name, bounds: [x, 0, 50, 12],
+                       mailFocus: selectable ? editor : nil, frameSeq: frame)
+        }
+        let original = row(frame: 2)
+        let rescanned = [1: row(), 17: row(41, name: "Drafts")]
+        typealias Table = AXSnapshotBuilder.ElementTable<Int>
+        func table(_ rows: [Int: Row], chain: String = "chain", indices: [Int] = [1, 17],
+                   pid: pid_t = 42, bundle: String = "com.apple.mail") -> Table {
+            Table(pid: pid, bundleID: bundle, chainID: chain, indices: indices, elements: rows)
+        }
+        let source = table([1: original, 17: row(41, frame: 2, name: "Drafts")])
+        XCTAssertTrue(table(rescanned).corroboratesMailRow(from: source, index: 1, original: 7,
+                                                          frame: 2, equal: ==))
+        for changed in [table(rescanned, chain: "new"), table(rescanned, indices: [17, 1]),
+                        table(rescanned, indices: [1, 18]), table(rescanned, pid: 43),
+                        table(rescanned, bundle: "com.microsoft.Outlook"),
+                        table([1: row(41, name: "Drafts"), 17: row()]), table([1: row(), 17: row()])] {
+            XCTAssertFalse(changed.corroboratesMailRow(from: source, index: 1, original: 7,
+                                                       frame: 2, equal: ==))
+        }
+        let noChain = table(rescanned, chain: "")
+        XCTAssertFalse(noChain.corroboratesMailRow(from: noChain, index: 1, original: 7,
+                                                   frame: 3, equal: ==))
+        XCTAssertTrue(original.matchesMailRow(in: rescanned.values, pid: 42, frame: 2, equal: ==))
+        XCTAssertTrue(original.matchesMailRow(in: [original], pid: 42, frame: 2, equal: ==))
+        XCTAssertFalse(original.matchesMailRow(in: rescanned.values, pid: 43, frame: 2, equal: ==))
+        XCTAssertFalse(original.matchesMailRow(in: rescanned.values, pid: 42, frame: 3, equal: ==))
+        for moved in [row(41), row(frame: 1), row(pid: 43), row(window: 11), row(window: nil),
+                      row(focus: 20), row(secure: true), row(name: "Delete"), row(identifier: "drafts"),
+                      row(role: "AXCell"), row(x: 6), row(selectable: false)] {
+            XCTAssertFalse(original.matchesMailRow(in: [moved], pid: 42, frame: 2, equal: ==))
+        }
+        XCTAssertFalse(original.matchesMailRow(in: [row(), row()], pid: 42, frame: 2, equal: ==))
+        XCTAssertFalse(original.matchesMailRow(in: [], pid: 42, frame: 2, equal: ==))
+    }
+
+    func testMailRowSelectionDoesNotReplayAnAmbiguousWrite() throws {
+        var writes = 0
+        var reads = 0
+        func select(_ status: AXError, current: Bool = true, alreadySelected: Bool = false,
+                    selected: Bool = true) throws {
+            try AXSnapshotBuilder.selectMailRow(validate: { current ? alreadySelected : nil }, write: {
+                writes += 1
+                return status
+            }, readSelected: {
+                reads += 1
+                return selected
+            }).get()
+        }
+        XCTAssertThrowsError(try select(.success, current: false)) {
+            XCTAssertEqual($0 as? AXExecutionError, .staleTarget("mail_row_changed"))
+        }
+        try select(.success, alreadySelected: true)
+        XCTAssertEqual(writes, 0)
+        XCTAssertThrowsError(try select(.cannotComplete)) {
+            XCTAssertEqual($0 as? AXExecutionError, .effectUnknown)
+        }
+        XCTAssertEqual(writes, 1)
+        XCTAssertThrowsError(try select(.attributeUnsupported))
+        XCTAssertEqual(writes, 2)
+        XCTAssertEqual(reads, 0)
+        XCTAssertThrowsError(try select(.success, selected: false)) {
+            XCTAssertEqual($0 as? AXExecutionError, .effectUnknown)
+        }
+        XCTAssertEqual(writes, 3)
+        try select(.success)
+        XCTAssertEqual(writes, 4)
+        XCTAssertEqual(reads, 2)
+    }
+
+    func testMailObservationCarriesOnlyPositiveSelectionAndEditingHints() throws {
+        let row = AXElementEntry(n: 1, role: "AXRow", name: "Inbox", bounds: [0, 0, 100, 20],
+                                 actions: [], isSelectableRow: true)
+        let editor = AXElementEntry(n: 2, role: "AXTextField", name: "Subject", bounds: [0, 20, 100, 20],
+                                    actions: [], isFocusedEditable: true)
+        let frame = AXSnapshotResult(tableId: "ax-mail", frameSeq: 7, targetBundleID: "com.apple.mail",
+                                     targetPID: 42, truncated: false, elements: [row, editor])
+        let json = try JSONEncoder().encode(frame.toJSONObject())
+        let message = try JSONSerialization.jsonObject(with: json) as? [String: Any]
+        let elements = try XCTUnwrap(message?["elements"] as? [[String: Any]])
+        XCTAssertEqual(elements.count, 2)
+        XCTAssertEqual(elements[0]["is_selectable_row"] as? Bool, true)
+        XCTAssertNil(elements[0]["is_focused_editable"])
+        XCTAssertEqual(elements[1]["is_focused_editable"] as? Bool, true)
+        XCTAssertNil(elements[1]["is_selectable_row"])
+        let raw = try JSONSerialization.data(withJSONObject: elements)
+        XCTAssertEqual(try JSONDecoder().decode([AXElementEntry].self, from: raw), [row, editor])
+        let builder = AXSnapshotBuilder(privacyPolicy: PrivacyPolicy())
+        XCTAssertFalse(builder.isCurrentMailEditor(pid: 42, frameSeq: 7))
+        XCTAssertFalse(builder.isSelectableMailRow(.init(tableId: "ax-mail", index: 1), pid: 42, frameSeq: 7))
+    }
+
     func testLiveTypingRejectsEvenSafePrefixBeforeSensitiveSuffixOrSecureFocus() {
         let policy = PrivacyPolicy()
         let fence = DisplayFrameFence()

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  AXTreeDiffer,
   CodexCliModelAdapter,
   CodexUpdateUnavailable,
   DisplayFrameFence,
@@ -10,6 +11,8 @@ import {
   PlannerLoop,
   SafetyGate,
   SkydiveEngine,
+  validateCompanionMessage,
+  type AxElementEntry,
   type AxElementsData,
   type ComputerCommandsData,
   type MediaFrameMetaData,
@@ -133,6 +136,649 @@ function fixture(
   });
   return { add, ring, planner, commands };
 }
+
+describe("current mail targets", () => {
+  const app = "com.apple.mail";
+  const request = "Read the first message in my inbox and send a reply.";
+  const inbox: AxElementEntry = {
+    n: 1,
+    name: "Inbox",
+    role: "AXRow",
+    enabled: true,
+    actions: [],
+    bounds: [100, 100, 200, 50],
+    is_selectable_row: true,
+  };
+  const editor: AxElementEntry = {
+    n: 1,
+    name: "Subject",
+    role: "AXTextField",
+    enabled: true,
+    actions: [],
+    bounds: inbox.bounds,
+    is_focused_editable: true,
+  };
+  const button: AxElementEntry = {
+    n: 1,
+    name: "Inbox",
+    role: "AXButton",
+    bounds: inbox.bounds,
+    actions: ["AXPress"],
+  };
+
+  function mail(
+    command: string,
+    elements: readonly AxElementEntry[],
+    opts: {
+      app?: string;
+      legacy?: boolean;
+      multiDisplay?: boolean;
+      approve?: boolean;
+      replan?: boolean;
+      advance?: "before_plan" | "during_plan";
+      focusChangedAtApproval?: boolean;
+      before?: Partial<AxElementsData>;
+      rescan?: Partial<AxElementsData>;
+      after?: Partial<AxElementsData>;
+      switchDisplay?: boolean;
+    } = {},
+  ) {
+    const bundle = opts.app ?? app;
+    const frame = meta(2, {
+      frontmost_bundle_id: bundle,
+      capture_bundle_id: bundle,
+      displays: opts.multiDisplay
+        ? [
+            { display_id: 2, rect: [100, 100, 800, 450], scale: 2 },
+            { display_id: 3, rect: [900, 100, 800, 450], scale: 2 },
+          ]
+        : [],
+    });
+    const scan: AxElementsData = {
+      ...table(2),
+      chain_id: opts.legacy ? undefined : "mail-1",
+      target_bundle_id: bundle,
+      elements,
+    };
+    const checks: string[] = [];
+    const rescans: (number | undefined)[] = [];
+    const prompts: ReturnType<typeof buildFencedPlannerPrompt>[] = [];
+    const { planner, ring, add, commands } = fixture(
+      async function* (input) {
+        prompts.push(buildFencedPlannerPrompt(input));
+        if (prompts.length > 1) {
+          yield 'say "The draft changed."\n';
+          return;
+        }
+        if (opts.advance === "during_plan") add({ ...frame, seq: 3 });
+        if (opts.before) ring.setAxElements({ ...scan, ...opts.before });
+        yield command + "\n";
+      },
+      {
+        sendConfirmRequest(id, cmd, _text, _ttl, binding) {
+          checks.push(binding.command.verb);
+          if (opts.focusChangedAtApproval)
+            ring.setAxElements({
+              ...scan,
+              table_id: "switched",
+              elements: [editor],
+            });
+          const approved = opts.approve ?? opts.focusChangedAtApproval ?? false;
+          queueMicrotask(() =>
+            planner.handleConfirmResponse({
+              confirm_id: id,
+              cmd_id: cmd,
+              check_id: binding.check_id,
+              approved,
+              source: approved ? "tab" : "cancel",
+            }),
+          );
+        },
+        sendInspectRequest({ ax_frame_seq }) {
+          rescans.push(ax_frame_seq);
+          if (opts.replan && ax_frame_seq === undefined) {
+            add({ ...frame, seq: 3, capture_monotonic_ms: 300 });
+            ring.setAxElements({
+              ...scan,
+              ...opts.before,
+              table_id: "replan",
+              frame_seq: 3,
+            });
+            return true;
+          }
+          if (opts.switchDisplay) add({ ...frame, frame_gen: 2, seq: 3 });
+          if (opts.rescan)
+            ring.setAxElements({
+              ...scan,
+              table_id: "refreshed",
+              ...opts.rescan,
+            });
+          return true;
+        },
+        sendSafetyFinished(_id, _decision, _check, state) {
+          if (opts.after && state === "allowed")
+            ring.setAxElements({ ...scan, ...opts.after });
+        },
+      },
+      1500,
+      ["select", "set_value", "menu"],
+    );
+    add(frame);
+    ring.setAxElements(scan);
+    if (opts.advance === "before_plan") add({ ...frame, seq: 3 });
+    return {
+      checks,
+      commands,
+      rescans,
+      prompts,
+      act: (userText = request) =>
+        planner.runTurn({ ...params, userText, maxTurns: opts.replan ? 2 : 1 }),
+    };
+  }
+
+  it.each([
+    ["select #1", inbox],
+    ["select #1", { ...inbox, role: "AXCell", name: "Project update" }],
+    ["press #1", button],
+    ["click 50 50", { ...button, role: "AXLink" }],
+  ] as const)(
+    "permits a verified reading step using %s",
+    async (action, element) => {
+      const t = mail(action, [element]);
+      await t.act();
+      expect(t.checks).toEqual([]);
+      expect(t.rescans).toEqual([]);
+      expect(t.commands).toHaveLength(1);
+      if (action === "select #1") {
+        expect(t.prompts[0]?.system).toContain("select #5");
+        expect(t.prompts[0]?.user).toContain("(selectable row)");
+        expect(t.commands[0]?.cmds[0]).toMatchObject({
+          verb: "select",
+          element: { index: 1, table_id: "table-2" },
+        });
+      }
+    },
+  );
+
+  it("drops same-chunk presses and completion after a mail selection changes focus", async () => {
+    const t = mail('select #1\npress #2\ndone "Read"', [
+      inbox,
+      { ...button, n: 2, name: "Next message" },
+    ]);
+    const result = await t.act();
+    expect(t.checks).toEqual([]);
+    expect(result.records.map((r) => r.command.verb)).toEqual(["select"]);
+    expect(t.commands).toHaveLength(1);
+  });
+
+  it("previews a sensitive action and finishes a dry run without a live process", async () => {
+    const { add, ring, planner } = fixture(async function* () {
+      yield 'say "Preview"\nmove 500 400\npress cmd+delete\nclick 500 400 left\ndone "Finished"\n';
+    });
+    add(meta(2, { capture_pid: undefined }));
+    ring.setAxElements(table(2));
+    const result = await planner.runTurn({
+      ...params,
+      mode: "dry-run",
+      userText: "preview delete",
+    });
+    expect(
+      result.records.find((r) => r.command.verb === "press"),
+    ).toMatchObject({
+      verdict: { outcome: "would_confirm" },
+      executed: true,
+    });
+    expect(result.records.at(-1)?.command.verb).toBe("done");
+    expect(result.ok).toBe(true);
+  });
+
+  it.each([
+    ["select #1", { ...inbox, is_selectable_row: false }],
+    ["select #1", { ...inbox, enabled: undefined }],
+    ["select #1", { ...inbox, is_default: true }],
+    ["select #1", { ...inbox, in_dialog: true }],
+    ["select #1", { ...inbox, name: "Delete" }],
+    ["click 50 50", inbox],
+    ["press #1", { ...button, name: "OK", is_default: true, in_dialog: true }],
+    ["press #1", { ...button, name: "Send" }],
+    ["press #1", { ...button, name: "\u5220\u9664" }],
+  ] as const)(
+    "keeps confirmation on %s over a risky or unverified control",
+    async (action, item) => {
+      const t = mail(action, [item]);
+      await t.act();
+      expect(t.checks).toHaveLength(1);
+      expect(t.commands).toEqual([]);
+    },
+  );
+
+  it("never transfers a row selection proof to another app or its inline Send button", async () => {
+    const other = mail("select #1", [inbox], { app: "com.example.mail" });
+    const child = mail("click 50 50", [
+      inbox,
+      { ...button, n: 2, name: "\u53d1\u9001", bounds: [110, 110, 30, 30] },
+    ]);
+    for (const t of [other, child]) {
+      await t.act();
+      expect(t.checks).toHaveLength(1);
+      expect(t.commands).toEqual([]);
+    }
+  });
+
+  it("keeps verified legacy Inbox controls without granting new privileges to unchained hints", async () => {
+    for (const [command, item, needsApproval] of [
+      ["press #1", button, false],
+      ["select #1", inbox, true],
+      ["press delete", editor, true],
+    ] as const) {
+      const t = mail(command, [item], { legacy: true });
+      await t.act();
+      expect(t.checks.length).toBe(Number(needsApproval));
+      expect(t.commands.length).toBe(Number(!needsApproval));
+    }
+  });
+
+  it.each(["org.mozilla.thunderbird", "com.microsoft.Outlook", app])(
+    "distinguishes deleting mail from editing a character in %s",
+    async (bundle) => {
+      for (const [el, confirm] of [
+        [editor, false],
+        [inbox, true],
+      ] as const) {
+        const t = mail("press delete", [el], { app: bundle });
+        await t.act("Work through my inbox.");
+        expect(t.checks.length).toBe(Number(confirm));
+        expect(t.commands.length).toBe(Number(!confirm));
+      }
+    },
+  );
+
+  it.each([
+    "ctrl+enter",
+    "control+return",
+    "cmd+shift+d",
+    "cmd+delete",
+    "shift+delete",
+  ])("never uses editing focus as authority for %s", async (key) => {
+    const t = mail("press " + key, [editor]);
+    await t.act();
+    expect(t.checks).toEqual(["press"]);
+    expect(t.commands).toEqual([]);
+  });
+
+  it("uses one read-only recheck to identify an Inbox link before pressing it", async () => {
+    const t = mail("click 50 50", [], { rescan: { elements: [button] } });
+    await t.act();
+    expect(t.rescans).toEqual([2]);
+    expect(t.checks).toEqual([]);
+    expect(t.commands).toHaveLength(1);
+  });
+
+  it.each([
+    { target_pid: 999 },
+    { target_bundle_id: "unknown" },
+    { truncated: true },
+    { frame_seq: 3 },
+  ])(
+    "rejects a mismatched rescan before asking for approval (%j)",
+    async (change) => {
+      const t = mail("click 50 50", [], {
+        approve: true,
+        rescan: { elements: [button], ...change },
+      });
+      const result = await t.act();
+      expect(t.rescans).toEqual([2]);
+      expect(t.checks).toEqual([]);
+      expect(result.records[0]?.commandResult?.code).toBe("stale_context");
+      expect(t.commands).toEqual([]);
+    },
+  );
+
+  it.each([undefined, { elements: [{ ...button, name: "Send" }] }])(
+    "does not treat missing controls or a Send button as safe (%j)",
+    async (rescan) => {
+      const t = mail("click 50 50", [], { rescan });
+      await t.act();
+      expect(t.rescans).toEqual([2]);
+      expect(t.checks).toHaveLength(1);
+      expect(t.commands).toEqual([]);
+    },
+  );
+
+  it("does not borrow a named control from before a process change", async () => {
+    const t = mail("press #1", [button], {
+      approve: true,
+      before: { target_pid: 999 },
+    });
+    const result = await t.act();
+    expect(t.checks).toEqual([]);
+    expect(result.records[0]?.commandResult?.code).toBe("stale_context");
+    expect(t.commands).toEqual([]);
+  });
+
+  it("never transfers a named coordinate click to a different control with the same caption", async () => {
+    const t = mail("click 50 50", [{ ...button, ax_identifier: "inbox-one" }], {
+      before: {
+        table_id: "changed",
+        elements: [{ ...button, ax_identifier: "inbox-two" }],
+      },
+    });
+    const r = await t.act();
+    expect(r.records[0]?.commandResult?.code).toBe("stale_context");
+    expect(t.commands).toEqual([]);
+  });
+
+  it("repairs a suppressed duplicate mail table before exposing its handles", async () => {
+    const t = mail("select #1", [inbox], {
+      advance: "before_plan",
+      rescan: { frame_seq: 3 },
+    });
+    await t.act();
+    expect(t.rescans).toEqual([3]);
+    expect(t.checks).toEqual([]);
+    expect(t.commands[0]?.frame_seq).toEqual(3);
+    expect(t.commands[0]?.cmds[0]?.element?.table_id).toBe("refreshed");
+  });
+
+  it.each(["select #1", "press #1"])(
+    "keeps the original %s handle on an equivalent newer observation",
+    async (command) => {
+      const target = command === "select #1" ? inbox : button;
+      const t = mail(command, [target], {
+        advance: "during_plan",
+        rescan: { frame_seq: 3, elements: [{ ...target }] },
+      });
+      await t.act();
+      expect(t.rescans).toEqual([3]);
+      expect(t.checks).toEqual([]);
+      expect(t.commands[0]?.frame_seq).toBe(2);
+      expect(t.commands[0]?.cmds[0]?.element).toEqual({
+        table_id: "table-2",
+        index: 1,
+      });
+    },
+  );
+
+  it.each([{ chain_id: "mail-2" }, { elements: [{ ...inbox, n: 17 }] }])(
+    "rejects a replaced row under a fresh observation (%j)",
+    async (replacement) => {
+      const t = mail("select #1", [inbox], {
+        advance: "during_plan",
+        rescan: { frame_seq: 3, ...replacement },
+      });
+      await t.act();
+      expect(t.commands).toEqual([]);
+    },
+  );
+
+  it("rejects an identically named replacement mail window or control in the same frame", async () => {
+    const panel = {
+      ...button,
+      n: 2,
+      role: "AXWindow",
+      name: "Mail",
+      actions: [],
+    };
+    for (const elements of [
+      [button, { ...panel, n: 3 }],
+      [{ ...button, n: 3 }, panel],
+    ]) {
+      const t = mail("click 50 50", [button, panel], {
+        before: { table_id: "replacement", elements },
+      });
+      await t.act();
+      expect(t.commands).toEqual([]);
+    }
+  });
+
+  it("rejects a lookalike inbox in another mail window", async () => {
+    const panel = {
+      ...button,
+      n: 2,
+      role: "AXWindow",
+      name: "One",
+      actions: [],
+    };
+    const t = mail("select #1", [inbox, panel], {
+      advance: "during_plan",
+      rescan: { frame_seq: 3, elements: [inbox, { ...panel, name: "Two" }] },
+    });
+    await t.act();
+    expect(t.commands).toEqual([]);
+  });
+
+  it("cannot use a replaced row or a newly focused editor under a reused table ID", async () => {
+    for (const [command, prior, replacement] of [
+      ["select #1", inbox, { ...button, name: "Send" }],
+      ["press delete", editor, { ...editor, name: "Body" }],
+      ["press delete", inbox, editor],
+    ] as const) {
+      const t = mail(command, [prior], { before: { elements: [replacement] } });
+      await t.act();
+      expect(t.commands).toEqual([]);
+    }
+  });
+
+  const draft = {
+    ...button,
+    n: 2,
+    role: "AXWindow",
+    name: "Draft",
+    actions: [],
+  };
+  const send = { ...button, n: 4, name: "Send" };
+  const mailWrites = [
+    'type "hello"',
+    'type #1 "hello"',
+    'set_value #1 "hello"',
+    "press x",
+    "press cmd+v",
+    "hold x",
+    "focus #1",
+    'menu "Edit > Paste"',
+  ];
+  it.each(mailWrites)(
+    "never applies %s to a draft changed before or after assessment",
+    async (command) => {
+      for (const at of ["before", "after"] as const) {
+        const t = mail(command, [editor, draft], {
+          approve: true,
+          [at]: {
+            table_id: "replacement",
+            elements: [
+              { ...editor, n: 3 },
+              { ...draft, n: 4 },
+            ],
+          },
+        });
+        const result = await t.act("Edit this draft.");
+        expect(t.commands).toEqual([]);
+        expect(result.records[0]?.commandResult?.code).toBe("stale_context");
+      }
+    },
+  );
+
+  it.each(mailWrites)(
+    "retains %s when the active draft is unchanged",
+    async (command) => {
+      const t = mail(command, [editor, draft], { approve: true });
+      await t.act("Edit this draft.");
+      expect(t.commands[0]?.cmds[0]?.line).toBe(command);
+    },
+  );
+
+  it.each([
+    'type "hello"',
+    'type #1 "hello"',
+    'set_value #1 "hello"',
+    "press cmd+v",
+  ])("keeps %s available outside mail", async (command) => {
+    const t = mail(command, [editor, draft], {
+      app: "com.example.writer",
+      after: { table_id: "another", elements: [{ ...editor }, { ...draft }] },
+    });
+    await t.act("Edit this draft.");
+    expect(t.commands[0]?.cmds[0]?.line).toBe(command);
+  });
+
+  it.each([
+    { elements: [{ ...editor, n: 3 }, draft] },
+    { elements: [editor, { ...draft, n: 3 }] },
+    { elements: [{ ...editor, is_focused_editable: false }, draft] },
+    { chain_id: "another" },
+    { target_pid: 11 },
+    { truncated: true },
+  ])(
+    "blocks a same-frame text write on a changed mail context after assessment (%j)",
+    async (after) => {
+      const t = mail('type "hello"', [editor, draft], { after });
+      const result = await t.act("Edit this draft.");
+      expect(t.commands).toEqual([]);
+      expect(result.records[0]?.commandResult?.code).toBe("stale_context");
+    },
+  );
+  it.each([
+    ["press ctrl+enter", { elements: [editor, { ...draft, n: 3 }, send] }],
+    ["press cmd+return", { elements: [{ ...editor, n: 3 }, draft, send] }],
+    ["press cmd+shift+d", { chain_id: "another" }],
+    ["press delete", { elements: [inbox, draft, send] }],
+    [
+      "press backspace",
+      { elements: [{ ...editor, is_focused_editable: false }, draft, send] },
+    ],
+    ["press #4", { elements: [{ ...editor, n: 5 }, draft, send] }],
+    [
+      "press ctrl+enter",
+      { elements: [{ ...editor, value: "Another draft" }, draft, send] },
+    ],
+  ] as const)(
+    "skips %s before soliciting approval for a changed draft (%j)",
+    async (command, change) => {
+      const t = mail(command, [editor, draft, send], {
+        approve: true,
+        before: { table_id: "switched", ...change },
+      });
+      const result = await t.act();
+      expect(t.commands).toEqual([]);
+      expect(t.checks).toEqual([]);
+      expect(result.records[0]?.commandResult?.code).toBe("stale_context");
+    },
+  );
+
+  it("replans from a new frame before asking to send a changed draft", async () => {
+    const t = mail("press ctrl+enter", [editor, draft, send], {
+      approve: true,
+      replan: true,
+      before: { table_id: "switched", elements: [inbox, draft, send] },
+    });
+    await t.act();
+    expect(t.checks).toEqual([]);
+    expect(t.rescans).toEqual([undefined]);
+    expect(t.prompts).toHaveLength(2);
+    expect(
+      t.commands.flatMap((c) => c.cmds.map((cmd) => cmd.verb)),
+    ).not.toContain("press");
+  });
+
+  it("sends only after confirmation if the draft and focus are unchanged", async () => {
+    const t = mail("press ctrl+enter", [editor, draft, send], {
+      approve: true,
+      before: {
+        table_id: "equivalent",
+        elements: [{ ...editor }, { ...draft }, { ...send }],
+      },
+    });
+    await t.act();
+    expect(t.checks).toEqual(["press"]);
+    expect(t.commands).toHaveLength(1);
+  });
+
+  it("keeps off-display controls out of the prompt without invalidating the current draft", async () => {
+    const t = mail(
+      "press ctrl+enter",
+      [
+        editor,
+        draft,
+        send,
+        { ...draft, name: "Other display", n: 6, bounds: [980, 150, 100, 40] },
+      ],
+      { approve: true, multiDisplay: true },
+    );
+    await t.act();
+    expect(t.prompts[0]?.user).not.toContain("Other display");
+    expect(t.checks).toEqual(["press"]);
+    expect(t.commands).toHaveLength(1);
+  });
+
+  it.each(["press delete", "press ctrl+enter", "press #1"])(
+    "consumes stale approval when the mail focus changes before %s",
+    async (command) => {
+      const t = mail(command, [{ ...button, name: "Send" }], {
+        focusChangedAtApproval: true,
+      });
+      const result = await t.act();
+      expect(t.checks).toEqual(["press"]);
+      expect(result.cancelledReason).toBe("stale_context");
+      expect(t.commands).toEqual([]);
+    },
+  );
+
+  it.each(["is_focused_editable", "is_selectable_row"])(
+    "validates and tracks the native %s hint",
+    (key) => {
+      const scan = {
+        ...table(2),
+        target_bundle_id: app,
+        elements: [{ ...inbox, [key]: false }],
+      };
+      const snapshot = (value: unknown) => ({
+        ...scan,
+        elements: [{ ...inbox, [key]: value }],
+      });
+      expect(AXTreeDiffer.materiallyChanged(scan, snapshot(true))).toBe(true);
+      const read = (value: unknown) =>
+        validateCompanionMessage({
+          type: "ax.elements",
+          seq: 1,
+          ts: 123,
+          id: "scan",
+          data: snapshot(value),
+        });
+      expect(read(true).data).toEqual(snapshot(true));
+      expect(() => read("true")).toThrow(/Invalid ax.elements/);
+    },
+  );
+
+  it("does not spend a scan on ordinary non-mail navigation", async () => {
+    const t = mail("click 50 50", [], { app: "test", advance: "before_plan" });
+    await t.act("Navigate to the first item.");
+    expect(t.rescans).toEqual([]);
+    expect(t.commands).toHaveLength(1);
+  });
+
+  it("cannot accept a recheck from another display generation", async () => {
+    const t = mail("click 50 50", [], {
+      rescan: { frame_seq: 3, elements: [button] },
+      switchDisplay: true,
+    });
+    await t.act();
+    expect(t.rescans).toEqual([2]);
+    expect(t.commands).toEqual([]);
+  });
+
+  it.each([
+    ["select #1", inbox],
+    ["press backspace", editor],
+  ] as const)(
+    "rechecks the exact table before dispatching %s",
+    async (action, el) => {
+      const t = mail(action, [el], { after: { elements: [button] } });
+      const r = await t.act();
+      expect(r.records[0]?.commandResult?.code).toBe("stale_context");
+      expect(t.commands).toEqual([]);
+    },
+  );
+});
 
 describe("Field entry receipts", () => {
   const fill = "Fill in the Name field with Rose";

@@ -2059,14 +2059,24 @@ public final class CommandExecutor: @unchecked Sendable {
         if points.count == 2 {
             guard let destination, !destination.secure, destination.pid == target.pid else { return nil }
         }
-        let live = NativeGuardian.Evidence(target, destination: destination)
+        guard let app = NSRunningApplication(processIdentifier: target.pid), !app.isTerminated,
+              let bundle = app.bundleIdentifier, !bundle.isEmpty,
+              request.targetBundleId == nil || request.targetBundleId == bundle,
+              var live = NativeGuardian.Evidence.review(command, target: target, destination: destination, bundle: bundle,
+                focus: { axBuilder.currentMailFocus(pid: target.pid, allowDialog: true) },
+                window: NativeGuardian.Target.window,
+                selection: { focused, role, window in
+                    NativeGuardian.Target.mailSelection(focused, role: role, window: window,
+                                                        pid: target.pid, access: access)
+                }), access == axBuilder.currentWindowAccess else { return nil }
         guard !points.isEmpty && live.needsPatch else { return live }
         guard request.mode == .drive, let seq = request.frameSeq, seq > 0,
               points.allSatisfy({ clickMatches($0, seq) }),
               let patches = guardianPatches?(points, target.pid, request.frameGen),
               patches.count == points.count, access == axBuilder.currentWindowAccess,
               !secureInputChecker(), !isHeldForVoice() else { return nil }
-        return NativeGuardian.Evidence(target, destination: destination, patches: patches)
+        live.patches = patches
+        return live
     }
 
     func stageConfirmation(_ request: ConfirmRequestPayload, ifUnchanged epoch: UInt64) -> Bool {
@@ -2642,9 +2652,24 @@ public final class CommandExecutor: @unchecked Sendable {
         let keyboardActivation = held.isEmpty && NativeGuardian.activationKey(cmd) != nil
         let activatesControl = ["click", "double", "select"].contains(verb) ||
             (verb == "press" && cmd.element != nil) || keyboardActivation
-        let bundle = mode == .background ? targetBundleId : frontmostBundleIDProvider()
+        let bundle: String?
+        if mode == .background {
+            bundle = inputPID.flatMap { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier }
+                ?? targetBundleId ?? currentBackgroundTarget().bundleID
+        } else {
+            bundle = frontmostBundleIDProvider()
+        }
+        let mail = NativeGuardian.isMail(bundle)
+        let mailDelete = mail && NativeGuardian.isDeleteKey(cmd)
+        func isMailTextEdit() -> Bool {
+            guard mailDelete, mode == .drive, NativeGuardian.isPlainDelete(cmd, held: held),
+                  let inputPID, inputPID == frontmostPIDProvider(), bundle == frontmostBundleIDProvider(),
+                  modifierTracker.activeModifiers(targetPID: nil).isEmpty else { return false }
+            return axBuilder.isCurrentMailEditor(pid: inputPID, frameSeq: frameSeq) &&
+                inputPID == frontmostPIDProvider() && !secureInputChecker() && canAct()
+        }
         if permit == nil && (mode == .drive || mode == .background) &&
-            NativeGuardian.requiresApproval(cmd, bundle: bundle, held: held) {
+            NativeGuardian.requiresApproval(cmd, bundle: bundle, held: held) && !isMailTextEdit() {
             return guardianDenied()
         }
 
@@ -2676,11 +2701,26 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             let pid = inputPID ?? (mode == .background ? targetPID : frontmostPIDProvider())
             let needsWindow = pid.map { access.requiresWindow(for: $0) } ?? false
+            if NativeGuardian.isDeleteKey(cmd) {
+                // Recheck after waiting for keyboard quiet, even for a payload
+                // that was originally routed to a different foreground app.
+                let now = mode == .drive ? frontmostBundleIDProvider() : bundle
+                if (mailDelete || NativeGuardian.isMail(now)) && !isMailTextEdit() { return false }
+            }
             if activatesControl || point != nil || needsWindow {
-                if let live = guardianTarget(cmd, mode: mode, inputPID: inputPID, bundle: targetBundleId, at: point) {
+                let mailActivation = mail && activatesControl
+                var live = guardianTarget(cmd, mode: mode, inputPID: inputPID, bundle: targetBundleId, at: point)
+                if mailActivation && live == nil && canAct() && !secureInputChecker() {
+                    live = guardianTarget(cmd, mode: mode, inputPID: inputPID, bundle: targetBundleId, at: point)
+                }
+                if let live {
                     if (activatesControl || point != nil) &&
                         live.blocksUnapprovedInput(keyboardActivation: keyboardActivation) { return false }
-                } else if needsWindow {
+                    if mailActivation && !live.hasControlIdentity {
+                        guard mode == .drive, verb == "select", let ref = cmd.element, let inputPID,
+                              axBuilder.isSelectableMailRow(ref, pid: inputPID, frameSeq: frameSeq) else { return false }
+                    }
+                } else if needsWindow || mailActivation {
                     return false
                 }
             }
@@ -2920,7 +2960,12 @@ public final class CommandExecutor: @unchecked Sendable {
                 )
             }
             let elInfo = axBuilder.elementTargetInfo(tableId: elRef.tableId, index: elRef.index)
-            let selResult = axBuilder.performSelect(tableId: elRef.tableId, index: elRef.index, canAct: canDeliver)
+            let mailFrame = mode == .drive && mail && inputPID != nil && held.isEmpty ? frameSeq : nil
+            let selResult = axBuilder.performSelect(tableId: elRef.tableId, index: elRef.index,
+                                                    mailFrameSeq: mailFrame, mayCommit: {
+                canAct() && permitLive() && !self.secureInputChecker() && !self.inputTap.ownsKeyboard &&
+                    self.frontmostPIDProvider() == inputPID
+            }, canAct: canDeliver)
             switch selResult {
             case .success:
                 if let elInfo {
@@ -2929,7 +2974,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 return CommandExecutionOutcome(
                     ok: true,
                     observed: ["via": "ax-select"],
-                    postState: CommandPostState(focusChanged: true, valueChanged: true)
+                    postState: mail ? nil : CommandPostState(focusChanged: true, valueChanged: true)
                 )
             case .failure(let err):
                 return mapAXError(err)
@@ -3386,7 +3431,7 @@ public final class CommandExecutor: @unchecked Sendable {
             let delivery = postKeyCombo(combo, targetPID: targetPID, generation: generation, validate: {
                 canDeliver() && (backgroundFocus?.current() ?? (mode != .background))
             }, permitLive: permitLive, send: postKey)
-            if delivery == .notStarted, permit != nil { return staleInput() }
+            if delivery == .notStarted, permit != nil || mailDelete { return staleInput() }
             if delivery == .notStarted, let backgroundFocus, !backgroundFocus.current() { return staleInput() }
             if let failure = delivery.failure(beforeStart: canAct() ? CommandExecutionOutcome(ok: false, error: "unknown_key_combo") : cancelledInput()) {
                 return failure
@@ -3483,6 +3528,14 @@ public final class CommandExecutor: @unchecked Sendable {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
             }
             let text = cmd.args.first?.stringValue ?? ""
+            func typingFocus(_ pid: pid_t) -> AXSnapshotBuilder.FocusedControl? {
+                guard let focus = axBuilder.focusedControl(pid: pid) else { return nil }
+                if mail || NativeGuardian.isMail(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) {
+                    guard axBuilder.isCurrentMailEditor(pid: pid, frameSeq: frameSeq, expected: focus.target),
+                          focus.current() else { return nil }
+                }
+                return focus
+            }
             if mode == .background {
                 guard let pid = resolveBackgroundPID(at: nil, preferredBundleID: targetBundleId, capturePID: inputPID) else {
                     return missingBackgroundTarget(inputPID)
@@ -3490,7 +3543,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 if isPIDProtected(pid) {
                     return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
                 }
-                guard let focus = axBuilder.focusedControl(pid: pid) else { return staleInput() }
+                guard let focus = typingFocus(pid) else { return staleInput() }
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, canAct: canDeliver)
                 if let outcome = backgroundAXOutcome(result, pid: pid, generation: generation) { return outcome }
                 return typeWithKeys(text, owner: pid, focus: focus)
@@ -3498,16 +3551,15 @@ public final class CommandExecutor: @unchecked Sendable {
             guard canDeliver() else { return guardianDenied() }
             guard let owner = inputPID ?? frontmostPIDProvider(), owner == frontmostPIDProvider(),
                   owner > 0, owner != ownPID, !isPIDProtected(owner) else { return staleInput() }
+            guard let focus = typingFocus(owner) else { return staleInput() }
             // A definitive AX "unsupported" is the only safe reason to fall back
             // to key events after attempting an insertion via a live IME focus.
             if !text.isEmpty, !text.contains(where: { $0 == "\n" || $0 == "\r" || $0 == "\t" }),
                text.unicodeScalars.contains(where: { !$0.isASCII }) || Self.isIMEInputModeActive() {
-                guard let focus = axBuilder.focusedControl(pid: owner) else { return staleInput() }
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, canAct: canDeliver)
                 if let outcome = backgroundAXOutcome(result, pid: owner, generation: generation) { return outcome }
-                return typeWithKeys(text, owner: owner, focus: focus)
             }
-            return typeWithKeys(text, owner: owner)
+            return typeWithKeys(text, owner: owner, focus: focus)
 
         case "focus":
             guard let elRef = cmd.element else {

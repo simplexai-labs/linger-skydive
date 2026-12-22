@@ -5,6 +5,55 @@ import Carbon
 /// A local approval is valid for a single, unchanged native target. Never deserialize
 /// this state from a companion message. The check ID on its own grants nothing.
 final class NativeGuardian: @unchecked Sendable {
+    static func isMail(_ bundle: String?) -> Bool {
+        switch bundle?.lowercased() {
+        case "com.apple.mail", "org.mozilla.thunderbird", "com.microsoft.outlook": return true
+        default: return false
+        }
+    }
+
+    // Virtual lists recycle both the row handle and its identifier. Require
+    // visible row text, never a placeholder or the identifier alone.
+    static func hasMailRowLabel(title: String?, description: String?) -> Bool {
+        [title, description].contains { text in
+            text?.unicodeScalars.contains {
+                !$0.properties.isWhitespace && !$0.properties.isDefaultIgnorableCodePoint &&
+                    !CharacterSet.controlCharacters.contains($0)
+            } == true
+        }
+    }
+
+    static func isDeleteKey(_ command: ComputerCommand) -> Bool {
+        guard ["press", "hold"].contains(command.verb.lowercased()),
+              let combo = command.args.first?.stringValue else { return false }
+        return combo.split(separator: "+").contains {
+            ["backspace", "delete", "forwarddelete", "del"].contains(
+                $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            )
+        }
+    }
+
+    // The focused editor must be proven separately from this key-shape check.
+    static func isPlainDelete(_ command: ComputerCommand, held: [String]) -> Bool {
+        isDeleteKey(command) && command.verb.lowercased() == "press" && held.isEmpty &&
+            command.args.count == 1 && command.args.first?.stringValue?.contains("+") == false &&
+            command.element == nil && command.target == nil && command.endTarget == nil
+    }
+
+    static func isEditorRole(_ role: String) -> Bool {
+        ["AXTextField", "AXTextArea", "AXSearchField"].contains(role)
+    }
+
+    static func canEditMailText(_ element: AXUIElement, role: String) -> Bool {
+        guard isEditorRole(role) else { return false }
+        var enabled: CFTypeRef?
+        var writable = DarwinBoolean(false)
+        return AXUIElementCopyAttributeValue(element, kAXEnabledAttribute as CFString, &enabled) == .success &&
+            enabled as? Bool == true &&
+            AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &writable) == .success &&
+            writable.boolValue
+    }
+
     struct Target: Equatable {
         let frontPID: pid_t
         let pid: pid_t
@@ -33,8 +82,68 @@ final class NativeGuardian: @unchecked Sendable {
 
         static func == (a: Self, b: Self) -> Bool {
             a.frontPID == b.frontPID && a.pid == b.pid && a.role == b.role &&
-            a.label == b.label && a.secure == b.secure && CFEqual(a.element, b.element) &&
-            a.selected.elementsEqual(b.selected, by: { CFEqual($0, $1) })
+                a.label == b.label && a.secure == b.secure && CFEqual(a.element, b.element) &&
+                a.selected.elementsEqual(b.selected, by: { CFEqual($0, $1) })
+        }
+
+        private static func element(_ owner: AXUIElement, _ attribute: String) -> AXUIElement? {
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(owner, attribute as CFString, &value) == .success,
+                  let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+            return (value as! AXUIElement)
+        }
+
+        static func window(_ item: AXUIElement) -> AXUIElement? {
+            element(item, kAXWindowAttribute)
+        }
+
+        // Delete in a list applies to its selection, which may span many rows.
+        // An empty or failed read cannot be used as evidence of a stable selection.
+        static func mailSelection(_ focused: AXUIElement, role: String, window: AXUIElement,
+                                  pid: pid_t, access: AXWindowAccess) -> ([AXUIElement], [[String?]])? {
+            func permitted(_ item: AXUIElement) -> Bool {
+                var owner: pid_t = 0
+                return AXUIElementGetPid(item, &owner) == .success && owner == pid &&
+                    access.permits(item, pid: pid) && element(item, kAXWindowAttribute) == window
+            }
+            var list = focused
+            var listRole = role
+            var focusedRow: AXUIElement?
+            for _ in 0..<2 where listRole == "AXRow" || listRole == "AXCell" {
+                if listRole == "AXRow" { focusedRow = list }
+                guard let parent = element(list, kAXParentAttribute), permitted(parent) else { return nil }
+                var value: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(parent, kAXRoleAttribute as CFString, &value) == .success,
+                      let parentRole = value as? String else { return nil }
+                list = parent
+                listRole = parentRole
+            }
+            guard ["AXOutline", "AXTable", "AXList", "AXBrowser"].contains(listRole) else { return nil }
+            var children: CFArray?
+            var status: AXError = .attributeUnsupported
+            if listRole == "AXOutline" || listRole == "AXTable" {
+                status = AXUIElementCopyAttributeValues(list, kAXSelectedRowsAttribute as CFString, 0, 65, &children)
+            }
+            if status == .attributeUnsupported || status == .notImplemented {
+                status = AXUIElementCopyAttributeValues(list, kAXSelectedChildrenAttribute as CFString, 0, 65, &children)
+            }
+            guard status == .success, let selected = children as? [AXUIElement],
+                  (1...64).contains(selected.count), Set(selected).count == selected.count,
+                  focusedRow.map({ selected.contains($0) }) != false else { return nil }
+            let keys = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute,
+                        kAXDescriptionAttribute, kAXIdentifierAttribute]
+            var identities: [[String?]] = []
+            for item in selected {
+                AXUIElementSetMessagingTimeout(item, 0.08)
+                var items: CFArray?
+                guard permitted(item),
+                      AXUIElementCopyMultipleAttributeValues(item, keys as CFArray, [], &items) == .success,
+                      let fields = items as? [AnyObject], fields.count == keys.count,
+                      let itemRole = fields[0] as? String,
+                      !AXSecurityFilter.isSecureNode(role: itemRole, subrole: fields[1] as? String) else { return nil }
+                identities.append(fields.map { $0 as? String })
+            }
+            return (selected, identities)
         }
 
         /// Read identity and action labels only. Never fetch AXValue or AXSelectedText.
@@ -58,12 +167,6 @@ final class NativeGuardian: @unchecked Sendable {
                                 label: "", element: app, selected: [], secure: false)
                 }
             } else {
-                func element(_ owner: AXUIElement, _ attribute: String) -> AXUIElement? {
-                    var value: CFTypeRef?
-                    guard AXUIElementCopyAttributeValue(owner, attribute as CFString, &value) == .success,
-                          let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-                    return (value as! AXUIElement)
-                }
                 if defaultAction, let window = element(app, kAXFocusedWindowAttribute) {
                     guard windowAccess.permits(window, pid: pid) else { return nil }
                     AXUIElementSetMessagingTimeout(window, 0.08)
@@ -111,23 +214,73 @@ final class NativeGuardian: @unchecked Sendable {
         }
     }
 
+    // The same toolbar button or menu item can act on a different message.
+    // Bind focus separately, including the selected row identities that a
+    // virtualized list can replace while retaining the original AX handles.
+    struct MailContext: Equatable {
+        let focus: AXSnapshotBuilder.FocusIdentity<AXUIElement>
+        let selected: [AXUIElement]
+        let identities: [[String?]]
+
+        static func == (a: Self, b: Self) -> Bool {
+            a.focus.matches(b.focus, equal: { CFEqual($0, $1) }) && a.identities == b.identities &&
+                a.selected.elementsEqual(b.selected, by: { CFEqual($0, $1) })
+        }
+    }
+
     /// The AX identity of a containing web page is not the identity of the
     /// control drawn on it. A point inside a container also needs pixels.
     struct Evidence {
         let target: Target
         let destination: Target?
-        let patches: [GuardianPatch]
+        var patches: [GuardianPatch]
+        let mail: MailContext?
 
-        init(_ target: Target, destination: Target? = nil, patches: [GuardianPatch] = []) {
+        init(_ target: Target, destination: Target? = nil, patches: [GuardianPatch] = [], mail: MailContext? = nil) {
             self.target = target
             self.destination = destination
             self.patches = patches
+            self.mail = mail
+        }
+
+        static func review(_ command: ComputerCommand, target: Target, destination: Target?, bundle: String,
+                           focus: () -> AXSnapshotBuilder.FocusIdentity<AXUIElement>?,
+                           window: (AXUIElement) -> AXUIElement?,
+                           selection: (AXUIElement, String, AXUIElement) -> ([AXUIElement], [[String?]])?) -> Self? {
+            guard NativeGuardian.isMail(bundle) else { return Self(target, destination: destination) }
+            guard let focused = focus(), focused.pid == target.pid, !focused.secure,
+                  let owner = focused.window, window(target.element) == owner,
+                  destination.map({ window($0.element) == owner }) != false else { return nil }
+
+            let list = ["AXTable", "AXOutline", "AXList", "AXBrowser", "AXRow", "AXCell"].contains(focused.role)
+            let key = NativeGuardian.isDeleteKey(command)
+            let verb = command.verb.lowercased()
+            let label = verb == "menu" ? command.args.last?.stringValue ?? "" :
+                (command.target != nil || NativeGuardian.isDefaultAction(command)
+                    ? target.label + " " + (destination?.label ?? "") : "")
+            let removal = label.precomposedStringWithCompatibilityMapping
+                .replacingOccurrences(of: #"\p{Default_Ignorable_Code_Point}|\s+"#, with: "", options: .regularExpression)
+                .range(of: #"delete|remove|trash|archive|discard|erase|moveto(?:the)?bin|删除|移除|废纸篓|回收站|归档|丢弃|清空"#,
+                       options: [.regularExpression, .caseInsensitive]) != nil
+            var rows: [AXUIElement] = []
+            var identities: [[String?]] = []
+            if list || removal || (key && !NativeGuardian.canEditMailText(focused.element, role: focused.role)) {
+                guard let checked = selection(focused.element, focused.role, owner),
+                      (1...64).contains(checked.0.count), checked.0.count == checked.1.count,
+                      checked.1.allSatisfy({ fields in
+                          fields.count == 5 &&
+                              NativeGuardian.hasMailRowLabel(title: fields[2], description: fields[3])
+                      }) else { return nil }
+                (rows, identities) = checked
+            }
+            return Self(target, destination: destination,
+                        mail: MailContext(focus: focused, selected: rows, identities: identities))
         }
 
         var needsPatch: Bool { !target.hasControlIdentity || destination?.hasControlIdentity == false }
 
         func matches(_ other: Self) -> Bool {
-            target == other.target && destination == other.destination &&
+            target == other.target && destination == other.destination && mail == other.mail &&
                 patches.count == other.patches.count &&
                 zip(patches, other.patches).allSatisfy { $0.matches($1) }
         }
@@ -172,6 +325,9 @@ final class NativeGuardian: @unchecked Sendable {
     /// No secondary coordinate interpretation or implicit cursor fallback.
     static func points(for command: ComputerCommand) -> [CGPoint]? {
         let verb = command.verb.lowercased()
+        // A keyboard deletion affects focus, never a reviewed pointer target.
+        if isDeleteKey(command) && (command.target != nil || command.element != nil) { return nil }
+        if verb == "press" && command.element == nil && command.target != nil { return nil }
         guard let start = command.target else {
             let mouseHold = verb == "hold" && command.args.first?.stringValue?.lowercased() == "mouse"
             return verb == "click" || verb == "drag" || mouseHold ||
@@ -194,6 +350,7 @@ final class NativeGuardian: @unchecked Sendable {
                now: Double = SkydiveProtocolConstants.monotonicNowMs()) -> Bool {
         let target = evidence.target
         guard let points = Self.points(for: request.command),
+              !Self.isMail(request.targetBundleId) || evidence.mail != nil,
               (points.count == 2) == (evidence.destination != nil),
               points.isEmpty || (request.frameSeq ?? 0) > 0,
               request.targetPatchHash == nil else { return false }
@@ -358,14 +515,17 @@ final class NativeGuardian: @unchecked Sendable {
         switch command.verb.lowercased() {
         case "press", "hold":
             let combo = command.args.first?.stringValue ?? ""
-            let parts = held + combo.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
+            let parts = held + combo.lowercased().split(separator: "+").map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
             let modifiers = Set(parts.compactMap(ModifierTracker.normalizeModifier))
-            if parts.contains(where: { ["backspace", "delete", "forwarddelete", "del"].contains($0) }) {
-                return modifiers.contains("cmd") || bundle?.lowercased() == "com.apple.finder" ||
+            if isDeleteKey(command) {
+                return modifiers.contains("cmd") || bundle?.lowercased() == "com.apple.finder" || isMail(bundle) ||
                     modifiers.contains("shift") && (parts.contains("forwarddelete") || parts.contains("del"))
             }
-            return modifiers.contains("cmd") && (parts.contains("return") || parts.contains("enter") ||
-                modifiers.contains("shift") && parts.contains("d"))
+            return (!modifiers.isDisjoint(with: ["cmd", "ctrl"]) &&
+                    (parts.contains("return") || parts.contains("enter"))) ||
+                (modifiers.contains("cmd") && modifiers.contains("shift") && parts.contains("d"))
         case "type", "set_value":
             return arg.contains("\n") || arg.contains("\r") || isSensitive(arg, editing: true)
         case "menu":

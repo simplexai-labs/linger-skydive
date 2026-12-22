@@ -685,6 +685,9 @@ export interface AxElementEntry {
   readonly bounds: readonly [number, number, number, number];
   readonly actions: readonly string[];
   readonly ax_identifier?: string;
+  /** Native-only proof for the current snapshot, never derived from model text. */
+  readonly is_focused_editable?: boolean;
+  readonly is_selectable_row?: boolean;
   readonly is_default?: boolean;
   readonly is_cancel?: boolean;
   readonly in_dialog?: boolean;
