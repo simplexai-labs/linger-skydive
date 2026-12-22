@@ -227,7 +227,7 @@ function labelRequest(input: Tier0ResolveInput) {
   return { guide, rawTarget, targetNorm, quoted: /[“「『‘"']/u.test(stripped) };
 }
 
-function sameTarget(
+export function sameCaptureTarget(
   base: MediaFrameMetaData,
   next: MediaFrameMetaData,
   submittedAt?: number,
@@ -411,7 +411,7 @@ export function prepareTier0Plan(
       ? visibleWindows(preview, coherentAx)
       : [];
   const matches = (frame: MediaFrameMetaData, ax?: AxElementsData) =>
-    (!preview || sameTarget(preview, frame, submittedAt)) &&
+    (!preview || sameCaptureTarget(preview, frame, submittedAt)) &&
     (draftWindows.length === 0 ||
       (draftWindows.length === 1 && sameWindow(draftWindows[0]!, frame, ax))) &&
     (!coherentAx ||
@@ -441,7 +441,7 @@ export function prepareTier0Plan(
         const { rect, window } = area;
         const [x, y, width, height] = rect;
         const accepts = (next: MediaFrameMetaData, table?: AxElementsData) =>
-          sameTarget(frame, next) &&
+          sameCaptureTarget(frame, next) &&
           !next.secure_input &&
           next.can_read_labels !== false &&
           next.seq > frame.seq &&

@@ -40,6 +40,7 @@ import {
   formatSpokenField,
   requestsFieldEntry,
   requestsSingleDrag,
+  requestedPixelScroll,
   collectionLimit,
   requestsWebSearchOnly,
   activationRequest,
@@ -49,7 +50,7 @@ import {
   type Activation,
 } from "./single-activation.js";
 import { requestedKeyHold, timeKeyCommand } from "./timed-key.js";
-import type { Tier0LabelRead } from "./tier0-resolver.js";
+import { sameCaptureTarget, type Tier0LabelRead } from "./tier0-resolver.js";
 import {
   CONFIRM_COUNTDOWN_SECONDS,
   createNoopLogger,
@@ -359,12 +360,17 @@ function lowRiskPress(verdict: SafetyVerdict): boolean {
 }
 
 // A control label or number alone cannot establish the containing window.
-function controlSurface(table: AxElementsData, stableIds = false): string {
+function controlSurface(
+  table: AxElementsData,
+  stableIds = false,
+  includeScrollAreas = false,
+): string {
   return JSON.stringify(
     table.elements
       .filter(
         (el) =>
           el.role === "AXWindow" ||
+          (includeScrollAreas && el.role === "AXScrollArea") ||
           el.role === "AXWebArea" ||
           el.role === "AXSheet" ||
           el.role === "AXDialog" ||
@@ -373,7 +379,7 @@ function controlSurface(table: AxElementsData, stableIds = false): string {
       .map((el) => [
         el.role,
         el.name,
-        el.value,
+        el.role === "AXScrollArea" ? undefined : el.value,
         el.ax_identifier,
         el.bounds,
         stableIds ? el.n : undefined,
@@ -1233,8 +1239,15 @@ export class PlannerLoop {
       (params.scriptedInstantLines?.length ?? 0) > 0;
     let effectiveProvenance = params.provenance;
     let effectiveSingleActionConfirmed = params.singleActionConfirmed === true;
+    const pixelScroll =
+      !params.answerOnly &&
+      !params.readScreen &&
+      (params.mode === "drive" || params.mode === "background")
+        ? requestedPixelScroll(params.userText)
+        : undefined;
     const awaitCommandResults =
-      params.awaitCommandResults ?? this.#awaitCommandResults;
+      !!pixelScroll ||
+      (params.awaitCommandResults ?? this.#awaitCommandResults);
 
     const effectiveSpace = resolveEffectiveCoordinateSpace(
       params.coordinateSpace,
@@ -1346,6 +1359,9 @@ export class PlannerLoop {
       awaitCommandResults &&
       (chess || requestsSingleDrag(params.userText));
     let dragSent = false;
+    let scrollTarget: ((meta?: MediaFrameMetaData) => boolean) | undefined;
+    let scrollDispatched = false;
+    let scrollConfirmed = false;
     let calculatorEqualsSent = false;
     const turn: ActiveTurnState = {
       turnId,
@@ -1398,6 +1414,7 @@ export class PlannerLoop {
       ((turn.activation === "single" &&
         turn.activationStatus !== "completed") ||
         (singleDrag && !dragSent) ||
+        (pixelScroll && !scrollConfirmed) ||
         turn.fieldEntry?.pending);
     const interrupted = () =>
       this.#userInteractionYielded || this.#holdStaleInvalidated;
@@ -2030,6 +2047,38 @@ export class PlannerLoop {
               : allowFollow && buttonPanel(stepAx, frame.meta)
                 ? { path: true as const, limit: Math.min(limit, 5) }
                 : undefined;
+        if (pixelScroll) {
+          if (!scrollTarget && frame?.meta) {
+            const source = frame.meta;
+            // Track the host surface, not its moving children. A turn may
+            // outlive a queued model response or a foreground transition.
+            const original = stepAx && table;
+            const stable = !!original?.chain_id;
+            const surface = original && controlSurface(original, stable, true);
+            scrollTarget = (next) => {
+              if (
+                !next ||
+                !source.capture_pid ||
+                next.secure_input ||
+                !sameCaptureTarget(source, next)
+              )
+                return false;
+              if (!original) return true;
+              const live = this.#frameRing.latestAx;
+              return (
+                !!live &&
+                live.target_pid === original.target_pid &&
+                live.target_bundle_id === original.target_bundle_id &&
+                live.chain_id === original.chain_id &&
+                controlSurface(live, stable, true) === surface
+              );
+            };
+          }
+          if (!scrollTarget?.(frame?.meta)) {
+            incompleteReason = "capture_target_changed";
+            break;
+          }
+        }
         // Preserve the model's exact references while newer frames arrive.
         this.#sink.sendLabelUpdated(
           "thinking",
@@ -2172,6 +2221,27 @@ export class PlannerLoop {
               limited ? "Model busy. Retrying…" : "Reconnecting…",
             );
         };
+        const lostScrollTarget = () => {
+          if (
+            !scrollTarget ||
+            scrollTarget(this.#frameRing.latestComplete()?.meta)
+          )
+            return false;
+          staleInput = true;
+          stepBatchHalted = true;
+          generation.abort();
+          return true;
+        };
+        const stepFeedback = focusFeedback
+          ? [...feedback, focusFeedback]
+          : [...feedback];
+        if (pixelScroll) {
+          stepFeedback.push(
+            scrollConfirmed
+              ? 'The full requested scroll was delivered. Do not scroll again. Check the new image. Return bare done if verified or done "unverified" if the result is missing or uncertain.'
+              : `Locate the requested region. Send one scroll X Y ${pixelScroll.dx} ${pixelScroll.dy} using its center. Do not split the distance or send additional input.`,
+          );
+        }
         const stepInput: PlannerTurnInput = {
           purpose: params.answerOnly
             ? "answer_only"
@@ -2216,11 +2286,7 @@ export class PlannerLoop {
           heldModifiers:
             heldModifiers.size > 0 ? [...heldModifiers] : undefined,
           confirmedCommands: confirmed.length > 0 ? [...confirmed] : undefined,
-          feedback: focusFeedback
-            ? [...feedback, focusFeedback]
-            : feedback.length > 0
-              ? [...feedback]
-              : undefined,
+          feedback: stepFeedback.length > 0 ? stepFeedback : undefined,
           formatRetry: step === formatRetryStep || undefined,
           collection: collection
             ? { limit: collection.limit, receipts: unitReceipts }
@@ -2526,13 +2592,18 @@ export class PlannerLoop {
               generation.abort();
               break;
             }
-            if (dragSent && stepInput.formatRetry && cmd.verb !== "done") {
+            if (
+              (dragSent || scrollConfirmed) &&
+              stepInput.formatRetry &&
+              cmd.verb !== "done"
+            ) {
               rejectedDone = true;
               generation.abort();
               break;
             }
             if (
               (dragSent ||
+                scrollDispatched ||
                 (collection && unitReceipts >= collection.limit) ||
                 calculatorEqualsSent ||
                 searchSubmitted ||
@@ -2543,6 +2614,23 @@ export class PlannerLoop {
               // After one requested navigation, check the destination only.
               // Do not authorize a speculative follow-up on an old screenshot.
               duplicateSkipped = true;
+              generation.abort();
+              break;
+            }
+            // Only the anchor is in the model's coordinate space. Wheel
+            // deltas are already in pixels and must match on both axes.
+            if (
+              pixelScroll &&
+              cmd.category === "acting" &&
+              !["wait", "inspect", "release"].includes(cmd.verb) &&
+              (cmd.verb !== "scroll" ||
+                cmd.args[2] !== pixelScroll.dx ||
+                cmd.args[3] !== pixelScroll.dy)
+            ) {
+              feedback.push(
+                "No input sent. Use the requested direction and exact pixel distance in a single scroll.",
+              );
+              rejectedUnit = true;
               generation.abort();
               break;
             }
@@ -3116,6 +3204,7 @@ export class PlannerLoop {
                   presses,
                   isStepHalted: () =>
                     stepBatchHalted ||
+                    lostScrollTarget() ||
                     (progress.rejects(
                       directClick(execCmd, actionObservation),
                     ) &&
@@ -3144,6 +3233,8 @@ export class PlannerLoop {
                       params.mode === "dry-run"
                     )
                       return;
+                    if (pixelScroll && execCmd.verb === "scroll")
+                      scrollDispatched = true;
                     lastDispatchSeq = this.#composition.frameSeq;
                     if (execCmd.verb !== "wait" && execCmd.verb !== "confirm") {
                       timing.firstDispatchMs ??= Date.now() - stepStarted;
@@ -3313,6 +3404,11 @@ export class PlannerLoop {
                         (params.mode === "drive" ||
                           params.mode === "background")
                       ) {
+                        if (pixelScroll && execCmd.verb === "scroll") {
+                          if (cmdResult.code === "effect_unknown")
+                            unknownEffect = "effect_unknown";
+                          else scrollConfirmed = true;
+                        }
                         if (unitActivation && execCmd === cmd) unitReceipts++;
                         taskContext.sideEffectEpoch++;
                         progress.acknowledge(
@@ -3651,6 +3747,7 @@ export class PlannerLoop {
                 unitActivation ||
                 (linkOnly && isControlActivation(cmd)) ||
                 (singleDrag && cmd.verb === "drag") ||
+                (pixelScroll && cmd.verb === "scroll") ||
                 endsCalculation(cmd) ||
                 (searchOnly &&
                   cmd.verb === "press" &&
@@ -3678,6 +3775,7 @@ export class PlannerLoop {
             params.enableLiveTyping === true &&
             !searchOnly &&
             !singleDrag &&
+            !pixelScroll &&
             !recoveryInspectOnly &&
             !this.#queue.isBusy &&
             !this.#pendingConfirm &&
@@ -3897,6 +3995,11 @@ export class PlannerLoop {
         // Stop the batch and never replay that input automatically.
         if (unknownEffect) {
           incompleteReason = unknownEffect;
+          break;
+        }
+
+        if (scrollDispatched && !scrollConfirmed) {
+          incompleteReason = staleInput ? "stale_context" : "command_failed";
           break;
         }
 
@@ -4283,7 +4386,7 @@ export class PlannerLoop {
           // success or an explicit verdict. A descriptive response can be
           // either a recap or a discrepancy. Recheck it once without input.
           if (
-            dragSent &&
+            (dragSent || scrollConfirmed) &&
             finished.command.line.trim().toLowerCase() !== "done"
           ) {
             const verdict = finished.command.text?.trim().toLowerCase();
@@ -4302,7 +4405,10 @@ export class PlannerLoop {
             }
           }
           records.push(finished);
-          doneSummary = dragSent ? "Done" : (finished.command.text ?? "Done");
+          doneSummary =
+            dragSent || scrollConfirmed
+              ? "Done"
+              : (finished.command.text ?? "Done");
           activeSteeringKeys.clear();
           break;
         }
@@ -4377,9 +4483,10 @@ export class PlannerLoop {
           validationRetryCount += 1;
           continue;
         } else if (duplicateSkipped) {
-          feedback.push(
-            "The requested control was already activated successfully. A second attempt was suppressed. Verify the current result and finish without submitting again.",
-          );
+          if (!pixelScroll)
+            feedback.push(
+              "The requested control was already activated successfully. A second attempt was suppressed. Verify the current result and finish without submitting again.",
+            );
           incompleteReason = "unverified_result";
           continue;
         } else {
@@ -4498,6 +4605,19 @@ export class PlannerLoop {
               }
               if (!postFrame) {
                 incompleteReason = "no_post_action_frame";
+                break;
+              }
+            }
+            if (scrollConfirmed && postFrame) {
+              if (!scrollTarget?.(postFrame.meta)) {
+                incompleteReason = "capture_target_changed";
+                break;
+              }
+              if (
+                postFrame.meta.screen_unchanged_after_action === true &&
+                !actingReceipt?.post_state?.value_changed
+              ) {
+                incompleteReason = "unverified_result";
                 break;
               }
             }

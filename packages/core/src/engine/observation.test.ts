@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { requestedPixelScroll } from "./single-activation.js";
 import {
   AXTreeDiffer,
   CodexCliModelAdapter,
@@ -3782,6 +3783,239 @@ describe("Command observations and receipts", () => {
       expect(commands).toHaveLength(1);
     },
   );
+
+  describe("fixed pixel scroll", () => {
+    const down = "scroll 90 100 0 240";
+    const up = "scroll 90 100 0 -320";
+    const cn =
+      "\u53ea\u5728\u6eda\u52a8\u533a\u57df\u5411\u4e0b\u6eda\u52a8 240 \u50cf\u7d20\u3002";
+
+    async function trial(userText: string, plans: string[], outcome = "ok") {
+      const prompts: string[] = [];
+      const { planner, commands, add } = fixture(
+        async function* (input) {
+          prompts.push(input.feedback?.join(" ") ?? "");
+          yield (plans.shift() ?? "done") + "\n";
+        },
+        {
+          sendCommands(d) {
+            commands.push(d);
+            if (outcome === "timeout" || outcome === "unacknowledged")
+              return true;
+            planner.handleCommandResult({
+              cmd_id: d.cmd_id,
+              ok: outcome !== "unknown",
+              ...(outcome === "partial"
+                ? { aborted_at: 0 }
+                : outcome === "unknown" || outcome === "contradiction"
+                  ? { code: "effect_unknown" as const }
+                  : { status: "succeeded" as const }),
+              completed_monotonic_ms: 205,
+            });
+            if (outcome !== "no-frame") add(meta(2 + commands.length));
+            return true;
+          },
+        },
+      );
+      const result = await planner.runTurn({
+        ...params,
+        userText,
+        awaitCommandResults: outcome !== "unacknowledged",
+        maxTurns: 5,
+      });
+      return {
+        result,
+        prompts,
+        lines: commands.flatMap((d) => d.cmds.map((c) => c.line)),
+      };
+    }
+
+    it("recognizes only an explicit direction and pixel unit for a single task", () => {
+      expect(requestedPixelScroll(cn)).toEqual({ dx: 0, dy: 240 });
+      expect(requestedPixelScroll("Scroll left 5000px.")).toEqual({
+        dx: -5000,
+        dy: 0,
+      });
+      expect(
+        requestedPixelScroll("Please scroll down exactly 34 pixels!"),
+      ).toEqual({ dx: 0, dy: 34 });
+      expect(
+        requestedPixelScroll("\u8bf7\u5411\u53f3\u6eda\u52a8120\u50cf\u7d20"),
+      ).toEqual({ dx: 120, dy: 0 });
+      for (const line of [
+        "Scroll down 5001 px",
+        "Scroll down 0 px",
+        "Scroll down by 240.5px",
+        "Scroll down a little",
+        "Scroll down 240px?",
+        "Scroll up 2 pages",
+        "Scroll down 240",
+        "Don't scroll down 240 pixels",
+        'Type "scroll down 240px"',
+        "Scroll down 240px in both panes",
+        "Scroll down 240 pixels in four panels",
+        "Scroll down 240px in the game while holding Shift",
+        "\u5728\u6e38\u620f\u4e2d\u6309\u4f4fW\u5411\u4e0b\u6eda\u52a8240\u50cf\u7d20",
+        "\u57283\u4e2a\u7a97\u53e3\u5411\u4e0b\u6eda\u52a8240\u50cf\u7d20",
+        "Scroll down 240 pixels twice",
+        "Scroll down 240px, then type your name",
+        "\u4e0d\u8981\u5411\u4e0b\u6eda\u52a8 240 \u50cf\u7d20",
+        "\u5728\u4e24\u4e2a\u7a97\u53e3\u5404\u5411\u4e0b\u6eda\u52a8240\u50cf\u7d20",
+      ])
+        expect(requestedPixelScroll(line), line).toBeUndefined();
+    });
+
+    it.each(["AXWindow", "AXScrollArea"])(
+      "checks a known %s again before scrolling",
+      async (role) => {
+        const target = (name: string): AxElementsData => ({
+          ...table(1),
+          elements: [
+            {
+              n: 1,
+              name,
+              role,
+              bounds: [100, 100, 800, 450],
+              enabled: true,
+              actions: [],
+            },
+          ],
+        });
+        const { planner, commands, ring } = fixture(async function* () {
+          ring.setAxElements(target("Replacement"));
+          yield down + "\n";
+        });
+        ring.setAxElements(target("Original"));
+        const result = await planner.runTurn({ ...params, userText: cn });
+        expect(commands).toHaveLength(0);
+        expect(result.ok).toBe(false);
+      },
+    );
+
+    it.each(["app", "display", "late", "unchanged"])(
+      "rejects unrelated or unverified scroll evidence: %s",
+      async (change) => {
+        const other = meta(4, {
+          capture_pid: 11,
+          frontmost_bundle_id: "other",
+          capture_bundle_id: "other",
+        });
+        const { planner, commands, add } = fixture(
+          async function* (input) {
+            if (input.turnNumber === 1) yield down + "\n";
+            else {
+              if (change === "late") add(other);
+              yield 'done "verified"\n';
+            }
+          },
+          {
+            sendCommands(d) {
+              commands.push(d);
+              planner.handleCommandResult({
+                cmd_id: d.cmd_id,
+                ok: true,
+                status: "succeeded",
+                completed_monotonic_ms: 205,
+              });
+              add(
+                change === "app"
+                  ? other
+                  : meta(
+                      3,
+                      change === "display"
+                        ? { display_id: 3 }
+                        : change === "unchanged"
+                          ? {
+                              verification_cmd_id: d.cmd_id,
+                              screen_unchanged_after_action: true,
+                            }
+                          : {},
+                    ),
+              );
+              return true;
+            },
+          },
+        );
+        const result = await planner.runTurn({
+          ...params,
+          userText: cn,
+          maxTurns: 3,
+        });
+        expect(result.ok).toBe(false);
+        expect(commands).toHaveLength(1);
+      },
+    );
+
+    it("does not replay after the receipt, including a suffix and a new target", async () => {
+      const t = await trial(cn, [
+        down + "\n" + down + "\nclick 100 100\ndone",
+        "scroll 110 120 0 240",
+        "done",
+      ]);
+      expect(t.lines).toEqual([down]);
+      expect(t.result.ok).toBe(true);
+      expect(t.prompts).toHaveLength(3);
+      expect(t.prompts[1]).toContain("Do not scroll again");
+    });
+
+    it.each([
+      "scroll 90 100 0 320",
+      "scroll 90 100 12 -320",
+      "scroll 90 100 0 -160",
+      "scroll 90 100 0 -321",
+      "press pagedown",
+      "click 100 100",
+    ])(
+      "requires one exact vector before dispatch instead of %s",
+      async (wrong) => {
+        const t = await trial("Scroll up by 320 pixels in the sidebar.", [
+          wrong,
+          up,
+          'done "verified"',
+        ]);
+        expect(t.lines).toEqual([up]);
+        expect(t.result.ok).toBe(true);
+      },
+    );
+
+    it("never treats an early done or a reported miss as proof", async () => {
+      const empty = await trial(cn, ["done"]);
+      expect(empty.lines).toEqual([]);
+      expect(empty.result.ok).toBe(false);
+      const miss = await trial("Scroll down 240px.", [
+        down,
+        'done "unverified"',
+      ]);
+      expect(miss.lines).toEqual([down]);
+      expect(miss.result.ok).toBe(false);
+    });
+
+    it.each([
+      "partial",
+      "unknown",
+      "timeout",
+      "no-frame",
+      "unacknowledged",
+      "contradiction",
+    ])("does not resend or claim success on %s", async (outcome) => {
+      const t = await trial(cn, [down, down, "done"], outcome);
+      expect(t.lines).toEqual([down]);
+      expect(t.result.ok).toBe(false);
+    });
+
+    it.each([
+      "Scroll down 240 pixels twice",
+      "Scroll down until you find the article",
+      "Scroll down 240 px in each window",
+      "Scroll down 240 pixels and click next",
+      "Scroll down 2 pages",
+      "Scroll down 5",
+      "\u6bcf\u6b21\u5411\u4e0b\u6eda\u52a8 240 \u50cf\u7d20\uff0c\u76f4\u5230\u7ed3\u675f",
+    ])("keeps multiple steps for %s", async (userText) => {
+      const t = await trial(userText, [down, down, "done"]);
+      expect(t.lines).toEqual([down, down]);
+    });
+  });
 
   it("keeps a reported miss incomplete after a single drag receipt", async () => {
     const states: string[] = [];

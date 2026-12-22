@@ -23,6 +23,36 @@ export interface Activation {
   readonly identifier?: string;
 }
 
+// A page, a wheel notch, an open-ended search or a multi-step request
+// does not describe a single pixel displacement. Only accept whole clauses.
+export function requestedPixelScroll(text: string) {
+  if (text.length > 200) return;
+  const line = text.trim().toLowerCase();
+  const match =
+    /^(?:please\s+)?(?:only\s+)?scroll\s+(?<direction>up|down|left|right)\s+(?:by\s+)?(?:exactly\s+)?(?<amount>[1-9]\d{0,3})\s*(?:px|pixels?)(?:\s+(?:only\s+)?(?:in|inside|within|on)\s+(?:the\s+)?(?:(?:left|right|main|active|current)\s+)?(?:scroll(?:able|ing)?\s+)?(?:area|region|list|window|panel|page|document|pane|sidebar))?[.!]?$/u.exec(
+      line,
+    ) ??
+    /^(?:\u8bf7)?(?:\u53ea|\u4ec5)?(?:\u5728(?:\u5de6\u4fa7|\u53f3\u4fa7|\u5f53\u524d|\u4e3b)?(?:\u6eda\u52a8)?(?:\u533a\u57df|\u533a|\u7a97\u53e3|\u4fa7\u680f|\u7a97\u683c|\u9762\u677f|\u5217\u8868|\u9875\u9762|\u7f51\u9875|\u6587\u6863)(?:\u5185|\u91cc)?[,\uff0c]?\s*)?(?:\u5411|\u5f80)(?<direction>[\u4e0a\u4e0b\u5de6\u53f3])\u6eda\u52a8\s*(?<amount>[1-9]\d{0,3})\s*(?:\u50cf\u7d20|px)[.\u3002!\uff01]?$/u.exec(
+      line,
+    );
+  if (!match?.groups) return;
+  const { direction, amount } = match.groups;
+  const distance = Number(amount);
+  if (distance > 5000) return;
+  const dx =
+    direction === "left" || direction === "\u5de6"
+      ? -distance
+      : direction === "right" || direction === "\u53f3"
+        ? distance
+        : 0;
+  const dy = dx
+    ? 0
+    : direction === "up" || direction === "\u4e0a"
+      ? -distance
+      : distance;
+  return { dx, dy };
+}
+
 // Limit a stand-alone, explicitly single drag. Counts on other verbs
 // (e.g. click once, then drag) do not specify the number of drops.
 export function requestsSingleDrag(text: string): boolean {
