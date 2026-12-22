@@ -35,6 +35,8 @@ export type MidTurnSteerPolicy =
   | "prewarmed_fresh_b"
   | "in_turn_steer";
 
+export type DualSessionArbiterMode = "off" | "shadow" | "active";
+
 export type SkydiveModelProvider =
   | "openai"
   | "anthropic"
@@ -405,6 +407,11 @@ export interface ModelAdapter {
   prepare?(context: PlanningContext): void;
   /** Release one task, or all retained state when the adapter is detached. */
   release?(task?: AbortSignal): void;
+  /** Exp 07: create a distinct isolated ModelAdapter instance with zero shared mutable thread state. */
+  createIsolatedLaneAdapter?(overrides?: {
+    readonly id?: string;
+    readonly model?: string;
+  }): ModelAdapter;
   readonly id: string;
   readonly provider: SkydiveModelProvider;
   readonly model: string;
@@ -3816,6 +3823,25 @@ export class CodexCliModelAdapter implements ModelAdapter {
       standbyPromotedCount: this.#standbyPromotedCount,
       revisedAnswerInvalidCount: this.#revisedAnswerInvalidCount,
     };
+  }
+
+  createIsolatedLaneAdapter(overrides?: {
+    readonly id?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+  }): CodexCliModelAdapter {
+    return new CodexCliModelAdapter({
+      id: overrides?.id ?? `${this.id}-lane-b`,
+      model: overrides?.model ?? this.model,
+      binaryPath: this.#binaryPath,
+      codexEnv: this.#codexEnv,
+      reasoningEffort: overrides?.reasoningEffort ?? this.#reasoningEffort,
+      timeoutMs: this.#timeoutMs,
+      supportsVision: this.supportsVision,
+      runner: this.#runner,
+      appServerClient: this.#appServerClient,
+      connectionWarmupEnabled: this.#connectionWarmupEnabled,
+    });
   }
 
   getThreadReopenMetrics(): {

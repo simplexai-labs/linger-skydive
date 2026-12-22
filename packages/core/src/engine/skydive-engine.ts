@@ -23,6 +23,7 @@ import {
   isPokeSurvivorTask,
   createTaggedSessionHistoryEntry,
   supportsCodexCommandStream,
+  type DualSessionArbiterMode,
   type MidTurnSteerPolicy,
   type ModelAdapter,
   type ModelAdapterConfig,
@@ -329,6 +330,10 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly roiGroundingCacheOptions?: RoiGroundingCacheOptions;
   /** Exp 06 rollback flag (defaults to "off"): mid-turn target-swap steer policy. */
   readonly midTurnSteerPolicy?: MidTurnSteerPolicy;
+  /** Exp 07 rollback flag (MUST default to "off"): dual-session proposal arbiter mode. */
+  readonly dualSessionArbiterMode?: DualSessionArbiterMode;
+  /** Exp 07 optional isolated secondary ModelAdapter instance for Lane B (holds zero device/sink handle). */
+  readonly secondaryLaneModel?: ModelAdapter;
 }
 
 interface SettingReply {
@@ -973,6 +978,8 @@ export class SkydiveEngine extends EventEmitter {
       roiGroundingCacheMode: options.roiGroundingCacheMode ?? "off",
       roiGroundingCacheOptions: options.roiGroundingCacheOptions,
       midTurnSteerPolicy: options.midTurnSteerPolicy ?? "off",
+      dualSessionArbiterMode: options.dualSessionArbiterMode ?? "off",
+      secondaryLaneModel: options.secondaryLaneModel,
     });
 
     this.#speechHoldTimeoutMs = Math.max(

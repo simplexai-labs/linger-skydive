@@ -42,6 +42,7 @@ import {
   keypadLookup,
   MAX_PROMPT_AX_ELEMENTS,
   resolveModelCapabilities,
+  type DualSessionArbiterMode,
   type MidTurnSteerPolicy,
   type ModelAdapter,
   type ModelTurnUsage,
@@ -377,6 +378,203 @@ export type TargetPatchSamplePhase =
   | "after_approve"
   | "before_mouse_down";
 
+export interface DualSessionProposal {
+  readonly proposalId: string;
+  readonly lane: "A" | "B";
+  readonly modelId: string;
+  readonly modelName: string;
+  readonly taskId: number | string;
+  readonly turnId: string;
+  readonly frameSeq: number;
+  readonly displayGen: number;
+  readonly windowId: string;
+  readonly sideEffectEpoch: number;
+  readonly lines: readonly string[];
+  readonly commands: readonly ParsedCommand[];
+  readonly proposedAtMonoMs: number;
+  readonly frameCaptureMonoMs: number | undefined;
+  readonly frameAgeAtProposalMs: number | undefined;
+  readonly usage: ModelTurnUsage;
+}
+
+export type DualSessionRejectionReason =
+  | "arbiter_epoch_invalidated"
+  | "task_mismatch"
+  | "stale_frame_seq"
+  | "display_gen_mismatch"
+  | "window_mismatch"
+  | "side_effect_epoch_mismatch"
+  | "turn_cancelled_or_takeover"
+  | "duplicate_sibling_epoch"
+  | "empty_or_invalid_proposal";
+
+export interface DualSessionShadowComparisonRecord {
+  readonly turnId: string;
+  readonly taskId: number | string;
+  readonly frameSeq: number;
+  readonly sideEffectEpoch: number;
+  readonly firstValidCandidateLane: "A" | "B" | "none";
+  readonly laneAProposalMs?: number;
+  readonly laneBProposalMs?: number;
+  readonly laneAFrameAgeMs?: number;
+  readonly laneBFrameAgeMs?: number;
+  readonly laneACommandLine?: string;
+  readonly laneBCommandLine?: string;
+  readonly duplicateProposal: boolean;
+  readonly shadowInjectedCount: 0;
+  readonly laneAUsage?: ModelTurnUsage;
+  readonly laneBUsage?: ModelTurnUsage;
+}
+
+export interface DualSessionArbiterMetricsSnapshot {
+  readonly mode: DualSessionArbiterMode;
+  readonly arbiterGeneration: number;
+  readonly laneBSpawnedCount: number;
+  readonly proposalsEvaluatedCount: number;
+  readonly admittedLaneACount: number;
+  readonly admittedLaneBCount: number;
+  readonly duplicateSiblingsDiscardedCount: number;
+  readonly staleProposalsRejectedCount: number;
+  readonly shadowComparisonsCount: number;
+  readonly shadowLaneBFasterCount: number;
+  readonly shadowInjectedCount: number;
+  readonly rejectionsByReason: Readonly<
+    Record<DualSessionRejectionReason, number>
+  >;
+  readonly laneBInputTokens: number;
+  readonly laneBCachedInputTokens: number;
+  readonly laneBOutputTokens: number;
+}
+
+function createEmptyDualSessionRejections(): Record<
+  DualSessionRejectionReason,
+  number
+> {
+  return {
+    arbiter_epoch_invalidated: 0,
+    task_mismatch: 0,
+    stale_frame_seq: 0,
+    display_gen_mismatch: 0,
+    window_mismatch: 0,
+    side_effect_epoch_mismatch: 0,
+    turn_cancelled_or_takeover: 0,
+    duplicate_sibling_epoch: 0,
+    empty_or_invalid_proposal: 0,
+  };
+}
+
+/**
+ * Pure proposal-only lane collector for Experiment 07.
+ * Holds ZERO reference to PlannerDispatchSink, TurnExecutionQueue, SafetyGate,
+ * or any native actuator/device handle.
+ */
+async function collectIsolatedLaneProposal(params: {
+  readonly proposalId: string;
+  readonly lane: "A" | "B";
+  readonly adapter: ModelAdapter;
+  readonly input: PlannerTurnInput;
+  readonly taskId: number | string;
+  readonly turnId: string;
+  readonly frameSeq: number;
+  readonly displayGen: number;
+  readonly windowId: string;
+  readonly sideEffectEpoch: number;
+  readonly frameCaptureMonoMs: number | undefined;
+  readonly coordinateSpace: ResolvedCoordinateSpace;
+  readonly maxWidth: number;
+  readonly maxHeight: number;
+  readonly allowExtendedAnnotationAliases: boolean;
+  readonly nowMs: () => number;
+  readonly signal: AbortSignal;
+  readonly taskSignal?: AbortSignal;
+}): Promise<{
+  readonly proposal?: DualSessionProposal;
+  readonly error?: unknown;
+  readonly usage: ModelTurnUsage;
+}> {
+  let usage: ModelTurnUsage = {};
+  const effectiveTaskSignal = params.taskSignal ?? params.signal;
+  const laneInput: PlannerTurnInput = {
+    ...params.input,
+    taskSignal: effectiveTaskSignal,
+    generationSignal: params.signal,
+    canvasReplacement:
+      params.lane === "B" ? undefined : params.input.canvasReplacement,
+    midTurnSteerPolicy:
+      params.lane === "B" ? undefined : params.input.midTurnSteerPolicy,
+    onUsage: (u) => {
+      usage = u;
+      params.input.onUsage?.(u);
+    },
+  };
+  const parser = new LineParser({
+    coordinateSpace: params.coordinateSpace,
+    maxWidth: params.maxWidth,
+    maxHeight: params.maxHeight,
+    allowExtendedAnnotationAliases: params.allowExtendedAnnotationAliases,
+  });
+  const commands: ParsedCommand[] = [];
+  let sawParseError = false;
+  try {
+    for await (const chunk of params.adapter.planStream(
+      laneInput,
+      effectiveTaskSignal,
+    )) {
+      if (params.signal.aborted) break;
+      for (const out of parser.push(chunk)) {
+        const repaired = parser.repairDone(out);
+        if (!repaired.ok) {
+          sawParseError = true;
+          break;
+        }
+        commands.push(repaired.command);
+      }
+      if (sawParseError) break;
+    }
+    if (!params.signal.aborted && !sawParseError) {
+      for (const out of parser.flush()) {
+        const repaired = parser.repairDone(out);
+        if (!repaired.ok) {
+          sawParseError = true;
+          break;
+        }
+        commands.push(repaired.command);
+      }
+    }
+  } catch (error) {
+    return { proposal: undefined, error, usage };
+  }
+  if (params.signal.aborted || sawParseError || commands.length === 0) {
+    return { proposal: undefined, usage };
+  }
+  const proposedAtMonoMs = params.nowMs();
+  const frameAgeAtProposalMs =
+    params.frameCaptureMonoMs !== undefined
+      ? Math.max(0, proposedAtMonoMs - params.frameCaptureMonoMs)
+      : undefined;
+  return {
+    proposal: {
+      proposalId: params.proposalId,
+      lane: params.lane,
+      modelId: params.adapter.id,
+      modelName: params.adapter.model,
+      taskId: params.taskId,
+      turnId: params.turnId,
+      frameSeq: params.frameSeq,
+      displayGen: params.displayGen,
+      windowId: params.windowId,
+      sideEffectEpoch: params.sideEffectEpoch,
+      lines: commands.map((c) => c.line),
+      commands,
+      proposedAtMonoMs,
+      frameCaptureMonoMs: params.frameCaptureMonoMs,
+      frameAgeAtProposalMs,
+      usage,
+    },
+    usage,
+  };
+}
+
 export interface MidTurnSteerMetricsSnapshot {
   readonly policy: MidTurnSteerPolicy;
   readonly midTurnReplacementsDetected: number;
@@ -556,6 +754,10 @@ export interface PlannerLoopOptions {
   readonly roiGroundingCacheOptions?: RoiGroundingCacheOptions;
   /** Exp 06 rollback flag (defaults to "off"): mid-turn target-swap steer policy. */
   readonly midTurnSteerPolicy?: MidTurnSteerPolicy;
+  /** Exp 07 rollback flag (MUST default to "off"): dual-session proposal arbiter mode. */
+  readonly dualSessionArbiterMode?: DualSessionArbiterMode;
+  /** Exp 07 optional isolated secondary ModelAdapter instance for Lane B (holds zero device/sink handle). */
+  readonly secondaryLaneModel?: ModelAdapter;
 }
 
 interface PendingConfirm {
@@ -1058,6 +1260,27 @@ export class PlannerLoop {
   #revisedAnswerInvalidCount = 0;
   #cancelReopenCount = 0;
   #oldCommandsSealedCount = 0;
+  #dualSessionArbiterMode: DualSessionArbiterMode;
+  #secondaryLaneModel?: ModelAdapter;
+  #autoSecondaryLaneModel?: ModelAdapter;
+  #arbiterGeneration = 0;
+  #proposalCounter = 0;
+  #laneBSpawnedCount = 0;
+  #proposalsEvaluatedCount = 0;
+  #admittedLaneACount = 0;
+  #admittedLaneBCount = 0;
+  #duplicateSiblingsDiscardedCount = 0;
+  #staleProposalsRejectedCount = 0;
+  #shadowComparisonsCount = 0;
+  #shadowLaneBFasterCount = 0;
+  readonly #shadowInjectedCount = 0;
+  #dualSessionRejections = createEmptyDualSessionRejections();
+  #laneBInputTokens = 0;
+  #laneBCachedInputTokens = 0;
+  #laneBOutputTokens = 0;
+  readonly #shadowComparisonLog: DualSessionShadowComparisonRecord[] = [];
+  readonly #activeLaneBAborts = new Set<AbortController>();
+  readonly #activeLaneBCleanups = new Set<Promise<unknown>>();
   #ephemeralRoiTaskCounter = 0;
   #interruptionRevision = 0;
   #pendingPostCancelReobserveSeq = 0;
@@ -1083,6 +1306,7 @@ export class PlannerLoop {
   resetTaskContext(nextTaskId?: number): void {
     const prevTaskId = this.#taskContext?.taskId;
     if (nextTaskId === undefined || nextTaskId !== prevTaskId) {
+      this.#invalidateActiveLaneBRuns();
       if (prevTaskId !== undefined) {
         this.#roiGroundingCache.invalidateTask(prevTaskId, "task_switch");
       } else {
@@ -1155,6 +1379,16 @@ export class PlannerLoop {
       options.roiGroundingCacheOptions,
     );
     this.#midTurnSteerPolicy = options.midTurnSteerPolicy ?? "off";
+    this.#dualSessionArbiterMode = options.dualSessionArbiterMode ?? "off";
+    if (
+      options.secondaryLaneModel &&
+      options.secondaryLaneModel === options.model
+    ) {
+      throw new Error(
+        "Dual-session Lane B requires an isolated ModelAdapter instance distinct from primary Lane A",
+      );
+    }
+    this.#secondaryLaneModel = options.secondaryLaneModel;
     this.#frameRing.setClock(this.#nowMs);
     this.#frameRing.onClearSensitive(() => {
       this.#roiGroundingCache.invalidateAll("clear_sensitive");
@@ -1224,6 +1458,230 @@ export class PlannerLoop {
     this.#revisedAnswerInvalidCount = 0;
     this.#cancelReopenCount = 0;
     this.#oldCommandsSealedCount = 0;
+  }
+
+  get dualSessionArbiterMode(): DualSessionArbiterMode {
+    return this.#dualSessionArbiterMode;
+  }
+
+  setDualSessionArbiterMode(mode: DualSessionArbiterMode): void {
+    this.#dualSessionArbiterMode = mode;
+    if (mode === "off") {
+      this.#invalidateActiveLaneBRuns();
+    }
+  }
+
+  setSecondaryLaneModel(adapter: ModelAdapter | undefined): void {
+    if (adapter && adapter === this.#model) {
+      throw new Error(
+        "Dual-session Lane B requires an isolated ModelAdapter instance distinct from primary Lane A",
+      );
+    }
+    this.#invalidateActiveLaneBRuns();
+    this.#secondaryLaneModel = adapter;
+  }
+
+  async disableDualSessionArbiterAndDrain(): Promise<void> {
+    this.#dualSessionArbiterMode = "off";
+    this.#invalidateActiveLaneBRuns();
+    if (this.#activeLaneBCleanups.size > 0) {
+      await Promise.allSettled([...this.#activeLaneBCleanups]);
+    }
+  }
+
+  #resolveIsolatedSecondaryModel(
+    primaryModel: ModelAdapter,
+  ): ModelAdapter | undefined {
+    if (this.#secondaryLaneModel) {
+      if (this.#secondaryLaneModel === primaryModel) {
+        throw new Error(
+          "Dual-session Lane B cannot share the mutable primary ModelAdapter instance",
+        );
+      }
+      return this.#secondaryLaneModel;
+    }
+    if (!this.#autoSecondaryLaneModel) {
+      const cloned = primaryModel.createIsolatedLaneAdapter?.({
+        id: `${primaryModel.id}-lane-b`,
+      });
+      if (cloned && cloned !== primaryModel) {
+        this.#autoSecondaryLaneModel = cloned;
+      }
+    }
+    return this.#autoSecondaryLaneModel;
+  }
+
+  #invalidateActiveLaneBRuns(): void {
+    this.#arbiterGeneration += 1;
+    for (const ctrl of [...this.#activeLaneBAborts]) {
+      ctrl.abort(new Error("arbiter_epoch_invalidated"));
+      this.#activeLaneBAborts.delete(ctrl);
+    }
+    this.#secondaryLaneModel?.release?.();
+    this.#autoSecondaryLaneModel?.release?.();
+  }
+
+  #recordDualSessionRejection(reason: DualSessionRejectionReason): void {
+    this.#dualSessionRejections[reason] += 1;
+    if (reason === "duplicate_sibling_epoch") {
+      this.#duplicateSiblingsDiscardedCount += 1;
+    } else if (
+      reason === "stale_frame_seq" ||
+      reason === "task_mismatch" ||
+      reason === "display_gen_mismatch" ||
+      reason === "window_mismatch" ||
+      reason === "side_effect_epoch_mismatch" ||
+      reason === "arbiter_epoch_invalidated"
+    ) {
+      this.#staleProposalsRejectedCount += 1;
+    }
+  }
+
+  #recordLaneBUsage(usage: ModelTurnUsage): void {
+    if (usage.inputTokens !== undefined) {
+      this.#laneBInputTokens += usage.inputTokens;
+    }
+    if (usage.cachedInputTokens !== undefined) {
+      this.#laneBCachedInputTokens += usage.cachedInputTokens;
+    }
+    if (usage.outputTokens !== undefined) {
+      this.#laneBOutputTokens += usage.outputTokens;
+    }
+  }
+
+  getDualSessionArbiterMetrics(): DualSessionArbiterMetricsSnapshot {
+    return {
+      mode: this.#dualSessionArbiterMode,
+      arbiterGeneration: this.#arbiterGeneration,
+      laneBSpawnedCount: this.#laneBSpawnedCount,
+      proposalsEvaluatedCount: this.#proposalsEvaluatedCount,
+      admittedLaneACount: this.#admittedLaneACount,
+      admittedLaneBCount: this.#admittedLaneBCount,
+      duplicateSiblingsDiscardedCount: this.#duplicateSiblingsDiscardedCount,
+      staleProposalsRejectedCount: this.#staleProposalsRejectedCount,
+      shadowComparisonsCount: this.#shadowComparisonsCount,
+      shadowLaneBFasterCount: this.#shadowLaneBFasterCount,
+      shadowInjectedCount: this.#shadowInjectedCount,
+      rejectionsByReason: { ...this.#dualSessionRejections },
+      laneBInputTokens: this.#laneBInputTokens,
+      laneBCachedInputTokens: this.#laneBCachedInputTokens,
+      laneBOutputTokens: this.#laneBOutputTokens,
+    };
+  }
+
+  getDualSessionShadowComparisons(): readonly DualSessionShadowComparisonRecord[] {
+    return [...this.#shadowComparisonLog];
+  }
+
+  resetDualSessionArbiterMetrics(): void {
+    this.#laneBSpawnedCount = 0;
+    this.#proposalsEvaluatedCount = 0;
+    this.#admittedLaneACount = 0;
+    this.#admittedLaneBCount = 0;
+    this.#duplicateSiblingsDiscardedCount = 0;
+    this.#staleProposalsRejectedCount = 0;
+    this.#shadowComparisonsCount = 0;
+    this.#shadowLaneBFasterCount = 0;
+    this.#dualSessionRejections = createEmptyDualSessionRejections();
+    this.#laneBInputTokens = 0;
+    this.#laneBCachedInputTokens = 0;
+    this.#laneBOutputTokens = 0;
+    this.#shadowComparisonLog.length = 0;
+  }
+
+  /**
+   * Pre-queue proposal arbiter verification gate before `PlannerLoop.#enqueueParsedCommand`
+   * and single `TurnExecutionQueue.enqueue`.
+   */
+  verifyAndClaimArbiterProposal(
+    proposal: DualSessionProposal | undefined,
+    expected: {
+      readonly stepArbiterGen: number;
+      readonly expectedTaskId: number | string;
+      readonly expectedTurnId: string;
+      readonly expectedDisplayGen: number;
+      readonly expectedSideEffectEpoch: number;
+      readonly minAcceptedObservationSeq: number;
+      readonly initialTakeoverEpoch: number;
+      readonly stepEpochKey: string;
+      readonly turnCancelled: boolean;
+    },
+  ): {
+    readonly admitted: boolean;
+    readonly rejectionReason?: DualSessionRejectionReason;
+  } {
+    this.#proposalsEvaluatedCount += 1;
+    if (!proposal || proposal.commands.length === 0) {
+      this.#recordDualSessionRejection("empty_or_invalid_proposal");
+      return { admitted: false, rejectionReason: "empty_or_invalid_proposal" };
+    }
+    if (this.#arbiterGeneration !== expected.stepArbiterGen) {
+      this.#recordDualSessionRejection("arbiter_epoch_invalidated");
+      return { admitted: false, rejectionReason: "arbiter_epoch_invalidated" };
+    }
+    if (
+      expected.turnCancelled ||
+      this.#userInteractionYielded ||
+      this.#takeoverEpoch !== expected.initialTakeoverEpoch
+    ) {
+      this.#recordDualSessionRejection("turn_cancelled_or_takeover");
+      return {
+        admitted: false,
+        rejectionReason: "turn_cancelled_or_takeover",
+      };
+    }
+    if (
+      proposal.taskId !== expected.expectedTaskId ||
+      proposal.turnId !== expected.expectedTurnId
+    ) {
+      this.#recordDualSessionRejection("task_mismatch");
+      return { admitted: false, rejectionReason: "task_mismatch" };
+    }
+    const liveFrameSeq =
+      this.#frameRing.latestComplete()?.seq ?? this.#composition.frameSeq;
+    if (
+      proposal.frameSeq < expected.minAcceptedObservationSeq ||
+      proposal.frameSeq !== liveFrameSeq
+    ) {
+      this.#recordDualSessionRejection("stale_frame_seq");
+      return { admitted: false, rejectionReason: "stale_frame_seq" };
+    }
+    if (
+      proposal.displayGen !== expected.expectedDisplayGen ||
+      proposal.displayGen !== this.#composition.frameGen
+    ) {
+      this.#recordDualSessionRejection("display_gen_mismatch");
+      return { admitted: false, rejectionReason: "display_gen_mismatch" };
+    }
+    const liveWindowId = this.#frameRing.latestAx?.chain_id ?? "";
+    if (
+      proposal.windowId &&
+      liveWindowId &&
+      proposal.windowId !== liveWindowId
+    ) {
+      this.#recordDualSessionRejection("window_mismatch");
+      return { admitted: false, rejectionReason: "window_mismatch" };
+    }
+    if (proposal.sideEffectEpoch !== expected.expectedSideEffectEpoch) {
+      this.#recordDualSessionRejection("side_effect_epoch_mismatch");
+      return {
+        admitted: false,
+        rejectionReason: "side_effect_epoch_mismatch",
+      };
+    }
+    if (!this.#queue.claimProposalEpoch(expected.stepEpochKey, proposal.proposalId)) {
+      this.#recordDualSessionRejection("duplicate_sibling_epoch");
+      return {
+        admitted: false,
+        rejectionReason: "duplicate_sibling_epoch",
+      };
+    }
+    if (proposal.lane === "A") {
+      this.#admittedLaneACount += 1;
+    } else {
+      this.#admittedLaneBCount += 1;
+    }
+    return { admitted: true };
   }
 
   get compactionPolicy(): CompactionPolicy {
@@ -1518,6 +1976,8 @@ export class PlannerLoop {
   setModelAdapter(model: ModelAdapter): void {
     if (this.#model !== model) {
       this.cancelActiveTurn("model_changed");
+      this.#invalidateActiveLaneBRuns();
+      this.#autoSecondaryLaneModel = undefined;
       this.#model.release?.();
       this.#roiGroundingCache.invalidateAll("manual");
       this.#model = model;
@@ -1530,6 +1990,7 @@ export class PlannerLoop {
 
   recordPhysicalInterrupt(monotonicMs?: number): void {
     this.#takeoverEpoch += 1;
+    this.#invalidateActiveLaneBRuns();
     this.#taskContext?.clearCarriedProgress();
     this.#roiGroundingCache.invalidateAll("user_takeover");
     const at =
@@ -1549,6 +2010,7 @@ export class PlannerLoop {
    */
   notifyUserInteraction(scope?: string, revision?: number): void {
     this.#takeoverEpoch += 1;
+    this.#invalidateActiveLaneBRuns();
     this.#taskContext?.clearCarriedProgress();
     this.#roiGroundingCache.invalidateAll("user_takeover");
     if (!this.#activeTurn) return;
@@ -1708,6 +2170,7 @@ export class PlannerLoop {
         if (!alreadyCancelled) this.#sink.sendTurnCancel?.(reason);
       }
       this.#recordInterruptionEvent("fence_closed", revision, reason, latestSeq);
+      this.#invalidateActiveLaneBRuns();
       this.#queue.cancelAll(reason);
       this.#recordInterruptionEvent("queue_invalidated", revision, reason);
       this.#logger.info("skydive.planner.turn_cancelled", {
@@ -1767,6 +2230,7 @@ export class PlannerLoop {
     }
     this.#notifyIfCommandReceiptsDrained();
 
+    this.#invalidateActiveLaneBRuns();
     this.#queue.cancelAll(reason);
     if (turn) {
       turn.timeout.clear();
@@ -1865,6 +2329,7 @@ export class PlannerLoop {
     readonly memoryTaskId?: number;
     readonly compactionPolicy?: CompactionPolicy;
     readonly midTurnSteerPolicy?: MidTurnSteerPolicy;
+    readonly dualSessionArbiterMode?: DualSessionArbiterMode;
     readonly sessionHistory?: readonly SkydiveSessionHistoryEntry[];
     readonly provenance?: SkydiveActionProvenance;
     readonly targetBundleId?: string;
@@ -1910,6 +2375,11 @@ export class PlannerLoop {
       params.compactionPolicy ?? this.#compactionPolicy;
     const effectiveMidTurnSteerPolicy: MidTurnSteerPolicy =
       params.midTurnSteerPolicy ?? this.#midTurnSteerPolicy;
+    const effectiveDualSessionMode: DualSessionArbiterMode =
+      params.dualSessionArbiterMode ?? this.#dualSessionArbiterMode;
+    const midTurnRefreshEnabled =
+      effectiveMidTurnSteerPolicy !== "off" ||
+      effectiveDualSessionMode !== "off";
     this.resetTaskContext(params.memoryTaskId);
     const taskContext =
       this.#taskContext ??
@@ -2294,6 +2764,22 @@ export class PlannerLoop {
     let minAcceptedObservationSeq = 0;
     let prevStepWindowChainId: string | undefined;
     let pendingCanvas: CanvasReplacement | undefined;
+    interface PendingLaneBRun {
+      readonly frameSeq: number;
+      readonly displayGen: number;
+      readonly windowId: string;
+      readonly sideEffectEpoch: number;
+      readonly stepArbiterGen: number;
+      readonly startedAtMonoMs: number;
+      readonly abort: AbortController;
+      readonly adapter: ModelAdapter;
+      readonly promise: Promise<{
+        readonly proposal?: DualSessionProposal;
+        readonly error?: unknown;
+        readonly usage: ModelTurnUsage;
+      }>;
+    }
+    let pendingLaneBRun: PendingLaneBRun | undefined;
     let turnAxSelectionTelemetry: TurnTelemetry["axCandidateSelection"];
     let axStaleRereadCount = 0;
 
@@ -2650,7 +3136,7 @@ export class PlannerLoop {
             this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
         }
         if (
-          effectiveMidTurnSteerPolicy !== "off" &&
+          midTurnRefreshEnabled &&
           latestFrame &&
           !params.answerOnly &&
           !params.readScreen &&
@@ -3425,6 +3911,8 @@ export class PlannerLoop {
           allowExtendedAnnotationAliases: this.#allowExtendedAnnotationAliases,
         });
         const streamEmitter = new StreamingCommandEmitter(parser);
+        let activeStepProposalEpochKey: string | undefined;
+        let activeStepProposalOwnerId: string | undefined;
         let typingPreview = false;
         const emitStreamUpdates = (
           updates: readonly StreamingCommandUpdate[],
@@ -3619,7 +4107,7 @@ export class PlannerLoop {
               break;
             }
             if (
-              effectiveMidTurnSteerPolicy !== "off" &&
+              midTurnRefreshEnabled &&
               !stepHasActingLine
             ) {
               const liveComplete = this.#frameRing.latestComplete();
@@ -4358,8 +4846,10 @@ export class PlannerLoop {
                     !hasPriorActingInStep &&
                     heldModifiers.size === 0 &&
                     activeSteeringKeys.size === 0,
-                  midTurnSteerActive: effectiveMidTurnSteerPolicy !== "off",
+                  midTurnSteerActive: midTurnRefreshEnabled,
                   getMinAcceptedObservationSeq: () => minAcceptedObservationSeq,
+                  proposalBatchEpochKey: activeStepProposalEpochKey,
+                  proposalOwnerId: activeStepProposalOwnerId,
                 },
                 execCmd.verb === "done" ? provisionalDone : records,
                 {
@@ -5113,7 +5603,7 @@ export class PlannerLoop {
         // only an untouched answer, once per task, leaving room to verify.
         const watch = new AbortController();
         if (
-          effectiveMidTurnSteerPolicy !== "off" &&
+          midTurnRefreshEnabled &&
           !continuation &&
           stepModelCaps.canRefreshObservation &&
           needsFrame &&
@@ -5129,10 +5619,12 @@ export class PlannerLoop {
           const signal = AbortSignal.any([turnAbort.signal, watch.signal]);
           const prior = frame.meta;
           const replaceMidTurn = (
-            seq?: number,
+            newerComplete?: CompleteFrame,
+            axForNewer?: AxElementsData,
             reason?: CanvasReplacement,
           ): void => {
-            if (seq === undefined || signal.aborted) return;
+            const seq = newerComplete?.seq;
+            if (seq === undefined || !newerComplete || signal.aborted) return;
             watch.abort();
             minAcceptedObservationSeq = Math.max(
               minAcceptedObservationSeq,
@@ -5150,6 +5642,106 @@ export class PlannerLoop {
               effectiveMidTurnSteerPolicy === "in_turn_steer"
                 ? reason
                 : undefined;
+
+            // Exp 07: Spawn isolated proposal-only Lane B ONLY when new target B arrives!
+            if (effectiveDualSessionMode !== "off") {
+              const secondaryModel = this.#resolveIsolatedSecondaryModel(model);
+              if (secondaryModel) {
+                if (pendingLaneBRun) {
+                  pendingLaneBRun.abort.abort(
+                    new Error("superseded_by_newer_target"),
+                  );
+                  this.#activeLaneBAborts.delete(pendingLaneBRun.abort);
+                  pendingLaneBRun = undefined;
+                }
+                const laneBAbort = new AbortController();
+                const onTurnAbort = () =>
+                  laneBAbort.abort(turnAbort.signal.reason);
+                turnAbort.signal.addEventListener("abort", onTurnAbort, {
+                  once: true,
+                });
+                this.#activeLaneBAborts.add(laneBAbort);
+                const newerComp = new MultiDisplayComposition();
+                newerComp.updateFromMeta(newerComplete.meta);
+                const laneBAxDiffer = new AXTreeDiffer();
+                const laneBAxRendered = laneBAxDiffer.render({
+                  ax: axForNewer,
+                  frameMeta: newerComplete.meta,
+                  space: effectiveSpace,
+                  maxElements: MAX_PROMPT_AX_ELEMENTS,
+                  formatLine: formatAxElementLine,
+                  stableIdsCapable: false,
+                  forceKeyframe: true,
+                });
+                const laneBProposalId = `prop-b-${++this.#proposalCounter}`;
+                const stepArbiterGen = this.#arbiterGeneration;
+                const laneBStartedAt = this.#nowMs();
+                this.#laneBSpawnedCount += 1;
+                const laneBInput: PlannerTurnInput = {
+                  ...stepInput,
+                  turnId: `${turnId}-laneb-f${newerComplete.seq}`,
+                  taskSignal: laneBAbort.signal,
+                  generationSignal: undefined,
+                  canvasReplacement: undefined,
+                  midTurnSteerPolicy: undefined,
+                  forceThreadRotation: true,
+                  frameJpeg: newerComplete.jpeg,
+                  frameMeta: newerComplete.meta,
+                  axElements: axForNewer,
+                  axRendered: laneBAxRendered,
+                  nowMs: laneBStartedAt,
+                  onUsage: (u) => {
+                    this.#recordLaneBUsage(u);
+                    if (effectiveDualSessionMode === "active") {
+                      reportedUsage = true;
+                      recordUsage(u);
+                    }
+                  },
+                };
+                const laneBPromise = collectIsolatedLaneProposal({
+                  proposalId: laneBProposalId,
+                  lane: "B",
+                  adapter: secondaryModel,
+                  input: laneBInput,
+                  taskId: roiTaskScopeId,
+                  turnId,
+                  frameSeq: newerComplete.seq,
+                  displayGen: newerComplete.frameGen,
+                  windowId: axForNewer?.chain_id ?? "",
+                  sideEffectEpoch: taskContext.sideEffectEpoch,
+                  frameCaptureMonoMs: newerComplete.meta.capture_monotonic_ms,
+                  coordinateSpace: effectiveSpace,
+                  maxWidth:
+                    effectiveSpace === "norm1000" ? 1000 : newerComp.pixelWidth,
+                  maxHeight:
+                    effectiveSpace === "norm1000"
+                      ? 1000
+                      : newerComp.pixelHeight,
+                  allowExtendedAnnotationAliases:
+                    this.#allowExtendedAnnotationAliases,
+                  nowMs: this.#nowMs,
+                  signal: laneBAbort.signal,
+                }).finally(() => {
+                  turnAbort.signal.removeEventListener("abort", onTurnAbort);
+                  this.#activeLaneBAborts.delete(laneBAbort);
+                  this.#activeLaneBCleanups.delete(laneBPromise);
+                  secondaryModel.release?.(laneBAbort.signal);
+                });
+                this.#activeLaneBCleanups.add(laneBPromise);
+                pendingLaneBRun = {
+                  frameSeq: newerComplete.seq,
+                  displayGen: newerComplete.frameGen,
+                  windowId: axForNewer?.chain_id ?? "",
+                  sideEffectEpoch: taskContext.sideEffectEpoch,
+                  stepArbiterGen,
+                  startedAtMonoMs: laneBStartedAt,
+                  abort: laneBAbort,
+                  adapter: secondaryModel,
+                  promise: laneBPromise,
+                };
+              }
+            }
+
             generation.abort(pendingCanvas);
           };
           void this.#frameRing
@@ -5217,7 +5809,8 @@ export class PlannerLoop {
                 windowUnchanged &&
                 step + 2 <= maxTurns;
               replaceMidTurn(
-                latestNewer.seq,
+                latestNewer,
+                axForNewer,
                 canInTurnSteer
                   ? new CanvasReplacement(
                       latestNewer.meta,
@@ -5544,11 +6137,161 @@ export class PlannerLoop {
         if (usedAxCandidateActiveLines) {
           watch.abort();
         }
+        const matchingLaneBForStep =
+          !localLines &&
+          pendingLaneBRun &&
+          frame?.seq === pendingLaneBRun.frameSeq &&
+          pendingLaneBRun.sideEffectEpoch === taskContext.sideEffectEpoch
+            ? pendingLaneBRun
+            : undefined;
+        if (
+          pendingLaneBRun &&
+          frame?.seq !== undefined &&
+          frame.seq > pendingLaneBRun.frameSeq
+        ) {
+          pendingLaneBRun.abort.abort(new Error("superseded_by_newer_step"));
+          this.#activeLaneBAborts.delete(pendingLaneBRun.abort);
+          pendingLaneBRun = undefined;
+        } else if (matchingLaneBForStep) {
+          pendingLaneBRun = undefined;
+        }
+
+        const shadowLaneBForStep =
+          effectiveDualSessionMode === "shadow"
+            ? matchingLaneBForStep
+            : undefined;
+        const activeLaneBForStep =
+          effectiveDualSessionMode === "active"
+            ? matchingLaneBForStep
+            : undefined;
+
         const sourceChunks: AsyncIterable<string> = localLines
           ? (async function* () {
               yield `${localLines.join("\n")}\n`;
             })()
-          : model.planStream(stepInput, turnAbort.signal);
+          : activeLaneBForStep && frame
+            ? (async function* (self: PlannerLoop) {
+                const stepEpochKey = `${turnId}:e${taskContext.sideEffectEpoch}:f${frame.seq}`;
+                const laneAAbort = new AbortController();
+                const abortLaneA = () => laneAAbort.abort();
+                turnAbort.signal.addEventListener("abort", abortLaneA, {
+                  once: true,
+                });
+                generation.signal.addEventListener("abort", abortLaneA, {
+                  once: true,
+                });
+                const laneAProposalId = `prop-a-${++self.#proposalCounter}`;
+                const laneAPromise = collectIsolatedLaneProposal({
+                  proposalId: laneAProposalId,
+                  lane: "A",
+                  adapter: model,
+                  input: stepInput,
+                  taskId: roiTaskScopeId,
+                  turnId,
+                  frameSeq: frame.seq,
+                  displayGen: turn.frameGen,
+                  windowId: stepAx?.chain_id ?? "",
+                  sideEffectEpoch: taskContext.sideEffectEpoch,
+                  frameCaptureMonoMs: frame.meta?.capture_monotonic_ms,
+                  coordinateSpace: effectiveSpace,
+                  maxWidth:
+                    effectiveSpace === "norm1000"
+                      ? 1000
+                      : stepComposition.pixelWidth,
+                  maxHeight:
+                    effectiveSpace === "norm1000"
+                      ? 1000
+                      : stepComposition.pixelHeight,
+                  allowExtendedAnnotationAliases:
+                    self.#allowExtendedAnnotationAliases,
+                  nowMs: self.#nowMs,
+                  signal: laneAAbort.signal,
+                  taskSignal: turnAbort.signal,
+                }).finally(() => {
+                  turnAbort.signal.removeEventListener("abort", abortLaneA);
+                  generation.signal.removeEventListener("abort", abortLaneA);
+                });
+
+                const expectedCriteria = () => ({
+                  stepArbiterGen: activeLaneBForStep.stepArbiterGen,
+                  expectedTaskId: roiTaskScopeId,
+                  expectedTurnId: turnId,
+                  expectedDisplayGen: turn.frameGen,
+                  expectedSideEffectEpoch: taskContext.sideEffectEpoch,
+                  minAcceptedObservationSeq,
+                  initialTakeoverEpoch,
+                  stepEpochKey,
+                  turnCancelled: Boolean(
+                    turnAbort.signal.aborted || turn.cancelledReason,
+                  ),
+                });
+
+                const taggedA = laneAPromise.then((res) => ({
+                  which: "A" as const,
+                  res,
+                }));
+                const taggedB = activeLaneBForStep.promise.then((res) => ({
+                  which: "B" as const,
+                  res,
+                }));
+                const first = await Promise.race([taggedA, taggedB]);
+                const secondPromise = first.which === "A" ? taggedB : taggedA;
+
+                let winningProposal: DualSessionProposal | undefined;
+                const firstCheck = self.verifyAndClaimArbiterProposal(
+                  first.res.proposal,
+                  expectedCriteria(),
+                );
+                if (firstCheck.admitted && first.res.proposal) {
+                  winningProposal = first.res.proposal;
+                  if (first.which === "B") {
+                    laneAAbort.abort(new Error("lane_b_admitted"));
+                  } else {
+                    activeLaneBForStep.abort.abort(
+                      new Error("lane_a_admitted"),
+                    );
+                  }
+                  void secondPromise.then((late) => {
+                    if (late.res.proposal) {
+                      self.verifyAndClaimArbiterProposal(
+                        late.res.proposal,
+                        expectedCriteria(),
+                      );
+                    }
+                  });
+                } else {
+                  const second = await secondPromise;
+                  const secondCheck = self.verifyAndClaimArbiterProposal(
+                    second.res.proposal,
+                    expectedCriteria(),
+                  );
+                  if (secondCheck.admitted && second.res.proposal) {
+                    winningProposal = second.res.proposal;
+                    if (second.which === "B") {
+                      laneAAbort.abort(new Error("lane_b_admitted"));
+                    } else {
+                      activeLaneBForStep.abort.abort(
+                        new Error("lane_a_admitted"),
+                      );
+                    }
+                  } else if (
+                    first.res.error instanceof CodexUpdateUnavailable
+                  ) {
+                    throw first.res.error;
+                  } else if (
+                    second.res.error instanceof CodexUpdateUnavailable
+                  ) {
+                    throw second.res.error;
+                  }
+                }
+
+                if (winningProposal) {
+                  activeStepProposalEpochKey = stepEpochKey;
+                  activeStepProposalOwnerId = winningProposal.proposalId;
+                  yield `${winningProposal.lines.join("\n")}\n`;
+                }
+              })(this)
+            : model.planStream(stepInput, turnAbort.signal);
 
         try {
           for await (const chunk of sourceChunks) {
@@ -5649,6 +6392,68 @@ export class PlannerLoop {
         await Promise.all(queuedTasks);
         if (!turnAbort.signal.aborted && !turn.cancelledReason) {
           await this.#queue.waitForIdle();
+        }
+
+        if (shadowLaneBForStep && frame) {
+          // Shadow mode: zero input injection! Wait for shadow Lane B proposal
+          // and record proposal latency, frame age, duplicate candidate, and cost.
+          const shadowRes = await shadowLaneBForStep.promise;
+          const laneAProposalMs =
+            timing.modelFirstChunkMonoMs !== undefined
+              ? Math.max(0, timing.modelFirstChunkMonoMs - shadowLaneBForStep.startedAtMonoMs)
+              : undefined;
+          const laneBProposalMs =
+            shadowRes.proposal?.proposedAtMonoMs !== undefined
+              ? Math.max(
+                  0,
+                  shadowRes.proposal.proposedAtMonoMs -
+                    shadowLaneBForStep.startedAtMonoMs,
+                )
+              : undefined;
+          const stepFrameCaptureMs = frame.meta?.capture_monotonic_ms;
+          const laneAFrameAgeMs =
+            timing.modelFirstChunkMonoMs !== undefined &&
+            stepFrameCaptureMs !== undefined
+              ? Math.max(0, timing.modelFirstChunkMonoMs - stepFrameCaptureMs)
+              : undefined;
+          const laneBFrameAgeMs = shadowRes.proposal?.frameAgeAtProposalMs;
+          const laneALine = stepParsedLines[0];
+          const laneBLine = shadowRes.proposal?.lines[0];
+          let firstValidCandidateLane: "A" | "B" | "none" = "none";
+          if (laneAProposalMs !== undefined && laneBProposalMs !== undefined) {
+            firstValidCandidateLane =
+              laneBProposalMs < laneAProposalMs ? "B" : "A";
+          } else if (laneBProposalMs !== undefined) {
+            firstValidCandidateLane = "B";
+          } else if (laneAProposalMs !== undefined) {
+            firstValidCandidateLane = "A";
+          }
+          this.#shadowComparisonsCount += 1;
+          if (firstValidCandidateLane === "B") {
+            this.#shadowLaneBFasterCount += 1;
+          }
+          const duplicateProposal = Boolean(
+            laneALine !== undefined && laneBLine !== undefined,
+          );
+          if (duplicateProposal) {
+            this.#duplicateSiblingsDiscardedCount += 1;
+          }
+          this.#shadowComparisonLog.push({
+            turnId,
+            taskId: roiTaskScopeId,
+            frameSeq: frame.seq,
+            sideEffectEpoch: shadowLaneBForStep.sideEffectEpoch,
+            firstValidCandidateLane,
+            laneAProposalMs,
+            laneBProposalMs,
+            laneAFrameAgeMs,
+            laneBFrameAgeMs,
+            laneACommandLine: laneALine,
+            laneBCommandLine: laneBLine,
+            duplicateProposal,
+            shadowInjectedCount: 0,
+            laneBUsage: shadowRes.usage,
+          });
         }
 
         if (shadowSelectionForStep && stepAx) {
@@ -7051,6 +7856,7 @@ export class PlannerLoop {
         taskContext.clearCarriedProgress();
       }
       this.#releaseHeldInputs(turn);
+      this.#invalidateActiveLaneBRuns();
       model.release?.(turnAbort.signal);
       turnTimeout.clear();
       if (this.#activeTurn === turn) {
@@ -7141,6 +7947,8 @@ export class PlannerLoop {
       readonly useElapsedCreditForWait?: boolean;
       readonly midTurnSteerActive?: boolean;
       readonly getMinAcceptedObservationSeq?: () => number;
+      readonly proposalBatchEpochKey?: string;
+      readonly proposalOwnerId?: string;
     },
     records: ExecutedCommandRecord[],
     callbacks: {
@@ -7519,6 +8327,8 @@ export class PlannerLoop {
     };
 
     return this.#queue.enqueue({
+      proposalBatchEpochKey: params.proposalBatchEpochKey,
+      proposalOwnerId: params.proposalOwnerId,
       isCancelled: callbacks.isStepHalted,
       cmdId,
       command,

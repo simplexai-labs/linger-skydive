@@ -943,6 +943,10 @@ export interface ConfirmPromptOutcome {
 export interface QueuedTurnItem<TResult = void> {
   readonly cmdId: string;
   readonly command: ParsedCommand;
+  /** Exp 07 optional single-winner epoch key `(turnId, sideEffectEpoch, frameSeq)`. */
+  readonly proposalBatchEpochKey?: string;
+  /** Exp 07 optional winning proposal owner ID for `proposalBatchEpochKey`. */
+  readonly proposalOwnerId?: string;
   readonly isCancelled?: () => boolean;
   readonly assess: (signal: AbortSignal) => Promise<SafetyVerdict>;
   readonly onSafetyStarted?: (cmdId: string) => void;
@@ -974,6 +978,68 @@ export class TurnExecutionQueue {
   #abortController = new AbortController();
   #pendingCancelHook: ((reason: string) => void) | undefined;
   #idleResolvers: Array<() => void> = [];
+  readonly #claimedProposalEpochs = new Map<string, string>();
+  readonly #invalidatedProposalEpochs = new Set<string>();
+  #admittedProposalEpochsCount = 0;
+  #discardedSiblingProposalsCount = 0;
+
+  claimProposalEpoch(epochKey: string, proposalOwnerId: string): boolean {
+    if (this.#invalidatedProposalEpochs.has(epochKey)) {
+      this.#discardedSiblingProposalsCount += 1;
+      return false;
+    }
+    const existing = this.#claimedProposalEpochs.get(epochKey);
+    if (existing !== undefined) {
+      if (existing === proposalOwnerId) return true;
+      this.#discardedSiblingProposalsCount += 1;
+      return false;
+    }
+    this.#claimedProposalEpochs.set(epochKey, proposalOwnerId);
+    while (this.#claimedProposalEpochs.size > 256) {
+      const oldest = this.#claimedProposalEpochs.keys().next().value;
+      if (oldest === undefined) break;
+      this.#claimedProposalEpochs.delete(oldest);
+    }
+    this.#admittedProposalEpochsCount += 1;
+    return true;
+  }
+
+  invalidateProposalEpoch(epochKey: string): number {
+    this.#invalidatedProposalEpochs.add(epochKey);
+    while (this.#invalidatedProposalEpochs.size > 256) {
+      const oldest = this.#invalidatedProposalEpochs.values().next().value;
+      if (oldest === undefined) break;
+      this.#invalidatedProposalEpochs.delete(oldest);
+    }
+    let dropped = 0;
+    const retained: InternalQueueEntry[] = [];
+    for (const entry of this.#entries) {
+      if (
+        entry !== this.#executing &&
+        entry.item.proposalBatchEpochKey === epochKey
+      ) {
+        dropped += 1;
+        entry.resolve(false);
+      } else {
+        retained.push(entry);
+      }
+    }
+    this.#entries = retained;
+    if (!this.#draining && this.#entries.length === 0) {
+      this.#notifyIdle();
+    }
+    return dropped;
+  }
+
+  getProposalEpochStats(): {
+    readonly admittedProposalEpochsCount: number;
+    readonly discardedSiblingProposalsCount: number;
+  } {
+    return {
+      admittedProposalEpochsCount: this.#admittedProposalEpochsCount,
+      discardedSiblingProposalsCount: this.#discardedSiblingProposalsCount,
+    };
+  }
 
   get pendingCount(): number {
     return this.#entries.length;
@@ -1032,6 +1098,17 @@ export class TurnExecutionQueue {
   }
 
   enqueue(item: QueuedTurnItem<unknown>): Promise<boolean> {
+    if (item.proposalBatchEpochKey !== undefined) {
+      if (
+        !item.proposalOwnerId ||
+        !this.claimProposalEpoch(
+          item.proposalBatchEpochKey,
+          item.proposalOwnerId,
+        )
+      ) {
+        return Promise.resolve(false);
+      }
+    }
     const epoch = this.#epoch;
     const signal = this.#abortController.signal;
 
@@ -1055,6 +1132,14 @@ export class TurnExecutionQueue {
   cancelAll(reason: string): number {
     const dropped = this.#entries.length;
     this.#epoch += 1;
+    for (const claimedKey of this.#claimedProposalEpochs.keys()) {
+      this.#invalidatedProposalEpochs.add(claimedKey);
+    }
+    while (this.#invalidatedProposalEpochs.size > 256) {
+      const oldest = this.#invalidatedProposalEpochs.values().next().value;
+      if (oldest === undefined) break;
+      this.#invalidatedProposalEpochs.delete(oldest);
+    }
     this.releaseHold();
     this.#abortController.abort(new Error(reason));
     this.#abortController = new AbortController();
@@ -1090,7 +1175,14 @@ export class TurnExecutionQueue {
           if (epoch !== this.#epoch || this.#entries.length === 0) break;
         }
         const entry = this.#entries[0]!;
-        if (entry.item.isCancelled?.()) {
+        const epochInvalid =
+          entry.item.proposalBatchEpochKey !== undefined &&
+          (this.#invalidatedProposalEpochs.has(
+            entry.item.proposalBatchEpochKey,
+          ) ||
+            this.#claimedProposalEpochs.get(entry.item.proposalBatchEpochKey) !==
+              entry.item.proposalOwnerId);
+        if (epochInvalid || entry.item.isCancelled?.()) {
           if (this.#entries[0] !== entry) continue;
           this.#entries.shift();
           entry.resolve(false);
@@ -1194,6 +1286,18 @@ export class TurnExecutionQueue {
         }
 
         if (this.#entries[0] !== entry) continue;
+        if (
+          entry.item.proposalBatchEpochKey !== undefined &&
+          (this.#invalidatedProposalEpochs.has(
+            entry.item.proposalBatchEpochKey,
+          ) ||
+            this.#claimedProposalEpochs.get(entry.item.proposalBatchEpochKey) !==
+              entry.item.proposalOwnerId)
+        ) {
+          this.#entries.shift();
+          entry.resolve(false);
+          continue;
+        }
         try {
           this.#executing = entry;
           await entry.item.execute(verdict);
