@@ -1609,8 +1609,15 @@ export class PlannerLoop {
             break;
           }
         }
+        let refreshedFrom: CompleteFrame | undefined;
         const matchesFrame = (f: CompleteFrame): boolean =>
           f.meta.tile_budget_tier !== "inspect" &&
+          (!refreshedFrom ||
+            (f.frameGen === refreshedFrom.frameGen &&
+              f.meta.display_id === refreshedFrom.meta.display_id &&
+              f.meta.capture_bundle_id ===
+                refreshedFrom.meta.capture_bundle_id &&
+              !f.meta.secure_input)) &&
           f.frameGen === this.#composition.frameGen &&
           (!resumeAfterSpeech ||
             ((turn.frameGen === 0 || f.frameGen === turn.frameGen) &&
@@ -1649,11 +1656,54 @@ export class PlannerLoop {
           !latestFrame
         ) {
           this.#sink.sendLabelUpdated("thinking", "Waiting for screen");
-          latestFrame = await this.#frameRing.waitForFrame(
-            matchesFrame,
-            2_000,
-            turnAbort.signal,
-          );
+          // A stationary stream may stay silent if the submission still
+          // was dropped. Spend the same deadline on one read-only refresh.
+          const previous = this.#frameRing.latestComplete();
+          const retryStill =
+            firstSubmission &&
+            !verify &&
+            !params.answerOnly &&
+            params.mode === "drive" &&
+            params.submittedMonotonicMs !== undefined &&
+            params.targetPid !== undefined &&
+            previous?.meta.capture_pid === params.targetPid &&
+            (!params.targetBundleId ||
+              previous.meta.capture_bundle_id === params.targetBundleId) &&
+            this.#sink.sendInspectRequest;
+          const wait = (ms: number) =>
+            this.#frameRing.waitForFrame(matchesFrame, ms, turnAbort.signal);
+          const deadline = this.#nowMs() + 2_000;
+          latestFrame = await wait(retryStill ? 250 : 2_000);
+          if (
+            retryStill &&
+            !latestFrame &&
+            !turnAbort.signal.aborted &&
+            this.#nowMs() < deadline
+          ) {
+            if (
+              !this.#speechHeld &&
+              !this.#queue.isHeld &&
+              !this.#userInteractionYielded &&
+              this.#activeTurn === turn &&
+              !this.#composition.secureInput &&
+              this.#composition.frameGen === previous.frameGen &&
+              this.#composition.activeDisplayId === previous.meta.display_id &&
+              this.#composition.capturePid === params.targetPid &&
+              this.#composition.frameSeq === previous.seq &&
+              this.#frameRing.latestComplete() === previous
+            ) {
+              // Only a normal first capture may establish a new display.
+              // A refresh remains bound while pixels and AX arrive separately.
+              refreshedFrom = previous;
+              turn.frameGen = previous.frameGen;
+              this.#sink.sendInspectRequest?.({
+                request_id: "submission-" + ++this.#inspectCounter,
+                tier: "standard",
+              });
+            }
+            const remaining = deadline - this.#nowMs();
+            if (remaining > 0) latestFrame = await wait(remaining);
+          }
           if (!latestFrame) {
             if (turnAbort.signal.aborted) break;
             throw new Error("No complete screen frame available");
@@ -1791,6 +1841,19 @@ export class PlannerLoop {
           if (turnAbort.signal.aborted) break;
           latestFrame =
             this.#frameRing.latestComplete(matchesFrame) ?? latestFrame;
+        }
+        if (
+          refreshedFrom &&
+          (!latestFrame ||
+            !matchesFrame(latestFrame) ||
+            this.#composition.capturePid !== params.targetPid ||
+            this.#composition.activeDisplayId !==
+              refreshedFrom.meta.display_id ||
+            this.#composition.secureInput ||
+            this.#composition.frameSeq !== latestFrame.seq)
+        ) {
+          incompleteReason = "capture_target_changed";
+          break;
         }
         const frame = params.answerOnly
           ? undefined

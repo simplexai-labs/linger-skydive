@@ -3274,6 +3274,132 @@ describe("Command observations and receipts", () => {
     expect(result.ok, result.error).toBe(true);
   });
 
+  it("recovers a lost submission still with a single read of the same window", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const observed: number[] = [];
+      const read = vi.fn(
+        (
+          request: Parameters<
+            NonNullable<PlannerDispatchSink["sendInspectRequest"]>
+          >[0],
+        ) => {
+          expect(request.tier).toBe("standard");
+          expect(request.read_labels).not.toBe(true);
+          add(meta(2, { request_id: request.request_id }));
+          ring.setAxElements(table(2));
+          return true;
+        },
+      );
+      const { planner, add, ring, commands } = fixture(
+        async function* (input) {
+          if (input.axElements) observed.push(input.axElements.frame_seq);
+          yield 'done "observed"';
+        },
+        { sendInspectRequest: read },
+        3_000,
+      );
+      const pending = planner.runTurn({
+        ...params,
+        targetPid: 10,
+        targetBundleId: "test",
+        submittedMonotonicMs: 195,
+      });
+      await vi.advanceTimersByTimeAsync(200);
+      expect(read).not.toHaveBeenCalled();
+      expect(observed).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1_801);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect((await pending).ok).toBe(true);
+      expect(observed).toEqual([2]);
+      expect(commands).toEqual([]);
+      expect(ring.pendingWaiterCount).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    "fast",
+    "cancelled",
+    "other-pid",
+    "other-generation",
+    "switch-on-refresh",
+    "switch-during-ax",
+    "owner-during-ax",
+    "expired",
+    "stale",
+    "no-reply",
+  ])("keeps the submission fence and original timeout on %s", async (event) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const model = vi.fn();
+      const read = vi.fn(() => {
+        if (event === "switch-on-refresh") {
+          add(meta(2, { display_id: 3, frame_gen: 2 }));
+          ring.setAxElements(table(2));
+        } else if (
+          event === "switch-during-ax" ||
+          event === "owner-during-ax"
+        ) {
+          add(meta(2));
+          setTimeout(() => {
+            if (event === "switch-during-ax")
+              add(meta(3, { display_id: 3, frame_gen: 2 }));
+            else add(meta(3, { capture_pid: 77 }));
+            ring.setAxElements(table(2));
+          }, 5);
+        } else if (event === "stale") {
+          add(meta(2, { capture_monotonic_ms: 194 }));
+          ring.setAxElements(table(2));
+        }
+        return true;
+      });
+      const { planner, ring, commands, add } = fixture(
+        async function* () {
+          model();
+          yield 'done "observed"';
+        },
+        { sendInspectRequest: read },
+        3_000,
+      );
+      const pending = planner.runTurn({
+        ...params,
+        targetPid: 10,
+        targetBundleId: "test",
+        submittedMonotonicMs: 195,
+      });
+      await vi.advanceTimersByTimeAsync(80);
+      if (event === "fast") {
+        add(meta(2));
+        ring.setAxElements(table(2));
+      } else if (event === "other-pid") add(meta(2, { capture_pid: 13 }));
+      else if (event === "other-generation")
+        add(meta(2, { frame_gen: 2, capture_monotonic_ms: 194 }));
+      else if (event === "cancelled") planner.cancelActiveTurn("user_stop");
+      // Advance synchronously to simulate a blocked event loop before refresh.
+      if (event === "expired") vi.advanceTimersByTime(1_921);
+      await vi.advanceTimersByTimeAsync(event === "expired" ? 0 : 1_921);
+      expect(ring.pendingWaiterCount).toBe(0);
+      expect(read).toHaveBeenCalledTimes(
+        [
+          "stale",
+          "no-reply",
+          "switch-on-refresh",
+          "switch-during-ax",
+          "owner-during-ax",
+        ].includes(event)
+          ? 1
+          : 0,
+      );
+      expect((await pending).ok).toBe(event === "fast");
+      expect(model).toHaveBeenCalledTimes(event === "fast" ? 1 : 0);
+      expect(commands).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("rescans the submitted chess image when an identical AX table was coalesced", async () => {
     const seen: (number | undefined)[] = [];
     const seenRequests: (number | undefined)[] = [];
