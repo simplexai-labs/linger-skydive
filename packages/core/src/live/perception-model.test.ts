@@ -356,15 +356,15 @@ describe("Spec §16.1 Case 4: Speculative partial routing & safe verb filtering"
     expect((await router.onPartialTranscript("um")).action).toBe(
       "ignored_filler_or_short",
     );
-    expect((await router.onPartialTranscript("嗯，啊")).action).toBe(
+    expect((await router.onPartialTranscript("\u55ef\uff0c\u554a")).action).toBe(
       "ignored_filler_or_short",
     );
     expect((await router.onPartialTranscript("ab")).action).toBe(
       "ignored_filler_or_short",
     );
 
-    // 1) "打开计算器" -> zero-model instant open_app "Calculator", deduplicated per utterance.
-    const r1 = await router.onPartialTranscript("打开计算器");
+    // 1) Mandarin open-calculator phrase -> zero-model instant open_app "Calculator", deduplicated per utterance.
+    const r1 = await router.onPartialTranscript("\u6253\u5f00\u8ba1\u7b97\u5668");
     expect(r1.action).toBe("executed_instant");
     expect(instantDispatched).toHaveLength(1);
     expect(instantDispatched[0]).toMatchObject({
@@ -375,7 +375,7 @@ describe("Spec §16.1 Case 4: Speculative partial routing & safe verb filtering"
     expect(partialSubmissions).toHaveLength(0);
     expect(metrics.counter("speculativePrefetches")).toBe(0);
 
-    const r1Dup = await router.onPartialTranscript("嗯 打开计算器");
+    const r1Dup = await router.onPartialTranscript("\u55ef \u6253\u5f00\u8ba1\u7b97\u5668");
     expect(r1Dup.action).toBe("deduplicated_instant");
     expect(instantDispatched).toHaveLength(1);
 
@@ -385,7 +385,7 @@ describe("Spec §16.1 Case 4: Speculative partial routing & safe verb filtering"
     expect(rSafari.action).toBe("executed_instant");
     expect(rSafari.command?.args.app).toBe("Safari");
 
-    const rClear = await router.onPartialTranscript("清除标注");
+    const rClear = await router.onPartialTranscript("\u6e05\u9664\u6807\u6ce8");
     expect(rClear.action).toBe("executed_instant");
     expect(rClear.command?.verb).toBe("clear");
 

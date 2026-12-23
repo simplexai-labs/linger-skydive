@@ -105,6 +105,25 @@ export class EnergyVAD {
     return this.#noiseDb;
   }
 
+  currentUtterancePcm(): Uint8Array {
+    if (!this.#active || this.#utteranceChunks.length === 0) {
+      return new Uint8Array(0);
+    }
+    return concatChunks(this.#utteranceChunks);
+  }
+
+  currentVoicedMs(): number {
+    return this.#active ? this.#voicedMs : 0;
+  }
+
+  currentUtteranceMs(): number {
+    return this.#active ? this.#utteranceMs : 0;
+  }
+
+  currentSilenceMs(): number {
+    return this.#active ? this.#silenceMs : 0;
+  }
+
   reset(): void {
     this.#noiseDb = this.#initialNoiseDb;
     this.#active = false;

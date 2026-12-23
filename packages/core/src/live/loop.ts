@@ -2194,7 +2194,7 @@ export class LiveLoop {
           continue;
         }
 
-        if (this.#softPaused && !signal.aborted) {
+        if (!input.speculative && this.#softPaused && !signal.aborted) {
           await this.#waitForSoftPauseResume(signal);
         }
         if (signal.aborted || stopStepCommands) break;

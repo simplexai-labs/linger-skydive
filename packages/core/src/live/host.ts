@@ -761,6 +761,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#resolveEffectiveModelConfig().providerProfile.key,
       ledgerStats: () => this.#loop.ledger.stats(),
       vaultRecordCount: () => this.#loop.history.vault.getStats().entryCount,
+      vadBackend: () => this.#voice.vadBackend,
     });
 
     this.#triggerRouter = new LiveTriggerRouter({
@@ -833,6 +834,12 @@ export class LiveSkydiveHost extends EventEmitter {
       xaiConfig: initialVoiceCfg?.xaiConfig ?? options.xaiConfig,
       realtimeConfig: initialVoiceCfg?.realtimeConfig,
       fallbackTrack: initialVoiceCfg?.fallbackTrack,
+      useNeuralVad: options.useNeuralVad ?? true,
+      ...(initialVoiceCfg?.neuralVadFactory !== undefined
+        ? { neuralVadFactory: initialVoiceCfg.neuralVadFactory }
+        : options.neuralVadFactory !== undefined
+          ? { neuralVadFactory: options.neuralVadFactory }
+          : {}),
       logger: this.#logger,
       getUserMode: () => this.#settings.mode,
       getPlayedMs: () =>
@@ -899,6 +906,10 @@ export class LiveSkydiveHost extends EventEmitter {
         if (this.#privacyHoldActive || !this.#server.isClientConnected) return;
         this.#memory?.recordConversation(user, reply);
       },
+      onUtteranceStart: () => {
+        this.#triggerRouter.onUtteranceStart();
+        this.#triggerRouter.setUserSpeaking(true);
+      },
       onSpeechOnset: () => {
         this.#holdForSpeech();
       },
@@ -955,6 +966,12 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         this.#emitStatus();
       },
+    });
+
+    this.#logger.info("skydive.live.voice_configured", {
+      voiceMode: this.#voice.voiceMode,
+      activeTrack: this.#voice.activeTrack,
+      vadBackend: this.#voice.vadBackend,
     });
 
     this.#wireServerEvents();
@@ -3429,8 +3446,11 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #holdForSpeech(): void {
+    this.#triggerRouter.onUtteranceStart();
     this.#triggerRouter.setUserSpeaking(true);
-    this.#loop.softPause(true);
+    if (this.isRunning) {
+      this.#loop.softPause(true);
+    }
   }
 
   #releaseSpeechHold(): void {
@@ -3578,6 +3598,11 @@ export class LiveSkydiveHost extends EventEmitter {
       if (this.#voiceRevision !== revision) return;
       await this.#voice.reconfigure(resolved);
       if (this.#voiceRevision !== revision) return;
+      this.#logger.info("skydive.live.voice_configured", {
+        voiceMode: this.#voice.voiceMode,
+        activeTrack: this.#voice.activeTrack,
+        vadBackend: this.#voice.vadBackend,
+      });
       if (this.#server.isClientConnected) {
         this.#server.sendJson("settings.response", {
           request_id: randomUUID(),

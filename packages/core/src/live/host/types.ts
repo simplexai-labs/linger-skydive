@@ -26,6 +26,7 @@ import type { SkydiveSettingsState } from "../../settings/schema.js";
 import type { AccountStorageOptions } from "../../storage/account-database.js";
 import type { SkydiveCompanionTransport } from "../../transport/companion-transport.js";
 import type {
+  NeuralVadFactory,
   SkydiveVoiceRuntimeConfig,
   SttAdapter,
   TtsAdapter,
@@ -253,6 +254,8 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
 
   // Test-only dependency injection hooks (spec §1 & §16.1).
   readonly params?: Partial<LiveParams>;
+  readonly useNeuralVad?: boolean;
+  readonly neuralVadFactory?: NeuralVadFactory | false;
   readonly liveModel?: LiveModel;
   readonly liveModelFactory?: (resolved: {
     readonly config: ModelAdapterConfig;

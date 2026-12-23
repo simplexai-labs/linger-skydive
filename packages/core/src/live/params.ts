@@ -41,6 +41,7 @@ export interface LiveParams {
   readonly liveNoteCap: number;
 
   readonly speculativeMinChars: number;
+  readonly speculativeMinDeltaChars: number;
   readonly speculativeMaxPerUtterance: number;
 
   readonly slowShellTimeoutMs: number;
@@ -106,6 +107,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   liveNoteCap: 8,
 
   speculativeMinChars: T.earlyActionMinChars,
+  speculativeMinDeltaChars: 4,
   speculativeMaxPerUtterance: T.earlyActionMaxPerUtterance,
 
   slowShellTimeoutMs: T.slowShellTimeoutMs,

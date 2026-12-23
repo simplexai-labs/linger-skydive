@@ -76,6 +76,7 @@ export interface LiveFrameRouteOutcome {
 
 export type LivePartialRouteAction =
   | "ignored_filler_or_short"
+  | "throttled_delta"
   | "pushed_live_note"
   | "cap_reached"
   | "executed_instant"
@@ -97,7 +98,7 @@ const EDGE_NOISE_RE =
   /^[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a…-]+|[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a…-]+$/gu;
 
 /**
- * Strips leading/standalone voice filler syllables ("um", "uh", "嗯", "啊", "呃")
+ * Strips leading/standalone voice filler syllables ("um", "uh", and Mandarin fillers)
  * and surrounding punctuation from a partial transcript.
  */
 export function stripVoiceFillers(raw: string): string {
@@ -111,6 +112,76 @@ export function stripVoiceFillers(raw: string): string {
     current = next;
   }
   return current;
+}
+
+export function normalizeSpeculativePartialText(cleaned: string): string {
+  return cleaned.replace(/\s+/gu, " ").trim().toLowerCase();
+}
+
+/**
+ * Computes net character change between two normalized partial transcripts
+ * (spec §18.1): length growth when `curr` extends `prev`, else Unicode
+ * code-point Levenshtein edit distance.
+ */
+export function computePartialNetCharChange(
+  prev: string,
+  curr: string,
+): number {
+  if (prev === curr) return 0;
+  const a = Array.from(prev);
+  const b = Array.from(curr);
+  if (a.length === 0) return b.length;
+  if (b.length === 0) return a.length;
+
+  let isPrefix = a.length <= b.length;
+  if (isPrefix) {
+    for (let i = 0; i < a.length; i += 1) {
+      if (a[i] !== b[i]) {
+        isPrefix = false;
+        break;
+      }
+    }
+    if (isPrefix) {
+      return b.length - a.length;
+    }
+  }
+
+  // Bounded Levenshtein distance (partials are short; cap to 512 code points).
+  if (a.length > 512 || b.length > 512) {
+    const lenDiff = Math.abs(b.length - a.length);
+    let prefixMatch = 0;
+    const minLen = Math.min(a.length, b.length);
+    while (prefixMatch < minLen && a[prefixMatch] === b[prefixMatch]) {
+      prefixMatch += 1;
+    }
+    return Math.max(
+      lenDiff,
+      a.length - prefixMatch + (b.length - prefixMatch),
+    );
+  }
+
+  const m = a.length;
+  const n = b.length;
+  let prevRow = new Int32Array(n + 1);
+  let currRow = new Int32Array(n + 1);
+  for (let j = 0; j <= n; j += 1) {
+    prevRow[j] = j;
+  }
+  for (let i = 1; i <= m; i += 1) {
+    currRow[0] = i;
+    const ai = a[i - 1];
+    for (let j = 1; j <= n; j += 1) {
+      const cost = ai === b[j - 1] ? 0 : 1;
+      const del = (prevRow[j] ?? 0) + 1;
+      const ins = (currRow[j - 1] ?? 0) + 1;
+      const sub = (prevRow[j - 1] ?? 0) + cost;
+      currRow[j] = Math.min(del, ins, sub);
+    }
+    const tmp = prevRow;
+    prevRow = currRow;
+    currRow = tmp;
+  }
+  return prevRow[n] ?? 0;
 }
 
 /**
@@ -194,6 +265,7 @@ export class LiveTriggerRouter {
   #speculativeCount = 0;
   #speculativeInFlight = false;
   #queuedPartial: string | undefined;
+  #lastSpeculativePartialNormalized: string | undefined;
   #lastLiveNoteSpeech: string | undefined;
   readonly #instantExecutedKeys = new Set<string>();
 
@@ -250,6 +322,7 @@ export class LiveTriggerRouter {
     this.#utteranceId += 1;
     this.#speculativeCount = 0;
     this.#queuedPartial = undefined;
+    this.#lastSpeculativePartialNormalized = undefined;
     this.#lastLiveNoteSpeech = undefined;
     this.#instantExecutedKeys.clear();
     this.resetWatchBackoff();
@@ -439,6 +512,19 @@ export class LiveTriggerRouter {
       }
     }
 
+    // §18.1 Subsequent non-instant speculative runs within the same utterance
+    // require >= 4 characters of net change relative to the last triggered partial.
+    const normalized = normalizeSpeculativePartialText(cleaned);
+    if (
+      this.#lastSpeculativePartialNormalized !== undefined &&
+      computePartialNetCharChange(
+        this.#lastSpeculativePartialNormalized,
+        normalized,
+      ) < this.#params.speculativeMinDeltaChars
+    ) {
+      return { action: "throttled_delta" };
+    }
+
     // §11.2 Coalesce while a speculative step is already in flight.
     if (this.#speculativeInFlight || loop.state === "speculative") {
       this.#queuedPartial = cleaned;
@@ -459,6 +545,7 @@ export class LiveTriggerRouter {
   ): Promise<LiveTaskCompletedEvent | undefined> {
     this.#userSpeaking = false;
     this.#asrInFlight = false;
+    this.#lastSpeculativePartialNormalized = undefined;
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
@@ -466,6 +553,7 @@ export class LiveTriggerRouter {
   }
 
   async onTypedText(text: string): Promise<LiveTaskCompletedEvent | undefined> {
+    this.#lastSpeculativePartialNormalized = undefined;
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
@@ -477,6 +565,8 @@ export class LiveTriggerRouter {
     partialText: string,
     utteranceId: number,
   ): Promise<LiveTaskCompletedEvent> {
+    this.#lastSpeculativePartialNormalized =
+      normalizeSpeculativePartialText(partialText);
     this.#speculativeCount += 1;
     this.#speculativeInFlight = true;
     this.#metrics?.increment("speculativePrefetches");
@@ -507,6 +597,16 @@ export class LiveTriggerRouter {
     if (
       loop.state === "running" ||
       this.#speculativeCount >= this.#params.speculativeMaxPerUtterance
+    ) {
+      return;
+    }
+    const normalizedNext = normalizeSpeculativePartialText(next);
+    if (
+      this.#lastSpeculativePartialNormalized !== undefined &&
+      computePartialNetCharChange(
+        this.#lastSpeculativePartialNormalized,
+        normalizedNext,
+      ) < this.#params.speculativeMinDeltaChars
     ) {
       return;
     }

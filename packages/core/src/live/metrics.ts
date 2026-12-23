@@ -6,6 +6,7 @@
  * `snapshot()` for `getFullDuplexRuntimeSnapshot()` and the task log lines.
  */
 import type { ProviderProfileKey } from "../models/provider-matrix.js";
+import type { VoiceVadBackend } from "../voice/voice-session.js";
 import type { LiveCounterName, LiveMetricsSink, Usage } from "./types.js";
 
 export const LIVE_COUNTER_NAMES: readonly LiveCounterName[] = Object.freeze([
@@ -62,6 +63,7 @@ export interface FullDuplexRuntimeSnapshot extends Readonly<LiveCounters> {
   readonly vaultEnabled: boolean;
   readonly vaultRecordCount: number;
   readonly prefixLedgerMessages: number;
+  readonly vadBackend?: VoiceVadBackend;
 }
 
 export interface LiveMetricsOptions {
@@ -70,6 +72,7 @@ export interface LiveMetricsOptions {
   readonly targetOs?: LiveMetricsTargetOs;
   readonly vaultEnabled?: boolean;
   readonly vaultRecordCount?: () => number;
+  readonly vadBackend?: () => VoiceVadBackend | undefined;
 }
 
 function defaultTargetOs(): LiveMetricsTargetOs {
@@ -109,6 +112,7 @@ export class LiveMetrics implements LiveMetricsSink {
   readonly #targetOs: LiveMetricsTargetOs;
   readonly #vaultEnabled: boolean;
   #vaultRecordCount: () => number;
+  #vadBackend: () => VoiceVadBackend | undefined;
 
   constructor(options: LiveMetricsOptions = {}) {
     this.#providerProfile =
@@ -117,6 +121,7 @@ export class LiveMetrics implements LiveMetricsSink {
     this.#targetOs = options.targetOs ?? defaultTargetOs();
     this.#vaultEnabled = options.vaultEnabled ?? false;
     this.#vaultRecordCount = options.vaultRecordCount ?? (() => 0);
+    this.#vadBackend = options.vadBackend ?? (() => undefined);
   }
 
   /** Late binding: the ledger and model may be created after the sink. */
@@ -131,6 +136,9 @@ export class LiveMetrics implements LiveMetricsSink {
     }
     if (options.vaultRecordCount) {
       this.#vaultRecordCount = options.vaultRecordCount;
+    }
+    if (options.vadBackend) {
+      this.#vadBackend = options.vadBackend;
     }
   }
 
@@ -222,6 +230,7 @@ export class LiveMetrics implements LiveMetricsSink {
     let ledger: LiveMetricsLedgerView | undefined;
     let profile: ProviderProfileKey;
     let vaultRecords: number;
+    let vadBackend: VoiceVadBackend | undefined;
     try {
       ledger = this.#ledgerStats();
     } catch {
@@ -236,6 +245,11 @@ export class LiveMetrics implements LiveMetricsSink {
       vaultRecords = Math.max(0, Math.floor(this.#vaultRecordCount()));
     } catch {
       vaultRecords = 0;
+    }
+    try {
+      vadBackend = this.#vadBackend();
+    } catch {
+      vadBackend = undefined;
     }
 
     const ledgerMessages = ledger?.messages ?? 0;
@@ -284,6 +298,7 @@ export class LiveMetrics implements LiveMetricsSink {
       vaultEnabled: this.#vaultEnabled,
       vaultRecordCount: vaultRecords,
       prefixLedgerMessages: ledgerMessages,
+      ...(vadBackend !== undefined ? { vadBackend } : {}),
     };
   }
 }

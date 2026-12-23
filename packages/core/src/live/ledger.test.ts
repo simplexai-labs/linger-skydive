@@ -21,8 +21,8 @@ function makeImage(seq: number, ts = 1_000_000 + seq * 100): LedgerImage {
 describe("LiveLedger", () => {
   it("estimates ASCII and CJK text tokens plus fixed image budget", () => {
     expect(estimateLiveTextTokens("abcd")).toBe(Math.ceil(4 / 3.5));
-    expect(estimateLiveTextTokens("你好世界")).toBe(4);
-    expect(estimateLiveTextTokens("你好abcd")).toBe(Math.ceil(2 + 4 / 3.5));
+    expect(estimateLiveTextTokens("\u4f60\u597d\u4e16\u754c")).toBe(4);
+    expect(estimateLiveTextTokens("\u4f60\u597dabcd")).toBe(Math.ceil(2 + 4 / 3.5));
 
     const ledger = new LiveLedger({
       systemPrompt: "System prompt",
