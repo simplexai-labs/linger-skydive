@@ -1032,8 +1032,10 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
       expect(controller.vadBackend).toBe("silero");
 
       controller.handleAudioStart(24_000);
-      await waitFor(() =>
-        receivedJson.some((m) => m.type === "session.update"),
+      await waitFor(
+        () =>
+          receivedJson.some((m) => m.type === "session.update") &&
+          controller.realtimeProvider?.isConnected === true,
       );
 
       // Simulate an active cloud spoken response so `response.cancel` will fire on barge-in.
@@ -1051,7 +1053,10 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
         type: "response.created",
         response: { id: "resp-1" },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitFor(
+        () => controller.hasActiveXaiResponse && audioClears.length >= 1,
+      );
+      await new Promise((r) => setTimeout(r, 5));
       audioClears.length = 0;
       bargeInCount = 0;
 
@@ -1109,6 +1114,8 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
       }
       await controller.waitForVadIdle();
 
+      audioClears.length = 0;
+      bargeInCount = 0;
       sendServerEvent({
         type: "input_audio_buffer.speech_started",
         item_id: "item-2",
@@ -1123,7 +1130,10 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
         type: "response.created",
         response: { id: "resp-2" },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitFor(
+        () => controller.hasActiveXaiResponse && audioClears.length >= 1,
+      );
+      await new Promise((r) => setTimeout(r, 5));
       audioClears.length = 0;
       bargeInCount = 0;
 
