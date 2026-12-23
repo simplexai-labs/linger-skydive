@@ -119,4 +119,12 @@ struct VoicePrivacy {
         revokeTextOnly()
         self.blockedAt = nil
     }
+
+    /// Clears desktop-privacy suppression once a live synchronous policy check confirms
+    /// the session is unlocked, active, and neither a protected app nor secure input is active.
+    mutating func clearIfUnlockedAndAllowed() {
+        guard !awaitingUnlock, blockedAt != nil else { return }
+        revokeTextOnly()
+        blockedAt = nil
+    }
 }

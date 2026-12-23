@@ -42,7 +42,7 @@ export interface SkydiveCompanionTransportEvents {
 }
 
 /**
- * Minimal backward-compatible transport boundary decoupling `SkydiveEngine` from
+ * Minimal backward-compatible transport boundary decoupling `LiveSkydiveHost` from
  * POSIX UDS (`net.Server`) specifics while keeping future Windows Named Pipe and
  * Linux Portal companions cleanly out of the macOS Canary critical path [D4-08].
  */

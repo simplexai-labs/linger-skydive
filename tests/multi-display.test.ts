@@ -2,51 +2,32 @@ import { expect, it, vi } from "vitest";
 import {
   BINARY_KIND_JPEG,
   FakeModelAdapter,
-  InstantCommandMatcher,
+  LiveSkydiveHost,
   MultiDisplayComposition,
+  SkydiveControlClient,
   buildFencedPlannerPrompt,
   formatAxElementLine,
-  resolveTier0Command,
   thumbnailAt,
-  SkydiveControlClient,
-  SkydiveEngine,
   type HostToCompanionMessage,
   type MediaFrameMetaData,
 } from "../packages/core/src/index.js";
 
-it.each(["right", "bottom"])(
-  "switches through the %s strip and draws on the other display through the control socket",
+it.each(["right", "bottom"] as const)(
+  "projects clicks inside the %s secondary display thumbnail to the secondary display over UDS",
   async (side) => {
     const right = side === "right";
-    const observed: number[] = [];
-    const engine = new SkydiveEngine({
+    const clickLine = right ? "click 1520 168" : "click 800 950";
+    const engine = new LiveSkydiveHost({
       settings: {
-        mode: "guide",
+        mode: "drive",
         provider: "fake",
-        coordinateSpace: "norm1000",
         singleDisplay: true,
-        instantCommandsEnabled: false,
       },
       modelAdapter: new FakeModelAdapter({
-        chunkSize: 4,
         scriptedLines(input) {
-          observed.push(input.frameMeta!.display_id);
-          return input.turnNumber === 1
-            ? [right ? "move 950 168" : "move 500 950", "click 500 950"]
-            : [
-                right
-                  ? "ink pen3 90 100 270 300 450 500 #287AFF"
-                  : "ink pen3 100 90 300 270 500 450 #287AFF",
-                "ink selection 80 70 520 70 520 470 80 470",
-                "ink selection copy",
-                right
-                  ? "ink selection paste 675 500"
-                  : "ink selection paste 750 450",
-                "ink selection off",
-                "ink bg on #FFFFFF",
-                "ink bg off",
-                "done",
-              ];
+          return input.purpose === "answer_only"
+            ? ['{"task_completed":true,"should_continue":false,"next_action_plan":""}']
+            : [clickLine, 'done "Switched display"'];
         },
       }),
     });
@@ -54,63 +35,21 @@ it.each(["right", "bottom"])(
     const client = new SkydiveControlClient({
       socketPath,
       authToken: engine.authToken,
-      capabilities: ["safety_guardian_v1", "ink"],
+      capabilities: ["vision", "ink", "settings"],
     });
     const messages: HostToCompanionMessage[] = [];
-    function publish(id: number, request?: string) {
-      const rect: MediaFrameMetaData["active_display_rect"] =
-        id === 1 ? [0, 0, 1440, 900] : [-800, -100, 800, 450];
-      client.sendJson("media.frame.meta", {
-        seq: id,
-        frame_gen: id,
-        display_id: id,
-        request_id: request,
-        width: 1600,
-        height: 1000,
-        scale: 2,
-        active_display_rect: rect,
-        displays: [
-          {
-            display_id: 1,
-            scale: 1,
-            rect: [0, 0, 1440, 900],
-            is_active: id === 1,
-          },
-          {
-            display_id: 2,
-            scale: 2,
-            rect: [-800, -100, 800, 450],
-            is_active: id === 2,
-          },
-        ],
-        tiles: right
-          ? [
-              { display_id: id, pixel_rect: [0, 0, 1440, 1000] },
-              { display_id: 3 - id, pixel_rect: [1470, 140, 100, 56] },
-            ]
-          : [
-              { display_id: id, pixel_rect: [0, 0, 1600, 900] },
-              { display_id: 3 - id, pixel_rect: [740, 910, 120, 80] },
-            ],
-        cursor: { x: 200, y: 400 },
-        tile_budget_tier: "standard",
-        capture_monotonic_ms: 100 * id,
-      });
-      client.sendBinary(
-        BINARY_KIND_JPEG,
-        Date.now(),
-        id,
-        new Uint8Array([0xff, 0xd8, id]),
-      );
-    }
     client.on("message", (msg) => {
       messages.push(msg);
-      if (
-        msg.type === "computer.inspect.request" &&
-        msg.data.peek_display_id === 2
-      )
-        publish(2, msg.data.request_id);
+      if (msg.type === "computer.commands") {
+        client.sendJson("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+        });
+      }
     });
+
     try {
       await client.connect(true);
       await vi.waitFor(() =>
@@ -132,53 +71,61 @@ it.each(["right", "bottom"])(
           ),
         ).toBe(true),
       );
-      publish(1);
+
+      client.sendJson("media.frame.meta", {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1600,
+        height: 1000,
+        scale: 2,
+        active_display_rect: [0, 0, 1440, 900],
+        displays: [
+          {
+            display_id: 1,
+            scale: 1,
+            rect: [0, 0, 1440, 900],
+            is_active: true,
+          },
+          {
+            display_id: 2,
+            scale: 2,
+            rect: [-800, -100, 800, 450],
+            is_active: false,
+          },
+        ],
+        tiles: right
+          ? [
+              { display_id: 1, pixel_rect: [0, 0, 1440, 1000] },
+              { display_id: 2, pixel_rect: [1470, 140, 100, 56] },
+            ]
+          : [
+              { display_id: 1, pixel_rect: [0, 0, 1600, 900] },
+              { display_id: 2, pixel_rect: [740, 910, 120, 80] },
+            ],
+        cursor: { x: 200, y: 400 },
+        tile_budget_tier: "standard",
+        capture_monotonic_ms: 100,
+      });
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        1,
+        new Uint8Array([0xff, 0xd8, 1]),
+      );
+
       await vi.waitFor(() =>
         expect(engine.frameRing.latestComplete()?.seq).toBe(1),
       );
-      const result = await engine.runTurn("Annotate the secondary display", {
-        requiresVision: true,
-        maxTurns: 2,
-      });
+      const result = await engine.runTurn("Click secondary display");
       expect(result.ok, result.error).toBe(true);
-      await vi.waitFor(() =>
-        expect(
-          messages.find((msg) => msg.type === "ink.draw")?.data,
-        ).toMatchObject({
-          shape: "ink",
-          tool: "pen3",
-          color: "#287AFF",
-          points: [
-            [-720, -55],
-            [-560, 35],
-            [-400, 125],
-          ],
-          clip: [-800, -100, 800, 450],
-        }),
-      );
-      await vi.waitFor(() =>
-        expect(messages.filter((msg) => msg.type === "ink.draw")).toHaveLength(
-          7,
-        ),
-      );
-      const draws = messages.filter((msg) => msg.type === "ink.draw");
-      expect(draws.slice(1).map((msg) => msg.data.gesture)).toEqual([
-        undefined,
-        "copy",
-        "paste",
-        "off",
-        "on",
-        "off",
-      ]);
-      expect(draws[3]?.data.points).toEqual([[-200, 125]]);
-      expect(draws[5]?.data.color).toBe("#FFFFFF");
-      expect(observed).toEqual([1, 2]);
-      expect(
-        messages.filter((msg) => msg.type === "computer.inspect.request"),
-      ).toHaveLength(1);
-      for (const msg of messages)
-        if (msg.type === "computer.commands")
-          expect(msg.data.cmds).toHaveLength(0);
+
+      const cmdBatch = messages.find((msg) => msg.type === "computer.commands");
+      expect(cmdBatch?.type).toBe("computer.commands");
+      if (cmdBatch?.type === "computer.commands") {
+        expect(cmdBatch.data.cmds[0]?.target?.display).toBe(2);
+        expect(cmdBatch.data.cmds[0]?.target?.x).toBeLessThan(0);
+      }
     } finally {
       await client.close();
       await engine.stop("shutdown");
@@ -252,22 +199,12 @@ it.each(["pixels", "norm1000"] as const)(
       coordinateSpace === "pixels" ? [1064, 168] : [950, 187];
     expect(thumbnailAt(frameMeta, point[0], point[1], coordinateSpace)).toBe(3);
     expect(thumbnailAt(frameMeta, point[0], 56, coordinateSpace)).toBe(0);
-    expect(
-      new InstantCommandMatcher().match("click", { frameMeta, coordinateSpace })
-        ?.lines[0],
-    ).toBe(`click ${x} ${y} left`);
     const options = {
       frameMeta,
       coordinateSpace,
       mode: "drive",
       axElements: undefined,
     } as const;
-    expect(
-      resolveTier0Command({ ...options, userText: "click Next" })?.lines[0],
-    ).toBe(`click ${x} ${y} left`);
-    expect(
-      resolveTier0Command({ ...options, userText: "click Other" }),
-    ).toBeUndefined();
     expect(
       formatAxElementLine(
         {

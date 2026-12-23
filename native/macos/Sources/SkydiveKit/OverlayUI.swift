@@ -525,19 +525,17 @@ public enum OverlayGlassHelper {
 
 final class GlassBackdrop: NSView {
     private let effect: NSView
+    private let showBorder: Bool
     private var reduced = false
 
     init(frame: CGRect, cornerRadius: CGFloat, showBorder: Bool, effectOpacity: CGFloat = 1) {
         effect = Self.makeEffect(cornerRadius: cornerRadius)
+        self.showBorder = showBorder
         super.init(frame: frame)
         autoresizingMask = [.width, .height]
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
         layer?.masksToBounds = true
-        if showBorder {
-            layer?.borderWidth = 1
-            layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        }
         effect.frame = bounds
         effect.alphaValue = effectOpacity
         effect.autoresizingMask = [.width, .height]
@@ -545,6 +543,7 @@ final class GlassBackdrop: NSView {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayChanged),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         displayChanged()
+        applySurfaceContrast()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -556,17 +555,48 @@ final class GlassBackdrop: NSView {
     func setReducedTransparency(_ enabled: Bool) {
         reduced = enabled
         effect.isHidden = enabled
+        applySurfaceContrast()
         needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applySurfaceContrast()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        applySurfaceContrast()
         needsDisplay = true
+    }
+
+    private func applySurfaceContrast() {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let surface = dark
+            ? NSColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: reduced ? 0.96 : 0.78)
+            : NSColor(srgbRed: 0.985, green: 0.985, blue: 0.992, alpha: reduced ? 0.98 : 0.84)
+        layer?.backgroundColor = surface.cgColor
+        if showBorder {
+            layer?.borderWidth = 1
+            layer?.borderColor = (dark
+                ? NSColor.white.withAlphaComponent(0.18)
+                : NSColor.black.withAlphaComponent(0.10)).cgColor
+        }
+        #if canImport(AppKit, _version: 2600)
+        if #available(macOS 26.0, *), let glass = effect as? NSGlassEffectView {
+            glass.tintColor = dark
+                ? NSColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: 0.72)
+                : NSColor(srgbRed: 0.985, green: 0.985, blue: 0.992, alpha: 0.76)
+        }
+        #endif
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard reduced, let radius = layer?.cornerRadius else { return }
-        NSColor.windowBackgroundColor.withAlphaComponent(1).setFill()
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        (dark
+            ? NSColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: 1)
+            : NSColor(srgbRed: 0.985, green: 0.985, blue: 0.992, alpha: 1)).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
     }
 
@@ -2069,7 +2099,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             } else {
                 button.image = Self.restingMicrophone
             }
-            button.contentTintColor = isMicActive ? .systemRed : .labelColor
+            button.contentTintColor = isMicActive
+                ? .systemRed
+                : NSColor(srgbRed: 0.14, green: 0.15, blue: 0.18, alpha: 0.92)
             button.layer?.backgroundColor = isMicActive ? NSColor.systemRed.withAlphaComponent(0.16).cgColor : NSColor.clear.cgColor
         }
         stopButton?.toolTip = stopShortcutAvailable ? "Command Shift Period to stop" : "Press Escape twice to stop"
@@ -2664,13 +2696,14 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             self.layoutCapsuleContents(animated: true)
         }
         capsule.menu = composerMenu.menu
+        capsule.appearance = NSAppearance(named: .aqua)
         capsule.autoresizingMask = [.width, .height]
         capsule.wantsLayer = true
         capsule.layer?.cornerRadius = height / 2.0
         capsule.layer?.masksToBounds = true
-        capsule.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.18).cgColor
+        capsule.layer?.backgroundColor = NSColor(srgbRed: 0.985, green: 0.985, blue: 0.992, alpha: 0.92).cgColor
         capsule.layer?.borderWidth = 1.0
-        capsule.layer?.borderColor = NSColor.black.withAlphaComponent(0.08).cgColor
+        capsule.layer?.borderColor = NSColor.black.withAlphaComponent(0.12).cgColor
         let backdrop = OverlayGlassHelper.makeLiquidGlassBackdrop(
             frame: capsule.bounds,
             cornerRadius: height / 2.0,
@@ -2755,7 +2788,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         // Minimal icon-only mic button
         let micBtn = NSButton(image: Self.restingMicrophone, target: self, action: #selector(onMicClicked))
         micBtn.isBordered = false
-        micBtn.contentTintColor = .labelColor
+        micBtn.contentTintColor = NSColor(srgbRed: 0.14, green: 0.15, blue: 0.18, alpha: 0.92)
         micBtn.setAccessibilityLabel("Speak to Skydive")
         micBtn.wantsLayer = true
         micBtn.layer?.cornerRadius = 14
@@ -3515,7 +3548,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         default: stateLabel?.stringValue = status
         }
         stateLabel?.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-        stateLabel?.textColor = .labelColor
+        stateLabel?.textColor = NSColor(srgbRed: 0.12, green: 0.13, blue: 0.16, alpha: 0.95)
         updateWorkingPill()
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion

@@ -263,6 +263,7 @@ export interface SessionCreatedData {
   readonly quiet_periods?: SkydiveQuietPeriods;
   readonly pointer_speed_mode?: SkydivePointerSpeedMode;
   readonly enable_private_spi?: boolean;
+  readonly send_system_audio?: boolean;
   readonly exclusion_epoch?: number;
   readonly excluded_window_ids?: readonly number[];
 }
@@ -485,6 +486,7 @@ export interface SettingsResponseData {
   readonly quiet_periods?: SkydiveQuietPeriods;
   readonly pointer_speed_mode?: SkydivePointerSpeedMode;
   readonly enable_private_spi?: boolean;
+  readonly send_system_audio?: boolean;
   readonly excluded_window_ids?: readonly number[];
 }
 

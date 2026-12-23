@@ -10,10 +10,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { main } from "./cli.js";
-import { SkydiveEngine } from "@open-skydive/core";
+import { LiveSkydiveHost } from "@open-skydive/core";
 import {
   defaultStorageDirectory,
   parseServeOptions,
+  runDemo,
   runDoctor,
   serveSettings,
   serveStorage,
@@ -21,6 +22,12 @@ import {
 } from "./commands.js";
 
 describe("@open-skydive/cli", () => {
+  it("runs runDemo end-to-end against LiveSkydiveHost over UDS", async () => {
+    const report = await runDemo();
+    expect(report.ok).toBe(true);
+    expect(report.checks.every((c) => c.ok)).toBe(true);
+  });
+
   it("parses serve options from argv and env cleanly", () => {
     const opts = parseServeOptions(
       ["--provider", "openai", "--model", "gpt-4.1", "--mode", "guide"],
@@ -93,7 +100,7 @@ describe("serve account storage", () => {
     const home = mkdtempSync(join(tmpdir(), "skydive-cli-"));
     onTestFinished(() => rmSync(home, { recursive: true, force: true }));
     const open = (env: NodeJS.ProcessEnv = {}) =>
-      new SkydiveEngine(serveStorage(env, home));
+      new LiveSkydiveHost(serveStorage(env, home));
     for (const override of ["", ":memory:"]) {
       const engine = open({ SKYDIVE_STORAGE_PATH: override });
       try {
@@ -157,7 +164,7 @@ it("does not override stored settings with unselected CLI flags", () => {
 });
 
 it("leaves unverified receipts untouched and refuses to resolve during a live turn", async () => {
-  const engine = new SkydiveEngine({ dbPath: ":memory:" });
+  const engine = new LiveSkydiveHost({ dbPath: ":memory:" });
   try {
     const memory = engine.memory!;
     const turn = memory.beginTurn("Test click");

@@ -1,0 +1,1411 @@
+import {
+  createCipheriv,
+  createDecipheriv,
+  randomBytes,
+  randomUUID,
+} from "node:crypto";
+import {
+  closeSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import type { DatabaseSync, SQLInputValue } from "node:sqlite";
+import type {
+  CapturedFrame,
+  CapturedFrameMimeType,
+} from "../perception/temporal-frame-pipeline.js";
+import { isProtectedBundleId } from "../protocol/index.js";
+
+export const DEFAULT_TIMELINE_RETENTION_MS = 72 * 60 * 60 * 1000;
+export const DEFAULT_MAX_TOTAL_BLOB_BYTES = 256 * 1024 * 1024;
+export const DEFAULT_RECALL_MAX_IMAGES = 4;
+export const DEFAULT_STARTUP_DIGEST_MAX_TURNS = 12;
+export const DEFAULT_STARTUP_DIGEST_MAX_CHARS = 2400;
+
+const VAULT_APPLICATION_ID = 1280525652; // "LSET"
+const VAULT_SCHEMA_VERSION = 1;
+const KEY_CHECK_SENTINEL = "episodic-timeline-v1";
+const GCM_OVERHEAD_BYTES = 28; // 12-byte IV + 16-byte auth tag
+
+export const PROTECTED_WINDOWS_PROCESS_NAMES: readonly string[] = [
+  "CredentialUIBroker.exe",
+  "consent.exe",
+  "LogonUI.exe",
+  "1Password.exe",
+  "KeePass.exe",
+  "Bitwarden.exe",
+];
+
+const PROTECTED_WINDOWS_PROCESS_SET = new Set<string>(
+  PROTECTED_WINDOWS_PROCESS_NAMES.flatMap((name) => {
+    const lower = name.toLowerCase();
+    const stem = lower.endsWith(".exe") ? lower.slice(0, -4) : lower;
+    return [lower, stem];
+  }),
+);
+
+export interface DesktopPrivacyContext {
+  readonly bundleId?: string;
+  readonly processName?: string;
+  readonly windowTitle?: string;
+  readonly hasSecureTextField?: boolean;
+}
+
+/**
+ * Pre-persist privacy redaction gate. Returns true when a captured screen
+ * belongs to a protected macOS bundle ID, a protected Windows credential or
+ * password manager process, or contains an active secure text input field.
+ */
+export function isProtectedDesktopTarget(
+  context?: DesktopPrivacyContext | null,
+): boolean {
+  if (!context) {
+    return false;
+  }
+  if (context.hasSecureTextField === true) {
+    return true;
+  }
+  if (isProtectedBundleId(context.bundleId)) {
+    return true;
+  }
+  if (context.processName) {
+    const trimmed = context.processName.trim();
+    if (trimmed.length > 0) {
+      const normalized = trimmed.replace(/\\/g, "/");
+      const base = normalized
+        .slice(normalized.lastIndexOf("/") + 1)
+        .toLowerCase();
+      if (PROTECTED_WINDOWS_PROCESS_SET.has(base)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export type TimelineEntryKind =
+  | "user_input"
+  | "actions"
+  | "arbiter_decision"
+  | "assistant_reply"
+  | "frame"
+  | "probe";
+
+export interface UserInputPayload {
+  readonly kind: "user_input";
+  readonly text: string;
+  readonly source: string;
+  readonly partial: boolean;
+}
+
+export interface ActionsPayload {
+  readonly kind: "actions";
+  readonly step: number;
+  readonly rawLines: readonly string[];
+  readonly summary: string;
+}
+
+export interface ArbiterDecisionPayload {
+  readonly kind: "arbiter_decision";
+  readonly step: number;
+  readonly verdict: string;
+  readonly summary: string;
+}
+
+export interface AssistantReplyPayload {
+  readonly kind: "assistant_reply";
+  readonly text: string;
+}
+
+export interface FramePayload {
+  readonly kind: "frame";
+  readonly seq: number;
+  readonly label: string;
+  readonly width: number;
+  readonly height: number;
+  readonly mimeType: CapturedFrameMimeType;
+  readonly redacted: boolean;
+  readonly byteCount: number;
+  readonly redactionReason?: string;
+}
+
+export interface ProbePayload {
+  readonly kind: "probe";
+  readonly probeKind: string;
+  readonly summary: string;
+}
+
+export type TimelineEntryPayload =
+  | UserInputPayload
+  | ActionsPayload
+  | ArbiterDecisionPayload
+  | AssistantReplyPayload
+  | FramePayload
+  | ProbePayload;
+
+export interface RecordedFrameResult {
+  readonly entryId: number;
+  readonly timestampMs: number;
+  readonly seq: number;
+  readonly redacted: boolean;
+  readonly byteCount: number;
+}
+
+export interface TimelinePruneResult {
+  readonly expiredEntriesDeleted: number;
+  readonly evictedBlobsCount: number;
+  readonly evictedBlobBytes: number;
+  readonly remainingBlobBytes: number;
+}
+
+export interface TimelineVaultStats {
+  readonly entryCount: number;
+  readonly blobCount: number;
+  readonly totalBlobBytes: number;
+}
+
+export interface StartupDigestOptions {
+  readonly maxTurns?: number;
+  readonly maxChars?: number;
+}
+
+export interface RecallWindowOptions {
+  readonly start?: number | string | Date;
+  readonly end?: number | string | Date;
+  readonly lastSeconds?: number;
+  readonly entryRange?: readonly [number, number];
+  readonly seqRange?: readonly [number, number];
+  readonly keyword?: string;
+  readonly maxImages?: number;
+  readonly maxEntries?: number;
+  readonly nowMs?: number;
+}
+
+export interface RecalledEntry {
+  readonly id: number;
+  readonly sessionId: string;
+  readonly timestampMs: number;
+  readonly kind: TimelineEntryKind;
+  readonly summary: string;
+  readonly seq?: number;
+  readonly redacted?: boolean;
+  readonly byteCount?: number;
+  readonly details: TimelineEntryPayload;
+}
+
+export interface RecalledFrame {
+  readonly entryId: number;
+  readonly seq: number;
+  readonly timestampMs: number;
+  readonly label: string;
+  readonly width: number;
+  readonly height: number;
+  readonly mimeType: CapturedFrameMimeType;
+  readonly bytes: Uint8Array;
+}
+
+export interface RecallWindowResult {
+  readonly startTs: number;
+  readonly endTs: number;
+  readonly rangeDesc: string;
+  readonly totalMatchedEntries: number;
+  readonly totalMatchedFrames: number;
+  readonly entries: readonly RecalledEntry[];
+  readonly frames: readonly RecalledFrame[];
+  formatText(maxChars?: number): string;
+}
+
+export interface EpisodicTimelineVaultOptions {
+  /** Full path to the SQLite database file, or `:memory:`. Takes precedence over `storagePath`. */
+  readonly dbPath?: string;
+  /** Persistent private directory where `episodic-timeline.sqlite3` and its `.key` file are stored. */
+  readonly storagePath?: string;
+  /** Optional explicit 32-byte AES-256-GCM encryption key (avoids creating a sibling `.key` file). */
+  readonly key?: Uint8Array;
+  /** Entry retention TTL in milliseconds (default 72h). */
+  readonly retentionMs?: number;
+  /** Maximum cumulative plaintext frame blob bytes retained (default 256MB). */
+  readonly maxTotalBlobBytes?: number;
+  /** Clock provider override for deterministic testing. */
+  readonly now?: () => number;
+}
+
+const SCHEMA = `
+CREATE TABLE vault_meta (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  schema_version INTEGER NOT NULL,
+  key_check BLOB NOT NULL
+);
+CREATE TABLE entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id TEXT NOT NULL,
+  aad_nonce TEXT NOT NULL UNIQUE,
+  timestamp_ms INTEGER NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('user_input','actions','arbiter_decision','assistant_reply','frame','probe')),
+  frame_seq INTEGER,
+  payload_sealed BLOB NOT NULL,
+  blob_bytes INTEGER NOT NULL DEFAULT 0 CHECK(blob_bytes >= 0),
+  redacted INTEGER NOT NULL DEFAULT 0 CHECK(redacted IN (0, 1))
+);
+CREATE INDEX idx_entries_ts ON entries(timestamp_ms, id);
+CREATE INDEX idx_entries_kind_ts ON entries(kind, timestamp_ms DESC, id DESC);
+CREATE INDEX idx_entries_seq ON entries(frame_seq) WHERE frame_seq IS NOT NULL;
+CREATE TABLE frame_blobs (
+  entry_id INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE,
+  timestamp_ms INTEGER NOT NULL,
+  byte_count INTEGER NOT NULL CHECK(byte_count > 0),
+  sealed BLOB NOT NULL CHECK(length(sealed) = byte_count + ${GCM_OVERHEAD_BYTES})
+);
+CREATE INDEX idx_blobs_oldest ON frame_blobs(timestamp_ms ASC, entry_id ASC);
+PRAGMA application_id=${VAULT_APPLICATION_ID};
+PRAGMA user_version=${VAULT_SCHEMA_VERSION};
+`;
+
+function assertPrivateFile(file: string) {
+  const stat = lstatSync(file);
+  if (
+    !stat.isFile() ||
+    stat.nlink !== 1 ||
+    (process.platform !== "win32" && (stat.mode & 0o077) !== 0)
+  ) {
+    throw new Error("UNSAFE_TIMELINE_FILE");
+  }
+  return stat;
+}
+
+function prepareVaultKey(file: string, explicitKey?: Uint8Array): Buffer {
+  if (explicitKey !== undefined) {
+    if (explicitKey.byteLength !== 32) {
+      throw new Error("INVALID_TIMELINE_KEY");
+    }
+    if (file !== ":memory:") {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      if (!existsSync(file)) {
+        closeSync(openSync(file, "ax", 0o600));
+      }
+      assertPrivateFile(file);
+    }
+    return Buffer.from(explicitKey);
+  }
+  if (file === ":memory:") {
+    return randomBytes(32);
+  }
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const keyPath = `${file}.key`;
+  if (!existsSync(file)) {
+    closeSync(openSync(file, "ax", 0o600));
+  }
+  const dbStat = assertPrivateFile(file);
+  if (!existsSync(keyPath)) {
+    if (dbStat.size !== 0) {
+      throw new Error("MISSING_TIMELINE_KEY");
+    }
+    writeFileSync(keyPath, randomBytes(32), { mode: 0o600, flag: "wx" });
+  }
+  if (assertPrivateFile(keyPath).size !== 32) {
+    throw new Error("INVALID_TIMELINE_KEY");
+  }
+  const key = readFileSync(keyPath);
+  if (key.length !== 32) {
+    throw new Error("INVALID_TIMELINE_KEY");
+  }
+  return key;
+}
+
+function describeRedactionReason(
+  context?: DesktopPrivacyContext | null,
+): string {
+  if (!context) {
+    return "protected_target";
+  }
+  if (context.hasSecureTextField) {
+    return "secure_text_field";
+  }
+  if (isProtectedBundleId(context.bundleId)) {
+    return "protected_bundle_id";
+  }
+  return "protected_process";
+}
+
+function formatEntrySummary(payload: TimelineEntryPayload): string {
+  switch (payload.kind) {
+    case "user_input":
+      return `[${payload.source}${payload.partial ? ":partial" : ""}] ${payload.text}`;
+    case "actions": {
+      const lines =
+        payload.rawLines.length > 0 ? ` (${payload.rawLines.join("; ")})` : "";
+      return `step ${payload.step}: ${payload.summary}${lines}`;
+    }
+    case "arbiter_decision":
+      return `step ${payload.step} [${payload.verdict}]: ${payload.summary}`;
+    case "assistant_reply":
+      return payload.text;
+    case "frame":
+      return payload.redacted
+        ? `[REDACTED frame seq=${payload.seq}] ${payload.label}`
+        : `frame seq=${payload.seq} (${payload.width}x${payload.height}): ${payload.label}`;
+    case "probe":
+      return `[${payload.probeKind}] ${payload.summary}`;
+  }
+}
+
+function extractSearchableText(payload: TimelineEntryPayload): string {
+  switch (payload.kind) {
+    case "user_input":
+      return `${payload.source} ${payload.text}`.toLowerCase();
+    case "actions":
+      return `${payload.summary} ${payload.rawLines.join(" ")}`.toLowerCase();
+    case "arbiter_decision":
+      return `${payload.verdict} ${payload.summary}`.toLowerCase();
+    case "assistant_reply":
+      return payload.text.toLowerCase();
+    case "frame":
+      return `${payload.label} seq=${payload.seq} ${payload.redacted ? "redacted" : ""}`.toLowerCase();
+    case "probe":
+      return `${payload.probeKind} ${payload.summary}`.toLowerCase();
+  }
+}
+
+function parseTimeBound(
+  value: number | string | Date,
+  bound: "start" | "end",
+  referenceNowMs: number,
+): number {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error(`Invalid numeric recall timestamp: ${value}`);
+    }
+    return Math.trunc(value);
+  }
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    if (!Number.isFinite(ms)) {
+      throw new Error("Invalid Date recall timestamp");
+    }
+    return ms;
+  }
+
+  const trimmed = value.trim();
+  const lower = trimmed.toLowerCase();
+  const ref = new Date(referenceNowMs);
+
+  if (lower === "today") {
+    return new Date(
+      ref.getFullYear(),
+      ref.getMonth(),
+      ref.getDate(),
+      bound === "start" ? 0 : 23,
+      bound === "start" ? 0 : 59,
+      bound === "start" ? 0 : 59,
+      bound === "start" ? 0 : 999,
+    ).getTime();
+  }
+
+  if (lower === "yesterday") {
+    return new Date(
+      ref.getFullYear(),
+      ref.getMonth(),
+      ref.getDate() - 1,
+      bound === "start" ? 0 : 23,
+      bound === "start" ? 0 : 59,
+      bound === "start" ? 0 : 59,
+      bound === "start" ? 0 : 999,
+    ).getTime();
+  }
+
+  const timeOnly = /^(\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?$/.exec(
+    trimmed,
+  );
+  if (timeOnly) {
+    const hours = Number(timeOnly[1]);
+    const minutes = Number(timeOnly[2]);
+    const hasSeconds = timeOnly[3] !== undefined;
+    const seconds = hasSeconds
+      ? Number(timeOnly[3])
+      : bound === "start"
+        ? 0
+        : 59;
+    const rawMs = timeOnly[4];
+    const ms =
+      rawMs !== undefined
+        ? Number(rawMs.padEnd(3, "0"))
+        : bound === "start"
+          ? 0
+          : 999;
+    if (hours > 23 || minutes > 59 || seconds > 59) {
+      throw new Error(`Invalid time-of-day recall timestamp: ${trimmed}`);
+    }
+    return new Date(
+      ref.getFullYear(),
+      ref.getMonth(),
+      ref.getDate(),
+      hours,
+      minutes,
+      seconds,
+      ms,
+    ).getTime();
+  }
+
+  const localDateTime =
+    /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?)?$/.exec(
+      trimmed,
+    );
+  if (localDateTime) {
+    const year = Number(localDateTime[1]);
+    const month = Number(localDateTime[2]);
+    const day = Number(localDateTime[3]);
+    const hasTime = localDateTime[4] !== undefined;
+    const hours = hasTime
+      ? Number(localDateTime[4])
+      : bound === "start"
+        ? 0
+        : 23;
+    const minutes = hasTime
+      ? Number(localDateTime[5])
+      : bound === "start"
+        ? 0
+        : 59;
+    const hasSeconds = localDateTime[6] !== undefined;
+    const seconds = hasSeconds
+      ? Number(localDateTime[6])
+      : hasTime
+        ? bound === "start"
+          ? 0
+          : 59
+        : bound === "start"
+          ? 0
+          : 59;
+    const rawMs = localDateTime[7];
+    const ms =
+      rawMs !== undefined
+        ? Number(rawMs.padEnd(3, "0"))
+        : bound === "start"
+          ? 0
+          : 999;
+    const date = new Date(year, month - 1, day, hours, minutes, seconds, ms);
+    if (!Number.isFinite(date.getTime())) {
+      throw new Error(`Invalid local date/time recall timestamp: ${trimmed}`);
+    }
+    return date.getTime();
+  }
+
+  const parsedIso = Date.parse(trimmed);
+  if (!Number.isFinite(parsedIso)) {
+    throw new Error(`Unrecognized recall timestamp format: ${trimmed}`);
+  }
+  return parsedIso;
+}
+
+function evenlySampleItems<T>(items: readonly T[], maxCount: number): T[] {
+  const limit = Math.floor(maxCount);
+  if (limit <= 0 || items.length === 0) {
+    return [];
+  }
+  if (items.length <= limit) {
+    return [...items];
+  }
+  if (limit === 1) {
+    const last = items[items.length - 1];
+    return last !== undefined ? [last] : [];
+  }
+  const result: T[] = [];
+  const lastIndex = items.length - 1;
+  for (let k = 0; k < limit; k++) {
+    const idx = Math.round((k * lastIndex) / (limit - 1));
+    const item = items[idx];
+    if (item !== undefined) {
+      result.push(item);
+    }
+  }
+  return result;
+}
+
+function truncateWithEllipsis(text: string, maxChars: number): string {
+  if (maxChars <= 0) {
+    return "";
+  }
+  if (text.length <= maxChars) {
+    return text;
+  }
+  if (maxChars <= 3) {
+    return text.slice(0, maxChars);
+  }
+  return `${text.slice(0, maxChars - 3)}...`;
+}
+
+interface RawEntryRow {
+  readonly id: number;
+  readonly session_id: string;
+  readonly aad_nonce: string;
+  readonly timestamp_ms: number;
+  readonly kind: TimelineEntryKind;
+  readonly frame_seq: number | null;
+  readonly payload_sealed: Uint8Array;
+  readonly blob_bytes: number;
+  readonly redacted: number;
+}
+
+interface DecryptedRow {
+  readonly row: RawEntryRow;
+  readonly payload: TimelineEntryPayload;
+  readonly entry: RecalledEntry;
+}
+
+/**
+ * AES-256-GCM encrypted SQLite episodic timeline vault built on Node's native
+ * `node:sqlite` (`DatabaseSync`) in WAL mode. Zero plaintext user text or raw
+ * image bytes are ever written to disk.
+ */
+export class EpisodicTimelineVault {
+  readonly path: string;
+  readonly sessionId = randomUUID();
+  readonly #sql: DatabaseSync;
+  readonly #key: Buffer;
+  readonly #retentionMs: number;
+  readonly #maxTotalBlobBytes: number;
+  readonly #now: () => number;
+  #closed = false;
+
+  constructor(options: EpisodicTimelineVaultOptions = {}) {
+    this.path =
+      options.dbPath ??
+      (options.storagePath
+        ? path.join(options.storagePath, "episodic-timeline.sqlite3")
+        : ":memory:");
+    if (!this.path) {
+      throw new Error("MISSING_TIMELINE_DATABASE_PATH");
+    }
+
+    this.#retentionMs = Math.max(
+      1,
+      Math.floor(options.retentionMs ?? DEFAULT_TIMELINE_RETENTION_MS),
+    );
+    this.#maxTotalBlobBytes = Math.max(
+      0,
+      Math.floor(options.maxTotalBlobBytes ?? DEFAULT_MAX_TOTAL_BLOB_BYTES),
+    );
+    this.#now = options.now ?? (() => Date.now());
+
+    const sqlite = process.getBuiltinModule("node:sqlite");
+    if (!sqlite) {
+      throw new Error(
+        "EpisodicTimelineVault requires Node >= 22.13 node:sqlite",
+      );
+    }
+
+    this.#key = prepareVaultKey(this.path, options.key);
+    this.#sql = new sqlite.DatabaseSync(this.path);
+
+    try {
+      this.#sql.exec(
+        "PRAGMA busy_timeout=3000; PRAGMA foreign_keys=ON; BEGIN IMMEDIATE;",
+      );
+      const version = this.#sql
+        .prepare("PRAGMA user_version")
+        .get()?.user_version;
+
+      if (version === 0) {
+        if (
+          this.#sql.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get() ||
+          this.#sql.prepare("PRAGMA application_id").get()?.application_id !== 0
+        ) {
+          throw new Error("UNSUPPORTED_TIMELINE_DATABASE");
+        }
+        this.#sql.exec(SCHEMA);
+        this.#sql
+          .prepare(
+            "INSERT INTO vault_meta(singleton, schema_version, key_check) VALUES(1, ?, ?)",
+          )
+          .run(
+            VAULT_SCHEMA_VERSION,
+            this.#sealJson("vault:key_check", KEY_CHECK_SENTINEL),
+          );
+      } else {
+        if (
+          version !== VAULT_SCHEMA_VERSION ||
+          this.#sql.prepare("PRAGMA application_id").get()?.application_id !==
+            VAULT_APPLICATION_ID
+        ) {
+          throw new Error("UNSUPPORTED_TIMELINE_DATABASE");
+        }
+        const meta = this.#sql
+          .prepare("SELECT key_check FROM vault_meta WHERE singleton=1")
+          .get();
+        if (
+          this.#openJson<string>("vault:key_check", meta?.key_check) !==
+          KEY_CHECK_SENTINEL
+        ) {
+          throw new Error("INVALID_TIMELINE_KEY");
+        }
+      }
+
+      this.#sql.exec("COMMIT; PRAGMA journal_mode=WAL;");
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+  }
+
+  recordUserInput(text: string, source: string, timestampMs?: number): number {
+    this.#assertOpen();
+    const ts = this.#resolveTimestamp(timestampMs);
+    const normalizedSource = source.trim() || "typed";
+    const partial = /partial/i.test(normalizedSource);
+    const payload: UserInputPayload = {
+      kind: "user_input",
+      text,
+      source: normalizedSource,
+      partial,
+    };
+    return this.#insertEntry("user_input", ts, null, payload, 0, false);
+  }
+
+  recordActions(
+    step: number,
+    rawLines: readonly string[],
+    summary: string,
+    timestampMs?: number,
+  ): number {
+    this.#assertOpen();
+    const ts = this.#resolveTimestamp(timestampMs);
+    const payload: ActionsPayload = {
+      kind: "actions",
+      step,
+      rawLines: [...rawLines],
+      summary,
+    };
+    return this.#insertEntry("actions", ts, null, payload, 0, false);
+  }
+
+  recordArbiterDecision(
+    step: number,
+    verdict: string,
+    summary: string,
+    timestampMs?: number,
+  ): number {
+    this.#assertOpen();
+    const ts = this.#resolveTimestamp(timestampMs);
+    const payload: ArbiterDecisionPayload = {
+      kind: "arbiter_decision",
+      step,
+      verdict,
+      summary,
+    };
+    return this.#insertEntry("arbiter_decision", ts, null, payload, 0, false);
+  }
+
+  recordAssistantReply(text: string, timestampMs?: number): number {
+    this.#assertOpen();
+    const ts = this.#resolveTimestamp(timestampMs);
+    const payload: AssistantReplyPayload = {
+      kind: "assistant_reply",
+      text,
+    };
+    return this.#insertEntry("assistant_reply", ts, null, payload, 0, false);
+  }
+
+  recordProbe(kind: string, summary: string, timestampMs?: number): number {
+    this.#assertOpen();
+    const ts = this.#resolveTimestamp(timestampMs);
+    const payload: ProbePayload = {
+      kind: "probe",
+      probeKind: kind,
+      summary,
+    };
+    return this.#insertEntry("probe", ts, null, payload, 0, false);
+  }
+
+  recordFrame(
+    frame: CapturedFrame,
+    label: string,
+    privacyContext?: DesktopPrivacyContext,
+  ): RecordedFrameResult {
+    this.#assertOpen();
+    const ts = this.#resolveTimestamp(frame.timestampMs);
+    const isProtected = isProtectedDesktopTarget(privacyContext);
+
+    if (isProtected) {
+      const payload: FramePayload = {
+        kind: "frame",
+        seq: frame.seq,
+        label,
+        width: frame.width,
+        height: frame.height,
+        mimeType: frame.mimeType,
+        redacted: true,
+        byteCount: 0,
+        redactionReason: describeRedactionReason(privacyContext),
+      };
+      const entryId = this.#insertEntry(
+        "frame",
+        ts,
+        frame.seq,
+        payload,
+        0,
+        true,
+      );
+      return {
+        entryId,
+        timestampMs: ts,
+        seq: frame.seq,
+        redacted: true,
+        byteCount: 0,
+      };
+    }
+
+    const rawBytes = frame.bytes;
+    const rawByteCount = rawBytes.byteLength;
+    const canPersistBlob =
+      rawByteCount > 0 && rawByteCount <= this.#maxTotalBlobBytes;
+    const storedByteCount = canPersistBlob ? rawByteCount : 0;
+
+    const payload: FramePayload = {
+      kind: "frame",
+      seq: frame.seq,
+      label,
+      width: frame.width,
+      height: frame.height,
+      mimeType: frame.mimeType,
+      redacted: false,
+      byteCount: storedByteCount,
+    };
+
+    const aadNonce = randomUUID();
+    const sealedPayload = this.#sealJson(`entry:${aadNonce}:frame`, payload);
+    const sealedBlob = canPersistBlob
+      ? this.#sealBytes(`blob:${aadNonce}`, rawBytes)
+      : null;
+
+    const entryId = this.#inTransaction(() => {
+      const res = this.#sql
+        .prepare(
+          `INSERT INTO entries(session_id, aad_nonce, timestamp_ms, kind, frame_seq, payload_sealed, blob_bytes, redacted)
+           VALUES(?, ?, ?, 'frame', ?, ?, ?, 0)`,
+        )
+        .run(
+          this.sessionId,
+          aadNonce,
+          ts,
+          frame.seq,
+          sealedPayload,
+          storedByteCount,
+        );
+      const id = Number(res.lastInsertRowid);
+      if (sealedBlob) {
+        this.#sql
+          .prepare(
+            `INSERT INTO frame_blobs(entry_id, timestamp_ms, byte_count, sealed)
+             VALUES(?, ?, ?, ?)`,
+          )
+          .run(id, ts, storedByteCount, sealedBlob);
+        this.#enforceBlobCapInTransaction();
+      }
+      return id;
+    });
+
+    return {
+      entryId,
+      timestampMs: ts,
+      seq: frame.seq,
+      redacted: false,
+      byteCount: storedByteCount,
+    };
+  }
+
+  pruneExpired(nowMs?: number): TimelinePruneResult {
+    this.#assertOpen();
+    const effectiveNow = nowMs ?? this.#now();
+    const cutoffTs = effectiveNow - this.#retentionMs;
+
+    return this.#inTransaction(() => {
+      const deleted = this.#sql
+        .prepare("DELETE FROM entries WHERE timestamp_ms <= ?")
+        .run(cutoffTs);
+      const capStats = this.#enforceBlobCapInTransaction();
+      return {
+        expiredEntriesDeleted: Number(deleted.changes),
+        evictedBlobsCount: capStats.evictedBlobsCount,
+        evictedBlobBytes: capStats.evictedBlobBytes,
+        remainingBlobBytes: capStats.remainingBlobBytes,
+      };
+    });
+  }
+
+  /**
+   * Decrypts recent non-partial user requests and agent replies across sessions
+   * into a compact chronological digest without loading any raw frame blobs.
+   */
+  buildStartupDigest(options: StartupDigestOptions = {}): string {
+    this.#assertOpen();
+    const maxTurns = Math.max(
+      1,
+      Math.floor(options.maxTurns ?? DEFAULT_STARTUP_DIGEST_MAX_TURNS),
+    );
+    const maxChars = Math.max(
+      0,
+      Math.floor(options.maxChars ?? DEFAULT_STARTUP_DIGEST_MAX_CHARS),
+    );
+    if (maxChars === 0) {
+      return "";
+    }
+
+    const scanLimit = Math.max(maxTurns * 8, 64);
+    const rows = this.#sql
+      .prepare(
+        `SELECT id, session_id, aad_nonce, timestamp_ms, kind, frame_seq, payload_sealed, blob_bytes, redacted
+         FROM entries
+         WHERE kind IN ('user_input', 'assistant_reply', 'arbiter_decision')
+         ORDER BY timestamp_ms DESC, id DESC
+         LIMIT ?`,
+      )
+      .all(scanLimit) as unknown as RawEntryRow[];
+
+    const selectedLines: string[] = [];
+    for (const row of rows) {
+      if (selectedLines.length >= maxTurns) {
+        break;
+      }
+      const payload = this.#decryptEntryPayload(row);
+      const tsIso = new Date(row.timestamp_ms).toISOString();
+
+      if (payload.kind === "user_input") {
+        const text = payload.text.trim();
+        if (payload.partial || text.length === 0) {
+          continue;
+        }
+        selectedLines.push(`[${tsIso}] USER (${payload.source}): ${text}`);
+      } else if (payload.kind === "assistant_reply") {
+        const text = payload.text.trim();
+        if (text.length === 0) {
+          continue;
+        }
+        selectedLines.push(`[${tsIso}] ASSISTANT: ${text}`);
+      } else if (payload.kind === "arbiter_decision") {
+        const summary = payload.summary.trim();
+        if (summary.length === 0) {
+          continue;
+        }
+        selectedLines.push(`[${tsIso}] REPLY (${payload.verdict}): ${summary}`);
+      }
+    }
+
+    if (selectedLines.length === 0) {
+      return "";
+    }
+
+    // Restore chronological order (oldest -> newest)
+    selectedLines.reverse();
+
+    // Keep the most recent lines that fit inside maxChars
+    const kept: string[] = [];
+    let currentLen = 0;
+    for (let i = selectedLines.length - 1; i >= 0; i--) {
+      const line = selectedLines[i];
+      if (!line) {
+        continue;
+      }
+      const addition = kept.length === 0 ? line.length : line.length + 1;
+      if (currentLen + addition <= maxChars) {
+        kept.push(line);
+        currentLen += addition;
+      } else if (kept.length === 0) {
+        kept.push(truncateWithEllipsis(line, maxChars));
+        break;
+      } else {
+        break;
+      }
+    }
+
+    kept.reverse();
+    return kept.join("\n");
+  }
+
+  recallWindow(options: RecallWindowOptions = {}): RecallWindowResult {
+    this.#assertOpen();
+    const referenceNowMs = options.nowMs ?? this.#now();
+    const maxImages = Math.max(
+      0,
+      Math.floor(options.maxImages ?? DEFAULT_RECALL_MAX_IMAGES),
+    );
+
+    const whereClauses: string[] = [];
+    const bindings: SQLInputValue[] = [];
+    const rangeParts: string[] = [];
+
+    let explicitStartTs: number | undefined;
+    let explicitEndTs: number | undefined;
+
+    if (
+      typeof options.lastSeconds === "number" &&
+      Number.isFinite(options.lastSeconds) &&
+      options.lastSeconds > 0
+    ) {
+      explicitEndTs =
+        options.end !== undefined
+          ? parseTimeBound(options.end, "end", referenceNowMs)
+          : referenceNowMs;
+      explicitStartTs = explicitEndTs - Math.round(options.lastSeconds * 1000);
+      whereClauses.push("timestamp_ms >= ? AND timestamp_ms <= ?");
+      bindings.push(explicitStartTs, explicitEndTs);
+      rangeParts.push(`last ${options.lastSeconds}s`);
+    } else {
+      if (options.start !== undefined) {
+        explicitStartTs = parseTimeBound(
+          options.start,
+          "start",
+          referenceNowMs,
+        );
+        whereClauses.push("timestamp_ms >= ?");
+        bindings.push(explicitStartTs);
+      }
+      if (options.end !== undefined) {
+        explicitEndTs = parseTimeBound(options.end, "end", referenceNowMs);
+        whereClauses.push("timestamp_ms <= ?");
+        bindings.push(explicitEndTs);
+      }
+      if (explicitStartTs !== undefined || explicitEndTs !== undefined) {
+        const sDesc =
+          explicitStartTs !== undefined
+            ? new Date(explicitStartTs).toISOString()
+            : "*";
+        const eDesc =
+          explicitEndTs !== undefined
+            ? new Date(explicitEndTs).toISOString()
+            : "*";
+        rangeParts.push(`time [${sDesc} .. ${eDesc}]`);
+      }
+    }
+
+    if (options.entryRange) {
+      const lo = Math.min(options.entryRange[0], options.entryRange[1]);
+      const hi = Math.max(options.entryRange[0], options.entryRange[1]);
+      whereClauses.push("id >= ? AND id <= ?");
+      bindings.push(lo, hi);
+      rangeParts.push(`entries #${lo}..#${hi}`);
+    }
+
+    if (options.seqRange) {
+      const lo = Math.min(options.seqRange[0], options.seqRange[1]);
+      const hi = Math.max(options.seqRange[0], options.seqRange[1]);
+      whereClauses.push(
+        "frame_seq IS NOT NULL AND frame_seq >= ? AND frame_seq <= ?",
+      );
+      bindings.push(lo, hi);
+      rangeParts.push(`seq #${lo}..#${hi}`);
+    }
+
+    const whereSql =
+      whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
+    const candidateRows = this.#sql
+      .prepare(
+        `SELECT id, session_id, aad_nonce, timestamp_ms, kind, frame_seq, payload_sealed, blob_bytes, redacted
+         FROM entries
+         ${whereSql}
+         ORDER BY timestamp_ms ASC, id ASC`,
+      )
+      .all(...bindings) as unknown as RawEntryRow[];
+
+    const decryptedWindow: DecryptedRow[] = candidateRows.map((row) => {
+      const payload = this.#decryptEntryPayload(row);
+      const entry = this.#toRecalledEntry(row, payload);
+      return { row, payload, entry };
+    });
+
+    let matchedRows: DecryptedRow[];
+    const trimmedKeyword = options.keyword?.trim() ?? "";
+
+    if (trimmedKeyword.length > 0) {
+      rangeParts.push(`keyword "${trimmedKeyword}"`);
+      const tokens = trimmedKeyword
+        .toLowerCase()
+        .split(/\s+/)
+        .filter((token) => token.length > 0);
+
+      const searchable = decryptedWindow.map((item) =>
+        extractSearchableText(item.payload),
+      );
+
+      let directHitIndices: number[] = [];
+      for (let i = 0; i < searchable.length; i++) {
+        const text = searchable[i];
+        if (
+          text !== undefined &&
+          tokens.every((token) => text.includes(token))
+        ) {
+          directHitIndices.push(i);
+        }
+      }
+
+      if (directHitIndices.length === 0 && tokens.length > 1) {
+        directHitIndices = [];
+        for (let i = 0; i < searchable.length; i++) {
+          const text = searchable[i];
+          if (
+            text !== undefined &&
+            tokens.some((token) => text.includes(token))
+          ) {
+            directHitIndices.push(i);
+          }
+        }
+      }
+
+      const selectedIndices = new Set<number>(directHitIndices);
+      const NEIGHBOR_STEP_WINDOW = 5;
+      const NEIGHBOR_TIME_WINDOW_MS = 60_000;
+
+      for (const hitIdx of directHitIndices) {
+        const hitItem = decryptedWindow[hitIdx];
+        if (!hitItem) {
+          continue;
+        }
+        const hitTs = hitItem.row.timestamp_ms;
+
+        // Nearest preceding screenshot within the window
+        for (
+          let back = hitIdx - 1;
+          back >= Math.max(0, hitIdx - NEIGHBOR_STEP_WINDOW);
+          back--
+        ) {
+          const prev = decryptedWindow[back];
+          if (!prev) {
+            break;
+          }
+          if (hitTs - prev.row.timestamp_ms > NEIGHBOR_TIME_WINDOW_MS) {
+            break;
+          }
+          if (prev.row.kind === "frame") {
+            selectedIndices.add(back);
+            break;
+          }
+        }
+
+        // Nearest following screenshot within the window
+        for (
+          let fwd = hitIdx + 1;
+          fwd <=
+          Math.min(decryptedWindow.length - 1, hitIdx + NEIGHBOR_STEP_WINDOW);
+          fwd++
+        ) {
+          const next = decryptedWindow[fwd];
+          if (!next) {
+            break;
+          }
+          if (next.row.timestamp_ms - hitTs > NEIGHBOR_TIME_WINDOW_MS) {
+            break;
+          }
+          if (next.row.kind === "frame") {
+            selectedIndices.add(fwd);
+            break;
+          }
+        }
+      }
+
+      const orderedIndices = [...selectedIndices].sort((a, b) => a - b);
+      matchedRows = orderedIndices
+        .map((idx) => decryptedWindow[idx])
+        .filter((item): item is DecryptedRow => item !== undefined);
+    } else {
+      matchedRows = decryptedWindow;
+    }
+
+    const totalMatchedEntries = matchedRows.length;
+
+    const frameRowsWithBlob = matchedRows.filter(
+      (item) =>
+        item.row.kind === "frame" &&
+        item.row.redacted === 0 &&
+        item.row.blob_bytes > 0 &&
+        item.payload.kind === "frame",
+    );
+    const totalMatchedFrames = frameRowsWithBlob.length;
+
+    const sampledFrameRows = evenlySampleItems(frameRowsWithBlob, maxImages);
+    const frames: RecalledFrame[] = [];
+    const blobStmt = this.#sql.prepare(
+      "SELECT sealed FROM frame_blobs WHERE entry_id = ?",
+    );
+
+    for (const item of sampledFrameRows) {
+      if (item.payload.kind !== "frame") {
+        continue;
+      }
+      const blobRow = blobStmt.get(item.row.id);
+      if (!blobRow || !(blobRow.sealed instanceof Uint8Array)) {
+        continue;
+      }
+      const bytes = this.#openBytes(
+        `blob:${item.row.aad_nonce}`,
+        blobRow.sealed,
+      );
+      frames.push({
+        entryId: item.row.id,
+        seq: item.payload.seq,
+        timestampMs: item.row.timestamp_ms,
+        label: item.payload.label,
+        width: item.payload.width,
+        height: item.payload.height,
+        mimeType: item.payload.mimeType,
+        bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+      });
+    }
+
+    const cappedRows =
+      options.maxEntries !== undefined &&
+      options.maxEntries > 0 &&
+      matchedRows.length > options.maxEntries
+        ? matchedRows.slice(matchedRows.length - Math.floor(options.maxEntries))
+        : matchedRows;
+    const entries: RecalledEntry[] = cappedRows.map((item) => item.entry);
+
+    const firstMatchedTs = matchedRows[0]?.row.timestamp_ms;
+    const lastMatchedTs = matchedRows[matchedRows.length - 1]?.row.timestamp_ms;
+    const startTs = explicitStartTs ?? firstMatchedTs ?? referenceNowMs;
+    const endTs = explicitEndTs ?? lastMatchedTs ?? referenceNowMs;
+    const rangeDesc =
+      rangeParts.length > 0 ? rangeParts.join(", ") : "all timeline entries";
+
+    return {
+      startTs,
+      endTs,
+      rangeDesc,
+      totalMatchedEntries,
+      totalMatchedFrames,
+      entries,
+      frames,
+      formatText(maxChars = 4000): string {
+        const header = `Timeline recall (${rangeDesc}): ${totalMatchedEntries} entries, ${totalMatchedFrames} frames (${frames.length} sampled)`;
+        const lines = [
+          header,
+          ...entries.map((entry) => {
+            const iso = new Date(entry.timestampMs).toISOString();
+            return `#${entry.id} [${iso}] ${entry.kind}: ${entry.summary}`;
+          }),
+        ];
+        const full = lines.join("\n");
+        return truncateWithEllipsis(full, maxChars);
+      },
+    };
+  }
+
+  getStats(): TimelineVaultStats {
+    this.#assertOpen();
+    const entryRow = this.#sql
+      .prepare("SELECT COUNT(*) AS count FROM entries")
+      .get();
+    const blobRow = this.#sql
+      .prepare(
+        "SELECT COUNT(*) AS count, COALESCE(SUM(byte_count), 0) AS total_bytes FROM frame_blobs",
+      )
+      .get();
+    return {
+      entryCount: Number(entryRow?.count ?? 0),
+      blobCount: Number(blobRow?.count ?? 0),
+      totalBlobBytes: Number(blobRow?.total_bytes ?? 0),
+    };
+  }
+
+  clearAll(): void {
+    this.#assertOpen();
+    this.#inTransaction(() => {
+      this.#sql.exec("DELETE FROM frame_blobs; DELETE FROM entries;");
+    });
+  }
+
+  close(): void {
+    if (this.#closed) {
+      return;
+    }
+    this.#closed = true;
+    try {
+      if (this.path !== ":memory:") {
+        try {
+          this.#sql.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+        } catch {
+          // Best-effort checkpoint on close.
+        }
+      }
+      this.#sql.close();
+    } finally {
+      this.#key.fill(0);
+    }
+  }
+
+  #assertOpen(): void {
+    if (this.#closed) {
+      throw new Error("EPISODIC_TIMELINE_VAULT_CLOSED");
+    }
+  }
+
+  #resolveTimestamp(timestampMs?: number): number {
+    if (timestampMs !== undefined && Number.isFinite(timestampMs)) {
+      return Math.trunc(timestampMs);
+    }
+    return Math.trunc(this.#now());
+  }
+
+  #insertEntry(
+    kind: TimelineEntryKind,
+    timestampMs: number,
+    frameSeq: number | null,
+    payload: TimelineEntryPayload,
+    blobBytes: number,
+    redacted: boolean,
+  ): number {
+    const aadNonce = randomUUID();
+    const sealedPayload = this.#sealJson(`entry:${aadNonce}:${kind}`, payload);
+    return this.#inTransaction(() => {
+      const res = this.#sql
+        .prepare(
+          `INSERT INTO entries(session_id, aad_nonce, timestamp_ms, kind, frame_seq, payload_sealed, blob_bytes, redacted)
+           VALUES(?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          this.sessionId,
+          aadNonce,
+          timestampMs,
+          kind,
+          frameSeq,
+          sealedPayload,
+          blobBytes,
+          redacted ? 1 : 0,
+        );
+      return Number(res.lastInsertRowid);
+    });
+  }
+
+  #enforceBlobCapInTransaction(): {
+    evictedBlobsCount: number;
+    evictedBlobBytes: number;
+    remainingBlobBytes: number;
+  } {
+    const sumRow = this.#sql
+      .prepare(
+        "SELECT COALESCE(SUM(byte_count), 0) AS total_bytes FROM frame_blobs",
+      )
+      .get();
+    let totalBytes = Number(sumRow?.total_bytes ?? 0);
+    let evictedBlobsCount = 0;
+    let evictedBlobBytes = 0;
+
+    if (totalBytes <= this.#maxTotalBlobBytes) {
+      return {
+        evictedBlobsCount,
+        evictedBlobBytes,
+        remainingBlobBytes: totalBytes,
+      };
+    }
+
+    const oldestRows = this.#sql
+      .prepare(
+        "SELECT entry_id, byte_count FROM frame_blobs ORDER BY timestamp_ms ASC, entry_id ASC",
+      )
+      .all() as unknown as Array<{
+      readonly entry_id: number;
+      readonly byte_count: number;
+    }>;
+
+    const deleteBlob = this.#sql.prepare(
+      "DELETE FROM frame_blobs WHERE entry_id = ?",
+    );
+    const clearEntryBytes = this.#sql.prepare(
+      "UPDATE entries SET blob_bytes = 0 WHERE id = ?",
+    );
+
+    for (const blob of oldestRows) {
+      if (totalBytes <= this.#maxTotalBlobBytes) {
+        break;
+      }
+      deleteBlob.run(blob.entry_id);
+      clearEntryBytes.run(blob.entry_id);
+      totalBytes -= blob.byte_count;
+      evictedBlobsCount += 1;
+      evictedBlobBytes += blob.byte_count;
+    }
+
+    return {
+      evictedBlobsCount,
+      evictedBlobBytes,
+      remainingBlobBytes: Math.max(0, totalBytes),
+    };
+  }
+
+  #inTransaction<T>(fn: () => T): T {
+    this.#sql.exec("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.#sql.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.#sql.exec("ROLLBACK");
+      } catch {
+        // Ignore rollback failure if transaction was already closed.
+      }
+      throw error;
+    }
+  }
+
+  #sealJson(aad: string, value: unknown): Buffer {
+    return this.#sealBytes(aad, Buffer.from(JSON.stringify(value), "utf8"));
+  }
+
+  #sealBytes(aad: string, bytes: Uint8Array): Buffer {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.#key, iv);
+    cipher.setAAD(Buffer.from(aad, "utf8"));
+    const encrypted = cipher.update(bytes);
+    const final = cipher.final();
+    const authTag = cipher.getAuthTag();
+    return Buffer.concat([iv, encrypted, final, authTag]);
+  }
+
+  #openJson<T>(aad: string, sealed: unknown): T {
+    return JSON.parse(this.#openBytes(aad, sealed).toString("utf8")) as T;
+  }
+
+  #openBytes(aad: string, sealed: unknown): Buffer {
+    if (
+      !(sealed instanceof Uint8Array) ||
+      sealed.byteLength < GCM_OVERHEAD_BYTES
+    ) {
+      throw new Error("INVALID_TIMELINE_RECORD");
+    }
+    const iv = sealed.subarray(0, 12);
+    const authTag = sealed.subarray(sealed.byteLength - 16);
+    const ciphertext = sealed.subarray(12, sealed.byteLength - 16);
+    const decipher = createDecipheriv("aes-256-gcm", this.#key, iv);
+    decipher.setAAD(Buffer.from(aad, "utf8"));
+    decipher.setAuthTag(authTag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  }
+
+  #decryptEntryPayload(row: RawEntryRow): TimelineEntryPayload {
+    return this.#openJson<TimelineEntryPayload>(
+      `entry:${row.aad_nonce}:${row.kind}`,
+      row.payload_sealed,
+    );
+  }
+
+  #toRecalledEntry(
+    row: RawEntryRow,
+    payload: TimelineEntryPayload,
+  ): RecalledEntry {
+    return {
+      id: row.id,
+      sessionId: row.session_id,
+      timestampMs: row.timestamp_ms,
+      kind: row.kind,
+      summary: formatEntrySummary(payload),
+      ...(row.frame_seq !== null ? { seq: row.frame_seq } : {}),
+      ...(row.kind === "frame"
+        ? { redacted: row.redacted === 1, byteCount: row.blob_bytes }
+        : {}),
+      details: payload,
+    };
+  }
+}

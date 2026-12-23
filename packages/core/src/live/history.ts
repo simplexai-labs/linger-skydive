@@ -1,0 +1,727 @@
+/**
+ * Session history archive and recall directive engine (spec §10.3).
+ *
+ * Wraps `EpisodicTimelineVault` (`storage/episodic-timeline.ts`) so every user
+ * request, executed action line, slow gear decision, read-only shell call and
+ * ingested screenshot is persisted with millisecond timestamps (encrypted when
+ * backed by disk, or `:memory:` for ephemeral/test sessions).
+ */
+import {
+  DEFAULT_RECALL_MAX_IMAGES,
+  EpisodicTimelineVault,
+  type EpisodicTimelineVaultOptions,
+  type RecalledEntry,
+  type RecordedFrameResult,
+  type StartupDigestOptions,
+  type TimelineVaultStats,
+} from "../storage/episodic-timeline.js";
+import { formatLocalClock, type ExecutedLineInfo } from "./prompts.js";
+import type {
+  LiveActionResult,
+  LiveClock,
+  LiveFrame,
+  LiveSlowDecision,
+} from "./types.js";
+
+export interface LiveHistoryOptions {
+  /** Full SQLite file path, or `:memory:` (default when `storagePath` is omitted). */
+  readonly dbPath?: string;
+  /** Directory containing `episodic-timeline.sqlite3` and its key file. */
+  readonly storagePath?: string;
+  /** Optional explicit 32-byte AES-256-GCM key. */
+  readonly key?: Uint8Array;
+  readonly retentionMs?: number;
+  readonly maxTotalBlobBytes?: number;
+  /** Default cap on frames returned per `recall()` query (default 4). */
+  readonly maxRecallFrames?: number;
+  /** Default character cap for formatted recall text (default 4000). */
+  readonly maxRecallChars?: number;
+  readonly clock?: LiveClock;
+}
+
+export type LiveRecallMode = "time_range" | "last_duration" | "turns" | "seq";
+
+export interface LiveRecallDirective {
+  readonly mode: LiveRecallMode;
+  readonly raw: string;
+  readonly startClock?: string;
+  readonly endClock?: string;
+  readonly lastSeconds?: number;
+  readonly turns?: readonly [number, number];
+  readonly seq?: readonly [number, number];
+  readonly keyword?: string;
+}
+
+export interface LiveRecallQueryOptions {
+  readonly maxFrames?: number;
+  readonly maxChars?: number;
+  readonly maxEntries?: number;
+}
+
+export interface LiveRecallResult {
+  readonly directive: LiveRecallDirective;
+  readonly lines: readonly string[];
+  readonly text: string;
+  readonly frames: readonly LiveFrame[];
+  readonly entries: readonly RecalledEntry[];
+  readonly totalMatchedEntries: number;
+  readonly totalMatchedFrames: number;
+}
+
+export interface LiveTimeBounds {
+  readonly from: number;
+  readonly to: number;
+}
+
+interface TurnEntrySpan {
+  startEntryId: number;
+  endEntryId: number;
+}
+
+interface FrameMetaRecord {
+  readonly entryId: number;
+  readonly ts: number;
+  readonly companionSeq: number;
+  readonly frameGen: number;
+  readonly captureMonotonicMs?: number;
+  readonly pointerMarker?: [number, number];
+  readonly frontmostApp?: string;
+}
+
+const CLOCK_TOKEN_SOURCE = String.raw`\d{1,2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?`;
+const TIME_RANGE_RE = new RegExp(
+  String.raw`^recall_history\s+(${CLOCK_TOKEN_SOURCE})\s+(${CLOCK_TOKEN_SOURCE})(?:\s+(.+))?$`,
+  "i",
+);
+const LAST_DURATION_RE =
+  /^recall_history\s+last\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs)(?:\s+(.+))?$/i;
+const TURNS_RANGE_RE =
+  /^recall_history\s+turns?\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$/i;
+const SEQ_RANGE_RE =
+  /^recall_history\s+seqs?\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$/i;
+
+function stripWrappingQuotesOrTicks(text: string): string {
+  let out = text.trim();
+  if (
+    (out.startsWith("`") && out.endsWith("`")) ||
+    (out.startsWith('"') && out.endsWith('"'))
+  ) {
+    out = out.slice(1, -1).trim();
+  }
+  return out;
+}
+
+function cleanKeyword(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const cleaned = stripWrappingQuotesOrTicks(raw);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function isValidClockToken(clock: string): boolean {
+  const parts = clock.split(":");
+  const hours = Number(parts[0]);
+  const minutes = Number(parts[1]);
+  const secPart = parts[2]?.split(".")[0];
+  const seconds = secPart !== undefined ? Number(secPart) : 0;
+  return (
+    Number.isInteger(hours) &&
+    hours >= 0 &&
+    hours <= 23 &&
+    Number.isInteger(minutes) &&
+    minutes >= 0 &&
+    minutes <= 59 &&
+    Number.isInteger(seconds) &&
+    seconds >= 0 &&
+    seconds <= 59
+  );
+}
+
+/**
+ * Parses a `recall_history` directive emitted in `next_action_plan` (spec §6 / §10.2).
+ *
+ * Supported forms:
+ * - `recall_history HH:MM:SS HH:MM:SS [keyword]`
+ * - `recall_history last <N>m|<N>s [keyword]`
+ * - `recall_history turns <A>-<B> [keyword]`
+ * - `recall_history seq <A>-<B> [keyword]`
+ */
+export function parseRecallDirective(
+  plan: string,
+): LiveRecallDirective | undefined {
+  const normalized = stripWrappingQuotesOrTicks(plan);
+  if (!normalized || normalized.includes("\n")) return undefined;
+
+  const lastMatch = LAST_DURATION_RE.exec(normalized);
+  if (lastMatch) {
+    const amount = Number(lastMatch[1]);
+    const unit = (lastMatch[2] ?? "s").toLowerCase();
+    if (!Number.isFinite(amount) || amount <= 0) return undefined;
+    let factor = 1;
+    if (unit === "ms") factor = 0.001;
+    else if (unit.startsWith("m")) factor = 60;
+    else if (unit.startsWith("h")) factor = 3600;
+    const lastSeconds = Math.max(1, Math.round(amount * factor));
+    const keyword = cleanKeyword(lastMatch[3]);
+    return {
+      mode: "last_duration",
+      raw: normalized,
+      lastSeconds,
+      ...(keyword !== undefined ? { keyword } : {}),
+    };
+  }
+
+  const turnsMatch = TURNS_RANGE_RE.exec(normalized);
+  if (turnsMatch) {
+    const a = Number(turnsMatch[1]);
+    const b = turnsMatch[2] !== undefined ? Number(turnsMatch[2]) : a;
+    if (!Number.isInteger(a) || !Number.isInteger(b) || a < 0 || b < 0) {
+      return undefined;
+    }
+    const lo = Math.max(1, Math.min(a, b));
+    const hi = Math.max(1, Math.max(a, b));
+    const keyword = cleanKeyword(turnsMatch[3]);
+    return {
+      mode: "turns",
+      raw: normalized,
+      turns: [lo, hi],
+      ...(keyword !== undefined ? { keyword } : {}),
+    };
+  }
+
+  const seqMatch = SEQ_RANGE_RE.exec(normalized);
+  if (seqMatch) {
+    const a = Number(seqMatch[1]);
+    const b = seqMatch[2] !== undefined ? Number(seqMatch[2]) : a;
+    if (!Number.isInteger(a) || !Number.isInteger(b) || a < 0 || b < 0) {
+      return undefined;
+    }
+    const lo = Math.min(a, b);
+    const hi = Math.max(a, b);
+    const keyword = cleanKeyword(seqMatch[3]);
+    return {
+      mode: "seq",
+      raw: normalized,
+      seq: [lo, hi],
+      ...(keyword !== undefined ? { keyword } : {}),
+    };
+  }
+
+  const timeMatch = TIME_RANGE_RE.exec(normalized);
+  if (timeMatch) {
+    const startClock = timeMatch[1] ?? "";
+    const endClock = timeMatch[2] ?? "";
+    if (!isValidClockToken(startClock) || !isValidClockToken(endClock)) {
+      return undefined;
+    }
+    const keyword = cleanKeyword(timeMatch[3]);
+    return {
+      mode: "time_range",
+      raw: normalized,
+      startClock,
+      endClock,
+      ...(keyword !== undefined ? { keyword } : {}),
+    };
+  }
+
+  return undefined;
+}
+
+function formatRecalledLine(entry: RecalledEntry): string {
+  const clock = formatLocalClock(entry.timestampMs);
+  return `[${clock}] #${String(entry.id)} ${entry.kind}: ${entry.summary}`;
+}
+
+function truncateText(text: string, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars <= 3) return text.slice(0, maxChars);
+  return `${text.slice(0, maxChars - 3)}...`;
+}
+
+const MAX_CACHED_FRAME_META = 2048;
+
+export class LiveHistory {
+  readonly #vault: EpisodicTimelineVault;
+  readonly #clock: LiveClock;
+  readonly #maxRecallFrames: number;
+  readonly #maxRecallChars: number;
+
+  #firstTs: number | undefined;
+  #lastTs: number | undefined;
+  #userRequestCount = 0;
+  #turnSpans: TurnEntrySpan[] = [];
+  #openTurnAwaitingReply = false;
+  #archivedFrameMeta = new Map<number, FrameMetaRecord>();
+  #closed = false;
+
+  constructor(options: LiveHistoryOptions = {}) {
+    this.#clock = options.clock ?? Date.now;
+    this.#maxRecallFrames = Math.max(
+      0,
+      Math.floor(options.maxRecallFrames ?? DEFAULT_RECALL_MAX_IMAGES),
+    );
+    this.#maxRecallChars = Math.max(
+      128,
+      Math.floor(options.maxRecallChars ?? 4000),
+    );
+
+    const vaultOpts: EpisodicTimelineVaultOptions = {
+      ...(options.dbPath !== undefined ? { dbPath: options.dbPath } : {}),
+      ...(options.storagePath !== undefined
+        ? { storagePath: options.storagePath }
+        : {}),
+      ...(options.key !== undefined ? { key: options.key } : {}),
+      ...(options.retentionMs !== undefined
+        ? { retentionMs: options.retentionMs }
+        : {}),
+      ...(options.maxTotalBlobBytes !== undefined
+        ? { maxTotalBlobBytes: options.maxTotalBlobBytes }
+        : {}),
+      now: this.#clock,
+    };
+    this.#vault = new EpisodicTimelineVault(vaultOpts);
+  }
+
+  get vault(): EpisodicTimelineVault {
+    return this.#vault;
+  }
+
+  get isClosed(): boolean {
+    return this.#closed;
+  }
+
+  get turnCount(): number {
+    return this.#turnSpans.length;
+  }
+
+  get userRequestCount(): number {
+    return this.#userRequestCount;
+  }
+
+  get hasUserRequests(): boolean {
+    return this.#userRequestCount > 0;
+  }
+
+  recordUserInput(text: string, source = "text", ts?: number): number {
+    if (this.#closed) return -1;
+    const timestampMs = ts ?? this.#clock();
+    const id = this.#vault.recordUserInput(text, source, timestampMs);
+    this.#touchTimestamp(timestampMs);
+    if (!/partial/i.test(source)) {
+      this.#userRequestCount += 1;
+    }
+    this.#turnSpans.push({ startEntryId: id, endEntryId: id });
+    this.#openTurnAwaitingReply = true;
+    return id;
+  }
+
+  recordActionResult(step: number, result: LiveActionResult): number {
+    if (this.#closed) return -1;
+    const ts = result.finishedAt;
+    const status = result.ok ? "OK" : `ERR(${result.error ?? "unknown"})`;
+    const landing = result.landing
+      ? ` @(${String(result.landing[0])},${String(result.landing[1])})`
+      : "";
+    const summary = `${formatLocalClock(result.startedAt)}..${formatLocalClock(ts)} ${result.command.raw} -> ${status}${landing}`;
+    const id = this.#vault.recordActions(step, [result.command.raw], summary, ts);
+    this.#touchTimestamp(ts);
+    this.#attachEntryToTurn(id, true);
+    return id;
+  }
+
+  recordActions(
+    step: number,
+    lines: readonly ExecutedLineInfo[],
+    ts?: number,
+  ): number {
+    if (this.#closed) return -1;
+    const timestampMs = ts ?? this.#clock();
+    const rawLines = lines.map((l) => l.raw);
+    const summary =
+      lines.length > 0
+        ? lines
+            .map((l) => {
+              const st = l.skipped
+                ? `SKIPPED(${l.skipped})`
+                : l.ok
+                  ? "OK"
+                  : `ERR(${l.error ?? "unknown"})`;
+              const at =
+                l.at !== undefined ? `${formatLocalClock(l.at)} ` : "";
+              return `${at}${l.raw} -> ${st}`;
+            })
+            .join("; ")
+        : "noop";
+    const id = this.#vault.recordActions(step, rawLines, summary, timestampMs);
+    this.#touchTimestamp(timestampMs);
+    this.#attachEntryToTurn(id, true);
+    return id;
+  }
+
+  recordAssistantReply(text: string, ts?: number): number {
+    if (this.#closed) return -1;
+    const timestampMs = ts ?? this.#clock();
+    const id = this.#vault.recordAssistantReply(text, timestampMs);
+    this.#touchTimestamp(timestampMs);
+    this.#attachEntryToTurn(id, true);
+    this.#openTurnAwaitingReply = false;
+    return id;
+  }
+
+  recordSlowDecision(
+    step: number,
+    decision: LiveSlowDecision,
+    ts?: number,
+  ): number {
+    if (this.#closed) return -1;
+    const timestampMs = ts ?? this.#clock();
+    const verdict = decision.taskCompleted
+      ? "completed"
+      : decision.shouldContinue
+        ? "continue"
+        : "paused";
+    const summary = decision.nextActionPlan || verdict;
+    const id = this.#vault.recordArbiterDecision(
+      step,
+      verdict,
+      summary,
+      timestampMs,
+    );
+    this.#touchTimestamp(timestampMs);
+    this.#turnSpans.push({ startEntryId: id, endEntryId: id });
+    this.#openTurnAwaitingReply = false;
+    return id;
+  }
+
+  recordShellProbe(
+    command: string,
+    summary: string,
+    ok: boolean,
+    ts?: number,
+  ): number {
+    if (this.#closed) return -1;
+    const timestampMs = ts ?? this.#clock();
+    const status = ok ? "OK" : "ERR";
+    const id = this.#vault.recordProbe(
+      "shell",
+      `run_shell ${command} -> ${status}: ${summary}`,
+      timestampMs,
+    );
+    this.#touchTimestamp(timestampMs);
+    this.#attachEntryToTurn(id, false);
+    return id;
+  }
+
+  recordProbe(kind: string, summary: string, ts?: number): number {
+    if (this.#closed) return -1;
+    const timestampMs = ts ?? this.#clock();
+    const id = this.#vault.recordProbe(kind, summary, timestampMs);
+    this.#touchTimestamp(timestampMs);
+    this.#attachEntryToTurn(id, false);
+    return id;
+  }
+
+  recordFrame(
+    frame: LiveFrame,
+    label = "screen",
+  ): RecordedFrameResult | undefined {
+    if (this.#closed) return undefined;
+    if (this.#archivedFrameMeta.has(frame.seq)) return undefined;
+
+    const recorded = this.#vault.recordFrame(
+      {
+        seq: frame.seq,
+        bytes: frame.jpeg,
+        width: frame.width,
+        height: frame.height,
+        timestampMs: frame.ts,
+        mimeType: "image/jpeg",
+      },
+      label,
+      { hasSecureTextField: frame.secureInput === true },
+    );
+    this.#touchTimestamp(recorded.timestampMs);
+    this.#attachEntryToTurn(recorded.entryId, false);
+
+    this.#archivedFrameMeta.set(frame.seq, {
+      entryId: recorded.entryId,
+      ts: recorded.timestampMs,
+      companionSeq: frame.companionSeq,
+      frameGen: frame.frameGen,
+      ...(frame.captureMonotonicMs !== undefined
+        ? { captureMonotonicMs: frame.captureMonotonicMs }
+        : {}),
+      ...(frame.pointerMarker !== undefined
+        ? { pointerMarker: frame.pointerMarker }
+        : {}),
+      ...(frame.frontmostApp !== undefined
+        ? { frontmostApp: frame.frontmostApp }
+        : {}),
+    });
+    if (this.#archivedFrameMeta.size > MAX_CACHED_FRAME_META) {
+      const oldestKey = this.#archivedFrameMeta.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.#archivedFrameMeta.delete(oldestKey);
+      }
+    }
+    return recorded;
+  }
+
+  /** Earliest and latest recorded millisecond timestamps in this session. */
+  timeBounds(): LiveTimeBounds | undefined {
+    if (this.#firstTs === undefined || this.#lastTs === undefined) {
+      return undefined;
+    }
+    return { from: this.#firstTs, to: this.#lastTs };
+  }
+
+  /** Compact chronological digest of recent requests and replies. */
+  sessionSummary(options?: StartupDigestOptions): string {
+    if (this.#closed) return "";
+    return this.#vault.buildStartupDigest(options);
+  }
+
+  stats(): TimelineVaultStats {
+    return this.#vault.getStats();
+  }
+
+  recall(
+    input: LiveRecallDirective | string,
+    options: LiveRecallQueryOptions = {},
+  ): LiveRecallResult {
+    const directive =
+      typeof input === "string" ? parseRecallDirective(input) : input;
+    if (!directive) {
+      const bad = typeof input === "string" ? input : "(empty)";
+      throw new Error(`Invalid recall_history directive: ${bad}`);
+    }
+    if (this.#closed) {
+      return {
+        directive,
+        lines: [],
+        text: `History recall (${directive.raw}): history is closed.`,
+        frames: [],
+        entries: [],
+        totalMatchedEntries: 0,
+        totalMatchedFrames: 0,
+      };
+    }
+
+    const maxImages = Math.max(
+      0,
+      Math.floor(options.maxFrames ?? this.#maxRecallFrames),
+    );
+    const maxChars = Math.max(
+      64,
+      Math.floor(options.maxChars ?? this.#maxRecallChars),
+    );
+    const nowMs = this.#clock();
+
+    let result;
+    switch (directive.mode) {
+      case "time_range":
+        result = this.#vault.recallWindow({
+          start: directive.startClock,
+          end: directive.endClock,
+          ...(directive.keyword !== undefined
+            ? { keyword: directive.keyword }
+            : {}),
+          maxImages,
+          ...(options.maxEntries !== undefined
+            ? { maxEntries: options.maxEntries }
+            : {}),
+          nowMs,
+        });
+        break;
+      case "last_duration":
+        result = this.#vault.recallWindow({
+          lastSeconds: directive.lastSeconds ?? 300,
+          ...(directive.keyword !== undefined
+            ? { keyword: directive.keyword }
+            : {}),
+          maxImages,
+          ...(options.maxEntries !== undefined
+            ? { maxEntries: options.maxEntries }
+            : {}),
+          nowMs,
+        });
+        break;
+      case "turns": {
+        const [turnLo, turnHi] = directive.turns ?? [1, 1];
+        const entryRange = this.#resolveTurnEntryRange(turnLo, turnHi);
+        if (!entryRange) {
+          return {
+            directive,
+            lines: [],
+            text: `History recall (${directive.raw}): no entries in turns ${String(turnLo)}-${String(turnHi)}.`,
+            frames: [],
+            entries: [],
+            totalMatchedEntries: 0,
+            totalMatchedFrames: 0,
+          };
+        }
+        result = this.#vault.recallWindow({
+          entryRange,
+          ...(directive.keyword !== undefined
+            ? { keyword: directive.keyword }
+            : {}),
+          maxImages,
+          ...(options.maxEntries !== undefined
+            ? { maxEntries: options.maxEntries }
+            : {}),
+          nowMs,
+        });
+        break;
+      }
+      case "seq": {
+        const [seqLo, seqHi] = directive.seq ?? [0, 0];
+        const entrySpan = this.#resolveSeqEntrySpan(seqLo, seqHi);
+        if (entrySpan) {
+          // Query the full entry span between those frames so interleaved
+          // action/input lines in that screenshot window are returned too.
+          result = this.#vault.recallWindow({
+            entryRange: entrySpan,
+            ...(directive.keyword !== undefined
+              ? { keyword: directive.keyword }
+              : {}),
+            maxImages,
+            ...(options.maxEntries !== undefined
+              ? { maxEntries: options.maxEntries }
+              : {}),
+            nowMs,
+          });
+        } else {
+          result = this.#vault.recallWindow({
+            seqRange: [seqLo, seqHi],
+            ...(directive.keyword !== undefined
+              ? { keyword: directive.keyword }
+              : {}),
+            maxImages,
+            ...(options.maxEntries !== undefined
+              ? { maxEntries: options.maxEntries }
+              : {}),
+            nowMs,
+          });
+        }
+        break;
+      }
+    }
+
+    const lines = result.entries.map(formatRecalledLine);
+    const frames: LiveFrame[] = result.frames.map((rf) => {
+      const meta = this.#archivedFrameMeta.get(rf.seq);
+      return {
+        seq: rf.seq,
+        ts: rf.timestampMs,
+        jpeg: rf.bytes,
+        width: rf.width,
+        height: rf.height,
+        companionSeq: meta?.companionSeq ?? rf.seq,
+        frameGen: meta?.frameGen ?? 0,
+        ...(meta?.captureMonotonicMs !== undefined
+          ? { captureMonotonicMs: meta.captureMonotonicMs }
+          : {}),
+        ...(meta?.pointerMarker !== undefined
+          ? { pointerMarker: meta.pointerMarker }
+          : {}),
+        ...(meta?.frontmostApp !== undefined
+          ? { frontmostApp: meta.frontmostApp }
+          : {}),
+      };
+    });
+
+    const header = `History recall (${directive.raw}): ${String(result.totalMatchedEntries)} entry(s), ${String(frames.length)}/${String(result.totalMatchedFrames)} frame(s) attached.`;
+    const body =
+      lines.length > 0 ? `${header}\n${lines.join("\n")}` : `${header}\n(none)`;
+    const text = truncateText(body, maxChars);
+
+    return {
+      directive,
+      lines,
+      text,
+      frames,
+      entries: result.entries,
+      totalMatchedEntries: result.totalMatchedEntries,
+      totalMatchedFrames: result.totalMatchedFrames,
+    };
+  }
+
+  clear(): void {
+    if (this.#closed) return;
+    this.#vault.clearAll();
+    this.#firstTs = undefined;
+    this.#lastTs = undefined;
+    this.#userRequestCount = 0;
+    this.#turnSpans = [];
+    this.#openTurnAwaitingReply = false;
+    this.#archivedFrameMeta.clear();
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#vault.close();
+  }
+
+  // -------------------------------------------------------------------------
+
+  #touchTimestamp(ts: number): void {
+    if (this.#firstTs === undefined || ts < this.#firstTs) this.#firstTs = ts;
+    if (this.#lastTs === undefined || ts > this.#lastTs) this.#lastTs = ts;
+  }
+
+  #attachEntryToTurn(entryId: number, isTurnStep: boolean): void {
+    const current = this.#turnSpans[this.#turnSpans.length - 1];
+    if (!current) {
+      this.#turnSpans.push({ startEntryId: entryId, endEntryId: entryId });
+      this.#openTurnAwaitingReply = !isTurnStep;
+      return;
+    }
+    if (isTurnStep && !this.#openTurnAwaitingReply) {
+      this.#turnSpans.push({ startEntryId: entryId, endEntryId: entryId });
+      return;
+    }
+    current.endEntryId = Math.max(current.endEntryId, entryId);
+  }
+
+  #resolveTurnEntryRange(
+    turnLo: number,
+    turnHi: number,
+  ): readonly [number, number] | undefined {
+    if (this.#turnSpans.length === 0) {
+      const stats = this.#vault.getStats();
+      if (stats.entryCount === 0) return undefined;
+      return [turnLo, turnHi];
+    }
+    const clampedLo = Math.max(1, turnLo);
+    const clampedHi = Math.min(this.#turnSpans.length, turnHi);
+    if (clampedLo > this.#turnSpans.length || clampedLo > clampedHi) {
+      return undefined;
+    }
+    const first = this.#turnSpans[clampedLo - 1];
+    const last = this.#turnSpans[clampedHi - 1];
+    if (!first || !last) return undefined;
+    return [first.startEntryId, last.endEntryId];
+  }
+
+  #resolveSeqEntrySpan(
+    seqLo: number,
+    seqHi: number,
+  ): readonly [number, number] | undefined {
+    let minEntryId: number | undefined;
+    let maxEntryId: number | undefined;
+    for (const [seq, meta] of this.#archivedFrameMeta) {
+      if (seq < seqLo || seq > seqHi) continue;
+      if (minEntryId === undefined || meta.entryId < minEntryId) {
+        minEntryId = meta.entryId;
+      }
+      if (maxEntryId === undefined || meta.entryId > maxEntryId) {
+        maxEntryId = meta.entryId;
+      }
+    }
+    if (minEntryId === undefined || maxEntryId === undefined) {
+      return undefined;
+    }
+    return [minEntryId, maxEntryId];
+  }
+}

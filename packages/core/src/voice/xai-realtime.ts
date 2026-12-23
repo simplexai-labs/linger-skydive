@@ -1,4 +1,4 @@
-import type { TurnRunResult } from "../engine/planner-loop.js";
+import type { LiveHostTurnResult as TurnRunResult } from "../live/host/types.js";
 import type { SkydiveLogger, SkydiveMode } from "../protocol/types.js";
 import { createNoopLogger } from "../protocol/types.js";
 import {

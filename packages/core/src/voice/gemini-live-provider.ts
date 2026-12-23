@@ -1,0 +1,991 @@
+/**
+ * Google Gemini Live (`BidiGenerateContent` WebSocket) realtime voice provider.
+ *
+ * Implements the `RealtimeVoiceProvider` contract with:
+ * - Safe WebSocket URL construction (`x-goog-api-key` header + optional query
+ *   param) and validated HTTP(S) proxy resolution via `validateVoiceProxyUrl`
+ * - `setup` framing with `contextWindowCompression` sliding window and
+ *   `sessionResumption` handle persistence across reconnects
+ * - 16 kHz PCM16 `realtimeInput.audio` streaming (resampling 24 kHz companion
+ *   mic input) and throttled JPEG `realtimeInput.video` framing (750 ms min
+ *   interval / 3 s heartbeat)
+ * - `serverContent.interrupted` barge-in, `inputTranscription` buffering,
+ *   closed-loop `sendClientTurn`, and mandatory `SafetyGate` evaluation on
+ *   every model-emitted action line (never bypassing SafetyGate).
+ */
+
+import {
+  LineParser,
+  type LineParseOutcome,
+  type ParsedCommand,
+} from "../parser/line-parser.js";
+import {
+  createNoopLogger,
+  type SkydiveLogger,
+  type SkydiveMode,
+} from "../protocol/types.js";
+import {
+  SafetyGate,
+  type SafetyContext,
+  type SafetyVerdict,
+} from "../safety/safety-gate.js";
+import {
+  TlsWebSocketClient,
+  TlsWebSocketError,
+} from "../transport/tls-ws-client.js";
+import {
+  DEFAULT_VISUAL_FRAME_DIFF_THRESHOLD,
+  SKYDIVE_COMPANION_MIC_SAMPLE_RATE,
+  SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
+  SKYDIVE_TRUSTED_SYSTEM_PROXY_TOKEN,
+  validateVoiceProxyUrl,
+  type RealtimeVoiceProvider,
+  type RealtimeVoiceProviderCallbacks,
+} from "./realtime-provider.js";
+import {
+  Pcm16FrameChunker,
+  StreamingPcm16Resampler,
+  int16ToBytesLE,
+  resamplePcm16Bytes,
+} from "./resampler.js";
+
+export const GEMINI_LIVE_DEFAULT_WS_URL =
+  "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent" as const;
+export const GEMINI_LIVE_DEFAULT_MODEL =
+  "models/gemini-2.5-flash-native-audio-preview-12-2025" as const;
+export const GEMINI_LIVE_INPUT_SAMPLE_RATE = 16_000 as const;
+export const GEMINI_LIVE_OUTPUT_SAMPLE_RATE = 24_000 as const;
+export const GEMINI_LIVE_VIDEO_MIN_INTERVAL_MS = 750 as const;
+export const GEMINI_LIVE_VIDEO_HEARTBEAT_MS = 3_000 as const;
+
+const GEMINI_16K_FRAME_BYTES = (GEMINI_LIVE_INPUT_SAMPLE_RATE / 25) * 2; // 40 ms = 1280 bytes
+const DEFAULT_GEMINI_LIVE_INSTRUCTIONS =
+  "You are Linger Skydive's real-time voice and screen assistant. Keep spoken replies concise and direct. Emit valid Skydive action lines only when the user requests on-screen action.";
+
+export interface GeminiLiveSocket {
+  readonly isOpen: boolean;
+  sendText(data: string): void;
+  on(event: "text", listener: (data: string) => void): unknown;
+  on(
+    event: "close",
+    listener: (info?: {
+      readonly code?: number;
+      readonly reason?: string;
+    }) => void,
+  ): unknown;
+  on(event: "error", listener: (err: unknown) => void): unknown;
+  close(code?: number, timeoutMs?: number): Promise<void>;
+  abort(): void;
+}
+
+export interface GeminiLiveSocketConnectParams {
+  readonly url: string;
+  readonly headers: Readonly<Record<string, string>>;
+  readonly proxyUrl?: string;
+  readonly handshakeTimeoutMs: number;
+  readonly allowInsecureLoopbackWsForTesting: boolean;
+}
+
+export type GeminiLiveSocketFactory = (
+  params: GeminiLiveSocketConnectParams,
+) => Promise<GeminiLiveSocket>;
+
+export interface GeminiGatedActionLineEvent {
+  readonly rawLine: string;
+  readonly parsed: LineParseOutcome;
+  readonly verdict: SafetyVerdict | undefined;
+  readonly allowed: boolean;
+  readonly blockedReason?: string;
+}
+
+export interface GeminiLiveEndpointConfig {
+  readonly apiKey: string;
+  readonly webSocketUrl?: string;
+  readonly includeApiKeyQueryParam?: boolean;
+  readonly model?: string;
+  readonly voice?: string;
+  readonly responseModalities?: readonly ("AUDIO" | "TEXT")[];
+  readonly temperature?: number;
+  readonly instructions?: string;
+  readonly proxyUrl?: string;
+  readonly trustedSystemProxyToken?: typeof SKYDIVE_TRUSTED_SYSTEM_PROXY_TOKEN;
+  readonly loopbackTestToken?: typeof SKYDIVE_LOOPBACK_WS_TEST_TOKEN;
+  readonly handshakeTimeoutMs?: number;
+  readonly visualFrameDiffThreshold?: number;
+  readonly videoMinIntervalMs?: number;
+  readonly videoHeartbeatMs?: number;
+  readonly contextWindowTargetTokens?: number;
+  readonly initialResumptionHandle?: string;
+  readonly maxReconnectAttempts?: number;
+  readonly reconnectBaseDelayMs?: number;
+  readonly socketFactory?: GeminiLiveSocketFactory;
+  readonly now?: () => number;
+}
+
+export interface GeminiLiveProviderCallbacks extends Pick<
+  RealtimeVoiceProviderCallbacks,
+  | "sessionId"
+  | "generation"
+  | "logger"
+  | "getUserMode"
+  | "onAudioDelta"
+  | "isInputSuppressed"
+  | "onSpeechStarted"
+  | "onTranscript"
+  | "onAssistantText"
+  | "onConversation"
+  | "onStopRequested"
+  | "onError"
+> {
+  /** Mandatory SafetyGate instance (defaults to a fresh `SafetyGate()`). */
+  readonly safetyGate?: SafetyGate;
+  /** Optional hook to enrich the SafetyContext for each parsed command. */
+  readonly getSafetyContext?: (
+    command: ParsedCommand,
+    rawLine: string,
+    latestUserTranscript: string,
+  ) => SafetyContext;
+  /**
+   * Mandatory post-SafetyGate receiver for every model-emitted line. Always
+   * receives the `SafetyGate` verdict; `allowed` is true ONLY when
+   * `verdict.outcome === "allow"`.
+   */
+  readonly onModelActionLine: (
+    event: GeminiGatedActionLineEvent,
+  ) => Promise<void> | void;
+  /** Optional convenience hook invoked ONLY for SafetyGate-approved commands. */
+  readonly onApprovedActionLine?: (
+    command: ParsedCommand,
+    verdict: SafetyVerdict,
+  ) => Promise<void> | void;
+  readonly onInterrupted?: () => void;
+  readonly onTurnComplete?: () => void;
+  readonly onSetupComplete?: () => void;
+  readonly onSessionResumptionHandle?: (handle: string) => void;
+}
+
+export interface GeminiRealtimeVoiceProvider extends Omit<
+  RealtimeVoiceProvider,
+  "providerId"
+> {
+  readonly providerId: "gemini";
+  readonly sessionResumptionHandle: string | undefined;
+  sendMicPcm16AtRate(pcm: Uint8Array, sampleRate: number): void;
+  sendVideoFrame(
+    jpeg: Uint8Array,
+    options?: {
+      readonly lumaDiffRatio?: number;
+      readonly force?: boolean;
+    },
+  ): boolean;
+  sendClientTurn(
+    text: string,
+    frame?: { readonly jpeg: Uint8Array; readonly mimeType?: string },
+  ): boolean;
+  waitForActionQueue(): Promise<void>;
+}
+
+function isStrictLoopbackHost(rawHostname: string): boolean {
+  const host = rawHostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return host === "127.0.0.1" || host === "::1";
+}
+
+function normalizeGeminiModelName(rawModel: string | undefined): string {
+  const trimmed = rawModel?.trim();
+  if (!trimmed) return GEMINI_LIVE_DEFAULT_MODEL;
+  return trimmed.startsWith("models/") ? trimmed : `models/${trimmed}`;
+}
+
+export function buildGeminiLiveWebSocketUrl(
+  cfg: Pick<
+    GeminiLiveEndpointConfig,
+    "apiKey" | "webSocketUrl" | "includeApiKeyQueryParam" | "loopbackTestToken"
+  >,
+): string {
+  const apiKey = cfg.apiKey.trim();
+  if (!apiKey || /[\r\n\0]/.test(apiKey)) {
+    throw new Error("gemini_missing_api_key");
+  }
+  const rawUrl = cfg.webSocketUrl?.trim() || GEMINI_LIVE_DEFAULT_WS_URL;
+  if (/[\r\n\0]/.test(rawUrl)) {
+    throw new Error("gemini_invalid_url");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error("gemini_invalid_url");
+  }
+  if (
+    !parsed.hostname ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0
+  ) {
+    throw new Error("gemini_disallowed_endpoint");
+  }
+  const allowLoopbackWs =
+    cfg.loopbackTestToken === SKYDIVE_LOOPBACK_WS_TEST_TOKEN &&
+    isStrictLoopbackHost(parsed.hostname);
+  if (
+    parsed.protocol !== "wss:" &&
+    !(parsed.protocol === "ws:" && allowLoopbackWs)
+  ) {
+    throw new Error("gemini_disallowed_endpoint");
+  }
+  if (cfg.includeApiKeyQueryParam === true) {
+    parsed.searchParams.set("key", apiKey);
+  }
+  return parsed.toString();
+}
+
+function parsePcmRateFromMimeType(mimeType: string): number {
+  const match = /rate=(\d+)/i.exec(mimeType);
+  if (!match?.[1]) return GEMINI_LIVE_OUTPUT_SAMPLE_RATE;
+  const parsed = Number(match[1]);
+  return Number.isFinite(parsed) && parsed >= 8_000 && parsed <= 96_000
+    ? parsed
+    : GEMINI_LIVE_OUTPUT_SAMPLE_RATE;
+}
+
+const defaultSocketFactory: GeminiLiveSocketFactory = async (params) =>
+  TlsWebSocketClient.connect(params);
+
+export class GeminiLiveVoiceProvider implements GeminiRealtimeVoiceProvider {
+  readonly providerId = "gemini" as const;
+  readonly #cfg: GeminiLiveEndpointConfig;
+  readonly #cb: GeminiLiveProviderCallbacks;
+  readonly #logger: SkydiveLogger;
+  readonly #safetyGate: SafetyGate;
+  readonly #socketFactory: GeminiLiveSocketFactory;
+  readonly #now: () => number;
+  readonly #resampler24To16 = new StreamingPcm16Resampler(
+    SKYDIVE_COMPANION_MIC_SAMPLE_RATE,
+    GEMINI_LIVE_INPUT_SAMPLE_RATE,
+  );
+  readonly #chunker16k = new Pcm16FrameChunker(GEMINI_16K_FRAME_BYTES);
+  readonly #lineParser = new LineParser({ coordinateSpace: "norm1000" });
+  readonly #frameDiffThreshold: number;
+  readonly #videoMinIntervalMs: number;
+  readonly #videoHeartbeatMs: number;
+  readonly #maxReconnectAttempts: number;
+  readonly #reconnectBaseDelayMs: number;
+
+  #client: GeminiLiveSocket | undefined;
+  #connecting: Promise<void> | undefined;
+  #closed = false;
+  #hibernated = false;
+  #activeResponse = false;
+  #setupComplete = false;
+  #resumptionHandle: string | undefined;
+  #lastVideoSentAtMs = Number.NEGATIVE_INFINITY;
+  #inputTranscriptBuffer = "";
+  #latestUserTranscript = "";
+  #assistantTextParts: string[] = [];
+  #actionEpoch = 0;
+  #actionQueue: Promise<void> = Promise.resolve();
+  #reconnectAttempts = 0;
+  #reconnecting = false;
+
+  constructor(
+    cfg: GeminiLiveEndpointConfig,
+    callbacks: GeminiLiveProviderCallbacks,
+  ) {
+    // Validate URL and proxy eagerly so invalid configs fail fast.
+    buildGeminiLiveWebSocketUrl(cfg);
+    validateVoiceProxyUrl(cfg.proxyUrl, {
+      trustedSystemProxyToken: cfg.trustedSystemProxyToken,
+    });
+
+    this.#cfg = cfg;
+    this.#cb = callbacks;
+    this.#logger = callbacks.logger ?? createNoopLogger();
+    this.#safetyGate = callbacks.safetyGate ?? new SafetyGate();
+    this.#socketFactory = cfg.socketFactory ?? defaultSocketFactory;
+    this.#now = cfg.now ?? (() => Date.now());
+    this.#frameDiffThreshold =
+      cfg.visualFrameDiffThreshold ?? DEFAULT_VISUAL_FRAME_DIFF_THRESHOLD;
+    this.#videoMinIntervalMs = Math.max(
+      0,
+      cfg.videoMinIntervalMs ?? GEMINI_LIVE_VIDEO_MIN_INTERVAL_MS,
+    );
+    this.#videoHeartbeatMs = Math.max(
+      this.#videoMinIntervalMs,
+      cfg.videoHeartbeatMs ?? GEMINI_LIVE_VIDEO_HEARTBEAT_MS,
+    );
+    this.#maxReconnectAttempts = Math.max(
+      0,
+      Math.min(5, cfg.maxReconnectAttempts ?? 2),
+    );
+    this.#reconnectBaseDelayMs = Math.max(10, cfg.reconnectBaseDelayMs ?? 200);
+    const initialHandle = cfg.initialResumptionHandle?.trim();
+    if (initialHandle) {
+      this.#resumptionHandle = initialHandle;
+    }
+  }
+
+  get isConnected(): boolean {
+    return Boolean(this.#client?.isOpen) && !this.#closed;
+  }
+
+  get isConnecting(): boolean {
+    return this.#connecting !== undefined && !this.#closed;
+  }
+
+  get isHibernatedForIdle(): boolean {
+    return this.#hibernated && !this.#closed;
+  }
+
+  get hasActiveResponse(): boolean {
+    return this.#activeResponse;
+  }
+
+  get isSetupComplete(): boolean {
+    return this.#setupComplete;
+  }
+
+  get sessionResumptionHandle(): string | undefined {
+    return this.#resumptionHandle;
+  }
+
+  shouldForwardVisualFrame(lumaDiffRatio: number): boolean {
+    if (this.#closed || this.#hibernated || !this.#client?.isOpen) {
+      return false;
+    }
+    const elapsed = this.#now() - this.#lastVideoSentAtMs;
+    if (this.#lastVideoSentAtMs === Number.NEGATIVE_INFINITY) {
+      return true;
+    }
+    if (elapsed < this.#videoMinIntervalMs) {
+      return false;
+    }
+    if (elapsed >= this.#videoHeartbeatMs) {
+      return true;
+    }
+    return (
+      Number.isFinite(lumaDiffRatio) &&
+      lumaDiffRatio >= this.#frameDiffThreshold
+    );
+  }
+
+  async connect(): Promise<void> {
+    if (this.#closed) {
+      throw new Error("gemini_live_closed");
+    }
+    if (this.#client?.isOpen) return;
+    if (this.#connecting) return this.#connecting;
+
+    const task = this.#openSocket();
+    this.#connecting = task;
+    try {
+      await task;
+      this.#hibernated = false;
+      this.#reconnectAttempts = 0;
+    } finally {
+      if (this.#connecting === task) {
+        this.#connecting = undefined;
+      }
+    }
+  }
+
+  /**
+   * Streams 24 kHz companion microphone PCM16 audio by downsampling cleanly to
+   * Gemini Live's native 16 kHz PCM16 `realtimeInput.audio` framing.
+   */
+  sendMicPcm16(pcm24k: Uint8Array): void {
+    if (this.#closed || !this.#client?.isOpen) return;
+    const evenBytes = pcm24k.byteLength & ~1;
+    if (evenBytes < 2) return;
+    const slice =
+      evenBytes === pcm24k.byteLength ? pcm24k : pcm24k.subarray(0, evenBytes);
+    const samples16k = this.#resampler24To16.pushBytes(slice);
+    if (samples16k.length === 0) return;
+    const pcm16k = int16ToBytesLE(samples16k);
+    this.#emitChunked16kAudio(pcm16k);
+  }
+
+  /**
+   * Streams PCM16 audio at an explicit input sample rate (avoiding extra
+   * resampling when callers already supply 16 kHz PCM16).
+   */
+  sendMicPcm16AtRate(pcm: Uint8Array, sampleRate: number): void {
+    if (this.#closed || !this.#client?.isOpen) return;
+    const evenBytes = pcm.byteLength & ~1;
+    if (evenBytes < 2) return;
+    const slice =
+      evenBytes === pcm.byteLength ? pcm : pcm.subarray(0, evenBytes);
+    if (sampleRate === SKYDIVE_COMPANION_MIC_SAMPLE_RATE) {
+      this.sendMicPcm16(slice);
+      return;
+    }
+    const pcm16k =
+      sampleRate === GEMINI_LIVE_INPUT_SAMPLE_RATE
+        ? slice
+        : resamplePcm16Bytes(slice, sampleRate, GEMINI_LIVE_INPUT_SAMPLE_RATE);
+    this.#emitChunked16kAudio(pcm16k);
+  }
+
+  /**
+   * Sends a throttled JPEG video frame via `realtimeInput.video`.
+   * Enforces the 750 ms minimum interval and permits a 3 s static heartbeat.
+   */
+  sendVideoFrame(
+    jpeg: Uint8Array,
+    options?: {
+      readonly lumaDiffRatio?: number;
+      readonly force?: boolean;
+    },
+  ): boolean {
+    if (this.#closed || !this.#client?.isOpen || jpeg.byteLength === 0) {
+      return false;
+    }
+    const nowMs = this.#now();
+    const isFirst = this.#lastVideoSentAtMs === Number.NEGATIVE_INFINITY;
+    if (!isFirst && options?.force !== true) {
+      const elapsed = nowMs - this.#lastVideoSentAtMs;
+      if (elapsed < this.#videoMinIntervalMs) {
+        return false;
+      }
+      if (
+        elapsed < this.#videoHeartbeatMs &&
+        options?.lumaDiffRatio !== undefined &&
+        (!Number.isFinite(options.lumaDiffRatio) ||
+          options.lumaDiffRatio < this.#frameDiffThreshold)
+      ) {
+        return false;
+      }
+    }
+
+    this.#lastVideoSentAtMs = nowMs;
+    this.#sendJson({
+      realtimeInput: {
+        video: {
+          mimeType: "image/jpeg",
+          data: Buffer.from(
+            jpeg.buffer,
+            jpeg.byteOffset,
+            jpeg.byteLength,
+          ).toString("base64"),
+        },
+      },
+    });
+    return true;
+  }
+
+  /**
+   * Sends a structured `clientContent` turn (optional JPEG frame) for
+   * closed-loop multi-step GUI continuation.
+   */
+  sendClientTurn(
+    text: string,
+    frame?: { readonly jpeg: Uint8Array; readonly mimeType?: string },
+  ): boolean {
+    const trimmed = text.trim();
+    if (this.#closed || !this.#client?.isOpen || !trimmed) {
+      return false;
+    }
+    const parts: Record<string, unknown>[] = [{ text: trimmed }];
+    if (frame && frame.jpeg.byteLength > 0) {
+      parts.push({
+        inlineData: {
+          mimeType: frame.mimeType ?? "image/jpeg",
+          data: Buffer.from(
+            frame.jpeg.buffer,
+            frame.jpeg.byteOffset,
+            frame.jpeg.byteLength,
+          ).toString("base64"),
+        },
+      });
+    }
+    this.#sendJson({
+      clientContent: {
+        turns: [{ role: "user", parts }],
+        turnComplete: true,
+      },
+    });
+    return true;
+  }
+
+  handleAudioEnd(commit: boolean): void {
+    if (this.#closed) {
+      this.#resetAudioBuffers();
+      return;
+    }
+    if (!commit) {
+      this.#resetAudioBuffers();
+      this.#inputTranscriptBuffer = "";
+      this.bargeIn({ localSpeech: false });
+      return;
+    }
+    if (!this.#client?.isOpen) {
+      this.#resetAudioBuffers();
+      return;
+    }
+
+    const tailSamples = this.#resampler24To16.flush();
+    if (tailSamples.length > 0) {
+      this.#emitChunked16kAudio(int16ToBytesLE(tailSamples));
+    }
+    const remainder = this.#chunker16k.flush();
+    if (remainder && remainder.byteLength >= 2) {
+      this.#send16kAudioChunk(remainder);
+    }
+    this.#sendJson({
+      realtimeInput: {
+        audioStreamEnd: true,
+      },
+    });
+  }
+
+  invalidatePendingInput(_reason?: "continue" | "user_takeover"): void {
+    if (this.#closed) return;
+    this.handleAudioEnd(false);
+  }
+
+  bargeIn(_options?: { readonly localSpeech?: boolean }): void {
+    if (this.#closed) return;
+    this.#actionEpoch += 1;
+    this.#activeResponse = false;
+    this.#lineParser.reset();
+    this.#assistantTextParts = [];
+  }
+
+  note(text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed || this.#closed || !this.#client?.isOpen) return;
+    this.#sendJson({
+      clientContent: {
+        turns: [
+          {
+            role: "user",
+            parts: [{ text: `[Screen context] ${trimmed}` }],
+          },
+        ],
+        turnComplete: false,
+      },
+    });
+  }
+
+  abort(): void {
+    this.#closed = true;
+    this.#actionEpoch += 1;
+    this.#activeResponse = false;
+    this.#setupComplete = false;
+    this.#resetAudioBuffers();
+    this.#lineParser.reset();
+    const client = this.#client;
+    this.#client = undefined;
+    client?.abort();
+  }
+
+  async close(timeoutMs = 200): Promise<void> {
+    this.#closed = true;
+    this.#actionEpoch += 1;
+    this.#activeResponse = false;
+    this.#setupComplete = false;
+    this.#resetAudioBuffers();
+    this.#lineParser.reset();
+    const client = this.#client;
+    this.#client = undefined;
+    if (client) {
+      await client.close(1000, timeoutMs).catch(() => {
+        client.abort();
+      });
+    }
+  }
+
+  async waitForActionQueue(): Promise<void> {
+    await this.#actionQueue;
+  }
+
+  async #openSocket(): Promise<void> {
+    const url = buildGeminiLiveWebSocketUrl(this.#cfg);
+    const validatedProxyUrl = validateVoiceProxyUrl(this.#cfg.proxyUrl, {
+      trustedSystemProxyToken: this.#cfg.trustedSystemProxyToken,
+    });
+    const parsed = new URL(url);
+    if (validatedProxyUrl && parsed.protocol !== "wss:") {
+      throw new Error("realtime_invalid_proxy_url");
+    }
+
+    const ws = await this.#socketFactory({
+      url,
+      headers: {
+        "x-goog-api-key": this.#cfg.apiKey.trim(),
+      },
+      proxyUrl: validatedProxyUrl,
+      handshakeTimeoutMs: this.#cfg.handshakeTimeoutMs ?? 6_000,
+      allowInsecureLoopbackWsForTesting:
+        this.#cfg.loopbackTestToken === SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
+    });
+
+    if (this.#closed) {
+      ws.abort();
+      throw new Error("gemini_live_closed");
+    }
+
+    const prev = this.#client;
+    this.#client = ws;
+    this.#setupComplete = false;
+    if (prev && prev !== ws) {
+      prev.abort();
+    }
+
+    // Pin socket listeners to the active socket instance.
+    ws.on("text", (raw: string) => {
+      if (this.#closed || this.#client !== ws) return;
+      this.#handleServerMessage(raw);
+    });
+    ws.on("close", (info?: { readonly code?: number }) => {
+      if (this.#client !== ws) return;
+      this.#client = undefined;
+      this.#setupComplete = false;
+      this.#activeResponse = false;
+      this.#lineParser.reset();
+      if (!this.#closed && !this.#hibernated && info?.code !== 1000) {
+        void this.#scheduleReconnect();
+      }
+    });
+    ws.on("error", (err: unknown) => {
+      if (this.#closed || this.#client !== ws) return;
+      const code =
+        err instanceof TlsWebSocketError ? err.code : "gemini_socket_error";
+      this.#cb.onError(code, true);
+    });
+
+    this.#sendSetupFrame();
+  }
+
+  #sendSetupFrame(): void {
+    const instructions =
+      this.#cfg.instructions?.trim() || DEFAULT_GEMINI_LIVE_INSTRUCTIONS;
+    const generationConfig: Record<string, unknown> = {
+      responseModalities: this.#cfg.responseModalities ?? ["AUDIO"],
+    };
+    if (this.#cfg.voice?.trim()) {
+      generationConfig.speechConfig = {
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: this.#cfg.voice.trim(),
+          },
+        },
+      };
+    }
+    if (this.#cfg.temperature !== undefined) {
+      generationConfig.temperature = this.#cfg.temperature;
+    }
+
+    const slidingWindow: Record<string, unknown> =
+      this.#cfg.contextWindowTargetTokens !== undefined
+        ? { targetTokens: String(this.#cfg.contextWindowTargetTokens) }
+        : {};
+
+    this.#sendJson({
+      setup: {
+        model: normalizeGeminiModelName(this.#cfg.model),
+        generationConfig,
+        systemInstruction: {
+          parts: [{ text: instructions }],
+        },
+        inputAudioTranscription: {},
+        contextWindowCompression: {
+          slidingWindow,
+        },
+        sessionResumption: this.#resumptionHandle
+          ? { handle: this.#resumptionHandle }
+          : {},
+      },
+    });
+  }
+
+  async #scheduleReconnect(): Promise<void> {
+    if (
+      this.#closed ||
+      this.#hibernated ||
+      this.#reconnecting ||
+      this.#reconnectAttempts >= this.#maxReconnectAttempts
+    ) {
+      return;
+    }
+    this.#reconnecting = true;
+    this.#reconnectAttempts += 1;
+    const delayMs =
+      this.#reconnectBaseDelayMs * 2 ** (this.#reconnectAttempts - 1);
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, delayMs);
+      timer.unref?.();
+    });
+    this.#reconnecting = false;
+    if (this.#closed || this.#hibernated || this.#client?.isOpen) return;
+    try {
+      await this.connect();
+    } catch (err) {
+      this.#cb.onError(
+        err instanceof Error ? err.message : "gemini_reconnect_failed",
+        this.#reconnectAttempts < this.#maxReconnectAttempts,
+      );
+    }
+  }
+
+  #emitChunked16kAudio(pcm16k: Uint8Array): void {
+    for (const frame of this.#chunker16k.push(pcm16k)) {
+      this.#send16kAudioChunk(frame);
+    }
+  }
+
+  #send16kAudioChunk(pcm16k: Uint8Array): void {
+    this.#sendJson({
+      realtimeInput: {
+        audio: {
+          mimeType: `audio/pcm;rate=${String(GEMINI_LIVE_INPUT_SAMPLE_RATE)}`,
+          data: Buffer.from(
+            pcm16k.buffer,
+            pcm16k.byteOffset,
+            pcm16k.byteLength,
+          ).toString("base64"),
+        },
+      },
+    });
+  }
+
+  #resetAudioBuffers(): void {
+    this.#resampler24To16.reset();
+    this.#chunker16k.reset();
+  }
+
+  #sendJson(payload: Record<string, unknown>): void {
+    if (!this.#client?.isOpen || this.#closed) return;
+    this.#client.sendText(JSON.stringify(payload));
+  }
+
+  #handleServerMessage(raw: string): void {
+    let msg: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return;
+      }
+      msg = parsed as Record<string, unknown>;
+    } catch {
+      this.#logger.warn("gemini_live_invalid_json");
+      return;
+    }
+
+    if (msg.setupComplete !== undefined) {
+      this.#setupComplete = true;
+      this.#cb.onSetupComplete?.();
+    }
+
+    if (
+      msg.sessionResumptionUpdate &&
+      typeof msg.sessionResumptionUpdate === "object" &&
+      !Array.isArray(msg.sessionResumptionUpdate)
+    ) {
+      const update = msg.sessionResumptionUpdate as Record<string, unknown>;
+      if (
+        update.resumable === true &&
+        typeof update.newHandle === "string" &&
+        update.newHandle.trim().length > 0
+      ) {
+        const handle = update.newHandle.trim();
+        this.#resumptionHandle = handle;
+        this.#cb.onSessionResumptionHandle?.(handle);
+      }
+    }
+
+    if (
+      msg.serverContent &&
+      typeof msg.serverContent === "object" &&
+      !Array.isArray(msg.serverContent)
+    ) {
+      this.#handleServerContent(msg.serverContent as Record<string, unknown>);
+    }
+  }
+
+  #handleServerContent(content: Record<string, unknown>): void {
+    if (content.interrupted === true) {
+      this.#actionEpoch += 1;
+      this.#activeResponse = false;
+      this.#lineParser.reset();
+      this.#assistantTextParts = [];
+      this.#cb.onInterrupted?.();
+      return;
+    }
+
+    if (
+      content.inputTranscription &&
+      typeof content.inputTranscription === "object" &&
+      !Array.isArray(content.inputTranscription)
+    ) {
+      this.#handleInputTranscription(
+        content.inputTranscription as Record<string, unknown>,
+      );
+    }
+
+    if (
+      content.modelTurn &&
+      typeof content.modelTurn === "object" &&
+      !Array.isArray(content.modelTurn)
+    ) {
+      // Model started responding: finalize any buffered user input transcript.
+      this.#finalizeBufferedInputTranscript();
+      this.#activeResponse = true;
+      const modelTurn = content.modelTurn as Record<string, unknown>;
+      const parts = Array.isArray(modelTurn.parts) ? modelTurn.parts : [];
+      for (const rawPart of parts) {
+        if (!rawPart || typeof rawPart !== "object" || Array.isArray(rawPart)) {
+          continue;
+        }
+        this.#handleModelPart(rawPart as Record<string, unknown>);
+      }
+    }
+
+    if (content.turnComplete === true) {
+      this.#finalizeBufferedInputTranscript();
+      const flushed = this.#lineParser.flush();
+      for (const outcome of flushed) {
+        this.#enqueueGatedOutcome(outcome, this.#actionEpoch);
+      }
+      const assistantText = this.#assistantTextParts.join("").trim();
+      this.#assistantTextParts = [];
+      if (assistantText) {
+        this.#cb.onAssistantText(assistantText);
+        if (this.#latestUserTranscript) {
+          this.#cb.onConversation?.(this.#latestUserTranscript, assistantText);
+        }
+      }
+      this.#activeResponse = false;
+      this.#cb.onTurnComplete?.();
+    }
+  }
+
+  #handleInputTranscription(tx: Record<string, unknown>): void {
+    if (this.#cb.isInputSuppressed?.() === true) {
+      this.#inputTranscriptBuffer = "";
+      return;
+    }
+    const delta = typeof tx.text === "string" ? tx.text : "";
+    const finished = tx.finished === true;
+    const wasEmpty = this.#inputTranscriptBuffer.length === 0;
+
+    if (delta) {
+      if (wasEmpty) {
+        this.#cb.onSpeechStarted();
+      }
+      this.#inputTranscriptBuffer += delta;
+      const partial = this.#inputTranscriptBuffer.trim();
+      if (partial && !finished) {
+        this.#cb.onTranscript(partial, false);
+      }
+    }
+
+    if (finished) {
+      this.#finalizeBufferedInputTranscript();
+    }
+  }
+
+  #finalizeBufferedInputTranscript(): void {
+    const finalText = this.#inputTranscriptBuffer.trim();
+    this.#inputTranscriptBuffer = "";
+    if (!finalText) return;
+    this.#latestUserTranscript = finalText;
+    this.#cb.onTranscript(finalText, true);
+  }
+
+  #handleModelPart(part: Record<string, unknown>): void {
+    if (
+      part.inlineData &&
+      typeof part.inlineData === "object" &&
+      !Array.isArray(part.inlineData)
+    ) {
+      const inline = part.inlineData as Record<string, unknown>;
+      const mimeType =
+        typeof inline.mimeType === "string" ? inline.mimeType : "";
+      const data = typeof inline.data === "string" ? inline.data : "";
+      if (mimeType.toLowerCase().startsWith("audio/pcm") && data) {
+        const rawBytes = new Uint8Array(Buffer.from(data, "base64"));
+        const even = rawBytes.byteLength & ~1;
+        if (even >= 2) {
+          const pcm =
+            even === rawBytes.byteLength
+              ? rawBytes
+              : rawBytes.subarray(0, even);
+          const rate = parsePcmRateFromMimeType(mimeType);
+          const pcm24k =
+            rate === GEMINI_LIVE_OUTPUT_SAMPLE_RATE
+              ? pcm
+              : resamplePcm16Bytes(pcm, rate, GEMINI_LIVE_OUTPUT_SAMPLE_RATE);
+          this.#cb.onAudioDelta(pcm24k);
+        }
+      }
+    }
+
+    if (typeof part.text === "string" && part.text.length > 0) {
+      this.#assistantTextParts.push(part.text);
+      const outcomes = this.#lineParser.push(part.text);
+      const epoch = this.#actionEpoch;
+      for (const outcome of outcomes) {
+        this.#enqueueGatedOutcome(outcome, epoch);
+      }
+    }
+  }
+
+  #enqueueGatedOutcome(outcome: LineParseOutcome, epoch: number): void {
+    this.#actionQueue = this.#actionQueue
+      .then(async () => {
+        if (this.#closed || epoch !== this.#actionEpoch) {
+          return;
+        }
+        if (!outcome.ok) {
+          await this.#cb.onModelActionLine({
+            rawLine: outcome.line,
+            parsed: outcome,
+            verdict: undefined,
+            allowed: false,
+            blockedReason: outcome.code,
+          });
+          return;
+        }
+
+        const mode: SkydiveMode = this.#cb.getUserMode();
+        const safetyCtx: SafetyContext = this.#cb.getSafetyContext
+          ? this.#cb.getSafetyContext(
+              outcome.command,
+              outcome.command.line,
+              this.#latestUserTranscript,
+            )
+          : {
+              mode,
+              userRequest: this.#latestUserTranscript || undefined,
+            };
+
+        // Mandatory SafetyGate evaluation: NEVER bypass SafetyGate.
+        const verdict = await this.#safetyGate.assess(
+          outcome.command,
+          safetyCtx,
+        );
+
+        if (this.#closed || epoch !== this.#actionEpoch) {
+          return;
+        }
+
+        const allowed = verdict.outcome === "allow";
+        await this.#cb.onModelActionLine({
+          rawLine: outcome.command.line,
+          parsed: outcome,
+          verdict,
+          allowed,
+          blockedReason: allowed ? undefined : verdict.reason,
+        });
+
+        if (allowed && this.#cb.onApprovedActionLine) {
+          await this.#cb.onApprovedActionLine(outcome.command, verdict);
+        }
+      })
+      .catch((err) => {
+        this.#logger.error("gemini_action_gate_error", {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        this.#cb.onError("gemini_action_gate_error", false);
+      });
+  }
+}

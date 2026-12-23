@@ -6,7 +6,7 @@ import {
   generateAuthToken,
   verifyAuthToken,
 } from "../transport/socket-dir.js";
-import type { SkydiveEngine } from "../engine/skydive-engine.js";
+import type { LiveSkydiveHost } from "../live/host.js";
 
 export interface SettingsHost {
   openSettings?: () => void;
@@ -22,7 +22,7 @@ export interface SettingsHost {
 
 /** Optional host channel. No media or command authority is granted by this token. */
 export async function startSettingsSocket(
-  engine: SkydiveEngine,
+  engine: LiveSkydiveHost,
   host: SettingsHost = {},
 ) {
   const location = createSecureSocketDir({ socketName: "settings.sock" });

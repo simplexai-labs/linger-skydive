@@ -268,7 +268,7 @@ describe("Calculator keypad grounding", () => {
       { userText: "Enter -122*31." },
       { userText: "Enter 1 22*31." },
       { frameMeta: { ...meta, capture_pid: 41 } },
-      { frameMeta: { ...meta, seq: 5 } },
+      { frameMeta: { ...meta, seq: 3 } },
       { axElements: { ...ax, target_bundle_id: "other" } },
       { axElements: { ...ax, elements: [...ax.elements, { ...two, n: 88 }] } },
       ...[

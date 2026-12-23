@@ -16,6 +16,30 @@ public struct FrameDiffResult: Equatable, Sendable {
     public let diffBox: [Double]? // Normalized [x, y, w, h] in 0..1
 }
 
+/// Explicit opt-in configuration for ScreenCaptureKit system audio capture.
+/// Disabled by default (`enabled == false`) so standard desktop capture remains
+/// strictly video-only unless a session opts in explicitly.
+public struct SystemAudioCaptureConfiguration: Equatable, Sendable {
+    public static let disabled = SystemAudioCaptureConfiguration()
+
+    public let enabled: Bool
+    public let excludesCurrentProcessAudio: Bool
+    public let sampleRate: Int
+    public let channelCount: Int
+
+    public init(
+        enabled: Bool = false,
+        excludesCurrentProcessAudio: Bool = true,
+        sampleRate: Int = 24_000,
+        channelCount: Int = 1
+    ) {
+        self.enabled = enabled
+        self.excludesCurrentProcessAudio = excludesCurrentProcessAudio
+        self.sampleRate = max(8_000, sampleRate)
+        self.channelCount = max(1, min(2, channelCount))
+    }
+}
+
 /// Deterministic dual-tier 32x32 ViT tile-budget scaler for standard cruising
 /// frames (`<= 768` tiles) and on-demand high-resolution `inspect` frames (`<= 2,048` tiles).
 public enum TileBudgetScaler {
@@ -204,9 +228,9 @@ public enum TileBudgetScaler {
 }
 
 /// Zero-dependency in-memory CoreGraphics renderer that composites a high-contrast
-/// white-haloed red landing crosshair onto a copy of a post-action VLM frame so the
-/// model can visually self-calibrate clicks/drags on canvas/game UIs without ever
-/// showing a marker on the user's actual desktop (MiniSkydive Borrowing B1).
+/// white-haloed red reticle onto a copy of a post-action VLM frame for in-memory
+/// post-action reticle calibration on canvas/game UIs without ever rendering a
+/// marker on the user's actual desktop.
 public enum PointerCrosshairRenderer {
     public static let ringRadius: CGFloat = 14.0
     public static let armLength: CGFloat = 20.0
@@ -1079,6 +1103,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var targetFPS: Int32 = 4
     private let useDisplayFrameRate: Bool
     private let thumbnailStrip: Int
+    private var systemAudioPolicy: SystemAudioCaptureConfiguration
     private var cursorPreference = true
     private var readingLabels = false
     private var showsCursor: Bool { cursorPreference && !readingLabels }
@@ -1947,15 +1972,71 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         frameFence: DisplayFrameFence,
         diffDetector: FrameChangeDetector = FrameChangeDetector(),
         useDisplayFrameRate: Bool = false,
-        thumbnailStrip: Int? = nil
+        thumbnailStrip: Int? = nil,
+        systemAudioPolicy: SystemAudioCaptureConfiguration = .disabled
     ) {
         self.useDisplayFrameRate = useDisplayFrameRate
         self.thumbnailStrip = thumbnailStrip ?? DisplayMosaic.defaultStrip
+        self.systemAudioPolicy = systemAudioPolicy
         self.privacyPolicy = privacyPolicy
         self.frameFence = frameFence
         self.diffDetector = diffDetector
         self.clicks = ClickObservation(columns: diffDetector.gridWidth, rows: diffDetector.gridHeight)
         super.init()
+    }
+
+    /// Applies an explicit opt-in system audio capture policy to `SCStreamConfiguration`.
+    /// Leaves `capturesAudio == false` unless `policy.enabled` is explicitly `true`,
+    /// and ALWAYS preserves `excludesCurrentProcessAudio = true` to avoid echo feedback.
+    public static func applySystemAudioCapturePolicy(
+        to config: SCStreamConfiguration,
+        policy: SystemAudioCaptureConfiguration
+    ) {
+        config.capturesAudio = policy.enabled
+        config.excludesCurrentProcessAudio = true
+        if policy.enabled {
+            config.sampleRate = policy.sampleRate
+            config.channelCount = policy.channelCount
+        }
+    }
+
+    public var systemAudioCapturePolicy: SystemAudioCaptureConfiguration {
+        stateLock.withLock { systemAudioPolicy }
+    }
+
+    public var capturesSystemAudio: Bool {
+        stateLock.withLock { systemAudioPolicy.enabled }
+    }
+
+    public func setCapturesSystemAudio(_ enabled: Bool) {
+        let current = stateLock.withLock { systemAudioPolicy }
+        let updated = SystemAudioCaptureConfiguration(
+            enabled: enabled,
+            excludesCurrentProcessAudio: true,
+            sampleRate: current.sampleRate,
+            channelCount: current.channelCount
+        )
+        setSystemAudioCapturePolicy(updated)
+    }
+
+    public func setSystemAudioCapturePolicy(_ policy: SystemAudioCaptureConfiguration) {
+        let safePolicy = SystemAudioCaptureConfiguration(
+            enabled: policy.enabled,
+            excludesCurrentProcessAudio: true,
+            sampleRate: policy.sampleRate,
+            channelCount: policy.channelCount
+        )
+        let (changed, currentStream, currentDisplay, fps) = stateLock.withLock {
+            () -> (Bool, SCStream?, CGDirectDisplayID, Int32) in
+            let changed = systemAudioPolicy != safePolicy
+            systemAudioPolicy = safePolicy
+            return (changed, stream, activeDisplayID, targetFPS)
+        }
+        if changed, let currentStream, currentDisplay != 0 {
+            Task { [weak self] in
+                await self?.reconfigureStream(currentStream, displayID: currentDisplay, fps: fps)
+            }
+        }
     }
 
     public func setFrameRate(_ fps: Int) {
@@ -2877,7 +2958,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 for: targetDisplay,
                 cropRect: cropRect,
                 fps: fps,
-                showsCursorOverride: effectiveShowsCursor
+                showsCursorOverride: effectiveShowsCursor,
+                includeSystemAudio: true
             )
 
             let (oldStream, stopHook): (SCStream?, (@Sendable () async throws -> Void)?) = stateLock.withLock {
@@ -3039,7 +3121,8 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             for: display,
             cropRect: cropRect,
             fps: fps,
-            showsCursorOverride: mode == .background ? false : showCursor
+            showsCursorOverride: mode == .background ? false : showCursor,
+            includeSystemAudio: true
         )
         try? await currentStream.updateConfiguration(cfg)
     }
@@ -3049,13 +3132,16 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         cropRect: CGRect?,
         fps: Int32,
         tier: TileBudgetTier = .standard,
-        showsCursorOverride: Bool? = nil
+        showsCursorOverride: Bool? = nil,
+        includeSystemAudio: Bool = false
     ) -> SCStreamConfiguration {
         let cfg = SCStreamConfiguration()
         cfg.pixelFormat = kCVPixelFormatType_32BGRA
         cfg.showsCursor = showsCursorOverride ?? stateLock.withLock { showsCursor }
         cfg.queueDepth = Self.streamQueueDepth
         cfg.minimumFrameInterval = Self.minimumFrameInterval(fps: fps, useDisplayFrameRate: useDisplayFrameRate)
+        let audioPolicy = includeSystemAudio ? stateLock.withLock { systemAudioPolicy } : .disabled
+        Self.applySystemAudioCapturePolicy(to: cfg, policy: audioPolicy)
 
         let scale = displayBackingScale(displayID: display.displayID)
         let sourceW: Double

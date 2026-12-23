@@ -1,0 +1,153 @@
+/**
+ * Frozen live runtime constants (spec §3). These are not user-tunable; values
+ * shared with the legacy tuning table are re-exported from it so there is a
+ * single source of truth. Constructors may accept overrides for tests only.
+ */
+import { DEFAULT_FULL_DUPLEX_TUNING as T } from "../engine/full-duplex-tuning.js";
+
+export interface LiveParams {
+  readonly fastMaxTokens: number;
+  readonly slowMaxTokens: number;
+  readonly slowReasoningEffort: "low";
+  readonly maxStepsPerTask: number;
+  readonly fastBurstMaxSteps: number;
+
+  readonly contextWindowTokens: number;
+  readonly evictHighRatio: number;
+  readonly rolloverIdleRatio: number;
+  readonly evictTargetRatio: number;
+  readonly prefillOnRollover: boolean;
+  readonly imageTokenEstimate: number;
+  /** Remote endpoints: strip images once more than this many are attached. */
+  readonly remoteImageStripThreshold: number;
+  /** Remote endpoints: image-bearing turns kept after stripping. */
+  readonly remoteImageKeepTurns: number;
+
+  readonly frameMaxEdge: number;
+  readonly frameJpegQuality: number;
+  readonly motionFrameMaxEdge: number;
+  readonly motionFrameJpegQuality: number;
+  readonly postActionSettleMs: number;
+  readonly postActionFreshTimeoutMs: number;
+  readonly watchMinIntervalMs: number;
+  readonly watchMinChangeRatio: number;
+  readonly watchPostActionCooldownMs: number;
+  readonly activeStreamMinIntervalMs: number;
+  readonly activeStreamMinChangeRatio: number;
+  readonly thinkFrameIntervalMs: number;
+  readonly thinkFrameMinIntervalMs: number;
+  readonly motionSampleMaxFrames: number;
+  readonly liveFrameQueueCap: number;
+  readonly liveNoteCap: number;
+
+  readonly speculativeMinChars: number;
+  readonly speculativeMinDeltaChars: number;
+  readonly speculativeMaxPerUtterance: number;
+
+  readonly slowShellTimeoutMs: number;
+  readonly slowMaxToolRounds: number;
+
+  readonly waitMinMs: number;
+  readonly waitMaxMs: number;
+  /** Frame-woken waits coalesce this much longer to gather a trajectory. */
+  readonly waitFrameCoalesceMs: number;
+  /** When frames already stream, `wait` observes at most this long. */
+  readonly waitStreamingObserveMs: number;
+  readonly maxConsecutiveWaitSteps: number;
+  readonly maxConsecutiveWaitStepsWithMotion: number;
+
+  readonly finalVoiceFrameReuseMs: number;
+  readonly finalVoiceFrameReuseMaxDiff: number;
+  readonly speculativeFrameReuseMs: number;
+  readonly thinkRecorderMinDiff: number;
+
+  readonly idleWatchBackoffNoops: number;
+  readonly idleWatchBackoffRatio: number;
+  readonly idleWatchBackoffIntervalMs: number;
+  readonly idleWatchArchiveOnlyNoops: number;
+  readonly idleWatchArchiveOnlyRatio: number;
+  readonly idleWatchArchiveOnlyIntervalMs: number;
+
+  readonly softPauseAutoResumeMs: number;
+  readonly cycleWindow: number;
+  readonly receiptTimeoutMs: number;
+}
+
+export const LIVE_PARAMS: LiveParams = Object.freeze({
+  fastMaxTokens: T.actionMaxTokens,
+  slowMaxTokens: T.reflectMaxTokens,
+  slowReasoningEffort: "low",
+  maxStepsPerTask: T.maxStepsPerTask,
+  fastBurstMaxSteps: T.fastBurstMaxSteps,
+
+  contextWindowTokens: 131_072,
+  evictHighRatio: T.evictHighRatio,
+  rolloverIdleRatio: T.rolloverIdleRatio,
+  evictTargetRatio: T.evictTargetRatio,
+  prefillOnRollover: T.prefillOnRollover,
+  imageTokenEstimate: T.imageTokenEstimate,
+  remoteImageStripThreshold: 6,
+  remoteImageKeepTurns: 3,
+
+  frameMaxEdge: T.watchMaxEdge,
+  frameJpegQuality: T.jpegQuality,
+  motionFrameMaxEdge: 640,
+  motionFrameJpegQuality: 50,
+  postActionSettleMs: T.postActionSettleMs,
+  postActionFreshTimeoutMs: T.postActionFreshTimeoutMs,
+  watchMinIntervalMs: T.watchMinIntervalMs,
+  watchMinChangeRatio: T.watchMinChangeRatio,
+  watchPostActionCooldownMs: T.watchPostActionCooldownMs,
+  activeStreamMinIntervalMs: T.activeStreamMinIntervalMs,
+  activeStreamMinChangeRatio: T.activeStreamMinChangeRatio,
+  thinkFrameIntervalMs: T.thinkFrameIntervalMs,
+  thinkFrameMinIntervalMs: 180,
+  motionSampleMaxFrames: 5,
+  liveFrameQueueCap: 24,
+  liveNoteCap: 8,
+
+  speculativeMinChars: T.earlyActionMinChars,
+  speculativeMinDeltaChars: 4,
+  speculativeMaxPerUtterance: T.earlyActionMaxPerUtterance,
+
+  slowShellTimeoutMs: T.slowShellTimeoutMs,
+  slowMaxToolRounds: T.slowMaxToolRounds,
+
+  waitMinMs: 50,
+  waitMaxMs: 2500,
+  waitFrameCoalesceMs: 180,
+  waitStreamingObserveMs: 550,
+  maxConsecutiveWaitSteps: 8,
+  maxConsecutiveWaitStepsWithMotion: 16,
+
+  finalVoiceFrameReuseMs: 2000,
+  finalVoiceFrameReuseMaxDiff: 0.015,
+  speculativeFrameReuseMs: 3000,
+  thinkRecorderMinDiff: 0.015,
+
+  idleWatchBackoffNoops: 3,
+  idleWatchBackoffRatio: 0.15,
+  idleWatchBackoffIntervalMs: 6000,
+  idleWatchArchiveOnlyNoops: 6,
+  idleWatchArchiveOnlyRatio: 0.18,
+  idleWatchArchiveOnlyIntervalMs: 5000,
+
+  softPauseAutoResumeMs: 6000,
+  cycleWindow: 8,
+  receiptTimeoutMs: 1500,
+});
+
+/** Test-only helper: merge overrides onto the frozen constants. */
+export function resolveLiveParams(overrides?: Partial<LiveParams>): LiveParams {
+  if (!overrides) return LIVE_PARAMS;
+  const defined = Object.entries(overrides).filter(([, v]) => v !== undefined);
+  return Object.freeze({
+    ...LIVE_PARAMS,
+    ...(Object.fromEntries(defined) as Partial<LiveParams>),
+  });
+}
+
+export function clampWaitMs(ms: number, params: LiveParams = LIVE_PARAMS): number {
+  if (!Number.isFinite(ms)) return params.waitMinMs;
+  return Math.min(params.waitMaxMs, Math.max(params.waitMinMs, Math.round(ms)));
+}

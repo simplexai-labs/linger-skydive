@@ -18,8 +18,13 @@ import {
 } from "../display/composition.js";
 import { LineParser } from "../parser/line-parser.js";
 import { reportedTokens, tokenCount, type TokenUsage } from "./token-usage.js";
-import type { CompactionPolicy } from "../engine/context-compactor.js";
 import type { FastDeciderRequest } from "../safety/fast-decider.js";
+
+export type CompactionPolicy =
+  | "baseline_12_to_6"
+  | "stable_prefix_ablation"
+  | "compact_6_to_3"
+  | "summary_reopen_idle";
 import {
   CodexUpdateUnavailable,
   getSharedCodexAppServer,
@@ -296,6 +301,8 @@ export interface PlannerTurnInput {
   readonly maxOutputTokens?: number;
   /** Optional per-turn thinking toggle override for OpenAI-compatible reasoning servers. */
   readonly enableThinking?: boolean;
+  /** Optional per-turn reasoning effort override (`"none" | "low" | "medium" | "high"`). */
+  readonly reasoningEffort?: string;
   readonly supportedVerbs?: ReadonlySet<string>;
   readonly executedLinesReceipt?: string;
   readonly forceThreadRotation?: boolean;
@@ -2305,6 +2312,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
   readonly #apiKey: string;
   readonly #baseUrl: string;
   readonly #maxTokens: number;
+  readonly #hasExplicitMaxTokens: boolean;
   readonly #enableThinking: boolean | undefined;
   readonly #reasoningEffort: string | undefined;
   readonly #fetchFn: FetchLike;
@@ -2345,6 +2353,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
       /\/+$/,
       "",
     );
+    this.#hasExplicitMaxTokens = options.maxTokens !== undefined;
     this.#maxTokens =
       options.maxTokens ?? (provider === "openai-compatible" ? 2048 : 1024);
     this.#enableThinking = options.enableThinking;
@@ -2443,7 +2452,9 @@ export class OpenAIModelAdapter implements ModelAdapter {
     ];
     const effectiveMaxTokens =
       input.maxOutputTokens !== undefined
-        ? Math.max(32, Math.min(this.#maxTokens, input.maxOutputTokens))
+        ? this.#hasExplicitMaxTokens
+          ? Math.max(32, Math.min(this.#maxTokens, input.maxOutputTokens))
+          : Math.max(32, input.maxOutputTokens)
         : this.#maxTokens;
     const compatible = this.provider === "openai-compatible";
     const thinking =
@@ -2462,9 +2473,20 @@ export class OpenAIModelAdapter implements ModelAdapter {
     if (compatible) {
       body.chat_template_kwargs = { enable_thinking: thinking };
       body.stop = ["<tool_call>", "<|im_end|>"];
-    }
-    if (this.#reasoningEffort !== undefined) {
-      body.reasoning_effort = this.#reasoningEffort;
+      if (input.reasoningEffort !== undefined) {
+        body.reasoning_effort = input.reasoningEffort;
+      } else if (input.enableThinking !== undefined) {
+        body.reasoning_effort = thinking
+          ? (this.#reasoningEffort ?? "low")
+          : "none";
+      } else if (this.#reasoningEffort !== undefined) {
+        body.reasoning_effort = this.#reasoningEffort;
+      }
+    } else if (
+      input.reasoningEffort !== undefined ||
+      this.#reasoningEffort !== undefined
+    ) {
+      body.reasoning_effort = input.reasoningEffort ?? this.#reasoningEffort;
     }
 
     const content = new VisibleContent();
@@ -2581,7 +2603,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
         }
       }
 
-      // PlannerLoop flushes a final unterminated command only on normal return.
+      // Flush a final unterminated command only on normal return.
       // A broken connection may have split a coordinate in the middle of a digit.
       signal?.throwIfAborted();
       if (!completed) {

@@ -691,9 +691,9 @@ export function createVoiceRouterFromModelAdapter(
 }
 
 /**
- * Text-only language-agnostic pre-router sitting after `InstantCommandMatcher`
- * and before vision `PlannerLoop`. Tracks continuous dictation mode and fails
- * safe to `{ intent: "look" }` on any timeout, error, or malformed output.
+ * Text-only language-agnostic voice pre-router. Tracks continuous dictation
+ * mode and fails safe to `{ intent: "look" }` on any timeout, error, or
+ * malformed output.
  */
 export class VoiceIntentRouter {
   #model: VoiceRouterModel | undefined;
