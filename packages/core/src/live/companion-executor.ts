@@ -131,6 +131,8 @@ export interface CompanionExecutorOptions {
   readonly shouldSendSessionLease?: () => boolean;
   readonly receiptTimeoutMs?: number;
   readonly isSecureInputActive?: () => boolean;
+  readonly onBeforeDispatch?: (cmdId: string, summary: string) => void;
+  readonly onAbortDispatch?: (cmdId: string) => void;
   readonly onSay?: (text: string) => void | Promise<void>;
   readonly onCaption?: (text: string, ttlMs?: number) => void;
   readonly onStatusLabel?: (
@@ -148,8 +150,13 @@ export interface CompanionExecutorOptions {
   readonly randomId?: () => string;
 }
 
+interface PendingReceiptOutcome {
+  readonly receipt: ComputerCommandResultsData;
+  readonly settledByCompanion: boolean;
+}
+
 interface PendingReceiptWaiter {
-  readonly resolve: (result: ComputerCommandResultsData) => void;
+  readonly resolve: (outcome: PendingReceiptOutcome) => void;
   readonly timer: ReturnType<typeof setTimeout>;
   readonly cleanupAbort: () => void;
 }
@@ -310,6 +317,10 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #shouldSendSessionLease: () => boolean;
   readonly #receiptTimeoutMs: number;
   readonly #isExternalSecureInput: (() => boolean) | undefined;
+  readonly #onBeforeDispatch:
+    | ((cmdId: string, summary: string) => void)
+    | undefined;
+  readonly #onAbortDispatch: ((cmdId: string) => void) | undefined;
   readonly #onSay: ((text: string) => void | Promise<void>) | undefined;
   readonly #onCaption: ((text: string, ttlMs?: number) => void) | undefined;
   readonly #onStatusLabel:
@@ -338,6 +349,7 @@ export class CompanionExecutor implements LiveExecutor {
   #mouseHeld = false;
   #anyHeldDuringTask = false;
   readonly #pendingReceipts = new Map<string, PendingReceiptWaiter>();
+  readonly #unsettledInputsBySession = new Map<string, Set<() => void>>();
 
   constructor(options: CompanionExecutorOptions) {
     this.#transport = options.transport;
@@ -355,6 +367,8 @@ export class CompanionExecutor implements LiveExecutor {
     this.#receiptTimeoutMs =
       options.receiptTimeoutMs ?? LIVE_PARAMS.receiptTimeoutMs;
     this.#isExternalSecureInput = options.isSecureInputActive;
+    this.#onBeforeDispatch = options.onBeforeDispatch;
+    this.#onAbortDispatch = options.onAbortDispatch;
     this.#onSay = options.onSay;
     this.#onCaption = options.onCaption;
     this.#onStatusLabel = options.onStatusLabel;
@@ -382,6 +396,33 @@ export class CompanionExecutor implements LiveExecutor {
 
   get inFlightReceiptCount(): number {
     return this.#pendingReceipts.size;
+  }
+
+  hasUnsettledInput(sessionId?: string): boolean {
+    if (sessionId !== undefined) {
+      return (this.#unsettledInputsBySession.get(sessionId)?.size ?? 0) > 0;
+    }
+    for (const set of this.#unsettledInputsBySession.values()) {
+      if (set.size > 0) return true;
+    }
+    return false;
+  }
+
+  createInputRecoveryConfirm(sessionId: string): (() => boolean) | undefined {
+    const pending = this.#unsettledInputsBySession.get(sessionId);
+    if (!pending || pending.size === 0) {
+      return undefined;
+    }
+    return () => {
+      const current = this.#unsettledInputsBySession.get(sessionId);
+      if (current) {
+        this.#unsettledInputsBySession.delete(sessionId);
+        for (const release of current) {
+          release();
+        }
+      }
+      return true;
+    };
   }
 
   dispose(): void {
@@ -427,7 +468,10 @@ export class CompanionExecutor implements LiveExecutor {
     this.#pendingReceipts.delete(result.cmd_id);
     clearTimeout(waiter.timer);
     waiter.cleanupAbort();
-    waiter.resolve(result);
+    const code = result.code ?? result.error;
+    const settledByCompanion =
+      code !== "effect_unknown" && code !== "command_result_timeout";
+    waiter.resolve({ receipt: result, settledByCompanion });
     return true;
   }
 
@@ -442,27 +486,30 @@ export class CompanionExecutor implements LiveExecutor {
         clearTimeout(waiter.timer);
         waiter.cleanupAbort();
         waiter.resolve({
-          cmd_id: nack.cmd_id,
-          ok: false,
-          error: nack.reason,
-          status: "error",
-          code:
-            nack.reason === "stale_lease_epoch"
-              ? "stale_lease_epoch"
-              : nack.reason === "lease_preempted"
-                ? "lease_preempted"
-                : nack.reason === "stale_display_frame"
-                  ? "stale_display_frame"
-                  : nack.reason === "secure_input"
-                    ? "secure_input"
-                    : nack.reason === "protected_app"
-                      ? "protected_app"
-                      : nack.reason === "tcc_denied"
-                        ? "tcc_denied"
-                        : "execution_failed",
-          ...(nack.lease_epoch !== undefined
-            ? { lease_epoch: nack.lease_epoch }
-            : {}),
+          settledByCompanion: true,
+          receipt: {
+            cmd_id: nack.cmd_id,
+            ok: false,
+            error: nack.reason,
+            status: "error",
+            code:
+              nack.reason === "stale_lease_epoch"
+                ? "stale_lease_epoch"
+                : nack.reason === "lease_preempted"
+                  ? "lease_preempted"
+                  : nack.reason === "stale_display_frame"
+                    ? "stale_display_frame"
+                    : nack.reason === "secure_input"
+                      ? "secure_input"
+                      : nack.reason === "protected_app"
+                        ? "protected_app"
+                        : nack.reason === "tcc_denied"
+                          ? "tcc_denied"
+                          : "execution_failed",
+            ...(nack.lease_epoch !== undefined
+              ? { lease_epoch: nack.lease_epoch }
+              : {}),
+          },
         });
       }
     }
@@ -802,6 +849,8 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       const cmdId = this.#randomId();
+      const sessionId = this.#getSessionId();
+      const summary = built.cmds.map((c) => c.line).join("; ") || cmd.raw;
       const frameSeq = this.#latestMeta?.seq ?? frame?.companionSeq ?? 0;
       const frameGen = this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0;
       const payload: ComputerCommandsData = {
@@ -818,10 +867,19 @@ export class CompanionExecutor implements LiveExecutor {
         cmds: built.cmds,
       };
 
+      const releaseInput =
+        needsLease && this.#taskLease
+          ? this.#leaseManager.reserveInput(this.#taskLease)
+          : undefined;
+      this.#pinSessionInput(sessionId, releaseInput);
+      this.#onBeforeDispatch?.(cmdId, summary);
+
       const receiptPromise = this.#waitForReceipt(cmdId, signal);
       const sent = this.#transport.sendJson("computer.commands", payload);
       if (!sent) {
         this.#cancelReceiptWaiter(cmdId);
+        this.#settleSessionInput(sessionId, releaseInput);
+        this.#onAbortDispatch?.(cmdId);
         return this.#finishResult(
           cmd,
           startedAt,
@@ -830,7 +888,10 @@ export class CompanionExecutor implements LiveExecutor {
         );
       }
 
-      const receipt = await receiptPromise;
+      const { receipt, settledByCompanion } = await receiptPromise;
+      if (settledByCompanion) {
+        this.#settleSessionInput(sessionId, releaseInput);
+      }
       const code = receipt.code ?? receipt.error;
 
       if (
@@ -1011,7 +1072,10 @@ export class CompanionExecutor implements LiveExecutor {
         return {
           cmds: [
             {
-              line: `click ${String(pt.gx)} ${String(pt.gy)} ${button}`,
+              line:
+                button === "left"
+                  ? `click ${String(pt.gx)} ${String(pt.gy)}`
+                  : `click ${String(pt.gx)} ${String(pt.gy)} ${button}`,
               verb: "click",
               args: [pt.gx, pt.gy, button],
               target: makeTarget(pt.gx, pt.gy),
@@ -1497,31 +1561,65 @@ export class CompanionExecutor implements LiveExecutor {
     this.#leaseManager.release(active.leaseId, active.epoch, reason);
   }
 
+  #pinSessionInput(
+    sessionId: string,
+    releaseInput: (() => void) | undefined,
+  ): void {
+    if (!releaseInput) return;
+    let bucket = this.#unsettledInputsBySession.get(sessionId);
+    if (!bucket) {
+      bucket = new Set<() => void>();
+      this.#unsettledInputsBySession.set(sessionId, bucket);
+    }
+    bucket.add(releaseInput);
+  }
+
+  #settleSessionInput(
+    sessionId: string,
+    releaseInput: (() => void) | undefined,
+  ): void {
+    if (!releaseInput) return;
+    const bucket = this.#unsettledInputsBySession.get(sessionId);
+    if (bucket) {
+      bucket.delete(releaseInput);
+      if (bucket.size === 0) {
+        this.#unsettledInputsBySession.delete(sessionId);
+      }
+    }
+    releaseInput();
+  }
+
   #waitForReceipt(
     cmdId: string,
     signal: AbortSignal,
-  ): Promise<ComputerCommandResultsData> {
-    return new Promise<ComputerCommandResultsData>((resolve) => {
+  ): Promise<PendingReceiptOutcome> {
+    return new Promise<PendingReceiptOutcome>((resolve) => {
       const onAbort = (): void => {
         if (!this.#pendingReceipts.delete(cmdId)) return;
         clearTimeout(timer);
         resolve({
-          cmd_id: cmdId,
-          ok: false,
-          error: "aborted",
-          status: "skipped",
-          code: "cancelled",
+          settledByCompanion: false,
+          receipt: {
+            cmd_id: cmdId,
+            ok: false,
+            error: "aborted",
+            status: "skipped",
+            code: "cancelled",
+          },
         });
       };
       const timer = setTimeout(() => {
         if (!this.#pendingReceipts.delete(cmdId)) return;
         signal.removeEventListener("abort", onAbort);
         resolve({
-          cmd_id: cmdId,
-          ok: false,
-          error: "receipt_timeout",
-          status: "error",
-          code: "effect_unknown",
+          settledByCompanion: false,
+          receipt: {
+            cmd_id: cmdId,
+            ok: false,
+            error: "receipt_timeout",
+            status: "error",
+            code: "effect_unknown",
+          },
         });
       }, this.#receiptTimeoutMs);
       timer.unref?.();
@@ -1548,11 +1646,14 @@ export class CompanionExecutor implements LiveExecutor {
       clearTimeout(waiter.timer);
       waiter.cleanupAbort();
       waiter.resolve({
-        cmd_id: cmdId,
-        ok: false,
-        error: reason,
-        status: "error",
-        code: "cancelled",
+        settledByCompanion: false,
+        receipt: {
+          cmd_id: cmdId,
+          ok: false,
+          error: reason,
+          status: "error",
+          code: "cancelled",
+        },
       });
     }
     this.#pendingReceipts.clear();

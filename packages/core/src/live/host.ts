@@ -190,6 +190,24 @@ function toPromptTargetOs(os: LiveMetricsTargetOs): LiveTargetOs {
   return os === "windows" ? "windows" : "macos";
 }
 
+function validateResolvedAdapterConfigError(
+  cfg: ModelAdapterConfig,
+): string | undefined {
+  if (cfg.provider === "openai" && !cfg.apiKey?.trim()) {
+    return "OpenAIModelAdapter requires an apiKey";
+  }
+  if (cfg.provider === "anthropic" && !cfg.apiKey?.trim()) {
+    return "AnthropicModelAdapter requires an apiKey";
+  }
+  if (cfg.provider === "gemini" && !cfg.apiKey?.trim()) {
+    return "GeminiModelAdapter requires an apiKey";
+  }
+  if (cfg.provider === "openai-compatible" && !cfg.baseUrl?.trim()) {
+    return "OpenAICompatibleModelAdapter requires a baseUrl";
+  }
+  return undefined;
+}
+
 function mapLiveCommandToParsed(cmd: LiveCommand): ParsedCommand {
   let verb: SkydiveVerb;
   let category: ParsedCommandCategory = "acting";
@@ -648,6 +666,14 @@ export class LiveSkydiveHost extends EventEmitter {
       receiptTimeoutMs: this.#params.receiptTimeoutMs,
       isSecureInputActive: () =>
         this.#privacyHoldActive || this.#composition.secureInput,
+      onBeforeDispatch: (cmdId, summary) => {
+        if (!this.#privacyHoldActive) {
+          this.#memory?.beforeDispatch(cmdId, summary);
+        }
+      },
+      onAbortDispatch: (cmdId) => {
+        this.#memory?.acknowledge(cmdId, false);
+      },
       onSay: (text) => {
         if (!this.#privacyHoldActive) {
           this.#memory?.noteReply(text);
@@ -1571,14 +1597,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
   notifyCompanionExited(sessionId: string): (() => boolean) | undefined {
     this.#nativeMicOwners.delete(sessionId);
-    if (sessionId !== this.#sessionId) return undefined;
-    if (!this.#executor.hasHeldInput && !this.#executor.activeLease) {
-      return undefined;
-    }
-    return () => {
-      this.#executor.onDisconnected();
-      return true;
-    };
+    return this.#executor.createInputRecoveryConfirm(sessionId);
   }
 
   // ---------------------------------------------------------------------------
@@ -2226,6 +2245,8 @@ export class LiveSkydiveHost extends EventEmitter {
       readonly allowSpokenReply?: boolean;
       readonly taskId?: number;
       readonly targetBundleId?: string;
+      readonly requiresVision?: boolean;
+      readonly maxTurns?: number;
     } = {},
   ): Promise<LiveHostTurnResult> {
     if (this.#retiring) {
@@ -2467,6 +2488,22 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#lastError = error;
     } else if (ok) {
       this.#lastError = undefined;
+    }
+
+    if (
+      ok &&
+      !cancelledReason &&
+      collector.replies.length === 0 &&
+      collector.doneSummary &&
+      collector.doneSummary.trim().length > 0 &&
+      collector.doneSummary !== "Done"
+    ) {
+      if (!this.#privacyHoldActive) {
+        this.#memory?.noteReply(collector.doneSummary);
+      }
+      if (this.#activeTurnAllowSpokenReply) {
+        this.#dispatchSay(collector.doneSummary, !this.#privacyHoldActive);
+      }
     }
 
     if (memoryTurn && this.#memory) {
@@ -2971,6 +3008,9 @@ export class LiveSkydiveHost extends EventEmitter {
           scope: msg.data.scope,
           held_count: msg.data.held_released.length,
         });
+        if (msg.data.cmd_id) {
+          this.#memory?.acknowledge(msg.data.cmd_id, false);
+        }
         const hadPendingWaiter =
           msg.data.reason === "stale_lease_epoch" &&
           msg.data.cmd_id !== undefined &&
@@ -3492,13 +3532,28 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#explicitAdapter !== undefined &&
       (!this.#modelConfigResolver || this.#explicitAdapter.provider === "fake");
 
+    let resolvedAdapterCfg: ModelAdapterConfig | undefined;
+    if (!preferExplicitAdapter && this.#modelConfigResolver) {
+      try {
+        resolvedAdapterCfg = this.#modelConfigResolver(this.#settings);
+        const configErr = validateResolvedAdapterConfigError(resolvedAdapterCfg);
+        if (configErr) {
+          this.#lastError = configErr;
+        } else if (this.#lastVoiceWarning === undefined) {
+          this.#lastError = undefined;
+        }
+      } catch (err) {
+        this.#lastError = err instanceof Error ? err.message : String(err);
+      }
+    }
+
     const updated = this.#modelClient.updateConfig({
       settings: this.#settings,
       ...(preferExplicitAdapter
         ? { adapter: this.#explicitAdapter }
         : {
-            ...(this.#modelConfigResolver
-              ? { modelConfigResolver: this.#modelConfigResolver }
+            ...(resolvedAdapterCfg
+              ? { adapterConfig: resolvedAdapterCfg }
               : {}),
             ...(this.#explicitAdapter
               ? { adapter: this.#explicitAdapter }
