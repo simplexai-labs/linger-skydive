@@ -456,6 +456,280 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
       { line: "release all", verb: "release", args: ["all"] },
     ]);
   });
+
+  it("populates input_capture_monotonic_ms, input_capture_ntp_ms, and batch_seq, awaits fresh frame meta on stale_context and post-open_app, and preserves steps on cancelled task", async () => {
+    const sentCommands: ComputerCommandsData[] = [];
+    const wakeReasons: string[] = [];
+    const executorRef: { current?: CompanionExecutor } = {};
+
+    // Simulate Swift companion `earliestCaptureMonotonicMs = 5_100` after a prior user_takeover.
+    const earliestCaptureMonotonicMs = 5_100;
+
+    const fakeTransport = {
+      isClientConnected: true,
+      sendJson<TData extends object>(type: string, data: TData): boolean {
+        if (type === "computer.commands") {
+          const payload = data as unknown as ComputerCommandsData;
+          sentCommands.push(payload);
+          queueMicrotask(() => {
+            const activeExec = executorRef.current!;
+            const mono = payload.input_capture_monotonic_ms;
+            if (mono === undefined || mono < earliestCaptureMonotonicMs) {
+              // Reject stale frame just like InputAndSafetyMonitor.isStaleContext,
+              // then stream a fresh SCStream frame 35 ms later.
+              activeExec.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: false,
+                status: "skipped",
+                code: "stale_context",
+                error: "stale_context",
+              });
+              setTimeout(() => {
+                activeExec.onFrameMeta({
+                  ...makeFrameMeta(11, {
+                    frame_gen: 2,
+                    capture_monotonic_ms: 5_240,
+                    frontmost_bundle_id: "com.apple.Safari",
+                    frontmost_app: "Safari",
+                    capture_bundle_id: "com.apple.Safari",
+                    capture_pid: 880,
+                  }),
+                  capture_ntp_ms: 1_700_000_005_240,
+                });
+              }, 35);
+              return;
+            }
+
+            activeExec.onCommandResult({
+              cmd_id: payload.cmd_id,
+              ok: true,
+              status: "succeeded",
+              code: "ok",
+            });
+
+            // When `open` activates Calculator, deliver Calculator's fresh frame + AX 30 ms later.
+            if (payload.cmds[0]?.verb === "open") {
+              setTimeout(() => {
+                activeExec.onFrameMeta({
+                  ...makeFrameMeta(12, {
+                    frame_gen: 2,
+                    capture_monotonic_ms: 5_380,
+                    frontmost_bundle_id: "com.apple.calculator",
+                    frontmost_app: "Calculator",
+                    capture_bundle_id: "com.apple.calculator",
+                    capture_pid: 991,
+                  }),
+                  capture_ntp_ms: 1_700_000_005_380,
+                });
+                activeExec.onAxElements({
+                  table_id: "calc-fresh-12",
+                  frame_seq: 12,
+                  target_bundle_id: "com.apple.calculator",
+                  target_pid: 991,
+                  truncated: false,
+                  elements: [
+                    {
+                      n: 9,
+                      role: "AXButton",
+                      name: "9",
+                      bounds: [500, 340, 60, 50],
+                      actions: ["AXPress"],
+                    },
+                  ],
+                });
+              }, 30);
+            }
+          });
+        }
+        return true;
+      },
+    };
+
+    const executor = new CompanionExecutor({
+      transport: fakeTransport,
+      getMode: () => "drive",
+      onRequestWakeCapture: (reason) => wakeReasons.push(reason),
+    });
+    executorRef.current = executor;
+
+    // Initial pre-takeover frame (`capture_monotonic_ms: 5_000 < earliestCaptureMonotonicMs`).
+    executor.onFrameMeta({
+      ...makeFrameMeta(10, {
+        frame_gen: 1,
+        capture_monotonic_ms: 5_000,
+        frontmost_bundle_id: "com.apple.Safari",
+        frontmost_app: "Safari",
+        capture_bundle_id: "com.apple.Safari",
+        capture_pid: 880,
+      }),
+      capture_ntp_ms: 1_700_000_005_000,
+    });
+    executor.onAxElements({
+      table_id: "safari-ax-10",
+      frame_seq: 10,
+      target_bundle_id: "com.apple.Safari",
+      target_pid: 880,
+      truncated: false,
+      elements: [],
+    });
+
+    const ac = new AbortController();
+    const attachedFrame = makeLiveFrame(1, 10, 1440, 900, 5_000);
+    executor.beginTask();
+
+    // 1. First click hits stale_context on mono=5000, wakes capture, awaits fresh meta (mono=5240), and resends once.
+    const firstClick = await executor.execute(
+      parseLiveCommand("click 300 240")!,
+      attachedFrame,
+      ac.signal,
+    );
+    expect(firstClick.ok).toBe(true);
+    expect(wakeReasons).toContain("stale_context_retry");
+    expect(sentCommands).toHaveLength(2);
+    expect(sentCommands[0]).toMatchObject({
+      frame_seq: 10,
+      frame_gen: 1,
+      batch_seq: 1,
+      input_capture_monotonic_ms: 5_000,
+      input_capture_ntp_ms: 1_700_000_005_000,
+    });
+    expect(sentCommands[0]?.input_capture_pid).toBeUndefined();
+    expect(sentCommands[1]).toMatchObject({
+      frame_seq: 11,
+      frame_gen: 2,
+      batch_seq: 2,
+      input_capture_monotonic_ms: 5_240,
+      input_capture_ntp_ms: 1_700_000_005_240,
+    });
+
+    // 2. open_app "Calculator" awaits Calculator's fresh frame meta (seq=12, mono=5380) + AX table
+    //    so the immediately following click in the same burst targets Calculator's button "9".
+    const openRes = await executor.execute(
+      parseLiveCommand('open_app "Calculator"')!,
+      attachedFrame,
+      ac.signal,
+    );
+    expect(openRes.ok).toBe(true);
+
+    const calcClick = await executor.execute(
+      parseLiveCommand("click 520 360")!,
+      attachedFrame,
+      ac.signal,
+    );
+    expect(calcClick.ok).toBe(true);
+    expect(sentCommands[3]).toMatchObject({
+      frame_seq: 12,
+      frame_gen: 2,
+      batch_seq: 4,
+      input_capture_monotonic_ms: 5_380,
+      input_capture_ntp_ms: 1_700_000_005_380,
+    });
+    expect(sentCommands[3]?.cmds[0]).toMatchObject({
+      verb: "click",
+      element: { table_id: "calc-fresh-12", index: 9 },
+      target: { x: 530, y: 365, space: "points" },
+    });
+
+    await executor.endTask();
+
+    // 3. Telemetry regression: cancelling a task (e.g. nack:user_takeover) while Slow gear reflects
+    //    after step 1 preserves stepsExecuted === 1 instead of resetting steps to 0.
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    const takeoverRef: { trigger?: () => void } = {};
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      params: {
+        postActionSettleMs: 5,
+        postActionFreshTimeoutMs: 20,
+      },
+      liveModel: {
+        async *streamFast(): AsyncIterable<string> {
+          yield "click 300 240\n";
+          yield 'escalate "verify"\n';
+        },
+        completeSlow(_m: ChatMessage[], signal: AbortSignal): Promise<LiveSlowCompletion> {
+          return new Promise<LiveSlowCompletion>((_resolve, reject) => {
+            signal.addEventListener(
+              "abort",
+              () => reject(new Error("aborted_by_user_takeover")),
+              { once: true },
+            );
+            takeoverRef.trigger?.();
+          });
+        },
+        prefill(): Promise<void> {
+          return Promise.resolve();
+        },
+        detectMaxModelLen(): Promise<number | undefined> {
+          return Promise.resolve(undefined);
+        },
+      },
+    });
+    await host.start();
+    const client = createCompanionClient();
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        queueMicrotask(() => {
+          client.sendEnvelope("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+          });
+        });
+      }
+    });
+    client.connect();
+    client.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 7070,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    client.sendEnvelope(
+      "media.frame.meta",
+      makeFrameMeta(1, { capture_monotonic_ms: 9_000 }),
+    );
+    client.sendBinary(
+      BINARY_KIND_JPEG,
+      Date.now(),
+      1,
+      makeSolidJpeg(64, 36, 50, 90, 140),
+    );
+
+    const completedEvents: Array<{ status: string; steps: number; reason?: string }> = [];
+    host.loop.on((ev) => {
+      if (ev.type === "task.completed") {
+        completedEvents.push({
+          status: ev.status,
+          steps: ev.steps,
+          reason: ev.reason,
+        });
+      }
+    });
+    takeoverRef.trigger = () => {
+      client.sendEnvelope("computer.input.nack", {
+        reason: "user_takeover",
+        scope: "pointer",
+        held_released: [],
+      });
+    };
+
+    const cancelledTurn = await host.runTurn("Click once then user takes over");
+    expect(cancelledTurn.ok).toBe(false);
+    expect(cancelledTurn.cancelledReason).toBe("nack:user_takeover");
+    expect(cancelledTurn.telemetry?.turnsUsed).toBe(1);
+    expect(completedEvents).toContainEqual({
+      status: "cancelled",
+      steps: 1,
+      reason: "nack:user_takeover",
+    });
+
+    await host.stop("shutdown");
+  });
 });
 
 describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, acceptance cases 13 & 14)", () => {

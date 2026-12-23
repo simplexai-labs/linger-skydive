@@ -1074,9 +1074,15 @@ export class LiveLoop {
             (at) => {
               firstActionMs ??= Math.max(0, at - startedAt);
             },
+            (step, ttftMs) => {
+              stepsExecuted = Math.max(stepsExecuted, step);
+              if (ttftMs !== undefined) {
+                firstStepTtftMs ??= ttftMs;
+              }
+            },
           );
-          stepsExecuted = outcome.steps;
-          firstStepTtftMs = outcome.ttftMs;
+          stepsExecuted = Math.max(stepsExecuted, outcome.steps);
+          firstStepTtftMs = outcome.ttftMs ?? firstStepTtftMs;
           status = outcome.status;
           finishReason = outcome.reason;
         }
@@ -1480,6 +1486,7 @@ export class LiveLoop {
     initialAlreadyAttached: boolean,
     taskStartedAt: number,
     onFirstAction: (atMs: number) => void,
+    onStepProgress?: (step: number, ttftMs?: number) => void,
   ): Promise<{
     steps: number;
     ttftMs?: number;
@@ -1616,6 +1623,7 @@ export class LiveLoop {
       if (step === 1 && stepRes.ttftMs !== undefined) {
         firstStepTtftMs = stepRes.ttftMs;
       }
+      onStepProgress?.(step, firstStepTtftMs);
 
       if (stepRes.interrupted) {
         if (stepRes.error && !signal.aborted && !handle.interruptStatus) {
@@ -1924,6 +1932,20 @@ export class LiveLoop {
           warnings: slowWarnings,
           signal,
         });
+      } catch (err) {
+        if (signal.aborted || handle.interruptStatus) {
+          return {
+            steps: step,
+            ...(firstStepTtftMs !== undefined
+              ? { ttftMs: firstStepTtftMs }
+              : {}),
+            status: handle.interruptStatus ?? "cancelled",
+            ...(handle.interruptReason !== undefined
+              ? { reason: handle.interruptReason }
+              : {}),
+          };
+        }
+        throw err;
       } finally {
         thinkAbort.abort();
         signal.removeEventListener("abort", onParentAbort);

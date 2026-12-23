@@ -666,6 +666,11 @@ export class LiveSkydiveHost extends EventEmitter {
       receiptTimeoutMs: this.#params.receiptTimeoutMs,
       isSecureInputActive: () =>
         this.#privacyHoldActive || this.#composition.secureInput,
+      onRequestWakeCapture: (reason) => {
+        if (this.#companionConnected && this.#server.isClientConnected) {
+          this.wakeCapture(reason);
+        }
+      },
       onBeforeDispatch: (cmdId, summary) => {
         if (!this.#privacyHoldActive) {
           this.#memory?.beforeDispatch(cmdId, summary);

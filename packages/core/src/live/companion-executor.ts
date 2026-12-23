@@ -50,6 +50,9 @@ import type {
 
 const DEFAULT_TASK_LEASE_TTL_MS = 60_000;
 const DEFAULT_OVERLAY_TTL_MS = 4_000;
+const DEFAULT_STALE_CONTEXT_META_WAIT_MS = 350;
+const DEFAULT_POST_OPEN_META_WAIT_MS = 300;
+const DEFAULT_POST_OPEN_AX_ALIGN_WAIT_MS = 40;
 const MAX_AX_HISTORY_FRAMES = 32;
 const MAX_INK_POINTS = 256;
 const DEFAULT_SHAPE_SEGMENTS = 24;
@@ -130,7 +133,10 @@ export interface CompanionExecutorOptions {
   readonly preemptLease?: boolean;
   readonly shouldSendSessionLease?: () => boolean;
   readonly receiptTimeoutMs?: number;
+  readonly staleContextFreshMetaTimeoutMs?: number;
+  readonly postOpenFreshMetaTimeoutMs?: number;
   readonly isSecureInputActive?: () => boolean;
+  readonly onRequestWakeCapture?: (reason: string) => void;
   readonly onBeforeDispatch?: (cmdId: string, summary: string) => void;
   readonly onAbortDispatch?: (cmdId: string) => void;
   readonly onSay?: (text: string) => void | Promise<void>;
@@ -157,6 +163,21 @@ interface PendingReceiptOutcome {
 
 interface PendingReceiptWaiter {
   readonly resolve: (outcome: PendingReceiptOutcome) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly cleanupAbort: () => void;
+}
+
+interface FreshMetaWaiter {
+  readonly prevSeq: number;
+  readonly prevMono: number | undefined;
+  readonly resolve: (fresh: boolean) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly cleanupAbort: () => void;
+}
+
+interface FreshAxWaiter {
+  readonly expectedBundleId: string;
+  readonly resolve: (aligned: boolean) => void;
   readonly timer: ReturnType<typeof setTimeout>;
   readonly cleanupAbort: () => void;
 }
@@ -316,7 +337,10 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #preemptLease: boolean;
   readonly #shouldSendSessionLease: () => boolean;
   readonly #receiptTimeoutMs: number;
+  readonly #staleContextFreshMetaTimeoutMs: number;
+  readonly #postOpenFreshMetaTimeoutMs: number;
   readonly #isExternalSecureInput: (() => boolean) | undefined;
+  readonly #onRequestWakeCapture: ((reason: string) => void) | undefined;
   readonly #onBeforeDispatch:
     | ((cmdId: string, summary: string) => void)
     | undefined;
@@ -340,15 +364,19 @@ export class CompanionExecutor implements LiveExecutor {
 
   #latestMeta: MediaFrameMetaData | undefined;
   #latestAx: AxElementsData | undefined;
+  #everReceivedAx = false;
   readonly #axByCompanionSeq = new Map<number, AxElementsData>();
   #secureInputFlag = false;
 
   #taskActive = false;
   #taskLease: DesktopActuatorLease | undefined;
   #leaseSeq = 0;
+  #batchSeq = 0;
   #mouseHeld = false;
   #anyHeldDuringTask = false;
   readonly #pendingReceipts = new Map<string, PendingReceiptWaiter>();
+  readonly #frameMetaWaiters = new Set<FreshMetaWaiter>();
+  readonly #axAlignWaiters = new Set<FreshAxWaiter>();
   readonly #unsettledInputsBySession = new Map<string, Set<() => void>>();
 
   constructor(options: CompanionExecutorOptions) {
@@ -366,7 +394,13 @@ export class CompanionExecutor implements LiveExecutor {
     this.#shouldSendSessionLease = options.shouldSendSessionLease ?? (() => true);
     this.#receiptTimeoutMs =
       options.receiptTimeoutMs ?? LIVE_PARAMS.receiptTimeoutMs;
+    this.#staleContextFreshMetaTimeoutMs =
+      options.staleContextFreshMetaTimeoutMs ??
+      DEFAULT_STALE_CONTEXT_META_WAIT_MS;
+    this.#postOpenFreshMetaTimeoutMs =
+      options.postOpenFreshMetaTimeoutMs ?? DEFAULT_POST_OPEN_META_WAIT_MS;
     this.#isExternalSecureInput = options.isSecureInputActive;
+    this.#onRequestWakeCapture = options.onRequestWakeCapture;
     this.#onBeforeDispatch = options.onBeforeDispatch;
     this.#onAbortDispatch = options.onAbortDispatch;
     this.#onSay = options.onSay;
@@ -427,6 +461,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   dispose(): void {
     this.#flushAllReceipts("shutdown");
+    this.#flushAllMetaAndAxWaiters();
     this.#releaseTaskLease("shutdown");
     if (this.#ownsLeaseManager) {
       this.#leaseManager.dispose();
@@ -450,15 +485,36 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       this.#rememberAxForSeq(meta.seq, this.#latestAx);
     }
+    if (this.#frameMetaWaiters.size > 0) {
+      for (const waiter of [...this.#frameMetaWaiters]) {
+        if (this.#isMetaNewer(meta, waiter.prevSeq, waiter.prevMono)) {
+          this.#frameMetaWaiters.delete(waiter);
+          clearTimeout(waiter.timer);
+          waiter.cleanupAbort();
+          waiter.resolve(true);
+        }
+      }
+    }
   }
 
   onAxElements(ax: AxElementsData): void {
     if (isProtectedBundleId(ax.target_bundle_id)) return;
     const sanitized = sanitizeAxElements(ax);
+    this.#everReceivedAx = true;
     this.#latestAx = sanitized;
     this.#rememberAxForSeq(sanitized.frame_seq, sanitized);
     if (this.#latestMeta && this.#latestMeta.seq !== sanitized.frame_seq) {
       this.#rememberAxForSeq(this.#latestMeta.seq, sanitized);
+    }
+    if (this.#axAlignWaiters.size > 0) {
+      for (const waiter of [...this.#axAlignWaiters]) {
+        if (sanitized.target_bundle_id === waiter.expectedBundleId) {
+          this.#axAlignWaiters.delete(waiter);
+          clearTimeout(waiter.timer);
+          waiter.cleanupAbort();
+          waiter.resolve(true);
+        }
+      }
     }
   }
 
@@ -517,11 +573,14 @@ export class CompanionExecutor implements LiveExecutor {
 
   onDisconnected(): void {
     this.#flushAllReceipts("companion_disconnected");
+    this.#flushAllMetaAndAxWaiters();
     this.#releaseTaskLease("ipc_disconnected");
+    this.#batchSeq = 0;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
     this.#latestMeta = undefined;
     this.#latestAx = undefined;
+    this.#everReceivedAx = false;
     this.#axByCompanionSeq.clear();
   }
 
@@ -558,11 +617,21 @@ export class CompanionExecutor implements LiveExecutor {
     if (mode !== "drive" && mode !== "background") {
       return;
     }
+    const captureMonotonicMs = this.#latestMeta?.capture_monotonic_ms;
+    const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
     const payload: ComputerCommandsData = {
       cmd_id: this.#randomId(),
       mode,
       frame_seq: this.#latestMeta?.seq ?? 0,
       frame_gen: this.#latestMeta?.frame_gen ?? 0,
+      batch_seq: ++this.#batchSeq,
+      ...(captureMonotonicMs !== undefined &&
+      Number.isFinite(captureMonotonicMs)
+        ? { input_capture_monotonic_ms: captureMonotonicMs }
+        : {}),
+      ...(captureNtpMs !== undefined && Number.isFinite(captureNtpMs)
+        ? { input_capture_ntp_ms: captureNtpMs }
+        : {}),
       ...(this.#taskLease ? { lease_epoch: this.#taskLease.epoch } : {}),
       cmds: [{ line: "release all", verb: "release", args: ["all"] }],
     };
@@ -779,8 +848,8 @@ export class CompanionExecutor implements LiveExecutor {
       return this.#finishResult(cmd, startedAt, false, "guide_mode_readonly");
     }
 
-    const built = this.#buildGuiCommands(cmd, frame);
-    if (!built) {
+    const initialBuilt = this.#buildGuiCommands(cmd, frame);
+    if (!initialBuilt) {
       return this.#finishResult(
         cmd,
         startedAt,
@@ -788,6 +857,7 @@ export class CompanionExecutor implements LiveExecutor {
         `unsupported_gui_verb:${cmd.verb}`,
       );
     }
+    let built = initialBuilt;
 
     if (
       built.preDownTarget &&
@@ -848,16 +918,32 @@ export class CompanionExecutor implements LiveExecutor {
         return this.#finishResult(cmd, startedAt, false, "aborted");
       }
 
+      if (retriedContext) {
+        built = this.#buildGuiCommands(cmd, frame) ?? built;
+      }
+
       const cmdId = this.#randomId();
       const sessionId = this.#getSessionId();
       const summary = built.cmds.map((c) => c.line).join("; ") || cmd.raw;
       const frameSeq = this.#latestMeta?.seq ?? frame?.companionSeq ?? 0;
       const frameGen = this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0;
+      const captureMonotonicMs =
+        this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
+      const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
+      const preOpenBundleId = this.#latestMeta?.frontmost_bundle_id;
       const payload: ComputerCommandsData = {
         cmd_id: cmdId,
         mode,
         frame_seq: frameSeq,
         frame_gen: frameGen,
+        batch_seq: ++this.#batchSeq,
+        ...(captureMonotonicMs !== undefined &&
+        Number.isFinite(captureMonotonicMs)
+          ? { input_capture_monotonic_ms: captureMonotonicMs }
+          : {}),
+        ...(captureNtpMs !== undefined && Number.isFinite(captureNtpMs)
+          ? { input_capture_ntp_ms: captureNtpMs }
+          : {}),
         ...(needsLease && this.#taskLease
           ? { lease_epoch: this.#taskLease.epoch }
           : {}),
@@ -918,11 +1004,54 @@ export class CompanionExecutor implements LiveExecutor {
           code === "stale_display_frame")
       ) {
         retriedContext = true;
+        await this.#waitForFreshFrameMeta(
+          frameSeq,
+          captureMonotonicMs,
+          this.#staleContextFreshMetaTimeoutMs,
+          signal,
+          "stale_context_retry",
+        );
         continue;
       }
 
       if (receipt.ok && built.releasesMouse) {
         this.#mouseHeld = false;
+      }
+
+      if (
+        receipt.ok &&
+        !signal.aborted &&
+        (cmd.verb === "open_app" || cmd.verb === "open_url")
+      ) {
+        const waitStarted = this.#clock();
+        const gotFresh = await this.#waitForFreshFrameMeta(
+          frameSeq,
+          captureMonotonicMs,
+          this.#postOpenFreshMetaTimeoutMs,
+          signal,
+          "post_open_activation",
+        );
+        const newBundleId = this.#latestMeta?.frontmost_bundle_id;
+        if (
+          gotFresh &&
+          !signal.aborted &&
+          this.#everReceivedAx &&
+          newBundleId &&
+          newBundleId !== preOpenBundleId &&
+          this.#latestAx?.target_bundle_id !== newBundleId
+        ) {
+          const remainingBudget = Math.max(
+            0,
+            this.#postOpenFreshMetaTimeoutMs - (this.#clock() - waitStarted),
+          );
+          if (remainingBudget > 0) {
+            await this.#waitForAxBundleAlign(
+              newBundleId,
+              Math.min(DEFAULT_POST_OPEN_AX_ALIGN_WAIT_MS, remainingBudget),
+              signal,
+            );
+          }
+        }
       }
 
       const errorText = receipt.ok
@@ -1657,6 +1786,122 @@ export class CompanionExecutor implements LiveExecutor {
       });
     }
     this.#pendingReceipts.clear();
+  }
+
+  #isMetaNewer(
+    meta: MediaFrameMetaData,
+    prevSeq: number,
+    prevMono: number | undefined,
+  ): boolean {
+    if (meta.seq > prevSeq) return true;
+    if (meta.capture_monotonic_ms !== undefined) {
+      if (prevMono === undefined) return true;
+      if (meta.capture_monotonic_ms > prevMono) return true;
+    }
+    return false;
+  }
+
+  #waitForFreshFrameMeta(
+    prevSeq: number,
+    prevMono: number | undefined,
+    timeoutMs: number,
+    signal: AbortSignal,
+    reason: string,
+  ): Promise<boolean> {
+    if (signal.aborted || !this.#transport.isClientConnected) {
+      return Promise.resolve(false);
+    }
+    if (
+      this.#latestMeta &&
+      this.#isMetaNewer(this.#latestMeta, prevSeq, prevMono)
+    ) {
+      return Promise.resolve(true);
+    }
+    const bounded = Math.max(0, Math.round(timeoutMs));
+    if (bounded === 0) {
+      return Promise.resolve(false);
+    }
+    this.#onRequestWakeCapture?.(reason);
+    if (
+      this.#latestMeta &&
+      this.#isMetaNewer(this.#latestMeta, prevSeq, prevMono)
+    ) {
+      return Promise.resolve(true);
+    }
+    return new Promise<boolean>((resolve) => {
+      const onAbort = (): void => {
+        if (!this.#frameMetaWaiters.delete(waiter)) return;
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        if (!this.#frameMetaWaiters.delete(waiter)) return;
+        signal.removeEventListener("abort", onAbort);
+        resolve(false);
+      }, bounded);
+      timer.unref?.();
+
+      const waiter: FreshMetaWaiter = {
+        prevSeq,
+        prevMono,
+        resolve,
+        timer,
+        cleanupAbort: () => signal.removeEventListener("abort", onAbort),
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.#frameMetaWaiters.add(waiter);
+    });
+  }
+
+  #waitForAxBundleAlign(
+    expectedBundleId: string,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (signal.aborted || !this.#transport.isClientConnected) {
+      return Promise.resolve(false);
+    }
+    if (this.#latestAx?.target_bundle_id === expectedBundleId) {
+      return Promise.resolve(true);
+    }
+    const bounded = Math.max(1, Math.round(timeoutMs));
+    return new Promise<boolean>((resolve) => {
+      const onAbort = (): void => {
+        if (!this.#axAlignWaiters.delete(waiter)) return;
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        if (!this.#axAlignWaiters.delete(waiter)) return;
+        signal.removeEventListener("abort", onAbort);
+        resolve(false);
+      }, bounded);
+      timer.unref?.();
+
+      const waiter: FreshAxWaiter = {
+        expectedBundleId,
+        resolve,
+        timer,
+        cleanupAbort: () => signal.removeEventListener("abort", onAbort),
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.#axAlignWaiters.add(waiter);
+    });
+  }
+
+  #flushAllMetaAndAxWaiters(): void {
+    for (const waiter of this.#frameMetaWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.cleanupAbort();
+      waiter.resolve(false);
+    }
+    this.#frameMetaWaiters.clear();
+    for (const waiter of this.#axAlignWaiters) {
+      clearTimeout(waiter.timer);
+      waiter.cleanupAbort();
+      waiter.resolve(false);
+    }
+    this.#axAlignWaiters.clear();
   }
 
   #describeActionLabel(cmd: LiveCommand): string {
