@@ -90,7 +90,9 @@ export interface SlowGearReflectOutput {
 
 const THINK_BLOCK_RE = /<(?:think|thinking|reasoning)>[\s\S]*?<\/(?:think|thinking|reasoning)>/gi;
 const CODE_FENCE_RE = /```(?:json|jsonc)?\s*([\s\S]*?)```/gi;
-const SHELL_DIRECTIVE_RE = /^run_shell(?:\s+([\s\S]+))?$/i;
+const SHELL_DIRECTIVE_RE = /^run_(?:shell|bash)(?:\s+([\s\S]+))?$/i;
+const FALLBACK_SANITIZED_PLAN =
+  "Inspect the visible screen directly and proceed with the next concrete GUI or reply action.";
 
 const DECISION_KEYS = new Set([
   "task_completed",
@@ -301,7 +303,10 @@ export function parseWatchCleanupJson(
   return undefined;
 }
 
-/** Parses `run_shell <cmd>` when `nextActionPlan` is a shell tool directive. */
+/**
+ * Parses `run_shell <cmd>` or `run_bash <cmd>` when `nextActionPlan` is a shell
+ * tool directive.
+ */
 export function parseShellDirective(plan: string): string | undefined {
   let trimmed = plan.trim();
   if (
@@ -315,6 +320,33 @@ export function parseShellDirective(plan: string): string | undefined {
   const match = SHELL_DIRECTIVE_RE.exec(trimmed);
   if (!match) return undefined;
   return (match[1] ?? "").trim();
+}
+
+/**
+ * Strips any unexecuted Slow-gear tool directive (`recall_history`,
+ * `run_shell`, or `run_bash`) before handing `nextActionPlan` to Fast gear.
+ */
+export function sanitizeSlowPlanForFastGear(plan: string): string {
+  const trimmed = plan.trim();
+  if (!trimmed) return "";
+  if (
+    parseRecallDirective(trimmed) !== undefined ||
+    parseShellDirective(trimmed) !== undefined
+  ) {
+    return FALLBACK_SANITIZED_PLAN;
+  }
+  const keptLines = trimmed
+    .split(/\r?\n/)
+    .filter((line) => {
+      const candidate = line.trim();
+      if (!candidate) return true;
+      return (
+        parseRecallDirective(candidate) === undefined &&
+        parseShellDirective(candidate) === undefined
+      );
+    });
+  const joined = keptLines.join("\n").trim();
+  return joined.length > 0 ? joined : FALLBACK_SANITIZED_PLAN;
 }
 
 function frameToLedgerImage(frame: LiveFrame): LedgerImage {
@@ -533,16 +565,14 @@ export class SlowGear {
 
     // Never leak a raw unexecuted tool directive to the Fast gear after hitting
     // the tool-round cap.
-    if (
-      !decision.taskCompleted &&
-      (parseRecallDirective(decision.nextActionPlan) !== undefined ||
-        parseShellDirective(decision.nextActionPlan) !== undefined)
-    ) {
-      decision = {
-        ...decision,
-        nextActionPlan:
-          "Inspect the visible screen directly and proceed with the next concrete GUI or reply action.",
-      };
+    if (!decision.taskCompleted) {
+      const sanitized = sanitizeSlowPlanForFastGear(decision.nextActionPlan);
+      if (sanitized !== decision.nextActionPlan.trim()) {
+        decision = {
+          ...decision,
+          nextActionPlan: sanitized,
+        };
+      }
     }
 
     const elapsedMs = Math.max(0, this.#clock() - startedAt);

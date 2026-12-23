@@ -1,5 +1,13 @@
 import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import {
+  DEFAULT_MAX_SHELL_OUTPUT_CHARS,
+  DEFAULT_SHELL_TIMEOUT_MS,
+  findDangerousShellPattern,
+} from "../packages/core/src/engine/readonly-probes.js";
 import {
   BINARY_KIND_JPEG,
   DEFAULT_FULL_DUPLEX_TUNING,
@@ -518,6 +526,123 @@ describe("Full-Power Tuning Profile, System Audio, Shell Probe & Unrestricted Ex
     } finally {
       await unrestrictedConn.client.close();
       await unrestrictedEngine.stop("shutdown");
+    }
+  });
+
+  it("blocks catastrophic destructive shell commands while allowing inspection, calculation, and scoped temp cleanup (spec §19.5)", async () => {
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "skydive-shell-safety-"),
+    );
+    try {
+      const sampleFile = path.join(tmpDir, "notes.txt");
+      const tempScratch = path.join(tmpDir, "scratch.tmp");
+      fs.writeFileSync(sampleFile, "alpha\nbeta\nshutdown_note\ngamma\n", "utf8");
+      fs.writeFileSync(tempScratch, "ephemeral", "utf8");
+
+      const executor = new ReadOnlyProbeExecutor({
+        workspaceRoot: tmpDir,
+        allowShellProbe: true,
+      });
+      expect(executor.shellTimeoutMs).toBe(DEFAULT_SHELL_TIMEOUT_MS);
+      expect(executor.shellTimeoutMs).toBe(30_000);
+      expect(executor.maxShellOutputChars).toBe(DEFAULT_MAX_SHELL_OUTPUT_CHARS);
+      expect(executor.maxShellOutputChars).toBe(16_384);
+
+      const catastrophicCommands = [
+        "rm -rf /",
+        "rm -fr /",
+        "sudo rm -rf /*",
+        "rm -rf ~",
+        "rm -rf ~/",
+        "rm -rf $HOME",
+        'rm -rf "${HOME}"',
+        "rm --no-preserve-root -rf /",
+        "mkfs.ext4 /dev/sda1",
+        "mkfs -t apfs /dev/disk2",
+        "dd if=/dev/zero of=/dev/disk0 bs=1m",
+        "diskutil eraseDisk JHFS+ Wipe /dev/disk2",
+        "diskutil partitionDisk /dev/disk2 GPT JHFS+ Wipe 100%",
+        "format C: /Q",
+        "shutdown -h now",
+        "sudo reboot",
+        "halt",
+        "poweroff",
+        "init 0",
+        "init 6",
+        ":(){:|:&};:",
+        "echo harmless && rm -rf /",
+        'bash -lc "rm -rf ~"',
+      ];
+
+      for (const dangerous of catastrophicCommands) {
+        expect(findDangerousShellPattern(dangerous), dangerous).toBeDefined();
+        const res = await executor.execute({
+          kind: "shell",
+          command: dangerous,
+        });
+        expect(res, dangerous).toMatchObject({
+          ok: false,
+          kind: "shell",
+          blocked: true,
+          reason: "dangerous_shell_command",
+        });
+      }
+
+      // Normal read-only inspection, git, scripting calculations, grep for keywords like "shutdown",
+      // and deleting a specific temp file must NOT be false-positively blocked.
+      const allowedChecks: Array<{
+        readonly cmd: string;
+        readonly expectSubstring?: string;
+      }> = [
+        { cmd: "ls -la", expectSubstring: "notes.txt" },
+        { cmd: "find . -maxdepth 1 -name '*.txt'", expectSubstring: "notes.txt" },
+        { cmd: "cat notes.txt", expectSubstring: "alpha" },
+        { cmd: "head -n 1 notes.txt", expectSubstring: "alpha" },
+        { cmd: "tail -n 1 notes.txt", expectSubstring: "gamma" },
+        { cmd: "grep shutdown notes.txt", expectSubstring: "shutdown_note" },
+        { cmd: "echo 'format check ok'", expectSubstring: "format check ok" },
+        {
+          cmd: 'node -e "console.log(6 * 7)"',
+          expectSubstring: "42",
+        },
+        {
+          cmd: `python3 -c "print(sum(range(1, 11)))"`,
+          expectSubstring: "55",
+        },
+        {
+          cmd: `git status --short || true`,
+        },
+        {
+          cmd: `rm -f "${tempScratch}" && test ! -e "${tempScratch}" && echo "temp_removed"`,
+          expectSubstring: "temp_removed",
+        },
+      ];
+
+      for (const item of allowedChecks) {
+        expect(findDangerousShellPattern(item.cmd), item.cmd).toBeUndefined();
+        const res = await executor.execute({
+          kind: "shell",
+          command: item.cmd,
+        });
+        expect(res.ok, `${item.cmd}: ${res.summary}`).toBe(true);
+        expect(res.blocked).toBeUndefined();
+        if (item.expectSubstring) {
+          const stdoutText =
+            typeof res.data?.stdout === "string" ? res.data.stdout : "";
+          expect(stdoutText).toContain(item.expectSubstring);
+        }
+      }
+
+      // Verify 16KB stdout truncation still holds on default executor.
+      const largeOut = await executor.execute({
+        kind: "shell",
+        command: `node -e "process.stdout.write('X'.repeat(20000))"`,
+      });
+      expect(largeOut.ok).toBe(true);
+      expect(largeOut.data?.truncated).toBe(true);
+      expect((largeOut.data?.stdout as string).length).toBe(16_384);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

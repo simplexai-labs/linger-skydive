@@ -683,7 +683,10 @@ export class LiveSkydiveHost extends EventEmitter {
         if (!this.#privacyHoldActive) {
           this.#memory?.noteReply(text);
         }
-        this.#dispatchSay(text, !this.#privacyHoldActive);
+        this.#dispatchSay(
+          text,
+          this.#settings.spokenRepliesEnabled && !this.#privacyHoldActive,
+        );
       },
       onCaption: (text) => {
         if (this.#server.isClientConnected) {
@@ -865,7 +868,9 @@ export class LiveSkydiveHost extends EventEmitter {
         });
       },
       onSendTtsPcmChunk: (pcm24k) => {
-        if (this.#privacyHoldActive) return;
+        if (this.#privacyHoldActive || !this.#settings.spokenRepliesEnabled) {
+          return;
+        }
         this.#sendTtsBinaryChunk(pcm24k);
       },
       onTranscript: (text) => {
@@ -1386,6 +1391,25 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#voice.supersedeRecognition();
       void this.#loop.stop("mode_changed");
       this.#frameRing.clearSensitive();
+    }
+
+    if (
+      normalized.canonicalIds.includes("spokenRepliesEnabled") &&
+      !this.#settings.spokenRepliesEnabled
+    ) {
+      const audioActive =
+        this.#companionSpeaking ||
+        this.#ttsStreaming ||
+        this.#isSpeakerEchoGated() ||
+        this.#voice.hasActiveXaiResponse ||
+        this.#estimatedPcmPlayoutEndMs > this.#clock();
+      this.#clearPlaybackEchoState();
+      this.#abortStreamingTts();
+      if (audioActive && this.#server.isClientConnected) {
+        this.#server.sendJson("audio.clear", {
+          reason: "voice_reconfigure",
+        });
+      }
     }
 
     // Never fail settings writes during `secure_input` / privacy hold: apply
@@ -2481,7 +2505,10 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#memory?.noteReply(collector.doneSummary);
       }
       if (this.#activeTurnAllowSpokenReply) {
-        this.#dispatchSay(collector.doneSummary, !this.#privacyHoldActive);
+        this.#dispatchSay(
+          collector.doneSummary,
+          this.#settings.spokenRepliesEnabled && !this.#privacyHoldActive,
+        );
       }
     }
 
@@ -3806,13 +3833,15 @@ export class LiveSkydiveHost extends EventEmitter {
   #dispatchSay(text: string, speak: boolean): void {
     const trimmed = text.trim();
     if (!trimmed) return;
-    if (
-      !speak ||
-      !this.#settings.spokenRepliesEnabled ||
-      !this.#activeTurnAllowSpokenReply ||
-      this.#voice.voiceMode === "off" ||
-      this.#voice.voiceMode === "xai-live"
-    ) {
+    const shouldSpeak = Boolean(
+      speak &&
+        this.#settings.spokenRepliesEnabled &&
+        !this.#privacyHoldActive &&
+        this.#activeTurnAllowSpokenReply &&
+        this.#voice.voiceMode !== "off" &&
+        this.#voice.voiceMode !== "xai-live",
+    );
+    if (!shouldSpeak) {
       this.#server.sendJson("say", { text: trimmed, speak: false });
       return;
     }
@@ -3833,6 +3862,8 @@ export class LiveSkydiveHost extends EventEmitter {
     const expectedGen = this.#ttsGeneration;
     const runUtterance = async (): Promise<void> => {
       if (
+        !this.#settings.spokenRepliesEnabled ||
+        this.#privacyHoldActive ||
         this.#ttsGeneration !== expectedGen ||
         !this.#server.isClientConnected
       ) {
@@ -3847,6 +3878,8 @@ export class LiveSkydiveHost extends EventEmitter {
         })) {
           if (
             controller.signal.aborted ||
+            !this.#settings.spokenRepliesEnabled ||
+            this.#privacyHoldActive ||
             this.#ttsGeneration !== expectedGen ||
             !this.#server.isClientConnected
           ) {

@@ -3,7 +3,12 @@ import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
 import { STALE_FRAME_WARNING } from "./prompts.js";
-import { parseSlowDecisionJson, parseWatchCleanupJson } from "./slow-gear.js";
+import {
+  parseShellDirective,
+  parseSlowDecisionJson,
+  parseWatchCleanupJson,
+  sanitizeSlowPlanForFastGear,
+} from "./slow-gear.js";
 import type {
   ChatMessage,
   LiveActionResult,
@@ -918,5 +923,95 @@ describe("LiveLoop & SlowGear", () => {
     expect(detectCycle(["a", "b", "c", "a", "b", "c"])).toBe(3);
     expect(isExplicitRepeatRequest("press 5 three times")).toBe(true);
     expect(isExplicitRepeatRequest("open safari")).toBe(false);
+  });
+
+  it("executes run_bash alias identically to run_shell in SlowGear and sanitizes capped run_bash directives (spec §19.4)", async () => {
+    expect(parseShellDirective("run_shell echo hello")).toBe("echo hello");
+    expect(parseShellDirective("run_bash echo hello")).toBe("echo hello");
+    expect(parseShellDirective("`run_bash ls -la`")).toBe("ls -la");
+    expect(sanitizeSlowPlanForFastGear("run_bash echo leak")).not.toContain(
+      "run_bash",
+    );
+    expect(
+      sanitizeSlowPlanForFastGear("run_bash echo leak\nclick 120 140"),
+    ).toBe("click 120 140");
+
+    const clock = new FakeClock();
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    const metrics = new FakeMetrics();
+
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      metrics,
+      params: { slowMaxToolRounds: 2 },
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+
+    // 1. `run_bash echo hello` executes through SlowGear and returns stdout to the next Slow turn.
+    model.enqueueFast(['escalate "check bash alias"\n']);
+    model.enqueueSlow(
+      {
+        content:
+          '{"task_completed": false, "should_continue": true, "next_action_plan": "run_bash echo hello"}',
+        elapsedMs: 15,
+      },
+      {
+        content:
+          '{"task_completed": true, "should_continue": false, "next_action_plan": "say \\"Bash said hello\\""}',
+        elapsedMs: 15,
+      },
+    );
+
+    const completed = await loop.submitTask("Run bash hello");
+    expect(completed.status).toBe("completed");
+    expect(metrics.counters.toolRounds).toBe(1);
+    const slowFollowUp = model.slowRequests[1]!;
+    const followUpText = extractMessageText(
+      slowFollowUp[slowFollowUp.length - 1],
+    );
+    expect(followUpText).toContain("run_bash echo hello");
+    expect(followUpText).toContain("hello");
+
+    // 2. When `slowMaxToolRounds` cap is reached with a trailing `run_bash` directive,
+    // Fast gear receives the sanitized fallback plan (never a raw `run_bash` line).
+    model.enqueueFast(
+      ['escalate "cap bash alias"\n'],
+      ['say "Proceeding safely"\ndone "finished"\n'],
+    );
+    model.enqueueSlow(
+      {
+        content:
+          '{"task_completed": false, "should_continue": true, "next_action_plan": "run_bash echo round1"}',
+        elapsedMs: 10,
+      },
+      {
+        content:
+          '{"task_completed": false, "should_continue": true, "next_action_plan": "run_bash echo round2"}',
+        elapsedMs: 10,
+      },
+      {
+        content:
+          '{"task_completed": false, "should_continue": true, "next_action_plan": "run_bash echo leaked_cap"}',
+        elapsedMs: 10,
+      },
+    );
+
+    const capped = await loop.submitTask("Test run_bash cap sanitization");
+    expect(capped.status).toBe("completed");
+    const afterSlowFastReq = model.fastRequests[model.fastRequests.length - 1]!;
+    const afterSlowUserText = extractMessageText(
+      afterSlowFastReq[afterSlowFastReq.length - 1],
+    );
+    expect(afterSlowUserText).not.toContain("run_bash echo leaked_cap");
+    expect(afterSlowUserText).toContain(
+      "Inspect the visible screen directly and proceed with the next concrete GUI or reply action.",
+    );
+
+    await loop.close();
   });
 });

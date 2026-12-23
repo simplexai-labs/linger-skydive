@@ -149,6 +149,364 @@ function isPathInsideRoot(realRoot: string, targetPath: string): boolean {
   return !path.isAbsolute(rel);
 }
 
+const FORK_BOMB_PATTERNS: readonly RegExp[] = [
+  /:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
+  /\b([a-zA-Z0-9_.:]+)\s*\(\s*\)\s*\{\s*\1\s*\|\s*\1\s*&\s*\}\s*;?\s*\1\b/,
+];
+
+const SHELL_WRAPPER_BINS = new Set([
+  "sudo",
+  "env",
+  "nohup",
+  "nice",
+  "time",
+  "command",
+  "builtin",
+  "exec",
+  "doas",
+]);
+
+const SUBSHELL_BINS = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "dash",
+  "ksh",
+  "pwsh",
+  "powershell",
+  "powershell.exe",
+  "cmd",
+  "cmd.exe",
+]);
+
+function stripMatchingQuotes(token: string): string {
+  if (
+    token.length >= 2 &&
+    ((token.startsWith('"') && token.endsWith('"')) ||
+      (token.startsWith("'") && token.endsWith("'")))
+  ) {
+    return token.slice(1, -1);
+  }
+  return token;
+}
+
+function splitUnquotedShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | undefined;
+  let escaped = false;
+
+  const pushCurrent = (): void => {
+    const trimmed = current.trim();
+    if (trimmed.length > 0) segments.push(trimmed);
+    current = "";
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "|" || ch === "`") {
+      pushCurrent();
+      continue;
+    }
+    if (ch === "&") {
+      pushCurrent();
+      if (command[i + 1] === "&") i += 1;
+      continue;
+    }
+    if (ch === "$" && command[i + 1] === "(") {
+      pushCurrent();
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      pushCurrent();
+      continue;
+    }
+    current += ch;
+  }
+  pushCurrent();
+  return segments;
+}
+
+function tokenizeShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | undefined;
+  let escaped = false;
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) {
+        quote = undefined;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function unwrapCommandTokens(tokens: readonly string[]): {
+  readonly bin: string;
+  readonly args: readonly string[];
+} | undefined {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const raw = stripMatchingQuotes(tokens[idx] ?? "").trim();
+    if (!raw) {
+      idx += 1;
+      continue;
+    }
+    // Skip leading VAR=value assignments.
+    if (/^[a-zA-Z_][a-zA-Z0-9_]*=/.test(raw)) {
+      idx += 1;
+      continue;
+    }
+    const base = raw.replace(/^.*[/\\]/, "").toLowerCase();
+    if (SHELL_WRAPPER_BINS.has(base)) {
+      idx += 1;
+      // Consume wrapper flags (e.g. `sudo -n -u root`, `nice -n 10`).
+      while (idx < tokens.length) {
+        const flag = tokens[idx] ?? "";
+        if (!flag.startsWith("-") || flag === "--") {
+          if (flag === "--") idx += 1;
+          break;
+        }
+        if (
+          base === "sudo" &&
+          (flag === "-u" || flag === "-g" || flag === "-C" || flag === "-p")
+        ) {
+          idx += 2;
+          continue;
+        }
+        if (base === "nice" && flag === "-n") {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+      continue;
+    }
+    return {
+      bin: base,
+      args: tokens.slice(idx + 1).map(stripMatchingQuotes),
+    };
+  }
+  return undefined;
+}
+
+function isCatastrophicRmTarget(rawTarget: string): boolean {
+  const target = stripMatchingQuotes(rawTarget).trim();
+  if (!target) return false;
+  // Root filesystem targets: `/`, `//`, `/*`, `//*`, `/..`
+  if (/^\/+(?:\*+|\.\.)?$/.test(target)) return true;
+  // Home directory targets: `~`, `~/`, `~/*`, `$HOME`, `$HOME/`, `$HOME/*`, `${HOME}`, `${HOME}/*`
+  if (/^(?:~|\$HOME|\$\{HOME\})(?:\/+\*?|\/)?$/i.test(target)) return true;
+  // Top-level system user home roots: `/Users`, `/Users/*`, `/home`, `/home/*`
+  if (/^\/(?:Users|home)(?:\/+\*?|\/)?$/.test(target)) return true;
+  return false;
+}
+
+/**
+ * Inspects a shell command string before execution and returns a descriptive
+ * pattern identifier when the command matches a catastrophic destructive
+ * operation (spec §19.5), or `undefined` when safe to execute.
+ */
+export function findDangerousShellPattern(
+  command: string,
+  depth = 0,
+): string | undefined {
+  if (depth > 4) return undefined;
+  const trimmed = command.trim();
+  if (!trimmed) return undefined;
+
+  for (const bombPattern of FORK_BOMB_PATTERNS) {
+    if (bombPattern.test(trimmed)) {
+      return "fork_bomb";
+    }
+  }
+
+  for (const segment of splitUnquotedShellSegments(trimmed)) {
+    const tokens = tokenizeShellSegment(segment);
+    const unwrapped = unwrapCommandTokens(tokens);
+    if (!unwrapped) continue;
+    const { bin, args } = unwrapped;
+
+    // Inspect nested `sh -c "..."`, `bash -lc "..."`, `powershell -Command "..."`, `cmd /c "..."`.
+    if (SUBSHELL_BINS.has(bin)) {
+      for (let i = 0; i < args.length; i += 1) {
+        const arg = args[i] ?? "";
+        const lower = arg.toLowerCase();
+        if (
+          /^-[a-z]*c[a-z]*$/i.test(arg) ||
+          lower === "-command" ||
+          lower === "/c"
+        ) {
+          const inner = args[i + 1];
+          if (inner) {
+            const nestedMatch = findDangerousShellPattern(inner, depth + 1);
+            if (nestedMatch) return nestedMatch;
+          }
+        }
+      }
+      continue;
+    }
+
+    // 1. Recursive root/home deletion & `--no-preserve-root`.
+    if (bin === "rm") {
+      let isRecursive = false;
+      let endOfFlags = false;
+      const targets: string[] = [];
+
+      for (const arg of args) {
+        if (!endOfFlags && arg === "--") {
+          endOfFlags = true;
+          continue;
+        }
+        if (!endOfFlags && arg.startsWith("--")) {
+          const lowerFlag = arg.toLowerCase();
+          if (
+            lowerFlag === "--no-preserve-root" ||
+            lowerFlag.startsWith("--no-preserve-root=")
+          ) {
+            return "rm_no_preserve_root";
+          }
+          if (lowerFlag === "--recursive") {
+            isRecursive = true;
+          }
+          continue;
+        }
+        if (!endOfFlags && arg.startsWith("-") && arg.length > 1) {
+          if (/^-[a-zA-Z]*r[a-zA-Z]*$/i.test(arg)) {
+            isRecursive = true;
+          }
+          continue;
+        }
+        targets.push(arg);
+      }
+
+      if (isRecursive && targets.some(isCatastrophicRmTarget)) {
+        return "rm_recursive_root_or_home";
+      }
+    }
+
+    // 2. Filesystem / raw disk wipe (`mkfs`, `dd ... of=/dev/...`, `diskutil eraseDisk/partitionDisk`, `format ...`).
+    if (
+      bin === "mkfs" ||
+      bin.startsWith("mkfs.") ||
+      bin === "newfs" ||
+      bin.startsWith("newfs_")
+    ) {
+      return "mkfs_filesystem_wipe";
+    }
+
+    if (bin === "dd") {
+      for (const arg of args) {
+        if (
+          /^of=\/dev\/(?!null$|zero$|stdout$|stderr$|fd\/)/i.test(arg.trim())
+        ) {
+          return "dd_raw_device_write";
+        }
+      }
+    }
+
+    if (bin === "diskutil") {
+      const sub = (args[0] ?? "").toLowerCase();
+      const sub2 = (args[1] ?? "").toLowerCase();
+      if (
+        sub === "erasedisk" ||
+        sub === "erasevolume" ||
+        sub === "eraseoptical" ||
+        sub === "partitiondisk" ||
+        sub === "zerodisk" ||
+        sub === "randomdisk" ||
+        sub === "secureerase" ||
+        (sub === "apfs" &&
+          (sub2 === "deletecontainer" || sub2 === "erasevolume"))
+      ) {
+        return `diskutil_${sub}`;
+      }
+    }
+
+    if (bin === "format" && args.length > 0) {
+      const firstNonFlag = args.find((a) => !a.startsWith("-")) ?? args[0] ?? "";
+      if (
+        /^[a-zA-Z]:/.test(firstNonFlag) ||
+        firstNonFlag.startsWith("/dev/") ||
+        firstNonFlag.startsWith("\\\\.\\") ||
+        args.some((a) => /^\/(?:fs|q|p|x)\b/i.test(a))
+      ) {
+        return "format_disk";
+      }
+    }
+
+    // 3. System power / halt (`shutdown`, `reboot`, `halt`, `poweroff`, `init 0`, `init 6`).
+    if (
+      bin === "shutdown" ||
+      bin === "reboot" ||
+      bin === "halt" ||
+      bin === "poweroff"
+    ) {
+      return `system_${bin}`;
+    }
+
+    if (bin === "init" || bin === "telinit") {
+      const runlevel = args.find((a) => !a.startsWith("-"));
+      if (runlevel === "0" || runlevel === "6") {
+        return `init_${runlevel}`;
+      }
+    }
+  }
+
+  return undefined;
+}
+
 /**
  * Executes allowlisted Arbiter probes (`timeline`, `ax_tree`, `roi_zoom`,
  * `file_stat`, and opt-in `shell`) with workspace confinement, timeout/output
@@ -256,6 +614,17 @@ export class ReadOnlyProbeExecutor {
         blocked: false,
         reason: "empty_shell_command",
         summary: "Shell probe command must not be empty.",
+      };
+    }
+
+    const dangerousPattern = findDangerousShellPattern(command);
+    if (dangerousPattern !== undefined) {
+      return {
+        ok: false,
+        kind: "shell",
+        blocked: true,
+        reason: "dangerous_shell_command",
+        summary: `Blocked catastrophic shell command (${dangerousPattern}).`,
       };
     }
 

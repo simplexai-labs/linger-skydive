@@ -276,9 +276,11 @@ describe("Spec §16.1 Case 1: Streaming execution & SSE usage/thinking flags", (
       model: "qwen-vl-live",
       stream: true,
       max_tokens: 768,
+      temperature: 0.1,
       stream_options: { include_usage: true },
       chat_template_kwargs: { enable_thinking: false },
     });
+    expect(receivedBodies[0]).not.toHaveProperty("reasoning_effort");
   });
 });
 
@@ -1223,8 +1225,91 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     expect(slow.reasoning).toContain("Thinking...");
     expect(bodies[0]).toMatchObject({
       max_tokens: 6144,
+      temperature: 0.2,
+      chat_template_kwargs: { enable_thinking: true },
+      reasoning_effort: "low",
+    });
+  });
+
+  it("retries completeSlow once without reasoning_effort when an older local-vllm server returns HTTP 400", async () => {
+    const slowBodies: Record<string, unknown>[] = [];
+    const { baseUrl } = await startLocalServer((req, res) => {
+      void (async () => {
+        if (req.method === "POST" && req.url === "/v1/chat/completions") {
+          const body = await readJsonBody(req);
+          slowBodies.push(body);
+          if ("reasoning_effort" in body) {
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                error: {
+                  message:
+                    "Extra inputs are not permitted: unknown field reasoning_effort",
+                },
+              }),
+            );
+            return;
+          }
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    content:
+                      '{"task_completed": true, "should_continue": false, "next_action_plan": "done"}',
+                  },
+                },
+              ],
+            })}\n\n`,
+          );
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+        res.writeHead(404).end();
+      })();
+    });
+
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl,
+      model: "qwen-35b-legacy",
+    });
+    expect(client.providerProfile.key).toBe("local-vllm");
+
+    const slowFirst = await client.completeSlow(
+      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      new AbortController().signal,
+    );
+    expect(JSON.parse(slowFirst.content)).toEqual({
+      task_completed: true,
+      should_continue: false,
+      next_action_plan: "done",
+    });
+
+    // Attempt 1 sent both chat_template_kwargs.enable_thinking=true and reasoning_effort="low" at temperature=0.2.
+    expect(slowBodies).toHaveLength(2);
+    expect(slowBodies[0]).toMatchObject({
+      temperature: 0.2,
+      chat_template_kwargs: { enable_thinking: true },
+      reasoning_effort: "low",
+    });
+    // Automatic HTTP 400 retry stripped reasoning_effort while preserving temperature=0.2 and enable_thinking=true.
+    expect(slowBodies[1]).toMatchObject({
+      temperature: 0.2,
       chat_template_kwargs: { enable_thinking: true },
     });
+    expect(slowBodies[1]).not.toHaveProperty("reasoning_effort");
+
+    // Subsequent slow calls on the same endpoint remember that reasoning_effort is unsupported.
+    const slowSecond = await client.completeSlow(
+      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      new AbortController().signal,
+    );
+    expect(JSON.parse(slowSecond.content).task_completed).toBe(true);
+    expect(slowBodies).toHaveLength(3);
+    expect(slowBodies[2]).not.toHaveProperty("reasoning_effort");
   });
 
   it("fails over from 503 primary to fallback before tokens are yielded, and bridges non-HTTP ModelAdapters", async () => {

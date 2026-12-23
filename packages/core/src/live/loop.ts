@@ -46,6 +46,7 @@ import {
 } from "./prompts.js";
 import {
   SlowGear,
+  sanitizeSlowPlanForFastGear,
   type LiveShellRunner,
   type LiveWatchCleanupResult,
 } from "./slow-gear.js";
@@ -2067,7 +2068,7 @@ export class LiveLoop {
         };
       }
 
-      activePlan = slowRes.decision.nextActionPlan;
+      activePlan = sanitizeSlowPlanForFastGear(slowRes.decision.nextActionPlan);
       recalledSummary = slowRes.recalledSummary;
       burst = 0;
       consecutiveWaitSteps = 0;

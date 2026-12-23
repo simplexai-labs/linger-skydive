@@ -680,6 +680,7 @@ export class LiveModelClient implements LiveModel {
   #lastUsage: Usage | undefined;
   #maxModelLenDetected = false;
   #detectedMaxModelLen: number | undefined;
+  readonly #unsupportedReasoningEffortEndpoints = new Set<string>();
 
   constructor(options: LiveModelClientOptions = {}) {
     this.#params = resolveLiveParams(options.params);
@@ -736,6 +737,7 @@ export class LiveModelClient implements LiveModel {
     ) {
       this.#maxModelLenDetected = false;
       this.#detectedMaxModelLen = undefined;
+      this.#unsupportedReasoningEffortEndpoints.clear();
     }
     return nextPrimary;
   }
@@ -981,6 +983,10 @@ export class LiveModelClient implements LiveModel {
     return headers;
   }
 
+  #endpointKey(cfg: ResolvedLiveModelConfig): string {
+    return `${cfg.baseUrl}\0${cfg.model}`;
+  }
+
   #buildRequestBody(
     cfg: ResolvedLiveModelConfig,
     messages: readonly ChatMessage[],
@@ -1000,18 +1006,25 @@ export class LiveModelClient implements LiveModel {
       messages,
       stream: true,
       max_tokens: maxTokens,
-      temperature: 0.1,
+      temperature: gear === "slow" ? 0.2 : 0.1,
     };
 
     if (!omitStreamOptions) {
       body.stream_options = { include_usage: true };
     }
 
+    const skipReasoningEffort =
+      omitReasoningEffort ||
+      this.#unsupportedReasoningEffortEndpoints.has(this.#endpointKey(cfg));
+
     if (usesChatTemplateThinkingKwargs(cfg)) {
       body.chat_template_kwargs = {
         enable_thinking: gear === "slow",
       };
-    } else if (gear === "slow" && !omitReasoningEffort) {
+      if (gear === "slow" && !skipReasoningEffort) {
+        body.reasoning_effort = this.#params.slowReasoningEffort;
+      }
+    } else if (gear === "slow" && !skipReasoningEffort) {
       body.reasoning_effort = this.#params.slowReasoningEffort;
     }
 
@@ -1109,19 +1122,25 @@ export class LiveModelClient implements LiveModel {
 
     signal.throwIfAborted();
 
+    const initialBody = this.#buildRequestBody(cfg, messages, gear);
+    const sentReasoningEffort = "reasoning_effort" in initialBody;
+
     let response = await fetchFn(url, {
       method: "POST",
       headers,
-      body: JSON.stringify(this.#buildRequestBody(cfg, messages, gear)),
+      body: JSON.stringify(initialBody),
       signal,
     });
 
-    // Graceful retry if a strict cloud endpoint rejects `reasoning_effort` or `stream_options`.
+    // Graceful retry if an older vLLM/SGLang or strict cloud endpoint rejects
+    // `reasoning_effort` or `stream_options` with HTTP 400.
     if (!response.ok && response.status === 400) {
       const errText = await response.text().catch(() => "");
-      const rejectEffort =
-        gear === "slow" && /reasoning_effort/i.test(errText);
       const rejectStreamOpts = /stream_options/i.test(errText);
+      const rejectEffort =
+        gear === "slow" &&
+        sentReasoningEffort &&
+        (/reasoning_effort/i.test(errText) || !rejectStreamOpts);
       if (rejectEffort || rejectStreamOpts) {
         response = await fetchFn(url, {
           method: "POST",
@@ -1137,6 +1156,9 @@ export class LiveModelClient implements LiveModel {
           ),
           signal,
         });
+        if (response.ok && rejectEffort) {
+          this.#unsupportedReasoningEffortEndpoints.add(this.#endpointKey(cfg));
+        }
       } else {
         throw new LiveHttpStatusError(
           response.status,

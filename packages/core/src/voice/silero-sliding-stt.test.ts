@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import * as jpegJs from "jpeg-js";
@@ -19,6 +20,17 @@ import {
   type SkydiveLogger,
 } from "../protocol/types.js";
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
+import {
+  computeAcceptKey,
+  encodeCloseFrame,
+  encodeWebSocketFrame,
+  OPCODE_BINARY,
+  OPCODE_CLOSE,
+  OPCODE_TEXT,
+  parseHttpUpgradeRequest,
+  WebSocketFrameDecoder,
+} from "../transport/rfc6455.js";
+import { SKYDIVE_LOOPBACK_WS_TEST_TOKEN } from "./realtime-provider.js";
 import { int16ToBytesLE } from "./resampler.js";
 import {
   SILERO_VAD_WINDOW_SAMPLES,
@@ -893,5 +905,252 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
     expect(nextUtterance.action).toBe("started_speculative");
     await nextUtterance.taskPromise;
     expect(submittedPartials).toHaveLength(3);
+  });
+
+  it("Test 5 (spec §19.2): xai-live streams mic PCM immediately while gating local user_barge_in on Silero neural VAD, and falls back to energy barge-in if Silero fails", async () => {
+    const receivedJson: Array<Record<string, unknown>> = [];
+    let receivedBinaryBytes = 0;
+    let activeSocket: net.Socket | undefined;
+
+    const wsServer = net.createServer((socket) => {
+      activeSocket = socket;
+      let upgraded = false;
+      let headBuf: Buffer = Buffer.alloc(0);
+      const decoder = new WebSocketFrameDecoder({ requireMasked: true });
+
+      const handleWsChunk = (buf: Buffer): void => {
+        for (const frame of decoder.push(buf)) {
+          if (frame.opcode === OPCODE_TEXT) {
+            const parsed = JSON.parse(frame.payload.toString("utf8")) as Record<
+              string,
+              unknown
+            >;
+            receivedJson.push(parsed);
+            if (parsed.type === "session.update") {
+              socket.write(
+                encodeWebSocketFrame(
+                  OPCODE_TEXT,
+                  Buffer.from(
+                    JSON.stringify({ type: "session.updated" }),
+                    "utf8",
+                  ),
+                  false,
+                ),
+              );
+            }
+          } else if (frame.opcode === OPCODE_BINARY) {
+            receivedBinaryBytes += frame.payload.byteLength;
+          } else if (frame.opcode === OPCODE_CLOSE) {
+            socket.end(encodeCloseFrame(1000, "", false));
+          }
+        }
+      };
+
+      socket.on("data", (chunk: Buffer) => {
+        if (!upgraded) {
+          headBuf = Buffer.concat([headBuf, chunk]);
+          const head = parseHttpUpgradeRequest(headBuf);
+          if (!head) return;
+          const accept = computeAcceptKey(
+            head.headers["sec-websocket-key"] ?? "",
+          );
+          socket.write(
+            [
+              "HTTP/1.1 101 Switching Protocols",
+              "Upgrade: websocket",
+              "Connection: Upgrade",
+              `Sec-WebSocket-Accept: ${accept}`,
+              "",
+              "",
+            ].join("\r\n"),
+          );
+          upgraded = true;
+          if (head.remainder.byteLength > 0) {
+            handleWsChunk(head.remainder);
+          }
+          return;
+        }
+        handleWsChunk(chunk);
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      wsServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const port = (wsServer.address() as net.AddressInfo).port;
+    const sendServerEvent = (evt: Record<string, unknown>): void => {
+      if (!activeSocket || activeSocket.destroyed) return;
+      activeSocket.write(
+        encodeWebSocketFrame(
+          OPCODE_TEXT,
+          Buffer.from(JSON.stringify(evt), "utf8"),
+          false,
+        ),
+      );
+    };
+
+    let mockProb = 0.03;
+    let rejectPredict = false;
+    const mockSilero: NeuralVadModel = {
+      predict(win: Int16Array): Promise<number> {
+        expect(win.length).toBe(SILERO_VAD_WINDOW_SAMPLES);
+        if (rejectPredict) {
+          return Promise.reject(new Error("silero_xai_runtime_fault"));
+        }
+        return Promise.resolve(mockProb);
+      },
+      reset() {},
+    };
+
+    const audioClears: string[] = [];
+    let bargeInCount = 0;
+    const controller = new VoiceSessionController({
+      voiceMode: "xai-live",
+      neuralVadFactory: () => mockSilero,
+      xaiConfig: {
+        apiKey: "test-xai-key",
+        webSocketUrl: `ws://127.0.0.1:${String(port)}/v1/realtime`,
+        loopbackTestToken: SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
+      },
+      vadOptions: {
+        sampleRate: 24_000,
+        minDb: -38,
+        startMs: 90,
+      },
+      isAgentBusy: () => true,
+      isAgentSpeaking: () => true,
+      onSendAudioClear: (reason) => audioClears.push(reason),
+      onBargeIn: () => {
+        bargeInCount += 1;
+      },
+      onTranscript: () => {},
+      onStopRequested: () => {},
+    });
+
+    try {
+      await controller.waitForVadIdle();
+      expect(controller.vadBackend).toBe("silero");
+
+      controller.handleAudioStart(24_000);
+      await waitFor(() =>
+        receivedJson.some((m) => m.type === "session.update"),
+      );
+
+      // Simulate an active cloud spoken response so `response.cancel` will fire on barge-in.
+      sendServerEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "item-1",
+      });
+      sendServerEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "item-1",
+        transcript: "Hello",
+        status: "completed",
+      });
+      sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-1" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      audioClears.length = 0;
+      bargeInCount = 0;
+
+      // 1) Feed 360 ms of loud -17 dBFS (> -30 dBFS echo-boosted gate) mechanical keyboard noise
+      // where Silero returns prob = 0.03: PCM MUST still stream immediately to xAI, with ZERO barge-in!
+      mockProb = 0.03;
+      let seq = 1;
+      const keyboardNoiseChunks = slicePcmChunks(
+        makeSinePcm16(360, {
+          sampleRate: 24_000,
+          amplitude: 4_800,
+          freqHz: 1_100,
+        }),
+        40,
+        24_000,
+      );
+      for (const chunk of keyboardNoiseChunks) {
+        controller.handleMicPcm16(chunk, seq++);
+      }
+      await waitFor(() => receivedBinaryBytes >= 360 * 48);
+      await controller.waitForVadIdle();
+
+      expect(audioClears).toEqual([]);
+      expect(bargeInCount).toBe(0);
+      expect(
+        receivedJson.filter((m) => m.type === "response.cancel"),
+      ).toHaveLength(0);
+
+      // 2) Feed 240 ms of real speech (amplitude 8,000, Silero prob = 0.90) -> fires local barge-in once!
+      mockProb = 0.9;
+      for (const chunk of slicePcmChunks(
+        makeSinePcm16(240, {
+          sampleRate: 24_000,
+          amplitude: 8_000,
+          freqHz: 220,
+        }),
+        40,
+        24_000,
+      )) {
+        controller.handleMicPcm16(chunk, seq++);
+      }
+      await controller.waitForVadIdle();
+      await waitFor(
+        () =>
+          receivedJson.filter((m) => m.type === "response.cancel").length === 1,
+      );
+      expect(audioClears).toEqual(["user_barge_in"]);
+      expect(bargeInCount).toBe(1);
+
+      // 3) Reset burst with brief silence, trigger a Silero runtime failure during a new active response,
+      // and verify automatic fallback to EnergyVAD barge-in in xai-live mode!
+      mockProb = 0.01;
+      for (const chunk of slicePcmChunks(makeSilencePcm16(160, 24_000), 40)) {
+        controller.handleMicPcm16(chunk, seq++);
+      }
+      await controller.waitForVadIdle();
+
+      sendServerEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "item-2",
+      });
+      sendServerEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "item-2",
+        transcript: "Next",
+        status: "completed",
+      });
+      sendServerEvent({
+        type: "response.created",
+        response: { id: "resp-2" },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      audioClears.length = 0;
+      bargeInCount = 0;
+
+      rejectPredict = true;
+      for (const chunk of slicePcmChunks(
+        makeSinePcm16(240, {
+          sampleRate: 24_000,
+          amplitude: 8_500,
+          freqHz: 240,
+        }),
+        40,
+        24_000,
+      )) {
+        controller.handleMicPcm16(chunk, seq++);
+      }
+      await controller.waitForVadIdle();
+      expect(controller.vadBackend).toBe("energy");
+      await waitFor(
+        () =>
+          receivedJson.filter((m) => m.type === "response.cancel").length === 2,
+      );
+      expect(audioClears).toEqual(["user_barge_in"]);
+      expect(bargeInCount).toBe(1);
+    } finally {
+      await controller.close();
+      activeSocket?.destroy();
+      await new Promise<void>((resolve) => wsServer.close(() => resolve()));
+    }
   });
 });

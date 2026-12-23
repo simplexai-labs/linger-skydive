@@ -227,6 +227,7 @@ export class VoiceSessionController {
   #manualBufferedBytes = 0;
   #voicedSamplesInCurrentRecording = 0;
   #consecutiveVoicedSamples = 0;
+  #xaiBargeInLatched = false;
   #pcmChunkCount = 0;
   #wasEchoGated = false;
   #lastAudioSeq = 0;
@@ -431,6 +432,7 @@ export class VoiceSessionController {
   cancelActiveSpeech(): void {
     this.#cancelSpeculativePrefetch();
     this.#consecutiveVoicedSamples = 0;
+    this.#xaiBargeInLatched = false;
     if (this.#voiceMode === "xai-live" && this.#realtimeProvider) {
       this.#realtimeProvider.bargeIn({ localSpeech: false });
     }
@@ -656,6 +658,7 @@ export class VoiceSessionController {
         reason === "user_takeover" ? "user_takeover" : "superseded",
       );
       this.#consecutiveVoicedSamples = 0;
+      this.#xaiBargeInLatched = false;
       this.#realtimeProvider?.invalidatePendingInput(reason);
       return;
     }
@@ -687,6 +690,7 @@ export class VoiceSessionController {
     this.#zeroAndClearManualChunks();
     this.#voicedSamplesInCurrentRecording = 0;
     this.#consecutiveVoicedSamples = 0;
+    this.#xaiBargeInLatched = false;
     this.#lastSlidingSpeculativeAtUtteranceMs = 0;
     this.#lastSpeculativeAtVoicedMs = 0;
     this.#wasEchoGated = false;
@@ -737,6 +741,7 @@ export class VoiceSessionController {
     if (this.#voiceMode === "xai-live") {
       if (this.#isSpeakerEchoGated()) {
         this.#consecutiveVoicedSamples = 0;
+        this.#xaiBargeInLatched = false;
         if (!this.#wasEchoGated) {
           this.#wasEchoGated = true;
           this.#resetActiveVad();
@@ -745,37 +750,47 @@ export class VoiceSessionController {
       }
       this.#wasEchoGated = false;
 
-      const frameDb = computeFrameDbfs(pcm);
-      const speakingNow = this.#isAgentSpeaking();
-      const requiredBargeDb = speakingNow
-        ? this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST
-        : this.#baseThresholdDb;
-      if (frameDb >= requiredBargeDb) {
-        this.#consecutiveVoicedSamples += pcm.byteLength >> 1;
+      if (this.vadBackend === "silero" || this.#pendingAsyncVadOps > 0) {
+        if (!this.#recording) return;
+        // Always stream mic PCM immediately to the Realtime provider without
+        // waiting on local neural VAD inference (§19.2).
         if (
-          !speakingNow ||
-          this.#consecutiveVoicedSamples >= this.#sampleRate * 0.08
+          this.#realtimeProvider?.isConnected ||
+          this.#realtimeProvider?.isHibernatedForIdle
         ) {
-          this.#voicedSamplesInCurrentRecording += pcm.byteLength >> 1;
+          this.#realtimeProvider.sendMicPcm16(pcm);
         }
-      } else {
-        this.#consecutiveVoicedSamples = 0;
+        const pcmCopy = new Uint8Array(pcm.byteLength);
+        pcmCopy.set(pcm);
+        const speakingAtCapture = this.#isAgentSpeaking();
+        const busyAtCapture = this.#isAgentBusy();
+        this.#enqueueAsyncVadStep(async () => {
+          if (
+            this.#disposed ||
+            this.#generation !== captureGen ||
+            !this.#recording ||
+            this.#voiceMode !== "xai-live"
+          ) {
+            return;
+          }
+          await this.#processXaiLiveMicChunkSilero(
+            pcmCopy,
+            seq,
+            captureGen,
+            speakingAtCapture,
+            busyAtCapture,
+          );
+        });
+        return;
       }
 
-      const bargeSamples = Math.ceil(
-        (this.#sampleRate * ECHO_BARGE_IN_MS) / 1000,
+      this.#evaluateXaiLiveEnergyBargeIn(
+        pcm,
+        seq,
+        this.#isAgentSpeaking(),
+        this.#isAgentBusy(),
       );
-      const crossedThreshold =
-        this.#consecutiveVoicedSamples >= bargeSamples &&
-        this.#consecutiveVoicedSamples - (pcm.byteLength >> 1) < bargeSamples;
-
       if (!this.#recording) return;
-      if ((speakingNow || this.#isAgentBusy()) && crossedThreshold) {
-        this.#logger.info("skydive.voice.barge_in", { seq, mode: "xai-live" });
-        this.#realtimeProvider?.bargeIn({ localSpeech: true });
-        this.#onSendAudioClear("user_barge_in", seq);
-        this.#onBargeIn?.();
-      }
       if (
         this.#realtimeProvider?.isConnected ||
         this.#realtimeProvider?.isHibernatedForIdle
@@ -814,6 +829,169 @@ export class VoiceSessionController {
       this.#isAgentSpeaking(),
       this.#isSpeakerEchoGated(),
     );
+  }
+
+  #evaluateXaiLiveEnergyBargeIn(
+    pcm: Uint8Array,
+    seq: number,
+    speakingAtCapture: boolean,
+    busyAtCapture: boolean,
+  ): void {
+    const frameDb = computeFrameDbfs(pcm);
+    const speakingNow = speakingAtCapture || this.#isAgentSpeaking();
+    const busyNow = busyAtCapture || this.#isAgentBusy();
+    const requiredBargeDb = speakingNow
+      ? this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST
+      : this.#baseThresholdDb;
+    const prevConsecutive = this.#consecutiveVoicedSamples;
+    if (frameDb >= requiredBargeDb) {
+      this.#consecutiveVoicedSamples += pcm.byteLength >> 1;
+      if (
+        !speakingNow ||
+        this.#consecutiveVoicedSamples >= this.#sampleRate * 0.08
+      ) {
+        this.#voicedSamplesInCurrentRecording += pcm.byteLength >> 1;
+      }
+    } else {
+      this.#consecutiveVoicedSamples = 0;
+      this.#xaiBargeInLatched = false;
+    }
+
+    if (!this.#recording) return;
+    const bargeSamples = Math.ceil(
+      (this.#sampleRate * ECHO_BARGE_IN_MS) / 1000,
+    );
+    const crossedThreshold =
+      this.#consecutiveVoicedSamples >= bargeSamples &&
+      prevConsecutive < bargeSamples;
+    if (
+      (speakingNow || busyNow) &&
+      crossedThreshold &&
+      !this.#xaiBargeInLatched
+    ) {
+      this.#xaiBargeInLatched = true;
+      this.#logger.info("skydive.voice.barge_in", {
+        seq,
+        mode: "xai-live",
+        vadBackend: "energy",
+      });
+      this.#realtimeProvider?.bargeIn({ localSpeech: true });
+      this.#onSendAudioClear("user_barge_in", seq);
+      this.#onBargeIn?.();
+    }
+  }
+
+  async #processXaiLiveMicChunkSilero(
+    pcm: Uint8Array,
+    seq: number,
+    captureGen: number,
+    speakingAtCapture: boolean,
+    busyAtCapture: boolean,
+  ): Promise<void> {
+    if (
+      this.#disposed ||
+      this.#generation !== captureGen ||
+      this.#voiceMode !== "xai-live"
+    ) {
+      return;
+    }
+    if (this.#isSpeakerEchoGated()) {
+      this.#consecutiveVoicedSamples = 0;
+      this.#xaiBargeInLatched = false;
+      if (!this.#wasEchoGated) {
+        this.#wasEchoGated = true;
+        this.#resetActiveVad();
+      }
+      return;
+    }
+    this.#wasEchoGated = false;
+
+    const silero = this.#sileroVad;
+    if (!silero) {
+      this.#evaluateXaiLiveEnergyBargeIn(
+        pcm,
+        seq,
+        speakingAtCapture,
+        busyAtCapture,
+      );
+      return;
+    }
+
+    let result;
+    try {
+      result = await silero.pushAsyncDetailed(pcm);
+      this.#neuralModelWarmed = true;
+    } catch (err) {
+      if (this.#disposed || this.#generation !== captureGen) return;
+      this.#disableNeuralVadAndFallback("predict", err);
+      this.#evaluateXaiLiveEnergyBargeIn(
+        pcm,
+        seq,
+        speakingAtCapture,
+        busyAtCapture,
+      );
+      return;
+    }
+
+    if (
+      this.#disposed ||
+      this.#generation !== captureGen ||
+      !this.#recording ||
+      this.#voiceMode !== "xai-live"
+    ) {
+      return;
+    }
+
+    const frameDb = computeFrameDbfs(pcm);
+    const speakingNow = speakingAtCapture || this.#isAgentSpeaking();
+    const busyNow = busyAtCapture || this.#isAgentBusy();
+    const echoBoostThresholdDb =
+      this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST;
+    const prevConsecutive = this.#consecutiveVoicedSamples;
+
+    if (result.totalWindows > 0) {
+      const neuralVoiced = result.voicedWindows > 0;
+      const passesEchoDb = !speakingNow || frameDb >= echoBoostThresholdDb;
+      if (neuralVoiced && passesEchoDb) {
+        this.#consecutiveVoicedSamples += result.voicedInputSamples;
+        if (
+          !speakingNow ||
+          this.#consecutiveVoicedSamples >= this.#sampleRate * 0.08
+        ) {
+          this.#voicedSamplesInCurrentRecording += result.voicedInputSamples;
+        }
+      } else {
+        this.#consecutiveVoicedSamples = 0;
+        this.#xaiBargeInLatched = false;
+      }
+    }
+
+    const bargeSamples = Math.ceil(
+      (this.#sampleRate * ECHO_BARGE_IN_MS) / 1000,
+    );
+    const crossedThreshold =
+      this.#consecutiveVoicedSamples >= bargeSamples &&
+      prevConsecutive < bargeSamples;
+    const started = result.events.some((evt) => evt.kind === "start");
+    const shouldBargeIn =
+      !this.#xaiBargeInLatched &&
+      (speakingNow || busyNow) &&
+      (!speakingNow || frameDb >= echoBoostThresholdDb) &&
+      silero.isActive &&
+      (crossedThreshold ||
+        (started && this.#consecutiveVoicedSamples >= bargeSamples));
+
+    if (shouldBargeIn) {
+      this.#xaiBargeInLatched = true;
+      this.#logger.info("skydive.voice.barge_in", {
+        seq,
+        mode: "xai-live",
+        vadBackend: "silero",
+      });
+      this.#realtimeProvider?.bargeIn({ localSpeech: true });
+      this.#onSendAudioClear("user_barge_in", seq);
+      this.#onBargeIn?.();
+    }
   }
 
   #processLocalMicChunkEnergy(
@@ -1174,6 +1352,7 @@ export class VoiceSessionController {
     this.#zeroAndClearManualChunks();
     this.#voicedSamplesInCurrentRecording = 0;
     this.#consecutiveVoicedSamples = 0;
+    this.#xaiBargeInLatched = false;
     this.#lastSlidingSpeculativeAtUtteranceMs = 0;
     this.#lastSpeculativeAtVoicedMs = 0;
     this.#wasEchoGated = false;
@@ -1342,6 +1521,7 @@ export class VoiceSessionController {
     this.#zeroAndClearManualChunks();
     this.#voicedSamplesInCurrentRecording = 0;
     this.#consecutiveVoicedSamples = 0;
+    this.#xaiBargeInLatched = false;
     this.#lastSlidingSpeculativeAtUtteranceMs = 0;
     this.#lastSpeculativeAtVoicedMs = 0;
     this.#wasEchoGated = false;

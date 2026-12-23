@@ -1,16 +1,34 @@
+import net from "node:net";
 import * as jpegJs from "jpeg-js";
 import { describe, expect, it, vi } from "vitest";
 import { DesktopActuatorLeaseManager } from "../protocol/contracts.js";
 import {
   BINARY_KIND_JPEG,
+  BINARY_KIND_TTS_PCM16,
   type AxElementsData,
   type ComputerCommandsData,
   type HostToCompanionMessage,
   type InkDrawData,
   type MediaFrameMetaData,
+  type SkydiveBinaryFrame,
 } from "../protocol/types.js";
+import {
+  createSkydiveSettingsState,
+  DEFAULT_SKYDIVE_SETTINGS,
+} from "../settings/schema.js";
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
+import {
+  computeAcceptKey,
+  encodeCloseFrame,
+  encodeWebSocketFrame,
+  OPCODE_CLOSE,
+  OPCODE_TEXT,
+  parseHttpUpgradeRequest,
+  WebSocketFrameDecoder,
+} from "../transport/rfc6455.js";
 import { SkydiveControlClient } from "../transport/uds-client.js";
+import { SKYDIVE_LOOPBACK_WS_TEST_TOKEN } from "../voice/realtime-provider.js";
+import type { TtsAdapter } from "../voice/tts-adapter.js";
 import { CompanionExecutor } from "./companion-executor.js";
 import { parseLiveCommand } from "./grammar.js";
 import { LiveSkydiveHost, SkydiveHost } from "./host.js";
@@ -1273,5 +1291,325 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
 
     await udsClient.close();
     await host.stop("shutdown");
+  });
+
+  it("Module 10 (spec §19.2): defaults spokenRepliesEnabled to false for strict text-only replies and suppressed cloud TTS PCM, resumes speaking when enabled, and clears audio when toggled off mid-playback", async () => {
+    expect(DEFAULT_SKYDIVE_SETTINGS.spokenRepliesEnabled).toBe(false);
+    expect(createSkydiveSettingsState().spokenRepliesEnabled).toBe(false);
+
+    let ttsSynthesizeCalls = 0;
+    const localTtsAdapter: TtsAdapter = {
+      id: "spy-local-tts",
+      async *synthesizeStream(): AsyncIterable<Uint8Array> {
+        ttsSynthesizeCalls += 1;
+        yield new Uint8Array(1_920).fill(4);
+      },
+    };
+
+    let scriptedReply = 'say "hello"\ndone "greeting complete"\n';
+    const fakeLiveModel: LiveModel = {
+      async *streamFast(): AsyncIterable<string> {
+        yield scriptedReply;
+      },
+      completeSlow(): Promise<LiveSlowCompletion> {
+        return Promise.resolve({
+          content: JSON.stringify({
+            task_completed: true,
+            should_continue: false,
+            next_action_plan: "",
+          }),
+          elapsedMs: 2,
+        });
+      },
+      prefill(): Promise<void> {
+        return Promise.resolve();
+      },
+      detectMaxModelLen(): Promise<number | undefined> {
+        return Promise.resolve(65_536);
+      },
+    };
+
+    // Mock loopback xAI Realtime WebSocket server for cloud TTS PCM tests.
+    const xaiReceivedJson: Array<Record<string, unknown>> = [];
+    let xaiSocket: net.Socket | undefined;
+    const xaiServer = net.createServer((socket) => {
+      xaiSocket = socket;
+      let upgraded = false;
+      let headBuf: Buffer = Buffer.alloc(0);
+      const decoder = new WebSocketFrameDecoder({ requireMasked: true });
+
+      const handleChunk = (buf: Buffer): void => {
+        for (const frame of decoder.push(buf)) {
+          if (frame.opcode === OPCODE_TEXT) {
+            const parsed = JSON.parse(frame.payload.toString("utf8")) as Record<
+              string,
+              unknown
+            >;
+            xaiReceivedJson.push(parsed);
+            if (parsed.type === "session.update") {
+              socket.write(
+                encodeWebSocketFrame(
+                  OPCODE_TEXT,
+                  Buffer.from(
+                    JSON.stringify({ type: "session.updated" }),
+                    "utf8",
+                  ),
+                  false,
+                ),
+              );
+            }
+          } else if (frame.opcode === OPCODE_CLOSE) {
+            socket.end(encodeCloseFrame(1000, "", false));
+          }
+        }
+      };
+
+      socket.on("data", (chunk: Buffer) => {
+        if (!upgraded) {
+          headBuf = Buffer.concat([headBuf, chunk]);
+          const head = parseHttpUpgradeRequest(headBuf);
+          if (!head) return;
+          const accept = computeAcceptKey(
+            head.headers["sec-websocket-key"] ?? "",
+          );
+          socket.write(
+            [
+              "HTTP/1.1 101 Switching Protocols",
+              "Upgrade: websocket",
+              "Connection: Upgrade",
+              `Sec-WebSocket-Accept: ${accept}`,
+              "",
+              "",
+            ].join("\r\n"),
+          );
+          upgraded = true;
+          if (head.remainder.byteLength > 0) {
+            handleChunk(head.remainder);
+          }
+          return;
+        }
+        handleChunk(chunk);
+      });
+    });
+
+    await new Promise<void>((resolve) =>
+      xaiServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const xaiPort = (xaiServer.address() as net.AddressInfo).port;
+    const sendXaiEvent = (evt: Record<string, unknown>): void => {
+      if (!xaiSocket || xaiSocket.destroyed) return;
+      xaiSocket.write(
+        encodeWebSocketFrame(
+          OPCODE_TEXT,
+          Buffer.from(JSON.stringify(evt), "utf8"),
+          false,
+        ),
+      );
+    };
+
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      settings: {
+        mode: "drive",
+        voiceMode: "local-live",
+      },
+      ttsAdapter: localTtsAdapter,
+      sttAdapter: {
+        id: "stub-stt",
+        async transcribe() {
+          return { text: "hello", durationMs: 100 };
+        },
+      },
+      liveModel: fakeLiveModel,
+    });
+
+    try {
+      // 1) Default host state has spokenRepliesEnabled === false.
+      expect(host.getSettingsState().spokenRepliesEnabled).toBe(false);
+
+      await host.start();
+      const companion = createCompanionClient();
+      const sayEnvelopes: Array<{ text: string; speak: boolean }> = [];
+      const audioClears: string[] = [];
+      const ttsBinaryFrames: SkydiveBinaryFrame[] = [];
+
+      companion.on("message", (msg: HostToCompanionMessage) => {
+        if (msg.type === "say") {
+          sayEnvelopes.push({
+            text: msg.data.text,
+            speak: Boolean(msg.data.speak),
+          });
+        } else if (msg.type === "audio.clear") {
+          audioClears.push(msg.data.reason);
+        }
+      });
+      companion.on("binary", (frame: SkydiveBinaryFrame) => {
+        if (frame.kind === BINARY_KIND_TTS_PCM16) {
+          ttsBinaryFrames.push(frame);
+        }
+      });
+
+      companion.connect();
+      companion.sendEnvelope("auth", {
+        token: host.authToken,
+        protocol_version: 1,
+        protocol_minor: 1,
+        app_version: "1.0.0-test",
+        pid: 6262,
+        capabilities: ["protocol.v1.1", "mic_control", "turn_cancel"],
+      });
+      companion.sendEnvelope("permissions.status", {
+        screen_recording: "granted",
+        accessibility: "granted",
+        microphone: "granted",
+        relaunch_required: false,
+      });
+
+      // 2) Voice turn with `say "hello"` while spokenRepliesEnabled === false:
+      // emits UDS `say` with `speak: false` and invokes local TTS 0 times!
+      const resSay = await host.runTurn("greet me", { fromSpeech: true });
+      expect(resSay.ok).toBe(true);
+      expect(sayEnvelopes).toEqual([{ text: "hello", speak: false }]);
+      expect(ttsSynthesizeCalls).toBe(0);
+      expect(ttsBinaryFrames).toHaveLength(0);
+
+      // Voice turn with only `done "Summary answer"` also stays strictly text-only (`speak: false`, 0 TTS calls).
+      scriptedReply = 'done "Summary answer"\n';
+      const resDone = await host.runTurn("summarize", { fromSpeech: true });
+      expect(resDone.ok).toBe(true);
+      expect(sayEnvelopes).toEqual([
+        { text: "hello", speak: false },
+        { text: "Summary answer", speak: false },
+      ]);
+      expect(ttsSynthesizeCalls).toBe(0);
+      expect(ttsBinaryFrames).toHaveLength(0);
+
+      // 3) Cloud Realtime (`xai-live`) with spokenRepliesEnabled === false:
+      // assistant text still renders in capsule (`speak: false`), while binary TTS PCM chunks are suppressed (0 frames)!
+      await host.reconfigureVoice({
+        voiceMode: "xai-live",
+        handsFree: true,
+        xaiConfig: {
+          apiKey: "test-xai-key",
+          webSocketUrl: `ws://127.0.0.1:${String(xaiPort)}/v1/realtime`,
+          loopbackTestToken: SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
+        },
+      });
+      companion.sendEnvelope("input.audio.start", {
+        sample_rate: 24_000,
+        commit: false,
+        until_release: false,
+      });
+      await vi.waitFor(() => {
+        expect(
+          xaiReceivedJson.some((m) => m.type === "session.update"),
+        ).toBe(true);
+      });
+
+      const pcmChunkB64 = Buffer.alloc(3_840, 7).toString("base64");
+      sendXaiEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "cloud-item-1",
+      });
+      sendXaiEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "cloud-item-1",
+        transcript: "What time is it?",
+        status: "completed",
+      });
+      sendXaiEvent({
+        type: "response.created",
+        response: { id: "cloud-resp-1" },
+      });
+      sendXaiEvent({
+        type: "response.text.delta",
+        response_id: "cloud-resp-1",
+        delta: "Text-only cloud reply.",
+      });
+      sendXaiEvent({
+        type: "response.output_audio.delta",
+        response_id: "cloud-resp-1",
+        delta: pcmChunkB64,
+      });
+      sendXaiEvent({
+        type: "response.output_audio.done",
+        response_id: "cloud-resp-1",
+      });
+      sendXaiEvent({
+        type: "response.done",
+        response: { id: "cloud-resp-1", status: "completed" },
+      });
+
+      await vi.waitFor(() => {
+        expect(sayEnvelopes).toContainEqual({
+          text: "Text-only cloud reply.",
+          speak: false,
+        });
+      });
+      expect(ttsBinaryFrames).toHaveLength(0);
+
+      // 4) Enable spoken replies via `updateSetting("spokenReplies", "true")` -> cloud & local TTS audio resume!
+      const enableRes = host.updateSetting("spokenReplies", "true");
+      expect(enableRes.ok).toBe(true);
+      expect(host.getSettingsState().spokenRepliesEnabled).toBe(true);
+
+      sendXaiEvent({
+        type: "input_audio_buffer.speech_started",
+        item_id: "cloud-item-2",
+      });
+      sendXaiEvent({
+        type: "conversation.item.input_audio_transcription.completed",
+        item_id: "cloud-item-2",
+        transcript: "Speak aloud now",
+        status: "completed",
+      });
+      sendXaiEvent({
+        type: "response.created",
+        response: { id: "cloud-resp-2" },
+      });
+      sendXaiEvent({
+        type: "response.output_audio.delta",
+        response_id: "cloud-resp-2",
+        delta: pcmChunkB64,
+      });
+
+      await vi.waitFor(() => {
+        expect(ttsBinaryFrames.length).toBeGreaterThan(0);
+      });
+
+      // Toggling `spokenReplies` back to `false` while audio playout is active immediately emits `audio.clear`!
+      audioClears.length = 0;
+      const disableMidPlayback = host.updateSetting("spokenReplies", "false");
+      expect(disableMidPlayback.ok).toBe(true);
+      expect(host.getSettingsState().spokenRepliesEnabled).toBe(false);
+      expect(audioClears.length).toBeGreaterThanOrEqual(1);
+
+      // Re-enable spoken replies on `local-live` -> local `ttsAdapter` synthesizes audio chunks.
+      await host.reconfigureVoice({
+        voiceMode: "local-live",
+        handsFree: true,
+        ttsAdapter: localTtsAdapter,
+        sttAdapter: {
+          id: "stub-stt",
+          async transcribe() {
+            return { text: "hello", durationMs: 100 };
+          },
+        },
+      });
+      host.updateSetting("spokenReplies", "true");
+      const framesBeforeLocal = ttsBinaryFrames.length;
+      scriptedReply = 'say "hello aloud"\ndone "spoken"\n';
+      await host.runTurn("speak locally", { fromSpeech: true });
+      await vi.waitFor(() => {
+        expect(ttsSynthesizeCalls).toBe(1);
+        expect(ttsBinaryFrames.length).toBeGreaterThan(framesBeforeLocal);
+      });
+    } finally {
+      await host.stop("shutdown");
+      xaiSocket?.destroy();
+      await new Promise<void>((resolve) => xaiServer.close(() => resolve()));
+    }
   });
 });

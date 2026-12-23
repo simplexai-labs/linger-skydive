@@ -110,7 +110,7 @@ export function buildLiveSystemPrompt(options: {
     "next_action_plan is one of:",
     "- a concrete plan for the next burst of fast actions;",
     '- a plan whose first line is say "…" when the user should be told something;',
-    "- a tool directive on its own: recall_history HH:MM:SS HH:MM:SS | recall_history last 5m | recall_history turns A-B | recall_history seq A-B | run_shell <command>",
+    "- a tool directive on its own: recall_history HH:MM:SS HH:MM:SS | recall_history last 5m | recall_history turns A-B | recall_history seq A-B | run_shell <command> (or run_bash <command>)",
     "Tool results come back in the next user turn; then decide again.",
     "",
     "## Proactive turns",
@@ -315,7 +315,7 @@ export function watchTurn(input: {
 }
 
 export const SLOW_TOOLS_DESCRIPTION =
-  "Tools: recall_history HH:MM:SS HH:MM:SS | recall_history last Nm | recall_history turns A-B | recall_history seq A-B | run_shell <command> (read-only, 30 s timeout).";
+  "Tools: recall_history HH:MM:SS HH:MM:SS | recall_history last Nm | recall_history turns A-B | recall_history seq A-B | run_shell <command> (or run_bash <command>; read-only, 30 s timeout).";
 
 const SLOW_CONTRACT =
   'Reply with ONLY {"task_completed": bool, "should_continue": bool, "next_action_plan": string}.';

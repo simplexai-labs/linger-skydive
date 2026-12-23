@@ -1756,6 +1756,13 @@ public final class CommandExecutor: @unchecked Sendable {
     private var lastActingFrameSeq: UInt64?
     private var liveTypingSink: (@Sendable (_ chunk: String, _ targetPID: pid_t?) -> Void)?
     private let backgroundSecureFieldChecker: @Sendable (pid_t) -> Bool
+    var axTrustedOverride: (@Sendable () -> Bool)?
+    var foregroundWindowsOverride: (@Sendable (CGPoint, CGPoint?) -> [SharedPointer.Window])?
+    var pointerBoundaryOverride: (@Sendable (CGPoint, Bool, UInt32?) -> CGPoint?)?
+    var pidProtectedOverride: (@Sendable (pid_t) -> Bool?)?
+    var pidBundleIDOverride: (@Sendable (pid_t) -> String?)?
+    var cursorLocationOverride: (@Sendable () -> CGPoint?)?
+    var eventDeliveryOverride: (@Sendable (CGEvent, pid_t?, CGPoint?, CGWindowID?) -> Void)?
 
     public init(
         privacyPolicy: PrivacyPolicy,
@@ -2097,10 +2104,14 @@ public final class CommandExecutor: @unchecked Sendable {
                                 pinnedWindow: CGWindowID? = nil) -> NativeGuardian.Target? {
         guard let frontPID = frontmostPIDProvider() else { return nil }
         let pid: pid_t
+        var effectivePinned = pinnedWindow
         if mode == .background {
             guard let resolved = resolveBackgroundPID(at: point, preferredBundleID: bundle, capturePID: inputPID)
             else { return nil }
             pid = resolved
+        } else if inputPID == nil, let point, let hit = pinForeground(at: point, captured: nil) {
+            pid = hit.pid
+            if effectivePinned == nil { effectivePinned = hit.windowID }
         } else {
             guard inputPID == nil || inputPID == frontPID else { return nil }
             pid = frontPID
@@ -2109,7 +2120,7 @@ public final class CommandExecutor: @unchecked Sendable {
         let anchor = point ?? cmd.target.map { CGPoint(x: $0.x, y: $0.y) }
         return NativeGuardian.Target.read(frontPID: frontPID, pid: pid, point: anchor,
                                           defaultAction: NativeGuardian.isDefaultAction(cmd),
-                                          windowAccess: axBuilder.currentWindowAccess, pinnedWindow: pinnedWindow)
+                                          windowAccess: axBuilder.currentWindowAccess, pinnedWindow: effectivePinned)
     }
 
     // All blocking reads run on the existing serial command queue. A capture is
@@ -2809,7 +2820,11 @@ public final class CommandExecutor: @unchecked Sendable {
                 return guardian.isCurrent(permit, live: live, revision: currentInterruptionRevision(),
                                           frame: frameFence.currentSnapshot().frameGen) && canAct()
             }
-            let pid = inputPID ?? (mode == .background ? targetPID : frontmostPIDProvider())
+            let pointDestination = (mode == .drive && inputPID == nil)
+                ? point.flatMap { pinForeground(at: $0, captured: nil) }
+                : nil
+            let pid = inputPID ?? (mode == .background ? targetPID : (pointDestination?.pid ?? frontmostPIDProvider()))
+            let pointBundle = pointDestination.flatMap { appBundleID(for: $0.pid) } ?? bundle
             let needsWindow = pid.map { access.requiresWindow(for: $0) } ?? false
             if NativeGuardian.isDeleteKey(cmd) {
                 // Recheck after waiting for keyboard quiet, even for a payload
@@ -2818,7 +2833,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 if (mailDelete || NativeGuardian.isMail(now)) && !isMailTextEdit() { return false }
             }
             if activatesControl || point != nil || needsWindow {
-                let mailActivation = mail && activatesControl
+                let mailActivation = NativeGuardian.isMail(pointBundle) && activatesControl
                 var live = guardianTarget(cmd, mode: mode, inputPID: inputPID, bundle: targetBundleId, at: point)
                 if mailActivation && live == nil && canAct() && !secureInputChecker() {
                     live = guardianTarget(cmd, mode: mode, inputPID: inputPID, bundle: targetBundleId, at: point)
@@ -3119,8 +3134,8 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             let pt: CGPoint
             if mode == .drive, hold == nil {
-                guard let visible = PointerBoundary.destination(requested, freeMove: true,
-                                                                displayID: snapshot.displayID) else { return staleInput() }
+                guard let visible = resolvePointerBoundary(requested, freeMove: true,
+                                                           displayID: snapshot.displayID) else { return staleInput() }
                 pt = visible
             } else {
                 pt = requested
@@ -3191,11 +3206,12 @@ public final class CommandExecutor: @unchecked Sendable {
                 if let failure { return failure }
                 return CommandExecutionOutcome(ok: true, observed: ["via": "pid-events", "pid": String(pid)])
             }
-            guard AXIsProcessTrusted() else {
+            guard isAXTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
             }
             if let blocked = preparePointer(at: pt, targetPID: nil, inputPID: inputPID, generation: generation) { return blocked }
             let shared = sharedPointerTarget(at: pt, captured: inputPID)
+            if shared == nil, let blocked = globalPointerBlock(at: pt, expectedOwner: inputPID) { return blocked }
             guard canAct(), inputPID == nil || frontmostPIDProvider() == inputPID else { return staleInput() }
             // A path through unrelated windows must never synthesize hover events there.
             let sameWindow = shared != nil && sharedPointerTarget(at: currentCursor, end: pt, captured: inputPID) == shared
@@ -3206,7 +3222,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 } else {
                     guard inputPID == nil || frontmostPIDProvider() == inputPID,
                           !privacyPolicy.isProtectedBundleID(frontmostBundleIDProvider()),
-                          globalPointerBlock(at: point) == nil else { return false }
+                          globalPointerBlock(at: point, expectedOwner: inputPID) == nil else { return false }
                 }
                 guard canAct() else { return false }
                 return postMouseMove(to: point, targetPID: nil)
@@ -3316,7 +3332,7 @@ public final class CommandExecutor: @unchecked Sendable {
                   let end = resolveEndPoint(cmd: cmd, snapshot: snapshot) else {
                 return CommandExecutionOutcome(ok: false, error: "missing_drag_points")
             }
-            if mode == .drive && (PointerBoundary.destination(start) == nil || PointerBoundary.destination(end) == nil) {
+            if mode == .drive && (resolvePointerBoundary(start) == nil || resolvePointerBoundary(end) == nil) {
                 return blockedScreenEdge()
             }
             let speedMode = currentPointerSpeedMode()
@@ -3336,7 +3352,7 @@ public final class CommandExecutor: @unchecked Sendable {
             if !waitForChannelQuiet(.click, generation: generation) {
                 return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
-            guard AXIsProcessTrusted() else {
+            guard isAXTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
             }
             let targetPID: pid_t?
@@ -3352,6 +3368,17 @@ public final class CommandExecutor: @unchecked Sendable {
                 targetPID = nil
             }
             if let blocked = preparePointer(at: start, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
+            if targetPID == nil {
+                if let startHit = foregroundWindows(at: start).first {
+                    if let inputPID, startHit.owner != inputPID { return staleInput() }
+                    if isPIDProtected(startHit.owner) {
+                        return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+                    }
+                }
+                if inputPID == nil, let endHit = foregroundWindows(at: end).first, isPIDProtected(endHit.owner) {
+                    return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+                }
+            }
             let shared = targetPID == nil ? sharedPointerTarget(at: start, end: end, captured: inputPID) : nil
             let destination = shared ?? targetPID.flatMap {
                 SharedPointer.backgroundTarget(at: start, pid: $0, windows: SharedPointer.windows())
@@ -3378,8 +3405,11 @@ public final class CommandExecutor: @unchecked Sendable {
                 guard canAct(), !secureInputChecker() else { return false }
                 if let destination { return self.destinationIsCurrent(destination, at: point, mode: mode) }
                 if allowWindowMoveDrag && point != start {
-                    guard self.frontmostPIDProvider() == startWindow.pid,
+                    guard (inputPID == nil || self.frontmostPIDProvider() == startWindow.pid),
                           !self.isPIDProtected(startWindow.pid) else { return false }
+                    if let hit = self.foregroundWindows(at: point).first, self.isPIDProtected(hit.owner) {
+                        return false
+                    }
                     if let owner = self.windowOwnerPID(at: point), self.isPIDProtected(owner) {
                         return false
                     }
@@ -3441,7 +3471,7 @@ public final class CommandExecutor: @unchecked Sendable {
             if !waitForChannelQuiet(.pointer, generation: generation) {
                 return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
-            guard AXIsProcessTrusted() else {
+            guard isAXTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
             }
             let targetPID: pid_t?
@@ -3457,6 +3487,12 @@ public final class CommandExecutor: @unchecked Sendable {
                 targetPID = nil
             }
             var scrollPt = pt
+            if mode == .drive && targetPID == nil, let hit = foregroundWindows(at: scrollPt).first {
+                if let inputPID, hit.owner != inputPID { return staleInput() }
+                if isPIDProtected(hit.owner) {
+                    return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
+                }
+            }
             let recipient = targetPID
             var window = targetPID.flatMap {
                 SharedPointer.backgroundTarget(at: scrollPt, pid: $0, windows: SharedPointer.windows())
@@ -3947,7 +3983,7 @@ public final class CommandExecutor: @unchecked Sendable {
         validate: () -> Bool = { true }
     ) -> CommandExecutionOutcome {
         guard !isCancelled(generation) else { return cancelledInput() }
-        guard AXIsProcessTrusted() else {
+        guard isAXTrusted() else {
             return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
         }
         let background: SharedPointer.Destination?
@@ -3979,22 +4015,25 @@ public final class CommandExecutor: @unchecked Sendable {
         var window = background
         var globalWindow: SharedPointer.Destination?
         if background == nil {
-            let hits = SharedPointer.foreground(at: pt, own: ownPID)
+            let hits = foregroundWindows(at: pt)
             guard let hit = hits.first else { return staleInput() }
-            // A coordinate in another app cannot inherit the captured app's
-            // guardian verdict. Wait for that window's own observation.
-            guard hit.owner == (inputPID ?? preferredPID ?? frontmostPIDProvider()),
-                  preferredPID == nil || hit.owner == preferredPID else { return staleInput() }
+            // When inputPID or preferredPID is explicitly provided, require matching owner.
+            // When both are nil in drive mode, allow clicking the top-most visible non-own window.
+            if let expectedOwner = inputPID ?? preferredPID {
+                guard hit.owner == expectedOwner,
+                      preferredPID == nil || hit.owner == preferredPID else { return staleInput() }
+            }
             if isPIDProtected(hit.owner) {
                 return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
             }
             if let captured = inputPID ?? preferredPID, let front = frontmostPIDProvider() {
                 window = SharedPointer.target(from: pt, captured: captured, front: front, own: ownPID, windows: hits)
             }
-            // Menus and floating panels use the system route. A hover must
-            // not transfer the click to the window revealed underneath.
+            // Menus, floating panels, and visible non-frontmost windows use the system route.
+            // A hover must not transfer the click to the window revealed underneath.
             if window == nil { globalWindow = .init(pid: hit.owner, windowID: hit.id) }
         }
+        let pinnedOwner = (window ?? globalWindow)?.pid
         let recipient = window?.pid
         let frameGen = frameFence.currentSnapshot().frameGen
         let delivery = postMouseClick(at: pt, button: button, clickCount: clickCount,
@@ -4002,6 +4041,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                       destination: window, mode: mode, generation: generation,
                                       permitLive: permitLive, validate: { _ in
                                           (mode == .background || inputPID == nil || self.frontmostPIDProvider() == inputPID)
+                                          && (pinnedOwner.map { !self.isPIDProtected($0) } ?? true)
                                           && validate() && authorize(pt)
                                       })
         if let failure = delivery.failure(beforeStart: isCancelled(generation) ? cancelledInput() : staleInput()) {
@@ -4131,7 +4171,29 @@ public final class CommandExecutor: @unchecked Sendable {
         return pid
     }
 
+    private func isAXTrusted() -> Bool {
+        axTrustedOverride?() ?? AXIsProcessTrusted()
+    }
+
+    private func foregroundWindows(at start: CGPoint, to end: CGPoint? = nil) -> [SharedPointer.Window] {
+        foregroundWindowsOverride?(start, end) ?? SharedPointer.foreground(at: start, to: end, own: ownPID)
+    }
+
+    private func resolvePointerBoundary(_ point: CGPoint, freeMove: Bool = false, displayID: UInt32? = nil) -> CGPoint? {
+        pointerBoundaryOverride?(point, freeMove, displayID) ??
+            PointerBoundary.destination(point, freeMove: freeMove, displayID: displayID)
+    }
+
+    private func appBundleID(for pid: pid_t) -> String? {
+        pidBundleIDOverride?(pid) ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
+    }
+
+    private func currentOSCursorLocation() -> CGPoint? {
+        cursorLocationOverride?() ?? CGEvent(source: nil)?.location
+    }
+
     private func isPIDProtected(_ pid: pid_t) -> Bool {
+        if let overridden = pidProtectedOverride?(pid) { return overridden }
         guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
         return privacyPolicy.isProtectedBundleID(app.bundleIdentifier) ||
             privacyPolicy.isProtectedAppName(app.localizedName)
@@ -4151,9 +4213,9 @@ public final class CommandExecutor: @unchecked Sendable {
         return nil
     }
 
-    private func globalPointerBlock(at point: CGPoint, pinned: SharedPointer.Destination? = nil) -> CommandExecutionOutcome? {
-        switch SharedPointer.globalCheck(at: point, expectedOwner: pinned?.pid, pinned: pinned, own: ownPID,
-                                         windows: SharedPointer.foreground(at: point, own: ownPID), isProtected: isPIDProtected) {
+    private func globalPointerBlock(at point: CGPoint, expectedOwner: pid_t? = nil, pinned: SharedPointer.Destination? = nil) -> CommandExecutionOutcome? {
+        switch SharedPointer.globalCheck(at: point, expectedOwner: expectedOwner ?? pinned?.pid, pinned: pinned, own: ownPID,
+                                         windows: foregroundWindows(at: point), isProtected: isPIDProtected) {
         case .allowed: return nil
         case .stale: return staleInput()
         case .protectedApp: return CommandExecutionOutcome(ok: false, error: "protected_app", nackReason: "protected_app")
@@ -4161,16 +4223,20 @@ public final class CommandExecutor: @unchecked Sendable {
     }
 
     private func pinForeground(at point: CGPoint, captured: pid_t?) -> SharedPointer.Destination? {
-        guard let active = frontmostPIDProvider(), captured == nil || active == captured,
-              let hit = SharedPointer.foreground(at: point, own: ownPID).first,
-              hit.owner == active, !isPIDProtected(hit.owner) else { return nil }
+        guard let hit = foregroundWindows(at: point).first,
+              !isPIDProtected(hit.owner) else { return nil }
+        if let captured {
+            guard let active = frontmostPIDProvider(),
+                  active == captured,
+                  hit.owner == active else { return nil }
+        }
         return SharedPointer.Destination(pid: hit.owner, windowID: hit.id)
     }
 
     private func sharedPointerTarget(at point: CGPoint, end: CGPoint? = nil, captured: pid_t?) -> SharedPointer.Destination? {
         guard let captured, let front = frontmostPIDProvider(), !isPIDProtected(captured) else { return nil }
         return SharedPointer.target(from: point, to: end, captured: captured, front: front, own: ownPID,
-                                    windows: SharedPointer.foreground(at: point, to: end, own: ownPID))
+                                    windows: foregroundWindows(at: point, to: end))
     }
 
     private func windowOwnerPID(at point: CGPoint) -> pid_t? {
@@ -4579,6 +4645,10 @@ public final class CommandExecutor: @unchecked Sendable {
 
     private func deliver(_ event: CGEvent, to targetPID: pid_t?, at point: CGPoint? = nil, pinnedWindow: CGWindowID? = nil) {
         event.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
+        if let eventDeliveryOverride {
+            eventDeliveryOverride(event, targetPID, point, pinnedWindow)
+            return
+        }
         if let pid = targetPID {
             if point != nil {
                 guard let pinnedWindow else { return }
@@ -4613,7 +4683,7 @@ public final class CommandExecutor: @unchecked Sendable {
             }
         }
         guard targetPID == nil else { return nil }
-        guard PointerBoundary.destination(point) != nil else { return blockedScreenEdge() }
+        guard resolvePointerBoundary(point) != nil else { return blockedScreenEdge() }
         guard visuals?.prepareForPointerInput(at: point) != false else { return staleInput() }
         if let inputPID, frontmostPIDProvider() != inputPID { return staleInput() }
         return isCancelled(generation) ? cancelledInput() : nil
@@ -4787,7 +4857,7 @@ public final class CommandExecutor: @unchecked Sendable {
             // Moving the pointer can reveal a different control before mouse-down.
             guard validate(clickIdx) else { return false }
             if mode == .drive {
-                guard let cursor = CGEvent(source: nil)?.location,
+                guard let cursor = currentOSCursorLocation(),
                       hypot(cursor.x - point.x, cursor.y - point.y) <= 1 else { return false }
             }
             if let destination {
