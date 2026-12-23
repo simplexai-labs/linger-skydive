@@ -29,15 +29,174 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(frames.publish(at: 10.5, request: nil))
     }
 
-    func testOnlyUnrelatedAnimationCanCoalesceWithinTheSameOwnerAndDisplay() throws {
-        func frame(changedAt pixel: Int) throws -> CGImage {
-            var bytes = [UInt8](repeating: 255, count: 1024)
-            bytes[4 * pixel] = 0
-            let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
-            return try XCTUnwrap(CGImage(width: 16, height: 16, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 64,
-                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
-                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+    private func frame(changedAt pixel: Int) throws -> CGImage {
+        var bytes = [UInt8](repeating: 255, count: 1024)
+        bytes[4 * pixel] = 0
+        let provider = try XCTUnwrap(CGDataProvider(data: Data(bytes) as CFData))
+        return try XCTUnwrap(CGImage(width: 16, height: 16, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 64,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+            provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent))
+    }
+
+    func testStaticVerificationMatchesTheCapturedProcessRatherThanTheForegroundApp() throws {
+        var frames = PostActionFrames()
+        XCTAssertTrue(frames.request(after: 100, owner: 42))
+        let request = try XCTUnwrap(frames.pending)
+        let target = BackgroundCaptureTarget(bundleID: "editor", pid: 42)
+        XCTAssertEqual(frames.decision(at: 135, request: request), .send)
+        XCTAssertTrue(request.acceptsOwner(front: 21, mode: .background, target: target, streamPID: 42))
+        XCTAssertFalse(request.acceptsOwner(front: 42, mode: .background, target: target, streamPID: 43))
+        XCTAssertFalse(request.acceptsOwner(front: 42, mode: .background, target: nil, streamPID: 42))
+        let replacement = BackgroundCaptureTarget(bundleID: "editor", pid: 43)
+        XCTAssertFalse(request.acceptsOwner(front: 21, mode: .background, target: replacement, streamPID: 42))
+        XCTAssertFalse(request.acceptsOwner(front: 21, mode: .drive, target: nil, streamPID: nil))
+        XCTAssertTrue(request.acceptsOwner(front: 42, mode: .drive, target: nil, streamPID: nil))
+    }
+
+    func testStaticIdleNeverKeepsJPEGAliveButVerifiedActionsGetANewSequence() throws {
+        let detector = FrameChangeDetector(gridWidth: 8, gridHeight: 8, maxKeepaliveInterval: 1)
+        let base = [UInt8](repeating: 25, count: 64)
+        XCTAssertTrue(detector.evaluate(lumaGrid: base, now: 1, allowKeepalive: false).changed)
+        for t in 2...60 {
+            XCTAssertFalse(detector.evaluate(lumaGrid: base, now: Double(t), allowKeepalive: false).changed)
         }
+        let snap = DisplayFrameFence().recordFrame(displayID: 2, displayRect: CGRect(x: 0, y: 0, width: 8, height: 8),
+                                                      frameWidth: 8, frameHeight: 8, scale: 1).snapshot
+        func baseline(_ seq: UInt64, _ grid: [UInt8], pid: Int32 = 10, epoch: UInt64 = 1) -> ActionFrameBaseline {
+            ActionFrameBaseline(cmdID: "click", seq: seq, snapshot: snap, pid: pid, grid: grid, epoch: epoch)
+        }
+        var frames = PostActionFrames()
+        let before = baseline(1, base)
+        XCTAssertTrue(frames.request(after: 12, verification: before))
+        XCTAssertFalse(frames.publish(at: 11, request: nil))
+        XCTAssertEqual(frames.decision(at: 13, request: nil), .send)
+        XCTAssertTrue(frames.publish(at: 13, request: .inspect(id: "inspect")))
+        XCTAssertEqual(frames.verification?.cmdID, "click")
+        XCTAssertTrue(frames.publish(at: 14, request: nil))
+        let first = try XCTUnwrap(frames.takeVerification(seq: 3))
+        XCTAssertEqual(first.unchanged(on: baseline(3, base), using: detector, ignoring: []), true)
+        XCTAssertTrue(frames.request(after: 15, continuationOf: 3))
+        XCTAssertTrue(frames.publish(at: 16, request: nil))
+        let stable = try XCTUnwrap(frames.takeVerification(seq: 4))
+        XCTAssertEqual(stable.seq, 1)
+        var changed = base
+        changed[43] = 240
+        _ = detector.evaluate(lumaGrid: changed, now: 70)
+        XCTAssertEqual(stable.unchanged(on: baseline(4, changed), using: detector, ignoring: []), false)
+        XCTAssertEqual(stable.unchanged(on: baseline(4, changed), using: detector, ignoring: [
+            CGRect(x: 0.375, y: 0.625, width: 0.125, height: 0.125)
+        ]), true)
+        XCTAssertNil(stable.unchanged(on: baseline(1, base), using: detector, ignoring: []))
+        XCTAssertNil(stable.unchanged(on: baseline(4, base, pid: 20), using: detector, ignoring: []))
+        XCTAssertNil(stable.unchanged(on: baseline(4, base, epoch: 2), using: detector, ignoring: []))
+        XCTAssertTrue(frames.request(after: 17))
+        XCTAssertNil(frames.verification)
+        XCTAssertFalse(frames.request(after: 18, continuationOf: 4))
+        XCTAssertEqual(frames.pendingAfterMs, 17)
+        XCTAssertTrue(frames.publish(at: 19, request: nil))
+        XCTAssertNil(frames.takeVerification(seq: 5))
+        XCTAssertTrue(frames.request(after: 20, verification: before))
+        frames.clearVerification()
+        XCTAssertTrue(frames.publish(at: 21, request: nil))
+        XCTAssertNil(frames.takeVerification(seq: 6))
+    }
+
+    func testDialogScopeReachesNonDefaultButtonInTheAXTable() throws {
+        let cases: [(String, String?, Bool?, Bool)] = [
+            ("AXWindow", "AXStandardWindow", false, false),
+            ("AXWindow", "AXDialog", false, true),
+            ("AXWindow", "AXSystemDialog", false, true),
+            ("AXWindow", "AXStandardWindow", true, true),
+            ("AXWindow", "AXStandardWindow", nil, true),
+            ("AXWindow", nil, false, true),
+            ("AXSheet", nil, nil, true),
+            ("AXDialog", nil, nil, true),
+            ("AXGroup", "AXDialog", nil, true),
+        ]
+        for (role, subrole, modal, expected) in cases {
+            let dialog = AXSnapshotBuilder.isInDialog(
+                role: role, subrole: subrole, modal: modal, inherited: false
+            )
+            let button = AXElementEntry(
+                n: 1, role: "AXButton", name: "\u{7EE7}\u{7EED}", enabled: true,
+                bounds: [20, 32, 42, 15], actions: ["AXPress"], isDefault: false, isCancel: false,
+                inDialog: AXSnapshotBuilder.isInDialog(
+                    role: "AXButton", subrole: nil, modal: nil, inherited: dialog
+                )
+            )
+            let table = AXSnapshotResult(
+                tableId: "table", frameSeq: 1, targetBundleID: "app", targetPID: 21,
+                truncated: false, elements: [button]
+            )
+            let entry = try XCTUnwrap(table.toJSONObject()["elements"]?.arrayValue?.first?.objectValue)
+            XCTAssertEqual(entry["in_dialog"]?.boolValue ?? false, expected, "\(role) \(subrole ?? "")")
+            XCTAssertNil(entry["is_default"])
+            XCTAssertNil(entry["is_cancel"])
+        }
+    }
+
+    func testRecognitionCacheRequiresCurrentWindowAndNeverReusesActionability() throws {
+        let image = try frame(changedAt: 1)
+        let rect = CGRect(x: 0, y: 0, width: 32, height: 32)
+        let surface = try XCTUnwrap(LabelFingerprint(image, displayID: 3, pid: 6, display: rect, area: rect))
+        let access = AXWindowAccess()
+        func key(window: CGWindowID = 9, generation: UInt64 = 1, filter: UUID? = nil, scale: Double = 1) -> PreparedLabels.Key {
+            .init(surface: surface, window: window, generation: generation, filter: filter ?? access.generation, scale: scale)
+        }
+        let cached = PreparedLabels(key: key(), observations: [
+            .init(text: "A", box: CGRect(x: 0.25, y: 0.25, width: 0.5, height: 0.5))
+        ], preparedAtMs: 10)
+        for candidate in [nil, key(window: 8), key(generation: 2), key(filter: UUID()), key(scale: 2)] {
+            XCTAssertNil(cached.matching(candidate, nowMs: 20))
+        }
+        XCTAssertNil(cached.matching(key(), nowMs: 2_011))
+        let hit = try XCTUnwrap(cached.matching(key(), nowMs: 20))
+        let button = AXElementEntry(
+            n: 0, role: "AXButton", name: "A", value: "never include", enabled: false,
+            bounds: [8, 8, 16, 16], actions: ["AXPress"], axIdentifier: "details",
+            isDefault: true, isCancel: false, inDialog: true, shortcut: "Cmd+Delete"
+        )
+        for allowed in [true, false] {
+            let labels = VisualLabels.read(image, display: rect, area: rect, prepared: hit) { _, _ in
+                allowed ? .control(pid: 6, button) : .text
+            }
+            XCTAssertEqual(labels.entries.first?.objectValue?["ax_actionable"]?.boolValue, allowed)
+            let target = labels.entries.first?.objectValue?["ax_target"]?.objectValue
+            if allowed {
+                XCTAssertEqual(target?["pid"], .int(6))
+                XCTAssertEqual(target?["enabled"], .bool(false))
+                XCTAssertEqual(target?["is_default"], .bool(true))
+                XCTAssertEqual(target?["is_cancel"], .bool(false))
+                XCTAssertEqual(target?["in_dialog"], .bool(true))
+                XCTAssertEqual(target?["shortcut"], .string("Cmd+Delete"))
+                XCTAssertEqual(target?["ax_identifier"], .string("details"))
+                XCTAssertNil(target?["value"])
+                XCTAssertNil(target?["n"])
+            } else {
+                XCTAssertNil(target)
+            }
+        }
+        let unverified = VisualLabels.read(image, display: rect, area: rect, prepared: hit) { _, _ in .unverifiedControl }
+        XCTAssertEqual(unverified.entries.first?.objectValue?["ax_actionable"], .bool(true))
+        XCTAssertNil(unverified.entries.first?.objectValue?["ax_target"])
+        let hidden = VisualLabels.read(image, display: rect, area: rect, prepared: hit, excludedWindowRects: [rect]) { _, _ in
+            XCTFail("never check obscured labels")
+            return .text
+        }
+        XCTAssertTrue(hidden.entries.isEmpty)
+        let window: [String: Any] = [
+            kCGWindowBounds as String: rect.dictionaryRepresentation, kCGWindowNumber as String: 9,
+            kCGWindowOwnerPID as String: 6, kCGWindowLayer as String: 0,
+        ]
+        XCTAssertEqual(PreparedLabels.window(in: [window], pid: 6, area: rect, access: access), 9)
+        XCTAssertNil(PreparedLabels.window(in: [window], pid: 7, area: rect, access: access))
+        XCTAssertNil(PreparedLabels.window(in: [window], pid: 6, area: rect, access: .unavailable))
+        var popover = window
+        popover[kCGWindowBounds as String] = rect.insetBy(dx: 6, dy: 6).dictionaryRepresentation
+        XCTAssertNil(PreparedLabels.window(in: [popover, window], pid: 6, area: rect, access: access))
+    }
+
+    func testOnlyUnrelatedAnimationCanCoalesceWithinTheSameOwnerAndDisplay() throws {
         let display = CGRect(x: -100, y: 0, width: 32, height: 32)
         let anchor = LabelAnchor(atMs: 100, pixels: CGRect(x: 4, y: 2, width: 8, height: 12),
                                  display: display, displayID: 11, pid: 8)
@@ -79,6 +238,33 @@ final class ObservationTests: XCTestCase {
         grid[3 * 32 + 8] = 0
         clicks.publish(seq: 6, rect: screen, grid: grid)
         XCTAssertFalse(clicks.matches(point, seq: 5))
+    }
+
+    func testMouseDownRechecksVisualCueAndAlternativesBeforeNextPublishedFrame() throws {
+        let display = CGRect(x: -100, y: 0, width: 32, height: 32)
+        let area = CGRect(x: -92, y: 4, width: 16, height: 24)
+        let point = CGPoint(x: -86, y: 22)
+        let grid = [UInt8](repeating: 255, count: 4 * 4)
+        var clicks = ClickObservation(columns: 4, rows: 4)
+        func key(_ pixel: Int, pid: pid_t = 8, screen: UInt32 = 11) throws -> LabelFingerprint {
+            let image = try frame(changedAt: pixel)
+            return try XCTUnwrap(LabelFingerprint(image, displayID: screen, pid: pid, display: display, area: area))
+        }
+        let original = try key(0)
+        clicks.publish(seq: 5, rect: display, grid: grid, labelArea: area, labelKey: original)
+        clicks.retain(5)
+        XCTAssertTrue(clicks.needsFreshPixels)
+        XCTAssertTrue(clicks.matches(point, seq: 5))
+        // The click point and coarse sample do not change during hover.
+        XCTAssertFalse(try clicks.matchesStill(point, seq: 5, grid: grid, labelKey: key(16 * 3 + 5)))
+        XCTAssertFalse(try clicks.matchesStill(point, seq: 5, grid: grid, labelKey: key(16 * 12 + 11)))
+        XCTAssertFalse(try clicks.matchesStill(point, seq: 5, grid: grid, labelKey: key(0, pid: 9)))
+        XCTAssertFalse(try clicks.matchesStill(point, seq: 5, grid: grid, labelKey: key(0, screen: 12)))
+        XCTAssertFalse(clicks.matchesStill(point, seq: 5, grid: grid))
+        XCTAssertTrue(try clicks.matchesStill(point, seq: 5, grid: grid, labelKey: key(15)))
+        // A late still cannot revive a replaced read, even if the pixels match.
+        clicks.publish(seq: 6, rect: display, grid: grid, labelArea: area, labelKey: original)
+        XCTAssertFalse(clicks.matchesStill(point, seq: 5, grid: grid, labelKey: original))
     }
 
     func testCanvasReplacementIsScopedToOnePlanningFrameAndSkipsSmallOrDenseChanges() {
@@ -142,7 +328,7 @@ final class ObservationTests: XCTestCase {
         XCTAssertFalse(clicks.matchesStill(point, seq: 10, grid: first))
         clicks.publish(seq: 12, rect: display, grid: second, labelArea: display)
         clicks.retain(12)
-        XCTAssertFalse(clicks.needsFreshPixels)
+        XCTAssertTrue(clicks.needsFreshPixels)
         XCTAssertFalse(clicks.matchesStill(point, seq: 12, grid: second))
     }
 

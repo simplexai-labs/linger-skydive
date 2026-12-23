@@ -1,5 +1,8 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setImmediate as tick } from "node:timers/promises";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BINARY_KIND_MIC_PCM16,
   ClauseTracker,
@@ -24,6 +27,8 @@ import {
 
 import { prepareVoiceStep } from "../packages/core/src/engine/voice-step.js";
 
+afterEach(() => vi.restoreAllMocks());
+
 const sync = async () => {
   await tick();
   await tick();
@@ -31,12 +36,63 @@ const sync = async () => {
 const calendar = "com.apple.iCal";
 const notes = "com.apple.Notes";
 
+const liveCaps = [
+  "voice_partial_v1",
+  "speech_hold_v2",
+  "speech_focus_v1",
+  "voice.partial_stop_v1",
+  "turn_cancel",
+  "hold_epoch",
+  "post_state",
+];
+function observe(
+  e: SkydiveEngine,
+  emit: (type: string, data: unknown) => void,
+  seq = 1,
+  bundle = "test",
+) {
+  emit("media.frame.meta", {
+    seq,
+    frame_gen: 1,
+    display_id: 2,
+    width: 1600,
+    height: 900,
+    scale: 2,
+    active_display_rect: [0, 0, 800, 450],
+    displays: [],
+    cursor: { x: 20, y: 30 },
+    capture_pid: 10,
+    capture_bundle_id: bundle,
+    frontmost_bundle_id: bundle,
+    capture_monotonic_ms: 100,
+  });
+  e.server.emit("binary", {
+    kind: 1,
+    seq,
+    ts: 100,
+    payload: new Uint8Array([1]),
+  });
+  emit("ax.elements", {
+    frame_seq: seq,
+    table_id: "ax" + seq,
+    target_pid: 10,
+    target_bundle_id: bundle,
+    truncated: false,
+    elements: [],
+  });
+}
+
 function setup(
   options: SkydiveEngineOptions = {},
-  capabilities = ["voice_partial_v1", "turn_cancel", "hold_epoch"],
+  capabilities = liveCaps,
   receipt = true,
 ) {
   const e = new SkydiveEngine({
+    voiceConfigResolver: () => ({
+      voiceMode: "local-live",
+      fallbackTrack: "native",
+      handsFree: true,
+    }),
     awaitCommandResults: true,
     enableModelFastDecider: false,
     ...options,
@@ -54,10 +110,17 @@ function setup(
       "message",
       validateCompanionMessage({ type, id: "test", seq: 1, ts: 1, data }),
     );
+  let frameSeq = 1;
   const ack = (i: number, bundle?: string) => {
     const d = commands[i]!;
     emit("computer.command.results", {
       cmd_id: d.cmd_id,
+      observed: {
+        via: "workspace",
+        open_pid: "10",
+        open: String(bundle ?? d.cmds[0]?.args[0]),
+      },
+      completed_monotonic_ms: 95,
       ok: true,
       status: "succeeded",
       post_state:
@@ -65,6 +128,9 @@ function setup(
           ? { focus_changed: true }
           : { app_activated: bundle ?? d.cmds[0]!.args[0] },
     });
+    const cmd = d.cmds[0];
+    if (cmd?.verb === "open" && typeof cmd.args[0] === "string")
+      observe(e, emit, ++frameSeq, bundle ?? cmd.args[0]);
   };
   Object.defineProperty(e.server, "isClientConnected", { get: () => true });
   e.server.sendJson = (type, data) => {
@@ -76,15 +142,27 @@ function setup(
     return true;
   };
   e.server.emit("authenticated", { capabilities });
-  const partial = (text: string, revision: number, ms: number, id = 1) =>
+  observe(e, emit);
+  let active = 0;
+  const onset = (id: number) => {
+    if (id > active) {
+      active = id;
+      emit("voice.speech_onset", { seq: id });
+    }
+  };
+  const partial = (text: string, revision: number, ms: number, id = 1) => {
+    onset(id);
     emit("voice.partial", {
       text,
       revision,
       audio_end_ms: ms,
       utterance_id: id,
     });
-  const final = (text: string, id = 1) =>
+  };
+  const final = (text: string, id = 1) => {
+    onset(id);
     emit("input.text", { source: "voice", text, utterance_id: id });
+  };
   const targets = () => commands.map((d) => d.cmds[0]?.args[0]);
   const stable = (text = "打开日历") => {
     partial(text, 1, 320);
@@ -262,6 +340,29 @@ describe("voice handoff", () => {
       r.e.stopSession();
     }
   });
+  it.each([false, true])(
+    "does not allocate tasks while planning and checks the committed task ID (changed=%s)",
+    async (changed) => {
+      const storagePath = mkdtempSync(join(tmpdir(), "skydive-draft-"));
+      const r = preview({ storagePath });
+      try {
+        r.partial(request, 1, 450);
+        await settle();
+        expect(r.calls).toHaveLength(1);
+        expect(r.e.memory?.listTasks()).toEqual([]);
+        expect(r.e.memory?.history()).toEqual([]);
+        if (changed) r.e.memory?.requestTask("another task");
+        r.final(request);
+        await sync();
+        expect(r.targets()).toEqual(["down"]);
+        expect(r.calls).toHaveLength(changed ? 2 : 1);
+      } finally {
+        await r.e.stop("shutdown");
+        rmSync(storagePath, { recursive: true, force: true });
+      }
+    },
+  );
+
   it("does not draft when prefetch is off", async () => {
     const r = preview({ settings: { speculativeVoicePrefetch: false } });
     r.partial(request, 1, 450);
@@ -274,6 +375,11 @@ describe("voice handoff", () => {
 describe("incremental voice", () => {
   it("negotiates voice_partial_v1 through the actual control socket and joins the final with its receipt", async () => {
     const engine = new SkydiveEngine({
+      voiceConfigResolver: () => ({
+        voiceMode: "local-live",
+        fallbackTrack: "native",
+        handsFree: true,
+      }),
       settings: { mode: "drive", voiceMode: "local-live" },
       enableModelFastDecider: false,
       awaitCommandResults: true,
@@ -282,7 +388,7 @@ describe("incremental voice", () => {
     const client = new SkydiveControlClient({
       socketPath,
       authToken: engine.authToken,
-      capabilities: ["voice_partial_v1", "hold_epoch", "turn_cancel"],
+      capabilities: liveCaps,
     });
     const sent: ComputerCommandsData[] = [];
     const finished = vi.fn();
@@ -298,6 +404,13 @@ describe("incremental voice", () => {
     try {
       await client.connect(true);
       await vi.waitFor(() => expect(enabled).toBe(true));
+      observe(engine, (type, data) =>
+        engine.server.emit(
+          "message",
+          validateCompanionMessage({ type, data, id: "obs", seq: 1, ts: 1 }),
+        ),
+      );
+      client.sendJson("voice.speech_onset", { seq: 2 });
       const partial = { utterance_id: 2, text: "打开日历" };
       client.sendJson("voice.partial", {
         ...partial,
@@ -327,25 +440,115 @@ describe("incremental voice", () => {
     }
   });
 
+  it("requires a live V2 onset and never uses the stop-only channel as an action", async () => {
+    const { emit, targets } = setup();
+    emit("voice.speech_onset", { seq: 5 });
+    for (const revision of [1, 2]) {
+      emit("voice.partial_transcript", {
+        seq: 5,
+        partial_text: "打开日历",
+        monotonic_ms: revision * 200,
+      });
+      emit("voice.partial", {
+        text: "打开日历",
+        utterance_id: 4,
+        revision,
+        audio_end_ms: revision * 200,
+      });
+    }
+    emit("input.text", { source: "voice", text: "打开日历", utterance_id: 4 });
+    await sync();
+    expect(targets()).toEqual([]);
+  });
+
+  it("refuses a changed owner, even when the first target comes back", async () => {
+    const { e, emit, partial, final, targets } = setup();
+    const completed = vi.fn();
+    e.on("turnCompleted", completed);
+    partial("打开日历", 1, 300);
+    observe(e, emit, 2, "other");
+    observe(e, emit, 3);
+    partial("打开日历", 2, 600);
+    final("打开日历");
+    await sync();
+    expect(targets()).toEqual([]);
+    expect(completed.mock.calls[0]?.[0]?.cancelledReason).toBe(
+      "capture_target_changed",
+    );
+  });
+
+  it("does not dispatch if V2 lacks command receipts or release failed", async () => {
+    const missing = setup(
+      {},
+      liveCaps.filter((c) => c !== "post_state"),
+    );
+    missing.stable();
+    const failed = setup();
+    failed.emit("voice.speech_onset", {
+      seq: 1,
+      release_status: "effect_unknown",
+    });
+    failed.stable();
+    await sync();
+    expect(missing.targets()).toEqual([]);
+    expect(failed.targets()).toEqual([]);
+  });
+  it("does not trust a new owner with only a matching app name", async () => {
+    const classify = vi.fn(async () => '{"intent":"look"}');
+    const { emit, e, commands, final, stable, targets } = setup(
+      { voiceRouterModel: { classify } },
+      liveCaps,
+      false,
+    );
+    stable();
+    await sync();
+    const done = vi.fn();
+    e.on("turnCompleted", done);
+    emit("computer.command.results", {
+      cmd_id: commands[0]!.cmd_id,
+      ok: true,
+      status: "succeeded",
+      observed: { via: "workspace", open: calendar, open_pid: "55" },
+      completed_monotonic_ms: 95,
+      post_state: { app_activated: calendar },
+    });
+    observe(e, emit, 2, calendar);
+    await sync();
+    final("打开日历然后查周五的会议");
+    await sync();
+    expect(targets()).toEqual([calendar]);
+    expect(classify).not.toHaveBeenCalled();
+    expect(done.mock.calls[0]?.[0]?.cancelledReason).toBe(
+      "capture_target_changed",
+    );
+  });
+
+  it("preserves the actuator epoch and rejects duplicate finals", async () => {
+    const { stable, commands, final } = setup();
+    stable();
+    await sync();
+    final("打开日历");
+    final("打开日历");
+    await sync();
+    expect(commands).toHaveLength(1);
+    expect(commands[0]?.lease_epoch).toBeGreaterThan(0);
+  });
+
   it("rejects the old revision even when an outstanding safety check resolves late", async () => {
     let resolve!: () => void;
     const first = new Promise<void>((done) => {
       resolve = done;
     });
     let count = 0;
-    const { stable, partial, targets, messages } = setup({
-      fastDecider: {
-        async decide() {
-          if (++count === 1) await first;
-          return {
-            source: "heuristic",
-            score0to4: 1,
-            risk: 0.25,
-            reason: "test",
-          };
-        },
-      },
+    const guard = SafetyGate.prototype.assess;
+    vi.spyOn(SafetyGate.prototype, "assess").mockImplementation(async function (
+      this: SafetyGate,
+      ...args
+    ) {
+      if (++count === 1) await first;
+      return guard.apply(this, args);
     });
+    const { stable, partial, targets, messages } = setup();
     stable();
     await sync();
     expect(count).toBe(1);
@@ -360,20 +563,16 @@ describe("incremental voice", () => {
   });
 
   it("defers a confirmation without showing it on a partial", async () => {
-    const { stable, messages, targets } = setup({
-      fastDecider: {
-        async decide() {
-          return {
-            source: "model",
-            score0to4: 3,
-            risk: 0.75,
-            reason: "confirm",
-          };
-        },
-      },
+    const safety = vi.spyOn(SafetyGate.prototype, "assess").mockResolvedValue({
+      outcome: "confirm",
+      rule: "rule4_fast_decider",
+      risk: 0.75,
+      reason: "confirm",
     });
+    const { stable, messages, targets } = setup();
     stable();
     await sync();
+    expect(safety).toHaveBeenCalled();
     expect(messages).not.toContain("confirm.request");
     expect(targets()).toEqual([]);
   });
@@ -429,7 +628,8 @@ describe("incremental voice", () => {
     partial("打开日历，不对", 3, 710);
     expect(messages).toContain("turn.cancel");
     await sync();
-    expect(targets()).toEqual([calendar]);
+    // V2 releases outstanding input before yielding the actuator.
+    expect(targets()).toEqual([calendar, "all"]);
   });
 
   it("focuses only an empty search field in the current accessibility table", async () => {
@@ -705,6 +905,7 @@ describe("incremental voice", () => {
     const final = vi.fn();
     e.on("voiceTranscript", final);
     emit("input.audio.start", { sample_rate: 24000, commit: false });
+    emit("voice.speech_onset", { seq: 1 });
     let seq = 0;
     const feed = async (n: number, value: number) => {
       for (let i = 0; i < n; i++) {
@@ -721,7 +922,7 @@ describe("incremental voice", () => {
     expect(calls).toBeGreaterThanOrEqual(2);
     expect(final).not.toHaveBeenCalled();
     expect(targets()).toEqual([calendar]);
-    await feed(13, 0);
+    await feed(34, 0);
     expect(final).toHaveBeenCalledTimes(1);
     expect(targets()).toEqual([calendar]);
     e.voice.dispose();
@@ -736,36 +937,20 @@ describe("local live voice latency boundaries", () => {
     return r.command;
   }
 
-  it("only skips the model for host-selected fixed bundles, keeping the normal risk score", async () => {
+  it("keeps V2 risk checks for all voice launch targets", async () => {
     const scorer = vi.fn(async () => ({ score0to4: 4, reason: "model" }));
-    const fastDecider = new ModelFastDecider({ scorer });
-    const gate = new SafetyGate({ fastDecider });
-    const ctx = { mode: "drive" as const, voiceLaunchBundle: calendar };
+    const gate = new SafetyGate({
+      fastDecider: new ModelFastDecider({ scorer }),
+    });
     for (const bundle of [
       calendar,
       notes,
       "com.apple.calculator",
       "com.apple.finder",
     ]) {
-      expect(
-        await gate.assess(launch(bundle), {
-          ...ctx,
-          voiceLaunchBundle: bundle,
-        }),
-      ).toMatchObject({
-        outcome: "allow",
-        reason: "fixed_voice_app_launch",
-        risk: 0.5,
-      });
+      const assessment = await gate.assess(launch(bundle), { mode: "drive" });
+      expect(assessment.outcome).not.toBe("allow");
     }
-    expect(
-      (
-        await new SafetyGate({ fastDecider, riskConfirmThreshold: 0.4 }).assess(
-          launch(calendar),
-          ctx,
-        )
-      ).outcome,
-    ).toBe("confirm");
     for (const extra of [
       { secureInput: true },
       { frontmostBundleId: "com.apple.keychainaccess" },
@@ -773,40 +958,15 @@ describe("local live voice latency boundaries", () => {
       { mode: "guide" as const },
     ]) {
       expect(
-        (await gate.assess(launch(calendar), { ...ctx, ...extra })).outcome,
+        (await gate.assess(launch(calendar), { mode: "drive", ...extra }))
+          .outcome,
       ).toBe("block");
     }
-    expect(scorer).not.toHaveBeenCalled();
-    for (const target of [
-      "Calendar",
-      "com.apple.iCal.extra",
-      "/Applications/Calendar.app",
-      "com.apple.mail",
-      "https://example.org",
-    ]) {
-      expect(
-        (
-          await gate.assess(launch(target), {
-            ...ctx,
-            voiceLaunchBundle: target,
-          })
-        ).reason,
-      ).toBe("model");
-    }
-    for (const extra of [
-      { voiceLaunchBundle: undefined },
-      { voiceLaunchBundle: notes },
-      { heldModifiers: ["cmd"] },
-      { mode: "background" as const },
-    ]) {
-      expect(
-        (await gate.assess(launch(calendar), { ...ctx, ...extra })).reason,
-      ).toBe("model");
-    }
-    expect(scorer).toHaveBeenCalledTimes(9);
+    expect(scorer).toHaveBeenCalledTimes(4);
   });
 
-  it("keeps normal planner-generated launches on the model path even after a voice turn", async () => {
+  it("keeps both early and planner-generated launches on the V2 guardian path", async () => {
+    const guard = vi.spyOn(SafetyGate.prototype, "assess");
     const decide = vi.fn(async () => ({ score0to4: 1, reason: "model" }));
     const modelAdapter = Object.assign(
       new FakeModelAdapter({ scriptedLines: ['open "com.apple.iCal"'] }),
@@ -828,9 +988,13 @@ describe("local live voice latency boundaries", () => {
     final("打开备忘录", 2);
     await sync();
     expect(targets()).toEqual([calendar, notes]);
-    expect(decide).not.toHaveBeenCalled();
+    expect(
+      guard.mock.calls.filter(([cmd]) => cmd.verb === "open"),
+    ).toHaveLength(2);
     await e.runTurn("another task", { requiresVision: false, maxTurns: 1 });
-    expect(decide).toHaveBeenCalledTimes(1);
+    expect(
+      guard.mock.calls.filter(([cmd]) => cmd.verb === "open"),
+    ).toHaveLength(3);
     expect(targets()).toEqual([calendar, notes, calendar]);
     e.voice.dispose();
   });
@@ -870,6 +1034,7 @@ describe("local live voice latency boundaries", () => {
   });
 
   it("does not prefetch simple actions, and still assesses final key presses", async () => {
+    const guard = vi.spyOn(SafetyGate.prototype, "assess");
     const classify = vi.fn(async () => '{"intent":"look"}');
     const decide = vi.fn(async () => ({ score0to4: 1, reason: "model" }));
     const { emit, partial, final, targets, e } = setup({
@@ -889,7 +1054,9 @@ describe("local live voice latency boundaries", () => {
     final("按下回车键");
     await sync();
     expect(targets()).toEqual(["return"]);
-    expect(decide).toHaveBeenCalledTimes(1);
+    expect(
+      guard.mock.calls.filter(([cmd]) => cmd.verb === "press"),
+    ).toHaveLength(1);
     expect(classify).not.toHaveBeenCalled();
     e.voice.dispose();
   });
@@ -928,7 +1095,8 @@ describe("local live voice latency boundaries", () => {
       },
     });
     emit("input.audio.start", { sample_rate: 24000, commit: false });
-    for (let i = 1; i <= 113; i++) {
+    emit("voice.speech_onset", { seq: 1 });
+    for (let i = 1; i <= 135; i++) {
       e.server.emit("binary", {
         kind: BINARY_KIND_MIC_PCM16,
         seq: i,

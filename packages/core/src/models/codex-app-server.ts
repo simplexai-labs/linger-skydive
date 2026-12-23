@@ -7,6 +7,7 @@ import {
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { reportedTokens, type TokenUsage } from "./token-usage.js";
 
 export const SKYDIVE_CODEX_TOOL_NAME = "skydive_commands";
 const MAX_LINES_PER_CALL = 24;
@@ -118,10 +119,37 @@ export interface CodexAppServerTurnParams {
   readonly model?: string;
   readonly effort?: string;
   readonly turnTimeoutMs?: number;
-  readonly onUsage?: (usage: {
-    readonly inputTokens?: number;
-    readonly outputTokens?: number;
-  }) => void;
+  /** The CLI owns the retry. No command may be replayed by the caller. */
+  readonly onRateLimited?: () => void;
+  readonly onProviderRetry?: () => void;
+  readonly onUsage?: (usage: TokenUsage) => void;
+}
+
+/** The error can contain byte counts and arbitrary server text. Only classify
+ * an actual HTTP status or an explicit throttling diagnostic. */
+function isRateLimit(error: unknown): boolean {
+  const object = (value: unknown): Record<string, unknown> =>
+    value && typeof value === "object"
+      ? (value as Record<string, unknown>)
+      : {};
+  const detail = object(error);
+  const info = object(detail.codexErrorInfo);
+  const statuses = [detail, info, ...Object.values(info).map(object)].flatMap(
+    (part) => [part.httpStatusCode, part.statusCode, part.status, part.code],
+  );
+  if (statuses.some((code) => code === 429 || code === "429")) return true;
+  if (
+    detail.code === "rate_limit_exceeded" ||
+    detail.codexErrorInfo === "usageLimitExceeded"
+  )
+    return true;
+  const message = typeof error === "string" ? error : detail.message;
+  return (
+    typeof message === "string" &&
+    /\b(?:HTTP(?:\/[\d.]+)?|status(?: code)?)\s*:?\s*429\b|\btoo many requests\b|\brate[ -]?limit(?:ed|ing| exceeded| reached)?\b/i.test(
+      message,
+    )
+  );
 }
 
 // A caller may stop waiting for startup, but the RPC must still settle so
@@ -504,6 +532,7 @@ class AsyncMessageQueue {
 
   async next(
     timeoutMs: number,
+    timeoutError: () => Error,
     signal?: AbortSignal,
   ): Promise<JsonRpcMessage | null> {
     if (this.#items.length > 0) {
@@ -537,11 +566,7 @@ class AsyncMessageQueue {
           signal?.removeEventListener("abort", onAbort);
           const idx = this.#waiters.indexOf(onMessage);
           if (idx >= 0) this.#waiters.splice(idx, 1);
-          reject(
-            new Error(
-              `Codex turn timed out after ${Math.round(timeoutMs / 1000)}s`,
-            ),
-          );
+          reject(timeoutError());
         },
         Math.max(100, timeoutMs),
       );
@@ -791,15 +816,15 @@ export class CodexAppServerClient {
     params: Pick<CodexAppServerTurnParams, "model" | "instructions" | "effort">,
     textOnly: boolean,
   ): Promise<string> {
+    const pinned = !!params.model && params.model !== "codex-cli";
     const threadParams: Record<string, unknown> = {
       baseInstructions: params.instructions,
       sandbox: "read-only",
       approvalPolicy: "never",
       ephemeral: true,
       dynamicTools: textOnly ? [] : [SKYDIVE_COMMANDS_TOOL_SPEC],
-      ...(textOnly
-        ? { environments: [], allowProviderModelFallback: false }
-        : {}),
+      ...(textOnly ? { environments: [] } : {}),
+      ...(pinned ? { allowProviderModelFallback: false } : {}),
       // Match the first real turn during prewarm. The command-only session
       // has no tools that could use a local skills catalog.
       config: {
@@ -818,7 +843,7 @@ export class CodexAppServerClient {
     if (this.#workDir) {
       threadParams.cwd = this.#workDir;
     }
-    if (params.model && params.model !== "codex-cli") {
+    if (pinned) {
       threadParams.model = params.model;
     }
 
@@ -836,7 +861,7 @@ export class CodexAppServerClient {
       throw new Error("Codex thread/start returned no thread id");
     }
 
-    if (textOnly && started?.model && started.model !== params.model) {
+    if (pinned && started?.model !== params.model) {
       this.releaseThread(threadId);
       throw new Error("Codex did not select the requested Skydive model");
     }
@@ -908,8 +933,7 @@ export class CodexAppServerClient {
       }
       answerText += chunk;
     };
-    let inputTokens: number | undefined;
-    let outputTokens: number | undefined;
+    let tokens: TokenUsage = {};
 
     try {
       if (signal?.aborted) return;
@@ -959,16 +983,20 @@ export class CodexAppServerClient {
       turnId = started;
       const turnTimeoutMs = params.turnTimeoutMs ?? 90_000;
       const deadline = Date.now() + turnTimeoutMs;
+      let rateLimited = false;
+      let retryNotified = false;
+      const timeoutError = () =>
+        new Error(
+          rateLimited
+            ? "Model rate limit reached. Please try again later."
+            : `Codex turn timed out after ${Math.round(turnTimeoutMs / 1000)}s`,
+        );
 
       while (true) {
         if (signal?.aborted) break;
         const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          throw new Error(
-            `Codex turn exceeded ${Math.round(turnTimeoutMs / 1000)}s timeout`,
-          );
-        }
-        const msg = await queue.next(remaining, signal);
+        if (remaining <= 0) throw timeoutError();
+        const msg = await queue.next(remaining, timeoutError, signal);
         if (msg === null) {
           const tail = this.#transport.stderrTail();
           throw new Error(
@@ -1140,12 +1168,21 @@ export class CodexAppServerClient {
             usage?.last && typeof usage.last === "object"
               ? (usage.last as Record<string, unknown>)
               : undefined;
-          if (typeof last?.inputTokens === "number") {
-            inputTokens = last.inputTokens;
+          // The cumulative total includes earlier turns in retained threads.
+          if (last)
+            tokens = reportedTokens(
+              last.inputTokens,
+              last.outputTokens,
+              last.cachedInputTokens,
+            );
+        } else if (method === "error" && p.willRetry === true) {
+          if (!rateLimited && isRateLimit(p.error)) {
+            rateLimited = true;
+            params.onRateLimited?.();
+          } else if (!retryNotified && !rateLimited) {
+            params.onProviderRetry?.();
           }
-          if (typeof last?.outputTokens === "number") {
-            outputTokens = last.outputTokens;
-          }
+          retryNotified = true;
         } else if (method === "error" && !p.willRetry) {
           const errObj =
             p.error && typeof p.error === "object"
@@ -1196,7 +1233,7 @@ export class CodexAppServerClient {
           yield `${fallback}\n`;
         }
       }
-      params.onUsage?.({ inputTokens, outputTokens });
+      params.onUsage?.(tokens);
     } finally {
       this.#threads.delete(threadId);
       if (

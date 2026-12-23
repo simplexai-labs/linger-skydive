@@ -12,6 +12,7 @@ function signature(input: PlannerTurnInput) {
   const f = input.frameMeta;
   return JSON.stringify([
     input.userText,
+    input.memoryTaskId,
     input.mode,
     input.coordinateSpace,
     input.requiresVision === true,
@@ -29,7 +30,11 @@ function signature(input: PlannerTurnInput) {
     f?.active_display_rect,
     f?.secure_input,
     input.axElements?.target_pid,
-    buildFencedPlannerPrompt(input, { omitCompactedSummaryFromUser: true }),
+    input.purpose,
+    input.formatRetry,
+    input.enableThinking,
+    input.roiRect,
+    buildFencedPlannerPrompt(input),
   ]);
 }
 function identical(a?: Uint8Array, b?: Uint8Array) {

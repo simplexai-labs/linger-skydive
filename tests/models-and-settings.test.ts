@@ -116,6 +116,8 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
       fetchFn: async () =>
         sseResponse([
           'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"say \\"hi\\"\\n"}}\n\n',
+          'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}\n\n',
+          'data: {"type":"message_stop"}\n\n',
         ]),
     });
     const gemini = new GeminiModelAdapter({
@@ -123,7 +125,7 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
       apiKey: "test-key",
       fetchFn: async () =>
         sseResponse([
-          'data: {"candidates":[{"content":{"parts":[{"text":"clear\\n"}]}}]}\n\n',
+          'data: {"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":"clear\\n"}]}}]}\n\n',
         ]),
     });
     const codex = new CodexCliModelAdapter({
@@ -154,6 +156,24 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(await collect(gemini)).toBe("clear\n");
     expect(await collect(codex)).toBe('done "ok"\n');
     expect(await collect(fake)).toBe("wait 50\n");
+  });
+
+  it("defaults quiet periods to zero and keeps saved overrides", () => {
+    expect(createSkydiveSettingsState()).toMatchObject({
+      pointerQuietPeriodMs: 0,
+      keyboardQuietPeriodMs: 0,
+      clickQuietPeriodMs: 0,
+    });
+    const saved = {
+      pointerQuietPeriodMs: 600,
+      keyboardQuietPeriodMs: 800,
+      clickQuietPeriodMs: 1000,
+    };
+    const state = createSkydiveSettingsState(saved);
+    expect(state).toMatchObject(saved);
+    const update = applySkydiveSettingUpdate(state, "clickQuietPeriodMs", "0");
+    expect(update.ok).toBe(true);
+    expect(update.nextState).toMatchObject({ ...saved, clickQuietPeriodMs: 0 });
   });
 
   it("builds dynamic sections[].controls[] and validates updates", () => {
@@ -218,6 +238,48 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(resolveEffectiveCoordinateSpace("auto", "openai")).toBe("pixels");
     expect(resolveEffectiveCoordinateSpace("auto", "anthropic")).toBe("pixels");
     expect(resolveEffectiveCoordinateSpace("auto", "fake")).toBe("norm1000");
+    const visionModel = "gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl";
+    expect(
+      resolveEffectiveCoordinateSpace("auto", "openai-compatible", visionModel),
+    ).toBe("norm1000");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "pixels",
+        "openai-compatible",
+        visionModel,
+      ),
+    ).toBe("pixels");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "qwen4-35b-a3bx",
+      ),
+    ).toBe("pixels");
+    expect(resolveEffectiveCoordinateSpace("auto", "openai", visionModel)).toBe(
+      "pixels",
+    );
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "Ornith-1.5-9B",
+      ),
+    ).toBe("norm1000");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "pixels",
+        "openai-compatible",
+        "Ornith-1.5-9B",
+      ),
+    ).toBe("pixels");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "another-model",
+      ),
+    ).toBe("pixels");
 
     const prompt = buildFencedPlannerPrompt({
       turnId: "t-ax",
@@ -368,7 +430,11 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(finalParts[0]?.type).toBe("image_url");
     expect(finalParts[0]?.image_url?.detail).toBeUndefined();
     expect(finalParts[1]?.type).toBe("text");
-    expect(finalParts[1]?.text).toContain("Executed successfully: type Alpha.");
+    expect(messages[3]?.content).toContain(
+      "Executed successfully: type Alpha.",
+    );
+    expect(finalParts[1]?.text).toContain("User request: search alpha");
+    expect(finalParts[1]?.text).not.toContain("Executed successfully:");
 
     // CodexCliModelAdapter defaults reasoningEffort to "low" and includes history
     let capturedEffort: string | undefined;
@@ -453,7 +519,10 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
               result: { data: [{ name: "github", tools: [] }] },
             });
           } else if (method === "thread/start" && id !== undefined) {
-            msgHandler?.({ id, result: { thread: { id: "thr-1" } } });
+            msgHandler?.({
+              id,
+              result: { thread: { id: "thr-1" }, model: "gpt-6.2-sol" },
+            });
           } else if (method === "turn/start" && id !== undefined) {
             msgHandler?.({ id, result: { turn: { id: "turn-1" } } });
             msgHandler?.({
@@ -606,7 +675,10 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
           } else if (method === "mcpServerStatus/list" && id !== undefined) {
             msgHandler?.({ id, result: { data: [] } });
           } else if (method === "thread/start" && id !== undefined) {
-            msgHandler?.({ id, result: { thread: { id: "thr-fast" } } });
+            msgHandler?.({
+              id,
+              result: { thread: { id: "thr-fast" }, model: "gpt-6.3-astra" },
+            });
           } else if (method === "turn/start" && id !== undefined) {
             msgHandler?.({ id, result: { turn: { id: "turn-fast" } } });
             // Emit tool call ONLY (deliberately omit turn/completed to prove zero second round-trip wait)

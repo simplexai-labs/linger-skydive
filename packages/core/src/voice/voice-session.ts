@@ -6,14 +6,25 @@ import type {
   SkydiveVoiceMode,
 } from "../protocol/types.js";
 import { createNoopLogger } from "../protocol/types.js";
+import { isSpokenStop } from "./voice-intent-router.js";
 import { EnergyVAD, type EnergyVadOptions } from "./energy-vad.js";
+import {
+  SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
+  SKYDIVE_TRUSTED_SYSTEM_PROXY_TOKEN,
+  VoiceSessionOwner,
+  XaiRealtimeVoiceProviderAdapter,
+  createRealtimeVoiceProvider,
+  type RealtimeVoiceEndpointConfig,
+  type RealtimeVoiceProvider,
+  type VoiceSessionOwnerSnapshot,
+  type VoiceTrackId,
+} from "./realtime-provider.js";
 import { resamplePcm16Bytes } from "./resampler.js";
 import { encodePcm16ToWav, type SttAdapter } from "./stt-adapter.js";
 import type { TtsAdapter } from "./tts-adapter.js";
-import {
+import type {
   XaiRealtimeVoiceSession,
-  type XaiDelegatedTurnRequest,
-  type XaiRealtimeError,
+  XaiDelegatedTurnRequest,
 } from "./xai-realtime.js";
 
 const DEFAULT_SAMPLE_RATE = 24_000;
@@ -21,7 +32,7 @@ const MAX_TALK_SECONDS = 120;
 const DEFAULT_WATCHDOG_MS = 30_000;
 const MIN_VOICED_UTTERANCE_MS = 240; // Reject isolated clicks/coughs (P0-01, A01)
 const ECHO_BARGE_IN_DB_BOOST = 8;
-const ECHO_BARGE_IN_CONSECUTIVE_FRAMES = 3; // >= 120 ms sustained speech while TTS playing
+const ECHO_BARGE_IN_MS = 120;
 
 export interface XaiLiveEndpointConfig {
   readonly apiKey: string;
@@ -29,10 +40,11 @@ export interface XaiLiveEndpointConfig {
   readonly model?: string;
   readonly voice?: string;
   readonly proxyUrl?: string;
+  readonly trustedSystemProxyToken?: typeof SKYDIVE_TRUSTED_SYSTEM_PROXY_TOKEN;
   readonly instructions?: string;
   readonly handshakeTimeoutMs?: number;
   readonly sessionTimeoutMs?: number;
-  readonly allowInsecureLoopbackWsForTesting?: boolean;
+  readonly loopbackTestToken?: typeof SKYDIVE_LOOPBACK_WS_TEST_TOKEN;
 }
 
 export interface SkydiveVoiceRuntimeConfig {
@@ -41,6 +53,8 @@ export interface SkydiveVoiceRuntimeConfig {
   readonly sttAdapter?: SttAdapter;
   readonly ttsAdapter?: TtsAdapter;
   readonly xaiConfig?: XaiLiveEndpointConfig;
+  readonly realtimeConfig?: RealtimeVoiceEndpointConfig;
+  readonly fallbackTrack?: "native";
   readonly configError?: string;
 }
 
@@ -51,6 +65,9 @@ export interface VoiceSessionControllerOptions {
   readonly ttsAdapter?: TtsAdapter;
   readonly voiceMode?: SkydiveVoiceMode;
   readonly xaiConfig?: XaiLiveEndpointConfig;
+  readonly realtimeConfig?: RealtimeVoiceEndpointConfig;
+  readonly fallbackTrack?: "native";
+  readonly owner?: VoiceSessionOwner;
   readonly vadOptions?: EnergyVadOptions;
   readonly watchdogMs?: number;
   readonly minVoicedMs?: number;
@@ -59,6 +76,7 @@ export interface VoiceSessionControllerOptions {
   readonly speculativePrefetchEnabled?: boolean;
   readonly getUserMode?: () => SkydiveMode;
   readonly getPlayedMs?: () => number | undefined;
+  readonly isMicSuppressed?: () => boolean;
   readonly isAgentBusy: () => boolean;
   readonly isAgentSpeaking?: () => boolean;
   readonly isSpeakerEchoGated?: () => boolean;
@@ -67,40 +85,25 @@ export interface VoiceSessionControllerOptions {
     clearedBeforeSeq?: number,
   ) => void;
   readonly onSendTtsPcmChunk?: (pcm24k: Uint8Array) => void;
-  readonly onTranscript: (text: string) => void;
   readonly enableLivePartials?: () => boolean;
   readonly onLivePartial?: (
     text: string,
     audioEndMs: number,
     utterance: number,
   ) => void | PartialCadence;
+  readonly onTranscript: (text: string) => void;
   readonly onRealtimeTranscript?: (text: string, isFinal: boolean) => void;
   readonly onAssistantText?: (text: string) => void;
+  readonly onConversation?: (user: string, reply: string) => void;
   readonly onSpeechOnset?: (seq: number) => void;
   readonly onSpeculativeTranscript?: (text: string, generation: number) => void;
   readonly onSpeculativeCancelled?: (generation: number) => void;
   readonly onExecuteDelegatedTurn?: (
     request: XaiDelegatedTurnRequest,
   ) => Promise<TurnRunResult>;
-  readonly onStopRequested: (reason: "user_stop") => void;
+  readonly onStopRequested: (reason: "user_stop", automatic?: boolean) => void;
   readonly onBargeIn?: () => void;
   readonly onVoiceError?: (code: string) => void;
-}
-
-const STOP_PHRASES = new Set([
-  "stop",
-  "cancel",
-  "abort",
-  "stop skydive",
-  "cancel that",
-]);
-
-function normalizeStopPhrase(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[.!?,;:]+$/g, "")
-    .replace(/\s+/g, " ");
 }
 
 function computeFrameDbfs(pcm16: Uint8Array): number {
@@ -117,13 +120,15 @@ function computeFrameDbfs(pcm16: Uint8Array): number {
 }
 
 export class VoiceSessionController {
-  readonly #vad: EnergyVAD;
+  readonly #vadOptions?: EnergyVadOptions;
+  #vad: EnergyVAD;
   readonly #baseThresholdDb: number;
   readonly #minVoicedMs: number;
   readonly #logger: SkydiveLogger;
   readonly #watchdogMs: number;
   readonly #getUserMode: () => SkydiveMode;
   readonly #getPlayedMs: (() => number | undefined) | undefined;
+  readonly #isMicSuppressed: () => boolean;
   readonly #isAgentBusy: () => boolean;
   readonly #isAgentSpeaking: () => boolean;
   readonly #isSpeakerEchoGated: () => boolean;
@@ -137,6 +142,7 @@ export class VoiceSessionController {
     | ((text: string, isFinal: boolean) => void)
     | undefined;
   readonly #onAssistantText: ((text: string) => void) | undefined;
+  readonly #onConversation: VoiceSessionControllerOptions["onConversation"];
   readonly #onSpeechOnset: ((seq: number) => void) | undefined;
   readonly #onSpeculativeTranscript:
     | ((text: string, generation: number) => void)
@@ -145,9 +151,10 @@ export class VoiceSessionController {
   readonly #onExecuteDelegatedTurn:
     | ((request: XaiDelegatedTurnRequest) => Promise<TurnRunResult>)
     | undefined;
-  readonly #onStopRequested: (reason: "user_stop") => void;
+  readonly #onStopRequested: (reason: "user_stop", automatic?: boolean) => void;
   readonly #onBargeIn?: () => void;
   readonly #onVoiceError?: (code: string) => void;
+  readonly #owner: VoiceSessionOwner;
 
   readonly #enableLivePartials: () => boolean;
   readonly #onLivePartial: VoiceSessionControllerOptions["onLivePartial"];
@@ -158,18 +165,23 @@ export class VoiceSessionController {
   #generation = 1;
   #sessionId = "voice-1";
   #disposed = false;
+  #closed = false;
+  #closeEpoch = 0;
   #voiceMode: SkydiveVoiceMode;
   #handsFree: boolean;
+  #untilRelease = false;
   #sttAdapter?: SttAdapter;
   #ttsAdapter?: TtsAdapter;
   #xaiConfig?: XaiLiveEndpointConfig;
-  #xaiSession?: XaiRealtimeVoiceSession;
+  #realtimeConfig?: RealtimeVoiceEndpointConfig;
+  #fallbackTrack?: "native";
+  #realtimeProvider?: RealtimeVoiceProvider;
   #sampleRate = DEFAULT_SAMPLE_RATE;
   #recording = false;
   #manualChunks: Uint8Array[] = [];
   #manualBufferedBytes = 0;
   #voicedSamplesInCurrentRecording = 0;
-  #echoConsecutiveSpeechFrames = 0;
+  #consecutiveVoicedSamples = 0;
   #wasEchoGated = false;
   #lastAudioSeq = 0;
   #maxTalkCapLogged = false;
@@ -190,16 +202,21 @@ export class VoiceSessionController {
     this.#voiceMode =
       options.voiceMode ?? (options.sttAdapter ? "push-to-talk" : "off");
     this.#xaiConfig = options.xaiConfig;
+    this.#realtimeConfig = options.realtimeConfig;
+    this.#fallbackTrack = options.fallbackTrack;
+    this.#owner = options.owner ?? new VoiceSessionOwner(this.activeTrack);
     this.#handsFree = options.handsFree ?? this.#voiceMode === "local-live";
     this.#speculativePrefetchEnabled =
       options.speculativePrefetchEnabled ?? true;
     this.#baseThresholdDb = options.vadOptions?.minDb ?? -38;
     this.#minVoicedMs = options.minVoicedMs ?? MIN_VOICED_UTTERANCE_MS;
-    this.#vad = new EnergyVAD(options.vadOptions);
+    this.#vadOptions = options.vadOptions;
+    this.#vad = new EnergyVAD(this.#vadOptions);
     this.#watchdogMs = options.watchdogMs ?? DEFAULT_WATCHDOG_MS;
     this.#logger = options.logger ?? createNoopLogger();
     this.#getUserMode = options.getUserMode ?? (() => "dry-run");
     this.#getPlayedMs = options.getPlayedMs;
+    this.#isMicSuppressed = options.isMicSuppressed ?? (() => false);
     this.#isAgentBusy = options.isAgentBusy;
     this.#isAgentSpeaking = options.isAgentSpeaking ?? options.isAgentBusy;
     this.#isSpeakerEchoGated = options.isSpeakerEchoGated ?? (() => false);
@@ -210,6 +227,7 @@ export class VoiceSessionController {
     this.#onLivePartial = options.onLivePartial;
     this.#onRealtimeTranscript = options.onRealtimeTranscript;
     this.#onAssistantText = options.onAssistantText;
+    this.#onConversation = options.onConversation;
     this.#onSpeechOnset = options.onSpeechOnset;
     this.#onSpeculativeTranscript = options.onSpeculativeTranscript;
     this.#onSpeculativeCancelled = options.onSpeculativeCancelled;
@@ -228,7 +246,11 @@ export class VoiceSessionController {
   }
 
   get isHandsFree(): boolean {
-    return this.#handsFree;
+    return this.#handsFree && !this.#untilRelease;
+  }
+
+  get waitsForRelease(): boolean {
+    return this.isRecording && this.#untilRelease;
   }
 
   get isRecording(): boolean {
@@ -251,48 +273,118 @@ export class VoiceSessionController {
     return this.#sttAdapter !== undefined;
   }
 
+  get localSpeechUnavailable(): boolean {
+    return this.#voiceMode === "local-live" && this.activeTrack === "off";
+  }
+
   get xaiSession(): XaiRealtimeVoiceSession | undefined {
-    return this.#xaiSession;
+    if (this.#realtimeProvider instanceof XaiRealtimeVoiceProviderAdapter) {
+      return this.#realtimeProvider.rawXaiSession;
+    }
+    return undefined;
+  }
+
+  get realtimeProvider(): RealtimeVoiceProvider | undefined {
+    return this.#realtimeProvider;
   }
 
   get hasActiveXaiResponse(): boolean {
-    return this.#xaiSession?.hasActiveResponse ?? false;
+    return this.#realtimeProvider?.hasActiveResponse ?? false;
   }
 
   get isXaiConfigured(): boolean {
-    return Boolean(this.#xaiConfig?.apiKey.trim());
+    return Boolean(
+      this.#realtimeConfig?.apiKey.trim() || this.#xaiConfig?.apiKey.trim(),
+    );
+  }
+
+  get activeTrack(): VoiceTrackId {
+    return this.#resolveTargetTrack({
+      voiceMode: this.#voiceMode,
+      sttAdapter: this.#sttAdapter,
+      ttsAdapter: this.#ttsAdapter,
+      xaiConfig: this.#xaiConfig,
+      realtimeConfig: this.#realtimeConfig,
+      fallbackTrack: this.#fallbackTrack,
+    });
+  }
+
+  getOwnerSnapshot(): VoiceSessionOwnerSnapshot {
+    return this.#owner.snapshot();
+  }
+
+  #resolveTargetTrack(config: SkydiveVoiceRuntimeConfig): VoiceTrackId {
+    if (config.voiceMode === "off" || config.configError) {
+      return "off";
+    }
+    if (config.voiceMode === "xai-live") {
+      return "cloud-live";
+    }
+    if (config.fallbackTrack === "native" && !config.sttAdapter) {
+      return "native";
+    }
+    if (config.sttAdapter) {
+      return "local-sidecar";
+    }
+    // An absent local service is not permission to start system dictation.
+    return config.voiceMode === "local-live" ? "off" : "native";
   }
 
   /**
-   * Immediately cancels any active spoken xAI response (e.g. when the user
+   * Immediately cancels any active spoken Realtime response (e.g. when the user
    * submits a new typed message mid-utterance) without closing the session.
    */
   cancelActiveSpeech(): void {
     this.#cancelSpeculativePrefetch();
-    this.#echoConsecutiveSpeechFrames = 0;
-    if (this.#voiceMode === "xai-live" && this.#xaiSession) {
-      this.#xaiSession.bargeIn({ localSpeech: false });
+    this.#consecutiveVoicedSamples = 0;
+    if (this.#voiceMode === "xai-live" && this.#realtimeProvider) {
+      this.#realtimeProvider.bargeIn({ localSpeech: false });
     }
   }
 
   /**
-   * Atomically switches voice runtime configuration (`P0-07`, `A08`):
-   * invalidates the previous generation, stops accepting old audio, aborts
-   * in-flight STT/Realtime connections, zeroes & discards all buffered pre-swap
-   * PCM chunks so pre-swap local audio can NEVER be sent to a newly selected
-   * cloud provider, and installs the new immutable configuration.
+   * Atomically switches voice runtime configuration (`P0-07`, `A08`, `D2-05`):
+   * serializes via `VoiceSessionOwner` (`cancelOldTrack -> await TeardownAck ->
+   * zeroPcmBuffers -> startNewTrack(nextEpoch)`), preventing any dual-track
+   * concurrent mic capture or overlapping TTS playback.
    */
   async reconfigure(config: SkydiveVoiceRuntimeConfig): Promise<void> {
-    this.#rotateGeneration("voice_reconfigure");
-    this.#disposed = false;
-    this.#voiceMode = config.voiceMode;
-    this.#sttAdapter = config.sttAdapter;
-    this.#ttsAdapter = config.ttsAdapter;
-    this.#xaiConfig = config.xaiConfig;
-    this.#handsFree = config.handsFree ?? config.voiceMode === "local-live";
-    if (config.configError) {
-      this.#onVoiceError?.(config.configError);
-    }
+    if (this.#closed) return;
+    const requestedCloseEpoch = this.#closeEpoch;
+    const nextTrack = this.#resolveTargetTrack(config);
+    await this.#owner.switchTrack({
+      nextTrack,
+      shouldActivateNewTrack: () =>
+        !this.#closed && this.#closeEpoch === requestedCloseEpoch,
+      cancelAndTeardownOldTrack: async () => {
+        const prevRealtime = this.#realtimeProvider;
+        this.#realtimeProvider = undefined;
+        this.#rotateGeneration("voice_reconfigure");
+        if (prevRealtime) {
+          await prevRealtime.close(200);
+        }
+      },
+      zeroPcmBuffers: () => {
+        this.#zeroAndClearManualChunks();
+      },
+      startNewTrack: () => {
+        if (this.#closed || this.#closeEpoch !== requestedCloseEpoch) return;
+        this.#disposed = false;
+        this.#voiceMode = config.voiceMode;
+        this.#sttAdapter = config.sttAdapter;
+        this.#ttsAdapter = config.ttsAdapter;
+        this.#xaiConfig = config.xaiConfig;
+        this.#realtimeConfig = config.realtimeConfig;
+        this.#fallbackTrack = config.fallbackTrack;
+        this.#handsFree =
+          config.handsFree ??
+          (config.voiceMode === "local-live" ||
+            config.voiceMode === "xai-live");
+        if (config.configError) {
+          this.#onVoiceError?.(config.configError);
+        }
+      },
+    });
   }
 
   setSttAdapter(adapter: SttAdapter | undefined): void {
@@ -315,6 +407,20 @@ export class VoiceSessionController {
     }
   }
 
+  /** The shared stop channel never authorizes a new action. */
+  handleStopPartial(text: string): boolean {
+    if (
+      this.#disposed ||
+      this.#owner.isSwitching ||
+      this.#isSpeakerEchoGated() ||
+      !this.#isAgentBusy() ||
+      !isSpokenStop(text, true)
+    )
+      return false;
+    this.#onStopRequested("user_stop");
+    return true;
+  }
+
   /**
    * Handles a companion-emitted `voice.speculative_pause` signal (~380-400 ms
    * pause before final endpointing). Runs zero-action STT or forwards the
@@ -325,8 +431,10 @@ export class VoiceSessionController {
     _pauseMs: number,
     partialText?: string,
   ): void {
-    if (this.#disposed || !this.#speculativePrefetchEnabled) return;
+    if (this.#disposed || this.#isSpeakerEchoGated()) return;
     const trimmed = partialText?.trim();
+    if (trimmed && this.handleStopPartial(trimmed)) return;
+    if (!this.#speculativePrefetchEnabled || this.waitsForRelease) return;
     if (trimmed) {
       this.#cancelSpeculativePrefetch(false);
       this.#speculativeGen += 1;
@@ -337,6 +445,7 @@ export class VoiceSessionController {
       this.#sttAdapter &&
       this.#recording &&
       !this.#handsFree &&
+      this.#voicedSamplesInCurrentRecording >= this.#minVoicedSamples &&
       this.#manualBufferedBytes > 0
     ) {
       const pcm = new Uint8Array(this.#manualBufferedBytes);
@@ -349,13 +458,46 @@ export class VoiceSessionController {
     }
   }
 
+  isCurrentPrefetch(gen: number): boolean {
+    return !this.#disposed && gen === this.#speculativeGen;
+  }
+
   handleSpeechResumed(_seq?: number): void {
-    this.#cancelSpeculativePrefetch();
+    // A recognizer may finish after the user resumes, even without prefetch.
+    // Preserve the live VAD buffer and the current realtime input item.
+    if (this.#inFlightStt) this.supersedePendingRecognition();
+    else this.#cancelSpeculativePrefetch();
   }
 
   resetSession(sessionId?: string): void {
     this.#rotateGeneration("stop", sessionId);
     this.#disposed = false;
+  }
+
+  /** A native onset can arrive after the first PCM packets. Preserve them. */
+  supersedePendingRecognition(reason?: SkydiveAudioClearReason): void {
+    this.#cancelPartial();
+    if (this.#voiceMode === "xai-live") return;
+    this.#generation++;
+    this.#cancelSpeculativePrefetch();
+    this.#inFlightStt?.abort(
+      reason ? new Error(`audio_clear:${reason}`) : undefined,
+    );
+    this.#inFlightStt = undefined;
+  }
+
+  /** Resume and cooperative takeover retain the already accepted turn. */
+  supersedeRecognition(reason?: "continue" | "user_takeover"): void {
+    if (this.#voiceMode === "xai-live") {
+      this.#cancelSpeculativePrefetch();
+      this.#consecutiveVoicedSamples = 0;
+      this.#realtimeProvider?.invalidatePendingInput(reason);
+      return;
+    }
+    this.supersedePendingRecognition();
+    this.#zeroAndClearManualChunks();
+    this.#vad.reset();
+    this.#voicedSamplesInCurrentRecording = 0;
   }
 
   get currentUtterance(): number {
@@ -365,7 +507,10 @@ export class VoiceSessionController {
   #canDecodePartial(): boolean {
     return (
       this.#voiceMode === "local-live" &&
-      this.#handsFree &&
+      this.isHandsFree &&
+      !this.#isMicSuppressed() &&
+      !this.#isSpeakerEchoGated() &&
+      !this.#owner.isSwitching &&
       this.#recording &&
       this.#sttAdapter?.isLocalOnly === true &&
       !!this.#onLivePartial &&
@@ -413,6 +558,7 @@ export class VoiceSessionController {
           !this.#canDecodePartial()
         )
           return;
+        if (this.handleStopPartial(text)) return;
         const elapsed = performance.now() - started;
         this.#decodeMs = this.#decodeMs
           ? (this.#decodeMs + elapsed) / 2
@@ -439,27 +585,49 @@ export class VoiceSessionController {
     })();
   }
 
-  handleAudioStart(sampleRate: number): void {
+  handleAudioStart(sampleRate: number, untilRelease = false): void {
     this.#cancelPartial();
-    if (this.#disposed) return;
-    this.#cancelSpeculativePrefetch();
+    if (this.#disposed || this.#owner.isSwitching) return;
+    if (this.localSpeechUnavailable) {
+      this.#onVoiceError?.("local_voice_sidecar_unavailable");
+      return;
+    }
+    this.#untilRelease = untilRelease && this.#voiceMode !== "xai-live";
+    this.handleSpeechResumed();
     this.#sampleRate = sampleRate > 0 ? sampleRate : DEFAULT_SAMPLE_RATE;
     this.#recording = true;
     this.#maxTalkCapLogged = false;
     this.#zeroAndClearManualChunks();
     this.#voicedSamplesInCurrentRecording = 0;
-    this.#echoConsecutiveSpeechFrames = 0;
+    this.#consecutiveVoicedSamples = 0;
     this.#wasEchoGated = false;
-    this.#vad.reset();
+    // Hands-free PCM and the native VoiceActivityEndpointDetector must
+    // agree on the end of a sentence (30 x 40 ms). An earlier pause is
+    // only for speculative recognition, never for executing a partial task.
+    this.#vad = new EnergyVAD({
+      sampleRate: this.#sampleRate,
+      ...(this.isHandsFree ? { hangoverMs: 1_200, maxUtteranceS: 25 } : {}),
+      ...this.#vadOptions,
+    });
 
     if (this.#voiceMode === "xai-live") {
       void this.#ensureXaiSessionConnected();
-    } else if (this.#voiceMode !== "off" && this.#sttAdapter && !this.#handsFree) {
+    } else if (
+      this.#voiceMode !== "off" &&
+      this.#sttAdapter &&
+      !this.isHandsFree
+    ) {
       this.#armWatchdog();
     }
   }
 
+  get #minVoicedSamples(): number {
+    return Math.floor((this.#sampleRate * this.#minVoicedMs) / 1000);
+  }
+
   handleMicPcm16(pcm: Uint8Array, seq: number): void {
+    // A voice onset may still interrupt speech or a pending confirmation
+    // even if transcription has gone offline. No adapter means no dispatch.
     if (this.#disposed || pcm.byteLength < 2) return;
     this.#lastAudioSeq = seq;
     const captureGen = this.#generation;
@@ -468,7 +636,7 @@ export class VoiceSessionController {
     // speakers (or during its post-playout acoustic decay tail), never stream
     // speaker echo to xAI's server-side VAD and never trigger echo barge-in.
     if (this.#isSpeakerEchoGated()) {
-      this.#echoConsecutiveSpeechFrames = 0;
+      this.#consecutiveVoicedSamples = 0;
       if (!this.#wasEchoGated) {
         this.#wasEchoGated = true;
         this.#cancelPartial();
@@ -486,28 +654,37 @@ export class VoiceSessionController {
       ? this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST
       : this.#baseThresholdDb;
     if (frameDb >= requiredBargeDb) {
-      this.#echoConsecutiveSpeechFrames += 1;
-      if (!speakingNow || this.#echoConsecutiveSpeechFrames >= 2) {
+      this.#consecutiveVoicedSamples += pcm.byteLength >> 1;
+      if (
+        !speakingNow ||
+        this.#consecutiveVoicedSamples >= this.#sampleRate * 0.08
+      ) {
         this.#voicedSamplesInCurrentRecording += pcm.byteLength >> 1;
       }
     } else {
-      this.#echoConsecutiveSpeechFrames = 0;
+      this.#consecutiveVoicedSamples = 0;
     }
 
+    // Count samples, not packets: transports may batch or split 40 ms blocks.
+    const bargeSamples = Math.ceil(
+      (this.#sampleRate * ECHO_BARGE_IN_MS) / 1000,
+    );
+    const crossedThreshold =
+      this.#consecutiveVoicedSamples >= bargeSamples &&
+      this.#consecutiveVoicedSamples - (pcm.byteLength >> 1) < bargeSamples;
     if (this.#voiceMode === "xai-live") {
       if (!this.#recording) return;
-      if (
-        (speakingNow || this.#isAgentBusy()) &&
-        this.#echoConsecutiveSpeechFrames >= ECHO_BARGE_IN_CONSECUTIVE_FRAMES
-      ) {
-        this.#echoConsecutiveSpeechFrames = 0;
+      if ((speakingNow || this.#isAgentBusy()) && crossedThreshold) {
         this.#logger.info("skydive.voice.barge_in", { seq, mode: "xai-live" });
-        this.#xaiSession?.bargeIn({ localSpeech: true });
+        this.#realtimeProvider?.bargeIn({ localSpeech: true });
         this.#onSendAudioClear("user_barge_in", seq);
         this.#onBargeIn?.();
       }
-      if (this.#xaiSession?.isConnected) {
-        this.#xaiSession.sendMicPcm16(pcm);
+      if (
+        this.#realtimeProvider?.isConnected ||
+        this.#realtimeProvider?.isHibernatedForIdle
+      ) {
+        this.#realtimeProvider.sendMicPcm16(pcm);
       }
       return;
     }
@@ -517,36 +694,41 @@ export class VoiceSessionController {
     }
 
     const events = this.#vad.push(pcm);
+    // VAD may have started before a 120 ms barge-in is safe. A new start
+    // event is not guaranteed at the threshold, particularly with 10 ms PCM.
+    const started = events.some((evt) => evt.kind === "start");
+    if (started) {
+      this.#utterance++;
+      this.#nextPartialMs = 320;
+      this.#decodeMs = 0;
+      this.#cancelPartial();
+      if (this.#canDecodePartial()) {
+        this.#inFlightStt?.abort();
+        this.#cancelSpeculativePrefetch();
+      }
+    }
+    if (
+      speakingNow
+        ? this.#vad.isActive &&
+          (crossedThreshold ||
+            (started && this.#consecutiveVoicedSamples >= bargeSamples))
+        : started && this.#isAgentBusy()
+    ) {
+      this.#logger.info("skydive.voice.barge_in", { seq });
+      this.#onSendAudioClear("user_barge_in", seq);
+      if (this.#onSpeechOnset && this.#sttAdapter) {
+        this.#onSpeechOnset(seq);
+      } else {
+        this.#onBargeIn?.();
+      }
+    }
     for (const evt of events) {
       if (this.#disposed || this.#generation !== captureGen) return;
-      if (evt.kind === "start") {
-        this.#utterance++;
-        this.#nextPartialMs = 320;
-        this.#decodeMs = 0;
-        this.#cancelPartial();
-        if (this.#canDecodePartial()) {
-          this.#inFlightStt?.abort();
-          this.#cancelSpeculativePrefetch();
-        }
-        const allowBargeIn =
-          !speakingNow ||
-          this.#echoConsecutiveSpeechFrames >= ECHO_BARGE_IN_CONSECUTIVE_FRAMES;
-        if (allowBargeIn && (this.#isAgentBusy() || speakingNow)) {
-          this.#logger.info("skydive.voice.barge_in", { seq });
-          this.#onSendAudioClear("user_barge_in", seq);
-          if (this.#onSpeechOnset && this.#sttAdapter) {
-            this.#onSpeechOnset(seq);
-          } else {
-            this.#onBargeIn?.();
-          }
-        } else if (allowBargeIn && this.#canDecodePartial()) {
-          this.#onSpeechOnset?.(seq);
-        }
-      } else if (evt.kind === "speech") {
-        this.#decodePartial();
-      } else if (evt.kind === "speculative_pause") {
+      if (evt.kind === "speculative_pause") {
         this.#cancelPartial();
         if (
+          !this.#untilRelease &&
+          evt.voicedMs >= this.#minVoicedMs &&
           this.#speculativePrefetchEnabled &&
           this.#recording &&
           this.#sttAdapter
@@ -554,25 +736,34 @@ export class VoiceSessionController {
           this.#startSpeculativeStt(evt.pcm, captureGen);
         }
       } else if (evt.kind === "speech_resumed") {
-        this.#cancelSpeculativePrefetch();
+        this.handleSpeechResumed();
       } else if (evt.kind === "end" && this.#recording && this.#sttAdapter) {
         this.#cancelPartial();
+        if (this.#untilRelease) continue;
+        if (evt.reason === "limit") {
+          // No silence or explicit release: the remaining words could qualify
+          // or cancel an apparent instruction. Discard both halves.
+          this.handleAudioClear("stop");
+          this.#onStopRequested("user_stop", true);
+          this.#onVoiceError?.("voice_request_too_long");
+          return;
+        }
         if (this.#handsFree) {
           // In handsFree mode, ONLY VAD segment completion owns submission (P1-03, A12).
-          void this.#transcribeAndDispatch(evt.pcm, captureGen);
-        } else {
-          const minVoicedSamples = Math.floor(
-            (this.#sampleRate * this.#minVoicedMs) / 1000,
-          );
-          if (this.#voicedSamplesInCurrentRecording >= minVoicedSamples) {
-            void this.handleAudioEnd(true);
-            return;
-          }
+          if (evt.voicedMs >= this.#minVoicedMs)
+            void this.#transcribeAndDispatch(evt.pcm, captureGen);
+        } else if (
+          this.#voicedSamplesInCurrentRecording >= this.#minVoicedSamples
+        ) {
+          void this.handleAudioEnd(true);
+          return;
         }
       }
     }
 
-    if (!this.#recording || this.#handsFree || !this.#sttAdapter) {
+    if (this.#vad.isActive && this.#generation === captureGen)
+      this.#decodePartial();
+    if (!this.#recording || this.isHandsFree || !this.#sttAdapter) {
       return;
     }
 
@@ -584,6 +775,13 @@ export class VoiceSessionController {
           buffered_bytes: this.#manualBufferedBytes,
           max_bytes: maxBytes,
         });
+        if (this.#untilRelease) {
+          // A cap is not the user's release. Never execute a truncated command.
+          this.handleAudioClear("stop");
+          this.#onStopRequested("user_stop", true);
+          this.#onVoiceError?.("voice_hold_too_long");
+          return;
+        }
         void this.handleAudioEnd(true);
       }
       return;
@@ -598,24 +796,26 @@ export class VoiceSessionController {
 
   handleAudioClear(reason: SkydiveAudioClearReason): void {
     this.#cancelPartial();
-    this.#cancelSpeculativePrefetch();
+    this.#untilRelease = false;
+    // A final VAD dispatch may already be awaiting a prefetch. Invalidate its
+    // generation before aborting so it cannot retry the discarded recording.
+    if (this.#voiceMode === "xai-live") this.#cancelSpeculativePrefetch();
+    else this.supersedePendingRecognition(reason);
     this.#clearWatchdog();
     this.#recording = false;
     this.#maxTalkCapLogged = false;
     this.#zeroAndClearManualChunks();
     this.#voicedSamplesInCurrentRecording = 0;
-    this.#echoConsecutiveSpeechFrames = 0;
+    this.#consecutiveVoicedSamples = 0;
     this.#wasEchoGated = false;
     this.#vad.reset();
-    if (this.#inFlightStt) {
-      this.#inFlightStt.abort(new Error(`audio_clear:${reason}`));
-      this.#inFlightStt = undefined;
-    }
-    if (this.#voiceMode === "xai-live" && this.#xaiSession) {
-      if (reason === "escape" || reason === "stop") {
-        this.#xaiSession.handleAudioEnd(false);
+    if (this.#voiceMode === "xai-live" && this.#realtimeProvider) {
+      // Only an actual interruption owns the new input. A mute, privacy
+      // pause or timeout must retire it without killing accepted work.
+      if (reason === "user_barge_in") {
+        this.#realtimeProvider.bargeIn({ localSpeech: true });
       } else {
-        this.#xaiSession.bargeIn({ localSpeech: reason === "user_barge_in" });
+        this.#realtimeProvider.handleAudioEnd(false);
       }
     }
   }
@@ -623,16 +823,23 @@ export class VoiceSessionController {
   async handleAudioEnd(commit: boolean): Promise<string | undefined> {
     this.#cancelPartial();
     if (this.#disposed) return undefined;
+    if (!commit && this.#voiceMode !== "xai-live") {
+      this.handleAudioClear("stop");
+      return undefined;
+    }
+    const handsFree = this.isHandsFree;
+    const held = this.#untilRelease;
+    this.#untilRelease = false;
     const captureGen = this.#generation;
     this.#clearWatchdog();
     this.#recording = false;
     this.#maxTalkCapLogged = false;
-    this.#echoConsecutiveSpeechFrames = 0;
+    this.#consecutiveVoicedSamples = 0;
 
     if (this.#voiceMode === "xai-live") {
       this.#zeroAndClearManualChunks();
       this.#vad.reset();
-      this.#xaiSession?.handleAudioEnd(commit);
+      this.#realtimeProvider?.handleAudioEnd(commit);
       return undefined;
     }
 
@@ -644,29 +851,25 @@ export class VoiceSessionController {
     this.#manualBufferedBytes = 0;
     this.#voicedSamplesInCurrentRecording = 0;
 
-    if (!commit) {
-      for (const chunk of recordedChunks) chunk.fill(0);
-      return undefined;
-    }
-
-    if (this.#handsFree) {
+    if (handsFree) {
       // Hands-free only flushes uncommitted active VAD tail that meets the
       // minimum voiced duration; already-emitted VAD segments were already
       // transcribed once (P1-03, A01, A12).
-      const minVoicedSamples = Math.floor(
-        (this.#sampleRate * this.#minVoicedMs) / 1000,
-      );
       if (
         vadFlush &&
         vadFlush.kind === "end" &&
-        voicedSamples >= minVoicedSamples
+        vadFlush.voicedMs >= this.#minVoicedMs
       ) {
         return this.#transcribeAndDispatch(vadFlush.pcm, captureGen);
       }
       return undefined;
     }
 
-    if (totalBytes <= 0) {
+    if (
+      !totalBytes ||
+      !voicedSamples ||
+      (held && voicedSamples < this.#minVoicedSamples)
+    ) {
       return undefined;
     }
 
@@ -681,24 +884,44 @@ export class VoiceSessionController {
 
   noteContext(text: string): void {
     if (this.#disposed) return;
-    this.#xaiSession?.note(text);
+    this.#realtimeProvider?.note(text);
   }
 
   dispose(): void {
+    this.#closeEpoch += 1;
     this.#disposed = true;
     this.#rotateGeneration("stop");
     this.#disposed = true;
   }
 
   async close(timeoutMs = 200): Promise<void> {
+    this.#closeEpoch += 1;
+    this.#closed = true;
     this.#disposed = true;
-    const prevXai = this.#xaiSession;
-    this.#xaiSession = undefined;
-    this.#rotateGeneration("stop");
-    this.#disposed = true;
-    if (prevXai) {
-      await prevXai.close(timeoutMs);
-    }
+    await this.#owner.switchTrack({
+      nextTrack: "off",
+      cancelAndTeardownOldTrack: async () => {
+        const prevRealtime = this.#realtimeProvider;
+        this.#realtimeProvider = undefined;
+        this.#rotateGeneration("stop");
+        this.#disposed = true;
+        if (prevRealtime) {
+          await prevRealtime.close(timeoutMs);
+        }
+      },
+      zeroPcmBuffers: () => {
+        this.#zeroAndClearManualChunks();
+      },
+      startNewTrack: () => {
+        this.#disposed = true;
+        this.#voiceMode = "off";
+        this.#sttAdapter = undefined;
+        this.#ttsAdapter = undefined;
+        this.#xaiConfig = undefined;
+        this.#realtimeConfig = undefined;
+        this.#fallbackTrack = undefined;
+      },
+    });
   }
 
   #rotateGeneration(
@@ -710,19 +933,20 @@ export class VoiceSessionController {
     this.#generation += 1;
     this.#sessionId = nextSessionId ?? `voice-${this.#generation}`;
     this.#clearWatchdog();
+    this.#untilRelease = false;
     this.#recording = false;
     this.#zeroAndClearManualChunks();
     this.#voicedSamplesInCurrentRecording = 0;
-    this.#echoConsecutiveSpeechFrames = 0;
+    this.#consecutiveVoicedSamples = 0;
     this.#wasEchoGated = false;
     this.#vad.reset();
     if (this.#inFlightStt) {
       this.#inFlightStt.abort(new Error(`voice_gen_rotated:${reason}`));
       this.#inFlightStt = undefined;
     }
-    if (this.#xaiSession) {
-      this.#xaiSession.abort();
-      this.#xaiSession = undefined;
+    if (this.#realtimeProvider) {
+      this.#realtimeProvider.abort();
+      this.#realtimeProvider = undefined;
     }
   }
 
@@ -737,105 +961,158 @@ export class VoiceSessionController {
   async #ensureXaiSessionConnected(): Promise<void> {
     if (this.#disposed || this.#voiceMode !== "xai-live") return;
     if (
-      this.#xaiSession &&
-      (this.#xaiSession.isConnected || this.#xaiSession.isConnecting)
+      this.#realtimeProvider &&
+      (this.#realtimeProvider.isConnected ||
+        this.#realtimeProvider.isConnecting)
     ) {
       return;
     }
-    const cfg = this.#xaiConfig;
-    if (!cfg || !cfg.apiKey.trim()) {
+    if (
+      this.#xaiConfig &&
+      (
+        this.#xaiConfig as {
+          readonly allowInsecureLoopbackWsForTesting?: unknown;
+        }
+      ).allowInsecureLoopbackWsForTesting &&
+      this.#xaiConfig.loopbackTestToken !== SKYDIVE_LOOPBACK_WS_TEST_TOKEN
+    ) {
+      this.#onVoiceError?.("xai_disallowed_endpoint");
+      return;
+    }
+    const effectiveCfg: RealtimeVoiceEndpointConfig | undefined =
+      this.#realtimeConfig ??
+      (this.#xaiConfig
+        ? {
+            provider: "xai",
+            apiKey: this.#xaiConfig.apiKey,
+            webSocketUrl: this.#xaiConfig.webSocketUrl,
+            model: this.#xaiConfig.model,
+            voice: this.#xaiConfig.voice,
+            proxyUrl: this.#xaiConfig.proxyUrl,
+            trustedSystemProxyToken: this.#xaiConfig.trustedSystemProxyToken,
+            instructions: this.#xaiConfig.instructions,
+            handshakeTimeoutMs: this.#xaiConfig.handshakeTimeoutMs,
+            sessionTimeoutMs: this.#xaiConfig.sessionTimeoutMs,
+            loopbackTestToken: this.#xaiConfig.loopbackTestToken,
+          }
+        : undefined);
+    if (!effectiveCfg || !effectiveCfg.apiKey.trim()) {
       this.#onVoiceError?.("xai_missing_api_key");
       return;
     }
 
     const expectedGen = this.#generation;
-    const session = new XaiRealtimeVoiceSession({
-      sessionId: this.#sessionId,
-      generation: expectedGen,
-      apiKey: cfg.apiKey,
-      webSocketUrl: cfg.webSocketUrl,
-      model: cfg.model,
-      voice: cfg.voice,
-      proxyUrl: cfg.proxyUrl,
-      instructions: cfg.instructions,
-      handshakeTimeoutMs: cfg.handshakeTimeoutMs,
-      sessionTimeoutMs: cfg.sessionTimeoutMs,
-      allowInsecureLoopbackWsForTesting: cfg.allowInsecureLoopbackWsForTesting,
-      logger: this.#logger,
-      getUserMode: this.#getUserMode,
-      getPlayedMs: this.#getPlayedMs,
-      onAudioDelta: (pcm24k) => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        this.#onSendTtsPcmChunk?.(pcm24k);
-      },
-      onSpeechStarted: () => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        if (this.#isSpeakerEchoGated()) {
-          this.#logger.info("skydive.voice.echo_barge_in_suppressed", {
-            mode: "xai-live",
-            source: "server_vad",
-          });
-          return;
-        }
-        this.#onSendAudioClear("user_barge_in", this.#lastAudioSeq);
-        this.#onBargeIn?.();
-      },
-      onTranscript: (text, isFinal) => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        this.#onRealtimeTranscript?.(text, isFinal);
-        if (isFinal && STOP_PHRASES.has(normalizeStopPhrase(text))) {
-          session.bargeIn({ localSpeech: false });
-          this.#onStopRequested("user_stop");
-        }
-      },
-      onAssistantText: (text) => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        this.#onAssistantText?.(text);
-      },
-      onExecuteTurn: async (req) => {
-        if (
+    let provider: RealtimeVoiceProvider;
+    try {
+      provider = createRealtimeVoiceProvider(effectiveCfg, {
+        sessionId: this.#sessionId,
+        generation: expectedGen,
+        logger: this.#logger,
+        getUserMode: this.#getUserMode,
+        getPlayedMs: this.#getPlayedMs,
+        isInputSuppressed: () =>
           this.#disposed ||
           this.#generation !== expectedGen ||
-          !this.#onExecuteDelegatedTurn
-        ) {
-          return {
-            turnId: `cancelled-${req.callId}`,
-            ok: false,
-            records: [],
-            parseErrors: [],
-            error: "voice_session_superseded",
-          };
-        }
-        return this.#onExecuteDelegatedTurn(req);
-      },
-      onStopRequested: (reason) => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        this.#onStopRequested(reason);
-      },
-      onError: (err: XaiRealtimeError) => {
-        if (this.#disposed || this.#generation !== expectedGen) return;
-        this.#onVoiceError?.(err.code);
-      },
-    });
+          this.#isMicSuppressed() ||
+          this.#isSpeakerEchoGated(),
+        onAudioDelta: (pcm24k) => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          this.#onSendTtsPcmChunk?.(pcm24k);
+        },
+        onSpeechStarted: () => {
+          if (
+            this.#disposed ||
+            this.#generation !== expectedGen ||
+            this.#isMicSuppressed()
+          )
+            return;
+          if (this.#isSpeakerEchoGated()) {
+            this.#logger.info("skydive.voice.echo_barge_in_suppressed", {
+              mode: "xai-live",
+              source: "server_vad",
+            });
+            return;
+          }
+          this.#onSendAudioClear("user_barge_in", this.#lastAudioSeq);
+          this.#onBargeIn?.();
+        },
+        onTranscript: (text, isFinal) => {
+          if (
+            this.#disposed ||
+            this.#generation !== expectedGen ||
+            this.#isMicSuppressed() ||
+            this.#isSpeakerEchoGated()
+          )
+            return;
+          if (!isFinal && this.handleStopPartial(text)) return;
+          this.#onRealtimeTranscript?.(text, isFinal);
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          if (isFinal && isSpokenStop(text, this.#isAgentBusy())) {
+            provider.bargeIn({ localSpeech: false });
+            if (!this.#disposed && this.#generation === expectedGen)
+              this.#onStopRequested("user_stop");
+          }
+        },
+        onAssistantText: (text) => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          this.#onAssistantText?.(text);
+        },
+        onConversation: (user, reply) => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          this.#onConversation?.(user, reply);
+        },
+        onExecuteTurn: async (req) => {
+          if (
+            this.#disposed ||
+            this.#generation !== expectedGen ||
+            this.#isMicSuppressed() ||
+            !this.#onExecuteDelegatedTurn
+          ) {
+            return {
+              turnId: `cancelled-${req.callId}`,
+              ok: false,
+              records: [],
+              parseErrors: [],
+              error: "voice_session_superseded",
+            };
+          }
+          return this.#onExecuteDelegatedTurn(req);
+        },
+        onStopRequested: (reason) => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          this.#onStopRequested(reason);
+        },
+        onError: (code: string) => {
+          if (this.#disposed || this.#generation !== expectedGen) return;
+          this.#onVoiceError?.(code);
+        },
+      });
+    } catch (err) {
+      const code =
+        err instanceof Error ? err.message : "realtime_provider_invalid";
+      this.#onVoiceError?.(code);
+      return;
+    }
 
-    this.#xaiSession = session;
+    this.#realtimeProvider = provider;
     try {
-      await session.connect();
+      await provider.connect();
       if (!this.#disposed && this.#generation === expectedGen) {
-        this.#logger.info("skydive.voice.xai_connected", {
-          voice: cfg.voice ?? "Carina",
+        this.#logger.info("skydive.voice.realtime_connected", {
+          provider: effectiveCfg.provider,
+          voice: effectiveCfg.voice ?? "Carina",
         });
       }
     } catch (err) {
-      if (this.#xaiSession === session) {
-        this.#xaiSession = undefined;
+      if (this.#realtimeProvider === provider) {
+        this.#realtimeProvider = undefined;
       }
       if (!this.#disposed && this.#generation === expectedGen) {
         const code =
           err instanceof Error && err.message
             ? err.message
-            : "xai_connect_failed";
-        this.#logger.warn("skydive.voice.xai_connect_failed", { code });
+            : `${effectiveCfg.provider}_connect_failed`;
+        this.#logger.warn("skydive.voice.realtime_connect_failed", { code });
         this.#onVoiceError?.(code);
       }
     }
@@ -864,12 +1141,6 @@ export class VoiceSessionController {
     ) {
       return;
     }
-    const minBytes =
-      Math.floor((this.#sampleRate * this.#minVoicedMs) / 1000) * 2;
-    if (pcm.byteLength < minBytes) {
-      return;
-    }
-
     this.#cancelSpeculativePrefetch(false);
     const specGen = this.#speculativeGen;
     const controller = new AbortController();
@@ -895,7 +1166,12 @@ export class VoiceSessionController {
           return undefined;
         }
         const text = res.text.trim();
-        if (text.length === 0) return undefined;
+        if (
+          text.length === 0 ||
+          this.#isSpeakerEchoGated() ||
+          this.handleStopPartial(text)
+        )
+          return undefined;
         this.#onSpeculativeTranscript?.(text, specGen);
         return text;
       } catch {
@@ -928,25 +1204,23 @@ export class VoiceSessionController {
       return undefined;
     }
 
-    const minBytes =
-      Math.floor((this.#sampleRate * this.#minVoicedMs) / 1000) * 2;
-    if (this.#handsFree && pcm.byteLength < minBytes) {
-      return undefined;
-    }
-
     // Reuse an in-flight or completed speculative STT prefetch from the same
     // utterance generation (zero extra STT round trip when user didn't resume).
-    const utterance = this.#utterance;
     const pendingSpec = this.#speculativePending;
     if (pendingSpec && pendingSpec.voiceGen === expectedGen) {
       this.#speculativePending = undefined;
       const specText = await pendingSpec.promise;
-      if (utterance !== this.#utterance && this.#handsFree) return undefined;
-      if (this.#disposed || this.#generation !== expectedGen) {
+      // Resumed speech invalidates the paused clause without starting a new
+      // voice session. Do not fall back to transcribing that stale audio.
+      if (
+        this.#disposed ||
+        this.#generation !== expectedGen ||
+        pendingSpec.gen !== this.#speculativeGen
+      ) {
         return undefined;
       }
       if (specText && specText.length > 0) {
-        if (STOP_PHRASES.has(normalizeStopPhrase(specText))) {
+        if (isSpokenStop(specText, this.#isAgentBusy())) {
           this.#onStopRequested("user_stop");
           return specText;
         }
@@ -974,24 +1248,30 @@ export class VoiceSessionController {
         controller.signal.aborted ||
         this.#disposed ||
         this.#generation !== expectedGen ||
-        (this.#handsFree && this.#utterance !== utterance)
+        (pendingSpec && pendingSpec.gen !== this.#speculativeGen)
       ) {
         return undefined;
       }
       const text = res.text.trim();
       if (text.length === 0) return undefined;
 
-      if (STOP_PHRASES.has(normalizeStopPhrase(text))) {
+      if (isSpokenStop(text, this.#isAgentBusy())) {
         this.#onStopRequested("user_stop");
         return text;
       }
       this.#onTranscript(text);
       return text;
-    } catch (error) {
-      if (!controller.signal.aborted && !this.#disposed) {
-        this.#logger.warn("skydive.voice.stt_failed", {
-          code: error instanceof Error ? error.message : "stt_error",
-        });
+    } catch {
+      if (
+        !controller.signal.aborted &&
+        !this.#disposed &&
+        this.#generation === expectedGen
+      ) {
+        // Transport errors can include service payloads. Only expose a stable code.
+        if (this.#voiceMode === "local-live")
+          this.#onVoiceError?.("local_voice_transcription_failed");
+        else
+          this.#logger.warn("skydive.voice.stt_failed", { code: "stt_error" });
       }
       return undefined;
     } finally {

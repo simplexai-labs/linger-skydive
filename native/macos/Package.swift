@@ -15,6 +15,7 @@ let package = Package(
             name: "OpenSkydiveOverlay",
             targets: ["SkydiveApp"]
         ),
+        .executable(name: "SkydiveHelper", targets: ["SkydiveHelper"]),
         .executable(
             name: "FixtureApp",
             targets: ["FixtureApp"]
@@ -31,9 +32,10 @@ let package = Package(
             dependencies: ["SkydiveKit"],
             path: "Sources/SkydiveApp"
         ),
+        .executableTarget(name: "SkydiveHelper", dependencies: ["SkydiveKit"]),
         .executableTarget(
             name: "FixtureApp",
-            dependencies: [],
+            dependencies: ["SkydiveKit"],
             path: "Sources/FixtureApp"
         ),
         .testTarget(

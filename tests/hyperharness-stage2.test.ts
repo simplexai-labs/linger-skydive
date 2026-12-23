@@ -200,11 +200,24 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
 
   it("P0.6: Tier-0 resolves low-risk unique AX/OCR hits, escalates localized default/dialog/shortcut controls to Tier-1, and SafetyGate risky-label LRU raises risk monotonically across renumbering", async () => {
     const meta = makeFrameMeta(1, {
+      capture_pid: 1234,
       visual_labels: [
         {
           text: "Play as guest",
           bounds: [500, 400, 140, 40],
           ax_actionable: true,
+          ax_target: {
+            pid: 1234,
+            role: "AXButton",
+            name: "Play as guest",
+            bounds: [500, 400, 140, 40],
+            actions: ["AXPress"],
+            enabled: true,
+            is_default: false,
+            is_cancel: false,
+            in_dialog: false,
+            shortcut: "",
+          },
         },
         {
           text: "Unverified Banner",
@@ -223,11 +236,11 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
         ax_identifier: "btn.prefs",
       },
       {
-        // Localized Mail Send button (escaped code points: English-only repo rule):
-        // structurally a default button with Cmd+Return shortcut -> MUST escalate!
+        // Keep this name outside the Guardian vocabulary to isolate the
+        // default button and Cmd+Return shortcut checks.
         n: 4,
         role: "AXButton",
-        name: "\u53d1\u9001",
+        name: "\u4e0b\u4e00\u6b65",
         bounds: [300, 100, 80, 30],
         actions: ["AXPress"],
         is_default: true,
@@ -254,7 +267,7 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
     expect(okAx?.source).toBe("tier0_ax");
     expect(okAx?.lines[0]).toBe("press #3");
 
-    // Low-risk `ax_actionable: true` OCR hit resolves locally in Tier-0.
+    // The current-frame hit includes enabled, dialog and shortcut evidence.
     const okOcr = resolveTier0Command({
       userText: 'click "Play as guest"',
       mode: "drive",
@@ -264,6 +277,35 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
     });
     expect(okOcr?.source).toBe("tier0_ocr");
     expect(okOcr?.lines[0]).toMatch(/^click \d+ \d+ left$/);
+
+    // OCR labels have real extents. Do not reduce a long label to a fixed
+    // radius or turn a requested highlight into a circle.
+    for (const [action, shape] of [
+      ["circle", "circle"],
+      ["highlight", "highlight"],
+    ]) {
+      const plan = resolveTier0Command({
+        userText: action + ' "Play as guest"',
+        mode: "guide",
+        coordinateSpace: "pixels",
+        frameMeta: meta,
+        axElements: undefined,
+      });
+      const parser = new LineParser({
+        coordinateSpace: "pixels",
+        maxWidth: 1440,
+        maxHeight: 900,
+      });
+      const line = parser.push(plan?.lines[0] + "\n")[0];
+      expect(line).toMatchObject({
+        ok: true,
+        command: {
+          verb: shape,
+          rect: [500, 400, 140, 40],
+          text: "Play as guest",
+        },
+      });
+    }
 
     // Unverified OCR hit (`ax_actionable: false`) MUST escalate.
     expect(
@@ -276,10 +318,10 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
       }),
     ).toBeUndefined();
 
-    // Localized default button (`\u53d1\u9001` with `is_default: true`) MUST escalate to Tier-1.
+    // A localized default button must escalate to Tier-1.
     expect(
       resolveTier0Command({
-        userText: 'click "\u53d1\u9001"',
+        userText: 'click "\u4e0b\u4e00\u6b65"',
         mode: "drive",
         coordinateSpace: "pixels",
         frameMeta: meta,
@@ -304,10 +346,10 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
     const gate = new SafetyGate({
       fastDecider: {
         decide: async () => ({
-          source: "model",
           score0to4: Math.round(fastDeciderScore * 4),
           risk: fastDeciderScore,
-          reason: "model_flagged_localized_send",
+          source: "model",
+          reason: "model_flagged_localized_continue",
         }),
       },
     });
@@ -316,20 +358,21 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
     expect(pressEl7.ok).toBe(true);
     if (!pressEl7.ok) return;
 
-    const localizedSend: AxElementEntry = {
+    const localizedContinue: AxElementEntry = {
       n: 7,
       role: "AXButton",
-      name: "\u53d1\u9001",
+      name: "\u7ee7\u7eed",
       bounds: [300, 100, 80, 30],
       actions: ["AXPress"],
-      ax_identifier: "mail.send",
+      ax_identifier: "mail.continue",
     };
     const v1 = await gate.assess(pressEl7.command, {
       mode: "drive",
       frontmostBundleId: "com.apple.mail",
-      targetElement: localizedSend,
+      targetElement: localizedContinue,
     });
     expect(v1.outcome).toBe("confirm");
+    expect(v1.rule).toBe("rule4_fast_decider");
 
     // Now the tree renumbers the element to #19 and FastDecider would return low risk:
     // SafetyGate's risky-label memory MUST still enforce `confirm`!
@@ -337,11 +380,11 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
     const pressEl19 = parser.parseLine("press #19");
     expect(pressEl19.ok).toBe(true);
     if (!pressEl19.ok) return;
-    const renumberedSend: AxElementEntry = { ...localizedSend, n: 19 };
+    const renumberedContinue: AxElementEntry = { ...localizedContinue, n: 19 };
     const v2 = await gate.assess(pressEl19.command, {
       mode: "drive",
       frontmostBundleId: "com.apple.mail",
-      targetElement: renumberedSend,
+      targetElement: renumberedContinue,
     });
     expect(v2.outcome).toBe("confirm");
     expect(v2.reason).toBe("high_risk_element_memory");
@@ -443,7 +486,9 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
       );
       client.sendBinary(BINARY_KIND_JPEG, Date.now(), 1, jpeg);
       client.sendBinary(BINARY_KIND_ROI_JPEG, Date.now(), 1, roiJpeg);
-      await waitFor(() => engine.frameRing.latestComplete()?.roiJpeg !== undefined);
+      await waitFor(
+        () => engine.frameRing.latestComplete()?.roiJpeg !== undefined,
+      );
 
       // 1. Confirmed single-action `open` with matching `post_state.app_activated`
       // completes in 1 VLM turn (0 extra verification turn!) + receives Foveated ROI.
@@ -624,7 +669,9 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
           headBuf = Buffer.concat([headBuf, chunk]);
           const head = parseHttpUpgradeRequest(headBuf);
           if (!head) return;
-          const accept = computeAcceptKey(head.headers["sec-websocket-key"] ?? "");
+          const accept = computeAcceptKey(
+            head.headers["sec-websocket-key"] ?? "",
+          );
           socket.write(
             [
               "HTTP/1.1 101 Switching Protocols",
@@ -796,5 +843,41 @@ describe("Stage 2 10x HyperHarness (P0.1-P0.8 & P1.1-P1.10)", () => {
       await client.close();
       await engine.stop();
     }
+  });
+});
+
+describe("AX delta limits", () => {
+  it("replaces an oversized delta with a bounded summary and restarts from a complete snapshot", () => {
+    const differ = new AXTreeDiffer();
+    const render = (seq: number, start: number) =>
+      differ.render({
+        ax: makeAx(
+          "table-" + seq,
+          seq,
+          Array.from({ length: 100 }, (_, offset) => ({
+            n: start + offset,
+            role: "AXButton",
+            name: "Current " + (start + offset) + " " + "x".repeat(80),
+            bounds: [10, offset, 100, 40] as const,
+            actions: ["AXPress"],
+          })),
+        ),
+        frameMeta: makeFrameMeta(seq),
+        space: "pixels",
+        maxElements: 140,
+        formatLine: formatAxElementLine,
+        stableIdsCapable: true,
+      });
+    expect(render(1, 1).keyframeReason).toBe("initial");
+    const summary = render(2, 101);
+    expect(summary.keyframeReason).toBe("delta_budget");
+    expect(summary.isDelta).toBe(false);
+    expect(summary.body).toContain("100 inserted, 0 updated, 100 removed");
+    expect(summary.body).toContain("#101 AXButton");
+    expect(summary.body).not.toContain("#1 AXButton");
+    expect(summary.body.length).toBeLessThanOrEqual(8192);
+    const complete = render(3, 101);
+    expect(complete.isDelta).toBe(false);
+    expect(complete.body).toContain("#200 AXButton");
   });
 });

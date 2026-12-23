@@ -1,3 +1,4 @@
+export * from "./companion-transport.js";
 export * from "./loopback-http.js";
 export * from "./rfc6455.js";
 export * from "./socket-dir.js";

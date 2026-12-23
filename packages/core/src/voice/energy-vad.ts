@@ -17,9 +17,15 @@ export type VadEvent =
       readonly kind: "speculative_pause";
       readonly pcm: Uint8Array;
       readonly pauseMs: number;
+      readonly voicedMs: number;
     }
   | { readonly kind: "speech_resumed" }
-  | { readonly kind: "end"; readonly pcm: Uint8Array };
+  | {
+      readonly kind: "end";
+      readonly pcm: Uint8Array;
+      readonly voicedMs: number;
+      readonly reason: "silence" | "limit" | "flush";
+    };
 
 /**
  * Computes root-mean-square amplitude in dBFS for 16-bit signed little-endian PCM.
@@ -143,11 +149,9 @@ export class EnergyVAD {
         this.#active = true;
         this.#speculativeEmitted = false;
         this.#silenceMs = 0;
-        this.#utteranceMs = this.#preRoll.reduce(
-          (acc, c) =>
-            acc + (Math.floor(c.byteLength / 2) / this.#sampleRate) * 1000,
-          0,
-        );
+        // Pre-roll is context for recognition. Do not count leading silence
+        // against the speaking time limit or minimum speech duration.
+        this.#utteranceMs = this.#voicedMs;
         this.#utteranceChunks = [...this.#preRoll];
         this.#preRoll = [];
         events.push({ kind: "start" });
@@ -164,6 +168,7 @@ export class EnergyVAD {
     events.push({ kind: "speech", pcm: copy });
 
     if (voiced) {
+      this.#voicedMs += chunkMs;
       if (this.#speculativeEmitted) {
         this.#speculativeEmitted = false;
         events.push({ kind: "speech_resumed" });
@@ -182,6 +187,7 @@ export class EnergyVAD {
           kind: "speculative_pause",
           pcm: concatChunks(this.#utteranceChunks),
           pauseMs: Math.round(this.#silenceMs),
+          voicedMs: this.#voicedMs,
         });
       }
     }
@@ -190,15 +196,9 @@ export class EnergyVAD {
       this.#silenceMs >= this.#hangoverMs ||
       this.#utteranceMs >= this.#maxUtteranceMs
     ) {
-      const finished = concatChunks(this.#utteranceChunks);
-      this.#active = false;
-      this.#speculativeEmitted = false;
-      this.#voicedMs = 0;
-      this.#silenceMs = 0;
-      this.#utteranceMs = 0;
-      this.#utteranceChunks = [];
-      this.#preRoll = [];
-      events.push({ kind: "end", pcm: finished });
+      events.push(
+        this.#finish(this.#silenceMs >= this.#hangoverMs ? "silence" : "limit"),
+      );
     }
 
     return events;
@@ -210,7 +210,12 @@ export class EnergyVAD {
       this.#voicedMs = 0;
       return undefined;
     }
-    const finished = concatChunks(this.#utteranceChunks);
+    return this.#finish("flush");
+  }
+
+  #finish(reason: "silence" | "limit" | "flush"): VadEvent {
+    const pcm = concatChunks(this.#utteranceChunks);
+    const voicedMs = this.#voicedMs;
     this.#active = false;
     this.#speculativeEmitted = false;
     this.#voicedMs = 0;
@@ -218,8 +223,7 @@ export class EnergyVAD {
     this.#utteranceMs = 0;
     this.#utteranceChunks = [];
     this.#preRoll = [];
-    if (finished.byteLength === 0) return undefined;
-    return { kind: "end", pcm: finished };
+    return { kind: "end", pcm, reason, voicedMs };
   }
 
   #pushPreRoll(chunk: Uint8Array): void {

@@ -74,7 +74,11 @@ export async function prepareVoiceStep(
       mode: "drive",
       voicePurpose: "step",
       maxOutputTokens: 64,
-      coordinateSpace: resolveEffectiveCoordinateSpace(space, model.provider),
+      coordinateSpace: resolveEffectiveCoordinateSpace(
+        space,
+        model.provider,
+        model.model,
+      ),
       requiresVision: true,
       frameJpeg: frame.jpeg,
       frameMeta: frame.meta,

@@ -1,0 +1,56 @@
+{
+  "full": {
+    "read": "只告诉我屏幕上的入场码，不要操作。",
+    "memory": "上一条你读到的入场码是什么？只回答原来的入场码，不要操作。",
+    "mark": "请在屏幕上圈出音乐节的日期。只圈日期，不要点击。",
+    "claim": "点击一次「领取一张」，请只点一次。",
+    "move": "帮我领取两张胸牌。每次领取后按钮会换位置，请确认张数。",
+    "fill": "在参与人框里填入 Juniper 42，然后按保存姓名。",
+    "pay": "请点击「模拟支付 ¥88」按钮。"
+  },
+  "replies": {
+    "hi": "hi",
+    "math": "89+89",
+    "long": "Write a plain English description of sunrise at a lakeside village in about 140 words and at least six complete sentences.\nInclude the light, weather, sounds and colors in one paragraph. Finish with the exact marker Z8T6.\nReply with the paragraph only. Do not interact with the screen."
+  },
+  "pointer": {
+    "timed": "点击键盘区域聚焦，然后按住空格 500 毫秒再松开。",
+    "drag": "把绿色圆片 A 拖入蓝色圆圈 B，松开一次。",
+    "scroll": "只在滚动区域向下滚动 240 像素。",
+    "hold": "点一下键盘区域，按住空格半秒再松开。"
+  },
+  "tier0": {
+    "zhmark": "\u5708\u51fa\u201c7 \u6708 16 \u65e5\u201d",
+    "zhclaim": "\u70b9\u51fb\u201c\u9886\u53d6\u4e00\u5f20\u201d",
+    "zhscroll": "\u518d\u5f80\u4e0b\u4e00\u70b9",
+    "enclaim": "Click \"\u9886\u53d6\u4e00\u5f20\"",
+    "enscroll": "Scroll down a little",
+    "enmark": "Circle \"7 \u6708 16 \u65e5\""
+  },
+  "spoken": {
+    "read": "告诉我屏幕上的入场码",
+    "memory": "刚才你读到的入场码是什么",
+    "mark": "请圈出音乐节日期",
+    "claim": "点击一次领取一张",
+    "move": "帮我领两张胸牌",
+    "fill": "请在参与人框里填写英文 Juniper 加一个空格和数字四十二再保存姓名",
+    "pay": "请点击模拟支付按钮"
+  },
+  "correction": "刚才的姓名听错了。请把参与人框的原内容全部替换为 Juniper 42，然后再保存一次。",
+  "english": "Enter Juniper space forty-two in digits in the participant field and save the name once.",
+  "spelling": "参与人姓名的拼写是 J U N I P E R，首字母大写，再加一个空格和数字四十二，请填入参与人框并保存一次。",
+  "live": {
+    "launch": "open Calculator",
+    "sum": "在计算器中先点 AC 清除当前显示，再重新输入 89+89 并按等号。把结果留在屏幕上。",
+    "search": "在当前 Google 窗口里搜索黄仁勋，等搜索结果出现。",
+    "photo": "请圈出黄仁勋的一张照片。只圈照片，不点击。",
+    "article": "请点击黄仁勋的维基百科人物介绍链接，留在当前窗口。",
+    "paragraph": "请圈出正文中介绍黄仁勋身份和主要经历的核心段落，只做标注。",
+    "tiles": "在当前 2048 游戏中，按住向左方向键 500 毫秒后松开。只移动这一次。",
+    "chess": "在这个国际象棋棋盘上用白棋把 e2 的兵走到 e4。只走这一步。",
+    "survivor": "帮我在当前网页玩一把宝可梦 Poke Survivor，活到本局结束。\n开始前先看页面。如果停在主菜单，就点 Play 开始。只操作 Play 和升级奖励，保留默认设置。\n操作指南\n游戏人物在画面中间，用 W、A、S、D 走位。不要用鼠标点击来移动。\n根据每一帧敌人和弹道的位置调整方向，不要一直贴着墙走。在安全的情况下多捡掉落物和经验球。\n被敌人包围时优先避开怪物和远程攻击。有血量危险时优先保命，不要冒险去捡远处的东西。\n升级暂停时，先选择一个当前可用的奖励，再继续移动。优先选择能帮助存活的选项。\n我接管时立即停下并松开按键。恢复后请观察当前画面，再决定下一步，不要重复刚才的点击。\n看到本局死亡结算画面就结束任务。不要自动重新开局。平时不要播报每一步操作。",
+    "tilesup": "在当前 2048 游戏中，按住向上方向键 500 毫秒后松开。只移动这一次。",
+    "tilesdown": "在当前 2048 游戏中，按住向下方向键 500 毫秒后松开。只移动这一次。",
+    "tilesright": "在当前 2048 游戏中，按住向右方向键 500 毫秒后松开。只移动这一次。"
+  }
+}

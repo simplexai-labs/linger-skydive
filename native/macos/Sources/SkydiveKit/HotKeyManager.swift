@@ -10,6 +10,42 @@ public struct HotKeySpec: Equatable, Sendable {
         carbonModifiers: UInt32(optionKey)
     )
 
+    public static let defaultStop = HotKeySpec(
+        keyCode: UInt32(kVK_ANSI_Period),
+        carbonModifiers: UInt32(cmdKey | shiftKey)
+    )
+
+    static func fromTap(_ code: CGKeyCode, _ flags: CGEventFlags) -> HotKeySpec? {
+        var mods: UInt32 = 0
+        if flags.contains(.maskCommand) { mods |= UInt32(cmdKey) }
+        if flags.contains(.maskAlternate) { mods |= UInt32(optionKey) }
+        if flags.contains(.maskShift) { mods |= UInt32(shiftKey) }
+        if flags.contains(.maskControl) { mods |= UInt32(controlKey) }
+        guard mods != 0 else { return nil }
+        return Self(keyCode: UInt32(code), carbonModifiers: mods)
+    }
+
+    static func launcher(_ shortcut: String) -> HotKeySpec? {
+        // The stop key is registered only while needed. Reserve it even when idle.
+        guard let spec = parse(shortcut), spec.carbonModifiers != 0, spec != .defaultStop else { return nil }
+        return spec
+    }
+
+    // Carbon may accept an exclusive registration even when a system action
+    // already owns the combination. Query once per change, never per key event.
+    static func enabledSystemShortcuts() -> [HotKeySpec]? {
+        guard Thread.isMainThread else { return nil }
+        var entries: Unmanaged<CFArray>?
+        guard CopySymbolicHotKeys(&entries) == noErr,
+              let rows = entries?.takeRetainedValue() as? [[String: Any]] else { return nil }
+        return rows.compactMap { row in
+            guard row[kHISymbolicHotKeyEnabled as String] as? Bool == true,
+                  let key = row[kHISymbolicHotKeyCode as String] as? UInt32,
+                  let mods = row[kHISymbolicHotKeyModifiers as String] as? UInt32 else { return nil }
+            return Self(keyCode: key, carbonModifiers: mods)
+        }
+    }
+
     public static func parse(_ shortcut: String) -> HotKeySpec? {
         let tokens = shortcut
             .split(separator: "+")
@@ -46,6 +82,7 @@ public struct HotKeySpec: Equatable, Sendable {
         case "return", "enter": return kVK_Return
         case "escape", "esc": return kVK_Escape
         case "tab": return kVK_Tab
+        case ".", "period": return kVK_ANSI_Period
         case "a": return kVK_ANSI_A
         case "b": return kVK_ANSI_B
         case "c": return kVK_ANSI_C
@@ -104,13 +141,22 @@ public final class HotKeyManager: @unchecked Sendable {
     private let lock = NSLock()
     private var hotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
-    private let signature: OSType = 0x534B4456 // "SKDV"
-    private let hotKeyID: UInt32 = 1
+    private let signature: OSType
+    private var hotKeyID: UInt32 = 0
+    private var registered: HotKeyRegistration?
+    private var registrationError: OSStatus = noErr
+    private var pressHandler: (@Sendable () -> Void)?
+    public var lastError: OSStatus { lock.withLock { registrationError } }
+    public var current: HotKeySpec? { lock.withLock { registered?.spec } }
 
-    public var onPressed: (@Sendable () -> Void)?
-    public var onReleased: (@Sendable () -> Void)?
+    public var onPressed: (@Sendable () -> Void)? {
+        get { lock.withLock { pressHandler } }
+        set { lock.withLock { pressHandler = newValue } }
+    }
 
-    public init() {}
+    public init(signature: OSType = 0x534B4456) {
+        self.signature = signature
+    }
 
     deinit {
         unregister()
@@ -118,8 +164,41 @@ public final class HotKeyManager: @unchecked Sendable {
 
     @discardableResult
     public func register(spec: HotKeySpec = .defaultLauncher) -> Bool {
-        unregister()
+        lock.lock()
+        defer { lock.unlock() }
+        registrationError = noErr
+        guard registered?.spec != spec else { return true }
+        guard let reserved = HotKeySpec.enabledSystemShortcuts() else {
+            registrationError = OSStatus(paramErr)
+            return false
+        }
+        guard !reserved.contains(spec) else {
+            registrationError = OSStatus(eventHotKeyExistsErr)
+            return false
+        }
+        // Acquire the replacement before dropping a working shortcut.
+        let newID = hotKeyID &+ 1
+        var newKey: EventHotKeyRef?
+        let result = RegisterEventHotKey(
+            spec.keyCode, spec.carbonModifiers, EventHotKeyID(signature: signature, id: newID),
+            GetApplicationEventTarget(), OptionBits(kEventHotKeyExclusive), &newKey
+        )
+        guard result == noErr, let newKey else {
+            registrationError = result
+            return false
+        }
+        if eventHandlerRef == nil, !installHandler() {
+            UnregisterEventHotKey(newKey)
+            return false
+        }
+        if let old = hotKeyRef { UnregisterEventHotKey(old) }
+        registered = HotKeyRegistration(spec: spec, signature: signature, id: newID)
+        hotKeyID = newID
+        hotKeyRef = newKey
+        return true
+    }
 
+    private func installHandler() -> Bool {
         var eventTypes = [
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed)),
             EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyReleased)),
@@ -130,15 +209,13 @@ public final class HotKeyManager: @unchecked Sendable {
         let installStatus = InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, userData -> OSStatus in
-                guard let userData, let event else { return noErr }
+                guard let userData, let event else { return OSStatus(eventNotHandledErr) }
                 let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
-                let kind = GetEventKind(event)
-                if kind == UInt32(kEventHotKeyPressed) {
-                    manager.onPressed?()
-                } else if kind == UInt32(kEventHotKeyReleased) {
-                    manager.onReleased?()
-                }
-                return noErr
+                var key = EventHotKeyID()
+                guard GetEventParameter(event, EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size,
+                    nil, &key) == noErr else { return OSStatus(eventNotHandledErr) }
+                return manager.receive(key, kind: GetEventKind(event))
             },
             eventTypes.count,
             &eventTypes,
@@ -146,37 +223,31 @@ public final class HotKeyManager: @unchecked Sendable {
             &handlerRef
         )
         guard installStatus == noErr else {
+            registrationError = installStatus
             return false
         }
-
-        let hkID = EventHotKeyID(signature: signature, id: hotKeyID)
-        var hkRef: EventHotKeyRef?
-        let regStatus = RegisterEventHotKey(
-            spec.keyCode,
-            spec.carbonModifiers,
-            hkID,
-            GetApplicationEventTarget(),
-            0,
-            &hkRef
-        )
-        if regStatus != noErr {
-            if let handlerRef {
-                RemoveEventHandler(handlerRef)
-            }
-            return false
-        }
-
-        lock.lock()
         eventHandlerRef = handlerRef
-        hotKeyRef = hkRef
-        lock.unlock()
         return true
+    }
+
+    private func receive(_ key: EventHotKeyID, kind: UInt32) -> OSStatus {
+        let down = kind == UInt32(kEventHotKeyPressed)
+        guard down || kind == UInt32(kEventHotKeyReleased) else { return OSStatus(eventNotHandledErr) }
+        lock.lock()
+        let effect = registered?.receive(signature: key.signature, id: key.id, down: down)
+        let callback = effect == .trigger ? pressHandler : nil
+        lock.unlock()
+        // A callback can synchronously change or remove its registration.
+        guard let effect, effect != .unhandled else { return OSStatus(eventNotHandledErr) }
+        callback?()
+        return noErr
     }
 
     public func unregister() {
         lock.lock()
         let hk = hotKeyRef
         let eh = eventHandlerRef
+        registered = nil
         hotKeyRef = nil
         eventHandlerRef = nil
         lock.unlock()

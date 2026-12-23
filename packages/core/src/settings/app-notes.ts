@@ -43,10 +43,13 @@ export interface AppNotesEntry {
 
 export interface AppNotesStoreOptions {
   readonly filePath?: string;
+  readonly readEntries?: () => readonly AppNotesEntry[];
+  readonly saveEntries?: (entries: readonly AppNotesEntry[]) => void;
 }
 
 export class AppNotesStore {
   readonly #filePath?: string;
+  readonly #saveEntries?: AppNotesStoreOptions["saveEntries"];
   readonly #entries = new Map<
     string,
     { displayName: string; notes: string[] }
@@ -54,6 +57,10 @@ export class AppNotesStore {
 
   constructor(options: AppNotesStoreOptions = {}) {
     this.#filePath = options.filePath;
+    for (const entry of options.readEntries?.() ?? []) {
+      for (const note of entry.notes) this.addNote(entry.displayName, note);
+    }
+    this.#saveEntries = options.saveEntries;
     if (this.#filePath) {
       this.#loadFromDisk();
     }
@@ -97,6 +104,11 @@ export class AppNotesStore {
     const key = normalizeAppKey(appName);
     if (!key) return [];
     return [...(this.#entries.get(key)?.notes ?? [])];
+  }
+
+  clearAll(): void {
+    this.#entries.clear();
+    this.#persistToDisk();
   }
 
   clearApp(appName: string): void {
@@ -156,6 +168,7 @@ export class AppNotesStore {
   }
 
   #persistToDisk(): void {
+    this.#saveEntries?.(this.listAll());
     if (!this.#filePath) return;
     try {
       const dir = path.dirname(this.#filePath);

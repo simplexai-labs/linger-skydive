@@ -1,4 +1,9 @@
-import { MAX_WAIT_MS, type SkydiveCoordinateSpace } from "../protocol/types.js";
+import {
+  MAX_WAIT_MS,
+  isClickPacingAction,
+  isClickPacingArgs,
+  type SkydiveCoordinateSpace,
+} from "../protocol/types.js";
 
 export type ParsedCommandCategory = "acting" | "guide" | "meta";
 
@@ -14,6 +19,7 @@ export type ActingVerb =
   | "release"
   | "steer"
   | "wait"
+  | "confirm"
   | "open"
   | "focus"
   | "menu"
@@ -27,11 +33,18 @@ export type GuideVerb =
   | "circle"
   | "arrow"
   | "highlight"
+  | "line"
+  | "rect"
+  | "fill"
+  | "arc"
+  | "polyline"
+  | "platter"
+  | "ink"
   | "step"
   | "label"
   | "clear";
 
-export type MetaVerb = "say" | "note" | "answer" | "done";
+export type MetaVerb = "task" | "files" | "say" | "note" | "answer" | "done";
 
 export type SkydiveVerb = ActingVerb | GuideVerb | MetaVerb;
 
@@ -43,7 +56,13 @@ export interface ParsedCommand {
   readonly elementIndex?: number;
   readonly targetPoint?: readonly [number, number];
   readonly rect?: readonly [number, number, number, number];
+  readonly circleBounds?: true;
   readonly endPoint?: readonly [number, number];
+  readonly points?: readonly (readonly [number, number])[];
+  readonly angles?: readonly [number, number];
+  readonly tool?: string;
+  readonly inkGesture?: string;
+  readonly inkColor?: string;
   readonly text?: string;
   readonly keys?: readonly string[];
   readonly waitMs?: number;
@@ -91,7 +110,9 @@ interface Token {
 
 function stripDsmlTags(rawLine: string): string {
   // Strip leaked DeepSeek/Qwen DSML tags using unicode escapes (no literal fullwidth chars).
-  return rawLine.replace(/<\/?(?:\||\uFF5C)DSML(?:\||\uFF5C)[^>]*>/gi, "").trim();
+  return rawLine
+    .replace(/<\/?(?:\||\uFF5C)DSML(?:\||\uFF5C)[^>]*>/gi, "")
+    .trim();
 }
 
 const STEER_KEY_ALIASES: Readonly<Record<string, string>> = {
@@ -158,7 +179,10 @@ function preprocessLine(rawLine: string): string {
   let line = stripDsmlTags(rawLine);
   // Strip leaked LLM tool/stop control tags (e.g., Qwen `<tool_call>` or `<|im_end|>`).
   line = line
-    .replace(/<\/?(?:tool_call|tool_response)>|<\|(?:im_end|im_start|endoftext)\|>/gi, "")
+    .replace(
+      /<\/?(?:tool_call|tool_response)>|<\|(?:im_end|im_start|endoftext)\|>/gi,
+      "",
+    )
     .trim();
   // Strip leading list markers like "- ", "* ", "1. ", "2) ".
   line = line.replace(/^(?:[-*•]\s+|\d+[.)]\s+)/, "").trim();
@@ -166,8 +190,11 @@ function preprocessLine(rawLine: string): string {
   if (line.length >= 2 && line.startsWith("`") && line.endsWith("`")) {
     line = line.slice(1, -1).trim();
   }
-  // Normalize smart double quotes to straight ASCII double quotes.
-  line = line.replace(/[\u201C\u201D]/g, '"');
+  // Typographic quotes inside a string belong to the user. Rewriting those
+  // can corrupt typed text and even turn a verified completion into a retry.
+  line = line.replace(/"(?:[^"\\]|\\.)*"|[\u201C\u201D]/g, (token) =>
+    token.startsWith('"') ? token : '"',
+  );
   // Strip trailing inline `# comment` outside quotes while preserving `#N` and `#RRGGBB`.
   line = stripTrailingInlineComment(line);
   // Convert call-style syntax `verb(arg1, arg2)` into `verb arg1 arg2`.
@@ -334,6 +361,18 @@ function parseSingleKey(token: Token | undefined): string {
   return token.value.toLowerCase();
 }
 
+const ANNOTATION_COLORS = new Map([
+  ["red", "#ff0000"],
+  ["orange", "#ffa500"],
+  ["yellow", "#ffff00"],
+  ["green", "#008000"],
+  ["blue", "#0000ff"],
+  ["purple", "#800080"],
+  ["pink", "#ffc0cb"],
+  ["white", "#ffffff"],
+  ["black", "#000000"],
+]);
+
 const VERB_ALIASES: Readonly<Record<string, string>> = {
   double_click: "double",
   doubleclick: "double",
@@ -355,8 +394,6 @@ const VERB_ALIASES: Readonly<Record<string, string>> = {
   launch: "open",
   switch: "open",
   box: "highlight",
-  rect: "highlight",
-  line: "arrow",
   clearannotations: "clear",
   clear_annotations: "clear",
 };
@@ -437,11 +474,23 @@ export class LineParser {
     }
   }
 
+  // A single unquoted reference is safe to quote only for the non-acting
+  // terminal reply. Never repair a coordinate, target or executable line.
+  repairDone(parsed: LineParseOutcome): LineParseOutcome {
+    if (parsed.ok) return parsed;
+    const word = /^done[ \t]+([\p{L}\p{N}][\p{L}\p{M}\p{N}._-]{0,127})$/u.exec(
+      parsed.line,
+    )?.[1];
+    return word ? this.parseLine("done " + JSON.stringify(word)) : parsed;
+  }
+
   parseLine(rawLine: string): LineParseOutcome {
     const line = preprocessLine(rawLine);
     let tokens: Token[];
     try {
-      tokens = tokenizeLine(line);
+      // The label after ':' is display text, never another command or token.
+      const colon = /^confirm[ \t]+/i.test(line) ? line.indexOf(":") : -1;
+      tokens = tokenizeLine(colon < 0 ? line : line.slice(0, colon));
     } catch (error) {
       return {
         ok: false,
@@ -462,8 +511,55 @@ export class LineParser {
     }
 
     const rawVerb = head.value.toLowerCase();
+    if (
+      rawVerb === "delegate_background" ||
+      rawVerb === "delegate" ||
+      rawVerb === "delegate_pi" ||
+      rawVerb === "run_background" ||
+      rawVerb === "exec" ||
+      rawVerb === "shell" ||
+      rawVerb === "bash"
+    ) {
+      return {
+        ok: false,
+        line,
+        code: "FORBIDDEN_UNTRUSTED_DELEGATION",
+        error: `Background delegation cannot be authorized by planner/VLM output (${rawVerb}); structured verified_user_turn DelegationRequest required [D1-02]`,
+      };
+    }
     const verb = VERB_ALIASES[rawVerb] ?? rawVerb;
     try {
+      const last = tokens.at(-1);
+      // Strip a named color before parsing coordinates. A fourth numeric
+      // argument to circle denotes bounds, while a quoted color is a label.
+      if (/^(circle|arrow|line|rect|fill|highlight)$/.test(verb)) {
+        const colorIndex = tokens.length - (last?.quoted ? 2 : 1);
+        const token = tokens[colorIndex];
+        const inkColor =
+          colorIndex > 1 && token && !token.quoted
+            ? ANNOTATION_COLORS.get(token.value.toLowerCase())
+            : undefined;
+        if (inkColor) {
+          const args = tokens.slice(1);
+          args.splice(colorIndex - 1, 1);
+          const command = this.#parseCommand(line, verb, args);
+          return { ok: true, command: { ...command, inkColor } };
+        }
+      }
+      const colored =
+        last &&
+        !last.quoted &&
+        /^#[0-9a-f]{6}$/i.test(last.value) &&
+        (/^(point|step|highlight|rect|fill|arrow|line|polyline|circle|arc|label)$/.test(
+          verb,
+        ) ||
+          (verb === "ink" &&
+            /^(pen[2-7]?|marker|text1)$/i.test(tokens[1]?.value ?? "")));
+      // A six-digit numeric token can also be an AX handle. Preserve that form.
+      if (colored && tokens.length > (verb === "step" ? 3 : 2)) {
+        const command = this.#parseCommand(line, verb, tokens.slice(1, -1));
+        return { ok: true, command: { ...command, inkColor: last.value } };
+      }
       const command = this.#parseCommand(line, verb, tokens.slice(1));
       return { ok: true, command };
     } catch (error) {
@@ -548,13 +644,19 @@ export class LineParser {
   ): ParsedCommand {
     switch (verb) {
       case "move": {
-        this.#assertArity(args, 2, verb);
+        if (args.length !== 2 && args.length !== 3) {
+          throw new Error("move expects x y [speed]");
+        }
         const [x, y] = this.#parseCoordinatePair(args[0], args[1]);
+        const speed = args[2] && parseFiniteNumber(args[2], "move speed");
+        if (speed !== undefined && speed < 1) {
+          throw new Error("move speed must be at least 1 point per second");
+        }
         return {
           line,
           verb,
           category: "acting",
-          args: [x, y],
+          args: speed === undefined ? [x, y] : [x, y, speed],
           targetPoint: [x, y],
         };
       }
@@ -661,8 +763,18 @@ export class LineParser {
 
       case "drag": {
         this.#assertArity(args, 4, verb);
-        const [x1, y1] = this.#parseCoordinatePair(args[0], args[1], "x1", "y1");
-        const [x2, y2] = this.#parseCoordinatePair(args[2], args[3], "x2", "y2");
+        const [x1, y1] = this.#parseCoordinatePair(
+          args[0],
+          args[1],
+          "x1",
+          "y1",
+        );
+        const [x2, y2] = this.#parseCoordinatePair(
+          args[2],
+          args[3],
+          "x2",
+          "y2",
+        );
         return {
           line,
           verb,
@@ -905,7 +1017,9 @@ export class LineParser {
         }
         for (const [a, b] of STEER_OPPOSITE_PAIRS) {
           if (keys.includes(a) && keys.includes(b)) {
-            throw new Error(`steer cannot combine opposite directions: ${a} and ${b}`);
+            throw new Error(
+              `steer cannot combine opposite directions: ${a} and ${b}`,
+            );
           }
         }
         return {
@@ -914,6 +1028,49 @@ export class LineParser {
           category: "acting",
           args: keys,
           keys,
+        };
+      }
+
+      case "confirm": {
+        if (/^confirm[ \t]+cancel$/i.test(line)) {
+          return { line, verb, category: "acting", args: ["cancel"] };
+        }
+        const colon = line.indexOf(":");
+        const action = colon < 0 ? "" : line.slice(colon + 1).trim();
+        const body = colon < 0 ? line : line.slice(0, colon).trimEnd();
+        const decimal = /^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
+        if (
+          /[\r\n]/.test(line) ||
+          !/^confirm[ \t]+[^\s,]+[ \t]+[^\s,]+(?:[ \t]*,[ \t]*|[ \t]+)[^\s,]+$/i.test(
+            body,
+          ) ||
+          args.length !== 3 ||
+          args.some((token) => token.quoted || !decimal.test(token.value))
+        ) {
+          throw new Error(
+            "Expected confirm MILLISECONDS X,Y [: ACTION] or confirm cancel",
+          );
+        }
+        const ms = parseFiniteNumber(args[0], "milliseconds");
+        // Absolute picture coordinates, even when both values are below one.
+        const x = this.#assertX(parseFiniteNumber(args[1], "x"));
+        const y = this.#assertY(parseFiniteNumber(args[2], "y"));
+        const pause = [
+          ms,
+          x,
+          y,
+          isClickPacingAction(action) ? action : "continue",
+        ] as const;
+        if (!isClickPacingArgs(pause)) {
+          throw new Error("Invalid confirm duration or absolute target");
+        }
+        return {
+          line,
+          verb,
+          category: "acting",
+          args: pause,
+          waitMs: ms,
+          targetPoint: [x, y],
         };
       }
 
@@ -1038,6 +1195,29 @@ export class LineParser {
         };
       }
 
+      case "task":
+      case "files": {
+        if (!args[0] || args.length > 5 || args[0].quoted)
+          throw new Error("Invalid memory command arguments");
+        const action = args[0].value;
+        if (verb === "files") {
+          parseQuotedString(args[1], "virtual path or patch");
+          if (["write", "append", "search"].includes(action))
+            parseQuotedString(args[2], "file text");
+          if (action === "write" || action === "append")
+            this.#assertArity(args, 3, action);
+          if (action === "patch") this.#assertArity(args, 2, action);
+        } else if (action === "request" || action === "title") {
+          parseQuotedString(args[action === "request" ? 1 : 2], "task title");
+        }
+        return {
+          line,
+          verb,
+          category: "meta",
+          args: args.map((token) => token.value),
+        };
+      }
+
       case "note": {
         this.#assertArity(args, 1, verb);
         const text = parseQuotedString(args[0], "note text");
@@ -1132,16 +1312,38 @@ export class LineParser {
       }
 
       case "circle": {
+        // Four numbers locate opposite corners. A quoted fourth argument
+        // remains the label of a center/radius command.
+        if ((args.length === 4 || args.length === 5) && !args[3]?.quoted) {
+          const [left, top] = this.#parseCoordinatePair(args[0], args[1]);
+          const [right, bottom] = this.#parseCoordinatePair(args[2], args[3]);
+          const label = args[4]
+            ? parseQuotedString(args[4], "label")
+            : undefined;
+          if (right <= left || bottom <= top)
+            throw new Error("Circle bounds must enclose a positive area");
+          return {
+            line,
+            verb,
+            category: "guide",
+            args: label
+              ? [left, top, right, bottom, label]
+              : [left, top, right, bottom],
+            text: label,
+            circleBounds: true,
+            targetPoint: [(left + right) / 2, (top + bottom) / 2],
+            rect: [left, top, right - left, bottom - top],
+          };
+        }
         if (isElementRefToken(args[0])) {
-          if (args.length < 1 || args.length > 3) {
+          if (args.length < 1 || args.length > 2) {
             throw new Error(
-              `circle #N expects 1 to 3 arguments, got ${args.length}`,
+              `circle #N expects 1 or 2 arguments, got ${args.length}`,
             );
           }
           const elementIndex = parseElementRef(args[0]);
-          const labelTok = args[1]?.quoted ? args[1] : args[2];
-          const label = labelTok
-            ? parseQuotedString(labelTok, "label")
+          const label = args[1]
+            ? parseQuotedString(args[1], "label")
             : undefined;
           return {
             line,
@@ -1152,9 +1354,9 @@ export class LineParser {
             text: label,
           };
         }
-        if (args.length < 3 || args.length > 5) {
+        if (args.length < 3 || args.length > 4) {
           throw new Error(
-            `circle expects 3 to 5 arguments, got ${args.length}`,
+            `circle expects 3 or 4 arguments, got ${args.length}`,
           );
         }
         const [x, y] = this.#parseCoordinatePair(args[0], args[1]);
@@ -1163,8 +1365,7 @@ export class LineParser {
           Math.max(this.#maxWidth, this.#maxHeight),
           "r",
         );
-        const labelTok = args[3]?.quoted ? args[3] : args[4];
-        const label = labelTok ? parseQuotedString(labelTok, "label") : undefined;
+        const label = args[3] ? parseQuotedString(args[3], "label") : undefined;
         return {
           line,
           verb,
@@ -1176,14 +1377,160 @@ export class LineParser {
         };
       }
 
-      case "arrow": {
-        if (args.length < 4 || args.length > 6) {
-          throw new Error(`arrow expects 4 to 6 arguments, got ${args.length}`);
+      case "ink":
+      case "polyline": {
+        const tool = verb === "ink" ? parseSingleKey(args[0]) : undefined;
+        if (
+          tool &&
+          !/^(pen[2-7]?|marker|eraser|text1|selection|bg)$/.test(tool)
+        ) {
+          throw new Error("Unsupported ink tool");
         }
-        const [x1, y1] = this.#parseCoordinatePair(args[0], args[1], "x1", "y1");
-        const [x2, y2] = this.#parseCoordinatePair(args[2], args[3], "x2", "y2");
-        const labelTok = args[4]?.quoted ? args[4] : args[5];
-        const label = labelTok ? parseQuotedString(labelTok, "label") : undefined;
+        const gesture =
+          tool && !args[1]?.quoted ? args[1]?.value.toLowerCase() : undefined;
+        if (tool === "bg") {
+          const color = args[2]?.value;
+          if (
+            (gesture !== "on" && gesture !== "off") ||
+            args.length > 3 ||
+            (color !== undefined &&
+              (gesture !== "on" || !/^#[0-9a-f]{6}$/i.test(color)))
+          ) {
+            throw new Error("Expected ink bg on [color] or ink bg off");
+          }
+          return {
+            line,
+            verb,
+            category: "guide",
+            tool,
+            inkGesture: gesture,
+            inkColor: color,
+            args: color ? [tool, gesture, color] : [tool, gesture],
+          };
+        }
+        if (
+          tool === "selection" &&
+          gesture &&
+          /^(copy|cut|paste|move|off)$/.test(gesture)
+        ) {
+          const count = args.length - 2;
+          if (
+            gesture === "move"
+              ? count !== 2 && count !== 4
+              : gesture === "paste"
+                ? count !== 0 && count !== 2
+                : count !== 0
+          ) {
+            throw new Error("Invalid selection gesture coordinates");
+          }
+          const points: (readonly [number, number])[] = [];
+          for (let i = 2; i < args.length; i += 2) {
+            points.push(this.#parseCoordinatePair(args[i], args[i + 1]));
+          }
+          return {
+            line,
+            verb,
+            category: "guide",
+            tool,
+            inkGesture: gesture,
+            points,
+            args: [tool, gesture, ...points.flat()],
+            targetPoint: points[0],
+            endPoint: points.at(-1),
+          };
+        }
+        if (tool === "text1") {
+          this.#assertArity(args, 4, verb);
+          const targetPoint = this.#parseCoordinatePair(args[1], args[2]);
+          const text = parseQuotedString(args[3], "ink text");
+          return {
+            line,
+            verb,
+            category: "guide",
+            tool,
+            text,
+            targetPoint,
+            points: [targetPoint],
+            args: [tool, ...targetPoint, text],
+          };
+        }
+        const phase =
+          gesture && /^(stroke|hold|lift|move|down)$/.test(gesture)
+            ? gesture
+            : undefined;
+        const tokens = tool ? args.slice(phase ? 2 : 1) : args;
+        const minimum = tool === "selection" ? 6 : tool ? 2 : 4;
+        if (
+          tokens.length < minimum ||
+          tokens.length > 512 ||
+          tokens.length % 2 ||
+          (tool === "selection" && phase && phase !== "stroke")
+        ) {
+          throw new Error("Expected up to 256 complete coordinate pairs");
+        }
+        const points: (readonly [number, number])[] = [];
+        for (let i = 0; i < tokens.length; i += 2) {
+          points.push(this.#parseCoordinatePair(tokens[i], tokens[i + 1]));
+        }
+        return {
+          line,
+          verb,
+          category: "guide",
+          tool,
+          points,
+          inkGesture: phase,
+          args: tool
+            ? [tool, ...(phase ? [phase] : []), ...points.flat()]
+            : points.flat(),
+          targetPoint: points[0],
+          endPoint: points.at(-1),
+        };
+      }
+
+      case "arc": {
+        this.#assertArity(args, 5, verb);
+        const [x, y] = this.#parseCoordinatePair(args[0], args[1]);
+        const radius = this.#assertDim(
+          parseFiniteNumber(args[2], "r"),
+          Math.max(this.#maxWidth, this.#maxHeight),
+          "r",
+        );
+        const start = parseFiniteNumber(args[3], "start");
+        const end = parseFiniteNumber(args[4], "end");
+        if (Math.abs(start) > 360 || Math.abs(end) > 360 || start === end) {
+          throw new Error(
+            "Arc angles must be distinct degrees between -360 and 360",
+          );
+        }
+        return {
+          line,
+          verb,
+          category: "guide",
+          args: [x, y, radius, start, end],
+          targetPoint: [x, y],
+          rect: [x - radius, y - radius, radius * 2, radius * 2],
+          angles: [start, end],
+        };
+      }
+
+      case "line":
+      case "arrow": {
+        if (args.length < 4 || args.length > 5) {
+          throw new Error(`arrow expects 4 or 5 arguments, got ${args.length}`);
+        }
+        const [x1, y1] = this.#parseCoordinatePair(
+          args[0],
+          args[1],
+          "x1",
+          "y1",
+        );
+        const [x2, y2] = this.#parseCoordinatePair(
+          args[2],
+          args[3],
+          "x2",
+          "y2",
+        );
+        const label = args[4] ? parseQuotedString(args[4], "label") : undefined;
         return {
           line,
           verb,
@@ -1195,17 +1542,18 @@ export class LineParser {
         };
       }
 
+      case "rect":
+      case "fill":
       case "highlight": {
         if (isElementRefToken(args[0])) {
-          if (args.length < 1 || args.length > 3) {
+          if (args.length < 1 || args.length > 2) {
             throw new Error(
-              `highlight #N expects 1 to 3 arguments, got ${args.length}`,
+              `highlight #N expects 1 or 2 arguments, got ${args.length}`,
             );
           }
           const elementIndex = parseElementRef(args[0]);
-          const labelTok = args[1]?.quoted ? args[1] : args[2];
-          const label = labelTok
-            ? parseQuotedString(labelTok, "label")
+          const label = args[1]
+            ? parseQuotedString(args[1], "label")
             : undefined;
           return {
             line,
@@ -1216,9 +1564,9 @@ export class LineParser {
             text: label,
           };
         }
-        if (args.length < 4 || args.length > 6) {
+        if (args.length < 4 || args.length > 5) {
           throw new Error(
-            `highlight expects 4 to 6 arguments, got ${args.length}`,
+            `highlight expects 4 or 5 arguments, got ${args.length}`,
           );
         }
         const x = this.#assertX(parseFiniteNumber(args[0], "x"));
@@ -1233,8 +1581,7 @@ export class LineParser {
           this.#maxHeight,
           "h",
         );
-        const labelTok = args[4]?.quoted ? args[4] : args[5];
-        const label = labelTok ? parseQuotedString(labelTok, "label") : undefined;
+        const label = args[4] ? parseQuotedString(args[4], "label") : undefined;
         return {
           line,
           verb,
@@ -1286,6 +1633,7 @@ export class LineParser {
         };
       }
 
+      case "platter":
       case "label": {
         if (args.length === 2 && isElementRefToken(args[0])) {
           const elementIndex = parseElementRef(args[0]);

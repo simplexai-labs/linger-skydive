@@ -252,7 +252,9 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
         },
       );
       expect(multiRes.records.length).toBe(2);
-      expect(multiRes.records[0]?.verdict.reason).toBe("live_typing_screened");
+      expect(multiRes.records[0]?.verdict.outcome).toBe("allow");
+      expect(multiRes.records[0]?.command.text).toBe("safe hello");
+      expect(multiRes.records[0]?.cmdId).not.toContain("stream");
       expect(multiRes.records[1]?.verdict.outcome).toBe("block");
       expect(multiRes.records[1]?.verdict.rule).toBe("rule1_hard_deny");
     } finally {
@@ -707,7 +709,7 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
       await engine.stop("shutdown");
     }
 
-    // Mid-flight abort during `hold` still triggers `release all` in finally, and unchanged real JPEG frames trigger stuck_screen_guard
+    // Mid-flight abort during `hold` still triggers `release all` in finally, and each acknowledged movement is verified against a fresh frame
     let stepNum = 0;
     const stuckEngine = new SkydiveEngine({
       awaitCommandResults: true,
@@ -726,23 +728,11 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
       authToken: stuckEngine.authToken,
     });
     const stuckDispatched: HostToCompanionMessage[] = [];
-    stuckClient.on("message", (msg: HostToCompanionMessage) => {
-      if (msg.type === "computer.commands") {
-        stuckDispatched.push(msg);
-        if (stuckClient.isConnected) {
-          stuckClient.sendJson("computer.command.results", {
-            cmd_id: msg.data.cmd_id,
-            ok: true,
-          });
-        }
-      }
-    });
-    try {
-      await stuckClient.connect(true);
-      await new Promise((r) => setTimeout(r, 20));
-      const frozenJpeg = new Uint8Array(512).fill(0xab);
+    let verificationSeq = 1;
+    const verifiedScreen = (cmdId?: string) => {
+      const seq = verificationSeq++;
       stuckClient.sendJson("media.frame.meta", {
-        seq: 1,
+        seq,
         frame_gen: 1,
         display_id: 1,
         width: 1024,
@@ -752,9 +742,39 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
         displays: [],
         frontmost_bundle_id: "com.google.Chrome",
         cursor: { x: 500, y: 400 },
-        capture_monotonic_ms: 1000,
+        capture_monotonic_ms: 1000 + seq,
+        tile_budget_tier: "standard",
+        ...(cmdId
+          ? { verification_cmd_id: cmdId, screen_unchanged_after_action: true }
+          : {}),
       });
-      stuckClient.sendBinary(1, Date.now() / 1000, 1, frozenJpeg);
+      stuckClient.sendBinary(
+        1,
+        Date.now() / 1000,
+        seq,
+        new Uint8Array(512).fill(seq & 0xff),
+      );
+    };
+    stuckClient.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        stuckDispatched.push(msg);
+        if (stuckClient.isConnected) {
+          stuckClient.sendJson("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+          });
+          if (msg.data.cmds.some((c) => c.verb === "hold")) {
+            setTimeout(() => {
+              if (stuckClient.isConnected) verifiedScreen(msg.data.cmd_id);
+            }, 4);
+          }
+        }
+      }
+    });
+    try {
+      await stuckClient.connect(true);
+      await new Promise((r) => setTimeout(r, 20));
+      verifiedScreen();
       await new Promise((r) => setTimeout(r, 20));
 
       const stuckRes = await stuckEngine.runTurn("keep moving", {
@@ -762,10 +782,10 @@ describe("Wave 4 Part A (TypeScript Core Deep Upgrade)", () => {
         maxTurns: 10,
       });
       expect(stuckRes.ok).toBe(false);
-      expect(stuckRes.errorCode).toBe("stuck_screen");
-      // Stopped by stuck_screen_guard at step 5 (initial baseline + 4 identical post-action frames) instead of burning all 10 turns
+      expect(stuckRes.errorCode).toBe("stagnant_ui_loop");
+      // A post-action verification is a negative receipt even if JPEG markers change.
       expect(stuckRes.telemetry?.turnsUsed).toBeLessThan(10);
-      expect(stuckRes.telemetry?.turnsUsed).toBe(5);
+      expect(stuckRes.telemetry?.turnsUsed).toBe(6);
       await new Promise((r) => setTimeout(r, 25));
       // Even after release w, dispatchedAnyHold ensures defensive release all on exit
       expect(
