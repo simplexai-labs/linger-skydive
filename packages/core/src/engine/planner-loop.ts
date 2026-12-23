@@ -6594,7 +6594,7 @@ export class PlannerLoop {
           let requestId = "";
           let refreshSent = false;
           let lastNonMatchingFrame: MediaFrameMetaData | undefined;
-          let afterSeq = Math.max(lastDispatchSeq, this.#composition.frameSeq);
+          let afterSeq = lastDispatchSeq;
           const activatedPid = Number(actingReceipt.observed?.open_pid);
           // A capture begun across a foreground change is discarded natively.
           // A regular frame can authorize ONE new read, never a command or a
@@ -7754,13 +7754,9 @@ export class PlannerLoop {
           )
             this.#sink.sendLabelUpdated(
               "paused",
-              /\p{Script=Han}/u.test(params.userText)
-                ? incompleteReason === "action_mode_required"
-                  ? "\u5df2\u62e6\u622a\u91cd\u590d\u70b9\u51fb\uff0c\u8bf7\u6307\u5b9a\u5176\u4ed6\u64cd\u4f5c\u65b9\u5f0f\u3002"
-                  : "\u753b\u9762\u6ca1\u6709\u8fdb\u5c55\uff0c\u8bf7\u63a5\u7ba1\u6216\u8865\u5145\u6307\u793a\u3002"
-                : incompleteReason === "action_mode_required"
-                  ? "Repeated click blocked. Suggest a different action."
-                  : "No progress. Take over or give new instructions.",
+              incompleteReason === "action_mode_required"
+                ? "Repeated click blocked. Suggest a different action."
+                : "No progress. Take over or give new instructions.",
               incompleteReason,
             );
           else if (
@@ -7770,9 +7766,7 @@ export class PlannerLoop {
           )
             this.#sink.sendLabelUpdated(
               "error",
-              /\p{Script=Han}/u.test(params.userText)
-                ? "\u672a\u786e\u8ba4\u843d\u5b50\uff0c\u8bf7\u6838\u5bf9\u68cb\u76d8\u3002"
-                : "Move unconfirmed. Check the board.",
+              "Move unconfirmed. Check the board.",
             );
           else if (
             incompleteReason === "unverified_result" &&
@@ -7781,16 +7775,12 @@ export class PlannerLoop {
           )
             this.#sink.sendLabelUpdated(
               "error",
-              /\p{Script=Han}/u.test(params.userText)
-                ? "\u5df2\u70b9\u51fb\u94fe\u63a5\u3002\u672a\u80fd\u786e\u8ba4\u76ee\u6807\u9875\u9762\uff0c\u8bf7\u68c0\u67e5\u9875\u9762\u6216\u767b\u5f55\u72b6\u6001\u3002"
-                : "Link clicked. Check the destination or sign-in status before continuing.",
+              "Link clicked. Check the destination or sign-in status before continuing.",
             );
           else if (incompleteReason === "stale_context")
             this.#sink.sendLabelUpdated(
               "error",
-              /\p{Script=Han}/u.test(params.userText)
-                ? "\u753b\u9762\u5df2\u53d8\u5316\uff0c\u8bf7\u6838\u5bf9\u76ee\u6807\u540e\u91cd\u8bd5\u3002"
-                : "The screen or window changed. Check the target and try again.",
+              "The screen or window changed. Check the target and try again.",
             );
           else if (
             incompleteReason === "effect_unknown" ||
@@ -7800,9 +7790,7 @@ export class PlannerLoop {
           )
             this.#sink.sendLabelUpdated(
               "error",
-              /\p{Script=Han}/u.test(params.userText)
-                ? "\u64cd\u4f5c\u7ed3\u679c\u672a\u786e\u8ba4\uff0c\u8bf7\u6838\u5bf9\u753b\u9762\u540e\u518d\u7ee7\u7eed\u3002"
-                : "Action not confirmed. Check the screen before continuing.",
+              "Action not confirmed. Check the screen before continuing.",
             );
           else
             this.#sink.sendLabelUpdated(
@@ -8292,14 +8280,16 @@ export class PlannerLoop {
         (!liveAxNow ||
           liveAxNow.target_pid !== observedTable.target_pid ||
           liveAxNow.target_bundle_id !== observedTable.target_bundle_id ||
-          controlSurface(observedTable, !!observedTable.chain_id) !==
-            controlSurface(liveAxNow, !!observedTable.chain_id))
+          (this.#sampleTargetLumaPatch &&
+            controlSurface(observedTable, !!observedTable.chain_id) !==
+              controlSurface(liveAxNow, !!observedTable.chain_id)))
       ) {
         return true;
       }
       if (
         strict &&
         this.#enforceTargetSwapPreDownGuard &&
+        this.#sampleTargetLumaPatch &&
         currentFrame()?.seq !== composition.frameSeq
       ) {
         return true;

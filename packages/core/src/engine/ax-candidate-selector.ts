@@ -1209,7 +1209,7 @@ export class AXCandidateSelector {
     this.#routeThreshold =
       config.routeThreshold ?? SKYFALL_ROUTE_LOGPROB_THRESHOLD;
     this.#alwaysVerifyShuffle = config.alwaysVerifyShuffle ?? false;
-    this.#ambiguousPolicy = config.ambiguousPolicy ?? "ask";
+    this.#ambiguousPolicy = config.ambiguousPolicy ?? "visual_fallback";
     this.#nowMs = config.nowMs ?? (() => performance.now());
   }
 
