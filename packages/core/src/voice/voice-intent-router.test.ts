@@ -145,4 +145,34 @@ describe("voice routing diagnostics", () => {
     expect(logger.info).not.toHaveBeenCalled();
     expect(logger.warn).not.toHaveBeenCalled();
   });
+
+  it("enforces timeoutMs even when the router provider ignores AbortSignal", async () => {
+    vi.useFakeTimers();
+    const { router, logger } = fixture(() => new Promise<string>(() => {}));
+    const pending = router.classify("open calculator", {});
+    await vi.advanceTimersByTimeAsync(150);
+    expect(await pending).toEqual({ intent: "look" });
+    expect(logger.warn).toHaveBeenCalledWith("skydive.voice.router_fallback", {
+      reason: "timeout",
+      prefetch: false,
+      active: false,
+    });
+  });
+
+  it("skips slow codex-cli fallback adapters when no dedicated router model is set", async () => {
+    const planStream = vi.fn();
+    const router = new VoiceIntentRouter({
+      getFallbackAdapter: () =>
+        ({
+          id: "codex-cli:gpt-6.3-astra",
+          provider: "codex-cli",
+          planStream,
+        }) as never,
+    });
+    expect(router.isConfigured).toBe(false);
+    expect(await router.classify("open calculator", {})).toEqual({
+      intent: "look",
+    });
+    expect(planStream).not.toHaveBeenCalled();
+  });
 });

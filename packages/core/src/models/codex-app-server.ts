@@ -105,14 +105,42 @@ export interface CodexRpcTransport {
   close(): void;
 }
 
+export type CodexSteerDegradationReason =
+  | "steer_rejected"
+  | "turn_already_ended"
+  | "turn_id_mismatch"
+  | "revised_answer_invalid";
+
+export interface CodexSteerMetricsSnapshot {
+  readonly steerAttemptCount: number;
+  readonly steerAcceptedCount: number;
+  readonly steerImageEchoedCount: number;
+  readonly steerRejectedCount: number;
+  readonly turnAlreadyEndedCount: number;
+  readonly turnIdMismatchCount: number;
+}
+
 /** A rejected image-only update never produced an executable command. */
-export class CodexUpdateUnavailable extends Error {}
+export class CodexUpdateUnavailable extends Error {
+  readonly degradationReason: CodexSteerDegradationReason;
+
+  constructor(
+    message?: string,
+    degradationReason: CodexSteerDegradationReason = "steer_rejected",
+  ) {
+    super(message);
+    this.name = "CodexUpdateUnavailable";
+    this.degradationReason = degradationReason;
+  }
+}
 
 export interface CodexAppServerTurnParams {
   /** Owned by one planner task. No dynamic tools are registered on this thread. */
   readonly textThreadId?: string;
   /** Continue the exact unanswered call with one newer screen. */
   readonly updateTurnId?: string;
+  /** Exp 06 opt-in: send full replacement inputItems ([image, text]) on turn/steer. */
+  readonly allowFullSteerObservation?: boolean;
   readonly retainUnanswered?: (turnId: string) => boolean;
   readonly instructions: string;
   readonly inputItems: readonly Record<string, unknown>[];
@@ -123,6 +151,15 @@ export interface CodexAppServerTurnParams {
   readonly onRateLimited?: () => void;
   readonly onProviderRetry?: () => void;
   readonly onUsage?: (usage: TokenUsage) => void;
+  readonly onSteerAccepted?: (info: {
+    readonly threadId: string;
+    readonly turnId: string;
+  }) => void;
+  readonly onSteerImageEchoed?: (info: {
+    readonly threadId: string;
+    readonly turnId: string;
+  }) => void;
+  readonly onSteerDegraded?: (reason: CodexSteerDegradationReason) => void;
 }
 
 /** The error can contain byte counts and arbitrary server text. Only classify
@@ -619,6 +656,33 @@ export class CodexAppServerClient {
     return !this.#closed && !this.#retiring;
   }
 
+  #steerAttemptCount = 0;
+  #steerAcceptedCount = 0;
+  #steerImageEchoedCount = 0;
+  #steerRejectedCount = 0;
+  #turnAlreadyEndedCount = 0;
+  #turnIdMismatchCount = 0;
+
+  getSteerMetrics(): CodexSteerMetricsSnapshot {
+    return {
+      steerAttemptCount: this.#steerAttemptCount,
+      steerAcceptedCount: this.#steerAcceptedCount,
+      steerImageEchoedCount: this.#steerImageEchoedCount,
+      steerRejectedCount: this.#steerRejectedCount,
+      turnAlreadyEndedCount: this.#turnAlreadyEndedCount,
+      turnIdMismatchCount: this.#turnIdMismatchCount,
+    };
+  }
+
+  resetSteerMetrics(): void {
+    this.#steerAttemptCount = 0;
+    this.#steerAcceptedCount = 0;
+    this.#steerImageEchoedCount = 0;
+    this.#steerRejectedCount = 0;
+    this.#turnAlreadyEndedCount = 0;
+    this.#turnIdMismatchCount = 0;
+  }
+
   async start(): Promise<void> {
     await this.request(
       "initialize",
@@ -944,23 +1008,55 @@ export class CodexAppServerClient {
       if (params.effort) {
         turnParams.effort = params.effort;
       }
+      const steerInput =
+        params.allowFullSteerObservation === true
+          ? [...params.inputItems]
+          : [image];
+      if (params.updateTurnId) {
+        this.#steerAttemptCount += 1;
+      }
       const start = params.updateTurnId
         ? this.request(
             "turn/steer",
-            { threadId, expectedTurnId: params.updateTurnId, input: [image] },
+            { threadId, expectedTurnId: params.updateTurnId, input: steerInput },
             5000,
           ).then(
             (raw) => {
               if (
                 (raw as { turnId?: unknown } | undefined)?.turnId !==
                 params.updateTurnId
-              )
+              ) {
+                this.#turnIdMismatchCount += 1;
+                params.onSteerDegraded?.("turn_id_mismatch");
                 throw new Error("Codex did not retain the original turn");
+              }
+              this.#steerAcceptedCount += 1;
+              params.onSteerAccepted?.({
+                threadId,
+                turnId: params.updateTurnId!,
+              });
               return params.updateTurnId!;
             },
-            () => {
+            (err: unknown) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              const alreadyEnded =
+                /turn.*(?:already\s+)?(?:ended|completed|finished|inactive|not\s+active)/i.test(
+                  msg,
+                );
+              const reason: CodexSteerDegradationReason = alreadyEnded
+                ? "turn_already_ended"
+                : "steer_rejected";
+              if (alreadyEnded) {
+                this.#turnAlreadyEndedCount += 1;
+              } else {
+                this.#steerRejectedCount += 1;
+              }
+              params.onSteerDegraded?.(reason);
               throw new CodexUpdateUnavailable(
-                "Codex could not update the active turn",
+                alreadyEnded
+                  ? "Turn ended before the revised answer"
+                  : "Codex could not update the active turn",
+                reason,
               );
             },
           )
@@ -1061,13 +1157,26 @@ export class CodexAppServerClient {
           method === "item/completed" &&
           item?.type === "userMessage"
         ) {
-          if (
+          const matchesSingleImage =
             Array.isArray(item.content) &&
             item.content.length === 1 &&
             item.content[0]?.type === "image" &&
-            item.content[0].url === image?.url
-          )
+            item.content[0].url === image?.url;
+          const matchesFullSteerImage =
+            params.allowFullSteerObservation === true &&
+            Array.isArray(item.content) &&
+            item.content.some(
+              (part) =>
+                typeof part === "object" &&
+                part !== null &&
+                (part as { type?: unknown; url?: unknown }).type === "image" &&
+                (part as { url?: unknown }).url === image?.url,
+            );
+          if (matchesSingleImage || matchesFullSteerImage) {
             waitingForImage = false;
+            this.#steerImageEchoedCount += 1;
+            params.onSteerImageEchoed?.({ threadId, turnId });
+          }
           continue;
         }
         if (waitingForImage) {
@@ -1212,10 +1321,14 @@ export class CodexAppServerClient {
             turnState.status === "completed" &&
             !waitingForImage &&
             !answerId
-          )
+          ) {
+            this.#turnAlreadyEndedCount += 1;
+            params.onSteerDegraded?.("turn_already_ended");
             throw new CodexUpdateUnavailable(
               "Turn ended before the revised answer",
+              "turn_already_ended",
             );
+          }
           if (
             turnState.status !== "completed" ||
             (textOnly && !answerComplete)

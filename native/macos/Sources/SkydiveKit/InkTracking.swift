@@ -151,6 +151,9 @@ final class InkPresentation: NSObject {
     private var clipboard: RasterInkSurface.Fragment?
     private var heldPens: [String: (display: CGRect, last: CGPoint, time: CFTimeInterval)] = [:]
     var onReplyFramesChanged: (() -> Void)?
+    var activeAnnotationCount: Int {
+        active.filter { $0.container.name != "compactReply" && !$0.container.isHidden }.count
+    }
     var replyFrames: [CGRect] {
         active.compactMap { mark in
             guard mark.container.name == "compactReply", !mark.container.isHidden else { return nil }

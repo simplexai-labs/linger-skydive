@@ -744,7 +744,7 @@ public final class ModifierTracker: @unchecked Sendable {
 
 public enum ModePolicy {
     public static let guideVerbs: Set<String> = [
-        "say", "point", "circle", "arrow", "highlight", "box", "step", "label", "answer", "clear", "note", "done", "inspect",
+        "say", "point", "circle", "arrow", "line", "highlight", "box", "rect", "fill", "step", "label", "answer", "clear", "note", "done", "inspect",
     ]
 
     public static let actingVerbs: Set<String> = [
@@ -875,13 +875,21 @@ public final class UserInputTap: @unchecked Sendable {
     public var isPointInsideComposer: (@Sendable (_ cgPoint: CGPoint) -> Bool)?
     public var onIdleEscape: (@Sendable () -> Void)?
 
+    /// Port D rollback flag (defaults to `true`): tracks `userVirtualPoint` separately from AI's
+    /// `agentHardwarePoint` during `Drive`, rewriting the user's first physical click onto `userVirtualPoint`
+    /// (and fail-closed swallowing if warp/rewrite fails so a user click NEVER hits AI's displaced target).
+    public var enableFirstClickUserTargetRewrite: Bool = true
+    public let pointerController: PointerController
+
     public init(
         killswitch: EscKillswitchDetector = EscKillswitchDetector(),
         quietTracker: ChannelQuietTracker = ChannelQuietTracker(),
+        pointerController: PointerController = PointerController(),
         secureInputChecker: @escaping @Sendable () -> Bool = { IsSecureEventInputEnabled() }
     ) {
         self.killswitch = killswitch
         self.quietTracker = quietTracker
+        self.pointerController = pointerController
         self.secureInputChecker = secureInputChecker
     }
 
@@ -933,22 +941,31 @@ public final class UserInputTap: @unchecked Sendable {
 
     public func setDrivingTurn(_ driving: Bool, initialCursor: CGPoint? = nil) {
         let seededCursor = driving ? (initialCursor ?? CGEvent(source: nil)?.location) : nil
-        lock.lock()
-        if driving && !isDrivingTurn && activeMode == .drive {
-            returnPosition.begin(at: seededCursor)
-        } else if !driving {
-            returnPosition.cancel()
-        }
-        isDrivingTurn = driving
-        if driving {
-            if lastSyntheticCursor == nil {
-                lastSyntheticCursor = seededCursor
+        let shouldEnterPointerControl: Bool = lock.withLock {
+            let enter = driving && !isDrivingTurn && activeMode == .drive
+            if enter {
+                returnPosition.begin(at: seededCursor)
+            } else if !driving {
+                returnPosition.cancel()
             }
-        } else {
-            lastSyntheticCursor = nil
-            recentMoves.removeAll()
+            isDrivingTurn = driving
+            if driving {
+                if lastSyntheticCursor == nil {
+                    lastSyntheticCursor = seededCursor
+                }
+            } else {
+                lastSyntheticCursor = nil
+                recentMoves.removeAll()
+            }
+            return enter
         }
-        lock.unlock()
+        if enableFirstClickUserTargetRewrite {
+            if shouldEnterPointerControl, let pt = seededCursor {
+                _ = pointerController.enterDriveControl(initialPoint: pt)
+            } else if !driving && pointerController.state != .userTakeover && pointerController.state != .idle {
+                pointerController.exitDriveControl()
+            }
+        }
     }
 
     public func setTTSSpeaking(_ speaking: Bool) {
@@ -964,6 +981,9 @@ public final class UserInputTap: @unchecked Sendable {
         lastSyntheticCursor = point
         returnPosition.sent(to: point)
         lock.unlock()
+        if enableFirstClickUserTargetRewrite {
+            pointerController.recordAgentSyntheticMove(to: point)
+        }
     }
 
     func cancelPointerReturn() {
@@ -1501,9 +1521,31 @@ public final class UserInputTap: @unchecked Sendable {
                 quietTracker.recordHumanEvent(channel: .pointer, nowMs: monoMs)
             }
             guard interrupted else { return Unmanaged.passUnretained(event) }
+            if enableFirstClickUserTargetRewrite {
+                let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
+                let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
+                _ = pointerController.handlePhysicalPointerEvent(
+                    type: type, event: event, deltaX: dx, deltaY: dy, nowMonotonicMs: monoMs
+                )
+            }
             onScopedUserTakeover?(.pointer, monoMs, ntpMs)
         } else {
             guard type != .keyUp else { return Unmanaged.passUnretained(event) }
+            var shouldSwallowMisAimedClick = false
+            if driving && enableFirstClickUserTargetRewrite {
+                if type == .keyDown || type == .flagsChanged {
+                    _ = pointerController.handlePhysicalKeyTakeover(nowMonotonicMs: monoMs)
+                } else {
+                    let dx = CGFloat(event.getDoubleValueField(.mouseEventDeltaX))
+                    let dy = CGFloat(event.getDoubleValueField(.mouseEventDeltaY))
+                    let outcome = pointerController.handlePhysicalPointerEvent(
+                        type: type, event: event, deltaX: dx, deltaY: dy, nowMonotonicMs: monoMs
+                    )
+                    if case .swallowAndAbortDrive = outcome {
+                        shouldSwallowMisAimedClick = true
+                    }
+                }
+            }
             if type == .leftMouseDragged || type == .rightMouseDragged || type == .otherMouseDragged {
                 lock.withLock { lastHumanPointerPoint = event.location }
             }
@@ -1511,8 +1553,14 @@ public final class UserInputTap: @unchecked Sendable {
                 type, keyCode: keyCode, button: event.getIntegerValueField(.mouseEventButtonNumber),
                 flags: event.flags, nowMs: monoMs
             )
-            guard driving, let activity else { return Unmanaged.passUnretained(event) }
+            guard driving, let activity else {
+                return (shouldSwallowMisAimedClick && activeTap) ? nil : Unmanaged.passUnretained(event)
+            }
             onScopedUserTakeover?(activity.nackScope, monoMs, ntpMs)
+            if shouldSwallowMisAimedClick && activeTap {
+                onUserTakeover?()
+                return nil
+            }
         }
         onUserTakeover?()
         return Unmanaged.passUnretained(event)
@@ -2826,7 +2874,7 @@ public final class CommandExecutor: @unchecked Sendable {
             visuals?.clearInk()
             return CommandExecutionOutcome(ok: true, observed: ["via": "overlay"])
 
-        case "point", "circle", "arrow", "highlight", "box", "step", "label":
+        case "point", "circle", "arrow", "line", "highlight", "box", "rect", "fill", "step", "label":
             if let draw = buildInkPayload(from: cmd, snapshot: snapshot) {
                 visuals?.drawInk(payload: draw)
             }
@@ -3311,12 +3359,32 @@ public final class CommandExecutor: @unchecked Sendable {
             if targetPID != nil && destination == nil { return staleInput() }
             let startWindow = destination ?? pinForeground(at: start, captured: inputPID)
             let endWindow = destination ?? pinForeground(at: end, captured: inputPID)
-            guard let startWindow, let endWindow, canAct() else { return staleInput() }
+            // Dragging or resizing a window in drive mode legitimately ends over
+            // desktop space or behind another window. Require startWindow to be
+            // pinned to the captured foreground app, and forbid protected drop targets.
+            let allowWindowMoveDrag =
+                mode == .drive &&
+                permit == nil &&
+                targetPID == nil &&
+                destination == nil &&
+                endWindow == nil
+            if allowWindowMoveDrag, let endOwner = windowOwnerPID(at: end), isPIDProtected(endOwner) {
+                return staleInput()
+            }
+            guard let startWindow, (endWindow != nil || allowWindowMoveDrag), canAct() else { return staleInput() }
             // The two endpoints may belong to distinct windows of the same
             // app, for instance when moving an item between Finder windows.
             func pinned(_ point: CGPoint) -> Bool {
                 guard canAct(), !secureInputChecker() else { return false }
                 if let destination { return self.destinationIsCurrent(destination, at: point, mode: mode) }
+                if allowWindowMoveDrag && point != start {
+                    guard self.frontmostPIDProvider() == startWindow.pid,
+                          !self.isPIDProtected(startWindow.pid) else { return false }
+                    if let owner = self.windowOwnerPID(at: point), self.isPIDProtected(owner) {
+                        return false
+                    }
+                    return true
+                }
                 let pin = point == start ? startWindow : (point == end ? endWindow : nil)
                 guard let hit = self.pinForeground(at: point, captured: inputPID) else { return false }
                 return pin == nil || pin == hit
@@ -3328,7 +3396,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                          validate: {
                                              // A permit re-reads and compares both endpoints together.
                                              pinned(start) && pinned(end) && mayDeliver(at: start) &&
-                                                 (permit != nil || mayDeliver(at: end))
+                                                 (allowWindowMoveDrag || permit != nil || mayDeliver(at: end))
                                          }, validatePoint: pinned, permitLive: permitLive,
                                          validateDrop: {
                                              guard let permit else { return true }
@@ -3336,6 +3404,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                              // must still match at drop, including its own pixel proof.
                                              guard permitLive(), !self.secureInputChecker(), !self.isHeldForVoice(),
                                                    let target = permit.evidence.destination,
+                                                   let endWindow,
                                                    !self.backgroundSecureFieldChecker(target.pid),
                                                    let live = self.guardianTarget(cmd, mode: mode, inputPID: inputPID,
                                                        bundle: targetBundleId, at: end, pinnedWindow: endWindow.windowID),
@@ -3387,17 +3456,31 @@ public final class CommandExecutor: @unchecked Sendable {
             } else {
                 targetPID = nil
             }
-            if let blocked = preparePointer(at: pt, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
+            var scrollPt = pt
             let recipient = targetPID
-            let window = targetPID.flatMap {
-                SharedPointer.backgroundTarget(at: pt, pid: $0, windows: SharedPointer.windows())
-            } ?? (mode == .drive ? pinForeground(at: pt, captured: inputPID) : nil)
+            var window = targetPID.flatMap {
+                SharedPointer.backgroundTarget(at: scrollPt, pid: $0, windows: SharedPointer.windows())
+            } ?? (mode == .drive ? pinForeground(at: scrollPt, captured: inputPID) : nil)
+            if window == nil && mode == .drive && targetPID == nil,
+               let active = frontmostPIDProvider(),
+               (inputPID == nil || active == inputPID),
+               !isPIDProtected(active),
+               let mainWin = SharedPointer.windows().first(where: {
+                   $0.owner == active && $0.layer == 0 && $0.bounds.width >= 100 && $0.bounds.height >= 100
+               }) {
+                let center = CGPoint(x: mainWin.bounds.midX, y: mainWin.bounds.midY)
+                if let pinnedCenter = pinForeground(at: center, captured: inputPID) {
+                    scrollPt = center
+                    window = pinnedCenter
+                }
+            }
+            if let blocked = preparePointer(at: scrollPt, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
             guard let window, canAct() else { return staleInput() }
-            let delivery = postScroll(at: pt, dx: dx, dy: dy, inputPID: inputPID,
+            let delivery = postScroll(at: scrollPt, dx: dx, dy: dy, inputPID: inputPID,
                                       destination: window, mode: mode, generation: generation,
                                       validate: { canAct() && !self.secureInputChecker() })
             if let failure = delivery.failure(beforeStart: canAct() ? staleInput() : cancelledInput()) { return failure }
-            recordDeliveredPosition(pt, mode: mode, destination: window, frameGen: snapshot.frameGen, generation: generation)
+            recordDeliveredPosition(scrollPt, mode: mode, destination: window, frameGen: snapshot.frameGen, generation: generation)
             var observed = ["via": recipient == nil ? "hid-events" : "pid-events"]
             if let recipient { observed["pid"] = String(recipient) }
             return CommandExecutionOutcome(ok: true, observed: observed)
@@ -4221,11 +4304,11 @@ public final class CommandExecutor: @unchecked Sendable {
                 ttlMs: 3500,
                 clip: nil
             )
-        case "arrow":
+        case "arrow", "line":
             guard let start = resolvePoint(cmd: cmd, snapshot: snapshot, argOffset: 0),
                   let end = resolveEndPoint(cmd: cmd, snapshot: snapshot) else { return nil }
             return InkDrawPayload(
-                shape: "arrow",
+                shape: verb,
                 rect: [Double(start.x), Double(start.y), 0, 0],
                 end: [Double(end.x), Double(end.y)],
                 color: "#6E56CF",
@@ -4233,15 +4316,16 @@ public final class CommandExecutor: @unchecked Sendable {
                 ttlMs: 3500,
                 clip: nil
             )
-        case "highlight", "box":
+        case "highlight", "box", "rect", "fill":
             guard let x = cmd.args.count > 0 ? cmd.args[0].doubleValue : nil,
                   let y = cmd.args.count > 1 ? cmd.args[1].doubleValue : nil,
                   let w = cmd.args.count > 2 ? cmd.args[2].doubleValue : nil,
                   let h = cmd.args.count > 3 ? cmd.args[3].doubleValue : nil else { return nil }
             let space = CoordinateSpace(rawValue: cmd.target?.space ?? "points") ?? .points
             let rect = CoordinateMapper.toGlobalRect(x: x, y: y, width: w, height: h, space: space, snapshot: snapshot)
+            let shape = verb == "box" ? "highlight" : verb
             return InkDrawPayload(
-                shape: "highlight",
+                shape: shape,
                 rect: [Double(rect.origin.x), Double(rect.origin.y), Double(rect.width), Double(rect.height)],
                 end: nil,
                 color: "#6E56CF",

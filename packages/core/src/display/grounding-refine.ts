@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   ModelAdapter,
   ModelTurnUsage,
@@ -13,6 +14,380 @@ import type {
 export const STANDARD_TILE_BUDGET = 768;
 export const HIGH_RES_TILE_BUDGET = 2_048;
 export const TILE_EDGE_PX = 32;
+export const DEFAULT_ROI_CACHE_MAX_ENTRIES_PER_TASK = 8;
+export const DEFAULT_ROI_CACHE_MAX_BYTES_PER_TASK = 4 * 1024 * 1024;
+
+export type RoiGroundingCacheMode = "off" | "shadow" | "active";
+
+export type RoiGroundingInvalidationReason =
+  | "clear_sensitive"
+  | "task_switch"
+  | "focus_change"
+  | "scroll"
+  | "ax_or_layout_change"
+  | "display_change"
+  | "permission_change"
+  | "window_change"
+  | "user_takeover"
+  | "manual";
+
+export interface RoiGroundingIsolationKey {
+  readonly taskId: number | string;
+  readonly capturePid: number | undefined;
+  readonly frontmostBundleId: string | undefined;
+  readonly windowId: string | number;
+  readonly displayId: number;
+  readonly displayGeneration: number;
+  readonly scale: number;
+  readonly roiBoundsKey: string;
+  readonly modelId: string;
+  readonly normalizedQuery: string;
+}
+
+export interface RoiGroundingCacheOptions {
+  readonly maxEntriesPerTask?: number;
+  readonly maxBytesPerTask?: number;
+  /** Candidate lookup digest (defaults to SHA-256 hex). Mandatory 1:1 byte comparison still runs on every candidate hit. */
+  readonly digestFn?: (roiBytes: Uint8Array) => string;
+}
+
+export interface RoiGroundingCacheMetrics {
+  readonly lookups: number;
+  readonly activeHits: number;
+  readonly shadowHits: number;
+  readonly shadowCoordMatches: number;
+  readonly shadowCoordDrifts: number;
+  readonly misses: number;
+  readonly hashCollisionRejectedCount: number;
+  readonly lruEntryEvictions: number;
+  readonly lruByteEvictions: number;
+  readonly oversizedRejectedCount: number;
+  readonly invalidations: number;
+  readonly invalidationReasons: Readonly<
+    Record<RoiGroundingInvalidationReason, number>
+  >;
+  readonly peakTaskBytes: number;
+  readonly currentTotalBytes: number;
+  readonly activeTaskCount: number;
+}
+
+interface StoredRoiCacheEntry {
+  readonly slotKey: string;
+  readonly isolationKeySerialized: string;
+  readonly digest: string;
+  readonly roiBytes: Uint8Array;
+  readonly normalizedRoiOffset: readonly [number, number];
+  readonly byteFootprint: number;
+}
+
+interface TaskRoiCacheBucket {
+  readonly entries: Map<string, StoredRoiCacheEntry>;
+  totalBytes: number;
+}
+
+export function normalizeRoiQuery(query: string): string {
+  return query.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+export function formatRoiBoundsKey(
+  roiRect: readonly [number, number, number, number],
+): string {
+  return `${Math.round(roiRect[0])},${Math.round(roiRect[1])},${Math.round(roiRect[2])},${Math.round(roiRect[3])}`;
+}
+
+export function serializeRoiIsolationKey(
+  key: RoiGroundingIsolationKey,
+): string {
+  return JSON.stringify([
+    String(key.taskId),
+    key.capturePid ?? null,
+    key.frontmostBundleId ?? null,
+    String(key.windowId),
+    key.displayId,
+    key.displayGeneration,
+    Number(key.scale.toFixed(4)),
+    key.roiBoundsKey,
+    key.modelId,
+    key.normalizedQuery,
+  ]);
+}
+
+function defaultSha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function roiBytesEqual1To1(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  return Buffer.from(a.buffer, a.byteOffset, a.byteLength).equals(
+    Buffer.from(b.buffer, b.byteOffset, b.byteLength),
+  );
+}
+
+/**
+ * Exp 09 bounded per-task ROI localization cache:
+ * - Strictly in-memory (zero disk persistence, zero approval/Guardian caching).
+ * - Capped at max `8` entries OR `4 MiB` total bytes per task (first limit reached evicts LRU).
+ * - Scoped by the 10-tuple `RoiGroundingIsolationKey`.
+ * - Digest is used for candidate lookup ONLY; every candidate hit undergoes mandatory
+ *   1:1 byte-for-byte ROI buffer verification before reuse.
+ * - Stores only local normalized `[0..1, 0..1]` ROI offsets, re-projected via `projectRoiPointToFullFrame`
+ *   using the current frame's geometry.
+ */
+export class RoiGroundingCache {
+  readonly #maxEntriesPerTask: number;
+  readonly #maxBytesPerTask: number;
+  readonly #digestFn: (roiBytes: Uint8Array) => string;
+  readonly #tasks = new Map<string, TaskRoiCacheBucket>();
+
+  #lookups = 0;
+  #activeHits = 0;
+  #shadowHits = 0;
+  #shadowCoordMatches = 0;
+  #shadowCoordDrifts = 0;
+  #misses = 0;
+  #hashCollisionRejectedCount = 0;
+  #lruEntryEvictions = 0;
+  #lruByteEvictions = 0;
+  #oversizedRejectedCount = 0;
+  #invalidations = 0;
+  #peakTaskBytes = 0;
+  readonly #invalidationReasons: Record<RoiGroundingInvalidationReason, number> =
+    {
+      clear_sensitive: 0,
+      task_switch: 0,
+      focus_change: 0,
+      scroll: 0,
+      ax_or_layout_change: 0,
+      display_change: 0,
+      permission_change: 0,
+      window_change: 0,
+      user_takeover: 0,
+      manual: 0,
+    };
+
+  constructor(options: RoiGroundingCacheOptions = {}) {
+    this.#maxEntriesPerTask = Math.max(
+      1,
+      Math.floor(
+        options.maxEntriesPerTask ?? DEFAULT_ROI_CACHE_MAX_ENTRIES_PER_TASK,
+      ),
+    );
+    this.#maxBytesPerTask = Math.max(
+      1024,
+      Math.floor(
+        options.maxBytesPerTask ?? DEFAULT_ROI_CACHE_MAX_BYTES_PER_TASK,
+      ),
+    );
+    this.#digestFn = options.digestFn ?? defaultSha256Hex;
+  }
+
+  get maxEntriesPerTask(): number {
+    return this.#maxEntriesPerTask;
+  }
+
+  get maxBytesPerTask(): number {
+    return this.#maxBytesPerTask;
+  }
+
+  lookup(
+    key: RoiGroundingIsolationKey,
+    roiBytes: Uint8Array,
+    mode: "shadow" | "active",
+  ): {
+    readonly hit: boolean;
+    readonly normalizedRoiOffset?: readonly [number, number];
+    readonly hashCollisionRejected: boolean;
+  } {
+    this.#lookups += 1;
+    const taskKey = String(key.taskId);
+    const bucket = this.#tasks.get(taskKey);
+    if (!bucket) {
+      this.#misses += 1;
+      return { hit: false, hashCollisionRejected: false };
+    }
+    const isoSerialized = serializeRoiIsolationKey(key);
+    const digest = this.#digestFn(roiBytes);
+    const slotKey = `${isoSerialized}|${digest}`;
+    const candidate = bucket.entries.get(slotKey);
+    if (!candidate) {
+      this.#misses += 1;
+      return { hit: false, hashCollisionRejected: false };
+    }
+
+    // Mandatory 1:1 byte-for-byte comparison on every digest candidate match!
+    if (
+      candidate.isolationKeySerialized !== isoSerialized ||
+      !roiBytesEqual1To1(candidate.roiBytes, roiBytes)
+    ) {
+      this.#hashCollisionRejectedCount += 1;
+      this.#misses += 1;
+      return { hit: false, hashCollisionRejected: true };
+    }
+
+    // Refresh LRU order
+    bucket.entries.delete(slotKey);
+    bucket.entries.set(slotKey, candidate);
+    if (mode === "active") {
+      this.#activeHits += 1;
+    } else {
+      this.#shadowHits += 1;
+    }
+    return {
+      hit: true,
+      normalizedRoiOffset: candidate.normalizedRoiOffset,
+      hashCollisionRejected: false,
+    };
+  }
+
+  recordShadowOutcome(
+    shadowProjected: readonly [number, number],
+    liveProjected: readonly [number, number],
+  ): void {
+    const dx = Math.abs(shadowProjected[0] - liveProjected[0]);
+    const dy = Math.abs(shadowProjected[1] - liveProjected[1]);
+    if (dx <= 2 && dy <= 2) {
+      this.#shadowCoordMatches += 1;
+    } else {
+      this.#shadowCoordDrifts += 1;
+    }
+  }
+
+  store(
+    key: RoiGroundingIsolationKey,
+    roiBytes: Uint8Array,
+    normalizedRoiOffset: readonly [number, number],
+  ): boolean {
+    const clampedOffset: readonly [number, number] = [
+      Math.max(0, Math.min(1, normalizedRoiOffset[0])),
+      Math.max(0, Math.min(1, normalizedRoiOffset[1])),
+    ];
+    const isoSerialized = serializeRoiIsolationKey(key);
+    const digest = this.#digestFn(roiBytes);
+    const slotKey = `${isoSerialized}|${digest}`;
+    const footprint =
+      roiBytes.byteLength + Buffer.byteLength(slotKey, "utf8") + 128;
+
+    if (footprint > this.#maxBytesPerTask) {
+      this.#oversizedRejectedCount += 1;
+      return false;
+    }
+
+    const taskKey = String(key.taskId);
+    let bucket = this.#tasks.get(taskKey);
+    if (!bucket) {
+      bucket = { entries: new Map(), totalBytes: 0 };
+      this.#tasks.set(taskKey, bucket);
+    }
+
+    const existing = bucket.entries.get(slotKey);
+    if (existing) {
+      bucket.totalBytes = Math.max(
+        0,
+        bucket.totalBytes - existing.byteFootprint,
+      );
+      bucket.entries.delete(slotKey);
+    }
+
+    // Evict LRU entries whenever EITHER maxEntriesPerTask OR maxBytesPerTask would be exceeded.
+    while (
+      bucket.entries.size > 0 &&
+      (bucket.entries.size >= this.#maxEntriesPerTask ||
+        bucket.totalBytes + footprint > this.#maxBytesPerTask)
+    ) {
+      const oldestKey = bucket.entries.keys().next().value;
+      if (oldestKey === undefined) break;
+      const evicted = bucket.entries.get(oldestKey);
+      const evictedForEntryCap = bucket.entries.size >= this.#maxEntriesPerTask;
+      bucket.entries.delete(oldestKey);
+      if (evicted) {
+        bucket.totalBytes = Math.max(
+          0,
+          bucket.totalBytes - evicted.byteFootprint,
+        );
+      }
+      if (evictedForEntryCap) {
+        this.#lruEntryEvictions += 1;
+      } else {
+        this.#lruByteEvictions += 1;
+      }
+    }
+
+    const entry: StoredRoiCacheEntry = {
+      slotKey,
+      isolationKeySerialized: isoSerialized,
+      digest,
+      // Store an isolated defensive copy in memory so caller mutations cannot corrupt verification.
+      roiBytes: Uint8Array.from(roiBytes),
+      normalizedRoiOffset: clampedOffset,
+      byteFootprint: footprint,
+    };
+    bucket.entries.set(slotKey, entry);
+    bucket.totalBytes += footprint;
+    if (bucket.totalBytes > this.#peakTaskBytes) {
+      this.#peakTaskBytes = bucket.totalBytes;
+    }
+    return true;
+  }
+
+  invalidateTask(
+    taskId: number | string,
+    reason: RoiGroundingInvalidationReason,
+  ): void {
+    const bucket = this.#tasks.get(String(taskId));
+    if (!bucket || bucket.entries.size === 0) return;
+    bucket.entries.clear();
+    bucket.totalBytes = 0;
+    this.#tasks.delete(String(taskId));
+    this.#invalidations += 1;
+    this.#invalidationReasons[reason] += 1;
+  }
+
+  invalidateAll(reason: RoiGroundingInvalidationReason): void {
+    let hadEntries = false;
+    for (const bucket of this.#tasks.values()) {
+      if (bucket.entries.size > 0) hadEntries = true;
+      bucket.entries.clear();
+      bucket.totalBytes = 0;
+    }
+    this.#tasks.clear();
+    if (hadEntries) {
+      this.#invalidations += 1;
+      this.#invalidationReasons[reason] += 1;
+    }
+  }
+
+  getTaskEntryCount(taskId: number | string): number {
+    return this.#tasks.get(String(taskId))?.entries.size ?? 0;
+  }
+
+  getTaskBytes(taskId: number | string): number {
+    return this.#tasks.get(String(taskId))?.totalBytes ?? 0;
+  }
+
+  getMetrics(): RoiGroundingCacheMetrics {
+    let currentTotalBytes = 0;
+    for (const bucket of this.#tasks.values()) {
+      currentTotalBytes += bucket.totalBytes;
+    }
+    return {
+      lookups: this.#lookups,
+      activeHits: this.#activeHits,
+      shadowHits: this.#shadowHits,
+      shadowCoordMatches: this.#shadowCoordMatches,
+      shadowCoordDrifts: this.#shadowCoordDrifts,
+      misses: this.#misses,
+      hashCollisionRejectedCount: this.#hashCollisionRejectedCount,
+      lruEntryEvictions: this.#lruEntryEvictions,
+      lruByteEvictions: this.#lruByteEvictions,
+      oversizedRejectedCount: this.#oversizedRejectedCount,
+      invalidations: this.#invalidations,
+      invalidationReasons: { ...this.#invalidationReasons },
+      peakTaskBytes: this.#peakTaskBytes,
+      currentTotalBytes,
+      activeTaskCount: this.#tasks.size,
+    };
+  }
+}
 
 const BROAD_CONTAINER_AX_ROLES = new Set([
   "axwebarea",
@@ -214,6 +589,11 @@ export interface RefinePointWithRoiOptions {
     roiRect: readonly [number, number, number, number],
   ) => Promise<Uint8Array | undefined> | Uint8Array | undefined;
   readonly signal?: AbortSignal;
+  /** Exp 09 optional per-task ROI localization cache (defaults to "off"). */
+  readonly cache?: RoiGroundingCache;
+  readonly cacheMode?: RoiGroundingCacheMode;
+  readonly taskId?: number | string;
+  readonly windowId?: string | number;
 }
 
 export interface RefinePointWithRoiResult {
@@ -221,6 +601,10 @@ export interface RefinePointWithRoiResult {
   readonly coarsePoint: readonly [number, number];
   readonly roiRect?: readonly [number, number, number, number];
   readonly refined: boolean;
+  readonly fromRoiCache?: boolean;
+  readonly shadowRoiCacheHit?: boolean;
+  readonly shadowProjectedPoint?: readonly [number, number];
+  readonly hashCollisionRejected?: boolean;
   readonly stage2Command?: ParsedCommand;
   readonly stage2Raw?: string;
   readonly stage2Usage?: ModelTurnUsage;
@@ -330,6 +714,69 @@ export async function refinePointWithRoiCrop(
     };
   }
 
+  const cacheMode = options.cacheMode ?? "off";
+  const cacheEnabled =
+    cacheMode !== "off" &&
+    options.cache !== undefined &&
+    options.taskId !== undefined;
+  const isolationKey: RoiGroundingIsolationKey | undefined =
+    cacheMode !== "off" &&
+    options.cache !== undefined &&
+    options.taskId !== undefined
+      ? {
+          taskId: options.taskId,
+          capturePid: options.frameMeta.capture_pid,
+        frontmostBundleId:
+          options.frameMeta.frontmost_bundle_id ??
+          options.frameMeta.capture_bundle_id,
+        windowId: options.windowId ?? "win:default",
+        displayId: options.frameMeta.display_id,
+        displayGeneration: options.frameMeta.frame_gen,
+        scale: options.frameMeta.scale,
+        roiBoundsKey: formatRoiBoundsKey(roiRect),
+        modelId: `${options.adapter.provider}:${options.adapter.model}`,
+        normalizedQuery: normalizeRoiQuery(options.userText),
+      }
+    : undefined;
+
+  let shadowProjectedPoint: readonly [number, number] | undefined;
+  let shadowRoiCacheHit = false;
+  let hashCollisionRejected = false;
+
+  if (cacheEnabled && isolationKey && options.cache) {
+    const lookupRes = options.cache.lookup(
+      isolationKey,
+      roiJpeg,
+      cacheMode === "active" ? "active" : "shadow",
+    );
+    hashCollisionRejected = lookupRes.hashCollisionRejected;
+    if (lookupRes.hit && lookupRes.normalizedRoiOffset) {
+      const [normX, normY] = lookupRes.normalizedRoiOffset;
+      const localRoiPoint: readonly [number, number] =
+        space === "norm1000"
+          ? [Math.round(normX * 1000), Math.round(normY * 1000)]
+          : [Math.round(normX * rw), Math.round(normY * rh)];
+      const reprojected = projectRoiPointToFullFrame(
+        localRoiPoint,
+        roiRect,
+        nativeSize,
+        space,
+      );
+      if (cacheMode === "active") {
+        return {
+          point: reprojected,
+          coarsePoint: options.coarsePoint,
+          roiRect,
+          refined: true,
+          fromRoiCache: true,
+          hashCollisionRejected: false,
+        };
+      }
+      shadowRoiCacheHit = true;
+      shadowProjectedPoint = reprojected;
+    }
+  }
+
   const [origDispX, origDispY, origDispW, origDispH] =
     options.frameMeta.active_display_rect;
   const safeNativeW = Math.max(1, nativeSize[0]);
@@ -417,11 +864,38 @@ export async function refinePointWithRoiCrop(
     nativeSize,
     space,
   );
+  if (cacheEnabled && isolationKey && options.cache) {
+    if (shadowRoiCacheHit && shadowProjectedPoint) {
+      options.cache.recordShadowOutcome(shadowProjectedPoint, projected);
+    }
+    const normalizedOffset: readonly [number, number] =
+      space === "norm1000"
+        ? [
+            Math.max(0, Math.min(1, stage2Command.targetPoint[0] / 1000)),
+            Math.max(0, Math.min(1, stage2Command.targetPoint[1] / 1000)),
+          ]
+        : [
+            Math.max(
+              0,
+              Math.min(1, stage2Command.targetPoint[0] / Math.max(1, rw)),
+            ),
+            Math.max(
+              0,
+              Math.min(1, stage2Command.targetPoint[1] / Math.max(1, rh)),
+            ),
+          ];
+    options.cache.store(isolationKey, roiJpeg, normalizedOffset);
+  }
   return {
     point: projected,
     coarsePoint: options.coarsePoint,
     roiRect,
     refined: true,
+    fromRoiCache: false,
+    ...(shadowRoiCacheHit
+      ? { shadowRoiCacheHit: true, shadowProjectedPoint }
+      : {}),
+    ...(hashCollisionRejected ? { hashCollisionRejected: true } : {}),
     stage2Command,
     stage2Raw,
     stage2Usage,

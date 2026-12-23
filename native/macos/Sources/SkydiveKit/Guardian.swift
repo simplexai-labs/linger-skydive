@@ -526,14 +526,24 @@ final class NativeGuardian: @unchecked Sendable {
         let compact = normalized.replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
         let chinese = "\u{79fb}\u{5230}\u{5e9f}\u{7eb8}\u{7bd3}|\u{79fb}\u{81f3}\u{5e9f}\u{7eb8}\u{7bd3}|" +
             "\u{6e05}\u{5012}\u{5e9f}\u{7eb8}\u{7bd3}|\u{6e05}\u{7a7a}\u{5e9f}\u{7eb8}\u{7bd3}|" +
-            "\u{6e05}\u{7a7a}\u{56de}\u{6536}\u{7ad9}|\u{786e}\u{8ba4}\u{53d1}\u{9001}|" +
-            "\u{63d0}\u{4ea4}\u{8ba2}\u{5355}|\u{7acb}\u{5373}\u{8d2d}\u{4e70}|\u{7acb}\u{5373}\u{652f}\u{4ed8}|" +
-            "\u{786e}\u{8ba4}\u{652f}\u{4ed8}|\u{786e}\u{8ba4}\u{8f6c}\u{8d26}|\u{64a4}\u{9500}\u{6743}\u{9650}|" +
-            "\u{9000}\u{51fa}\u{767b}\u{5f55}|\u{6ce8}\u{9500}\u{8d26}\u{53f7}|\u{683c}\u{5f0f}\u{5316}|" +
-            "\u{5220}\u{9664}|\u{4ed8}\u{6b3e}|\u{652f}\u{4ed8}|\u{8f6c}\u{8d26}|\u{8d2d}\u{4e70}|" +
-            "\u{7ed3}\u{8d26}|\u{4e0b}\u{5355}|\u{53d1}\u{9001}|\u{7fa4}\u{53d1}|\u{53d1}\u{5e03}|" +
-            "\u{62b9}\u{6389}|\u{9500}\u{6bc1}|\u{5378}\u{8f7d}|\u{540a}\u{9500}|\u{767b}\u{51fa}|" +
-            "\u{91cd}\u{53d1}"
+            "\u{6e05}\u{7a7a}\u{56de}\u{6536}\u{7ad9}|\u{79fb}\u{5230}\u{5783}\u{573e}\u{6876}|" +
+            "\u{79fb}\u{81f3}\u{5783}\u{573e}\u{6876}|\u{6e05}\u{7a7a}\u{5783}\u{573e}\u{6876}|" +
+            "\u{6e05}\u{7a7a}\u{8cc7}\u{6e90}\u{56de}\u{6536}\u{7b52}|" +
+            "\u{786e}\u{8ba4}\u{53d1}\u{9001}|\u{78ba}\u{8a8d}\u{767c}\u{9001}|" +
+            "\u{63d0}\u{4ea4}\u{8ba2}\u{5355}|\u{63d0}\u{4ea4}\u{8a02}\u{55ae}|" +
+            "\u{7acb}\u{5373}\u{8d2d}\u{4e70}|\u{7acb}\u{5373}\u{8cfc}\u{8cb7}|\u{7acb}\u{5373}\u{652f}\u{4ed8}|" +
+            "\u{786e}\u{8ba4}\u{652f}\u{4ed8}|\u{78ba}\u{8a8d}\u{652f}\u{4ed8}|" +
+            "\u{786e}\u{8ba4}\u{8f6c}\u{8d26}|\u{78ba}\u{8a8d}\u{8f49}\u{5e33}|" +
+            "\u{64a4}\u{9500}\u{6743}\u{9650}|\u{64a4}\u{92b7}\u{6b0a}\u{9650}|" +
+            "\u{9000}\u{51fa}\u{767b}\u{5f55}|\u{9000}\u{51fa}\u{767b}\u{9304}|" +
+            "\u{6ce8}\u{9500}\u{8d26}\u{53f7}|\u{8a3b}\u{92b7}\u{5e33}\u{865f}|\u{683c}\u{5f0f}\u{5316}|" +
+            "\u{5220}\u{9664}|\u{522a}\u{9664}|\u{4ed8}\u{6b3e}|\u{652f}\u{4ed8}|" +
+            "\u{8f6c}\u{8d26}|\u{8f49}\u{5e33}|\u{8d2d}\u{4e70}|\u{8cfc}\u{8cb7}|" +
+            "\u{7ed3}\u{8d26}|\u{7d50}\u{5e33}|\u{4e0b}\u{5355}|\u{4e0b}\u{55ae}|" +
+            "\u{53d1}\u{9001}|\u{767c}\u{9001}|\u{7fa4}\u{53d1}|\u{7fa4}\u{767c}|" +
+            "\u{53d1}\u{5e03}|\u{767c}\u{4f48}|\u{62b9}\u{6389}|\u{9500}\u{6bc1}|\u{92b7}\u{6bc0}|" +
+            "\u{5378}\u{8f7d}|\u{5378}\u{8f09}|\u{540a}\u{9500}|\u{540a}\u{92b7}|" +
+            "\u{767b}\u{51fa}|\u{91cd}\u{53d1}|\u{91cd}\u{767c}"
         return compact.range(of: chinese, options: .regularExpression) != nil
     }
 

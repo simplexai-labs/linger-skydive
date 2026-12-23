@@ -269,6 +269,7 @@ export async function runVoiceTrial(engine, profile, log, permissions) {
     async *planStream(_input, signal) {
       requests++;
       await wait(20_000, undefined, { signal });
+      if (signal?.aborted) yield "";
       throw Error("acoustic_fixture_timeout");
     },
   });

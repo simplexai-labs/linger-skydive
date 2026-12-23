@@ -74,11 +74,37 @@ export function previewStoragePath(profile, isolated, override) {
 export function previewTurnMetrics(fields) {
   const metric = (value) => (Number.isFinite(value) ? value : undefined);
   const flag = (value) => (typeof value === "boolean" ? value : undefined);
+  const domain = (value) =>
+    ["engine_monotonic_ms", "companion_monotonic_ms"].find((v) => v === value);
+  const launchTimeout = (value) =>
+    ["app_not_launched", "screenshot_timeout", "target_mismatch"].find(
+      (v) => v === value,
+    );
   return {
     ok: fields.ok,
+    clock_domain: domain(fields.clock_domain),
     ms: fields.total_ms,
     first: fields.first_delta_ms,
+    rawFirstDelta: metric(fields.raw_first_delta_ms),
     firstAction: fields.first_action_ms,
+    firstReceipt: metric(fields.first_receipt_ms),
+    uiEffectConfirmed: metric(fields.ui_effect_confirmed_ms),
+    frameAgeAtDispatch: metric(fields.frame_age_at_dispatch_ms),
+    frameAgeClockDomain: domain(fields.frame_age_clock_domain),
+    speechStoppedMonoMs: metric(fields.speech_stopped_mono_ms),
+    finalTranscriptMonoMs: metric(fields.final_transcript_mono_ms),
+    planStartMonoMs: metric(fields.plan_start_mono_ms),
+    screenReadyMonoMs: metric(fields.screen_ready_mono_ms),
+    modelFirstChunkMonoMs: metric(fields.model_first_chunk_mono_ms),
+    candidateSelectedMonoMs: metric(fields.candidate_selected_mono_ms),
+    nativeDispatchMonoMs: metric(fields.native_dispatch_mono_ms),
+    receiptMonoMs: metric(fields.receipt_mono_ms),
+    uiEffectConfirmedMonoMs: metric(fields.ui_effect_confirmed_mono_ms),
+    launch_timeout_classification: launchTimeout(
+      fields.launch_timeout_classification,
+    ),
+    refresh_frame_only: flag(fields.refresh_frame_only),
+    connection_cold: flag(fields.connection_cold),
     empty_action_count: fields.empty_action_count,
     validation_retry_count: fields.validation_retry_count,
     input_tokens: metric(fields.input_tokens),
@@ -94,9 +120,25 @@ export function previewTurnMetrics(fields) {
     steps: fields.turns,
     cancelled: fields.cancelled,
     actions: fields.commands?.length,
+    command_timings: fields.commands?.map(
+      ({
+        queue_ms,
+        execution_ms,
+        started_monotonic_ms,
+        completed_monotonic_ms,
+        clock_domain,
+      }) => ({
+        queue_ms: metric(queue_ms),
+        execution_ms: metric(execution_ms),
+        started_monotonic_ms: metric(started_monotonic_ms),
+        completed_monotonic_ms: metric(completed_monotonic_ms),
+        clock_domain: domain(clock_domain),
+      }),
+    ),
     parseErrors: fields.parse_errors,
     timings: fields.steps?.map((step) => ({
       source: step.source,
+      clock_domain: domain(step.clock_domain),
       screen_unchanged_after_action: flag(step.screen_unchanged_after_action),
       unchanged_steps: metric(step.unchanged_steps),
       alternative_required: flag(step.alternative_required),
@@ -117,6 +159,22 @@ export function previewTurnMetrics(fields) {
       model: step.model_ms,
       dispatch: step.dispatch_ms,
       receipt: step.receipt_ms,
+      screen_ready_mono_ms: metric(step.screen_ready_mono_ms),
+      model_first_chunk_mono_ms: metric(step.model_first_chunk_mono_ms),
+      candidate_selected_mono_ms: metric(step.candidate_selected_mono_ms),
+      native_dispatch_mono_ms: metric(step.native_dispatch_mono_ms),
+      receipt_mono_ms: metric(step.receipt_mono_ms),
+      ui_effect_confirmed_mono_ms: metric(step.ui_effect_confirmed_mono_ms),
+      companion_clock_domain: domain(step.companion_clock_domain),
+      companion_started_mono_ms: metric(step.companion_started_mono_ms),
+      companion_completed_mono_ms: metric(step.companion_completed_mono_ms),
+      frame_age_at_dispatch_ms: metric(step.frame_age_at_dispatch_ms),
+      frame_age_clock_domain: domain(step.frame_age_clock_domain),
+      launch_timeout_classification: launchTimeout(
+        step.launch_timeout_classification,
+      ),
+      refresh_frame_only: flag(step.refresh_frame_only),
+      connection_cold: flag(step.connection_cold),
     })),
   };
 }

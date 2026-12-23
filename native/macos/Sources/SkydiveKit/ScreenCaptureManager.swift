@@ -809,7 +809,7 @@ struct ActionFrameBaseline: Sendable {
 }
 
 struct PostActionFrames {
-    enum Decision { case discard, changedOnly, send }
+    enum Decision: Equatable, Sendable { case discard, changedOnly, send }
 
     private var lastStandardMs: Double = -.infinity
     private var lastActionMs: Double = -.infinity
@@ -870,6 +870,142 @@ struct PostActionFrames {
             lastStandardMs = captureMs
             pending = nil
         }
+        return true
+    }
+}
+
+/// Exp 03 gated idle persistent-motion region mask (no global time throttler).
+/// Suppresses redundant idle frames ONLY when enabled (`enableIdlePersistentMotionFilter`),
+/// strictly on the `.changedOnly` idle branch (`isExplicitRequest == false`), when display
+/// and owner PID are unchanged, AX confirms zero control/focus changes, and every changed
+/// luma cell lies inside an already-established continuously-moving region (cursor, subtitles, spinner).
+public struct IdlePersistentMotionMask: Sendable {
+    public let gridWidth: Int
+    public let gridHeight: Int
+    public let cellDeltaCutoff: Int
+    public let persistenceStreakThreshold: UInt16
+    public let maxMaskedAreaFraction: Double
+
+    private var cellStreaks: [UInt16]
+    private var lastDisplayID: CGDirectDisplayID?
+    private var lastFrameGen: UInt64?
+    private var lastOwnerPID: pid_t?
+    public private(set) var suppressedIdleFrameCount: Int = 0
+
+    public init(
+        gridWidth: Int = 256,
+        gridHeight: Int = 160,
+        cellDeltaCutoff: Int = 8,
+        persistenceStreakThreshold: UInt16 = 3,
+        maxMaskedAreaFraction: Double = 0.35
+    ) {
+        self.gridWidth = max(4, gridWidth)
+        self.gridHeight = max(4, gridHeight)
+        self.cellDeltaCutoff = max(1, cellDeltaCutoff)
+        self.persistenceStreakThreshold = max(2, persistenceStreakThreshold)
+        self.maxMaskedAreaFraction = min(0.8, max(0.05, maxMaskedAreaFraction))
+        self.cellStreaks = [UInt16](repeating: 0, count: self.gridWidth * self.gridHeight)
+    }
+
+    public mutating func reset() {
+        for idx in cellStreaks.indices {
+            cellStreaks[idx] = 0
+        }
+        lastDisplayID = nil
+        lastFrameGen = nil
+        lastOwnerPID = nil
+    }
+
+    public mutating func shouldSuppressIdleFrame(
+        enabled: Bool,
+        previousGrid: [UInt8]?,
+        currentGrid: [UInt8],
+        isIdleBranch: Bool,
+        isExplicitRequest: Bool,
+        displayID: CGDirectDisplayID,
+        frameGen: UInt64,
+        ownerPID: pid_t?,
+        axConfirmedUnchanged: Bool,
+        menuBarExcludedRows: Int = 0,
+        ignoreNormalizedRects: [CGRect] = []
+    ) -> Bool {
+        let totalCells = gridWidth * gridHeight
+        guard currentGrid.count == totalCells else { return false }
+
+        // Explicit requests and command-bound post-action verification frames MUST pass straight through.
+        if !isIdleBranch || isExplicitRequest {
+            if !isExplicitRequest {
+                for idx in cellStreaks.indices { cellStreaks[idx] = 0 }
+            }
+            lastDisplayID = displayID
+            lastFrameGen = frameGen
+            lastOwnerPID = ownerPID
+            return false
+        }
+
+        // Display switch, generation bump, or owner PID change MUST pass straight through.
+        if let prevDisplay = lastDisplayID, let prevGen = lastFrameGen,
+           (prevDisplay != displayID || prevGen != frameGen || lastOwnerPID != ownerPID) {
+            reset()
+            lastDisplayID = displayID
+            lastFrameGen = frameGen
+            lastOwnerPID = ownerPID
+            return false
+        }
+        lastDisplayID = displayID
+        lastFrameGen = frameGen
+        lastOwnerPID = ownerPID
+
+        guard let prev = previousGrid, prev.count == totalCells else {
+            return false
+        }
+
+        let startY = max(0, min(gridHeight, menuBarExcludedRows))
+        let validIgnore = ignoreNormalizedRects.filter { $0.width > 0 && $0.height > 0 }
+        var changedCells = 0
+        var outsidePersistentCells = 0
+        var persistentCellsTotal = 0
+
+        for y in startY..<gridHeight {
+            let rowOffset = y * gridWidth
+            let normY = (Double(y) + 0.5) / Double(gridHeight)
+            for x in 0..<gridWidth {
+                let idx = rowOffset + x
+                if !validIgnore.isEmpty {
+                    let normX = (Double(x) + 0.5) / Double(gridWidth)
+                    let pt = CGPoint(x: normX, y: normY)
+                    if validIgnore.contains(where: { $0.contains(pt) }) {
+                        cellStreaks[idx] = 0
+                        continue
+                    }
+                }
+                let d = abs(Int(currentGrid[idx]) - Int(prev[idx]))
+                if d >= cellDeltaCutoff {
+                    changedCells += 1
+                    let next = cellStreaks[idx] == UInt16.max ? UInt16.max : cellStreaks[idx] + 1
+                    cellStreaks[idx] = next
+                    if next < persistenceStreakThreshold {
+                        outsidePersistentCells += 1
+                    }
+                } else {
+                    cellStreaks[idx] = 0
+                }
+                if cellStreaks[idx] >= persistenceStreakThreshold {
+                    persistentCellsTotal += 1
+                }
+            }
+        }
+
+        guard enabled, changedCells > 0, axConfirmedUnchanged else {
+            return false
+        }
+        guard Double(persistentCellsTotal) <= Double(totalCells) * maxMaskedAreaFraction else {
+            return false
+        }
+        guard outsidePersistentCells == 0 else {
+            return false
+        }
+        suppressedIdleFrameCount += 1
         return true
     }
 }
@@ -951,6 +1087,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     private var postActionFrames = PostActionFrames()
     private var composerGate = ComposerCaptureGate()
     private var activeDisplayID: CGDirectDisplayID = 0
+    private var lastCursorDisplayID: CGDirectDisplayID = 0
+    /// Port D rollback flag (defaults to `true`): follow cursor across displays ONLY when the cursor
+    /// actually moved to a different display since last check, so `peek` / `open` onto Display B
+    /// is never yanked back by a parked hardware cursor on Display A.
+    public var enableMovedCursorOnlyDisplayFollow: Bool = true
+    /// Exp 03 rollback flag (defaults to `false`): mask continuously-moving regions ONLY on the idle
+    /// `.changedOnly` branch when AX confirms zero control additions and zero focus changes.
+    public var enableIdlePersistentMotionFilter: Bool = false
+    /// Optional AX confirmation hook for `enableIdlePersistentMotionFilter`; returns `true` ONLY when
+    /// AX positively confirms no new controls, no focus change, and non-truncated coverage.
+    public var isIdleAXConfirmedUnchanged: (@Sendable (_ pid: pid_t?) -> Bool)?
+    private var idleMotionMask = IdlePersistentMotionMask()
+    private var lastEvaluatedStandardGrid: [UInt8]?
     private var targetFPS: Int32 = 4
     private let useDisplayFrameRate: Bool
     private let thumbnailStrip: Int
@@ -1094,9 +1243,53 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
     }
 
+    public static func shouldFollowCursorDisplay(
+        previousCursorDisplayID: CGDirectDisplayID,
+        currentCursorDisplayID: CGDirectDisplayID,
+        activeDisplayID: CGDirectDisplayID,
+        movedOnly: Bool = true
+    ) -> Bool {
+        guard activeDisplayID != 0, currentCursorDisplayID != 0, currentCursorDisplayID != activeDisplayID else {
+            return false
+        }
+        if movedOnly {
+            return previousCursorDisplayID != 0 && currentCursorDisplayID != previousCursorDisplayID
+        }
+        return true
+    }
+
+    /// Aligns active full-display capture with a newly activated frontmost application's primary window
+    /// when that window opens on another display (`Port D` multi-display handoff parity).
+    @discardableResult
+    public func alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid_t? = nil) -> CGDirectDisplayID? {
+        let pid = frontmostPIDOverride ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
+        guard let pid, pid > 0, pid != getpid(),
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for entry in list {
+            guard (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == pid,
+                  (entry[kCGWindowLayer as String] as? Int ?? 0) == 0,
+                  let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.width >= 40, rect.height >= 40 else {
+                continue
+            }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            guard let winDisplayID = displayIDForPoint(center) else { return nil }
+            let gen = stateLock.withLock { frameFence.currentSnapshot().frameGen }
+            _ = peek(displayID: winDisplayID, generation: gen, requestID: "align-window-\(pid)")
+            return winDisplayID
+        }
+        return nil
+    }
+
     func peek(displayID: CGDirectDisplayID, generation: UInt64, requestID: String) -> Bool {
         let cursorDisplay = CGEvent(source: nil).flatMap { displayIDForPoint($0.location) }
         let allowed = stateLock.withLock { () -> Bool in
+            if let cursorDisplay {
+                lastCursorDisplayID = cursorDisplay
+            }
             guard !singleDisplay, isRunning, !isSwitchingStream, !pendingStreamSwitch,
                   lastSuppressedReason == nil, snapshotSource != nil, backgroundTarget == nil,
                   captureMode == .drive || captureMode == .guide,
@@ -1136,12 +1329,20 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         guard let point = cursor ?? CGEvent(source: nil)?.location, let display = displayIDForPoint(point) else {
             return false
         }
+        let movedOnly = enableMovedCursorOnlyDisplayFollow
         let restart = stateLock.withLock { () -> Bool in
+            let prevCursorDisplay = lastCursorDisplayID
+            lastCursorDisplayID = display
             guard isRunning, backgroundTarget == nil, snapshotSource != nil, lastSuppressedReason == nil,
                   !isSwitchingStream, pendingPeek == nil, peekCursorDisplay != display,
                   cachedDisplays.count > 1, cachedDisplays.contains(where: { $0.displayId == display }) else { return false }
             peekCursorDisplay = nil
-            guard display != activeDisplayID else { return false }
+            guard Self.shouldFollowCursorDisplay(
+                previousCursorDisplayID: prevCursorDisplay,
+                currentCursorDisplayID: display,
+                activeDisplayID: activeDisplayID,
+                movedOnly: movedOnly
+            ) else { return false }
             snapshotSource = nil
             clearFrameLocked()
             _ = frameFence.bumpGeneration()
@@ -1969,6 +2170,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         snapshotSource = nil
         postActionFrames = PostActionFrames()
         activeDisplayID = 0
+        lastCursorDisplayID = 0
         lastSuppressedReason = nil
         lastSuppressedBundleID = nil
         clearFrameLocked()
@@ -2530,6 +2732,10 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         stateLock.withLock { latestStandard?.grid }
     }
 
+    public func idleMotionFilteredFrameCount() -> Int {
+        stateLock.withLock { idleMotionMask.suppressedIdleFrameCount }
+    }
+
     private var latestStandard: ActionFrameBaseline?
 
     func actionBaseline(cmdID: String) -> ActionFrameBaseline? {
@@ -2774,6 +2980,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             try newStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
             // The first complete frame may arrive before startCapture returns.
             let descriptors = buildDisplayDescriptors(from: displays, activeID: targetDisplay.displayID)
+            let cursorAtStart = CGEvent(source: nil).flatMap { displayIDForPoint($0.location) } ?? targetDisplay.displayID
             let stillRunning = stateLock.withLock { () -> Bool in
                 guard isRunning, !pendingStreamSwitch, exclusions == filterExclusions,
                       hostParentPID == parentPID else { return false }
@@ -2784,6 +2991,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                 stream = newStream
                 snapshotSource = (targetDisplay, filter, filterExclusions, windowAccess)
                 activeDisplayID = targetDisplay.displayID
+                lastCursorDisplayID = cursorAtStart
                 if pendingPeek?.id != activeDisplayID { pendingPeek = nil; peekCursorDisplay = nil }
                 cachedDisplays = descriptors
                 updateDisplayMonitorLocked()
@@ -3310,10 +3518,34 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                     )
                 }
             }()
+            let previousGridBeforeEval = stateLock.withLock { lastEvaluatedStandardGrid }
             let diff = diffDetector.evaluate(lumaGrid: lumaGrid, ignoreNormalizedRects: normalizedExcluded,
                                              allowKeepalive: false)
+            if diff.changed || decision == .send {
+                stateLock.withLock { lastEvaluatedStandardGrid = lumaGrid }
+            }
             if !diff.changed && decision != .send && compareLabels == nil {
                 // A repeated sequence has no distinct JPEG to settle against.
+                return
+            }
+            let currentFrameGen = stateLock.withLock { frameFence.currentSnapshot().frameGen }
+            let axConfirmed = isIdleAXConfirmedUnchanged?(frontInfo.pid) ?? false
+            let suppressedByIdleMask = stateLock.withLock {
+                idleMotionMask.shouldSuppressIdleFrame(
+                    enabled: enableIdlePersistentMotionFilter && compareLabels == nil,
+                    previousGrid: previousGridBeforeEval,
+                    currentGrid: lumaGrid,
+                    isIdleBranch: decision == .changedOnly,
+                    isExplicitRequest: request != nil,
+                    displayID: currentDisplayID,
+                    frameGen: currentFrameGen,
+                    ownerPID: frontInfo.pid,
+                    axConfirmedUnchanged: axConfirmed,
+                    menuBarExcludedRows: diffDetector.menuBarExcludedRows,
+                    ignoreNormalizedRects: normalizedExcluded
+                )
+            }
+            if suppressedByIdleMask {
                 return
             }
             diffBox = diff.diffBox

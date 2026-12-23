@@ -10,12 +10,21 @@ import {
   resolveEffectiveCoordinateSpace,
   type CompleteFrame,
 } from "../display/composition.js";
+import type { CompactionPolicy } from "./context-compactor.js";
+import { AXTreeDiffer } from "../display/ax-differ.js";
+import type {
+  RoiGroundingCacheMetrics,
+  RoiGroundingCacheMode,
+  RoiGroundingCacheOptions,
+} from "../display/grounding-refine.js";
 import {
   FakeModelAdapter,
   createModelAdapter,
   isPokeSurvivorTask,
   createTaggedSessionHistoryEntry,
   supportsCodexCommandStream,
+  type DualSessionArbiterMode,
+  type MidTurnSteerPolicy,
   type ModelAdapter,
   type ModelAdapterConfig,
   type SkydiveSessionHistoryEntry,
@@ -46,10 +55,12 @@ import {
   negotiateSkydiveCapabilities,
   type ActuatorLeaseReleaseReason,
   type AuthData,
+  type AxElementsData,
   type CaptureStateData,
   type CompanionToHostMessage,
   type ComputerCommandsData,
   type DesktopActuatorLease,
+  type MediaFrameMetaData,
   type NegotiatedSkydiveCapabilities,
   type SkydiveAnchor,
   type SkydiveAudioOutputRoute,
@@ -103,17 +114,22 @@ import { SkydiveControlServer } from "../transport/uds-server.js";
 import {
   VoiceIntentRouter,
   VoiceSessionController,
+  extractEffectiveSpokenInstruction,
+  isAmbientBackchannelOrNonCommand,
   isSpokenContinue,
   isSpokenStop,
-  retractsSpokenLaunch,
   normalizeTranscriptForRouteCache,
+  normalizeTranscriptForSpeculativeReuse,
+  retractsSpokenAction,
   routeDecisionToScriptedLines,
   type SkydiveVoiceRuntimeConfig,
+  type SpeculativeCancelReason,
   type SttAdapter,
   type TtsAdapter,
   type VoiceRouteDecision,
   type VoiceRouterModel,
   type VoiceSessionOwnerSnapshot,
+  type VoiceSpeculativePauseMetrics,
   type VoiceTrackId,
   type XaiLiveEndpointConfig,
 } from "../voice/index.js";
@@ -154,6 +170,81 @@ import {
 } from "./full-duplex-tuning.js";
 import type { TargetDesktopOS } from "./prompt-composer.js";
 import type { ProactiveWatchEvaluationResult } from "../voice/proactive-watch.js";
+import {
+  verifyCandidateBinding,
+  type AxCandidateSelectionResult,
+  type AxCandidateSelectorConfig,
+  type AxCandidateSelectorMetricsSnapshot,
+  type AxCandidateSelectorMode,
+} from "./ax-candidate-selector.js";
+
+export type SpeculativeControlPreselectMode = "off" | "shadow" | "active";
+
+export type SpeculativeInvalidationReason =
+  | "speech_resumed"
+  | "transcript_changed"
+  | "negation_or_retract"
+  | "spoken_stop"
+  | "task_version_changed"
+  | "window_or_ax_changed"
+  | "user_takeover"
+  | "superseded_or_cancelled";
+
+export interface SpeculativeTaskVersionSnapshot {
+  readonly sessionId: string;
+  readonly mode: SkydiveMode;
+  readonly taskId: number | undefined;
+  readonly sideEffectEpoch: number;
+  readonly turnGeneration: number;
+  readonly interruptionRevision: number;
+  readonly takeoverEpoch: number;
+}
+
+export interface SpeculativeVoiceMetricsSnapshot {
+  readonly routePrefetchCount: number;
+  readonly routeHitCount: number;
+  readonly controlPreselectCount: number;
+  readonly controlHitCount: number;
+  readonly shadowControlWouldHitCount: number;
+  readonly invalidatedCount: number;
+  readonly invalidationReasons: Readonly<
+    Record<SpeculativeInvalidationReason, number>
+  >;
+  readonly misReuseCount: number;
+  readonly prematureExecutionCount: number;
+  readonly voiceSession: VoiceSpeculativePauseMetrics;
+}
+
+function createEmptyInvalidationReasons(): Record<
+  SpeculativeInvalidationReason,
+  number
+> {
+  return {
+    speech_resumed: 0,
+    transcript_changed: 0,
+    negation_or_retract: 0,
+    spoken_stop: 0,
+    task_version_changed: 0,
+    window_or_ax_changed: 0,
+    user_takeover: 0,
+    superseded_or_cancelled: 0,
+  };
+}
+
+function sameSpeculativeTaskVersion(
+  a: SpeculativeTaskVersionSnapshot,
+  b: SpeculativeTaskVersionSnapshot,
+): boolean {
+  return (
+    a.sessionId === b.sessionId &&
+    a.mode === b.mode &&
+    a.taskId === b.taskId &&
+    a.sideEffectEpoch === b.sideEffectEpoch &&
+    a.turnGeneration === b.turnGeneration &&
+    a.interruptionRevision === b.interruptionRevision &&
+    a.takeoverEpoch === b.takeoverEpoch
+  );
+}
 
 const DEFAULT_SPEAKER_ECHO_TAIL_MS = 450;
 const PCM16_24K_BYTES_PER_MS = 48;
@@ -230,8 +321,9 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly hostEventExtraSecrets?: () => readonly string[];
   /**
    * Host-side hardware verification gate for speaker full-duplex AEC3 [D2-04].
-   * Defaults to `false` (speaker echo protection stays ON) until hardware gate
-   * verification unlocks full-duplex.
+   * Defaults to `true` (native `audio.aec3_verified_v1` + live `aec_full_duplex`
+   * hardware verification still gates speaker echo protection). Set `false` to
+   * force half-duplex speaker echo gating.
    */
   readonly allowHardwareVerifiedSpeakerFullDuplex?: boolean;
   readonly targetOs?: TargetDesktopOS;
@@ -242,7 +334,50 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly enableDualGearInMainLoop?: boolean;
   readonly tuning?: Partial<FullDuplexRuntimeTuning>;
   readonly unrestrictedExecution?: boolean;
+  /**
+   * One-click rollback switch (defaults to `false`). When `true`, reverts all
+   * default-enabled verified optimizations (01A, 08A, 03, 09, 04, 05) to their
+   * baseline off/false behavior unless explicitly overridden per-flag.
+   */
+  readonly disableDefaultOptimizations?: boolean;
   readonly nowMs?: () => number;
+  /** Opt-in connection warm-up toggle (Exp 01; defaults to false for HTTP prewarm / clean rollback). */
+  readonly connectionWarmupEnabled?: boolean;
+  /** Exp 04 flag (defaults to true; rollback via disableDefaultOptimizations or false): allow 4th+ click only on explicit >3 repeat requests with verified semantic value progression. */
+  readonly allowVerifiedRequestedRepeat?: boolean;
+  /** Exp 04 flag (defaults to true; rollback via disableDefaultOptimizations or false): carry UIProgress snapshot across consecutive turns of the same task/window/display. */
+  readonly carryProgressAcrossTaskTurns?: boolean;
+  /** Exp 05 flag (defaults to true; rollback via disableDefaultOptimizations or false): enforce strict 3-phase target-swap and 16x16 luma-patch verification. */
+  readonly enforceTargetSwapPreDownGuard?: boolean;
+  /** Port B rollback flag (defaults to true): enable extended annotation aliases & named colors in LineParser. */
+  readonly allowExtendedAnnotationAliases?: boolean;
+  /** Port C overlay rollback flag (defaults to true): emit human-readable action captions (`Opening ...`, `Clicking ...`) instead of raw DSL verbs. */
+  readonly formatActionLabels?: boolean;
+  /** Port C interruption rollback flag (defaults to true): enforce fence-first cancel ordering and post-interrupt fresh re-observation. */
+  readonly enforceStrictInterruptionReleaseFence?: boolean;
+  readonly requirePostInterruptFreshFrame?: boolean;
+  /** Port D cross-display rollback flag (defaults to true): halt current step and replan on a fresh new-display frame instead of cancelling with `stale_display_frame`. */
+  readonly replanOnMidTurnDisplaySwitch?: boolean;
+  /** Exp 01A flag (defaults to "active"; rollback via disableDefaultOptimizations or "off"): Skyfall 51+none AX candidate selector mode. */
+  readonly axCandidateSelectorMode?: AxCandidateSelectorMode;
+  readonly axCandidateSelectorOptions?: AxCandidateSelectorConfig;
+  /** Exp 08A flag (defaults to "active"; rollback via disableDefaultOptimizations or "off"): chain speculative voice pause into 3-way-verified 01A AX control pre-selection. */
+  readonly speculativeControlPreselectMode?: SpeculativeControlPreselectMode;
+  /** Exp 02 rollback flag (defaults to "baseline_12_to_6"): cross-turn history compaction policy. */
+  readonly compactionPolicy?: CompactionPolicy;
+  /** Exp 03 flag (defaults to true; rollback via disableDefaultOptimizations or false): gated idle persistent-motion region mask. */
+  readonly enableIdlePersistentMotionFilter?: boolean;
+  /** Exp 03 flag (defaults to true; rollback via disableDefaultOptimizations or false): optional 80 ms ActionSettler post-AX quiet window (baseline 120 ms). */
+  readonly enable80msSettlerQuietWindow?: boolean;
+  /** Exp 09 flag (defaults to "active"; rollback via disableDefaultOptimizations or "off"): byte-verified per-task ROI localization cache mode. */
+  readonly roiGroundingCacheMode?: RoiGroundingCacheMode;
+  readonly roiGroundingCacheOptions?: RoiGroundingCacheOptions;
+  /** Exp 06 rollback flag (defaults to "off"): mid-turn target-swap steer policy. */
+  readonly midTurnSteerPolicy?: MidTurnSteerPolicy;
+  /** Exp 07 rollback flag (MUST default to "off"): dual-session proposal arbiter mode. */
+  readonly dualSessionArbiterMode?: DualSessionArbiterMode;
+  /** Exp 07 optional isolated secondary ModelAdapter instance for Lane B (holds zero device/sink handle). */
+  readonly secondaryLaneModel?: ModelAdapter;
 }
 
 export interface SkydiveFullDuplexRuntimeSnapshot {
@@ -274,6 +409,35 @@ interface SettingReply {
   readonly error?: string;
 }
 
+/**
+ * Verified default-on optimization profile for real-provider runs (01A, 08A,
+ * 03 idle filter + 80ms quiet window, 09 ROI cache, 04 cross-turn loop-break,
+ * 05 pre-click guard, and hardware-verified speaker full-duplex).
+ */
+export const SKYFALL_DEFAULT_OPTIMIZATION_FLAGS = {
+  axCandidateSelectorMode: "active",
+  speculativeControlPreselectMode: "active",
+  enableIdlePersistentMotionFilter: true,
+  enable80msSettlerQuietWindow: true,
+  roiGroundingCacheMode: "active",
+  allowVerifiedRequestedRepeat: true,
+  carryProgressAcrossTaskTurns: true,
+  enforceTargetSwapPreDownGuard: true,
+  allowHardwareVerifiedSpeakerFullDuplex: true,
+} as const;
+
+/** One-click rollback profile reverting all verified optimizations to baseline. */
+export const SKYFALL_BASELINE_ROLLBACK_FLAGS = {
+  axCandidateSelectorMode: "off",
+  speculativeControlPreselectMode: "off",
+  enableIdlePersistentMotionFilter: false,
+  enable80msSettlerQuietWindow: false,
+  roiGroundingCacheMode: "off",
+  allowVerifiedRequestedRepeat: false,
+  carryProgressAcrossTaskTurns: false,
+  enforceTargetSwapPreDownGuard: false,
+} as const;
+
 // Only this exact, target-free cleanup can bypass a lost actuator lease.
 // Match ComputerCommandsPayload.isHeldInputCleanup in the native client.
 function isReleaseAllCleanup(data: ComputerCommandsData): boolean {
@@ -301,6 +465,7 @@ function isReleaseAllCleanup(data: ComputerCommandsData): boolean {
 export class SkydiveEngine extends EventEmitter {
   readonly #logger: SkydiveLogger;
   readonly #nowMs: () => number;
+  readonly #connectionWarmupEnabled: boolean | undefined;
   readonly #server: SkydiveCompanionTransport;
   readonly #udsServer: SkydiveControlServer | undefined;
   readonly #idleCaptureHibernateMs: number;
@@ -461,6 +626,7 @@ export class SkydiveEngine extends EventEmitter {
   #activeTurnAllowSpokenReply = false;
   #nativeSpeechSeq?: number;
   #latestNativeOnset = -1;
+  #lastSpeechStoppedMonoMs?: number;
   // Local ASR supplies text without the native input.text target envelope.
   // Retain identity only, never a frame, a control handle or a prior approval.
   #localSpeechTarget?: {
@@ -472,15 +638,42 @@ export class SkydiveEngine extends EventEmitter {
     changed: boolean;
   };
   #speechHoldTimer: ReturnType<typeof setTimeout> | undefined;
+  #nativeOnsetNoVadTimer: ReturnType<typeof setTimeout> | undefined;
   #speculativeRoute:
     | {
         readonly gen: number;
         readonly normalizedText: string;
+        readonly taskVersion: SpeculativeTaskVersionSnapshot;
         readonly isCurrent: () => boolean;
+        readonly detectMismatchReason: () => SpeculativeInvalidationReason;
         readonly abort: AbortController;
         readonly promise: Promise<VoiceRouteDecision>;
       }
     | undefined;
+  #speculativeControlPreselectMode: SpeculativeControlPreselectMode;
+  #enableIdlePersistentMotionFilter: boolean;
+  #enable80msSettlerQuietWindow: boolean;
+  #speculativeControl:
+    | {
+        readonly gen: number;
+        readonly normalizedText: string;
+        readonly rawSpeculativeText: string;
+        readonly taskVersion: SpeculativeTaskVersionSnapshot;
+        readonly frameMeta: MediaFrameMetaData;
+        readonly axSnapshot: AxElementsData;
+        readonly abort: AbortController;
+        readonly promise: Promise<AxCandidateSelectionResult>;
+      }
+    | undefined;
+  #specRoutePrefetchCount = 0;
+  #specRouteHitCount = 0;
+  #specControlPreselectCount = 0;
+  #specControlHitCount = 0;
+  #specShadowControlWouldHitCount = 0;
+  #specInvalidatedCount = 0;
+  #specInvalidationReasons = createEmptyInvalidationReasons();
+  #specMisReuseCount = 0;
+  #specPrematureExecutionCount = 0;
   #lastError: string | undefined;
   #screenSuspended = false;
   #permissions: SkydivePermissionsStatus = {
@@ -498,6 +691,22 @@ export class SkydiveEngine extends EventEmitter {
     super();
     this.#logger = options.logger ?? createNoopLogger();
     this.#nowMs = options.nowMs ?? (() => performance.now());
+    const initialProvider =
+      options.modelAdapter?.provider ??
+      options.settings?.provider ??
+      options.settingsDefaults?.provider ??
+      "fake";
+    const enableVerifiedDefaults =
+      options.disableDefaultOptimizations !== true &&
+      initialProvider !== "fake";
+    this.#connectionWarmupEnabled = options.connectionWarmupEnabled;
+    this.#speculativeControlPreselectMode =
+      options.speculativeControlPreselectMode ??
+      (enableVerifiedDefaults ? "active" : "off");
+    this.#enableIdlePersistentMotionFilter =
+      options.enableIdlePersistentMotionFilter ?? enableVerifiedDefaults;
+    this.#enable80msSettlerQuietWindow =
+      options.enable80msSettlerQuietWindow ?? enableVerifiedDefaults;
     this.#enabled = options.enabled ?? true;
     if (options.storagePath !== undefined || options.dbPath !== undefined) {
       this.#storage = {
@@ -536,7 +745,7 @@ export class SkydiveEngine extends EventEmitter {
     this.#tuning = createFullDuplexTuning(options.tuning);
     this.#unrestrictedExecution = options.unrestrictedExecution ?? false;
     this.#allowHardwareVerifiedSpeakerFullDuplex =
-      options.allowHardwareVerifiedSpeakerFullDuplex ?? false;
+      options.allowHardwareVerifiedSpeakerFullDuplex ?? enableVerifiedDefaults;
     this.#actuatorLeaseTtlMs =
       options.actuatorLeaseTtlMs ?? DEFAULT_ACTUATOR_LEASE_TTL_MS;
     this.#preemptActuatorLease = options.preemptActuatorLease ?? false;
@@ -755,6 +964,15 @@ export class SkydiveEngine extends EventEmitter {
             }
             this.#wireInputs.add(data.cmd_id);
           }
+          if (
+            !isReleaseAllCleanup(data) &&
+            !this.#planner.isRunning &&
+            (this.#speculativeRoute !== undefined ||
+              this.#speculativeControl !== undefined)
+          ) {
+            this.#specPrematureExecutionCount += 1;
+            return false;
+          }
           const sent = this.#server.sendJson("computer.commands", data);
           if (!sent && this.#wireInputs.delete(data.cmd_id))
             this.#releaseIfQuiescent();
@@ -873,6 +1091,37 @@ export class SkydiveEngine extends EventEmitter {
       },
       unrestrictedExecution: this.#unrestrictedExecution,
       nowMs: this.#nowMs,
+      disableDefaultOptimizations: !enableVerifiedDefaults,
+      connectionWarmupEnabled: this.#connectionWarmupEnabled === true,
+      allowVerifiedRequestedRepeat:
+        options.allowVerifiedRequestedRepeat ?? enableVerifiedDefaults,
+      carryProgressAcrossTaskTurns:
+        options.carryProgressAcrossTaskTurns ?? enableVerifiedDefaults,
+      enforceTargetSwapPreDownGuard:
+        options.enforceTargetSwapPreDownGuard ?? enableVerifiedDefaults,
+      allowExtendedAnnotationAliases:
+        options.allowExtendedAnnotationAliases ?? true,
+      formatActionLabels: options.formatActionLabels ?? true,
+      enforceStrictInterruptionReleaseFence:
+        options.enforceStrictInterruptionReleaseFence ?? true,
+      requirePostInterruptFreshFrame:
+        options.requirePostInterruptFreshFrame ?? false,
+      replanOnMidTurnDisplaySwitch:
+        options.replanOnMidTurnDisplaySwitch ?? true,
+      axCandidateSelectorMode:
+        options.axCandidateSelectorMode ??
+        (enableVerifiedDefaults ? "active" : "off"),
+      axCandidateSelectorOptions: options.axCandidateSelectorOptions,
+      compactionPolicy: options.compactionPolicy ?? "baseline_12_to_6",
+      getHasPendingMemoryActions: () =>
+        this.#memory?.hasPendingActions() ?? false,
+      roiGroundingCacheMode:
+        options.roiGroundingCacheMode ??
+        (enableVerifiedDefaults ? "active" : "off"),
+      roiGroundingCacheOptions: options.roiGroundingCacheOptions,
+      midTurnSteerPolicy: options.midTurnSteerPolicy ?? "off",
+      dualSessionArbiterMode: options.dualSessionArbiterMode ?? "off",
+      secondaryLaneModel: options.secondaryLaneModel,
     });
 
     this.#speechHoldTimeoutMs = Math.max(
@@ -882,9 +1131,7 @@ export class SkydiveEngine extends EventEmitter {
     this.#voiceRouter = new VoiceIntentRouter({
       model: options.voiceRouterModel,
       getFallbackAdapter: () => this.#planner.getModelAdapter(),
-      timeoutMs:
-        options.voiceRouterTimeoutMs ??
-        (initialModel.provider === "codex-cli" ? 5000 : undefined),
+      timeoutMs: options.voiceRouterTimeoutMs,
       logger: this.#logger,
     });
 
@@ -1016,8 +1263,9 @@ export class SkydiveEngine extends EventEmitter {
         const trimmed = text.trim();
         if (!trimmed) return;
         if (isFinal) {
-          if (retractsSpokenLaunch(trimmed)) {
+          if (retractsSpokenAction(trimmed)) {
             // Revoke this response before its tool call can enter the queue.
+            this.#cancelSpeculativeRoute("negation_or_retract");
             this.#voice.supersedeRecognition();
             this.#cancelUnsubmittedVoice();
             return;
@@ -1026,7 +1274,7 @@ export class SkydiveEngine extends EventEmitter {
             // A confirmed resume retires this response's tool grant. The old
             // observation can no longer authorize the next desktop command.
             this.#voice.supersedeRecognition("continue");
-            this.#cancelSpeculativeRoute();
+            this.#cancelSpeculativeRoute("superseded_or_cancelled");
             this.#releaseSpeechHold(true);
           }
           this.emit("voiceTranscript", trimmed);
@@ -1058,12 +1306,22 @@ export class SkydiveEngine extends EventEmitter {
         if (!v2 || !this.#planner.isHeld)
           this.#handleVoiceSpeechOnset(v2 ? undefined : seq);
       },
+      onNoSpeech: (reason) => {
+        if (this.#privacyHold) return;
+        this.#cancelSpeculativeRoute("superseded_or_cancelled");
+        if (this.#planner.isHeld) {
+          this.#logger.info("skydive.voice.no_speech_hold_released", {
+            reason,
+          });
+          this.#releaseSpeechHold(false);
+        }
+      },
       onSpeculativeTranscript: (text, gen) => {
         if (this.#privacyHold) return;
         this.#startSpeculativeRoute(text, gen);
       },
-      onSpeculativeCancelled: () => {
-        this.#cancelSpeculativeRoute();
+      onSpeculativeCancelled: (_gen, reason) => {
+        this.#cancelSpeculativeRoute(this.#mapVoiceCancelReason(reason));
       },
       onExecuteDelegatedTurn: async (req) => {
         if (req.signal?.aborted) {
@@ -1152,6 +1410,105 @@ export class SkydiveEngine extends EventEmitter {
 
   get planner(): PlannerLoop {
     return this.#planner;
+  }
+
+  setAxCandidateSelectorMode(mode: AxCandidateSelectorMode): void {
+    this.#planner.setAxCandidateSelectorMode(mode);
+  }
+
+  getAxCandidateSelectorMetrics(): AxCandidateSelectorMetricsSnapshot {
+    return this.#planner.getAxCandidateSelectorMetrics();
+  }
+
+  get speculativeControlPreselectMode(): SpeculativeControlPreselectMode {
+    return this.#speculativeControlPreselectMode;
+  }
+
+  get compactionPolicy(): CompactionPolicy {
+    return this.#planner.compactionPolicy;
+  }
+
+  setCompactionPolicy(policy: CompactionPolicy): void {
+    this.#planner.setCompactionPolicy(policy);
+  }
+
+  get enableIdlePersistentMotionFilter(): boolean {
+    return this.#enableIdlePersistentMotionFilter;
+  }
+
+  setEnableIdlePersistentMotionFilter(enabled: boolean): void {
+    this.#enableIdlePersistentMotionFilter = enabled;
+  }
+
+  get enable80msSettlerQuietWindow(): boolean {
+    return this.#enable80msSettlerQuietWindow;
+  }
+
+  setEnable80msSettlerQuietWindow(enabled: boolean): void {
+    this.#enable80msSettlerQuietWindow = enabled;
+  }
+
+  get roiGroundingCacheMode(): RoiGroundingCacheMode {
+    return this.#planner.roiGroundingCacheMode;
+  }
+
+  setRoiGroundingCacheMode(mode: RoiGroundingCacheMode): void {
+    this.#planner.setRoiGroundingCacheMode(mode);
+  }
+
+  /**
+   * One-click runtime toggle for all verified default-on optimizations
+   * (01A AX selector, 08A speculative preselect, 03 idle filter + 80ms quiet
+   * window, 09 ROI cache, 04 cross-turn loop-break, 05 pre-click guard).
+   */
+  setDefaultOptimizationsEnabled(enabled: boolean): void {
+    this.#planner.setAxCandidateSelectorMode(enabled ? "active" : "off");
+    this.#speculativeControlPreselectMode = enabled ? "active" : "off";
+    this.#enableIdlePersistentMotionFilter = enabled;
+    this.#enable80msSettlerQuietWindow = enabled;
+    this.#planner.setRoiGroundingCacheMode(enabled ? "active" : "off");
+    this.#planner.setVerifiedGuardsEnabled(enabled);
+  }
+
+  getRoiGroundingCacheMetrics(): RoiGroundingCacheMetrics {
+    return this.#planner.getRoiGroundingCacheMetrics();
+  }
+
+  setSpeculativeControlPreselectMode(
+    mode: SpeculativeControlPreselectMode,
+  ): void {
+    this.#speculativeControlPreselectMode = mode;
+    if (mode === "off") {
+      this.#cancelSpeculativeControlOnly("superseded_or_cancelled");
+    }
+  }
+
+  getSpeculativeVoiceMetrics(): SpeculativeVoiceMetricsSnapshot {
+    return {
+      routePrefetchCount: this.#specRoutePrefetchCount,
+      routeHitCount: this.#specRouteHitCount,
+      controlPreselectCount: this.#specControlPreselectCount,
+      controlHitCount: this.#specControlHitCount,
+      shadowControlWouldHitCount: this.#specShadowControlWouldHitCount,
+      invalidatedCount: this.#specInvalidatedCount,
+      invalidationReasons: { ...this.#specInvalidationReasons },
+      misReuseCount: this.#specMisReuseCount,
+      prematureExecutionCount: this.#specPrematureExecutionCount,
+      voiceSession: this.#voice.getSpeculativePauseMetrics(),
+    };
+  }
+
+  resetSpeculativeVoiceMetrics(): void {
+    this.#specRoutePrefetchCount = 0;
+    this.#specRouteHitCount = 0;
+    this.#specControlPreselectCount = 0;
+    this.#specControlHitCount = 0;
+    this.#specShadowControlWouldHitCount = 0;
+    this.#specInvalidatedCount = 0;
+    this.#specInvalidationReasons = createEmptyInvalidationReasons();
+    this.#specMisReuseCount = 0;
+    this.#specPrematureExecutionCount = 0;
+    this.#voice.resetSpeculativePauseMetrics();
   }
 
   get appNotes(): AppNotesStore {
@@ -2061,6 +2418,12 @@ export class SkydiveEngine extends EventEmitter {
   #stopSession(reason: SkydiveStopReason, byUser: boolean): void {
     if (reason === "shutdown") this.#retiring = true;
     this.emit("openCancelled");
+    this.#cancelSpeculativeRoute(
+      reason === "user_stop" || reason === "escape_killswitch"
+        ? "spoken_stop"
+        : "superseded_or_cancelled",
+    );
+    this.#planner.releaseHeldInputs();
     this.#discardVoiceInput();
     this.#releaseSpeechHold();
     this.#clearPlaybackEchoState();
@@ -2889,6 +3252,8 @@ export class SkydiveEngine extends EventEmitter {
       readonly targetPid?: number;
       readonly speechSeq?: number;
       readonly submittedMonotonicMs?: number;
+      readonly speechStoppedMonoMs?: number;
+      readonly finalTranscriptMonoMs?: number;
       readonly maxTurns?: number;
       readonly settleTimeoutMs?: number;
       readonly enableLiveTyping?: boolean;
@@ -2898,6 +3263,7 @@ export class SkydiveEngine extends EventEmitter {
       readonly fromEditor?: boolean;
       readonly fromSpeech?: boolean;
       readonly taskId?: number;
+      readonly preselectedAxCandidate?: AxCandidateSelectionResult;
     } = {},
   ): Promise<TurnRunResult> {
     if (this.#retiring)
@@ -3245,6 +3611,8 @@ export class SkydiveEngine extends EventEmitter {
             submittedMonotonicMs: textOnlyFallback
               ? undefined
               : options.submittedMonotonicMs,
+            speechStoppedMonoMs: options.speechStoppedMonoMs,
+            finalTranscriptMonoMs: options.finalTranscriptMonoMs,
             maxTurns: textOnlyFallback ? 1 : gameMaxTurns,
             settleTimeoutMs: options.settleTimeoutMs,
             enableLiveTyping:
@@ -3253,6 +3621,9 @@ export class SkydiveEngine extends EventEmitter {
                 : (options.enableLiveTyping ?? this.#enableLiveTyping),
             singleActionConfirmed:
               !verifyPreviousAction && singleActionConfirmed,
+            preselectedAxCandidate: verifyPreviousAction
+              ? undefined
+              : options.preselectedAxCandidate,
             ...(verifyPreviousAction ? undefined : instant),
           });
         } finally {
@@ -3352,12 +3723,34 @@ export class SkydiveEngine extends EventEmitter {
       },
     });
     const stats = result.telemetry;
+    const firstModelStep = stats?.steps?.find((s) => s.source === "model");
+    const firstAckStep = stats?.steps?.find((s) => s.firstAckMs !== undefined);
     this.#logger.info("skydive.turn_finished", {
       ok: result.ok,
+      clock_domain: stats?.clockDomain,
       cancelled: result.cancelledReason !== undefined,
       turns: stats?.turnsUsed,
       first_delta_ms: stats?.firstOutputMs,
+      raw_first_delta_ms: firstModelStep?.rawFirstDeltaMs,
       first_action_ms: stats?.ttfaMs,
+      first_receipt_ms: firstAckStep?.firstAckMs,
+      first_correct_command_ms: stats?.firstCorrectCommandMs,
+      page_hit_ms: stats?.pageHitMs,
+      ui_effect_confirmed_ms: stats?.uiEffectConfirmedMs,
+      frame_age_at_dispatch_ms: stats?.frameAgeAtDispatchMs,
+      frame_age_clock_domain: stats?.frameAgeClockDomain,
+      speech_stopped_mono_ms: stats?.speechStoppedMonoMs,
+      final_transcript_mono_ms: stats?.finalTranscriptMonoMs,
+      plan_start_mono_ms: stats?.planStartMonoMs,
+      screen_ready_mono_ms: stats?.screenReadyMonoMs,
+      model_first_chunk_mono_ms: stats?.modelFirstChunkMonoMs,
+      candidate_selected_mono_ms: stats?.candidateSelectedMonoMs,
+      native_dispatch_mono_ms: stats?.nativeDispatchMonoMs,
+      receipt_mono_ms: stats?.receiptMonoMs,
+      ui_effect_confirmed_mono_ms: stats?.uiEffectConfirmedMonoMs,
+      launch_timeout_classification: stats?.launchTimeoutClassification,
+      refresh_frame_only: stats?.refreshFrameOnly,
+      connection_cold: stats?.connectionCold,
       total_ms: stats?.totalMs,
       parse_errors: stats?.parseErrorCount,
       empty_action_count: stats?.emptyActionCount,
@@ -3388,6 +3781,9 @@ export class SkydiveEngine extends EventEmitter {
           return [];
         return [
           {
+            clock_domain: "companion_monotonic_ms" as const,
+            started_monotonic_ms: receipt.started_monotonic_ms,
+            completed_monotonic_ms: receipt.completed_monotonic_ms,
             queue_ms:
               receipt.started_monotonic_ms - receipt.received_monotonic_ms,
             execution_ms:
@@ -3397,6 +3793,7 @@ export class SkydiveEngine extends EventEmitter {
       }),
       steps: stats?.steps?.map((step) => ({
         source: step.source,
+        clock_domain: step.clockDomain,
         follow_limit: step.followLimit,
         label_read_ms: step.labelReadMs,
         action_frame: step.actionFrameSeq,
@@ -3422,6 +3819,20 @@ export class SkydiveEngine extends EventEmitter {
         settle_ms: step.settleMs,
         ax_wait_ms: step.axWaitMs,
         capture_after_action_ms: step.captureAfterAckMs,
+        screen_ready_mono_ms: step.screenReadyMonoMs,
+        model_first_chunk_mono_ms: step.modelFirstChunkMonoMs,
+        candidate_selected_mono_ms: step.candidateSelectedMonoMs,
+        native_dispatch_mono_ms: step.nativeDispatchMonoMs,
+        receipt_mono_ms: step.receiptMonoMs,
+        ui_effect_confirmed_mono_ms: step.uiEffectConfirmedMonoMs,
+        companion_clock_domain: step.companionClockDomain,
+        companion_started_mono_ms: step.companionStartedMonoMs,
+        companion_completed_mono_ms: step.companionCompletedMonoMs,
+        frame_age_at_dispatch_ms: step.frameAgeAtDispatchMs,
+        frame_age_clock_domain: step.frameAgeClockDomain,
+        launch_timeout_classification: step.launchTimeoutClassification,
+        refresh_frame_only: step.refreshFrameOnly,
+        connection_cold: step.connectionCold,
       })),
     });
     if (result.ok && this.#launcher.visible) this.#prepareModel();
@@ -3517,6 +3928,7 @@ export class SkydiveEngine extends EventEmitter {
 
   #prepareModel(): void {
     if (
+      this.#connectionWarmupEnabled === false ||
       !this.#enabled ||
       this.#retiring ||
       this.#changingBackend ||
@@ -3950,7 +4362,13 @@ export class SkydiveEngine extends EventEmitter {
   #buildModelFromSettings(settings: SkydiveSettingsState): ModelAdapter {
     let adapter: ModelAdapter;
     if (this.#modelConfigResolver) {
-      adapter = createModelAdapter(this.#modelConfigResolver(settings));
+      const resolved = this.#modelConfigResolver(settings);
+      adapter = createModelAdapter({
+        ...resolved,
+        connectionWarmupEnabled:
+          resolved.connectionWarmupEnabled ??
+          (this.#connectionWarmupEnabled === true ? true : undefined),
+      });
     } else if (settings.provider === "fake") {
       adapter = new FakeModelAdapter({
         model: settings.modelName,
@@ -3962,6 +4380,8 @@ export class SkydiveEngine extends EventEmitter {
         model: settings.modelName,
         baseUrl: settings.baseUrl || undefined,
         supportsVision: settings.supportsVision,
+        connectionWarmupEnabled:
+          this.#connectionWarmupEnabled === true ? true : undefined,
       });
     }
     return this.#wrapWithFailover(adapter);
@@ -4372,9 +4792,13 @@ export class SkydiveEngine extends EventEmitter {
         const ownerChanged =
           this.#composition.capturePid !== msg.data.capture_pid ||
           this.#composition.frontmostBundleId !== msg.data.frontmost_bundle_id;
-        const { displayChanged } = this.#composition.updateFromMeta(msg.data);
+        const { displayChanged, ignoredStaleGeneration } =
+          this.#composition.updateFromMeta(msg.data);
+        if (ignoredStaleGeneration) {
+          break;
+        }
         if (displayChanged || ownerChanged) {
-          this.#cancelSpeculativeRoute();
+          this.#cancelSpeculativeRoute("window_or_ax_changed");
           if (this.#localSpeechTarget) this.#localSpeechTarget.changed = true;
         }
         this.#frameRing.pushMeta(msg.data, msg.ts);
@@ -4389,6 +4813,7 @@ export class SkydiveEngine extends EventEmitter {
           msg.data.frontmost_bundle_id,
           msg.data.request_id,
           msg.data,
+          displayChanged || ownerChanged,
         );
         break;
       }
@@ -4409,7 +4834,16 @@ export class SkydiveEngine extends EventEmitter {
         ) {
           return;
         }
-        this.#frameRing.setAxElements(msg.data);
+        const sanitizedAx = this.#frameRing.setAxElements(msg.data);
+        if (
+          this.#speculativeControl &&
+          AXTreeDiffer.materiallyChanged(
+            this.#speculativeControl.axSnapshot,
+            sanitizedAx,
+          )
+        ) {
+          this.#cancelSpeculativeRoute("window_or_ax_changed");
+        }
         break;
       }
 
@@ -4463,7 +4897,13 @@ export class SkydiveEngine extends EventEmitter {
             msg.data.interrupt_monotonic_ms,
           );
         }
-        this.#cancelSpeculativeRoute();
+        this.#cancelSpeculativeRoute(
+          msg.data.reason === "user_takeover"
+            ? "user_takeover"
+            : msg.data.reason === "escape_killswitch"
+              ? "spoken_stop"
+              : "superseded_or_cancelled",
+        );
         if (this.#pendingVoiceDecision === this.#latestInput.signal)
           this.#advanceInput();
         this.#planner.recordPhysicalInterrupt(msg.data.interrupt_monotonic_ms);
@@ -4478,6 +4918,7 @@ export class SkydiveEngine extends EventEmitter {
             msg.data.scope,
             msg.data.interruption_revision,
           );
+          this.#planner.releaseHeldInputs();
           if (this.#planner.isHeld) this.#releaseSpeechHold(true);
           this.#voice.noteContext(
             "User interacted with mouse or keyboard; yielding briefly and re-inspecting before continuing.",
@@ -4537,7 +4978,14 @@ export class SkydiveEngine extends EventEmitter {
           status.screen_recording !== "granted" &&
           (this.#permissions.screen_recording === "granted" ||
             this.#frameRing.latestComplete() !== undefined);
+        const permissionsChanged =
+          status.screen_recording !== this.#permissions.screen_recording ||
+          status.accessibility !== this.#permissions.accessibility ||
+          status.microphone !== this.#permissions.microphone;
         this.#permissions = status;
+        if (permissionsChanged) {
+          this.#planner.invalidateRoiGroundingCache("permission_change");
+        }
         this.#screenSuspended = status.screen_recording !== "granted";
         if (this.#screenSuspended) this.#frameRing.clearSensitive();
         if (lostScreen) {
@@ -4602,11 +5050,13 @@ export class SkydiveEngine extends EventEmitter {
 
       case "input.audio.end": {
         if (!msg.data.commit) {
+          this.#lastSpeechStoppedMonoMs = undefined;
           this.#cancelUnsubmittedVoice();
           void this.#voice.handleAudioEnd(false);
           break;
         }
         if (this.#privacyHold || this.#micSuppressed()) break;
+        this.#lastSpeechStoppedMonoMs = this.#nowMs();
         // Recognition starts at key-up. Do not inherit the remaining
         // milliseconds of the timeout that began on the first syllable.
         if (this.#voice.waitsForRelease && this.#planner.isHeld)
@@ -4708,6 +5158,7 @@ export class SkydiveEngine extends EventEmitter {
         if (this.#privacyHold || this.#micSuppressed()) break;
         if (this.#pendingVoiceDecision === this.#latestInput.signal)
           this.#advanceInput();
+        this.#cancelSpeculativeRoute("speech_resumed");
         this.#voice.handleSpeechResumed(msg.data.seq);
         break;
       }
@@ -5024,9 +5475,20 @@ export class SkydiveEngine extends EventEmitter {
       return;
     }
     if (this.#planner.isRunning) {
+      const wasHeld = this.#planner.isHeld;
       const held = this.#planner.holdExecution("speech_onset", speechSeq);
       if (held) {
-        this.#armSpeechHoldTimeout();
+        if (!wasHeld || !this.#speechHoldTimer) {
+          this.#armSpeechHoldTimeout();
+        }
+        if (
+          !wasHeld &&
+          this.#voice.voiceMode === "local-live" &&
+          this.#voice.isHandsFree &&
+          !this.#voice.waitsForRelease
+        ) {
+          this.#armNativeOnsetNoVadCheck(this.#voice.pcmChunkCount);
+        }
         if (this.#server.isClientConnected) {
           this.#server.sendJson("computer.label.updated", {
             state: "listening",
@@ -5037,6 +5499,29 @@ export class SkydiveEngine extends EventEmitter {
       }
     }
     acknowledge();
+  }
+
+  #armNativeOnsetNoVadCheck(startPcmCount: number): void {
+    if (this.#nativeOnsetNoVadTimer) {
+      clearTimeout(this.#nativeOnsetNoVadTimer);
+      this.#nativeOnsetNoVadTimer = undefined;
+    }
+    this.#nativeOnsetNoVadTimer = setTimeout(() => {
+      this.#nativeOnsetNoVadTimer = undefined;
+      if (
+        this.#planner.isHeld &&
+        !this.#voice.waitsForRelease &&
+        this.#voice.pcmChunkCount - startPcmCount >= 12 &&
+        !this.#voice.isVadActive &&
+        !this.#voice.hasInFlightStt
+      ) {
+        this.#logger.info("skydive.voice.native_onset_no_vad_released", {
+          pcm_chunks: this.#voice.pcmChunkCount - startPcmCount,
+        });
+        this.#releaseSpeechHold(false);
+      }
+    }, 1_200);
+    this.#nativeOnsetNoVadTimer.unref?.();
   }
 
   #armSpeechHoldTimeout(): void {
@@ -5065,6 +5550,10 @@ export class SkydiveEngine extends EventEmitter {
     if (this.#speechHoldTimer) {
       clearTimeout(this.#speechHoldTimer);
       this.#speechHoldTimer = undefined;
+    }
+    if (this.#nativeOnsetNoVadTimer) {
+      clearTimeout(this.#nativeOnsetNoVadTimer);
+      this.#nativeOnsetNoVadTimer = undefined;
     }
   }
 
@@ -5143,16 +5632,59 @@ export class SkydiveEngine extends EventEmitter {
     );
   }
 
+  #mapVoiceCancelReason(
+    reason?: SpeculativeCancelReason,
+  ): SpeculativeInvalidationReason {
+    switch (reason) {
+      case "speech_resumed":
+        return "speech_resumed";
+      case "spoken_stop":
+        return "spoken_stop";
+      case "user_takeover":
+        return "user_takeover";
+      default:
+        return "superseded_or_cancelled";
+    }
+  }
+
+  #captureSpeculativeTaskVersion(): SpeculativeTaskVersionSnapshot {
+    return {
+      sessionId: this.#sessionId,
+      mode: this.#settings.mode,
+      taskId: this.#memory?.currentTaskId,
+      sideEffectEpoch: this.#planner.currentSideEffectEpoch,
+      turnGeneration: this.#planner.turnGeneration,
+      interruptionRevision: this.#planner.interruptionRevision,
+      takeoverEpoch: this.#planner.takeoverEpoch,
+    };
+  }
+
+  #recordSpeculativeInvalidation(reason: SpeculativeInvalidationReason): void {
+    this.#specInvalidatedCount += 1;
+    this.#specInvalidationReasons[reason] += 1;
+  }
+
+  #cancelSpeculativeControlOnly(reason: SpeculativeInvalidationReason): void {
+    const prevControl = this.#speculativeControl;
+    this.#speculativeControl = undefined;
+    if (prevControl) {
+      prevControl.abort.abort(new Error(`speculative_control_${reason}`));
+      if (!this.#speculativeRoute) {
+        this.#recordSpeculativeInvalidation(reason);
+      }
+    }
+  }
+
   #startSpeculativeRoute(text: string, gen: number): void {
-    this.#cancelSpeculativeRoute();
+    this.#cancelSpeculativeRoute("superseded_or_cancelled");
     if (!this.#settings.speculativeVoicePrefetch) {
       return;
     }
     this.#runFullDuplexSpeculative(text, gen);
     if (
-      retractsSpokenLaunch(text) ||
-      this.#directSpokenTurn(text) ||
-      !this.#voiceRouter.isConfigured
+      isSpokenStop(text, this.#planner.isRunning || this.#planner.isHeld) ||
+      retractsSpokenAction(text) ||
+      this.#directSpokenTurn(text)
     ) {
       return;
     }
@@ -5170,45 +5702,278 @@ export class SkydiveEngine extends EventEmitter {
     )
       return;
 
-    // A PID alone is not a window identity. Reuse text classification only
-    // for an unchanged observation. Never retain pixels or control handles.
+    const taskVersion = this.#captureSpeculativeTaskVersion();
     const frame = this.#composition.frameSeq;
     const display = this.#composition.frameGen;
+    const capturePid = this.#composition.capturePid;
+    const frontBundle = this.#composition.frontmostBundleId;
     const table = this.#frameRing.latestAx?.table_id;
-    const session = this.#sessionId;
-    const task = this.#memory?.currentTaskId;
-    const mode = this.#settings.mode;
     const running = this.#planner.isRunning;
+
+    const detectMismatchReason = (): SpeculativeInvalidationReason => {
+      if (!this.#voice.isCurrentPrefetch(gen)) return "speech_resumed";
+      if (
+        !sameSpeculativeTaskVersion(
+          taskVersion,
+          this.#captureSpeculativeTaskVersion(),
+        ) ||
+        running !== this.#planner.isRunning
+      ) {
+        return "task_version_changed";
+      }
+      if (
+        this.#privacyHold ||
+        frame !== this.#composition.frameSeq ||
+        display !== this.#composition.frameGen ||
+        capturePid !== this.#composition.capturePid ||
+        frontBundle !== this.#composition.frontmostBundleId ||
+        table !== this.#frameRing.latestAx?.table_id
+      ) {
+        return "window_or_ax_changed";
+      }
+      return "superseded_or_cancelled";
+    };
+
     const isCurrent = () =>
       this.#voice.isCurrentPrefetch(gen) &&
       !this.#privacyHold &&
       frame === this.#composition.frameSeq &&
       display === this.#composition.frameGen &&
+      capturePid === this.#composition.capturePid &&
+      frontBundle === this.#composition.frontmostBundleId &&
       table === this.#frameRing.latestAx?.table_id &&
-      session === this.#sessionId &&
-      task === this.#memory?.currentTaskId &&
-      mode === this.#settings.mode &&
+      sameSpeculativeTaskVersion(
+        taskVersion,
+        this.#captureSpeculativeTaskVersion(),
+      ) &&
       running === this.#planner.isRunning;
-    const abort = new AbortController();
-    // Strictly zero OS actions: only pre-classifies the text intent in background.
-    const promise = this.#voiceRouter.classify(
-      text,
-      {
-        prefetch: true,
-        activeTaskRunning: this.#planner.isRunning,
-        frontmostApp: this.#composition.frontmostApp,
-      },
-      abort.signal,
-    );
-    this.#speculativeRoute = { gen, normalizedText, isCurrent, abort, promise };
+
+    let routePromise: Promise<VoiceRouteDecision> | undefined;
+    if (this.#voiceRouter.isConfigured) {
+      const abort = new AbortController();
+      this.#specRoutePrefetchCount += 1;
+      // Strictly zero OS actions: only pre-classifies the text intent in background.
+      routePromise = this.#voiceRouter.classify(
+        text,
+        {
+          prefetch: true,
+          activeTaskRunning: this.#planner.isRunning,
+          frontmostApp: this.#composition.frontmostApp,
+        },
+        abort.signal,
+      );
+      this.#speculativeRoute = {
+        gen,
+        normalizedText,
+        taskVersion,
+        isCurrent,
+        detectMismatchReason,
+        abort,
+        promise: routePromise,
+      };
+    }
+
+    // Exp 08A: Chain speculative pause into zero-action 01A AX control pre-selection.
+    const latestFrame = this.#frameRing.latestComplete();
+    const latestAx = this.#frameRing.latestAx;
+    if (
+      this.#speculativeControlPreselectMode !== "off" &&
+      !this.#planner.isRunning &&
+      !this.#planner.isHeld &&
+      !this.#privacyHold &&
+      !this.#screenSuspended &&
+      this.#settings.mode !== "guide" &&
+      latestFrame?.meta !== undefined &&
+      latestAx !== undefined &&
+      !latestFrame.meta.secure_input &&
+      !isProtectedBundleId(latestFrame.meta.frontmost_bundle_id) &&
+      !isProtectedBundleId(latestFrame.meta.capture_bundle_id) &&
+      !isProtectedBundleId(latestAx.target_bundle_id)
+    ) {
+      const controlAbort = new AbortController();
+      if (routePromise) {
+        void routePromise.then(
+          (routeDecision) => {
+            if (routeDecision.intent !== "look") {
+              controlAbort.abort(new Error("speculative_route_non_look"));
+            }
+          },
+          () => undefined,
+        );
+      }
+      this.#specControlPreselectCount += 1;
+      const controlPromise = this.#planner.getAxCandidateSelector().select({
+        userText: text,
+        mode: this.#settings.mode,
+        frameMeta: latestFrame.meta,
+        axElements: latestAx,
+        adapter: this.#planner.getModelAdapter(),
+        signal: controlAbort.signal,
+      });
+      this.#speculativeControl = {
+        gen,
+        normalizedText: normalizeTranscriptForSpeculativeReuse(text),
+        rawSpeculativeText: text,
+        taskVersion,
+        frameMeta: latestFrame.meta,
+        axSnapshot: latestAx,
+        abort: controlAbort,
+        promise: controlPromise,
+      };
+    }
   }
 
-  #cancelSpeculativeRoute(): void {
-    const prev = this.#speculativeRoute;
+  #cancelSpeculativeRoute(
+    reason: SpeculativeInvalidationReason = "superseded_or_cancelled",
+  ): void {
+    const prevRoute = this.#speculativeRoute;
+    const prevControl = this.#speculativeControl;
     this.#speculativeRoute = undefined;
-    if (prev) {
-      prev.abort.abort(new Error("speculative_route_cancelled"));
+    this.#speculativeControl = undefined;
+    if (prevRoute) {
+      prevRoute.abort.abort(new Error(`speculative_route_${reason}`));
     }
+    if (prevControl) {
+      prevControl.abort.abort(new Error(`speculative_control_${reason}`));
+    }
+    if (prevRoute || prevControl) {
+      this.#recordSpeculativeInvalidation(reason);
+    }
+  }
+
+  async #tryConsumeSpeculativeControl(
+    rawFinalText: string,
+    request: AbortSignal,
+  ): Promise<
+    | {
+        readonly mode: "active";
+        readonly candidate: AxCandidateSelectionResult;
+      }
+    | {
+        readonly mode: "shadow";
+        readonly candidate: AxCandidateSelectionResult;
+      }
+    | undefined
+  > {
+    const spec = this.#speculativeControl;
+    if (!spec) return undefined;
+    this.#speculativeControl = undefined;
+
+    if (this.#speculativeControlPreselectMode === "off") {
+      spec.abort.abort(new Error("speculative_control_disabled"));
+      return undefined;
+    }
+
+    const evaluateThreeWay = (
+      resolved?: AxCandidateSelectionResult,
+    ): SpeculativeInvalidationReason | undefined => {
+      if (isSpokenStop(rawFinalText, true)) return "spoken_stop";
+      if (retractsSpokenAction(rawFinalText)) return "negation_or_retract";
+      if (
+        normalizeTranscriptForSpeculativeReuse(rawFinalText) !==
+          spec.normalizedText ||
+        !this.#voice.isCurrentPrefetch(spec.gen)
+      ) {
+        return "transcript_changed";
+      }
+      if (
+        !sameSpeculativeTaskVersion(
+          spec.taskVersion,
+          this.#captureSpeculativeTaskVersion(),
+        )
+      ) {
+        return "task_version_changed";
+      }
+      const liveFrame = this.#frameRing.latestComplete();
+      const liveAx = this.#frameRing.latestAx;
+      if (
+        !liveFrame?.meta ||
+        !liveAx ||
+        this.#privacyHold ||
+        this.#screenSuspended ||
+        liveFrame.meta.display_id !== spec.frameMeta.display_id ||
+        liveFrame.meta.frame_gen !== spec.frameMeta.frame_gen ||
+        liveFrame.meta.seq !== spec.frameMeta.seq ||
+        liveFrame.meta.capture_pid !== spec.frameMeta.capture_pid ||
+        liveFrame.meta.frontmost_bundle_id !==
+          spec.frameMeta.frontmost_bundle_id ||
+        AXTreeDiffer.materiallyChanged(spec.axSnapshot, liveAx)
+      ) {
+        return "window_or_ax_changed";
+      }
+      if (resolved?.table && resolved.selectedElement) {
+        const bindingCheck = verifyCandidateBinding(
+          resolved.table,
+          liveFrame.meta,
+          liveAx,
+          resolved.selectedElement.n,
+        );
+        if (!bindingCheck.valid) {
+          return "window_or_ax_changed";
+        }
+      }
+      return undefined;
+    };
+
+    const preAwaitMismatch = evaluateThreeWay();
+    if (preAwaitMismatch) {
+      spec.abort.abort(new Error(`speculative_control_${preAwaitMismatch}`));
+      this.#recordSpeculativeInvalidation(preAwaitMismatch);
+      return undefined;
+    }
+
+    const onAbort = () =>
+      spec.abort.abort(new Error("speculative_control_request_aborted"));
+    request.addEventListener("abort", onAbort, { once: true });
+    let prepared: AxCandidateSelectionResult;
+    try {
+      prepared = await spec.promise;
+    } finally {
+      request.removeEventListener("abort", onAbort);
+    }
+
+    if (request.aborted || spec.abort.signal.aborted) {
+      this.#recordSpeculativeInvalidation("superseded_or_cancelled");
+      return undefined;
+    }
+
+    const postAwaitMismatch = evaluateThreeWay(prepared);
+    if (postAwaitMismatch) {
+      this.#recordSpeculativeInvalidation(postAwaitMismatch);
+      return undefined;
+    }
+
+    if (
+      prepared.status !== "selected" ||
+      !prepared.selectedElement ||
+      !prepared.table
+    ) {
+      return undefined;
+    }
+
+    // Independent 3-way invariant audit prior to authorizing reuse.
+    const latestAxAudit = this.#frameRing.latestAx;
+    if (
+      !latestAxAudit ||
+      normalizeTranscriptForSpeculativeReuse(rawFinalText) !==
+        spec.normalizedText ||
+      !sameSpeculativeTaskVersion(
+        spec.taskVersion,
+        this.#captureSpeculativeTaskVersion(),
+      ) ||
+      AXTreeDiffer.materiallyChanged(spec.axSnapshot, latestAxAudit)
+    ) {
+      this.#specMisReuseCount += 1;
+      this.#recordSpeculativeInvalidation("superseded_or_cancelled");
+      return undefined;
+    }
+
+    if (this.#speculativeControlPreselectMode === "shadow") {
+      this.#specShadowControlWouldHitCount += 1;
+      return { mode: "shadow", candidate: prepared };
+    }
+    this.#specControlHitCount += 1;
+    return { mode: "active", candidate: prepared };
   }
 
   async #handleVoiceUtterance(
@@ -5218,9 +5983,20 @@ export class SkydiveEngine extends EventEmitter {
       readonly targetPid?: number;
       readonly speechSeq?: number;
       readonly submittedMonotonicMs?: number;
+      readonly speechStoppedMonoMs?: number;
+      readonly finalTranscriptMonoMs?: number;
     } = {},
     changedTarget = false,
   ): Promise<void> {
+    const finalTranscriptMonoMs =
+      options.finalTranscriptMonoMs ?? this.#nowMs();
+    const speechStoppedMonoMs =
+      options.speechStoppedMonoMs ?? this.#lastSpeechStoppedMonoMs;
+    this.#lastSpeechStoppedMonoMs = undefined;
+    const voiceTimings = {
+      speechStoppedMonoMs,
+      finalTranscriptMonoMs,
+    };
     if (
       !this.#enabled ||
       this.#retiring ||
@@ -5229,14 +6005,14 @@ export class SkydiveEngine extends EventEmitter {
       isProtectedBundleId(options.targetBundleId)
     ) {
       this.#releaseSpeechHold();
-      this.#cancelSpeculativeRoute();
+      this.#cancelSpeculativeRoute("superseded_or_cancelled");
       return;
     }
 
     const trimmed = text.trim();
     if (!trimmed) {
       this.#releaseSpeechHold();
-      this.#cancelSpeculativeRoute();
+      this.#cancelSpeculativeRoute("superseded_or_cancelled");
       return;
     }
 
@@ -5247,7 +6023,8 @@ export class SkydiveEngine extends EventEmitter {
     const request = this.#advanceInput();
     this.#localSpeechTarget = target;
     this.#pendingVoiceDecision = request;
-    if (retractsSpokenLaunch(trimmed)) {
+    if (retractsSpokenAction(trimmed)) {
+      this.#cancelSpeculativeRoute("negation_or_retract");
       this.#cancelUnsubmittedVoice();
       return;
     }
@@ -5255,12 +6032,14 @@ export class SkydiveEngine extends EventEmitter {
     if (
       isSpokenStop(trimmed, this.#planner.isRunning || this.#planner.isHeld)
     ) {
+      this.#cancelSpeculativeRoute("spoken_stop");
       this.emit("voiceRouteDecision", { intent: "stop" });
       this.stopSession("user_stop");
       return;
     }
 
     const refuseChangedTarget = () => {
+      this.#cancelSpeculativeRoute("window_or_ax_changed");
       this.#cancelUnsubmittedVoice();
       this.#server.sendJson("computer.label.updated", {
         state: "error",
@@ -5277,18 +6056,43 @@ export class SkydiveEngine extends EventEmitter {
     if (changedTarget && !isStandaloneConversation(trimmed))
       return refuseChangedTarget();
     if (this.#planner.isHeld && isSpokenContinue(trimmed)) {
-      this.#cancelSpeculativeRoute();
+      this.#cancelSpeculativeRoute("superseded_or_cancelled");
       this.#releaseSpeechHold(true);
       return;
     }
+
+    const effectivePrompt = extractEffectiveSpokenInstruction(trimmed);
+    if (effectivePrompt !== trimmed) {
+      this.#cancelSpeculativeRoute("transcript_changed");
+    }
+
+    // Zero-latency ambient noise / backchannel / off-mic chatter filter:
+    // silently release Speech Hold and resume any active task without
+    // interrupting or invoking the planner (never active during dictation).
+    if (
+      !this.#voiceRouter.isDictationActive &&
+      isAmbientBackchannelOrNonCommand(
+        effectivePrompt,
+        this.#planner.isRunning || this.#planner.isHeld,
+      )
+    ) {
+      this.#cancelSpeculativeRoute("superseded_or_cancelled");
+      this.#logger.info("skydive.voice.ambient_ignored", {
+        active: this.#planner.isRunning || this.#planner.isHeld,
+      });
+      this.emit("voiceRouteDecision", { intent: "ignore" });
+      this.#releaseSpeechHold();
+      return;
+    }
+
     // Stage 1: preflight both local routes before any model classification.
     if (
       !(
         this.#settings.mode === "background" && options.targetPid !== undefined
       ) &&
-      (this.#directSpokenTurn(trimmed) ||
+      (this.#directSpokenTurn(effectivePrompt) ||
         this.#prepareLocalCommand(
-          trimmed,
+          effectivePrompt,
           this.#settings.mode,
           true,
           this.#settings.mode,
@@ -5296,13 +6100,14 @@ export class SkydiveEngine extends EventEmitter {
           false,
         ))
     ) {
-      this.#cancelSpeculativeRoute();
+      this.#cancelSpeculativeRoute("superseded_or_cancelled");
       this.#voiceRouter.setDictationActive(false);
       this.#releaseSpeechHold();
       if (this.#planner.isRunning)
         this.#cancelTurnWithCompanion("voice_correction");
-      const result = await this.runTurn(trimmed, {
+      const result = await this.runTurn(effectivePrompt, {
         ...options,
+        ...voiceTimings,
         fromSpeech: true,
       });
       this.emit("turnCompleted", result);
@@ -5315,31 +6120,36 @@ export class SkydiveEngine extends EventEmitter {
       const normalized = normalizeTranscriptForRouteCache(trimmed);
       let route: VoiceRouteDecision | undefined;
       const spec = this.#speculativeRoute;
-      if (
-        spec &&
-        !spec.abort.signal.aborted &&
-        spec.normalizedText === normalized &&
-        spec.isCurrent()
-      ) {
-        const cancel = () => spec.abort.abort();
-        request.addEventListener("abort", cancel, { once: true });
-        const prepared = await spec.promise.finally(() =>
-          request.removeEventListener("abort", cancel),
-        );
-        if (this.#speculativeRoute === spec) this.#speculativeRoute = undefined;
-        if (request.aborted || spec.abort.signal.aborted) return;
-        if (spec.isCurrent()) {
-          route = prepared;
-          this.#logger.info("skydive.voice.speculative_route_hit", {
-            intent: route.intent,
-            gen: spec.gen,
-          });
+      if (spec) {
+        if (spec.normalizedText !== normalized) {
+          this.#cancelSpeculativeRoute("transcript_changed");
+        } else if (spec.abort.signal.aborted || !spec.isCurrent()) {
+          this.#cancelSpeculativeRoute(spec.detectMismatchReason());
+        } else {
+          const cancel = () => spec.abort.abort();
+          request.addEventListener("abort", cancel, { once: true });
+          const prepared = await spec.promise.finally(() =>
+            request.removeEventListener("abort", cancel),
+          );
+          if (this.#speculativeRoute === spec) {
+            this.#speculativeRoute = undefined;
+          }
+          if (request.aborted || spec.abort.signal.aborted) return;
+          if (spec.isCurrent()) {
+            route = prepared;
+            this.#specRouteHitCount += 1;
+            this.#logger.info("skydive.voice.speculative_route_hit", {
+              intent: route.intent,
+              gen: spec.gen,
+            });
+          } else {
+            this.#cancelSpeculativeRoute(spec.detectMismatchReason());
+          }
         }
       }
       if (!route) {
-        this.#cancelSpeculativeRoute();
         route = await this.#voiceRouter.classify(
-          trimmed,
+          effectivePrompt,
           {
             activeTaskRunning: this.#planner.isRunning,
             frontmostApp: this.#composition.frontmostApp,
@@ -5366,9 +6176,11 @@ export class SkydiveEngine extends EventEmitter {
         route.intent === "open_app";
       const decision = this.#voiceRouter.commitDecision(
         (shortcut &&
-          (observationRequest(trimmed) || hasLaunchContinuation(trimmed))) ||
+          (observationRequest(effectivePrompt) ||
+            hasLaunchContinuation(effectivePrompt))) ||
           (route.intent === "dictate" &&
-            (requestsFieldEntry(trimmed) || activationRequest(trimmed)))
+            (requestsFieldEntry(effectivePrompt) ||
+              activationRequest(effectivePrompt)))
           ? { intent: "look" }
           : route,
       );
@@ -5377,24 +6189,28 @@ export class SkydiveEngine extends EventEmitter {
       if (decision.intent === "ignore") {
         // Backchannel / off-mic chatter: release Speech Hold seamlessly so
         // any paused turn continues with zero VLM turns.
+        this.#cancelSpeculativeControlOnly("superseded_or_cancelled");
         this.#releaseSpeechHold();
         return;
       }
 
       if (decision.intent === "stop") {
         // Hard stop: cancel active/held turn immediately and release all keys.
+        this.#cancelSpeculativeControlOnly("spoken_stop");
         this.stopSession("user_stop");
         return;
       }
 
       const scriptedLines = routeDecisionToScriptedLines(decision);
       if (scriptedLines && scriptedLines.length > 0) {
+        this.#cancelSpeculativeControlOnly("superseded_or_cancelled");
         this.#releaseSpeechHold();
         if (this.#planner.isRunning) {
           this.#cancelTurnWithCompanion("voice_correction");
         }
-        const result = await this.runTurn(trimmed, {
+        const result = await this.runTurn(effectivePrompt, {
           ...options,
+          ...voiceTimings,
           fromSpeech: true,
           requiresVision: false,
           maxTurns: 1,
@@ -5404,18 +6220,28 @@ export class SkydiveEngine extends EventEmitter {
         this.emit("turnCompleted", result);
         return;
       }
-    } else {
-      this.#cancelSpeculativeRoute();
     }
 
-    // Stage 3: Full vision PlannerLoop (`look` or unconfigured router).
+    // Stage 3: Full vision PlannerLoop (`look` or unconfigured router),
+    // optionally consuming 3-way-verified 08A speculative AX control pre-selection.
+    const consumedSpecControl = await this.#tryConsumeSpeculativeControl(
+      trimmed,
+      request,
+    );
+    if (request.aborted) return;
+
     this.#releaseSpeechHold();
     if (this.#planner.isRunning) {
       this.#cancelTurnWithCompanion("voice_correction");
     }
-    const result = await this.runTurn(trimmed, {
+    const result = await this.runTurn(effectivePrompt, {
       ...options,
+      ...voiceTimings,
       fromSpeech: true,
+      preselectedAxCandidate:
+        consumedSpecControl?.mode === "active"
+          ? consumedSpecControl.candidate
+          : undefined,
     });
     this.emit("turnCompleted", result);
   }

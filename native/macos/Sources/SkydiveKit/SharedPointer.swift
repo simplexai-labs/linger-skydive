@@ -206,3 +206,294 @@ enum SharedPointer {
         }
     }
 }
+
+public enum PointerControlState: String, Sendable, Equatable {
+    case idle
+    case sharedControl
+    case userTakeover
+    case systemCursor
+}
+
+public enum PhysicalPointerInterceptOutcome: Equatable, Sendable {
+    /// Pass event through unchanged (`Idle`, `SystemCursor`, or already in `UserTakeover`).
+    case passThrough(CGPoint)
+    /// Synchronously rewrote the intercepted `CGEvent.location` from AI's `B` to user's `A` (`< 16ms`).
+    case passThroughRewrittenToUserPoint(originalLocation: CGPoint, userPoint: CGPoint, userInputGeneration: UInt64)
+    /// Fail-closed: cursor warp or rewrite failed during `SharedControl`, so swallow the mis-aimed click and abort `Drive`!
+    case swallowAndAbortDrive(reason: String, userInputGeneration: UInt64)
+}
+
+/// Port D 4-state dual-pointer & first-click takeover arbiter (`PointerController` parity):
+/// Tracks `userVirtualPoint` (`A`) separately from `agentHardwarePoint` (`B`) during `Drive` using
+/// 100% public CoreGraphics APIs (plus injectable cursor hide/show/warp appliers). On the user's first
+/// physical move/click/drag/scroll/key during `Drive`:
+/// 1. Synchronously closes the execution fence & bumps `userInputGeneration` BEFORE anything else.
+/// 2. Releases AI-held mouse buttons & modifiers to the original target.
+/// 3. Warps OS cursor to `userVirtualPoint` (`A`) and unhides cursor if hidden.
+/// 4. Rewrites the intercepted `CGEvent.location = A` synchronously so the first click lands on `A`
+///    (never on AI's displaced `B`!), fail-closed swallowing & aborting `Drive` if warp/rewrite fails!
+public final class PointerController: @unchecked Sendable {
+    public static let moveCooldownMs: Double = 600.0
+    public static let scrollCooldownMs: Double = 800.0
+    public static let clickOrKeyCooldownMs: Double = 1000.0
+
+    private let lock = NSLock()
+    private var currentState: PointerControlState = .idle
+    private var userVirtualPoint: CGPoint = .zero
+    private var agentHardwarePoint: CGPoint = .zero
+    private var cursorHiddenByController = false
+    private var lastTakeoverMonotonicMs: Double = -1e9
+    private var requiredCooldownMs: Double = 0.0
+    private var pictureRequiredAfterMonotonicMs: Double = -1e9
+    private var screenBoundsUnion = CGRect(x: -16384, y: -16384, width: 32768, height: 32768)
+
+    private let hideSystemCursorApplier: @Sendable () -> Bool
+    private let showSystemCursorApplier: @Sendable () -> Void
+    private let warpSystemCursorApplier: @Sendable (CGPoint) -> Bool
+    private let trackVirtualPointWithoutCursorHide: Bool
+
+    public var onCloseFenceAndBumpUserGeneration: (@Sendable () -> UInt64)?
+    public var onReleaseAIHeldInputs: (@Sendable () -> Void)?
+    public var onVisualStateChanged: (@Sendable (PointerControlState, CGPoint, CGPoint) -> Void)?
+    public var onFailClosedAbortDrive: (@Sendable (String) -> Void)?
+
+    public init(
+        trackVirtualPointWithoutCursorHide: Bool = true,
+        hideSystemCursorApplier: (@Sendable () -> Bool)? = nil,
+        showSystemCursorApplier: (@Sendable () -> Void)? = nil,
+        warpSystemCursorApplier: (@Sendable (CGPoint) -> Bool)? = nil
+    ) {
+        self.trackVirtualPointWithoutCursorHide = trackVirtualPointWithoutCursorHide
+        self.hideSystemCursorApplier = hideSystemCursorApplier ?? { false }
+        self.showSystemCursorApplier = showSystemCursorApplier ?? {
+            _ = CGDisplayShowCursor(CGMainDisplayID())
+        }
+        self.warpSystemCursorApplier = warpSystemCursorApplier ?? { target in
+            CGWarpMouseCursorPosition(target) == .success
+        }
+    }
+
+    public var state: PointerControlState {
+        lock.withLock { currentState }
+    }
+
+    public var currentPoints: (userVirtual: CGPoint, agentHardware: CGPoint) {
+        lock.withLock { (userVirtualPoint, agentHardwarePoint) }
+    }
+
+    public func updateScreenUnionBounds(_ bounds: CGRect) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        lock.withLock { screenBoundsUnion = bounds }
+    }
+
+    @discardableResult
+    public func enterDriveControl(initialPoint: CGPoint) -> PointerControlState {
+        let didHide = hideSystemCursorApplier()
+        let nextState: PointerControlState = (didHide || trackVirtualPointWithoutCursorHide)
+            ? .sharedControl
+            : .systemCursor
+        lock.withLock {
+            currentState = nextState
+            userVirtualPoint = initialPoint
+            agentHardwarePoint = initialPoint
+            cursorHiddenByController = didHide
+        }
+        onVisualStateChanged?(nextState, initialPoint, initialPoint)
+        return nextState
+    }
+
+    public func exitDriveControl() {
+        let (wasHidden, userPt, agentPt, prevState) = lock.withLock { () -> (Bool, CGPoint, CGPoint, PointerControlState) in
+            let hidden = cursorHiddenByController
+            let prev = currentState
+            cursorHiddenByController = false
+            currentState = .idle
+            return (hidden, userVirtualPoint, agentHardwarePoint, prev)
+        }
+        if wasHidden || (prevState == .sharedControl && hypot(userPt.x - agentPt.x, userPt.y - agentPt.y) > 1.0) {
+            _ = warpSystemCursorApplier(userPt)
+            if wasHidden { showSystemCursorApplier() }
+        }
+        onVisualStateChanged?(.idle, userPt, agentPt)
+    }
+
+    public func recordAgentSyntheticMove(to point: CGPoint) {
+        let (st, userPt) = lock.withLock { () -> (PointerControlState, CGPoint) in
+            agentHardwarePoint = point
+            if currentState == .systemCursor {
+                userVirtualPoint = point
+            }
+            return (currentState, userVirtualPoint)
+        }
+        onVisualStateChanged?(st, userPt, point)
+    }
+
+    @discardableResult
+    public func accumulateUserVirtualDelta(dx: CGFloat, dy: CGFloat) -> CGPoint {
+        lock.withLock {
+            let b = screenBoundsUnion
+            userVirtualPoint = CGPoint(
+                x: max(b.minX, min(b.maxX - 1.0, userVirtualPoint.x + dx)),
+                y: max(b.minY, min(b.maxY - 1.0, userVirtualPoint.y + dy))
+            )
+            return userVirtualPoint
+        }
+    }
+
+    public func setUserVirtualPointForTesting(_ point: CGPoint) {
+        lock.withLock { userVirtualPoint = point }
+    }
+
+    /// Synchronously invalidates `SharedControl` on physical keyboard takeover during `Drive`,
+    /// closing the execution fence, releasing AI-held inputs, and restoring OS cursor to `userVirtualPoint`.
+    @discardableResult
+    public func handlePhysicalKeyTakeover(
+        nowMonotonicMs: Double = SkydiveProtocolConstants.monotonicNowMs()
+    ) -> UInt64? {
+        let snapshot: (state: PointerControlState, userPt: CGPoint, agentPt: CGPoint, wasHidden: Bool) = lock.withLock {
+            let st = currentState
+            let hidden = cursorHiddenByController
+            if st == .sharedControl || st == .systemCursor || st == .userTakeover {
+                lastTakeoverMonotonicMs = nowMonotonicMs
+                requiredCooldownMs = max(requiredCooldownMs, Self.clickOrKeyCooldownMs)
+                pictureRequiredAfterMonotonicMs = nowMonotonicMs
+            }
+            if st == .sharedControl || st == .systemCursor {
+                currentState = .userTakeover
+                cursorHiddenByController = false
+            }
+            return (st, userVirtualPoint, agentHardwarePoint, hidden)
+        }
+        guard snapshot.state == .sharedControl || snapshot.state == .systemCursor else { return nil }
+        let gen = onCloseFenceAndBumpUserGeneration?() ?? 1
+        onReleaseAIHeldInputs?()
+        if snapshot.state == .sharedControl {
+            _ = warpSystemCursorApplier(snapshot.userPt)
+            if snapshot.wasHidden { showSystemCursorApplier() }
+        }
+        onVisualStateChanged?(.userTakeover, snapshot.userPt, snapshot.agentPt)
+        return gen
+    }
+
+    public func handlePhysicalPointerEvent(
+        type: CGEventType,
+        event: CGEvent?,
+        deltaX: CGFloat = 0,
+        deltaY: CGFloat = 0,
+        nowMonotonicMs: Double = SkydiveProtocolConstants.monotonicNowMs()
+    ) -> PhysicalPointerInterceptOutcome {
+        let rawLocation = event?.location ?? .zero
+        let isClickOrDrag = (
+            type == .leftMouseDown ||
+            type == .rightMouseDown ||
+            type == .otherMouseDown ||
+            type == .leftMouseDragged ||
+            type == .rightMouseDragged ||
+            type == .otherMouseDragged
+        )
+        let isScroll = (type == .scrollWheel)
+        let cooldown = isClickOrDrag
+            ? Self.clickOrKeyCooldownMs
+            : (isScroll ? Self.scrollCooldownMs : Self.moveCooldownMs)
+
+        let snapshot: (state: PointerControlState, targetUserPt: CGPoint, agentPt: CGPoint, wasHidden: Bool) = lock.withLock {
+            let st = currentState
+            if st == .sharedControl && (deltaX != 0 || deltaY != 0) {
+                let b = screenBoundsUnion
+                userVirtualPoint = CGPoint(
+                    x: max(b.minX, min(b.maxX - 1.0, userVirtualPoint.x + deltaX)),
+                    y: max(b.minY, min(b.maxY - 1.0, userVirtualPoint.y + deltaY))
+                )
+            } else if st == .userTakeover {
+                userVirtualPoint = rawLocation
+            }
+            if st == .sharedControl || st == .systemCursor || st == .userTakeover {
+                lastTakeoverMonotonicMs = nowMonotonicMs
+                requiredCooldownMs = max(requiredCooldownMs, cooldown)
+                pictureRequiredAfterMonotonicMs = nowMonotonicMs
+            }
+            let hidden = cursorHiddenByController
+            if st == .sharedControl || st == .systemCursor {
+                currentState = .userTakeover
+                cursorHiddenByController = false
+            }
+            return (st, userVirtualPoint, agentHardwarePoint, hidden)
+        }
+
+        guard snapshot.state == .sharedControl else {
+            if snapshot.state == .systemCursor {
+                _ = onCloseFenceAndBumpUserGeneration?()
+                onReleaseAIHeldInputs?()
+                onVisualStateChanged?(.userTakeover, rawLocation, snapshot.agentPt)
+            }
+            return .passThrough(rawLocation)
+        }
+
+        // 1. Synchronously close execution fence & bump user generation BEFORE anything else!
+        let bumpedUserGen = onCloseFenceAndBumpUserGeneration?() ?? 1
+        // 2. Release AI-held mouse buttons & modifiers.
+        onReleaseAIHeldInputs?()
+        // 3. Warp OS hardware cursor from AI's `B` back to user's `userVirtualPoint` (`A`).
+        let warpOK = warpSystemCursorApplier(snapshot.targetUserPt)
+        if snapshot.wasHidden {
+            showSystemCursorApplier()
+        }
+        // 4. Fail-closed swallow if warp or `CGEvent.location` rewrite fails on click/drag/scroll!
+        if !warpOK && (isClickOrDrag || isScroll) {
+            onFailClosedAbortDrive?("cursor_warp_failed")
+            onVisualStateChanged?(.idle, snapshot.targetUserPt, snapshot.agentPt)
+            return .swallowAndAbortDrive(reason: "cursor_warp_failed", userInputGeneration: bumpedUserGen)
+        }
+        if let cgEvent = event {
+            cgEvent.location = snapshot.targetUserPt
+            let verifyLoc = cgEvent.location
+            let rewriteOK = hypot(verifyLoc.x - snapshot.targetUserPt.x, verifyLoc.y - snapshot.targetUserPt.y) <= 1.0
+            if !rewriteOK && (isClickOrDrag || isScroll) {
+                onFailClosedAbortDrive?("cg_event_location_rewrite_failed")
+                onVisualStateChanged?(.idle, snapshot.targetUserPt, snapshot.agentPt)
+                return .swallowAndAbortDrive(reason: "cg_event_location_rewrite_failed", userInputGeneration: bumpedUserGen)
+            }
+        } else if isClickOrDrag || isScroll {
+            onFailClosedAbortDrive?("missing_cg_event_for_rewrite")
+            onVisualStateChanged?(.idle, snapshot.targetUserPt, snapshot.agentPt)
+            return .swallowAndAbortDrive(reason: "missing_cg_event_for_rewrite", userInputGeneration: bumpedUserGen)
+        }
+
+        onVisualStateChanged?(.userTakeover, snapshot.targetUserPt, snapshot.agentPt)
+        return .passThroughRewrittenToUserPoint(
+            originalLocation: rawLocation,
+            userPoint: snapshot.targetUserPt,
+            userInputGeneration: bumpedUserGen
+        )
+    }
+
+    public func canResumeAfterTakeover(
+        nowMonotonicMs: Double,
+        latestFrameCapturedMonotonicMs: Double
+    ) -> Bool {
+        let (st, lastMs, cooldown, picAfter) = lock.withLock {
+            (currentState, lastTakeoverMonotonicMs, requiredCooldownMs, pictureRequiredAfterMonotonicMs)
+        }
+        guard st == .userTakeover else { return st == .sharedControl || st == .systemCursor }
+        guard (nowMonotonicMs - lastMs) >= cooldown else { return false }
+        guard latestFrameCapturedMonotonicMs > picAfter else { return false }
+        return true
+    }
+
+    @discardableResult
+    public func resumeDriveControlIfEligible(
+        nowMonotonicMs: Double,
+        latestFrameCapturedMonotonicMs: Double,
+        currentOSCursorPoint: CGPoint
+    ) -> Bool {
+        guard canResumeAfterTakeover(
+            nowMonotonicMs: nowMonotonicMs,
+            latestFrameCapturedMonotonicMs: latestFrameCapturedMonotonicMs
+        ) else {
+            return false
+        }
+        lock.withLock { requiredCooldownMs = 0 }
+        _ = enterDriveControl(initialPoint: currentOSCursorPoint)
+        return true
+    }
+}
