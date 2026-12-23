@@ -62,8 +62,8 @@ function makeSseResponse(events: readonly string[]): Response {
   });
 }
 
-describe("MiniSkydive Surgical Borrowings (Part A)", () => {
-  it("A1: detectActionCycle detects k=1, k=2, and k=3 cycles and ignores non-cycles", () => {
+describe("Planner Loop, Context Compaction & Pointer Calibration", () => {
+  it("detectActionCycle detects k=1, k=2, and k=3 cycles and ignores non-cycles", () => {
     expect(detectActionCycle([])).toBe(0);
     expect(detectActionCycle(["click 1 1"])).toBe(0);
     expect(detectActionCycle(["A", "A"])).toBe(1);
@@ -73,7 +73,7 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
     expect(detectActionCycle(["X", "A", "B", "A", "B"])).toBe(2);
   });
 
-  it("A1: PlannerLoop steers on 2-step oscillation and halts stuck_loop on repeat, while ignoring pure wait bursts", async () => {
+  it("PlannerLoop steers on 2-step oscillation and halts stuck_loop on repeat, while allowing forward progress and pure wait bursts", async () => {
     const comp = new MultiDisplayComposition();
     const fence = new DisplayFrameFence(comp);
     const ring = new FrameRing(16);
@@ -312,7 +312,7 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
     expect(waitResult.doneSummary).toBe("animation finished");
   });
 
-  it("A2: ContextCompactor uses 12->6 hysteresis block compaction and OpenAIModelAdapter preserves byte-identical KV prefix + parses cachedInputTokens", async () => {
+  it("ContextCompactor uses 12->6 hysteresis block compaction and OpenAICompatibleModelAdapter preserves byte-identical KV prefix and parses cachedInputTokens", async () => {
     const compactor = new ContextCompactor();
     const history: TurnHistoryEntry[] = [];
     for (let i = 1; i <= 12; i += 1) {
@@ -336,7 +336,7 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
     expect(compacted.recentHistory).toHaveLength(6);
     expect(compacted.compactedSummary).toContain("Compacted Window #2");
 
-    // Verify OpenAIModelAdapter keeps messages[0..n-1] byte-identical across
+    // Verify OpenAICompatibleModelAdapter keeps messages[0..n-1] byte-identical across
     // turns, anchors compactedSummary right after messages[0], uses temp=0.1,
     // and parses cached_tokens / prompt_cache_hit_tokens into cachedInputTokens.
     const capturedBodies: Array<Record<string, unknown>> = [];
@@ -432,7 +432,7 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
     expect(usages[1]?.cachedInputTokens).toBe(1050);
   });
 
-  it("A3: OpenAICompatibleModelAdapter never converts reasoning into commands", async () => {
+  it("OpenAICompatibleModelAdapter never converts reasoning into commands", async () => {
     const requests: Array<Record<string, unknown>> = [];
     const adapter = new OpenAICompatibleModelAdapter({
       baseUrl: "http://127.0.0.1:9999/v1",
@@ -470,7 +470,7 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
     expect(output).toBe("");
   });
 
-  it("A3: LineParser normalizes 0..1 fractional coords, strips DSML tags, and strips trailing # comments preserving #N and #RRGGBB", () => {
+  it("LineParser normalizes 0..1 fractional coords, strips DSML tags, and strips trailing # comments preserving #N and #RRGGBB", () => {
     const normParser = new LineParser({ coordinateSpace: "norm1000" });
     const fracNorm = normParser.parseLine("click 0.52 0.38 left");
     expect(fracNorm.ok).toBe(true);
@@ -532,7 +532,7 @@ describe("MiniSkydive Surgical Borrowings (Part A)", () => {
     }
   });
 
-  it("A4: media.frame.meta validates last_pointer_marker and buildFencedPlannerPrompt adds crosshair calibration hint", () => {
+  it("media.frame.meta validates last_pointer_marker and buildFencedPlannerPrompt adds crosshair calibration hint", () => {
     const valid = validateCompanionMessage({
       type: "media.frame.meta",
       id: "m1",

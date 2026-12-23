@@ -16,7 +16,8 @@
     "format": "prettier . --write",
     "format:check": "prettier . --check",
     "open-skydive": "node packages/cli/bin/open-skydive.mjs",
-    "check": "pnpm build && pnpm typecheck && pnpm lint && pnpm test"
+    "check:brand": "node scripts/check-brand.mjs",
+    "check": "pnpm build && pnpm typecheck && pnpm lint && pnpm test && pnpm check:brand"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",

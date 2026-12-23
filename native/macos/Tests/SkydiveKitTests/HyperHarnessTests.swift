@@ -538,7 +538,7 @@ final class HyperHarnessTests: XCTestCase {
         XCTAssertGreaterThan(coord.currentCancelGenerationForTesting(), genBefore)
     }
 
-    // MARK: - MiniSkydive Borrowing B1: In-Memory Post-Action Red Crosshair
+    // MARK: - In-Memory Post-Action Crosshair
 
     func testPointerCrosshairRendererDrawsRedCrosshairAtExactTopDownPixel() {
         let w = 128
@@ -607,7 +607,7 @@ final class HyperHarnessTests: XCTestCase {
         ))
     }
 
-    // MARK: - MiniSkydive Borrowing B2: Menu-Bar & HUD Exclusion in FrameChangeDetector
+    // MARK: - Menu-Bar & HUD Exclusion in FrameChangeDetector
 
     func testFrameChangeDetectorSkipsMenuBarClockAndExcludedHUDRects() {
         let detector = FrameChangeDetector(gridWidth: 80, gridHeight: 80, deltaThreshold: 2.5, maxKeepaliveInterval: 10.0)
@@ -643,7 +643,7 @@ final class HyperHarnessTests: XCTestCase {
         XCTAssertTrue(detector.evaluate(lumaGrid: bodyEdit, now: 103.0, ignoreNormalizedRects: [hudRect]).changed)
     }
 
-    // MARK: - MiniSkydive Borrowing B3: UnconstrainedOverlayPanel & Glass Backdrop
+    // MARK: - Unconstrained Overlay Panel & Glass Backdrop
 
     func testOverlayPanelConstrainFrameRectPreservesFullScreenAndGlassBackdropBuilds() {
         let fullRect = NSRect(x: 0, y: 0, width: 1728, height: 1117)
