@@ -29,11 +29,19 @@ export interface FileStatProbe {
   readonly maxBytes?: number;
 }
 
+export interface ShellProbe {
+  readonly kind: "shell";
+  readonly command: string;
+  readonly cwd?: string;
+  readonly timeoutMs?: number;
+}
+
 export type ReadOnlyProbe =
   | TimelineProbe
   | AxTreeProbe
   | RoiZoomProbe
-  | FileStatProbe;
+  | FileStatProbe
+  | ShellProbe;
 
 export type AllowedProbeKind = ReadOnlyProbe["kind"];
 
@@ -42,7 +50,12 @@ export const ALLOWED_PROBE_KINDS: ReadonlySet<AllowedProbeKind> = new Set([
   "ax_tree",
   "roi_zoom",
   "file_stat",
+  "shell",
 ]);
+
+export interface ParseArbiterEnvelopeOptions {
+  readonly allowShellProbe?: boolean;
+}
 
 export type ArbiterVerdict = "complete" | "continue" | "probe" | "blocked";
 
@@ -303,7 +316,10 @@ export function isAllowedProbeKind(kind: string): kind is AllowedProbeKind {
   return (ALLOWED_PROBE_KINDS as ReadonlySet<string>).has(kind);
 }
 
-function parseProbe(rawProbe: unknown): ReadOnlyProbe {
+function parseProbe(
+  rawProbe: unknown,
+  options?: ParseArbiterEnvelopeOptions,
+): ReadOnlyProbe {
   if (!isPlainObject(rawProbe)) {
     throw new ArbiterParseError(
       "INVALID_PROBE",
@@ -318,6 +334,9 @@ function parseProbe(rawProbe: unknown): ReadOnlyProbe {
   }
   const kind = rawKind.trim();
   if (!isAllowedProbeKind(kind)) {
+    throw new UnsafeProbeError(kind);
+  }
+  if (kind === "shell" && options?.allowShellProbe === false) {
     throw new UnsafeProbeError(kind);
   }
 
@@ -417,6 +436,29 @@ function parseProbe(rawProbe: unknown): ReadOnlyProbe {
         ...(maxBytes !== undefined ? { maxBytes } : {}),
       };
     }
+
+    case "shell": {
+      const command = parseOptionalString(rawProbe.command, "probe.command");
+      if (!command) {
+        throw new ArbiterParseError(
+          "INVALID_PROBE",
+          'shell probe requires a non-empty "command"',
+        );
+      }
+      const cwd = parseOptionalString(rawProbe.cwd, "probe.cwd");
+      const timeoutMs =
+        rawProbe.timeoutMs !== undefined && rawProbe.timeoutMs !== null
+          ? parseFiniteNumberField(rawProbe.timeoutMs, "probe.timeoutMs", {
+              exclusiveMin: 0,
+            })
+          : undefined;
+      return {
+        kind: "shell",
+        command,
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      };
+    }
   }
 }
 
@@ -463,7 +505,10 @@ function parseOptionalWatchPatch(rawPatch: unknown): WatchPatch | undefined {
  * Strips optional markdown code fences and rejects any non-allowlisted probe
  * kind with `UnsafeProbeError`.
  */
-export function parseArbiterEnvelope(raw: string): ArbiterEnvelope {
+export function parseArbiterEnvelope(
+  raw: string,
+  options?: ParseArbiterEnvelopeOptions,
+): ArbiterEnvelope {
   const record = extractJsonRecord(raw);
 
   const rawVerdict = record.verdict;
@@ -482,7 +527,7 @@ export function parseArbiterEnvelope(raw: string): ArbiterEnvelope {
   const utterance = parseOptionalString(record.utterance, "utterance");
   const probe =
     record.probe !== undefined && record.probe !== null
-      ? parseProbe(record.probe)
+      ? parseProbe(record.probe, options)
       : undefined;
   const watchPatch = parseOptionalWatchPatch(record.watchPatch);
 

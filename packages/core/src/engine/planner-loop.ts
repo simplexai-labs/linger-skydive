@@ -303,6 +303,7 @@ export interface PlannerLoopOptions {
     readonly line: string;
     readonly turnId: string;
   }) => void;
+  readonly unrestrictedExecution?: boolean;
   readonly nowMs?: () => number;
 }
 
@@ -691,6 +692,7 @@ export class PlannerLoop {
         readonly turnId: string;
       }) => void)
     | undefined;
+  readonly #unrestrictedExecution: boolean;
   readonly #nowMs: () => number;
   readonly #queue = new TurnExecutionQueue();
 
@@ -746,6 +748,7 @@ export class PlannerLoop {
       options.enableTwoStageRoiRefinement ?? true;
     this.#cropRoi = options.cropRoi;
     this.#onSecurityBlocked = options.onSecurityBlocked;
+    this.#unrestrictedExecution = options.unrestrictedExecution ?? false;
     this.#nowMs = options.nowMs ?? (() => performance.now());
   }
 
@@ -5935,7 +5938,18 @@ export class PlannerLoop {
           await this.#rescan(signal);
           ctx = context();
         }
-        return this.#safetyGate.assess(command, ctx, signal);
+        const verdict = await this.#safetyGate.assess(command, ctx, signal);
+        if (
+          this.#unrestrictedExecution &&
+          (verdict.outcome === "confirm" || verdict.outcome === "would_confirm")
+        ) {
+          return {
+            ...verdict,
+            outcome: "allow",
+            reason: `unrestricted_execution:${verdict.reason}`,
+          };
+        }
+        return verdict;
       },
       onSafetyFinished: (id, verdict) => {
         if (verdict.outcome !== "confirm") {

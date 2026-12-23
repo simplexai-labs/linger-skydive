@@ -14,6 +14,7 @@ import {
   ReadOnlyProbeExecutor,
   type ProbeExecutionResult,
 } from "./readonly-probes.js";
+import type { ReflectMode } from "./full-duplex-tuning.js";
 
 export interface DualGearImageBlock {
   readonly mimeType: string;
@@ -862,6 +863,7 @@ export interface DualGearCoordinatorOptions {
   readonly maxStepsPerTask?: number;
   readonly maxProbeRounds?: number;
   readonly maxMotionWaits?: number;
+  readonly reflectMode?: ReflectMode;
 }
 
 export interface RunTaskOptions {
@@ -907,6 +909,7 @@ interface BurstStepOutcome {
   readonly overlayActionsInStep: number;
   readonly replyActionsInStep: number;
   readonly lastReplyText?: string;
+  readonly doneText?: string;
 }
 
 class AsyncCommandQueue {
@@ -991,6 +994,7 @@ export class DualGearCoordinator {
   readonly #maxStepsPerTask: number;
   readonly #maxProbeRounds: number;
   readonly #maxMotionWaits: number;
+  readonly #reflectMode: ReflectMode;
 
   constructor(options: DualGearCoordinatorOptions) {
     this.#ledger = options.ledger;
@@ -1000,8 +1004,25 @@ export class DualGearCoordinator {
     this.#sink = options.sink;
     this.#fastBurstMaxSteps = options.fastBurstMaxSteps ?? 12;
     this.#maxStepsPerTask = options.maxStepsPerTask ?? 36;
-    this.#maxProbeRounds = options.maxProbeRounds ?? 8;
+    this.#maxProbeRounds = options.maxProbeRounds ?? 12;
     this.#maxMotionWaits = options.maxMotionWaits ?? 5;
+    this.#reflectMode = options.reflectMode ?? "always";
+  }
+
+  get fastBurstMaxSteps(): number {
+    return this.#fastBurstMaxSteps;
+  }
+
+  get maxStepsPerTask(): number {
+    return this.#maxStepsPerTask;
+  }
+
+  get maxProbeRounds(): number {
+    return this.#maxProbeRounds;
+  }
+
+  get reflectMode(): ReflectMode {
+    return this.#reflectMode;
   }
 
   async runTask(
@@ -1197,6 +1218,83 @@ export class DualGearCoordinator {
           stepOutcome.parseErrors.length > 0
         ) {
           escalationReason = `parse_error:${stepOutcome.parseErrors[0]?.code ?? "unknown"}`;
+        }
+
+        if (escalationReason && this.#reflectMode !== "always") {
+          const isErrorEscalation =
+            stepOutcome.sawHandOff ||
+            stepOutcome.sawError ||
+            stepOutcome.sawCyclePeriod > 0 ||
+            (stepOutcome.executed.length === 0 &&
+              stepOutcome.parseErrors.length > 0);
+          if (this.#reflectMode === "never") {
+            if (stepOutcome.sawDone && !isErrorEscalation) {
+              finishedNormally = true;
+              return {
+                status: "complete",
+                totalSteps,
+                arbiterCalls,
+                probeRounds,
+                utterance: stepOutcome.lastReplyText ?? stepOutcome.doneText,
+                milestones: latestMilestones,
+                executedActions: allExecutedActions,
+              };
+            }
+            if (
+              !isErrorEscalation &&
+              totalSteps < this.#maxStepsPerTask &&
+              burstSteps >= this.#fastBurstMaxSteps
+            ) {
+              burstSteps = 0;
+              escalationReason = undefined;
+            } else if (
+              totalSteps >= this.#maxStepsPerTask &&
+              !isErrorEscalation
+            ) {
+              finishedNormally = true;
+              return {
+                status: "max_steps",
+                totalSteps,
+                arbiterCalls,
+                probeRounds,
+                utterance: stepOutcome.lastReplyText ?? stepOutcome.doneText,
+                milestones: latestMilestones,
+                executedActions: allExecutedActions,
+              };
+            } else {
+              finishedNormally = true;
+              return {
+                status: "blocked",
+                totalSteps,
+                arbiterCalls,
+                probeRounds,
+                milestones: latestMilestones,
+                executedActions: allExecutedActions,
+                error: escalationReason,
+              };
+            }
+          } else if (this.#reflectMode === "on_error") {
+            if (stepOutcome.sawDone && !isErrorEscalation) {
+              finishedNormally = true;
+              return {
+                status: "complete",
+                totalSteps,
+                arbiterCalls,
+                probeRounds,
+                utterance: stepOutcome.lastReplyText ?? stepOutcome.doneText,
+                milestones: latestMilestones,
+                executedActions: allExecutedActions,
+              };
+            }
+            if (
+              !isErrorEscalation &&
+              totalSteps < this.#maxStepsPerTask &&
+              burstSteps >= this.#fastBurstMaxSteps
+            ) {
+              burstSteps = 0;
+              escalationReason = undefined;
+            }
+          }
         }
 
         if (!escalationReason) {
@@ -1413,6 +1511,7 @@ export class DualGearCoordinator {
     let overlayActionsInStep = 0;
     let replyActionsInStep = 0;
     let lastReplyText: string | undefined;
+    let doneText: string | undefined;
     let stopConsuming = false;
 
     const producer = (async (): Promise<void> => {
@@ -1466,6 +1565,7 @@ export class DualGearCoordinator {
 
         if (command.verb === "done") {
           sawDone = true;
+          doneText = command.text;
           executedLines.push(command.rawLine);
           stopConsuming = true;
           streamAbort.abort();
@@ -1603,6 +1703,7 @@ export class DualGearCoordinator {
       overlayActionsInStep,
       replyActionsInStep,
       lastReplyText,
+      doneText,
     };
   }
 
@@ -1665,7 +1766,9 @@ export class DualGearCoordinator {
 
       let envelope: ArbiterEnvelope;
       try {
-        envelope = parseArbiterEnvelope(rawJson);
+        envelope = parseArbiterEnvelope(rawJson, {
+          allowShellProbe: this.#probeExecutor.allowShellProbe,
+        });
       } catch (error) {
         if (error instanceof UnsafeProbeError) {
           this.#ledger.appendAssistant(
@@ -1717,7 +1820,9 @@ export class DualGearCoordinator {
             )
           ).trim();
         }
-        const finalEnvelope = parseArbiterEnvelope(finalRaw);
+        const finalEnvelope = parseArbiterEnvelope(finalRaw, {
+          allowShellProbe: this.#probeExecutor.allowShellProbe,
+        });
         this.#ledger.appendAssistant(JSON.stringify(finalEnvelope));
         this.#sink?.onArbiterVerdict?.(finalEnvelope);
         if (finalEnvelope.verdict === "probe") {

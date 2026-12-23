@@ -10,4 +10,5 @@ export * from "./arbiter-types.js";
 export type { WatchPatch as ArbiterWatchPatch } from "./arbiter-types.js";
 export * from "./readonly-probes.js";
 export * from "./dual-gear-coordinator.js";
+export * from "./full-duplex-tuning.js";
 export * from "./full-duplex-orchestrator.js";

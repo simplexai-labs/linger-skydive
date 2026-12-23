@@ -75,14 +75,25 @@ it("returns an isolated diagnostic to the control request without saving it or r
   }
   try {
     await client.connect(true);
+    expect(engine.getSettingsState().sendSystemAudio).toBe(true);
+    const audioOff = await set("audio-off", "sendSystemAudio", "false");
+    expect(audioOff.error).toBeUndefined();
+    expect(audioOff.send_system_audio).toBe(false);
     expect(engine.getSettingsState().sendSystemAudio).toBe(false);
-    const audio = await set("audio", "sendSystemAudio", "true");
-    expect(audio.error).toContain("microphone only");
-    expect(control(audio.sections, "sendSystemAudio")).toMatchObject({
-      enabled: false,
+    expect(control(audioOff.sections, "sendSystemAudio")).toMatchObject({
+      enabled: true,
       value: "false",
-      hint: audio.error,
+      hint: expect.stringContaining("excludes Skydive playback"),
     });
+    const audioOn = await set("audio-on", "sendSystemAudio", "true");
+    expect(audioOn.error).toBeUndefined();
+    expect(audioOn.send_system_audio).toBe(true);
+    expect(engine.getSettingsState().sendSystemAudio).toBe(true);
+    expect(control(audioOn.sections, "sendSystemAudio")).toMatchObject({
+      enabled: true,
+      value: "true",
+    });
+    updated.mockClear();
     expect(check).not.toHaveBeenCalled();
     const state = engine.getSettingsState();
     const result = await set("check", "runDryRunCheck", "ready");

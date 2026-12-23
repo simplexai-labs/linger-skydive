@@ -84,6 +84,11 @@ import {
   type ProbeImageAttachment,
   type ReadOnlyProbeExecutorOptions,
 } from "./readonly-probes.js";
+import {
+  createFullDuplexTuning,
+  type FullDuplexRuntimeTuning,
+  type ReflectMode,
+} from "./full-duplex-tuning.js";
 
 const DEFAULT_KEEP_RECENT_IMAGES_AFTER_PRUNE = 2;
 const DEFAULT_MAX_MOTION_TRAJECTORY_FRAMES = 4;
@@ -352,6 +357,8 @@ export interface FullDuplexOrchestratorOptions {
   readonly maxStepsPerTask?: number;
   readonly maxProbeRounds?: number;
   readonly maxMotionWaits?: number;
+  readonly reflectMode?: ReflectMode;
+  readonly tuning?: Partial<FullDuplexRuntimeTuning>;
   readonly nowMs?: () => number;
 }
 
@@ -411,6 +418,7 @@ export interface FullDuplexOrchestratorStats {
 export class FullDuplexSessionOrchestrator {
   readonly targetOs: TargetDesktopOS;
   readonly coordSpace: DualGearCoordSpace;
+  readonly tuning: FullDuplexRuntimeTuning;
   readonly providerProfile: ProviderCapabilityProfile;
   readonly ledger: PrefixLedger;
   readonly vault: EpisodicTimelineVault;
@@ -450,6 +458,7 @@ export class FullDuplexSessionOrchestrator {
 
   constructor(options: FullDuplexOrchestratorOptions) {
     this.#nowMs = options.nowMs ?? (() => Date.now());
+    this.tuning = createFullDuplexTuning(options.tuning);
     this.targetOs =
       options.targetOs ?? (process.platform === "win32" ? "windows" : "macos");
     this.coordSpace = options.coordSpace ?? "pixel";
@@ -483,7 +492,8 @@ export class FullDuplexSessionOrchestrator {
     this.#pullFreshFrame = options.pullFreshFrame;
     this.#useFreshFrameFence =
       options.useFreshFrameFence ?? Boolean(options.pullFreshFrame);
-    this.#freshFrameTimeoutMs = options.freshFrameTimeoutMs;
+    this.#freshFrameTimeoutMs =
+      options.freshFrameTimeoutMs ?? this.tuning.postActionFreshTimeoutMs;
     this.#freshFramePollIntervalMs = options.freshFramePollIntervalMs;
 
     const systemPrompt = buildSharedDualGearSystemPrompt({
@@ -492,6 +502,10 @@ export class FullDuplexSessionOrchestrator {
     });
 
     this.ledger = new PrefixLedger(systemPrompt, {
+      hardWatermarkRatio: this.tuning.evictHighRatio,
+      idleWatermarkRatio: this.tuning.rolloverIdleRatio,
+      targetRatio: this.tuning.evictTargetRatio,
+      imageTokenEstimate: this.tuning.imageTokenEstimate,
       ...options.ledgerOptions,
       nowMs: this.#nowMs,
     });
@@ -532,11 +546,15 @@ export class FullDuplexSessionOrchestrator {
     }
 
     this.onsetTracker = new OnsetFrameAnchorTracker(options.onsetOptions);
-    this.motionRecorder = new ThinkMotionRecorder(
-      options.motionRecorderOptions,
-    );
+    this.motionRecorder = new ThinkMotionRecorder({
+      intervalMs: this.tuning.thinkFrameIntervalMs,
+      minChangeRatio: this.tuning.activeStreamMinChangeRatio,
+      ...options.motionRecorderOptions,
+    });
 
     this.probeExecutor = new ReadOnlyProbeExecutor({
+      allowShellProbe: this.tuning.allowSlowShell,
+      shellTimeoutMs: this.tuning.slowShellTimeoutMs,
       ...options.probeOptions,
       timelineRecall:
         options.probeOptions?.timelineRecall ??
@@ -576,7 +594,9 @@ export class FullDuplexSessionOrchestrator {
 
     this.speculative = new SpeculativePartialController({
       platform: this.targetOs,
-      minPartialChars: options.minPartialChars,
+      enabled: this.tuning.earlyActionOnPartial,
+      minChars: options.minPartialChars ?? this.tuning.earlyActionMinChars,
+      maxPerUtterance: this.tuning.earlyActionMaxPerUtterance,
       runSpeculativeProbe: options.runSpeculativeProbe,
       onDeferredActions: options.onDeferredSpeculativeActions,
       dispatchAction: async (action, source) => {
@@ -594,13 +614,22 @@ export class FullDuplexSessionOrchestrator {
       },
     });
 
+    const proactiveWatchEnabled =
+      options.allowProactiveWatch ??
+      (options.tuning?.proactiveScreenWatch !== undefined
+        ? options.tuning.proactiveScreenWatch
+        : this.providerProfile.allowProactiveWatchByDefault &&
+          this.tuning.proactiveScreenWatch);
+
     this.proactiveWatch = new ProactiveWatchController({
-      enabled:
-        options.allowProactiveWatch ??
-        this.providerProfile.allowProactiveWatchByDefault,
-      postActionCooldownMs: options.watchPostActionCooldownMs,
-      minIntervalMs: options.watchMinIntervalMs,
-      minChangeRatio: options.watchMinChangeRatio,
+      enabled: proactiveWatchEnabled,
+      postActionCooldownMs:
+        options.watchPostActionCooldownMs ??
+        this.tuning.watchPostActionCooldownMs,
+      minIntervalMs:
+        options.watchMinIntervalMs ?? this.tuning.watchMinIntervalMs,
+      minChangeRatio:
+        options.watchMinChangeRatio ?? this.tuning.watchMinChangeRatio,
       now: this.#nowMs,
       isIdle: () => !this.#activeGoal && !this.#closed,
       runWatchProbe: async (watchFrame, activeWatches, signal) => {
@@ -923,10 +952,12 @@ export class FullDuplexSessionOrchestrator {
       executor: wrappedExecutor,
       probeExecutor: this.probeExecutor,
       sink: wrappedSink,
-      fastBurstMaxSteps: options.fastBurstMaxSteps,
-      maxStepsPerTask: options.maxStepsPerTask,
-      maxProbeRounds: options.maxProbeRounds,
+      fastBurstMaxSteps:
+        options.fastBurstMaxSteps ?? this.tuning.fastBurstMaxSteps,
+      maxStepsPerTask: options.maxStepsPerTask ?? this.tuning.maxStepsPerTask,
+      maxProbeRounds: options.maxProbeRounds ?? this.tuning.slowMaxToolRounds,
       maxMotionWaits: options.maxMotionWaits,
+      reflectMode: options.reflectMode ?? this.tuning.reflectMode,
     });
   }
 
@@ -1296,7 +1327,11 @@ export class FullDuplexSessionOrchestrator {
 
       rolledOver = this.ledger.rolloverIfIdle();
 
-      if (this.ledger.needsPrefill && this.#prefillRunner) {
+      if (
+        this.tuning.prefillOnRollover &&
+        this.ledger.needsPrefill &&
+        this.#prefillRunner
+      ) {
         prefilled = await this.ledger.warmPrefill(this.#prefillRunner);
       }
     }

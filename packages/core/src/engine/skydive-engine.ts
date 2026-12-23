@@ -148,6 +148,10 @@ import type {
   ReflexCommand,
 } from "./dual-gear-coordinator.js";
 import { FullDuplexSessionOrchestrator } from "./full-duplex-orchestrator.js";
+import {
+  createFullDuplexTuning,
+  type FullDuplexRuntimeTuning,
+} from "./full-duplex-tuning.js";
 import type { TargetDesktopOS } from "./prompt-composer.js";
 import type { ProactiveWatchEvaluationResult } from "../voice/proactive-watch.js";
 
@@ -236,6 +240,8 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly fallbackModelAdapters?: readonly ModelAdapter[];
   readonly dualGearDriver?: DualGearModelDriver;
   readonly enableDualGearInMainLoop?: boolean;
+  readonly tuning?: Partial<FullDuplexRuntimeTuning>;
+  readonly unrestrictedExecution?: boolean;
   readonly nowMs?: () => number;
 }
 
@@ -339,6 +345,8 @@ export class SkydiveEngine extends EventEmitter {
   readonly #speechHoldTimeoutMs: number;
   readonly #voice: VoiceSessionController;
   readonly #fullDuplex: FullDuplexSessionOrchestrator;
+  readonly #tuning: FullDuplexRuntimeTuning;
+  readonly #unrestrictedExecution: boolean;
   readonly #fullDuplexNowMs: () => number;
   readonly #vaultEnabled: boolean;
   readonly #fallbackModelAdapters: readonly ModelAdapter[];
@@ -525,6 +533,8 @@ export class SkydiveEngine extends EventEmitter {
     this.#enableLiveTyping = options.enableLiveTyping ?? true;
 
     this.#receiptTimeoutMs = options.commandResultTimeoutMs ?? 10_000;
+    this.#tuning = createFullDuplexTuning(options.tuning);
+    this.#unrestrictedExecution = options.unrestrictedExecution ?? false;
     this.#allowHardwareVerifiedSpeakerFullDuplex =
       options.allowHardwareVerifiedSpeakerFullDuplex ?? false;
     this.#actuatorLeaseTtlMs =
@@ -861,6 +871,7 @@ export class SkydiveEngine extends EventEmitter {
           },
         });
       },
+      unrestrictedExecution: this.#unrestrictedExecution,
       nowMs: this.#nowMs,
     });
 
@@ -889,6 +900,13 @@ export class SkydiveEngine extends EventEmitter {
       baseUrl: this.#settings.baseUrl || undefined,
       driver: dualGearDriver,
       executor: dualGearExecutor,
+      tuning: this.#tuning,
+      onsetOptions: {
+        systemAudioPolicy: {
+          enabled: this.#settings.sendSystemAudio,
+          excludesCurrentProcessAudio: true,
+        },
+      },
       vaultOptions: options.episodicVaultPath
         ? {
             dbPath: options.episodicVaultPath,
@@ -2095,6 +2113,14 @@ export class SkydiveEngine extends EventEmitter {
     return this.#settings;
   }
 
+  getFullDuplexTuning(): FullDuplexRuntimeTuning {
+    return this.#tuning;
+  }
+
+  get unrestrictedExecution(): boolean {
+    return this.#unrestrictedExecution;
+  }
+
   /** Prevent submissions to the previous provider while a replacement starts.
    * This is transient. Never persist it as a change to the enabled setting. */
   async withBackendChange<T>(change: () => Promise<T>): Promise<T> {
@@ -2133,6 +2159,7 @@ export class SkydiveEngine extends EventEmitter {
       error: result?.error,
       quiet_periods: this.#currentQuietPeriods(),
       pointer_speed_mode: this.#settings.pointerSpeedMode,
+      send_system_audio: this.#settings.sendSystemAudio,
     });
   }
 
@@ -2147,6 +2174,7 @@ export class SkydiveEngine extends EventEmitter {
       quiet_periods: this.#currentQuietPeriods(),
       pointer_speed_mode: this.#settings.pointerSpeedMode,
       enable_private_spi: this.#settings.enablePrivateSPI,
+      send_system_audio: this.#settings.sendSystemAudio,
     });
   }
 
@@ -2196,6 +2224,7 @@ export class SkydiveEngine extends EventEmitter {
           [
             "voiceSttEnabled",
             "opensWithVoice",
+            "sendSystemAudio",
             "enablePrivateSPI",
             "speculativeVoicePrefetch",
             "instantCommandsEnabled",
@@ -2248,12 +2277,19 @@ export class SkydiveEngine extends EventEmitter {
         this.#cancelSpeculativeRoute();
       }
     }
+    if (id === "sendSystemAudio" && !this.#fullDuplex.isClosed) {
+      this.#fullDuplex.onsetTracker.setSystemAudioPolicy({
+        enabled: this.#settings.sendSystemAudio,
+        excludesCurrentProcessAudio: true,
+      });
+    }
     if (
       id === "voiceMode" ||
       id === "voiceCloudProvider" ||
       id === "xaiVoice" ||
       id === "voiceSttEnabled" ||
       id === "opensWithVoice" ||
+      id === "sendSystemAudio" ||
       id === "systemPrompt"
     ) {
       if (this.#voiceConfigResolver) {
@@ -2281,6 +2317,7 @@ export class SkydiveEngine extends EventEmitter {
           "pointerSpeedMode",
           "launcherShortcut",
           "enablePrivateSPI",
+          "sendSystemAudio",
         ].includes(id)
       ) {
         this.#syncCompanionSettings(id === "launcherShortcut");
@@ -3585,7 +3622,9 @@ export class SkydiveEngine extends EventEmitter {
             ),
             ...(frameJpeg ? { frameJpeg } : {}),
             requiresVision: Boolean(frameJpeg),
-            enableThinking: false,
+            maxOutputTokens: this.#tuning.actionMaxTokens,
+            enableThinking: this.#tuning.reflexEnableThinking,
+            reasoningEffort: this.#tuning.reflexReasoningEffort,
             systemPrompt,
             taskSignal: signal,
           },
@@ -3614,7 +3653,9 @@ export class SkydiveEngine extends EventEmitter {
             ),
             ...(frameJpeg ? { frameJpeg } : {}),
             requiresVision: Boolean(frameJpeg),
-            enableThinking: true,
+            maxOutputTokens: this.#tuning.reflectMaxTokens,
+            enableThinking: this.#tuning.arbiterEnableThinking,
+            reasoningEffort: this.#tuning.arbiterReasoningEffort,
             systemPrompt,
             taskSignal: signal,
           },
@@ -3996,6 +4037,7 @@ export class SkydiveEngine extends EventEmitter {
         quiet_periods: this.#currentQuietPeriods(),
         pointer_speed_mode: this.#settings.pointerSpeedMode,
         enable_private_spi: this.#settings.enablePrivateSPI,
+        send_system_audio: this.#settings.sendSystemAudio,
         ...(this.#excludedWindowIds.length > 0
           ? { excluded_window_ids: this.#excludedWindowIds }
           : {}),

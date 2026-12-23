@@ -81,8 +81,8 @@ export interface SkydiveSettingsExtraInfo {
   readonly reusedByokSummary?: string;
 }
 
-const SYSTEM_AUDIO_UNAVAILABLE =
-  "System audio capture is unavailable. Voice input uses the microphone only.";
+const SYSTEM_AUDIO_HINT =
+  "Captures desktop system audio alongside microphone (excludes Skydive playback to avoid echo).";
 const STOP_SHORTCUT_HINT =
   "The stop shortcut is fixed. If unavailable, press Esc twice within one second.";
 const INPUT_STATUS_HINT =
@@ -114,8 +114,6 @@ export function createSkydiveSettingsState(
 
   return {
     ...merged,
-    // Older profiles could store true even though the capture path is mic-only.
-    sendSystemAudio: false,
     stopShortcut: DEFAULT_SKYDIVE_SETTINGS.stopShortcut,
     showInputStatusHUD: DEFAULT_SKYDIVE_SETTINGS.showInputStatusHUD,
     voiceMode: effectiveVoiceMode,
@@ -386,9 +384,9 @@ export function buildSkydiveSettingsSections(
           id: "sendSystemAudio",
           label: "Include System Audio",
           kind: "toggle",
-          value: "false",
-          enabled: false,
-          hint: SYSTEM_AUDIO_UNAVAILABLE,
+          value: String(state.sendSystemAudio),
+          enabled: true,
+          hint: SYSTEM_AUDIO_HINT,
         },
         {
           id: "voiceSttEnabled",
@@ -546,8 +544,17 @@ export function applySkydiveSettingUpdate(
       }
       return { ok: true, nextState: { ...state, launcherShortcut: trimmed } };
     }
-    case "sendSystemAudio":
-      return { ok: false, nextState: state, error: SYSTEM_AUDIO_UNAVAILABLE };
+    case "sendSystemAudio": {
+      const parsed = parseBooleanValue(value);
+      if (parsed === undefined) {
+        return {
+          ok: false,
+          nextState: state,
+          error: 'sendSystemAudio expects "true" or "false"',
+        };
+      }
+      return { ok: true, nextState: { ...state, sendSystemAudio: parsed } };
+    }
     case "stopShortcut":
       return { ok: false, nextState: state, error: STOP_SHORTCUT_HINT };
     case "showInputStatusHUD":

@@ -20,15 +20,8 @@ import {
 } from "../packages/core/src/engine/readonly-probes.js";
 
 describe("Arbiter envelope parser & unsafe probe rejection", () => {
-  it("rejects shell, bash, exec, and unknown probe kinds with UnsafeProbeError", () => {
-    for (const badKind of [
-      "shell",
-      "bash",
-      "exec",
-      "cmd",
-      "powershell",
-      "eval",
-    ]) {
+  it("rejects bash, exec, cmd, powershell, eval always, and rejects shell when allowShellProbe is false", () => {
+    for (const badKind of ["bash", "exec", "cmd", "powershell", "eval"]) {
       const raw = JSON.stringify({
         verdict: "probe",
         milestones: ["attempting unsafe probe"],
@@ -42,6 +35,20 @@ describe("Arbiter envelope parser & unsafe probe rejection", () => {
         expect((err as UnsafeProbeError).probeKind).toBe(badKind);
       }
     }
+
+    const shellRaw = JSON.stringify({
+      verdict: "probe",
+      milestones: ["running shell check"],
+      probe: { kind: "shell", command: "echo ok", timeoutMs: 2500 },
+    });
+    expect(() =>
+      parseArbiterEnvelope(shellRaw, { allowShellProbe: false }),
+    ).toThrow(UnsafeProbeError);
+    expect(parseArbiterEnvelope(shellRaw)).toEqual({
+      verdict: "probe",
+      milestones: ["running shell check"],
+      probe: { kind: "shell", command: "echo ok", timeoutMs: 2500 },
+    });
   });
 
   it("strips markdown fences and parses valid typed envelopes and watch cleanup", () => {
@@ -249,17 +256,74 @@ describe("ReadOnlyProbeExecutor security invariants", () => {
     expect(res.reason).toBe("probes_disabled_in_watch_mode");
   });
 
-  it("blocks non-allowlisted probe kinds at runtime even if forcefully cast", async () => {
-    const executor = new ReadOnlyProbeExecutor({ workspaceRoot: workspaceDir });
+  it("blocks non-allowlisted probe kinds and enforces allowShellProbe false vs true with timeout and truncation", async () => {
+    const restricted = new ReadOnlyProbeExecutor({
+      workspaceRoot: workspaceDir,
+      allowShellProbe: false,
+    });
     const fakeProbe = {
-      kind: "shell",
+      kind: "bash",
       command: "ls",
     } as unknown as ReadOnlyProbe;
 
-    const res = await executor.execute(fakeProbe);
-    expect(res.ok).toBe(false);
-    expect(res.blocked).toBe(true);
-    expect(res.reason).toBe("disallowed_probe_kind");
+    const disallowed = await restricted.execute(fakeProbe);
+    expect(disallowed.ok).toBe(false);
+    expect(disallowed.blocked).toBe(true);
+    expect(disallowed.reason).toBe("disallowed_probe_kind");
+
+    const disabledShell = await restricted.execute({
+      kind: "shell",
+      command: "echo should_not_run",
+    });
+    expect(disabledShell.ok).toBe(false);
+    expect(disabledShell.blocked).toBe(true);
+    expect(disabledShell.reason).toBe("shell_probe_disabled");
+
+    const enabled = new ReadOnlyProbeExecutor({
+      workspaceRoot: workspaceDir,
+      allowShellProbe: true,
+      shellTimeoutMs: 5_000,
+      maxShellOutputChars: 64,
+    });
+
+    const watchBlocked = await enabled.execute(
+      { kind: "shell", command: "echo nope" },
+      { isProactiveWatchTurn: true },
+    );
+    expect(watchBlocked.ok).toBe(false);
+    expect(watchBlocked.blocked).toBe(true);
+    expect(watchBlocked.reason).toBe("probes_disabled_in_watch_mode");
+
+    const okRes = await enabled.execute({
+      kind: "shell",
+      command: "printf 'hello_shell_probe'",
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.data?.exitCode).toBe(0);
+    expect(okRes.data?.stdout).toBe("hello_shell_probe");
+    expect(okRes.data?.truncated).toBe(false);
+
+    const truncRes = await enabled.execute({
+      kind: "shell",
+      command: "printf '%0200d' 0",
+    });
+    expect(truncRes.ok).toBe(true);
+    expect(truncRes.data?.truncated).toBe(true);
+    expect((truncRes.data?.stdout as string).length).toBe(64);
+
+    const timeoutExec = new ReadOnlyProbeExecutor({
+      workspaceRoot: workspaceDir,
+      allowShellProbe: true,
+      shellTimeoutMs: 120,
+    });
+    const timedOut = await timeoutExec.execute({
+      kind: "shell",
+      command: "sleep 2",
+      timeoutMs: 10_000,
+    });
+    expect(timedOut.ok).toBe(false);
+    expect(timedOut.reason).toBe("shell_timeout");
+    expect(timedOut.data?.timedOut).toBe(true);
   });
 });
 

@@ -78,7 +78,10 @@ export interface Tier0MatchResult {
 
 export interface SpeculativePartialControllerOptions {
   readonly platform?: SpeculativePlatform;
+  readonly enabled?: boolean;
+  readonly minChars?: number;
   readonly minPartialChars?: number;
+  readonly maxPerUtterance?: number;
   readonly runSpeculativeProbe?: (
     partialText: string,
     signal: AbortSignal,
@@ -95,6 +98,8 @@ export interface SpeculativePartialControllerOptions {
 
 export interface SpeculativePartialOutcome {
   readonly status:
+    | "disabled"
+    | "limit_reached"
     | "filtered_noise"
     | "blocked_destructive"
     | "deduplicated"
@@ -412,7 +417,9 @@ function buildActionDedupKey(action: SpeculativeAction): string {
 
 export class SpeculativePartialController {
   readonly #platform: SpeculativePlatform;
+  readonly #enabled: boolean;
   readonly #minPartialChars: number;
+  readonly #maxPerUtterance: number | undefined;
   readonly #runSpeculativeProbe:
     | ((
         partialText: string,
@@ -433,6 +440,7 @@ export class SpeculativePartialController {
   #pendingPartial: string | undefined;
   #activeAbort: AbortController | undefined;
   #utteranceGeneration = 0;
+  #dispatchedInUtterance = 0;
   readonly #executedKeys = new Set<string>();
   #pausedDispatches: PausedDispatchItem[] = [];
   readonly #conversationHistory: string[] = [];
@@ -440,7 +448,16 @@ export class SpeculativePartialController {
 
   constructor(options: SpeculativePartialControllerOptions) {
     this.#platform = options.platform ?? "macos";
-    this.#minPartialChars = Math.max(1, options.minPartialChars ?? 2);
+    this.#enabled = options.enabled ?? true;
+    this.#minPartialChars = Math.max(
+      1,
+      options.minChars ?? options.minPartialChars ?? 2,
+    );
+    this.#maxPerUtterance =
+      options.maxPerUtterance !== undefined &&
+      Number.isFinite(options.maxPerUtterance)
+        ? Math.max(0, Math.floor(options.maxPerUtterance))
+        : undefined;
     this.#runSpeculativeProbe = options.runSpeculativeProbe;
     this.#dispatchAction = options.dispatchAction;
     this.#onDeferredActions = options.onDeferredActions;
@@ -448,6 +465,18 @@ export class SpeculativePartialController {
 
   get platform(): SpeculativePlatform {
     return this.#platform;
+  }
+
+  get enabled(): boolean {
+    return this.#enabled;
+  }
+
+  get minChars(): number {
+    return this.#minPartialChars;
+  }
+
+  get maxPerUtterance(): number | undefined {
+    return this.#maxPerUtterance;
   }
 
   get isSoftPaused(): boolean {
@@ -489,6 +518,7 @@ export class SpeculativePartialController {
 
   beginUtterance(): void {
     this.#utteranceGeneration += 1;
+    this.#dispatchedInUtterance = 0;
     this.#activeAbort?.abort();
     this.#activeAbort = undefined;
     this.#pendingPartial = undefined;
@@ -497,6 +527,15 @@ export class SpeculativePartialController {
   }
 
   async onPartial(text: string): Promise<SpeculativePartialOutcome> {
+    if (!this.#enabled) {
+      return { status: "disabled" };
+    }
+    if (
+      this.#maxPerUtterance !== undefined &&
+      this.#dispatchedInUtterance >= this.#maxPerUtterance
+    ) {
+      return { status: "limit_reached" };
+    }
     const trimmed = text.trim();
     if (isNoiseOrIncompletePartial(trimmed, this.#minPartialChars)) {
       return { status: "filtered_noise" };
@@ -522,6 +561,7 @@ export class SpeculativePartialController {
         });
         return { status: "paused", action: tier0.action };
       }
+      this.#dispatchedInUtterance += 1;
       await this.#dispatchAction(tier0.action, "tier0");
       return { status: "executed_tier0", action: tier0.action };
     }
@@ -610,6 +650,12 @@ export class SpeculativePartialController {
             return { status: "superseded" };
           }
           if (action.verb === "noop") continue;
+          if (
+            this.#maxPerUtterance !== undefined &&
+            this.#dispatchedInUtterance >= this.#maxPerUtterance
+          ) {
+            break;
+          }
           const key = buildActionDedupKey(action);
           if (this.#executedKeys.has(key)) continue;
           this.#executedKeys.add(key);
@@ -621,6 +667,7 @@ export class SpeculativePartialController {
               generation,
             });
           } else {
+            this.#dispatchedInUtterance += 1;
             await this.#dispatchAction(action, "probe");
           }
         }
@@ -661,6 +708,14 @@ export class SpeculativePartialController {
         const next = this.#pausedDispatches.shift();
         if (!next) break;
         if (next.generation !== this.#utteranceGeneration) continue;
+        if (
+          this.#maxPerUtterance !== undefined &&
+          this.#dispatchedInUtterance >= this.#maxPerUtterance
+        ) {
+          this.#pausedDispatches = [];
+          break;
+        }
+        this.#dispatchedInUtterance += 1;
         await this.#dispatchAction(next.action, next.source);
       }
     } finally {

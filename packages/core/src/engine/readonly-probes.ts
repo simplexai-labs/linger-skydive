@@ -1,3 +1,4 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import path from "node:path";
@@ -7,10 +8,13 @@ import {
   type FileStatProbe,
   type ReadOnlyProbe,
   type RoiZoomProbe,
+  type ShellProbe,
   type TimelineProbe,
 } from "./arbiter-types.js";
 
 export const MAX_FILE_STAT_BYTES = 16_384;
+export const DEFAULT_SHELL_TIMEOUT_MS = 30_000;
+export const DEFAULT_MAX_SHELL_OUTPUT_CHARS = 16_384;
 const MAX_DIR_ENTRIES = 128;
 
 export interface ProbeImageAttachment {
@@ -52,6 +56,9 @@ export interface ReadOnlyProbeExecutorOptions {
     signal?: AbortSignal,
   ) => Promise<RoiZoomOutput>;
   readonly workspaceRoot?: string;
+  readonly allowShellProbe?: boolean;
+  readonly shellTimeoutMs?: number;
+  readonly maxShellOutputChars?: number;
 }
 
 export interface ProbeExecutionContext {
@@ -143,15 +150,35 @@ function isPathInsideRoot(realRoot: string, targetPath: string): boolean {
 }
 
 /**
- * Executes ONLY the 4 allowlisted read-only Arbiter probes (`timeline`,
- * `ax_tree`, `roi_zoom`, `file_stat`) with strict workspace confinement and
- * proactive-watch filesystem blocking.
+ * Executes allowlisted Arbiter probes (`timeline`, `ax_tree`, `roi_zoom`,
+ * `file_stat`, and opt-in `shell`) with workspace confinement, timeout/output
+ * bounds, and proactive-watch blocking.
  */
 export class ReadOnlyProbeExecutor {
   readonly #options: ReadOnlyProbeExecutorOptions;
 
   constructor(options: ReadOnlyProbeExecutorOptions = {}) {
     this.#options = options;
+  }
+
+  get allowShellProbe(): boolean {
+    return this.#options.allowShellProbe === true;
+  }
+
+  get shellTimeoutMs(): number {
+    return this.#options.shellTimeoutMs !== undefined &&
+      Number.isFinite(this.#options.shellTimeoutMs) &&
+      this.#options.shellTimeoutMs > 0
+      ? Math.floor(this.#options.shellTimeoutMs)
+      : DEFAULT_SHELL_TIMEOUT_MS;
+  }
+
+  get maxShellOutputChars(): number {
+    return this.#options.maxShellOutputChars !== undefined &&
+      Number.isFinite(this.#options.maxShellOutputChars) &&
+      this.#options.maxShellOutputChars > 0
+      ? Math.floor(this.#options.maxShellOutputChars)
+      : DEFAULT_MAX_SHELL_OUTPUT_CHARS;
   }
 
   async execute(
@@ -191,7 +218,151 @@ export class ReadOnlyProbeExecutor {
         return this.#runRoiZoom(probe, ctx.signal);
       case "file_stat":
         return this.#runFileStat(probe, ctx);
+      case "shell":
+        return this.#runShell(probe, ctx);
     }
+  }
+
+  async #runShell(
+    probe: ShellProbe,
+    ctx: ProbeExecutionContext,
+  ): Promise<ProbeExecutionResult> {
+    if (ctx.isProactiveWatchTurn === true) {
+      return {
+        ok: false,
+        kind: "shell",
+        blocked: true,
+        reason: "probes_disabled_in_watch_mode",
+        summary:
+          "Blocked: shell probes are disabled during proactive watch turns.",
+      };
+    }
+
+    if (this.#options.allowShellProbe !== true) {
+      return {
+        ok: false,
+        kind: "shell",
+        blocked: true,
+        reason: "shell_probe_disabled",
+        summary: "Blocked: shell probe is disabled.",
+      };
+    }
+
+    const command = probe.command.trim();
+    if (command.length === 0) {
+      return {
+        ok: false,
+        kind: "shell",
+        blocked: false,
+        reason: "empty_shell_command",
+        summary: "Shell probe command must not be empty.",
+      };
+    }
+
+    const maxTimeoutMs = this.shellTimeoutMs;
+    const requestedTimeoutMs =
+      probe.timeoutMs !== undefined &&
+      Number.isFinite(probe.timeoutMs) &&
+      probe.timeoutMs > 0
+        ? Math.floor(probe.timeoutMs)
+        : maxTimeoutMs;
+    const effectiveTimeoutMs = Math.min(requestedTimeoutMs, maxTimeoutMs);
+    const maxOutputChars = this.maxShellOutputChars;
+
+    const shellFile =
+      process.platform === "win32" ? "powershell.exe" : "/bin/zsh";
+    const shellArgs =
+      process.platform === "win32"
+        ? ["-NoProfile", "-Command", command]
+        : ["-lc", command];
+    const cwd = probe.cwd ?? this.#options.workspaceRoot;
+
+    return new Promise<ProbeExecutionResult>((resolve) => {
+      execFile(
+        shellFile,
+        shellArgs,
+        {
+          ...(cwd ? { cwd } : {}),
+          timeout: effectiveTimeoutMs,
+          maxBuffer: Math.max(4 * 1024 * 1024, maxOutputChars * 8),
+          encoding: "utf8",
+          windowsHide: true,
+          ...(ctx.signal ? { signal: ctx.signal } : {}),
+        },
+        (error, rawStdout, rawStderr) => {
+          const fullStdout = typeof rawStdout === "string" ? rawStdout : "";
+          const fullStderr = typeof rawStderr === "string" ? rawStderr : "";
+          const stdoutTruncated = fullStdout.length > maxOutputChars;
+          const stderrTruncated = fullStderr.length > maxOutputChars;
+          const truncated = stdoutTruncated || stderrTruncated;
+          const stdout = stdoutTruncated
+            ? fullStdout.slice(0, maxOutputChars)
+            : fullStdout;
+          const stderr = stderrTruncated
+            ? fullStderr.slice(0, maxOutputChars)
+            : fullStderr;
+
+          if (!error) {
+            resolve({
+              ok: true,
+              kind: "shell",
+              summary:
+                stdout.trim().length > 0
+                  ? stdout.trim().slice(0, 512)
+                  : "Shell command completed with exit code 0.",
+              data: {
+                command,
+                exitCode: 0,
+                timedOut: false,
+                truncated,
+                stdout,
+                stderr,
+              },
+            });
+            return;
+          }
+
+          const execErr = error as NodeJS.ErrnoException & {
+            readonly killed?: boolean;
+            readonly signal?: NodeJS.Signals | null;
+            readonly code?: number | string;
+          };
+          const aborted = ctx.signal?.aborted === true;
+          const timedOut =
+            !aborted &&
+            (execErr.killed === true ||
+              execErr.code === "ETIMEDOUT" ||
+              execErr.signal === "SIGTERM");
+          const exitCode =
+            typeof execErr.code === "number" ? execErr.code : null;
+          const reason = aborted
+            ? "aborted"
+            : timedOut
+              ? "shell_timeout"
+              : "shell_nonzero_exit";
+
+          resolve({
+            ok: false,
+            kind: "shell",
+            reason,
+            summary: timedOut
+              ? `Shell command timed out after ${String(effectiveTimeoutMs)}ms.`
+              : aborted
+                ? "Shell command cancelled."
+                : `Shell command exited with code ${String(exitCode ?? execErr.code ?? "error")}.`,
+            data: {
+              command,
+              exitCode,
+              timedOut,
+              truncated,
+              stdout,
+              stderr,
+              error: execErr.message,
+            },
+          });
+        },
+      );
+    });
   }
 
   async #runTimeline(

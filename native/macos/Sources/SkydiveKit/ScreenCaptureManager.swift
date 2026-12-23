@@ -1785,13 +1785,14 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
     }
 
     /// Applies an explicit opt-in system audio capture policy to `SCStreamConfiguration`.
-    /// Leaves `capturesAudio == false` unless `policy.enabled` is explicitly `true`.
+    /// Leaves `capturesAudio == false` unless `policy.enabled` is explicitly `true`,
+    /// and ALWAYS preserves `excludesCurrentProcessAudio = true` to avoid echo feedback.
     public static func applySystemAudioCapturePolicy(
         to config: SCStreamConfiguration,
         policy: SystemAudioCaptureConfiguration
     ) {
         config.capturesAudio = policy.enabled
-        config.excludesCurrentProcessAudio = policy.excludesCurrentProcessAudio
+        config.excludesCurrentProcessAudio = true
         if policy.enabled {
             config.sampleRate = policy.sampleRate
             config.channelCount = policy.channelCount
@@ -1802,11 +1803,32 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         stateLock.withLock { systemAudioPolicy }
     }
 
+    public var capturesSystemAudio: Bool {
+        stateLock.withLock { systemAudioPolicy.enabled }
+    }
+
+    public func setCapturesSystemAudio(_ enabled: Bool) {
+        let current = stateLock.withLock { systemAudioPolicy }
+        let updated = SystemAudioCaptureConfiguration(
+            enabled: enabled,
+            excludesCurrentProcessAudio: true,
+            sampleRate: current.sampleRate,
+            channelCount: current.channelCount
+        )
+        setSystemAudioCapturePolicy(updated)
+    }
+
     public func setSystemAudioCapturePolicy(_ policy: SystemAudioCaptureConfiguration) {
+        let safePolicy = SystemAudioCaptureConfiguration(
+            enabled: policy.enabled,
+            excludesCurrentProcessAudio: true,
+            sampleRate: policy.sampleRate,
+            channelCount: policy.channelCount
+        )
         let (changed, currentStream, currentDisplay, fps) = stateLock.withLock {
             () -> (Bool, SCStream?, CGDirectDisplayID, Int32) in
-            let changed = systemAudioPolicy != policy
-            systemAudioPolicy = policy
+            let changed = systemAudioPolicy != safePolicy
+            systemAudioPolicy = safePolicy
             return (changed, stream, activeDisplayID, targetFPS)
         }
         if changed, let currentStream, currentDisplay != 0 {

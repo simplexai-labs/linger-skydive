@@ -315,6 +315,7 @@ export const DEFAULT_MOTION_POLL_INTERVAL_MS = 250;
 export interface ThinkMotionRecorderOptions {
   readonly minChangeRatio?: number;
   readonly maxBufferedFrames?: number;
+  readonly intervalMs?: number;
   readonly pollIntervalMs?: number;
   readonly pollFrame?: () =>
     | Promise<CapturedFrame | null | undefined>
@@ -375,7 +376,11 @@ export class ThinkMotionRecorder {
     );
     this.#pollIntervalMs = Math.max(
       5,
-      Math.floor(options.pollIntervalMs ?? DEFAULT_MOTION_POLL_INTERVAL_MS),
+      Math.floor(
+        options.intervalMs ??
+          options.pollIntervalMs ??
+          DEFAULT_MOTION_POLL_INTERVAL_MS,
+      ),
     );
     this.#pollFrame = options.pollFrame;
     this.#diffOptions = options.diffOptions ?? {};
@@ -384,6 +389,10 @@ export class ThinkMotionRecorder {
 
   get isRunning(): boolean {
     return this.#running;
+  }
+
+  get intervalMs(): number {
+    return this.#pollIntervalMs;
   }
 
   get bufferedCount(): number {

@@ -69,4 +69,33 @@ final class SystemAudioCapturePolicyTests: XCTestCase {
         XCTAssertEqual(config.sampleRate, 48_000)
         XCTAssertEqual(config.channelCount, 2)
     }
+
+    func testRuntimeToggleAlwaysPreservesCurrentProcessAudioExclusion() {
+        let manager = ScreenCaptureManager(
+            privacyPolicy: PrivacyPolicy(),
+            frameFence: DisplayFrameFence()
+        )
+        XCTAssertFalse(manager.capturesSystemAudio)
+        XCTAssertTrue(manager.systemAudioCapturePolicy.excludesCurrentProcessAudio)
+
+        manager.setCapturesSystemAudio(true)
+        XCTAssertTrue(manager.capturesSystemAudio)
+        XCTAssertTrue(manager.systemAudioCapturePolicy.excludesCurrentProcessAudio)
+
+        let enabledConfig = SCStreamConfiguration()
+        enabledConfig.excludesCurrentProcessAudio = false
+        ScreenCaptureManager.applySystemAudioCapturePolicy(
+            to: enabledConfig,
+            policy: SystemAudioCaptureConfiguration(
+                enabled: true,
+                excludesCurrentProcessAudio: false
+            )
+        )
+        XCTAssertTrue(enabledConfig.capturesAudio)
+        XCTAssertTrue(enabledConfig.excludesCurrentProcessAudio)
+
+        manager.setCapturesSystemAudio(false)
+        XCTAssertFalse(manager.capturesSystemAudio)
+        XCTAssertTrue(manager.systemAudioCapturePolicy.excludesCurrentProcessAudio)
+    }
 }

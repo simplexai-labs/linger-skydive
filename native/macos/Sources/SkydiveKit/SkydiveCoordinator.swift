@@ -1667,6 +1667,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                         case "enablePrivateSPI", "skydive.enablePrivateSPI":
                             let enabled = (valStr.lowercased() == "true" || valStr == "1")
                             DynamicSPI.shared.setEnabled(enabled)
+                        case "sendSystemAudio", "skydive.sendSystemAudio":
+                            let enabled = (valStr.lowercased() == "true" || valStr == "1")
+                            captureManager.setCapturesSystemAudio(enabled)
                         default:
                             break
                         }
@@ -2422,6 +2425,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         if let enableSPI = data["enable_private_spi"]?.boolValue {
             DynamicSPI.shared.setEnabled(enableSPI)
+        }
+        if let sendSystemAudio = data["send_system_audio"]?.boolValue {
+            captureManager.setCapturesSystemAudio(sendSystemAudio)
         }
     }
 
