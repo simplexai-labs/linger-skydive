@@ -743,3 +743,72 @@ non-hold local STT).
   with `blocked: true, reason: "dangerous_shell_command"`, while allowing
   normal file/directory inspection, searches, and Python/Node/shell calculations
   under the `30 s` timeout and `16 KB` stdout/stderr cap.
+
+
+---
+
+## 20. Multi-Display Composite Mosaic, Timed Key Hold & Static-Screen Inspect Refresh
+
+Pure TypeScript `packages/core/src/live/*` additions; no new user toggles or
+Swift companion changes.
+
+### 20.1 Full Multi-Display Composite Mosaic Support
+* **`live/types.ts` & `live/frames.ts`**:
+  * Preserve multi-display mosaic layout on `LiveFrame` (`tiles?: readonly DisplayTile[]`,
+    `displays?: readonly DisplayInfo[]`, `activeDisplayId?: number`,
+    `activeDisplayRect?: readonly [number, number, number, number]`,
+    `sourceWidth?: number`, `sourceHeight?: number`), scaling each tile's
+    `pixel_rect` proportionally when a composite frame is downscaled to
+    `<= 1280 px` so frame-pixel coordinates map back without drift to the
+    companion's composite pixel space.
+* **`live/companion-executor.ts`**:
+  * Reuse `thumbnailAt` / tile projection logic from `display/composition.ts`:
+    * When a target coordinate `(x, y)` falls inside `tiles[0]` (active
+      display), project proportionally onto `active_display_rect` (`tiles[0]`)
+      and set `target.display = activeDisplayId`.
+    * When `(x, y)` falls inside a secondary display thumbnail `tiles[1..n]`,
+      project proportionally from that tile's `pixel_rect` onto that secondary
+      display's global `rect` (`displays` match by `display_id` or tile global
+      bounds) — **never clamp to `tiles[0]`** — and set
+      `target.display = tile.display_id`, enabling cross-display click / move /
+      activation directly from the thumbnail.
+* **`live/prompts.ts`**:
+  * When `frame.tiles && frame.tiles.length > 1`, `resolutionNote` appends a
+    concise multi-display region line listing the active display pixel region
+    and each secondary display thumbnail pixel region in the attached image,
+    noting that clicking a secondary thumbnail switches/acts on that display.
+
+### 20.2 Timed Key Hold (`hold_key KEY MS`) & Split `key_down` / `key_up`
+* **`live/grammar.ts`**:
+  * Support `hold_key KEY MS` (and 2-arg numeric tail aliases `hold KEY MS` and
+    `press KEY MS`), clamping `MS` to `50..10_000 ms`.
+  * Support `key_down KEY` (alias `hold KEY`) and `key_up KEY` (alias
+    `release KEY`).
+  * Track `hold_key`, `key_down`, and `hold` in `LIVE_HELD_INPUT_VERBS`
+    (`liveHeldInputDelta` `+1` for `key_down`/`hold`, `-1` for
+    `key_up`/`release`) so `finally` unconditionally sends `release all` on
+    abort or error.
+* **`live/companion-executor.ts`**:
+  * `key_down KEY` / `hold KEY` -> sends `computer.commands` with
+    `verb: "hold", args: [key]` and sets `#anyHeldDuringTask = true`.
+  * `key_up KEY` / `release KEY` -> sends `verb: "release", args: [key]`.
+  * `hold_key KEY MS` -> sends `hold KEY` (`#anyHeldDuringTask = true`), waits
+    `MS` via an `AbortSignal`-interruptible local timer (waking immediately on
+    cancellation), and in `finally` unconditionally sends `release KEY` (no
+    second model round-trip).
+* **`live/prompts.ts`**:
+  * Document `hold_key KEY MS`, `key_down KEY`, and `key_up KEY` in the
+    `[MODE: FAST_ACTION]` command reference.
+
+### 20.3 Static-Screen Post-Hibernation Fresh Frame (`computer.inspect.request`)
+* When `SCStream` wakes from idle hibernation onto a static desktop, macOS
+  ScreenCaptureKit does not emit a new frame until either pixels change or an
+  explicit `computer.inspect.request` (`{ request_id, tier: "standard" }`) is
+  sent, which otherwise leaves `frame_gen` stale (`stale_display_frame`).
+* `LiveSkydiveHost` sends `computer.inspect.request` alongside `wakeCapture`
+  whenever `frameStore.capture()` requests a fresh frame (e.g. initial task
+  frame after `> 1.5 s` idle) AND whenever `CompanionExecutor` retries after
+  `stale_display_frame` or `stale_context` (waiting up to `600 ms` for the new
+  `media.frame.meta`). `LiveSkydiveHost` routes `computer.input.nack` with
+  `reason === "stale_display_frame"` to `CompanionExecutor` for retry rather
+  than aborting the active task.
