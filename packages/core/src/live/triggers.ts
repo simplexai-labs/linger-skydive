@@ -1,0 +1,515 @@
+/**
+ * Trigger router connecting continuous companion frames and streaming ASR
+ * transcripts to the live loop (spec §11).
+ */
+import {
+  matchSpeculativeTier0,
+  type SpeculativePlatform,
+} from "../voice/speculative-preact.js";
+import { quoteLiveArg } from "./grammar.js";
+import { resolveLiveParams, type LiveParams } from "./params.js";
+import type {
+  LiveClock,
+  LiveCommand,
+  LiveFrame,
+  LiveLogger,
+  LiveLoopState,
+  LiveMetricsSink,
+  LiveTaskCompletedEvent,
+  LiveTaskSource,
+} from "./types.js";
+
+export interface LiveTriggerTarget {
+  readonly state: LiveLoopState;
+  readonly lastActionFinishedAt: number;
+  submitTask(
+    text: string,
+    source?: LiveTaskSource,
+  ): Promise<LiveTaskCompletedEvent>;
+  submitPartial(text: string): Promise<LiveTaskCompletedEvent>;
+  submitScreenWatch(
+    frame: LiveFrame,
+    ratio: number,
+  ): Promise<LiveTaskCompletedEvent>;
+  pushLive(update: {
+    speech?: string;
+    frame?: LiveFrame;
+    ratio?: number;
+  }): void;
+}
+
+export interface LiveTriggerRouterOptions {
+  readonly loop?: LiveTriggerTarget;
+  readonly target?: LiveTriggerTarget;
+  readonly platform?: SpeculativePlatform;
+  readonly params?: Partial<LiveParams>;
+  readonly metrics?: LiveMetricsSink;
+  readonly logger?: LiveLogger;
+  readonly clock?: LiveClock;
+  /** Zero-model instant executor for unambiguous `open_app` / `open_url` / `clear` partials. */
+  readonly instantExecutor?: (command: LiveCommand) => Promise<void> | void;
+  /** Archive-only hook invoked after 6 consecutive idle watch `noop`s at ratio >= 0.18 (max every 5s). */
+  readonly onArchiveOnlyFrame?: (frame: LiveFrame, ratio: number) => void;
+  readonly isUserSpeaking?: () => boolean;
+  readonly isAsrInFlight?: () => boolean;
+  readonly isEscPaused?: () => boolean;
+}
+
+export type LiveFrameRouteAction =
+  | "pushed_live"
+  | "submitted_watch"
+  | "archive_only"
+  | "skipped_speaking"
+  | "skipped_asr"
+  | "skipped_esc_paused"
+  | "skipped_cooldown"
+  | "skipped_backoff"
+  | "skipped_threshold"
+  | "skipped_secure_input"
+  | "skipped_busy"
+  | "ignored";
+
+export interface LiveFrameRouteOutcome {
+  readonly action: LiveFrameRouteAction;
+  readonly watchPromise?: Promise<LiveTaskCompletedEvent>;
+}
+
+export type LivePartialRouteAction =
+  | "ignored_filler_or_short"
+  | "pushed_live_note"
+  | "cap_reached"
+  | "executed_instant"
+  | "deduplicated_instant"
+  | "queued_speculative"
+  | "started_speculative"
+  | "no_target";
+
+export interface LivePartialRouteOutcome {
+  readonly action: LivePartialRouteAction;
+  readonly command?: LiveCommand;
+  readonly taskPromise?: Promise<LiveTaskCompletedEvent>;
+}
+
+const VOICE_FILLER_TOKEN_RE =
+  /^(?:(?:u+m+|u+h+|e+r+m*|h+m+m*|a+h+|o+h+)\b|(?:\u55ef+|\u5443+|\u989d+|\u554a+|\u54e6+|\u54ce+|\u5509+))[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a…-]*/iu;
+
+const EDGE_NOISE_RE =
+  /^[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a…-]+|[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a…-]+$/gu;
+
+/**
+ * Strips leading/standalone voice filler syllables ("um", "uh", "嗯", "啊", "呃")
+ * and surrounding punctuation from a partial transcript.
+ */
+export function stripVoiceFillers(raw: string): string {
+  let current = raw.replace(EDGE_NOISE_RE, "").trim();
+  for (let i = 0; i < 8; i += 1) {
+    const next = current
+      .replace(VOICE_FILLER_TOKEN_RE, "")
+      .replace(EDGE_NOISE_RE, "")
+      .trim();
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * Matches zero-model instant prep actions (`open_app`, `open_url`, `clear`)
+ * using the OS-aware safe catalog from `voice/speculative-preact.ts`.
+ */
+export function matchInstantLiveCommand(
+  text: string,
+  platform: SpeculativePlatform = process.platform === "win32"
+    ? "windows"
+    : "macos",
+): { readonly key: string; readonly command: LiveCommand } | undefined {
+  const match = matchSpeculativeTier0(text, platform);
+  if (!match) return undefined;
+
+  switch (match.kind) {
+    case "overlay_clear":
+      return {
+        key: match.key,
+        command: {
+          verb: "clear",
+          kind: "overlay",
+          args: {},
+          raw: "clear",
+        },
+      };
+    case "open_app": {
+      const app = match.action.target ?? match.action.args?.[0];
+      if (!app) return undefined;
+      return {
+        key: match.key,
+        command: {
+          verb: "open_app",
+          kind: "gui",
+          args: { app },
+          raw: `open_app ${quoteLiveArg(app)}`,
+        },
+      };
+    }
+    case "open_url": {
+      const url = match.action.target ?? match.action.args?.[0];
+      if (!url) return undefined;
+      return {
+        key: match.key,
+        command: {
+          verb: "open_url",
+          kind: "gui",
+          args: { url },
+          raw: `open_url ${quoteLiveArg(url)}`,
+        },
+      };
+    }
+  }
+}
+
+export class LiveTriggerRouter {
+  #loop: LiveTriggerTarget | undefined;
+  readonly #platform: SpeculativePlatform;
+  readonly #params: LiveParams;
+  readonly #metrics?: LiveMetricsSink;
+  readonly #logger?: LiveLogger;
+  readonly #clock: LiveClock;
+  readonly #instantExecutor?: (command: LiveCommand) => Promise<void> | void;
+  readonly #onArchiveOnlyFrame?: (frame: LiveFrame, ratio: number) => void;
+  readonly #queryUserSpeaking?: () => boolean;
+  readonly #queryAsrInFlight?: () => boolean;
+  readonly #queryEscPaused?: () => boolean;
+
+  #userSpeaking = false;
+  #asrInFlight = false;
+  #escPaused = false;
+
+  #lastLivePushAt = -Infinity;
+  #lastWatchAt = -Infinity;
+  #lastArchiveOnlyAt = -Infinity;
+  #watchInFlight = false;
+  #consecutiveWatchNoops = 0;
+  #inputGeneration = 0;
+
+  #utteranceId = 0;
+  #speculativeCount = 0;
+  #speculativeInFlight = false;
+  #queuedPartial: string | undefined;
+  #lastLiveNoteSpeech: string | undefined;
+  readonly #instantExecutedKeys = new Set<string>();
+
+  constructor(options: LiveTriggerRouterOptions = {}) {
+    this.#loop = options.loop ?? options.target;
+    this.#platform =
+      options.platform ??
+      (process.platform === "win32" ? "windows" : "macos");
+    this.#params = resolveLiveParams(options.params);
+    this.#metrics = options.metrics;
+    this.#logger = options.logger;
+    this.#clock = options.clock ?? Date.now;
+    this.#instantExecutor = options.instantExecutor;
+    this.#onArchiveOnlyFrame = options.onArchiveOnlyFrame;
+    this.#queryUserSpeaking = options.isUserSpeaking;
+    this.#queryAsrInFlight = options.isAsrInFlight;
+    this.#queryEscPaused = options.isEscPaused;
+  }
+
+  bindTarget(loop: LiveTriggerTarget): void {
+    this.#loop = loop;
+  }
+
+  setUserSpeaking(speaking: boolean): void {
+    this.#userSpeaking = Boolean(speaking);
+  }
+
+  setAsrInFlight(inFlight: boolean): void {
+    this.#asrInFlight = Boolean(inFlight);
+  }
+
+  setEscPaused(paused: boolean): void {
+    this.#escPaused = Boolean(paused);
+  }
+
+  get consecutiveWatchNoops(): number {
+    return this.#consecutiveWatchNoops;
+  }
+
+  get speculativeRunsInUtterance(): number {
+    return this.#speculativeCount;
+  }
+
+  get queuedPartial(): string | undefined {
+    return this.#queuedPartial;
+  }
+
+  resetWatchBackoff(): void {
+    this.#consecutiveWatchNoops = 0;
+    this.#inputGeneration += 1;
+  }
+
+  onUtteranceStart(): void {
+    this.#utteranceId += 1;
+    this.#speculativeCount = 0;
+    this.#queuedPartial = undefined;
+    this.#lastLiveNoteSpeech = undefined;
+    this.#instantExecutedKeys.clear();
+    this.resetWatchBackoff();
+  }
+
+  onIngestedFrame(ingest: {
+    readonly frame: LiveFrame;
+    readonly deduplicated: boolean;
+    readonly diffRatio: number;
+  }): LiveFrameRouteOutcome {
+    if (ingest.deduplicated) {
+      return { action: "skipped_threshold" };
+    }
+    return this.onFrame(ingest.frame, ingest.diffRatio);
+  }
+
+  onFrame(frame: LiveFrame, ratio: number): LiveFrameRouteOutcome {
+    const loop = this.#loop;
+    if (!loop) return { action: "ignored" };
+
+    const now = this.#clock();
+    const state = loop.state;
+
+    // §11.1 Active task: stream live frame trajectory into the active turn.
+    if (state === "running" || state === "speculative") {
+      if (
+        ratio >= this.#params.activeStreamMinChangeRatio &&
+        now - this.#lastLivePushAt >= this.#params.activeStreamMinIntervalMs
+      ) {
+        this.#lastLivePushAt = now;
+        this.#metrics?.increment("liveFramePushes");
+        loop.pushLive({ frame, ratio });
+        return { action: "pushed_live" };
+      }
+      return { action: "skipped_threshold" };
+    }
+
+    // §11.1 Idle: proactive silent screen watch with adaptive backoff (§3).
+    if (state === "idle") {
+      if (frame.secureInput) {
+        return { action: "skipped_secure_input" };
+      }
+      if (this.#userSpeaking || this.#queryUserSpeaking?.() === true) {
+        return { action: "skipped_speaking" };
+      }
+      if (this.#asrInFlight || this.#queryAsrInFlight?.() === true) {
+        return { action: "skipped_asr" };
+      }
+      if (this.#escPaused || this.#queryEscPaused?.() === true) {
+        return { action: "skipped_esc_paused" };
+      }
+      if (this.#watchInFlight) {
+        return { action: "skipped_busy" };
+      }
+      if (
+        loop.lastActionFinishedAt > 0 &&
+        now - loop.lastActionFinishedAt < this.#params.watchPostActionCooldownMs
+      ) {
+        return { action: "skipped_cooldown" };
+      }
+
+      // After 6 consecutive watch noops: zero model call, archive-only at >= 0.18 max every 5s.
+      if (
+        this.#consecutiveWatchNoops >= this.#params.idleWatchArchiveOnlyNoops
+      ) {
+        if (
+          ratio >= this.#params.idleWatchArchiveOnlyRatio &&
+          now - this.#lastArchiveOnlyAt >=
+            this.#params.idleWatchArchiveOnlyIntervalMs
+        ) {
+          this.#lastArchiveOnlyAt = now;
+          this.#onArchiveOnlyFrame?.(frame, ratio);
+          return { action: "archive_only" };
+        }
+        return { action: "skipped_backoff" };
+      }
+
+      const inBackoff =
+        this.#consecutiveWatchNoops >= this.#params.idleWatchBackoffNoops;
+      const minRatio = inBackoff
+        ? this.#params.idleWatchBackoffRatio
+        : this.#params.watchMinChangeRatio;
+      const minInterval = inBackoff
+        ? this.#params.idleWatchBackoffIntervalMs
+        : this.#params.watchMinIntervalMs;
+
+      if (ratio < minRatio || now - this.#lastWatchAt < minInterval) {
+        return { action: inBackoff ? "skipped_backoff" : "skipped_threshold" };
+      }
+
+      this.#lastWatchAt = now;
+      this.#watchInFlight = true;
+      const generationAtSubmit = this.#inputGeneration;
+      this.#metrics?.increment("proactiveWatchChecks");
+
+      const watchPromise = loop
+        .submitScreenWatch(frame, ratio)
+        .then((completed) => {
+          if (this.#inputGeneration === generationAtSubmit) {
+            if (completed.status === "noop") {
+              this.#consecutiveWatchNoops += 1;
+            } else if (completed.status === "completed") {
+              this.#consecutiveWatchNoops = 0;
+            }
+          }
+          this.#logger?.info("skydive.live.watch", {
+            ratio,
+            result: completed.status,
+            consecutiveNoops: this.#consecutiveWatchNoops,
+          });
+          return completed;
+        })
+        .finally(() => {
+          this.#watchInFlight = false;
+        });
+
+      // Prevent unhandled rejection when callers fire `onFrame` synchronously.
+      void watchPromise.catch(() => undefined);
+
+      return { action: "submitted_watch", watchPromise };
+    }
+
+    return { action: "ignored" };
+  }
+
+  async onPartialTranscript(text: string): Promise<LivePartialRouteOutcome> {
+    if (text.trim().length > 0) {
+      this.resetWatchBackoff();
+    }
+
+    const cleaned = stripVoiceFillers(text);
+    if (cleaned.length < this.#params.speculativeMinChars) {
+      return { action: "ignored_filler_or_short" };
+    }
+
+    const loop = this.#loop;
+    if (!loop) {
+      // Instant executor can still run in unit tests even without a loop bound.
+      if (this.#instantExecutor) {
+        const instant = matchInstantLiveCommand(cleaned, this.#platform);
+        if (instant) {
+          if (this.#instantExecutedKeys.has(instant.key)) {
+            return {
+              action: "deduplicated_instant",
+              command: instant.command,
+            };
+          }
+          this.#instantExecutedKeys.add(instant.key);
+          await this.#instantExecutor(instant.command);
+          return { action: "executed_instant", command: instant.command };
+        }
+      }
+      return { action: "no_target" };
+    }
+
+    // §11.2 While a real task is running, partials push live speech notes.
+    if (loop.state === "running") {
+      if (this.#lastLiveNoteSpeech !== cleaned) {
+        this.#lastLiveNoteSpeech = cleaned;
+        loop.pushLive({ speech: cleaned });
+      }
+      return { action: "pushed_live_note" };
+    }
+
+    if (this.#speculativeCount >= this.#params.speculativeMaxPerUtterance) {
+      return { action: "cap_reached" };
+    }
+
+    // §11.2 Zero-model instant prep matcher (open_app / open_url / clear).
+    if (this.#instantExecutor) {
+      const instant = matchInstantLiveCommand(cleaned, this.#platform);
+      if (instant) {
+        if (this.#instantExecutedKeys.has(instant.key)) {
+          return {
+            action: "deduplicated_instant",
+            command: instant.command,
+          };
+        }
+        this.#instantExecutedKeys.add(instant.key);
+        this.#logger?.info("skydive.live.speculative", {
+          chars: cleaned.length,
+          result: "instant",
+          verb: instant.command.verb,
+        });
+        await this.#instantExecutor(instant.command);
+        return { action: "executed_instant", command: instant.command };
+      }
+    }
+
+    // §11.2 Coalesce while a speculative step is already in flight.
+    if (this.#speculativeInFlight || loop.state === "speculative") {
+      this.#queuedPartial = cleaned;
+      this.#logger?.info("skydive.live.speculative", {
+        chars: cleaned.length,
+        result: "queued",
+      });
+      return { action: "queued_speculative" };
+    }
+
+    const utteranceId = this.#utteranceId;
+    const taskPromise = this.#launchSpeculative(loop, cleaned, utteranceId);
+    return { action: "started_speculative", taskPromise };
+  }
+
+  async onFinalTranscript(
+    text: string,
+  ): Promise<LiveTaskCompletedEvent | undefined> {
+    this.#userSpeaking = false;
+    this.#asrInFlight = false;
+    this.onUtteranceStart();
+    const trimmed = text.trim();
+    if (!trimmed || !this.#loop) return undefined;
+    return this.#loop.submitTask(trimmed, "voice");
+  }
+
+  async onTypedText(text: string): Promise<LiveTaskCompletedEvent | undefined> {
+    this.onUtteranceStart();
+    const trimmed = text.trim();
+    if (!trimmed || !this.#loop) return undefined;
+    return this.#loop.submitTask(trimmed, "text");
+  }
+
+  #launchSpeculative(
+    loop: LiveTriggerTarget,
+    partialText: string,
+    utteranceId: number,
+  ): Promise<LiveTaskCompletedEvent> {
+    this.#speculativeCount += 1;
+    this.#speculativeInFlight = true;
+    this.#metrics?.increment("speculativePrefetches");
+
+    const promise = loop
+      .submitPartial(partialText)
+      .then((completed) => {
+        this.#logger?.info("skydive.live.speculative", {
+          chars: partialText.length,
+          result: completed.status,
+        });
+        return completed;
+      })
+      .finally(() => {
+        this.#speculativeInFlight = false;
+        this.#drainQueuedPartial(loop, utteranceId);
+      });
+
+    void promise.catch(() => undefined);
+    return promise;
+  }
+
+  #drainQueuedPartial(loop: LiveTriggerTarget, utteranceId: number): void {
+    if (utteranceId !== this.#utteranceId) return;
+    const next = this.#queuedPartial;
+    if (!next) return;
+    this.#queuedPartial = undefined;
+    if (
+      loop.state === "running" ||
+      this.#speculativeCount >= this.#params.speculativeMaxPerUtterance
+    ) {
+      return;
+    }
+    void this.#launchSpeculative(loop, next, utteranceId);
+  }
+}

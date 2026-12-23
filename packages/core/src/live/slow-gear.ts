@@ -1,0 +1,754 @@
+/**
+ * Slow gear verifier/planner, JSON decision parser, bounded read-only tool
+ * loop, and proactive watch cleanup (spec §9.7, §10.1–§10.2).
+ */
+import {
+  ReadOnlyProbeExecutor,
+  type ProbeExecutionResult,
+} from "../engine/readonly-probes.js";
+import {
+  parseRecallDirective,
+  type LiveHistory,
+  type LiveRecallDirective,
+} from "./history.js";
+import {
+  estimateLiveTextTokens,
+  type LedgerImage,
+  type LiveLedger,
+} from "./ledger.js";
+import { LIVE_PARAMS, type LiveParams } from "./params.js";
+import {
+  slowJsonRescueTurn,
+  slowReflectTurn,
+  slowToolResultTurn,
+  watchCleanupTurn,
+  type ExecutedLineInfo,
+  type FrameDims,
+} from "./prompts.js";
+import type {
+  LiveClock,
+  LiveFrame,
+  LiveMetricsSink,
+  LiveModel,
+  LiveSlowCompletion,
+  LiveSlowDecision,
+} from "./types.js";
+
+export interface LiveWatchCleanupResult {
+  readonly resolvedItems: readonly string[];
+  readonly remainingActiveWatches: readonly string[];
+  readonly shouldKeepWatching: boolean;
+}
+
+export interface LiveShellExecutionResult {
+  readonly ok: boolean;
+  readonly summary: string;
+  readonly stdout?: string;
+  readonly stderr?: string;
+  readonly exitCode?: number | null;
+  readonly timedOut?: boolean;
+  readonly reason?: string;
+}
+
+export type LiveShellRunner = (
+  command: string,
+  options: {
+    readonly cwd?: string;
+    readonly timeoutMs: number;
+    readonly signal: AbortSignal;
+  },
+) => Promise<LiveShellExecutionResult>;
+
+export interface SlowGearOptions {
+  readonly model: LiveModel;
+  readonly ledger: LiveLedger;
+  readonly history: LiveHistory;
+  readonly params?: LiveParams;
+  readonly sessionDir?: string;
+  readonly shellRunner?: LiveShellRunner;
+  readonly metrics?: LiveMetricsSink;
+  readonly clock?: LiveClock;
+}
+
+export interface SlowGearReflectInput {
+  readonly goal: string;
+  readonly step: number;
+  readonly maxSteps: number;
+  readonly executed: readonly ExecutedLineInfo[];
+  readonly postFrame?: LiveFrame;
+  readonly attachPostFrame?: boolean;
+  readonly warnings: readonly string[];
+  readonly signal: AbortSignal;
+}
+
+export interface SlowGearReflectOutput {
+  readonly decision: LiveSlowDecision;
+  readonly elapsedMs: number;
+  readonly toolRounds: number;
+  readonly recalledSummary?: string;
+}
+
+const THINK_BLOCK_RE = /<(?:think|thinking|reasoning)>[\s\S]*?<\/(?:think|thinking|reasoning)>/gi;
+const CODE_FENCE_RE = /```(?:json|jsonc)?\s*([\s\S]*?)```/gi;
+const SHELL_DIRECTIVE_RE = /^run_shell(?:\s+([\s\S]+))?$/i;
+
+const DECISION_KEYS = new Set([
+  "task_completed",
+  "taskCompleted",
+  "completed",
+  "done",
+  "should_continue",
+  "shouldContinue",
+  "need_continue",
+  "needContinue",
+  "continue",
+  "next_action_plan",
+  "nextActionPlan",
+  "next_step",
+  "nextStep",
+  "plan",
+]);
+
+const WATCH_CLEANUP_KEYS = new Set([
+  "resolved_items",
+  "resolvedItems",
+  "resolved",
+  "remaining_active_watches",
+  "remainingActiveWatches",
+  "active",
+  "should_keep_watching",
+  "shouldKeepWatching",
+  "keepWatching",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function coerceBoolean(value: unknown): boolean | undefined {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    const lower = value.trim().toLowerCase();
+    if (lower === "true") return true;
+    if (lower === "false") return false;
+  }
+  return undefined;
+}
+
+function coerceStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === "string") {
+      const trimmed = item.trim();
+      if (trimmed) out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+/**
+ * Quote-aware balanced `{...}` object extractor. Handles braces inside JSON
+ * string values and escaped quotes cleanly.
+ */
+function extractBalancedJsonObjects(text: string): string[] {
+  const candidates: string[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{") {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === "}" && depth > 0) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        candidates.push(text.slice(start, i + 1));
+        start = -1;
+      }
+    }
+  }
+  return candidates;
+}
+
+function collectJsonRecords(raw: string): Record<string, unknown>[] {
+  if (!raw || !raw.trim()) return [];
+  const sources: string[] = [];
+
+  const withoutThink = raw.replace(THINK_BLOCK_RE, "\n").trim();
+  CODE_FENCE_RE.lastIndex = 0;
+  let match = CODE_FENCE_RE.exec(withoutThink);
+  while (match) {
+    if (match[1]?.trim()) sources.push(match[1].trim());
+    match = CODE_FENCE_RE.exec(withoutThink);
+  }
+  sources.push(withoutThink);
+  if (withoutThink !== raw.trim()) {
+    sources.push(raw.trim());
+  }
+
+  const records: Record<string, unknown>[] = [];
+  for (const src of sources) {
+    for (const candidate of extractBalancedJsonObjects(src)) {
+      try {
+        const parsed: unknown = JSON.parse(candidate);
+        if (isPlainRecord(parsed)) records.push(parsed);
+      } catch {
+        // Keep scanning subsequent balanced candidates.
+      }
+    }
+  }
+  return records;
+}
+
+/**
+ * Parses a Slow gear JSON decision from raw model text (spec §10.1).
+ * Strips markdown fences and `<think>` blocks, extracts balanced `{...}`
+ * blocks, and accepts snake_case / camelCase / legacy field aliases.
+ */
+export function parseSlowDecisionJson(
+  raw: string | undefined,
+): LiveSlowDecision | undefined {
+  if (!raw) return undefined;
+  for (const obj of collectJsonRecords(raw)) {
+    const hasDecisionKey = Object.keys(obj).some((k) => DECISION_KEYS.has(k));
+    if (!hasDecisionKey) continue;
+
+    const rawCompleted =
+      obj.task_completed ?? obj.taskCompleted ?? obj.completed ?? obj.done;
+    const rawContinue =
+      obj.should_continue ??
+      obj.shouldContinue ??
+      obj.need_continue ??
+      obj.needContinue ??
+      obj.continue;
+    const rawPlan =
+      obj.next_action_plan ??
+      obj.nextActionPlan ??
+      obj.next_step ??
+      obj.nextStep ??
+      obj.plan;
+
+    const taskCompleted = coerceBoolean(rawCompleted) ?? false;
+    const shouldContinue =
+      coerceBoolean(rawContinue) ?? (taskCompleted ? false : Boolean(rawPlan));
+    const nextActionPlan =
+      typeof rawPlan === "string" ? rawPlan.trim() : "";
+
+    return {
+      taskCompleted,
+      shouldContinue,
+      nextActionPlan,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Parses the watch cleanup JSON object (spec §9.7):
+ * `{"resolved_items": string[], "remaining_active_watches": string[], "should_keep_watching": bool}`.
+ */
+export function parseWatchCleanupJson(
+  raw: string | undefined,
+): LiveWatchCleanupResult | undefined {
+  if (!raw) return undefined;
+  for (const obj of collectJsonRecords(raw)) {
+    const hasCleanupKey = Object.keys(obj).some((k) =>
+      WATCH_CLEANUP_KEYS.has(k),
+    );
+    if (!hasCleanupKey) continue;
+
+    const resolvedItems =
+      coerceStringArray(
+        obj.resolved_items ?? obj.resolvedItems ?? obj.resolved,
+      ) ?? [];
+    const remainingActiveWatches =
+      coerceStringArray(
+        obj.remaining_active_watches ??
+          obj.remainingActiveWatches ??
+          obj.active,
+      ) ?? [];
+    const shouldKeepWatching =
+      coerceBoolean(
+        obj.should_keep_watching ??
+          obj.shouldKeepWatching ??
+          obj.keepWatching,
+      ) ?? remainingActiveWatches.length > 0;
+
+    return {
+      resolvedItems,
+      remainingActiveWatches,
+      shouldKeepWatching,
+    };
+  }
+  return undefined;
+}
+
+/** Parses `run_shell <cmd>` when `nextActionPlan` is a shell tool directive. */
+export function parseShellDirective(plan: string): string | undefined {
+  let trimmed = plan.trim();
+  if (
+    !trimmed.includes("\n") &&
+    ((trimmed.startsWith("`") && trimmed.endsWith("`")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"')))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (trimmed.includes("\n")) return undefined;
+  const match = SHELL_DIRECTIVE_RE.exec(trimmed);
+  if (!match) return undefined;
+  return (match[1] ?? "").trim();
+}
+
+function frameToLedgerImage(frame: LiveFrame): LedgerImage {
+  const b64 = Buffer.from(
+    frame.jpeg.buffer,
+    frame.jpeg.byteOffset,
+    frame.jpeg.byteLength,
+  ).toString("base64");
+  return {
+    seq: frame.seq,
+    ts: frame.ts,
+    width: frame.width,
+    height: frame.height,
+    dataUrl: `data:image/jpeg;base64,${b64}`,
+  };
+}
+
+function formatDecisionWireText(
+  completion: LiveSlowCompletion,
+  decision: LiveSlowDecision,
+): string {
+  const trimmed = completion.content.trim();
+  if (trimmed.length > 0) return trimmed;
+  return JSON.stringify({
+    task_completed: decision.taskCompleted,
+    should_continue: decision.shouldContinue,
+    next_action_plan: decision.nextActionPlan,
+  });
+}
+
+function formatProbeToShellResult(
+  probeRes: ProbeExecutionResult,
+): LiveShellExecutionResult {
+  const data = probeRes.data;
+  const stdout =
+    typeof data?.stdout === "string" ? data.stdout : undefined;
+  const stderr =
+    typeof data?.stderr === "string" ? data.stderr : undefined;
+  const exitCode =
+    typeof data?.exitCode === "number" || data?.exitCode === null
+      ? data.exitCode
+      : undefined;
+  const timedOut =
+    typeof data?.timedOut === "boolean" ? data.timedOut : undefined;
+  return {
+    ok: probeRes.ok,
+    summary: probeRes.summary,
+    ...(stdout !== undefined ? { stdout } : {}),
+    ...(stderr !== undefined ? { stderr } : {}),
+    ...(exitCode !== undefined ? { exitCode } : {}),
+    ...(timedOut !== undefined ? { timedOut } : {}),
+    ...(probeRes.reason !== undefined ? { reason: probeRes.reason } : {}),
+  };
+}
+
+function formatShellOutputForPrompt(res: LiveShellExecutionResult): string {
+  const lines: string[] = [
+    `status: ${res.ok ? "ok" : `error (${res.reason ?? "failed"})`}`,
+  ];
+  if (res.exitCode !== undefined && res.exitCode !== null) {
+    lines.push(`exit_code: ${String(res.exitCode)}`);
+  }
+  if (res.timedOut) {
+    lines.push("timed_out: true");
+  }
+  const stdout = res.stdout?.trim();
+  const stderr = res.stderr?.trim();
+  if (stdout) {
+    lines.push("stdout:", stdout);
+  }
+  if (stderr) {
+    lines.push("stderr:", stderr);
+  }
+  if (!stdout && !stderr) {
+    lines.push(`summary: ${res.summary}`);
+  }
+  return lines.join("\n");
+}
+
+export class SlowGear {
+  #model: LiveModel;
+  readonly #ledger: LiveLedger;
+  readonly #history: LiveHistory;
+  readonly #params: LiveParams;
+  readonly #sessionDir: string | undefined;
+  readonly #shellRunner: LiveShellRunner;
+  readonly #metrics: LiveMetricsSink | undefined;
+  readonly #clock: LiveClock;
+
+  constructor(options: SlowGearOptions) {
+    this.#model = options.model;
+    this.#ledger = options.ledger;
+    this.#history = options.history;
+    this.#params = options.params ?? LIVE_PARAMS;
+    this.#sessionDir = options.sessionDir;
+    this.#metrics = options.metrics;
+    this.#clock = options.clock ?? Date.now;
+
+    if (options.shellRunner) {
+      this.#shellRunner = options.shellRunner;
+    } else {
+      const probeExecutor = new ReadOnlyProbeExecutor({
+        allowShellProbe: true,
+        shellTimeoutMs: this.#params.slowShellTimeoutMs,
+        ...(this.#sessionDir ? { workspaceRoot: this.#sessionDir } : {}),
+      });
+      this.#shellRunner = async (command, runOpts) => {
+        const probeRes = await probeExecutor.execute(
+          {
+            kind: "shell",
+            command,
+            ...(runOpts.cwd ? { cwd: runOpts.cwd } : {}),
+            timeoutMs: runOpts.timeoutMs,
+          },
+          { signal: runOpts.signal },
+        );
+        return formatProbeToShellResult(probeRes);
+      };
+    }
+  }
+
+  setModel(model: LiveModel): void {
+    this.#model = model;
+  }
+
+  /**
+   * Runs the Slow gear reflection + bounded tool loop (up to
+   * `params.slowMaxToolRounds`, default 12).
+   */
+  async reflect(input: SlowGearReflectInput): Promise<SlowGearReflectOutput> {
+    const startedAt = this.#clock();
+    const attachableFrame =
+      input.postFrame && input.postFrame.secureInput !== true
+        ? input.postFrame
+        : undefined;
+    const frameDims: FrameDims | undefined = attachableFrame
+      ? {
+          seq: attachableFrame.seq,
+          width: attachableFrame.width,
+          height: attachableFrame.height,
+          ts: attachableFrame.ts,
+        }
+      : undefined;
+    const images: LedgerImage[] =
+      attachableFrame && input.attachPostFrame !== false
+        ? [frameToLedgerImage(attachableFrame)]
+        : [];
+
+    const reflectText = slowReflectTurn({
+      ts: startedAt,
+      goal: input.goal,
+      step: input.step,
+      maxSteps: input.maxSteps,
+      executed: input.executed,
+      postFrame: frameDims,
+      warnings: input.warnings,
+      ...(this.#history.timeBounds()
+        ? { historyRange: this.#history.timeBounds() }
+        : {}),
+    });
+
+    this.#ledger.appendUser(reflectText, images, {
+      ts: startedAt,
+      tag: "slow_reflect",
+    });
+
+    let decision = await this.#completeAndCommitDecision(
+      input.step,
+      input.signal,
+    );
+    let toolRounds = 0;
+    const recalledSnippets: string[] = [];
+    const maxRounds = Math.max(0, this.#params.slowMaxToolRounds);
+
+    while (toolRounds < maxRounds && !input.signal.aborted) {
+      const plan = decision.nextActionPlan.trim();
+      if (!plan || decision.taskCompleted) break;
+
+      const recallDirective = parseRecallDirective(plan);
+      if (recallDirective) {
+        toolRounds += 1;
+        this.#metrics?.increment("toolRounds");
+        const recalled = this.#executeRecallTool(
+          recallDirective,
+          toolRounds,
+          maxRounds,
+        );
+        recalledSnippets.push(recalled);
+        decision = await this.#completeAndCommitDecision(
+          input.step,
+          input.signal,
+        );
+        continue;
+      }
+
+      const shellCommand = parseShellDirective(plan);
+      if (shellCommand !== undefined) {
+        toolRounds += 1;
+        this.#metrics?.increment("toolRounds");
+        await this.#executeShellTool(
+          plan,
+          shellCommand,
+          toolRounds,
+          maxRounds,
+          input.signal,
+        );
+        decision = await this.#completeAndCommitDecision(
+          input.step,
+          input.signal,
+        );
+        continue;
+      }
+
+      break;
+    }
+
+    // Never leak a raw unexecuted tool directive to the Fast gear after hitting
+    // the tool-round cap.
+    if (
+      !decision.taskCompleted &&
+      (parseRecallDirective(decision.nextActionPlan) !== undefined ||
+        parseShellDirective(decision.nextActionPlan) !== undefined)
+    ) {
+      decision = {
+        ...decision,
+        nextActionPlan:
+          "Inspect the visible screen directly and proceed with the next concrete GUI or reply action.",
+      };
+    }
+
+    const elapsedMs = Math.max(0, this.#clock() - startedAt);
+    return {
+      decision,
+      elapsedMs,
+      toolRounds,
+      ...(recalledSnippets.length > 0
+        ? { recalledSummary: recalledSnippets.join("\n---\n") }
+        : {}),
+    };
+  }
+
+  /**
+   * Low-think watch cleanup call after a proactive `say`-only alert when the
+   * session has prior user requests (spec §9.7).
+   */
+  async cleanupProactiveWatches(input: {
+    readonly alert: string;
+    readonly watches: readonly string[];
+    readonly signal: AbortSignal;
+  }): Promise<LiveWatchCleanupResult | undefined> {
+    const ts = this.#clock();
+    const prompt = watchCleanupTurn({
+      ts,
+      alert: input.alert,
+      watches: input.watches,
+    });
+    const extraTokens = estimateLiveTextTokens(prompt);
+    if (this.#ledger.evictIfNeeded(extraTokens)) {
+      this.#metrics?.increment("evictions");
+    }
+    this.#ledger.appendUser(prompt, [], { ts, tag: "watch_cleanup" });
+
+    const completion = await this.#callSlowModel(input.signal);
+    const parsed =
+      parseWatchCleanupJson(completion.content) ??
+      parseWatchCleanupJson(completion.reasoning);
+
+    const commitText =
+      completion.content.trim() ||
+      (parsed
+        ? JSON.stringify({
+            resolved_items: parsed.resolvedItems,
+            remaining_active_watches: parsed.remainingActiveWatches,
+            should_keep_watching: parsed.shouldKeepWatching,
+          })
+        : '{"resolved_items":[],"remaining_active_watches":[],"should_keep_watching":false}');
+    this.#ledger.appendAssistant(commitText, {
+      ts: this.#clock(),
+      tag: "watch_cleanup",
+    });
+
+    if (parsed || input.signal.aborted) {
+      return parsed;
+    }
+
+    // One JSON rescue attempt if neither content nor reasoning carried JSON.
+    const rescueTs = this.#clock();
+    this.#ledger.appendUser(slowJsonRescueTurn(rescueTs), [], {
+      ts: rescueTs,
+      tag: "watch_cleanup_rescue",
+    });
+    const rescue = await this.#callSlowModel(input.signal);
+    const rescued =
+      parseWatchCleanupJson(rescue.content) ??
+      parseWatchCleanupJson(rescue.reasoning);
+    this.#ledger.appendAssistant(
+      rescue.content.trim() ||
+        '{"resolved_items":[],"remaining_active_watches":[],"should_keep_watching":false}',
+      { ts: this.#clock(), tag: "watch_cleanup_rescue" },
+    );
+    return rescued;
+  }
+
+  // -------------------------------------------------------------------------
+
+  async #callSlowModel(signal: AbortSignal): Promise<LiveSlowCompletion> {
+    if (this.#ledger.evictIfNeeded()) {
+      this.#metrics?.increment("evictions");
+    }
+    const messages = this.#ledger.messages();
+    this.#metrics?.increment("slowGearCalls");
+    const completion = await this.#model.completeSlow(messages, signal);
+    this.#ledger.recordUsage(completion.usage);
+    if (completion.usage) {
+      this.#metrics?.recordUsage?.(completion.usage);
+    }
+    return completion;
+  }
+
+  async #completeAndCommitDecision(
+    step: number,
+    signal: AbortSignal,
+  ): Promise<LiveSlowDecision> {
+    const completion = await this.#callSlowModel(signal);
+    let decision =
+      parseSlowDecisionJson(completion.content) ??
+      parseSlowDecisionJson(completion.reasoning);
+
+    if (decision) {
+      this.#ledger.appendAssistant(
+        formatDecisionWireText(completion, decision),
+        { ts: this.#clock(), tag: "slow_decision" },
+      );
+      this.#history.recordSlowDecision(step, decision, this.#clock());
+      return decision;
+    }
+
+    // Commit the non-JSON reply so prefix alternation stays intact, then issue
+    // ONE rescue call asking for JSON only (spec §7 / §10.1).
+    this.#ledger.appendAssistant(
+      completion.content.trim() || "# (missing JSON decision)",
+      { ts: this.#clock(), tag: "slow_non_json" },
+    );
+
+    if (signal.aborted) {
+      return {
+        taskCompleted: false,
+        shouldContinue: false,
+        nextActionPlan: "",
+      };
+    }
+
+    const rescueTs = this.#clock();
+    this.#ledger.appendUser(slowJsonRescueTurn(rescueTs), [], {
+      ts: rescueTs,
+      tag: "slow_json_rescue",
+    });
+    const rescue = await this.#callSlowModel(signal);
+    decision =
+      parseSlowDecisionJson(rescue.content) ??
+      parseSlowDecisionJson(rescue.reasoning) ?? {
+        taskCompleted: false,
+        shouldContinue: false,
+        nextActionPlan: "",
+      };
+
+    this.#ledger.appendAssistant(formatDecisionWireText(rescue, decision), {
+      ts: this.#clock(),
+      tag: "slow_decision",
+    });
+    this.#history.recordSlowDecision(step, decision, this.#clock());
+    return decision;
+  }
+
+  #executeRecallTool(
+    directive: LiveRecallDirective,
+    round: number,
+    maxRounds: number,
+  ): string {
+    const ts = this.#clock();
+    const recalled = this.#history.recall(directive);
+    this.#history.recordProbe(
+      "timeline",
+      `${directive.raw} -> ${String(recalled.totalMatchedEntries)} entries, ${String(recalled.frames.length)} frames`,
+      ts,
+    );
+    const images = recalled.frames
+      .filter((f) => f.secureInput !== true)
+      .map(frameToLedgerImage);
+    const turnText = slowToolResultTurn({
+      ts,
+      directive: directive.raw,
+      result: recalled.text,
+      round,
+      maxRounds,
+    });
+    this.#ledger.appendUser(turnText, images, {
+      ts,
+      tag: "slow_tool_recall",
+    });
+    return recalled.text;
+  }
+
+  async #executeShellTool(
+    directiveRaw: string,
+    command: string,
+    round: number,
+    maxRounds: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const shellRes =
+      command.length === 0
+        ? {
+            ok: false,
+            summary: "Shell command must not be empty.",
+            reason: "empty_shell_command",
+          }
+        : await this.#shellRunner(command, {
+            ...(this.#sessionDir ? { cwd: this.#sessionDir } : {}),
+            timeoutMs: this.#params.slowShellTimeoutMs,
+            signal,
+          });
+    const ts = this.#clock();
+    this.#history.recordShellProbe(command, shellRes.summary, shellRes.ok, ts);
+    const turnText = slowToolResultTurn({
+      ts,
+      directive: directiveRaw,
+      result: formatShellOutputForPrompt(shellRes),
+      round,
+      maxRounds,
+    });
+    this.#ledger.appendUser(turnText, [], {
+      ts,
+      tag: "slow_tool_shell",
+    });
+  }
+}

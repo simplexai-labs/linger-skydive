@@ -1,0 +1,3999 @@
+/**
+ * `LiveSkydiveHost` — drop-in replacement for `SkydiveEngine` wired to the
+ * streaming dual-gear live runtime (`LiveLoop`, `LiveFrameStore`,
+ * `LiveTriggerRouter`, `LiveModelClient`, `CompanionExecutor`, `LiveMetrics`)
+ * (spec §13).
+ */
+
+import { randomUUID } from "node:crypto";
+import { EventEmitter } from "node:events";
+import path from "node:path";
+import {
+  FrameRing,
+  MultiDisplayComposition,
+  type CompleteFrame,
+} from "../display/composition.js";
+import {
+  SkydiveHostEventBus,
+  type SkydiveHostEvent,
+  type SkydiveSnapshotConsentState,
+} from "../engine/host-event-bus.js";
+import {
+  createTaggedSessionHistoryEntry,
+  type ModelAdapter,
+  type ModelAdapterConfig,
+  type SkydiveSessionHistoryEntry,
+} from "../models/adapters.js";
+import { closeAllCodexAppServers } from "../models/codex-app-server.js";
+import type {
+  ParsedCommand,
+  ParsedCommandCategory,
+  SkydiveVerb,
+} from "../parser/line-parser.js";
+import {
+  BINARY_KIND_JPEG,
+  BINARY_KIND_MIC_PCM16,
+  BINARY_KIND_ROI_JPEG,
+  BINARY_KIND_TTS_PCM16,
+  createNoopLogger,
+  DEFAULT_ACTUATOR_LEASE_TTL_MS,
+  DEFAULT_HOST_CAPABILITIES,
+  DesktopActuatorLeaseManager,
+  isProtectedBundleId,
+  negotiateSkydiveCapabilities,
+  PROTECTED_MAC_BUNDLE_IDS,
+  SKYDIVE_PROTOCOL_MINOR_VERSION,
+  SKYDIVE_PROTOCOL_VERSION,
+  type AuthData,
+  type CaptureStateData,
+  type CompanionToHostMessage,
+  type MediaFrameMetaData,
+  type NegotiatedSkydiveCapabilities,
+  type SkydiveAnchor,
+  type SkydiveAudioOutputRoute,
+  type SkydiveBinaryFrame,
+  type SkydiveBuddyState,
+  type SkydiveCaptureLifecycleState,
+  type SkydiveControlOption,
+  type SkydiveLauncherState,
+  type SkydiveLogger,
+  type SkydiveMicControlAction,
+  type SkydiveMicState,
+  type SkydiveMode,
+  type SkydivePermissionAction,
+  type SkydivePermissionName,
+  type SkydivePermissionsStatus,
+  type SkydiveQuietPeriods,
+  type SkydiveSettingsSection,
+  type SkydiveStatus,
+  type SkydiveStopReason,
+  type SkydiveVoiceSttMode,
+} from "../protocol/index.js";
+import {
+  DelegationAuthorizer,
+  mintVerifiedUserDelegationRequest,
+  type ConnectorActionCatalog,
+  type DelegationExecutionResult,
+  type DelegationOperation,
+  type DelegationRequest,
+  type DelegationTargetResource,
+  type DelegationTier,
+  type DelegationToolScope,
+  type IssuedConfirmationToken,
+  type RegisteredDelegationGrant,
+  type RendererDelegationIntent,
+  type SkydiveDelegationHandler,
+} from "../safety/delegation.js";
+import { AppNotesStore } from "../settings/app-notes.js";
+import {
+  buildSkydiveSettingsSections,
+  createSkydiveSettingsState,
+  type SkydiveSettingsState,
+} from "../settings/schema.js";
+import type { AccountStorageOptions } from "../storage/account-database.js";
+import {
+  SessionMemory,
+  type HistoryTurn,
+  type SessionTask,
+} from "../storage/session-memory.js";
+import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
+import { SkydiveControlServer } from "../transport/uds-server.js";
+import {
+  isSpokenStop,
+  VoiceSessionController,
+  type SkydiveVoiceRuntimeConfig,
+  type SttAdapter,
+  type TtsAdapter,
+  type VoiceRouterModel,
+  type VoiceSessionOwnerSnapshot,
+  type VoiceTrackId,
+} from "../voice/index.js";
+import { CompanionExecutor } from "./companion-executor.js";
+import { drawPointerCrosshair, LiveFrameStore } from "./frames.js";
+import {
+  applyLiveHostSettingUpdate,
+  settingTriggersCompanionSync,
+  settingTriggersModelRefresh,
+  settingTriggersVoiceRefresh,
+} from "./host/settings-adapter.js";
+import type {
+  LiveCaptureHibernateResult,
+  LiveCapturePowerSnapshot,
+  LiveExecutedCommandRecord,
+  LiveHostTurnResult,
+  LiveSettingUpdateReply,
+  LiveSkydiveHostOptions,
+  LiveTurnParseError,
+} from "./host/types.js";
+import { LiveLoop } from "./loop.js";
+import {
+  LiveMetrics,
+  type FullDuplexRuntimeSnapshot,
+  type LiveMetricsTargetOs,
+} from "./metrics.js";
+import {
+  LiveModelClient,
+  resolveLiveModelConfig,
+  type ResolvedLiveModelConfig,
+} from "./model-client.js";
+import { resolveLiveParams, type LiveParams } from "./params.js";
+import type { LiveTargetOs } from "./prompts.js";
+import { LiveTriggerRouter } from "./triggers.js";
+import type {
+  ChatMessage,
+  LiveActionResult,
+  LiveClock,
+  LiveCommand,
+  LiveExecutor,
+  LiveLogger,
+  LiveLoopEvent,
+  LiveModel,
+  LiveSlowCompletion,
+  LiveTaskSource,
+} from "./types.js";
+
+export type {
+  LiveCaptureHibernateResult,
+  LiveCapturePowerSnapshot,
+  LiveExecutedCommandRecord,
+  LiveExecutedRecordVerdict,
+  LiveHostTurnResult,
+  LiveHostTurnTelemetry,
+  LiveSettingUpdateReply,
+  LiveSkydiveHostOptions,
+  LiveTurnParseError,
+} from "./host/types.js";
+
+const DEFAULT_SPEAKER_ECHO_TAIL_MS = 450;
+const PCM16_24K_BYTES_PER_MS = 48;
+
+interface ActiveTurnCollector {
+  readonly records: LiveExecutedCommandRecord[];
+  readonly parseErrors: LiveTurnParseError[];
+  readonly replies: string[];
+  doneSummary?: string;
+  firstActionMs?: number;
+  ttftMs?: number;
+  promptTokens: number;
+  cachedTokens: number;
+  completionTokens: number;
+  usageReported: boolean;
+}
+
+function defaultTargetOs(): LiveMetricsTargetOs {
+  if (process.platform === "win32") return "windows";
+  if (process.platform === "linux") return "linux";
+  return "macos";
+}
+
+function toPromptTargetOs(os: LiveMetricsTargetOs): LiveTargetOs {
+  return os === "windows" ? "windows" : "macos";
+}
+
+function mapLiveCommandToParsed(cmd: LiveCommand): ParsedCommand {
+  let verb: SkydiveVerb;
+  let category: ParsedCommandCategory = "acting";
+  let args: Array<string | number> = [];
+  let text: string | undefined;
+
+  switch (cmd.verb) {
+    case "open_app":
+      verb = "open";
+      text = String(cmd.args.app ?? "");
+      args = [text];
+      break;
+    case "open_url":
+      verb = "open";
+      text = String(cmd.args.url ?? "");
+      args = [text];
+      break;
+    case "move":
+      verb = "move";
+      args = [Number(cmd.args.x ?? 0), Number(cmd.args.y ?? 0)];
+      break;
+    case "click":
+      verb = "click";
+      args = [
+        Number(cmd.args.x ?? 0),
+        Number(cmd.args.y ?? 0),
+        String(cmd.args.button ?? "left"),
+      ];
+      break;
+    case "right_click":
+      verb = "click";
+      args = [Number(cmd.args.x ?? 0), Number(cmd.args.y ?? 0), "right"];
+      break;
+    case "double_click":
+      verb = "double";
+      args = [Number(cmd.args.x ?? 0), Number(cmd.args.y ?? 0)];
+      break;
+    case "drag":
+      verb = "drag";
+      args = [
+        Number(cmd.args.x1 ?? 0),
+        Number(cmd.args.y1 ?? 0),
+        Number(cmd.args.x2 ?? 0),
+        Number(cmd.args.y2 ?? 0),
+      ];
+      break;
+    case "mouse_down":
+      verb = "hold";
+      args = ["mouse", "left"];
+      break;
+    case "mouse_up":
+      verb = "release";
+      args = ["mouse", "left"];
+      break;
+    case "scroll":
+      verb = "scroll";
+      args = [
+        Number(cmd.args.x ?? 0),
+        Number(cmd.args.y ?? 0),
+        Number(cmd.args.dx ?? 0),
+        Number(cmd.args.dy ?? 0),
+      ];
+      break;
+    case "type":
+      verb = "type";
+      text = String(cmd.args.text ?? "");
+      args = [text];
+      break;
+    case "press":
+      verb = "press";
+      args = [String(cmd.args.key ?? "")];
+      break;
+    case "hotkey":
+      verb = "press";
+      args = [String(cmd.args.keys ?? "")];
+      break;
+    case "wait":
+      verb = "wait";
+      args = [Number(cmd.args.ms ?? 250)];
+      break;
+    case "stroke":
+    case "pen":
+    case "marker":
+      verb = "ink";
+      category = "guide";
+      args = Array.isArray(cmd.args.points) ? [...cmd.args.points] : [];
+      break;
+    case "circle":
+      verb = "circle";
+      category = cmd.kind === "overlay" ? "guide" : "acting";
+      args = [
+        Number(cmd.args.cx ?? 0),
+        Number(cmd.args.cy ?? 0),
+        Number(cmd.args.r ?? 16),
+      ];
+      break;
+    case "ellipse":
+      verb = "arc";
+      category = cmd.kind === "overlay" ? "guide" : "acting";
+      args = [
+        Number(cmd.args.cx ?? 0),
+        Number(cmd.args.cy ?? 0),
+        Number(cmd.args.rx ?? 20),
+        0,
+        360,
+      ];
+      break;
+    case "label":
+    case "caption":
+      verb = "label";
+      category = "guide";
+      text = String(cmd.args.text ?? "");
+      args = [text];
+      break;
+    case "clear":
+      verb = "clear";
+      category = "guide";
+      break;
+    case "say":
+      verb = "say";
+      category = "meta";
+      text = String(cmd.args.text ?? "");
+      args = [text];
+      break;
+    case "done":
+      verb = "done";
+      category = "meta";
+      text = String(cmd.args.summary ?? "Done");
+      args = [text];
+      break;
+    default:
+      verb = "note";
+      category = "meta";
+      text = cmd.raw;
+      args = [cmd.raw];
+      break;
+  }
+
+  return {
+    line: cmd.raw,
+    verb,
+    category,
+    args,
+    ...(text !== undefined ? { text } : {}),
+  };
+}
+
+export class LiveSkydiveHost extends EventEmitter {
+  readonly #logger: SkydiveLogger;
+  readonly #clock: LiveClock;
+  readonly #params: LiveParams;
+  readonly #targetOs: LiveMetricsTargetOs;
+  readonly #server: SkydiveCompanionTransport;
+  readonly #udsServer: SkydiveControlServer | undefined;
+  readonly #idleCaptureHibernateMs: number;
+  readonly #captureDrainTimeoutMs: number;
+  readonly #allowHardwareVerifiedSpeakerFullDuplex: boolean;
+
+  readonly #composition = new MultiDisplayComposition();
+  readonly #frameRing = new FrameRing(12);
+  readonly #appNotes: AppNotesStore;
+  readonly #storage?: AccountStorageOptions;
+  #memory?: SessionMemory;
+
+  readonly #settingsDefaults: SkydiveSettingsState;
+  #settings: SkydiveSettingsState;
+  #extraSettingsMetadata: Record<string, string> = {};
+  #saveSettingsOnPrivacyClear = false;
+  #enabled: boolean;
+  #retiring = false;
+  #sessionId = randomUUID();
+  #sessionHistory: SkydiveSessionHistoryEntry[] = [];
+
+  readonly #actuatorLeaseManager: DesktopActuatorLeaseManager;
+  readonly #ownsLeaseManager: boolean;
+  readonly #hostEvents: SkydiveHostEventBus;
+  readonly #delegationAuthorizer = new DelegationAuthorizer();
+  readonly #delegationHandler: SkydiveDelegationHandler | undefined;
+  readonly #grantedWorkspaceRoots: (() => readonly string[]) | undefined;
+  readonly #connectorActionCatalog: (() => ConnectorActionCatalog) | undefined;
+  #offLeaseReleased: (() => void) | undefined;
+
+  readonly #modelConfigResolver:
+    | ((settings: SkydiveSettingsState) => ModelAdapterConfig)
+    | undefined;
+  readonly #fallbackModelAdapters: readonly ModelAdapter[];
+  readonly #voiceConfigResolver:
+    | ((
+        settings: SkydiveSettingsState,
+      ) => SkydiveVoiceRuntimeConfig | Promise<SkydiveVoiceRuntimeConfig>)
+    | undefined;
+  readonly #isPlannerEndpointRemote:
+    | ((settings: SkydiveSettingsState) => boolean)
+    | undefined;
+  readonly #getReusedVoiceKeyProvider:
+    | (() => "xai" | "openai" | "gemini" | undefined)
+    | undefined;
+  readonly #getReusedByokSummary:
+    | ((settings: SkydiveSettingsState) => string | undefined)
+    | undefined;
+  readonly #getProviderChoices:
+    | ((
+        settings: SkydiveSettingsState,
+      ) => readonly SkydiveControlOption[] | undefined)
+    | undefined;
+  readonly #getModelChoices:
+    | ((
+        settings: SkydiveSettingsState,
+      ) => readonly SkydiveControlOption[] | undefined)
+    | undefined;
+
+  readonly #metrics: LiveMetrics;
+  readonly #executor: CompanionExecutor;
+  readonly #customExecutor: LiveExecutor | undefined;
+  readonly #frameStore: LiveFrameStore;
+  readonly #modelClient: LiveModelClient;
+  readonly #injectedModel: LiveModel | undefined;
+  readonly #liveModelFactory:
+    | ((resolved: {
+        readonly config: ModelAdapterConfig;
+        readonly settings: SkydiveSettingsState;
+      }) => LiveModel)
+    | undefined;
+  readonly #loop: LiveLoop;
+  readonly #triggerRouter: LiveTriggerRouter;
+  readonly #voice: VoiceSessionController;
+  readonly #voiceRouterShim: {
+    setModel(model: VoiceRouterModel | undefined): void;
+    readonly isConfigured: boolean;
+  };
+
+  #explicitAdapter: ModelAdapter | undefined;
+  #proactiveWatchEnabled = true;
+  #lastIngestedCompanionSeq = -1;
+  #lastPointerLanding: [number, number] | undefined;
+
+  #capturePowerState: SkydiveCaptureLifecycleState = "active";
+  #captureFramesClosed = false;
+  #capturePowerEpoch = 0;
+  #companionCaptureState: CaptureStateData | undefined;
+  #lastCompanionCaptureGeneration = -1;
+  #windowShareCaptureActive = false;
+  #idleHibernateTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #captureStateWaiters = new Set<
+    (state: CaptureStateData | undefined) => void
+  >();
+
+  #exclusionEpoch = 0;
+  #excludedWindowIds: readonly number[] = [];
+  #privacyHoldActive = false;
+  #screenSuspended = false;
+
+  #launcher = { visible: false, working: false, returning: false };
+  #buddyState: SkydiveBuddyState = "idle";
+  #settingsReady = true;
+  #companionConnected = false;
+  #companionCapabilities = new Set<string>();
+  #negotiatedCapabilities: NegotiatedSkydiveCapabilities =
+    negotiateSkydiveCapabilities(DEFAULT_HOST_CAPABILITIES, []);
+
+  #companionMicState: SkydiveMicState = "off";
+  #hostMic?: { readonly id: string; finish?: (ok: boolean) => void };
+  readonly #nativeMicOwners = new Set<string>();
+  #companionSpeaking = false;
+  #companionPlayedMs = 0;
+  #companionPlaybackGen = 0;
+  #companionAecFullDuplex = false;
+  #audioOutputRoute: SkydiveAudioOutputRoute = "speaker";
+  #agentPlaybackTailUntilMs = 0;
+  #estimatedPcmPlayoutEndMs = 0;
+  #ttsSeq = 0;
+  #ttsStreaming = false;
+  #ttsGeneration = 0;
+  #ttsAbort: AbortController | undefined;
+  #activeTurnAllowSpokenReply = false;
+  #voiceRevision = 0;
+  #voiceReconfigTail: Promise<void> = Promise.resolve();
+  #reconfigTail: Promise<void> = Promise.resolve();
+
+  #lastError: string | undefined;
+  #lastVoiceWarning: string | undefined;
+  #permissions: SkydivePermissionsStatus = {
+    screen_recording: "not_determined",
+    accessibility: "denied",
+    microphone: "not_determined",
+    relaunch_required: false,
+  };
+  readonly #statusListeners = new Set<(status: SkydiveStatus) => void>();
+  #pendingPermissionsWaiter:
+    | ((status: SkydivePermissionsStatus) => void)
+    | undefined;
+  readonly #activeCollectors = new Map<string, ActiveTurnCollector>();
+  #currentCollectorTaskId: string | undefined;
+  #pendingCollector: ActiveTurnCollector | undefined;
+
+  constructor(options: LiveSkydiveHostOptions = {}) {
+    super();
+    this.#logger = options.logger ?? createNoopLogger();
+    this.#clock = options.nowMs ?? Date.now;
+    this.#params = resolveLiveParams(options.params);
+    this.#targetOs = options.targetOs ?? defaultTargetOs();
+    this.#enabled = options.enabled ?? true;
+    this.#allowHardwareVerifiedSpeakerFullDuplex =
+      options.allowHardwareVerifiedSpeakerFullDuplex ?? true;
+
+    if (options.storagePath !== undefined || options.dbPath !== undefined) {
+      this.#storage = {
+        storagePath: options.storagePath,
+        dbPath: options.dbPath,
+      };
+      this.#memory = new SessionMemory(this.#storage);
+    }
+
+    this.#settingsDefaults = createSkydiveSettingsState({
+      ...options.settingsDefaults,
+      ...options.settings,
+    });
+    this.#settings = createSkydiveSettingsState({
+      ...options.settingsDefaults,
+      ...this.#memory?.settings,
+      ...options.settings,
+    });
+
+    this.#modelConfigResolver = options.modelConfigResolver;
+    this.#fallbackModelAdapters = options.fallbackModelAdapters
+      ? [...options.fallbackModelAdapters]
+      : [];
+    this.#voiceConfigResolver = options.voiceConfigResolver;
+    this.#isPlannerEndpointRemote = options.isPlannerEndpointRemote;
+    this.#getReusedVoiceKeyProvider = options.getReusedVoiceKeyProvider;
+    this.#getReusedByokSummary = options.getReusedByokSummary;
+    this.#getProviderChoices = options.getProviderChoices;
+    this.#getModelChoices = options.getModelChoices;
+    this.#explicitAdapter = options.modelAdapter;
+    this.#injectedModel = options.liveModel;
+    this.#liveModelFactory = options.liveModelFactory;
+
+    this.#appNotes =
+      options.appNotesStore ??
+      new AppNotesStore({
+        readEntries: () => this.#memory?.readAppNotes() ?? [],
+        saveEntries: (entries) => this.#memory?.saveAppNotes(entries),
+      });
+
+    const leaseTtlMs =
+      options.actuatorLeaseTtlMs ??
+      Math.max(DEFAULT_ACTUATOR_LEASE_TTL_MS, 60_000);
+    this.#ownsLeaseManager = options.actuatorLeaseManager === undefined;
+    this.#actuatorLeaseManager =
+      options.actuatorLeaseManager ??
+      new DesktopActuatorLeaseManager({
+        defaultTtlMs: leaseTtlMs,
+      });
+
+    this.#excludedWindowIds = this.#normalizeExcludedWindowIds(
+      options.excludedWindowIds ?? [],
+    );
+    this.#delegationHandler = options.delegationHandler;
+    this.#grantedWorkspaceRoots = options.grantedWorkspaceRoots;
+    this.#connectorActionCatalog = options.connectorActionCatalog;
+    this.#hostEvents =
+      options.hostEventBus ??
+      new SkydiveHostEventBus({
+        extraSecrets: options.hostEventExtraSecrets,
+      });
+
+    this.#idleCaptureHibernateMs =
+      options.idleCaptureHibernateMs !== undefined &&
+      Number.isFinite(options.idleCaptureHibernateMs) &&
+      options.idleCaptureHibernateMs > 0
+        ? Math.max(50, Math.floor(options.idleCaptureHibernateMs))
+        : 0;
+    this.#captureDrainTimeoutMs =
+      options.captureDrainTimeoutMs !== undefined &&
+      Number.isFinite(options.captureDrainTimeoutMs)
+        ? Math.max(
+            20,
+            Math.min(15_000, Math.floor(options.captureDrainTimeoutMs)),
+          )
+        : 1_500;
+
+    if (options.transport) {
+      this.#server = options.transport;
+      this.#udsServer =
+        options.transport instanceof SkydiveControlServer
+          ? options.transport
+          : undefined;
+    } else {
+      const uds = new SkydiveControlServer({
+        socketPath: options.socketPath,
+        baseDir: options.baseDir,
+        sessionId: this.#sessionId,
+        authToken: options.authToken,
+        authTimeoutMs: options.authTimeoutMs,
+        logger: this.#logger,
+      });
+      this.#server = uds;
+      this.#udsServer = uds;
+    }
+
+    const vaultEnabled =
+      options.episodicVaultPath !== undefined ||
+      options.storagePath !== undefined;
+
+    this.#metrics = new LiveMetrics({
+      targetOs: this.#targetOs,
+      vaultEnabled,
+    });
+
+    const liveLogger: LiveLogger = {
+      info: (event, data) => {
+        if (event === "skydive.live.task_finished") {
+          this.#logger.info(event, {
+            ...(data ?? {}),
+            snapshot: this.getFullDuplexRuntimeSnapshot(),
+          });
+          return;
+        }
+        this.#logger.info(event, data);
+      },
+      warn: (event, data) => {
+        this.#logger.warn(event, data);
+      },
+    };
+
+    this.#modelClient = new LiveModelClient({
+      params: this.#params,
+      settings: this.#settings,
+      ...(this.#modelConfigResolver
+        ? { modelConfigResolver: this.#modelConfigResolver }
+        : {}),
+      ...(this.#explicitAdapter ? { adapter: this.#explicitAdapter } : {}),
+      ...(this.#fallbackModelAdapters.length > 0
+        ? { fallbackAdapters: this.#fallbackModelAdapters }
+        : {}),
+      onFailover: () => {
+        this.#metrics.recordFailoverSwitch();
+      },
+      logger: liveLogger,
+      clock: this.#clock,
+    });
+
+    const initialResolved = this.#resolveEffectiveModelConfig();
+    this.#metrics.setProviderProfile(initialResolved.providerProfile.key);
+
+    this.#executor = new CompanionExecutor({
+      transport: this.#server,
+      getMode: () => this.#settings.mode,
+      getSessionId: () => this.#sessionId,
+      leaseManager: this.#actuatorLeaseManager,
+      leaseTtlMs,
+      preemptLease: options.preemptActuatorLease ?? false,
+      shouldSendSessionLease: () =>
+        this.#companionConnected &&
+        this.#negotiatedCapabilities.supportsActuatorLeaseEpoch,
+      receiptTimeoutMs: this.#params.receiptTimeoutMs,
+      isSecureInputActive: () =>
+        this.#privacyHoldActive || this.#composition.secureInput,
+      onSay: (text) => {
+        if (!this.#privacyHoldActive) {
+          this.#memory?.noteReply(text);
+        }
+        this.#dispatchSay(text, !this.#privacyHoldActive);
+      },
+      onCaption: (text) => {
+        if (this.#server.isClientConnected) {
+          this.#server.sendJson("computer.label.updated", {
+            state: "working",
+            label: text,
+          });
+        }
+      },
+      onStatusLabel: (state, label, frameSeq, axTableId) => {
+        this.#buddyState = state;
+        this.#updateLauncherFromBuddy(state);
+        if (this.#server.isClientConnected) {
+          this.#server.sendJson("computer.label.updated", {
+            state,
+            label,
+            ...(frameSeq !== undefined ? { frame_seq: frameSeq } : {}),
+            ...(axTableId !== undefined ? { ax_table_id: axTableId } : {}),
+          });
+        }
+        this.#emitStatus();
+      },
+      metrics: this.#metrics,
+      logger: this.#logger,
+      clock: this.#clock,
+    });
+    this.#customExecutor = options.liveExecutor;
+
+    this.#frameStore = new LiveFrameStore({
+      params: this.#params,
+      metrics: this.#metrics,
+      clock: this.#clock,
+      requestCompanionCapture: () => {
+        if (this.#companionConnected && this.#server.isClientConnected) {
+          this.wakeCapture("frame_capture_requested");
+        }
+      },
+    });
+
+    const activeModel: LiveModel =
+      this.#injectedModel ??
+      (this.#liveModelFactory
+        ? this.#liveModelFactory({
+            config: this.#toAdapterConfig(initialResolved),
+            settings: this.#settings,
+          })
+        : this.#modelClient);
+
+    const historyDbPath =
+      options.episodicVaultPath ??
+      (options.storagePath
+        ? path.join(options.storagePath, "episodic-timeline.sqlite")
+        : ":memory:");
+
+    this.#loop = new LiveLoop({
+      model: activeModel,
+      executor: this.#customExecutor ?? this.#executor,
+      frames: this.#frameStore,
+      os: toPromptTargetOs(this.#targetOs),
+      ...(this.#settings.systemPrompt.trim()
+        ? { customInstructions: this.#settings.systemPrompt.trim() }
+        : {}),
+      historyOptions: {
+        dbPath: historyDbPath,
+        ...(options.episodicVaultKey ? { key: options.episodicVaultKey } : {}),
+        clock: this.#clock,
+      },
+      ...(options.storagePath ? { sessionDir: options.storagePath } : {}),
+      params: this.#params,
+      metrics: this.#metrics,
+      logger: liveLogger,
+      clock: this.#clock,
+      isRemoteEndpoint: () => this.#isCurrentEndpointRemote(),
+      diffRatio: (prev, curr) => this.#frameStore.diffRatio(prev, curr),
+      sampleMotion: (frames, max) => this.#frameStore.sampleMotion(frames, max),
+    });
+
+    this.#metrics.bind({
+      providerProfile: () =>
+        this.#resolveEffectiveModelConfig().providerProfile.key,
+      ledgerStats: () => this.#loop.ledger.stats(),
+      vaultRecordCount: () => this.#loop.history.vault.getStats().entryCount,
+    });
+
+    this.#triggerRouter = new LiveTriggerRouter({
+      loop: this.#loop,
+      platform: this.#targetOs === "windows" ? "windows" : "macos",
+      params: this.#params,
+      metrics: this.#metrics,
+      logger: liveLogger,
+      clock: this.#clock,
+      instantExecutor: async (cmd) => {
+        const exec = this.#customExecutor ?? this.#executor;
+        await exec.execute(
+          cmd,
+          this.#frameStore.latest(),
+          new AbortController().signal,
+        );
+      },
+      onArchiveOnlyFrame: (frame) => {
+        this.#loop.history.recordFrame(frame, "watch_archive");
+      },
+      isUserSpeaking: () =>
+        this.#voice.isVadActive || this.#voice.waitsForRelease,
+      isAsrInFlight: () => this.#voice.hasInFlightStt,
+    });
+
+    this.#wireLoopEvents();
+
+    this.#offLeaseReleased = this.#actuatorLeaseManager.onRelease((event) => {
+      const activeLease = this.#executor.activeLease;
+      if (
+        event.lease.owner === "skydive" &&
+        activeLease?.leaseId === event.lease.leaseId &&
+        activeLease.epoch === event.lease.epoch &&
+        (event.reason === "preempted" ||
+          event.reason === "ttl_expired" ||
+          event.reason === "heartbeat_missed")
+      ) {
+        void this.#loop.stop("nack:lease_preempted");
+      }
+      const holder = this.#actuatorLeaseManager.currentSnapshot();
+      if (holder && this.#companionConnected) {
+        this.#sendLeaseSnapshotToCompanion(holder.owner, holder.leaseId, holder.epoch, holder.expiresAtWallMs);
+      }
+    });
+
+    let routerModel: VoiceRouterModel | undefined = options.voiceRouterModel;
+    this.#voiceRouterShim = {
+      setModel: (model: VoiceRouterModel | undefined): void => {
+        routerModel = model;
+      },
+      get isConfigured(): boolean {
+        return routerModel !== undefined;
+      },
+    };
+
+    const initialVoiceCfg = this.#tryResolveInitialVoiceConfigSync();
+
+    this.#voice = new VoiceSessionController({
+      sttAdapter: initialVoiceCfg?.sttAdapter ?? options.sttAdapter,
+      ttsAdapter: initialVoiceCfg?.ttsAdapter ?? options.ttsAdapter,
+      voiceMode:
+        initialVoiceCfg?.voiceMode ??
+        (this.#settings.voiceMode !== "off"
+          ? this.#settings.voiceMode
+          : options.sttAdapter
+            ? "push-to-talk"
+            : "off"),
+      handsFree: initialVoiceCfg?.handsFree,
+      speculativePrefetchEnabled: this.#settings.speculativeVoicePrefetch,
+      xaiConfig: initialVoiceCfg?.xaiConfig ?? options.xaiConfig,
+      realtimeConfig: initialVoiceCfg?.realtimeConfig,
+      fallbackTrack: initialVoiceCfg?.fallbackTrack,
+      logger: this.#logger,
+      getUserMode: () => this.#settings.mode,
+      getPlayedMs: () =>
+        this.#companionCapabilities.has("playback_state")
+          ? this.#companionPlayedMs
+          : undefined,
+      isAgentBusy: () => this.isRunning || this.#loop.isSoftPaused,
+      isMicSuppressed: () => this.#micSuppressed(),
+      isAgentSpeaking: () => this.#companionSpeaking || this.#ttsStreaming,
+      isSpeakerEchoGated: () => this.#isSpeakerEchoGated(),
+      onSendAudioClear: (reason, clearedBeforeSeq) => {
+        const v2 = this.#companionCapabilities.has("speech_hold_v2");
+        this.#clearPlaybackEchoState();
+        this.#abortStreamingTts();
+        this.#server.sendJson("audio.clear", {
+          reason,
+          cleared_before_seq: v2 ? undefined : clearedBeforeSeq,
+        });
+      },
+      onSendTtsPcmChunk: (pcm24k) => {
+        if (this.#privacyHoldActive) return;
+        this.#sendTtsBinaryChunk(pcm24k);
+      },
+      onTranscript: (text) => {
+        const trimmed = text.trim();
+        this.#releaseSpeechHold();
+        if (!trimmed) return;
+        this.emit("voiceTranscript", trimmed);
+        if (isSpokenStop(trimmed, this.isRunning || this.#loop.isSoftPaused)) {
+          this.stopSession("user_stop");
+          return;
+        }
+        void this.#runLiveTask(trimmed, "voice", {
+          fromSpeech: true,
+          allowSpokenReply: true,
+        }).then((res) => {
+          this.emit("turnCompleted", res);
+        });
+      },
+      onRealtimeTranscript: (text, isFinal) => {
+        const trimmed = text.trim();
+        if (!trimmed) return;
+        if (!isFinal) {
+          if (this.#settings.speculativeVoicePrefetch) {
+            void this.#triggerRouter.onPartialTranscript(trimmed);
+          }
+          return;
+        }
+        this.emit("voiceTranscript", trimmed);
+        if (this.#server.isClientConnected && !this.isRunning) {
+          this.#server.sendJson("computer.label.updated", {
+            state: "listening",
+            label: "Listening...",
+          });
+        }
+      },
+      onAssistantText: (text) => {
+        if (this.#privacyHoldActive) return;
+        const trimmed = text.trim();
+        if (!trimmed || !this.#server.isClientConnected) return;
+        this.#server.sendJson("say", { text: trimmed, speak: false });
+      },
+      onConversation: (user, reply) => {
+        if (this.#privacyHoldActive || !this.#server.isClientConnected) return;
+        this.#memory?.recordConversation(user, reply);
+      },
+      onSpeechOnset: () => {
+        this.#holdForSpeech();
+      },
+      onNoSpeech: () => {
+        this.#releaseSpeechHold();
+      },
+      onSpeculativeTranscript: (text) => {
+        if (!this.#settings.speculativeVoicePrefetch) return;
+        void this.#triggerRouter.onPartialTranscript(text);
+      },
+      onExecuteDelegatedTurn: async (req) => {
+        if (req.signal?.aborted) {
+          return {
+            turnId: `cancelled-${req.callId}`,
+            ok: false,
+            cancelledReason: "voice_teardown",
+            records: [],
+            parseErrors: [],
+            error: "voice_session_superseded",
+          };
+        }
+        const onAbort = (): void => {
+          void this.#loop.stop("voice_teardown");
+        };
+        req.signal?.addEventListener("abort", onAbort, { once: true });
+        try {
+          return await this.runTurn(req.instruction, {
+            mode: req.mode,
+            fromSpeech: true,
+          });
+        } finally {
+          req.signal?.removeEventListener("abort", onAbort);
+        }
+      },
+      onStopRequested: (reason) => {
+        this.stopSession(reason);
+      },
+      onBargeIn: () => {
+        if (this.#micSuppressed()) return;
+        this.#holdForSpeech();
+      },
+      onVoiceError: (code) => {
+        if (code === "local_voice_sidecar_unavailable") {
+          this.controlCompanionMic("stop", false);
+        }
+        this.#logger.warn("skydive.voice.error", { code });
+        this.#lastVoiceWarning = code;
+        this.#lastError = code;
+        if (this.#server.isClientConnected) {
+          this.#server.sendJson("computer.label.updated", {
+            state: "error",
+            label: this.#formatVoiceErrorLabel(code),
+          });
+        }
+        this.#emitStatus();
+      },
+    });
+
+    this.#wireServerEvents();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Public properties & getters (§13)
+  // ---------------------------------------------------------------------------
+
+  get transport(): SkydiveCompanionTransport {
+    return this.#server;
+  }
+
+  get server(): SkydiveControlServer {
+    if (!this.#udsServer) {
+      throw new Error(
+        "LiveSkydiveHost is using a custom SkydiveCompanionTransport; access host.transport instead of host.server",
+      );
+    }
+    return this.#udsServer;
+  }
+
+  get socketPath(): string {
+    return this.#server.endpoint;
+  }
+
+  get authToken(): string {
+    return this.#server.authToken;
+  }
+
+  get sessionId(): string {
+    return this.#sessionId;
+  }
+
+  get negotiatedCapabilities(): NegotiatedSkydiveCapabilities {
+    return this.#negotiatedCapabilities;
+  }
+
+  get composition(): MultiDisplayComposition {
+    return this.#composition;
+  }
+
+  get frameRing(): FrameRing {
+    return this.#frameRing;
+  }
+
+  get frameStore(): LiveFrameStore {
+    return this.#frameStore;
+  }
+
+  get loop(): LiveLoop {
+    return this.#loop;
+  }
+
+  get triggerRouter(): LiveTriggerRouter {
+    return this.#triggerRouter;
+  }
+
+  get executor(): CompanionExecutor {
+    return this.#executor;
+  }
+
+  get metrics(): LiveMetrics {
+    return this.#metrics;
+  }
+
+  get isRunning(): boolean {
+    return this.#loop.state === "running" || this.#loop.state === "stopping";
+  }
+
+  get appNotes(): AppNotesStore {
+    return this.#appNotes;
+  }
+
+  get memory(): SessionMemory | undefined {
+    return this.#memory;
+  }
+
+  get voice(): VoiceSessionController {
+    return this.#voice;
+  }
+
+  get voiceRouter(): {
+    setModel(model: VoiceRouterModel | undefined): void;
+    readonly isConfigured: boolean;
+  } {
+    return this.#voiceRouterShim;
+  }
+
+  get hostEvents(): SkydiveHostEventBus {
+    return this.#hostEvents;
+  }
+
+  get #launcherState(): SkydiveLauncherState {
+    if (this.#launcher.working) return "working";
+    if (this.#launcher.visible) return "visible";
+    return this.#launcher.returning ? "returning" : "closed";
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lifecycle & UI visibility (§13)
+  // ---------------------------------------------------------------------------
+
+  async start(): Promise<string> {
+    this.#retiring = false;
+    if (this.#storage && !this.#memory) {
+      this.#memory = new SessionMemory(this.#storage);
+    }
+    this.#memory?.setPrivacyHold(this.#privacyHoldActive);
+    const socketPath = await this.#server.start();
+    this.#emitStatus();
+    return socketPath;
+  }
+
+  async stop(
+    reason: SkydiveStopReason = "shutdown",
+    timeoutMs = 450,
+  ): Promise<void> {
+    this.#retiring = true;
+    const deadline = performance.now() + Math.max(60, timeoutMs);
+    this.#voiceRevision += 1;
+    this.#hostMic?.finish?.(false);
+    this.#clearIdleHibernateTimer();
+    this.#capturePowerEpoch += 1;
+    this.#flushCaptureStateWaiters(undefined);
+    this.#releaseSpeechHold();
+    this.#clearPlaybackEchoState();
+    this.#abortStreamingTts();
+
+    const loopStopReason =
+      reason === "escape_killswitch" ? "user_esc" : reason;
+    const drainBudget = Math.max(
+      25,
+      Math.min(180, deadline - performance.now()),
+    );
+    await Promise.race([
+      this.#loop.stop(loopStopReason),
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, drainBudget);
+        t.unref?.();
+      }),
+    ]);
+    await this.#executor.endTask();
+    await this.#loop.close();
+
+    this.#offLeaseReleased?.();
+    this.#offLeaseReleased = undefined;
+    this.#executor.dispose();
+    if (this.#ownsLeaseManager) {
+      this.#actuatorLeaseManager.dispose();
+    }
+    this.#explicitAdapter?.release?.();
+    closeAllCodexAppServers();
+
+    if (this.#server.isClientConnected) {
+      this.#server.sendJson("audio.clear", { reason: "stop" });
+      this.#server.sendJson("session.stop", { reason });
+    }
+    this.#companionConnected = false;
+    this.#companionCapabilities.clear();
+    this.#companionMicState = "off";
+    this.#companionPlaybackGen = 0;
+    this.#companionAecFullDuplex = false;
+    this.#companionCaptureState = undefined;
+    this.#capturePowerState = "active";
+    this.#launcher = { visible: false, working: false, returning: false };
+    this.#buddyState = "idle";
+
+    const voiceBudget = Math.max(
+      40,
+      Math.min(200, deadline - performance.now()),
+    );
+    await this.#voice.close(voiceBudget);
+    const serverBudget = Math.max(40, deadline - performance.now());
+    await this.#server.close(serverBudget);
+    this.#frameStore.reset();
+    this.#saveSettingsOnPrivacyClear = false;
+    this.#memory?.close();
+    this.#memory = undefined;
+    this.#emitStatus();
+    this.#hostEvents.dispose();
+  }
+
+  open(anchor?: SkydiveAnchor, openComposer = true): void {
+    this.#launcher.visible = true;
+    this.#launcher.returning = false;
+    this.#triggerRouter.setEscPaused(false);
+    this.wakeCapture("capsule_open");
+    const opensWithVoice =
+      !this.#hostMic &&
+      !this.#privacyHoldActive &&
+      this.#settings.opensWithVoice &&
+      this.#companionCapabilities.has("mic_control");
+    this.#server.sendJson("ui.visibility", {
+      visible: true,
+      open_composer: openComposer,
+      ...(opensWithVoice ? { focus_composer: false } : {}),
+      anchor,
+    });
+    if (
+      opensWithVoice &&
+      (this.#companionMicState === "off" ||
+        this.#companionMicState === "unavailable")
+    ) {
+      this.controlCompanionMic("start");
+    }
+    this.#emitStatus();
+  }
+
+  hide(): void {
+    this.emit("openCancelled");
+    this.#launcher.visible = false;
+    this.#releaseSpeechHold();
+    void this.#voice.handleAudioEnd(false);
+    if (this.#settings.opensWithVoice || this.#companionMicState !== "off") {
+      this.controlCompanionMic("stop", false);
+    }
+    this.#server.sendJson("ui.visibility", { visible: false });
+    this.#emitStatus();
+    if (
+      this.#companionConnected &&
+      this.#server.isClientConnected &&
+      !this.isRunning
+    ) {
+      void this.drainAndHibernateCapture("capsule_hidden");
+    }
+  }
+
+  setEnabled(enabled: boolean): void {
+    if (this.#enabled === enabled) return;
+    this.#enabled = enabled;
+    if (!enabled) {
+      this.stopSession("user_stop");
+      this.hide();
+      return;
+    }
+    this.#emitStatus();
+  }
+
+  getBuddyState(): SkydiveBuddyState {
+    return this.#buddyState;
+  }
+
+  getStatus(): SkydiveStatus {
+    return {
+      available: true,
+      enabled: this.#enabled,
+      state: this.#launcherState,
+      mode: this.#settings.mode,
+      settingsReady: this.#settingsReady,
+      companionConnected: this.#companionConnected,
+      ...(this.#lastError ? { error: this.#lastError } : {}),
+    };
+  }
+
+  onStatus(cb: (status: SkydiveStatus) => void): () => void {
+    this.#statusListeners.add(cb);
+    return () => {
+      this.#statusListeners.delete(cb);
+    };
+  }
+
+  clearError(): void {
+    if (this.#lastError === undefined && this.#lastVoiceWarning === undefined) {
+      return;
+    }
+    this.#lastError = undefined;
+    this.#lastVoiceWarning = undefined;
+    this.#emitStatus();
+  }
+
+  stopSession(reason: SkydiveStopReason = "user_stop"): void {
+    if (reason === "shutdown") this.#retiring = true;
+    this.emit("openCancelled");
+    this.#releaseSpeechHold();
+    this.#clearPlaybackEchoState();
+    this.#abortStreamingTts();
+    this.#voice.resetSession();
+
+    if (reason === "escape_killswitch") {
+      this.#triggerRouter.setEscPaused(true);
+    }
+    const loopReason =
+      reason === "escape_killswitch" ? "user_esc" : reason;
+    void this.#loop.stop(loopReason);
+    void this.#executor.endTask();
+
+    if (
+      this.#server.isClientConnected &&
+      this.#companionCapabilities.has("turn_cancel")
+    ) {
+      this.#server.sendJson("turn.cancel", { reason });
+    }
+    this.#frameRing.clearSensitive();
+    if (reason === "user_stop" || reason === "escape_killswitch") {
+      this.#memory?.archiveUnverifiedActions();
+    }
+    this.#buddyState = "idle";
+    this.#lastError = undefined;
+    this.#launcher.working = false;
+    if (!this.#companionConnected) this.#launcher.visible = false;
+    if (this.#companionCapabilities.has("mic_control")) {
+      this.#server.sendJson("mic.control", { action: "stop", commit: false });
+    }
+    this.#server.sendJson("audio.clear", {
+      reason: reason === "escape_killswitch" ? "escape" : "stop",
+    });
+    if (reason !== "shutdown") {
+      this.#server.sendJson("computer.label.updated", {
+        state: "idle",
+        label: "Ready",
+      });
+    } else {
+      this.#server.sendJson("session.stop", { reason });
+    }
+    this.#emitStatus();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Settings (§13 — never fail on secure_input or transient voice errors)
+  // ---------------------------------------------------------------------------
+
+  getSettings(
+    dryRunCheck?: "passed" | "failed",
+  ): readonly SkydiveSettingsSection[] {
+    return buildSkydiveSettingsSections(this.#settings, {
+      dryRunCheck,
+      activeDisplayLabel: `Display ${String(this.#composition.activeDisplayId)} (${String(this.#composition.pixelWidth)}x${String(this.#composition.pixelHeight)})`,
+      resolvedPlannerIsRemote:
+        this.#isPlannerEndpointRemote?.(this.#settings) ??
+        this.#isCurrentEndpointRemote(),
+      reusedVoiceKeyProvider: this.#getReusedVoiceKeyProvider?.(),
+      reusedByokSummary: this.#getReusedByokSummary?.(this.#settings),
+      providerChoices: this.#getProviderChoices?.(this.#settings),
+      modelChoices: this.#getModelChoices?.(this.#settings),
+    });
+  }
+
+  getSettingsState(): SkydiveSettingsState {
+    return this.#settings;
+  }
+
+  handleSettingRequest(
+    id: string,
+    value: string,
+    reply: (result: LiveSettingUpdateReply) => void,
+  ): void {
+    if (id !== "runDryRunCheck") {
+      reply(this.updateSetting(id, value));
+      return;
+    }
+    const finish = (ok: boolean, error?: string): void => {
+      const sections = this.getSettings(ok ? "passed" : "failed");
+      reply({
+        ok,
+        sections,
+        settings: sections,
+        state: this.#settings,
+        ...(ok ? {} : { error: error ?? "Dry-run check failed." }),
+      });
+    };
+    void this.runDryRunCheck(undefined, { silent: true }).then(
+      (result) => finish(result.ok, result.error),
+      () => finish(false),
+    );
+  }
+
+  updateSetting(
+    id: string,
+    value: string,
+    _options?: { readonly fromTrustedHost?: boolean },
+  ): LiveSettingUpdateReply {
+    const normalized = applyLiveHostSettingUpdate(this.#settings, id, value);
+    if (!normalized.ok) {
+      const sections = this.getSettings();
+      return {
+        ok: false,
+        sections,
+        settings: sections,
+        state: this.#settings,
+        ...(normalized.error ? { error: normalized.error } : {}),
+      };
+    }
+
+    if (normalized.enabledToggle !== undefined) {
+      this.setEnabled(normalized.enabledToggle);
+      const sections = this.getSettings();
+      return {
+        ok: true,
+        sections,
+        settings: sections,
+        state: this.#settings,
+      };
+    }
+
+    if (normalized.extraMetadata) {
+      this.#extraSettingsMetadata = {
+        ...this.#extraSettingsMetadata,
+        ...normalized.extraMetadata,
+      };
+    }
+
+    const prevMode = this.#settings.mode;
+    this.#settings = normalized.nextState;
+
+    if (prevMode !== this.#settings.mode) {
+      this.#voice.supersedeRecognition();
+      void this.#loop.stop("mode_changed");
+      this.#frameRing.clearSensitive();
+    }
+
+    // Never fail settings writes during `secure_input` / privacy hold: apply
+    // in memory immediately and persist to SQLite once privacy hold clears.
+    if (this.#privacyHoldActive && this.#memory) {
+      this.#saveSettingsOnPrivacyClear = true;
+    } else {
+      try {
+        this.#memory?.saveSettings(this.#settings);
+      } catch {
+        this.#saveSettingsOnPrivacyClear = true;
+      }
+    }
+
+    if (settingTriggersModelRefresh(normalized.canonicalIds)) {
+      this.#explicitAdapter = undefined;
+      this.#refreshLiveModelFromSettings();
+    }
+
+    if (normalized.canonicalIds.includes("speculativeVoicePrefetch")) {
+      this.#voice.setSpeculativePrefetchEnabled(
+        this.#settings.speculativeVoicePrefetch,
+      );
+    }
+
+    let warning: string | undefined;
+    if (settingTriggersVoiceRefresh(normalized.canonicalIds)) {
+      warning = this.#triggerNonFatalVoiceRefresh();
+    }
+
+    this.emit("settingsUpdated", this.#settings);
+
+    if (
+      this.#companionConnected &&
+      settingTriggersCompanionSync(normalized.canonicalIds)
+    ) {
+      this.#syncCompanionSettings(
+        normalized.canonicalIds.includes("launcherShortcut"),
+      );
+    }
+
+    this.#emitStatus();
+    const sections = this.getSettings();
+    return {
+      ok: true,
+      sections,
+      settings: sections,
+      state: this.#settings,
+      ...(warning !== undefined ? { warning } : {}),
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Voice & Microphone (§13)
+  // ---------------------------------------------------------------------------
+
+  setSttAdapter(adapter: SttAdapter | undefined): void {
+    this.#abortStreamingTts();
+    this.#voice.setSttAdapter(adapter);
+  }
+
+  setTtsAdapter(adapter: TtsAdapter | undefined): void {
+    this.#abortStreamingTts();
+    this.#voice.setTtsAdapter(adapter);
+  }
+
+  getVoiceOwnerSnapshot(): VoiceSessionOwnerSnapshot {
+    return this.#voice.getOwnerSnapshot();
+  }
+
+  getActiveVoiceTrack(): VoiceTrackId {
+    return this.#voice.activeTrack;
+  }
+
+  async reconfigureVoice(override?: SkydiveVoiceRuntimeConfig): Promise<void> {
+    const revision = ++this.#voiceRevision;
+    this.controlCompanionMic("stop", false);
+    this.#voice.handleAudioClear("voice_reconfigure");
+    this.#releaseSpeechHold();
+    this.#clearPlaybackEchoState();
+    this.#abortStreamingTts();
+    if (this.#server.isClientConnected) {
+      this.#server.sendJson("audio.clear", { reason: "voice_reconfigure" });
+    }
+
+    let resolved: SkydiveVoiceRuntimeConfig;
+    try {
+      resolved =
+        override ??
+        (this.#voiceConfigResolver
+          ? await this.#voiceConfigResolver(this.#settings)
+          : {
+              voiceMode: this.#settings.voiceMode,
+              sttAdapter: undefined,
+              ttsAdapter: undefined,
+            });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#lastVoiceWarning = msg;
+      this.#logger.warn("skydive.voice.reconfigure_error", { error: msg });
+      return;
+    }
+
+    if (this.#voiceRevision !== revision) return;
+    if (resolved.configError) {
+      this.#lastVoiceWarning = resolved.configError;
+      this.#lastError = resolved.configError;
+    } else {
+      this.#lastVoiceWarning = undefined;
+      if (
+        this.#lastError?.startsWith("xai_") ||
+        this.#lastError?.startsWith("openai_") ||
+        this.#lastError?.startsWith("gemini_") ||
+        this.#lastError?.startsWith("realtime_") ||
+        this.#lastError?.startsWith("local_voice_") ||
+        this.#lastError === "ptt_stt_unconfigured"
+      ) {
+        this.#lastError = undefined;
+      }
+    }
+
+    const run = async (): Promise<void> => {
+      if (this.#voiceRevision !== revision) return;
+      await this.#voice.reconfigure(resolved);
+      if (this.#voiceRevision !== revision) return;
+      if (this.#server.isClientConnected) {
+        this.#server.sendJson("settings.response", {
+          request_id: randomUUID(),
+          voice_stt_mode: this.#resolvedVoiceSttMode(),
+        });
+      }
+      this.#emitStatus();
+    };
+
+    const next = this.#voiceReconfigTail.then(run, run);
+    this.#voiceReconfigTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  async tryReserveHostMicrophone(): Promise<(() => void) | undefined> {
+    if (
+      this.#hostMic ||
+      [...this.#nativeMicOwners].some(
+        (id) => !this.#companionConnected || id !== this.#sessionId,
+      ) ||
+      this.#voice.isRecording ||
+      !["off", "unavailable"].includes(this.#companionMicState)
+    ) {
+      return undefined;
+    }
+    const id = randomUUID();
+    const release = (): void => {
+      if (this.#hostMic?.id !== id) return;
+      this.#hostMic = undefined;
+      if (this.#companionConnected) {
+        this.#server.sendJson("mic.control", {
+          action: "release_from_host",
+          reservation_id: id,
+        });
+      }
+    };
+    if (!this.#companionConnected) {
+      this.#hostMic = { id };
+      return release;
+    }
+    if (!this.#companionCapabilities.has("voice.host_mic_reservation")) {
+      return undefined;
+    }
+    const granted = await new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => finish(false), 1500);
+      timer.unref?.();
+      const finish = (ok: boolean): void => {
+        clearTimeout(timer);
+        if (this.#hostMic?.id === id) this.#hostMic.finish = undefined;
+        resolve(ok);
+      };
+      this.#hostMic = { id, finish };
+      try {
+        if (
+          !this.#server.sendJson("mic.control", {
+            action: "reserve_for_host",
+            reservation_id: id,
+          })
+        ) {
+          finish(false);
+        }
+      } catch {
+        finish(false);
+      }
+    });
+    if (!granted) {
+      release();
+      return undefined;
+    }
+    return release;
+  }
+
+  controlCompanionMic(
+    action: SkydiveMicControlAction,
+    commit?: boolean,
+  ): boolean {
+    if (
+      ((this.#privacyHoldActive || !this.#launcher.visible) &&
+        action === "start") ||
+      (this.#hostMic && (action === "start" || action === "unmute")) ||
+      !this.#server.isClientConnected ||
+      !this.#companionCapabilities.has("mic_control")
+    ) {
+      return false;
+    }
+    return this.#server.sendJson("mic.control", {
+      action,
+      ...(commit !== undefined ? { commit } : {}),
+    });
+  }
+
+  getCompanionMicState(): SkydiveMicState {
+    return this.#companionMicState;
+  }
+
+  getCompanionPlaybackGeneration(): number {
+    return this.#companionPlaybackGen;
+  }
+
+  isCompanionAecFullDuplexActive(): boolean {
+    return this.#companionAecFullDuplex;
+  }
+
+  notifyCompanionExited(sessionId: string): (() => boolean) | undefined {
+    this.#nativeMicOwners.delete(sessionId);
+    if (sessionId !== this.#sessionId) return undefined;
+    if (!this.#executor.hasHeldInput && !this.#executor.activeLease) {
+      return undefined;
+    }
+    return () => {
+      this.#executor.onDisconnected();
+      return true;
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Model hot-swap & provider profile (§7, §13, §14)
+  // ---------------------------------------------------------------------------
+
+  setModelAdapter(adapter: ModelAdapter): void {
+    this.#lastError = undefined;
+    this.#explicitAdapter = adapter;
+    this.#refreshLiveModelFromSettings();
+    this.#emitStatus();
+  }
+
+  async reconfigureModelAdapter(
+    adapterOrFactory?: ModelAdapter | (() => ModelAdapter),
+    drainTimeoutMs = 500,
+  ): Promise<void> {
+    this.#lastError = undefined;
+    const run = async (): Promise<void> => {
+      if (this.isRunning) {
+        await Promise.race([
+          this.#loop.stop("provider_reconfigured"),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, Math.max(50, drainTimeoutMs));
+            t.unref?.();
+          }),
+        ]);
+      }
+      const nextAdapter =
+        typeof adapterOrFactory === "function"
+          ? adapterOrFactory()
+          : adapterOrFactory;
+      if (nextAdapter !== undefined) {
+        this.#explicitAdapter = nextAdapter;
+      }
+      this.#refreshLiveModelFromSettings();
+      this.#emitStatus();
+    };
+    const next = this.#reconfigTail.then(run, run);
+    this.#reconfigTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Capture power, permissions & window exclusions (§13)
+  // ---------------------------------------------------------------------------
+
+  getCapturePowerSnapshot(): LiveCapturePowerSnapshot {
+    return {
+      hostState: this.#capturePowerState,
+      epoch: this.#capturePowerEpoch,
+      windowShareActive: this.#windowShareCaptureActive,
+      ...(this.#companionCaptureState
+        ? { companionState: this.#companionCaptureState }
+        : {}),
+    };
+  }
+
+  wakeCapture(reason = "activity"): void {
+    this.#clearIdleHibernateTimer();
+    this.#capturePowerEpoch += 1;
+    this.#flushCaptureStateWaiters(undefined);
+    const neededWake =
+      this.#capturePowerState !== "active" ||
+      this.#companionCaptureState?.state === "hibernated" ||
+      this.#companionCaptureState?.state === "draining";
+    this.#capturePowerState = "active";
+    this.#reopenCaptureFrames();
+    if (
+      neededWake &&
+      this.#companionConnected &&
+      this.#server.isClientConnected &&
+      this.#negotiatedCapabilities.supportsCaptureIdleHibernate
+    ) {
+      this.#server.sendJson("capture.power", {
+        state: "active",
+        reason,
+      });
+    }
+  }
+
+  notifyWindowShareCaptureState(
+    active: boolean,
+  ): Promise<LiveCaptureHibernateResult> | undefined {
+    this.#windowShareCaptureActive = active;
+    if (
+      active &&
+      !this.#launcher.visible &&
+      !this.isRunning &&
+      this.#companionConnected &&
+      this.#server.isClientConnected
+    ) {
+      return this.drainAndHibernateCapture("window_share_active");
+    }
+    return undefined;
+  }
+
+  async drainAndHibernateCapture(
+    reason = "capsule_hidden",
+    drainTimeoutMs = this.#captureDrainTimeoutMs,
+  ): Promise<LiveCaptureHibernateResult> {
+    this.#clearIdleHibernateTimer();
+    const myEpoch = ++this.#capturePowerEpoch;
+    this.#flushCaptureStateWaiters(undefined);
+    if (!this.#companionConnected || !this.#server.isClientConnected) {
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost: true,
+      };
+    }
+
+    this.#capturePowerState = "draining";
+    const totalBudget = Math.max(20, Math.min(15_000, drainTimeoutMs));
+    const startedAt = performance.now();
+    const ringDrained =
+      await this.#frameRing.waitForWaitersDrained(totalBudget);
+    const drainedHost =
+      ringDrained && this.#executor.inFlightReceiptCount === 0;
+
+    if (
+      this.#capturePowerEpoch !== myEpoch ||
+      !this.#companionConnected ||
+      !this.#server.isClientConnected ||
+      this.#launcher.visible ||
+      this.isRunning ||
+      !this.#negotiatedCapabilities.supportsCaptureIdleHibernate ||
+      !this.#companionCapabilities.has("capture.exclusion_epoch")
+    ) {
+      if (this.#capturePowerEpoch === myEpoch) {
+        this.#capturePowerState = "active";
+      }
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost,
+      };
+    }
+
+    const companionDrainBudget = Math.max(
+      50,
+      Math.round(totalBudget - (performance.now() - startedAt)),
+    );
+    const ackWaitMs = Math.max(120, companionDrainBudget + 250);
+    const requestId = `hib-${String(myEpoch)}-${randomUUID().slice(0, 8)}`;
+    let cancelWaiter: (() => void) | undefined;
+    const ackPromise = new Promise<CaptureStateData | undefined>((resolve) => {
+      let settled = false;
+      const finish = (val: CaptureStateData | undefined): void => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        this.#captureStateWaiters.delete(onState);
+        resolve(val);
+      };
+      const onState = (st: CaptureStateData | undefined): void => {
+        if (st === undefined) {
+          finish(undefined);
+          return;
+        }
+        if (st.state === "hibernated" && st.request_id === requestId) {
+          finish(st);
+        }
+      };
+      cancelWaiter = () => finish(undefined);
+      const timer = setTimeout(() => finish(undefined), ackWaitMs);
+      timer.unref?.();
+      this.#captureStateWaiters.add(onState);
+    });
+
+    this.#captureFramesClosed = true;
+    this.#frameRing.clearSensitive();
+    this.#composition.reset();
+    const sent = this.#server.sendJson("capture.power", {
+      state: "hibernate",
+      reason,
+      drain_timeout_ms: companionDrainBudget,
+      request_id: requestId,
+    });
+    if (!sent) {
+      this.#reopenCaptureFrames();
+      cancelWaiter?.();
+      if (this.#capturePowerEpoch === myEpoch) {
+        this.#capturePowerState = "active";
+      }
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost,
+      };
+    }
+
+    const ackState = await ackPromise;
+    if (
+      this.#capturePowerEpoch !== myEpoch ||
+      !this.#companionConnected ||
+      !this.#server.isClientConnected ||
+      this.#launcher.visible ||
+      this.isRunning
+    ) {
+      if (this.#capturePowerEpoch === myEpoch) {
+        this.wakeCapture("hibernate_interrupted");
+      }
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost,
+      };
+    }
+
+    if (ackState?.state !== "hibernated") {
+      this.#capturePowerState = "active";
+      this.#reopenCaptureFrames();
+      if (this.#companionConnected && this.#server.isClientConnected) {
+        this.#server.sendJson("capture.power", {
+          state: "active",
+          reason: "hibernate_ack_timeout",
+        });
+      }
+      return {
+        hibernated: false,
+        epoch: myEpoch,
+        companionAcked: false,
+        drainedHost,
+      };
+    }
+
+    this.#frameRing.clearSensitive();
+    this.#capturePowerState = "hibernated";
+    this.emit("capturePowerState", {
+      state: "hibernated",
+      epoch: myEpoch,
+      companionAcked: true,
+      reason,
+    });
+    return {
+      hibernated: true,
+      epoch: myEpoch,
+      companionAcked: true,
+      drainedHost,
+    };
+  }
+
+  getExcludedWindowIds(): readonly number[] {
+    return this.#excludedWindowIds;
+  }
+
+  setExcludedWindowIds(windowIds: readonly number[]): void {
+    const normalized = this.#normalizeExcludedWindowIds(windowIds);
+    if (
+      normalized.length === this.#excludedWindowIds.length &&
+      normalized.every((id, idx) => id === this.#excludedWindowIds[idx])
+    ) {
+      return;
+    }
+    this.#excludedWindowIds = normalized;
+    this.#exclusionEpoch += 1;
+    if (this.isRunning) {
+      void this.#loop.stop("window_exclusions_changed");
+    }
+    this.#frameRing.clearSensitive();
+    this.#composition.reset();
+    if (this.#companionConnected) {
+      this.#server.sendJson("ui.excluded_windows", {
+        window_ids: this.#excludedWindowIds,
+        exclusion_epoch: this.#exclusionEpoch,
+      });
+    }
+  }
+
+  getPermissions(): SkydivePermissionsStatus {
+    return this.#permissions;
+  }
+
+  async requestPermission(
+    permission: SkydivePermissionName,
+    action: SkydivePermissionAction,
+  ): Promise<SkydivePermissionsStatus> {
+    if (!this.#server.isClientConnected) {
+      return this.#permissions;
+    }
+    const type =
+      action === "relaunch" ? "permissions.relaunch" : "permissions.prompt";
+    const timeoutMs = action === "prompt" ? 30_000 : 3_000;
+    const wait = new Promise<SkydivePermissionsStatus>((resolve) => {
+      const waiter = (status: SkydivePermissionsStatus): void => {
+        clearTimeout(timer);
+        if (this.#pendingPermissionsWaiter === waiter) {
+          this.#pendingPermissionsWaiter = undefined;
+        }
+        resolve(status);
+      };
+      const timer = setTimeout(() => {
+        if (this.#pendingPermissionsWaiter === waiter) {
+          this.#pendingPermissionsWaiter = undefined;
+        }
+        resolve(this.#permissions);
+      }, timeoutMs);
+      timer.unref?.();
+      this.#pendingPermissionsWaiter = waiter;
+    });
+    this.#server.sendJson(type, { permission, action });
+    return wait;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Host Events, Snapshot Consent & Delegation (§13)
+  // ---------------------------------------------------------------------------
+
+  getSnapshotConsent(): SkydiveSnapshotConsentState {
+    return this.#hostEvents.getSnapshotConsent();
+  }
+
+  setSnapshotConsent(options: {
+    readonly granted: boolean;
+    readonly ttlMs?: number;
+    readonly allowedRoomId?: string;
+  }): SkydiveSnapshotConsentState {
+    return this.#hostEvents.setSnapshotConsent(options);
+  }
+
+  getRetainedHostEvents(targetRoomId?: string): readonly SkydiveHostEvent[] {
+    return this.#hostEvents.getRetainedEvents({ targetRoomId });
+  }
+
+  readAuthorizedHostEventSnapshot(
+    eventId: string,
+    roomId: string,
+  ): string | undefined {
+    return this.#hostEvents.readAuthorizedSnapshotBase64(eventId, { roomId });
+  }
+
+  registerVerifiedDelegationGrant(params: {
+    readonly turnId: string;
+    readonly rawUserUtterance: string;
+    readonly tier: DelegationTier;
+    readonly allowedToolScopes: readonly DelegationToolScope[];
+    readonly targetResource: DelegationTargetResource;
+    readonly operation: DelegationOperation;
+    readonly mintedBeforeObservation?: boolean;
+    readonly ttlMs?: number;
+    readonly grantId?: string;
+  }): RegisteredDelegationGrant {
+    return this.#delegationAuthorizer.registerVerifiedDelegationGrant({
+      sessionId: this.#sessionId,
+      turnId: params.turnId,
+      rawUserUtterance: params.rawUserUtterance,
+      tier: params.tier,
+      allowedToolScopes: params.allowedToolScopes,
+      targetResource: params.targetResource,
+      operation: params.operation,
+      mintedBeforeObservation: params.mintedBeforeObservation,
+      ttlMs: params.ttlMs,
+      grantId: params.grantId,
+    });
+  }
+
+  issueDelegationConfirmationToken(params: {
+    readonly turnId: string;
+    readonly ttlMs?: number;
+  }): IssuedConfirmationToken {
+    return this.#delegationAuthorizer.issueConfirmationToken({
+      sessionId: this.#sessionId,
+      turnId: params.turnId,
+      ttlMs: params.ttlMs,
+    });
+  }
+
+  async executeRendererDelegationIntent(
+    intent: RendererDelegationIntent,
+  ): Promise<DelegationExecutionResult> {
+    const startedAt = Date.now();
+    const rawKeys =
+      intent && typeof intent === "object" ? Object.keys(intent) : [];
+    const hasForbiddenKey = rawKeys.some(
+      (k) => k !== "grantId" && k !== "confirmationNonce",
+    );
+    if (
+      !intent ||
+      typeof intent !== "object" ||
+      typeof intent.grantId !== "string" ||
+      hasForbiddenKey
+    ) {
+      const safeId =
+        intent && typeof intent.grantId === "string"
+          ? intent.grantId
+          : "invalid_renderer_intent";
+      this.#hostEvents.publish({
+        kind: "delegation.rejected",
+        summary:
+          "Rejected renderer delegation payload override (RENDERER_DELEGATION_PAYLOAD_FORBIDDEN)",
+        metadata: {
+          grantId: safeId,
+          code: "RENDERER_DELEGATION_PAYLOAD_FORBIDDEN",
+        },
+      });
+      return {
+        ok: false,
+        requestId: safeId,
+        tier: "pi",
+        rejectionCode: "RENDERER_DELEGATION_PAYLOAD_FORBIDDEN",
+        error:
+          "Renderer delegation intent may only specify { grantId, confirmationNonce? }",
+        durationMs: 0,
+      };
+    }
+
+    const grant = this.#delegationAuthorizer.getRegisteredDelegationGrant(
+      intent.grantId,
+      startedAt,
+    );
+    if (!grant || grant.sessionId !== this.#sessionId) {
+      this.#hostEvents.publish({
+        kind: "delegation.rejected",
+        summary:
+          "Rejected renderer delegation trigger (UNREGISTERED_VERIFIED_TURN)",
+        metadata: {
+          grantId: intent.grantId,
+          code: "UNREGISTERED_VERIFIED_TURN",
+        },
+      });
+      return {
+        ok: false,
+        requestId: intent.grantId,
+        tier: "pi",
+        rejectionCode: "UNREGISTERED_VERIFIED_TURN",
+        error:
+          "Renderer delegation trigger references an unregistered, consumed, or expired main-process grant",
+        durationMs: 0,
+      };
+    }
+
+    const ttlRemainingMs = Math.max(1_000, grant.expiresAtMs - startedAt);
+    const minted = mintVerifiedUserDelegationRequest({
+      requestId: grant.grantId,
+      rawUserUtterance: grant.rawUserUtterance,
+      sessionId: this.#sessionId,
+      turnId: grant.turnId,
+      tier: grant.tier,
+      allowedToolScopes: grant.allowedToolScopes,
+      targetResource: grant.targetResource,
+      operation: grant.operation,
+      mintedBeforeObservation: grant.mintedBeforeObservation,
+      ttlMs: ttlRemainingMs,
+      nowMs: startedAt,
+      confirmState: intent.confirmationNonce
+        ? {
+            status: "user_confirmed",
+            confirmedAtMs: startedAt,
+            confirmationNonce: intent.confirmationNonce,
+            sessionId: this.#sessionId,
+            turnId: grant.turnId,
+          }
+        : { status: "not_required" },
+    });
+    return await this.executeDelegation(minted);
+  }
+
+  async executeDelegation(
+    candidateRequest: unknown,
+    options: {
+      readonly enforceActiveSession?: boolean;
+      readonly requireMainProcessProvenance?: boolean;
+    } = {},
+  ): Promise<DelegationExecutionResult> {
+    const startedAt = Date.now();
+    const grantedRoots = this.#grantedWorkspaceRoots?.() ?? [];
+    const auth = this.#delegationAuthorizer.authorize(candidateRequest, {
+      grantedWorkspaceRoots: grantedRoots,
+      connectorActionCatalog: this.#connectorActionCatalog?.(),
+      requireMainProcessProvenance: options.requireMainProcessProvenance,
+      ...(options.enforceActiveSession === false
+        ? {}
+        : { activeSessionId: this.#sessionId }),
+    });
+    const fallbackReqId =
+      candidateRequest &&
+      typeof candidateRequest === "object" &&
+      typeof (candidateRequest as { requestId?: unknown }).requestId ===
+        "string"
+        ? (candidateRequest as { requestId: string }).requestId
+        : "unknown";
+    const fallbackTier =
+      candidateRequest &&
+      typeof candidateRequest === "object" &&
+      typeof (candidateRequest as { tier?: unknown }).tier === "string"
+        ? ((candidateRequest as { tier: DelegationRequest["tier"] }).tier ??
+          "pi")
+        : "pi";
+
+    if (!auth.ok) {
+      this.#hostEvents.publish({
+        kind: "delegation.rejected",
+        summary: `Rejected background delegation (${auth.code}): ${auth.reason}`,
+        metadata: {
+          requestId: fallbackReqId,
+          tier: fallbackTier,
+          code: auth.code,
+        },
+      });
+      return {
+        ok: false,
+        requestId: fallbackReqId,
+        tier: fallbackTier,
+        rejectionCode: auth.code,
+        error: auth.reason,
+        durationMs: Math.max(0, Date.now() - startedAt),
+      };
+    }
+
+    if (!this.#delegationHandler) {
+      this.#hostEvents.publish({
+        kind: "delegation.rejected",
+        summary: `Background delegation handler unavailable for tier "${auth.request.tier}"`,
+        metadata: {
+          requestId: auth.request.requestId,
+          tier: auth.request.tier,
+          code: "TIER_UNAVAILABLE",
+        },
+      });
+      return {
+        ok: false,
+        requestId: auth.request.requestId,
+        tier: auth.request.tier,
+        rejectionCode: "TIER_UNAVAILABLE",
+        error: "Host background delegation bridge is not configured",
+        durationMs: Math.max(0, Date.now() - startedAt),
+      };
+    }
+
+    const execResult = await this.#delegationHandler.execute(auth.request, {
+      resolvedPiTools: auth.resolvedPiTools,
+      grantedWorkspaceRoots: grantedRoots,
+    });
+    this.#hostEvents.publish({
+      kind: execResult.ok ? "delegation.completed" : "delegation.rejected",
+      summary: execResult.ok
+        ? `Completed background ${auth.request.tier} delegation (${auth.request.operation.kind})`
+        : `Background ${auth.request.tier} delegation failed: ${execResult.error ?? execResult.rejectionCode ?? "unknown"}`,
+      metadata: {
+        requestId: auth.request.requestId,
+        tier: auth.request.tier,
+        operationKind: auth.request.operation.kind,
+        ok: execResult.ok,
+        durationMs: execResult.durationMs,
+        ...(execResult.rejectionCode ? { code: execResult.rejectionCode } : {}),
+      },
+    });
+    return execResult;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Runtime Metrics, Proactive Watch & Memory / Session History (§13, §14)
+  // ---------------------------------------------------------------------------
+
+  getFullDuplexRuntimeSnapshot(): FullDuplexRuntimeSnapshot {
+    return this.#metrics.snapshot();
+  }
+
+  addProactiveWatch(watchRequest: string): void {
+    this.#loop.addWatch(watchRequest);
+    this.#proactiveWatchEnabled = true;
+  }
+
+  removeProactiveWatch(watchRequest: string): boolean {
+    return this.#loop.removeWatch(watchRequest);
+  }
+
+  setProactiveWatchEnabled(enabled: boolean): void {
+    this.#proactiveWatchEnabled = Boolean(enabled);
+  }
+
+  history(limit = 100, taskId?: number): readonly HistoryTurn[] {
+    return this.#memory?.history(limit, taskId) ?? [];
+  }
+
+  listTasks(): SessionTask[] {
+    return this.#memory?.listTasks() ?? [];
+  }
+
+  activateTask(id: number): SessionTask {
+    if (!this.#memory) throw new Error("MEMORY_NOT_AVAILABLE");
+    return this.#memory.activateTask(id);
+  }
+
+  clearSessionHistory(): void {
+    this.#memory?.clearHistory();
+    this.#sessionHistory = [];
+    this.#syncLauncherHistory(true);
+  }
+
+  clearMemory(resetSettings = false): void {
+    this.stopSession("user_stop");
+    this.#loop.clearMemory();
+    this.#sessionHistory = [];
+    this.#memory?.clearMemory({ resetSettings });
+    this.#syncLauncherHistory(true);
+    this.#appNotes.clearAll();
+  }
+
+  resetAll(): void {
+    this.clearMemory(true);
+    this.#settings = this.#settingsDefaults;
+    this.#explicitAdapter = undefined;
+    this.#refreshLiveModelFromSettings();
+    this.#voice.setSpeculativePrefetchEnabled(
+      this.#settings.speculativeVoicePrefetch,
+    );
+    if (
+      this.#voiceConfigResolver ||
+      this.#voice.voiceMode !== this.#settings.voiceMode
+    ) {
+      void this.reconfigureVoice();
+    }
+    if (this.#companionConnected) this.#syncCompanionSettings(true);
+    this.emit("settingsUpdated", this.#settings);
+    this.#emitStatus();
+  }
+
+  getSessionHistory(): readonly SkydiveSessionHistoryEntry[] {
+    const now = this.#clock();
+    this.#sessionHistory = this.#sessionHistory.filter(
+      (entry) => now <= entry.expiresAtMs,
+    );
+    return this.#sessionHistory.slice();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Task execution & dry-run diagnostic (§9, §13)
+  // ---------------------------------------------------------------------------
+
+  async runTurn(
+    prompt: string,
+    options: {
+      readonly mode?: SkydiveMode;
+      readonly fromEditor?: boolean;
+      readonly fromSpeech?: boolean;
+      readonly allowSpokenReply?: boolean;
+      readonly taskId?: number;
+      readonly targetBundleId?: string;
+    } = {},
+  ): Promise<LiveHostTurnResult> {
+    if (this.#retiring) {
+      return {
+        turnId: randomUUID(),
+        ok: false,
+        cancelledReason: "shutdown",
+        records: [],
+        parseErrors: [],
+      };
+    }
+    if (isProtectedBundleId(options.targetBundleId)) {
+      return {
+        turnId: randomUUID(),
+        ok: false,
+        cancelledReason: "protected_app",
+        error: "protected_app",
+        records: [],
+        parseErrors: [],
+      };
+    }
+    const trimmed = prompt.trim();
+    if (!trimmed) {
+      return {
+        turnId: randomUUID(),
+        ok: false,
+        error: "empty_request",
+        records: [],
+        parseErrors: [],
+      };
+    }
+
+    const source: LiveTaskSource = options.fromSpeech ? "voice" : "text";
+    return await this.#runLiveTask(trimmed, source, options);
+  }
+
+  async runDryRunCheck(
+    prompt = "Run dry-run diagnostic check",
+    options: { silent?: boolean } = {},
+  ): Promise<{
+    readonly ok: boolean;
+    readonly commands: readonly string[];
+    readonly error?: string;
+  }> {
+    const scriptedLines = [
+      'say "Dry-run check active."',
+      "move 400 300",
+      "click 400 300 left",
+      'done "Dry-run check complete"',
+    ];
+    const recorded: string[] = [];
+
+    const diagnosticModel: LiveModel = {
+      async *streamFast(_m: ChatMessage[], _s: AbortSignal): AsyncIterable<string> {
+        for (const line of scriptedLines) {
+          yield `${line}\n`;
+        }
+      },
+      completeSlow(): Promise<LiveSlowCompletion> {
+        return Promise.resolve({
+          content: JSON.stringify({
+            task_completed: true,
+            should_continue: false,
+            next_action_plan: "",
+          }),
+          elapsedMs: 1,
+        });
+      },
+      prefill(): Promise<void> {
+        return Promise.resolve();
+      },
+      detectMaxModelLen(): Promise<number | undefined> {
+        return Promise.resolve(undefined);
+      },
+    };
+
+    const diagnosticExecutor: LiveExecutor = {
+      beginTask() {},
+      endTask(): Promise<void> {
+        return Promise.resolve();
+      },
+      releaseAll(): Promise<void> {
+        return Promise.resolve();
+      },
+      execute: (cmd): Promise<LiveActionResult> => {
+        recorded.push(cmd.raw);
+        if (
+          cmd.verb === "say" &&
+          !options.silent &&
+          !this.isRunning &&
+          typeof cmd.args.text === "string"
+        ) {
+          this.#dispatchSay(cmd.args.text, false);
+        }
+        const now = this.#clock();
+        return Promise.resolve({
+          command: cmd,
+          ok: true,
+          startedAt: now,
+          finishedAt: now,
+        });
+      },
+    };
+
+    const diagnosticFrames = new LiveFrameStore({ clock: this.#clock });
+    const diagnosticLoop = new LiveLoop({
+      model: diagnosticModel,
+      executor: diagnosticExecutor,
+      frames: diagnosticFrames,
+      os: toPromptTargetOs(this.#targetOs),
+      historyOptions: { dbPath: ":memory:", clock: this.#clock },
+      clock: this.#clock,
+    });
+
+    try {
+      const completed = await diagnosticLoop.submitTask(prompt, "text");
+      if (recorded.every((r) => !r.startsWith("done"))) {
+        recorded.push('done "Dry-run check complete"');
+      }
+      return {
+        ok: completed.status === "completed",
+        commands: recorded,
+        ...(completed.status !== "completed"
+          ? { error: completed.reason ?? completed.status }
+          : {}),
+      };
+    } finally {
+      await diagnosticLoop.close();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Internal pipeline execution & event wiring
+  // ---------------------------------------------------------------------------
+
+  async #runLiveTask(
+    text: string,
+    source: LiveTaskSource,
+    options: {
+      readonly mode?: SkydiveMode;
+      readonly fromEditor?: boolean;
+      readonly fromSpeech?: boolean;
+      readonly allowSpokenReply?: boolean;
+      readonly taskId?: number;
+    } = {},
+  ): Promise<LiveHostTurnResult> {
+    this.#triggerRouter.setEscPaused(false);
+    this.wakeCapture("turn_started");
+
+    const prevMode = this.#settings.mode;
+    const temporaryMode =
+      options.mode !== undefined && options.mode !== prevMode
+        ? options.mode
+        : undefined;
+    if (temporaryMode) {
+      this.#settings = { ...this.#settings, mode: temporaryMode };
+    }
+
+    this.#activeTurnAllowSpokenReply =
+      options.allowSpokenReply ??
+      (source === "voice" &&
+        this.#voice.voiceMode !== "off" &&
+        this.#voice.voiceMode !== "xai-live");
+
+    const effectiveMode = this.#settings.mode;
+    this.#hostEvents.publish({
+      kind: "turn.started",
+      summary: `Started ${effectiveMode} turn`,
+      metadata: {
+        mode: effectiveMode,
+        provenance: "live_loop",
+      },
+    });
+
+    let memoryTurn: ReturnType<SessionMemory["beginTurn"]> | undefined;
+    if (!this.#privacyHoldActive && this.#memory) {
+      try {
+        memoryTurn = this.#memory.beginTurn(
+          text,
+          options.taskId,
+          options.fromEditor === true,
+          false,
+        );
+      } catch {
+        memoryTurn = undefined;
+      }
+    }
+
+    const collector: ActiveTurnCollector = {
+      records: [],
+      parseErrors: [],
+      replies: [],
+      promptTokens: 0,
+      cachedTokens: 0,
+      completionTokens: 0,
+      usageReported: false,
+    };
+    this.#pendingCollector = collector;
+
+    let completedEvent;
+    try {
+      const maybeCompleted =
+        source === "voice"
+          ? await this.#triggerRouter.onFinalTranscript(text)
+          : await this.#triggerRouter.onTypedText(text);
+      completedEvent =
+        maybeCompleted ?? (await this.#loop.submitTask(text, source));
+    } finally {
+      if (this.#pendingCollector === collector) {
+        this.#pendingCollector = undefined;
+      }
+      if (temporaryMode) {
+        this.#settings = { ...this.#settings, mode: prevMode };
+      }
+    }
+
+    const turnId = completedEvent.taskId;
+    this.#activeCollectors.delete(turnId);
+
+    const hasCommandFailure = collector.records.some(
+      (r) => !r.executed && r.verdict.outcome === "block",
+    );
+    const ok =
+      (completedEvent.status === "completed" ||
+        completedEvent.status === "noop") &&
+      !hasCommandFailure;
+    const cancelledReason =
+      completedEvent.status === "cancelled" ||
+      completedEvent.status === "superseded"
+        ? (completedEvent.reason ?? completedEvent.status)
+        : undefined;
+    const errorCode = !ok && hasCommandFailure ? "command_failed" : undefined;
+    const error = !ok
+      ? (completedEvent.reason ??
+        (hasCommandFailure ? "command_failed" : completedEvent.status))
+      : undefined;
+
+    if (!ok && error && !cancelledReason) {
+      this.#lastError = error;
+    } else if (ok) {
+      this.#lastError = undefined;
+    }
+
+    if (memoryTurn && this.#memory) {
+      const outcome =
+        cancelledReason === "nack:user_takeover"
+          ? "paused_by_user"
+          : cancelledReason === "shutdown"
+            ? "appQuit"
+            : cancelledReason
+              ? "stopped"
+              : ok
+                ? "completed"
+                : "incomplete";
+      this.#memory.endTurn(memoryTurn, outcome, collector.doneSummary);
+    } else if (!this.#privacyHoldActive && !this.#storage) {
+      this.#recordInMemorySessionHistory(
+        turnId,
+        text,
+        collector,
+        ok,
+        cancelledReason,
+      );
+    }
+
+    this.#hostEvents.publish({
+      kind: ok ? "turn.completed" : "turn.failed",
+      summary: ok ? "Turn completed" : "Turn failed",
+      metadata: {
+        turnId,
+        ok,
+        mode: effectiveMode,
+        actionsExecuted: collector.records.filter((r) => r.executed).length,
+        ...(cancelledReason ? { cancelledReason } : {}),
+      },
+    });
+
+    const result: LiveHostTurnResult = {
+      turnId,
+      ok,
+      ...(collector.doneSummary !== undefined
+        ? { doneSummary: collector.doneSummary }
+        : {}),
+      ...(cancelledReason !== undefined ? { cancelledReason } : {}),
+      ...(errorCode !== undefined ? { errorCode } : {}),
+      ...(error !== undefined ? { error } : {}),
+      records: collector.records,
+      parseErrors: collector.parseErrors,
+      telemetry: {
+        turnsUsed: Math.max(1, completedEvent.steps),
+        ...(completedEvent.ttftMs !== undefined
+          ? { firstOutputMs: completedEvent.ttftMs }
+          : {}),
+        ...(completedEvent.firstActionMs !== undefined
+          ? { ttfaMs: completedEvent.firstActionMs }
+          : {}),
+        totalMs: completedEvent.totalMs,
+        inputTokens: collector.promptTokens,
+        inputTokensReported: collector.usageReported,
+        ...(collector.usageReported
+          ? { cachedInputTokens: collector.cachedTokens }
+          : {}),
+        outputTokens: collector.completionTokens,
+        parseErrorCount: collector.parseErrors.length,
+        emptyActionCount: 0,
+        validationRetryCount: 0,
+      },
+    };
+
+    this.#logger.info("skydive.turn_finished", {
+      ok,
+      cancelled: cancelledReason !== undefined,
+      turns: completedEvent.steps,
+      first_delta_ms: completedEvent.ttftMs,
+      first_action_ms: completedEvent.firstActionMs,
+      total_ms: completedEvent.totalMs,
+      cache_hit_ratio: completedEvent.cacheHitRatio,
+      full_duplex: this.getFullDuplexRuntimeSnapshot(),
+    });
+
+    if (!this.#launcher.visible) {
+      this.#armIdleHibernateIfEligible("idle_timeout_after_turn");
+    }
+    this.#emitStatus();
+    return result;
+  }
+
+  #wireLoopEvents(): void {
+    this.#loop.on((event: LiveLoopEvent) => {
+      switch (event.type) {
+        case "state": {
+          this.#frameStore.setIdleMode(event.state === "idle");
+          if (event.state === "running") {
+            this.#buddyState = "working";
+            this.#launcher.working = true;
+          } else if (event.state === "idle") {
+            this.#buddyState = "idle";
+            this.#launcher.working = false;
+            if (this.#server.isClientConnected && !this.#retiring) {
+              this.#server.sendJson("computer.label.updated", {
+                state: "idle",
+                label: "Ready",
+              });
+            }
+          }
+          this.#emitStatus();
+          break;
+        }
+
+        case "task.started": {
+          if (event.kind === "task" && this.#pendingCollector) {
+            this.#activeCollectors.set(event.taskId, this.#pendingCollector);
+            this.#currentCollectorTaskId = event.taskId;
+            this.#pendingCollector = undefined;
+          }
+          if (event.kind === "task" && this.#server.isClientConnected) {
+            this.#server.sendJson("computer.label.updated", {
+              state: "thinking",
+              label: "Thinking...",
+            });
+          }
+          break;
+        }
+
+        case "fast_step": {
+          const col = this.#activeCollectors.get(event.taskId);
+          if (col) {
+            if (col.ttftMs === undefined && event.ttftMs !== undefined) {
+              col.ttftMs = event.ttftMs;
+            }
+            if (event.usage) {
+              col.usageReported = true;
+              col.promptTokens += event.usage.promptTokens;
+              col.completionTokens += event.usage.completionTokens;
+              col.cachedTokens += event.usage.cachedTokens ?? 0;
+            }
+          }
+          break;
+        }
+
+        case "command.dispatched": {
+          const col = this.#activeCollectors.get(event.taskId);
+          if (col && event.command.verb === "done") {
+            const summary =
+              typeof event.command.args.summary === "string"
+                ? event.command.args.summary
+                : "Done";
+            col.doneSummary = summary;
+            col.records.push({
+              cmdId: randomUUID(),
+              command: mapLiveCommandToParsed(event.command),
+              verdict: {
+                outcome: "allow",
+                risk: 0,
+                rule: "non_acting",
+                reason: "done",
+              },
+              executed: true,
+            });
+          }
+          break;
+        }
+
+        case "command.result": {
+          if (event.result.landing) {
+            this.#lastPointerLanding = event.result.landing;
+          }
+          const col = this.#activeCollectors.get(event.taskId);
+          if (col) {
+            const cmd = event.result.command;
+            if (cmd.verb === "say" && typeof cmd.args.text === "string") {
+              col.replies.push(cmd.args.text);
+            }
+            const isDryRunPreview =
+              this.#settings.mode === "dry-run" &&
+              cmd.kind === "gui" &&
+              (cmd.verb === "press" || cmd.verb === "hotkey") &&
+              String(cmd.args.keys ?? cmd.args.key ?? "")
+                .toLowerCase()
+                .includes("delete");
+            col.records.push({
+              cmdId: randomUUID(),
+              command: mapLiveCommandToParsed(cmd),
+              verdict: {
+                outcome: !event.result.ok
+                  ? "block"
+                  : isDryRunPreview
+                    ? "would_confirm"
+                    : "allow",
+                risk: 0,
+                rule: cmd.kind === "gui" ? "rule4_fast_decider" : "non_acting",
+                reason: event.result.ok
+                  ? "executed"
+                  : (event.result.error ?? "failed"),
+              },
+              executed: event.result.ok,
+            });
+          }
+          break;
+        }
+
+        case "parse_error": {
+          const col = this.#activeCollectors.get(event.taskId);
+          if (col) {
+            col.parseErrors.push({
+              line: event.error.raw,
+              code: event.error.reason,
+              error: event.error.reason,
+            });
+          }
+          break;
+        }
+
+        case "task.completed": {
+          if (this.#currentCollectorTaskId === event.taskId) {
+            this.#currentCollectorTaskId = undefined;
+          }
+          break;
+        }
+
+        default:
+          break;
+      }
+    });
+  }
+
+  #wireServerEvents(): void {
+    this.#server.on("authenticated", (auth: AuthData) => {
+      if (this.#retiring) {
+        this.#server.sendJson("session.stop", { reason: "shutdown" });
+        return;
+      }
+      this.#companionConnected = true;
+      this.#captureFramesClosed = false;
+      this.#lastIngestedCompanionSeq = -1;
+      this.#companionCapabilities = new Set(auth.capabilities ?? []);
+      this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
+        DEFAULT_HOST_CAPABILITIES,
+        auth.capabilities,
+      );
+      this.#companionMicState = "off";
+      this.#companionPlaybackGen = 0;
+      this.#companionAecFullDuplex = false;
+      this.#capturePowerEpoch += 1;
+      this.#lastCompanionCaptureGeneration = -1;
+      this.#flushCaptureStateWaiters(undefined);
+      this.#companionCaptureState = undefined;
+      this.#capturePowerState = "active";
+      this.#clearIdleHibernateTimer();
+      this.#clearPlaybackEchoState();
+      this.#audioOutputRoute = "speaker";
+      this.#sessionId = randomUUID();
+      if (
+        this.#companionCapabilities.has("mic_control") ||
+        this.#companionCapabilities.has("voice.host_mic_reservation")
+      ) {
+        this.#nativeMicOwners.add(this.#sessionId);
+      }
+      this.#launcher = { visible: false, working: false, returning: false };
+      this.#lastError = undefined;
+
+      this.#server.sendJson("session.created", {
+        session_id: this.#sessionId,
+        host_mic_reservation_id: this.#hostMic?.id,
+        exclusion_epoch: this.#exclusionEpoch,
+        mode: this.#settings.mode,
+        launcher_shortcut: this.#settings.launcherShortcut,
+        protocol_version: SKYDIVE_PROTOCOL_VERSION,
+        protocol_minor: SKYDIVE_PROTOCOL_MINOR_VERSION,
+        visible: false,
+        voice_stt_mode: this.#resolvedVoiceSttMode(),
+        capabilities: [
+          ...new Set([
+            "vision",
+            "ax",
+            "ink",
+            "confirm",
+            "safety_guardian_v1",
+            "click_pacing_v1",
+            "audio_pcm16_24k",
+            "settings",
+            "permissions",
+            "mic_control",
+            "turn_cancel",
+            ...DEFAULT_HOST_CAPABILITIES,
+          ]),
+        ],
+        negotiated_capabilities: this.#negotiatedCapabilities.negotiated,
+        protected_bundle_ids: PROTECTED_MAC_BUNDLE_IDS,
+        frame_rate: this.#settings.displayFrameRate,
+        shows_cursor: this.#settings.compositeVideoCursor,
+        single_display: this.#settings.singleDisplay,
+        quiet_periods: this.#currentQuietPeriods(),
+        pointer_speed_mode: this.#settings.pointerSpeedMode,
+        enable_private_spi: this.#settings.enablePrivateSPI,
+        send_system_audio: this.#settings.sendSystemAudio,
+        ...(this.#excludedWindowIds.length > 0
+          ? { excluded_window_ids: this.#excludedWindowIds }
+          : {}),
+      });
+
+      this.#syncLauncherHistory();
+      const currentLease = this.#actuatorLeaseManager.currentSnapshot();
+      if (currentLease) {
+        this.#sendLeaseSnapshotToCompanion(
+          currentLease.owner,
+          currentLease.leaseId,
+          currentLease.epoch,
+          currentLease.expiresAtWallMs,
+        );
+      }
+      this.#server.sendJson("permissions.get", {});
+
+      if (this.#negotiatedCapabilities.supportsCaptureIdleHibernate) {
+        if (
+          this.#windowShareCaptureActive &&
+          !this.#launcher.visible &&
+          !this.isRunning
+        ) {
+          void this.drainAndHibernateCapture("window_share_active");
+        } else {
+          this.#server.sendJson("capture.power", {
+            state: "active",
+            reason: "session_authenticated",
+          });
+        }
+      }
+
+      this.emit("companionAuthenticated", auth);
+      this.#emitStatus();
+    });
+
+    this.#server.on("disconnected", () => {
+      this.#hostMic?.finish?.(false);
+      this.#companionConnected = false;
+      this.#companionCapabilities.clear();
+      this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
+        DEFAULT_HOST_CAPABILITIES,
+        [],
+      );
+      this.#companionMicState = "off";
+      this.#companionPlaybackGen = 0;
+      this.#companionAecFullDuplex = false;
+      this.#companionCaptureState = undefined;
+      this.#lastCompanionCaptureGeneration = -1;
+      this.#capturePowerState = "active";
+      this.#clearIdleHibernateTimer();
+      this.#capturePowerEpoch += 1;
+      this.#flushCaptureStateWaiters(undefined);
+      this.#clearPlaybackEchoState();
+      this.#audioOutputRoute = "speaker";
+      this.#launcher = { visible: false, working: false, returning: false };
+      this.#releaseSpeechHold();
+      this.#abortStreamingTts();
+      this.#voice.resetSession();
+      void this.#loop.stop("companion_disconnected");
+      this.#executor.onDisconnected();
+      this.#composition.reset();
+      this.#frameRing.clearSensitive();
+      this.#emitStatus();
+    });
+
+    this.#server.on("message", (msg: CompanionToHostMessage) => {
+      if (this.#retiring && msg.type !== "computer.command.results") return;
+      this.#handleCompanionMessage(msg);
+    });
+
+    this.#server.on("binary", (frame: SkydiveBinaryFrame) => {
+      if (!this.#retiring) this.#handleBinaryFrame(frame);
+    });
+  }
+
+  #handleBinaryFrame(frame: SkydiveBinaryFrame): void {
+    if (
+      frame.kind !== BINARY_KIND_MIC_PCM16 &&
+      !this.#acceptsCapturePart(frame.seq)
+    ) {
+      return;
+    }
+    if (this.#screenSuspended && frame.kind !== BINARY_KIND_MIC_PCM16) return;
+
+    if (frame.kind === BINARY_KIND_JPEG) {
+      this.#frameRing.pushJpeg(
+        frame.seq,
+        frame.ts,
+        frame.payload,
+        this.#composition.frameGen,
+      );
+      const completed = this.#frameRing.latestComplete(
+        (f) => f.seq === frame.seq,
+      );
+      if (completed) {
+        this.#ingestCompleteCompanionFrame(completed);
+      }
+      this.emit("frame", frame);
+    } else if (frame.kind === BINARY_KIND_ROI_JPEG) {
+      if (
+        isProtectedBundleId(this.#composition.frontmostBundleId) ||
+        this.#composition.secureInput
+      ) {
+        this.#frameRing.clearSensitive();
+        return;
+      }
+      this.#frameRing.pushRoiJpeg(
+        frame.seq,
+        frame.ts,
+        frame.payload,
+        this.#composition.frameGen,
+      );
+    } else if (frame.kind === BINARY_KIND_MIC_PCM16) {
+      if (this.#micSuppressed()) return;
+      this.#voice.handleMicPcm16(frame.payload, frame.seq);
+      this.emit("micAudio", frame);
+    }
+  }
+
+  #handleCompanionMessage(msg: CompanionToHostMessage): void {
+    switch (msg.type) {
+      case "media.frame.meta": {
+        if (this.#screenSuspended || this.#captureFramesClosed) return;
+        if (
+          (this.#exclusionEpoch ||
+            this.#excludedWindowIds.length ||
+            msg.data.exclusion_epoch !== undefined) &&
+          msg.data.exclusion_epoch !== this.#exclusionEpoch
+        ) {
+          return;
+        }
+
+        const isPrivacyProtected =
+          Boolean(msg.data.secure_input) ||
+          isProtectedBundleId(msg.data.frontmost_bundle_id) ||
+          isProtectedBundleId(msg.data.capture_bundle_id);
+
+        this.#updatePrivacyState(
+          isPrivacyProtected,
+          Boolean(msg.data.secure_input),
+        );
+
+        const { ignoredStaleGeneration } = this.#composition.updateFromMeta(
+          msg.data,
+        );
+        if (ignoredStaleGeneration) break;
+
+        this.#executor.onFrameMeta(msg.data);
+        this.#frameRing.pushMeta(msg.data, msg.ts);
+
+        const completed = this.#frameRing.latestComplete(
+          (f) => f.seq === msg.data.seq,
+        );
+        if (completed) {
+          this.#ingestCompleteCompanionFrame(completed);
+        }
+        break;
+      }
+
+      case "ax.elements": {
+        if (
+          this.#privacyHoldActive ||
+          this.#screenSuspended ||
+          !this.#acceptsCapturePart(msg.data.frame_seq)
+        ) {
+          return;
+        }
+        if (
+          (this.#composition.capturePid !== undefined &&
+            msg.data.target_pid !== this.#composition.capturePid) ||
+          isProtectedBundleId(msg.data.target_bundle_id) ||
+          isProtectedBundleId(this.#composition.frontmostBundleId) ||
+          this.#composition.secureInput
+        ) {
+          return;
+        }
+        const sanitizedAx = this.#frameRing.setAxElements(msg.data);
+        this.#executor.onAxElements(sanitizedAx);
+        break;
+      }
+
+      case "computer.command.results": {
+        const code = msg.data.code ?? msg.data.error;
+        if (code !== "effect_unknown" && code !== "command_result_timeout") {
+          this.#memory?.acknowledge(
+            msg.data.cmd_id,
+            msg.data.ok &&
+              msg.data.status !== "error" &&
+              msg.data.status !== "skipped",
+          );
+        }
+        this.#executor.onCommandResult(msg.data);
+        if (code === "secure_input") {
+          this.#updatePrivacyState(true, true);
+        } else if (code === "protected_app") {
+          this.#updatePrivacyState(true, false);
+          void this.#loop.stop("nack:protected_app");
+        }
+        this.emit("commandResult", msg.data);
+        break;
+      }
+
+      case "computer.input.nack": {
+        this.#logger.warn("skydive.live.input_nack", {
+          reason: msg.data.reason,
+          scope: msg.data.scope,
+          held_count: msg.data.held_released.length,
+        });
+        const hadPendingWaiter =
+          msg.data.reason === "stale_lease_epoch" &&
+          msg.data.cmd_id !== undefined &&
+          this.#executor.inFlightReceiptCount > 0;
+        this.#executor.onInputNack(msg.data);
+
+        if (hadPendingWaiter) {
+          // CompanionExecutor handles single lease re-acquire + resend (§12).
+          this.emit("inputNack", msg.data);
+          break;
+        }
+
+        if (msg.data.reason === "secure_input") {
+          this.#updatePrivacyState(true, true);
+        } else if (msg.data.reason === "protected_app") {
+          this.#updatePrivacyState(true, false);
+          void this.#loop.stop("nack:protected_app");
+        } else if (msg.data.reason === "escape_killswitch") {
+          this.stopSession("escape_killswitch");
+        } else {
+          void this.#loop.stop(`nack:${msg.data.reason}`);
+        }
+        this.emit("inputNack", msg.data);
+        break;
+      }
+
+      case "launcher.state": {
+        const wasVisible = this.#launcher.visible;
+        if (this.#launcher.visible && !msg.data.visible) {
+          this.emit("openCancelled");
+          this.#releaseSpeechHold();
+          void this.#voice.handleAudioEnd(false);
+        }
+        this.#buddyState = msg.data.state;
+        this.#settingsReady = msg.data.settings_ready;
+        this.#launcher = {
+          working: msg.data.working,
+          visible: msg.data.visible,
+          returning: msg.data.returning === true && !msg.data.visible,
+        };
+        if (msg.data.visible || msg.data.working) {
+          this.wakeCapture("companion_capsule_visible");
+        } else if (wasVisible && !this.isRunning) {
+          void this.drainAndHibernateCapture("companion_capsule_hidden");
+        } else {
+          this.#armIdleHibernateIfEligible("idle_timeout");
+        }
+        this.#emitStatus();
+        break;
+      }
+
+      case "capture.state": {
+        if (msg.data.generation < this.#lastCompanionCaptureGeneration) {
+          break;
+        }
+        this.#lastCompanionCaptureGeneration = msg.data.generation;
+        this.#companionCaptureState = msg.data;
+        if (msg.data.state === "hibernated") {
+          this.#flushCaptureStateWaiters(msg.data);
+        }
+        this.emit("captureState", msg.data);
+        break;
+      }
+
+      case "permissions.status":
+      case "permissions.request": {
+        const { text_only_safe: _textOnlySafe, ...status } = msg.data;
+        const lostScreen =
+          status.screen_recording !== "granted" &&
+          (this.#permissions.screen_recording === "granted" ||
+            this.#frameRing.latestComplete() !== undefined);
+        this.#permissions = status;
+        this.#screenSuspended = status.screen_recording !== "granted";
+        if (this.#screenSuspended) this.#frameRing.clearSensitive();
+        if (lostScreen) {
+          void this.#loop.stop("screen_permission_revoked");
+        }
+        if (this.#pendingPermissionsWaiter) {
+          const waiter = this.#pendingPermissionsWaiter;
+          this.#pendingPermissionsWaiter = undefined;
+          waiter(status);
+        }
+        this.emit("permissions", status);
+        break;
+      }
+
+      case "settings.get": {
+        this.#sendSettings(msg.data.request_id);
+        break;
+      }
+
+      case "settings.set": {
+        if (!msg.data.id || msg.data.value === undefined) {
+          this.#server.sendJson("settings.response", {
+            request_id: msg.data.request_id,
+            error: "Missing id or value",
+          });
+          break;
+        }
+        const session = this.#sessionId;
+        this.handleSettingRequest(msg.data.id, msg.data.value, (result) => {
+          if (session === this.#sessionId && this.#companionConnected) {
+            this.#sendSettings(msg.data.request_id, result);
+          }
+        });
+        break;
+      }
+
+      case "input.audio.start": {
+        if (this.#micSuppressed()) break;
+        this.#triggerRouter.setUserSpeaking(true);
+        this.#voice.handleAudioStart(
+          msg.data.sample_rate,
+          msg.data.until_release,
+        );
+        break;
+      }
+
+      case "input.audio.end": {
+        if (!msg.data.commit) {
+          this.#releaseSpeechHold();
+          void this.#voice.handleAudioEnd(false);
+          break;
+        }
+        if (this.#micSuppressed()) break;
+        this.#triggerRouter.setUserSpeaking(false);
+        this.#triggerRouter.setAsrInFlight(true);
+        void this.#voice.handleAudioEnd(msg.data.commit).finally(() => {
+          this.#triggerRouter.setAsrInFlight(false);
+          this.#loop.softPause(false);
+        });
+        break;
+      }
+
+      case "voice.speech_onset": {
+        if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
+        this.#holdForSpeech();
+        break;
+      }
+
+      case "voice.partial_transcript": {
+        if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
+        if (this.#voice.handleStopPartial(msg.data.partial_text)) break;
+        if (this.#settings.speculativeVoicePrefetch) {
+          void this.#triggerRouter.onPartialTranscript(msg.data.partial_text);
+        }
+        break;
+      }
+
+      case "voice.speculative_pause": {
+        if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
+        this.#loop.softPause(true);
+        this.#voice.handleSpeculativePause(
+          msg.data.seq,
+          msg.data.pause_ms,
+          msg.data.partial_text,
+        );
+        break;
+      }
+
+      case "voice.speech_resumed": {
+        if (this.#micSuppressed()) break;
+        this.#loop.softPause(false);
+        this.#voice.handleSpeechResumed(msg.data.seq);
+        break;
+      }
+
+      case "audio.clear": {
+        this.#clearPlaybackEchoState();
+        this.#abortStreamingTts();
+        if (msg.data.reason === "escape" || msg.data.reason === "stop") {
+          this.#releaseSpeechHold();
+          this.#voice.resetSession();
+          void this.#loop.stop(
+            msg.data.reason === "escape" ? "user_esc" : "user_stop",
+          );
+        }
+        this.#voice.handleAudioClear(msg.data.reason);
+        this.emit("audioClear", msg.data);
+        break;
+      }
+
+      case "audio.playback_state": {
+        if (typeof msg.data.playback_gen === "number") {
+          if (msg.data.playback_gen < this.#companionPlaybackGen) break;
+          this.#companionPlaybackGen = msg.data.playback_gen;
+        } else if (
+          this.#negotiatedCapabilities.supportsPlaybackGeneration ||
+          this.#companionPlaybackGen > 0
+        ) {
+          break;
+        }
+        const route = msg.data.route;
+        if (route === "speaker" || route === "headphones") {
+          this.#audioOutputRoute = route;
+        }
+        this.#companionAecFullDuplex =
+          this.#allowHardwareVerifiedSpeakerFullDuplex &&
+          this.#companionCapabilities.has("audio.aec3_verified_v1") &&
+          this.#negotiatedCapabilities.supportsPlaybackGeneration &&
+          msg.data.playback_gen !== undefined &&
+          msg.data.playback_gen > 0 &&
+          msg.data.playing &&
+          route === "speaker" &&
+          msg.data.aec_full_duplex === true;
+        if (msg.data.playing) {
+          this.#companionSpeaking = true;
+          this.#agentPlaybackTailUntilMs = 0;
+        } else {
+          this.#companionSpeaking = false;
+          this.#companionPlayedMs = 0;
+          this.#estimatedPcmPlayoutEndMs = 0;
+          const tailMs =
+            this.#audioOutputRoute === "headphones" ||
+            this.#companionAecFullDuplex
+              ? 0
+              : Math.max(0, msg.data.tail_ms ?? 0);
+          this.#agentPlaybackTailUntilMs =
+            tailMs > 0 ? this.#clock() + tailMs : 0;
+        }
+        this.emit("playbackState", msg.data);
+        break;
+      }
+
+      case "audio.playback.state": {
+        if (msg.data.playback_gen < this.#companionPlaybackGen) break;
+        this.#companionPlaybackGen = msg.data.playback_gen;
+        const wasSpeaking = this.#companionSpeaking;
+        const route = msg.data.route;
+        if (route === "speaker" || route === "headphones") {
+          this.#audioOutputRoute = route;
+        }
+        this.#companionAecFullDuplex =
+          this.#allowHardwareVerifiedSpeakerFullDuplex &&
+          this.#companionCapabilities.has("audio.aec3_verified_v1") &&
+          this.#negotiatedCapabilities.supportsPlaybackGeneration &&
+          msg.data.playback_gen > 0 &&
+          msg.data.speaking &&
+          route === "speaker" &&
+          msg.data.aec_full_duplex === true;
+        this.#companionSpeaking = msg.data.speaking;
+        this.#companionPlayedMs = msg.data.speaking ? msg.data.played_ms : 0;
+        if (msg.data.speaking) {
+          this.#agentPlaybackTailUntilMs = 0;
+        } else if (wasSpeaking) {
+          this.#estimatedPcmPlayoutEndMs = 0;
+          const tailMs =
+            this.#audioOutputRoute === "headphones" ||
+            this.#companionAecFullDuplex
+              ? 0
+              : Math.max(0, msg.data.tail_ms ?? DEFAULT_SPEAKER_ECHO_TAIL_MS);
+          this.#agentPlaybackTailUntilMs =
+            tailMs > 0 ? this.#clock() + tailMs : 0;
+        }
+        this.emit("playbackState", msg.data);
+        break;
+      }
+
+      case "mic.state": {
+        if (msg.data.reservation_id !== undefined) {
+          const reservation = this.#hostMic;
+          if (reservation?.id === msg.data.reservation_id) {
+            reservation.finish?.(
+              msg.data.reserved_for_host === true && msg.data.state === "off",
+            );
+          }
+          break;
+        }
+        const wasSuppressed = this.#micSuppressed();
+        this.#companionMicState = msg.data.state;
+        if (!wasSuppressed && this.#micSuppressed()) {
+          this.#releaseSpeechHold();
+          this.#voice.handleAudioClear("voice_reconfigure");
+        } else if (
+          wasSuppressed &&
+          msg.data.state === "listening" &&
+          !this.#privacyHoldActive &&
+          this.#resolvedVoiceSttMode() === "server"
+        ) {
+          this.#voice.handleAudioStart(24_000);
+        }
+        this.emit("micState", msg.data);
+        break;
+      }
+
+      case "input.text": {
+        if (!this.#enabled) return;
+        if (
+          msg.data.source === "voice" &&
+          (this.#micSuppressed() || this.#voice.localSpeechUnavailable)
+        ) {
+          return;
+        }
+        if (isProtectedBundleId(msg.data.target_bundle_id)) {
+          this.emit("turnCompleted", {
+            turnId: randomUUID(),
+            ok: false,
+            cancelledReason: "protected_app",
+            records: [],
+            parseErrors: [],
+          } satisfies LiveHostTurnResult);
+          return;
+        }
+        const requestedMode = msg.data.mode ?? this.#settings.mode;
+        if (requestedMode !== this.#settings.mode) {
+          this.#server.sendJson("settings.response", {
+            request_id: randomUUID(),
+            mode: this.#settings.mode,
+          });
+          if (!this.isRunning) {
+            this.#server.sendJson("computer.label.updated", {
+              state: "idle",
+              label: "Mode changed. Submit again to continue.",
+            });
+          }
+          this.emit("turnCompleted", {
+            turnId: randomUUID(),
+            ok: false,
+            cancelledReason: "mode_changed",
+            records: [],
+            parseErrors: [],
+          } satisfies LiveHostTurnResult);
+          break;
+        }
+
+        if (msg.data.source === "voice") {
+          this.emit("voiceTranscript", msg.data.text);
+          void this.#runLiveTask(msg.data.text, "voice", {
+            fromSpeech: true,
+            allowSpokenReply: true,
+          }).then((res) => {
+            this.emit("turnCompleted", res);
+          });
+          break;
+        }
+
+        if (
+          this.#companionSpeaking ||
+          this.#ttsStreaming ||
+          this.#isSpeakerEchoGated() ||
+          this.#voice.hasActiveXaiResponse
+        ) {
+          this.#clearPlaybackEchoState();
+          this.#abortStreamingTts();
+          this.#server.sendJson("audio.clear", { reason: "user_barge_in" });
+        }
+        this.#voice.supersedeRecognition();
+        void this.#runLiveTask(msg.data.text, "text", {
+          fromEditor: true,
+          allowSpokenReply: false,
+        }).then((res) => {
+          this.emit("turnCompleted", res);
+        });
+        break;
+      }
+
+      case "ui.action": {
+        if (msg.data.action === "stop") {
+          this.stopSession("user_stop");
+        } else if (msg.data.action === "toggle_mode") {
+          const order: readonly SkydiveSettingsState["mode"][] = [
+            "dry-run",
+            "background",
+            "drive",
+            "guide",
+          ];
+          const idx = order.indexOf(this.#settings.mode);
+          const next = order[(idx + 1) % order.length] ?? "dry-run";
+          this.updateSetting("mode", next);
+        }
+        const handled = this.emit("uiAction", msg.data);
+        if (!handled && msg.data.action === "open_settings") {
+          this.#sendSettings(msg.id);
+        }
+        break;
+      }
+
+      default:
+        break;
+    }
+  }
+
+  #ingestCompleteCompanionFrame(completed: CompleteFrame): void {
+    if (this.#retiring) return;
+    if (completed.seq === this.#lastIngestedCompanionSeq) return;
+    this.#lastIngestedCompanionSeq = completed.seq;
+
+    let meta: MediaFrameMetaData = completed.meta;
+    let jpegBytes = completed.jpeg;
+
+    // Spec §9.5: When the companion did not draw `last_pointer_marker`, stamp
+    // a local red crosshair at the last pointer landing point on post-action frames.
+    if (
+      !meta.secure_input &&
+      meta.last_pointer_marker === undefined &&
+      this.#lastPointerLanding !== undefined
+    ) {
+      const [lx, ly] = this.#lastPointerLanding;
+      this.#lastPointerLanding = undefined;
+      const latestStored = this.#frameStore.latest();
+      const scaleX =
+        latestStored && latestStored.width > 0
+          ? meta.width / latestStored.width
+          : 1;
+      const scaleY =
+        latestStored && latestStored.height > 0
+          ? meta.height / latestStored.height
+          : 1;
+      const cx = Math.round(lx * scaleX);
+      const cy = Math.round(ly * scaleY);
+      jpegBytes = drawPointerCrosshair(jpegBytes, cx, cy);
+      meta = { ...meta, last_pointer_marker: [cx, cy] };
+    }
+
+    if (
+      isProtectedBundleId(meta.frontmost_bundle_id) ||
+      isProtectedBundleId(meta.capture_bundle_id)
+    ) {
+      meta = { ...meta, secure_input: true };
+    }
+
+    const ingested = this.#frameStore.ingestCompanionFrame(meta, jpegBytes);
+    if (ingested.deduplicated) {
+      this.#metrics.recordFrameDeduped();
+      return;
+    }
+
+    if (!this.#proactiveWatchEnabled && this.#loop.state === "idle") {
+      return;
+    }
+    this.#triggerRouter.onIngestedFrame(ingested);
+  }
+
+  #updatePrivacyState(
+    isPrivacyProtected: boolean,
+    isSecureInput: boolean,
+  ): void {
+    this.#executor.setSecureInput(isSecureInput || isPrivacyProtected);
+    if (isPrivacyProtected) {
+      this.#privacyHoldActive = true;
+      this.#memory?.setPrivacyHold(true);
+      if (!isSecureInput) {
+        this.#frameRing.clearSensitive();
+      }
+      return;
+    }
+    if (this.#privacyHoldActive) {
+      this.#privacyHoldActive = false;
+      this.#memory?.setPrivacyHold(false);
+      if (this.#saveSettingsOnPrivacyClear) {
+        this.#saveSettingsOnPrivacyClear = false;
+        try {
+          this.#memory?.saveSettings(this.#settings);
+        } catch {
+          // Best-effort deferred settings persistence.
+        }
+      }
+    }
+  }
+
+  #holdForSpeech(): void {
+    this.#triggerRouter.setUserSpeaking(true);
+    this.#loop.softPause(true);
+  }
+
+  #releaseSpeechHold(): void {
+    this.#triggerRouter.setUserSpeaking(false);
+    this.#triggerRouter.setAsrInFlight(false);
+    this.#loop.softPause(false);
+  }
+
+  #resolveEffectiveModelConfig(): ResolvedLiveModelConfig {
+    // When an explicit fake or custom in-memory ModelAdapter was passed without
+    // a modelConfigResolver override, keep it primary.
+    const preferExplicitAdapter =
+      this.#explicitAdapter !== undefined &&
+      (!this.#modelConfigResolver || this.#explicitAdapter.provider === "fake");
+
+    return resolveLiveModelConfig({
+      settings: this.#settings,
+      ...(preferExplicitAdapter
+        ? { adapter: this.#explicitAdapter }
+        : {
+            ...(this.#modelConfigResolver
+              ? { modelConfigResolver: this.#modelConfigResolver }
+              : {}),
+            ...(this.#explicitAdapter
+              ? { adapter: this.#explicitAdapter }
+              : {}),
+          }),
+    });
+  }
+
+  #toAdapterConfig(resolved: ResolvedLiveModelConfig): ModelAdapterConfig {
+    return {
+      provider: (resolved.provider as ModelAdapterConfig["provider"]) ??
+        this.#settings.provider,
+      model: resolved.model,
+      ...(resolved.baseUrl ? { baseUrl: resolved.baseUrl } : {}),
+      ...(resolved.apiKey ? { apiKey: resolved.apiKey } : {}),
+      supportsVision: this.#settings.supportsVision,
+    };
+  }
+
+  #isCurrentEndpointRemote(): boolean {
+    if (this.#isPlannerEndpointRemote) {
+      try {
+        return this.#isPlannerEndpointRemote(this.#settings);
+      } catch {
+        // Fall through to profile check.
+      }
+    }
+    const key = this.#resolveEffectiveModelConfig().providerProfile.key;
+    return key !== "local-vllm" && key !== "polystrata";
+  }
+
+  #refreshLiveModelFromSettings(): void {
+    const preferExplicitAdapter =
+      this.#explicitAdapter !== undefined &&
+      (!this.#modelConfigResolver || this.#explicitAdapter.provider === "fake");
+
+    const updated = this.#modelClient.updateConfig({
+      settings: this.#settings,
+      ...(preferExplicitAdapter
+        ? { adapter: this.#explicitAdapter }
+        : {
+            ...(this.#modelConfigResolver
+              ? { modelConfigResolver: this.#modelConfigResolver }
+              : {}),
+            ...(this.#explicitAdapter
+              ? { adapter: this.#explicitAdapter }
+              : {}),
+          }),
+      ...(this.#fallbackModelAdapters.length > 0
+        ? { fallbackAdapters: this.#fallbackModelAdapters }
+        : {}),
+    });
+
+    this.#metrics.setProviderProfile(updated.providerProfile.key);
+    this.#loop.setRemoteEndpoint(
+      updated.providerProfile.key !== "local-vllm" &&
+        updated.providerProfile.key !== "polystrata",
+    );
+
+    if (this.#liveModelFactory) {
+      this.#loop.setModel(
+        this.#liveModelFactory({
+          config: this.#toAdapterConfig(updated),
+          settings: this.#settings,
+        }),
+      );
+    } else if (!this.#injectedModel || this.#explicitAdapter !== undefined) {
+      this.#loop.setModel(this.#modelClient);
+    }
+  }
+
+  #tryResolveInitialVoiceConfigSync(): SkydiveVoiceRuntimeConfig | undefined {
+    if (!this.#voiceConfigResolver) return undefined;
+    try {
+      const raw = this.#voiceConfigResolver(this.#settings);
+      if (
+        raw !== undefined &&
+        typeof (raw as Promise<SkydiveVoiceRuntimeConfig>).then === "function"
+      ) {
+        void (raw as Promise<SkydiveVoiceRuntimeConfig>).then(
+          (cfg) =>
+            this.#voiceRevision === 0 ? this.reconfigureVoice(cfg) : undefined,
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.#lastVoiceWarning = msg;
+            this.#logger.warn("skydive.voice.initial_config_failed", {
+              error: msg,
+            });
+          },
+        );
+        return undefined;
+      }
+      const syncCfg = raw as SkydiveVoiceRuntimeConfig;
+      if (syncCfg.configError) {
+        this.#lastVoiceWarning = syncCfg.configError;
+        this.#lastError = syncCfg.configError;
+      }
+      return syncCfg;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#lastVoiceWarning = msg;
+      this.#logger.warn("skydive.voice.initial_config_failed", { error: msg });
+      return undefined;
+    }
+  }
+
+  #triggerNonFatalVoiceRefresh(): string | undefined {
+    if (!this.#voiceConfigResolver) {
+      if (
+        this.#voice.voiceMode !== this.#settings.voiceMode ||
+        this.#settings.voiceMode === "off"
+      ) {
+        void this.reconfigureVoice({
+          voiceMode: this.#settings.voiceMode,
+          sttAdapter: undefined,
+          ttsAdapter: undefined,
+        }).catch(() => undefined);
+      }
+      return undefined;
+    }
+
+    try {
+      const maybePromise = this.#voiceConfigResolver(this.#settings);
+      if (
+        maybePromise !== undefined &&
+        typeof (maybePromise as Promise<SkydiveVoiceRuntimeConfig>).then ===
+          "function"
+      ) {
+        void (maybePromise as Promise<SkydiveVoiceRuntimeConfig>).then(
+          (cfg) => this.reconfigureVoice(cfg),
+          (err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.#lastVoiceWarning = msg;
+            this.#logger.warn("skydive.voice.reconfigure_warning", {
+              error: msg,
+            });
+          },
+        );
+        return this.#lastVoiceWarning;
+      }
+
+      const resolved = maybePromise as SkydiveVoiceRuntimeConfig;
+      void this.reconfigureVoice(resolved).catch(() => undefined);
+      return resolved.configError;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.#lastVoiceWarning = msg;
+      this.#logger.warn("skydive.voice.reconfigure_warning", { error: msg });
+      return msg;
+    }
+  }
+
+  #resolvedVoiceSttMode(): SkydiveVoiceSttMode {
+    if (
+      this.#voice.voiceMode === "xai-live" ||
+      this.#voice.localSpeechUnavailable ||
+      (this.#voice.voiceMode !== "off" && this.#voice.hasSttAdapter)
+    ) {
+      return "server";
+    }
+    return "native";
+  }
+
+  #micSuppressed(): boolean {
+    return (
+      this.#retiring ||
+      Boolean(this.#hostMic) ||
+      this.#companionMicState === "muted" ||
+      this.#companionMicState === "paused" ||
+      this.#companionMicState === "unavailable"
+    );
+  }
+
+  #clearPlaybackEchoState(): void {
+    this.#companionAecFullDuplex = false;
+    this.#companionSpeaking = false;
+    this.#companionPlayedMs = 0;
+    this.#agentPlaybackTailUntilMs = 0;
+    this.#estimatedPcmPlayoutEndMs = 0;
+  }
+
+  #isSpeakerEchoGated(): boolean {
+    if (
+      this.#audioOutputRoute === "headphones" ||
+      this.#companionAecFullDuplex
+    ) {
+      return false;
+    }
+    if (this.#companionSpeaking || this.#ttsStreaming) {
+      return true;
+    }
+    const now = this.#clock();
+    if (now < this.#agentPlaybackTailUntilMs) {
+      return true;
+    }
+    if (
+      this.#estimatedPcmPlayoutEndMs > 0 &&
+      (this.#voice.voiceMode === "xai-live" ||
+        !this.#companionCapabilities.has("playback_state"))
+    ) {
+      return (
+        now < this.#estimatedPcmPlayoutEndMs + DEFAULT_SPEAKER_ECHO_TAIL_MS
+      );
+    }
+    return false;
+  }
+
+  #sendTtsBinaryChunk(pcm24k: Uint8Array): boolean {
+    if (
+      !this.#settings.spokenRepliesEnabled ||
+      !this.#server.isClientConnected ||
+      pcm24k.byteLength === 0
+    ) {
+      return false;
+    }
+    this.#ttsSeq = (this.#ttsSeq + 1) >>> 0;
+    const sent = this.#server.sendBinary(
+      BINARY_KIND_TTS_PCM16,
+      Date.now(),
+      this.#ttsSeq,
+      pcm24k,
+    );
+    if (sent) {
+      const now = this.#clock();
+      const durationMs = pcm24k.byteLength / PCM16_24K_BYTES_PER_MS;
+      this.#estimatedPcmPlayoutEndMs =
+        Math.max(now, this.#estimatedPcmPlayoutEndMs) + durationMs;
+    }
+    return sent;
+  }
+
+  #abortStreamingTts(): void {
+    this.#ttsGeneration += 1;
+    this.#ttsStreaming = false;
+    if (this.#ttsAbort) {
+      this.#ttsAbort.abort(new Error("tts_cleared"));
+      this.#ttsAbort = undefined;
+    }
+  }
+
+  #dispatchSay(text: string, speak: boolean): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    if (
+      !speak ||
+      !this.#settings.spokenRepliesEnabled ||
+      !this.#activeTurnAllowSpokenReply ||
+      this.#voice.voiceMode === "off" ||
+      this.#voice.voiceMode === "xai-live"
+    ) {
+      this.#server.sendJson("say", { text: trimmed, speak: false });
+      return;
+    }
+
+    const ttsAdapter = this.#voice.ttsAdapter;
+    if (!ttsAdapter) {
+      if (!this.#companionCapabilities.has("playback_state")) {
+        const now = this.#clock();
+        const estimatedMs = Math.min(4_000, Math.max(600, trimmed.length * 45));
+        this.#estimatedPcmPlayoutEndMs =
+          Math.max(now, this.#estimatedPcmPlayoutEndMs) + estimatedMs;
+      }
+      this.#server.sendJson("say", { text: trimmed, speak: true });
+      return;
+    }
+
+    this.#server.sendJson("say", { text: trimmed, speak: false });
+    const expectedGen = this.#ttsGeneration;
+    const runUtterance = async (): Promise<void> => {
+      if (
+        this.#ttsGeneration !== expectedGen ||
+        !this.#server.isClientConnected
+      ) {
+        return;
+      }
+      const controller = new AbortController();
+      this.#ttsAbort = controller;
+      this.#ttsStreaming = true;
+      try {
+        for await (const chunk of ttsAdapter.synthesizeStream(trimmed, {
+          signal: controller.signal,
+        })) {
+          if (
+            controller.signal.aborted ||
+            this.#ttsGeneration !== expectedGen ||
+            !this.#server.isClientConnected
+          ) {
+            break;
+          }
+          this.#sendTtsBinaryChunk(chunk);
+        }
+      } catch {
+        // Ignore cancelled or interrupted TTS synthesis streams.
+      } finally {
+        if (this.#ttsAbort === controller) {
+          this.#ttsAbort = undefined;
+          this.#ttsStreaming = false;
+        }
+      }
+    };
+    void runUtterance();
+  }
+
+  #sendLeaseSnapshotToCompanion(
+    owner: string,
+    leaseId: string,
+    epoch: number,
+    expiresAtMs: number,
+  ): void {
+    if (
+      !this.#companionConnected ||
+      !this.#negotiatedCapabilities.supportsActuatorLeaseEpoch
+    ) {
+      return;
+    }
+    this.#server.sendJson("session.lease", {
+      session_id: this.#sessionId,
+      owner,
+      lease_id: leaseId,
+      epoch,
+      expires_at_ms: expiresAtMs,
+    });
+  }
+
+  #sendSettings(requestId: string, result?: LiveSettingUpdateReply): void {
+    this.#server.sendJson("settings.response", {
+      request_id: requestId,
+      sections: result?.sections ?? this.getSettings(),
+      error: result?.error,
+      quiet_periods: this.#currentQuietPeriods(),
+      pointer_speed_mode: this.#settings.pointerSpeedMode,
+      send_system_audio: this.#settings.sendSystemAudio,
+    });
+  }
+
+  #syncCompanionSettings(includeSections: boolean): void {
+    this.#server.sendJson("settings.response", {
+      request_id: randomUUID(),
+      sections: includeSections ? this.getSettings() : undefined,
+      mode: this.#settings.mode,
+      frame_rate: this.#settings.displayFrameRate,
+      shows_cursor: this.#settings.compositeVideoCursor,
+      single_display: this.#settings.singleDisplay,
+      quiet_periods: this.#currentQuietPeriods(),
+      pointer_speed_mode: this.#settings.pointerSpeedMode,
+      enable_private_spi: this.#settings.enablePrivateSPI,
+      send_system_audio: this.#settings.sendSystemAudio,
+    });
+  }
+
+  #syncLauncherHistory(clear = false): void {
+    if (!this.#companionCapabilities.has("launcher_history_v1")) return;
+    this.#server.sendJson("launcher.history", {
+      prompts: clear ? [] : (this.#memory?.launcherHistory() ?? []),
+    });
+  }
+
+  #currentQuietPeriods(): SkydiveQuietPeriods {
+    return {
+      pointer_ms: this.#settings.pointerQuietPeriodMs,
+      keyboard_ms: this.#settings.keyboardQuietPeriodMs,
+      click_ms: this.#settings.clickQuietPeriodMs,
+    };
+  }
+
+  #normalizeExcludedWindowIds(windowIds: readonly number[]): readonly number[] {
+    const set = new Set<number>();
+    for (const id of windowIds) {
+      if (
+        typeof id === "number" &&
+        Number.isInteger(id) &&
+        id > 0 &&
+        id <= 0xffffffff
+      ) {
+        set.add(id);
+      }
+    }
+    return [...set].sort((a, b) => a - b);
+  }
+
+  #acceptsCapturePart(seq: number): boolean {
+    if (this.#captureFramesClosed) return false;
+    if (!this.#exclusionEpoch && !this.#excludedWindowIds.length) return true;
+    return this.#frameRing
+      .snapshot()
+      .some(
+        (entry) =>
+          entry.seq === seq &&
+          entry.meta?.exclusion_epoch === this.#exclusionEpoch,
+      );
+  }
+
+  #reopenCaptureFrames(): void {
+    if (!this.#captureFramesClosed) return;
+    this.#frameRing.clearSensitive();
+    this.#exclusionEpoch += 1;
+    this.#captureFramesClosed = false;
+    if (this.#companionConnected && this.#server.isClientConnected) {
+      this.#server.sendJson("ui.excluded_windows", {
+        window_ids: this.#excludedWindowIds,
+        exclusion_epoch: this.#exclusionEpoch,
+      });
+    }
+  }
+
+  #clearIdleHibernateTimer(): void {
+    if (this.#idleHibernateTimer !== undefined) {
+      clearTimeout(this.#idleHibernateTimer);
+      this.#idleHibernateTimer = undefined;
+    }
+  }
+
+  #armIdleHibernateIfEligible(reason: string): void {
+    this.#clearIdleHibernateTimer();
+    if (
+      !this.#companionConnected ||
+      !this.#server.isClientConnected ||
+      this.#launcher.visible ||
+      this.isRunning
+    ) {
+      return;
+    }
+    if (this.#windowShareCaptureActive) {
+      void this.drainAndHibernateCapture("window_share_active");
+      return;
+    }
+    if (this.#idleCaptureHibernateMs <= 0) return;
+    this.#idleHibernateTimer = setTimeout(() => {
+      this.#idleHibernateTimer = undefined;
+      if (
+        this.#companionConnected &&
+        this.#server.isClientConnected &&
+        !this.#launcher.visible &&
+        !this.isRunning
+      ) {
+        void this.drainAndHibernateCapture(reason);
+      }
+    }, this.#idleCaptureHibernateMs);
+    this.#idleHibernateTimer.unref?.();
+  }
+
+  #flushCaptureStateWaiters(state: CaptureStateData | undefined): void {
+    if (this.#captureStateWaiters.size === 0) return;
+    for (const waiter of [...this.#captureStateWaiters]) {
+      waiter(state);
+    }
+  }
+
+  #updateLauncherFromBuddy(state: SkydiveBuddyState): void {
+    this.#launcher.working =
+      state === "thinking" || state === "working" || state === "waiting";
+  }
+
+  #recordInMemorySessionHistory(
+    turnId: string,
+    userText: string,
+    collector: ActiveTurnCollector,
+    ok: boolean,
+    cancelledReason?: string,
+  ): void {
+    const replies = [...collector.replies];
+    if (collector.doneSummary && collector.doneSummary !== "Done") {
+      replies.push(collector.doneSummary);
+    }
+    const executedCommands = collector.records
+      .filter(
+        (r) =>
+          r.executed &&
+          r.command.verb !== "done" &&
+          r.command.verb !== "say" &&
+          r.command.verb !== "answer" &&
+          r.command.verb !== "note",
+      )
+      .map((r) => r.command.line)
+      .slice(-10);
+    const outcome: "completed" | "paused_by_user" | "stopped" | "incomplete" =
+      cancelledReason === "nack:user_takeover"
+        ? "paused_by_user"
+        : cancelledReason
+          ? "stopped"
+          : ok
+            ? "completed"
+            : "incomplete";
+    this.#sessionHistory.push(
+      createTaggedSessionHistoryEntry({
+        turnId,
+        userText,
+        outcome,
+        executedCommands,
+        summary: [...new Set(replies)].join("\n").slice(-4096) || undefined,
+        timestampMs: this.#clock(),
+      }),
+    );
+    if (this.#sessionHistory.length > 6) {
+      this.#sessionHistory = this.#sessionHistory.slice(-6);
+    }
+  }
+
+  #formatVoiceErrorLabel(code: string): string {
+    switch (code) {
+      case "voice_hold_too_long":
+        return "Recording cancelled after two minutes. Try a shorter request.";
+      case "voice_request_too_long":
+        return "Request too long. Nothing submitted. Try a shorter request.";
+      case "xai_missing_api_key":
+        return "Add an xAI API key in Linger Voice settings";
+      case "openai_missing_api_key":
+        return "Add an OpenAI API key in Linger Voice settings";
+      case "gemini_missing_api_key":
+        return "Add a Google Gemini API key in Linger Voice settings";
+      case "xai_http_401":
+      case "xai_http_403":
+        return "xAI voice key was rejected";
+      case "xai_connect_timeout":
+      case "xai_connect_failed":
+      case "xai_session_timeout":
+        return "Could not reach xAI Live Voice";
+      case "local_voice_sidecar_unavailable":
+        return "Local speech is unavailable. Check Voice settings.";
+      case "local_voice_transcription_failed":
+        return "Local transcription failed. Check Voice settings and try again.";
+      case "ptt_stt_unconfigured":
+        return "Configure a speech provider in Voice settings";
+      default:
+        return "Voice connection error";
+    }
+  }
+
+  #emitStatus(): void {
+    const status = this.getStatus();
+    for (const listener of this.#statusListeners) {
+      try {
+        listener(status);
+      } catch {
+        // Isolate status listener errors.
+      }
+    }
+  }
+}
+
+export { LiveSkydiveHost as SkydiveHost };

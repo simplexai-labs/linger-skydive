@@ -1,0 +1,540 @@
+/**
+ * Append-only conversation memory shared by the Fast and Slow gears (spec §4).
+ *
+ * Message 0 is the session system prompt and never changes. Turns alternate
+ * user / assistant. The wire form of every committed turn is cached so the
+ * prefix sent to the server stays byte-identical between evictions, which is
+ * what lets the server reuse its prefix/KV cache.
+ */
+import { LIVE_PARAMS, type LiveParams } from "./params.js";
+import { formatLocalClock } from "./prompts.js";
+import type { ChatContentPart, ChatMessage, LiveClock, Usage } from "./types.js";
+
+export interface LedgerImage {
+  readonly seq: number;
+  readonly ts: number;
+  readonly width: number;
+  readonly height: number;
+  readonly dataUrl: string;
+}
+
+export interface LedgerAppendOptions {
+  readonly pinned?: boolean;
+  readonly tag?: string;
+  readonly ts?: number;
+}
+
+export interface LedgerTurnView {
+  readonly role: "user" | "assistant";
+  readonly text: string;
+  readonly images: readonly LedgerImage[];
+  readonly ts: number;
+  readonly tag?: string;
+  readonly pinned: boolean;
+}
+
+export interface LiveLedgerStats {
+  readonly messages: number;
+  readonly tokensEstimate: number;
+  readonly inputBudget: number;
+  readonly attachedImages: number;
+  readonly evictions: number;
+  readonly prefixEpoch: number;
+  readonly needsPrefill: boolean;
+  readonly promptTokensTotal: number;
+  readonly cachedTokensTotal: number;
+  readonly cacheHitRatio: number;
+}
+
+export interface LiveLedgerOptions {
+  readonly systemPrompt: string;
+  readonly params?: LiveParams;
+  /** Tokens reserved for the reply; defaults to the slow gear max output. */
+  readonly reserveOutputTokens?: number;
+  readonly clock?: LiveClock;
+}
+
+interface Turn {
+  readonly role: "user" | "assistant";
+  text: string;
+  images: LedgerImage[];
+  readonly ts: number;
+  readonly tag?: string;
+  readonly pinned: boolean;
+  wire?: ChatMessage;
+}
+
+interface PendingEphemeral {
+  readonly text: string;
+  readonly images: readonly LedgerImage[];
+  readonly ts: number;
+  readonly tag?: string;
+}
+
+export const LEDGER_SUMMARY_TAG = "ledger_summary";
+export const LEDGER_SUMMARY_ACK_TAG = "ledger_summary_ack";
+const SUMMARY_HEADER = "Compacted earlier timeline (screenshots omitted):";
+const SUMMARY_ACK_TEXT = "# earlier timeline noted";
+const SYNTHETIC_ASSISTANT_TEXT = "# no reply (interrupted)";
+const SYNTHETIC_USER_TEXT = "# (no new input)";
+const MAX_SUMMARY_CHARS = 6000;
+const MAX_SUMMARY_LINES_PER_TURN = 12;
+
+const CJK_RE =
+  /[\u3000-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF\uFF00-\uFFEF]/u;
+
+/** Text token estimate: CJK char = 1 token, everything else chars / 3.5. */
+export function estimateLiveTextTokens(text: string): number {
+  let cjk = 0;
+  let other = 0;
+  for (const ch of text) {
+    if (CJK_RE.test(ch)) cjk += 1;
+    else other += 1;
+  }
+  return Math.ceil(cjk + other / 3.5);
+}
+
+function toWire(
+  role: "user" | "assistant",
+  text: string,
+  images: readonly LedgerImage[],
+): ChatMessage {
+  if (images.length === 0) return { role, content: text };
+  const parts: ChatContentPart[] = [];
+  if (text.length > 0) parts.push({ type: "text", text });
+  for (const image of images) {
+    parts.push({ type: "image_url", image_url: { url: image.dataUrl } });
+  }
+  return { role, content: parts };
+}
+
+export class LiveLedger {
+  readonly #systemPrompt: string;
+  readonly #systemWire: ChatMessage;
+  readonly #params: LiveParams;
+  readonly #reserve: number;
+  readonly #clock: LiveClock;
+
+  #turns: Turn[] = [];
+  #pending: PendingEphemeral | undefined;
+  #maxModelLen: number | undefined;
+  #evictions = 0;
+  #prefixEpoch = 0;
+  #needsPrefill = false;
+  #promptTotal = 0;
+  #cachedTotal = 0;
+  #lastUsage: Usage | undefined;
+
+  constructor(options: LiveLedgerOptions) {
+    this.#systemPrompt = options.systemPrompt;
+    this.#systemWire = { role: "system", content: options.systemPrompt };
+    this.#params = options.params ?? LIVE_PARAMS;
+    this.#reserve = Math.max(
+      0,
+      options.reserveOutputTokens ?? this.#params.slowMaxTokens,
+    );
+    this.#clock = options.clock ?? Date.now;
+  }
+
+  get systemPrompt(): string {
+    return this.#systemPrompt;
+  }
+
+  get turns(): readonly LedgerTurnView[] {
+    return this.#turns;
+  }
+
+  get prefixEpoch(): number {
+    return this.#prefixEpoch;
+  }
+
+  get evictions(): number {
+    return this.#evictions;
+  }
+
+  get needsPrefill(): boolean {
+    return this.#needsPrefill;
+  }
+
+  get lastUsage(): Usage | undefined {
+    return this.#lastUsage;
+  }
+
+  get hasPendingEphemeral(): boolean {
+    return this.#pending !== undefined;
+  }
+
+  get lastRole(): "user" | "assistant" | undefined {
+    return this.#turns[this.#turns.length - 1]?.role;
+  }
+
+  /** Clamp the context window to the server's advertised `max_model_len`. */
+  setMaxModelLen(value: number | undefined): void {
+    if (typeof value === "number" && Number.isFinite(value) && value > 0) {
+      this.#maxModelLen = Math.floor(value);
+    }
+  }
+
+  get contextWindow(): number {
+    const configured = this.#params.contextWindowTokens;
+    return this.#maxModelLen !== undefined
+      ? Math.min(configured, this.#maxModelLen)
+      : configured;
+  }
+
+  get inputBudget(): number {
+    const window = this.contextWindow;
+    return window > this.#reserve * 2
+      ? window - this.#reserve
+      : Math.max(256, Math.floor(window / 2));
+  }
+
+  appendUser(
+    text: string,
+    images: readonly LedgerImage[] = [],
+    options: LedgerAppendOptions = {},
+  ): void {
+    this.#pending = undefined;
+    const ts = options.ts ?? this.#clock();
+    if (this.lastRole === "user") {
+      this.#push("assistant", SYNTHETIC_ASSISTANT_TEXT, [], ts, false, "synthetic");
+    }
+    const pinned = options.pinned === true && this.#allPinned();
+    this.#push("user", text, [...images], ts, pinned, options.tag);
+  }
+
+  appendAssistant(text: string, options: LedgerAppendOptions = {}): void {
+    const ts = options.ts ?? this.#clock();
+    const last = this.#turns[this.#turns.length - 1];
+    if (!last || last.role === "assistant") {
+      this.#push("user", SYNTHETIC_USER_TEXT, [], ts, false, "synthetic");
+    }
+    const previous = this.#turns[this.#turns.length - 1];
+    const pinned =
+      (options.pinned === true || previous?.pinned === true) &&
+      this.#allPinned();
+    this.#push("assistant", text, [], ts, pinned, options.tag);
+  }
+
+  /** Full committed conversation, system prompt first. */
+  messages(): ChatMessage[] {
+    const out: ChatMessage[] = [this.#systemWire];
+    for (const turn of this.#turns) out.push(this.#wireOf(turn));
+    return out;
+  }
+
+  /**
+   * Committed conversation plus an extra user turn that is NOT committed.
+   * Call `commitEphemeral()` to keep it, `discardEphemeral()` to drop it.
+   */
+  messagesWithEphemeralUser(
+    text: string,
+    images: readonly LedgerImage[] = [],
+    tag?: string,
+  ): ChatMessage[] {
+    const ts = this.#clock();
+    this.#pending = { text, images: [...images], ts, ...(tag ? { tag } : {}) };
+    const out = this.messages();
+    if (this.lastRole === "user") {
+      out.push({ role: "assistant", content: SYNTHETIC_ASSISTANT_TEXT });
+    }
+    out.push(toWire("user", text, images));
+    return out;
+  }
+
+  commitEphemeral(): boolean {
+    const pending = this.#pending;
+    if (!pending) return false;
+    this.appendUser(pending.text, pending.images, {
+      ts: pending.ts,
+      ...(pending.tag ? { tag: pending.tag } : {}),
+    });
+    return true;
+  }
+
+  discardEphemeral(): void {
+    this.#pending = undefined;
+  }
+
+  /** User cancel notice + short acknowledgement (spec §4). */
+  appendCancelNotice(reason: string): void {
+    this.appendUser(
+      `# notice: the previous task was explicitly cancelled by the user (${reason}). Do not resume or repeat it unless asked again.`,
+      [],
+      { tag: "cancel_notice" },
+    );
+    this.appendAssistant("# understood, the cancelled task stays stopped", {
+      tag: "cancel_ack",
+    });
+  }
+
+  estimateTokens(): number {
+    let total = estimateLiveTextTokens(this.#systemPrompt);
+    for (const turn of this.#turns) total += this.#turnTokens(turn);
+    return total;
+  }
+
+  /** Before a model call: compact once usage reaches the high watermark. */
+  evictIfNeeded(extraTokens = 0): boolean {
+    const projected = this.estimateTokens() + Math.max(0, extraTokens);
+    if (projected < this.#params.evictHighRatio * this.inputBudget) {
+      return false;
+    }
+    return this.#compact(true, Math.max(0, extraTokens));
+  }
+
+  /** After a task: compact once usage reaches the idle watermark. */
+  rolloverIfIdle(): boolean {
+    if (
+      this.estimateTokens() <
+      this.#params.rolloverIdleRatio * this.inputBudget
+    ) {
+      return false;
+    }
+    return this.#compact(false, 0);
+  }
+
+  /**
+   * Remote endpoints: when more than `threshold` images are attached, keep
+   * images only in the `keepTurns` most recent image-bearing turns.
+   */
+  stripImagesForRemote(
+    threshold = this.#params.remoteImageStripThreshold,
+    keepTurns = this.#params.remoteImageKeepTurns,
+  ): number {
+    if (this.#attachedImages() <= threshold) return 0;
+    let kept = 0;
+    let stripped = 0;
+    for (let i = this.#turns.length - 1; i >= 0; i -= 1) {
+      const turn = this.#turns[i];
+      if (!turn || turn.images.length === 0) continue;
+      if (kept < keepTurns) {
+        kept += 1;
+        continue;
+      }
+      const seqs = turn.images.map((img) => String(img.seq)).join(",");
+      turn.text = `${turn.text}\n[screenshot seq=${seqs} archived]`;
+      stripped += turn.images.length;
+      turn.images = [];
+      turn.wire = undefined;
+    }
+    if (stripped > 0) {
+      this.#prefixEpoch += 1;
+      this.#needsPrefill = true;
+    }
+    return stripped;
+  }
+
+  markPrefilled(): void {
+    this.#needsPrefill = false;
+  }
+
+  recordUsage(usage: Usage | undefined): void {
+    if (!usage) return;
+    this.#lastUsage = usage;
+    const prompt = Math.max(0, Math.floor(usage.promptTokens || 0));
+    const cached = Math.min(
+      prompt,
+      Math.max(0, Math.floor(usage.cachedTokens ?? 0)),
+    );
+    this.#promptTotal += prompt;
+    this.#cachedTotal += cached;
+  }
+
+  get cacheHitRatio(): number {
+    return this.#promptTotal > 0 ? this.#cachedTotal / this.#promptTotal : 0;
+  }
+
+  stats(): LiveLedgerStats {
+    return {
+      messages: this.#turns.length + 1,
+      tokensEstimate: this.estimateTokens(),
+      inputBudget: this.inputBudget,
+      attachedImages: this.#attachedImages(),
+      evictions: this.#evictions,
+      prefixEpoch: this.#prefixEpoch,
+      needsPrefill: this.#needsPrefill,
+      promptTokensTotal: this.#promptTotal,
+      cachedTokensTotal: this.#cachedTotal,
+      cacheHitRatio: this.cacheHitRatio,
+    };
+  }
+
+  /** Drops every turn (memory clear); the system prompt stays. */
+  reset(): void {
+    this.#turns = [];
+    this.#pending = undefined;
+    this.#prefixEpoch += 1;
+    this.#needsPrefill = false;
+  }
+
+  // -------------------------------------------------------------------------
+
+  #push(
+    role: "user" | "assistant",
+    text: string,
+    images: LedgerImage[],
+    ts: number,
+    pinned: boolean,
+    tag: string | undefined,
+  ): void {
+    this.#turns.push({
+      role,
+      text,
+      images,
+      ts,
+      pinned,
+      ...(tag !== undefined ? { tag } : {}),
+    });
+  }
+
+  #allPinned(): boolean {
+    return this.#turns.every((t) => t.pinned);
+  }
+
+  #wireOf(turn: Turn): ChatMessage {
+    if (!turn.wire) turn.wire = toWire(turn.role, turn.text, turn.images);
+    return turn.wire;
+  }
+
+  #turnTokens(turn: Turn): number {
+    return (
+      estimateLiveTextTokens(turn.text) +
+      turn.images.length * this.#params.imageTokenEstimate
+    );
+  }
+
+  #attachedImages(): number {
+    let count = 0;
+    for (const turn of this.#turns) count += turn.images.length;
+    return count;
+  }
+
+  #pinnedEnd(): number {
+    let idx = 0;
+    while (idx < this.#turns.length && this.#turns[idx]?.pinned) idx += 1;
+    return idx;
+  }
+
+  #compact(beforeCall: boolean, extraTokens: number): boolean {
+    const target = Math.floor(this.#params.evictTargetRatio * this.inputBudget);
+    const pinnedEnd = this.#pinnedEnd();
+    let start = pinnedEnd;
+    const existingSummary =
+      this.#turns[pinnedEnd]?.tag === LEDGER_SUMMARY_TAG
+        ? this.#turns[pinnedEnd]
+        : undefined;
+    const existingSummaryAck =
+      existingSummary &&
+      this.#turns[pinnedEnd + 1]?.tag === LEDGER_SUMMARY_ACK_TAG
+        ? this.#turns[pinnedEnd + 1]
+        : undefined;
+    if (existingSummary) start += existingSummaryAck ? 2 : 1;
+
+    // Protect the tail: the pending user turn (before a call) and the most
+    // recent complete pair so the model keeps its immediate context.
+    let end = this.#turns.length;
+    if (beforeCall && this.#turns[end - 1]?.role === "user") end -= 1;
+    if (
+      end - start > 2 &&
+      this.#turns[end - 2]?.role === "user" &&
+      this.#turns[end - 1]?.role === "assistant"
+    ) {
+      end -= 2;
+    }
+
+    let baseEstimate = this.estimateTokens() + extraTokens;
+    if (existingSummary) baseEstimate -= this.#turnTokens(existingSummary);
+    if (existingSummaryAck) {
+      baseEstimate -= this.#turnTokens(existingSummaryAck);
+    }
+
+    const ackTokens = estimateLiveTextTokens(SUMMARY_ACK_TEXT);
+    const evicted: Turn[] = [];
+    let cursor = start;
+    let summaryText = "";
+
+    while (cursor + 1 < end) {
+      const summaryOverhead =
+        evicted.length > 0
+          ? estimateLiveTextTokens(summaryText) + ackTokens
+          : 0;
+      if (evicted.length > 0 && baseEstimate + summaryOverhead <= target) {
+        break;
+      }
+      const user = this.#turns[cursor];
+      const assistant = this.#turns[cursor + 1];
+      if (user?.role !== "user" || assistant?.role !== "assistant") break;
+      evicted.push(user, assistant);
+      baseEstimate -= this.#turnTokens(user) + this.#turnTokens(assistant);
+      cursor += 2;
+      summaryText = this.#buildSummary(existingSummary?.text, evicted);
+    }
+    if (evicted.length === 0) return false;
+
+    const first = evicted[0];
+    const summaryTs = first ? first.ts : this.#clock();
+    const summaryUser: Turn = {
+      role: "user",
+      text: summaryText,
+      images: [],
+      ts: summaryTs,
+      pinned: false,
+      tag: LEDGER_SUMMARY_TAG,
+    };
+    const summaryAck: Turn = {
+      role: "assistant",
+      text: SUMMARY_ACK_TEXT,
+      images: [],
+      ts: summaryTs,
+      pinned: false,
+      tag: LEDGER_SUMMARY_ACK_TAG,
+    };
+    this.#turns = [
+      ...this.#turns.slice(0, pinnedEnd),
+      summaryUser,
+      summaryAck,
+      ...this.#turns.slice(cursor),
+    ];
+    this.#evictions += 1;
+    this.#prefixEpoch += 1;
+    this.#needsPrefill = true;
+    return true;
+  }
+
+  #buildSummary(previous: string | undefined, evicted: readonly Turn[]): string {
+    const lines: string[] = [];
+    if (previous) {
+      for (const line of previous.split("\n").slice(1)) {
+        if (line.trim()) lines.push(line);
+      }
+    }
+    for (const turn of evicted) {
+      if (turn.tag === "synthetic") continue;
+      const clock = formatLocalClock(turn.ts);
+      if (turn.role === "user") {
+        const request = turn.text
+          .split("\n")
+          .map((l) => l.trim())
+          .find((l) => /request|goal|cancelled|trigger/i.test(l));
+        if (request) lines.push(`${clock} user: ${request.slice(0, 200)}`);
+        continue;
+      }
+      const actions = turn.text
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0)
+        .slice(0, MAX_SUMMARY_LINES_PER_TURN);
+      for (const action of actions) {
+        lines.push(`${clock} ${action.slice(0, 200)}`);
+      }
+    }
+    let body = lines.join("\n");
+    if (body.length > MAX_SUMMARY_CHARS) {
+      body = body.slice(body.length - MAX_SUMMARY_CHARS);
+      const nl = body.indexOf("\n");
+      if (nl >= 0) body = body.slice(nl + 1);
+    }
+    return `${SUMMARY_HEADER}\n${body}`;
+  }
+}

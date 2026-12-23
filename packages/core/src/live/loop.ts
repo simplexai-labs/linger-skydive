@@ -1,0 +1,2627 @@
+/**
+ * Streaming dual-gear live loop state machine (spec §9).
+ *
+ * Streams Fast gear commands into a concurrent FIFO execution worker the
+ * moment each line completes, coordinates post-action fresh-frame waiting,
+ * motion trajectory sampling, smart reflection into the Slow gear (with a
+ * background 220 ms think-frame recorder), ephemeral speculative/watch turns,
+ * lossless mid-stream interruption, remote image pruning and idle rollover
+ * prefill.
+ */
+import {
+  SignatureWindow,
+  commandSignature,
+  isExplicitRepeatRequest,
+} from "./cycle.js";
+import {
+  createLiveGrammarParser,
+  isLiveGuiCommand,
+  isLiveSpeculativeSafe,
+  parseLiveCommand,
+} from "./grammar.js";
+import { LiveHistory, type LiveHistoryOptions } from "./history.js";
+import {
+  LiveLedger,
+  estimateLiveTextTokens,
+  type LedgerAppendOptions,
+  type LedgerImage,
+} from "./ledger.js";
+import {
+  clampWaitMs,
+  resolveLiveParams,
+  type LiveParams,
+} from "./params.js";
+import {
+  afterSlowTurn,
+  buildLiveSystemPrompt,
+  fastContinuationTurn,
+  firstTaskTurn,
+  interruptedCommit,
+  newTaskTurn,
+  speculativeTurn,
+  watchTurn,
+  type ExecutedLineInfo,
+  type FrameDims,
+  type LiveTargetOs,
+} from "./prompts.js";
+import {
+  SlowGear,
+  type LiveShellRunner,
+  type LiveWatchCleanupResult,
+} from "./slow-gear.js";
+import type {
+  ChatMessage,
+  LiveActionResult,
+  LiveClock,
+  LiveCommand,
+  LiveExecutor,
+  LiveFrame,
+  LiveFrameSource,
+  LiveGrammarParserFactory,
+  LiveLogger,
+  LiveLoopEvent,
+  LiveLoopEventListener,
+  LiveLoopState,
+  LiveMetricsSink,
+  LiveModel,
+  LiveTaskCompletedEvent,
+  LiveTaskKind,
+  LiveTaskSource,
+  LiveTaskStatus,
+} from "./types.js";
+
+export interface LivePushUpdate {
+  readonly speech?: string;
+  readonly frame?: LiveFrame;
+  readonly ratio?: number;
+}
+
+export type LiveSleepFn = (ms: number, signal?: AbortSignal) => Promise<void>;
+
+export type LiveDiffRatioFn = (
+  prevJpeg: Uint8Array,
+  currJpeg: Uint8Array,
+) => number;
+
+export type LiveSampleMotionFn = (
+  frames: readonly LiveFrame[],
+  maxFrames?: number,
+) => LiveFrame[];
+
+export interface LiveLoopOptions {
+  readonly model: LiveModel;
+  readonly executor: LiveExecutor;
+  readonly frames: LiveFrameSource;
+  readonly os?: LiveTargetOs;
+  readonly customInstructions?: string;
+  readonly systemPrompt?: string;
+  readonly ledger?: LiveLedger;
+  readonly history?: LiveHistory;
+  readonly historyOptions?: LiveHistoryOptions;
+  readonly slowGear?: SlowGear;
+  readonly sessionDir?: string;
+  readonly shellRunner?: LiveShellRunner;
+  readonly parserFactory?: LiveGrammarParserFactory;
+  readonly params?: Partial<LiveParams>;
+  readonly metrics?: LiveMetricsSink;
+  readonly logger?: LiveLogger;
+  readonly clock?: LiveClock;
+  readonly sleep?: LiveSleepFn;
+  readonly isRemoteEndpoint?: boolean | (() => boolean);
+  readonly diffRatio?: LiveDiffRatioFn;
+  readonly sampleMotion?: LiveSampleMotionFn;
+}
+
+interface ActiveRunHandle {
+  readonly taskId: string;
+  readonly kind: LiveTaskKind;
+  readonly abortController: AbortController;
+  interruptStatus?: "cancelled" | "superseded";
+  interruptReason?: string;
+  donePromise: Promise<LiveTaskCompletedEvent>;
+}
+
+interface QueuedPartialEntry {
+  readonly text: string;
+  readonly resolve: (event: LiveTaskCompletedEvent) => void;
+}
+
+interface WaitWakeSignal {
+  readonly reason: "speech" | "frame";
+}
+
+interface FastStepOutcome {
+  readonly interrupted: boolean;
+  readonly error?: unknown;
+  readonly results: readonly LiveActionResult[];
+  readonly executedInfos: readonly ExecutedLineInfo[];
+  readonly deferredCount: number;
+  readonly waitCount: number;
+  readonly noopCount: number;
+  readonly parseErrorCount: number;
+  readonly sawDone: boolean;
+  readonly sawEscalate: boolean;
+  readonly escalateReason?: string;
+  readonly lastPointerLanding?: readonly [number, number];
+  readonly ttftMs?: number;
+}
+
+function defaultTargetOs(): LiveTargetOs {
+  return process.platform === "win32" ? "windows" : "macos";
+}
+
+function defaultDiffRatio(prev: Uint8Array, curr: Uint8Array): number {
+  if (prev.byteLength !== curr.byteLength) return 1;
+  return Buffer.compare(prev, curr) === 0 ? 0 : 1;
+}
+
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function evenlySampleFrames(
+  frames: readonly LiveFrame[],
+  maxFrames: number,
+): LiveFrame[] {
+  const limit = Math.max(1, Math.floor(maxFrames));
+  if (frames.length <= limit) return [...frames];
+  if (limit === 1) {
+    const last = frames[frames.length - 1];
+    return last ? [last] : [];
+  }
+  const out: LiveFrame[] = [];
+  const lastIndex = frames.length - 1;
+  for (let i = 0; i < limit; i += 1) {
+    const idx = Math.round((i * lastIndex) / (limit - 1));
+    const item = frames[idx];
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+function frameToLedgerImage(frame: LiveFrame): LedgerImage {
+  const b64 = Buffer.from(
+    frame.jpeg.buffer,
+    frame.jpeg.byteOffset,
+    frame.jpeg.byteLength,
+  ).toString("base64");
+  return {
+    seq: frame.seq,
+    ts: frame.ts,
+    width: frame.width,
+    height: frame.height,
+    dataUrl: `data:image/jpeg;base64,${b64}`,
+  };
+}
+
+function toFrameDims(frame: LiveFrame | undefined): FrameDims | undefined {
+  if (!frame || frame.secureInput === true) return undefined;
+  return {
+    seq: frame.seq,
+    width: frame.width,
+    height: frame.height,
+    ts: frame.ts,
+  };
+}
+
+function inferCommandTargetPoint(
+  cmd: LiveCommand,
+): [number, number] | undefined {
+  if (typeof cmd.args.x2 === "number" && typeof cmd.args.y2 === "number") {
+    return [cmd.args.x2, cmd.args.y2];
+  }
+  if (typeof cmd.args.x === "number" && typeof cmd.args.y === "number") {
+    return [cmd.args.x, cmd.args.y];
+  }
+  if (typeof cmd.args.cx === "number" && typeof cmd.args.cy === "number") {
+    return [cmd.args.cx, cmd.args.cy];
+  }
+  if (Array.isArray(cmd.args.points) && cmd.args.points.length >= 2) {
+    const pts = cmd.args.points;
+    const x = pts[pts.length - 2];
+    const y = pts[pts.length - 1];
+    if (typeof x === "number" && typeof y === "number") {
+      return [x, y];
+    }
+  }
+  return undefined;
+}
+
+function isUserCancelReason(reason: string | undefined): boolean {
+  if (!reason) return false;
+  return (
+    reason === "user_stop" ||
+    reason === "user_esc" ||
+    reason.startsWith("nack:")
+  );
+}
+
+function matchInstantClear(text: string): LiveCommand | undefined {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes("\n")) return undefined;
+  const cmd = parseLiveCommand(trimmed);
+  return cmd?.verb === "clear" && cmd.kind === "overlay" ? cmd : undefined;
+}
+
+function extractLeadingSayCommand(plan: string): LiveCommand | undefined {
+  const firstLine = plan
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  if (!firstLine) return undefined;
+  const parsed = parseLiveCommand(firstLine);
+  return parsed?.verb === "say" ? parsed : undefined;
+}
+
+async function nextChunkOrAbort(
+  iterator: AsyncIterator<string>,
+  signal: AbortSignal,
+): Promise<IteratorResult<string> | "aborted"> {
+  if (signal.aborted) return "aborted";
+  return new Promise<IteratorResult<string> | "aborted">((resolve, reject) => {
+    const onAbort = (): void => {
+      resolve("aborted");
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    iterator.next().then(
+      (res) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(res);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        if (signal.aborted) {
+          resolve("aborted");
+        } else {
+          reject(err);
+        }
+      },
+    );
+  });
+}
+
+export class LiveLoop {
+  #model: LiveModel;
+  readonly #executor: LiveExecutor;
+  readonly #frames: LiveFrameSource;
+  readonly #params: LiveParams;
+  readonly #ledger: LiveLedger;
+  readonly #history: LiveHistory;
+  readonly #ownsHistory: boolean;
+  readonly #slowGear: SlowGear;
+  readonly #parserFactory: LiveGrammarParserFactory;
+  readonly #metrics: LiveMetricsSink | undefined;
+  readonly #logger: LiveLogger | undefined;
+  readonly #clock: LiveClock;
+  readonly #sleep: LiveSleepFn;
+  readonly #diffRatio: LiveDiffRatioFn;
+  readonly #customSampleMotion: LiveSampleMotionFn | undefined;
+  #isRemoteEndpoint: boolean | (() => boolean);
+
+  #state: LiveLoopState = "idle";
+  #lastActionFinishedAt = 0;
+  #taskSeq = 0;
+  #submissionTicket = 0;
+  #activeRun: ActiveRunHandle | undefined;
+  #queuedPartial: QueuedPartialEntry | undefined;
+
+  #watches: string[] = [];
+  #watchGeneration = 0;
+  #consecutiveWatchNoops = 0;
+  #lastArchiveWatchAt = Number.NEGATIVE_INFINITY;
+  #hasUserRequests = false;
+
+  #liveFrames: LiveFrame[] = [];
+  #liveNotes: string[] = [];
+  #lastLiveFrameAt = Number.NEGATIVE_INFINITY;
+  #waitWaker: ((signal: WaitWakeSignal) => void) | undefined;
+
+  #softPaused = false;
+  #softPauseTimer: ReturnType<typeof setTimeout> | undefined;
+  #softPauseWaiters = new Set<() => void>();
+
+  #maxModelLenChecked = false;
+  #lastCommittedFrame: LiveFrame | undefined;
+  #prefillAbort: AbortController | undefined;
+  #listeners = new Set<LiveLoopEventListener>();
+  #closed = false;
+
+  constructor(options: LiveLoopOptions) {
+    this.#model = options.model;
+    this.#executor = options.executor;
+    this.#frames = options.frames;
+    this.#params = resolveLiveParams(options.params);
+    this.#clock = options.clock ?? Date.now;
+    this.#sleep = options.sleep ?? defaultSleep;
+    this.#metrics = options.metrics;
+    this.#logger = options.logger;
+    this.#diffRatio = options.diffRatio ?? defaultDiffRatio;
+    this.#customSampleMotion = options.sampleMotion;
+    this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
+    this.#parserFactory =
+      options.parserFactory ?? (() => createLiveGrammarParser());
+
+    const systemPrompt =
+      options.systemPrompt ??
+      buildLiveSystemPrompt({
+        os: options.os ?? defaultTargetOs(),
+        ...(options.customInstructions !== undefined
+          ? { customInstructions: options.customInstructions }
+          : {}),
+      });
+
+    this.#ledger =
+      options.ledger ??
+      new LiveLedger({
+        systemPrompt,
+        params: this.#params,
+        clock: this.#clock,
+      });
+
+    if (options.history) {
+      this.#history = options.history;
+      this.#ownsHistory = false;
+    } else {
+      this.#history = new LiveHistory({
+        ...options.historyOptions,
+        clock: this.#clock,
+      });
+      this.#ownsHistory = true;
+    }
+
+    this.#slowGear =
+      options.slowGear ??
+      new SlowGear({
+        model: this.#model,
+        ledger: this.#ledger,
+        history: this.#history,
+        params: this.#params,
+        ...(options.sessionDir !== undefined
+          ? { sessionDir: options.sessionDir }
+          : {}),
+        ...(options.shellRunner !== undefined
+          ? { shellRunner: options.shellRunner }
+          : {}),
+        ...(this.#metrics !== undefined ? { metrics: this.#metrics } : {}),
+        clock: this.#clock,
+      });
+  }
+
+  get state(): LiveLoopState {
+    return this.#state;
+  }
+
+  get lastActionFinishedAt(): number {
+    return this.#lastActionFinishedAt;
+  }
+
+  get ledger(): LiveLedger {
+    return this.#ledger;
+  }
+
+  get history(): LiveHistory {
+    return this.#history;
+  }
+
+  get activeWatches(): readonly string[] {
+    return [...this.#watches];
+  }
+
+  get isSoftPaused(): boolean {
+    return this.#softPaused;
+  }
+
+  get consecutiveWatchNoops(): number {
+    return this.#consecutiveWatchNoops;
+  }
+
+  setModel(model: LiveModel): void {
+    this.#model = model;
+    this.#slowGear.setModel(model);
+    this.#maxModelLenChecked = false;
+  }
+
+  setRemoteEndpoint(isRemote: boolean | (() => boolean)): void {
+    this.#isRemoteEndpoint = isRemote;
+  }
+
+  addWatch(item: string): void {
+    const trimmed = item.trim();
+    if (!trimmed) return;
+    if (!this.#watches.includes(trimmed)) {
+      this.#watches.push(trimmed);
+      this.#emit({ type: "watch_list", items: [...this.#watches] });
+    }
+  }
+
+  removeWatch(item: string): boolean {
+    const trimmed = item.trim();
+    const idx = this.#watches.indexOf(trimmed);
+    if (idx === -1) return false;
+    this.#watches.splice(idx, 1);
+    this.#emit({ type: "watch_list", items: [...this.#watches] });
+    return true;
+  }
+
+  clearWatches(): void {
+    this.#watchGeneration += 1;
+    if (this.#watches.length === 0) return;
+    this.#watches = [];
+    this.#emit({ type: "watch_list", items: [] });
+  }
+
+  setWatches(items: readonly string[]): void {
+    const next: string[] = [];
+    for (const item of items) {
+      const trimmed = item.trim();
+      if (trimmed && !next.includes(trimmed)) next.push(trimmed);
+    }
+    this.#watches = next;
+    this.#emit({ type: "watch_list", items: [...this.#watches] });
+  }
+
+  getWatches(): readonly string[] {
+    return [...this.#watches];
+  }
+
+  on(listener: LiveLoopEventListener): () => void {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  }
+
+  onEvent(listener: LiveLoopEventListener): () => void {
+    return this.on(listener);
+  }
+
+  off(listener: LiveLoopEventListener): void {
+    this.#listeners.delete(listener);
+  }
+
+  /**
+   * Barge-in pause of command dispatch without losing the active stream.
+   * Auto-resumes after `softPauseAutoResumeMs` (6 s) so the loop cannot deadlock.
+   */
+  softPause(paused: boolean): void {
+    if (this.#softPauseTimer !== undefined) {
+      clearTimeout(this.#softPauseTimer);
+      this.#softPauseTimer = undefined;
+    }
+    this.#softPaused = paused;
+    if (paused) {
+      const timer = setTimeout(() => {
+        this.#softPauseTimer = undefined;
+        this.softPause(false);
+      }, this.#params.softPauseAutoResumeMs);
+      timer.unref?.();
+      this.#softPauseTimer = timer;
+      return;
+    }
+    if (this.#softPauseWaiters.size > 0) {
+      const waiters = [...this.#softPauseWaiters];
+      this.#softPauseWaiters.clear();
+      for (const resume of waiters) resume();
+    }
+  }
+
+  /** Feeds live speech transcripts or motion frames into an active task. */
+  pushLive(update: LivePushUpdate): void {
+    if (this.#closed) return;
+    if (update.speech !== undefined) {
+      const note = update.speech.trim();
+      if (note.length > 0) {
+        const prev = this.#liveNotes[this.#liveNotes.length - 1];
+        if (prev !== note) {
+          this.#liveNotes.push(note);
+          if (this.#liveNotes.length > this.#params.liveNoteCap) {
+            this.#liveNotes.splice(
+              0,
+              this.#liveNotes.length - this.#params.liveNoteCap,
+            );
+          }
+        }
+        this.#wakeWait("speech");
+      }
+    }
+    if (update.frame !== undefined) {
+      const frame = update.frame;
+      this.#history.recordFrame(frame, "live_push");
+      const last = this.#liveFrames[this.#liveFrames.length - 1];
+      if (!last || last.seq !== frame.seq) {
+        this.#liveFrames.push(frame);
+        if (this.#liveFrames.length > this.#params.liveFrameQueueCap) {
+          this.#liveFrames.splice(
+            0,
+            this.#liveFrames.length - this.#params.liveFrameQueueCap,
+          );
+        }
+      }
+      this.#lastLiveFrameAt = this.#clock();
+      this.#wakeWait("frame");
+    }
+  }
+
+  async submitTask(
+    text: string,
+    source: LiveTaskSource = "text",
+  ): Promise<LiveTaskCompletedEvent> {
+    if (this.#closed) {
+      return this.#syntheticCompletion("task", "cancelled", "closed");
+    }
+    const trimmed = text.trim();
+    this.#cancelPrefill();
+    this.#consecutiveWatchNoops = 0;
+    this.#dropQueuedPartial("superseded", "superseded_by_task");
+    this.softPause(false);
+
+    const ticket = ++this.#submissionTicket;
+    if (this.#activeRun) {
+      await this.#interruptActive("superseded", "superseded_by_task");
+    }
+    if (this.#closed || ticket !== this.#submissionTicket) {
+      return this.#syntheticCompletion(
+        "task",
+        "superseded",
+        "superseded_by_newer_task",
+      );
+    }
+
+    if (!trimmed) {
+      return this.#syntheticCompletion("task", "noop", "empty_task");
+    }
+
+    this.#hasUserRequests = true;
+
+    // Instant overlay `clear` fast-path (§9.2): no frame capture, no model call.
+    const instantClear = matchInstantClear(trimmed);
+    if (instantClear) {
+      return this.#runInstantClear(trimmed, source, instantClear);
+    }
+
+    return this.#launchRun({
+      kind: "task",
+      text: trimmed,
+      source,
+    });
+  }
+
+  async submitPartial(text: string): Promise<LiveTaskCompletedEvent> {
+    if (this.#closed) {
+      return this.#syntheticCompletion("speculative", "cancelled", "closed");
+    }
+    const trimmed = text.trim();
+    this.#cancelPrefill();
+    this.#consecutiveWatchNoops = 0;
+
+    if (trimmed.length < this.#params.speculativeMinChars) {
+      return this.#syntheticCompletion("speculative", "noop", "too_short");
+    }
+
+    if (this.#activeRun?.kind === "task") {
+      this.pushLive({ speech: trimmed });
+      return this.#syntheticCompletion(
+        "speculative",
+        "superseded",
+        "pushed_to_active_task",
+      );
+    }
+
+    if (this.#activeRun?.kind === "speculative") {
+      this.#dropQueuedPartial("superseded", "newer_partial");
+      this.#emit({
+        type: "speculative",
+        chars: trimmed.length,
+        result: "queued",
+      });
+      this.#logger?.info("skydive.live.speculative", {
+        chars: trimmed.length,
+        result: "queued",
+      });
+      return new Promise<LiveTaskCompletedEvent>((resolve) => {
+        this.#queuedPartial = { text: trimmed, resolve };
+      });
+    }
+
+    if (this.#activeRun) {
+      await this.#interruptActive("superseded", "user_partial_speech");
+      if (this.#closed || this.#activeRun) {
+        return this.#syntheticCompletion(
+          "speculative",
+          "superseded",
+          "superseded",
+        );
+      }
+    }
+
+    return this.#launchRun({
+      kind: "speculative",
+      text: trimmed,
+      source: "voice",
+    });
+  }
+
+  async submitScreenWatch(
+    frame: LiveFrame,
+    ratio: number,
+  ): Promise<LiveTaskCompletedEvent> {
+    if (
+      this.#closed ||
+      this.#state !== "idle" ||
+      this.#activeRun !== undefined ||
+      this.#softPaused ||
+      this.#queuedPartial !== undefined
+    ) {
+      this.#emit({ type: "watch", ratio, result: "skipped" });
+      this.#logger?.info("skydive.live.watch", { ratio, result: "skipped" });
+      return this.#syntheticCompletion("watch", "noop", "not_idle");
+    }
+
+    // Idle watch archive-only backoff after 6 consecutive watch `noop`s (§3).
+    if (
+      this.#consecutiveWatchNoops >= this.#params.idleWatchArchiveOnlyNoops
+    ) {
+      const now = this.#clock();
+      if (
+        ratio >= this.#params.idleWatchArchiveOnlyRatio &&
+        now - this.#lastArchiveWatchAt >=
+          this.#params.idleWatchArchiveOnlyIntervalMs
+      ) {
+        this.#lastArchiveWatchAt = now;
+        this.#history.recordFrame(frame, "watch_archive");
+      }
+      this.#emit({ type: "watch", ratio, result: "skipped" });
+      this.#logger?.info("skydive.live.watch", { ratio, result: "skipped" });
+      return this.#syntheticCompletion("watch", "noop", "watch_backoff");
+    }
+
+    this.#cancelPrefill();
+    return this.#launchRun({
+      kind: "watch",
+      text: "",
+      watchFrame: frame,
+      watchRatio: ratio,
+    });
+  }
+
+  async stop(reason = "user_stop"): Promise<void> {
+    this.#cancelPrefill();
+    this.#dropQueuedPartial("cancelled", reason);
+    this.softPause(false);
+
+    const hadActive = this.#activeRun !== undefined;
+    if (this.#activeRun) {
+      await this.#interruptActive("cancelled", reason);
+    }
+
+    // When `stop` was called while idle, still honour user cancel semantics.
+    if (!hadActive && isUserCancelReason(reason)) {
+      this.clearWatches();
+      const lastTurn = this.#ledger.turns[this.#ledger.turns.length - 1];
+      if (this.#ledger.turns.length > 0 && lastTurn?.tag !== "cancel_ack") {
+        this.#ledger.appendCancelNotice(reason);
+      }
+    }
+  }
+
+  clearMemory(): void {
+    this.#cancelPrefill();
+    this.#ledger.reset();
+    this.#history.clear();
+    this.#lastCommittedFrame = undefined;
+    this.#hasUserRequests = false;
+    this.#consecutiveWatchNoops = 0;
+    this.#liveFrames = [];
+    this.#liveNotes = [];
+  }
+
+  async close(): Promise<void> {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#cancelPrefill();
+    this.#dropQueuedPartial("cancelled", "closed");
+    this.softPause(false);
+    if (this.#activeRun) {
+      await this.#interruptActive("cancelled", "closed");
+    }
+    if (this.#ownsHistory) {
+      this.#history.close();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Internal execution
+  // -------------------------------------------------------------------------
+
+  #nextTaskId(): string {
+    this.#taskSeq += 1;
+    return `live-${String(this.#taskSeq)}`;
+  }
+
+  #setState(next: LiveLoopState): void {
+    if (this.#state === next) return;
+    this.#state = next;
+    this.#emit({ type: "state", state: next });
+  }
+
+  #emit(event: LiveLoopEvent): void {
+    for (const listener of this.#listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Never allow a listener fault to break the loop state machine.
+      }
+    }
+  }
+
+  #isRemote(): boolean {
+    return typeof this.#isRemoteEndpoint === "function"
+      ? this.#isRemoteEndpoint()
+      : this.#isRemoteEndpoint;
+  }
+
+  #sampleMotionFrames(frames: readonly LiveFrame[]): LiveFrame[] {
+    if (frames.length <= 1) return [...frames];
+    if (this.#customSampleMotion) {
+      return this.#customSampleMotion(
+        frames,
+        this.#params.motionSampleMaxFrames,
+      );
+    }
+    const sampled = evenlySampleFrames(
+      frames,
+      this.#params.motionSampleMaxFrames,
+    );
+    this.#metrics?.increment("motionSamplesRecorded", sampled.length);
+    return sampled;
+  }
+
+  #syntheticCompletion(
+    kind: LiveTaskKind,
+    status: LiveTaskStatus,
+    reason?: string,
+  ): LiveTaskCompletedEvent {
+    return {
+      type: "task.completed",
+      taskId: this.#nextTaskId(),
+      kind,
+      status,
+      steps: 0,
+      totalMs: 0,
+      cacheHitRatio: this.#ledger.cacheHitRatio,
+      ...(reason !== undefined ? { reason } : {}),
+    };
+  }
+
+  #dropQueuedPartial(
+    status: "cancelled" | "superseded",
+    reason: string,
+  ): void {
+    const queued = this.#queuedPartial;
+    if (!queued) return;
+    this.#queuedPartial = undefined;
+    if (status === "superseded") {
+      this.#emit({
+        type: "speculative",
+        chars: queued.text.length,
+        result: "superseded",
+      });
+      this.#logger?.info("skydive.live.speculative", {
+        chars: queued.text.length,
+        result: "superseded",
+      });
+    }
+    queued.resolve(this.#syntheticCompletion("speculative", status, reason));
+  }
+
+  async #interruptActive(
+    status: "cancelled" | "superseded",
+    reason: string,
+  ): Promise<void> {
+    const active = this.#activeRun;
+    if (!active) return;
+    if (!active.interruptStatus) {
+      active.interruptStatus = status;
+      active.interruptReason = reason;
+    }
+    this.#setState("stopping");
+    active.abortController.abort(new Error(reason));
+    this.#wakeWait("speech");
+    if (this.#softPauseWaiters.size > 0) {
+      const waiters = [...this.#softPauseWaiters];
+      this.#softPauseWaiters.clear();
+      for (const w of waiters) w();
+    }
+    try {
+      await active.donePromise;
+    } catch {
+      // `donePromise` always resolves to `LiveTaskCompletedEvent`.
+    }
+  }
+
+  async #runInstantClear(
+    text: string,
+    source: LiveTaskSource,
+    clearCmd: LiveCommand,
+  ): Promise<LiveTaskCompletedEvent> {
+    const taskId = this.#nextTaskId();
+    const startedAt = this.#clock();
+    const ac = new AbortController();
+
+    this.#setState("running");
+    this.#emit({
+      type: "task.started",
+      taskId,
+      kind: "task",
+      text,
+      source,
+    });
+    this.#logger?.info("skydive.live.task_started", {
+      taskId,
+      kind: "task",
+      source,
+      instantClear: true,
+    });
+    this.#history.recordUserInput(text, source, startedAt);
+
+    let firstActionMs: number | undefined;
+    let status: LiveTaskStatus = "completed";
+    let reason: string | undefined;
+
+    this.#executor.beginTask();
+    try {
+      firstActionMs = Math.max(0, this.#clock() - startedAt);
+      this.#emit({
+        type: "command.dispatched",
+        taskId,
+        command: clearCmd,
+        step: 1,
+      });
+      const res = await this.#executor.execute(clearCmd, undefined, ac.signal);
+      this.#lastActionFinishedAt = res.finishedAt;
+      this.#history.recordActionResult(1, res);
+      this.#emit({ type: "command.result", taskId, result: res });
+      if (!res.ok) {
+        status = "failed";
+        reason = res.error ?? "clear_failed";
+      }
+    } catch (err) {
+      status = "failed";
+      reason = err instanceof Error ? err.message : "clear_failed";
+    } finally {
+      try {
+        await this.#executor.releaseAll();
+      } catch {
+        // Ignore cleanup failure.
+      }
+      try {
+        await this.#executor.endTask();
+      } catch {
+        // Ignore task-end cleanup failure.
+      }
+    }
+
+    const totalMs = Math.max(0, this.#clock() - startedAt);
+    this.#metrics?.recordTaskTotal?.(totalMs);
+    this.#setState("idle");
+
+    const completed: LiveTaskCompletedEvent = {
+      type: "task.completed",
+      taskId,
+      kind: "task",
+      status,
+      steps: 0,
+      totalMs,
+      ...(firstActionMs !== undefined ? { firstActionMs } : {}),
+      cacheHitRatio: this.#ledger.cacheHitRatio,
+      ...(reason !== undefined ? { reason } : {}),
+    };
+    this.#emit(completed);
+    this.#logger?.info("skydive.live.task_finished", {
+      taskId,
+      kind: "task",
+      status,
+      steps: 0,
+      ...(firstActionMs !== undefined ? { firstActionMs } : {}),
+      totalMs,
+      cacheHitRatio: completed.cacheHitRatio,
+    });
+    return completed;
+  }
+
+  #launchRun(input: {
+    readonly kind: LiveTaskKind;
+    readonly text: string;
+    readonly source?: LiveTaskSource;
+    readonly watchFrame?: LiveFrame;
+    readonly watchRatio?: number;
+  }): Promise<LiveTaskCompletedEvent> {
+    const taskId = this.#nextTaskId();
+    const ac = new AbortController();
+    const handle: ActiveRunHandle = {
+      taskId,
+      kind: input.kind,
+      abortController: ac,
+      donePromise: Promise.resolve(
+        this.#syntheticCompletion(input.kind, "noop"),
+      ),
+    };
+    this.#activeRun = handle;
+
+    const targetState: LiveLoopState =
+      input.kind === "speculative"
+        ? "speculative"
+        : input.kind === "watch"
+          ? "watching"
+          : "running";
+    this.#setState(targetState);
+
+    handle.donePromise = this.#executeRun(handle, input);
+    return handle.donePromise;
+  }
+
+  async #executeRun(
+    handle: ActiveRunHandle,
+    input: {
+      readonly kind: LiveTaskKind;
+      readonly text: string;
+      readonly source?: LiveTaskSource;
+      readonly watchFrame?: LiveFrame;
+      readonly watchRatio?: number;
+    },
+  ): Promise<LiveTaskCompletedEvent> {
+    const { taskId, kind } = handle;
+    const signal = handle.abortController.signal;
+    const startedAt = this.#clock();
+    const watchGenAtStart = this.#watchGeneration;
+
+    this.#liveFrames = [];
+    this.#liveNotes = [];
+    this.#lastLiveFrameAt = Number.NEGATIVE_INFINITY;
+
+    this.#emit({
+      type: "task.started",
+      taskId,
+      kind,
+      text: input.text,
+      ...(input.source !== undefined ? { source: input.source } : {}),
+    });
+    this.#logger?.info("skydive.live.task_started", {
+      taskId,
+      kind,
+      ...(input.source !== undefined ? { source: input.source } : {}),
+    });
+
+    if (kind === "task") {
+      this.#history.recordUserInput(
+        input.text,
+        input.source ?? "text",
+        startedAt,
+      );
+    } else if (kind === "speculative") {
+      this.#history.recordUserInput(input.text, "voice_partial", startedAt);
+    }
+
+    let stepsExecuted = 0;
+    let firstStepTtftMs: number | undefined;
+    let firstActionMs: number | undefined;
+    let status: LiveTaskStatus;
+    let finishReason: string | undefined;
+
+    this.#executor.beginTask();
+    try {
+      await this.#ensureMaxModelLenDetected();
+
+      if (signal.aborted) {
+        status = handle.interruptStatus ?? "cancelled";
+        finishReason = handle.interruptReason ?? "cancelled";
+      } else {
+        const initial = await this.#selectInitialFrame(
+          kind,
+          input.source,
+          input.watchFrame,
+        );
+        if (initial.frame) {
+          this.#history.recordFrame(initial.frame, `initial_${kind}`);
+        }
+
+        if (kind === "speculative") {
+          const outcome = await this.#runSpeculative(
+            handle,
+            input.text,
+            initial.frame,
+            (at) => {
+              firstActionMs ??= Math.max(0, at - startedAt);
+            },
+          );
+          stepsExecuted = outcome.steps;
+          firstStepTtftMs = outcome.ttftMs;
+          status = outcome.status;
+          finishReason = outcome.reason;
+        } else if (kind === "watch") {
+          const outcome = await this.#runWatch(
+            handle,
+            initial.frame,
+            input.watchRatio ?? 0,
+            watchGenAtStart,
+            (at) => {
+              firstActionMs ??= Math.max(0, at - startedAt);
+            },
+          );
+          stepsExecuted = outcome.steps;
+          firstStepTtftMs = outcome.ttftMs;
+          status = outcome.status;
+          finishReason = outcome.reason;
+        } else {
+          const outcome = await this.#runTaskLoop(
+            handle,
+            input.text,
+            input.source ?? "text",
+            initial.frame,
+            initial.alreadyAttachedInLedger,
+            startedAt,
+            (at) => {
+              firstActionMs ??= Math.max(0, at - startedAt);
+            },
+          );
+          stepsExecuted = outcome.steps;
+          firstStepTtftMs = outcome.ttftMs;
+          status = outcome.status;
+          finishReason = outcome.reason;
+        }
+      }
+    } catch (err) {
+      if (signal.aborted || handle.interruptStatus) {
+        status = handle.interruptStatus ?? "cancelled";
+        finishReason = handle.interruptReason ?? "cancelled";
+      } else {
+        status = "failed";
+        finishReason = err instanceof Error ? err.message : "loop_error";
+      }
+    } finally {
+      try {
+        await this.#executor.releaseAll();
+      } catch {
+        // Always proceed to endTask even if releaseAll rejects.
+      }
+      try {
+        await this.#executor.endTask();
+      } catch {
+        // Ignore cleanup rejection.
+      }
+    }
+
+    // Apply user cancel notice AFTER any mid-stream lossless interrupt commit
+    // has closed the active user turn.
+    const effectiveReason = finishReason ?? handle.interruptReason;
+    if (status === "cancelled" && isUserCancelReason(effectiveReason)) {
+      this.clearWatches();
+      if (this.#ledger.turns.length > 0) {
+        this.#ledger.appendCancelNotice(effectiveReason!);
+      }
+    }
+
+    // Post-task remote image pruning (§4 & §9.9).
+    if (this.#isRemote()) {
+      this.#ledger.stripImagesForRemote(
+        this.#params.remoteImageStripThreshold,
+        this.#params.remoteImageKeepTurns,
+      );
+    }
+
+    const willDrainPartial =
+      kind === "speculative" &&
+      status !== "cancelled" &&
+      status !== "superseded" &&
+      this.#queuedPartial !== undefined &&
+      !this.#closed;
+
+    // Idle rollover + background prefill (§4 & §9.9) when returning to idle.
+    if (!willDrainPartial && status !== "superseded" && !this.#closed) {
+      if (this.#ledger.rolloverIfIdle()) {
+        this.#metrics?.increment("evictions");
+      }
+      if (this.#ledger.needsPrefill && this.#params.prefillOnRollover) {
+        this.#startBackgroundPrefill();
+      }
+    }
+
+    const totalMs = Math.max(0, this.#clock() - startedAt);
+    this.#metrics?.recordTaskTotal?.(totalMs);
+
+    if (this.#activeRun === handle) {
+      this.#activeRun = undefined;
+    }
+    this.#setState("idle");
+
+    const completed: LiveTaskCompletedEvent = {
+      type: "task.completed",
+      taskId,
+      kind,
+      status,
+      steps: stepsExecuted,
+      ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+      totalMs,
+      ...(firstActionMs !== undefined ? { firstActionMs } : {}),
+      cacheHitRatio: this.#ledger.cacheHitRatio,
+      ...(effectiveReason !== undefined ? { reason: effectiveReason } : {}),
+    };
+    this.#emit(completed);
+    this.#logger?.info("skydive.live.task_finished", {
+      taskId,
+      kind,
+      status,
+      steps: stepsExecuted,
+      ...(firstActionMs !== undefined ? { firstActionMs } : {}),
+      totalMs,
+      cacheHitRatio: completed.cacheHitRatio,
+      ...(effectiveReason !== undefined ? { reason: effectiveReason } : {}),
+    });
+
+    // Drain newest queued speculative partial (§9.9).
+    if (
+      willDrainPartial &&
+      this.#activeRun === undefined &&
+      this.#queuedPartial
+    ) {
+      const next = this.#queuedPartial;
+      this.#queuedPartial = undefined;
+      void this.#launchRun({
+        kind: "speculative",
+        text: next.text,
+        source: "voice",
+      }).then(next.resolve);
+    }
+
+    return completed;
+  }
+
+  async #ensureMaxModelLenDetected(): Promise<void> {
+    if (this.#maxModelLenChecked) return;
+    this.#maxModelLenChecked = true;
+    try {
+      const detected = await this.#model.detectMaxModelLen();
+      this.#ledger.setMaxModelLen(detected);
+    } catch {
+      // Keep default context window when server does not advertise /v1/models.
+    }
+  }
+
+  #lastCommittedImageSeq(): number | undefined {
+    const turns = this.#ledger.turns;
+    for (let i = turns.length - 1; i >= 0; i -= 1) {
+      const turn = turns[i];
+      if (!turn || turn.images.length === 0) continue;
+      const lastImg = turn.images[turn.images.length - 1];
+      if (lastImg) return lastImg.seq;
+    }
+    return undefined;
+  }
+
+  async #selectInitialFrame(
+    kind: LiveTaskKind,
+    source: LiveTaskSource | undefined,
+    watchFrame: LiveFrame | undefined,
+  ): Promise<{ frame?: LiveFrame; alreadyAttachedInLedger: boolean }> {
+    const now = this.#clock();
+
+    if (kind === "watch") {
+      return { frame: watchFrame, alreadyAttachedInLedger: false };
+    }
+
+    if (kind === "speculative") {
+      const cached = this.#frames.latest();
+      if (
+        cached &&
+        now - cached.ts < this.#params.speculativeFrameReuseMs
+      ) {
+        return { frame: cached, alreadyAttachedInLedger: false };
+      }
+      const captured = (await this.#frames.capture()) ?? cached;
+      return { frame: captured, alreadyAttachedInLedger: false };
+    }
+
+    if (source === "voice") {
+      const lastCommittedSeq = this.#lastCommittedImageSeq();
+      const prev = this.#lastCommittedFrame;
+      if (
+        prev &&
+        lastCommittedSeq === prev.seq &&
+        now - prev.ts < this.#params.finalVoiceFrameReuseMs
+      ) {
+        const current = this.#frames.latest();
+        if (current) {
+          const diff =
+            current.seq === prev.seq
+              ? 0
+              : this.#diffRatio(prev.jpeg, current.jpeg);
+          if (diff < this.#params.finalVoiceFrameReuseMaxDiff) {
+            return { frame: prev, alreadyAttachedInLedger: true };
+          }
+        } else {
+          return { frame: prev, alreadyAttachedInLedger: true };
+        }
+      }
+    }
+
+    const fresh = (await this.#frames.capture()) ?? this.#frames.latest();
+    return { frame: fresh, alreadyAttachedInLedger: false };
+  }
+
+  async #runSpeculative(
+    handle: ActiveRunHandle,
+    partialText: string,
+    frame: LiveFrame | undefined,
+    onFirstAction: (atMs: number) => void,
+  ): Promise<{
+    steps: number;
+    ttftMs?: number;
+    status: LiveTaskStatus;
+    reason?: string;
+  }> {
+    const ts = this.#clock();
+    const attachable =
+      frame && frame.secureInput !== true ? [frame] : [];
+    const prompt = speculativeTurn({
+      ts,
+      partial: partialText,
+      frame: toFrameDims(frame),
+    });
+
+    const stepRes = await this.#runFastStep({
+      handle,
+      step: 1,
+      taskStartedAt: ts,
+      userText: prompt,
+      attachFrames: attachable,
+      executionFrame: frame,
+      ephemeral: true,
+      speculative: true,
+      onFirstAction,
+    });
+
+    if (stepRes.interrupted) {
+      const status = handle.interruptStatus ?? "superseded";
+      if (status === "superseded") {
+        this.#emit({
+          type: "speculative",
+          chars: partialText.length,
+          result: "superseded",
+        });
+        this.#logger?.info("skydive.live.speculative", {
+          chars: partialText.length,
+          result: "superseded",
+        });
+      }
+      return {
+        steps: 1,
+        ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
+        status,
+        ...(handle.interruptReason !== undefined
+          ? { reason: handle.interruptReason }
+          : {}),
+      };
+    }
+
+    const acted = stepRes.results.length > 0;
+    const specResult = acted ? "acted" : "noop";
+    this.#emit({
+      type: "speculative",
+      chars: partialText.length,
+      result: specResult,
+    });
+    this.#logger?.info("skydive.live.speculative", {
+      chars: partialText.length,
+      result: specResult,
+    });
+
+    return {
+      steps: 1,
+      ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
+      status: acted ? "completed" : "noop",
+    };
+  }
+
+  async #runWatch(
+    handle: ActiveRunHandle,
+    frame: LiveFrame | undefined,
+    ratio: number,
+    watchGenAtStart: number,
+    onFirstAction: (atMs: number) => void,
+  ): Promise<{
+    steps: number;
+    ttftMs?: number;
+    status: LiveTaskStatus;
+    reason?: string;
+  }> {
+    const ts = this.#clock();
+    const watchesSnapshot = [...this.#watches];
+    const attachable =
+      frame && frame.secureInput !== true ? [frame] : [];
+    const prompt = watchTurn({
+      ts,
+      ratio,
+      watches: watchesSnapshot,
+      frame: toFrameDims(frame),
+    });
+
+    const stepRes = await this.#runFastStep({
+      handle,
+      step: 1,
+      taskStartedAt: ts,
+      userText: prompt,
+      attachFrames: attachable,
+      executionFrame: frame,
+      ephemeral: true,
+      speculative: false,
+      onFirstAction,
+    });
+
+    if (stepRes.interrupted) {
+      return {
+        steps: 1,
+        ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
+        status: handle.interruptStatus ?? "cancelled",
+        ...(handle.interruptReason !== undefined
+          ? { reason: handle.interruptReason }
+          : {}),
+      };
+    }
+
+    const acted = stepRes.results.length > 0;
+    if (!acted) {
+      this.#consecutiveWatchNoops += 1;
+      this.#emit({ type: "watch", ratio, result: "noop" });
+      this.#logger?.info("skydive.live.watch", { ratio, result: "noop" });
+      return {
+        steps: 1,
+        ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
+        status: "noop",
+      };
+    }
+
+    this.#consecutiveWatchNoops = 0;
+    this.#emit({ type: "watch", ratio, result: "acted" });
+    this.#logger?.info("skydive.live.watch", { ratio, result: "acted" });
+
+    // Proactive `say`-only alerts run low-think watch cleanup when prior user
+    // requests exist in the session (spec §9.7).
+    const isSayOnly = stepRes.results.every(
+      (r) => r.command.verb === "say",
+    );
+    const hasPriorRequests =
+      this.#hasUserRequests || this.#history.hasUserRequests;
+    if (
+      isSayOnly &&
+      hasPriorRequests &&
+      !handle.abortController.signal.aborted &&
+      watchGenAtStart === this.#watchGeneration
+    ) {
+      const alertText = stepRes.results
+        .map((r) =>
+          typeof r.command.args.text === "string"
+            ? r.command.args.text
+            : r.command.raw,
+        )
+        .join(" ")
+        .trim();
+      if (alertText) {
+        const cleanup = await this.#slowGear.cleanupProactiveWatches({
+          alert: alertText,
+          watches: watchesSnapshot,
+          signal: handle.abortController.signal,
+        });
+        if (
+          cleanup &&
+          !handle.abortController.signal.aborted &&
+          watchGenAtStart === this.#watchGeneration
+        ) {
+          this.#applyWatchCleanup(watchesSnapshot, cleanup);
+        }
+      }
+    }
+
+    return {
+      steps: 1,
+      ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
+      status: "completed",
+    };
+  }
+
+  #applyWatchCleanup(
+    snapshot: readonly string[],
+    cleanup: LiveWatchCleanupResult,
+  ): void {
+    const resolvedSet = new Set(
+      cleanup.resolvedItems.map((item) => item.trim()).filter(Boolean),
+    );
+    const snapshotSet = new Set(snapshot);
+    const next: string[] = [];
+
+    for (const item of cleanup.remainingActiveWatches) {
+      const trimmed = item.trim();
+      if (trimmed && !resolvedSet.has(trimmed) && !next.includes(trimmed)) {
+        next.push(trimmed);
+      }
+    }
+
+    let concurrentAdditions = false;
+    for (const current of this.#watches) {
+      if (
+        !snapshotSet.has(current) &&
+        !resolvedSet.has(current) &&
+        !next.includes(current)
+      ) {
+        next.push(current);
+        concurrentAdditions = true;
+      }
+    }
+
+    this.#watches = cleanup.shouldKeepWatching || concurrentAdditions ? next : [];
+    this.#emit({ type: "watch_list", items: [...this.#watches] });
+  }
+
+  async #runTaskLoop(
+    handle: ActiveRunHandle,
+    goal: string,
+    source: LiveTaskSource,
+    initialFrame: LiveFrame | undefined,
+    initialAlreadyAttached: boolean,
+    taskStartedAt: number,
+    onFirstAction: (atMs: number) => void,
+  ): Promise<{
+    steps: number;
+    ttftMs?: number;
+    status: LiveTaskStatus;
+    reason?: string;
+  }> {
+    const signal = handle.abortController.signal;
+    const maxSteps = this.#params.maxStepsPerTask;
+    const maxBurst = this.#params.fastBurstMaxSteps;
+    const explicitRepeat = isExplicitRepeatRequest(goal);
+    const cycleWindow = new SignatureWindow(this.#params.cycleWindow);
+
+    let step = 0;
+    let burst = 0;
+    let consecutiveWaitSteps = 0;
+    let firstStepTtftMs: number | undefined;
+
+    let currentFrame = initialFrame;
+    let pendingFrames: LiveFrame[] =
+      initialFrame && !initialAlreadyAttached && initialFrame.secureInput !== true
+        ? [initialFrame]
+        : [];
+
+    let justReflected = false;
+    let activePlan: string | undefined;
+    let recalledSummary: string | undefined;
+    let prevExecutedInfos: ExecutedLineInfo[] = [];
+    let prevLanding: readonly [number, number] | undefined;
+    let prevStale = false;
+    let nextTurnWarnings: string[] = [];
+
+    let taskHadAnyGuiAction = false;
+    let taskHadAnyError = false;
+    const burstExecutedAccumulator: ExecutedLineInfo[] = [];
+
+    while (step < maxSteps && !signal.aborted) {
+      step += 1;
+      burst += 1;
+      const stepTs = this.#clock();
+      const drainedNotes = this.#drainLiveNotes();
+
+      const promptFrameDims =
+        pendingFrames.length > 0
+          ? toFrameDims(pendingFrames[pendingFrames.length - 1])
+          : toFrameDims(currentFrame);
+
+      let userText: string;
+      let appendOptions: LedgerAppendOptions;
+
+      if (step === 1) {
+        if (this.#ledger.turns.length === 0) {
+          userText = firstTaskTurn({
+            ts: stepTs,
+            request: goal,
+            source,
+            frame: promptFrameDims,
+            step: 1,
+            maxSteps,
+          });
+          appendOptions = { pinned: true, tag: "first_task", ts: stepTs };
+        } else {
+          userText = newTaskTurn({
+            ts: stepTs,
+            request: goal,
+            source,
+            frame: promptFrameDims,
+            step: 1,
+            maxSteps,
+            notes: drainedNotes,
+          });
+          appendOptions = { tag: "new_task", ts: stepTs };
+        }
+      } else if (justReflected) {
+        const thinkDims = pendingFrames
+          .map(toFrameDims)
+          .filter((d): d is FrameDims => d !== undefined);
+        userText = afterSlowTurn({
+          ts: stepTs,
+          goal,
+          frame: promptFrameDims,
+          step,
+          maxSteps,
+          plan: activePlan ?? "",
+          thinkFrames: thinkDims,
+          liveNotes: drainedNotes,
+          ...(recalledSummary !== undefined
+            ? { recalled: recalledSummary }
+            : {}),
+        });
+        appendOptions = { tag: "after_slow", ts: stepTs };
+        justReflected = false;
+        recalledSummary = undefined;
+      } else {
+        const motionDims = pendingFrames
+          .map(toFrameDims)
+          .filter((d): d is FrameDims => d !== undefined);
+        userText = fastContinuationTurn({
+          ts: stepTs,
+          goal,
+          frame: promptFrameDims,
+          step,
+          maxSteps,
+          burst,
+          maxBurst,
+          previous: prevExecutedInfos,
+          ...(prevLanding !== undefined ? { landing: prevLanding } : {}),
+          ...(motionDims.length >= 2 ? { motionFrames: motionDims } : {}),
+          ...(prevStale ? { stale: true } : {}),
+          liveNotes: drainedNotes,
+          ...(activePlan !== undefined ? { activePlan } : {}),
+          ...(nextTurnWarnings.length > 0
+            ? { warnings: nextTurnWarnings }
+            : {}),
+        });
+        appendOptions = { tag: "fast_continuation", ts: stepTs };
+      }
+
+      prevStale = false;
+      nextTurnWarnings = [];
+
+      const stepRes = await this.#runFastStep({
+        handle,
+        step,
+        taskStartedAt,
+        userText,
+        attachFrames: pendingFrames,
+        appendOptions,
+        executionFrame: currentFrame,
+        ephemeral: false,
+        speculative: false,
+        onFirstAction,
+      });
+
+      if (step === 1 && stepRes.ttftMs !== undefined) {
+        firstStepTtftMs = stepRes.ttftMs;
+      }
+
+      if (stepRes.interrupted) {
+        if (stepRes.error && !signal.aborted && !handle.interruptStatus) {
+          return {
+            steps: step,
+            ...(firstStepTtftMs !== undefined
+              ? { ttftMs: firstStepTtftMs }
+              : {}),
+            status: "failed",
+            reason:
+              stepRes.error instanceof Error
+                ? stepRes.error.message
+                : "fast_step_failed",
+          };
+        }
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined
+            ? { ttftMs: firstStepTtftMs }
+            : {}),
+          status: handle.interruptStatus ?? "cancelled",
+          ...(handle.interruptReason !== undefined
+            ? { reason: handle.interruptReason }
+            : {}),
+        };
+      }
+
+      prevExecutedInfos = [...stepRes.executedInfos];
+      burstExecutedAccumulator.push(...stepRes.executedInfos);
+
+      const guiResults = stepRes.results.filter((r) =>
+        isLiveGuiCommand(r.command),
+      );
+      const hasGuiAction = guiResults.length > 0;
+      const stepHadError =
+        stepRes.results.some((r) => !r.ok) ||
+        (stepRes.parseErrorCount > 0 &&
+          stepRes.results.length === 0 &&
+          stepRes.waitCount === 0 &&
+          !stepRes.sawDone &&
+          !stepRes.sawEscalate);
+
+      if (hasGuiAction) taskHadAnyGuiAction = true;
+      if (stepHadError) taskHadAnyError = true;
+
+      const onlyWaits =
+        stepRes.results.length === 0 &&
+        stepRes.waitCount > 0 &&
+        !stepRes.sawDone &&
+        !stepRes.sawEscalate;
+      const noCommands =
+        stepRes.results.length === 0 &&
+        stepRes.waitCount === 0 &&
+        stepRes.noopCount === 0 &&
+        !stepRes.sawDone &&
+        !stepRes.sawEscalate;
+      const gaveUpWithNoop =
+        stepRes.results.length === 0 &&
+        stepRes.waitCount === 0 &&
+        stepRes.noopCount > 0 &&
+        !stepRes.sawDone &&
+        !stepRes.sawEscalate;
+
+      let postFrame: LiveFrame | undefined;
+      let cyclePeriod = 0;
+      const slowWarnings: string[] = [];
+
+      // Post-action settle + fresh-frame wait (§9.5).
+      if (hasGuiAction) {
+        consecutiveWaitSteps = 0;
+        const lastGui = guiResults[guiResults.length - 1]!;
+        const actionEnd = lastGui.finishedAt;
+
+        await this.#sleep(this.#params.postActionSettleMs, signal);
+        if (signal.aborted) {
+          return {
+            steps: step,
+            ...(firstStepTtftMs !== undefined
+              ? { ttftMs: firstStepTtftMs }
+              : {}),
+            status: handle.interruptStatus ?? "cancelled",
+            ...(handle.interruptReason !== undefined
+              ? { reason: handle.interruptReason }
+              : {}),
+          };
+        }
+
+        const freshRes = await this.#frames.waitFresh(
+          actionEnd,
+          this.#params.postActionFreshTimeoutMs,
+        );
+        if (freshRes.frame) {
+          postFrame = freshRes.frame;
+          currentFrame = freshRes.frame;
+          this.#history.recordFrame(freshRes.frame, "post_action");
+        }
+        if (!freshRes.fresh) {
+          prevStale = true;
+          slowWarnings.push(
+            "No fresh screenshot arrived within 400 ms after the last GUI action; the image may be stale.",
+          );
+        }
+
+        prevLanding =
+          postFrame?.pointerMarker ?? stepRes.lastPointerLanding;
+
+        if (!explicitRepeat) {
+          const stepSig = guiResults
+            .map((r) => commandSignature(r.command.raw))
+            .join(" | ");
+          cyclePeriod = cycleWindow.push(stepSig);
+          if (cyclePeriod > 0) {
+            const msg = `Repeated GUI action cycle detected (period ${String(cyclePeriod)}).`;
+            slowWarnings.push(msg);
+            nextTurnWarnings.push(msg);
+          }
+        }
+      } else {
+        prevLanding = undefined;
+      }
+
+      // Drain live motion frames accumulated during the step / wait.
+      const drainedFrames = this.#drainLiveFrames();
+      let waitCapReached = false;
+
+      if (onlyWaits) {
+        consecutiveWaitSteps += 1;
+        const motionActive = drainedFrames.length > 0;
+        const waitCap = motionActive
+          ? this.#params.maxConsecutiveWaitStepsWithMotion
+          : this.#params.maxConsecutiveWaitSteps;
+        if (motionActive && burst >= maxBurst) {
+          // Keep the burst counter from expiring while motion is actively streaming (§9.5).
+          burst = maxBurst - 1;
+        }
+        if (consecutiveWaitSteps >= waitCap) {
+          waitCapReached = true;
+          slowWarnings.push(
+            `Consecutive wait cap (${String(waitCap)}) reached.`,
+          );
+        }
+      } else if (!hasGuiAction) {
+        consecutiveWaitSteps = 0;
+      }
+
+      // Combine chronological live frames + post-action frame.
+      const candidateFrames: LiveFrame[] = [];
+      const seenSeq = new Set<number>();
+      for (const f of drainedFrames) {
+        if (f.secureInput === true || seenSeq.has(f.seq)) continue;
+        seenSeq.add(f.seq);
+        candidateFrames.push(f);
+      }
+      if (
+        postFrame &&
+        postFrame.secureInput !== true &&
+        !seenSeq.has(postFrame.seq)
+      ) {
+        seenSeq.add(postFrame.seq);
+        candidateFrames.push(postFrame);
+      }
+      if (candidateFrames.length === 0 && onlyWaits) {
+        const latest = this.#frames.latest();
+        if (
+          latest &&
+          latest.secureInput !== true &&
+          latest.seq !== this.#lastCommittedImageSeq()
+        ) {
+          this.#history.recordFrame(latest, "post_wait");
+          currentFrame = latest;
+          candidateFrames.push(latest);
+        }
+      }
+      const nextMotionFrames =
+        candidateFrames.length > 1
+          ? this.#sampleMotionFrames(candidateFrames)
+          : candidateFrames;
+      if (nextMotionFrames.length > 0) {
+        currentFrame = nextMotionFrames[nextMotionFrames.length - 1];
+      }
+
+      // Fast stop conditions (§9.6).
+      const burstCapReached = burst >= maxBurst;
+      const maxStepsReached = step >= maxSteps;
+      const stopFast =
+        noCommands ||
+        stepRes.sawDone ||
+        stepRes.sawEscalate ||
+        gaveUpWithNoop ||
+        cyclePeriod > 0 ||
+        waitCapReached ||
+        (!hasGuiAction && !onlyWaits) ||
+        burstCapReached ||
+        maxStepsReached;
+
+      if (!stopFast) {
+        pendingFrames = nextMotionFrames;
+        continue;
+      }
+
+      // Smart reflect policy (§9.7):
+      // Call Slow gear if any GUI action executed in the task, escalate, fast
+      // gave up with noop on a direct request, any error, repeat/cycle, burst
+      // cap, wait cap, or empty stop. Skip for overlay-only successful tasks
+      // and pure Q&A `say` + `done` (or confirmation `say`).
+      const shouldCallSlow =
+        taskHadAnyGuiAction ||
+        stepRes.sawEscalate ||
+        gaveUpWithNoop ||
+        taskHadAnyError ||
+        cyclePeriod > 0 ||
+        waitCapReached ||
+        burstCapReached ||
+        noCommands;
+
+      if (!shouldCallSlow) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined
+            ? { ttftMs: firstStepTtftMs }
+            : {}),
+          status: "completed",
+        };
+      }
+
+      if (stepRes.sawEscalate) {
+        slowWarnings.push(
+          stepRes.escalateReason
+            ? `Fast gear escalated: ${stepRes.escalateReason}`
+            : "Fast gear escalated to planner.",
+        );
+      }
+      if (gaveUpWithNoop) {
+        slowWarnings.push("Fast gear produced noop on a direct user request.");
+      }
+      if (noCommands) {
+        slowWarnings.push("Fast gear produced no executable commands.");
+      }
+      if (burstCapReached) {
+        slowWarnings.push(
+          `Fast burst limit (${String(maxBurst)} steps) reached.`,
+        );
+      }
+
+      const slowPostFrame =
+        nextMotionFrames[nextMotionFrames.length - 1] ??
+        postFrame ??
+        currentFrame;
+      const attachPostToSlow =
+        slowPostFrame !== undefined &&
+        slowPostFrame.secureInput !== true &&
+        slowPostFrame.seq !== this.#lastCommittedImageSeq();
+
+      // Background 220 ms think-frame recorder (§9.8).
+      const thinkFrames: LiveFrame[] = [];
+      let lastKeptThinkFrame = slowPostFrame;
+      const thinkAbort = new AbortController();
+      const onParentAbort = (): void => {
+        thinkAbort.abort();
+      };
+      signal.addEventListener("abort", onParentAbort, { once: true });
+
+      const collectThinkCandidate = (candidate: LiveFrame | undefined): void => {
+        if (!candidate || candidate.seq === lastKeptThinkFrame?.seq) return;
+        const diff = lastKeptThinkFrame
+          ? this.#diffRatio(lastKeptThinkFrame.jpeg, candidate.jpeg)
+          : 1;
+        if (diff >= this.#params.thinkRecorderMinDiff) {
+          thinkFrames.push(candidate);
+          lastKeptThinkFrame = candidate;
+          this.#history.recordFrame(candidate, "think");
+        }
+      };
+
+      const thinkInterval = Math.max(
+        this.#params.thinkFrameMinIntervalMs,
+        this.#params.thinkFrameIntervalMs,
+      );
+      const thinkRecorderPromise = (async (): Promise<void> => {
+        while (!thinkAbort.signal.aborted && !signal.aborted) {
+          await this.#sleep(thinkInterval, thinkAbort.signal);
+          if (thinkAbort.signal.aborted || signal.aborted) break;
+          const queued = this.#drainLiveFrames();
+          if (queued.length > 0) {
+            for (const qf of queued) collectThinkCandidate(qf);
+          } else {
+            collectThinkCandidate(this.#frames.latest());
+          }
+          // Yield to the macrotask queue so custom synchronous test `sleep`
+          // overrides can never starve I/O callbacks (such as `run_shell`).
+          await new Promise<void>((resolve) => {
+            setImmediate(resolve);
+          });
+        }
+      })();
+
+      let slowRes;
+      try {
+        slowRes = await this.#slowGear.reflect({
+          goal,
+          step,
+          maxSteps,
+          executed: burstExecutedAccumulator,
+          ...(slowPostFrame !== undefined ? { postFrame: slowPostFrame } : {}),
+          attachPostFrame: attachPostToSlow,
+          warnings: slowWarnings,
+          signal,
+        });
+      } finally {
+        thinkAbort.abort();
+        signal.removeEventListener("abort", onParentAbort);
+        await thinkRecorderPromise;
+      }
+
+      if (attachPostToSlow && slowPostFrame) {
+        this.#lastCommittedFrame = slowPostFrame;
+      }
+
+      for (const qf of this.#drainLiveFrames()) {
+        collectThinkCandidate(qf);
+      }
+
+      if (signal.aborted) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined
+            ? { ttftMs: firstStepTtftMs }
+            : {}),
+          status: handle.interruptStatus ?? "cancelled",
+          ...(handle.interruptReason !== undefined
+            ? { reason: handle.interruptReason }
+            : {}),
+        };
+      }
+
+      this.#emit({
+        type: "slow_decision",
+        taskId: handle.taskId,
+        step,
+        elapsedMs: slowRes.elapsedMs,
+        decision: slowRes.decision,
+      });
+      this.#logger?.info("skydive.live.slow_decision", {
+        taskId: handle.taskId,
+        step,
+        elapsedMs: slowRes.elapsedMs,
+        decision: slowRes.decision,
+      });
+
+      burstExecutedAccumulator.length = 0;
+
+      if (slowRes.decision.taskCompleted) {
+        const leadingSay = extractLeadingSayCommand(
+          slowRes.decision.nextActionPlan,
+        );
+        if (leadingSay && !signal.aborted) {
+          onFirstAction(this.#clock());
+          this.#emit({
+            type: "command.dispatched",
+            taskId: handle.taskId,
+            command: leadingSay,
+            step,
+          });
+          const sayRes = await this.#executor.execute(
+            leadingSay,
+            currentFrame,
+            signal,
+          );
+          this.#lastActionFinishedAt = sayRes.finishedAt;
+          this.#history.recordActionResult(step, sayRes);
+          this.#emit({
+            type: "command.result",
+            taskId: handle.taskId,
+            result: sayRes,
+          });
+        }
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined
+            ? { ttftMs: firstStepTtftMs }
+            : {}),
+          status: "completed",
+        };
+      }
+
+      if (!slowRes.decision.shouldContinue) {
+        const leadingSay = extractLeadingSayCommand(
+          slowRes.decision.nextActionPlan,
+        );
+        if (leadingSay && !signal.aborted) {
+          onFirstAction(this.#clock());
+          this.#emit({
+            type: "command.dispatched",
+            taskId: handle.taskId,
+            command: leadingSay,
+            step,
+          });
+          const sayRes = await this.#executor.execute(
+            leadingSay,
+            currentFrame,
+            signal,
+          );
+          this.#lastActionFinishedAt = sayRes.finishedAt;
+          this.#history.recordActionResult(step, sayRes);
+          this.#emit({
+            type: "command.result",
+            taskId: handle.taskId,
+            result: sayRes,
+          });
+        }
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined
+            ? { ttftMs: firstStepTtftMs }
+            : {}),
+          status: "paused",
+        };
+      }
+
+      if (step >= maxSteps) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined
+            ? { ttftMs: firstStepTtftMs }
+            : {}),
+          status: "max_steps",
+        };
+      }
+
+      activePlan = slowRes.decision.nextActionPlan;
+      recalledSummary = slowRes.recalledSummary;
+      burst = 0;
+      consecutiveWaitSteps = 0;
+      cycleWindow.clear();
+      justReflected = true;
+
+      const attachableThink = thinkFrames.filter(
+        (f) => f.secureInput !== true,
+      );
+      pendingFrames =
+        attachableThink.length > 1
+          ? this.#sampleMotionFrames(attachableThink)
+          : attachableThink;
+      if (thinkFrames.length > 0) {
+        currentFrame = thinkFrames[thinkFrames.length - 1];
+      }
+    }
+
+    if (signal.aborted) {
+      return {
+        steps: step,
+        ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+        status: handle.interruptStatus ?? "cancelled",
+        ...(handle.interruptReason !== undefined
+          ? { reason: handle.interruptReason }
+          : {}),
+      };
+    }
+
+    return {
+      steps: step,
+      ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
+      status: "max_steps",
+    };
+  }
+
+  async #runFastStep(input: {
+    readonly handle: ActiveRunHandle;
+    readonly step: number;
+    readonly taskStartedAt: number;
+    readonly userText: string;
+    readonly attachFrames: readonly LiveFrame[];
+    readonly appendOptions?: LedgerAppendOptions;
+    readonly executionFrame: LiveFrame | undefined;
+    readonly ephemeral: boolean;
+    readonly speculative: boolean;
+    readonly onFirstAction: (atMs: number) => void;
+  }): Promise<FastStepOutcome> {
+    const { handle, step } = input;
+    const signal = handle.abortController.signal;
+
+    const safeFrames = input.attachFrames.filter(
+      (f) => f.secureInput !== true,
+    );
+    const images = safeFrames.map(frameToLedgerImage);
+
+    let requestMessages: ChatMessage[];
+    if (input.ephemeral) {
+      const extraTokens =
+        estimateLiveTextTokens(input.userText) +
+        images.length * this.#params.imageTokenEstimate;
+      if (this.#ledger.evictIfNeeded(extraTokens)) {
+        this.#metrics?.increment("evictions");
+      }
+      requestMessages = this.#ledger.messagesWithEphemeralUser(
+        input.userText,
+        images,
+        handle.kind,
+      );
+    } else {
+      this.#ledger.appendUser(input.userText, images, input.appendOptions);
+      if (safeFrames.length > 0) {
+        this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
+      }
+      if (this.#ledger.evictIfNeeded()) {
+        this.#metrics?.increment("evictions");
+      }
+      requestMessages = this.#ledger.messages();
+    }
+
+    const parser = this.#parserFactory();
+    const queue: LiveCommand[] = [];
+    let streamFinished = false;
+    let wakeWorker: (() => void) | undefined;
+
+    const rawChunks: string[] = [];
+    const results: LiveActionResult[] = [];
+    const executedInfos: ExecutedLineInfo[] = [];
+    const executedLinesForInterrupt: string[] = [];
+    let deferredCount = 0;
+    let waitCount = 0;
+    let noopCount = 0;
+    let parseErrorCount = 0;
+    let sawDone = false;
+    let sawEscalate = false;
+    let escalateReason: string | undefined;
+    let lastPointerLanding: readonly [number, number] | undefined;
+    let stopStepCommands = false;
+
+    const drainParserErrors = (): void => {
+      const errors = parser.drainErrors?.() ?? [];
+      for (const error of errors) {
+        parseErrorCount += 1;
+        this.#emit({ type: "parse_error", taskId: handle.taskId, error });
+        this.#logger?.warn?.("skydive.live.parse_error", {
+          taskId: handle.taskId,
+          step,
+          raw: error.raw,
+          reason: error.reason,
+        });
+      }
+    };
+
+    const enqueue = (cmds: readonly LiveCommand[]): void => {
+      drainParserErrors();
+      if (cmds.length === 0) return;
+      queue.push(...cmds);
+      if (wakeWorker) {
+        const w = wakeWorker;
+        wakeWorker = undefined;
+        w();
+      }
+    };
+
+    const finishWorkerWait = (): void => {
+      if (wakeWorker) {
+        const w = wakeWorker;
+        wakeWorker = undefined;
+        w();
+      }
+    };
+    const onSignalAbort = (): void => {
+      finishWorkerWait();
+    };
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+
+    // Concurrent FIFO command worker (§9.3.2 & §9.3.3).
+    const workerPromise = (async (): Promise<void> => {
+      while (!signal.aborted && !stopStepCommands) {
+        const cmd = queue.shift();
+        if (!cmd) {
+          if (streamFinished) break;
+          await new Promise<void>((resolve) => {
+            wakeWorker = resolve;
+          });
+          continue;
+        }
+
+        if (this.#softPaused && !signal.aborted) {
+          await this.#waitForSoftPauseResume(signal);
+        }
+        if (signal.aborted || stopStepCommands) break;
+
+        if (input.speculative && !isLiveSpeculativeSafe(cmd)) {
+          deferredCount += 1;
+          executedInfos.push({
+            raw: cmd.raw,
+            ok: true,
+            at: this.#clock(),
+            skipped: "deferred_until_final_speech",
+          });
+          this.#emit({
+            type: "command.deferred",
+            taskId: handle.taskId,
+            command: cmd,
+            reason: "deferred_until_final_speech",
+          });
+          continue;
+        }
+
+        if (cmd.kind === "control") {
+          switch (cmd.verb) {
+            case "noop":
+              noopCount += 1;
+              break;
+            case "done":
+              sawDone = true;
+              stopStepCommands = true;
+              break;
+            case "escalate":
+              sawEscalate = true;
+              if (typeof cmd.args.reason === "string") {
+                escalateReason = cmd.args.reason;
+              }
+              stopStepCommands = true;
+              break;
+            case "wait": {
+              const reqMs =
+                typeof cmd.args.ms === "number"
+                  ? cmd.args.ms
+                  : typeof cmd.args.requestedMs === "number"
+                    ? cmd.args.requestedMs
+                    : this.#params.waitMinMs;
+              const waitStart = this.#clock();
+              input.onFirstAction(waitStart);
+              this.#emit({
+                type: "command.dispatched",
+                taskId: handle.taskId,
+                command: cmd,
+                step,
+              });
+              await this.#executeInterruptibleWait(
+                reqMs,
+                input.taskStartedAt,
+                signal,
+              );
+              const waitEnd = this.#clock();
+              if (!signal.aborted) {
+                waitCount += 1;
+                executedLinesForInterrupt.push(cmd.raw);
+                executedInfos.push({
+                  raw: cmd.raw,
+                  ok: true,
+                  at: waitEnd,
+                });
+                const waitResult: LiveActionResult = {
+                  command: cmd,
+                  ok: true,
+                  startedAt: waitStart,
+                  finishedAt: waitEnd,
+                };
+                this.#history.recordActionResult(step, waitResult);
+                this.#emit({
+                  type: "command.result",
+                  taskId: handle.taskId,
+                  result: waitResult,
+                });
+              }
+              break;
+            }
+          }
+          continue;
+        }
+
+        const dispatchAt = this.#clock();
+        input.onFirstAction(dispatchAt);
+        this.#emit({
+          type: "command.dispatched",
+          taskId: handle.taskId,
+          command: cmd,
+          step,
+        });
+
+        const res = await this.#executor.execute(
+          cmd,
+          input.executionFrame,
+          signal,
+        );
+        this.#lastActionFinishedAt = res.finishedAt;
+
+        const targetPoint = res.landing ?? inferCommandTargetPoint(cmd);
+        if (targetPoint && isLiveGuiCommand(cmd)) {
+          lastPointerLanding = targetPoint;
+        }
+
+        executedLinesForInterrupt.push(cmd.raw);
+        executedInfos.push({
+          raw: cmd.raw,
+          ok: res.ok,
+          ...(res.error !== undefined ? { error: res.error } : {}),
+          at: res.finishedAt,
+        });
+        results.push(res);
+        this.#history.recordActionResult(step, res);
+        this.#emit({
+          type: "command.result",
+          taskId: handle.taskId,
+          result: res,
+        });
+      }
+    })();
+
+    let streamError: unknown;
+    let abortedMidStream = false;
+
+    this.#metrics?.increment("dualGearTurns");
+
+    try {
+      const iterable = this.#model.streamFast(requestMessages, signal);
+      const iterator = iterable[Symbol.asyncIterator]();
+      try {
+        while (true) {
+          const next = await nextChunkOrAbort(iterator, signal);
+          if (next === "aborted") {
+            abortedMidStream = true;
+            void iterator.return?.().catch(() => {});
+            break;
+          }
+          if (next.done) break;
+          const delta = next.value;
+          if (delta) {
+            rawChunks.push(delta);
+            enqueue(parser.feed(delta));
+          }
+        }
+      } finally {
+        if (signal.aborted) {
+          void iterator.return?.().catch(() => {});
+        }
+      }
+    } catch (err) {
+      if (signal.aborted) {
+        abortedMidStream = true;
+      } else {
+        streamError = err;
+      }
+    }
+
+    if (!abortedMidStream && streamError === undefined && !signal.aborted) {
+      enqueue(parser.flush());
+    } else {
+      drainParserErrors();
+    }
+
+    streamFinished = true;
+    finishWorkerWait();
+
+    try {
+      await workerPromise;
+    } catch (err) {
+      if (!signal.aborted && streamError === undefined) {
+        streamError = err;
+      }
+    } finally {
+      signal.removeEventListener("abort", onSignalAbort);
+    }
+
+    const ttftMs = this.#model.lastTtftMs;
+    if (ttftMs !== undefined) {
+      this.#metrics?.recordTtft?.(ttftMs);
+    }
+    const usage = this.#model.lastUsage;
+    this.#ledger.recordUsage(usage);
+    if (usage) {
+      this.#metrics?.recordUsage?.(usage);
+    }
+
+    const interrupted =
+      abortedMidStream || signal.aborted || streamError !== undefined;
+
+    if (interrupted) {
+      // Lossless interrupt commit (§9.3.4).
+      if (input.ephemeral) {
+        if (executedLinesForInterrupt.length > 0) {
+          this.#ledger.commitEphemeral();
+          if (safeFrames.length > 0) {
+            this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
+          }
+          const commitText = interruptedCommit(executedLinesForInterrupt);
+          this.#ledger.appendAssistant(commitText, {
+            ts: this.#clock(),
+            tag: "interrupted",
+          });
+          this.#history.recordAssistantReply(commitText, this.#clock());
+        } else {
+          this.#ledger.discardEphemeral();
+        }
+      } else {
+        const commitText = interruptedCommit(executedLinesForInterrupt);
+        this.#ledger.appendAssistant(commitText, {
+          ts: this.#clock(),
+          tag: "interrupted",
+        });
+        this.#history.recordAssistantReply(commitText, this.#clock());
+      }
+
+      return {
+        interrupted: true,
+        ...(streamError !== undefined ? { error: streamError } : {}),
+        results,
+        executedInfos,
+        deferredCount,
+        waitCount,
+        noopCount,
+        parseErrorCount,
+        sawDone,
+        sawEscalate,
+        ...(escalateReason !== undefined ? { escalateReason } : {}),
+        ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
+        ...(ttftMs !== undefined ? { ttftMs } : {}),
+      };
+    }
+
+    const executedRealAction = results.length > 0;
+    if (input.ephemeral && !executedRealAction) {
+      this.#ledger.discardEphemeral();
+    } else {
+      if (input.ephemeral) {
+        this.#ledger.commitEphemeral();
+        if (safeFrames.length > 0) {
+          this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
+        }
+      }
+      const assistantText = rawChunks.join("").trim() || "noop";
+      this.#ledger.appendAssistant(assistantText, {
+        ts: this.#clock(),
+        tag: "fast_action",
+      });
+      this.#history.recordAssistantReply(assistantText, this.#clock());
+    }
+
+    const actionCount = results.length + waitCount;
+    this.#emit({
+      type: "fast_step",
+      taskId: handle.taskId,
+      step,
+      ...(ttftMs !== undefined ? { ttftMs } : {}),
+      actions: actionCount,
+      ...(usage !== undefined ? { usage } : {}),
+    });
+    this.#logger?.info("skydive.live.fast_step", {
+      taskId: handle.taskId,
+      step,
+      ...(ttftMs !== undefined ? { ttftMs } : {}),
+      actions: actionCount,
+      ...(usage !== undefined ? { usage } : {}),
+    });
+
+    return {
+      interrupted: false,
+      results,
+      executedInfos,
+      deferredCount,
+      waitCount,
+      noopCount,
+      parseErrorCount,
+      sawDone,
+      sawEscalate,
+      ...(escalateReason !== undefined ? { escalateReason } : {}),
+      ...(lastPointerLanding !== undefined ? { lastPointerLanding } : {}),
+      ...(ttftMs !== undefined ? { ttftMs } : {}),
+    };
+  }
+
+  #waitForSoftPauseResume(signal: AbortSignal): Promise<void> {
+    if (!this.#softPaused || signal.aborted) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const done = (): void => {
+        this.#softPauseWaiters.delete(done);
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      this.#softPauseWaiters.add(done);
+      signal.addEventListener("abort", done, { once: true });
+    });
+  }
+
+  #wakeWait(reason: "speech" | "frame"): void {
+    const waker = this.#waitWaker;
+    if (!waker) return;
+    waker({ reason });
+  }
+
+  async #executeInterruptibleWait(
+    requestedMs: number,
+    taskStartedAt: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const clampedMs = clampWaitMs(requestedMs, this.#params);
+    const now = this.#clock();
+    const streamActiveWindow = Math.max(
+      600,
+      this.#params.activeStreamMinIntervalMs * 4,
+    );
+    const alreadyStreaming =
+      this.#liveFrames.length > 0 ||
+      (this.#lastLiveFrameAt >= taskStartedAt &&
+        now - this.#lastLiveFrameAt <= streamActiveWindow);
+
+    if (alreadyStreaming) {
+      const observeMs = Math.min(
+        clampedMs,
+        this.#params.waitStreamingObserveMs,
+      );
+      await this.#sleepUntilWake(observeMs, signal, true);
+      return;
+    }
+
+    const started = this.#clock();
+    const wakeReason = await this.#sleepUntilWake(clampedMs, signal, false);
+    if (signal.aborted || wakeReason !== "frame") return;
+
+    const elapsed = Math.max(0, this.#clock() - started);
+    const remaining = Math.max(0, clampedMs - elapsed);
+    const coalesceMs = Math.min(remaining, this.#params.waitFrameCoalesceMs);
+    if (coalesceMs > 0) {
+      await this.#sleepUntilWake(coalesceMs, signal, true);
+    }
+  }
+
+  #sleepUntilWake(
+    ms: number,
+    signal: AbortSignal,
+    speechOnly: boolean,
+  ): Promise<"timeout" | "speech" | "frame" | "aborted"> {
+    if (ms <= 0) return Promise.resolve("timeout");
+    if (signal.aborted) return Promise.resolve("aborted");
+
+    const localAbort = new AbortController();
+    return new Promise<"timeout" | "speech" | "frame" | "aborted">(
+      (resolve) => {
+        let settled = false;
+        const finish = (
+          outcome: "timeout" | "speech" | "frame" | "aborted",
+        ): void => {
+          if (settled) return;
+          settled = true;
+          if (this.#waitWaker === onWake) {
+            this.#waitWaker = undefined;
+          }
+          signal.removeEventListener("abort", onAbort);
+          localAbort.abort();
+          resolve(outcome);
+        };
+
+        const onAbort = (): void => {
+          finish("aborted");
+        };
+        const onWake = (wake: WaitWakeSignal): void => {
+          if (wake.reason === "speech") {
+            finish("speech");
+          } else if (!speechOnly) {
+            finish("frame");
+          }
+        };
+
+        this.#waitWaker = onWake;
+        signal.addEventListener("abort", onAbort, { once: true });
+        void this.#sleep(ms, localAbort.signal).then(() => {
+          finish(signal.aborted ? "aborted" : "timeout");
+        });
+      },
+    );
+  }
+
+  #drainLiveFrames(): LiveFrame[] {
+    if (this.#liveFrames.length === 0) return [];
+    const out = this.#liveFrames;
+    this.#liveFrames = [];
+    return out;
+  }
+
+  #drainLiveNotes(): string[] {
+    if (this.#liveNotes.length === 0) return [];
+    const out = this.#liveNotes;
+    this.#liveNotes = [];
+    return out;
+  }
+
+  #cancelPrefill(): void {
+    if (!this.#prefillAbort) return;
+    this.#prefillAbort.abort();
+    this.#prefillAbort = undefined;
+  }
+
+  #startBackgroundPrefill(): void {
+    this.#cancelPrefill();
+    const ac = new AbortController();
+    this.#prefillAbort = ac;
+    const epoch = this.#ledger.prefixEpoch;
+    const messages = this.#ledger.messages();
+
+    void (async (): Promise<void> => {
+      try {
+        await this.#model.prefill(messages, ac.signal);
+        if (!ac.signal.aborted && this.#ledger.prefixEpoch === epoch) {
+          this.#ledger.markPrefilled();
+          this.#metrics?.increment("prefills");
+        }
+      } catch {
+        // Background prefill is best-effort and silent on cancellation.
+      } finally {
+        if (this.#prefillAbort === ac) {
+          this.#prefillAbort = undefined;
+        }
+      }
+    })();
+  }
+}
