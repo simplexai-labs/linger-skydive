@@ -1163,11 +1163,20 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
             if case .suppressed(let reason) = self.privacyPolicy.evaluate(frontmostBundleID: app?.bundleIdentifier) {
                 self.suppressDesktop(reason, bundle: app?.bundleIdentifier)
-            } else if self.stateLock.withLock({
-                guard let trusted = self.voicePrivacy.textOnlySurface else { return false }
-                return trusted.pid != app?.processIdentifier || trusted.bundleID != app?.bundleIdentifier
-            }) {
-                self.invalidateObservation(reason: "secure_input")
+            } else {
+                let clearedPrivacy = self.stateLock.withLock { () -> Bool in
+                    guard self.voicePrivacy.blocked, !self.voicePrivacy.awaitingUnlock else { return false }
+                    self.voicePrivacy.clearIfUnlockedAndAllowed()
+                    return true
+                }
+                if clearedPrivacy {
+                    self.inputTap.quietTracker.reconcileAfterGap()
+                } else if self.stateLock.withLock({
+                    guard let trusted = self.voicePrivacy.textOnlySurface else { return false }
+                    return trusted.pid != app?.processIdentifier || trusted.bundleID != app?.bundleIdentifier
+                }) {
+                    self.invalidateObservation(reason: "secure_input")
+                }
             }
             self.axBuilder.forceNextKeyframe()
             if let pid = app?.processIdentifier, pid > 0, pid != getpid() {
@@ -2850,11 +2859,19 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     private func micAllowed() -> Bool {
-        guard stateLock.withLock({ !voicePrivacy.blocked }) else { return false }
+        guard stateLock.withLock({ !voicePrivacy.awaitingUnlock }) else { return false }
         let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         if case .suppressed(let reason) = privacyPolicy.evaluate(frontmostBundleID: bundle) {
             suppressDesktop(reason, bundle: bundle)
             return false
+        }
+        let recovered = stateLock.withLock { () -> Bool in
+            guard voicePrivacy.blocked, !voicePrivacy.awaitingUnlock else { return false }
+            voicePrivacy.clearIfUnlockedAndAllowed()
+            return true
+        }
+        if recovered {
+            inputTap.quietTracker.reconcileAfterGap()
         }
         return stateLock.withLock { !voicePrivacy.blocked }
     }
@@ -3122,6 +3139,27 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         case .start:
             guard micAllowed() else {
                 overlayController.showBanner("Voice is paused on this screen")
+                return
+            }
+            let micAuth = AVCaptureDevice.authorizationStatus(for: .audio)
+            if micAuth == .notDetermined {
+                AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                    guard let self else { return }
+                    let updated = self.permissionsManager.currentStatus()
+                    self.stateLock.withLock { self.lastSentPermissions = updated }
+                    self.socketClient.sendText(type: "permissions.status", data: updated.toJSONObject())
+                    DispatchQueue.main.async {
+                        if granted {
+                            self.performMicAction(.start)
+                        } else {
+                            self.overlayController.showBanner("Allow Microphone access in System Settings")
+                        }
+                    }
+                }
+                return
+            } else if micAuth != .authorized {
+                overlayController.showBanner("Allow Microphone access in System Settings")
+                permissionsManager.openSystemSettings(for: .microphone)
                 return
             }
             if stateLock.withLock({ currentMode == .background }) &&
