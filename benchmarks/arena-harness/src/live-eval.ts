@@ -3,31 +3,41 @@
  *
  * Serves an external read-only Skydive-Arena directory over a loopback
  * `127.0.0.1` HTTP server with strict external-network blocking in Chromium,
- * drives each Arena task (`A1..E4`) via an OpenAI-compatible VLM endpoint
- * powered by `@open-skydive/core` (`PrefixLedger`, `ReflexLineParser`,
- * `buildSharedDualGearSystemPrompt`, `TokenBudgetGuard`, `computeFrameBlobKey`,
- * `frameToLedgerRef`, `DEFAULT_VISUAL_FRAME_DIFF_THRESHOLD`), and produces
- * secret-scrubbed JSON + Markdown reports.
+ * drives every Arena task (`A1..E4`) end-to-end through a real
+ * `LiveSkydiveHost` instance connected over a Unix domain socket (`control.sock`)
+ * via `SkydiveControlClient`, and produces secret-scrubbed JSON + Markdown
+ * reports including `FullDuplexRuntimeSnapshot` telemetry.
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import {
-  DEFAULT_VISUAL_FRAME_DIFF_THRESHOLD,
-  PrefixLedger,
-  ReflexLineParser,
-  TokenBudgetGuard,
-  buildSharedDualGearSystemPrompt,
-  computeFrameBlobKey,
-  frameToLedgerRef,
+  BINARY_KIND_JPEG,
+  DEFAULT_HOST_CAPABILITIES,
+  LIVE_PARAMS,
+  LiveSkydiveHost,
+  MODE_SLOW,
+  SkydiveControlClient,
+  buildLiveSystemPrompt,
+  computeVisualDiffRatio,
+  parseLiveCommand,
+  type ComputerCommandItem,
+  type ComputerCommandsData,
+  type FullDuplexRuntimeSnapshot,
+  type HostToCompanionMessage,
+  type LiveCommand,
+  type MediaFrameMetaData,
 } from "../../../packages/core/dist/index.js";
-
-export type ParsedReflexCommand = Extract<
-  ReturnType<ReflexLineParser["parseLine"]>,
-  { readonly ok: true }
->["command"];
 import {
   ARENA_DIMENSIONS,
   ARENA_DIMENSION_ORDER,
@@ -49,6 +59,8 @@ export const DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS = 120_000;
 export const DEFAULT_LIVE_EVAL_MAX_RECENT_IMAGES = 2;
 export const DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET = 120_000;
 export const DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET = 2_000_000;
+export const DEFAULT_FRAME_DEDUP_DIFF_THRESHOLD =
+  LIVE_PARAMS.activeStreamMinChangeRatio;
 export const DEFAULT_BYOK_CONFIG_PATH = path.join(
   os.homedir(),
   ".simplexai",
@@ -57,6 +69,17 @@ export const DEFAULT_BYOK_CONFIG_PATH = path.join(
   "state",
   "byok.json",
 );
+
+export interface ParsedReflexCommand {
+  readonly verb: string;
+  readonly args: readonly (number | string)[];
+  readonly rawLine: string;
+  readonly button?: "left" | "right" | "middle";
+  readonly text?: string;
+  readonly keys?: readonly string[];
+  readonly waitMs?: number;
+  readonly liveCommand?: LiveCommand;
+}
 
 export interface ByokCredentialsV2 {
   readonly schema?: string;
@@ -149,6 +172,8 @@ export interface LiveEvalPage {
   mouseWheel(x: number, y: number, dx: number, dy: number): Promise<void>;
   keyboardType(text: string): Promise<void>;
   keyboardPress(key: string): Promise<void>;
+  keyboardDown?(key: string): Promise<void>;
+  keyboardUp?(key: string): Promise<void>;
   waitForTimeout(ms: number): Promise<void>;
   getExternalNetworkViolations(): readonly string[];
   close(): Promise<void>;
@@ -179,6 +204,7 @@ export interface LiveEvalTaskResult {
   readonly error: string | null;
   readonly pageTextExcerpt: string;
   readonly offlineViolations: readonly string[];
+  readonly runtimeSnapshot?: FullDuplexRuntimeSnapshot;
 }
 
 export interface LiveEvalDimensionSummary {
@@ -209,6 +235,13 @@ export interface LiveEvalSummary {
   readonly totalTokens: number;
   readonly totalDedupedFrames: number;
   readonly totalParseErrors: number;
+  readonly totalDualGearTurns?: number;
+  readonly totalSlowGearCalls?: number;
+  readonly totalFramesIngested?: number;
+  readonly totalMotionSamplesRecorded?: number;
+  readonly avgCacheHitRatio?: number;
+  readonly avgTtftMs?: number | null;
+  readonly activeProviderProfile?: string;
   readonly model: string;
   readonly lang: ArenaLocale;
   readonly seed: string;
@@ -468,14 +501,23 @@ export function resolveVlmEndpointConfig(
   };
 }
 
+function computeFrameContentKey(bytes: Uint8Array): string {
+  const hex = createHash("sha256")
+    .update(bytes)
+    .digest("hex")
+    .slice(0, 16);
+  return `sha256:${hex}`;
+}
+
 /**
- * Perceptual + content-hash frame deduplicator built on `@open-skydive/core`'s
- * `computeFrameBlobKey` and `DEFAULT_VISUAL_FRAME_DIFF_THRESHOLD`.
+ * Perceptual + SHA-256 content-hash frame deduplicator built on
+ * `@open-skydive/core`'s `computeVisualDiffRatio` and `LIVE_PARAMS`.
  */
 export class PerceptualFrameDedup {
   private readonly diffThreshold: number;
   private readonly enableFuzzyMatch: boolean;
   private lastBlobKey: string | null = null;
+  private lastBytes: Uint8Array | null = null;
   private lastSignature: Float64Array | null = null;
   private lastByteLength = 0;
   private totalCount = 0;
@@ -483,22 +525,18 @@ export class PerceptualFrameDedup {
 
   constructor(options: PerceptualFrameDedupOptions = {}) {
     this.diffThreshold =
-      options.diffThreshold ?? DEFAULT_VISUAL_FRAME_DIFF_THRESHOLD;
+      options.diffThreshold ?? DEFAULT_FRAME_DEDUP_DIFF_THRESHOLD;
     this.enableFuzzyMatch = options.enableFuzzyMatch ?? true;
   }
 
   observe(bytes: Uint8Array): FrameDedupDecision {
     this.totalCount += 1;
-    const base64 = Buffer.from(
-      bytes.buffer,
-      bytes.byteOffset,
-      bytes.byteLength,
-    ).toString("base64");
-    const blobKey = computeFrameBlobKey(base64);
+    const blobKey = computeFrameContentKey(bytes);
     const signature = computeByteProfileSignature(bytes);
 
     if (this.lastBlobKey === null) {
       this.lastBlobKey = blobKey;
+      this.lastBytes = bytes;
       this.lastSignature = signature;
       this.lastByteLength = bytes.byteLength;
       return {
@@ -521,7 +559,10 @@ export class PerceptualFrameDedup {
       };
     }
 
-    const diffRatio = this.lastSignature
+    const visualDiff = this.lastBytes
+      ? computeVisualDiffRatio(this.lastBytes, bytes)
+      : 1;
+    const signatureDiff = this.lastSignature
       ? computeSignatureDistance(
           this.lastSignature,
           signature,
@@ -529,6 +570,7 @@ export class PerceptualFrameDedup {
           bytes.byteLength,
         )
       : 1;
+    const diffRatio = Math.min(visualDiff, signatureDiff);
 
     if (this.enableFuzzyMatch && diffRatio <= this.diffThreshold) {
       this.dedupedCount += 1;
@@ -542,6 +584,7 @@ export class PerceptualFrameDedup {
     }
 
     this.lastBlobKey = blobKey;
+    this.lastBytes = bytes;
     this.lastSignature = signature;
     this.lastByteLength = bytes.byteLength;
     return {
@@ -555,6 +598,7 @@ export class PerceptualFrameDedup {
 
   reset(): void {
     this.lastBlobKey = null;
+    this.lastBytes = null;
     this.lastSignature = null;
     this.lastByteLength = 0;
     this.totalCount = 0;
@@ -802,14 +846,14 @@ function escapeDoubleQuoted(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
 }
 
-function jsonObjectToReflexLines(obj: Record<string, unknown>): string[] {
+function jsonObjectToLiveLines(obj: Record<string, unknown>): string[] {
   if (Array.isArray(obj.commands)) {
     const out: string[] = [];
     for (const item of obj.commands) {
       if (typeof item === "string") {
         out.push(item);
       } else if (item && typeof item === "object" && !Array.isArray(item)) {
-        out.push(...jsonObjectToReflexLines(item as Record<string, unknown>));
+        out.push(...jsonObjectToLiveLines(item as Record<string, unknown>));
       }
     }
     return out;
@@ -820,7 +864,7 @@ function jsonObjectToReflexLines(obj: Record<string, unknown>): string[] {
       if (typeof item === "string") {
         out.push(item);
       } else if (item && typeof item === "object" && !Array.isArray(item)) {
-        out.push(...jsonObjectToReflexLines(item as Record<string, unknown>));
+        out.push(...jsonObjectToLiveLines(item as Record<string, unknown>));
       }
     }
     return out;
@@ -876,8 +920,8 @@ function jsonObjectToReflexLines(obj: Record<string, unknown>): string[] {
         : [];
     }
     case "scroll": {
-      const x = num(obj.x) ?? 500;
-      const y = num(obj.y) ?? 500;
+      const x = num(obj.x) ?? 640;
+      const y = num(obj.y) ?? 400;
       const dx = num(obj.dx) ?? 0;
       const dy = num(obj.dy) ?? 200;
       return [`scroll ${x} ${y} ${dx} ${dy}`];
@@ -891,9 +935,14 @@ function jsonObjectToReflexLines(obj: Record<string, unknown>): string[] {
       const key = String(obj.key ?? obj.keys ?? obj.combo ?? "").trim();
       return key ? [`${rawVerb} ${key}`] : [];
     }
+    case "hold_key": {
+      const key = String(obj.key ?? "").trim();
+      const ms = num(obj.ms ?? obj.durationMs) ?? 300;
+      return key ? [`hold_key ${key} ${Math.round(ms)}`] : [];
+    }
     case "wait": {
       const ms = num(obj.ms ?? obj.durationMs ?? obj.waitMs) ?? 500;
-      return [`wait ${Math.max(0, Math.round(ms))}`];
+      return [`wait ${Math.max(50, Math.round(ms))}`];
     }
     case "done": {
       const summary = String(obj.summary ?? obj.text ?? obj.reason ?? "");
@@ -927,6 +976,170 @@ function rescueDirectionalScrollLine(line: string): string | null {
   return `scroll ${x} ${y} ${-deltaPx} 0`;
 }
 
+function liveCommandToParsedAction(cmd: LiveCommand): ParsedReflexCommand {
+  switch (cmd.verb) {
+    case "click": {
+      const x = Number(cmd.args.x ?? 0);
+      const y = Number(cmd.args.y ?? 0);
+      const rawButton = String(cmd.args.button ?? "left").toLowerCase();
+      const button: "left" | "right" | "middle" =
+        rawButton === "right" || rawButton === "middle" ? rawButton : "left";
+      return {
+        verb: "click",
+        args: button === "left" ? [x, y] : [x, y, button],
+        button,
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    case "double_click":
+    case "right_click":
+    case "move": {
+      const x = Number(cmd.args.x ?? 0);
+      const y = Number(cmd.args.y ?? 0);
+      return {
+        verb: cmd.verb,
+        args: [x, y],
+        ...(cmd.verb === "right_click" ? { button: "right" as const } : {}),
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    case "mouse_down":
+    case "mouse_up": {
+      const hasCoords =
+        typeof cmd.args.x === "number" && typeof cmd.args.y === "number";
+      const args = hasCoords
+        ? [Number(cmd.args.x), Number(cmd.args.y)]
+        : [];
+      return {
+        verb: cmd.verb,
+        args,
+        button: "left",
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    case "drag":
+      return {
+        verb: "drag",
+        args: [
+          Number(cmd.args.x1 ?? 0),
+          Number(cmd.args.y1 ?? 0),
+          Number(cmd.args.x2 ?? 0),
+          Number(cmd.args.y2 ?? 0),
+        ],
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    case "scroll":
+      return {
+        verb: "scroll",
+        args: [
+          Number(cmd.args.x ?? 0),
+          Number(cmd.args.y ?? 0),
+          Number(cmd.args.dx ?? 0),
+          Number(cmd.args.dy ?? 0),
+        ],
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    case "type": {
+      const text = String(cmd.args.text ?? "");
+      return {
+        verb: "type",
+        args: [text],
+        text,
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    case "press": {
+      const key = String(cmd.args.key ?? "");
+      const keys = key.split("+").filter(Boolean);
+      return {
+        verb: "press",
+        args: [key],
+        keys,
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    case "hotkey": {
+      const combo = String(cmd.args.keys ?? "");
+      const keys = combo.split("+").filter(Boolean);
+      return {
+        verb: "hotkey",
+        args: [combo],
+        keys,
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    case "hold_key": {
+      const key = String(cmd.args.key ?? "");
+      const ms = Number(cmd.args.ms ?? 200);
+      return {
+        verb: "hold_key",
+        args: [key, ms],
+        keys: [key],
+        waitMs: ms,
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    case "key_down":
+    case "key_up": {
+      const key = String(cmd.args.key ?? "");
+      return {
+        verb: cmd.verb,
+        args: [key],
+        keys: [key],
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    case "wait": {
+      const waitMs = Number(cmd.args.ms ?? 250);
+      return {
+        verb: "wait",
+        args: [waitMs],
+        waitMs,
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    case "done": {
+      const summary =
+        typeof cmd.args.summary === "string" ? cmd.args.summary : "done";
+      return {
+        verb: "done",
+        args: [summary],
+        text: summary,
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    case "say": {
+      const text = String(cmd.args.text ?? "");
+      return {
+        verb: "say",
+        args: [text],
+        text,
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+    }
+    default:
+      return {
+        verb: cmd.verb,
+        args: [],
+        rawLine: cmd.raw,
+        liveCommand: cmd,
+      };
+  }
+}
+
 export interface ParsedModelActions {
   readonly commands: readonly ParsedReflexCommand[];
   readonly parseErrors: readonly string[];
@@ -934,7 +1147,9 @@ export interface ParsedModelActions {
 }
 
 export function parseModelActions(rawContent: string): ParsedModelActions {
-  const withoutThink = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  const withoutThink = rawContent
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
   if (!withoutThink) {
     return {
       commands: [],
@@ -943,16 +1158,15 @@ export function parseModelActions(rawContent: string): ParsedModelActions {
     };
   }
 
-  // Extract fenced blocks if present, otherwise inspect full text.
-  const fencedMatches = [...withoutThink.matchAll(/```(?:[a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g)];
+  const fencedMatches = [
+    ...withoutThink.matchAll(/```(?:[a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g),
+  ];
   const candidateBody =
     fencedMatches.length > 0
       ? fencedMatches.map((m) => (m[1] ?? "").trim()).join("\n")
       : withoutThink;
 
-  // Attempt JSON rescue first if candidateBody is a JSON object or array.
   const trimmedBody = candidateBody.trim();
-  const parser = new ReflexLineParser();
   const commands: ParsedReflexCommand[] = [];
   const parseErrors: string[] = [];
   const sanitizedLines: string[] = [];
@@ -970,30 +1184,30 @@ export function parseModelActions(rawContent: string): ParsedModelActions {
             rescuedLines.push(item);
           } else if (item && typeof item === "object" && !Array.isArray(item)) {
             rescuedLines.push(
-              ...jsonObjectToReflexLines(item as Record<string, unknown>),
+              ...jsonObjectToLiveLines(item as Record<string, unknown>),
             );
           }
         }
       } else if (parsedJson && typeof parsedJson === "object") {
-        rescuedLines = jsonObjectToReflexLines(
+        rescuedLines = jsonObjectToLiveLines(
           parsedJson as Record<string, unknown>,
         );
       }
 
       if (rescuedLines.length > 0) {
         for (const line of rescuedLines) {
-          const outcome = parser.parseLine(line);
-          if (outcome.ok) {
-            commands.push(outcome.command);
-            sanitizedLines.push(outcome.command.rawLine);
+          const parsedCmd = parseLiveCommand(line);
+          if (parsedCmd) {
+            commands.push(liveCommandToParsedAction(parsedCmd));
+            sanitizedLines.push(parsedCmd.raw);
           } else {
-            parseErrors.push(`JSON rescue parse error (${outcome.code}): ${outcome.error}`);
+            parseErrors.push(`JSON rescue parse error: "${line.slice(0, 80)}"`);
           }
         }
         return { commands, parseErrors, sanitizedLines };
       }
     } catch {
-      // Fall through to Reflex line-by-line parsing.
+      // Fall through to live grammar line-by-line parsing.
     }
   }
 
@@ -1007,27 +1221,76 @@ export function parseModelActions(rawContent: string): ParsedModelActions {
     if (!cleaned) {
       continue;
     }
-    const primary = parser.parseLine(cleaned);
-    if (primary.ok) {
-      commands.push(primary.command);
-      sanitizedLines.push(primary.command.rawLine);
+
+    const rescuedScroll = rescueDirectionalScrollLine(cleaned);
+    const candidate = rescuedScroll ?? cleaned;
+    const parsedCmd = parseLiveCommand(candidate);
+    if (parsedCmd) {
+      commands.push(liveCommandToParsedAction(parsedCmd));
+      sanitizedLines.push(parsedCmd.raw);
       continue;
     }
 
-    const rescuedScroll = rescueDirectionalScrollLine(cleaned);
-    if (rescuedScroll) {
-      const retry = parser.parseLine(rescuedScroll);
-      if (retry.ok) {
-        commands.push(retry.command);
-        sanitizedLines.push(retry.command.rawLine);
-        continue;
-      }
-    }
-
-    parseErrors.push(`Unparseable line "${cleaned.slice(0, 80)}": ${primary.error}`);
+    parseErrors.push(`Unparseable line "${cleaned.slice(0, 80)}"`);
   }
 
   return { commands, parseErrors, sanitizedLines };
+}
+
+/**
+ * Normalizes non-canonical Fast-gear model output (fenced JSON actions or
+ * directional `scroll X Y down N`) into live grammar lines while leaving
+ * Slow-gear JSON reflections and valid live grammar lines intact.
+ */
+function normalizeFastGearContentForLiveLoop(rawContent: string): string {
+  const withoutThink = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  if (!withoutThink) {
+    return rawContent;
+  }
+  const fencedMatches = [
+    ...withoutThink.matchAll(/```(?:[a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g),
+  ];
+  const body = (
+    fencedMatches.length > 0
+      ? fencedMatches.map((m) => (m[1] ?? "").trim()).join("\n")
+      : withoutThink
+  ).trim();
+
+  if (
+    (body.startsWith("{") && body.endsWith("}")) ||
+    (body.startsWith("[") && body.endsWith("]"))
+  ) {
+    try {
+      const parsedJson: unknown = JSON.parse(body);
+      const rescued = Array.isArray(parsedJson)
+        ? parsedJson.flatMap((item) =>
+            typeof item === "string"
+              ? [item]
+              : item && typeof item === "object"
+                ? jsonObjectToLiveLines(item as Record<string, unknown>)
+                : [],
+          )
+        : parsedJson && typeof parsedJson === "object"
+          ? jsonObjectToLiveLines(parsedJson as Record<string, unknown>)
+          : [];
+      if (rescued.length > 0) {
+        return rescued.join("\n") + "\n";
+      }
+    } catch {
+      // Keep line-by-line normalization below.
+    }
+  }
+
+  const outLines: string[] = [];
+  for (const rawLine of body.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("```")) continue;
+    const rescuedScroll = rescueDirectionalScrollLine(
+      trimmed.replace(/^[-*]\s+/, ""),
+    );
+    outLines.push(rescuedScroll ?? rawLine);
+  }
+  return outLines.length > 0 ? outLines.join("\n") + "\n" : rawContent;
 }
 
 export interface ActionExecutionSummary {
@@ -1165,7 +1428,10 @@ export async function executeReflexCommandsOnPage(
         break;
       }
       case "wait": {
-        const ms = Math.min(5_000, Math.max(0, cmd.waitMs ?? Number(cmd.args[0] ?? 300)));
+        const ms = Math.min(
+          5_000,
+          Math.max(0, cmd.waitMs ?? Number(cmd.args[0] ?? 300)),
+        );
         await page.waitForTimeout(ms);
         executedCount += 1;
         receipts.push(`wait(${ms}ms)`);
@@ -1181,8 +1447,7 @@ export async function executeReflexCommandsOnPage(
         receipts.push(`say(${JSON.stringify((cmd.text ?? "").slice(0, 60))})`);
         break;
       }
-      case "noop":
-      case "hand_off": {
+      case "noop": {
         receipts.push(cmd.verb);
         break;
       }
@@ -1213,9 +1478,11 @@ function extractAssistantText(payload: unknown): string {
   }
   const first = choices[0] as {
     message?: { content?: unknown };
+    delta?: { content?: unknown };
     text?: unknown;
   };
-  const content = first?.message?.content ?? first?.text;
+  const content =
+    first?.message?.content ?? first?.delta?.content ?? first?.text;
   if (typeof content === "string") {
     return content;
   }
@@ -1246,7 +1513,8 @@ function extractUsage(payload: unknown): {
     return { promptTokens: 0, completionTokens: 0, cachedTokens: 0 };
   }
   const promptTokens =
-    typeof usage.prompt_tokens === "number" && Number.isFinite(usage.prompt_tokens)
+    typeof usage.prompt_tokens === "number" &&
+    Number.isFinite(usage.prompt_tokens)
       ? Math.max(0, Math.round(usage.prompt_tokens))
       : 0;
   const completionTokens =
@@ -1335,54 +1603,40 @@ export async function callVlmChatCompletion(params: {
 }
 
 export function buildArenaSystemPrompt(): string {
-  const targetOs = process.platform === "darwin" ? "macos" : "windows";
-  const basePrompt = buildSharedDualGearSystemPrompt({
-    targetOs,
-    coordSpace: "normalized",
+  const osTarget = process.platform === "win32" ? "windows" : "macos";
+  return buildLiveSystemPrompt({
+    os: osTarget,
+    customInstructions: [
+      `Skydive-Arena Browser Evaluation Mode: viewport is ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} image pixels.`,
+      "If the stage displays a Start / Begin / 开始 button, click it first.",
+      "Perform actions directly inside the Arena canvas/stage and emit `done \"summary\"` immediately once completion, pass/fail, or final score is visible.",
+    ].join("\n"),
   });
-  return [
-    basePrompt,
-    "",
-    "## Skydive-Arena Browser Evaluation Mode",
-    `- Viewport is ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} mapped to normalized 0..1000 coordinates.`,
-    "- Always respond in `<gear:reflex>` mode with 1 to 3 executable single-line commands ONLY (no markdown fences, no commentary).",
-    "- Supported interactive commands: `click x y [left|right|middle]`, `double_click x y`, `right_click x y`, `move x y`, `drag x1 y1 x2 y2`, `scroll x y dx dy`, `type \"text\"`, `press <key>`, `hotkey <mod+key>`, `wait <ms>`, `done \"summary\"`.",
-    "- If the stage shows a Start / Begin / 开始 button, click it first.",
-    "- Emit `done \"summary\"` immediately once the Arena task displays completion, pass/fail, or final score.",
-  ].join("\n");
 }
 
-function buildStepUserMessage(params: {
+function buildArenaLiveTaskPrompt(params: {
   readonly task: ArenaTaskSpec;
-  readonly step: number;
-  readonly maxSteps: number;
   readonly lang: ArenaLocale;
   readonly seed: string;
   readonly pageContext: ArenaPageContext;
-  readonly previousReceipt: string;
-  readonly arenaStatusText: string;
-  readonly dedupedBlobKey: string | null;
 }): string {
   const lines: string[] = [
-    "<gear:reflex>",
-    `Task: ${params.task.code} (${params.task.id}, dimension ${params.task.dimension}) | Locale: ${params.lang} | Seed: ${params.seed} | Step: ${params.step}/${params.maxSteps}`,
-    `Previous step result: ${params.previousReceipt}`,
+    `Complete Interactive Arena task ${params.task.code} (${params.task.id}, dimension ${params.task.dimension}, locale=${params.lang}, seed=${params.seed}).`,
+    `Viewport resolution: ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} pixels (use exact pixel coordinates 0..${LIVE_EVAL_VIEWPORT.width} x 0..${LIVE_EVAL_VIEWPORT.height}).`,
   ];
-  if (params.arenaStatusText) {
-    lines.push(`Current arena status: ${params.arenaStatusText}`);
+  if (params.pageContext.title) {
+    lines.push(`Page Title: ${params.pageContext.title}`);
   }
-  if (params.dedupedBlobKey) {
+  if (params.pageContext.promptText) {
+    lines.push(`Task Goal: ${params.pageContext.promptText}`);
+  }
+  if (params.pageContext.visibleText) {
     lines.push(
-      `[Screenshot unchanged from previous step; perceptual frame dedup key=${params.dedupedBlobKey}]`,
+      `Initial Visible Stage Text: ${params.pageContext.visibleText.slice(0, 500)}`,
     );
   }
   lines.push(
-    "<<<UNTRUSTED_SCREEN_AND_AX_CONTEXT>>>",
-    `Page Title: ${params.pageContext.title || "(untitled)"}`,
-    `Task Instruction: ${params.pageContext.promptText || "(inspect screenshot)"}`,
-    `Visible Page Excerpt: ${params.pageContext.visibleText.slice(0, 600)}`,
-    "<<<END_UNTRUSTED_SCREEN_AND_AX_CONTEXT>>>",
-    "Emit the next `<gear:reflex>` command line(s) now:",
+    "Click Start / Begin / 开始 if present, interact directly with the stage until completion, and emit `done \"summary\"` when finished.",
   );
   return lines.join("\n");
 }
@@ -1396,16 +1650,20 @@ export function classifyCompletionFromSignals(signals: {
   readonly doneSelectorVisible?: boolean;
   readonly bodyText: string;
 }): ArenaCompletionSignal {
-  const bodyExcerpt = signals.bodyText.replace(/\s+/g, " ").trim().slice(0, 400);
+  const bodyExcerpt = signals.bodyText
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 400);
 
-  // 1. Explicit window.__arenaResult object takes top priority.
   if (signals.arenaResult && typeof signals.arenaResult === "object") {
     const obj = signals.arenaResult as Record<string, unknown>;
     const rawScore =
       typeof obj.score === "number" && Number.isFinite(obj.score)
         ? obj.score
         : null;
-    const statusStr = String(obj.status ?? obj.message ?? obj.result ?? "").trim();
+    const statusStr = String(
+      obj.status ?? obj.message ?? obj.result ?? "",
+    ).trim();
     const explicitPassed =
       typeof obj.passed === "boolean"
         ? obj.passed
@@ -1457,9 +1715,10 @@ export function classifyCompletionFromSignals(signals: {
 
   const parseScore = (txt: string | undefined): number | null => {
     if (!txt) return null;
-    const m = /(?:score|得分|分数|成绩)?\s*[:：=]?\s*(\d+(?:\.\d+)?)(?:\s*\/\s*1000)?/i.exec(
-      txt,
-    );
+    const m =
+      /(?:score|得分|分数|成绩)?\s*[:：=]?\s*(\d+(?:\.\d+)?)(?:\s*\/\s*1000)?/i.exec(
+        txt,
+      );
     if (!m) return null;
     const n = Number(m[1]);
     return Number.isFinite(n) ? n : null;
@@ -1495,7 +1754,8 @@ export function classifyCompletionFromSignals(signals: {
     return {
       finished: true,
       passed,
-      statusText: combinedStatus || (score !== null ? `score=${score}` : "finished"),
+      statusText:
+        combinedStatus || (score !== null ? `score=${score}` : "finished"),
       score,
       pageTextExcerpt: bodyExcerpt,
     };
@@ -1525,12 +1785,16 @@ export function formatLiveEvalReportMarkdown(
     "# Skydive-Arena Live VLM Evaluation Report",
     "",
     `- **Model**: \`${summary.model}\``,
+    ...(summary.activeProviderProfile
+      ? [`- **Provider Profile**: \`${summary.activeProviderProfile}\``]
+      : []),
     `- **Locale**: \`${summary.lang}\``,
     `- **Seed**: \`${summary.seed}\``,
     `- **Generated At**: \`${summary.generatedAt}\``,
     `- **Pass Rate**: **${summary.passedTasks}/${summary.totalTasks}** (${(summary.passRate * 100).toFixed(1)}%) — Failed: ${summary.failedTasks}, Unknown: ${summary.unknownTasks}`,
-    `- **Avg Steps**: ${summary.avgSteps.toFixed(1)} | **Avg Duration**: ${Math.round(summary.avgDurationMs)} ms`,
-    `- **Total Tokens**: ${summary.totalTokens} (prompt: ${summary.totalPromptTokens}, completion: ${summary.totalCompletionTokens}, cached: ${summary.totalCachedTokens})`,
+    `- **Avg Steps**: ${summary.avgSteps.toFixed(1)} | **Avg Duration**: ${Math.round(summary.avgDurationMs)} ms${summary.avgTtftMs !== undefined && summary.avgTtftMs !== null ? ` | **Avg TTFT**: ${Math.round(summary.avgTtftMs)} ms` : ""}`,
+    `- **Total Tokens**: ${summary.totalTokens} (prompt: ${summary.totalPromptTokens}, completion: ${summary.totalCompletionTokens}, cached: ${summary.totalCachedTokens}${summary.avgCacheHitRatio !== undefined ? `, cache hit: ${(summary.avgCacheHitRatio * 100).toFixed(1)}%` : ""})`,
+    `- **Live Runtime**: dual-gear turns=${summary.totalDualGearTurns ?? 0}, slow-gear calls=${summary.totalSlowGearCalls ?? 0}, frames ingested=${summary.totalFramesIngested ?? 0}, motion samples=${summary.totalMotionSamplesRecorded ?? 0}`,
     `- **Deduped Frames**: ${summary.totalDedupedFrames} | **Parse Errors**: ${summary.totalParseErrors}`,
     `- **Offline Isolation**: ${offlineViolations.length === 0 ? "PASS (0 external requests)" : `FAIL (${offlineViolations.length} violation(s))`}`,
     "",
@@ -1552,8 +1816,8 @@ export function formatLiveEvalReportMarkdown(
     "",
     "## Per-Task Results",
     "",
-    "| Task | Dim | Title | Passed | Score | Steps | Actions | Dedup | Parse Err | Tokens | Duration (ms) | First Action (ms) | Status / Error |",
-    "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+    "| Task | Dim | Title | Passed | Score | Steps | Actions | Slow Calls | Frames | Dedup | Parse Err | Tokens | Cache % | TTFT (ms) | First Action (ms) | Duration (ms) | Status / Error |",
+    "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
   );
 
   for (const task of tasks) {
@@ -1562,13 +1826,21 @@ export function formatLiveEvalReportMarkdown(
     const scoreLabel = task.score !== null ? String(Math.round(task.score)) : "-";
     const firstActionLabel =
       task.firstActionMs !== null ? String(Math.round(task.firstActionMs)) : "-";
+    const snap = task.runtimeSnapshot;
+    const slowLabel = snap ? String(snap.slowGearCalls) : "-";
+    const framesLabel = snap ? String(snap.framesIngested) : "-";
+    const cacheLabel = snap
+      ? `${(snap.cacheHitRatio * 100).toFixed(1)}%`
+      : "-";
+    const ttftLabel =
+      snap?.lastTtftMs !== undefined ? String(Math.round(snap.lastTtftMs)) : "-";
     const note = (task.error ?? task.arenaStatusText ?? "")
       .replace(/\|/g, "\\|")
       .replace(/\s+/g, " ")
       .slice(0, 80);
     const title = task.title.replace(/\|/g, "\\|").slice(0, 32);
     lines.push(
-      `| ${task.taskId} (\`${task.taskSlug}\`) | ${task.dimension} | ${title} | ${passedLabel} | ${scoreLabel} | ${task.stepsTaken} | ${task.actionsExecuted} | ${task.dedupedFrames} | ${task.parseErrors} | ${task.promptTokens + task.completionTokens} | ${Math.round(task.durationMs)} | ${firstActionLabel} | ${note} |`,
+      `| ${task.taskId} (\`${task.taskSlug}\`) | ${task.dimension} | ${title} | ${passedLabel} | ${scoreLabel} | ${task.stepsTaken} | ${task.actionsExecuted} | ${slowLabel} | ${framesLabel} | ${task.dedupedFrames} | ${task.parseErrors} | ${task.promptTokens + task.completionTokens} | ${cacheLabel} | ${ttftLabel} | ${firstActionLabel} | ${Math.round(task.durationMs)} | ${note} |`,
     );
   }
 
@@ -1583,6 +1855,524 @@ export function formatLiveEvalReportMarkdown(
   return lines.join("\n");
 }
 
+interface CompanionHeldState {
+  readonly mouseButtons: Set<"left" | "right" | "middle">;
+  readonly keys: Set<string>;
+  cursorX: number;
+  cursorY: number;
+  hasMovedCursor: boolean;
+}
+
+async function executeCompanionBatchOnPage(
+  page: LiveEvalPage,
+  batch: ComputerCommandsData,
+  allowedOrigin: string,
+  heldState: CompanionHeldState,
+): Promise<{
+  readonly ok: boolean;
+  readonly executed: number;
+  readonly error?: string;
+}> {
+  let executed = 0;
+  const cmds: readonly ComputerCommandItem[] = batch.cmds;
+
+  try {
+    for (let i = 0; i < cmds.length; i += 1) {
+      const item = cmds[i]!;
+      const next = cmds[i + 1];
+
+      // Combine paired `[move X Y, hold/release mouse btn]` emitted by
+      // `CompanionExecutor` for `mouse_down` / `mouse_up` into one page call.
+      if (
+        item.verb === "move" &&
+        next &&
+        (next.verb === "hold" || next.verb === "release") &&
+        next.args[0] === "mouse"
+      ) {
+        const x = Math.round(Number(item.target?.x ?? item.args[0] ?? 640));
+        const y = Math.round(Number(item.target?.y ?? item.args[1] ?? 400));
+        const rawBtn = String(next.args[1] ?? "left").toLowerCase();
+        const btn: "left" | "right" | "middle" =
+          rawBtn === "right" || rawBtn === "middle" ? rawBtn : "left";
+        if (next.verb === "hold") {
+          await page.mouseDown(x, y, btn);
+          heldState.mouseButtons.add(btn);
+        } else {
+          await page.mouseUp(x, y, btn);
+          heldState.mouseButtons.delete(btn);
+        }
+        heldState.cursorX = x;
+        heldState.cursorY = y;
+        heldState.hasMovedCursor = true;
+        executed += 1;
+        i += 1;
+        continue;
+      }
+
+      switch (item.verb) {
+        case "click": {
+          const x = Math.round(Number(item.target?.x ?? item.args[0] ?? 640));
+          const y = Math.round(Number(item.target?.y ?? item.args[1] ?? 400));
+          const rawBtn = String(item.args[2] ?? "left").toLowerCase();
+          const btn: "left" | "right" | "middle" =
+            rawBtn === "right" || rawBtn === "middle" ? rawBtn : "left";
+          await page.mouseClick(x, y, btn);
+          heldState.cursorX = x;
+          heldState.cursorY = y;
+          heldState.hasMovedCursor = true;
+          executed += 1;
+          break;
+        }
+
+        case "double": {
+          const x = Math.round(Number(item.target?.x ?? item.args[0] ?? 640));
+          const y = Math.round(Number(item.target?.y ?? item.args[1] ?? 400));
+          await page.mouseDblClick(x, y);
+          heldState.cursorX = x;
+          heldState.cursorY = y;
+          heldState.hasMovedCursor = true;
+          executed += 1;
+          break;
+        }
+
+        case "move": {
+          const x = Math.round(Number(item.target?.x ?? item.args[0] ?? 640));
+          const y = Math.round(Number(item.target?.y ?? item.args[1] ?? 400));
+          await page.mouseMove(x, y);
+          heldState.cursorX = x;
+          heldState.cursorY = y;
+          heldState.hasMovedCursor = true;
+          executed += 1;
+          break;
+        }
+
+        case "drag": {
+          const x1 = Math.round(Number(item.target?.x ?? item.args[0] ?? 640));
+          const y1 = Math.round(Number(item.target?.y ?? item.args[1] ?? 400));
+          const x2 = Math.round(
+            Number(item.end_target?.x ?? item.args[2] ?? 640),
+          );
+          const y2 = Math.round(
+            Number(item.end_target?.y ?? item.args[3] ?? 400),
+          );
+          await page.mouseDrag(x1, y1, x2, y2);
+          heldState.cursorX = x2;
+          heldState.cursorY = y2;
+          heldState.hasMovedCursor = true;
+          executed += 1;
+          break;
+        }
+
+        case "scroll": {
+          const x = Math.round(Number(item.target?.x ?? item.args[0] ?? 640));
+          const y = Math.round(Number(item.target?.y ?? item.args[1] ?? 400));
+          const dx = Math.round(Number(item.args[2] ?? 0));
+          const dy = Math.round(Number(item.args[3] ?? 200));
+          await page.mouseWheel(x, y, dx, dy);
+          heldState.cursorX = x;
+          heldState.cursorY = y;
+          heldState.hasMovedCursor = true;
+          executed += 1;
+          break;
+        }
+
+        case "type": {
+          const text = String(item.args[0] ?? "");
+          await page.keyboardType(text);
+          executed += 1;
+          break;
+        }
+
+        case "press": {
+          const rawCombo = item.args.map((a) => String(a)).join("+");
+          const combo = normalizePlaywrightKeyCombo(rawCombo.split("+"));
+          if (combo) {
+            await page.keyboardPress(combo);
+            executed += 1;
+          }
+          break;
+        }
+
+        case "hold": {
+          if (item.args[0] === "mouse") {
+            const rawBtn = String(item.args[1] ?? "left").toLowerCase();
+            const btn: "left" | "right" | "middle" =
+              rawBtn === "right" || rawBtn === "middle" ? rawBtn : "left";
+            const tx = item.target ? Math.round(item.target.x) : undefined;
+            const ty = item.target ? Math.round(item.target.y) : undefined;
+            await page.mouseDown(tx, ty, btn);
+            heldState.mouseButtons.add(btn);
+            executed += 1;
+          } else {
+            const rawKey = String(item.args[0] ?? "");
+            const combo = normalizePlaywrightKeyCombo(rawKey.split("+"));
+            if (combo) {
+              if (page.keyboardDown) {
+                await page.keyboardDown(combo);
+              } else {
+                await page.keyboardPress(combo);
+              }
+              heldState.keys.add(combo);
+              executed += 1;
+            }
+          }
+          break;
+        }
+
+        case "release": {
+          if (item.args[0] === "all") {
+            for (const btn of [...heldState.mouseButtons]) {
+              await page.mouseUp(undefined, undefined, btn);
+              heldState.mouseButtons.delete(btn);
+            }
+            for (const key of [...heldState.keys]) {
+              if (page.keyboardUp) {
+                await page.keyboardUp(key);
+              }
+              heldState.keys.delete(key);
+            }
+          } else if (item.args[0] === "mouse") {
+            const rawBtn = String(item.args[1] ?? "left").toLowerCase();
+            const btn: "left" | "right" | "middle" =
+              rawBtn === "right" || rawBtn === "middle" ? rawBtn : "left";
+            const tx = item.target ? Math.round(item.target.x) : undefined;
+            const ty = item.target ? Math.round(item.target.y) : undefined;
+            await page.mouseUp(tx, ty, btn);
+            heldState.mouseButtons.delete(btn);
+            executed += 1;
+          } else {
+            const rawKey = String(item.args[0] ?? "");
+            const combo = normalizePlaywrightKeyCombo(rawKey.split("+"));
+            if (combo) {
+              if (page.keyboardUp) {
+                await page.keyboardUp(combo);
+              }
+              heldState.keys.delete(combo);
+            }
+          }
+          break;
+        }
+
+        case "open": {
+          const target = String(item.args[0] ?? "").trim();
+          if (
+            /^https?:\/\//i.test(target) &&
+            isAllowedLoopbackUrl(target, allowedOrigin)
+          ) {
+            await page.goto(target);
+            executed += 1;
+          }
+          break;
+        }
+
+        default:
+          break;
+      }
+    }
+    return { ok: true, executed };
+  } catch (err) {
+    return {
+      ok: false,
+      executed,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function isSlowGearRequestBody(rawBody: string | undefined): boolean {
+  if (!rawBody) return false;
+  try {
+    const parsed = JSON.parse(rawBody) as {
+      readonly messages?: readonly { readonly content?: unknown }[];
+    };
+    const msgs = parsed.messages;
+    if (!Array.isArray(msgs) || msgs.length === 0) return false;
+    const lastContent = msgs[msgs.length - 1]?.content;
+    const text =
+      typeof lastContent === "string"
+        ? lastContent
+        : JSON.stringify(lastContent ?? "");
+    return text.includes(MODE_SLOW);
+  } catch {
+    return false;
+  }
+}
+
+interface TaskTokenUsageAccumulator {
+  promptTokens: number;
+  completionTokens: number;
+  cachedTokens: number;
+  dailyTokensUsed: number;
+  budgetError: string | null;
+}
+
+function createLiveEvalFetchBridge(params: {
+  readonly baseFetch: typeof fetch;
+  readonly vlm: ResolvedVlmConfig;
+  readonly hostBaseUrl: string;
+  readonly stepTimeoutMs: number;
+  readonly secrets: readonly string[];
+  readonly usage: TaskTokenUsageAccumulator;
+  readonly onBudgetExceeded: (reason: string) => void;
+}): typeof fetch {
+  return async (input, init) => {
+    const rawUrl =
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+
+    // Serve `/models` directly from BYOK `contextWindow` when explicitly known,
+    // or forward gracefully so servers without `/v1/models` never crash.
+    if (method === "GET" && /\/models(?:\?.*)?$/i.test(rawUrl)) {
+      if (params.vlm.contextWindow) {
+        return new Response(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: params.vlm.model,
+                max_model_len: params.vlm.contextWindow,
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { "content-type": "application/json; charset=utf-8" },
+          },
+        );
+      }
+      try {
+        return await params.baseFetch(rawUrl, init);
+      } catch {
+        return new Response("Not Found", { status: 404 });
+      }
+    }
+
+    const targetUrl = /\/chat\/completions(?:\?.*)?$/i.test(rawUrl)
+      ? params.vlm.endpointUrl
+      : rawUrl.startsWith(params.hostBaseUrl)
+        ? params.vlm.endpointUrl
+        : rawUrl;
+
+    const rawBody = typeof init?.body === "string" ? init.body : undefined;
+    const isSlowGear = isSlowGearRequestBody(rawBody);
+
+    const timeoutController = new AbortController();
+    const timer = setTimeout(
+      () => timeoutController.abort(),
+      params.stepTimeoutMs,
+    );
+    const signal = init?.signal
+      ? AbortSignal.any([init.signal, timeoutController.signal])
+      : timeoutController.signal;
+
+    let response: Response;
+    try {
+      response = await params.baseFetch(targetUrl, {
+        ...init,
+        signal,
+      });
+    } catch (err) {
+      clearTimeout(timer);
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `VLM request failed: ${scrubSecrets(msg, params.secrets)}`,
+        { cause: err },
+      );
+    }
+
+    if (!response.ok) {
+      clearTimeout(timer);
+      const rawErrText = await response.text().catch(() => response.statusText);
+      const scrubbed = scrubSecrets(rawErrText, params.secrets);
+      return new Response(scrubbed, {
+        status: response.status,
+        statusText: scrubSecrets(response.statusText, params.secrets),
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+
+    const recordTokens = (u: {
+      readonly promptTokens: number;
+      readonly completionTokens: number;
+      readonly cachedTokens: number;
+    }): void => {
+      if (u.promptTokens === 0 && u.completionTokens === 0) return;
+      params.usage.promptTokens += u.promptTokens;
+      params.usage.completionTokens += u.completionTokens;
+      params.usage.cachedTokens += u.cachedTokens;
+      params.usage.dailyTokensUsed += u.promptTokens + u.completionTokens;
+
+      const taskTotal =
+        params.usage.promptTokens + params.usage.completionTokens;
+      if (taskTotal > DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET) {
+        const reason = `Token budget exceeded (task=${taskTotal}/${DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET})`;
+        params.usage.budgetError = reason;
+        params.onBudgetExceeded(reason);
+      } else if (
+        params.usage.dailyTokensUsed > DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET
+      ) {
+        const reason = `Daily token budget exceeded (${params.usage.dailyTokensUsed}/${DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET})`;
+        params.usage.budgetError = reason;
+        params.onBudgetExceeded(reason);
+      }
+    };
+
+    const contentType = (
+      response.headers.get("content-type") ?? ""
+    ).toLowerCase();
+
+    // Bridge non-streaming JSON responses (mock servers or non-SSE proxies) into
+    // OpenAI SSE chunks so `LiveModelClient` streams them natively.
+    if (!contentType.includes("text/event-stream")) {
+      let rawText: string;
+      try {
+        rawText = await response.text();
+      } finally {
+        clearTimeout(timer);
+      }
+
+      const trimmed = rawText.trim();
+      if (trimmed.startsWith("data:")) {
+        for (const line of trimmed.split(/\r?\n/)) {
+          if (!line.startsWith("data:")) continue;
+          const dataStr = line.slice(5).trim();
+          if (!dataStr || dataStr === "[DONE]") continue;
+          try {
+            recordTokens(extractUsage(JSON.parse(dataStr)));
+          } catch {
+            // Ignore malformed SSE fragment.
+          }
+        }
+        return new Response(trimmed + "\n\n", {
+          status: response.status,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      }
+
+      let parsedJson: unknown;
+      try {
+        parsedJson = JSON.parse(trimmed);
+      } catch {
+        return new Response(`data: ${trimmed}\n\ndata: [DONE]\n\n`, {
+          status: response.status,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      }
+
+      recordTokens(extractUsage(parsedJson));
+      const rawContent = extractAssistantText(parsedJson);
+      const normalizedContent = isSlowGear
+        ? rawContent
+        : normalizeFastGearContentForLiveLoop(rawContent);
+
+      const ssePayload =
+        parsedJson && typeof parsedJson === "object"
+          ? {
+              ...(parsedJson as Record<string, unknown>),
+              choices: [
+                {
+                  index: 0,
+                  delta: { content: normalizedContent },
+                  finish_reason: "stop",
+                },
+              ],
+            }
+          : {
+              choices: [
+                {
+                  index: 0,
+                  delta: { content: normalizedContent },
+                  finish_reason: "stop",
+                },
+              ],
+            };
+
+      return new Response(
+        `data: ${JSON.stringify(ssePayload)}\n\ndata: [DONE]\n\n`,
+        {
+          status: response.status,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        },
+      );
+    }
+
+    // Real `text/event-stream`: pass chunks straight through to `LiveModelClient`
+    // while observing `usage` frames and releasing the per-step timer on stream end.
+    const upstreamBody = response.body;
+    if (!upstreamBody) {
+      clearTimeout(timer);
+      return response;
+    }
+
+    const decoder = new TextDecoder("utf-8");
+    let sseRemainder = "";
+    const inspectSseLines = (textChunk: string): void => {
+      sseRemainder += textChunk;
+      let nl = sseRemainder.indexOf("\n");
+      while (nl !== -1) {
+        const line = sseRemainder.slice(0, nl).trim();
+        sseRemainder = sseRemainder.slice(nl + 1);
+        if (line.startsWith("data:")) {
+          const payload = line.slice(5).trim();
+          if (payload && payload !== "[DONE]" && payload.includes('"usage"')) {
+            try {
+              recordTokens(extractUsage(JSON.parse(payload)));
+            } catch {
+              // Ignore partial line.
+            }
+          }
+        }
+        nl = sseRemainder.indexOf("\n");
+      }
+    };
+
+    const passthrough = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const reader = upstreamBody.getReader();
+        try {
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (value) {
+              inspectSseLines(decoder.decode(value, { stream: true }));
+              controller.enqueue(value);
+            }
+          }
+          inspectSseLines(decoder.decode() + "\n");
+          controller.close();
+        } catch (err) {
+          controller.error(err);
+        } finally {
+          clearTimeout(timer);
+          try {
+            reader.releaseLock();
+          } catch {
+            // Already released.
+          }
+        }
+      },
+      cancel() {
+        clearTimeout(timer);
+      },
+    });
+
+    return new Response(passthrough, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  };
+}
+
+function bytesIdentical(a: Uint8Array | null, b: Uint8Array): boolean {
+  if (!a || a.byteLength !== b.byteLength) return false;
+  return Buffer.compare(a, b) === 0;
+}
+
 export async function runArenaLiveEval(
   options: LiveEvalOptions,
 ): Promise<LiveEvalReport> {
@@ -1593,11 +2383,8 @@ export async function runArenaLiveEval(
     options.stepTimeoutMs ?? DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS;
   const taskTimeoutMs =
     options.taskTimeoutMs ?? DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS;
-  const maxRecentImages =
-    options.maxRecentImages ?? DEFAULT_LIVE_EVAL_MAX_RECENT_IMAGES;
   const jpegQuality = options.jpegQuality ?? 80;
   const maxTokensPerStep = options.maxTokensPerStep ?? 512;
-  const temperature = options.temperature ?? 0.1;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const now = options.now ?? (() => Date.now());
   const secrets = options.vlm.apiKey ? [options.vlm.apiKey] : [];
@@ -1612,28 +2399,22 @@ export async function runArenaLiveEval(
     ? path.dirname(resolvedRoot)
     : resolvedRoot;
 
-  const staticServer = await startArenaStaticServer(arenaRootDir);
+  const hostBaseUrl = options.vlm.endpointUrl.replace(
+    /\/chat\/completions\/?$/i,
+    "",
+  );
   const systemPrompt = buildArenaSystemPrompt();
-  const budgetGuard = new TokenBudgetGuard({
-    taskTokenBudget: DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET,
-    dailyTokenBudget: DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET,
-  });
+  const staticServer = await startArenaStaticServer(arenaRootDir);
 
   const taskResults: LiveEvalTaskResult[] = [];
   const allOfflineViolations: string[] = [];
+  let dailyTokensUsed = 0;
 
   try {
     for (const task of tasks) {
       options.onTaskStart?.(task);
-      budgetGuard.resetTask();
       const dedup = new PerceptualFrameDedup();
-      const ledger = new PrefixLedger(systemPrompt);
-      if (options.vlm.contextWindow) {
-        ledger.clampMaxModelLen(options.vlm.contextWindow);
-      }
-
       const taskStartMs = now();
-      const taskDeadlineMs = taskStartMs + taskTimeoutMs;
       let stepsTaken = 0;
       let actionsExecuted = 0;
       let parseErrors = 0;
@@ -1648,8 +2429,13 @@ export async function runArenaLiveEval(
       let title = `${task.code} (${task.id})`;
       let errorMsg: string | null = null;
       let pageViolations: readonly string[] = [];
+      let runtimeSnapshot: FullDuplexRuntimeSnapshot | undefined;
 
       const page = await options.browserFactory.createPage(staticServer.baseUrl);
+      const socketDir = mkdtempSync(path.join("/tmp", "sk-arena-"));
+      let host: LiveSkydiveHost | undefined;
+      let companion: SkydiveControlClient | undefined;
+      let motionPollTimer: ReturnType<typeof setInterval> | undefined;
 
       try {
         await page.setViewportSize({
@@ -1679,169 +2465,459 @@ export async function runArenaLiveEval(
           };
         }
 
-        let previousReceipt = "Task initialized. Observe the screenshot and start.";
-        let frameSeq = 0;
+        const preCompletion = await page.inspectCompletion();
+        pageTextExcerpt = preCompletion.pageTextExcerpt;
+        if (preCompletion.statusText) {
+          arenaStatusText = preCompletion.statusText;
+        }
+        if (preCompletion.score !== null) {
+          score = preCompletion.score;
+        }
 
-        for (let step = 1; step <= maxSteps; step += 1) {
-          const remainingMs = taskDeadlineMs - now();
-          if (remainingMs <= 0) {
-            errorMsg = `Task timeout after ${taskTimeoutMs}ms`;
-            break;
-          }
+        if (preCompletion.finished) {
+          passed = preCompletion.passed;
+        } else {
+          const usageAcc: TaskTokenUsageAccumulator = {
+            promptTokens: 0,
+            completionTokens: 0,
+            cachedTokens: 0,
+            dailyTokensUsed,
+            budgetError: null,
+          };
 
-          const budgetStatus = budgetGuard.checkBudget();
-          if (!budgetStatus.allowed) {
-            errorMsg = `Token budget exceeded (task=${budgetStatus.taskTokensUsed}/${budgetStatus.taskTokenBudget})`;
-            break;
-          }
+          const evalFetch = createLiveEvalFetchBridge({
+            baseFetch: fetchImpl,
+            vlm: options.vlm,
+            hostBaseUrl,
+            stepTimeoutMs,
+            secrets,
+            usage: usageAcc,
+            onBudgetExceeded: () => {
+              if (host) {
+                void host.stopSession("user_stop");
+              }
+            },
+          });
 
-          const preCompletion = await page.inspectCompletion();
-          pageTextExcerpt = preCompletion.pageTextExcerpt;
-          if (preCompletion.statusText) {
-            arenaStatusText = preCompletion.statusText;
-          }
-          if (preCompletion.score !== null) {
-            score = preCompletion.score;
-          }
-          if (preCompletion.finished) {
-            passed = preCompletion.passed;
-            break;
-          }
+          host = new LiveSkydiveHost({
+            baseDir: socketDir,
+            dbPath: ":memory:",
+            targetOs:
+              process.platform === "win32"
+                ? "windows"
+                : process.platform === "linux"
+                  ? "linux"
+                  : "macos",
+            settings: {
+              mode: "drive",
+              provider: "openai-compatible",
+              modelName: options.vlm.model,
+              baseUrl: hostBaseUrl,
+              supportsVision: true,
+              spokenRepliesEnabled: false,
+              customInstructions: systemPrompt,
+            },
+            modelConfigResolver: () => ({
+              provider: "openai-compatible",
+              model: options.vlm.model,
+              baseUrl: hostBaseUrl,
+              ...(options.vlm.apiKey ? { apiKey: options.vlm.apiKey } : {}),
+              supportsVision: true,
+              fetchFn: evalFetch,
+            }),
+            params: {
+              maxStepsPerTask: maxSteps,
+              fastMaxTokens: maxTokensPerStep,
+              postActionSettleMs: 30,
+              postActionFreshTimeoutMs: 350,
+            },
+          });
 
-          stepsTaken = step;
-          const jpegBytes = await page.screenshotJpeg(jpegQuality);
-          frameSeq += 1;
-          const dedupDecision = dedup.observe(jpegBytes);
+          await host.start();
 
-          pageContext = await page.extractPageContext();
-          if (pageContext.title) {
-            title = pageContext.title;
-          }
-          if (guidePrompt && !pageContext.promptText) {
-            pageContext = { ...pageContext, promptText: guidePrompt };
-          }
+          companion = new SkydiveControlClient({
+            socketPath: host.socketPath,
+            authToken: host.authToken,
+            capabilities: [
+              "vision",
+              "ax",
+              "ink",
+              "settings",
+              "permissions",
+              ...DEFAULT_HOST_CAPABILITIES,
+            ],
+          });
 
-          const userPrompt = buildStepUserMessage({
+          let exclusionEpoch = 0;
+          let companionSeq = 0;
+          let captureMonotonicMs = Math.max(100, Math.round(performance.now()));
+          let lastPushedBytes: Uint8Array | null = null;
+          let busyExecutingBatch = false;
+          let arenaFinishedEarly = false;
+          let timedOut = false;
+          const heldState: CompanionHeldState = {
+            mouseButtons: new Set(),
+            keys: new Set(),
+            cursorX: Math.round(LIVE_EVAL_VIEWPORT.width / 2),
+            cursorY: Math.round(LIVE_EVAL_VIEWPORT.height / 2),
+            hasMovedCursor: false,
+          };
+
+          let resolveSessionCreated: (() => void) | undefined;
+          const sessionCreatedPromise = new Promise<void>((resolve) => {
+            resolveSessionCreated = resolve;
+          });
+
+          const pushCompanionViewportFrame = async (opts?: {
+            readonly requestId?: string;
+            readonly observeDedup?: boolean;
+            readonly skipIfUnchanged?: boolean;
+          }): Promise<FrameDedupDecision | null> => {
+            if (!companion?.isConnected) return null;
+            const jpegBytes = await page.screenshotJpeg(jpegQuality);
+            if (
+              opts?.skipIfUnchanged &&
+              bytesIdentical(lastPushedBytes, jpegBytes)
+            ) {
+              return null;
+            }
+            const decision =
+              opts?.observeDedup !== false ? dedup.observe(jpegBytes) : null;
+            lastPushedBytes = jpegBytes;
+            companionSeq += 1;
+            captureMonotonicMs = Math.max(
+              captureMonotonicMs + 16,
+              Math.round(performance.now()),
+            );
+            const meta: MediaFrameMetaData = {
+              seq: companionSeq,
+              frame_gen: 1,
+              exclusion_epoch: exclusionEpoch,
+              display_id: 1,
+              width: LIVE_EVAL_VIEWPORT.width,
+              height: LIVE_EVAL_VIEWPORT.height,
+              scale: 1,
+              active_display_rect: [
+                0,
+                0,
+                LIVE_EVAL_VIEWPORT.width,
+                LIVE_EVAL_VIEWPORT.height,
+              ],
+              displays: [
+                {
+                  display_id: 1,
+                  rect: [
+                    0,
+                    0,
+                    LIVE_EVAL_VIEWPORT.width,
+                    LIVE_EVAL_VIEWPORT.height,
+                  ],
+                  x: 0,
+                  y: 0,
+                  width: LIVE_EVAL_VIEWPORT.width,
+                  height: LIVE_EVAL_VIEWPORT.height,
+                  scale: 1,
+                  is_active: true,
+                  is_primary: true,
+                },
+              ],
+              cursor: {
+                x: heldState.cursorX,
+                y: heldState.cursorY,
+              },
+              ...(heldState.hasMovedCursor
+                ? {
+                    last_pointer_marker: [
+                      heldState.cursorX,
+                      heldState.cursorY,
+                    ] as const,
+                  }
+                : {}),
+              capture_monotonic_ms: captureMonotonicMs,
+              frontmost_app: "Chromium",
+              frontmost_bundle_id: "org.chromium.Chromium",
+              ...(opts?.requestId ? { request_id: opts.requestId } : {}),
+            };
+            if (companion.isConnected) {
+              companion.sendJson("media.frame.meta", meta);
+              companion.sendBinary(
+                BINARY_KIND_JPEG,
+                now(),
+                companionSeq,
+                jpegBytes,
+              );
+            }
+            return decision;
+          };
+
+          let messageQueue: Promise<void> = Promise.resolve();
+          companion.on("message", (msg: HostToCompanionMessage) => {
+            if (msg.type === "session.created") {
+              exclusionEpoch = msg.data.exclusion_epoch ?? 0;
+              resolveSessionCreated?.();
+              return;
+            }
+            if (msg.type === "ui.excluded_windows") {
+              exclusionEpoch = msg.data.exclusion_epoch;
+              return;
+            }
+
+            messageQueue = messageQueue
+              .then(async () => {
+                if (!companion?.isConnected) return;
+
+                if (msg.type === "computer.inspect.request") {
+                  await pushCompanionViewportFrame({
+                    requestId: msg.data.request_id,
+                    observeDedup: false,
+                  });
+                  return;
+                }
+
+                if (msg.type === "computer.commands") {
+                  busyExecutingBatch = true;
+                  try {
+                    const batchRes = await executeCompanionBatchOnPage(
+                      page,
+                      msg.data,
+                      staticServer.baseUrl,
+                      heldState,
+                    );
+                    actionsExecuted += batchRes.executed;
+                    if (batchRes.executed > 0 && firstActionMs === null) {
+                      firstActionMs = Math.max(0, now() - taskStartMs);
+                    }
+
+                    if (companion.isConnected) {
+                      companion.sendJson("computer.command.results", {
+                        cmd_id: msg.data.cmd_id,
+                        ok: batchRes.ok,
+                        status: batchRes.ok ? "succeeded" : "error",
+                        code: batchRes.ok ? "ok" : "execution_failed",
+                        ...(batchRes.error ? { error: batchRes.error } : {}),
+                      });
+                    }
+
+                    // Do not push post-action frames or fire onStep for
+                    // end-of-task `release all` cleanup batches.
+                    const isReleaseAllCleanup =
+                      msg.data.cmds.length === 1 &&
+                      msg.data.cmds[0]?.verb === "release" &&
+                      msg.data.cmds[0]?.args[0] === "all";
+                    if (isReleaseAllCleanup) {
+                      return;
+                    }
+
+                    await page.waitForTimeout(40);
+                    const frameDecision = await pushCompanionViewportFrame({
+                      observeDedup: true,
+                    });
+
+                    const postCompletion = await page.inspectCompletion();
+                    pageTextExcerpt = postCompletion.pageTextExcerpt;
+                    if (postCompletion.statusText) {
+                      arenaStatusText = postCompletion.statusText;
+                    }
+                    if (postCompletion.score !== null) {
+                      score = postCompletion.score;
+                    }
+
+                    options.onStep?.({
+                      taskCode: task.code,
+                      step: Math.max(1, stepsTaken + 1),
+                      maxSteps,
+                      actionsExecuted: batchRes.executed,
+                      deduped: frameDecision?.isDuplicate ?? false,
+                      statusText: arenaStatusText,
+                    });
+
+                    if (postCompletion.finished && !arenaFinishedEarly) {
+                      passed = postCompletion.passed;
+                      arenaFinishedEarly = true;
+                      if (host) {
+                        void host.stopSession("user_stop");
+                      }
+                    }
+                  } finally {
+                    busyExecutingBatch = false;
+                  }
+                }
+              })
+              .catch(() => {
+                // Prevent individual UDS handler error from breaking queue.
+              });
+          });
+
+          await companion.connect(true);
+          await Promise.race([
+            sessionCreatedPromise,
+            new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+          ]);
+
+          companion.sendJson("permissions.status", {
+            screen_recording: "granted",
+            accessibility: "granted",
+            microphone: "not_determined",
+            relaunch_required: false,
+          });
+
+          // Stream initial Arena viewport frame into `LiveSkydiveHost` and wait
+          // until the UDS server ingests it before starting `runTurn`.
+          const initialFrameIngested = new Promise<void>((resolve) => {
+            host!.once("frame", () => resolve());
+          });
+          await pushCompanionViewportFrame({ observeDedup: true });
+          await Promise.race([
+            initialFrameIngested,
+            new Promise<void>((resolve) => setTimeout(resolve, 500)),
+          ]);
+
+          // Background motion & completion watcher for animated Arena tasks
+          // (`cups`, `penguin`, `stop`, etc.) during `wait` / Slow gear.
+          motionPollTimer = setInterval(() => {
+            if (busyExecutingBatch || arenaFinishedEarly || !companion?.isConnected) {
+              return;
+            }
+            messageQueue = messageQueue
+              .then(async () => {
+                if (
+                  busyExecutingBatch ||
+                  arenaFinishedEarly ||
+                  !companion?.isConnected
+                ) {
+                  return;
+                }
+                await pushCompanionViewportFrame({
+                  observeDedup: false,
+                  skipIfUnchanged: true,
+                });
+                const liveCompletion = await page.inspectCompletion();
+                if (liveCompletion.pageTextExcerpt) {
+                  pageTextExcerpt = liveCompletion.pageTextExcerpt;
+                }
+                if (liveCompletion.statusText) {
+                  arenaStatusText = liveCompletion.statusText;
+                }
+                if (liveCompletion.score !== null) {
+                  score = liveCompletion.score;
+                }
+                if (liveCompletion.finished && !arenaFinishedEarly) {
+                  passed = liveCompletion.passed;
+                  arenaFinishedEarly = true;
+                  if (host) {
+                    void host.stopSession("user_stop");
+                  }
+                }
+              })
+              .catch(() => {});
+          }, 180);
+          motionPollTimer.unref?.();
+
+          const taskTimeoutTimer = setTimeout(() => {
+            timedOut = true;
+            if (host) {
+              void host.stopSession("user_stop");
+            }
+          }, taskTimeoutMs);
+          taskTimeoutTimer.unref?.();
+
+          const taskPrompt = buildArenaLiveTaskPrompt({
             task,
-            step,
-            maxSteps,
             lang,
             seed,
             pageContext,
-            previousReceipt,
-            arenaStatusText,
-            dedupedBlobKey: dedupDecision.isDuplicate
-              ? dedupDecision.blobKey
-              : null,
           });
 
-          if (dedupDecision.isDuplicate) {
-            ledger.appendUser(userPrompt);
-          } else {
-            const frameRef = frameToLedgerRef({
-              seq: frameSeq,
-              bytes: jpegBytes,
-              width: LIVE_EVAL_VIEWPORT.width,
-              height: LIVE_EVAL_VIEWPORT.height,
-              mimeType: "image/jpeg",
-              timestampMs: now(),
-            });
-            ledger.appendUser(userPrompt, { frames: [frameRef] });
-            ledger.pruneOlderImages(maxRecentImages);
+          let turnResult;
+          try {
+            turnResult = await host.runTurn(taskPrompt, { mode: "drive" });
+          } finally {
+            clearTimeout(taskTimeoutTimer);
+            if (motionPollTimer) {
+              clearInterval(motionPollTimer);
+              motionPollTimer = undefined;
+            }
           }
 
-          const messages = ledger.buildMessages();
-          const effectiveTimeoutMs = Math.max(
-            1_000,
-            Math.min(stepTimeoutMs, remainingMs),
-          );
+          await messageQueue;
+          runtimeSnapshot = host.getFullDuplexRuntimeSnapshot();
 
-          const vlmResp = await callVlmChatCompletion({
-            vlm: options.vlm,
-            messages,
-            temperature,
-            maxTokens: maxTokensPerStep,
-            timeoutMs: effectiveTimeoutMs,
-            fetchImpl,
-          });
+          stepsTaken = turnResult.telemetry.turnsUsed;
+          parseErrors = turnResult.parseErrors.length;
+          promptTokens =
+            usageAcc.promptTokens > 0
+              ? usageAcc.promptTokens
+              : turnResult.telemetry.inputTokens;
+          completionTokens =
+            usageAcc.completionTokens > 0
+              ? usageAcc.completionTokens
+              : turnResult.telemetry.outputTokens;
+          cachedTokens =
+            usageAcc.cachedTokens > 0
+              ? usageAcc.cachedTokens
+              : (turnResult.telemetry.cachedInputTokens ?? 0);
+          dailyTokensUsed = usageAcc.dailyTokensUsed;
 
-          promptTokens += vlmResp.promptTokens;
-          completionTokens += vlmResp.completionTokens;
-          cachedTokens += vlmResp.cachedTokens;
-          ledger.recordUsage({
-            promptTokens: vlmResp.promptTokens,
-            cachedTokens: vlmResp.cachedTokens,
-          });
-          budgetGuard.recordTokens(
-            vlmResp.promptTokens + vlmResp.completionTokens,
-          );
+          if (
+            firstActionMs === null &&
+            turnResult.telemetry.ttfaMs !== undefined
+          ) {
+            firstActionMs = turnResult.telemetry.ttfaMs;
+          }
 
-          const parsed = parseModelActions(vlmResp.content);
-          parseErrors += parsed.parseErrors.length;
+          const finalCompletion = await page.inspectCompletion();
+          pageTextExcerpt = finalCompletion.pageTextExcerpt || pageTextExcerpt;
+          if (finalCompletion.statusText) {
+            arenaStatusText = finalCompletion.statusText;
+          }
+          if (finalCompletion.score !== null) {
+            score = finalCompletion.score;
+          }
+          if (finalCompletion.finished) {
+            passed = finalCompletion.passed;
+          } else if (turnResult.doneSummary && !arenaStatusText) {
+            arenaStatusText = `Model emitted done: ${turnResult.doneSummary}`;
+          }
 
-          const assistantRecord =
-            parsed.sanitizedLines.length > 0
-              ? parsed.sanitizedLines.join("\n")
-              : vlmResp.content.slice(0, 300) || "noop";
-          ledger.appendAssistant(assistantRecord);
-
-          let stepExecuted = 0;
-          let sawDone = false;
-          if (parsed.commands.length > 0) {
-            const execSummary = await executeReflexCommandsOnPage(
-              page,
-              parsed.commands,
-              LIVE_EVAL_VIEWPORT,
+          if (usageAcc.budgetError) {
+            errorMsg = usageAcc.budgetError;
+          } else if (timedOut && !finalCompletion.finished) {
+            errorMsg = `Task timeout after ${taskTimeoutMs}ms`;
+          } else if (
+            !turnResult.ok &&
+            !arenaFinishedEarly &&
+            !turnResult.cancelledReason
+          ) {
+            const rawErr = turnResult.error ?? "LiveSkydiveHost turn failed";
+            const normalizedErr = rawErr.replace(
+              /^Chat completion failed with HTTP (\d+)/i,
+              "VLM HTTP $1",
             );
-            stepExecuted = execSummary.executedCount;
-            actionsExecuted += execSummary.executedCount;
-            sawDone = execSummary.sawDone;
-            if (stepExecuted > 0 && firstActionMs === null) {
-              firstActionMs = Math.max(0, now() - taskStartMs);
-            }
-            previousReceipt =
-              execSummary.receipts.length > 0
-                ? execSummary.receipts.join("; ")
-                : "No executable actions produced.";
-          } else {
-            previousReceipt = `Parse error: ${parsed.parseErrors[0] ?? "no valid Reflex command"}. Respond with valid <gear:reflex> line(s) only.`;
-          }
-
-          await page.waitForTimeout(150);
-
-          const postCompletion = await page.inspectCompletion();
-          pageTextExcerpt = postCompletion.pageTextExcerpt;
-          if (postCompletion.statusText) {
-            arenaStatusText = postCompletion.statusText;
-          }
-          if (postCompletion.score !== null) {
-            score = postCompletion.score;
-          }
-
-          options.onStep?.({
-            taskCode: task.code,
-            step,
-            maxSteps,
-            actionsExecuted: stepExecuted,
-            deduped: dedupDecision.isDuplicate,
-            statusText: arenaStatusText,
-          });
-
-          if (postCompletion.finished) {
-            passed = postCompletion.passed;
-            break;
-          }
-          if (sawDone) {
-            if (!arenaStatusText) {
-              arenaStatusText = "Model emitted done";
-            }
-            break;
+            errorMsg = scrubSecrets(normalizedErr, secrets);
           }
         }
       } catch (err) {
         const raw = err instanceof Error ? err.message : String(err);
         errorMsg = scrubSecrets(raw, secrets);
       } finally {
+        if (motionPollTimer) {
+          clearInterval(motionPollTimer);
+        }
+        if (companion) {
+          await companion.close().catch(() => {});
+        }
+        if (host) {
+          if (!runtimeSnapshot) {
+            try {
+              runtimeSnapshot = host.getFullDuplexRuntimeSnapshot();
+            } catch {
+              // Ignore snapshot failure on partial init.
+            }
+          }
+          await host.stop("shutdown").catch(() => {});
+        }
+        rmSync(socketDir, { recursive: true, force: true });
+
         pageViolations = page
           .getExternalNetworkViolations()
           .map((v) => scrubSecrets(`[${task.code}] ${v}`, secrets));
@@ -1873,6 +2949,7 @@ export async function runArenaLiveEval(
           error: errorMsg,
           pageTextExcerpt,
           offlineViolations: pageViolations,
+          ...(runtimeSnapshot ? { runtimeSnapshot } : {}),
         },
         secrets,
       );
@@ -1929,6 +3006,13 @@ export async function runArenaLiveEval(
     0,
   );
 
+  const snapshots = taskResults
+    .map((t) => t.runtimeSnapshot)
+    .filter((s): s is FullDuplexRuntimeSnapshot => s !== undefined);
+  const ttftSamples = snapshots
+    .map((s) => s.lastTtftMs)
+    .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+
   const summary: LiveEvalSummary = {
     totalTasks: taskResults.length,
     passedTasks,
@@ -1943,6 +3027,24 @@ export async function runArenaLiveEval(
     totalTokens: totalPromptTokens + totalCompletionTokens,
     totalDedupedFrames: taskResults.reduce((acc, t) => acc + t.dedupedFrames, 0),
     totalParseErrors: taskResults.reduce((acc, t) => acc + t.parseErrors, 0),
+    totalDualGearTurns: snapshots.reduce((acc, s) => acc + s.dualGearTurns, 0),
+    totalSlowGearCalls: snapshots.reduce((acc, s) => acc + s.slowGearCalls, 0),
+    totalFramesIngested: snapshots.reduce(
+      (acc, s) => acc + s.framesIngested,
+      0,
+    ),
+    totalMotionSamplesRecorded: snapshots.reduce(
+      (acc, s) => acc + s.motionSamplesRecorded,
+      0,
+    ),
+    avgCacheHitRatio:
+      totalPromptTokens > 0
+        ? totalCachedTokens / totalPromptTokens
+        : computeAvg(snapshots.map((s) => s.cacheHitRatio)),
+    avgTtftMs: ttftSamples.length > 0 ? computeAvg(ttftSamples) : null,
+    ...(snapshots[0]?.activeProviderProfile
+      ? { activeProviderProfile: snapshots[0].activeProviderProfile }
+      : {}),
     model: scrubSecrets(options.vlm.model, secrets),
     lang,
     seed,
@@ -1994,7 +3096,10 @@ interface PlaywrightLocatorLike {
 }
 
 interface PlaywrightPageLike {
-  goto(url: string, options?: { waitUntil?: string; timeout?: number }): Promise<unknown>;
+  goto(
+    url: string,
+    options?: { waitUntil?: string; timeout?: number },
+  ): Promise<unknown>;
   setViewportSize(size: { width: number; height: number }): Promise<void>;
   route(
     pattern: string,
@@ -2006,7 +3111,9 @@ interface PlaywrightPageLike {
   ): Promise<void>;
   on(event: string, listener: (...args: unknown[]) => void): void;
   locator(selector: string): PlaywrightLocatorLike;
-  frameLocator(selector: string): { locator(selector: string): PlaywrightLocatorLike };
+  frameLocator(selector: string): {
+    locator(selector: string): PlaywrightLocatorLike;
+  };
   evaluate<R, A = undefined>(fn: (arg: A) => R, arg?: A): Promise<R>;
   screenshot(options: { type: "jpeg"; quality?: number }): Promise<Uint8Array>;
   mouse: {
@@ -2024,6 +3131,8 @@ interface PlaywrightPageLike {
   keyboard: {
     type(text: string, options?: { delay?: number }): Promise<void>;
     press(key: string): Promise<void>;
+    down?(key: string): Promise<void>;
+    up?(key: string): Promise<void>;
   };
   waitForTimeout(ms: number): Promise<void>;
 }
@@ -2062,7 +3171,11 @@ export function isAllowedLoopbackUrl(
 
 export async function createPlaywrightLiveEvalBrowser(
   playwright: PlaywrightLike,
-  options: { readonly headless: boolean },
+  options: {
+    readonly headless: boolean;
+    readonly windowPosition?: { readonly x: number; readonly y: number };
+    readonly windowSize?: { readonly width: number; readonly height: number };
+  },
 ): Promise<LiveEvalBrowserFactory> {
   const chromeCandidates = [
     process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?.trim(),
@@ -2070,9 +3183,21 @@ export async function createPlaywrightLiveEvalBrowser(
   ].filter((p): p is string => Boolean(p));
   const existingChrome = chromeCandidates.find((p) => existsSync(p));
 
+  const launchArgs = ["--enable-unsafe-swiftshader"];
+  if (!options.headless && options.windowPosition) {
+    launchArgs.push(
+      `--window-position=${options.windowPosition.x},${options.windowPosition.y}`,
+    );
+  }
+  if (!options.headless && options.windowSize) {
+    launchArgs.push(
+      `--window-size=${options.windowSize.width},${options.windowSize.height}`,
+    );
+  }
+
   const browser = await playwright.chromium.launch({
     headless: options.headless,
-    args: ["--enable-unsafe-swiftshader"],
+    args: launchArgs,
     ...(existingChrome ? { executablePath: existingChrome } : {}),
   });
 
@@ -2100,7 +3225,10 @@ export async function createPlaywrightLiveEvalBrowser(
 
       page.on("websocket", (ws: unknown) => {
         const wsUrl =
-          ws && typeof ws === "object" && "url" in ws && typeof (ws as { url: unknown }).url === "function"
+          ws &&
+          typeof ws === "object" &&
+          "url" in ws &&
+          typeof (ws as { url: unknown }).url === "function"
             ? String((ws as { url(): string }).url())
             : "unknown";
         if (!isAllowedLoopbackUrl(wsUrl, allowedOrigin)) {
@@ -2127,10 +3255,16 @@ export async function createPlaywrightLiveEvalBrowser(
 
       return {
         async goto(url: string): Promise<void> {
-          await page.goto(url, { waitUntil: "domcontentloaded", timeout: 15_000 });
+          await page.goto(url, {
+            waitUntil: "domcontentloaded",
+            timeout: 15_000,
+          });
           await page.waitForTimeout(250);
         },
-        async setViewportSize(size: { width: number; height: number }): Promise<void> {
+        async setViewportSize(size: {
+          width: number;
+          height: number;
+        }): Promise<void> {
           await page.setViewportSize(size);
         },
         async enterTaskStageIfLobby(
@@ -2165,21 +3299,28 @@ export async function createPlaywrightLiveEvalBrowser(
           let extracted = "";
           const guide = await resolveLocator("#agentGuide");
           if ((await guide.count()) > 0 && (await guide.isVisible())) {
-            const promptLoc = await resolveLocator("#agentGuide #prompt, #prompt");
+            const promptLoc = await resolveLocator(
+              "#agentGuide #prompt, #prompt",
+            );
             if ((await promptLoc.count()) > 0) {
-              extracted =
-                ((await promptLoc.textContent({ timeout: 1_000 }).catch(() => null)) ?? "")
-                  .trim();
+              extracted = (
+                (await promptLoc
+                  .textContent({ timeout: 1_000 })
+                  .catch(() => null)) ?? ""
+              ).trim();
             }
             if (!extracted) {
-              // Some bundles use #agentGuide as a toggle button that reveals #prompt inside a modal.
               await guide.click().catch(() => {});
               await page.waitForTimeout(120);
-              const promptAfter = await resolveLocator("#agentGuide #prompt, #prompt");
+              const promptAfter = await resolveLocator(
+                "#agentGuide #prompt, #prompt",
+              );
               if ((await promptAfter.count()) > 0) {
-                extracted =
-                  ((await promptAfter.textContent({ timeout: 1_000 }).catch(() => null)) ?? "")
-                    .trim();
+                extracted = (
+                  (await promptAfter
+                    .textContent({ timeout: 1_000 })
+                    .catch(() => null)) ?? ""
+                ).trim();
               }
             }
             const closeBtn = await resolveLocator(
@@ -2236,7 +3377,12 @@ export async function createPlaywrightLiveEvalBrowser(
                 .trim()
                 .slice(0, 1200);
               const hasAgentGuide = Boolean(d.querySelector("#agentGuide"));
-              return { title: d.title ?? "", promptText, visibleText, hasAgentGuide };
+              return {
+                title: d.title ?? "",
+                promptText,
+                visibleText,
+                hasAgentGuide,
+              };
             };
 
             const primary = collectFromDoc(doc);
@@ -2346,7 +3492,10 @@ export async function createPlaywrightLiveEvalBrowser(
             const top = readDoc(browserGlobal.document, browserGlobal.window);
             const iframe = browserGlobal.document.querySelector("#cupGame");
             if (iframe?.contentDocument && iframe.contentWindow) {
-              const inner = readDoc(iframe.contentDocument, iframe.contentWindow);
+              const inner = readDoc(
+                iframe.contentDocument,
+                iframe.contentWindow,
+              );
               if (
                 inner.arenaResult ||
                 inner.doneSelectorVisible ||
@@ -2400,6 +3549,18 @@ export async function createPlaywrightLiveEvalBrowser(
         },
         async keyboardPress(key: string): Promise<void> {
           await page.keyboard.press(key);
+        },
+        async keyboardDown(key: string): Promise<void> {
+          if (page.keyboard.down) {
+            await page.keyboard.down(key);
+          } else {
+            await page.keyboard.press(key);
+          }
+        },
+        async keyboardUp(key: string): Promise<void> {
+          if (page.keyboard.up) {
+            await page.keyboard.up(key);
+          }
         },
         async waitForTimeout(ms: number): Promise<void> {
           await page.waitForTimeout(ms);

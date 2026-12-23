@@ -4,7 +4,7 @@
  *
  * Usage:
  *   node benchmarks/arena-harness/src/cli.mjs \
- *     --mode verify|run|live-eval \
+ *     --mode verify|run|live-eval|desktop-app \
  *     --arena-root <path> \
  *     --lang zh|en \
  *     --profile mic-parity|sys-audio \
@@ -70,6 +70,12 @@ const {
   runArenaLiveEval,
 } = await import("./live-eval.ts");
 
+const {
+  DEFAULT_LINGER_MAC_LOG_DIR,
+  createPlaywrightDesktopAppBrowser,
+  runArenaDesktopAppEval,
+} = await import("./desktop-app.ts");
+
 function printHelp() {
   const lines = [
     "Interactive Arena Black-Box Benchmark Harness",
@@ -78,7 +84,7 @@ function printHelp() {
     "  node benchmarks/arena-harness/src/cli.mjs [options]",
     "",
     "Options:",
-    "  --mode <verify|run|live-eval>  Execution mode (default: verify)",
+    "  --mode <verify|run|live-eval|desktop-app> Execution mode (default: verify)",
     "  --arena-root <path>            Read-only external Arena directory or index.html (or ARENA_ROOT env)",
     "  --lang, --locale <zh|en>       Benchmark UI locale (default: zh)",
     "  --profile <mic-parity|sys-audio> Audio capture profile (default: mic-parity)",
@@ -91,7 +97,9 @@ function printHelp() {
     "  --api-key <key>                VLM API key for --mode live-eval (never logged)",
     `  --max-steps <count>            Max VLM action steps per task in live-eval (default: ${DEFAULT_LIVE_EVAL_MAX_STEPS})`,
     `  --step-timeout-ms <ms>         Per-step VLM timeout in live-eval (default: ${DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS})`,
-    `  --task-timeout-ms <ms>         Per-task timeout in live-eval (default: ${DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS})`,
+    `  --task-timeout-ms <ms>         Per-task timeout in live-eval / desktop-app (default: ${DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS})`,
+    `  --linger-log-dir <dir>         Linger desktop log directory for --mode desktop-app (default: ${DEFAULT_LINGER_MAC_LOG_DIR})`,
+    "  --capsule-shortcut <option+space|cmd+shift+space> Skydive capsule hotkey for --mode desktop-app (default: option+space)",
     "  --hardware <label>             Hardware descriptor for scorecard metadata",
     "  --agent-cmd <command>          Black-box agent command for --mode run (reads task JSON on stdin)",
     "  --out, --out-json <report.json> Write JSON output report to path (must be outside --arena-root)",
@@ -122,6 +130,8 @@ function parseArgs(argv, env) {
     maxSteps: DEFAULT_LIVE_EVAL_MAX_STEPS,
     stepTimeoutMs: DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS,
     taskTimeoutMs: DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS,
+    lingerLogDir: env.LINGER_LOG_DIR ?? DEFAULT_LINGER_MAC_LOG_DIR,
+    capsuleShortcut: "option+space",
     hardware: `${os.platform()}-${os.arch()} (${os.cpus().length} cores)`,
     agentCmd: env.ARENA_AGENT_CMD ?? "",
     out: "",
@@ -219,6 +229,21 @@ function parseArgs(argv, env) {
         options.taskTimeoutMs = parsePositiveInt(arg, requireValue(arg, i));
         i += 1;
         break;
+      case "--linger-log-dir":
+        options.lingerLogDir = requireValue(arg, i);
+        i += 1;
+        break;
+      case "--capsule-shortcut": {
+        const shortcut = requireValue(arg, i).trim().toLowerCase();
+        if (shortcut !== "option+space" && shortcut !== "cmd+shift+space") {
+          throw new Error(
+            `Invalid --capsule-shortcut "${shortcut}". Expected "option+space" or "cmd+shift+space".`,
+          );
+        }
+        options.capsuleShortcut = shortcut;
+        i += 1;
+        break;
+      }
       case "--hardware":
         options.hardware = requireValue(arg, i);
         i += 1;
@@ -253,10 +278,11 @@ function parseArgs(argv, env) {
   if (
     options.mode !== "verify" &&
     options.mode !== "run" &&
-    options.mode !== "live-eval"
+    options.mode !== "live-eval" &&
+    options.mode !== "desktop-app"
   ) {
     throw new Error(
-      `Invalid --mode "${options.mode}". Expected "verify", "run", or "live-eval".`,
+      `Invalid --mode "${options.mode}". Expected "verify", "run", "live-eval", or "desktop-app".`,
     );
   }
   if (!isArenaLocale(options.lang)) {
@@ -268,7 +294,8 @@ function parseArgs(argv, env) {
     );
   }
   if (options.headless === undefined) {
-    options.headless = options.mode === "verify" || options.mode === "live-eval";
+    options.headless =
+      options.mode === "verify" || options.mode === "live-eval";
   }
 
   return options;
@@ -629,6 +656,50 @@ async function main() {
   assertOutsideArenaRoot(jsonOutputPath, arenaDir);
   assertOutsideArenaRoot(options.outMd, arenaDir);
 
+  if (options.mode === "desktop-app") {
+    const playwright = await loadOptionalPlaywright();
+    const browserFactory = await createPlaywrightDesktopAppBrowser(playwright);
+
+    const report = await runArenaDesktopAppEval({
+      arenaRoot: arenaDir,
+      browserFactory,
+      taskCodes: options.tasks,
+      lang: options.lang,
+      seed: options.seed,
+      modelLabel: options.modelExplicit
+        ? options.model
+        : "/Applications/Linger.app (live)",
+      taskTimeoutMs: options.taskTimeoutMs,
+      lingerLogDir: options.lingerLogDir,
+      capsuleShortcut: options.capsuleShortcut,
+      onTaskStart(task, logPath) {
+        process.stderr.write(
+          `[desktop-app] starting ${task.code} (${task.id}) [dim=${task.dimension}]${logPath ? ` tailing=${logPath}` : " (no Linger log found yet)"}...\n`,
+        );
+      },
+      onTaskComplete(res) {
+        const snap = res.runtimeSnapshot;
+        const snapNote = snap
+          ? ` profile=${snap.activeProviderProfile} dualTurns=${snap.dualGearTurns} slow=${snap.slowGearCalls} frames=${snap.framesIngested}`
+          : "";
+        process.stderr.write(
+          `[desktop-app] finished ${res.taskId}: passed=${String(res.passed)} score=${String(res.score ?? "-")} steps=${res.stepsTaken} duration=${Math.round(res.durationMs)}ms${snapNote}${res.error ? ` error=${res.error}` : ""}\n`,
+        );
+      },
+    });
+
+    if (jsonOutputPath) {
+      writeOutputFile(jsonOutputPath, JSON.stringify(report, null, 2) + "\n");
+    }
+    if (options.outMd) {
+      writeOutputFile(options.outMd, report.markdown);
+    }
+
+    process.stdout.write(report.markdown + "\n");
+    process.exitCode = report.offlineViolations.length === 0 ? 0 : 1;
+    return;
+  }
+
   if (options.mode === "live-eval") {
     const inferredByokPath =
       !options.byokConfig &&
@@ -667,8 +738,12 @@ async function main() {
         );
       },
       onTaskComplete(res) {
+        const snap = res.runtimeSnapshot;
+        const snapNote = snap
+          ? ` profile=${snap.activeProviderProfile} slow=${snap.slowGearCalls} frames=${snap.framesIngested}`
+          : "";
         process.stderr.write(
-          `[live-eval] finished ${res.taskId}: passed=${String(res.passed)} steps=${res.stepsTaken} actions=${res.actionsExecuted} dedup=${res.dedupedFrames} duration=${Math.round(res.durationMs)}ms${res.error ? ` error=${res.error}` : ""}\n`,
+          `[live-eval] finished ${res.taskId}: passed=${String(res.passed)} steps=${res.stepsTaken} actions=${res.actionsExecuted} dedup=${res.dedupedFrames} duration=${Math.round(res.durationMs)}ms${snapNote}${res.error ? ` error=${res.error}` : ""}\n`,
         );
       },
     });

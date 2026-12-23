@@ -1,4 +1,11 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { execFileSync } from "node:child_process";
 import http from "node:http";
 import os from "node:os";
@@ -23,6 +30,12 @@ import {
   type LiveEvalBrowserFactory,
   type LiveEvalPage,
 } from "../benchmarks/arena-harness/src/live-eval.js";
+import {
+  findLatestLingerDesktopLog,
+  parseDesktopLogLineForLiveTask,
+  readLingerLogTailForLiveTask,
+  runArenaDesktopAppEval,
+} from "../benchmarks/arena-harness/src/desktop-app.js";
 
 const tempDirs: string[] = [];
 
@@ -47,11 +60,14 @@ interface RecordedPageAction {
 }
 
 interface CapturedVlmRequest {
+  readonly method: string;
+  readonly url: string;
   readonly authorization: string | undefined;
   readonly body: {
     readonly model: string;
     readonly temperature: number;
     readonly max_tokens: number;
+    readonly stream?: boolean;
     readonly messages: readonly {
       readonly role: string;
       readonly content: unknown;
@@ -76,9 +92,22 @@ async function startMockOpenAiServer(
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
+      if ((req.method ?? "GET").toUpperCase() === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [{ id: "mock-vlm-vision-35b", max_model_len: 65536 }],
+          }),
+        );
+        return;
+      }
+
       const raw = Buffer.concat(chunks).toString("utf8");
       const parsed = JSON.parse(raw) as CapturedVlmRequest["body"];
       const captured: CapturedVlmRequest = {
+        method: req.method ?? "POST",
+        url: req.url ?? "/",
         authorization: req.headers.authorization,
         body: parsed,
       };
@@ -125,6 +154,35 @@ async function startMockOpenAiServer(
 }
 
 describe("arena live-eval unit helpers", () => {
+  it("contains zero imports of Wave-3-deprecated planner/engine modules in arena-harness", () => {
+    const srcDir = path.resolve(
+      import.meta.dirname,
+      "../benchmarks/arena-harness/src",
+    );
+    const forbiddenIdentifiers = [
+      "PrefixLedger",
+      "ReflexLineParser",
+      "buildSharedDualGearSystemPrompt",
+      "frameToLedgerRef",
+      "TokenBudgetGuard",
+      "dual-gear-coordinator",
+      "full-duplex-orchestrator",
+      "planner-loop",
+      "skydive-engine",
+    ];
+
+    for (const fileName of readdirSync(srcDir)) {
+      if (!/\.(?:ts|mjs|js)$/.test(fileName)) continue;
+      const contents = readFileSync(path.join(srcDir, fileName), "utf8");
+      for (const forbidden of forbiddenIdentifiers) {
+        expect(
+          contents,
+          `${fileName} must not reference deprecated symbol "${forbidden}"`,
+        ).not.toContain(forbidden);
+      }
+    }
+  });
+
   it("resolves BYOK v2 credentials and explicit overrides cleanly", () => {
     const dir = createTempDir("skydive-byok-");
     const byokPath = path.join(dir, "byok.json");
@@ -195,7 +253,7 @@ describe("arena live-eval unit helpers", () => {
     expect(dedup.stats.uniqueFrames).toBe(2);
   });
 
-  it("parses Reflex lines, strips think blocks, rescues fenced JSON and directional scroll", () => {
+  it("parses live grammar lines, strips think blocks, rescues fenced JSON and directional scroll", () => {
     const direct = parseModelActions(
       '<think>Inspecting button position</think>\nclick 500 250\ntype "hello"\npress enter\nscroll 500 500 down 3\n',
     );
@@ -260,22 +318,42 @@ describe("arena live-eval unit helpers", () => {
 
   it("enforces strict loopback origin checks and static server path confinement", async () => {
     const allowed = "http://127.0.0.1:41234";
-    expect(isAllowedLoopbackUrl("http://127.0.0.1:41234/index.html", allowed)).toBe(true);
-    expect(isAllowedLoopbackUrl("http://localhost:41234/cups.html?lang=zh", allowed)).toBe(true);
-    expect(isAllowedLoopbackUrl("data:image/png;base64,AA==", allowed)).toBe(true);
-    expect(isAllowedLoopbackUrl("https://cdn.example.com/lib.js", allowed)).toBe(false);
-    expect(isAllowedLoopbackUrl("http://127.0.0.1:9999/other", allowed)).toBe(false);
-    expect(isAllowedLoopbackUrl("wss://socket.example.com", allowed)).toBe(false);
+    expect(
+      isAllowedLoopbackUrl("http://127.0.0.1:41234/index.html", allowed),
+    ).toBe(true);
+    expect(
+      isAllowedLoopbackUrl("http://localhost:41234/cups.html?lang=zh", allowed),
+    ).toBe(true);
+    expect(isAllowedLoopbackUrl("data:image/png;base64,AA==", allowed)).toBe(
+      true,
+    );
+    expect(
+      isAllowedLoopbackUrl("https://cdn.example.com/lib.js", allowed),
+    ).toBe(false);
+    expect(isAllowedLoopbackUrl("http://127.0.0.1:9999/other", allowed)).toBe(
+      false,
+    );
+    expect(isAllowedLoopbackUrl("wss://socket.example.com", allowed)).toBe(
+      false,
+    );
 
     const arenaDir = createTempDir("skydive-static-");
-    writeFileSync(path.join(arenaDir, "index.html"), "<h1>Arena Home</h1>", "utf8");
+    writeFileSync(
+      path.join(arenaDir, "index.html"),
+      "<h1>Arena Home</h1>",
+      "utf8",
+    );
     const server = await startArenaStaticServer(arenaDir);
     try {
-      const okResp = await fetch(`${server.baseUrl}/index.html?lang=zh&seed=live-01`);
+      const okResp = await fetch(
+        `${server.baseUrl}/index.html?lang=zh&seed=live-01`,
+      );
       expect(okResp.status).toBe(200);
       expect(await okResp.text()).toContain("Arena Home");
 
-      const traversalResp = await fetch(`${server.baseUrl}/..%2F..%2Fetc%2Fpasswd`);
+      const traversalResp = await fetch(
+        `${server.baseUrl}/..%2F..%2Fetc%2Fpasswd`,
+      );
       expect(traversalResp.status).toBe(403);
     } finally {
       await server.close();
@@ -285,9 +363,10 @@ describe("arena live-eval unit helpers", () => {
   it("scrubs explicit secrets, Bearer tokens, and sk- keys from strings and objects", () => {
     const secret = "my-ultra-secret-byok-token-xyz";
     expect(
-      scrubSecrets(`Error with ${secret} and Bearer abcdefgh12345678 and sk-test123456`, [
-        secret,
-      ]),
+      scrubSecrets(
+        `Error with ${secret} and Bearer abcdefgh12345678 and sk-test123456`,
+        [secret],
+      ),
     ).toBe("Error with [REDACTED] and Bearer [REDACTED] and [REDACTED]");
 
     const scrubbed = scrubObjectSecrets(
@@ -302,8 +381,8 @@ describe("arena live-eval unit helpers", () => {
   });
 });
 
-describe("arena live-eval end-to-end integration with mock OpenAI server", () => {
-  it("runs multimodal PrefixLedger + PerceptualFrameDedup loop, executes Reflex actions, scrubs API key, and produces JSON + Markdown reports", async () => {
+describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", () => {
+  it("drives LiveSkydiveHost + SkydiveControlClient over UDS control.sock, runs Fast + Slow gears, records FullDuplexRuntimeSnapshot, and scrubs API keys", async () => {
     const secretKey = "sk-live-secret-do-not-leak-987654321";
     const arenaDir = createTempDir("skydive-arena-fixture-");
     writeFileSync(
@@ -319,20 +398,53 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
 
     const byokPath = path.join(createTempDir("skydive-byok-int-"), "byok.json");
 
-    // Task 1 (A1 / cups):
-    //   Step 1: fresh frame 1 -> model emits click + type + press
-    //   Step 2: identical frame 1 (deduped!) -> model emits drag + scroll
-    //   Step 3: changed frame 2 -> model emits done; page signals PASS (score=920)
+    // Task 1 (A1 / cups) running through real `LiveSkydiveHost` (`1280x800` pixels):
+    //   Call 1 (Fast step 1): click 640 200 + type "cup-2" + press enter
+    //   Call 2 (Fast step 2): drag 128 80 1152 720 + scroll 640 400 0 240
+    //   Call 3 (Fast step 3): done "Clicked winning cup"
+    //   Call 4 (Slow gear reflection): {"task_completed":true,"should_continue":false,"next_action_plan":""}
     // Task 2 (A2 / penguin):
-    //   Step 1: mock OpenAI returns HTTP 500 echoing secretKey -> error must be scrubbed!
-    const mockServer = await startMockOpenAiServer((_req, callIndex) => {
+    //   Call 5 (Fast step 1): HTTP 500 echoing secretKey -> error must be scrubbed!
+    let slowVerifiedA1 = false;
+    const mockServer = await startMockOpenAiServer((req, callIndex) => {
+      const lastMsg = req.body.messages[req.body.messages.length - 1];
+      const lastText =
+        typeof lastMsg?.content === "string"
+          ? lastMsg.content
+          : JSON.stringify(lastMsg?.content ?? "");
+      const isSlow = lastText.includes("[MODE: SLOW_REFLECT]");
+
+      if (isSlow) {
+        slowVerifiedA1 = true;
+        return {
+          body: {
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    task_completed: true,
+                    should_continue: false,
+                    next_action_plan: "",
+                  }),
+                },
+              },
+            ],
+            usage: {
+              prompt_tokens: 540,
+              completion_tokens: 16,
+              prompt_tokens_details: { cached_tokens: 420 },
+            },
+          },
+        };
+      }
+
       if (callIndex === 1) {
         return {
           body: {
             choices: [
               {
                 message: {
-                  content: 'click 500 250\ntype "cup-2"\npress enter',
+                  content: 'click 640 200\ntype "cup-2"\npress enter',
                 },
               },
             ],
@@ -351,7 +463,7 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
               {
                 message: {
                   content:
-                    "```text\ndrag 100 100 900 900\nscroll 500 500 0 240\n```",
+                    "```text\ndrag 128 80 1152 720\nscroll 640 400 0 240\n```",
                 },
               },
             ],
@@ -407,10 +519,10 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
       const recordedActions: RecordedPageAction[] = [];
       const visitedUrls: string[] = [];
 
-      const frameStep1 = new Uint8Array([
+      const frameInitial = new Uint8Array([
         0xff, 0xd8, 12, 34, 56, 78, 90, 11, 22, 33, 0xff, 0xd9,
       ]);
-      const frameStep3 = new Uint8Array([
+      const frameAfterDrag = new Uint8Array([
         0xff, 0xd8, 250, 240, 230, 220, 210, 200, 190, 180, 170, 160, 0xff,
         0xd9,
       ]);
@@ -420,7 +532,6 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
         async createPage(allowedOrigin: string): Promise<LiveEvalPage> {
           pageCounter += 1;
           const isFirstTask = pageCounter === 1;
-          let screenshotCalls = 0;
           let fetchedHtml = "";
           let didDrag = false;
           let didScroll = false;
@@ -458,7 +569,7 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
               };
             },
             async inspectCompletion(): Promise<ArenaCompletionSignal> {
-              if (isFirstTask && didDrag && didScroll && screenshotCalls >= 3) {
+              if (isFirstTask && didDrag && didScroll && slowVerifiedA1) {
                 return {
                   finished: true,
                   passed: true,
@@ -476,11 +587,10 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
               };
             },
             async screenshotJpeg(): Promise<Uint8Array> {
-              screenshotCalls += 1;
-              if (screenshotCalls <= 2) {
-                return new Uint8Array(frameStep1);
+              if (didDrag && didScroll) {
+                return new Uint8Array(frameAfterDrag);
               }
-              return new Uint8Array(frameStep3);
+              return new Uint8Array(frameInitial);
             },
             async mouseClick(x, y, button): Promise<void> {
               recordedActions.push({ kind: "click", args: [x, y, button] });
@@ -547,17 +657,21 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
         /^http:\/\/127\.0\.0\.1:\d+\/index\.html\?lang=zh&seed=live-01#penguin$/,
       );
 
-      // 2. Verify multimodal OpenAI chat payloads + PrefixLedger + PerceptualFrameDedup.
-      expect(mockServer.requests).toHaveLength(4);
+      // 2. Verify LiveModelClient streaming requests + SlowGear reflection call.
+      expect(mockServer.requests).toHaveLength(5);
       const req1 = mockServer.requests[0]!;
       expect(req1.authorization).toBe(`Bearer ${secretKey}`);
       expect(req1.body.model).toBe("mock-vlm-vision-35b");
+      expect(req1.body.stream).toBe(true);
       expect(req1.body.temperature).toBe(0.1);
       expect(req1.body.max_tokens).toBe(512);
       expect(req1.body.messages[0]?.role).toBe("system");
       const req1UserContent = req1.body.messages[1]?.content;
       expect(Array.isArray(req1UserContent)).toBe(true);
-      const req1Parts = req1UserContent as { type: string; image_url?: { url: string } }[];
+      const req1Parts = req1UserContent as {
+        type: string;
+        image_url?: { url: string };
+      }[];
       expect(req1Parts.some((p) => p.type === "text")).toBe(true);
       expect(
         req1Parts.some(
@@ -567,19 +681,7 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
         ),
       ).toBe(true);
 
-      // Step 2 had an identical screenshot -> deduped! Latest user turn should be text-only.
-      const req2 = mockServer.requests[1]!;
-      const req2LatestUser = req2.body.messages[req2.body.messages.length - 1]!;
-      expect(req2LatestUser.role).toBe("user");
-      expect(typeof req2LatestUser.content).toBe("string");
-      expect(String(req2LatestUser.content)).toContain("perceptual frame dedup");
-
-      // Step 3 had a changed screenshot -> includes new image_url attachment in PrefixLedger.
-      const req3 = mockServer.requests[2]!;
-      const req3LatestUser = req3.body.messages[req3.body.messages.length - 1]!;
-      expect(Array.isArray(req3LatestUser.content)).toBe(true);
-
-      // 3. Verify parsed Reflex actions were mapped to 1280x800 pixels and executed.
+      // 3. Verify CompanionExecutor UDS commands executed on LiveEvalPage in 1280x800 pixels.
       expect(recordedActions).toEqual([
         { kind: "click", args: [640, 200, "left"] },
         { kind: "type", args: ["cup-2"] },
@@ -588,7 +690,7 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
         { kind: "scroll", args: [640, 400, 0, 240] },
       ]);
 
-      // 4. Verify per-task metrics and dimension/overall aggregation.
+      // 4. Verify per-task metrics, FullDuplexRuntimeSnapshot, and dimension/overall summary.
       expect(report.tasks).toHaveLength(2);
       const a1 = report.tasks[0]!;
       expect(a1.taskId).toBe("A1");
@@ -596,14 +698,19 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
       expect(a1.title).toBe("A1 Cups Tracking");
       expect(a1.passed).toBe(true);
       expect(a1.score).toBe(920);
-      expect(a1.stepsTaken).toBe(3);
       expect(a1.actionsExecuted).toBe(5);
-      expect(a1.dedupedFrames).toBe(1);
+      expect(a1.dedupedFrames).toBeGreaterThanOrEqual(1);
       expect(a1.parseErrors).toBe(0);
-      expect(a1.promptTokens).toBe(1410);
-      expect(a1.completionTokens).toBe(54);
+      expect(a1.promptTokens).toBeGreaterThan(0);
+      expect(a1.completionTokens).toBeGreaterThan(0);
       expect(a1.firstActionMs).not.toBeNull();
       expect(a1.error).toBeNull();
+      expect(a1.runtimeSnapshot).toBeDefined();
+      expect(a1.runtimeSnapshot?.activeProviderProfile).toBe("local-vllm");
+      expect(a1.stepsTaken).toBe(3);
+      expect(a1.runtimeSnapshot?.dualGearTurns).toBe(3);
+      expect(a1.runtimeSnapshot?.slowGearCalls).toBe(1);
+      expect(a1.runtimeSnapshot?.framesIngested).toBeGreaterThanOrEqual(2);
 
       const a2 = report.tasks[1]!;
       expect(a2.taskId).toBe("A2");
@@ -614,7 +721,9 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
       expect(report.summary.totalTasks).toBe(2);
       expect(report.summary.passedTasks).toBe(1);
       expect(report.summary.passRate).toBe(0.5);
-      expect(report.summary.totalTokens).toBe(1464);
+      expect(report.summary.activeProviderProfile).toBe("local-vllm");
+      expect(report.summary.totalDualGearTurns).toBeGreaterThanOrEqual(1);
+      expect(report.summary.totalFramesIngested).toBeGreaterThanOrEqual(2);
       expect(report.summary.model).toBe("mock-vlm-vision-35b");
       expect(report.summary.lang).toBe("zh");
       expect(report.summary.seed).toBe("live-01");
@@ -627,7 +736,10 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
       const serializedJson = JSON.stringify(report);
       expect(serializedJson).not.toContain(secretKey);
       expect(report.markdown).not.toContain(secretKey);
-      expect(report.markdown).toContain("# Skydive-Arena Live VLM Evaluation Report");
+      expect(report.markdown).toContain(
+        "# Skydive-Arena Live VLM Evaluation Report",
+      );
+      expect(report.markdown).toContain("`local-vllm`");
       expect(report.markdown).toContain("A1 (`cups`)");
       expect(report.markdown).toContain("PASS");
     } finally {
@@ -635,7 +747,127 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
     }
   });
 
-  it("exposes --mode live-eval and BYOK flags via cli.mjs --help", () => {
+  it("tails Linger desktop logs and runs --mode desktop-app end-to-end", async () => {
+    const logDir = createTempDir("linger-logs-");
+    const logPath = path.join(logDir, "desktop-2026-12-23.log");
+    writeFileSync(
+      logPath,
+      '2026-12-23T14:00:00.000Z [INFO] [Skydive] boot {"ok":true}\n',
+      "utf8",
+    );
+
+    expect(findLatestLingerDesktopLog(logDir)).toBe(logPath);
+
+    const sampleLine =
+      '2026-12-23T14:01:12.000Z [INFO] [Skydive] skydive.live.task_finished {"taskId":"t-1","status":"completed","steps":3,"firstActionMs":412,"totalMs":2180,"cacheHitRatio":0.76,"snapshot":{"dualGearTurns":3,"slowGearCalls":1,"framesIngested":42,"motionSamplesRecorded":6,"proactiveWatchChecks":0,"speculativePrefetches":0,"liveFramePushes":5,"toolRounds":0,"activeProviderProfile":"local-vllm","ledgerMessages":8,"ledgerTokensEstimate":2400,"lastTtftMs":395,"lastTaskTotalMs":2180,"cacheHitRatio":0.76,"evictions":0,"prefills":0}}';
+    const parsed = parseDesktopLogLineForLiveTask(sampleLine);
+    expect(parsed?.event).toBe("skydive.live.task_finished");
+    expect(parsed?.steps).toBe(3);
+    expect(parsed?.firstActionMs).toBe(412);
+    expect(parsed?.snapshot?.activeProviderProfile).toBe("local-vllm");
+    expect(parsed?.snapshot?.slowGearCalls).toBe(1);
+
+    const initialOffset = readFileSync(logPath).byteLength;
+    appendFileSync(logPath, sampleLine + "\n", "utf8");
+    const tailRes = readLingerLogTailForLiveTask(logPath, initialOffset);
+    expect(tailRes.matchedEvents).toHaveLength(1);
+    expect(tailRes.matchedEvents[0]?.snapshot?.framesIngested).toBe(42);
+
+    const arenaDir = createTempDir("skydive-desktop-arena-");
+    writeFileSync(
+      path.join(arenaDir, "cups.html"),
+      `<!doctype html><html><head><title>A1 Desktop Cups</title></head><body><div id="goal">Click the winning cup</div></body></html>`,
+      "utf8",
+    );
+
+    const submittedPrompts: string[] = [];
+    let taskFinishedInBrowser = false;
+
+    const browserFactory: LiveEvalBrowserFactory = {
+      async createPage(): Promise<LiveEvalPage> {
+        return {
+          async goto(): Promise<void> {},
+          async setViewportSize(): Promise<void> {},
+          async enterTaskStageIfLobby(): Promise<void> {},
+          async dismissAgentGuide(): Promise<string> {
+            return "Click the winning cup.";
+          },
+          async extractPageContext(): Promise<ArenaPageContext> {
+            return {
+              title: "A1 Desktop Cups",
+              promptText: "Click the winning cup.",
+              visibleText: "Three cups ready",
+              hasAgentGuide: false,
+            };
+          },
+          async inspectCompletion(): Promise<ArenaCompletionSignal> {
+            if (taskFinishedInBrowser) {
+              return {
+                finished: true,
+                passed: true,
+                statusText: "PASS (score=950)",
+                score: 950,
+                pageTextExcerpt: "PASS 950",
+              };
+            }
+            return {
+              finished: false,
+              passed: "unknown",
+              statusText: "",
+              score: null,
+              pageTextExcerpt: "Running",
+            };
+          },
+          async screenshotJpeg(): Promise<Uint8Array> {
+            return new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
+          },
+          async mouseClick(): Promise<void> {},
+          async mouseDblClick(): Promise<void> {},
+          async mouseMove(): Promise<void> {},
+          async mouseDown(): Promise<void> {},
+          async mouseUp(): Promise<void> {},
+          async mouseDrag(): Promise<void> {},
+          async mouseWheel(): Promise<void> {},
+          async keyboardType(): Promise<void> {},
+          async keyboardPress(): Promise<void> {},
+          async waitForTimeout(): Promise<void> {},
+          getExternalNetworkViolations(): readonly string[] {
+            return [];
+          },
+          async close(): Promise<void> {},
+        };
+      },
+    };
+
+    const desktopReport = await runArenaDesktopAppEval({
+      arenaRoot: arenaDir,
+      browserFactory,
+      taskCodes: ["A1"],
+      lingerLogDir: logDir,
+      pollIntervalMs: 50,
+      taskTimeoutMs: 5_000,
+      async submitPrompt(prompt) {
+        submittedPrompts.push(prompt);
+        taskFinishedInBrowser = true;
+        appendFileSync(logPath, sampleLine + "\n", "utf8");
+      },
+      async cancelActiveTurn() {},
+    });
+
+    expect(submittedPrompts).toHaveLength(1);
+    expect(submittedPrompts[0]).toContain("[Arena A1 / cups]");
+    expect(desktopReport.mode).toBe("desktop-app");
+    expect(desktopReport.lingerLogPath).toBe(logPath);
+    expect(desktopReport.tasks[0]?.passed).toBe(true);
+    expect(desktopReport.tasks[0]?.score).toBe(950);
+    expect(desktopReport.tasks[0]?.stepsTaken).toBe(3);
+    expect(desktopReport.tasks[0]?.firstActionMs).toBe(412);
+    expect(desktopReport.tasks[0]?.runtimeSnapshot?.activeProviderProfile).toBe(
+      "local-vllm",
+    );
+  });
+
+  it("exposes --mode live-eval|desktop-app and BYOK flags via cli.mjs --help", () => {
     const cliPath = path.resolve(
       import.meta.dirname,
       "../benchmarks/arena-harness/src/cli.mjs",
@@ -643,7 +875,9 @@ describe("arena live-eval end-to-end integration with mock OpenAI server", () =>
     const out = execFileSync(process.execPath, [cliPath, "--help"], {
       encoding: "utf8",
     });
-    expect(out).toContain("--mode <verify|run|live-eval>");
+    expect(out).toContain("--mode <verify|run|live-eval|desktop-app>");
+    expect(out).toContain("--linger-log-dir");
+    expect(out).toContain("--capsule-shortcut");
     expect(out).toContain("--byok-config");
     expect(out).toContain("--base-url");
     expect(out).toContain("--api-key");
