@@ -24,6 +24,12 @@ import {
   type XaiDelegatedTurnRequest,
   type XaiRealtimeError,
 } from "./xai-realtime.js";
+import {
+  GeminiLiveVoiceProvider,
+  type GeminiGatedActionLineEvent,
+  type GeminiLiveEndpointConfig,
+  type GeminiLiveProviderCallbacks,
+} from "./gemini-live-provider.js";
 
 export const SKYDIVE_COMPANION_MIC_SAMPLE_RATE = 24_000 as const;
 export const SKYDIVE_LOCAL_ASR_SAMPLE_RATE = 16_000 as const;
@@ -33,7 +39,7 @@ export const DEFAULT_VISUAL_FRAME_DIFF_THRESHOLD = 0.015 as const;
 
 export type VoiceTrackId = "off" | "cloud-live" | "local-sidecar" | "native";
 
-export type CloudRealtimeProviderId = "xai" | "openai";
+export type CloudRealtimeProviderId = "xai" | "openai" | "gemini";
 
 export const SKYDIVE_LOOPBACK_WS_TEST_TOKEN: unique symbol = Symbol(
   "skydive.loopback_ws_test_token",
@@ -69,6 +75,17 @@ export interface RealtimeVoiceEndpointConfig {
    * serialized or injected through JSON/IPC payloads [D3-05, Round-1 P1-1].
    */
   readonly loopbackTestToken?: typeof SKYDIVE_LOOPBACK_WS_TEST_TOKEN;
+  /** Optional Gemini Live specific endpoint overrides. */
+  readonly includeApiKeyQueryParam?: GeminiLiveEndpointConfig["includeApiKeyQueryParam"];
+  readonly responseModalities?: GeminiLiveEndpointConfig["responseModalities"];
+  readonly temperature?: GeminiLiveEndpointConfig["temperature"];
+  readonly videoMinIntervalMs?: GeminiLiveEndpointConfig["videoMinIntervalMs"];
+  readonly videoHeartbeatMs?: GeminiLiveEndpointConfig["videoHeartbeatMs"];
+  readonly contextWindowTargetTokens?: GeminiLiveEndpointConfig["contextWindowTargetTokens"];
+  readonly initialResumptionHandle?: GeminiLiveEndpointConfig["initialResumptionHandle"];
+  readonly reconnectBaseDelayMs?: GeminiLiveEndpointConfig["reconnectBaseDelayMs"];
+  readonly socketFactory?: GeminiLiveEndpointConfig["socketFactory"];
+  readonly now?: GeminiLiveEndpointConfig["now"];
 }
 
 export interface SummarizedVoicePendingConfirm {
@@ -212,6 +229,15 @@ export interface RealtimeVoiceProviderCallbacks {
   readonly onStopRequested: (reason: "user_stop") => void;
   readonly onError: (code: string, retryable: boolean) => void;
   readonly onIdleSleep?: () => void;
+  /** Optional Gemini Live action & lifecycle hooks. */
+  readonly safetyGate?: GeminiLiveProviderCallbacks["safetyGate"];
+  readonly getSafetyContext?: GeminiLiveProviderCallbacks["getSafetyContext"];
+  readonly onModelActionLine?: GeminiLiveProviderCallbacks["onModelActionLine"];
+  readonly onApprovedActionLine?: GeminiLiveProviderCallbacks["onApprovedActionLine"];
+  readonly onInterrupted?: GeminiLiveProviderCallbacks["onInterrupted"];
+  readonly onTurnComplete?: GeminiLiveProviderCallbacks["onTurnComplete"];
+  readonly onSetupComplete?: GeminiLiveProviderCallbacks["onSetupComplete"];
+  readonly onSessionResumptionHandle?: GeminiLiveProviderCallbacks["onSessionResumptionHandle"];
 }
 
 /**
@@ -1849,8 +1875,75 @@ export function createRealtimeVoiceProvider(
   if (config.provider === "openai") {
     return new OpenAiRealtimeVoiceProvider(config, callbacks);
   }
-  // Fail-closed for Gemini Live or unknown providers until credential & acceptance
-  // gates close [D3-05].
+  if (config.provider === "gemini") {
+    let callCounter = 0;
+    const onModelActionLine: GeminiLiveProviderCallbacks["onModelActionLine"] =
+      callbacks.onModelActionLine ??
+      (async (event: GeminiGatedActionLineEvent) => {
+        if (!event.allowed || !event.parsed.ok) {
+          return;
+        }
+        const verb = event.parsed.command.verb.trim().toLowerCase();
+        if (verb === "stop" || verb === "cancel") {
+          callbacks.onStopRequested("user_stop");
+          return;
+        }
+        callCounter += 1;
+        await callbacks.onExecuteTurn({
+          callId: `gemini-action-${String(callCounter)}`,
+          instruction: event.rawLine,
+          mode: callbacks.getUserMode(),
+        });
+      });
+
+    return new GeminiLiveVoiceProvider(
+      {
+        apiKey: config.apiKey,
+        webSocketUrl: config.webSocketUrl,
+        includeApiKeyQueryParam: config.includeApiKeyQueryParam,
+        model: config.model,
+        voice: config.voice,
+        responseModalities: config.responseModalities,
+        temperature: config.temperature,
+        instructions: config.instructions,
+        proxyUrl: config.proxyUrl,
+        trustedSystemProxyToken: config.trustedSystemProxyToken,
+        loopbackTestToken: config.loopbackTestToken,
+        handshakeTimeoutMs: config.handshakeTimeoutMs,
+        visualFrameDiffThreshold: config.visualFrameDiffThreshold,
+        videoMinIntervalMs: config.videoMinIntervalMs,
+        videoHeartbeatMs: config.videoHeartbeatMs,
+        contextWindowTargetTokens: config.contextWindowTargetTokens,
+        initialResumptionHandle: config.initialResumptionHandle,
+        maxReconnectAttempts: config.maxReconnectAttempts,
+        reconnectBaseDelayMs: config.reconnectBaseDelayMs,
+        socketFactory: config.socketFactory,
+        now: config.now,
+      },
+      {
+        sessionId: callbacks.sessionId,
+        generation: callbacks.generation,
+        logger: callbacks.logger,
+        getUserMode: callbacks.getUserMode,
+        onAudioDelta: callbacks.onAudioDelta,
+        isInputSuppressed: callbacks.isInputSuppressed,
+        onSpeechStarted: callbacks.onSpeechStarted,
+        onTranscript: callbacks.onTranscript,
+        onAssistantText: callbacks.onAssistantText,
+        onConversation: callbacks.onConversation,
+        onStopRequested: callbacks.onStopRequested,
+        onError: callbacks.onError,
+        safetyGate: callbacks.safetyGate,
+        getSafetyContext: callbacks.getSafetyContext,
+        onModelActionLine,
+        onApprovedActionLine: callbacks.onApprovedActionLine,
+        onInterrupted: callbacks.onInterrupted,
+        onTurnComplete: callbacks.onTurnComplete,
+        onSetupComplete: callbacks.onSetupComplete,
+        onSessionResumptionHandle: callbacks.onSessionResumptionHandle,
+      },
+    );
+  }
   throw new Error(`realtime_provider_${String(config.provider)}_not_enabled`);
 }
 

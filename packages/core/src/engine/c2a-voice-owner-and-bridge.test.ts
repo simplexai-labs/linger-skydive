@@ -278,11 +278,11 @@ describe("C2A VoiceSessionOwner 3-track mutex, RealtimeVoiceProvider & 16k/24k b
   });
 
   it("includes done_summary, answer, and pending_confirm in summarizeTurnResult and runs OpenAI GPT-Live RealtimeVoiceProvider end-to-end [C5, D3-05]", async () => {
-    // 1. Verify Gemini Live is fail-closed disabled until credential & acceptance gates close [D3-05]
+    // 1. Verify unknown realtime providers fail-closed while Gemini Live instantiates cleanly [D3-05]
     expect(() =>
       createRealtimeVoiceProvider(
         {
-          provider: "gemini" as "openai",
+          provider: "unknown" as "openai",
           apiKey: "test-key",
         },
         {
@@ -303,7 +303,33 @@ describe("C2A VoiceSessionOwner 3-track mutex, RealtimeVoiceProvider & 16k/24k b
           onError: () => {},
         },
       ),
-    ).toThrow(/realtime_provider_gemini_not_enabled/);
+    ).toThrow(/realtime_provider_unknown_not_enabled/);
+
+    const geminiProvider = createRealtimeVoiceProvider(
+      {
+        provider: "gemini",
+        apiKey: "test-key",
+      },
+      {
+        sessionId: "s1",
+        generation: 1,
+        getUserMode: () => "drive",
+        onAudioDelta: () => {},
+        onSpeechStarted: () => {},
+        onTranscript: () => {},
+        onAssistantText: () => {},
+        onExecuteTurn: async () => ({
+          turnId: "t1",
+          ok: true,
+          records: [],
+          parseErrors: [],
+        }),
+        onStopRequested: () => {},
+        onError: () => {},
+      },
+    );
+    expect(geminiProvider.providerId).toBe("gemini");
+    await geminiProvider.close();
 
     // 2. Verify buildVoiceTurnSummaryPayload preserves done_summary, answer, and pending_confirm
     const summaryWithAnswer = buildVoiceTurnSummaryPayload({

@@ -7,3 +7,20 @@ export * from "./tts-adapter.js";
 export * from "./voice-intent-router.js";
 export * from "./voice-session.js";
 export * from "./xai-realtime.js";
+export * from "./speculative-preact.js";
+export {
+  DEFAULT_POST_ACTION_COOLDOWN_MS,
+  DEFAULT_WATCH_MIN_CHANGE_RATIO,
+  DEFAULT_WATCH_MIN_INTERVAL_MS,
+  ProactiveWatchController,
+  type ProactiveWatchControllerOptions,
+  type ProactiveWatchEvaluationResult,
+  type ProactiveWatchSkipReason,
+  type WatchMemoryCommit,
+  type WatchPatch as ProactiveWatchPatch,
+  type WatchProbeCommand,
+  type WatchProbeFrame,
+  type WatchProbeResult,
+} from "./proactive-watch.js";
+export * from "./onset-frame-anchor.js";
+export * from "./gemini-live-provider.js";
