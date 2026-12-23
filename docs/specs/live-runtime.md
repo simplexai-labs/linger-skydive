@@ -628,3 +628,64 @@ interface LiveModel { streamFast(m: ChatMessage[], s: AbortSignal): AsyncIterabl
   prefill(m: ChatMessage[], s: AbortSignal): Promise<void>; detectMaxModelLen(): Promise<number|undefined>;
   readonly lastTtftMs?: number; readonly lastUsage?: Usage }
 ```
+
+
+---
+
+## 18. Local Live Voice Upgrade (Periodic Sliding-Window STT & Silero Neural VAD)
+
+No new user toggles or settings switches are introduced. These behaviours are
+unconditionally active on the local STT track (`local-live` / hands-free and
+non-hold local STT).
+
+### 18.1 Periodic Mid-Speech Sliding-Window Partial STT (650 ms)
+
+* While `vad.isActive` during an utterance on the local STT track (with
+  `sttAdapter` configured and `!untilRelease`), the voice controller samples the
+  accumulated utterance PCM buffer every **650 ms** of active speech once
+  `voicedMs >= minVoicedMs` (without waiting for a 380 ms breath pause).
+* Concurrency & cancellation:
+  * Starting a new sliding-window (or `speculative_pause`) STT request aborts
+    any previous still-in-flight speculative STT request (`AbortController`).
+  * Continuing to speak (`speech_resumed` or subsequent voiced chunks) must
+    **not** abort an in-flight sliding-window STT request; it is only superseded
+    by the next 650 ms window, spoken stop, audio clear, or final utterance
+    completion.
+  * **Full-utterance finalization guard**: each speculative STT request records
+    the byte length of the PCM snapshot it transcribed (`pcmByteLength`). When
+    the utterance ends with `finalPcm`, final dispatch may reuse an in-flight or
+    completed speculative transcript **only** when
+    `pending.pcmByteLength === finalPcm.byteLength`; otherwise it aborts any
+    in-flight partial request and transcribes the full `finalPcm` so trailing
+    words are never truncated.
+* Partial-transcript delta throttling in `LiveTriggerRouter`:
+  * Keep filler stripping, `min_chars >= 3`, and per-utterance cap `5`.
+  * After the first speculative trigger in an utterance, subsequent non-instant
+    speculative triggers require at least **4 characters of net change**
+    (length growth `>= 4` or character edit distance `>= 4` on the normalized
+    filler-stripped text) relative to the last triggered partial in the same
+    utterance. Reset on utterance start / final transcript / typed text.
+
+### 18.2 Silero Neural VAD with Automatic `EnergyVAD` Fallback
+
+* Local voice activity detection uses **Silero VAD** (`16 kHz`, `512`-sample /
+  `32 ms` frames, speech probability hysteresis `onset >= 0.50`,
+  `offset >= 0.35`, anti-aliased resampling when input PCM is `24 kHz` or
+  another rate) to separate human speech from mechanical keyboard typing, mouse
+  clicks, and ambient room noise.
+* Native binding discovery:
+  * Auto-load Linger's ABI-stable N-API `@livekit/local-inference` Silero
+    binding (`createVad()`, `VAD_WINDOW_SAMPLES === 512`) from injected factory,
+    workspace `node_modules`, or Linger's installed model-package directories
+    (`~/.simplexai/instances/desktop/data/agent/models/node_modules/@livekit/local-inference-<triple>`
+    and `~/.linger-canary/instances/desktop/data/agent/models/node_modules/@livekit/local-inference-<triple>`,
+    plus `SIMPLEXAI_HOME` override and Windows `%USERPROFILE%` equivalent).
+  * Warm-check with one silent 512-sample frame on open. If the native binding
+    is absent or throws at load or prediction time, log one warning and
+    transparently fall back to `EnergyVAD` so voice startup never blocks or
+    fails.
+* Barge-in noise immunity:
+  * When `SileroVAD` is active (`vadBackend === "silero"`), local barge-in and
+    voiced-sample accumulation require neural speech confirmation (not raw dBFS
+    amplitude spikes alone), preventing keyboard clacks from false-interrupting
+    active tasks or TTS playback.
