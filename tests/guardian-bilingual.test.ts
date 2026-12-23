@@ -2,12 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   GuardianClassifier,
   LineParser,
-  StreamingCommandEmitter,
   isSensitiveOperation,
-  resolveTier0Command,
   type AxElementEntry,
-  type MediaFrameMetaData,
-  type VisualLabel,
 } from "../packages/core/src/index.js";
 
 // Keep this behavioral corpus aligned with GuardianVocabularyTests in SkydiveKit.
@@ -129,45 +125,6 @@ function button(name: string, role = "AXButton"): AxElementEntry {
   };
 }
 
-function tier0(label: string, names: string[], visualLabels: VisualLabel[]) {
-  const frameMeta: MediaFrameMetaData = {
-    seq: 1,
-    frame_gen: 1,
-    display_id: 1,
-    width: 800,
-    height: 600,
-    scale: 1,
-    active_display_rect: [0, 0, 800, 600],
-    frontmost_bundle_id: bundle,
-    displays: [],
-    cursor: { x: 12, y: 15 },
-    visual_labels: visualLabels,
-  };
-  return resolveTier0Command({
-    userText: 'click "' + label + '"',
-    mode: "drive",
-    coordinateSpace: "pixels",
-    frameMeta,
-    axElements: {
-      table_id: "current",
-      frame_seq: 1,
-      target_bundle_id: bundle,
-      target_pid: 111,
-      truncated: false,
-      elements: names.map((name) => button(name)),
-    },
-  });
-}
-
-const context = {
-  mode: "drive" as const,
-  allowLiveTyping: true,
-  protectedApp: false,
-  secureInput: false,
-  hasHeldModifiers: false,
-  batchSeq: 1,
-};
-
 describe("Bilingual Guardian", () => {
   it.each(all)(
     "requires local confirmation for %s on AX, OCR, keyboard and menu targets",
@@ -211,8 +168,6 @@ describe("Bilingual Guardian", () => {
           })
         ).outcome,
       ).toBe("confirm");
-      expect(tier0(word, [word], [])).toBeUndefined();
-      expect(tier0(word, [], [visual])).toBeUndefined();
     },
   );
 
@@ -241,22 +196,6 @@ describe("Bilingual Guardian", () => {
         label,
       ).toBe("confirm");
     }
-  });
-
-  it("does not resolve an innocent AX caption over a dangerous OCR hit", () => {
-    const risk = {
-      text: "\u786e\u8ba4\u652f\u4ed8",
-      bounds: button("Next").bounds,
-    };
-    expect(tier0("Next", ["Next"], [risk])).toBeUndefined();
-    expect(tier0("Next", ["Next", "Delete"], [])).toBeUndefined();
-    expect(
-      tier0("Next", [], [{ ...risk, text: "Next", ax_actionable: true }, risk]),
-    ).toBeUndefined();
-    expect(
-      tier0("Next", ["Next"], [{ ...risk, bounds: [210, 110, 20, 20] }])
-        ?.lines[0],
-    ).toBe("press #1");
   });
 
   it("checks the entire menu path and requires an actual control for a sensitive request", async () => {
@@ -329,36 +268,6 @@ describe("Bilingual Guardian", () => {
           word,
         ).toBe("confirm");
       }
-    }
-  });
-
-  it("cancels a multi-part type body with a risky suffix before readiness", () => {
-    for (const word of [
-      ...all,
-      "\u53d1" + " ".repeat(30) + "\u9001",
-      "se" + "\u2060".repeat(30) + "nd",
-    ]) {
-      const emitter = new StreamingCommandEmitter();
-      const prefix = "An otherwise ordinary line of text and ";
-      const parts = ['type "' + prefix, ...word, '"\n'];
-      const chunks = parts.map((part) => emitter.pushChunk(part, context));
-      const updates = chunks.flatMap((chunk) => chunk.updates);
-      expect(
-        updates.filter((u) => u.op === "cancelled"),
-        word,
-      ).toHaveLength(1);
-      expect(
-        updates.some((u) => u.op === "ready"),
-        word,
-      ).toBe(false);
-      expect(chunks.at(-1)?.completedLines[0]).toMatchObject({
-        cancelled: true,
-        streamedTypeHandled: false,
-      });
-      expect(
-        prefix.startsWith(updates.map((u) => u.append ?? "").join("")),
-        word,
-      ).toBe(true);
     }
   });
 });

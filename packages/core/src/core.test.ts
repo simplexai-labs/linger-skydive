@@ -3,10 +3,8 @@ import {
   BINARY_KIND_JPEG,
   DisplayFrameFence,
   FakeModelAdapter,
-  FrameRing,
   LineParser,
   MultiDisplayComposition,
-  PlannerLoop,
   SafetyGate,
   SkydiveControlClient,
   SkydiveControlServer,
@@ -178,76 +176,6 @@ describe("@open-skydive/core self-check", () => {
     expect(prompt.user).toContain("Poke Survivor gameplay context");
     expect(prompt.user).toContain("Use short WASD movement intervals");
     expect(prompt.user).toContain("Prioritize safe visible pickups");
-  });
-
-  it("yields cooperatively on notifyUserInteraction and resumes on the next step without cancelling", async () => {
-    const composition = new MultiDisplayComposition();
-    const fence = new DisplayFrameFence(composition);
-    const frameRing = new FrameRing(4);
-    const nowRef = { ms: 1000 };
-    const seenFeedback: string[][] = [];
-    let callCount = 0;
-
-    const plannerHolder: { current?: PlannerLoop } = {};
-    const model = {
-      id: "fake:coop-test",
-      provider: "fake" as const,
-      model: "coop-test",
-      supportsVision: true,
-      async *planStream(
-        input: Parameters<FakeModelAdapter["planStream"]>[0],
-      ): AsyncIterable<string> {
-        callCount += 1;
-        seenFeedback.push([...(input.feedback ?? [])]);
-        if (callCount === 1) {
-          yield "click 400 300\n";
-          // Simulate human moving mouse during step 1
-          plannerHolder.current?.notifyUserInteraction("pointer");
-          nowRef.ms += 700;
-        } else {
-          yield "done\n";
-        }
-      },
-    };
-
-    const labels: string[] = [];
-    const planner = new PlannerLoop({
-      model,
-      safetyGate: new SafetyGate(),
-      composition,
-      fence,
-      frameRing,
-      sink: {
-        sendLabelUpdated: (_state, label) => {
-          labels.push(label);
-        },
-        sendSafetyStarted: () => {},
-        sendSafetyFinished: () => {},
-        sendCommands: () => true,
-        sendConfirmRequest: () => {},
-        sendSay: () => {},
-        sendInkDraw: () => {},
-        sendInkClear: () => {},
-      },
-      nowMs: () => nowRef.ms,
-    });
-    plannerHolder.current = planner;
-
-    const result = await planner.runTurn({
-      userText: "click target",
-      mode: "drive",
-      coordinateSpace: "norm1000",
-      requiresVision: false,
-      maxTurns: 3,
-    });
-
-    expect(result.ok).toBe(true);
-    expect(result.cancelledReason).toBeUndefined();
-    expect(callCount).toBe(2);
-    expect(seenFeedback[1]?.some((f) => f.includes("user interacted"))).toBe(
-      true,
-    );
-    expect(labels.some((l) => l.includes("Planning ("))).toBe(false);
   });
 
   it("supports frontier Codex streaming, official annotation aliases, and selected_text prompt context", () => {

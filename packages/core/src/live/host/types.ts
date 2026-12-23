@@ -1,7 +1,6 @@
 /**
  * Host option, setting-reply, and turn-result contracts for `LiveSkydiveHost`
- * (spec §13). Self-contained inside `live/host/` so Wave 3 can delete
- * `engine/skydive-engine.ts` and `engine/planner-loop.ts` cleanly.
+ * (spec §13).
  */
 
 import type { SkydiveHostEventBus } from "../../engine/host-event-bus.js";
@@ -93,9 +92,8 @@ export interface LiveHostTurnTelemetry {
 }
 
 /**
- * Structurally satisfies legacy `TurnRunResult` consumers (VoiceSession
- * delegated turns, CLI demo checks, arena harness) without importing from
- * `engine/planner-loop.ts`.
+ * Turn execution result returned by `LiveSkydiveHost.runTurn(...)` (used by
+ * VoiceSession delegated turns, CLI demo checks, and Arena evaluation).
  */
 export interface LiveHostTurnResult {
   readonly turnId: string;
@@ -265,78 +263,6 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly liveFrameStore?: LiveFrameStoreController;
   readonly liveLoop?: LiveLoopController;
   readonly liveTriggerRouter?: LiveTriggerRouterController;
-
-  // Deprecated legacy options accepted and ignored for step-1 source compatibility (spec §13).
-  /** @deprecated Removed in live runtime. */
-  readonly fastDecider?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly enableModelFastDecider?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly enableLiveTyping?: boolean;
-  /** @deprecated Removed in live runtime. */
   readonly voiceRouterModel?: VoiceRouterModel;
-  /** @deprecated Removed in live runtime. */
   readonly voiceRouterTimeoutMs?: number;
-  /** @deprecated Removed in live runtime. */
-  readonly awaitCommandResults?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly commandResultTimeoutMs?: number;
-  /** @deprecated Removed in live runtime. */
-  readonly maxTurns?: number;
-  /** @deprecated Removed in live runtime. */
-  readonly settleTimeoutMs?: number;
-  /** @deprecated Removed in live runtime. */
-  readonly enableTwoStageRoiRefinement?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly cropRoi?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly dualGearDriver?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly enableDualGearInMainLoop?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly tuning?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly unrestrictedExecution?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly disableDefaultOptimizations?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly connectionWarmupEnabled?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly allowVerifiedRequestedRepeat?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly carryProgressAcrossTaskTurns?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly enforceTargetSwapPreDownGuard?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly allowExtendedAnnotationAliases?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly formatActionLabels?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly enforceStrictInterruptionReleaseFence?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly requirePostInterruptFreshFrame?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly replanOnMidTurnDisplaySwitch?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly axCandidateSelectorMode?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly axCandidateSelectorOptions?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly speculativeControlPreselectMode?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly compactionPolicy?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly enableIdlePersistentMotionFilter?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly enable80msSettlerQuietWindow?: boolean;
-  /** @deprecated Removed in live runtime. */
-  readonly roiGroundingCacheMode?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly roiGroundingCacheOptions?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly midTurnSteerPolicy?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly dualSessionArbiterMode?: unknown;
-  /** @deprecated Removed in live runtime. */
-  readonly secondaryLaneModel?: unknown;
 }

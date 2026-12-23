@@ -1,8 +1,7 @@
 /**
- * `LiveSkydiveHost` — drop-in replacement for `SkydiveEngine` wired to the
- * streaming dual-gear live runtime (`LiveLoop`, `LiveFrameStore`,
- * `LiveTriggerRouter`, `LiveModelClient`, `CompanionExecutor`, `LiveMetrics`)
- * (spec §13).
+ * `LiveSkydiveHost` — streaming dual-gear live runtime host (`LiveLoop`,
+ * `LiveFrameStore`, `LiveTriggerRouter`, `LiveModelClient`,
+ * `CompanionExecutor`, `LiveMetrics`) (spec §13).
  */
 
 import { randomUUID } from "node:crypto";
@@ -2325,6 +2324,16 @@ export class LiveSkydiveHost extends EventEmitter {
 
     const source: LiveTaskSource = options.fromSpeech ? "voice" : "text";
     return await this.#runLiveTask(trimmed, source, options);
+  }
+
+  /**
+   * Injects a live speech / system-audio cue note into `LiveLoop` without
+   * triggering user killswitch matching, waking any active `wait` immediately.
+   */
+  pushLiveSpeech(text: string): void {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    this.#loop.pushLive({ speech: trimmed });
   }
 
   async runDryRunCheck(

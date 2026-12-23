@@ -1,14 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   CodexCliModelAdapter,
-  DisplayFrameFence,
-  FrameRing,
-  MultiDisplayComposition,
   OpenAICompatibleModelAdapter,
-  PlannerLoop,
-  SafetyGate,
   resolveModelCapabilities,
-  type MediaFrameMetaData,
   type ModelTurnUsage,
   type PlannerTurnInput,
 } from "../packages/core/src/index.js";
@@ -170,65 +164,6 @@ describe("compatible read-only responses", () => {
   });
 });
 
-function run(response: Response, maxTurns = 1) {
-  const sent: string[] = [];
-  const bodies: string[] = [];
-  const model = new OpenAICompatibleModelAdapter({
-    model: "test",
-    baseUrl: "http://localhost/v1",
-    fetchFn: async (_, init) => {
-      bodies.push(typeof init?.body === "string" ? init.body : "");
-      if (bodies.length === 1) return response;
-      return new Response(content('done "finished"') + done);
-    },
-  });
-  const composition = new MultiDisplayComposition();
-  const frameRing = new FrameRing(2);
-  const frame: MediaFrameMetaData = {
-    seq: 1,
-    frame_gen: 1,
-    display_id: 1,
-    width: 800,
-    height: 600,
-    scale: 1,
-    active_display_rect: [0, 0, 800, 600],
-    displays: [],
-    cursor: { x: 10, y: 20 },
-    capture_monotonic_ms: 100,
-  };
-  composition.updateFromMeta(frame);
-  frameRing.pushMeta(frame);
-  frameRing.pushJpeg(frame.seq, Date.now(), new Uint8Array([1]));
-  const planner = new PlannerLoop({
-    model,
-    composition,
-    frameRing,
-    fence: new DisplayFrameFence(composition),
-    safetyGate: new SafetyGate(),
-    awaitCommandResults: false,
-    sink: {
-      sendLabelUpdated() {},
-      sendSafetyStarted() {},
-      sendSafetyFinished() {},
-      sendConfirmRequest() {},
-      sendSay() {},
-      sendInkClear() {},
-      sendInkDraw() {},
-      sendCommands(data) {
-        sent.push(...data.cmds.map((cmd) => cmd.line));
-        return true;
-      },
-    },
-  });
-  const result = planner.runTurn({
-    userText: "Choose the button",
-    mode: "drive",
-    coordinateSpace: "pixels",
-    maxTurns,
-  });
-  return { result, sent, bodies, requests: () => bodies.length };
-}
-
 describe("OpenAI-compatible stream completion", () => {
   it.each([undefined, false, true])(
     "uses configured Qwen4 thinking state for step budgets (%s)",
@@ -303,45 +238,6 @@ describe("OpenAI-compatible stream completion", () => {
 
   const reasoning =
     'data: {"choices":[{"delta":{"reasoning_content":"click 123 16"}}]}\n\n';
-  it.each([
-    reasoning,
-    content("<thi") + content("nk>click 123 16</thi") + content("nk>"),
-    reasoning + content(" \n<th") + content("ink>private</think>\n "),
-    content("<think>click 123 16</think><think>4</think>"),
-  ])(
-    "discards reasoning and retries the original observation only %#",
-    async (data) => {
-      const turn = run(new Response(data + done), 2);
-      const result = await turn.result;
-      expect(turn.sent).toEqual([]);
-      expect(turn.requests()).toBe(2);
-      expect(result.telemetry).toMatchObject({
-        emptyActionCount: 1,
-        validationRetryCount: 1,
-      });
-      const retry = JSON.parse(turn.bodies[1]!);
-      expect(retry).toMatchObject({ stream: true, temperature: 0 });
-      const prompt = JSON.stringify(retry.messages.at(-1));
-      expect(prompt).toContain("Choose the button");
-      expect(prompt).toContain("empty_action");
-      expect(prompt).toContain("data:image/jpeg;base64,");
-      expect(turn.bodies[1]).not.toMatch(/click 123 16|private/);
-    },
-  );
-
-  it("does not request or dispatch another action from trailing thoughts", async () => {
-    const turn = run(
-      new Response(
-        content("click 123 164\n") +
-          reasoning +
-          content("<think>click 99 99</think>") +
-          done,
-      ),
-    );
-    await turn.result;
-    expect(turn.requests()).toBe(1);
-    expect(turn.sent).toEqual(["click 123 164"]);
-  });
 
   it("cancels only the current generation without consuming a late reply", async () => {
     const task = new AbortController();
@@ -408,27 +304,6 @@ describe("OpenAI-compatible stream completion", () => {
     ]);
   });
 
-  it.each([
-    content("click 123 16") + content("<think>private</think>4"),
-    content("click 123 16") + reasoning + content("4"),
-    content("<think>private\nclick 2 3\n"),
-    content("<think>private</thi"),
-    content("click 123 16<thi"),
-    content("</think>click 1 2"),
-    reasoning + content("</thi") + content("nk>\nclick 1 2\n"),
-    content("<thi") + reasoning + content("nk>hidden</think>click 1 2\n"),
-  ])(
-    "rejects malformed reasoning boundaries without joining actions %#",
-    async (data) => {
-      const turn = run(new Response(data + done));
-      const result = await turn.result;
-      expect(result.ok).toBe(false);
-      expect(result.error).not.toContain("private");
-      expect(turn.sent).toEqual([]);
-      expect(turn.requests()).toBe(1);
-    },
-  );
-
   it("isolates thoughts in Codex text before the planner sees a partial coordinate", async () => {
     const adapter = new CodexCliModelAdapter({
       runner: async function* () {
@@ -492,77 +367,6 @@ describe("OpenAI-compatible stream completion", () => {
     expect(stream.chunks).toEqual([]);
   });
 
-  it.each([
-    ["EOF", ""],
-    ["server error", serverError + done],
-    ["named error event", "event: error\ndata: {}\n\n" + done],
-    ["empty error event", "event: error\n\n" + done],
-    ["choice error", 'data: {"choices":[{"error":{"code":500}}]}\n\n' + done],
-    ["invalid JSON", "data: {private error detail\n\n" + done],
-    ["truncation", finish("length") + done],
-    ["content filter", finish("content_filter") + done],
-    ["late error", finish("stop") + serverError + done],
-    ["text after stop", finish("stop") + content("4") + done],
-  ])("does not dispatch an unterminated coordinate on %s", async (_, tail) => {
-    const turn = run(new Response(content("click 123 16") + tail));
-    const result = await turn.result;
-    expect(turn.sent).toEqual([]);
-    expect(result.ok).toBe(false);
-    expect(result.error).not.toContain("private error detail");
-    expect(turn.requests()).toBe(1);
-  });
-
-  it.each([
-    ["sentinel", done],
-    ["sentinel immediately before EOF", done.trimEnd()],
-    ["stop", finish("stop")],
-    ["stop and sentinel", finish("stop") + done],
-  ])("accepts a final command without a newline after %s", async (_, tail) => {
-    const turn = run(
-      new Response(content("click 123 16") + content("4") + tail),
-    );
-    await turn.result;
-    expect(turn.sent).toEqual(["click 123 164"]);
-  });
-
-  it("streams split UTF-8 intact and accepts usage after a successful stop", async () => {
-    const encoded = new TextEncoder().encode(
-      content('done "完成"') +
-        finish("stop") +
-        'data: {"choices":[],"usage":{"completion_tokens":5}}\r\n\r\n' +
-        done,
-    );
-    const body = new ReadableStream<Uint8Array>({
-      start(controller) {
-        for (const byte of encoded) controller.enqueue(Uint8Array.of(byte));
-        controller.close();
-      },
-    });
-    const turn = run(new Response(body));
-    expect(await turn.result).toMatchObject({ ok: true, doneSummary: "完成" });
-    expect(turn.sent).toEqual([]);
-    expect(turn.requests()).toBe(1);
-  });
-
-  it("streams a complete line before EOF and drops the partial next line", async () => {
-    const channel = new TransformStream<Uint8Array, Uint8Array>();
-    const writer = channel.writable.getWriter();
-    const turn = run(new Response(channel.readable));
-    const bytes = new TextEncoder().encode(
-      ': heartbeat\r\n\r\ndata: {"choices":\r\ndata: [{"delta":{"content":"click 123 16"}}]}\r\n\r\n' +
-        content("4\nclick 200 17"),
-    );
-    for (let i = 0; i < bytes.length; i += 7) {
-      await writer.write(bytes.slice(i, i + 7));
-    }
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    expect(turn.sent).toEqual(["click 123 164"]);
-    await writer.close();
-    expect((await turn.result).ok).toBe(false);
-    expect(turn.sent).toEqual(["click 123 164"]);
-    expect(turn.requests()).toBe(1);
-  });
-
   it("cancels an idle response when a partial command is interrupted", async () => {
     let cancelled = false;
     const usages: ModelTurnUsage[] = [];
@@ -606,16 +410,5 @@ describe("OpenAI-compatible stream completion", () => {
         reasoningExtractionCount: 0,
       },
     ]);
-  });
-
-  it.each([
-    ["EOF", ""],
-    ["error", serverError + done],
-    ["truncation", finish("length") + done],
-  ])("does not retry or extract reasoning after %s", async (_, tail) => {
-    const turn = run(new Response(reasoning + tail));
-    expect((await turn.result).ok).toBe(false);
-    expect(turn.requests()).toBe(1);
-    expect(turn.sent).toEqual([]);
   });
 });

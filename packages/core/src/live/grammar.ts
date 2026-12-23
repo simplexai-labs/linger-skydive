@@ -37,6 +37,50 @@ export type LiveColorName = (typeof LIVE_COLOR_PALETTE)[number];
 
 export const LIVE_DEFAULT_COLOR: LiveColorName = "coral";
 
+/**
+ * Maps common CSS / natural-language color names to the 9 canonical live
+ * palette colors (`coral`, `rose`, `amber`, `gold`, `sky`, `mint`, `violet`,
+ * `white`, `ink`).
+ */
+export const LIVE_COLOR_ALIASES: Readonly<Record<string, LiveColorName>> =
+  Object.freeze({
+    red: "coral",
+    crimson: "coral",
+    salmon: "coral",
+    tomato: "coral",
+    scarlet: "coral",
+    pink: "rose",
+    magenta: "rose",
+    fuchsia: "rose",
+    hotpink: "rose",
+    orange: "amber",
+    tangerine: "amber",
+    yellow: "gold",
+    blue: "sky",
+    cyan: "sky",
+    aqua: "sky",
+    teal: "sky",
+    azure: "sky",
+    navy: "sky",
+    indigo: "sky",
+    green: "mint",
+    lime: "mint",
+    emerald: "mint",
+    olive: "mint",
+    purple: "violet",
+    lavender: "violet",
+    plum: "violet",
+    lilac: "violet",
+    black: "ink",
+    gray: "ink",
+    grey: "ink",
+    charcoal: "ink",
+    slate: "ink",
+    silver: "ink",
+    dark: "ink",
+    white: "white",
+  });
+
 export const LIVE_WAIT_MIN_MS = 50;
 export const LIVE_WAIT_MAX_MS = 2500;
 export const LIVE_HOLD_KEY_MIN_MS = 50;
@@ -169,6 +213,21 @@ export function liveHeldInputDelta(cmd: LiveCommand): -1 | 0 | 1 {
 
 export function isLivePaletteColor(value: string): value is LiveColorName {
   return (LIVE_COLOR_PALETTE as readonly string[]).includes(value);
+}
+
+/**
+ * Resolves a canonical palette color or common CSS color alias to its
+ * canonical `LiveColorName`, returning `undefined` for unrecognized tokens.
+ */
+export function resolveLiveColorName(value: string): LiveColorName | undefined {
+  const lower = value
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .trim()
+    .toLowerCase();
+  if (!lower) return undefined;
+  if (isLivePaletteColor(lower)) return lower;
+  return LIVE_COLOR_ALIASES[lower];
 }
 
 /** Quote a string argument so it round-trips through the parser. */
@@ -425,11 +484,20 @@ function parseWaitMs(text: string): number | undefined {
   return match[2]?.toLowerCase() === "s" ? value * 1000 : value;
 }
 
-function parseColor(text: string): string {
-  const lower = text.trim().toLowerCase();
-  if (isLivePaletteColor(lower)) return lower;
+function resolveColorToken(text: string): string | undefined {
+  const canonical = resolveLiveColorName(text);
+  if (canonical) return canonical;
+  const lower = text
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .trim()
+    .toLowerCase();
   if (/^#[0-9a-f]{6}$/i.test(lower)) return lower;
-  return LIVE_DEFAULT_COLOR;
+  return undefined;
+}
+
+function parseColor(text: string): string {
+  return resolveColorToken(text) ?? LIVE_DEFAULT_COLOR;
 }
 
 function parseOnOff(text: string): boolean {
@@ -684,21 +752,53 @@ function parseVerbArgs(
       return { kind: "overlay", args };
     }
     case "circle": {
-      args.cx = intAt(numeric, 0, "cx");
-      args.cy = intAt(numeric, 1, "cy");
-      args.r = intAt(numeric, 2, "r");
-      if (numeric.length > 3) args.segments = intAt(numeric, 3, "segments");
-      if (numeric.length > 4) throw new ArgError("too_many_args");
+      let circleNumeric = numeric;
+      let trailingColor: string | undefined;
+      if (numeric.length >= 4) {
+        const last = numeric[numeric.length - 1]!;
+        if (parseNumberToken(last.text) === undefined) {
+          trailingColor = resolveColorToken(last.text);
+          if (trailingColor !== undefined) {
+            circleNumeric = numeric.slice(0, -1);
+          }
+        }
+      }
+      args.cx = intAt(circleNumeric, 0, "cx");
+      args.cy = intAt(circleNumeric, 1, "cy");
+      args.r = intAt(circleNumeric, 2, "r");
+      if (circleNumeric.length > 3) {
+        args.segments = intAt(circleNumeric, 3, "segments");
+      }
+      if (circleNumeric.length > 4) throw new ArgError("too_many_args");
+      if (trailingColor !== undefined) {
+        args.color = trailingColor;
+      }
       applyOptions(args, options);
       return { kind: args.color !== undefined ? "overlay" : "gui", args };
     }
     case "ellipse": {
-      args.cx = intAt(numeric, 0, "cx");
-      args.cy = intAt(numeric, 1, "cy");
-      args.rx = intAt(numeric, 2, "rx");
-      args.ry = intAt(numeric, 3, "ry");
-      if (numeric.length > 4) args.angle = intAt(numeric, 4, "angle");
-      if (numeric.length > 5) throw new ArgError("too_many_args");
+      let ellipseNumeric = numeric;
+      let trailingColor: string | undefined;
+      if (numeric.length >= 5) {
+        const last = numeric[numeric.length - 1]!;
+        if (parseNumberToken(last.text) === undefined) {
+          trailingColor = resolveColorToken(last.text);
+          if (trailingColor !== undefined) {
+            ellipseNumeric = numeric.slice(0, -1);
+          }
+        }
+      }
+      args.cx = intAt(ellipseNumeric, 0, "cx");
+      args.cy = intAt(ellipseNumeric, 1, "cy");
+      args.rx = intAt(ellipseNumeric, 2, "rx");
+      args.ry = intAt(ellipseNumeric, 3, "ry");
+      if (ellipseNumeric.length > 4) {
+        args.angle = intAt(ellipseNumeric, 4, "angle");
+      }
+      if (ellipseNumeric.length > 5) throw new ArgError("too_many_args");
+      if (trailingColor !== undefined) {
+        args.color = trailingColor;
+      }
       applyOptions(args, options);
       return { kind: args.color !== undefined ? "overlay" : "gui", args };
     }

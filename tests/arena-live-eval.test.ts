@@ -12,10 +12,14 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET,
+  DEFAULT_LIVE_EVAL_MAX_STEPS,
+  DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET,
   LIVE_EVAL_VIEWPORT,
   PerceptualFrameDedup,
   buildChatCompletionsUrl,
   classifyCompletionFromSignals,
+  computeUncachedTokens,
   isAllowedLoopbackUrl,
   mapNormalizedToViewport,
   normalizePlaywrightKeyCombo,
@@ -314,6 +318,66 @@ describe("arena live-eval unit helpers", () => {
     });
     expect(pending.finished).toBe(false);
     expect(pending.passed).toBe("unknown");
+
+    // Inter-level intermission screen ("下一局 ... 4 秒后自动开始") must NOT mark finished:true,
+    // and must extract 550 from "550 / 1000" rather than 1 from "L1".
+    const intermission = classifyCompletionFromSignals({
+      resultText: "会前改周报 · L1 未通过 550 / 1000",
+      bodyText:
+        "会前改周报 · L1 未通过 550 / 1000 下一局 · L2 4 秒后自动开始 结束并结算",
+    });
+    expect(intermission.finished).toBe(false);
+    expect(intermission.passed).toBe("unknown");
+    expect(intermission.score).toBe(550);
+
+    // Final settlement with "未通过" must classify passed === false (never match "通过" inside "未通过").
+    const finalWeiTongGuo = classifyCompletionFromSignals({
+      resultText: "未通过 550 / 1000",
+      bodyText: "最终结算 · 未通过 550 / 1000",
+    });
+    expect(finalWeiTongGuo.finished).toBe(true);
+    expect(finalWeiTongGuo.passed).toBe(false);
+    expect(finalWeiTongGuo.score).toBe(550);
+
+    // Final settlement with numeric score 0..1000 and no explicit pass/fail text uses score >= 600.
+    const numericBelowThreshold = classifyCompletionFromSignals({
+      doneSelectorVisible: true,
+      scoreText: "550 / 1000",
+      bodyText: "最终得分: 550 / 1000",
+    });
+    expect(numericBelowThreshold.finished).toBe(true);
+    expect(numericBelowThreshold.passed).toBe(false);
+    expect(numericBelowThreshold.score).toBe(550);
+
+    const numericAboveThreshold = classifyCompletionFromSignals({
+      doneSelectorVisible: true,
+      scoreText: "680 / 1000",
+      bodyText: "最终得分: 680 / 1000",
+    });
+    expect(numericAboveThreshold.finished).toBe(true);
+    expect(numericAboveThreshold.passed).toBe(true);
+    expect(numericAboveThreshold.score).toBe(680);
+  });
+
+  it("computes uncached token usage excluding KV-cached prefix tokens", () => {
+    expect(DEFAULT_LIVE_EVAL_MAX_STEPS).toBe(24);
+    expect(DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET).toBe(400_000);
+    expect(DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET).toBe(10_000_000);
+
+    expect(
+      computeUncachedTokens({
+        promptTokens: 150_000,
+        cachedTokens: 135_000,
+        completionTokens: 400,
+      }),
+    ).toBe(15_400);
+    expect(
+      computeUncachedTokens({
+        promptTokens: 1_000,
+        cachedTokens: 2_000,
+        completionTokens: 50,
+      }),
+    ).toBe(50);
   });
 
   it("enforces strict loopback origin checks and static server path confinement", async () => {
@@ -865,6 +929,201 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
     expect(desktopReport.tasks[0]?.runtimeSnapshot?.activeProviderProfile).toBe(
       "local-vllm",
     );
+  });
+
+  it("continues after premature done on Start button, forwards speechSynthesis cues without triggering user stop, and enforces uncached token budget", async () => {
+    const arenaDir = createTempDir("skydive-continuation-arena-");
+    writeFileSync(
+      path.join(arenaDir, "index.html"),
+      `<!doctype html><html><head><title>C1 Audio Stop</title></head><body><div id="goal">Click Start, wait for the spoken Stop cue, then click Stop.</div></body></html>`,
+      "utf8",
+    );
+
+    let clickedStart = false;
+    let clickedStopButton = false;
+    let slowCalls = 0;
+    const queuedSpokenCues: string[] = [];
+
+    const mockServer = await startMockOpenAiServer((req) => {
+      const lastMsg = req.body.messages[req.body.messages.length - 1];
+      const lastText =
+        typeof lastMsg?.content === "string"
+          ? lastMsg.content
+          : JSON.stringify(lastMsg?.content ?? "");
+      const isSlow = lastText.includes("[MODE: SLOW_REFLECT]");
+
+      if (isSlow) {
+        slowCalls += 1;
+        return {
+          body: {
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    task_completed: true,
+                    should_continue: false,
+                    next_action_plan: "",
+                  }),
+                },
+              },
+            ],
+            // High total prompt tokens (90k) with 85k KV-cached -> only 5,020 uncached!
+            usage: {
+              prompt_tokens: 90_000,
+              completion_tokens: 20,
+              prompt_tokens_details: { cached_tokens: 85_000 },
+            },
+          },
+        };
+      }
+
+      if (!clickedStart) {
+        // Round 1: model clicks Start and prematurely emits `done`!
+        return {
+          body: {
+            choices: [
+              {
+                message: {
+                  content: 'click 640 420\ndone "Clicked start button"',
+                },
+              },
+            ],
+            usage: {
+              prompt_tokens: 80_000,
+              completion_tokens: 25,
+              prompt_tokens_details: { cached_tokens: 75_000 },
+            },
+          },
+        };
+      }
+
+      // Round 2 (continuation on SAME LiveSkydiveHost): verify spoken cue arrived in prompt!
+      expect(JSON.stringify(req.body.messages)).toContain(
+        "[Arena spoken audio cue]: 停！",
+      );
+      return {
+        body: {
+          choices: [
+            {
+              message: {
+                content: 'click 640 520\ndone "Clicked stop on spoken cue"',
+              },
+            },
+          ],
+          usage: {
+            prompt_tokens: 95_000,
+            completion_tokens: 30,
+            prompt_tokens_details: { cached_tokens: 90_000 },
+          },
+        },
+      };
+    });
+
+    try {
+      const vlm = resolveVlmEndpointConfig({
+        baseUrl: mockServer.baseUrl,
+        model: "mock-vlm-audio-cont",
+      });
+
+      const browserFactory: LiveEvalBrowserFactory = {
+        async createPage(): Promise<LiveEvalPage> {
+          return {
+            async goto(): Promise<void> {},
+            async setViewportSize(): Promise<void> {},
+            async enterTaskStageIfLobby(): Promise<void> {},
+            async dismissAgentGuide(): Promise<string> {
+              return "Click Start, then click Stop when you hear the spoken cue.";
+            },
+            async extractPageContext(): Promise<ArenaPageContext> {
+              return {
+                title: "C1 Audio Stop",
+                promptText:
+                  "Click Start, then click Stop when you hear the spoken cue.",
+                visibleText: clickedStart ? "Listening..." : "Start",
+                hasAgentGuide: false,
+              };
+            },
+            async inspectCompletion(): Promise<ArenaCompletionSignal> {
+              if (clickedStart && clickedStopButton && slowCalls >= 2) {
+                return {
+                  finished: true,
+                  passed: true,
+                  statusText: "通过 940 / 1000",
+                  score: 940,
+                  pageTextExcerpt: "通过 940 / 1000",
+                };
+              }
+              return {
+                finished: false,
+                passed: "unknown",
+                statusText: "",
+                score: null,
+                pageTextExcerpt: clickedStart ? "Playing..." : "Waiting to start",
+              };
+            },
+            async screenshotJpeg(): Promise<Uint8Array> {
+              return new Uint8Array([
+                0xff,
+                0xd8,
+                clickedStart ? 99 : 11,
+                clickedStopButton ? 88 : 22,
+                0xff,
+                0xd9,
+              ]);
+            },
+            async mouseClick(_x, y): Promise<void> {
+              if (y === 420) {
+                clickedStart = true;
+                // Simulate window.speechSynthesis.speak("停！") after Start click!
+                queuedSpokenCues.push("停！");
+              } else if (y === 520) {
+                clickedStopButton = true;
+              }
+            },
+            async mouseDblClick(): Promise<void> {},
+            async mouseMove(): Promise<void> {},
+            async mouseDown(): Promise<void> {},
+            async mouseUp(): Promise<void> {},
+            async mouseDrag(): Promise<void> {},
+            async mouseWheel(): Promise<void> {},
+            async keyboardType(): Promise<void> {},
+            async keyboardPress(): Promise<void> {},
+            async drainSpokenCues(): Promise<readonly string[]> {
+              return queuedSpokenCues.splice(0, queuedSpokenCues.length);
+            },
+            async waitForTimeout(): Promise<void> {},
+            getExternalNetworkViolations(): readonly string[] {
+              return [];
+            },
+            async close(): Promise<void> {},
+          };
+        },
+      };
+
+      // Total raw prompt tokens = 355,000 (> 50,000), while uncached tokens = ~20,095 (< 50,000)!
+      const report = await runArenaLiveEval({
+        arenaRoot: arenaDir,
+        vlm,
+        browserFactory,
+        taskCodes: ["C1"],
+        maxSteps: 8,
+        taskTokenBudget: 50_000,
+        stepTimeoutMs: 5_000,
+        taskTimeoutMs: 15_000,
+      });
+
+      const c1 = report.tasks[0]!;
+      expect(c1.error).toBeNull();
+      expect(c1.passed).toBe(true);
+      expect(c1.score).toBe(940);
+      expect(c1.actionsExecuted).toBe(2);
+      expect(c1.stepsTaken).toBeGreaterThanOrEqual(2);
+      expect(c1.promptTokens).toBe(355_000);
+      expect(c1.cachedTokens).toBe(335_000);
+      expect(c1.runtimeSnapshot?.dualGearTurns).toBeGreaterThanOrEqual(2);
+    } finally {
+      await mockServer.close();
+    }
   });
 
   it("exposes --mode live-eval|desktop-app and BYOK flags via cli.mjs --help", () => {

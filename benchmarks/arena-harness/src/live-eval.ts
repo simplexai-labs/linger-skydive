@@ -53,12 +53,12 @@ export const LIVE_EVAL_VIEWPORT = Object.freeze({
   height: 800,
 });
 
-export const DEFAULT_LIVE_EVAL_MAX_STEPS = 12;
+export const DEFAULT_LIVE_EVAL_MAX_STEPS = 24;
 export const DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS = 30_000;
 export const DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS = 120_000;
 export const DEFAULT_LIVE_EVAL_MAX_RECENT_IMAGES = 2;
-export const DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET = 120_000;
-export const DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET = 2_000_000;
+export const DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET = 400_000;
+export const DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET = 10_000_000;
 export const DEFAULT_FRAME_DEDUP_DIFF_THRESHOLD =
   LIVE_PARAMS.activeStreamMinChangeRatio;
 export const DEFAULT_BYOK_CONFIG_PATH = path.join(
@@ -174,6 +174,7 @@ export interface LiveEvalPage {
   keyboardPress(key: string): Promise<void>;
   keyboardDown?(key: string): Promise<void>;
   keyboardUp?(key: string): Promise<void>;
+  drainSpokenCues?(): Promise<readonly string[]>;
   waitForTimeout(ms: number): Promise<void>;
   getExternalNetworkViolations(): readonly string[];
   close(): Promise<void>;
@@ -272,6 +273,8 @@ export interface LiveEvalOptions {
   readonly jpegQuality?: number;
   readonly maxTokensPerStep?: number;
   readonly temperature?: number;
+  readonly taskTokenBudget?: number;
+  readonly dailyTokenBudget?: number;
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
   readonly onTaskStart?: (task: ArenaTaskSpec) => void;
@@ -1641,6 +1644,31 @@ function buildArenaLiveTaskPrompt(params: {
   return lines.join("\n");
 }
 
+const NEGATED_PASS_PHRASES_RE =
+  /未通过|不通过|没通过|未能通过|未完成|没完成/g;
+
+function stripNegatedPassPhrases(text: string): string {
+  return text.replace(NEGATED_PASS_PHRASES_RE, " ");
+}
+
+function parseArenaScoreText(txt: string | undefined): number | null {
+  if (!txt) return null;
+  const slashThousandMatch = /(\d+(?:\.\d+)?)\s*\/\s*1000\b/i.exec(txt);
+  if (slashThousandMatch) {
+    const val = Number(slashThousandMatch[1]);
+    return Number.isFinite(val) ? val : null;
+  }
+  const labeledMatch =
+    /(?:最终得分|总分|得分|分数|成绩|final\s+score|\bscore)\s*(?:[:：=]\s*|\s+)(\d+(?:\.\d+)?)/i.exec(
+      txt,
+    );
+  if (labeledMatch) {
+    const val = Number(labeledMatch[1]);
+    return Number.isFinite(val) ? val : null;
+  }
+  return null;
+}
+
 export function classifyCompletionFromSignals(signals: {
   readonly arenaResult?: unknown;
   readonly resultText?: string;
@@ -1664,6 +1692,7 @@ export function classifyCompletionFromSignals(signals: {
     const statusStr = String(
       obj.status ?? obj.message ?? obj.result ?? "",
     ).trim();
+    const sanitizedStatus = stripNegatedPassPhrases(statusStr);
     const explicitPassed =
       typeof obj.passed === "boolean"
         ? obj.passed
@@ -1675,21 +1704,27 @@ export function classifyCompletionFromSignals(signals: {
       obj.finished === true ||
       explicitPassed !== null ||
       rawScore !== null ||
-      /\b(pass|passed|fail|failed|complete|completed|done)\b/i.test(statusStr);
+      /\b(pass|passed|fail|failed|complete|completed|done)\b|未通过|不通过|通过|失败|完成/i.test(
+        statusStr,
+      );
     if (finished) {
       let passed: boolean | "unknown" = "unknown";
       if (explicitPassed !== null) {
         passed = explicitPassed;
-      } else if (/\b(fail|failed|error|timeout)\b|失败|超时/i.test(statusStr)) {
+      } else if (
+        /\b(fail|failed|error|timeout)\b|未通过|不通过|没通过|失败|超时/i.test(
+          statusStr,
+        )
+      ) {
         passed = false;
       } else if (
         /\b(pass|passed|success|complete|completed|win)\b|通过|成功|完成/i.test(
-          statusStr,
+          sanitizedStatus,
         )
       ) {
         passed = true;
       } else if (rawScore !== null) {
-        passed = rawScore > 0;
+        passed = rawScore >= 600;
       }
       return {
         finished: true,
@@ -1713,26 +1748,43 @@ export function classifyCompletionFromSignals(signals: {
     .map((s) => s.trim())
     .join(" | ");
 
-  const parseScore = (txt: string | undefined): number | null => {
-    if (!txt) return null;
-    const m =
-      /(?:score|得分|分数|成绩)?\s*[:：=]?\s*(\d+(?:\.\d+)?)(?:\s*\/\s*1000)?/i.exec(
-        txt,
-      );
-    if (!m) return null;
-    const n = Number(m[1]);
-    return Number.isFinite(n) ? n : null;
-  };
+  const score =
+    parseArenaScoreText(signals.scoreText) ??
+    parseArenaScoreText(signals.resultText) ??
+    parseArenaScoreText(combinedStatus) ??
+    parseArenaScoreText(bodyExcerpt);
 
-  const score = parseScore(signals.scoreText) ?? parseScore(signals.resultText);
+  // Guard against inter-level intermission screens (e.g.
+  // "L1 未通过 550 / 1000 下一局 · L2 ... 4 秒后自动开始 结束并结算").
+  const nextRoundRe = /(?:下一局|下一关|下一轮|\bnext\s+(?:round|level|stage)\b)/i;
+  const autoStartRe = /(?:自动开始|\bauto[\s-]*start\b)/i;
+  const countdownAutoStartRe =
+    /(?:\d+\s*(?:秒|s)\s*后?\s*自动开始|\bauto[\s-]*start\s+in\s+\d+)/i;
+  const isInterLevelIntermission =
+    ((nextRoundRe.test(combinedStatus) || nextRoundRe.test(bodyExcerpt)) &&
+      (autoStartRe.test(combinedStatus) || autoStartRe.test(bodyExcerpt))) ||
+    countdownAutoStartRe.test(combinedStatus) ||
+    countdownAutoStartRe.test(bodyExcerpt);
+
+  if (isInterLevelIntermission) {
+    return {
+      finished: false,
+      passed: "unknown",
+      statusText: combinedStatus,
+      score,
+      pageTextExcerpt: bodyExcerpt,
+    };
+  }
 
   const passRegex =
-    /\b(?:PASS|PASSED|SUCCESS|COMPLETED|WELL DONE|VICTORY)\b|任务完成|挑战完成|通关|通过|恭喜完成/i;
+    /\b(?:PASS|PASSED|SUCCESS|COMPLETED|WELL DONE|VICTORY)\b|任务完成|挑战完成|挑战成功|通关|恭喜完成|已通过|通过/i;
   const failRegex =
-    /\b(?:FAIL|FAILED|GAME OVER|TIMED OUT|TIMEOUT)\b|失败|挑战失败|未通过|超时/i;
+    /\b(?:FAIL|FAILED|GAME OVER|TIMED OUT|TIMEOUT)\b|未通过|不通过|没通过|挑战失败|任务失败|失败|超时/i;
 
+  const sanitizedCombined = stripNegatedPassPhrases(combinedStatus);
+  const sanitizedExcerpt = stripNegatedPassPhrases(bodyExcerpt);
   const hasPassSignal =
-    passRegex.test(combinedStatus) || passRegex.test(bodyExcerpt);
+    passRegex.test(sanitizedCombined) || passRegex.test(sanitizedExcerpt);
   const hasFailSignal =
     failRegex.test(combinedStatus) || failRegex.test(bodyExcerpt);
 
@@ -1744,12 +1796,12 @@ export function classifyCompletionFromSignals(signals: {
 
   if (finished) {
     let passed: boolean | "unknown" = "unknown";
-    if (hasPassSignal && !hasFailSignal) {
-      passed = true;
-    } else if (hasFailSignal && !hasPassSignal) {
+    if (hasFailSignal && !hasPassSignal) {
       passed = false;
+    } else if (hasPassSignal && !hasFailSignal) {
+      passed = true;
     } else if (score !== null) {
-      passed = score > 0;
+      passed = score >= 600;
     }
     return {
       finished: true,
@@ -2098,11 +2150,23 @@ function isSlowGearRequestBody(rawBody: string | undefined): boolean {
   }
 }
 
+export function computeUncachedTokens(usage: {
+  readonly promptTokens: number;
+  readonly completionTokens: number;
+  readonly cachedTokens: number;
+}): number {
+  return (
+    Math.max(0, usage.promptTokens - usage.cachedTokens) +
+    Math.max(0, usage.completionTokens)
+  );
+}
+
 interface TaskTokenUsageAccumulator {
   promptTokens: number;
   completionTokens: number;
   cachedTokens: number;
-  dailyTokensUsed: number;
+  uncachedTaskTokensUsed: number;
+  uncachedDailyTokensUsed: number;
   budgetError: string | null;
 }
 
@@ -2111,6 +2175,8 @@ function createLiveEvalFetchBridge(params: {
   readonly vlm: ResolvedVlmConfig;
   readonly hostBaseUrl: string;
   readonly stepTimeoutMs: number;
+  readonly taskTokenBudget: number;
+  readonly dailyTokenBudget: number;
   readonly secrets: readonly string[];
   readonly usage: TaskTokenUsageAccumulator;
   readonly onBudgetExceeded: (reason: string) => void;
@@ -2201,21 +2267,21 @@ function createLiveEvalFetchBridge(params: {
       readonly cachedTokens: number;
     }): void => {
       if (u.promptTokens === 0 && u.completionTokens === 0) return;
+      const uncachedDelta = computeUncachedTokens(u);
       params.usage.promptTokens += u.promptTokens;
       params.usage.completionTokens += u.completionTokens;
       params.usage.cachedTokens += u.cachedTokens;
-      params.usage.dailyTokensUsed += u.promptTokens + u.completionTokens;
+      params.usage.uncachedTaskTokensUsed += uncachedDelta;
+      params.usage.uncachedDailyTokensUsed += uncachedDelta;
 
-      const taskTotal =
-        params.usage.promptTokens + params.usage.completionTokens;
-      if (taskTotal > DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET) {
-        const reason = `Token budget exceeded (task=${taskTotal}/${DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET})`;
+      if (params.usage.uncachedTaskTokensUsed > params.taskTokenBudget) {
+        const reason = `Uncached token budget exceeded (task=${params.usage.uncachedTaskTokensUsed}/${params.taskTokenBudget})`;
         params.usage.budgetError = reason;
         params.onBudgetExceeded(reason);
       } else if (
-        params.usage.dailyTokensUsed > DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET
+        params.usage.uncachedDailyTokensUsed > params.dailyTokenBudget
       ) {
-        const reason = `Daily token budget exceeded (${params.usage.dailyTokensUsed}/${DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET})`;
+        const reason = `Daily uncached token budget exceeded (${params.usage.uncachedDailyTokensUsed}/${params.dailyTokenBudget})`;
         params.usage.budgetError = reason;
         params.onBudgetExceeded(reason);
       }
@@ -2385,6 +2451,10 @@ export async function runArenaLiveEval(
     options.taskTimeoutMs ?? DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS;
   const jpegQuality = options.jpegQuality ?? 80;
   const maxTokensPerStep = options.maxTokensPerStep ?? 512;
+  const taskTokenBudget =
+    options.taskTokenBudget ?? DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET;
+  const dailyTokenBudget =
+    options.dailyTokenBudget ?? DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const now = options.now ?? (() => Date.now());
   const secrets = options.vlm.apiKey ? [options.vlm.apiKey] : [];
@@ -2408,7 +2478,7 @@ export async function runArenaLiveEval(
 
   const taskResults: LiveEvalTaskResult[] = [];
   const allOfflineViolations: string[] = [];
-  let dailyTokensUsed = 0;
+  let uncachedDailyTokensUsed = 0;
 
   try {
     for (const task of tasks) {
@@ -2481,7 +2551,8 @@ export async function runArenaLiveEval(
             promptTokens: 0,
             completionTokens: 0,
             cachedTokens: 0,
-            dailyTokensUsed,
+            uncachedTaskTokensUsed: 0,
+            uncachedDailyTokensUsed,
             budgetError: null,
           };
 
@@ -2490,6 +2561,8 @@ export async function runArenaLiveEval(
             vlm: options.vlm,
             hostBaseUrl,
             stepTimeoutMs,
+            taskTokenBudget,
+            dailyTokenBudget,
             secrets,
             usage: usageAcc,
             onBudgetExceeded: () => {
@@ -2650,6 +2723,25 @@ export async function runArenaLiveEval(
             return decision;
           };
 
+          const recentSpokenCues: string[] = [];
+          const drainAndForwardSpokenCues = async (): Promise<void> => {
+            if (!page.drainSpokenCues || !host) return;
+            const cues = await page.drainSpokenCues();
+            for (const rawCue of cues) {
+              const cue = rawCue.trim();
+              if (cue.length > 0) {
+                const formatted = `[Arena spoken audio cue]: ${cue}`;
+                recentSpokenCues.push(formatted);
+                if (recentSpokenCues.length > 12) {
+                  recentSpokenCues.splice(0, recentSpokenCues.length - 12);
+                }
+                if (host.isRunning) {
+                  host.pushLiveSpeech(formatted);
+                }
+              }
+            }
+          };
+
           let messageQueue: Promise<void> = Promise.resolve();
           companion.on("message", (msg: HostToCompanionMessage) => {
             if (msg.type === "session.created") {
@@ -2709,6 +2801,7 @@ export async function runArenaLiveEval(
                     }
 
                     await page.waitForTimeout(40);
+                    await drainAndForwardSpokenCues();
                     const frameDecision = await pushCompanionViewportFrame({
                       observeDedup: true,
                     });
@@ -2771,9 +2864,10 @@ export async function runArenaLiveEval(
             initialFrameIngested,
             new Promise<void>((resolve) => setTimeout(resolve, 500)),
           ]);
+          await drainAndForwardSpokenCues();
 
-          // Background motion & completion watcher for animated Arena tasks
-          // (`cups`, `penguin`, `stop`, etc.) during `wait` / Slow gear.
+          // Background motion, spoken-cue & completion watcher for animated Arena
+          // tasks (`cups`, `penguin`, `stop`, etc.) during `wait` / Slow gear.
           motionPollTimer = setInterval(() => {
             if (busyExecutingBatch || arenaFinishedEarly || !companion?.isConnected) {
               return;
@@ -2787,6 +2881,7 @@ export async function runArenaLiveEval(
                 ) {
                   return;
                 }
+                await drainAndForwardSpokenCues();
                 await pushCompanionViewportFrame({
                   observeDedup: false,
                   skipIfUnchanged: true,
@@ -2813,6 +2908,7 @@ export async function runArenaLiveEval(
           }, 180);
           motionPollTimer.unref?.();
 
+          const taskDeadlineMs = taskStartMs + taskTimeoutMs;
           const taskTimeoutTimer = setTimeout(() => {
             timedOut = true;
             if (host) {
@@ -2821,16 +2917,113 @@ export async function runArenaLiveEval(
           }, taskTimeoutMs);
           taskTimeoutTimer.unref?.();
 
-          const taskPrompt = buildArenaLiveTaskPrompt({
+          let baseRoundPrompt = buildArenaLiveTaskPrompt({
             task,
             lang,
             seed,
             pageContext,
           });
+          let lastDoneSummary: string | undefined;
+          let fallbackInputTokens = 0;
+          let fallbackOutputTokens = 0;
+          let fallbackCachedTokens = 0;
 
-          let turnResult;
           try {
-            turnResult = await host.runTurn(taskPrompt, { mode: "drive" });
+            while (
+              stepsTaken < maxSteps &&
+              !arenaFinishedEarly &&
+              !timedOut &&
+              !usageAcc.budgetError &&
+              now() < taskDeadlineMs
+            ) {
+              await drainAndForwardSpokenCues();
+              const roundPrompt =
+                recentSpokenCues.length > 0
+                  ? `${baseRoundPrompt}\nSpoken audio cues heard so far:\n${recentSpokenCues.join("\n")}`
+                  : baseRoundPrompt;
+              const roundResult = await host.runTurn(roundPrompt, {
+                mode: "drive",
+              });
+              await messageQueue;
+
+              stepsTaken += roundResult.telemetry?.turnsUsed ?? 1;
+              parseErrors += roundResult.parseErrors.length;
+              fallbackInputTokens += roundResult.telemetry?.inputTokens ?? 0;
+              fallbackOutputTokens += roundResult.telemetry?.outputTokens ?? 0;
+              fallbackCachedTokens +=
+                roundResult.telemetry?.cachedInputTokens ?? 0;
+              if (roundResult.doneSummary) {
+                lastDoneSummary = roundResult.doneSummary;
+              }
+              if (
+                firstActionMs === null &&
+                roundResult.telemetry?.ttfaMs !== undefined
+              ) {
+                firstActionMs = roundResult.telemetry.ttfaMs;
+              }
+
+              if (
+                !roundResult.ok &&
+                !arenaFinishedEarly &&
+                !roundResult.cancelledReason
+              ) {
+                const rawErr =
+                  roundResult.error ?? "LiveSkydiveHost turn failed";
+                const normalizedErr = rawErr.replace(
+                  /^Chat completion failed with HTTP (\d+)/i,
+                  "VLM HTTP $1",
+                );
+                errorMsg = scrubSecrets(normalizedErr, secrets);
+                break;
+              }
+
+              const roundCheck = await page.inspectCompletion();
+              pageTextExcerpt = roundCheck.pageTextExcerpt || pageTextExcerpt;
+              if (roundCheck.statusText) {
+                arenaStatusText = roundCheck.statusText;
+              }
+              if (roundCheck.score !== null) {
+                score = roundCheck.score;
+              }
+              if (roundCheck.finished) {
+                passed = roundCheck.passed;
+                break;
+              }
+
+              if (
+                stepsTaken >= maxSteps ||
+                arenaFinishedEarly ||
+                timedOut ||
+                usageAcc.budgetError ||
+                now() >= taskDeadlineMs
+              ) {
+                break;
+              }
+
+              // Model emitted premature `done` (e.g. right after clicking Start)
+              // while gameplay is still active — settle briefly, stream a fresh
+              // frame, and continue on the SAME `LiveSkydiveHost` instance so
+              // the live KV prefix cache is preserved.
+              await page.waitForTimeout(350);
+              await drainAndForwardSpokenCues();
+              await pushCompanionViewportFrame({ observeDedup: true });
+
+              const settleCheck = await page.inspectCompletion();
+              pageTextExcerpt = settleCheck.pageTextExcerpt || pageTextExcerpt;
+              if (settleCheck.statusText) {
+                arenaStatusText = settleCheck.statusText;
+              }
+              if (settleCheck.score !== null) {
+                score = settleCheck.score;
+              }
+              if (settleCheck.finished) {
+                passed = settleCheck.passed;
+                break;
+              }
+
+              baseRoundPrompt =
+                "The interactive Arena stage is still running and has not reached final settlement yet. Observe the current screen (and any spoken cues) and continue acting until the stage finishes.";
+            }
           } finally {
             clearTimeout(taskTimeoutTimer);
             if (motionPollTimer) {
@@ -2842,28 +3035,19 @@ export async function runArenaLiveEval(
           await messageQueue;
           runtimeSnapshot = host.getFullDuplexRuntimeSnapshot();
 
-          stepsTaken = turnResult.telemetry.turnsUsed;
-          parseErrors = turnResult.parseErrors.length;
           promptTokens =
             usageAcc.promptTokens > 0
               ? usageAcc.promptTokens
-              : turnResult.telemetry.inputTokens;
+              : fallbackInputTokens;
           completionTokens =
             usageAcc.completionTokens > 0
               ? usageAcc.completionTokens
-              : turnResult.telemetry.outputTokens;
+              : fallbackOutputTokens;
           cachedTokens =
             usageAcc.cachedTokens > 0
               ? usageAcc.cachedTokens
-              : (turnResult.telemetry.cachedInputTokens ?? 0);
-          dailyTokensUsed = usageAcc.dailyTokensUsed;
-
-          if (
-            firstActionMs === null &&
-            turnResult.telemetry.ttfaMs !== undefined
-          ) {
-            firstActionMs = turnResult.telemetry.ttfaMs;
-          }
+              : fallbackCachedTokens;
+          uncachedDailyTokensUsed = usageAcc.uncachedDailyTokensUsed;
 
           const finalCompletion = await page.inspectCompletion();
           pageTextExcerpt = finalCompletion.pageTextExcerpt || pageTextExcerpt;
@@ -2875,25 +3059,14 @@ export async function runArenaLiveEval(
           }
           if (finalCompletion.finished) {
             passed = finalCompletion.passed;
-          } else if (turnResult.doneSummary && !arenaStatusText) {
-            arenaStatusText = `Model emitted done: ${turnResult.doneSummary}`;
+          } else if (lastDoneSummary && !arenaStatusText) {
+            arenaStatusText = `Model emitted done: ${lastDoneSummary}`;
           }
 
           if (usageAcc.budgetError) {
             errorMsg = usageAcc.budgetError;
           } else if (timedOut && !finalCompletion.finished) {
             errorMsg = `Task timeout after ${taskTimeoutMs}ms`;
-          } else if (
-            !turnResult.ok &&
-            !arenaFinishedEarly &&
-            !turnResult.cancelledReason
-          ) {
-            const rawErr = turnResult.error ?? "LiveSkydiveHost turn failed";
-            const normalizedErr = rawErr.replace(
-              /^Chat completion failed with HTTP (\d+)/i,
-              "VLM HTTP $1",
-            );
-            errorMsg = scrubSecrets(normalizedErr, secrets);
           }
         }
       } catch (err) {
@@ -3081,6 +3254,7 @@ interface PlaywrightBrowserLike {
 }
 
 interface PlaywrightContextLike {
+  addInitScript?(script: (() => void) | string): Promise<void>;
   newPage(): Promise<PlaywrightPageLike>;
   close(): Promise<void>;
 }
@@ -3209,6 +3383,37 @@ export async function createPlaywrightLiveEvalBrowser(
           height: LIVE_EVAL_VIEWPORT.height,
         },
       });
+      if (typeof context.addInitScript === "function") {
+        await context.addInitScript(() => {
+          const g = globalThis as unknown as {
+            __skydiveSpokenCues?: Array<{
+              readonly seq: number;
+              readonly text: string;
+            }>;
+            __skydiveSpokenCueSeq?: number;
+            speechSynthesis?: {
+              speak?: (utterance: { readonly text?: unknown }) => void;
+            };
+          };
+          g.__skydiveSpokenCues = [];
+          g.__skydiveSpokenCueSeq = 0;
+          const synth = g.speechSynthesis;
+          if (synth && typeof synth.speak === "function") {
+            const origSpeak = synth.speak.bind(synth);
+            synth.speak = (utterance: { readonly text?: unknown }) => {
+              const txt = String(utterance?.text ?? "").trim();
+              if (txt.length > 0) {
+                g.__skydiveSpokenCueSeq = (g.__skydiveSpokenCueSeq ?? 0) + 1;
+                g.__skydiveSpokenCues?.push({
+                  seq: g.__skydiveSpokenCueSeq,
+                  text: txt,
+                });
+              }
+              return origSpeak(utterance);
+            };
+          }
+        });
+      }
       const page = await context.newPage();
       const violations: string[] = [];
 
@@ -3561,6 +3766,41 @@ export async function createPlaywrightLiveEvalBrowser(
           if (page.keyboard.up) {
             await page.keyboard.up(key);
           }
+        },
+        async drainSpokenCues(): Promise<readonly string[]> {
+          return page.evaluate(() => {
+            interface CueWindowLike {
+              __skydiveSpokenCues?: Array<{
+                readonly seq: number;
+                readonly text: string;
+              }>;
+            }
+            interface FrameElementLike {
+              readonly contentWindow?: CueWindowLike | null;
+            }
+            const browserGlobal = globalThis as unknown as CueWindowLike & {
+              readonly document: {
+                querySelector(selector: string): FrameElementLike | null;
+              };
+            };
+            const collected: string[] = [];
+            const drainFrom = (w: CueWindowLike | null | undefined): void => {
+              if (!w || !Array.isArray(w.__skydiveSpokenCues)) return;
+              const items = w.__skydiveSpokenCues.splice(
+                0,
+                w.__skydiveSpokenCues.length,
+              );
+              for (const item of items) {
+                if (item && typeof item.text === "string" && item.text.trim()) {
+                  collected.push(item.text.trim());
+                }
+              }
+            };
+            drainFrom(browserGlobal);
+            const iframe = browserGlobal.document.querySelector("#cupGame");
+            drainFrom(iframe?.contentWindow);
+            return collected;
+          });
         },
         async waitForTimeout(ms: number): Promise<void> {
           await page.waitForTimeout(ms);

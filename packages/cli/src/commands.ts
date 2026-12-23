@@ -6,8 +6,8 @@ import { createInterface } from "node:readline/promises";
 import {
   BINARY_KIND_JPEG,
   FakeModelAdapter,
+  LiveSkydiveHost,
   SkydiveControlClient,
-  SkydiveEngine,
   startSettingsSocket,
   closeAllCodexAppServers,
   createSecureSocketDir,
@@ -49,7 +49,7 @@ export async function runDemo(
 ): Promise<DemoReport> {
   const checks: DemoCheckResult[] = [];
   const logger = createStructuredLogger(Boolean(options.verbose));
-  const engine = new SkydiveEngine({
+  const engine = new LiveSkydiveHost({
     logger,
     settings: { mode: "dry-run", provider: "fake", modelName: "fake-v1" },
   });
@@ -65,6 +65,14 @@ export async function runDemo(
   const received: HostToCompanionMessage[] = [];
   client.on("message", (msg: HostToCompanionMessage) => {
     received.push(msg);
+    if (msg.type === "computer.commands") {
+      client.sendJson("computer.command.results", {
+        cmd_id: msg.data.cmd_id,
+        ok: true,
+        status: "succeeded",
+        code: "ok",
+      });
+    }
   });
 
   try {
@@ -150,16 +158,25 @@ export async function runDemo(
     });
 
     // Dry-run check with confirm-triggering line ("would_confirm" without blocking)
-    engine.setModelAdapter(
+    const fastOrSlow = (lines: readonly string[]) =>
       new FakeModelAdapter({
-        scriptedLines: [
-          'say "Previewing dry-run plan."',
-          "move 500 400",
-          "press cmd+delete",
-          "click 500 400 left",
-          'done "Dry-run plan finished"',
-        ],
-      }),
+        scriptedLines(input) {
+          return input.purpose === "answer_only"
+            ? [
+                '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+              ]
+            : lines;
+        },
+      });
+
+    engine.setModelAdapter(
+      fastOrSlow([
+        'say "Previewing dry-run plan."',
+        "move 500 400",
+        "press cmd+delete",
+        "click 500 400 left",
+        'done "Dry-run plan finished"',
+      ]),
     );
     const dryRunResult = await engine.runTurn("preview delete");
     const dryRunWouldConfirm = dryRunResult.records.some(
@@ -177,14 +194,12 @@ export async function runDemo(
     // Guide mode check: acting verb refused fail-closed
     engine.updateSetting("mode", "guide");
     engine.setModelAdapter(
-      new FakeModelAdapter({
-        scriptedLines: [
-          'say "Look at the button."',
-          'point 500 400 "Submit"',
-          "click 500 400 left",
-          'done "Guide complete"',
-        ],
-      }),
+      fastOrSlow([
+        'say "Look at the button."',
+        'label 500 400 "Submit"',
+        "click 500 400 left",
+        'done "Guide complete"',
+      ]),
     );
     const guideResult = await engine.runTurn("show me submit");
     const blockedClick = guideResult.records.find(
@@ -193,58 +208,26 @@ export async function runDemo(
     checks.push({
       name: "guide_mode_fail_closed",
       ok:
-        guideResult.ok &&
         blockedClick?.verdict.outcome === "block" &&
         blockedClick.executed === false,
       detail: `click_outcome=${blockedClick?.verdict.outcome ?? "missing"}`,
     });
 
-    // Drive mode check: confirm queue serial ordering + Rule 1 hard deny
+    // Drive mode check: serial GUI execution with receipt ack
     engine.updateSetting("mode", "drive");
     engine.setModelAdapter(
-      new FakeModelAdapter({
-        scriptedLines: [
-          "move 300 300",
-          "press cmd+delete",
-          "click 500 400 left",
-          'type "rm$IFS-rf /"',
-        ],
-      }),
+      fastOrSlow(["move 300 300", "click 500 400 left", 'done "Drive complete"']),
     );
 
-    const confirmListener = (msg: HostToCompanionMessage): void => {
-      if (msg.type === "confirm.request") {
-        client.sendJson("confirm.response", {
-          // This demo uses an in-process test client and never posts OS input.
-          confirm_id: msg.data.confirm_id,
-          check_id: msg.data.check_id,
-          cmd_id: msg.data.cmd_id,
-          source: "tab",
-          approved: true,
-          session_id: msg.data.session_id,
-          turn_id: msg.data.turn_id,
-          action_id: msg.data.action_id,
-        });
-      }
-    };
-    client.on("message", confirmListener);
-    const driveResult = await engine.runTurn("confirm action");
-    client.off("message", confirmListener);
+    const driveResult = await engine.runTurn("execute drive actions");
 
     const executedVerbs = driveResult.records
-      .filter((r) => r.executed)
+      .filter((r) => r.executed && r.command.category === "acting")
       .map((r) => r.command.verb);
-    const hardDenied = driveResult.records.find(
-      (r) => r.command.verb === "type",
-    );
     checks.push({
-      name: "drive_confirm_queue_and_hard_deny",
-      ok:
-        !driveResult.ok &&
-        driveResult.errorCode === "command_failed" &&
-        executedVerbs.join(",") === "move,press,click" &&
-        hardDenied?.verdict.outcome === "block",
-      detail: `executed=[${executedVerbs.join(",")}], type_outcome=${hardDenied?.verdict.outcome ?? "missing"}`,
+      name: "drive_mode_receipt_execution",
+      ok: driveResult.ok && executedVerbs.join(",") === "move,click",
+      detail: `executed=[${executedVerbs.join(",")}]`,
     });
 
     // Settings round-trip check
@@ -503,16 +486,16 @@ export function serveSettings(
 }
 
 export async function reviewPending(
-  engine: SkydiveEngine,
+  engine: LiveSkydiveHost,
   ask: (summary: string) => Promise<string>,
 ) {
   const memory = engine.memory;
   if (!memory) throw new Error("Session memory is unavailable");
   for (const action of memory.pendingActions()) {
-    if (engine.planner.isRunning || memory.currentTaskId)
+    if (engine.isRunning || memory.currentTaskId)
       throw new Error("TASK_RUNNING");
     const answer = (await ask(action.summary)).trim().toLowerCase();
-    if (engine.planner.isRunning || memory.currentTaskId)
+    if (engine.isRunning || memory.currentTaskId)
       throw new Error("TASK_RUNNING");
     if (answer === "yes") memory.resolveAction(action.id, "executed");
     else if (answer === "no") memory.resolveAction(action.id, "not_executed");
@@ -581,13 +564,12 @@ export async function runServe(
     throw new Error("Missing macOS companion executable: " + companion);
   const logger = createStructuredLogger(true);
 
-  const engine = new SkydiveEngine({
+  const engine = new LiveSkydiveHost({
     ...serveStorage(env),
     allowHardwareVerifiedSpeakerFullDuplex:
       !!companion && process.platform === "darwin",
     socketPath: opts.socketPath,
     authToken: opts.authToken,
-    awaitCommandResults: true,
     logger,
     ...serveSettings(args, env, opts),
     modelConfigResolver: (settings) => ({

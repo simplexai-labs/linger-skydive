@@ -2,10 +2,6 @@ import { createHash } from "node:crypto";
 import net from "node:net";
 import { describe, expect, it } from "vitest";
 
-import {
-  SKYFALL_DEFAULT_OPTIMIZATION_FLAGS,
-  SkydiveEngine,
-} from "../engine/skydive-engine.js";
 import { encodeWebSocketFrame, OPCODE_TEXT } from "../transport/rfc6455.js";
 import { SonioxRealtimeSttAdapter } from "./soniox-stt-adapter.js";
 import { encodePcm16ToWav } from "./stt-adapter.js";
@@ -17,40 +13,6 @@ function computeAccept(key: string): string {
     .update(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
     .digest("base64");
 }
-
-describe("Skyfall default-on optimizations & one-click rollback", () => {
-  it("enables 01A, 08A, 03, 09, 04, 05 by default on real providers and supports one-click rollback", () => {
-    const engine = new SkydiveEngine({
-      settings: { mode: "drive", provider: "codex-cli" },
-    });
-    expect(engine.planner.axCandidateSelectorMode).toBe(
-      SKYFALL_DEFAULT_OPTIMIZATION_FLAGS.axCandidateSelectorMode,
-    );
-    expect(engine.speculativeControlPreselectMode).toBe(
-      SKYFALL_DEFAULT_OPTIMIZATION_FLAGS.speculativeControlPreselectMode,
-    );
-    expect(engine.enableIdlePersistentMotionFilter).toBe(true);
-    expect(engine.enable80msSettlerQuietWindow).toBe(true);
-    expect(engine.roiGroundingCacheMode).toBe("active");
-
-    engine.setDefaultOptimizationsEnabled(false);
-    expect(engine.planner.axCandidateSelectorMode).toBe("off");
-    expect(engine.speculativeControlPreselectMode).toBe("off");
-    expect(engine.enableIdlePersistentMotionFilter).toBe(false);
-    expect(engine.enable80msSettlerQuietWindow).toBe(false);
-    expect(engine.roiGroundingCacheMode).toBe("off");
-
-    const rolledBack = new SkydiveEngine({
-      settings: { mode: "drive", provider: "codex-cli" },
-      disableDefaultOptimizations: true,
-    });
-    expect(rolledBack.planner.axCandidateSelectorMode).toBe("off");
-    expect(rolledBack.speculativeControlPreselectMode).toBe("off");
-    expect(rolledBack.enableIdlePersistentMotionFilter).toBe(false);
-    expect(rolledBack.enable80msSettlerQuietWindow).toBe(false);
-    expect(rolledBack.roiGroundingCacheMode).toBe("off");
-  });
-});
 
 describe("Ambient backchannel & off-mic chatter filter", () => {
   it.each([

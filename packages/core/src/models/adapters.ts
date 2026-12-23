@@ -18,8 +18,13 @@ import {
 } from "../display/composition.js";
 import { LineParser } from "../parser/line-parser.js";
 import { reportedTokens, tokenCount, type TokenUsage } from "./token-usage.js";
-import type { CompactionPolicy } from "../engine/context-compactor.js";
 import type { FastDeciderRequest } from "../safety/fast-decider.js";
+
+export type CompactionPolicy =
+  | "baseline_12_to_6"
+  | "stable_prefix_ablation"
+  | "compact_6_to_3"
+  | "summary_reopen_idle";
 import {
   CodexUpdateUnavailable,
   getSharedCodexAppServer,
@@ -2598,7 +2603,7 @@ export class OpenAIModelAdapter implements ModelAdapter {
         }
       }
 
-      // PlannerLoop flushes a final unterminated command only on normal return.
+      // Flush a final unterminated command only on normal return.
       // A broken connection may have split a coordinate in the middle of a digit.
       signal?.throwIfAborted();
       if (!completed) {

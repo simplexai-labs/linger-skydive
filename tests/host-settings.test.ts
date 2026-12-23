@@ -7,8 +7,8 @@ import {
   type HostToCompanionMessage,
   type SettingsResponseData,
   type SkydiveSettingsSection,
+  LiveSkydiveHost,
   SkydiveControlClient,
-  SkydiveEngine,
   startSettingsSocket,
 } from "../packages/core/src/index.js";
 
@@ -22,7 +22,7 @@ function control(
 }
 
 it("uses native stop and status behavior even when a saved profile advertises other settings", async () => {
-  const engine = new SkydiveEngine({
+  const engine = new LiveSkydiveHost({
     settings: { stopShortcut: "Alt+Q", showInputStatusHUD: false },
   });
   try {
@@ -49,7 +49,7 @@ it("uses native stop and status behavior even when a saved profile advertises ot
 });
 
 it("returns an isolated diagnostic to the control request without saving it or running live commands", async () => {
-  const engine = new SkydiveEngine({
+  const engine = new LiveSkydiveHost({
     settings: { mode: "drive", provider: "fake", sendSystemAudio: true },
   });
   const client = new SkydiveControlClient({
@@ -117,7 +117,7 @@ it("returns an isolated diagnostic to the control request without saving it or r
 });
 
 it("answers settings socket actions by sequence without leaking pending results to the next peer", async () => {
-  const engine = new SkydiveEngine({ settings: { provider: "fake" } });
+  const engine = new LiveSkydiveHost({ settings: { provider: "fake" } });
   const channel = await startSettingsSocket(engine);
   const { SKYDIVE_SETTINGS_SOCKET: path, SKYDIVE_SETTINGS_TOKEN: key } =
     channel.environment;
@@ -177,7 +177,7 @@ it("answers settings socket actions by sequence without leaking pending results 
 });
 
 it("serves standalone settings for the original click and defers to a desktop host", async () => {
-  const engine = new SkydiveEngine();
+  const engine = new LiveSkydiveHost();
   const client = new SkydiveControlClient({
     socketPath: await engine.start(),
     authToken: engine.authToken,
@@ -211,7 +211,7 @@ it("serves standalone settings for the original click and defers to a desktop ho
 });
 
 it("authenticates settings peers, refreshes controls and accepts a new peer after disconnect", async () => {
-  const engine = new SkydiveEngine({ settings: { provider: "fake" } });
+  const engine = new LiveSkydiveHost({ settings: { provider: "fake" } });
   const ready = vi.fn(),
     openSettings = vi.fn(),
     state = vi.fn();
@@ -313,7 +313,7 @@ it("runs diagnostics without releasing or replacing the in-flight visual model",
   const gate = new Promise<void>((resolve) => {
     allow = resolve;
   });
-  const engine = new SkydiveEngine({
+  const engine = new LiveSkydiveHost({
     settings: { provider: "codex-cli" },
     modelAdapter: {
       provider: "codex-cli",
@@ -332,12 +332,10 @@ it("runs diagnostics without releasing or replacing the in-flight visual model",
       requiresVision: false,
       maxTurns: 1,
     });
-    await vi.waitFor(() => expect(engine.planner.isRunning).toBe(true));
-    const model = engine.planner.getModelAdapter();
+    await vi.waitFor(() => expect(engine.isRunning).toBe(true));
     const diagnostic = await engine.runDryRunCheck();
     expect(diagnostic.ok).toBe(true);
     expect(release).not.toHaveBeenCalled();
-    expect(engine.planner.getModelAdapter()).toBe(model);
     allow();
     expect((await turn).doneSummary).toBe("original response");
   } finally {

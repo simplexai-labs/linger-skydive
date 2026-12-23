@@ -301,7 +301,7 @@ export interface QueuedVoiceToolTicket {
 }
 
 /**
- * Strictly serializes voice-delegated `PlannerLoop` turns FIFO so multi-tool
+ * Strictly serializes voice-delegated live host turns FIFO so multi-tool
  * responses never self-cancel with `superseded_by_new_turn`, and suppresses
  * late completions from cancelled/superseded responses or global barge-ins
  * across `response.done` boundaries (`P1-05`, `P1-06`, `R2-P0-04`, `A11`).
