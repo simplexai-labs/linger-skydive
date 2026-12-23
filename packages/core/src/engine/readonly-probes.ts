@@ -270,11 +270,19 @@ export class ReadOnlyProbeExecutor {
     const maxOutputChars = this.maxShellOutputChars;
 
     const shellFile =
-      process.platform === "win32" ? "powershell.exe" : "/bin/zsh";
+      process.platform === "win32"
+        ? "powershell.exe"
+        : fs.existsSync("/bin/zsh")
+          ? "/bin/zsh"
+          : fs.existsSync("/bin/bash")
+            ? "/bin/bash"
+            : "/bin/sh";
     const shellArgs =
       process.platform === "win32"
         ? ["-NoProfile", "-Command", command]
-        : ["-lc", command];
+        : shellFile.endsWith("/sh")
+          ? ["-c", command]
+          : ["-lc", command];
     const cwd = probe.cwd ?? this.#options.workspaceRoot;
 
     return new Promise<ProbeExecutionResult>((resolve) => {
