@@ -168,10 +168,11 @@ const SHARED_SITE_ALIASES: Readonly<Record<string, string>> = {
   bing: "https://www.bing.com",
 };
 
+// prettier-ignore
 const SHARED_APP_ALIASES: Readonly<Record<string, string>> = {
   chrome: "Google Chrome",
   "google chrome": "Google Chrome",
-  谷歌浏览器: "Google Chrome",
+  "\u8c37\u6b4c\u6d4f\u89c8\u5668": "Google Chrome",
   edge: "Microsoft Edge",
   "microsoft edge": "Microsoft Edge",
   vscode: "Visual Studio Code",
@@ -179,45 +180,47 @@ const SHARED_APP_ALIASES: Readonly<Record<string, string>> = {
   "visual studio code": "Visual Studio Code",
   calculator: "Calculator",
   calc: "Calculator",
-  计算器: "Calculator",
+  "\u8ba1\u7b97\u5668": "Calculator",
   lark: "Lark",
   feishu: "Lark",
-  飞书: "Lark",
+  "\u98de\u4e66": "Lark",
   wechat: "WeChat",
   weixin: "WeChat",
-  微信: "WeChat",
+  "\u5fae\u4fe1": "WeChat",
 };
 
+// prettier-ignore
 const MACOS_APP_ALIASES: Readonly<Record<string, string>> = {
   safari: "Safari",
   terminal: "Terminal",
-  终端: "Terminal",
+  "\u7ec8\u7aef": "Terminal",
   notes: "Notes",
   "apple notes": "Notes",
-  备忘录: "Notes",
+  "\u5907\u5fd8\u5f55": "Notes",
   finder: "Finder",
-  访达: "Finder",
+  "\u8bbf\u8fbe": "Finder",
   "file manager": "Finder",
-  文件管理器: "Finder",
+  "\u6587\u4ef6\u7ba1\u7406\u5668": "Finder",
   textedit: "TextEdit",
 };
 
+// prettier-ignore
 const WINDOWS_APP_ALIASES: Readonly<Record<string, string>> = {
   terminal: "Windows Terminal",
   "windows terminal": "Windows Terminal",
-  终端: "Windows Terminal",
+  "\u7ec8\u7aef": "Windows Terminal",
   notepad: "Notepad",
-  记事本: "Notepad",
+  "\u8bb0\u4e8b\u672c": "Notepad",
   notes: "Sticky Notes",
   "sticky notes": "Sticky Notes",
-  便笺: "Sticky Notes",
+  "\u4fbf\u7b3a": "Sticky Notes",
   explorer: "File Explorer",
   "file explorer": "File Explorer",
   "windows explorer": "File Explorer",
-  文件资源管理器: "File Explorer",
-  资源管理器: "File Explorer",
+  "\u6587\u4ef6\u8d44\u6e90\u7ba1\u7406\u5668": "File Explorer",
+  "\u8d44\u6e90\u7ba1\u7406\u5668": "File Explorer",
   "file manager": "File Explorer",
-  文件管理器: "File Explorer",
+  "\u6587\u4ef6\u7ba1\u7406\u5668": "File Explorer",
 };
 
 function containsDestructiveVerb(raw: string): boolean {
