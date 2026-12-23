@@ -1090,6 +1090,13 @@ export class SkydiveEngine extends EventEmitter {
         });
       },
       unrestrictedExecution: this.#unrestrictedExecution,
+      ...(options.tuning
+        ? {
+            defaultMaxOutputTokens: this.#tuning.actionMaxTokens,
+            defaultEnableThinking: this.#tuning.reflexEnableThinking,
+            defaultReasoningEffort: this.#tuning.reflexReasoningEffort,
+          }
+        : {}),
       nowMs: this.#nowMs,
       disableDefaultOptimizations: !enableVerifiedDefaults,
       connectionWarmupEnabled: this.#connectionWarmupEnabled === true,
@@ -2562,7 +2569,11 @@ export class SkydiveEngine extends EventEmitter {
     );
   }
 
-  updateSetting(id: string, value: string): SettingReply {
+  updateSetting(
+    id: string,
+    value: string,
+    options?: { readonly fromTrustedHost?: boolean },
+  ): SettingReply {
     if (id === "enabled") {
       if (value !== "true" && value !== "false") {
         return {
@@ -2580,6 +2591,7 @@ export class SkydiveEngine extends EventEmitter {
     const suspended = !!this.#privacyHold && !!this.#memory;
     if (
       suspended &&
+      options?.fromTrustedHost !== true &&
       !(
         (id === "mode" && (value === "guide" || value === "dry-run")) ||
         (id === "voiceMode" && value === "off") ||
@@ -2599,6 +2611,19 @@ export class SkydiveEngine extends EventEmitter {
         sections: this.getSettings(),
         error: "Settings are locked while a protected screen is open.",
       };
+    }
+    if (
+      options?.fromTrustedHost === true &&
+      this.#privacyHold?.reason === "secure_input" &&
+      this.#companionConnected
+    ) {
+      this.#server.sendJson("computer.commands", {
+        cmd_id: randomUUID(),
+        mode: "dry-run",
+        frame_seq: this.#composition.frameSeq,
+        frame_gen: this.#composition.frameGen,
+        cmds: [{ line: "inspect", verb: "inspect", args: [] }],
+      });
     }
     const result = applySkydiveSettingUpdate(this.#settings, id, value);
     if (!result.ok) {
@@ -2688,10 +2713,11 @@ export class SkydiveEngine extends EventEmitter {
       if (!this.#lastError) this.#prepareModel();
     }
     this.#emitStatus();
+    const deferSaveWarning = suspended && options?.fromTrustedHost !== true;
     return {
-      ok: !suspended,
+      ok: !deferSaveWarning,
       sections: this.getSettings(),
-      ...(suspended
+      ...(deferSaveWarning
         ? {
             error:
               "Applied for this session. Keep the app open until privacy protection ends to save.",
@@ -4097,13 +4123,40 @@ export class SkydiveEngine extends EventEmitter {
           return { ok: true };
         }
         if (this.#server.isClientConnected && this.#settings.mode !== "guide") {
+          let leaseEpoch: number | undefined;
+          if (
+            this.#settings.mode === "drive" ||
+            this.#settings.mode === "background"
+          ) {
+            const active = this.#activeDriveLease;
+            const valid =
+              active &&
+              this.#actuatorLeaseManager.validateEpoch(
+                "skydive",
+                active.epoch,
+              );
+            if (!valid?.ok || valid.lease.leaseId !== active?.leaseId) {
+              return { ok: false, error: "stale_lease_epoch" };
+            }
+            leaseEpoch = valid.lease.epoch;
+          }
+          const adapter = this.#planner.getModelAdapter();
+          const mapped = this.#mapReflexCommandToParsed(command);
           const sent = this.#server.sendJson("computer.commands", {
             cmd_id: randomUUID(),
             mode: this.#settings.mode,
+            frame_seq: this.#composition.frameSeq,
+            frame_gen: this.#composition.frameGen,
+            coordinate_space: resolveEffectiveCoordinateSpace(
+              this.#settings.coordinateSpace,
+              adapter.provider,
+              adapter.model,
+            ),
+            ...(leaseEpoch !== undefined ? { lease_epoch: leaseEpoch } : {}),
             cmds: [
               {
                 line: command.rawLine,
-                verb: command.verb,
+                verb: mapped.verb,
                 args: [...command.args],
                 ...(command.text !== undefined ? { text: command.text } : {}),
                 ...(command.button !== undefined
@@ -4133,9 +4186,14 @@ export class SkydiveEngine extends EventEmitter {
           (this.#settings.mode === "drive" ||
             this.#settings.mode === "background")
         ) {
+          const epoch =
+            this.#inputReservation?.epoch ?? this.#activeDriveLease?.epoch;
           this.#server.sendJson("computer.commands", {
             cmd_id: randomUUID(),
             mode: this.#settings.mode,
+            frame_seq: this.#composition.frameSeq,
+            frame_gen: this.#composition.frameGen,
+            ...(epoch !== undefined ? { lease_epoch: epoch } : {}),
             cmds: [{ line: "release all", verb: "release", args: ["all"] }],
           });
         }

@@ -721,6 +721,9 @@ export interface PlannerLoopOptions {
     readonly turnId: string;
   }) => void;
   readonly unrestrictedExecution?: boolean;
+  readonly defaultMaxOutputTokens?: number;
+  readonly defaultEnableThinking?: boolean;
+  readonly defaultReasoningEffort?: string;
   readonly nowMs?: () => number;
   /** One-click rollback switch (defaults to false): reverts 01A/04/05/09 to baseline off/false. */
   readonly disableDefaultOptimizations?: boolean;
@@ -1233,6 +1236,9 @@ export class PlannerLoop {
       }) => void)
     | undefined;
   readonly #unrestrictedExecution: boolean;
+  readonly #defaultMaxOutputTokens?: number;
+  readonly #defaultEnableThinking?: boolean;
+  readonly #defaultReasoningEffort?: string;
   readonly #nowMs: () => number;
   readonly #connectionWarmupEnabled: boolean;
   #allowVerifiedRequestedRepeat: boolean;
@@ -1353,6 +1359,9 @@ export class PlannerLoop {
     this.#cropRoi = options.cropRoi;
     this.#onSecurityBlocked = options.onSecurityBlocked;
     this.#unrestrictedExecution = options.unrestrictedExecution ?? false;
+    this.#defaultMaxOutputTokens = options.defaultMaxOutputTokens;
+    this.#defaultEnableThinking = options.defaultEnableThinking;
+    this.#defaultReasoningEffort = options.defaultReasoningEffort;
     const enableVerifiedDefaults =
       options.disableDefaultOptimizations === false &&
       options.model.provider !== "fake";
@@ -3813,8 +3822,11 @@ export class PlannerLoop {
           maxTurns: effectiveMaxTurns > 1 ? effectiveMaxTurns : undefined,
           maxOutputTokens:
             maxTurns > 1 && params.mode !== "guide"
-              ? stepModelCaps.stepMaxOutputTokens
-              : undefined,
+              ? (this.#defaultMaxOutputTokens ??
+                stepModelCaps.stepMaxOutputTokens)
+              : this.#defaultMaxOutputTokens,
+          enableThinking: this.#defaultEnableThinking,
+          reasoningEffort: this.#defaultReasoningEffort,
           supportedVerbs:
             supportedVerbs && supportedVerbs.size > 0
               ? supportedVerbs

@@ -690,4 +690,126 @@ describe("SkydiveEngine full-duplex & cloud realtime voice integration", () => {
       await engine.stop("shutdown");
     }
   });
+
+  it("allows trusted host settings updates during secure_input privacy hold while keeping untrusted updates locked", async () => {
+    const storagePath = path.join(
+      makeTempDir("skydive-trusted-settings-"),
+      "acct",
+    );
+    const engine = new SkydiveEngine({
+      storagePath,
+      awaitCommandResults: false,
+      settings: { mode: "drive", provider: "fake", voiceMode: "off" },
+    });
+    const { client, hostMessages } = await connectCompanion(engine);
+    try {
+      client.sendJson("computer.input.nack", {
+        reason: "secure_input",
+        held_released: [],
+      });
+      await vi.waitFor(() => {
+        expect(engine.updateSetting("voiceMode", "local-live").ok).toBe(false);
+      });
+
+      const trusted = engine.updateSetting("voiceMode", "local-live", {
+        fromTrustedHost: true,
+      });
+      expect(trusted.ok).toBe(true);
+      expect(engine.getSettingsState().voiceMode).toBe("local-live");
+      await vi.waitFor(() => {
+        expect(
+          hostMessages.some(
+            (m) =>
+              m.type === "computer.commands" &&
+              m.data.cmds.some((c) => c.verb === "inspect"),
+          ),
+        ).toBe(true);
+      });
+    } finally {
+      await client.close();
+      await engine.stop("shutdown");
+    }
+  });
+
+  it("passes full-duplex fast-gear tuning into PlannerLoop and attaches lease_epoch on DualGear drive commands", async () => {
+    const seenInputs: PlannerTurnInput[] = [];
+    const plannerEngine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settings: { mode: "dry-run", provider: "fake" },
+      tuning: {
+        actionMaxTokens: 768,
+        reflexEnableThinking: false,
+        reflexReasoningEffort: "none",
+      },
+      modelAdapter: new FakeModelAdapter({
+        scriptedLines: (input) => {
+          seenInputs.push(input);
+          return ['done "Fast tuned"'];
+        },
+      }),
+    });
+    try {
+      const res = await plannerEngine.runTurn("Ping", {
+        requiresVision: false,
+      });
+      expect(res.ok).toBe(true);
+      expect(seenInputs[0]?.maxOutputTokens).toBe(768);
+      expect(seenInputs[0]?.enableThinking).toBe(false);
+      expect(seenInputs[0]?.reasoningEffort).toBe("none");
+    } finally {
+      await plannerEngine.stop("shutdown");
+    }
+
+    const dualGearEngine = new SkydiveEngine({
+      awaitCommandResults: false,
+      settings: { mode: "drive", provider: "fake" },
+      enableDualGearInMainLoop: true,
+      dualGearDriver: {
+        async *streamReflex() {
+          yield 'open_app "Calculator"\n';
+          yield 'done "Opened"\n';
+        },
+        async evaluateArbiter() {
+          return {
+            content: JSON.stringify({
+              verdict: "complete",
+              utterance: "Opened",
+              milestones: ["open"],
+            }),
+          };
+        },
+      },
+    });
+    const { client, hostMessages } = await connectCompanion(dualGearEngine);
+    try {
+      const res = await dualGearEngine.runTurn("Open Calculator", {
+        requiresVision: false,
+      });
+      expect(res.ok).toBe(true);
+      await vi.waitFor(() => {
+        expect(
+          hostMessages.some(
+            (m) =>
+              m.type === "computer.commands" &&
+              m.data.cmds.some((c) => c.verb === "open"),
+          ),
+        ).toBe(true);
+      });
+      const sentCmd = hostMessages.find(
+        (m) =>
+          m.type === "computer.commands" &&
+          m.data.cmds.some((c) => c.verb === "open"),
+      );
+      expect(sentCmd?.type).toBe("computer.commands");
+      if (sentCmd?.type === "computer.commands") {
+        expect(typeof sentCmd.data.lease_epoch).toBe("number");
+        expect(sentCmd.data.coordinate_space).toBeDefined();
+        expect(typeof sentCmd.data.frame_seq).toBe("number");
+        expect(typeof sentCmd.data.frame_gen).toBe("number");
+      }
+    } finally {
+      await client.close();
+      await dualGearEngine.stop("shutdown");
+    }
+  });
 });

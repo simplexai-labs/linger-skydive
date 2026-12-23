@@ -189,21 +189,27 @@ final class ComposerEditor: NSTextView {
         needsDisplay = true
     }
 
+    private static let inkColor = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 1.0)
+    private static let placeholderColor = NSColor(srgbRed: 0.44, green: 0.46, blue: 0.50, alpha: 1.0)
+    private static let caretColor = NSColor(srgbRed: 0.12, green: 0.44, blue: 0.98, alpha: 1.0)
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         if string.isEmpty && !hasMarkedText() {
             ("Control computer" as NSString).draw(at: textContainerOrigin,
-                withAttributes: [.font: font ?? NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.secondaryLabelColor])
+                withAttributes: [.font: font ?? NSFont.systemFont(ofSize: 13), .foregroundColor: Self.placeholderColor])
         }
     }
 
     func makeViewport() -> NSScrollView {
         let view = NSScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 20))
+        view.appearance = NSAppearance(named: .aqua)
         view.borderType = .noBorder
         view.drawsBackground = false
         view.hasHorizontalScroller = false
         view.hasVerticalScroller = false
         view.contentView.drawsBackground = false
+        appearance = NSAppearance(named: .aqua)
         setAccessibilityLabel("Ask Skydive")
         setAccessibilityIdentifier("skydive.composer")
         isRichText = false
@@ -214,9 +220,14 @@ final class ComposerEditor: NSTextView {
         isAutomaticDashSubstitutionEnabled = false
         isAutomaticTextReplacementEnabled = false
         isAutomaticSpellingCorrectionEnabled = false
-        font = .systemFont(ofSize: 13, weight: .medium)
-        textColor = .labelColor
-        insertionPointColor = .labelColor
+        let editorFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+        font = editorFont
+        textColor = Self.inkColor
+        insertionPointColor = Self.caretColor
+        typingAttributes = [
+            .font: editorFont,
+            .foregroundColor: Self.inkColor,
+        ]
         drawsBackground = false
         focusRingType = .none
         isHorizontallyResizable = false
