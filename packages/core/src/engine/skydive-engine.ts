@@ -106,6 +106,7 @@ import {
   VoiceIntentRouter,
   VoiceSessionController,
   extractEffectiveSpokenInstruction,
+  isAmbientBackchannelOrNonCommand,
   isSpokenContinue,
   isSpokenStop,
   normalizeTranscriptForRouteCache,
@@ -292,18 +293,25 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly hostEventExtraSecrets?: () => readonly string[];
   /**
    * Host-side hardware verification gate for speaker full-duplex AEC3 [D2-04].
-   * Defaults to `false` (speaker echo protection stays ON) until hardware gate
-   * verification unlocks full-duplex.
+   * Defaults to `true` (native `audio.aec3_verified_v1` + live `aec_full_duplex`
+   * hardware verification still gates speaker echo protection). Set `false` to
+   * force half-duplex speaker echo gating.
    */
   readonly allowHardwareVerifiedSpeakerFullDuplex?: boolean;
+  /**
+   * One-click rollback switch (defaults to `false`). When `true`, reverts all
+   * default-enabled verified optimizations (01A, 08A, 03, 09, 04, 05) to their
+   * baseline off/false behavior unless explicitly overridden per-flag.
+   */
+  readonly disableDefaultOptimizations?: boolean;
   readonly nowMs?: () => number;
   /** Opt-in connection warm-up toggle (Exp 01; defaults to false for HTTP prewarm / clean rollback). */
   readonly connectionWarmupEnabled?: boolean;
-  /** Opt-in Exp 04 flag (defaults to false): allow 4th+ click only on explicit >3 repeat requests with verified semantic value progression. */
+  /** Exp 04 flag (defaults to true; rollback via disableDefaultOptimizations or false): allow 4th+ click only on explicit >3 repeat requests with verified semantic value progression. */
   readonly allowVerifiedRequestedRepeat?: boolean;
-  /** Opt-in Exp 04 flag (defaults to false): carry UIProgress snapshot across consecutive turns of the same task/window/display. */
+  /** Exp 04 flag (defaults to true; rollback via disableDefaultOptimizations or false): carry UIProgress snapshot across consecutive turns of the same task/window/display. */
   readonly carryProgressAcrossTaskTurns?: boolean;
-  /** Opt-in Exp 05 flag (defaults to false): enforce strict 3-phase target-swap and 16x16 luma-patch verification. */
+  /** Exp 05 flag (defaults to true; rollback via disableDefaultOptimizations or false): enforce strict 3-phase target-swap and 16x16 luma-patch verification. */
   readonly enforceTargetSwapPreDownGuard?: boolean;
   /** Port B rollback flag (defaults to true): enable extended annotation aliases & named colors in LineParser. */
   readonly allowExtendedAnnotationAliases?: boolean;
@@ -314,18 +322,18 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly requirePostInterruptFreshFrame?: boolean;
   /** Port D cross-display rollback flag (defaults to true): halt current step and replan on a fresh new-display frame instead of cancelling with `stale_display_frame`. */
   readonly replanOnMidTurnDisplaySwitch?: boolean;
-  /** Exp 01A rollback flag (defaults to "off"): Skyfall 51+none AX candidate selector mode. */
+  /** Exp 01A flag (defaults to "active"; rollback via disableDefaultOptimizations or "off"): Skyfall 51+none AX candidate selector mode. */
   readonly axCandidateSelectorMode?: AxCandidateSelectorMode;
   readonly axCandidateSelectorOptions?: AxCandidateSelectorConfig;
-  /** Exp 08A rollback flag (defaults to "off"): chain speculative voice pause into 3-way-verified 01A AX control pre-selection. */
+  /** Exp 08A flag (defaults to "active"; rollback via disableDefaultOptimizations or "off"): chain speculative voice pause into 3-way-verified 01A AX control pre-selection. */
   readonly speculativeControlPreselectMode?: SpeculativeControlPreselectMode;
   /** Exp 02 rollback flag (defaults to "baseline_12_to_6"): cross-turn history compaction policy. */
   readonly compactionPolicy?: CompactionPolicy;
-  /** Exp 03 rollback flag (defaults to false): gated idle persistent-motion region mask. */
+  /** Exp 03 flag (defaults to true; rollback via disableDefaultOptimizations or false): gated idle persistent-motion region mask. */
   readonly enableIdlePersistentMotionFilter?: boolean;
-  /** Exp 03 rollback flag (defaults to false): optional 80 ms ActionSettler post-AX quiet window (baseline 120 ms). */
+  /** Exp 03 flag (defaults to true; rollback via disableDefaultOptimizations or false): optional 80 ms ActionSettler post-AX quiet window (baseline 120 ms). */
   readonly enable80msSettlerQuietWindow?: boolean;
-  /** Exp 09 rollback flag (defaults to "off"): byte-verified per-task ROI localization cache mode. */
+  /** Exp 09 flag (defaults to "active"; rollback via disableDefaultOptimizations or "off"): byte-verified per-task ROI localization cache mode. */
   readonly roiGroundingCacheMode?: RoiGroundingCacheMode;
   readonly roiGroundingCacheOptions?: RoiGroundingCacheOptions;
   /** Exp 06 rollback flag (defaults to "off"): mid-turn target-swap steer policy. */
@@ -341,6 +349,35 @@ interface SettingReply {
   readonly sections: readonly SkydiveSettingsSection[];
   readonly error?: string;
 }
+
+/**
+ * Verified default-on optimization profile for real-provider runs (01A, 08A,
+ * 03 idle filter + 80ms quiet window, 09 ROI cache, 04 cross-turn loop-break,
+ * 05 pre-click guard, and hardware-verified speaker full-duplex).
+ */
+export const SKYFALL_DEFAULT_OPTIMIZATION_FLAGS = {
+  axCandidateSelectorMode: "active",
+  speculativeControlPreselectMode: "active",
+  enableIdlePersistentMotionFilter: true,
+  enable80msSettlerQuietWindow: true,
+  roiGroundingCacheMode: "active",
+  allowVerifiedRequestedRepeat: true,
+  carryProgressAcrossTaskTurns: true,
+  enforceTargetSwapPreDownGuard: true,
+  allowHardwareVerifiedSpeakerFullDuplex: true,
+} as const;
+
+/** One-click rollback profile reverting all verified optimizations to baseline. */
+export const SKYFALL_BASELINE_ROLLBACK_FLAGS = {
+  axCandidateSelectorMode: "off",
+  speculativeControlPreselectMode: "off",
+  enableIdlePersistentMotionFilter: false,
+  enable80msSettlerQuietWindow: false,
+  roiGroundingCacheMode: "off",
+  allowVerifiedRequestedRepeat: false,
+  carryProgressAcrossTaskTurns: false,
+  enforceTargetSwapPreDownGuard: false,
+} as const;
 
 // Only this exact, target-free cleanup can bypass a lost actuator lease.
 // Match ComputerCommandsPayload.isHeldInputCleanup in the native client.
@@ -576,13 +613,22 @@ export class SkydiveEngine extends EventEmitter {
     super();
     this.#logger = options.logger ?? createNoopLogger();
     this.#nowMs = options.nowMs ?? (() => performance.now());
+    const initialProvider =
+      options.modelAdapter?.provider ??
+      options.settings?.provider ??
+      options.settingsDefaults?.provider ??
+      "fake";
+    const enableVerifiedDefaults =
+      options.disableDefaultOptimizations !== true &&
+      initialProvider !== "fake";
     this.#connectionWarmupEnabled = options.connectionWarmupEnabled;
     this.#speculativeControlPreselectMode =
-      options.speculativeControlPreselectMode ?? "off";
+      options.speculativeControlPreselectMode ??
+      (enableVerifiedDefaults ? "active" : "off");
     this.#enableIdlePersistentMotionFilter =
-      options.enableIdlePersistentMotionFilter ?? false;
+      options.enableIdlePersistentMotionFilter ?? enableVerifiedDefaults;
     this.#enable80msSettlerQuietWindow =
-      options.enable80msSettlerQuietWindow ?? false;
+      options.enable80msSettlerQuietWindow ?? enableVerifiedDefaults;
     this.#enabled = options.enabled ?? true;
     if (options.storagePath !== undefined || options.dbPath !== undefined) {
       this.#storage = {
@@ -619,7 +665,7 @@ export class SkydiveEngine extends EventEmitter {
 
     this.#receiptTimeoutMs = options.commandResultTimeoutMs ?? 10_000;
     this.#allowHardwareVerifiedSpeakerFullDuplex =
-      options.allowHardwareVerifiedSpeakerFullDuplex ?? false;
+      options.allowHardwareVerifiedSpeakerFullDuplex ?? enableVerifiedDefaults;
     this.#actuatorLeaseTtlMs =
       options.actuatorLeaseTtlMs ?? DEFAULT_ACTUATOR_LEASE_TTL_MS;
     this.#preemptActuatorLease = options.preemptActuatorLease ?? false;
@@ -954,13 +1000,14 @@ export class SkydiveEngine extends EventEmitter {
         });
       },
       nowMs: this.#nowMs,
+      disableDefaultOptimizations: !enableVerifiedDefaults,
       connectionWarmupEnabled: this.#connectionWarmupEnabled === true,
       allowVerifiedRequestedRepeat:
-        options.allowVerifiedRequestedRepeat ?? false,
+        options.allowVerifiedRequestedRepeat ?? enableVerifiedDefaults,
       carryProgressAcrossTaskTurns:
-        options.carryProgressAcrossTaskTurns ?? false,
+        options.carryProgressAcrossTaskTurns ?? enableVerifiedDefaults,
       enforceTargetSwapPreDownGuard:
-        options.enforceTargetSwapPreDownGuard ?? false,
+        options.enforceTargetSwapPreDownGuard ?? enableVerifiedDefaults,
       allowExtendedAnnotationAliases:
         options.allowExtendedAnnotationAliases ?? true,
       formatActionLabels: options.formatActionLabels ?? true,
@@ -970,12 +1017,16 @@ export class SkydiveEngine extends EventEmitter {
         options.requirePostInterruptFreshFrame ?? false,
       replanOnMidTurnDisplaySwitch:
         options.replanOnMidTurnDisplaySwitch ?? true,
-      axCandidateSelectorMode: options.axCandidateSelectorMode ?? "off",
+      axCandidateSelectorMode:
+        options.axCandidateSelectorMode ??
+        (enableVerifiedDefaults ? "active" : "off"),
       axCandidateSelectorOptions: options.axCandidateSelectorOptions,
       compactionPolicy: options.compactionPolicy ?? "baseline_12_to_6",
       getHasPendingMemoryActions: () =>
         this.#memory?.hasPendingActions() ?? false,
-      roiGroundingCacheMode: options.roiGroundingCacheMode ?? "off",
+      roiGroundingCacheMode:
+        options.roiGroundingCacheMode ??
+        (enableVerifiedDefaults ? "active" : "off"),
       roiGroundingCacheOptions: options.roiGroundingCacheOptions,
       midTurnSteerPolicy: options.midTurnSteerPolicy ?? "off",
       dualSessionArbiterMode: options.dualSessionArbiterMode ?? "off",
@@ -1264,6 +1315,20 @@ export class SkydiveEngine extends EventEmitter {
 
   setRoiGroundingCacheMode(mode: RoiGroundingCacheMode): void {
     this.#planner.setRoiGroundingCacheMode(mode);
+  }
+
+  /**
+   * One-click runtime toggle for all verified default-on optimizations
+   * (01A AX selector, 08A speculative preselect, 03 idle filter + 80ms quiet
+   * window, 09 ROI cache, 04 cross-turn loop-break, 05 pre-click guard).
+   */
+  setDefaultOptimizationsEnabled(enabled: boolean): void {
+    this.#planner.setAxCandidateSelectorMode(enabled ? "active" : "off");
+    this.#speculativeControlPreselectMode = enabled ? "active" : "off";
+    this.#enableIdlePersistentMotionFilter = enabled;
+    this.#enable80msSettlerQuietWindow = enabled;
+    this.#planner.setRoiGroundingCacheMode(enabled ? "active" : "off");
+    this.#planner.setVerifiedGuardsEnabled(enabled);
   }
 
   getRoiGroundingCacheMetrics(): RoiGroundingCacheMetrics {
@@ -5174,6 +5239,25 @@ export class SkydiveEngine extends EventEmitter {
     const effectivePrompt = extractEffectiveSpokenInstruction(trimmed);
     if (effectivePrompt !== trimmed) {
       this.#cancelSpeculativeRoute("transcript_changed");
+    }
+
+    // Zero-latency ambient noise / backchannel / off-mic chatter filter:
+    // silently release Speech Hold and resume any active task without
+    // interrupting or invoking the planner (never active during dictation).
+    if (
+      !this.#voiceRouter.isDictationActive &&
+      isAmbientBackchannelOrNonCommand(
+        effectivePrompt,
+        this.#planner.isRunning || this.#planner.isHeld,
+      )
+    ) {
+      this.#cancelSpeculativeRoute("superseded_or_cancelled");
+      this.#logger.info("skydive.voice.ambient_ignored", {
+        active: this.#planner.isRunning || this.#planner.isHeld,
+      });
+      this.emit("voiceRouteDecision", { intent: "ignore" });
+      this.#releaseSpeechHold();
+      return;
     }
 
     // Stage 1: preflight both local routes before any model classification.

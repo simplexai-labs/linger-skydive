@@ -45,6 +45,61 @@ export function isSpokenStop(text: string, busy: boolean): boolean {
   );
 }
 
+/**
+ * Deterministic zero-latency ambient/backchannel filter.
+ * Recognizes filler interjections, acknowledgements, and off-mic chatter
+ * (e.g. "uh", "hmm", "yeah", "okay", "\u55ef", "\u54e6", "\u54c8\u54c8",
+ * "\u597d\u7684", "\u8c22\u8c22") so speech_onset hold can silently release
+ * and resume any active task without interrupting or invoking the planner.
+ * Never call when dictation mode is active.
+ */
+export function isAmbientBackchannelOrNonCommand(
+  text: string,
+  activeTaskRunning: boolean,
+): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (trimmed.length > 48) return false;
+  const cleaned = trimmed
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[,.!?\u2026\u3002\uff0c\uff01\uff1f\u3001~`'"()[\]{}\-_]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (!cleaned) return true;
+
+  // English backchannel / filler / laughter / gratitude (exact phrase only).
+  if (
+    /^(?:uh+|um+|er+|ah+|oh+|oo+h*|hm+|mm+|mhm|uh huh|ha(?:ha)+|he(?:he)+|lol|yeah|yep|yup|nope|ok|okay|sure|alright|right|cool|nice|great|got it|thanks|thank you|no worries|never ?mind)(?:\s+(?:yeah|ok|okay|sure|right|thanks|cool|nice))?$/iu.test(
+      cleaned,
+    )
+  ) {
+    return true;
+  }
+
+  const compact = cleaned.replaceAll(" ", "");
+  // Chinese backchannel / filler / laughter / acknowledgements (exact phrase only).
+  if (
+    /^(?:\u55ef+|\u54e6+|\u5594+|\u554a+|\u5443+|\u989d+|\u8bf6+|\u54ce+|\u54ce\u5440|\u54ce\u54df|\u54c8{2,}|\u5475{2,}|\u563b{2,}|\u55ef\u54fc|\u597d\u7684|\u597d\u5427|\u597d\u4e86|\u597d\u5440|\u597d\u554a|\u884c|\u884c\u5427|\u53ef\u4ee5|\u6ca1\u4e8b|\u6ca1\u5173\u7cfb|\u6ca1\u95ee\u9898|\u8c22\u8c22|\u8c22\u4e86|\u591a\u8c22|\u54c7|\u54c7\u585e|\u77e5\u9053\u4e86|\u660e\u767d|\u660e\u767d\u4e86|\u6536\u5230|\u5bf9|\u5bf9\u7684|\u662f\u7684|\u662f\u5440|\u7b97\u4e86|\u4e0d\u7528\u4e86)+$/u.test(
+      compact,
+    )
+  ) {
+    return true;
+  }
+
+  // While a task is actively running, isolated 1-character non-command noise
+  // (excluding explicit stop/continue/key glyphs) should not hijack the task.
+  if (
+    activeTaskRunning &&
+    compact.length === 1 &&
+    !/^(?:\u505c|\u53d6|\u7ee7|[a-z0-9])$/iu.test(compact)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 /** A retracted launch must not turn back into an open_app shortcut. */
 export function retractsSpokenLaunch(text: string): boolean {
   if (text.length > 256) return false;

@@ -721,13 +721,15 @@ export interface PlannerLoopOptions {
     readonly turnId: string;
   }) => void;
   readonly nowMs?: () => number;
+  /** One-click rollback switch (defaults to false): reverts 01A/04/05/09 to baseline off/false. */
+  readonly disableDefaultOptimizations?: boolean;
   /** Opt-in connection warm-up toggle (Exp 01; defaults to false for instant rollback). */
   readonly connectionWarmupEnabled?: boolean;
-  /** Opt-in Exp 04 flag (defaults to false): unblock 4th+ click only on explicit >3 repeat request with verified semantic value progression. */
+  /** Exp 04 flag (defaults to true; rollback via disableDefaultOptimizations or false): unblock 4th+ click only on explicit >3 repeat request with verified semantic value progression. */
   readonly allowVerifiedRequestedRepeat?: boolean;
-  /** Opt-in Exp 04 flag (defaults to false): carry UIProgress snapshot across consecutive turns of the same task/window/display until switch or takeover. */
+  /** Exp 04 flag (defaults to true; rollback via disableDefaultOptimizations or false): carry UIProgress snapshot across consecutive turns of the same task/window/display until switch or takeover. */
   readonly carryProgressAcrossTaskTurns?: boolean;
-  /** Opt-in Exp 05 flag (defaults to false): enforce strict 3-phase target-swap and 16x16 luma-patch verification before confirm, after approve, and before mouseDown. */
+  /** Exp 05 flag (defaults to true; rollback via disableDefaultOptimizations or false): enforce strict 3-phase target-swap and 16x16 luma-patch verification before confirm, after approve, and before mouseDown. */
   readonly enforceTargetSwapPreDownGuard?: boolean;
   readonly sampleTargetLumaPatch?: (
     request: TargetPatchSampleRequest,
@@ -1231,9 +1233,9 @@ export class PlannerLoop {
     | undefined;
   readonly #nowMs: () => number;
   readonly #connectionWarmupEnabled: boolean;
-  readonly #allowVerifiedRequestedRepeat: boolean;
-  readonly #carryProgressAcrossTaskTurns: boolean;
-  readonly #enforceTargetSwapPreDownGuard: boolean;
+  #allowVerifiedRequestedRepeat: boolean;
+  #carryProgressAcrossTaskTurns: boolean;
+  #enforceTargetSwapPreDownGuard: boolean;
   readonly #sampleTargetLumaPatch?: (
     request: TargetPatchSampleRequest,
   ) => TargetLumaPatch | undefined;
@@ -1348,14 +1350,17 @@ export class PlannerLoop {
       options.enableTwoStageRoiRefinement ?? true;
     this.#cropRoi = options.cropRoi;
     this.#onSecurityBlocked = options.onSecurityBlocked;
+    const enableVerifiedDefaults =
+      options.disableDefaultOptimizations !== true &&
+      options.model.provider !== "fake";
     this.#nowMs = options.nowMs ?? (() => performance.now());
     this.#connectionWarmupEnabled = options.connectionWarmupEnabled ?? false;
     this.#allowVerifiedRequestedRepeat =
-      options.allowVerifiedRequestedRepeat ?? false;
+      options.allowVerifiedRequestedRepeat ?? enableVerifiedDefaults;
     this.#carryProgressAcrossTaskTurns =
-      options.carryProgressAcrossTaskTurns ?? false;
+      options.carryProgressAcrossTaskTurns ?? enableVerifiedDefaults;
     this.#enforceTargetSwapPreDownGuard =
-      options.enforceTargetSwapPreDownGuard ?? false;
+      options.enforceTargetSwapPreDownGuard ?? enableVerifiedDefaults;
     this.#sampleTargetLumaPatch = options.sampleTargetLumaPatch;
     this.#targetPatchVerifyOptions = options.targetPatchVerifyOptions;
     this.#allowExtendedAnnotationAliases =
@@ -1367,14 +1372,18 @@ export class PlannerLoop {
       options.requirePostInterruptFreshFrame ?? false;
     this.#replanOnMidTurnDisplaySwitch =
       options.replanOnMidTurnDisplaySwitch ?? true;
-    this.#axCandidateSelectorMode = options.axCandidateSelectorMode ?? "off";
+    this.#axCandidateSelectorMode =
+      options.axCandidateSelectorMode ??
+      (enableVerifiedDefaults ? "active" : "off");
     this.#axCandidateSelector = new AXCandidateSelector({
       ...options.axCandidateSelectorOptions,
       nowMs: options.axCandidateSelectorOptions?.nowMs ?? this.#nowMs,
     });
     this.#compactionPolicy = options.compactionPolicy ?? "baseline_12_to_6";
     this.#getHasPendingMemoryActions = options.getHasPendingMemoryActions;
-    this.#roiGroundingCacheMode = options.roiGroundingCacheMode ?? "off";
+    this.#roiGroundingCacheMode =
+      options.roiGroundingCacheMode ??
+      (enableVerifiedDefaults ? "active" : "off");
     this.#roiGroundingCache = new RoiGroundingCache(
       options.roiGroundingCacheOptions,
     );
@@ -1404,6 +1413,12 @@ export class PlannerLoop {
     if (mode === "off") {
       this.#roiGroundingCache.invalidateAll("manual");
     }
+  }
+
+  setVerifiedGuardsEnabled(enabled: boolean): void {
+    this.#allowVerifiedRequestedRepeat = enabled;
+    this.#carryProgressAcrossTaskTurns = enabled;
+    this.#enforceTargetSwapPreDownGuard = enabled;
   }
 
   getRoiGroundingCache(): RoiGroundingCache {
