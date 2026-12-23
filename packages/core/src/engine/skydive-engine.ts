@@ -561,6 +561,7 @@ export class SkydiveEngine extends EventEmitter {
     changed: boolean;
   };
   #speechHoldTimer: ReturnType<typeof setTimeout> | undefined;
+  #nativeOnsetNoVadTimer: ReturnType<typeof setTimeout> | undefined;
   #speculativeRoute:
     | {
         readonly gen: number;
@@ -1176,6 +1177,16 @@ export class SkydiveEngine extends EventEmitter {
         const v2 = this.#companionCapabilities.has("speech_hold_v2");
         if (!v2 || !this.#planner.isHeld)
           this.#handleVoiceSpeechOnset(v2 ? undefined : seq);
+      },
+      onNoSpeech: (reason) => {
+        if (this.#privacyHold) return;
+        this.#cancelSpeculativeRoute("superseded_or_cancelled");
+        if (this.#planner.isHeld) {
+          this.#logger.info("skydive.voice.no_speech_hold_released", {
+            reason,
+          });
+          this.#releaseSpeechHold(false);
+        }
       },
       onSpeculativeTranscript: (text, gen) => {
         if (this.#privacyHold) return;
@@ -4691,9 +4702,20 @@ export class SkydiveEngine extends EventEmitter {
       return;
     }
     if (this.#planner.isRunning) {
+      const wasHeld = this.#planner.isHeld;
       const held = this.#planner.holdExecution("speech_onset", speechSeq);
       if (held) {
-        this.#armSpeechHoldTimeout();
+        if (!wasHeld || !this.#speechHoldTimer) {
+          this.#armSpeechHoldTimeout();
+        }
+        if (
+          !wasHeld &&
+          this.#voice.voiceMode === "local-live" &&
+          this.#voice.isHandsFree &&
+          !this.#voice.waitsForRelease
+        ) {
+          this.#armNativeOnsetNoVadCheck(this.#voice.pcmChunkCount);
+        }
         if (this.#server.isClientConnected) {
           this.#server.sendJson("computer.label.updated", {
             state: "listening",
@@ -4704,6 +4726,29 @@ export class SkydiveEngine extends EventEmitter {
       }
     }
     acknowledge();
+  }
+
+  #armNativeOnsetNoVadCheck(startPcmCount: number): void {
+    if (this.#nativeOnsetNoVadTimer) {
+      clearTimeout(this.#nativeOnsetNoVadTimer);
+      this.#nativeOnsetNoVadTimer = undefined;
+    }
+    this.#nativeOnsetNoVadTimer = setTimeout(() => {
+      this.#nativeOnsetNoVadTimer = undefined;
+      if (
+        this.#planner.isHeld &&
+        !this.#voice.waitsForRelease &&
+        this.#voice.pcmChunkCount - startPcmCount >= 12 &&
+        !this.#voice.isVadActive &&
+        !this.#voice.hasInFlightStt
+      ) {
+        this.#logger.info("skydive.voice.native_onset_no_vad_released", {
+          pcm_chunks: this.#voice.pcmChunkCount - startPcmCount,
+        });
+        this.#releaseSpeechHold(false);
+      }
+    }, 1_200);
+    this.#nativeOnsetNoVadTimer.unref?.();
   }
 
   #armSpeechHoldTimeout(): void {
@@ -4732,6 +4777,10 @@ export class SkydiveEngine extends EventEmitter {
     if (this.#speechHoldTimer) {
       clearTimeout(this.#speechHoldTimer);
       this.#speechHoldTimer = undefined;
+    }
+    if (this.#nativeOnsetNoVadTimer) {
+      clearTimeout(this.#nativeOnsetNoVadTimer);
+      this.#nativeOnsetNoVadTimer = undefined;
     }
   }
 

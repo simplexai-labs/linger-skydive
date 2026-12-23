@@ -10,6 +10,7 @@ import { encodeWebSocketFrame, OPCODE_TEXT } from "../transport/rfc6455.js";
 import { SonioxRealtimeSttAdapter } from "./soniox-stt-adapter.js";
 import { encodePcm16ToWav } from "./stt-adapter.js";
 import { isAmbientBackchannelOrNonCommand } from "./voice-intent-router.js";
+import { VoiceSessionController } from "./voice-session.js";
 
 function computeAccept(key: string): string {
   return createHash("sha1")
@@ -145,5 +146,89 @@ describe("SonioxRealtimeSttAdapter", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describe("VoiceSessionController onNoSpeech release guard", () => {
+  const makeToneChunk = (amplitude: number, ms = 40, sampleRate = 24_000) => {
+    const samples = Math.floor((sampleRate * ms) / 1000);
+    const out = new Uint8Array(samples * 2);
+    const dv = new DataView(out.buffer);
+    for (let i = 0; i < samples; i += 1) {
+      dv.setInt16(i * 2, Math.round(amplitude * Math.sin(i * 0.2)), true);
+    }
+    return out;
+  };
+
+  it("fires onNoSpeech('too_short') when a brief noise burst triggers VAD start then ends below minVoicedMs", () => {
+    const onsets: number[] = [];
+    const noSpeech: string[] = [];
+    const transcripts: string[] = [];
+    const ctrl = new VoiceSessionController({
+      voiceMode: "local-live",
+      handsFree: true,
+      minVoicedMs: 300,
+      sttAdapter: {
+        id: "test",
+        transcribe: async () => ({ text: "should not run", durationMs: 100 }),
+      },
+      vadOptions: { startMs: 80, hangoverMs: 120, speculativePauseMs: 0 },
+      getUserMode: () => "drive",
+      isMicSuppressed: () => false,
+      isAgentBusy: () => true,
+      onSendAudioClear: () => {},
+      onTranscript: (t) => transcripts.push(t),
+      onSpeechOnset: (seq) => onsets.push(seq),
+      onNoSpeech: (reason) => noSpeech.push(reason),
+      onStopRequested: () => {},
+    });
+    ctrl.handleAudioStart(24_000, false);
+    let seq = 1;
+    // 120ms loud burst (>= 80ms startMs, < 300ms minVoicedMs)
+    for (let i = 0; i < 3; i += 1) {
+      ctrl.handleMicPcm16(makeToneChunk(8000, 40), seq++);
+    }
+    // 200ms silence (>= 120ms hangoverMs)
+    for (let i = 0; i < 5; i += 1) {
+      ctrl.handleMicPcm16(makeToneChunk(0, 40), seq++);
+    }
+    expect(onsets.length).toBeGreaterThan(0);
+    expect(transcripts).toEqual([]);
+    expect(noSpeech).toEqual(["too_short"]);
+    ctrl.dispose();
+  });
+
+  it("fires onNoSpeech('empty_transcript') when STT returns empty or punctuation-only text", async () => {
+    const noSpeech: string[] = [];
+    const transcripts: string[] = [];
+    const ctrl = new VoiceSessionController({
+      voiceMode: "local-live",
+      handsFree: true,
+      minVoicedMs: 120,
+      sttAdapter: {
+        id: "test",
+        transcribe: async () => ({ text: "\u3002", durationMs: 100 }),
+      },
+      vadOptions: { startMs: 80, hangoverMs: 120, speculativePauseMs: 0 },
+      getUserMode: () => "drive",
+      isMicSuppressed: () => false,
+      isAgentBusy: () => true,
+      onSendAudioClear: () => {},
+      onTranscript: (t) => transcripts.push(t),
+      onNoSpeech: (reason) => noSpeech.push(reason),
+      onStopRequested: () => {},
+    });
+    ctrl.handleAudioStart(24_000, false);
+    let seq = 1;
+    for (let i = 0; i < 5; i += 1) {
+      ctrl.handleMicPcm16(makeToneChunk(8000, 40), seq++);
+    }
+    for (let i = 0; i < 5; i += 1) {
+      ctrl.handleMicPcm16(makeToneChunk(0, 40), seq++);
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    expect(transcripts).toEqual([]);
+    expect(noSpeech).toEqual(["empty_transcript"]);
+    ctrl.dispose();
   });
 });

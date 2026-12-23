@@ -105,6 +105,9 @@ export interface VoiceSessionControllerOptions {
   readonly onAssistantText?: (text: string) => void;
   readonly onConversation?: (user: string, reply: string) => void;
   readonly onSpeechOnset?: (seq: number) => void;
+  readonly onNoSpeech?: (
+    reason: "too_short" | "empty_transcript" | "stt_error",
+  ) => void;
   readonly onSpeculativeTranscript?: (text: string, generation: number) => void;
   readonly onSpeculativeCancelled?: (
     generation: number,
@@ -156,6 +159,9 @@ export class VoiceSessionController {
   readonly #onAssistantText: ((text: string) => void) | undefined;
   readonly #onConversation: VoiceSessionControllerOptions["onConversation"];
   readonly #onSpeechOnset: ((seq: number) => void) | undefined;
+  readonly #onNoSpeech:
+    | ((reason: "too_short" | "empty_transcript" | "stt_error") => void)
+    | undefined;
   readonly #onSpeculativeTranscript:
     | ((text: string, generation: number) => void)
     | undefined;
@@ -190,6 +196,7 @@ export class VoiceSessionController {
   #manualBufferedBytes = 0;
   #voicedSamplesInCurrentRecording = 0;
   #consecutiveVoicedSamples = 0;
+  #pcmChunkCount = 0;
   #wasEchoGated = false;
   #lastAudioSeq = 0;
   #maxTalkCapLogged = false;
@@ -241,6 +248,7 @@ export class VoiceSessionController {
     this.#onAssistantText = options.onAssistantText;
     this.#onConversation = options.onConversation;
     this.#onSpeechOnset = options.onSpeechOnset;
+    this.#onNoSpeech = options.onNoSpeech;
     this.#onSpeculativeTranscript = options.onSpeculativeTranscript;
     this.#onSpeculativeCancelled = options.onSpeculativeCancelled;
     this.#onExecuteDelegatedTurn = options.onExecuteDelegatedTurn;
@@ -271,6 +279,20 @@ export class VoiceSessionController {
 
   get bufferedBytes(): number {
     return this.#manualBufferedBytes;
+  }
+
+  get pcmChunkCount(): number {
+    return this.#pcmChunkCount;
+  }
+
+  get isVadActive(): boolean {
+    return this.#vad.isActive;
+  }
+
+  get hasInFlightStt(): boolean {
+    return (
+      this.#inFlightStt !== undefined || this.#speculativePending !== undefined
+    );
   }
 
   get ttsAdapter(): TtsAdapter | undefined {
@@ -594,6 +616,7 @@ export class VoiceSessionController {
     // A voice onset may still interrupt speech or a pending confirmation
     // even if transcription has gone offline. No adapter means no dispatch.
     if (this.#disposed || pcm.byteLength < 2) return;
+    this.#pcmChunkCount += 1;
     this.#lastAudioSeq = seq;
     const captureGen = this.#generation;
 
@@ -702,13 +725,18 @@ export class VoiceSessionController {
         }
         if (this.#handsFree) {
           // In handsFree mode, ONLY VAD segment completion owns submission (P1-03, A12).
-          if (evt.voicedMs >= this.#minVoicedMs)
+          if (evt.voicedMs >= this.#minVoicedMs) {
             void this.#transcribeAndDispatch(evt.pcm, captureGen);
+          } else {
+            this.#onNoSpeech?.("too_short");
+          }
         } else if (
           this.#voicedSamplesInCurrentRecording >= this.#minVoicedSamples
         ) {
           void this.handleAudioEnd(true);
           return;
+        } else {
+          this.#onNoSpeech?.("too_short");
         }
       }
     }
@@ -810,6 +838,9 @@ export class VoiceSessionController {
       ) {
         return this.#transcribeAndDispatch(vadFlush.pcm, captureGen);
       }
+      if (vadFlush && vadFlush.kind === "end") {
+        this.#onNoSpeech?.("too_short");
+      }
       return undefined;
     }
 
@@ -818,6 +849,7 @@ export class VoiceSessionController {
       !voicedSamples ||
       (held && voicedSamples < this.#minVoicedSamples)
     ) {
+      if (commit) this.#onNoSpeech?.("too_short");
       return undefined;
     }
 
@@ -1219,7 +1251,10 @@ export class VoiceSessionController {
         return undefined;
       }
       const text = res.text.trim();
-      if (text.length === 0) return undefined;
+      if (text.length === 0 || !/[\p{L}\p{N}]/u.test(text)) {
+        this.#onNoSpeech?.("empty_transcript");
+        return undefined;
+      }
 
       if (isSpokenStop(text, this.#isAgentBusy())) {
         this.#onStopRequested("user_stop");
@@ -1238,6 +1273,7 @@ export class VoiceSessionController {
           this.#onVoiceError?.("local_voice_transcription_failed");
         else
           this.#logger.warn("skydive.voice.stt_failed", { code: "stt_error" });
+        this.#onNoSpeech?.("stt_error");
       }
       return undefined;
     } finally {
