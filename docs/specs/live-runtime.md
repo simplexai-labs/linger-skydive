@@ -689,3 +689,57 @@ non-hold local STT).
     voiced-sample accumulation require neural speech confirmation (not raw dBFS
     amplitude spikes alone), preventing keyboard clacks from false-interrupting
     active tasks or TTS playback.
+
+
+---
+
+## 19. 11-Module Parity Delta (P0 & P1 Alignment)
+
+### 19.1 Module 6 — Non-Protected Visible Window Delivery in `drive` Mode & Monotonic Timestamps (P0)
+* Every `computer.commands` payload emitted by `CompanionExecutor` carries
+  `input_capture_monotonic_ms`, `input_capture_ntp_ms`, and `batch_seq` from the
+  latest `media.frame.meta`, refreshing metadata before retrying on
+  `stale_context` and after `open_app` / `open_url`.
+* In macOS Swift `InputAndSafetyMonitor`, when `mode == .drive` and
+  `input_capture_pid == nil` (`inputPID == nil` / `captured == nil`,
+  `preferredPID == nil`), coordinate `click` / `double`, `move`, `scroll`, and
+  `drag` targeting any visible top-most window (`SharedPointer.foreground`) whose
+  owner is **not** protected (`!isPIDProtected(hit.owner)`) and not in
+  `secure_input` must be delivered to (and activate, on click) that visible
+  window rather than failing with `stale_context` when
+  `hit.owner != frontmostPIDProvider()`. When `input_capture_pid != nil`, strict
+  captured-PID matching remains unchanged.
+
+### 19.2 Module 10 — Text-Only Replies by Default & `xai-live` Silero Barge-In Gate (P0)
+* `spokenRepliesEnabled` defaults to **`false`**.
+* Whenever `spokenRepliesEnabled === false`:
+  * `say` and `done` replies render strictly as text in the floating capsule /
+    bubble (`speak: false`) and never invoke local TTS synthesis.
+  * `LiveSkydiveHost` suppresses all downlink TTS / Realtime (`xai-live`,
+    OpenAI Realtime, Gemini Live) PCM playback chunks (`onSendTtsPcmChunk`),
+    keeping replies text-only.
+* In `VoiceSessionController.handleMicPcm16`, the `xai-live` branch's local
+  `user_barge_in` / `audio.clear` trigger is gated by `SileroVAD` neural speech
+  confirmation when `vadBackend === "silero"` (plus the `+8 dB` speaker boost if
+  audio is playing), automatically falling back to the energy threshold only
+  when `vadBackend === "energy"`.
+
+### 19.3 Module 11 — Fast/Slow Temperature & `local-vllm` Dual Thinking Hints (P1)
+* `streamFast` sends `temperature: 0.1` and `enable_thinking: false` (no
+  `reasoning_effort`).
+* `completeSlow` sends `temperature: 0.2`, and on `local-vllm` / `polystrata`
+  profiles sends **both** `chat_template_kwargs: { enable_thinking: true }` and
+  `reasoning_effort: "low"`. If an endpoint rejects `reasoning_effort` (HTTP
+  400), `LiveModelClient` retries once without `reasoning_effort`.
+
+### 19.4 Module 3 — Shell Directive Alias `run_bash` (P1)
+* `parseShellDirective` accepts both `run_shell <cmd>` and `run_bash <cmd>` (and
+  tool-round cap sanitization strips either prefix).
+
+### 19.5 Module 7 — Slow-Gear Shell Probe Destructive Blacklist (P1)
+* `ReadOnlyProbeExecutor` blocks catastrophic destructive shell commands
+  (`rm -rf /` or `~`, `mkfs*`, raw device `dd ... of=/dev/...`,
+  `diskutil erase*`, `shutdown` / `reboot` / `halt` / `poweroff`, fork bombs)
+  with `blocked: true, reason: "dangerous_shell_command"`, while allowing
+  normal file/directory inspection, searches, and Python/Node/shell calculations
+  under the `30 s` timeout and `16 KB` stdout/stderr cap.
