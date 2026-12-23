@@ -1439,15 +1439,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   async reconfigureVoice(override?: SkydiveVoiceRuntimeConfig): Promise<void> {
-    const revision = ++this.#voiceRevision;
-    this.controlCompanionMic("stop", false);
-    this.#voice.handleAudioClear("voice_reconfigure");
-    this.#releaseSpeechHold();
-    this.#clearPlaybackEchoState();
-    this.#abortStreamingTts();
-    if (this.#server.isClientConnected) {
-      this.#server.sendJson("audio.clear", { reason: "voice_reconfigure" });
-    }
+    const revision = this.#prepareVoiceReconfigure();
 
     let resolved: SkydiveVoiceRuntimeConfig;
     try {
@@ -1461,49 +1453,14 @@ export class LiveSkydiveHost extends EventEmitter {
               ttsAdapter: undefined,
             });
     } catch (err) {
+      if (this.#voiceRevision !== revision) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.#lastVoiceWarning = msg;
       this.#logger.warn("skydive.voice.reconfigure_error", { error: msg });
       return;
     }
 
-    if (this.#voiceRevision !== revision) return;
-    if (resolved.configError) {
-      this.#lastVoiceWarning = resolved.configError;
-      this.#lastError = resolved.configError;
-    } else {
-      this.#lastVoiceWarning = undefined;
-      if (
-        this.#lastError?.startsWith("xai_") ||
-        this.#lastError?.startsWith("openai_") ||
-        this.#lastError?.startsWith("gemini_") ||
-        this.#lastError?.startsWith("realtime_") ||
-        this.#lastError?.startsWith("local_voice_") ||
-        this.#lastError === "ptt_stt_unconfigured"
-      ) {
-        this.#lastError = undefined;
-      }
-    }
-
-    const run = async (): Promise<void> => {
-      if (this.#voiceRevision !== revision) return;
-      await this.#voice.reconfigure(resolved);
-      if (this.#voiceRevision !== revision) return;
-      if (this.#server.isClientConnected) {
-        this.#server.sendJson("settings.response", {
-          request_id: randomUUID(),
-          voice_stt_mode: this.#resolvedVoiceSttMode(),
-        });
-      }
-      this.#emitStatus();
-    };
-
-    const next = this.#voiceReconfigTail.then(run, run);
-    this.#voiceReconfigTail = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
+    return this.#finishVoiceReconfigure(revision, resolved);
   }
 
   async tryReserveHostMicrophone(): Promise<(() => void) | undefined> {
@@ -3582,8 +3539,65 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
+  #prepareVoiceReconfigure(): number {
+    const revision = ++this.#voiceRevision;
+    this.controlCompanionMic("stop", false);
+    this.#voice.handleAudioClear("voice_reconfigure");
+    this.#releaseSpeechHold();
+    this.#clearPlaybackEchoState();
+    this.#abortStreamingTts();
+    if (this.#server.isClientConnected) {
+      this.#server.sendJson("audio.clear", { reason: "voice_reconfigure" });
+    }
+    return revision;
+  }
+
+  #finishVoiceReconfigure(
+    revision: number,
+    resolved: SkydiveVoiceRuntimeConfig,
+  ): Promise<void> {
+    if (this.#voiceRevision !== revision) return Promise.resolve();
+    if (resolved.configError) {
+      this.#lastVoiceWarning = resolved.configError;
+      this.#lastError = resolved.configError;
+    } else {
+      this.#lastVoiceWarning = undefined;
+      if (
+        this.#lastError?.startsWith("xai_") ||
+        this.#lastError?.startsWith("openai_") ||
+        this.#lastError?.startsWith("gemini_") ||
+        this.#lastError?.startsWith("realtime_") ||
+        this.#lastError?.startsWith("local_voice_") ||
+        this.#lastError === "ptt_stt_unconfigured"
+      ) {
+        this.#lastError = undefined;
+      }
+    }
+
+    const run = async (): Promise<void> => {
+      if (this.#voiceRevision !== revision) return;
+      await this.#voice.reconfigure(resolved);
+      if (this.#voiceRevision !== revision) return;
+      if (this.#server.isClientConnected) {
+        this.#server.sendJson("settings.response", {
+          request_id: randomUUID(),
+          voice_stt_mode: this.#resolvedVoiceSttMode(),
+        });
+      }
+      this.#emitStatus();
+    };
+
+    const next = this.#voiceReconfigTail.then(run, run);
+    this.#voiceReconfigTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   #tryResolveInitialVoiceConfigSync(): SkydiveVoiceRuntimeConfig | undefined {
     if (!this.#voiceConfigResolver) return undefined;
+    const initialRevision = this.#voiceRevision;
     try {
       const raw = this.#voiceConfigResolver(this.#settings);
       if (
@@ -3592,8 +3606,11 @@ export class LiveSkydiveHost extends EventEmitter {
       ) {
         void (raw as Promise<SkydiveVoiceRuntimeConfig>).then(
           (cfg) =>
-            this.#voiceRevision === 0 ? this.reconfigureVoice(cfg) : undefined,
+            this.#voiceRevision === initialRevision
+              ? this.#finishVoiceReconfigure(initialRevision, cfg)
+              : undefined,
           (err: unknown) => {
+            if (this.#voiceRevision !== initialRevision) return;
             const msg = err instanceof Error ? err.message : String(err);
             this.#lastVoiceWarning = msg;
             this.#logger.warn("skydive.voice.initial_config_failed", {
@@ -3623,7 +3640,8 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#voice.voiceMode !== this.#settings.voiceMode ||
         this.#settings.voiceMode === "off"
       ) {
-        void this.reconfigureVoice({
+        const revision = this.#prepareVoiceReconfigure();
+        void this.#finishVoiceReconfigure(revision, {
           voiceMode: this.#settings.voiceMode,
           sttAdapter: undefined,
           ttsAdapter: undefined,
@@ -3632,6 +3650,7 @@ export class LiveSkydiveHost extends EventEmitter {
       return undefined;
     }
 
+    const revision = this.#prepareVoiceReconfigure();
     try {
       const maybePromise = this.#voiceConfigResolver(this.#settings);
       if (
@@ -3640,8 +3659,9 @@ export class LiveSkydiveHost extends EventEmitter {
           "function"
       ) {
         void (maybePromise as Promise<SkydiveVoiceRuntimeConfig>).then(
-          (cfg) => this.reconfigureVoice(cfg),
+          (cfg) => this.#finishVoiceReconfigure(revision, cfg),
           (err: unknown) => {
+            if (this.#voiceRevision !== revision) return;
             const msg = err instanceof Error ? err.message : String(err);
             this.#lastVoiceWarning = msg;
             this.#logger.warn("skydive.voice.reconfigure_warning", {
@@ -3653,7 +3673,9 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       const resolved = maybePromise as SkydiveVoiceRuntimeConfig;
-      void this.reconfigureVoice(resolved).catch(() => undefined);
+      void this.#finishVoiceReconfigure(revision, resolved).catch(
+        () => undefined,
+      );
       return resolved.configError;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
