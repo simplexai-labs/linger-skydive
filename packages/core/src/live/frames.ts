@@ -4,7 +4,7 @@
  * overlay helper (spec §8 & §15).
  */
 import * as jpegJs from "jpeg-js";
-import type { MediaFrameMetaData } from "../protocol/types.js";
+import type { DisplayTile, MediaFrameMetaData } from "../protocol/types.js";
 import { LIVE_PARAMS, resolveLiveParams, type LiveParams } from "./params.js";
 import type {
   LiveClock,
@@ -28,6 +28,51 @@ const WALL_CLOCK_EPOCH_THRESHOLD_MS = 100_000_000_000;
 
 const DEFAULT_PERSISTENT_MOTION_MIN_MS = 3000;
 const MAX_PERSISTENT_MOTION_FRACTION = 0.25;
+const DEFAULT_CAPTURE_REQUEST_TIMEOUT_MS = 600;
+
+/**
+ * Scales composite mosaic `DisplayTile` pixel rectangles proportionally from
+ * `srcW × srcH` into `dstW × dstH` without seam gaps.
+ */
+export function scaleDisplayTiles(
+  tiles: readonly DisplayTile[] | undefined,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): readonly DisplayTile[] | undefined {
+  if (!tiles || tiles.length === 0) return undefined;
+  if (
+    srcW <= 0 ||
+    srcH <= 0 ||
+    dstW <= 0 ||
+    dstH <= 0 ||
+    (srcW === dstW && srcH === dstH)
+  ) {
+    return tiles.map((tile) => ({
+      display_id: tile.display_id,
+      pixel_rect: [
+        tile.pixel_rect[0],
+        tile.pixel_rect[1],
+        tile.pixel_rect[2],
+        tile.pixel_rect[3],
+      ] as const,
+    }));
+  }
+  const sx = dstW / srcW;
+  const sy = dstH / srcH;
+  return tiles.map((tile) => {
+    const [tx, ty, tw, th] = tile.pixel_rect;
+    const x0 = Math.max(0, Math.min(dstW - 1, Math.round(tx * sx)));
+    const y0 = Math.max(0, Math.min(dstH - 1, Math.round(ty * sy)));
+    const x1 = Math.max(x0 + 1, Math.min(dstW, Math.round((tx + tw) * sx)));
+    const y1 = Math.max(y0 + 1, Math.min(dstH, Math.round((ty + th) * sy)));
+    return {
+      display_id: tile.display_id,
+      pixel_rect: [x0, y0, x1 - x0, y1 - y0] as const,
+    };
+  });
+}
 
 interface DecodedRgbaImage {
   readonly width: number;
@@ -61,8 +106,16 @@ export interface LiveFrameStoreOptions {
   readonly clock?: LiveClock;
   /** Optional hook to request an on-demand screenshot when `capture()` is called. */
   readonly captureFrame?: () => Promise<LiveFrame | undefined>;
-  /** Optional hook to nudge the companion stream and await a fresh frame on `capture()`. */
-  readonly requestCompanionCapture?: () => void | Promise<void>;
+  /**
+   * Optional hook to nudge the companion stream (or request `computer.inspect.request`)
+   * on `capture()`. Returning `false` skips waiting and returns `latest()` immediately.
+   */
+  readonly requestCompanionCapture?: () =>
+    | boolean
+    | void
+    | Promise<boolean | void>;
+  /** Maximum wait duration in ms after `requestCompanionCapture` (defaults to 600 ms, §20.3). */
+  readonly captureTimeoutMs?: number;
   /** Minimum continuous flip duration before an idle cell is treated as persistent noise (§15). */
   readonly persistentMotionMinMs?: number;
   /** Whether idle persistent-motion masking is enabled; defaults to `true`. */
@@ -71,6 +124,7 @@ export interface LiveFrameStoreOptions {
 
 interface FreshFrameWaiter {
   readonly afterTs: number;
+  readonly wakeOnAnyArrival?: boolean;
   readonly resolve: (result: LiveFreshFrameResult) => void;
   readonly timer: ReturnType<typeof setTimeout>;
 }
@@ -489,7 +543,11 @@ export class LiveFrameStore implements LiveFrameSource {
   readonly #metrics?: LiveMetricsSink;
   readonly #clock: LiveClock;
   readonly #captureFrame?: () => Promise<LiveFrame | undefined>;
-  readonly #requestCompanionCapture?: () => void | Promise<void>;
+  readonly #requestCompanionCapture?: () =>
+    | boolean
+    | void
+    | Promise<boolean | void>;
+  readonly #captureTimeoutMs: number;
   readonly #persistentMotionMinMs: number;
   readonly #enablePersistentMotionFilter: boolean;
 
@@ -510,6 +568,16 @@ export class LiveFrameStore implements LiveFrameSource {
     this.#clock = options.clock ?? Date.now;
     this.#captureFrame = options.captureFrame;
     this.#requestCompanionCapture = options.requestCompanionCapture;
+    this.#captureTimeoutMs = Math.max(
+      1,
+      Math.round(
+        options.captureTimeoutMs ??
+          Math.max(
+            DEFAULT_CAPTURE_REQUEST_TIMEOUT_MS,
+            this.#params.postActionFreshTimeoutMs,
+          ),
+      ),
+    );
     this.#persistentMotionMinMs = Math.max(
       500,
       options.persistentMotionMinMs ?? DEFAULT_PERSISTENT_MOTION_MIN_MS,
@@ -600,15 +668,46 @@ export class LiveFrameStore implements LiveFrameSource {
       return this.#captureFrame();
     }
     if (this.#requestCompanionCapture) {
-      const before = this.#clock();
-      await this.#requestCompanionCapture();
-      const fresh = await this.waitFresh(
-        before,
-        this.#params.postActionFreshTimeoutMs,
-      );
+      const { promise, cancel } = this.#waitNextArrival(this.#captureTimeoutMs);
+      const requested = await this.#requestCompanionCapture();
+      if (requested === false) {
+        cancel();
+        return this.#latestFrame;
+      }
+      const fresh = await promise;
       return fresh.frame ?? this.#latestFrame;
     }
     return this.#latestFrame;
+  }
+
+  #waitNextArrival(timeoutMs: number): {
+    readonly promise: Promise<LiveFreshFrameResult>;
+    readonly cancel: () => void;
+  } {
+    const boundedTimeout = Math.max(1, Math.round(timeoutMs));
+    let activeWaiter: FreshFrameWaiter | undefined;
+    const promise = new Promise<LiveFreshFrameResult>((resolve) => {
+      const waiter: FreshFrameWaiter = {
+        afterTs: this.#clock(),
+        wakeOnAnyArrival: true,
+        resolve,
+        timer: setTimeout(() => {
+          this.#waiters.delete(waiter);
+          resolve({ frame: this.#latestFrame, fresh: false });
+        }, boundedTimeout),
+      };
+      activeWaiter = waiter;
+      this.#waiters.add(waiter);
+    });
+    return {
+      promise,
+      cancel: () => {
+        if (activeWaiter && this.#waiters.delete(activeWaiter)) {
+          clearTimeout(activeWaiter.timer);
+          activeWaiter.resolve({ frame: this.#latestFrame, fresh: false });
+        }
+      },
+    };
   }
 
   ingestCompanionFrame(
@@ -747,6 +846,14 @@ export class LiveFrameStore implements LiveFrameSource {
     const seq = this.#nextSeq;
     this.#nextSeq += 1;
 
+    const scaledTiles = scaleDisplayTiles(
+      meta.tiles,
+      meta.width,
+      meta.height,
+      scaledWidth,
+      scaledHeight,
+    );
+
     const frame: LiveFrame = {
       seq,
       ts,
@@ -755,6 +862,13 @@ export class LiveFrameStore implements LiveFrameSource {
       height: scaledHeight,
       companionSeq: meta.seq,
       frameGen: meta.frame_gen,
+      sourceWidth: meta.width,
+      sourceHeight: meta.height,
+      activeDisplayId: meta.display_id,
+      activeDisplayRect: meta.active_display_rect,
+      ...(scaledTiles ? { tiles: scaledTiles } : {}),
+      ...(meta.tiles && meta.tiles.length > 0 ? { rawTiles: meta.tiles } : {}),
+      ...(meta.displays.length > 0 ? { displays: meta.displays } : {}),
       ...(meta.capture_monotonic_ms !== undefined
         ? { captureMonotonicMs: meta.capture_monotonic_ms }
         : {}),
@@ -830,11 +944,26 @@ export class LiveFrameStore implements LiveFrameSource {
         this.#params.motionFrameJpegQuality,
         { width: frame.width, height: frame.height },
       );
+      const baseTiles = frame.rawTiles ?? frame.tiles;
+      const baseW = frame.rawTiles
+        ? (frame.sourceWidth ?? frame.width)
+        : frame.width;
+      const baseH = frame.rawTiles
+        ? (frame.sourceHeight ?? frame.height)
+        : frame.height;
+      const motionTiles = scaleDisplayTiles(
+        baseTiles,
+        baseW,
+        baseH,
+        scaled.width,
+        scaled.height,
+      );
       return {
         ...frame,
         jpeg: scaled.jpeg,
         width: scaled.width,
         height: scaled.height,
+        ...(motionTiles ? { tiles: motionTiles } : {}),
       };
     });
 
@@ -868,11 +997,26 @@ export class LiveFrameStore implements LiveFrameSource {
         ]
       : undefined;
 
+    const scaledTiles = scaleDisplayTiles(
+      meta.tiles,
+      meta.width,
+      meta.height,
+      prevFrame.width,
+      prevFrame.height,
+    );
+
     return {
       ...prevFrame,
       ts,
       companionSeq: meta.seq,
       frameGen: meta.frame_gen,
+      sourceWidth: meta.width,
+      sourceHeight: meta.height,
+      activeDisplayId: meta.display_id,
+      activeDisplayRect: meta.active_display_rect,
+      tiles: scaledTiles,
+      rawTiles: meta.tiles && meta.tiles.length > 0 ? meta.tiles : undefined,
+      displays: meta.displays.length > 0 ? meta.displays : undefined,
       ...(meta.capture_monotonic_ms !== undefined
         ? { captureMonotonicMs: meta.capture_monotonic_ms }
         : {}),
@@ -887,7 +1031,10 @@ export class LiveFrameStore implements LiveFrameSource {
   #notifyFreshWaiters(frame: LiveFrame): void {
     if (this.#waiters.size === 0) return;
     for (const waiter of [...this.#waiters]) {
-      if (isFrameFreshAfter(frame, waiter.afterTs)) {
+      if (
+        waiter.wakeOnAnyArrival === true ||
+        isFrameFreshAfter(frame, waiter.afterTs)
+      ) {
         clearTimeout(waiter.timer);
         this.#waiters.delete(waiter);
         waiter.resolve({ frame, fresh: true });

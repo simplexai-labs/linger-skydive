@@ -488,6 +488,12 @@ export class SlowGear {
           width: attachableFrame.width,
           height: attachableFrame.height,
           ts: attachableFrame.ts,
+          ...(attachableFrame.activeDisplayId !== undefined
+            ? { activeDisplayId: attachableFrame.activeDisplayId }
+            : {}),
+          ...(attachableFrame.tiles && attachableFrame.tiles.length > 0
+            ? { tiles: attachableFrame.tiles }
+            : {}),
         }
       : undefined;
     const images: LedgerImage[] =

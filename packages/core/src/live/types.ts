@@ -6,6 +6,8 @@
  * against these shapes in parallel.
  */
 
+import type { DisplayInfo, DisplayTile } from "../protocol/types.js";
+
 // ---------------------------------------------------------------------------
 // Frames
 // ---------------------------------------------------------------------------
@@ -21,6 +23,19 @@ export interface LiveFrame {
   height: number;
   companionSeq: number;
   frameGen: number;
+  /** Original pre-downscale companion JPEG dimensions (`meta.width`, `meta.height`). */
+  sourceWidth?: number;
+  sourceHeight?: number;
+  /** Active display identifier (`meta.display_id`). */
+  activeDisplayId?: number;
+  /** Active display global bounds `[x, y, width, height]` (`meta.active_display_rect`). */
+  activeDisplayRect?: readonly [number, number, number, number];
+  /** Composite mosaic tiles scaled proportionally into this `LiveFrame`'s `width × height` pixel space. */
+  tiles?: readonly DisplayTile[];
+  /** Unscaled original companion composite mosaic tiles (`meta.tiles`) in `sourceWidth × sourceHeight` pixel space. */
+  rawTiles?: readonly DisplayTile[];
+  /** Connected display descriptors (`meta.displays`). */
+  displays?: readonly DisplayInfo[];
   /** Companion monotonic capture clock; preferred over `ts` for freshness. */
   captureMonotonicMs?: number;
   /** Where the companion drew the last pointer crosshair, frame pixel space. */

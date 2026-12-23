@@ -284,6 +284,18 @@ function mapLiveCommandToParsed(cmd: LiveCommand): ParsedCommand {
       verb = "press";
       args = [String(cmd.args.keys ?? "")];
       break;
+    case "hold_key":
+      verb = "hold";
+      args = [String(cmd.args.key ?? ""), Number(cmd.args.ms ?? 200)];
+      break;
+    case "key_down":
+      verb = "hold";
+      args = [String(cmd.args.key ?? "")];
+      break;
+    case "key_up":
+      verb = "release";
+      args = [String(cmd.args.key ?? "")];
+      break;
     case "wait":
       verb = "wait";
       args = [Number(cmd.args.ms ?? 250)];
@@ -446,6 +458,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #capturePowerState: SkydiveCaptureLifecycleState = "active";
   #captureFramesClosed = false;
+  #needsPostWakeInspect = false;
   #capturePowerEpoch = 0;
   #companionCaptureState: CaptureStateData | undefined;
   #lastCompanionCaptureGeneration = -1;
@@ -668,7 +681,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#privacyHoldActive || this.#composition.secureInput,
       onRequestWakeCapture: (reason) => {
         if (this.#companionConnected && this.#server.isClientConnected) {
-          this.wakeCapture(reason);
+          this.#requestImmediateCompanionFrame(reason);
         }
       },
       onBeforeDispatch: (cmdId, summary) => {
@@ -719,10 +732,23 @@ export class LiveSkydiveHost extends EventEmitter {
       params: this.#params,
       metrics: this.#metrics,
       clock: this.#clock,
+      captureTimeoutMs: 600,
       requestCompanionCapture: () => {
-        if (this.#companionConnected && this.#server.isClientConnected) {
-          this.wakeCapture("frame_capture_requested");
+        if (!this.#companionConnected || !this.#server.isClientConnected) {
+          return false;
         }
+        const latest = this.#frameStore.latest();
+        const now = this.#clock();
+        const needsInspect =
+          latest === undefined ||
+          now - latest.ts > 1_500 ||
+          this.#needsPostWakeInspect ||
+          this.#capturePowerState !== "active";
+        if (!needsInspect) {
+          return false;
+        }
+        this.#requestImmediateCompanionFrame("frame_capture_requested");
+        return true;
       },
     });
 
@@ -1147,6 +1173,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#companionAecFullDuplex = false;
     this.#companionCaptureState = undefined;
     this.#capturePowerState = "active";
+    this.#needsPostWakeInspect = false;
     this.#launcher = { visible: false, working: false, returning: false };
     this.#buddyState = "idle";
 
@@ -1670,6 +1697,9 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#capturePowerState !== "active" ||
       this.#companionCaptureState?.state === "hibernated" ||
       this.#companionCaptureState?.state === "draining";
+    if (neededWake) {
+      this.#needsPostWakeInspect = true;
+    }
     this.#capturePowerState = "active";
     this.#reopenCaptureFrames();
     if (
@@ -1681,6 +1711,16 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#server.sendJson("capture.power", {
         state: "active",
         reason,
+      });
+    }
+  }
+
+  #requestImmediateCompanionFrame(reason: string): void {
+    this.wakeCapture(reason);
+    if (this.#server.isClientConnected && !this.#privacyHoldActive) {
+      this.#server.sendJson("computer.inspect.request", {
+        request_id: randomUUID(),
+        tier: "standard",
       });
     }
   }
@@ -1777,6 +1817,7 @@ export class LiveSkydiveHost extends EventEmitter {
     });
 
     this.#captureFramesClosed = true;
+    this.#needsPostWakeInspect = true;
     this.#frameRing.clearSensitive();
     this.#composition.reset();
     const sent = this.#server.sendJson("capture.power", {
@@ -3029,6 +3070,12 @@ export class LiveSkydiveHost extends EventEmitter {
           break;
         }
 
+        if (msg.data.reason === "stale_display_frame") {
+          // CompanionExecutor refreshes via computer.inspect.request and retries once (§20.3).
+          this.emit("inputNack", msg.data);
+          break;
+        }
+
         if (msg.data.reason === "secure_input") {
           this.#updatePrivacyState(true, true);
         } else if (msg.data.reason === "protected_app") {
@@ -3074,6 +3121,12 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         this.#lastCompanionCaptureGeneration = msg.data.generation;
         this.#companionCaptureState = msg.data;
+        if (
+          msg.data.state === "hibernated" ||
+          msg.data.state === "draining"
+        ) {
+          this.#needsPostWakeInspect = true;
+        }
         if (msg.data.state === "hibernated") {
           this.#flushCaptureStateWaiters(msg.data);
         }
@@ -3403,6 +3456,9 @@ export class LiveSkydiveHost extends EventEmitter {
     if (this.#retiring) return;
     if (completed.seq === this.#lastIngestedCompanionSeq) return;
     this.#lastIngestedCompanionSeq = completed.seq;
+    if (this.#capturePowerState === "active") {
+      this.#needsPostWakeInspect = false;
+    }
 
     let meta: MediaFrameMetaData = completed.meta;
     let jpegBytes = completed.jpeg;

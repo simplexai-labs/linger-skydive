@@ -6,6 +6,8 @@
  * a local timestamp.
  */
 
+import type { DisplayTile } from "../protocol/types.js";
+
 export const MODE_FAST = "[MODE: FAST_ACTION]";
 export const MODE_SLOW = "[MODE: SLOW_REFLECT]";
 
@@ -38,11 +40,25 @@ export interface FrameDims {
   readonly width: number;
   readonly height: number;
   readonly ts?: number;
+  readonly activeDisplayId?: number;
+  readonly tiles?: readonly DisplayTile[];
 }
 
 export function resolutionNote(frame: FrameDims | undefined): string {
   if (!frame) return "Screen: no screenshot attached for this turn.";
-  return `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)}. Coordinates are pixels of the last attached image.`;
+  const base = `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)}. Coordinates are pixels of the last attached image.`;
+  if (!frame.tiles || frame.tiles.length <= 1) {
+    return base;
+  }
+  const primary = frame.tiles[0]!;
+  const [px, py, pw, ph] = primary.pixel_rect;
+  const primaryId = frame.activeDisplayId ?? primary.display_id;
+  const primaryDesc = `active display #${String(primaryId)} occupies pixels ${String(px)}..${String(px + Math.max(0, pw - 1))}, ${String(py)}..${String(py + Math.max(0, ph - 1))}`;
+  const secondaryDescs = frame.tiles.slice(1).map((tile) => {
+    const [tx, ty, tw, th] = tile.pixel_rect;
+    return `secondary display #${String(tile.display_id)} thumbnail occupies pixels ${String(tx)}..${String(tx + Math.max(0, tw - 1))}, ${String(ty)}..${String(ty + Math.max(0, th - 1))}`;
+  });
+  return `${base}\nMulti-display composite: ${primaryDesc}; ${secondaryDescs.join("; ")} (click inside a secondary thumbnail to switch/act on that display).`;
 }
 
 // ---------------------------------------------------------------------------
@@ -84,6 +100,8 @@ export function buildLiveSystemPrompt(options: {
     "- scroll X Y DX DY — scroll at a point; DY>0 scrolls down",
     '- type "text" — type text into the focused field (escape quotes as \\")',
     "- press KEY / hotkey K1+K2[+K3] — key press or chord",
+    "- hold_key KEY MS — hold a key down for 50..10000 ms then release (e.g. games or long-press)",
+    "- key_down KEY / key_up KEY — press and hold a key across actions, then release it",
     "- wait MS — pause 50..2500 ms; you are woken early when the user speaks or the screen moves",
     "- stroke X1 Y1 X2 Y2 … — drag a brush path inside the focused app",
     "- circle CX CY R [SEGMENTS] / ellipse CX CY RX RY [ANGLE] — drag a shape inside the focused app",

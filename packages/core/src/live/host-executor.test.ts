@@ -30,9 +30,16 @@ import { SkydiveControlClient } from "../transport/uds-client.js";
 import { SKYDIVE_LOOPBACK_WS_TEST_TOKEN } from "../voice/realtime-provider.js";
 import type { TtsAdapter } from "../voice/tts-adapter.js";
 import { CompanionExecutor } from "./companion-executor.js";
-import { parseLiveCommand } from "./grammar.js";
+import { LiveFrameStore } from "./frames.js";
+import {
+  isLiveSpeculativeSafe,
+  LIVE_HELD_INPUT_VERBS,
+  liveHeldInputDelta,
+  parseLiveCommand,
+} from "./grammar.js";
 import { LiveSkydiveHost, SkydiveHost } from "./host.js";
 import { LiveMetrics } from "./metrics.js";
+import { buildLiveSystemPrompt, resolutionNote } from "./prompts.js";
 import type {
   ChatMessage,
   LiveFrame,
@@ -1611,5 +1618,504 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
       xaiSocket?.destroy();
       await new Promise<void>((resolve) => xaiServer.close(() => resolve()));
     }
+  });
+});
+
+describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation inspect refresh", () => {
+  it("§20.1: scales dual-display mosaic tiles across downscaling & motion sampling, renders multi-display resolutionNote, and routes secondary thumbnail clicks to display #2 without clamping to display #1", async () => {
+    const store = new LiveFrameStore();
+    // 2400x1080 composite JPEG: active primary display #1 [0,0,1920,1080] + right-strip secondary display #2 thumbnail [1920,0,480,270].
+    const dualMeta: MediaFrameMetaData = {
+      ...makeFrameMeta(20, {
+        display_id: 1,
+        width: 2400,
+        height: 1080,
+        scale: 1,
+        active_display_rect: [0, 0, 1920, 1080],
+        displays: [
+          {
+            display_id: 1,
+            rect: [0, 0, 1920, 1080],
+            scale: 1,
+            is_active: true,
+            is_primary: true,
+          },
+          {
+            display_id: 2,
+            rect: [1920, 0, 1920, 1080],
+            scale: 1,
+            is_active: false,
+            is_primary: false,
+          },
+        ],
+      }),
+      tiles: [
+        { display_id: 1, pixel_rect: [0, 0, 1920, 1080] },
+        { display_id: 2, pixel_rect: [1920, 0, 480, 270] },
+      ],
+    };
+
+    const firstIngest = store.ingestCompanionFrame(
+      dualMeta,
+      makeSolidJpeg(2400, 1080, 45, 70, 110, 1),
+    );
+    const secondIngest = store.ingestCompanionFrame(
+      { ...dualMeta, seq: 21 },
+      makeSolidJpeg(2400, 1080, 95, 130, 60, 2),
+    );
+    const frame = secondIngest.frame;
+
+    // 2400x1080 downscaled to <= 1280px longest edge -> 1280x576 (scale = 1280/2400 = 8/15).
+    expect(frame.width).toBe(1280);
+    expect(frame.height).toBe(576);
+    expect(frame.sourceWidth).toBe(2400);
+    expect(frame.sourceHeight).toBe(1080);
+    expect(frame.activeDisplayId).toBe(1);
+    expect(frame.tiles).toEqual([
+      { display_id: 1, pixel_rect: [0, 0, 1024, 576] },
+      { display_id: 2, pixel_rect: [1024, 0, 256, 144] },
+    ]);
+
+    // Motion sampling downscales intermediate frames to 640x288 and scales tiles proportionally while keeping final frame exact.
+    const sampled = store.sampleMotion([firstIngest.frame, frame], 2);
+    expect(sampled).toHaveLength(2);
+    expect(sampled[0]?.width).toBe(640);
+    expect(sampled[0]?.height).toBe(288);
+    expect(sampled[0]?.tiles).toEqual([
+      { display_id: 1, pixel_rect: [0, 0, 512, 288] },
+      { display_id: 2, pixel_rect: [512, 0, 128, 72] },
+    ]);
+    expect(sampled[1]?.tiles).toEqual(frame.tiles);
+
+    // Prompt resolutionNote includes both active display #1 and secondary display #2 thumbnail bounds.
+    const note = resolutionNote({
+      seq: frame.seq,
+      width: frame.width,
+      height: frame.height,
+      activeDisplayId: frame.activeDisplayId,
+      tiles: frame.tiles,
+    });
+    expect(note).toContain("active display #1 occupies pixels 0..1023, 0..575");
+    expect(note).toContain(
+      "secondary display #2 thumbnail occupies pixels 1024..1279, 0..143",
+    );
+
+    // Execute clicks on both primary tile and secondary thumbnail via CompanionExecutor.
+    const sent: ComputerCommandsData[] = [];
+    const execRef: { current?: CompanionExecutor } = {};
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson<TData extends object>(type: string, data: TData): boolean {
+          if (type === "computer.commands") {
+            const payload = data as unknown as ComputerCommandsData;
+            sent.push(payload);
+            queueMicrotask(() => {
+              execRef.current!.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: true,
+                status: "succeeded",
+                code: "ok",
+              });
+            });
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+    });
+    execRef.current = executor;
+    executor.onFrameMeta({ ...dualMeta, seq: 21 });
+
+    const ac = new AbortController();
+    executor.beginTask();
+
+    // 1. Center of primary display #1 in 1280x576 ([0..1024, 0..576]) -> (512, 288) -> global (960, 540) on display 1.
+    const primaryClick = await executor.execute(
+      parseLiveCommand("click 512 288")!,
+      frame,
+      ac.signal,
+    );
+    expect(primaryClick.ok).toBe(true);
+    expect(sent[0]?.cmds[0]?.target).toEqual({
+      x: 960,
+      y: 540,
+      display: 1,
+      space: "points",
+    });
+
+    // 2. Center of secondary display #2 thumbnail in 1280x576 ([1024..1280, 0..144]) -> (1152, 72)
+    //    -> global (1920 + 960 = 2880, 540) on display 2 (NOT clamped to display 1!).
+    const secondaryClick = await executor.execute(
+      parseLiveCommand("click 1152 72")!,
+      frame,
+      ac.signal,
+    );
+    expect(secondaryClick.ok).toBe(true);
+    expect(sent[1]?.cmds[0]?.target?.display).toBe(2);
+    expect(sent[1]?.cmds[0]?.target?.x).toBeGreaterThanOrEqual(1920);
+    expect(sent[1]?.cmds[0]?.target).toEqual({
+      x: 2880,
+      y: 540,
+      display: 2,
+      space: "points",
+    });
+
+    await executor.endTask();
+  });
+
+  it("§20.2: parses hold_key / key_down / key_up & aliases, holds space ~800ms in one Fast step, releases immediately on mid-hold abort, and cleans up unpaired key_down via release all", async () => {
+    // 1. Grammar parser & alias verification.
+    expect(parseLiveCommand("hold_key space 800")).toMatchObject({
+      verb: "hold_key",
+      kind: "gui",
+      args: { key: "space", requestedMs: 800, ms: 800 },
+    });
+    expect(parseLiveCommand("hold w 1200")).toMatchObject({
+      verb: "hold_key",
+      kind: "gui",
+      args: { key: "w", requestedMs: 1200, ms: 1200 },
+    });
+    expect(parseLiveCommand("press d 450")).toMatchObject({
+      verb: "hold_key",
+      kind: "gui",
+      args: { key: "d", requestedMs: 450, ms: 450 },
+    });
+    expect(parseLiveCommand("hold_key space 10")?.args.ms).toBe(50);
+    expect(parseLiveCommand("hold_key space 99000")?.args.ms).toBe(10_000);
+    expect(parseLiveCommand("press 5")).toMatchObject({
+      verb: "press",
+      args: { key: "5" },
+    });
+
+    const downCmd = parseLiveCommand("key_down shift")!;
+    const holdAliasCmd = parseLiveCommand("hold shift")!;
+    const upCmd = parseLiveCommand("key_up shift")!;
+    const releaseAliasCmd = parseLiveCommand("release shift")!;
+    expect(downCmd.verb).toBe("key_down");
+    expect(holdAliasCmd).toMatchObject({
+      verb: "key_down",
+      args: { key: "shift" },
+    });
+    expect(upCmd.verb).toBe("key_up");
+    expect(releaseAliasCmd).toMatchObject({
+      verb: "key_up",
+      args: { key: "shift" },
+    });
+    expect(parseLiveCommand("release all")).toBeUndefined();
+    expect(parseLiveCommand("hold mouse left")).toBeUndefined();
+
+    expect(liveHeldInputDelta(downCmd)).toBe(1);
+    expect(liveHeldInputDelta(upCmd)).toBe(-1);
+    expect(LIVE_HELD_INPUT_VERBS.has("hold_key")).toBe(true);
+    expect(isLiveSpeculativeSafe(parseLiveCommand("hold_key space 800")!)).toBe(
+      false,
+    );
+    expect(isLiveSpeculativeSafe(downCmd)).toBe(false);
+    expect(isLiveSpeculativeSafe(upCmd)).toBe(false);
+
+    const sysPrompt = buildLiveSystemPrompt({ os: "macos" });
+    expect(sysPrompt).toContain("hold_key KEY MS");
+    expect(sysPrompt).toContain("key_down KEY / key_up KEY");
+
+    // 2. Single-step `hold_key space 800` inside LiveSkydiveHost with zero 2nd LLM turn.
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    let fastCalls = 0;
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      liveModel: {
+        async *streamFast(): AsyncIterable<string> {
+          fastCalls += 1;
+          yield "hold_key space 800\n";
+          yield 'done "Held space"\n';
+        },
+        completeSlow(): Promise<LiveSlowCompletion> {
+          return Promise.resolve({
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          });
+        },
+        prefill(): Promise<void> {
+          return Promise.resolve();
+        },
+        detectMaxModelLen(): Promise<number | undefined> {
+          return Promise.resolve(undefined);
+        },
+      },
+    });
+    await host.start();
+    const companion = createCompanionClient();
+    const wireEvents: Array<{ readonly line: string; readonly at: number }> = [];
+    companion.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        const now = performance.now();
+        for (const c of msg.data.cmds) {
+          wireEvents.push({ line: c.line, at: now });
+        }
+        queueMicrotask(() => {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+          });
+        });
+      }
+    });
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 8181,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    companion.sendEnvelope(
+      "media.frame.meta",
+      makeFrameMeta(1, { capture_monotonic_ms: 3_000 }),
+    );
+    companion.sendBinary(
+      BINARY_KIND_JPEG,
+      Date.now(),
+      1,
+      makeSolidJpeg(64, 36, 30, 60, 90),
+    );
+
+    const turnRes = await host.runTurn("Hold space for 800ms");
+    expect(turnRes.ok).toBe(true);
+    expect(fastCalls).toBe(1);
+    const holdEvt = wireEvents.find((e) => e.line === "hold space");
+    const releaseEvt = wireEvents.find((e) => e.line === "release space");
+    expect(holdEvt).toBeDefined();
+    expect(releaseEvt).toBeDefined();
+    expect(releaseEvt!.at - holdEvt!.at).toBeGreaterThanOrEqual(760);
+    await host.stop("shutdown");
+
+    // 3. Mid-hold AbortSignal at ~100ms during `hold_key w 5000` wakes immediately and STILL sends `release w`,
+    //    and unpaired `key_down shift` triggers `release all` on endTask().
+    const directLines: string[] = [];
+    const execRef: { current?: CompanionExecutor } = {};
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson<TData extends object>(type: string, data: TData): boolean {
+          if (type === "computer.commands") {
+            const payload = data as unknown as ComputerCommandsData;
+            for (const c of payload.cmds) directLines.push(c.line);
+            queueMicrotask(() => {
+              execRef.current!.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: true,
+                status: "succeeded",
+                code: "ok",
+              });
+            });
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+    });
+    execRef.current = executor;
+    executor.onFrameMeta(makeFrameMeta(1, { capture_monotonic_ms: 4_000 }));
+
+    executor.beginTask();
+    const abortCtrl = new AbortController();
+    const abortTimer = setTimeout(() => abortCtrl.abort(), 100);
+    const t0 = performance.now();
+    const abortedHold = await executor.execute(
+      parseLiveCommand("hold_key w 5000")!,
+      undefined,
+      abortCtrl.signal,
+    );
+    clearTimeout(abortTimer);
+    const elapsedAbortMs = performance.now() - t0;
+
+    expect(abortedHold.ok).toBe(false);
+    expect(abortedHold.error).toBe("aborted");
+    expect(elapsedAbortMs).toBeLessThan(400);
+    expect(directLines).toEqual(["hold w", "release w"]);
+    await executor.endTask();
+    expect(directLines).toContain("release all");
+
+    // Unpaired `key_down shift` -> `endTask()` sends `release all`.
+    directLines.length = 0;
+    executor.beginTask();
+    const kdRes = await executor.execute(
+      downCmd,
+      undefined,
+      new AbortController().signal,
+    );
+    expect(kdRes.ok).toBe(true);
+    expect(directLines).toEqual(["hold shift"]);
+    await executor.endTask();
+    expect(directLines).toEqual(["hold shift", "release all"]);
+  });
+
+  it("§20.3: recovers from post-hibernation static-screen stale_display_frame NACK + receipt via computer.inspect.request without aborting the task or recording commandErrors", async () => {
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      params: {
+        postActionSettleMs: 10,
+        postActionFreshTimeoutMs: 60,
+      },
+      liveModel: {
+        async *streamFast(): AsyncIterable<string> {
+          yield 'open_app "Calculator"\n';
+          yield 'done "Calculator opened"\n';
+        },
+        completeSlow(): Promise<LiveSlowCompletion> {
+          return Promise.resolve({
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          });
+        },
+        prefill(): Promise<void> {
+          return Promise.resolve();
+        },
+        detectMaxModelLen(): Promise<number | undefined> {
+          return Promise.resolve(undefined);
+        },
+      },
+    });
+    await host.start();
+
+    const companion = createCompanionClient();
+    let companionExclusionEpoch = 0;
+    let companionFrameSeq = 1;
+    let companionFrameGen = 1;
+    let inspectRequestsReceived = 0;
+    const dispatchedPayloads: ComputerCommandsData[] = [];
+
+    const emitCompanionFrame = (): void => {
+      companionFrameSeq += 1;
+      const mono = 10_000 + companionFrameSeq * 100;
+      companion.sendEnvelope("media.frame.meta", {
+        ...makeFrameMeta(companionFrameSeq, {
+          frame_gen: companionFrameGen,
+          capture_monotonic_ms: mono,
+        }),
+        exclusion_epoch: companionExclusionEpoch,
+      });
+      companion.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        companionFrameSeq,
+        makeSolidJpeg(80, 45, 50, 70, 120, companionFrameSeq),
+      );
+    };
+
+    companion.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "ui.excluded_windows") {
+        if (typeof msg.data.exclusion_epoch === "number") {
+          companionExclusionEpoch = msg.data.exclusion_epoch;
+        }
+        return;
+      }
+      if (msg.type === "capture.power" && msg.data.state === "hibernate") {
+        companion.sendEnvelope("capture.state", {
+          state: "hibernated",
+          generation: 1,
+          drained_commands: 0,
+          drained_inspects: 0,
+          ...(msg.data.request_id ? { request_id: msg.data.request_id } : {}),
+        });
+        return;
+      }
+      if (msg.type === "computer.inspect.request") {
+        inspectRequestsReceived += 1;
+        setTimeout(() => {
+          emitCompanionFrame();
+        }, 15);
+        return;
+      }
+      if (msg.type === "computer.commands") {
+        dispatchedPayloads.push(msg.data);
+        queueMicrotask(() => {
+          if (msg.data.frame_gen < companionFrameGen) {
+            // Static-screen post-wake stale generation: Swift emits BOTH computer.input.nack
+            // (`reason: "stale_display_frame"`) AND skipped command result (`code: "stale_display_frame"`).
+            companion.sendEnvelope("computer.input.nack", {
+              reason: "stale_display_frame",
+              scope: "all",
+              held_released: [],
+            });
+            companion.sendEnvelope("computer.command.results", {
+              cmd_id: msg.data.cmd_id,
+              ok: false,
+              status: "skipped",
+              code: "stale_display_frame",
+              error: "stale_display_frame",
+            });
+            return;
+          }
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+          });
+        });
+      }
+    });
+
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9292,
+      capabilities: [
+        "protocol.v1.1",
+        "lease.actuator_epoch",
+        "capture.idle_hibernate",
+        "capture.exclusion_epoch",
+      ],
+    });
+
+    // Initial active frame at frame_gen = 1.
+    emitCompanionFrame();
+    expect(host.frameStore.latest()?.frameGen).toBe(1);
+
+    // 1. Hibernate capture, then simulate Swift advancing frame_gen 1 -> 2 on a static screen
+    //    (no frame emitted until computer.inspect.request arrives).
+    const hib = await host.drainAndHibernateCapture("idle_timeout");
+    expect(hib.hibernated).toBe(true);
+    companionFrameGen = 2;
+
+    // Also bump companionFrameGen 2 -> 3 right as the first command dispatches so we exercise BOTH:
+    // (a) initial post-hibernation `computer.inspect.request` on `frameStore.capture()`, AND
+    // (b) `stale_display_frame` NACK + receipt -> `computer.inspect.request` refresh + single retry!
+    const origSendJson = hostTransport.sendJson.bind(hostTransport);
+    let bumpedMidCommand = false;
+    vi.spyOn(hostTransport, "sendJson").mockImplementation((type, data, id) => {
+      if (type === "computer.commands" && !bumpedMidCommand) {
+        bumpedMidCommand = true;
+        companionFrameGen = 3;
+      }
+      return origSendJson(type, data, id);
+    });
+
+    const result = await host.runTurn("Open Calculator");
+    expect(result.ok).toBe(true);
+    expect(result.cancelledReason).toBeUndefined();
+    expect(inspectRequestsReceived).toBeGreaterThanOrEqual(2);
+    expect(dispatchedPayloads).toHaveLength(2);
+    expect(dispatchedPayloads[0]?.frame_gen).toBe(2);
+    expect(dispatchedPayloads[1]?.frame_gen).toBe(3);
+
+    const snapshot = host.getFullDuplexRuntimeSnapshot();
+    expect(snapshot.commandsDispatched).toBe(1);
+    expect(snapshot.commandErrors).toBe(0);
+
+    await host.stop("shutdown");
   });
 });

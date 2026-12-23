@@ -213,6 +213,10 @@ function toFrameDims(frame: LiveFrame | undefined): FrameDims | undefined {
     width: frame.width,
     height: frame.height,
     ts: frame.ts,
+    ...(frame.activeDisplayId !== undefined
+      ? { activeDisplayId: frame.activeDisplayId }
+      : {}),
+    ...(frame.tiles && frame.tiles.length > 0 ? { tiles: frame.tiles } : {}),
   };
 }
 

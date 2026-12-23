@@ -39,6 +39,8 @@ export const LIVE_DEFAULT_COLOR: LiveColorName = "coral";
 
 export const LIVE_WAIT_MIN_MS = 50;
 export const LIVE_WAIT_MAX_MS = 2500;
+export const LIVE_HOLD_KEY_MIN_MS = 50;
+export const LIVE_HOLD_KEY_MAX_MS = 10_000;
 
 export const LIVE_GRAMMAR_VERBS = [
   "say",
@@ -55,6 +57,9 @@ export const LIVE_GRAMMAR_VERBS = [
   "type",
   "press",
   "hotkey",
+  "hold_key",
+  "key_down",
+  "key_up",
   "wait",
   "stroke",
   "circle",
@@ -73,10 +78,14 @@ export type LiveGrammarVerb = (typeof LIVE_GRAMMAR_VERBS)[number];
 
 const VERB_SET: ReadonlySet<string> = new Set<string>(LIVE_GRAMMAR_VERBS);
 
-/** Verbs that change held pointer state and need a `release all` safety net. */
+/** Verbs that change held pointer/key state and need a `release all` safety net. */
 export const LIVE_HELD_INPUT_VERBS: ReadonlySet<string> = new Set([
   "mouse_down",
   "mouse_up",
+  "hold_key",
+  "key_down",
+  "key_up",
+  "hold",
 ]);
 
 /**
@@ -108,6 +117,11 @@ const VERB_ALIASES: Readonly<Record<string, LiveGrammarVerb>> = {
   openurl: "open_url",
   mousedown: "mouse_down",
   mouseup: "mouse_up",
+  holdkey: "hold_key",
+  keydown: "key_down",
+  keyup: "key_up",
+  hold: "key_down",
+  release: "key_up",
   key: "press",
   keypress: "press",
   sleep: "wait",
@@ -136,8 +150,20 @@ export function isLiveSpeculativeSafe(cmd: LiveCommand): boolean {
 
 /** +1 when the command presses and holds, -1 when it releases, 0 otherwise. */
 export function liveHeldInputDelta(cmd: LiveCommand): -1 | 0 | 1 {
-  if (cmd.verb === "mouse_down") return 1;
-  if (cmd.verb === "mouse_up") return -1;
+  if (
+    cmd.verb === "mouse_down" ||
+    cmd.verb === "key_down" ||
+    cmd.verb === "hold"
+  ) {
+    return 1;
+  }
+  if (
+    cmd.verb === "mouse_up" ||
+    cmd.verb === "key_up" ||
+    cmd.verb === "release"
+  ) {
+    return -1;
+  }
   return 0;
 }
 
@@ -458,8 +484,22 @@ function normalizeKeyCombo(tokens: readonly Token[]): string {
 // ---------------------------------------------------------------------------
 
 interface ParsedArgs {
+  readonly verb?: LiveGrammarVerb;
   readonly kind: LiveCommandKind;
   readonly args: Record<string, LiveCommandArgValue>;
+}
+
+function parsePositiveHoldMs(text: string): number | undefined {
+  const parsed = parseWaitMs(text);
+  if (parsed === undefined || !(parsed > 0)) return undefined;
+  return parsed;
+}
+
+function clampHoldKeyMs(ms: number): number {
+  return Math.min(
+    LIVE_HOLD_KEY_MAX_MS,
+    Math.max(LIVE_HOLD_KEY_MIN_MS, Math.round(ms)),
+  );
 }
 
 function requirePointCount(points: number[], min: number): void {
@@ -527,6 +567,21 @@ function parseVerbArgs(
       return { kind: "gui", args };
     }
     case "press": {
+      if (
+        positionalRaw.length === 2 &&
+        !positionalRaw[0]!.text.endsWith("+") &&
+        !positionalRaw[1]!.text.startsWith("+")
+      ) {
+        const holdMs = parsePositiveHoldMs(positionalRaw[1]!.text);
+        if (holdMs !== undefined) {
+          const holdKey = normalizeKeyCombo([positionalRaw[0]!]);
+          if (!holdKey) throw new ArgError("missing_key");
+          args.key = holdKey;
+          args.requestedMs = Math.round(holdMs);
+          args.ms = clampHoldKeyMs(holdMs);
+          return { verb: "hold_key", kind: "gui", args };
+        }
+      }
       const key = normalizeKeyCombo(positionalRaw);
       if (!key) throw new ArgError("missing_key");
       args.key = key;
@@ -536,6 +591,69 @@ function parseVerbArgs(
       const keys = normalizeKeyCombo(positionalRaw);
       if (!keys) throw new ArgError("missing_keys");
       args.keys = keys;
+      return { kind: "gui", args };
+    }
+    case "hold_key": {
+      if (positionalRaw.length < 2) throw new ArgError("missing_ms");
+      const firstLower = positionalRaw[0]!.text.trim().toLowerCase();
+      if (firstLower === "mouse") {
+        throw new ArgError("unsupported_hold_target");
+      }
+      const lastToken = positionalRaw[positionalRaw.length - 1]!;
+      const holdMs = parsePositiveHoldMs(lastToken.text);
+      if (holdMs === undefined) throw new ArgError("invalid_ms");
+      const key = normalizeKeyCombo(positionalRaw.slice(0, -1));
+      if (!key) throw new ArgError("missing_key");
+      args.key = key;
+      args.requestedMs = Math.round(holdMs);
+      args.ms = clampHoldKeyMs(holdMs);
+      return { kind: "gui", args };
+    }
+    case "key_down": {
+      const firstLower = positionalRaw[0]?.text.trim().toLowerCase();
+      if (firstLower === "mouse") {
+        throw new ArgError("unsupported_hold_target");
+      }
+      if (
+        positionalRaw.length === 2 &&
+        !positionalRaw[0]!.text.endsWith("+") &&
+        !positionalRaw[1]!.text.startsWith("+")
+      ) {
+        const holdMs = parsePositiveHoldMs(positionalRaw[1]!.text);
+        if (holdMs !== undefined) {
+          const holdKey = normalizeKeyCombo([positionalRaw[0]!]);
+          if (!holdKey) throw new ArgError("missing_key");
+          args.key = holdKey;
+          args.requestedMs = Math.round(holdMs);
+          args.ms = clampHoldKeyMs(holdMs);
+          return { verb: "hold_key", kind: "gui", args };
+        }
+      }
+      if (
+        positionalRaw.length > 1 &&
+        !positionalRaw.some((t) => t.text.includes("+"))
+      ) {
+        throw new ArgError("too_many_args");
+      }
+      const key = normalizeKeyCombo(positionalRaw);
+      if (!key) throw new ArgError("missing_key");
+      args.key = key;
+      return { kind: "gui", args };
+    }
+    case "key_up": {
+      const firstLower = positionalRaw[0]?.text.trim().toLowerCase();
+      if (firstLower === "all" || firstLower === "mouse") {
+        throw new ArgError("unsupported_release_target");
+      }
+      if (
+        positionalRaw.length > 1 &&
+        !positionalRaw.some((t) => t.text.includes("+"))
+      ) {
+        throw new ArgError("too_many_args");
+      }
+      const key = normalizeKeyCombo(positionalRaw);
+      if (!key) throw new ArgError("missing_key");
+      args.key = key;
       return { kind: "gui", args };
     }
     case "wait": {
@@ -663,8 +781,17 @@ export function parseLiveLine(rawLine: string): LiveLineOutcome {
   const positional = rest.filter((t) => t.key === undefined);
   const options = rest.filter((t) => t.key !== undefined);
   try {
-    const { kind, args } = parseVerbArgs(verb, rest, positional, options);
-    return { type: "command", command: { verb, kind, args, raw: line } };
+    const parsed = parseVerbArgs(verb, rest, positional, options);
+    const effectiveVerb = parsed.verb ?? verb;
+    return {
+      type: "command",
+      command: {
+        verb: effectiveVerb,
+        kind: parsed.kind,
+        args: parsed.args,
+        raw: line,
+      },
+    };
   } catch (err) {
     if (err instanceof ArgError) {
       return { type: "error", error: { raw: line, reason: err.message } };
