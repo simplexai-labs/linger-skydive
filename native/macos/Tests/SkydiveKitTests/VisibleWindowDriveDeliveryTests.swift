@@ -23,6 +23,7 @@ enum VisibleWindowDriveDeliverySuite {
         var secureInput = false
         var onSecureInputCheck: (() -> Void)?
         var secureFieldPIDs: Set<pid_t> = []
+        var focusedControls: [pid_t: AXSnapshotBuilder.FocusedControl] = [:]
         var windowAccess: AXWindowAccess = AXWindowAccess(excludedPIDs: [100])
         var windows: [SharedPointer.Window] = []
         var protectedPIDs: Set<pid_t> = []
@@ -93,6 +94,9 @@ enum VisibleWindowDriveDeliverySuite {
             }
             exec.cursorLocationOverride = {
                 state.cursor
+            }
+            exec.focusedControlOverride = { pid in
+                state.focusedControls[pid]
             }
             exec.eventDeliveryOverride = { event, targetPID, _, _ in
                 state.cursor = event.location
@@ -437,6 +441,82 @@ enum VisibleWindowDriveDeliverySuite {
         )
         try check(!secureFieldType.ok, "Expected secure field to block typing")
         try check(harness.state.events.isEmpty, "Expected zero keystrokes when backgroundSecureFieldChecker is true")
+        harness.state.secureFieldPIDs.removeAll()
+
+        // R1-2: When `focus != nil` and `focus.target.secure == true` (or `focus` is a non-editable control
+        // rejected by `keyboardTarget`), `.drive` `type` MUST be blocked and MUST NOT fall back to blind window typing!
+        let dummyElement = AXUIElementCreateApplication(getpid())
+        let secureFocusIdentity = AXSnapshotBuilder.FocusIdentity<AXUIElement>(
+            pid: 200,
+            element: dummyElement,
+            window: nil,
+            role: "AXTextField",
+            identifier: "password",
+            secure: true
+        )
+        harness.state.focusedControls[200] = AXSnapshotBuilder.FocusedControl(
+            target: secureFocusIdentity,
+            current: { true }
+        )
+        for sampleText in ["secret", "secret\n"] {
+            let focusedSecureOutcome = harness.executor.execute(
+                payload: ComputerCommandsPayload(
+                    cmdId: "type-focused-secure",
+                    mode: .drive,
+                    frameSeq: 1,
+                    frameGen: 1,
+                    cmds: [
+                        ComputerCommand(
+                            line: "type \(sampleText)",
+                            verb: "type",
+                            args: [.string(sampleText)]
+                        )
+                    ]
+                )
+            )
+            try check(!focusedSecureOutcome.ok, "Expected focused secure field to reject drive typing")
+            try check(
+                focusedSecureOutcome.code == .secureInput ||
+                    focusedSecureOutcome.code == .staleContext ||
+                    focusedSecureOutcome.error == "guardian_denied",
+                "Expected secure/stale/guardian rejection for secure focus, got code=\(focusedSecureOutcome.code) err=\(String(describing: focusedSecureOutcome.error))"
+            )
+            try check(harness.state.events.isEmpty, "Expected zero keystrokes when focusedControl.target.secure == true")
+        }
+
+        let nonEditableButtonFocus = AXSnapshotBuilder.FocusIdentity<AXUIElement>(
+            pid: 200,
+            element: dummyElement,
+            window: nil,
+            role: "AXButton",
+            identifier: "equals",
+            secure: false
+        )
+        harness.state.focusedControls[200] = AXSnapshotBuilder.FocusedControl(
+            target: nonEditableButtonFocus,
+            current: { true }
+        )
+        // Test both plain ASCII and tab-containing text (which always enters `typeWithKeys` regardless of host IME mode).
+        for sampleText in ["42", "42\t"] {
+            let focusedNonEditableOutcome = harness.executor.execute(
+                payload: ComputerCommandsPayload(
+                    cmdId: "type-focused-non-editable",
+                    mode: .drive,
+                    frameSeq: 1,
+                    frameGen: 1,
+                    cmds: [
+                        ComputerCommand(
+                            line: "type \(sampleText)",
+                            verb: "type",
+                            args: [.string(sampleText)]
+                        )
+                    ]
+                )
+            )
+            try check(!focusedNonEditableOutcome.ok, "Expected focused non-editable control rejected by keyboardTarget to block drive typing")
+            try check(harness.state.events.isEmpty, "Expected zero keystrokes when keyboardTarget rejects focused non-editable control")
+        }
+        harness.state.focusedControls.removeAll()
     }
 
     static func verifyPressKeyComboValidationAndPreStartErrorClassification() throws {
@@ -522,7 +602,7 @@ enum VisibleWindowDriveDeliverySuite {
     static func verifyCalculatorBackspaceButtonGuardianExemption() throws {
         let dummyElement = AXUIElementCreateApplication(getpid())
 
-        for label in ["Delete", "删除"] {
+        for label in ["Delete", "删除", "Clear", "All Clear", "清除", "全部清除", "⌫", "⌫ Delete", "AC", "C"] {
             let calcBackspace = NativeGuardian.Target(
                 frontPID: 200,
                 pid: 200,
@@ -537,7 +617,9 @@ enum VisibleWindowDriveDeliverySuite {
                 !calcBackspace.blocksUnapprovedInput(keyboardActivation: false),
                 "Calculator AXButton '\(label)' should not block unapproved input"
             )
+        }
 
+        for label in ["Delete", "删除"] {
             // Same 'Delete' / '删除' AXButton in Finder or Mail MUST still block unapproved input!
             let finderDelete = NativeGuardian.Target(
                 frontPID: 400,
@@ -552,6 +634,24 @@ enum VisibleWindowDriveDeliverySuite {
             try check(
                 finderDelete.blocksUnapprovedInput(keyboardActivation: false),
                 "Finder AXButton '\(label)' must still block unapproved input"
+            )
+        }
+
+        // R1-2: Sensitive non-backspace/clear button labels inside Calculator MUST STILL be blocked!
+        for sensitiveCalcLabel in ["Pay", "购买", "Delete Account", "删除账号"] {
+            let calcSensitive = NativeGuardian.Target(
+                frontPID: 200,
+                pid: 200,
+                role: "AXButton",
+                label: sensitiveCalcLabel,
+                element: dummyElement,
+                selected: [],
+                secure: false,
+                bundleID: "com.apple.calculator"
+            )
+            try check(
+                calcSensitive.blocksUnapprovedInput(keyboardActivation: false),
+                "Sensitive non-backspace Calculator AXButton '\(sensitiveCalcLabel)' must still block unapproved input"
             )
         }
 

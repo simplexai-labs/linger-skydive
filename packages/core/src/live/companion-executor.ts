@@ -652,7 +652,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#stopLeaseHeartbeatTimer();
     this.#flushAllReceipts("companion_disconnected");
     this.#flushAllMetaAndAxWaiters();
-    this.#settleAllInputs();
+    this.#unsettledByCmdId.clear();
     this.#releaseTaskLease("ipc_disconnected");
     this.#batchSeq = 0;
     this.#mouseHeld = false;
@@ -701,7 +701,6 @@ export class CompanionExecutor implements LiveExecutor {
       return;
     }
     if (!this.#transport.isClientConnected) {
-      this.createInputRecoveryConfirm(sessionId)?.();
       return;
     }
     const mode = this.#getMode();

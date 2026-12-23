@@ -1763,6 +1763,7 @@ public final class CommandExecutor: @unchecked Sendable {
     var pidBundleIDOverride: (@Sendable (pid_t) -> String?)?
     var cursorLocationOverride: (@Sendable () -> CGPoint?)?
     var eventDeliveryOverride: (@Sendable (CGEvent, pid_t?, CGPoint?, CGWindowID?) -> Void)?
+    var focusedControlOverride: (@Sendable (pid_t) -> AXSnapshotBuilder.FocusedControl?)?
 
     public init(
         privacyPolicy: PrivacyPolicy,
@@ -3644,7 +3645,9 @@ public final class CommandExecutor: @unchecked Sendable {
                         self.frontmostPIDProvider() == owner &&
                         !self.isPIDProtected(owner) &&
                         !self.secureInputChecker() &&
-                        !self.backgroundSecureFieldChecker(owner)
+                        !self.backgroundSecureFieldChecker(owner) &&
+                        self.currentFocusedControl(pid: owner)?.target.secure != true &&
+                        !self.axBuilder.isFocusedElementSecure(pid: owner)
                     }
                 )
                 if let failure = delivery.failure(beforeStart: canAct() ? staleInput() : cancelledInput()) {
@@ -3653,14 +3656,10 @@ public final class CommandExecutor: @unchecked Sendable {
                 return CommandExecutionOutcome(ok: true, observed: ["via": "hid-events"])
             }
             func typeWithKeys(_ text: String, owner: pid_t, focusedByClick: Bool = false,
-                              focus: AXSnapshotBuilder.FocusedControl? = nil,
-                              allowWindowFallback: Bool = false) -> CommandExecutionOutcome {
+                              focus: AXSnapshotBuilder.FocusedControl? = nil) -> CommandExecutionOutcome {
                 let targetPID = mode == .background ? owner : nil
                 guard let editor = axBuilder.keyboardTarget(pid: owner, text: text, tableId: cmd.element?.tableId,
                                                            index: cmd.element?.index, focus: focus) else {
-                    if allowWindowFallback {
-                        return typeToActiveWindowWithoutAXEditor(text, owner: owner)
-                    }
                     return focusedByClick ? staleInput().withUnknownEffect() : staleInput()
                 }
                 let delivery = postUnicodeText(text, targetPID: targetPID, inputPID: inputPID ?? owner,
@@ -3743,7 +3742,7 @@ public final class CommandExecutor: @unchecked Sendable {
             }
             let text = cmd.args.first?.stringValue ?? ""
             func typingFocus(_ pid: pid_t) -> AXSnapshotBuilder.FocusedControl? {
-                guard let focus = axBuilder.focusedControl(pid: pid) else { return nil }
+                guard let focus = currentFocusedControl(pid: pid) else { return nil }
                 if let ref = cmd.inputFocus {
                     guard held.isEmpty, let targetBundleId, targetBundleId == frontmostBundleIDProvider(),
                           axBuilder.isCurrentInput(ref, pid: pid, bundle: targetBundleId, frameSeq: frameSeq,
@@ -3771,10 +3770,13 @@ public final class CommandExecutor: @unchecked Sendable {
             guard canDeliver() else { return guardianDenied() }
             guard let owner = inputPID ?? frontmostPIDProvider(), owner == frontmostPIDProvider(),
                   owner > 0, owner != ownPID, !isPIDProtected(owner) else { return staleInput() }
+            let rawFocus = currentFocusedControl(pid: owner)
             let allowWindowFallback =
                 mode == .drive &&
                 cmd.element == nil &&
                 cmd.inputFocus == nil &&
+                rawFocus == nil &&
+                !axBuilder.isFocusedElementSecure(pid: owner) &&
                 !mail &&
                 !NativeGuardian.isMail(appBundleID(for: owner)) &&
                 !isPIDProtected(owner) &&
@@ -3799,7 +3801,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, canAct: canDeliver)
                 if let outcome = backgroundAXOutcome(result, pid: owner, generation: generation) { return outcome }
             }
-            return typeWithKeys(text, owner: owner, focus: focus, allowWindowFallback: allowWindowFallback)
+            return typeWithKeys(text, owner: owner, focus: focus)
 
         case "focus":
             guard let elRef = cmd.element else {
@@ -4246,6 +4248,10 @@ public final class CommandExecutor: @unchecked Sendable {
 
     private func currentOSCursorLocation() -> CGPoint? {
         cursorLocationOverride?() ?? CGEvent(source: nil)?.location
+    }
+
+    private func currentFocusedControl(pid: pid_t) -> AXSnapshotBuilder.FocusedControl? {
+        focusedControlOverride?(pid) ?? axBuilder.focusedControl(pid: pid)
     }
 
     private func isPIDProtected(_ pid: pid_t) -> Bool {

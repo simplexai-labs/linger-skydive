@@ -110,12 +110,43 @@ final class NativeGuardian: @unchecked Sendable {
                  "AXRadioButton", "AXCheckBox", "AXTextField", "AXTextArea", "AXSearchField"].contains(role)
         }
 
+        private static let calculatorClearAndBackspaceTokens: Set<String> = [
+            "delete",
+            "clear",
+            "allclear",
+            "\u{5220}\u{9664}",
+            "\u{6e05}\u{9664}",
+            "\u{5168}\u{90e8}\u{6e05}\u{9664}",
+            "\u{232b}",
+            "ac",
+            "c",
+        ]
+
+        static func isCalculatorClearOrBackspaceLabel(_ raw: String) -> Bool {
+            let normalized = raw.precomposedStringWithCompatibilityMapping
+                .replacingOccurrences(of: #"\p{Default_Ignorable_Code_Point}"#, with: "", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            guard !normalized.isEmpty else { return false }
+            let collapsedAllClear = normalized.replacingOccurrences(
+                of: #"\ball\s+clear\b"#,
+                with: "allclear",
+                options: .regularExpression
+            )
+            let tokens = collapsedAllClear
+                .components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "/|,;-_")))
+                .filter { !$0.isEmpty }
+            return !tokens.isEmpty && tokens.allSatisfy { calculatorClearAndBackspaceTokens.contains($0) }
+        }
+
         func blocksUnapprovedInput(keyboardActivation: Bool) -> Bool {
             if secure { return true }
             let resolvedBundle = (bundleID ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)?
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
-            if role == "AXButton" && resolvedBundle == "com.apple.calculator" {
+            if role == "AXButton" &&
+                resolvedBundle == "com.apple.calculator" &&
+                Self.isCalculatorClearOrBackspaceLabel(label) {
                 return false
             }
             // Space inside a document scrolls or enters text. Its title may

@@ -331,4 +331,80 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
       vi.useRealTimers();
     }
   });
+
+  it("keeps unsettled input reservations pinned across crash disconnect + endTask() until createInputRecoveryConfirm() runs (R1-1)", async () => {
+    const clockMs = 20_000;
+    const leaseManager = new DesktopActuatorLeaseManager({
+      defaultTtlMs: 30_000,
+      now: () => clockMs,
+      wallClockNow: () => clockMs,
+      enableExpiryTimer: false,
+    });
+
+    let connected = true;
+    const transport = {
+      get isClientConnected(): boolean {
+        return connected;
+      },
+      sendJson(): boolean {
+        // Simulate companion accepting the wire write and then crashing before emitting any receipt.
+        return connected;
+      },
+    };
+
+    const executor = new CompanionExecutor({
+      transport,
+      getMode: () => "drive",
+      getSessionId: () => "sess-crash-barrier",
+      leaseManager,
+      clock: () => clockMs,
+    });
+    executor.onFrameMeta(makeFrameMeta(1, clockMs));
+
+    executor.beginTask();
+    const execPromise = executor.execute(
+      parseLiveCommand("drag 200 200 500 400")!,
+      makeFrame(1, clockMs),
+      new AbortController().signal,
+    );
+    await Promise.resolve();
+    expect(executor.hasUnsettledInput("sess-crash-barrier")).toBe(true);
+
+    // Companion crashes: socket disconnects before any command result arrives.
+    connected = false;
+    executor.onDisconnected();
+    const res = await execPromise;
+    expect(res.ok).toBe(false);
+    expect(res.error).toBe("companion_disconnected");
+
+    // `endTask()` -> `releaseAll()` while disconnected MUST NOT unpin unsettled inputs prematurely!
+    await executor.endTask();
+    expect(executor.hasUnsettledInput("sess-crash-barrier")).toBe(true);
+
+    // Another actuator owner (or different session) is blocked by the unsettled input reservation barrier.
+    const blockedOther = leaseManager.acquire({
+      owner: "computer-daemon",
+      leaseId: "other-actuator-owner",
+      preempt: true,
+    });
+    expect(blockedOther).toMatchObject({
+      ok: false,
+      code: "LEASE_HELD_BY_OTHER",
+    });
+
+    // Only after the host's process-exit + `--verify-input-idle` check confirms recovery does the barrier lift.
+    const confirmRecovery = executor.createInputRecoveryConfirm(
+      "sess-crash-barrier",
+    );
+    expect(confirmRecovery).toBeDefined();
+    expect(confirmRecovery!()).toBe(true);
+    expect(executor.hasUnsettledInput("sess-crash-barrier")).toBe(false);
+
+    const allowedAfterRecovery = leaseManager.acquire({
+      owner: "computer-daemon",
+      leaseId: "other-actuator-owner",
+    });
+    expect(allowedAfterRecovery.ok).toBe(true);
+    executor.dispose();
+  });
 });
