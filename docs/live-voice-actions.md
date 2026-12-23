@@ -67,6 +67,8 @@ bash scripts/live-voice.sh
 
 ## 回归验证
 
+[V2 与适配版的延迟、行为及验证边界](live-voice-v2-benchmark.md)
+
 ```bash
 pnpm check
 pnpm exec tsc --noEmit -p tsconfig.json
