@@ -2173,8 +2173,14 @@ export class OpenAIModelAdapter implements ModelAdapter {
     if (compatible) {
       body.chat_template_kwargs = { enable_thinking: thinking };
       body.stop = ["<tool_call>", "<|im_end|>"];
-    }
-    if (this.#reasoningEffort !== undefined) {
+      if (input.enableThinking !== undefined) {
+        body.reasoning_effort = thinking
+          ? (this.#reasoningEffort ?? "low")
+          : "none";
+      } else if (this.#reasoningEffort !== undefined) {
+        body.reasoning_effort = this.#reasoningEffort;
+      }
+    } else if (this.#reasoningEffort !== undefined) {
       body.reasoning_effort = this.#reasoningEffort;
     }
 

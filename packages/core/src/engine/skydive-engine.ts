@@ -342,7 +342,6 @@ export class SkydiveEngine extends EventEmitter {
   readonly #fullDuplexNowMs: () => number;
   readonly #vaultEnabled: boolean;
   readonly #fallbackModelAdapters: readonly ModelAdapter[];
-  readonly #hasCustomDualGearDriver: boolean;
   readonly #enableDualGearInMainLoop: boolean;
   #lastIngestedFullDuplexSeq = -1;
   readonly #fullDuplexCounters = {
@@ -613,7 +612,6 @@ export class SkydiveEngine extends EventEmitter {
     this.#fallbackModelAdapters = options.fallbackModelAdapters
       ? [...options.fallbackModelAdapters]
       : [];
-    this.#hasCustomDualGearDriver = options.dualGearDriver !== undefined;
     this.#enableDualGearInMainLoop = options.enableDualGearInMainLoop === true;
     this.#vaultEnabled = options.episodicVaultPath !== undefined;
     this.#fullDuplexNowMs = options.nowMs
@@ -3064,7 +3062,6 @@ export class SkydiveEngine extends EventEmitter {
     const history = context?.text;
     const useDualGear =
       this.#enableDualGearInMainLoop &&
-      this.#hasCustomDualGearDriver &&
       !this.#fullDuplex.isClosed &&
       !protectedTextOnly &&
       !this.#privacyHold &&
@@ -3550,6 +3547,19 @@ export class SkydiveEngine extends EventEmitter {
     });
   }
 
+  #extractLatestDualGearJpeg(
+    messages: readonly DualGearLedgerMessage[],
+  ): Uint8Array | undefined {
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const imgs = messages[i]?.images;
+      const lastImg = imgs?.[imgs.length - 1];
+      if (lastImg?.base64Data) {
+        return Buffer.from(lastImg.base64Data, "base64");
+      }
+    }
+    return this.#frameRing.latestComplete()?.jpeg;
+  }
+
   #createDefaultDualGearDriver(): DualGearModelDriver {
     return {
       streamReflex: async function* (
@@ -3562,6 +3572,7 @@ export class SkydiveEngine extends EventEmitter {
           .reverse()
           .find((m) => m.role === "user")?.text;
         const systemPrompt = messages.find((m) => m.role === "system")?.text;
+        const frameJpeg = this.#extractLatestDualGearJpeg(messages);
         for await (const chunk of adapter.planStream(
           {
             turnId: randomUUID(),
@@ -3572,7 +3583,9 @@ export class SkydiveEngine extends EventEmitter {
               adapter.provider,
               adapter.model,
             ),
-            requiresVision: false,
+            ...(frameJpeg ? { frameJpeg } : {}),
+            requiresVision: Boolean(frameJpeg),
+            enableThinking: false,
             systemPrompt,
             taskSignal: signal,
           },
@@ -3587,6 +3600,7 @@ export class SkydiveEngine extends EventEmitter {
           .reverse()
           .find((m) => m.role === "user")?.text;
         const systemPrompt = messages.find((m) => m.role === "system")?.text;
+        const frameJpeg = this.#extractLatestDualGearJpeg(messages);
         let content = "";
         for await (const chunk of adapter.planStream(
           {
@@ -3598,7 +3612,9 @@ export class SkydiveEngine extends EventEmitter {
               adapter.provider,
               adapter.model,
             ),
-            requiresVision: false,
+            ...(frameJpeg ? { frameJpeg } : {}),
+            requiresVision: Boolean(frameJpeg),
+            enableThinking: true,
             systemPrompt,
             taskSignal: signal,
           },

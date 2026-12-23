@@ -142,6 +142,27 @@ function isLoopbackHost(hostname: string): boolean {
   );
 }
 
+function isPrivateLanHost(hostname: string): boolean {
+  if (hostname.endsWith(".local")) return true;
+  if (hostname.startsWith("fc") || hostname.startsWith("fd") || hostname.startsWith("fe80:")) {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+  if (!ipv4) return false;
+  const a = Number(ipv4[1]);
+  const b = Number(ipv4[2]);
+  const c = Number(ipv4[3]);
+  const d = Number(ipv4[4]);
+  if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+  if (a === 10) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  return false;
+}
+
+function isSelfHostedFastHost(hostname: string): boolean {
+  return isLoopbackHost(hostname) || isPrivateLanHost(hostname);
+}
 function isPolyStrataHost(hostname: string): boolean {
   return (
     hostname === "polystrata" ||
@@ -186,7 +207,7 @@ export function resolveProviderProfile(
     if (isPolyStrataHost(hostname)) {
       return PROVIDER_CAPABILITY_MATRIX.polystrata;
     }
-    if (isLoopbackHost(hostname)) {
+    if (isSelfHostedFastHost(hostname)) {
       return PROVIDER_CAPABILITY_MATRIX["local-vllm"];
     }
     if (hostname === "api.openai.com" || hostname.endsWith(".openai.com")) {

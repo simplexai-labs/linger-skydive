@@ -59,6 +59,29 @@ describe("ProviderCapabilityMatrix & resolveProviderProfile", () => {
     );
     expect(localIpv6.key).toBe("local-vllm");
 
+    for (const lanUrl of [
+      "http://192.168.10.118:3425/v1",
+      "http://10.0.0.8:8000/v1",
+      "http://172.16.4.2:8000/v1",
+      "http://gpu-server.local:3425/v1",
+    ]) {
+      const lanProfile = resolveProviderProfile("openai-compatible", lanUrl);
+      expect(lanProfile.key).toBe("local-vllm");
+      expect(lanProfile.prefixCacheMode).toBe("automatic");
+      expect(lanProfile.supportsDualTemplatePrefill).toBe(true);
+      expect(lanProfile.allowProactiveWatchByDefault).toBe(true);
+      expect(lanProfile.maxInlineFrames).toBe(16);
+      expect(lanProfile.pruneImagesAfterTask).toBe(false);
+    }
+
+    const publicCompat = resolveProviderProfile(
+      "openai-compatible",
+      "https://api.thirdparty-inference.example/v1",
+    );
+    expect(publicCompat.key).toBe("openai-compatible");
+    expect(publicCompat.prefixCacheMode).toBe("unverified");
+    expect(publicCompat.supportsDualTemplatePrefill).toBe(false);
+
     const localHost = resolveProviderProfile(
       "openai",
       "http://localhost:11434/v1",
