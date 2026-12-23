@@ -824,7 +824,7 @@ export function keypadLookup(input: PlannerTurnInput, expression?: string) {
     frame.capture_bundle_id !== ax.target_bundle_id ||
     frame.frontmost_bundle_id !== ax.target_bundle_id ||
     frame.capture_pid !== ax.target_pid ||
-    frame.seq !== ax.frame_seq ||
+    ax.frame_seq > frame.seq ||
     input.userText.length > 200
   )
     return;

@@ -2567,6 +2567,7 @@ export class PlannerLoop {
     let localRetry: "open" | "keypad" | undefined;
     let localRetryUsed = false;
     let keypadStep = launch ? 0 : 1;
+    let launchAcceptedFrameSeq = 0;
     const turn: ActiveTurnState = {
       turnId,
       activation: activationRequest(params.userText),
@@ -4038,7 +4039,12 @@ export class PlannerLoop {
           (!launch || turn.launch?.ready) &&
           !heldModifiers.size &&
           step < maxTurns &&
-          stepInput.axElements?.frame_seq === this.#composition.frameSeq
+          stepInput.axElements !== undefined &&
+          stepInput.axElements.frame_seq <= this.#composition.frameSeq &&
+          stepInput.axElements.frame_seq >= launchAcceptedFrameSeq &&
+          stepInput.axElements.target_pid === this.#composition.capturePid &&
+          stepInput.axElements.target_bundle_id.toLowerCase() ===
+            "com.apple.calculator"
             ? keypad?.sequence
             : undefined;
         if (localRetry === "keypad" && !keypadSequence) {
@@ -6668,6 +6674,7 @@ export class PlannerLoop {
           }
           noteUiEffectConfirmed();
           keypadStep = step + 1;
+          launchAcceptedFrameSeq = launchFrame.seq;
           turn.frameGen = launchFrame.frameGen;
           turn.bundleId = opening.bundleId;
           turn.pointerPlacement = undefined;

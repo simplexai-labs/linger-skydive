@@ -3143,7 +3143,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             return
         }
         deferredReplyAutoHideCharCount = nil
-        let duration = replyAutoHideOverrideSeconds ?? max(6.5, min(14.0, Double(charCount) * 0.08 + 5.0))
+        let duration = replyAutoHideOverrideSeconds ?? (replyRevealState.isError ? 5.0 : max(6.5, min(14.0, Double(charCount) * 0.08 + 5.0)))
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.replyReader?.expanded != true, self.replyRevealState.canAutoHide else { return }
             if self.deferReplyAutoHideWhileSpeaking && self.isSpeaking {
