@@ -452,7 +452,7 @@ function matchesAppTask(app: string, remainder: string): boolean {
   if (app === "Calculator") {
     if (calculationRequest(task)) return true;
     const expression =
-      /^(?:\u8ba1\u7b97(?:\u4e00\u4e0b)?|\u7b97\u4e00\u4e0b|\u7b97\u4e00\u7b97|(?:calculate|compute)\s+)\s*(\d[^?\uff1f]*)$/iu.exec(
+      /^(?:\u8ba1\u7b97(?:\u4e00\u4e0b)?|\u7b97(?:\u4e00[\u4e0b\u7b97])?|(?:calculate|compute)\s+)\s*(\d[^?\uff1f]*)$/iu.exec(
         task,
       )?.[1];
     return (
@@ -501,7 +501,7 @@ function matchesAppTask(app: string, remainder: string): boolean {
 // A classifier may return "open_app" for the first few words of a longer
 // utterance. A shortcut cannot represent the rest of that assignment.
 export function hasLaunchContinuation(text: string) {
-  return /^(?:(?:please\s+)?(?:open|launch)\s+.+(?:\s+(?:and|then|to|but|if|without|before|after|search|write|calculate|compute|tell|read|click|type)\b|[,;?])|(?:\u8bf7\s*)?(?:\u5e2e\u6211\s*)?(?:\u6253\u5f00|\u542f\u52a8).+?(?:[\uff0c,\uff1b;\uff1f?]|\u8ba1\u7b97(?!\u5668)|\u7b97\u4e00\u4e0b|\u7136\u540e|\u63a5\u7740|\u518d|\u5e76|\u5e2e\u6211|\u641c|\u67e5\u627e|\u5199|\u521b\u5efa|\u65b0\u5efa|\u6dfb\u52a0|\u8f93\u5165|\u70b9\u51fb|\u544a\u8bc9|\u5708\u9009|\u5982\u679c|\u522b|\u4e0d\u8981))/iu.test(
+  return /^(?:(?:please\s+)?(?:open|launch)\s+.+(?:\s+(?:and|then|to|but|if|without|before|after|search|write|calculate|compute|tell|read|click|type)\b|[,;?])|(?:\u8bf7\s*)?(?:\u5e2e\u6211\s*)?(?:\u6253\u5f00|\u542f\u52a8).+?(?:[\uff0c,\uff1b;\uff1f?]|\u8ba1\u7b97(?!\u5668)|\u7b97(?:\u4e00[\u4e0b\u7b97]|\s*\d)|\u7136\u540e|\u63a5\u7740|\u518d|\u5e76|\u5e2e\u6211|\u641c|\u67e5\u627e|\u5199|\u521b\u5efa|\u65b0\u5efa|\u6dfb\u52a0|\u8f93\u5165|\u70b9\u51fb|\u544a\u8bc9|\u5708\u9009|\u5982\u679c|\u522b|\u4e0d\u8981))/iu.test(
     text.trim(),
   );
 }

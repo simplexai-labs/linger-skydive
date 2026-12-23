@@ -33,7 +33,7 @@ export function calculationRequest(request: string): Calculation | undefined {
   )
     return;
   const expression =
-    /^(?:(?:please\s+)?(?:calculate|compute)\s+|(?:\u8bf7)?(?:\u5e2e\u6211)?(?:\u5728\u8ba1\u7b97\u5668[\u4e0a\u4e2d\u91cc]?)?(?:\u8ba1\u7b97(?:\u4e00\u4e0b)?|\u7b97\u4e00\u4e0b|\u7b97\u4e00\u7b97))\s*(.+?)\s*[.!\u3002]?$/iu.exec(
+    /^(?:(?:please\s+)?(?:calculate|compute)\s+|(?:\u8bf7\s*)?(?:\u5e2e\u6211\s*)?(?:\u5728\u8ba1\u7b97\u5668[\u4e0a\u4e2d\u91cc]?\s*)?(?:\u8ba1\u7b97(?:\u4e00\u4e0b)?|\u7b97(?:\u4e00[\u4e0b\u7b97])?))\s*(.+?)\s*[.!\u3002]?$/iu.exec(
       request.normalize("NFKC").trim(),
     )?.[1];
   if (!expression) return;

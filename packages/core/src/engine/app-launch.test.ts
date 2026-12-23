@@ -67,6 +67,30 @@ describe("explicit app launches", () => {
       "\u7b97\u4e00\u4e0b 78 \u00d7 9\u3002",
     ],
     [
+      "\u6253\u5f00\u8ba1\u7b97\u5668\u7b97 98 \u00d7 98",
+      "Calculator",
+      "com.apple.calculator",
+      "\u7b97 98 \u00d7 98",
+    ],
+    [
+      "\u6253\u5f00\u8ba1\u7b97\u5668\u5e2e\u6211\u7b97 98 \u00d7 98",
+      "Calculator",
+      "com.apple.calculator",
+      "\u5e2e\u6211\u7b97 98 \u00d7 98",
+    ],
+    [
+      "\u6253\u5f00\u8ba1\u7b97\u5668\u7136\u540e\u7b97 98 \u00d7 98",
+      "Calculator",
+      "com.apple.calculator",
+      "\u7b97 98 \u00d7 98",
+    ],
+    [
+      "\u6253\u5f00\u8ba1\u7b97\u5668\u7b9798\u4e58\u4ee598",
+      "Calculator",
+      "com.apple.calculator",
+      "\u7b9798\u4e58\u4ee598",
+    ],
+    [
       "\u6253\u5f00\u6d4f\u89c8\u5668\u641c\u7d22\u4e00\u4e0b\u9ec4\u4ec1\u52cb",
       "Google Chrome",
       "com.google.Chrome",
@@ -178,6 +202,7 @@ describe("explicit app launches", () => {
     "\u6253\u5f00\u6d4f\u89c8\u5668\uff0c\u4e0d\uff0c\u522b\u6253\u5f00",
     "\u6253\u5f00\u6d4f\u89c8\u5668\u641c\u7d22\u5929\u6c14\u4e0d\u8981\u6253\u5f00",
     "\u6253\u5f00\u8ba1\u7b97\u5668\u8ba1\u7b97 1+2 \u5417",
+    "\u6253\u5f00\u8ba1\u7b97\u5668\u7b97\u4e86",
     "\u6253\u5f00\u65e5\u5386\u5417",
     "\u6253\u5f00\u6d4f\u89c8\u5668\u641c\u7d22\u5929\u6c14\uff1f",
     "\u6253\u5f00\u6d4f\u89c8\u5668\u641c\u7d22\u680f",

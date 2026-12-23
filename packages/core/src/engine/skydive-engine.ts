@@ -989,9 +989,7 @@ export class SkydiveEngine extends EventEmitter {
     this.#voiceRouter = new VoiceIntentRouter({
       model: options.voiceRouterModel,
       getFallbackAdapter: () => this.#planner.getModelAdapter(),
-      timeoutMs:
-        options.voiceRouterTimeoutMs ??
-        (initialModel.provider === "codex-cli" ? 5000 : undefined),
+      timeoutMs: options.voiceRouterTimeoutMs,
       logger: this.#logger,
     });
 

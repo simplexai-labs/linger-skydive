@@ -3359,12 +3359,32 @@ public final class CommandExecutor: @unchecked Sendable {
             if targetPID != nil && destination == nil { return staleInput() }
             let startWindow = destination ?? pinForeground(at: start, captured: inputPID)
             let endWindow = destination ?? pinForeground(at: end, captured: inputPID)
-            guard let startWindow, let endWindow, canAct() else { return staleInput() }
+            // Dragging or resizing a window in drive mode legitimately ends over
+            // desktop space or behind another window. Require startWindow to be
+            // pinned to the captured foreground app, and forbid protected drop targets.
+            let allowWindowMoveDrag =
+                mode == .drive &&
+                permit == nil &&
+                targetPID == nil &&
+                destination == nil &&
+                endWindow == nil
+            if allowWindowMoveDrag, let endOwner = windowOwnerPID(at: end), isPIDProtected(endOwner) {
+                return staleInput()
+            }
+            guard let startWindow, (endWindow != nil || allowWindowMoveDrag), canAct() else { return staleInput() }
             // The two endpoints may belong to distinct windows of the same
             // app, for instance when moving an item between Finder windows.
             func pinned(_ point: CGPoint) -> Bool {
                 guard canAct(), !secureInputChecker() else { return false }
                 if let destination { return self.destinationIsCurrent(destination, at: point, mode: mode) }
+                if allowWindowMoveDrag && point != start {
+                    guard self.frontmostPIDProvider() == startWindow.pid,
+                          !self.isPIDProtected(startWindow.pid) else { return false }
+                    if let owner = self.windowOwnerPID(at: point), self.isPIDProtected(owner) {
+                        return false
+                    }
+                    return true
+                }
                 let pin = point == start ? startWindow : (point == end ? endWindow : nil)
                 guard let hit = self.pinForeground(at: point, captured: inputPID) else { return false }
                 return pin == nil || pin == hit
@@ -3376,7 +3396,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                          validate: {
                                              // A permit re-reads and compares both endpoints together.
                                              pinned(start) && pinned(end) && mayDeliver(at: start) &&
-                                                 (permit != nil || mayDeliver(at: end))
+                                                 (allowWindowMoveDrag || permit != nil || mayDeliver(at: end))
                                          }, validatePoint: pinned, permitLive: permitLive,
                                          validateDrop: {
                                              guard let permit else { return true }
@@ -3384,6 +3404,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                              // must still match at drop, including its own pixel proof.
                                              guard permitLive(), !self.secureInputChecker(), !self.isHeldForVoice(),
                                                    let target = permit.evidence.destination,
+                                                   let endWindow,
                                                    !self.backgroundSecureFieldChecker(target.pid),
                                                    let live = self.guardianTarget(cmd, mode: mode, inputPID: inputPID,
                                                        bundle: targetBundleId, at: end, pinnedWindow: endWindow.windowID),
@@ -3435,17 +3456,31 @@ public final class CommandExecutor: @unchecked Sendable {
             } else {
                 targetPID = nil
             }
-            if let blocked = preparePointer(at: pt, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
+            var scrollPt = pt
             let recipient = targetPID
-            let window = targetPID.flatMap {
-                SharedPointer.backgroundTarget(at: pt, pid: $0, windows: SharedPointer.windows())
-            } ?? (mode == .drive ? pinForeground(at: pt, captured: inputPID) : nil)
+            var window = targetPID.flatMap {
+                SharedPointer.backgroundTarget(at: scrollPt, pid: $0, windows: SharedPointer.windows())
+            } ?? (mode == .drive ? pinForeground(at: scrollPt, captured: inputPID) : nil)
+            if window == nil && mode == .drive && targetPID == nil,
+               let active = frontmostPIDProvider(),
+               (inputPID == nil || active == inputPID),
+               !isPIDProtected(active),
+               let mainWin = SharedPointer.windows().first(where: {
+                   $0.owner == active && $0.layer == 0 && $0.bounds.width >= 100 && $0.bounds.height >= 100
+               }) {
+                let center = CGPoint(x: mainWin.bounds.midX, y: mainWin.bounds.midY)
+                if let pinnedCenter = pinForeground(at: center, captured: inputPID) {
+                    scrollPt = center
+                    window = pinnedCenter
+                }
+            }
+            if let blocked = preparePointer(at: scrollPt, targetPID: targetPID, inputPID: inputPID, generation: generation) { return blocked }
             guard let window, canAct() else { return staleInput() }
-            let delivery = postScroll(at: pt, dx: dx, dy: dy, inputPID: inputPID,
+            let delivery = postScroll(at: scrollPt, dx: dx, dy: dy, inputPID: inputPID,
                                       destination: window, mode: mode, generation: generation,
                                       validate: { canAct() && !self.secureInputChecker() })
             if let failure = delivery.failure(beforeStart: canAct() ? staleInput() : cancelledInput()) { return failure }
-            recordDeliveredPosition(pt, mode: mode, destination: window, frameGen: snapshot.frameGen, generation: generation)
+            recordDeliveredPosition(scrollPt, mode: mode, destination: window, frameGen: snapshot.frameGen, generation: generation)
             var observed = ["via": recipient == nil ? "hid-events" : "pid-events"]
             if let recipient { observed["pid"] = String(recipient) }
             return CommandExecutionOutcome(ok: true, observed: observed)

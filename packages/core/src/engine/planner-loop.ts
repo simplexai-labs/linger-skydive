@@ -6615,7 +6615,7 @@ export class PlannerLoop {
                   f.meta.frontmost_bundle_id === opening.bundleId &&
                   f.meta.capture_bundle_id === opening.bundleId &&
                   (f.meta.capture_monotonic_ms ?? -1) >= completed),
-              1800,
+              2600,
               turnAbort.signal,
             );
             if (!observed || observed.meta.request_id === requestId) {
@@ -6625,12 +6625,15 @@ export class PlannerLoop {
             if (
               !transition.observe(observed.meta) ||
               this.#composition.capturePid !== activatedPid ||
-              this.#composition.frameSeq !== observed.seq
+              this.#composition.frontmostBundleId !== opening.bundleId
             ) {
               lastNonMatchingFrame = observed.meta;
               break;
             }
-            afterSeq = observed.seq;
+            // A benign newer streamed frame for the same activated app can
+            // arrive before waitForFrame resumes; advance afterSeq and run
+            // attempt === 1 to obtain the correlated launch-N inspect frame.
+            afterSeq = Math.max(observed.seq, this.#composition.frameSeq);
           }
           if (turnAbort.signal.aborted) break;
           if (

@@ -664,7 +664,11 @@ export class VoiceIntentRouter {
   get isConfigured(): boolean {
     if (this.#model) return true;
     const fallback = this.#getFallbackAdapter?.();
-    return Boolean(fallback && fallback.provider !== "fake");
+    return Boolean(
+      fallback &&
+      fallback.provider !== "fake" &&
+      fallback.provider !== "codex-cli",
+    );
   }
 
   setModel(model: VoiceRouterModel | undefined): void {
@@ -742,12 +746,32 @@ export class VoiceIntentRouter {
     signal?.addEventListener("abort", onExternalAbort, { once: true });
 
     try {
-      const raw = await routerModel.classify(
+      const ABORT_SENTINEL = Symbol("voice_router_aborted");
+      let onRaceAbort: (() => void) | undefined;
+      const abortPromise = new Promise<typeof ABORT_SENTINEL>((resolve) => {
+        if (timeoutAbort.signal.aborted) {
+          resolve(ABORT_SENTINEL);
+          return;
+        }
+        onRaceAbort = () => resolve(ABORT_SENTINEL);
+        timeoutAbort.signal.addEventListener("abort", onRaceAbort, {
+          once: true,
+        });
+      });
+      const classifyPromise = routerModel.classify(
         payload,
         VOICE_ROUTER_SYSTEM_PROMPT,
         timeoutAbort.signal,
       );
-      if (timeoutAbort.signal.aborted) return fallback();
+      // Prevent unhandled rejection if an abort-ignoring provider rejects later.
+      classifyPromise.catch(() => {});
+      const raw = await Promise.race([classifyPromise, abortPromise]);
+      if (onRaceAbort) {
+        timeoutAbort.signal.removeEventListener("abort", onRaceAbort);
+      }
+      if (raw === ABORT_SENTINEL || timeoutAbort.signal.aborted) {
+        return fallback();
+      }
       return parseVoiceRouteResponse(raw);
     } catch {
       return fallback();
@@ -784,7 +808,12 @@ export class VoiceIntentRouter {
   #resolveRouterModel(): VoiceRouterModel | undefined {
     if (this.#model) return this.#model;
     const adapter = this.#getFallbackAdapter?.();
-    if (!adapter || adapter.provider === "fake") return undefined;
+    if (
+      !adapter ||
+      adapter.provider === "fake" ||
+      adapter.provider === "codex-cli"
+    )
+      return undefined;
     return createVoiceRouterFromModelAdapter(adapter);
   }
 }
