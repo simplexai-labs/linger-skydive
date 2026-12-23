@@ -225,6 +225,8 @@ export interface EpisodicTimelineVaultOptions {
   readonly dbPath?: string;
   /** Persistent private directory where `episodic-timeline.sqlite3` and its `.key` file are stored. */
   readonly storagePath?: string;
+  /** Optional explicit 32-byte AES-256-GCM encryption key (avoids creating a sibling `.key` file). */
+  readonly key?: Uint8Array;
   /** Entry retention TTL in milliseconds (default 72h). */
   readonly retentionMs?: number;
   /** Maximum cumulative plaintext frame blob bytes retained (default 256MB). */
@@ -276,7 +278,20 @@ function assertPrivateFile(file: string) {
   return stat;
 }
 
-function prepareVaultKey(file: string): Buffer {
+function prepareVaultKey(file: string, explicitKey?: Uint8Array): Buffer {
+  if (explicitKey !== undefined) {
+    if (explicitKey.byteLength !== 32) {
+      throw new Error("INVALID_TIMELINE_KEY");
+    }
+    if (file !== ":memory:") {
+      mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      if (!existsSync(file)) {
+        closeSync(openSync(file, "ax", 0o600));
+      }
+      assertPrivateFile(file);
+    }
+    return Buffer.from(explicitKey);
+  }
   if (file === ":memory:") {
     return randomBytes(32);
   }
@@ -583,7 +598,7 @@ export class EpisodicTimelineVault {
       );
     }
 
-    this.#key = prepareVaultKey(this.path);
+    this.#key = prepareVaultKey(this.path, options.key);
     this.#sql = new sqlite.DatabaseSync(this.path);
 
     try {

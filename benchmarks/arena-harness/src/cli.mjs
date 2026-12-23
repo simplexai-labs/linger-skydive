@@ -4,7 +4,7 @@
  *
  * Usage:
  *   node benchmarks/arena-harness/src/cli.mjs \
- *     --mode verify|run \
+ *     --mode verify|run|live-eval \
  *     --arena-root <path> \
  *     --lang zh|en \
  *     --profile mic-parity|sys-audio \
@@ -60,6 +60,16 @@ const {
 const { isExternalNetworkUrl, runArenaEvaluation, verifyArenaAssetsOffline } =
   await import("./runner.ts");
 
+const {
+  DEFAULT_BYOK_CONFIG_PATH,
+  DEFAULT_LIVE_EVAL_MAX_STEPS,
+  DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS,
+  DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS,
+  createPlaywrightLiveEvalBrowser,
+  resolveVlmEndpointConfig,
+  runArenaLiveEval,
+} = await import("./live-eval.ts");
+
 function printHelp() {
   const lines = [
     "Interactive Arena Black-Box Benchmark Harness",
@@ -68,17 +78,23 @@ function printHelp() {
     "  node benchmarks/arena-harness/src/cli.mjs [options]",
     "",
     "Options:",
-    "  --mode <verify|run>            Execution mode (default: verify)",
+    "  --mode <verify|run|live-eval>  Execution mode (default: verify)",
     "  --arena-root <path>            Read-only external Arena directory or index.html (or ARENA_ROOT env)",
     "  --lang, --locale <zh|en>       Benchmark UI locale (default: zh)",
     "  --profile <mic-parity|sys-audio> Audio capture profile (default: mic-parity)",
     `  --seed <seed>                  Deterministic arena seed (default: ${OFFICIAL_ARENA_SEED})`,
-    `  --runs <count>                 Repeated trials per task (default: ${DEFAULT_RUNS_PER_TASK})`,
+    `  --runs <count>                 Repeated trials per task for --mode run (default: ${DEFAULT_RUNS_PER_TASK})`,
     "  --tasks <A1,B1,...>            Comma-separated task codes or IDs (default: all 13 tasks)",
-    "  --model <modelId>              Model identifier for scorecard metadata",
+    "  --model <modelId>              Model identifier (overrides BYOK model_id in live-eval)",
+    "  --byok-config <path>           BYOK v2 credentials JSON for --mode live-eval",
+    "  --base-url <url>               OpenAI-compatible VLM base URL for --mode live-eval",
+    "  --api-key <key>                VLM API key for --mode live-eval (never logged)",
+    `  --max-steps <count>            Max VLM action steps per task in live-eval (default: ${DEFAULT_LIVE_EVAL_MAX_STEPS})`,
+    `  --step-timeout-ms <ms>         Per-step VLM timeout in live-eval (default: ${DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS})`,
+    `  --task-timeout-ms <ms>         Per-task timeout in live-eval (default: ${DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS})`,
     "  --hardware <label>             Hardware descriptor for scorecard metadata",
     "  --agent-cmd <command>          Black-box agent command for --mode run (reads task JSON on stdin)",
-    "  --out <report.json>            Write JSON output report to path (must be outside --arena-root)",
+    "  --out, --out-json <report.json> Write JSON output report to path (must be outside --arena-root)",
     "  --out-md <report.md>           Write Markdown summary table to path (must be outside --arena-root)",
     "  --headless                     Force headless Chromium launch",
     "  --headed                       Force headed Chromium window",
@@ -99,9 +115,17 @@ function parseArgs(argv, env) {
     runs: DEFAULT_RUNS_PER_TASK,
     tasks: undefined,
     model: env.SKYDIVE_MODEL ?? "unspecified",
+    modelExplicit: Boolean(env.SKYDIVE_MODEL),
+    byokConfig: env.SKYDIVE_BYOK_CONFIG ?? "",
+    baseUrl: env.SKYDIVE_BASE_URL ?? "",
+    apiKey: "",
+    maxSteps: DEFAULT_LIVE_EVAL_MAX_STEPS,
+    stepTimeoutMs: DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS,
+    taskTimeoutMs: DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS,
     hardware: `${os.platform()}-${os.arch()} (${os.cpus().length} cores)`,
     agentCmd: env.ARENA_AGENT_CMD ?? "",
     out: "",
+    outJson: "",
     outMd: "",
     headless: undefined,
     help: false,
@@ -113,6 +137,16 @@ function parseArgs(argv, env) {
       throw new Error(`Missing value for flag ${flag}`);
     }
     return val;
+  };
+
+  const parsePositiveInt = (flag, raw) => {
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isInteger(parsed) || parsed < 1) {
+      throw new Error(
+        `Invalid ${flag} value "${raw}": expected positive integer.`,
+      );
+    }
+    return parsed;
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -143,18 +177,10 @@ function parseArgs(argv, env) {
         options.seed = requireValue(arg, i);
         i += 1;
         break;
-      case "--runs": {
-        const raw = requireValue(arg, i);
-        const parsed = Number.parseInt(raw, 10);
-        if (!Number.isInteger(parsed) || parsed < 1) {
-          throw new Error(
-            `Invalid --runs value "${raw}": expected positive integer.`,
-          );
-        }
-        options.runs = parsed;
+      case "--runs":
+        options.runs = parsePositiveInt(arg, requireValue(arg, i));
         i += 1;
         break;
-      }
       case "--tasks": {
         const raw = requireValue(arg, i);
         options.tasks = raw
@@ -166,6 +192,31 @@ function parseArgs(argv, env) {
       }
       case "--model":
         options.model = requireValue(arg, i);
+        options.modelExplicit = true;
+        i += 1;
+        break;
+      case "--byok-config":
+        options.byokConfig = requireValue(arg, i);
+        i += 1;
+        break;
+      case "--base-url":
+        options.baseUrl = requireValue(arg, i);
+        i += 1;
+        break;
+      case "--api-key":
+        options.apiKey = requireValue(arg, i);
+        i += 1;
+        break;
+      case "--max-steps":
+        options.maxSteps = parsePositiveInt(arg, requireValue(arg, i));
+        i += 1;
+        break;
+      case "--step-timeout-ms":
+        options.stepTimeoutMs = parsePositiveInt(arg, requireValue(arg, i));
+        i += 1;
+        break;
+      case "--task-timeout-ms":
+        options.taskTimeoutMs = parsePositiveInt(arg, requireValue(arg, i));
         i += 1;
         break;
       case "--hardware":
@@ -178,6 +229,10 @@ function parseArgs(argv, env) {
         break;
       case "--out":
         options.out = requireValue(arg, i);
+        i += 1;
+        break;
+      case "--out-json":
+        options.outJson = requireValue(arg, i);
         i += 1;
         break;
       case "--out-md":
@@ -195,9 +250,13 @@ function parseArgs(argv, env) {
     }
   }
 
-  if (options.mode !== "verify" && options.mode !== "run") {
+  if (
+    options.mode !== "verify" &&
+    options.mode !== "run" &&
+    options.mode !== "live-eval"
+  ) {
     throw new Error(
-      `Invalid --mode "${options.mode}". Expected "verify" or "run".`,
+      `Invalid --mode "${options.mode}". Expected "verify", "run", or "live-eval".`,
     );
   }
   if (!isArenaLocale(options.lang)) {
@@ -209,7 +268,7 @@ function parseArgs(argv, env) {
     );
   }
   if (options.headless === undefined) {
-    options.headless = options.mode === "verify";
+    options.headless = options.mode === "verify" || options.mode === "live-eval";
   }
 
   return options;
@@ -566,8 +625,65 @@ async function main() {
   }
 
   const { arenaDir, indexHtmlPath } = resolveArenaPaths(options.arenaRoot);
-  assertOutsideArenaRoot(options.out, arenaDir);
+  const jsonOutputPath = options.outJson || options.out;
+  assertOutsideArenaRoot(jsonOutputPath, arenaDir);
   assertOutsideArenaRoot(options.outMd, arenaDir);
+
+  if (options.mode === "live-eval") {
+    const inferredByokPath =
+      !options.byokConfig &&
+      !options.baseUrl &&
+      !process.env.OPENAI_BASE_URL &&
+      existsSync(DEFAULT_BYOK_CONFIG_PATH)
+        ? DEFAULT_BYOK_CONFIG_PATH
+        : options.byokConfig;
+
+    const vlm = resolveVlmEndpointConfig({
+      byokConfigPath: inferredByokPath || undefined,
+      baseUrl: options.baseUrl || undefined,
+      model: options.modelExplicit ? options.model : undefined,
+      apiKey: options.apiKey || undefined,
+      env: process.env,
+    });
+
+    const playwright = await loadOptionalPlaywright();
+    const browserFactory = await createPlaywrightLiveEvalBrowser(playwright, {
+      headless: options.headless,
+    });
+
+    const report = await runArenaLiveEval({
+      arenaRoot: arenaDir,
+      vlm,
+      browserFactory,
+      taskCodes: options.tasks,
+      lang: options.lang,
+      seed: options.seed,
+      maxSteps: options.maxSteps,
+      stepTimeoutMs: options.stepTimeoutMs,
+      taskTimeoutMs: options.taskTimeoutMs,
+      onTaskStart(task) {
+        process.stderr.write(
+          `[live-eval] starting ${task.code} (${task.id}) [dim=${task.dimension}]...\n`,
+        );
+      },
+      onTaskComplete(res) {
+        process.stderr.write(
+          `[live-eval] finished ${res.taskId}: passed=${String(res.passed)} steps=${res.stepsTaken} actions=${res.actionsExecuted} dedup=${res.dedupedFrames} duration=${Math.round(res.durationMs)}ms${res.error ? ` error=${res.error}` : ""}\n`,
+        );
+      },
+    });
+
+    if (jsonOutputPath) {
+      writeOutputFile(jsonOutputPath, JSON.stringify(report, null, 2) + "\n");
+    }
+    if (options.outMd) {
+      writeOutputFile(options.outMd, report.markdown);
+    }
+
+    process.stdout.write(report.markdown + "\n");
+    process.exitCode = report.offlineViolations.length === 0 ? 0 : 1;
+    return;
+  }
 
   if (options.mode === "run" && !options.agentCmd.trim()) {
     throw new Error(
@@ -584,8 +700,8 @@ async function main() {
         seed: options.seed,
         locale: options.lang,
       });
-      if (options.out) {
-        writeOutputFile(options.out, JSON.stringify(result, null, 2) + "\n");
+      if (jsonOutputPath) {
+        writeOutputFile(jsonOutputPath, JSON.stringify(result, null, 2) + "\n");
       }
       process.stdout.write(JSON.stringify(result, null, 2) + "\n");
       process.exitCode = result.ok ? 0 : 1;
@@ -609,8 +725,8 @@ async function main() {
       enforceOffline: true,
     });
 
-    if (options.out) {
-      writeOutputFile(options.out, JSON.stringify(report, null, 2) + "\n");
+    if (jsonOutputPath) {
+      writeOutputFile(jsonOutputPath, JSON.stringify(report, null, 2) + "\n");
     }
     if (options.outMd) {
       writeOutputFile(options.outMd, report.markdown);

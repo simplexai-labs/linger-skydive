@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   PrefixLedger,
   estimateTextTokens,
@@ -372,6 +373,12 @@ export interface FullDuplexGoalResult extends DualGearTaskResult {
   readonly budgetStatus: TokenBudgetStatus;
 }
 
+export interface IngestFrameResult {
+  readonly recorded?: RecordedFrameResult;
+  readonly deduped: boolean;
+  readonly motionRecorded: boolean;
+}
+
 export interface FullDuplexOrchestratorStats {
   readonly targetOs: TargetDesktopOS;
   readonly coordSpace: DualGearCoordSpace;
@@ -432,6 +439,7 @@ export class FullDuplexSessionOrchestrator {
   readonly #freshFramePollIntervalMs?: number;
 
   #latestFrame: CapturedFrame | null = null;
+  #lastIngestedFrameHash: string | undefined;
   #lastActionCompletedAtMs = Number.NEGATIVE_INFINITY;
   #needsFreshFrameConfirmation = false;
   #lastMotionTrajectory: SampledMotionTrajectory | undefined;
@@ -922,6 +930,110 @@ export class FullDuplexSessionOrchestrator {
     });
   }
 
+  get isClosed(): boolean {
+    return this.#closed;
+  }
+
+  /**
+   * Ingests a captured desktop frame with content-addressed deduplication,
+   * encrypted episodic timeline persistence (with macOS/Windows privacy
+   * redaction), speech-onset checkpoint tracking, and think-time motion
+   * trajectory sampling.
+   */
+  ingestFrame(
+    frame: CapturedFrame,
+    privacyContext?: DesktopPrivacyContext,
+    label = "screen",
+  ): IngestFrameResult {
+    this.#assertOpen();
+    const isProtected = isProtectedDesktopTarget(privacyContext);
+    if (!isProtected && frame.bytes.byteLength > 0) {
+      const hash = createHash("sha256")
+        .update(frame.bytes)
+        .digest("hex")
+        .slice(0, 24);
+      if (hash === this.#lastIngestedFrameHash) {
+        this.#latestFrame = frame;
+        this.onsetTracker.recordFrame(frame.seq, frame.timestampMs);
+        return { deduped: true, motionRecorded: false };
+      }
+      this.#lastIngestedFrameHash = hash;
+    } else if (isProtected) {
+      this.#lastIngestedFrameHash = undefined;
+    }
+
+    const record = this.vault.recordFrame(frame, label, privacyContext);
+    let motionRecorded = false;
+    if (!record.redacted && !isProtected) {
+      this.#latestFrame = frame;
+      this.onsetTracker.recordFrame(frame.seq, frame.timestampMs);
+      if (this.motionRecorder.isRunning) {
+        motionRecorded = this.motionRecorder.pushLiveFrame(frame);
+      }
+    }
+    return {
+      recorded: record,
+      deduped: false,
+      motionRecorded,
+    };
+  }
+
+  /**
+   * Starts thinking-phase motion trajectory recording anchored to the latest
+   * ingested frame.
+   */
+  beginThinkingMotion(): void {
+    this.#assertOpen();
+    if (!this.motionRecorder.isRunning) {
+      this.motionRecorder.start(this.#latestFrame);
+    }
+  }
+
+  /**
+   * Ends thinking-phase motion trajectory recording and returns the sampled
+   * trajectory when frames changed during thinking.
+   */
+  endThinkingMotion(): SampledMotionTrajectory | undefined {
+    if (this.#closed || !this.motionRecorder.isRunning) {
+      return undefined;
+    }
+    const recorded = this.motionRecorder.stop();
+    if (recorded.length === 0) {
+      return undefined;
+    }
+    const trajectory = sampleMotionTrajectory(
+      recorded,
+      this.#maxMotionTrajectoryFrames,
+      this.#compactIntermediateFrame,
+    );
+    this.#lastMotionTrajectory = trajectory;
+    return trajectory;
+  }
+
+  /**
+   * Commits an externally executed planner turn (user prompt + assistant
+   * summary) into both `PrefixLedger` and `EpisodicTimelineVault`.
+   */
+  recordExternalTurn(
+    userText: string,
+    assistantSummary: string | undefined,
+    source = "typed",
+  ): void {
+    this.#assertOpen();
+    const trimmedUser = userText.trim();
+    if (!trimmedUser) return;
+    const ts = this.#nowMs();
+    const reply = assistantSummary?.trim() || "Done.";
+    const lastTurn = this.ledger.turns[this.ledger.turns.length - 1];
+    if (lastTurn?.role === "user") {
+      this.ledger.appendAssistant("Acknowledged.", { timestampMs: ts });
+    }
+    this.ledger.appendUser(trimmedUser, { timestampMs: ts });
+    this.ledger.appendAssistant(reply, { timestampMs: ts });
+    this.vault.recordUserInput(trimmedUser, source, ts);
+    this.vault.recordAssistantReply(reply, ts);
+  }
+
   /**
    * Records a captured desktop frame in the encrypted `EpisodicTimelineVault`
    * (applying macOS/Windows pre-persist privacy redaction), updates the
@@ -981,6 +1093,15 @@ export class FullDuplexSessionOrchestrator {
   }
 
   /**
+   * Alias for `onPartialSpeech` matching engine voice partial hooks.
+   */
+  async onPartialTranscript(
+    partialText: string,
+  ): Promise<SpeculativePartialOutcome> {
+    return this.onPartialSpeech(partialText);
+  }
+
+  /**
    * Evaluates an idle visual screen change through `ProactiveWatchController`
    * using `PrefixLedger.buildEphemeralView()` so `noop` probes never mutate
    * `PrefixLedger`.
@@ -1006,6 +1127,29 @@ export class FullDuplexSessionOrchestrator {
       jpeg: frame.bytes,
     };
     return this.proactiveWatch.onVisualFrame(watchFrame);
+  }
+
+  /**
+   * Alias for `onProactiveScreenChange` accepting an observation object.
+   */
+  async evaluateProactiveWatch(observation: {
+    readonly frame: CapturedFrame;
+    readonly diffRatio: number;
+  }): Promise<ProactiveWatchEvaluationResult> {
+    return this.onProactiveScreenChange(
+      observation.frame,
+      observation.diffRatio,
+    );
+  }
+
+  /**
+   * Alias for `submitGoal` matching `DualGearCoordinator.runTask` ergonomics.
+   */
+  async runTask(
+    goal: string,
+    options: SubmitGoalOptions = {},
+  ): Promise<FullDuplexGoalResult> {
+    return this.submitGoal(goal, options);
   }
 
   addWatch(watchRequest: string): void {

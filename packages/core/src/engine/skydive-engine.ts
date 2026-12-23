@@ -21,6 +21,15 @@ import {
   type SkydiveSessionHistoryEntry,
 } from "../models/adapters.js";
 import { closeAllCodexAppServers } from "../models/codex-app-server.js";
+import { FailoverModelAdapter } from "../models/failover-adapter.js";
+import type { ProviderProfileKey } from "../models/provider-matrix.js";
+import type {
+  ParsedCommand,
+  ParsedCommandCategory,
+  SkydiveVerb,
+} from "../parser/line-parser.js";
+import type { CapturedFrame } from "../perception/temporal-frame-pipeline.js";
+import type { DesktopPrivacyContext } from "../storage/episodic-timeline.js";
 import {
   BINARY_KIND_JPEG,
   BINARY_KIND_MIC_PCM16,
@@ -127,9 +136,20 @@ import { prepareTier0Plan } from "./tier0-resolver.js";
 import { calculationRequest } from "./calculation.js";
 import {
   PlannerLoop,
+  type ExecutedCommandRecord,
   type PlannerDispatchSink,
   type TurnRunResult,
 } from "./planner-loop.js";
+import type {
+  DualGearActionExecutor,
+  DualGearLedgerMessage,
+  DualGearModelDriver,
+  DualGearTaskResult,
+  ReflexCommand,
+} from "./dual-gear-coordinator.js";
+import { FullDuplexSessionOrchestrator } from "./full-duplex-orchestrator.js";
+import type { TargetDesktopOS } from "./prompt-composer.js";
+import type { ProactiveWatchEvaluationResult } from "../voice/proactive-watch.js";
 
 const DEFAULT_SPEAKER_ECHO_TAIL_MS = 450;
 const PCM16_24K_BYTES_PER_MS = 48;
@@ -170,7 +190,11 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
   readonly isPlannerEndpointRemote?: (
     settings: SkydiveSettingsState,
   ) => boolean;
-  readonly getReusedVoiceKeyProvider?: () => "xai" | "openai" | undefined;
+  readonly getReusedVoiceKeyProvider?: () =>
+    | "xai"
+    | "openai"
+    | "gemini"
+    | undefined;
   readonly getReusedByokSummary?: (
     settings: SkydiveSettingsState,
   ) => string | undefined;
@@ -206,7 +230,36 @@ export interface SkydiveEngineOptions extends AccountStorageOptions {
    * verification unlocks full-duplex.
    */
   readonly allowHardwareVerifiedSpeakerFullDuplex?: boolean;
+  readonly targetOs?: TargetDesktopOS;
+  readonly episodicVaultPath?: string;
+  readonly episodicVaultKey?: Uint8Array;
+  readonly fallbackModelAdapters?: readonly ModelAdapter[];
+  readonly dualGearDriver?: DualGearModelDriver;
+  readonly enableDualGearInMainLoop?: boolean;
   readonly nowMs?: () => number;
+}
+
+export interface SkydiveFullDuplexRuntimeSnapshot {
+  readonly targetOs: TargetDesktopOS;
+  readonly activeProviderProfile: ProviderProfileKey;
+  readonly framesIngested: number;
+  readonly framesDeduped: number;
+  readonly motionSamplesRecorded: number;
+  readonly onsetAnchorsLocked: number;
+  readonly speculativePrefetches: number;
+  readonly proactiveWatchChecks: number;
+  readonly dualGearTurns: number;
+  readonly failoverSwitches: number;
+  readonly vaultEnabled: boolean;
+  readonly vaultRecordCount: number;
+  readonly prefixLedgerMessages: number;
+}
+
+export interface SkydiveProactiveWatchObservation {
+  readonly frame?: CapturedFrame;
+  readonly diffRatio?: number;
+  readonly activeWatches?: readonly string[];
+  readonly enableWatch?: boolean;
 }
 
 interface SettingReply {
@@ -285,6 +338,23 @@ export class SkydiveEngine extends EventEmitter {
   readonly #voiceRouter: VoiceIntentRouter;
   readonly #speechHoldTimeoutMs: number;
   readonly #voice: VoiceSessionController;
+  readonly #fullDuplex: FullDuplexSessionOrchestrator;
+  readonly #fullDuplexNowMs: () => number;
+  readonly #vaultEnabled: boolean;
+  readonly #fallbackModelAdapters: readonly ModelAdapter[];
+  readonly #hasCustomDualGearDriver: boolean;
+  readonly #enableDualGearInMainLoop: boolean;
+  #lastIngestedFullDuplexSeq = -1;
+  readonly #fullDuplexCounters = {
+    framesIngested: 0,
+    framesDeduped: 0,
+    motionSamplesRecorded: 0,
+    onsetAnchorsLocked: 0,
+    speculativePrefetches: 0,
+    proactiveWatchChecks: 0,
+    dualGearTurns: 0,
+    failoverSwitches: 0,
+  };
   #voiceRevision = 0;
   readonly #enableLiveTyping: boolean;
   readonly #safetyGate = new GuardianClassifier();
@@ -330,7 +400,7 @@ export class SkydiveEngine extends EventEmitter {
     | ((settings: SkydiveSettingsState) => boolean)
     | undefined;
   readonly #getReusedVoiceKeyProvider:
-    | (() => "xai" | "openai" | undefined)
+    | (() => "xai" | "openai" | "gemini" | undefined)
     | undefined;
   readonly #getReusedByokSummary:
     | ((settings: SkydiveSettingsState) => string | undefined)
@@ -540,8 +610,19 @@ export class SkydiveEngine extends EventEmitter {
       this.#udsServer = uds;
     }
 
-    const initialModel =
+    this.#fallbackModelAdapters = options.fallbackModelAdapters
+      ? [...options.fallbackModelAdapters]
+      : [];
+    this.#hasCustomDualGearDriver = options.dualGearDriver !== undefined;
+    this.#enableDualGearInMainLoop = options.enableDualGearInMainLoop === true;
+    this.#vaultEnabled = options.episodicVaultPath !== undefined;
+    this.#fullDuplexNowMs = options.nowMs
+      ? () => Math.max(0, Math.round(options.nowMs!()))
+      : () => Date.now();
+
+    const rawInitialModel =
       options.modelAdapter ?? this.#buildModelFromSettings(this.#settings);
+    const initialModel = this.#wrapWithFailover(rawInitialModel);
 
     const sink: PlannerDispatchSink = {
       sendLabelUpdated: (
@@ -796,6 +877,37 @@ export class SkydiveEngine extends EventEmitter {
         options.voiceRouterTimeoutMs ??
         (initialModel.provider === "codex-cli" ? 5000 : undefined),
       logger: this.#logger,
+    });
+
+    const dualGearDriver: DualGearModelDriver =
+      options.dualGearDriver ?? this.#createDefaultDualGearDriver();
+    const dualGearExecutor: DualGearActionExecutor =
+      this.#createDualGearExecutor();
+    this.#fullDuplex = new FullDuplexSessionOrchestrator({
+      targetOs: options.targetOs,
+      coordSpace:
+        this.#settings.coordinateSpace === "norm1000" ? "normalized" : "pixel",
+      provider: initialModel.provider,
+      baseUrl: this.#settings.baseUrl || undefined,
+      driver: dualGearDriver,
+      executor: dualGearExecutor,
+      vaultOptions: options.episodicVaultPath
+        ? {
+            dbPath: options.episodicVaultPath,
+            ...(options.episodicVaultKey
+              ? { key: options.episodicVaultKey }
+              : {}),
+            now: this.#fullDuplexNowMs,
+          }
+        : { dbPath: ":memory:", now: this.#fullDuplexNowMs },
+      onSpeculativeAction: (action, source) => {
+        this.#logger.info("skydive.full_duplex.speculative_action", {
+          verb: action.verb,
+          target: action.target,
+          source,
+        });
+      },
+      nowMs: this.#fullDuplexNowMs,
     });
 
     const rawInitialVoiceCfg = this.#voiceConfigResolver
@@ -1202,6 +1314,7 @@ export class SkydiveEngine extends EventEmitter {
     } else if (
       this.#lastError?.startsWith("xai_") ||
       this.#lastError?.startsWith("openai_") ||
+      this.#lastError?.startsWith("gemini_") ||
       this.#lastError?.startsWith("realtime_") ||
       this.#lastError?.startsWith("local_voice_") ||
       this.#lastError === "ptt_stt_unconfigured"
@@ -1443,10 +1556,115 @@ export class SkydiveEngine extends EventEmitter {
     await this.#server.close(serverBudget);
     this.#planner.resetTaskContext();
     this.#saveSafetySettingsOnResume = false;
+    this.#fullDuplex.close();
     this.#memory?.close();
     this.#memory = undefined;
     this.#emitStatus();
     this.#hostEvents.dispose();
+  }
+
+  getFullDuplexRuntimeSnapshot(): SkydiveFullDuplexRuntimeSnapshot {
+    const stats = this.#fullDuplex.stats();
+    return {
+      targetOs: stats.targetOs,
+      activeProviderProfile: stats.providerProfile.key,
+      framesIngested: this.#fullDuplexCounters.framesIngested,
+      framesDeduped: this.#fullDuplexCounters.framesDeduped,
+      motionSamplesRecorded: this.#fullDuplexCounters.motionSamplesRecorded,
+      onsetAnchorsLocked: this.#fullDuplexCounters.onsetAnchorsLocked,
+      speculativePrefetches: this.#fullDuplexCounters.speculativePrefetches,
+      proactiveWatchChecks: this.#fullDuplexCounters.proactiveWatchChecks,
+      dualGearTurns: this.#fullDuplexCounters.dualGearTurns,
+      failoverSwitches: this.#fullDuplexCounters.failoverSwitches,
+      vaultEnabled: this.#vaultEnabled,
+      vaultRecordCount: stats.vault.entryCount,
+      prefixLedgerMessages: this.#fullDuplex.ledger.buildMessages().length,
+    };
+  }
+
+  addProactiveWatch(watchRequest: string): void {
+    if (this.#fullDuplex.isClosed) return;
+    this.#fullDuplex.addWatch(watchRequest);
+    this.#fullDuplex.setProactiveWatchEnabled(true);
+  }
+
+  removeProactiveWatch(watchRequest: string): boolean {
+    if (this.#fullDuplex.isClosed) return false;
+    return this.#fullDuplex.removeWatch(watchRequest);
+  }
+
+  setProactiveWatchEnabled(enabled: boolean): void {
+    if (this.#fullDuplex.isClosed) return;
+    this.#fullDuplex.setProactiveWatchEnabled(enabled);
+  }
+
+  async evaluateProactiveWatch(
+    observation: SkydiveProactiveWatchObservation = {},
+  ): Promise<ProactiveWatchEvaluationResult> {
+    if (
+      this.#retiring ||
+      this.#privacyHold ||
+      this.#screenSuspended ||
+      this.#fullDuplex.isClosed
+    ) {
+      return {
+        triggered: false,
+        skipReason: "disabled",
+        acted: false,
+        committedToMemory: false,
+      };
+    }
+
+    if (observation.activeWatches) {
+      for (const item of observation.activeWatches) {
+        this.#fullDuplex.addWatch(item);
+      }
+    }
+    if (observation.enableWatch !== undefined) {
+      this.#fullDuplex.setProactiveWatchEnabled(observation.enableWatch);
+    } else if (
+      observation.activeWatches &&
+      observation.activeWatches.length > 0 &&
+      !this.#fullDuplex.proactiveWatch.enabled
+    ) {
+      this.#fullDuplex.setProactiveWatchEnabled(true);
+    }
+
+    const latest = this.#frameRing.latestComplete();
+    const frame: CapturedFrame =
+      observation.frame ??
+      (latest
+        ? {
+            seq: latest.seq,
+            bytes: latest.jpeg,
+            width: latest.meta.width,
+            height: latest.meta.height,
+            timestampMs: this.#fullDuplexNowMs(),
+            mimeType: "image/jpeg",
+          }
+        : {
+            seq: this.#composition.frameSeq,
+            bytes: new Uint8Array(0),
+            width: this.#composition.pixelWidth,
+            height: this.#composition.pixelHeight,
+            timestampMs: this.#fullDuplexNowMs(),
+            mimeType: "image/jpeg",
+          });
+    const diffRatio = observation.diffRatio ?? 1;
+
+    const result = await this.#fullDuplex.evaluateProactiveWatch({
+      frame,
+      diffRatio,
+    });
+    this.#fullDuplexCounters.proactiveWatchChecks += 1;
+    this.#logger.info("skydive.full_duplex.watch_evaluated", {
+      triggered: result.triggered,
+      acted: result.acted,
+      skip_reason: result.skipReason,
+      committed_to_memory: result.committedToMemory,
+      proactive_watch_checks: this.#fullDuplexCounters.proactiveWatchChecks,
+    });
+    return result;
   }
 
   getBuddyState(): SkydiveBuddyState {
@@ -2034,6 +2252,7 @@ export class SkydiveEngine extends EventEmitter {
     }
     if (
       id === "voiceMode" ||
+      id === "voiceCloudProvider" ||
       id === "xaiVoice" ||
       id === "voiceSttEnabled" ||
       id === "opensWithVoice" ||
@@ -2041,7 +2260,7 @@ export class SkydiveEngine extends EventEmitter {
     ) {
       if (this.#voiceConfigResolver) {
         void this.reconfigureVoice();
-      } else if (id === "voiceMode") {
+      } else if (id === "voiceMode" || id === "voiceCloudProvider") {
         void this.reconfigureVoice({
           voiceMode: this.#settings.voiceMode,
           sttAdapter: undefined,
@@ -2843,7 +3062,39 @@ export class SkydiveEngine extends EventEmitter {
         : undefined);
     const context = memory?.contextForTurn(taskId);
     const history = context?.text;
-    const sessionContext = verifyPreviousAction
+    const useDualGear =
+      this.#enableDualGearInMainLoop &&
+      this.#hasCustomDualGearDriver &&
+      !this.#fullDuplex.isClosed &&
+      !protectedTextOnly &&
+      !this.#privacyHold &&
+      !verifyPreviousAction &&
+      !recallOnly &&
+      !conversationOnly &&
+      !options.scriptedInstantLines;
+    const fullDuplexContextParts: string[] = [];
+    if (!protectedTextOnly && !this.#privacyHold && !this.#fullDuplex.isClosed) {
+      this.#fullDuplex.resumeSpeculative();
+      if (!useDualGear) {
+        const onsetAnchor = this.#fullDuplex.onsetTracker.consumeCurrentAnchor();
+        if (onsetAnchor) {
+          fullDuplexContextParts.push(onsetAnchor.annotation);
+        }
+        if (this.#vaultEnabled) {
+          const episodicDigest =
+            this.#fullDuplex.vault.buildStartupDigest({
+              maxTurns: 6,
+              maxChars: 1200,
+            }) || this.#fullDuplex.restoredStartupDigest;
+          if (episodicDigest.length > 0) {
+            fullDuplexContextParts.push(
+              `[Encrypted episodic timeline digest]\n${episodicDigest}`,
+            );
+          }
+        }
+      }
+    }
+    const baseSessionContext = verifyPreviousAction
       ? [
           "unverified_before_user_override: Check the fresh screen before acting. An earlier action may already have taken effect. Never repeat it blindly. Pause if the result cannot be verified.",
           history,
@@ -2851,6 +3102,10 @@ export class SkydiveEngine extends EventEmitter {
           .filter(Boolean)
           .join("\n")
       : history;
+    const sessionContext =
+      [baseSessionContext, ...fullDuplexContextParts]
+        .filter((part): part is string => Boolean(part && part.length > 0))
+        .join("\n") || undefined;
     if (request.aborted) return cancelled();
     let acquiredDriveLease: DesktopActuatorLease | undefined;
     if (
@@ -2905,47 +3160,95 @@ export class SkydiveEngine extends EventEmitter {
         isPokeSurvivorTask(prompt) && effectiveMode !== "dry-run"
           ? Math.max(options.maxTurns ?? 0, 120)
           : options.maxTurns;
-      result = await this.#planner.runTurn({
-        userText: prompt,
-        fromSpeech: options.fromSpeech,
-        speechSeq:
-          options.fromSpeech && effectiveMode === "drive"
-            ? options.speechSeq
-            : undefined,
-        mode: effectiveMode,
-        // Live sessions with durable storage always require native receipts.
-        awaitCommandResults: requireReceipts ? true : undefined,
-        coordinateSpace: this.#settings.coordinateSpace,
-        requiresVision: verifyPreviousAction
-          ? true
-          : textOnlyFallback
-            ? false
-            : options.requiresVision,
-        verifyPreviousAction,
-        systemPrompt: effectiveSystemPrompt,
-        answerOnly: textOnlyFallback,
-        readScreen:
-          observation === "guide" &&
-          !asksOnlyForAnnotation(prompt) &&
-          !textOnlyFallback,
-        sessionContext,
-        sessionHistory: sessionHistory?.length ? sessionHistory : undefined,
-        provenance: verifyPreviousAction ? undefined : provenance,
-        memoryTaskId: turn?.taskId,
-        targetBundleId: textOnlyFallback ? undefined : options.targetBundleId,
-        targetPid: textOnlyFallback ? undefined : options.targetPid,
-        submittedMonotonicMs: textOnlyFallback
-          ? undefined
-          : options.submittedMonotonicMs,
-        maxTurns: textOnlyFallback ? 1 : gameMaxTurns,
-        settleTimeoutMs: options.settleTimeoutMs,
-        enableLiveTyping:
-          options.speechSeq !== undefined
-            ? false
-            : (options.enableLiveTyping ?? this.#enableLiveTyping),
-        singleActionConfirmed: !verifyPreviousAction && singleActionConfirmed,
-        ...(verifyPreviousAction ? undefined : instant),
-      });
+      if (useDualGear) {
+        const dualGearStartMs = this.#nowMs();
+        const goalResult = await this.#fullDuplex.runTask(prompt, {
+          signal: request,
+          source: options.fromSpeech ? "voice" : "typed",
+        });
+        this.#fullDuplexCounters.dualGearTurns += 1;
+        result = this.#convertDualGearResult(goalResult, dualGearStartMs);
+      } else {
+        const trackThinkingMotion =
+          !protectedTextOnly &&
+          !this.#privacyHold &&
+          !this.#fullDuplex.isClosed;
+        if (trackThinkingMotion) {
+          this.#fullDuplex.beginThinkingMotion();
+        }
+        try {
+          result = await this.#planner.runTurn({
+            userText: prompt,
+            fromSpeech: options.fromSpeech,
+            speechSeq:
+              options.fromSpeech && effectiveMode === "drive"
+                ? options.speechSeq
+                : undefined,
+            mode: effectiveMode,
+            // Live sessions with durable storage always require native receipts.
+            awaitCommandResults: requireReceipts ? true : undefined,
+            coordinateSpace: this.#settings.coordinateSpace,
+            requiresVision: verifyPreviousAction
+              ? true
+              : textOnlyFallback
+                ? false
+                : options.requiresVision,
+            verifyPreviousAction,
+            systemPrompt: effectiveSystemPrompt,
+            answerOnly: textOnlyFallback,
+            readScreen:
+              observation === "guide" &&
+              !asksOnlyForAnnotation(prompt) &&
+              !textOnlyFallback,
+            sessionContext,
+            sessionHistory: sessionHistory?.length ? sessionHistory : undefined,
+            provenance: verifyPreviousAction ? undefined : provenance,
+            memoryTaskId: turn?.taskId,
+            targetBundleId: textOnlyFallback
+              ? undefined
+              : options.targetBundleId,
+            targetPid: textOnlyFallback ? undefined : options.targetPid,
+            submittedMonotonicMs: textOnlyFallback
+              ? undefined
+              : options.submittedMonotonicMs,
+            maxTurns: textOnlyFallback ? 1 : gameMaxTurns,
+            settleTimeoutMs: options.settleTimeoutMs,
+            enableLiveTyping:
+              options.speechSeq !== undefined
+                ? false
+                : (options.enableLiveTyping ?? this.#enableLiveTyping),
+            singleActionConfirmed:
+              !verifyPreviousAction && singleActionConfirmed,
+            ...(verifyPreviousAction ? undefined : instant),
+          });
+        } finally {
+          if (trackThinkingMotion) {
+            this.#fullDuplex.endThinkingMotion();
+          }
+        }
+        if (
+          !protectedTextOnly &&
+          !this.#privacyHold &&
+          !this.#fullDuplex.isClosed
+        ) {
+          const replies = result.records.flatMap((r) =>
+            r.executed &&
+            (r.command.verb === "say" || r.command.verb === "answer") &&
+            r.command.text
+              ? [r.command.text]
+              : [],
+          );
+          if (result.doneSummary) {
+            replies.push(result.doneSummary);
+          }
+          const summary = [...new Set(replies)].join("\n").slice(-2048);
+          this.#fullDuplex.recordExternalTurn(
+            prompt,
+            summary || undefined,
+            options.fromSpeech ? "voice" : "typed",
+          );
+        }
+      }
     } finally {
       if (
         acquiredDriveLease &&
@@ -3040,6 +3343,7 @@ export class SkydiveEngine extends EventEmitter {
         ? (context?.longMemoryBytes ?? 0)
         : 0,
       side_effect_epoch: stats?.sideEffectEpoch,
+      full_duplex: this.getFullDuplexRuntimeSnapshot(),
       commands: result.records.flatMap(({ commandResult: receipt }) => {
         if (
           !receipt ||
@@ -3155,6 +3459,10 @@ export class SkydiveEngine extends EventEmitter {
         return "Request too long. Nothing submitted. Try a shorter request.";
       case "xai_missing_api_key":
         return "Add an xAI API key in Linger Voice settings";
+      case "openai_missing_api_key":
+        return "Add an OpenAI API key in Linger Voice settings";
+      case "gemini_missing_api_key":
+        return "Add a Google Gemini API key in Linger Voice settings";
       case "xai_http_401":
       case "xai_http_403":
         return "xAI voice key was rejected";
@@ -3202,22 +3510,404 @@ export class SkydiveEngine extends EventEmitter {
     };
   }
 
-  #buildModelFromSettings(settings: SkydiveSettingsState): ModelAdapter {
-    if (this.#modelConfigResolver) {
-      return createModelAdapter(this.#modelConfigResolver(settings));
+  #wrapWithFailover(primary: ModelAdapter): ModelAdapter {
+    if (
+      this.#fallbackModelAdapters.length === 0 ||
+      primary instanceof FailoverModelAdapter
+    ) {
+      return primary;
     }
-    if (settings.provider === "fake") {
-      return new FakeModelAdapter({
+    let current =
+      this.#fallbackModelAdapters[this.#fallbackModelAdapters.length - 1]!;
+    for (let i = this.#fallbackModelAdapters.length - 2; i >= 0; i -= 1) {
+      const candidate = this.#fallbackModelAdapters[i]!;
+      current = new FailoverModelAdapter({
+        primary: candidate,
+        fallback: current,
+        onFailover: (reason, event) => {
+          this.#fullDuplexCounters.failoverSwitches += 1;
+          this.#logger.warn("skydive.full_duplex.failover", {
+            reason,
+            from: event.fromAdapterId,
+            to: event.toAdapterId,
+            failover_switches: this.#fullDuplexCounters.failoverSwitches,
+          });
+        },
+      });
+    }
+    return new FailoverModelAdapter({
+      primary,
+      fallback: current,
+      onFailover: (reason, event) => {
+        this.#fullDuplexCounters.failoverSwitches += 1;
+        this.#logger.warn("skydive.full_duplex.failover", {
+          reason,
+          from: event.fromAdapterId,
+          to: event.toAdapterId,
+          failover_switches: this.#fullDuplexCounters.failoverSwitches,
+        });
+      },
+    });
+  }
+
+  #createDefaultDualGearDriver(): DualGearModelDriver {
+    return {
+      streamReflex: async function* (
+        this: SkydiveEngine,
+        messages: readonly DualGearLedgerMessage[],
+        signal: AbortSignal,
+      ): AsyncIterable<string> {
+        const adapter = this.#planner.getModelAdapter();
+        const lastUser = [...messages]
+          .reverse()
+          .find((m) => m.role === "user")?.text;
+        const systemPrompt = messages.find((m) => m.role === "system")?.text;
+        for await (const chunk of adapter.planStream(
+          {
+            turnId: randomUUID(),
+            userText: lastUser ?? "",
+            mode: this.#settings.mode,
+            coordinateSpace: resolveEffectiveCoordinateSpace(
+              this.#settings.coordinateSpace,
+              adapter.provider,
+              adapter.model,
+            ),
+            requiresVision: false,
+            systemPrompt,
+            taskSignal: signal,
+          },
+          signal,
+        )) {
+          yield chunk;
+        }
+      }.bind(this),
+      evaluateArbiter: async (messages, signal) => {
+        const adapter = this.#planner.getModelAdapter();
+        const lastUser = [...messages]
+          .reverse()
+          .find((m) => m.role === "user")?.text;
+        const systemPrompt = messages.find((m) => m.role === "system")?.text;
+        let content = "";
+        for await (const chunk of adapter.planStream(
+          {
+            turnId: randomUUID(),
+            userText: lastUser ?? "",
+            mode: this.#settings.mode,
+            coordinateSpace: resolveEffectiveCoordinateSpace(
+              this.#settings.coordinateSpace,
+              adapter.provider,
+              adapter.model,
+            ),
+            requiresVision: false,
+            systemPrompt,
+            taskSignal: signal,
+          },
+          signal,
+        )) {
+          content += chunk;
+        }
+        return { content };
+      },
+    };
+  }
+
+  #createDualGearExecutor(): DualGearActionExecutor {
+    return {
+      execute: async (command: ReflexCommand) => {
+        if (this.#privacyHold || this.#screenSuspended || this.#retiring) {
+          return { ok: false, error: "privacy_pause" };
+        }
+        if (command.kind === "reply") {
+          const text = command.text ?? "";
+          if (text) {
+            this.#dispatchSay(text, false);
+          }
+          return { ok: true };
+        }
+        if (command.kind === "control") {
+          return { ok: true };
+        }
+        if (this.#server.isClientConnected && this.#settings.mode !== "guide") {
+          const sent = this.#server.sendJson("computer.commands", {
+            cmd_id: randomUUID(),
+            mode: this.#settings.mode,
+            cmds: [
+              {
+                line: command.rawLine,
+                verb: command.verb,
+                args: [...command.args],
+                ...(command.text !== undefined ? { text: command.text } : {}),
+                ...(command.button !== undefined
+                  ? { button: command.button }
+                  : {}),
+                ...(command.keys !== undefined
+                  ? { keys: [...command.keys] }
+                  : {}),
+              },
+            ],
+          });
+          return sent
+            ? { ok: true }
+            : { ok: false, error: "companion_send_failed" };
+        }
+        return {
+          ok: true,
+          detail:
+            this.#settings.mode === "dry-run"
+              ? "dry_run_simulated"
+              : "local_simulated",
+        };
+      },
+      releaseHeldInputs: () => {
+        if (
+          this.#server.isClientConnected &&
+          (this.#settings.mode === "drive" ||
+            this.#settings.mode === "background")
+        ) {
+          this.#server.sendJson("computer.commands", {
+            cmd_id: randomUUID(),
+            mode: this.#settings.mode,
+            cmds: [{ line: "release all", verb: "release", args: ["all"] }],
+          });
+        }
+      },
+      observe: async () => {
+        const latest = this.#frameRing.latestComplete();
+        if (!latest) {
+          return {
+            text: `Active app: ${this.#composition.frontmostApp ?? "Desktop"}`,
+          };
+        }
+        const base64Data = Buffer.from(
+          latest.jpeg.buffer,
+          latest.jpeg.byteOffset,
+          latest.jpeg.byteLength,
+        ).toString("base64");
+        return {
+          text: `Active app: ${latest.meta.frontmost_app ?? this.#composition.frontmostApp ?? "Desktop"} (${latest.meta.width}x${latest.meta.height}, seq=${String(latest.seq)})`,
+          images: [
+            {
+              mimeType: "image/jpeg",
+              base64Data,
+              label: `seq#${String(latest.seq)}`,
+            },
+          ],
+        };
+      },
+    };
+  }
+
+  #mapReflexCommandToParsed(command: ReflexCommand): ParsedCommand {
+    let verb: SkydiveVerb;
+    let category: ParsedCommandCategory = "acting";
+    switch (command.verb) {
+      case "double_click":
+        verb = "double";
+        break;
+      case "right_click":
+        verb = "click";
+        break;
+      case "hotkey":
+        verb = "press";
+        break;
+      case "open_app":
+      case "open_url":
+        verb = "open";
+        break;
+      case "pen":
+      case "marker":
+      case "stroke":
+        verb = "ink";
+        category = "guide";
+        break;
+      case "overlay_circle":
+      case "circle":
+        verb = "circle";
+        category = "guide";
+        break;
+      case "overlay_ellipse":
+      case "ellipse":
+        verb = "arc";
+        category = "guide";
+        break;
+      case "label":
+      case "caption":
+        verb = "label";
+        category = "guide";
+        break;
+      case "clear":
+        verb = "clear";
+        category = "guide";
+        break;
+      case "say":
+        verb = "say";
+        category = "meta";
+        break;
+      case "done":
+        verb = "done";
+        category = "meta";
+        break;
+      case "move":
+      case "click":
+      case "drag":
+      case "scroll":
+      case "type":
+      case "press":
+      case "hold":
+      case "release":
+      case "wait":
+        verb = command.verb;
+        break;
+      default:
+        verb = "note";
+        category = "meta";
+        break;
+    }
+    return {
+      line: command.rawLine,
+      verb,
+      category,
+      args: [...command.args],
+      ...(command.text !== undefined ? { text: command.text } : {}),
+    };
+  }
+
+  #convertDualGearResult(
+    goalResult: DualGearTaskResult,
+    startedAtMs: number,
+  ): TurnRunResult {
+    const records: ExecutedCommandRecord[] = goalResult.executedActions.map(
+      (entry) => ({
+        cmdId: randomUUID(),
+        command: this.#mapReflexCommandToParsed(entry.command),
+        verdict: {
+          outcome: entry.result.ok ? "allow" : "block",
+          risk: 0,
+          rule:
+            entry.command.kind === "gui" ? "rule4_fast_decider" : "non_acting",
+          reason: entry.result.ok
+            ? "Executed via DualGearCoordinator"
+            : (entry.result.error ?? "DualGear action failed"),
+        },
+        executed: entry.result.ok,
+      }),
+    );
+    const doneSummary =
+      goalResult.utterance ??
+      (goalResult.milestones.length > 0
+        ? goalResult.milestones.join("; ")
+        : undefined);
+    return {
+      turnId: randomUUID(),
+      ok: goalResult.status === "complete",
+      ...(goalResult.status === "aborted"
+        ? { cancelledReason: "superseded_by_new_turn" }
+        : {}),
+      ...(goalResult.error ? { error: goalResult.error } : {}),
+      ...(doneSummary ? { doneSummary } : {}),
+      records,
+      parseErrors: [],
+      telemetry: {
+        turnsUsed: Math.max(1, goalResult.totalSteps),
+        totalMs: Math.max(0, this.#nowMs() - startedAtMs),
+        inputTokens: 0,
+        outputTokens: 0,
+        parseErrorCount: 0,
+        emptyActionCount: 0,
+        validationRetryCount: 0,
+      },
+    };
+  }
+
+  #ingestFrameToFullDuplex(completeFrame: CompleteFrame): void {
+    if (this.#retiring || this.#fullDuplex.isClosed) return;
+    if (completeFrame.seq === this.#lastIngestedFullDuplexSeq) return;
+    this.#lastIngestedFullDuplexSeq = completeFrame.seq;
+
+    const capturedFrame: CapturedFrame = {
+      seq: completeFrame.seq,
+      bytes: completeFrame.jpeg,
+      width: completeFrame.meta.width,
+      height: completeFrame.meta.height,
+      timestampMs: this.#fullDuplexNowMs(),
+      mimeType: "image/jpeg",
+    };
+    const privacyContext: DesktopPrivacyContext = {
+      bundleId:
+        completeFrame.meta.frontmost_bundle_id ??
+        completeFrame.meta.capture_bundle_id ??
+        this.#composition.frontmostBundleId,
+      processName:
+        completeFrame.meta.frontmost_app ?? this.#composition.frontmostApp,
+      hasSecureTextField: Boolean(
+        completeFrame.meta.secure_input || this.#composition.secureInput,
+      ),
+    };
+    const label =
+      completeFrame.meta.frontmost_app ??
+      completeFrame.meta.frontmost_bundle_id ??
+      "screen";
+    const ingested = this.#fullDuplex.ingestFrame(
+      capturedFrame,
+      privacyContext,
+      label,
+    );
+    this.#fullDuplexCounters.framesIngested += 1;
+    if (ingested.deduped) {
+      this.#fullDuplexCounters.framesDeduped += 1;
+    }
+    if (ingested.motionRecorded) {
+      this.#fullDuplexCounters.motionSamplesRecorded += 1;
+    }
+  }
+
+  #runFullDuplexSpeculative(text: string, gen: number): void {
+    if (this.#retiring || this.#privacyHold || this.#fullDuplex.isClosed) {
+      return;
+    }
+    void this.#fullDuplex.onPartialTranscript(text).then(
+      (outcome) => {
+        if (
+          outcome.status === "executed_tier0" ||
+          outcome.status === "paused" ||
+          outcome.status === "probed" ||
+          outcome.status === "queued_pending" ||
+          outcome.status === "no_probe"
+        ) {
+          this.#fullDuplexCounters.speculativePrefetches += 1;
+        }
+        if (outcome.status !== "filtered_noise") {
+          this.#logger.info("skydive.full_duplex.speculative", {
+            gen,
+            status: outcome.status,
+            action_verb: outcome.action?.verb,
+            speculative_prefetches:
+              this.#fullDuplexCounters.speculativePrefetches,
+          });
+        }
+      },
+      () => undefined,
+    );
+  }
+
+  #buildModelFromSettings(settings: SkydiveSettingsState): ModelAdapter {
+    let adapter: ModelAdapter;
+    if (this.#modelConfigResolver) {
+      adapter = createModelAdapter(this.#modelConfigResolver(settings));
+    } else if (settings.provider === "fake") {
+      adapter = new FakeModelAdapter({
         model: settings.modelName,
         supportsVision: settings.supportsVision,
       });
+    } else {
+      adapter = createModelAdapter({
+        provider: settings.provider,
+        model: settings.modelName,
+        baseUrl: settings.baseUrl || undefined,
+        supportsVision: settings.supportsVision,
+      });
     }
-    return createModelAdapter({
-      provider: settings.provider,
-      model: settings.modelName,
-      baseUrl: settings.baseUrl || undefined,
-      supportsVision: settings.supportsVision,
-    });
+    return this.#wrapWithFailover(adapter);
   }
 
   #wireServerEvents(): void {
@@ -3231,6 +3921,7 @@ export class SkydiveEngine extends EventEmitter {
       this.#nativeSpeechSeq = undefined;
       this.#localSpeechTarget = undefined;
       this.#latestNativeOnset = -1;
+      this.#lastIngestedFullDuplexSeq = -1;
       this.#companionCapabilities = new Set(auth.capabilities ?? []);
       this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
         DEFAULT_HOST_CAPABILITIES,
@@ -3554,6 +4245,12 @@ export class SkydiveEngine extends EventEmitter {
         frame.payload,
         this.#composition.frameGen,
       );
+      const completed = this.#frameRing.latestComplete(
+        (f) => f.seq === frame.seq,
+      );
+      if (completed) {
+        this.#ingestFrameToFullDuplex(completed);
+      }
       this.emit("frame", frame);
     } else if (frame.kind === BINARY_KIND_ROI_JPEG) {
       if (
@@ -3623,6 +4320,12 @@ export class SkydiveEngine extends EventEmitter {
           if (this.#localSpeechTarget) this.#localSpeechTarget.changed = true;
         }
         this.#frameRing.pushMeta(msg.data, msg.ts);
+        const completed = this.#frameRing.latestComplete(
+          (f) => f.seq === msg.data.seq,
+        );
+        if (completed) {
+          this.#ingestFrameToFullDuplex(completed);
+        }
         this.#planner.onDisplayOrAppStateChanged(
           this.#composition.frameGen,
           msg.data.frontmost_bundle_id,
@@ -4236,6 +4939,18 @@ export class SkydiveEngine extends EventEmitter {
     this.#advanceInput();
     this.#nativeSpeechSeq = seq;
     this.#cancelSpeculativeRoute();
+    if (!this.#privacyHold && !this.#retiring && !this.#fullDuplex.isClosed) {
+      const anchor = this.#fullDuplex.onSpeechOnset(this.#fullDuplexNowMs());
+      if (anchor) {
+        this.#fullDuplexCounters.onsetAnchorsLocked += 1;
+        this.#logger.info("skydive.full_duplex.onset_anchored", {
+          speech_seq: seq,
+          anchor_frame_seq: anchor.anchorFrameSeq,
+          delta_ms: anchor.deltaMs,
+          onset_anchors_locked: this.#fullDuplexCounters.onsetAnchorsLocked,
+        });
+      }
+    }
     if (this.#companionSpeaking || this.#ttsStreaming) {
       this.#clearPlaybackEchoState();
       this.#abortStreamingTts();
@@ -4372,10 +5087,13 @@ export class SkydiveEngine extends EventEmitter {
 
   #startSpeculativeRoute(text: string, gen: number): void {
     this.#cancelSpeculativeRoute();
+    if (!this.#settings.speculativeVoicePrefetch) {
+      return;
+    }
+    this.#runFullDuplexSpeculative(text, gen);
     if (
       retractsSpokenLaunch(text) ||
       this.#directSpokenTurn(text) ||
-      !this.#settings.speculativeVoicePrefetch ||
       !this.#voiceRouter.isConfigured
     ) {
       return;
