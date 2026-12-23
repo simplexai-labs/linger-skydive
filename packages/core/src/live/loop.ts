@@ -2224,6 +2224,12 @@ export class LiveLoop {
             case "done":
               sawDone = true;
               stopStepCommands = true;
+              this.#emit({
+                type: "command.dispatched",
+                taskId: handle.taskId,
+                command: cmd,
+                step,
+              });
               break;
             case "escalate":
               sawEscalate = true;
