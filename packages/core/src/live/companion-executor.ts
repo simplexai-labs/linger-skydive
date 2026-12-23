@@ -401,7 +401,8 @@ export class CompanionExecutor implements LiveExecutor {
 
   #taskActive = false;
   #taskLease: DesktopActuatorLease | undefined;
-  #leaseSeq = 0;
+  #lastLeaseRefreshClockMs = 0;
+  #leaseHeartbeatTimer: ReturnType<typeof setInterval> | undefined;
   #batchSeq = 0;
   #mouseHeld = false;
   #anyHeldDuringTask = false;
@@ -409,6 +410,10 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #frameMetaWaiters = new Set<FreshMetaWaiter>();
   readonly #axAlignWaiters = new Set<FreshAxWaiter>();
   readonly #unsettledInputsBySession = new Map<string, Set<() => void>>();
+  readonly #unsettledByCmdId = new Map<
+    string,
+    { readonly sessionId: string; readonly releaseInput: () => void }
+  >();
 
   constructor(options: CompanionExecutorOptions) {
     this.#transport = options.transport;
@@ -421,6 +426,13 @@ export class CompanionExecutor implements LiveExecutor {
       options.leaseManager ??
       new DesktopActuatorLeaseManager({
         defaultTtlMs: this.#leaseTtlMs,
+        ...(options.clock
+          ? {
+              now: options.clock,
+              wallClockNow: options.clock,
+              enableExpiryTimer: false,
+            }
+          : {}),
       });
     this.#shouldSendSessionLease = options.shouldSendSessionLease ?? (() => true);
     this.#receiptTimeoutMs =
@@ -479,6 +491,11 @@ export class CompanionExecutor implements LiveExecutor {
       return undefined;
     }
     return () => {
+      for (const [cmdId, entry] of this.#unsettledByCmdId) {
+        if (entry.sessionId === sessionId) {
+          this.#unsettledByCmdId.delete(cmdId);
+        }
+      }
       const current = this.#unsettledInputsBySession.get(sessionId);
       if (current) {
         this.#unsettledInputsBySession.delete(sessionId);
@@ -491,8 +508,10 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   dispose(): void {
+    this.#stopLeaseHeartbeatTimer();
     this.#flushAllReceipts("shutdown");
     this.#flushAllMetaAndAxWaiters();
+    this.#settleAllInputs();
     this.#releaseTaskLease("shutdown");
     if (this.#ownsLeaseManager) {
       this.#leaseManager.dispose();
@@ -557,14 +576,25 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onCommandResult(result: ComputerCommandResultsData): boolean {
-    const waiter = this.#pendingReceipts.get(result.cmd_id);
-    if (!waiter) return false;
-    this.#pendingReceipts.delete(result.cmd_id);
-    clearTimeout(waiter.timer);
-    waiter.cleanupAbort();
     const code = result.code ?? result.error;
     const settledByCompanion =
       code !== "effect_unknown" && code !== "command_result_timeout";
+    const waiter = this.#pendingReceipts.get(result.cmd_id);
+    if (!waiter) {
+      const late = this.#unsettledByCmdId.get(result.cmd_id);
+      if (late && settledByCompanion) {
+        this.#settleSessionInput(
+          late.sessionId,
+          late.releaseInput,
+          result.cmd_id,
+        );
+        return true;
+      }
+      return false;
+    }
+    this.#pendingReceipts.delete(result.cmd_id);
+    clearTimeout(waiter.timer);
+    waiter.cleanupAbort();
     waiter.resolve({ receipt: result, settledByCompanion });
     return true;
   }
@@ -605,13 +635,24 @@ export class CompanionExecutor implements LiveExecutor {
               : {}),
           },
         });
+      } else {
+        const late = this.#unsettledByCmdId.get(nack.cmd_id);
+        if (late) {
+          this.#settleSessionInput(
+            late.sessionId,
+            late.releaseInput,
+            nack.cmd_id,
+          );
+        }
       }
     }
   }
 
   onDisconnected(): void {
+    this.#stopLeaseHeartbeatTimer();
     this.#flushAllReceipts("companion_disconnected");
     this.#flushAllMetaAndAxWaiters();
+    this.#settleAllInputs();
     this.#releaseTaskLease("ipc_disconnected");
     this.#batchSeq = 0;
     this.#mouseHeld = false;
@@ -633,7 +674,12 @@ export class CompanionExecutor implements LiveExecutor {
 
   async endTask(): Promise<void> {
     try {
-      if (this.#mouseHeld || this.#anyHeldDuringTask) {
+      const sessionId = this.#getSessionId();
+      if (
+        this.#mouseHeld ||
+        this.#anyHeldDuringTask ||
+        this.hasUnsettledInput(sessionId)
+      ) {
         await this.releaseAll();
       }
     } finally {
@@ -645,20 +691,29 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   async releaseAll(): Promise<void> {
-    const shouldSend = this.#mouseHeld || this.#anyHeldDuringTask;
+    const sessionId = this.#getSessionId();
+    const hadUnsettled = this.hasUnsettledInput(sessionId);
+    const shouldSend =
+      this.#mouseHeld || this.#anyHeldDuringTask || hadUnsettled;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
-    if (!shouldSend || !this.#transport.isClientConnected) {
+    if (!shouldSend) {
+      return;
+    }
+    if (!this.#transport.isClientConnected) {
+      this.createInputRecoveryConfirm(sessionId)?.();
       return;
     }
     const mode = this.#getMode();
     if (mode !== "drive" && mode !== "background") {
+      this.createInputRecoveryConfirm(sessionId)?.();
       return;
     }
+    const cmdId = this.#randomId();
     const captureMonotonicMs = this.#latestMeta?.capture_monotonic_ms;
     const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
     const payload: ComputerCommandsData = {
-      cmd_id: this.#randomId(),
+      cmd_id: cmdId,
       mode,
       frame_seq: this.#latestMeta?.seq ?? 0,
       frame_gen: this.#latestMeta?.frame_gen ?? 0,
@@ -673,7 +728,24 @@ export class CompanionExecutor implements LiveExecutor {
       ...(this.#taskLease ? { lease_epoch: this.#taskLease.epoch } : {}),
       cmds: [{ line: "release all", verb: "release", args: ["all"] }],
     };
-    this.#transport.sendJson("computer.commands", payload);
+    const releaseTimeout = Math.min(
+      this.#receiptTimeoutMs,
+      HOLD_KEY_RELEASE_RECEIPT_TIMEOUT_MS,
+    );
+    const receiptPromise = this.#waitForReceipt(
+      cmdId,
+      new AbortController().signal,
+      releaseTimeout,
+    );
+    const sent = this.#transport.sendJson("computer.commands", payload);
+    if (!sent) {
+      this.#cancelReceiptWaiter(cmdId);
+      return;
+    }
+    const { receipt } = await receiptPromise;
+    if (receipt.ok) {
+      this.createInputRecoveryConfirm(sessionId)?.();
+    }
   }
 
   async execute(
@@ -930,11 +1002,8 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     const needsLease = mode === "drive" || mode === "background";
-    if (needsLease && !this.#taskLease) {
-      const acquired = this.#acquireTaskLease(false);
-      if (!acquired) {
-        return this.#finishResult(cmd, startedAt, false, "lease_preempted");
-      }
+    if (needsLease && !this.#ensureTaskLease()) {
+      return this.#finishResult(cmd, startedAt, false, "lease_preempted");
     }
 
     this.#onStatusLabel?.(
@@ -962,6 +1031,10 @@ export class CompanionExecutor implements LiveExecutor {
 
       if (retriedContext) {
         built = this.#buildGuiCommands(cmd, frame) ?? built;
+      }
+
+      if (needsLease && !this.#ensureTaskLease()) {
+        return this.#finishResult(cmd, startedAt, false, "lease_preempted");
       }
 
       const cmdId = this.#randomId();
@@ -999,14 +1072,14 @@ export class CompanionExecutor implements LiveExecutor {
         needsLease && this.#taskLease
           ? this.#leaseManager.reserveInput(this.#taskLease)
           : undefined;
-      this.#pinSessionInput(sessionId, releaseInput);
+      this.#pinSessionInput(sessionId, releaseInput, cmdId);
       this.#onBeforeDispatch?.(cmdId, summary);
 
       const receiptPromise = this.#waitForReceipt(cmdId, signal);
       const sent = this.#transport.sendJson("computer.commands", payload);
       if (!sent) {
         this.#cancelReceiptWaiter(cmdId);
-        this.#settleSessionInput(sessionId, releaseInput);
+        this.#settleSessionInput(sessionId, releaseInput, cmdId);
         this.#onAbortDispatch?.(cmdId);
         return this.#finishResult(
           cmd,
@@ -1018,7 +1091,7 @@ export class CompanionExecutor implements LiveExecutor {
 
       const { receipt, settledByCompanion } = await receiptPromise;
       if (settledByCompanion) {
-        this.#settleSessionInput(sessionId, releaseInput);
+        this.#settleSessionInput(sessionId, releaseInput, cmdId);
       }
       const code = receipt.code ?? receipt.error;
 
@@ -1144,11 +1217,8 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     const needsLease = mode === "drive" || mode === "background";
-    if (needsLease && !this.#taskLease) {
-      const acquired = this.#acquireTaskLease(false);
-      if (!acquired) {
-        return this.#finishResult(cmd, startedAt, false, "lease_preempted");
-      }
+    if (needsLease && !this.#ensureTaskLease()) {
+      return this.#finishResult(cmd, startedAt, false, "lease_preempted");
     }
 
     this.#onStatusLabel?.(
@@ -1246,6 +1316,9 @@ export class CompanionExecutor implements LiveExecutor {
       if (!this.#transport.isClientConnected) {
         return { sent: false, ok: false, error: "companion_disconnected" };
       }
+      if (needsLease && !this.#ensureTaskLease()) {
+        return { sent: false, ok: false, error: "lease_preempted" };
+      }
 
       const cmdId = this.#randomId();
       const sessionId = this.#getSessionId();
@@ -1280,7 +1353,7 @@ export class CompanionExecutor implements LiveExecutor {
         needsLease && this.#taskLease
           ? this.#leaseManager.reserveInput(this.#taskLease)
           : undefined;
-      this.#pinSessionInput(sessionId, releaseInput);
+      this.#pinSessionInput(sessionId, releaseInput, cmdId);
       this.#onBeforeDispatch?.(cmdId, summary);
 
       const receiptPromise = this.#waitForReceipt(
@@ -1291,14 +1364,14 @@ export class CompanionExecutor implements LiveExecutor {
       const sent = this.#transport.sendJson("computer.commands", payload);
       if (!sent) {
         this.#cancelReceiptWaiter(cmdId);
-        this.#settleSessionInput(sessionId, releaseInput);
+        this.#settleSessionInput(sessionId, releaseInput, cmdId);
         this.#onAbortDispatch?.(cmdId);
         return { sent: false, ok: false, error: "companion_send_failed" };
       }
 
       const { receipt, settledByCompanion } = await receiptPromise;
       if (settledByCompanion) {
-        this.#settleSessionInput(sessionId, releaseInput);
+        this.#settleSessionInput(sessionId, releaseInput, cmdId);
       }
       const code = receipt.code ?? receipt.error;
 
@@ -2106,6 +2179,73 @@ export class CompanionExecutor implements LiveExecutor {
   // Lease & non-blocking receipt helpers
   // ---------------------------------------------------------------------------
 
+  #ensureTaskLease(forceHeartbeat = false): DesktopActuatorLease | undefined {
+    const existing = this.#taskLease;
+    if (existing) {
+      const nowMs = this.#clock();
+      const elapsedSinceRefreshMs = Math.max(
+        0,
+        nowMs - this.#lastLeaseRefreshClockMs,
+      );
+      const approxRemainingMs = existing.ttlMs - elapsedSinceRefreshMs;
+      if (!forceHeartbeat && approxRemainingMs > Math.floor(existing.ttlMs / 2)) {
+        this.#startLeaseHeartbeatTimer();
+        return existing;
+      }
+
+      const prevRemainingWallMs = existing.expiresAtWallMs - nowMs;
+      const hb = this.#leaseManager.heartbeat(existing.leaseId, existing.epoch);
+      if (hb.ok) {
+        this.#taskLease = hb.lease;
+        this.#lastLeaseRefreshClockMs = nowMs;
+        const renewThresholdMs = Math.min(
+          20_000,
+          Math.floor(this.#leaseTtlMs * 0.4),
+        );
+        const shouldResend =
+          approxRemainingMs < renewThresholdMs ||
+          (prevRemainingWallMs >= 0 && prevRemainingWallMs < renewThresholdMs);
+        if (
+          shouldResend &&
+          this.#transport.isClientConnected &&
+          this.#shouldSendSessionLease()
+        ) {
+          this.#transport.sendJson("session.lease", {
+            session_id: this.#getSessionId(),
+            owner: hb.lease.owner,
+            lease_id: hb.lease.leaseId,
+            epoch: hb.lease.epoch,
+            expires_at_ms: hb.lease.expiresAtWallMs,
+          });
+        }
+        this.#startLeaseHeartbeatTimer();
+        return hb.lease;
+      }
+      this.#taskLease = undefined;
+    }
+    return this.#acquireTaskLease(false);
+  }
+
+  #startLeaseHeartbeatTimer(): void {
+    if (this.#leaseHeartbeatTimer !== undefined || !this.#taskLease) return;
+    const intervalMs = Math.max(1_000, Math.floor(this.#leaseTtlMs / 3));
+    const timer = setInterval(() => {
+      if (!this.#taskLease) {
+        this.#stopLeaseHeartbeatTimer();
+        return;
+      }
+      this.#ensureTaskLease(true);
+    }, intervalMs);
+    timer.unref?.();
+    this.#leaseHeartbeatTimer = timer;
+  }
+
+  #stopLeaseHeartbeatTimer(): void {
+    if (this.#leaseHeartbeatTimer === undefined) return;
+    clearInterval(this.#leaseHeartbeatTimer);
+    this.#leaseHeartbeatTimer = undefined;
+  }
+
   #acquireTaskLease(forceNewEpoch: boolean): DesktopActuatorLease | undefined {
     if (forceNewEpoch && this.#taskLease) {
       this.#leaseManager.release(
@@ -2115,8 +2255,7 @@ export class CompanionExecutor implements LiveExecutor {
       );
       this.#taskLease = undefined;
     }
-    this.#leaseSeq += 1;
-    const leaseId = `live-skydive-${this.#getSessionId()}-${String(this.#leaseSeq)}`;
+    const leaseId = `live-skydive-${this.#getSessionId()}`;
     const acquired = this.#leaseManager.acquire({
       owner: "skydive",
       leaseId,
@@ -2125,9 +2264,12 @@ export class CompanionExecutor implements LiveExecutor {
     });
     if (!acquired.ok) {
       this.#taskLease = undefined;
+      this.#stopLeaseHeartbeatTimer();
       return undefined;
     }
     this.#taskLease = acquired.lease;
+    this.#lastLeaseRefreshClockMs = this.#clock();
+    this.#startLeaseHeartbeatTimer();
     this.#metrics?.recordLeaseAcquired();
     if (this.#transport.isClientConnected && this.#shouldSendSessionLease()) {
       this.#transport.sendJson("session.lease", {
@@ -2142,6 +2284,7 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   #releaseTaskLease(reason: ActuatorLeaseReleaseReason): void {
+    this.#stopLeaseHeartbeatTimer();
     const active = this.#taskLease;
     this.#taskLease = undefined;
     if (!active) return;
@@ -2151,6 +2294,7 @@ export class CompanionExecutor implements LiveExecutor {
   #pinSessionInput(
     sessionId: string,
     releaseInput: (() => void) | undefined,
+    cmdId?: string,
   ): void {
     if (!releaseInput) return;
     let bucket = this.#unsettledInputsBySession.get(sessionId);
@@ -2159,12 +2303,25 @@ export class CompanionExecutor implements LiveExecutor {
       this.#unsettledInputsBySession.set(sessionId, bucket);
     }
     bucket.add(releaseInput);
+    if (cmdId !== undefined) {
+      this.#unsettledByCmdId.set(cmdId, { sessionId, releaseInput });
+    }
   }
 
   #settleSessionInput(
     sessionId: string,
     releaseInput: (() => void) | undefined,
+    cmdId?: string,
   ): void {
+    if (cmdId !== undefined) {
+      this.#unsettledByCmdId.delete(cmdId);
+    } else if (releaseInput) {
+      for (const [id, entry] of this.#unsettledByCmdId) {
+        if (entry.releaseInput === releaseInput) {
+          this.#unsettledByCmdId.delete(id);
+        }
+      }
+    }
     if (!releaseInput) return;
     const bucket = this.#unsettledInputsBySession.get(sessionId);
     if (bucket) {
@@ -2174,6 +2331,14 @@ export class CompanionExecutor implements LiveExecutor {
       }
     }
     releaseInput();
+  }
+
+  #settleAllInputs(): void {
+    this.#unsettledByCmdId.clear();
+    for (const sessionId of [...this.#unsettledInputsBySession.keys()]) {
+      this.createInputRecoveryConfirm(sessionId)?.();
+    }
+    this.#unsettledInputsBySession.clear();
   }
 
   #waitForReceipt(

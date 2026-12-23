@@ -89,6 +89,20 @@ final class NativeGuardian: @unchecked Sendable {
         let element: AXUIElement
         let selected: [AXUIElement]
         let secure: Bool
+        let bundleID: String?
+
+        init(frontPID: pid_t, pid: pid_t, role: String, label: String,
+             element: AXUIElement, selected: [AXUIElement], secure: Bool,
+             bundleID: String? = nil) {
+            self.frontPID = frontPID
+            self.pid = pid
+            self.role = role
+            self.label = label
+            self.element = element
+            self.selected = selected
+            self.secure = secure
+            self.bundleID = bundleID
+        }
 
         var hasControlIdentity: Bool {
             !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
@@ -98,6 +112,12 @@ final class NativeGuardian: @unchecked Sendable {
 
         func blocksUnapprovedInput(keyboardActivation: Bool) -> Bool {
             if secure { return true }
+            let resolvedBundle = (bundleID ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if role == "AXButton" && resolvedBundle == "com.apple.calculator" {
+                return false
+            }
             // Space inside a document scrolls or enters text. Its title may
             // contain the same words as a payment button.
             if keyboardActivation && ["AXWebArea", "AXDocument", "AXWindow", "AXScrollArea",
@@ -175,8 +195,10 @@ final class NativeGuardian: @unchecked Sendable {
 
         /// Read identity and action labels only. Never fetch AXValue or AXSelectedText.
         static func read(frontPID: pid_t, pid: pid_t, point: CGPoint?, defaultAction: Bool,
-                         windowAccess: AXWindowAccess, pinnedWindow: CGWindowID? = nil) -> Self? {
+                         windowAccess: AXWindowAccess, pinnedWindow: CGWindowID? = nil,
+                         bundleID: String? = nil) -> Self? {
             guard windowAccess.allowsProcess(pid), AXIsProcessTrusted() else { return nil }
+            let resolvedBundle = bundleID ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
             let app = AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 0.08)
             var target: AXUIElement?
@@ -191,7 +213,8 @@ final class NativeGuardian: @unchecked Sendable {
                           status == .noValue || status == .notImplemented ||
                             status == .attributeUnsupported || status == .success else { return nil }
                     return Self(frontPID: frontPID, pid: pid, role: "AXUnlabelledSurface",
-                                label: "", element: app, selected: [], secure: false)
+                                label: "", element: app, selected: [], secure: false,
+                                bundleID: resolvedBundle)
                 }
             } else {
                 if defaultAction, let window = element(app, kAXFocusedWindowAttribute) {
@@ -229,7 +252,8 @@ final class NativeGuardian: @unchecked Sendable {
                     }
                 }
                 let result = Self(frontPID: frontPID, pid: pid, role: role, label: label,
-                                  element: node, selected: selected, secure: secure)
+                                  element: node, selected: selected, secure: secure,
+                                  bundleID: resolvedBundle)
                 if secure || point == nil || role != "AXStaticText" && role != "AXImage" && role != "AXGroup" {
                     return result
                 }

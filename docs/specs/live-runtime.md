@@ -812,3 +812,76 @@ Swift companion changes.
   `media.frame.meta`). `LiveSkydiveHost` routes `computer.input.nack` with
   `reason === "stale_display_frame"` to `CompanionExecutor` for retry rather
   than aborting the active task.
+
+---
+
+## 21. Real-Machine Hardening & Wave 3 Legacy Engine Removal
+
+### 21.1 Actuator Lease Heartbeat & Late-Receipt Input Settlement (`live/companion-executor.ts`)
+* **Stable Lease ID & Proactive Heartbeat**:
+  * Use a stable per-session `leaseId` (`live-skydive-${sessionId}`) rather than
+    incrementing `leaseId` across tasks on the same session.
+  * Before every GUI dispatch in `#executeGui` and `#executeHoldKey` (and on a
+    periodic `Math.max(1_000, Math.floor(leaseTtlMs / 3))` background timer
+    while `#taskLease` is active), call `#ensureTaskLease()`:
+    * When `#taskLease` is active, call
+      `leaseManager.heartbeat(taskLease.leaseId, taskLease.epoch)`; on success,
+      update `#taskLease = res.lease` and re-send `session.lease` (same `epoch`,
+      refreshed `expires_at_ms`) whenever the remaining wall-clock TTL was below
+      `Math.min(20_000, Math.floor(leaseTtlMs * 0.4))`.
+    * When `#taskLease` is absent or `heartbeat` reports `LEASE_EXPIRED` /
+      `NO_ACTIVE_LEASE` / `STALE_LEASE_EPOCH`, acquire a fresh lease via
+      `#acquireTaskLease(false)`.
+* **Late-Receipt & `releaseAll` Input Reservation Settlement (Zero Permanent Lockout)**:
+  * Maintain `#unsettledByCmdId: Map<string, { sessionId: string; releaseInput: () => void }>`
+    for every `cmdId` that reserved input via `leaseManager.reserveInput(...)`.
+  * If `#waitForReceipt` resolves early due to `AbortSignal` cancellation
+    (`settledByCompanion === false`), keep `cmdId` in `#unsettledByCmdId` so
+    that when the companion's `computer.command.results` (with
+    `code !== "effect_unknown"` and `code !== "command_result_timeout"`) or
+    `computer.input.nack` subsequently arrives, `onCommandResult` /
+    `onInputNack` immediately settles `releaseInput` and removes `cmdId` from
+    both `#unsettledByCmdId` and `#unsettledInputsBySession`.
+  * In `endTask()`, whenever `this.hasUnsettledInput(sessionId)` is true (even
+    if `#mouseHeld` and `#anyHeldDuringTask` were false, e.g. a click or wait
+    was aborted mid-flight), invoke `releaseAll()`; once the companion confirms
+    `release all` (`receipt.ok === true`) or disconnects (`onDisconnected()` /
+    `dispose()`), settle all remaining input reservations for that session so a
+    cancelled task can never leave `DesktopActuatorLeaseManager` permanently
+    blocked with `LEASE_HELD_BY_OTHER`.
+
+### 21.2 macOS `.drive` Non-AX Keyboard Delivery, `press` Fence Error Classification & Calculator Backspace (`InputAndSafetyMonitor.swift`, `Guardian.swift`)
+* **Window-level `.drive` `type` fallback**: In `InputAndSafetyMonitor.swift`
+  `case "type":`, when `mode == .drive`, `cmd.element == nil`,
+  `cmd.inputFocus == nil`, and the frontmost owner is non-Mail, non-protected,
+  and non-secure (`!mail`, `!isPIDProtected(owner)`, `!secureInputChecker()`,
+  `!backgroundSecureFieldChecker(owner)`), if `typingFocus(owner)` is `nil` or
+  `axBuilder.keyboardTarget(...)` is `nil` (because apps such as Calculator,
+  Terminal, or HTML5 `<canvas>` stages accept keyboard typing without an AX
+  focused editable text field), deliver Unicode text via `postUnicodeText` over
+  HID events with live validation (`canAct()`, `frontmostPIDProvider() == owner`,
+  non-protected, non-secure).
+* **`press` pre-start error classification**: Validate every segment of `combo`
+  upfront via `KeyboardLayout.shared.resolveStroke` / `ModifierTracker.normalizeModifier`
+  so `"unknown_key_combo"` is returned **only** for genuinely unknown key tokens.
+  When `postKeyCombo` returns `.notStarted`, classify `beforeStart` accurately:
+  `cancelledInput()` if `isCancelled(generation)`, `staleDisplayFrame` if
+  `frameFence.currentSnapshot().frameGen != snapshot.frameGen`, and
+  `staleInput()` otherwise (so `CompanionExecutor` automatically refreshes frame
+  metadata and retries instead of failing with a spurious `ERR(cancelled)`).
+* **Calculator digit-backspace exemption**: In `Guardian.swift`, exempt
+  `com.apple.calculator` digit-backspace buttons (`role == "AXButton"`) from
+  `blocksUnapprovedInput` so Calculator digit editing (`⌫` labeled `"Delete"` /
+  `"删除"`) is not treated as destructive file/account deletion.
+
+### 21.3 Wave 3 Legacy Engine Removal
+* Delete legacy turn-based planner and wrapper modules:
+  `packages/core/src/engine/{skydive-engine,planner-loop,dual-gear-coordinator,full-duplex-orchestrator,tier0-resolver,instant-commands,single-activation,context-compactor,follow,streaming-emitter,item-editor,ui-progress,calculation,timed-key,app-launch}.ts`
+  and all legacy planner-bound test files.
+* Retain only shared clean-room primitives consumed by `live/*` or public
+  contracts (`arbiter-types.ts`, `ax-candidate-selector.ts`,
+  `full-duplex-tuning.ts`, `host-event-bus.ts`, `prompt-composer.ts`,
+  `readonly-probes.ts`), wire `packages/cli/src/commands.ts` directly to
+  `LiveSkydiveHost`, and ensure zero feature flags, zero tuning toggles, and
+  zero legacy fallback paths remain anywhere in `linger-skydive` or `linger`.
+

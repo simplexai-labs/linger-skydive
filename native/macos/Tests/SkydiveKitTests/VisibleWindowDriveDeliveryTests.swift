@@ -1,3 +1,4 @@
+import ApplicationServices
 import CoreGraphics
 import Foundation
 @testable import SkydiveKit
@@ -20,12 +21,15 @@ enum VisibleWindowDriveDeliverySuite {
         var frontmostPID: pid_t = 100
         var frontmostBundleID: String? = "com.heylinger.desktop"
         var secureInput = false
+        var onSecureInputCheck: (() -> Void)?
+        var secureFieldPIDs: Set<pid_t> = []
         var windowAccess: AXWindowAccess = AXWindowAccess(excludedPIDs: [100])
         var windows: [SharedPointer.Window] = []
         var protectedPIDs: Set<pid_t> = []
         var pidBundles: [pid_t: String] = [
             100: "com.heylinger.desktop",
             200: "com.apple.calculator",
+            300: "com.apple.mail",
             999: "com.apple.keychainaccess",
         ]
         var cursor = CGPoint(x: 40, y: 40)
@@ -34,6 +38,8 @@ enum VisibleWindowDriveDeliverySuite {
 
     final class DriveDeliveryHarness: @unchecked Sendable {
         let state = HarnessState()
+        let fence: DisplayFrameFence
+        let inputTap: UserInputTap
         let executor: CommandExecutor
 
         init() {
@@ -47,6 +53,9 @@ enum VisibleWindowDriveDeliverySuite {
                 frameHeight: 800,
                 scale: 1
             )
+            self.fence = fence
+            let tap = UserInputTap()
+            self.inputTap = tap
             // Simulate Linger's own frontmost PID (100) being self-excluded from ScreenCaptureKit.
             let ax = AXSnapshotBuilder(privacyPolicy: policy, windowAccess: { state.windowAccess })
 
@@ -55,11 +64,14 @@ enum VisibleWindowDriveDeliverySuite {
                 frameFence: fence,
                 axBuilder: ax,
                 modifierTracker: ModifierTracker(releasePermission: { true }) { _, _ in },
-                inputTap: UserInputTap(),
+                inputTap: tap,
                 frontmostBundleIDProvider: { state.frontmostBundleID },
                 frontmostPIDProvider: { state.frontmostPID },
-                secureInputChecker: { state.secureInput },
-                backgroundSecureFieldChecker: { _ in false }
+                secureInputChecker: {
+                    state.onSecureInputCheck?()
+                    return state.secureInput
+                },
+                backgroundSecureFieldChecker: { pid in state.secureFieldPIDs.contains(pid) }
             )
             self.executor = exec
 
@@ -352,6 +364,213 @@ enum VisibleWindowDriveDeliverySuite {
         }
         try check(harness.state.events.isEmpty, "Expected zero HID events on mismatched inputCapturePID")
     }
+
+    static func verifyDriveWindowLevelTypeFallbackWithoutAXFocusedEditor() throws {
+        let harness = DriveDeliveryHarness()
+        // Frontmost is Calculator (PID 200, non-Mail, non-protected, no AX focused editable control).
+        harness.state.frontmostPID = 200
+        harness.state.frontmostBundleID = "com.apple.calculator"
+        harness.state.windowAccess = .unrestricted
+
+        let calcType = harness.executor.execute(
+            payload: ComputerCommandsPayload(
+                cmdId: "type-calculator",
+                mode: .drive,
+                frameSeq: 1,
+                frameGen: 1,
+                cmds: [
+                    ComputerCommand(
+                        line: "type \"123+45\"",
+                        verb: "type",
+                        args: [.string("123+45")]
+                    )
+                ]
+            )
+        )
+        try check(calcType.ok, "Expected drive type fallback to succeed on Calculator, got \(String(describing: calcType.error))")
+        try check(calcType.observed["via"] == "hid-events", "Expected via=hid-events")
+        let keyDownCount = harness.state.events.filter { $0.type == .keyDown && $0.targetPID == nil }.count
+        let keyUpCount = harness.state.events.filter { $0.type == .keyUp && $0.targetPID == nil }.count
+        try check(keyDownCount > 0 && keyDownCount == keyUpCount, "Expected paired HID keyDown/keyUp events, got down=\(keyDownCount) up=\(keyUpCount)")
+
+        // Mail without an AX focused editor must NOT use the blind window fallback.
+        harness.state.events.removeAll()
+        harness.state.frontmostPID = 300
+        harness.state.frontmostBundleID = "com.apple.mail"
+        let mailType = harness.executor.execute(
+            payload: ComputerCommandsPayload(
+                cmdId: "type-mail-no-focus",
+                mode: .drive,
+                frameSeq: 1,
+                frameGen: 1,
+                cmds: [
+                    ComputerCommand(
+                        line: "type \"hello\"",
+                        verb: "type",
+                        args: [.string("hello")]
+                    )
+                ]
+            )
+        )
+        try check(!mailType.ok, "Expected Mail without AX editor focus to reject blind window typing")
+        try check(mailType.code == .staleContext, "Expected Mail without focus to fail with .staleContext, got \(mailType.code)")
+        try check(harness.state.events.isEmpty, "Expected zero keystrokes delivered to Mail without editor focus")
+
+        // Secure field active on target PID must NOT use window fallback.
+        harness.state.frontmostPID = 200
+        harness.state.frontmostBundleID = "com.apple.calculator"
+        harness.state.secureFieldPIDs = [200]
+        let secureFieldType = harness.executor.execute(
+            payload: ComputerCommandsPayload(
+                cmdId: "type-secure-field",
+                mode: .drive,
+                frameSeq: 1,
+                frameGen: 1,
+                cmds: [
+                    ComputerCommand(
+                        line: "type \"99\"",
+                        verb: "type",
+                        args: [.string("99")]
+                    )
+                ]
+            )
+        )
+        try check(!secureFieldType.ok, "Expected secure field to block typing")
+        try check(harness.state.events.isEmpty, "Expected zero keystrokes when backgroundSecureFieldChecker is true")
+    }
+
+    static func verifyPressKeyComboValidationAndPreStartErrorClassification() throws {
+        let harness = DriveDeliveryHarness()
+        harness.state.frontmostPID = 200
+        harness.state.frontmostBundleID = "com.apple.calculator"
+        harness.state.windowAccess = .unrestricted
+
+        // 1. Genuinely unknown key name returns `unknown_key_combo`.
+        let unknownKey = harness.executor.execute(
+            payload: ComputerCommandsPayload(
+                cmdId: "press-unknown",
+                mode: .drive,
+                frameSeq: 1,
+                frameGen: 1,
+                cmds: [
+                    ComputerCommand(
+                        line: "press hyper_nonexistent_key",
+                        verb: "press",
+                        args: [.string("hyper_nonexistent_key")]
+                    )
+                ]
+            )
+        )
+        try check(!unknownKey.ok, "Expected unknown key ok=false")
+        try check(unknownKey.error == "unknown_key_combo", "Expected unknown_key_combo, got \(String(describing: unknownKey.error))")
+
+        // 2. Valid key combo blocked before start by `ownsKeyboard` (native editor focused) returns `stale_context` (NOT `unknown_key_combo`!).
+        harness.inputTap.setNativeEditorFocused(true)
+        let blockedByFocus = harness.executor.execute(
+            payload: ComputerCommandsPayload(
+                cmdId: "press-blocked-focus",
+                mode: .drive,
+                frameSeq: 1,
+                frameGen: 1,
+                cmds: [
+                    ComputerCommand(
+                        line: "press cmd+c",
+                        verb: "press",
+                        args: [.string("cmd+c")]
+                    )
+                ]
+            )
+        )
+        harness.inputTap.setNativeEditorFocused(false)
+        try check(!blockedByFocus.ok, "Expected blocked press ok=false")
+        try check(blockedByFocus.error == "stale_context", "Expected stale_context instead of unknown_key_combo, got \(String(describing: blockedByFocus.error))")
+        try check(blockedByFocus.code == .staleContext, "Expected code=.staleContext, got \(blockedByFocus.code)")
+
+        // 3. Valid key combo whose display `frameGen` advances mid-batch (after `executeBatch` captured `fenceSnapshot`,
+        // right before `executeSingle` runs `case "press":`) returns `.staleDisplayFrame` (NOT `.cancelled`!).
+        let gen = harness.executor.currentCancellationGeneration()
+        var bumpedMidBatch = false
+        harness.state.onSecureInputCheck = {
+            if !bumpedMidBatch {
+                bumpedMidBatch = true
+                _ = harness.fence.bumpGeneration()
+            }
+        }
+        let staleFrameOutcome = harness.executor.execute(
+            payload: ComputerCommandsPayload(
+                cmdId: "press-stale-frame-mid-batch",
+                mode: .drive,
+                frameSeq: 1,
+                frameGen: 1,
+                cmds: [
+                    ComputerCommand(
+                        line: "press return",
+                        verb: "press",
+                        args: [.string("return")]
+                    )
+                ]
+            ),
+            turnGeneration: gen
+        )
+        harness.state.onSecureInputCheck = nil
+        try check(bumpedMidBatch, "Expected mid-batch frameGen bump to fire")
+        try check(!staleFrameOutcome.ok, "Expected stale frame press ok=false")
+        try check(staleFrameOutcome.code == .staleDisplayFrame, "Expected .staleDisplayFrame, got \(staleFrameOutcome.code)")
+        try check(staleFrameOutcome.error == "stale_display_frame", "Expected stale_display_frame, got \(String(describing: staleFrameOutcome.error))")
+    }
+
+    static func verifyCalculatorBackspaceButtonGuardianExemption() throws {
+        let dummyElement = AXUIElementCreateApplication(getpid())
+
+        for label in ["Delete", "删除"] {
+            let calcBackspace = NativeGuardian.Target(
+                frontPID: 200,
+                pid: 200,
+                role: "AXButton",
+                label: label,
+                element: dummyElement,
+                selected: [],
+                secure: false,
+                bundleID: "com.apple.calculator"
+            )
+            try check(
+                !calcBackspace.blocksUnapprovedInput(keyboardActivation: false),
+                "Calculator AXButton '\(label)' should not block unapproved input"
+            )
+
+            // Same 'Delete' / '删除' AXButton in Finder or Mail MUST still block unapproved input!
+            let finderDelete = NativeGuardian.Target(
+                frontPID: 400,
+                pid: 400,
+                role: "AXButton",
+                label: label,
+                element: dummyElement,
+                selected: [],
+                secure: false,
+                bundleID: "com.apple.finder"
+            )
+            try check(
+                finderDelete.blocksUnapprovedInput(keyboardActivation: false),
+                "Finder AXButton '\(label)' must still block unapproved input"
+            )
+        }
+
+        // Secure node inside Calculator must STILL block unapproved input!
+        let secureCalcNode = NativeGuardian.Target(
+            frontPID: 200,
+            pid: 200,
+            role: "AXButton",
+            label: "Delete",
+            element: dummyElement,
+            selected: [],
+            secure: true,
+            bundleID: "com.apple.calculator"
+        )
+        try check(
+            secureCalcNode.blocksUnapprovedInput(keyboardActivation: false),
+            "Secure node must always block unapproved input even in Calculator"
+        )
+    }
 }
 
 #if canImport(XCTest)
@@ -366,6 +585,18 @@ final class VisibleWindowDriveDeliveryTests: XCTestCase {
 
     func testDriveModeWithExplicitInputCapturePIDStillRejectsMismatchedWindowOwnerWithStaleContext() throws {
         try VisibleWindowDriveDeliverySuite.verifyExplicitInputCapturePIDStaleContext()
+    }
+
+    func testDriveWindowLevelTypeFallbackDeliversUnicodeWithoutAXFocusedEditor() throws {
+        try VisibleWindowDriveDeliverySuite.verifyDriveWindowLevelTypeFallbackWithoutAXFocusedEditor()
+    }
+
+    func testPressKeyComboValidationAndPreStartErrorClassification() throws {
+        try VisibleWindowDriveDeliverySuite.verifyPressKeyComboValidationAndPreStartErrorClassification()
+    }
+
+    func testCalculatorBackspaceButtonIsExemptFromGuardianDeleteBlock() throws {
+        try VisibleWindowDriveDeliverySuite.verifyCalculatorBackspaceButtonGuardianExemption()
     }
 }
 #endif

@@ -2120,7 +2120,8 @@ public final class CommandExecutor: @unchecked Sendable {
         let anchor = point ?? cmd.target.map { CGPoint(x: $0.x, y: $0.y) }
         return NativeGuardian.Target.read(frontPID: frontPID, pid: pid, point: anchor,
                                           defaultAction: NativeGuardian.isDefaultAction(cmd),
-                                          windowAccess: axBuilder.currentWindowAccess, pinnedWindow: effectivePinned)
+                                          windowAccess: axBuilder.currentWindowAccess, pinnedWindow: effectivePinned,
+                                          bundleID: appBundleID(for: pid) ?? bundle)
     }
 
     // All blocking reads run on the existing serial command queue. A capture is
@@ -3571,7 +3572,7 @@ public final class CommandExecutor: @unchecked Sendable {
             if !waitForChannelQuiet(.keyboard, generation: generation) {
                 return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
-            guard AXIsProcessTrusted() else {
+            guard isAXTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
             }
             guard let combo = cmd.args.first?.stringValue, !combo.isEmpty else {
@@ -3600,12 +3601,28 @@ public final class CommandExecutor: @unchecked Sendable {
                 backgroundFocus = nil
                 targetPID = nil
             }
+            guard Self.isResolvableKeyCombo(combo) else {
+                return CommandExecutionOutcome(ok: false, error: "unknown_key_combo")
+            }
             let delivery = postKeyCombo(combo, targetPID: targetPID, generation: generation, validate: {
                 canDeliver() && (backgroundFocus?.current() ?? (mode != .background))
             }, permitLive: permitLive, send: postKey)
-            if delivery == .notStarted, permit != nil || mailDelete || mailEdit || cmd.inputFocus != nil { return staleInput() }
-            if delivery == .notStarted, let backgroundFocus, !backgroundFocus.current() { return staleInput() }
-            if let failure = delivery.failure(beforeStart: canAct() ? CommandExecutionOutcome(ok: false, error: "unknown_key_combo") : cancelledInput()) {
+            let pressBeforeStart: CommandExecutionOutcome = {
+                if isCancelled(generation) {
+                    return cancelledInput()
+                }
+                if frameFence.currentSnapshot().frameGen != snapshot.frameGen {
+                    return CommandExecutionOutcome(
+                        ok: false,
+                        error: "stale_display_frame",
+                        nackReason: "stale_display_frame",
+                        status: .skipped,
+                        code: .staleDisplayFrame
+                    )
+                }
+                return staleInput()
+            }()
+            if let failure = delivery.failure(beforeStart: pressBeforeStart) {
                 return failure
             }
             if let targetPID {
@@ -3614,11 +3631,36 @@ public final class CommandExecutor: @unchecked Sendable {
             return CommandExecutionOutcome(ok: true, observed: ["via": "hid-events"])
 
         case "type":
+            func typeToActiveWindowWithoutAXEditor(_ text: String, owner: pid_t) -> CommandExecutionOutcome {
+                let delivery = postUnicodeText(
+                    text,
+                    targetPID: nil,
+                    inputPID: inputPID ?? owner,
+                    generation: generation,
+                    groupForIME: Self.isIMEInputModeActive(),
+                    validate: {
+                        canAct() &&
+                        (permit == nil || canDeliver()) &&
+                        self.frontmostPIDProvider() == owner &&
+                        !self.isPIDProtected(owner) &&
+                        !self.secureInputChecker() &&
+                        !self.backgroundSecureFieldChecker(owner)
+                    }
+                )
+                if let failure = delivery.failure(beforeStart: canAct() ? staleInput() : cancelledInput()) {
+                    return failure
+                }
+                return CommandExecutionOutcome(ok: true, observed: ["via": "hid-events"])
+            }
             func typeWithKeys(_ text: String, owner: pid_t, focusedByClick: Bool = false,
-                              focus: AXSnapshotBuilder.FocusedControl? = nil) -> CommandExecutionOutcome {
+                              focus: AXSnapshotBuilder.FocusedControl? = nil,
+                              allowWindowFallback: Bool = false) -> CommandExecutionOutcome {
                 let targetPID = mode == .background ? owner : nil
                 guard let editor = axBuilder.keyboardTarget(pid: owner, text: text, tableId: cmd.element?.tableId,
                                                            index: cmd.element?.index, focus: focus) else {
+                    if allowWindowFallback {
+                        return typeToActiveWindowWithoutAXEditor(text, owner: owner)
+                    }
                     return focusedByClick ? staleInput().withUnknownEffect() : staleInput()
                 }
                 let delivery = postUnicodeText(text, targetPID: targetPID, inputPID: inputPID ?? owner,
@@ -3696,7 +3738,7 @@ public final class CommandExecutor: @unchecked Sendable {
             if !waitForChannelQuiet(.keyboard, generation: generation) {
                 return CommandExecutionOutcome(ok: false, error: "cancelled", status: .skipped, code: .cancelled)
             }
-            guard AXIsProcessTrusted() else {
+            guard isAXTrusted() else {
                 return CommandExecutionOutcome(ok: false, error: "tcc_denied", nackReason: "tcc_denied")
             }
             let text = cmd.args.first?.stringValue ?? ""
@@ -3708,7 +3750,7 @@ public final class CommandExecutor: @unchecked Sendable {
                                                    submit: false, expected: focus.target),
                           frontmostPIDProvider() == pid, focus.current() else { return nil }
                 }
-                if mail || NativeGuardian.isMail(NSRunningApplication(processIdentifier: pid)?.bundleIdentifier) {
+                if mail || NativeGuardian.isMail(appBundleID(for: pid)) {
                     guard axBuilder.isCurrentMailEditor(pid: pid, frameSeq: frameSeq, expected: focus.target),
                           focus.current() else { return nil }
                 }
@@ -3729,7 +3771,21 @@ public final class CommandExecutor: @unchecked Sendable {
             guard canDeliver() else { return guardianDenied() }
             guard let owner = inputPID ?? frontmostPIDProvider(), owner == frontmostPIDProvider(),
                   owner > 0, owner != ownPID, !isPIDProtected(owner) else { return staleInput() }
-            guard let focus = typingFocus(owner) else { return staleInput() }
+            let allowWindowFallback =
+                mode == .drive &&
+                cmd.element == nil &&
+                cmd.inputFocus == nil &&
+                !mail &&
+                !NativeGuardian.isMail(appBundleID(for: owner)) &&
+                !isPIDProtected(owner) &&
+                !secureInputChecker() &&
+                !backgroundSecureFieldChecker(owner)
+            guard let focus = typingFocus(owner) else {
+                if allowWindowFallback {
+                    return typeToActiveWindowWithoutAXEditor(text, owner: owner)
+                }
+                return staleInput()
+            }
             if cmd.inputFocus != nil, let targetBundleId, AXSnapshotBuilder.itemEditorBundles.contains(targetBundleId) {
                 // An item body is one AX insertion. In particular a newline in
                 // Notes must never turn into a Return in a different field.
@@ -3743,7 +3799,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, canAct: canDeliver)
                 if let outcome = backgroundAXOutcome(result, pid: owner, generation: generation) { return outcome }
             }
-            return typeWithKeys(text, owner: owner, focus: focus)
+            return typeWithKeys(text, owner: owner, focus: focus, allowWindowFallback: allowWindowFallback)
 
         case "focus":
             guard let elRef = cmd.element else {
@@ -5203,6 +5259,22 @@ public final class CommandExecutor: @unchecked Sendable {
             }
         }
         return registered && posted
+    }
+
+    static func isResolvableKeyCombo(_ combo: String) -> Bool {
+        let parts = combo.split(separator: "+").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let mainKey = parts.last, !mainKey.isEmpty,
+              KeyboardLayout.shared.resolveStroke(mainKey) != nil else {
+            return false
+        }
+        for raw in parts.dropLast() {
+            guard !raw.isEmpty,
+                  let mod = ModifierTracker.normalizeModifier(raw),
+                  ModifierTracker.keyCodeForModifier(mod) != nil else {
+                return false
+            }
+        }
+        return true
     }
 
     func postKeyCombo(
