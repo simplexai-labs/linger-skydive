@@ -239,7 +239,8 @@ const SETTINGS_HTML = `<!doctype html>
 
   <div class="card" id="byokCard">
     <h2>2. BYOK 视觉推理模型（OpenAI 兼容 / Anthropic）</h2>
-    <p class="desc">方式 2 下必填；方式 1 下留空则自动复用 Linger BYOK/Qwen4，填写则临时覆盖。</p>
+    <div id="activeVisionBanner" class="pill ok hidden"></div>
+    <p class="desc" id="byokDesc">方式 2 下必填；方式 1 下留空则自动复用 Linger BYOK/Qwen4，填写则临时覆盖。</p>
     <div class="row">
       <label>Provider
         <select id="visionProvider">
@@ -349,27 +350,45 @@ function syncVisibility() {
   $("geminiBox").classList.toggle("hidden", vb !== "gemini-live");
 }
 
-async function refresh() {
+async function refresh(syncForm = true) {
   const res = await fetch("/api/state");
   const data = await res.json();
   const c = data.config;
-  $("sourceMode").value = c.sourceMode;
-  $("lingerHomeDir").value = c.lingerHomeDir;
-  $("visionProvider").value = c.vision.provider;
-  $("visionModel").value = c.vision.model;
-  $("visionBaseUrl").value = c.vision.baseUrl;
-  $("visionKeyHint").textContent = c.vision.hasApiKey ? "(已保存)" : "";
-  $("voiceBackend").value = c.voice.backend;
+  if (syncForm) {
+    $("sourceMode").value = c.sourceMode;
+    $("lingerHomeDir").value = c.lingerHomeDir;
+    $("visionProvider").value = c.vision.provider;
+    $("visionModel").value = c.vision.model;
+    $("visionBaseUrl").value = c.vision.baseUrl;
+    $("voiceBackend").value = c.voice.backend;
+    $("xaiVoice").value = c.voice.xaiVoice;
+    $("openaiModel").value = c.voice.openaiModel;
+    $("openaiVoice").value = c.voice.openaiVoice;
+    $("geminiModel").value = c.voice.geminiModel;
+    $("geminiVoice").value = c.voice.geminiVoice;
+    $("controlMode").value = c.preferences.mode;
+    $("launcherShortcut").value = c.preferences.launcherShortcut;
+  }
+  $("visionKeyHint").textContent = c.vision.hasApiKey ? "(已保存)" : (c.sourceMode === "linger-home" && data.runtime?.activeModel ? "(已自动复用 Linger Key)" : "");
   $("xaiKeyHint").textContent = c.voice.hasXaiApiKey ? "(已保存)" : "";
-  $("xaiVoice").value = c.voice.xaiVoice;
   $("openaiKeyHint").textContent = c.voice.hasOpenaiApiKey ? "(已保存)" : "";
-  $("openaiModel").value = c.voice.openaiModel;
-  $("openaiVoice").value = c.voice.openaiVoice;
   $("geminiKeyHint").textContent = c.voice.hasGeminiApiKey ? "(已保存)" : "";
-  $("geminiModel").value = c.voice.geminiModel;
-  $("geminiVoice").value = c.voice.geminiVoice;
-  $("controlMode").value = c.preferences.mode;
-  $("launcherShortcut").value = c.preferences.launcherShortcut;
+
+  const activeModel = data.runtime?.activeModel;
+  const banner = $("activeVisionBanner");
+  if (activeModel) {
+    const srcLabel = activeModel.source === "byok" && c.sourceMode === "linger-home" && !c.vision.baseUrl
+      ? "已自动复用 Linger BYOK（无需填写）"
+      : activeModel.source === "local-downloaded"
+        ? "已自动复用 Linger 本地模型"
+        : "当前生效 BYOK";
+    banner.textContent = srcLabel + "：" + activeModel.model + " · " + activeModel.baseUrl;
+    banner.classList.remove("hidden");
+    $("visionModel").placeholder = activeModel.model + "（留空沿用当前）";
+    $("visionBaseUrl").placeholder = activeModel.baseUrl + "（留空沿用当前）";
+  } else {
+    banner.classList.add("hidden");
+  }
 
   const lv = data.localVoice || {};
   $("localVoiceBadge").textContent = lv.ready ? "独立 SenseVoice 已就绪" : "尚未下载独立 SenseVoice";
@@ -448,8 +467,8 @@ $("btnWakeSpeech").addEventListener("click", async () => {
 $("btnLaunch").addEventListener("click", () => fetch("/api/action/open", { method: "POST" }));
 $("btnStop").addEventListener("click", () => fetch("/api/action/stop", { method: "POST" }));
 
-refresh();
-setInterval(refresh, 4000);
+refresh(true);
+setInterval(() => refresh(false), 4000);
 </script>
 </body>
 </html>`;
