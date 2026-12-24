@@ -1,3 +1,4 @@
+import { createScreenTextLookup } from "./screen-text.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import {
   chmodSync,
@@ -905,6 +906,9 @@ export async function runStandalone(
     ...(jev
       ? {
           navigation: {
+            ...(companion && process.platform === "darwin"
+              ? { lookup: createScreenTextLookup(companion) }
+              : {}),
             score: (task, signal) => {
               if (!navigation.score) throw new Error("Jev is not ready.");
               return navigation.score(task, signal);

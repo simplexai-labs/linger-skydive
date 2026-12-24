@@ -13,6 +13,19 @@ import type {
 import { matchStandaloneInstantCommand, parseLiveCommand } from "./grammar.js";
 import type { LiveCommand, LiveFrame } from "./types.js";
 
+import {
+  directRequest,
+  fromImage,
+  markObject,
+  maskedReference,
+  normal,
+  resolveObject,
+  screenObjects,
+  type ScreenObject,
+  type ScreenTextLookup,
+} from "./screen-objects.js";
+export type { ScreenTextLookup } from "./screen-objects.js";
+
 interface Observation {
   meta: MediaFrameMetaData;
   ax: AxElementsData;
@@ -33,7 +46,16 @@ export type JevScorer = (
 }>;
 
 export interface CascadeProposal {
-  stage: "instant" | "ax" | "scroll" | "jev-ax" | "jev-scroll";
+  stage:
+    | "instant"
+    | "ax"
+    | "scroll"
+    | "jev-ax"
+    | "jev-scroll"
+    | "mark-ax"
+    | "mark-ocr"
+    | "jev-mark"
+    | "clarify";
   command: LiveCommand;
   current(): boolean;
   verified(frame: LiveFrame): Promise<boolean>;
@@ -167,12 +189,16 @@ function isNavigationRequest(text: string) {
 const excluded =
   /[\n,，;；。?!？！]|不|别|停|取消|算了|改成|直到|找到|为止|然后|之后|接着|再|并|同时|如果|两次|双击|右键|拖|删除|提交|发送|付款|输入|打开|什么|多少|告诉|\b(?:and|then|until|if|when|before|after|stop|cancel|don't|not|never|delete|send|submit|pay|type|drag|twice|double|right.click|what|how|why)\b/iu;
 
-function aligned(obs: Observation | undefined, frame: LiveFrame) {
+function aligned(
+  obs: Observation | undefined,
+  frame: LiveFrame,
+  annotation = false,
+) {
   if (
     !obs ||
     frame.secureInput ||
-    (frame.tiles?.length && frame.tiles.length > 1) ||
-    (frame.rawTiles?.length && frame.rawTiles.length > 1)
+    (!annotation && frame.tiles?.length && frame.tiles.length > 1) ||
+    (!annotation && frame.rawTiles?.length && frame.rawTiles.length > 1)
   )
     return;
   const { meta, ax } = obs;
@@ -181,7 +207,7 @@ function aligned(obs: Observation | undefined, frame: LiveFrame) {
     meta.frame_gen !== frame.frameGen ||
     (frame.activeDisplayId !== undefined &&
       meta.display_id !== frame.activeDisplayId) ||
-    (meta.tiles?.length ?? 0) > 1 ||
+    (!annotation && (meta.tiles?.length ?? 0) > 1) ||
     meta.capture_pid !== ax.target_pid ||
     meta.frontmost_bundle_id !== ax.target_bundle_id ||
     ax.truncated ||
@@ -260,6 +286,17 @@ function question(
 
 // The provider already calibrates its probabilities. Never softmax its raw
 // logits a second time. Reordering tests for slot bias, not label ambiguity.
+function validDistribution(
+  criteria: Record<string, string>,
+  p: Record<string, number>,
+) {
+  const keys = Object.keys(criteria);
+  return (
+    keys.length === Object.keys(p).length &&
+    keys.every((k) => Number.isFinite(p[k]) && p[k]! >= 0 && p[k]! <= 1) &&
+    Math.abs(keys.reduce((s, k) => s + p[k]!, 0) - 1) <= 0.001
+  );
+}
 async function choose(
   score: JevScorer,
   task: JevQuestion,
@@ -271,8 +308,7 @@ async function choose(
   const keys = Object.keys(task.criteria);
   if (
     !keys.includes(choice) ||
-    !keys.every((k) => Number.isFinite(p[k]) && p[k]! >= 0 && p[k]! <= 1) ||
-    Math.abs(keys.reduce((s, k) => s + p[k]!, 0) - 1) > 0.001 ||
+    !validDistribution(task.criteria, p) ||
     p[choice]! < 0.9
   )
     return;
@@ -287,6 +323,7 @@ export class DecisionCascade {
       frame: LiveFrame,
       signal: AbortSignal,
     ) => Promise<void>,
+    private readonly lookup?: ScreenTextLookup,
   ) {}
 
   // No speech fragments or coordinates go to the helper during speculation.
@@ -297,6 +334,7 @@ export class DecisionCascade {
     signal: AbortSignal,
   ): Promise<boolean> {
     const text = navigationText(partial);
+    if (directRequest(text)?.effect === "mark") return true;
     if (!isNavigationRequest(text)) return false;
     if (
       !frame ||
@@ -326,6 +364,43 @@ export class DecisionCascade {
     return true;
   }
 
+  // The same effect limit also applies to later visual and planner retries.
+  annotationOnly(goal: string) {
+    const text = normal(navigationText(goal));
+    if (/[;；,，]|然后|接着|再|同时|之后|并|\b(?:and|then)\b/iu.test(text))
+      return false;
+    return directRequest(text)?.effect === "mark";
+  }
+
+  // A model score can suggest an annotation, never grant permission to press.
+  async #classifyEffect(masked: string, signal: AbortSignal) {
+    if (!this.score) return false;
+    const criteria = {
+      mark: "只在屏幕上指出或标注一个已有对象的位置，不操作它",
+      activate: "实际点击一个控件或切换标签页",
+      scroll: "滚动页面",
+      defer: "否定、撤回、提问内容、多个步骤、其它或不确定",
+    };
+    try {
+      const result = await this.score(
+        {
+          state: { app: "当前窗口", goal: masked },
+          instructions: "选择用户要求的效果。只指示位置时不操作对象。",
+          criteria,
+        },
+        AbortSignal.any([signal, AbortSignal.timeout(450)]),
+      );
+      return (
+        !signal.aborted &&
+        result.choice === "mark" &&
+        validDistribution(criteria, result.probabilities) &&
+        result.probabilities.mark! >= 0.8
+      );
+    } catch {
+      return false;
+    }
+  }
+
   async plan(
     goal: string,
     frame: LiveFrame | undefined,
@@ -333,31 +408,37 @@ export class DecisionCascade {
     signal: AbortSignal,
   ): Promise<CascadeProposal | undefined> {
     if (!frame || signal.aborted || frame.secureInput) return;
-    const text = navigationText(goal);
+    const text = normal(navigationText(goal));
     const instant = matchStandaloneInstantCommand(goal, "macos");
+    if (!text || text.length > 96 || /[\r\n]/u.test(goal)) return;
+    const request = directRequest(text);
+    const navigationEligible =
+      isNavigationRequest(text) && !excluded.test(text);
     if (
       instant?.verb !== "open_app" &&
-      (!isNavigationRequest(text) || excluded.test(text))
+      /[;；。]|不要|取消|算了|先别|别再|改成|然后|接着|同时|如果|直到|两次|双击|右键|\b(?:and|then|until|if|stop|cancel|don't|not|never|twice|double)\b/iu.test(
+        text,
+      )
     )
       return;
     await this.align?.(frame, signal);
     if (signal.aborted) return;
     const obs = this.read();
     if (!obs) return;
-    const table = aligned(obs, frame);
+    const table = aligned(obs, frame, request?.effect === "mark");
     if (!table) return;
     const current = () => {
       const live = this.read();
       return (
         !signal.aborted &&
-        live?.ax.table_id === obs.ax.table_id &&
+        live?.ax.table_id === table.binding.tableId &&
         !live.ax.truncated &&
         !live.ax.elements.some((e) => e.in_dialog) &&
         verifyCandidateBinding(table, live.meta, live.ax).valid
       );
     };
 
-    if (instant?.verb === "open_app") {
+    if (instant?.verb === "open_app" && !request) {
       // LiveLoop already handles a successful standalone app launch.
       return {
         stage: "instant",
@@ -371,14 +452,108 @@ export class DecisionCascade {
     const controls = buttons(table, calendar);
     const pane = region(table);
     const shift = scroll(text);
-    const target =
-      /^(?:点击|点一下|点|切换?到|选择|click |select |switch to )\s*(.+)$/u.exec(
-        text,
-      )?.[1];
+    const scene = screenObjects(table, obs.meta);
+    const clarify = (question: string): CascadeProposal | undefined => {
+      const command = parseLiveCommand("say " + JSON.stringify(question));
+      return command && current()
+        ? { stage: "clarify", command, current, verified: async () => false }
+        : undefined;
+    };
+    // Scope narrows the object set before uniqueness is tested. Never
+    // reinterpret a system bar hit as belonging to a named application.
+    const candidates = () =>
+      request?.scope
+        ? scene.list.filter(
+            (o) =>
+              o.window !== undefined &&
+              normal(obs.meta.frontmost_app ?? frame.frontmostApp ?? "") ===
+                request.scope,
+          )
+        : scene.list;
+    let obj = request ? resolveObject(candidates(), request) : undefined;
+    let scored = false;
+    if (
+      !obj &&
+      request?.effect === "mark" &&
+      this.lookup &&
+      !scene.list.some((o) => o.label === request.name)
+    ) {
+      try {
+        const budget = AbortSignal.any([signal, AbortSignal.timeout(1100)]);
+        const hits = await this.lookup(frame, request.name, budget);
+        if (!current() || budget.aborted) return;
+        for (const hit of hits) {
+          const bounds = fromImage(hit, obs.meta, frame);
+          if (bounds) scene.add(request.name, bounds);
+        }
+        obj = resolveObject(candidates(), request);
+      } catch {
+        return;
+      }
+    }
+    if (request && !obj && scene.list.some((o) => o.label === request.name)) {
+      if (request.scope)
+        return clarify("没有在指定窗口中确认目标，请指明所在区域。");
+      return clarify("目标的位置不明确，请告诉我是哪个位置。");
+    }
+    if (!obj && request?.effect !== "activate" && !shift && !request?.scope) {
+      const masked = maskedReference(text, scene.list);
+      if (masked) {
+        if (!(await this.#classifyEffect(masked.utterance, signal))) return;
+        obj = masked.object;
+        scored = true;
+      }
+    }
+    if (obj && (scored || request?.effect === "mark")) {
+      const command = markObject(obj, obs.meta, frame, space);
+      if (!command || !current()) return;
+      command.observation = {
+        tableId: obs.ax.table_id,
+        seq: obs.meta.seq,
+        pid: obs.ax.target_pid,
+        frameGen: obs.meta.frame_gen,
+      };
+      return {
+        stage: scored
+          ? "jev-mark"
+          : obj.source === "ax"
+            ? "mark-ax"
+            : "mark-ocr",
+        command,
+        current,
+        verified: async () => false,
+      };
+    }
+    if (
+      obj?.source === "ocr" &&
+      request?.effect === "activate" &&
+      obs.meta.visual_labels?.some(
+        (v) => normal(v.text) === obj.label && v.ax_actionable !== true,
+      )
+    ) {
+      return clarify("只看到文字，暂时无法确认可点击的控件。");
+    }
+    // Arbitrary names can bind only to an explicitly requested tab. Other
+    // presses still require the safe navigation capability catalog.
+    let selected: ScreenObject | undefined;
+    if (
+      obj?.canSelect &&
+      request?.effect === "activate" &&
+      !excluded.test(text.replace(/^打开/u, "")) &&
+      !/(?:购买|转账|支付|退出|移除|清空|重置|buy|purchase|reset|erase|remove|sign out|quit)/iu.test(
+        obj.label,
+      )
+    )
+      selected = obj;
+    if (!selected && (!navigationEligible || request?.effect === "mark"))
+      return;
+    if (!selected && (request?.side || request?.scope)) return;
+    const target = request?.effect === "activate" ? request.name : undefined;
     const requested = target && canonical(target, calendar);
     let pick: Choice | undefined;
-    let scored = false;
-    if (shift && pane) pick = { direction: shift.direction };
+    if (selected?.element)
+      pick = { button: { name: selected.label, element: selected.element } };
+    else if (shift && pane) pick = { direction: shift.direction };
     else if (requested) {
       const exact = single(controls.filter((c) => c.name === requested));
       if (!exact) return;
@@ -476,9 +651,19 @@ export class DecisionCascade {
     } else {
       const name = pick.button.name;
       check = (after) => {
-        const next = single(
-          buttons(after, calendar).filter((c) => c.name === name),
-        )?.element;
+        const next = selected
+          ? single(
+              after.candidates.filter(
+                (c) =>
+                  c.element.role === el.role &&
+                  normal(c.element.name) === name &&
+                  c.element.bounds.every(
+                    (v, i) => Math.abs(v - el.bounds[i]!) <= 2,
+                  ),
+              ),
+            )?.element
+          : single(buttons(after, calendar).filter((c) => c.name === name))
+              ?.element;
         return (
           !!next &&
           next.role === el.role &&

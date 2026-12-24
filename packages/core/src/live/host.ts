@@ -893,6 +893,7 @@ export class LiveSkydiveHost extends EventEmitter {
               options.navigation.score,
               (frame, signal) =>
                 this.#executor.alignNavigationFrame(frame, signal),
+              options.navigation.lookup,
             ),
             beginCascadeStep: () => this.#resetFastStepGuard(),
           }
@@ -2904,6 +2905,16 @@ export class LiveSkydiveHost extends EventEmitter {
       readonly requiresVision?: boolean;
     } = {},
   ): Promise<LiveHostTurnResult> {
+    if (this.#privacyHoldActive || this.#composition.secureInput) {
+      return {
+        turnId: randomUUID(),
+        ok: false,
+        cancelledReason: "secure_input",
+        error: "secure_input",
+        records: [],
+        parseErrors: [],
+      };
+    }
     const taskStartedAt = this.#clock();
     this.#triggerRouter.setEscPaused(false);
     if (this.#speechHeld || this.#pendingSpeechSeq !== undefined) {

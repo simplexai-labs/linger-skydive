@@ -3715,6 +3715,10 @@ public enum SkydiveAppMain {
         signal(SIGPIPE, SIG_IGN)
 
         let args = CommandLine.arguments
+        if args.dropFirst().elementsEqual(["--lookup-screen-text"]) {
+            do { try ScreenTextLookup.run() } catch { exit(2) }
+            return
+        }
         if args.dropFirst().elementsEqual(["--verify-input-idle"]) {
             let probe = DesktopActuatorFileLock()
             for _ in 0..<20 {

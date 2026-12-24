@@ -10,6 +10,7 @@ import {
   type JevQuestion,
   type JevScorer,
 } from "./decision-cascade.js";
+import { LiveLedger } from "./ledger.js";
 import { LiveLoop } from "./loop.js";
 import { CompanionExecutor } from "./companion-executor.js";
 import type { LiveFrame, LiveCommand } from "./types.js";
@@ -351,4 +352,227 @@ describe("navigation in LiveLoop", () => {
       }
     },
   );
+});
+
+describe("screen objects and bounded effects", () => {
+  it("uses the same runtime object for a mark and a tab selection across app and layout changes", async () => {
+    const { state, plan } = setup();
+    const tab = { ...control(3, "Lumen 82"), role: "AXTab" };
+    state.ax = {
+      ...state.ax,
+      target_bundle_id: "test.studio",
+      elements: [tab],
+    };
+    state.meta = {
+      ...state.meta,
+      capture_bundle_id: "test.studio",
+      frontmost_bundle_id: "test.studio",
+    };
+    const mark = await plan("圈出Lumen 82");
+    const click = await plan("切换到Lumen 82");
+    expect(mark?.command).toMatchObject({
+      kind: "overlay",
+      verb: "ellipse",
+      args: { cx: 340, cy: 150 },
+    });
+    expect(click?.command).toMatchObject({
+      kind: "gui",
+      verb: "click",
+      args: { x: 340, y: 150 },
+      observation: { index: 3 },
+    });
+    state.ax = {
+      ...state.ax,
+      table_id: "moved",
+      elements: [{ ...tab, bounds: [20, 20, 80, 40] }],
+    };
+    expect(mark?.current()).toBe(false);
+    expect(click?.current()).toBe(false);
+    expect((await plan("圈出Lumen 82"))?.command.args.cx).toBe(60);
+    state.ax = {
+      ...state.ax,
+      elements: [{ ...tab, role: "AXStaticText", actions: [] }],
+    };
+    expect((await plan("圈出Lumen 82"))?.command.kind).toBe("overlay");
+    expect(await plan("点击Lumen 82")).toBeUndefined();
+  });
+  it("disambiguates separated targets, but asks about ties and wrong owners", async () => {
+    const { state, plan } = setup();
+    const a = { ...control(1, "轨道"), role: "AXTab" };
+    const b = { ...control(4, "轨道"), role: "AXTab" };
+    state.ax = { ...state.ax, elements: [b, a] };
+    expect((await plan("点击轨道"))?.stage).toBe("clarify");
+    expect((await plan("圈右边的轨道"))?.command.args.cx).toBe(440);
+    expect((await plan("点击左侧轨道"))?.command.observation?.index).toBe(1);
+    state.meta = {
+      ...state.meta,
+      frontmost_app: "合成器",
+      visual_labels: [{ text: "星图", bounds: [1, 0, 80, 20] }],
+    };
+    expect((await plan("圈出合成器里的星图"))?.stage).toBe("clarify");
+    state.ax = {
+      ...state.ax,
+      elements: [
+        {
+          ...control(5, "彩色"),
+          role: "AXWindow",
+          actions: [],
+          bounds: [0, 40, 1000, 740],
+        },
+        a,
+      ],
+    };
+    expect((await plan("圈出合成器里的轨道"))?.stage).toBe("mark-ax");
+  });
+  it("deduplicates two sources without granting clicks to OCR", async () => {
+    const { state, plan } = setup();
+    state.ax = {
+      ...state.ax,
+      elements: [{ ...control(1, "合奏"), role: "AXTab" }],
+    };
+    state.meta = {
+      ...state.meta,
+      visual_labels: [
+        { text: "合奏", bounds: [110, 110, 36, 20] },
+        { text: "导出", bounds: [240, 110, 36, 20] },
+      ],
+    };
+    expect((await plan("圈出合奏"))?.stage).toBe("mark-ax");
+    expect((await plan("圈出导出"))?.stage).toBe("mark-ocr");
+    expect((await plan("点击导出"))?.stage).toBe("clarify");
+  });
+  it("projects a native text span from the primary tile and rejects secondary previews", async () => {
+    const { state, ac } = setup();
+    const tiles = [
+      { display_id: 1, pixel_rect: [0, 0, 800, 800] as const },
+      { display_id: 2, pixel_rect: [800, 0, 200, 200] as const },
+    ];
+    state.meta = { ...state.meta, tiles };
+    state.frame.rawTiles = tiles;
+    state.frame.sourceWidth = 1000;
+    state.frame.sourceHeight = 800;
+    const lookup = vi.fn<import("./decision-cascade.js").ScreenTextLookup>(
+      async () => [[0.1, 0.2, 0.1, 0.1]],
+    );
+    const c = new DecisionCascade(() => state, undefined, undefined, lookup);
+    const mark = () => c.plan("圈出纹理", state.frame, "norm1000", ac.signal);
+    expect((await mark())?.command).toMatchObject({
+      kind: "overlay",
+      args: { cx: 150, cy: 250 },
+    });
+    expect(
+      await c.plan("点击周视图", state.frame, "norm1000", ac.signal),
+    ).toBeUndefined();
+    lookup.mockResolvedValueOnce([[0.82, 0.1, 0.1, 0.1]]);
+    expect(await mark()).toBeUndefined();
+    state.frame.secureInput = true;
+    expect(await mark()).toBeUndefined();
+    expect(lookup).toHaveBeenCalledTimes(2);
+  });
+  it("does not dispatch expired OCR, a canceled goal or an invalid box", async () => {
+    const { state, ac } = setup();
+    const c = new DecisionCascade(
+      () => state,
+      undefined,
+      undefined,
+      async () => {
+        Object.assign(state, snapshot(2));
+        return [[0, 0, 0.1, 0.1]];
+      },
+    );
+    expect(
+      await c.plan("圈出斑点", state.frame, "pixels", ac.signal),
+    ).toBeUndefined();
+    const bad = new DecisionCascade(
+      () => state,
+      undefined,
+      undefined,
+      async () => [[0, 0, 3, 4]],
+    );
+    expect(
+      await bad.plan("圈出斑点", state.frame, "pixels", ac.signal),
+    ).toBeUndefined();
+    ac.abort();
+    expect(
+      await c.plan("圈出周视图", state.frame, "pixels", ac.signal),
+    ).toBeUndefined();
+  });
+  it("masks object names and accepts only calibrated read-only proposals", async () => {
+    const score = vi.fn(async (t: JevQuestion) => vote(t, "只在屏幕"));
+    const { state, plan } = setup(score);
+    state.ax = {
+      ...state.ax,
+      elements: [control(3, "私有甲")],
+      selected_text: "sensitive",
+    };
+    expect((await plan("把私有甲的位置标给我"))?.stage).toBe("jev-mark");
+    expect(JSON.stringify(score.mock.calls)).not.toMatch(
+      /私有甲|sensitive|bounds|AXRadio/,
+    );
+    score.mockImplementationOnce(async (t) => vote(t, "实际点击"));
+    expect(await plan("把私有甲的位置标给我")).toBeUndefined();
+    score.mockImplementationOnce(async (t) => vote(t, "只在屏幕", 0.65));
+    expect(await plan("把私有甲的位置标给我")).toBeUndefined();
+  });
+  it("preserves the visual fallback but never dispatches an OS click on an annotation request", async () => {
+    const { state, cascade } = setup();
+    const calls: string[] = [];
+    const loop = new LiveLoop({
+      os: "macos",
+      cascade,
+      frames: {
+        latest: () => state.frame,
+        capture: async () => state.frame,
+        waitFresh: async () => ({ fresh: true, frame: state.frame }),
+      },
+      model: {
+        async *streamFast() {
+          calls.push("fast");
+          yield "click 20 40\n";
+        },
+        async completeSlow() {
+          calls.push("slow");
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 8192;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async releaseAll() {},
+        async endTask() {},
+        async execute(command) {
+          calls.push(command.verb);
+          return { command, ok: true, startedAt: 0, finishedAt: 0 };
+        },
+      },
+    });
+    try {
+      await loop.submitTask("圈出蓝色图标", "text");
+      expect(calls).toEqual(["fast", "slow"]);
+    } finally {
+      await loop.close();
+    }
+  });
+});
+
+it("keeps interruption metadata in the audit trail without prompting Fast to repeat it", () => {
+  const ledger = new LiveLedger({ systemPrompt: "test" });
+  ledger.appendUser("first", []);
+  ledger.appendAssistant("click 8 9\n# interrupted by user", {
+    tag: "interrupted",
+  });
+  ledger.appendUser("second", []);
+  ledger.appendAssistant("# interrupted by user", { tag: "interrupted" });
+  expect(JSON.stringify(ledger.messages())).not.toContain(
+    "# interrupted by user",
+  );
+  expect(ledger.messages()[2]?.content).toBe("click 8 9");
+  expect(ledger.turns.at(-1)?.text).toBe("# interrupted by user");
 });

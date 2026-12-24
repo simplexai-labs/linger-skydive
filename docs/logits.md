@@ -4,7 +4,7 @@ The experimental `pnpm logits` command runs a separate PolyStrata #1025 classifi
 
 ## Run
 
-Build with `pnpm build`. The optional local deployment must provide `~/.local/share/polystrata-1025-4fc2c354/skydive-logits.mjs` and its companion files. The helper manages the private key, SSH tunnel, startup and calibration. Only the logits command loads it. Use synthetic text since the classifier receives the state, instructions and candidates.
+Build with `pnpm build`. The optional local deployment must provide `~/.local/share/polystrata-1025-4fc2c354/skydive-logits.mjs` and its companion files. The helper manages the private key, SSH tunnel, startup and calibration. The standalone process can also load it with the explicit --jev flag. Use synthetic text since the classifier receives the state, instructions and candidates.
 
 ```sh
 # Score the calendar correction from the helper's example.json
@@ -42,7 +42,7 @@ Repeat `--goal` to replace the sample goal and score several texts in order. The
 - `elapsed_ms` includes the helper request and response. It excludes server startup, prefix preparation, UI observation and execution. Compare `cache_n` with `stable_prefix_tokens` to check reuse.
 - The CLI module also exports `openLogitsExperiment(task)`. Call the returned `score(goal, signal)` with an AbortSignal to discard stale revisions. Open a new experiment when the controls, order or instructions change.
 
-## Optional macOS navigation in standalone
+## Optional macOS object selection in standalone
 
 After building both packages and the matching companion, enable the experimental path explicitly. Use one standalone instance at a time.
 
@@ -52,11 +52,20 @@ bash scripts/package-macos-app.sh --profile linger --out native/macos/.build/sta
 pnpm standalone --jev --launch native/macos/.build/staged-darwin-arm64/LingerSkydive.app
 ```
 
-Omit `--jev` to use the original loop. The flag is per process. It keeps your existing Fast and Slow configuration. With this flag, **drive mode can perform real actions**. The separate classifier receives eligible short navigation requests, a generic app category and fixed action descriptions via the configured helper. It receives no screenshots, coordinates, arbitrary AX labels, field values or audio. Fast and Slow retain their existing inputs. During a navigation partial, only the prefix can be prepared with an empty goal. Existing speculative app-launch guards still apply.
+Omit `--jev` to use the original loop. The flag is per process. It keeps your existing Fast and Slow configuration. With this flag, **drive mode can perform real actions**. The separate classifier receives eligible short navigation requests, a generic app category, masked effect questions and fixed action descriptions via the configured helper. It receives no screenshots, coordinates, arbitrary AX labels, field values or audio. Fast and Slow retain their existing inputs. During a navigation partial, only the prefix can be prepared with an empty goal. Existing speculative app-launch guards still apply.
 
-1. On a final task the host checks the foreground process, active display, current frame, AX table and privacy state. It can wait up to 80 ms for the matching AX scan. Guide mode, custom system instructions, truncated or ambiguous observations and multi-display mosaics bypass the shortcut.
-2. Simple catalog app opens, explicit single scrolls in one pane and unique matches on allowlisted navigation controls use local rules. For eligible paraphrases a single question combines routing and selection. It includes wait, plan and up to seven concrete candidates. Require a calibrated probability of at least 0.9 and the same button on a permuted second pass. The two calls share a 500 ms deadline. A missing helper, a timeout, a compound task, an unsupported control or insufficient evidence before dispatch leaves the task to the original Fast and Slow path.
+1. On a final task the host checks the foreground process, active display, current frame, AX table and privacy state. It can wait up to 80 ms for the matching AX scan. Guide mode, custom system instructions, and incomplete observations bypass the shortcut. Multi-display mosaics permit annotations on the working display when the tile mapping is unambiguous. Physical navigation stays on the normal path for mosaics.
+2. Simple catalog app opens, explicit single scrolls in one pane and explicit selections of unique pressable tabs use local evidence. The existing navigation vocabulary still supplies aliases for known controls and safe descriptions for semantic matching. For eligible paraphrases a single question combines routing and selection. It includes wait, plan and up to seven concrete candidates. Require a calibrated probability of at least 0.9 and the same button on a permuted second pass. The two calls share a 500 ms deadline. A missing helper, a timeout, a compound task, an unsupported control or insufficient evidence before dispatch leaves the task to the original Fast and Slow path.
 3. A navigation command goes through the normal command queue, lease and executor. A bound click cannot retry as a raw coordinate click. The native companion exposes otherwise unnamed scroll areas and numeric scroll and tab state only for the opt-in session.
 4. A single successful dispatch can finish in smart mode when the same surface reports a newly selected target or a scrollbar change in the requested direction. Unverified actions go to Slow for visual review before any further step. A successful standalone application launch uses the existing receipt rule.
 
 Look for `skydive.jev.ready`, `skydive.live.cascade` and `skydive.live.cascade_check` in standalone logs. The last two describe the selected stage and whether the host verified the effect or asked Slow to inspect it. If the isolated server is unavailable, local rules and the original models still work.
+
+
+### Effect and target resolution
+
+A target can be visible without being actionable. The live host joins the sanitized accessibility (AX) snapshot and available visual labels for the same display, frame, and process. The same object can supply an overlay rectangle or a verified control handle. Literal names are resolved locally. A spatial qualifier can distinguish separated names with the same owner. A named application needs a matching frontmost app and containing window. Unresolved collisions ask the user. Missing evidence normally goes to Fast and Slow.
+
+For a missing literal annotation, the signed companion can run a short-lived `--lookup-screen-text` Vision request on the existing frame over local pipes. Only matching normalized rectangles return to the host. Adjacent words in a line are excluded when Vision supplies a range box. OCR never authorizes a press. A direct annotation request restricts subsequent Fast retries to non-GUI commands. User takeover and cancellation remain available. A successful overlay dispatch indicates a drawing request was sent. It does not confirm that the pixels were visible.
+
+For an indirect reference to a unique label, the host can replace the label with a placeholder and score the remaining operator language. That score can select annotation only. An explicit selection of an enabled AX tab uses local role, action, and snapshot checks. The runtime keeps the original Fast / Slow configuration and uses it for unsupported tasks. The diagnostic stages include `mark-ax`, `mark-ocr`, `jev-mark`, `clarify`, and `fallback`. No screen text is included in these stage names.

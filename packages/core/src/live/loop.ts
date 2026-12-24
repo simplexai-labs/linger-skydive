@@ -1837,6 +1837,7 @@ export class LiveLoop {
     let consecutiveWaitSteps = 0;
     let consecutiveStaleContextSteps = 0;
     let firstStepTtftMs: number | undefined;
+    const annotationOnly = this.#cascade?.annotationOnly(goal) === true;
     const standaloneInstantGoal = matchStandaloneInstantCommand(
       goal,
       this.#os,
@@ -1994,7 +1995,11 @@ export class LiveLoop {
         });
       }
 
+      if (annotationOnly && !proposal)
+        userText +=
+          "\nOnly annotate the visible target using a colored overlay. No mouse, keyboard, app or navigation actions. If uncertain, ask for clarification.";
       const stepRes = await this.#runFastStep({
+        annotationOnly,
         proposal,
         handle,
         step,
@@ -2413,9 +2418,16 @@ export class LiveLoop {
         currentFrame = nextMotionFrames[nextMotionFrames.length - 1];
       }
 
+      if (
+        proposal?.stage === "clarify" &&
+        !stepHadError &&
+        stepRes.results.length === 1
+      ) {
+        return { steps: step, status: "completed" };
+      }
       // A receipt alone only proves dispatch. Require positive evidence
       // on a fresh, matching surface before skipping the visual reflection.
-      if (proposal) {
+      if (proposal && proposal.command.kind === "gui") {
         // A live frame difference is expected here. Only new speech changes
         // the goal. The AX check below must still match the most recent frame.
         const verified =
@@ -2804,6 +2816,7 @@ export class LiveLoop {
   }
 
   async #runFastStep(input: {
+    readonly annotationOnly?: boolean;
     readonly proposal?: CascadeProposal;
     readonly lastClick?: PriorClick;
     readonly handle: ActiveRunHandle;
@@ -3014,6 +3027,18 @@ export class LiveLoop {
           continue;
         }
 
+        if (input.annotationOnly && cmd.kind === "gui") {
+          // Treat a disallowed proposal as an escalation, not an executed action.
+          sawEscalate = true;
+          escalateReason =
+            "This is an annotation. Locate the object without interacting with the app.";
+          stopStepCommands = true;
+          this.#logger?.warn?.("skydive.live.effect_blocked", {
+            taskId: handle.taskId,
+            step,
+          });
+          break;
+        }
         if (
           input.lastClick &&
           input.executionFrame &&

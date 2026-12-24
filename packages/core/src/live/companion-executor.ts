@@ -934,6 +934,20 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     if (cmd.kind === "overlay") {
+      const bound = cmd.observation;
+      if (
+        bound &&
+        (this.#getMode() !== "drive" ||
+          !this.#transport.isClientConnected ||
+          this.#isSecureInputActive(frame) ||
+          bound.seq !== this.#latestMeta?.seq ||
+          bound.pid !== this.#latestMeta.capture_pid ||
+          bound.frameGen !== this.#latestMeta.frame_gen ||
+          bound.tableId !== this.#latestAx?.table_id ||
+          bound.seq !== this.#latestAx.frame_seq ||
+          bound.pid !== this.#latestAx.target_pid)
+      )
+        return this.#finishResult(cmd, startedAt, false, "stale_context");
       return this.#executeOverlay(cmd, frame, startedAt);
     }
 
