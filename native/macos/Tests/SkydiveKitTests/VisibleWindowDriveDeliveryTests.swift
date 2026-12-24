@@ -496,8 +496,10 @@ enum VisibleWindowDriveDeliverySuite {
             target: nonEditableButtonFocus,
             current: { true }
         )
-        // Test both plain ASCII and tab-containing text (which always enters `typeWithKeys` regardless of host IME mode).
+        // Non-secure, non-editable Calculator controls (e.g. focused `=` AXButton) fall back to
+        // window-level Unicode delivery in `.drive` mode (WHI-1903), while secure controls above remain blocked.
         for sampleText in ["42", "42\t"] {
+            harness.state.events.removeAll()
             let focusedNonEditableOutcome = harness.executor.execute(
                 payload: ComputerCommandsPayload(
                     cmdId: "type-focused-non-editable",
@@ -513,8 +515,18 @@ enum VisibleWindowDriveDeliverySuite {
                     ]
                 )
             )
-            try check(!focusedNonEditableOutcome.ok, "Expected focused non-editable control rejected by keyboardTarget to block drive typing")
-            try check(harness.state.events.isEmpty, "Expected zero keystrokes when keyboardTarget rejects focused non-editable control")
+            try check(
+                focusedNonEditableOutcome.ok,
+                "Expected non-secure non-editable drive typing fallback ok=true for \(sampleText.debugDescription), got err=\(String(describing: focusedNonEditableOutcome.error))"
+            )
+            try check(
+                focusedNonEditableOutcome.observed["via"] == "hid-events",
+                "Expected via=hid-events on non-editable drive typing fallback"
+            )
+            try check(
+                !harness.state.events.isEmpty,
+                "Expected keystrokes delivered via window-level fallback for \(sampleText.debugDescription)"
+            )
         }
         harness.state.focusedControls.removeAll()
     }

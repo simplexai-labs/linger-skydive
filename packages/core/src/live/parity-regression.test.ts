@@ -1164,4 +1164,344 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     expect(sent).toHaveLength(0);
     exec.dispose();
   });
+
+  it("uses parenthesized (X, Y) norm1000 prompt templates, parses every command form, strengthens scroll sign, and omits pixel dims in slowReflectTurn", async () => {
+    const { buildLiveSystemPrompt, slowReflectTurn } = await import("./prompts.js");
+    const { parseLiveLine } = await import("./grammar.js");
+
+    const normPrompt = buildLiveSystemPrompt({
+      os: "macos",
+      coordinateSpace: "norm1000",
+    });
+    expect(normPrompt).toContain(
+      "move (X, Y) | click (X, Y) [left|right|middle] | double_click (X, Y) | right_click (X, Y)",
+    );
+    expect(normPrompt).toContain(
+      "drag (X1, Y1) (X2, Y2) | mouse_down (X, Y) | mouse_up (X, Y)",
+    );
+    expect(normPrompt).toContain("scroll (X, Y) DX DY");
+    expect(normPrompt).toContain("DY > 0 positive number scrolls DOWN");
+    expect(normPrompt).toContain("DY < 0 negative number scrolls UP");
+    expect(normPrompt).toContain("circle (CX, CY) R color=…");
+    expect(normPrompt).toContain("ellipse (CX, CY) RX RY [ANGLE] color=…");
+    expect(normPrompt).toContain('label (X, Y) "text"');
+
+    // Every parenthesized command form parses cleanly through parseLiveLine.
+    const samples: Array<{
+      line: string;
+      verb: string;
+      expected: Record<string, unknown>;
+    }> = [
+      { line: "move (250, 400)", verb: "move", expected: { x: 250, y: 400 } },
+      {
+        line: "click (500, 300) right",
+        verb: "click",
+        expected: { x: 500, y: 300, button: "right" },
+      },
+      {
+        line: "double_click (120, 880)",
+        verb: "double_click",
+        expected: { x: 120, y: 880 },
+      },
+      {
+        line: "right_click (700, 600)",
+        verb: "right_click",
+        expected: { x: 700, y: 600, button: "right" },
+      },
+      {
+        line: "drag (200, 150) (600, 450)",
+        verb: "drag",
+        expected: { x1: 200, y1: 150, x2: 600, y2: 450 },
+      },
+      {
+        line: "mouse_down (100, 200)",
+        verb: "mouse_down",
+        expected: { x: 100, y: 200 },
+      },
+      {
+        line: "mouse_up (300, 400)",
+        verb: "mouse_up",
+        expected: { x: 300, y: 400 },
+      },
+      {
+        line: "scroll (500, 500) 0 5",
+        verb: "scroll",
+        expected: { x: 500, y: 500, dx: 0, dy: 5 },
+      },
+      {
+        line: "circle (420, 310) 85 color=coral width=5",
+        verb: "circle",
+        expected: { cx: 420, cy: 310, r: 85, color: "coral", width: 5 },
+      },
+      {
+        line: "ellipse (420, 310) 90 60 0 color=sky width=5",
+        verb: "ellipse",
+        expected: { cx: 420, cy: 310, rx: 90, ry: 60, angle: 0, color: "sky", width: 5 },
+      },
+      {
+        line: 'label (420, 200) "Jensen Huang" color=coral',
+        verb: "label",
+        expected: { x: 420, y: 200, text: "Jensen Huang", color: "coral" },
+      },
+      {
+        line: 'label ( 500 , 300 ) "Jensen Huang" color=coral',
+        verb: "label",
+        expected: { x: 500, y: 300, text: "Jensen Huang", color: "coral" },
+      },
+      {
+        line: "stroke (100, 200) (300, 400)",
+        verb: "stroke",
+        expected: { points: [100, 200, 300, 400] },
+      },
+      {
+        line: "pen (100, 200) (300, 400) color=coral",
+        verb: "pen",
+        expected: { points: [100, 200, 300, 400], color: "coral" },
+      },
+      {
+        line: "marker (100, 200) (300, 400) color=sky",
+        verb: "marker",
+        expected: { points: [100, 200, 300, 400], color: "sky" },
+      },
+    ];
+    for (const s of samples) {
+      const outcome = parseLiveLine(s.line);
+      expect(outcome.type).toBe("command");
+      if (outcome.type === "command") {
+        expect(outcome.command.verb).toBe(s.verb);
+        for (const [k, v] of Object.entries(s.expected)) {
+          expect(outcome.command.args[k]).toEqual(v);
+        }
+      }
+    }
+
+    const { resolutionNote } = await import("./prompts.js");
+    const normResNote = resolutionNote(
+      { seq: 12, width: 1152, height: 648 },
+      "norm1000",
+    );
+    expect(normResNote).toContain("(0, 0) = top-left");
+    expect(normResNote).toContain("(1000, 1000) = bottom-right");
+    expect(normResNote).not.toContain("1152");
+    expect(normResNote).not.toContain("648");
+
+    // slowReflectTurn in norm1000 mode must never leak WxH px into the ledger.
+    const reflectNorm = slowReflectTurn({
+      ts: 1_700_000_000_000,
+      goal: "click button",
+      step: 2,
+      maxSteps: 10,
+      executed: [],
+      postFrame: { seq: 12, width: 1152, height: 648 },
+      warnings: [],
+      coordinateSpace: "norm1000",
+    });
+    expect(reflectNorm).not.toContain("1152");
+    expect(reflectNorm).not.toContain("648");
+    expect(reflectNorm).not.toContain(" px");
+    expect(reflectNorm).toContain("coordinates are normalized 0..1000");
+
+    const reflectPx = slowReflectTurn({
+      ts: 1_700_000_000_000,
+      goal: "click button",
+      step: 2,
+      maxSteps: 10,
+      executed: [],
+      postFrame: { seq: 12, width: 1152, height: 648 },
+      warnings: [],
+      coordinateSpace: "pixels",
+    });
+    expect(reflectPx).toContain("1152×648 px");
+  });
+
+  it("prefers frame activeDisplayId and activeDisplayRect over newer meta during display switches", async () => {
+    const { parseLiveCommand } = await import("./grammar.js");
+    const sent: Array<{ type: string; data: unknown }> = [];
+    const exec = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          sent.push({ type, data });
+          if (type === "computer.commands") {
+            const payload = data as { cmd_id?: string };
+            if (payload.cmd_id) {
+              queueMicrotask(() => {
+                exec.onCommandResult({
+                  cmd_id: payload.cmd_id!,
+                  ok: true,
+                  status: "succeeded",
+                  code: "ok",
+                });
+              });
+            }
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+      shouldSendSessionLease: () => false,
+    });
+
+    // Latest meta has already switched to Display #1 [0, 0, 1470, 956],
+    // while the command is still executing against a Display #2 frame [1470, 0, 1920, 1080].
+    exec.onFrameMeta({
+      seq: 31,
+      frame_gen: 2,
+      display_id: 1,
+      width: 1084,
+      height: 704,
+      scale: 2,
+      active_display_rect: [0, 0, 1470, 956],
+      displays: [
+        { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: true },
+        { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: false },
+      ],
+      cursor: { x: 500, y: 400 },
+      capture_monotonic_ms: 12_000,
+    });
+
+    const display2Frame = {
+      seq: 30,
+      width: 1152,
+      height: 648,
+      sourceWidth: 1152,
+      sourceHeight: 648,
+      jpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      ts: 11_900,
+      activeDisplayId: 2,
+      activeDisplayRect: [1470, 0, 1920, 1080] as const,
+      displays: [
+        { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: false },
+        { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: true },
+      ],
+    };
+
+    const res = await exec.execute(
+      parseLiveCommand("click (500, 500)")!,
+      display2Frame as never,
+      new AbortController().signal,
+    );
+    expect(res.ok).toBe(true);
+    const clickCmd = sent.find((m) => m.type === "computer.commands")?.data as {
+      cmds: Array<{ args: number[] }>;
+    };
+    // Center of Display #2 [1470, 0, 1920, 1080] is (1470 + 960, 540) = (2430, 540),
+    // NOT Display #1's (735, 478).
+    expect(clickCmd.cmds[0]!.args).toEqual([2430, 540, "left"]);
+    exec.dispose();
+  });
+
+  it("normalizes norm1000 promptLanding using execution frame dimensions across display switches", async () => {
+    const { LiveLoop } = await import("./loop.js");
+
+    const frame1 = {
+      seq: 1,
+      width: 1152,
+      height: 648,
+      jpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      ts: 1_000,
+      activeDisplayId: 2,
+    };
+    const frame2 = {
+      seq: 2,
+      width: 1084,
+      height: 704,
+      jpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      ts: 1_500,
+      activeDisplayId: 1,
+    };
+
+    let current = frame1;
+    const capturedUserTexts: string[] = [];
+    let callCount = 0;
+
+    const model = {
+      async *streamFast(messages: readonly { role: string; content: unknown }[]) {
+        callCount += 1;
+        const lastUser = [...messages]
+          .reverse()
+          .find((m) => m.role === "user");
+        const text =
+          typeof lastUser?.content === "string"
+            ? lastUser.content
+            : Array.isArray(lastUser?.content)
+              ? lastUser.content
+                  .filter(
+                    (p: unknown): p is { type: "text"; text: string } =>
+                      typeof p === "object" &&
+                      p !== null &&
+                      (p as { type?: string }).type === "text",
+                  )
+                  .map((p) => p.text)
+                  .join("\n")
+              : "";
+        capturedUserTexts.push(text);
+        if (callCount === 1) {
+          yield "click (500, 500)\n";
+        } else {
+          yield 'done "clicked"\n';
+        }
+      },
+      async completeSlow() {
+        return {
+          content:
+            '{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
+          elapsedMs: 10,
+        };
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return 65536;
+      },
+    };
+
+    const frames = {
+      latest: () => current,
+      capture: async () => current,
+      waitFresh: async () => {
+        current = frame2;
+        return { frame: frame2, fresh: true };
+      },
+    };
+
+    const executor = {
+      beginTask: () => {},
+      endTask: async () => {},
+      releaseAll: async () => {},
+      async execute(cmd: { verb: string; raw: string }) {
+        return {
+          command: cmd,
+          ok: true,
+          startedAt: 1_100,
+          finishedAt: 1_200,
+          // Landing in frame1's 1152x648 pixel space (= norm1000 (500, 500)).
+          landing: [576, 324] as const,
+        };
+      },
+    };
+
+    const loop = new LiveLoop({
+      model,
+      executor: executor as never,
+      frames: frames as never,
+      os: "macos",
+      getCoordinateSpace: () => "norm1000",
+      params: {
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 50,
+      },
+      sleep: async () => {},
+    });
+
+    const res = await loop.submitTask("click center");
+    await loop.close();
+    expect(res.status).toBe("completed");
+    expect(capturedUserTexts.length).toBeGreaterThanOrEqual(2);
+    // Must normalize [576, 324] against frame1 (1152x648) -> (500, 500),
+    // NOT against frame2 (1084x704) -> (531, 460).
+    expect(capturedUserTexts[1]).toContain(
+      "Last pointer action landed at (500, 500) (red crosshair).",
+    );
+  });
 });

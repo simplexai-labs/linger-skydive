@@ -1137,15 +1137,18 @@ export class CompanionExecutor implements LiveExecutor {
         (typeof cmd.args.x !== "number" && typeof cmd.args.x1 !== "number")
       )
         return false;
-      return (
-        (frame.activeDisplayId !== undefined &&
-          frame.activeDisplayId !== meta.display_id) ||
-        (frame.capturePid !== undefined &&
-          frame.capturePid !== meta.capture_pid) ||
-        !!frame.activeDisplayRect?.some(
-          (v, i) => v !== meta.active_display_rect[i],
-        )
-      );
+      if (frame.capturePid !== undefined && frame.capturePid !== meta.capture_pid)
+        return true;
+      // A change of capture display alone need not invalidate the model's
+      // frame. Never project onto the new display or adopt its tile layout.
+      const switched = frame.activeDisplayId !== undefined &&
+        frame.activeDisplayId !== meta.display_id;
+      const rect = switched
+        ? meta.displays.find((d) => d.display_id === frame.activeDisplayId)?.rect
+        : meta.active_display_rect;
+      if (switched && (cmd.observation || !frame.activeDisplayRect || !rect))
+        return true;
+      return !!frame.activeDisplayRect?.some((v, i) => v !== rect?.[i]);
     };
     if (moved())
       return this.#finishResult(cmd, startedAt, false, "stale_display_frame");
@@ -2046,7 +2049,7 @@ export class CompanionExecutor implements LiveExecutor {
     options?: { readonly skipAxSnap?: boolean },
   ): BuiltGuiCommands | undefined {
     const defaultDisplayId =
-      this.#latestMeta?.display_id ?? frame?.activeDisplayId;
+      frame?.activeDisplayId ?? this.#latestMeta?.display_id;
     const makeTarget = (
       gx: number,
       gy: number,
@@ -2515,7 +2518,9 @@ export class CompanionExecutor implements LiveExecutor {
     const scale = meta && meta.scale > 0 ? meta.scale : 1;
     const rawTiles =
       frame?.rawTiles ??
-      meta?.tiles ??
+      (frame?.activeDisplayId === undefined || frame.activeDisplayId === meta?.display_id
+        ? meta?.tiles
+        : undefined) ??
       (frame?.tiles && frame.sourceWidth === undefined
         ? frame.tiles
         : undefined);
@@ -2526,9 +2531,9 @@ export class CompanionExecutor implements LiveExecutor {
       meta?.displays ??
       [];
     const activeDisplayId =
-      meta?.display_id ?? frame?.activeDisplayId ?? rawTiles?.[0]?.display_id;
+      frame?.activeDisplayId ?? meta?.display_id ?? rawTiles?.[0]?.display_id;
 
-    const rawActiveRect = meta?.active_display_rect ?? frame?.activeDisplayRect;
+    const rawActiveRect = frame?.activeDisplayRect ?? meta?.active_display_rect;
     let activeRect: readonly [number, number, number, number];
     if (rawActiveRect) {
       const [rx, ry, rawRectW, rawRectH] = rawActiveRect;

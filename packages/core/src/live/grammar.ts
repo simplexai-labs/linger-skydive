@@ -831,14 +831,25 @@ function parseVerbArgs(
   const optMap = optionMap(options);
   const args: Record<string, LiveCommandArgValue> = {};
   switch (verb) {
-    case "say":
-      args.text =
+    case "say": {
+      const rawSay =
         positionalRaw.length > 0
-          ? requiredTextArg(allRest, 0, "text")
+          ? positionalRaw[0]!.quoted &&
+            positionalRaw.length > 1 &&
+            /^(?:\+|;|&&|done)$/i.test(positionalRaw[1]!.text.trim())
+            ? positionalRaw[0]!.text
+            : requiredTextArg(allRest, 0, "text")
           : (optMap.get("text")?.text ??
             optMap.get("message")?.text ??
             requiredTextArg(allRest, 0, "text"));
+      args.text = rawSay
+        .replace(
+          /\s*(?:\+|;|&&)\s*done(?:\s+(?:"[^"]*"|'[^']*'|\S+))?\s*$/i,
+          "",
+        )
+        .trim();
       return { kind: "reply", args };
+    }
     case "open_app":
       args.app =
         positionalRaw.length > 0
@@ -1164,13 +1175,20 @@ function parseVerbArgs(
       return { kind: isOverlay ? "overlay" : "gui", args };
     }
     case "label": {
-      // label X Y "text" (supports `100 200`, `100,200`, and `0.5 0.3`)
+      // label X Y "text" (supports `100 200`, `100,200`, `(100, 200)`, `( 100 , 200 )`, and `0.5 0.3`)
       const coords: Token[] = [];
       let textStart = 0;
       while (textStart < positionalRaw.length && coords.length < 2) {
         const candidate = positionalRaw[textStart];
         if (!candidate) break;
         coords.push(...expandNumericTokens([candidate]));
+        textStart += 1;
+      }
+      while (
+        textStart < positionalRaw.length &&
+        !positionalRaw[textStart]!.quoted &&
+        /^[)\]},;]+$/.test(positionalRaw[textStart]!.text)
+      ) {
         textStart += 1;
       }
       const [lx, ly] = coordPairAt(coords, 0, 1, "x", "y");

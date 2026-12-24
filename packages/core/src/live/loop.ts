@@ -1865,6 +1865,9 @@ export class LiveLoop {
     let recalledSummary: string | undefined;
     let prevExecutedInfos: ExecutedLineInfo[] = [];
     let prevLanding: readonly [number, number] | undefined;
+    let prevLandingDims:
+      | { readonly width: number; readonly height: number }
+      | undefined;
     let prevStale = false;
     let nextTurnWarnings: string[] = [];
 
@@ -1890,15 +1893,16 @@ export class LiveLoop {
       let appendOptions: LedgerAppendOptions;
 
       const coordSpace = this.#getCoordinateSpace();
+      const landingDims = prevLandingDims ?? promptFrameDims;
       const promptLanding: readonly [number, number] | undefined =
         prevLanding !== undefined &&
         coordSpace === "norm1000" &&
-        promptFrameDims !== undefined &&
-        promptFrameDims.width > 0 &&
-        promptFrameDims.height > 0
+        landingDims !== undefined &&
+        landingDims.width > 0 &&
+        landingDims.height > 0
           ? [
-              Math.round((prevLanding[0] / promptFrameDims.width) * 1000),
-              Math.round((prevLanding[1] / promptFrameDims.height) * 1000),
+              Math.round((prevLanding[0] / landingDims.width) * 1000),
+              Math.round((prevLanding[1] / landingDims.height) * 1000),
             ]
           : prevLanding;
 
@@ -2041,6 +2045,7 @@ export class LiveLoop {
       if (annotationOnly && !proposal)
         userText +=
           "\nOnly annotate the visible target using a colored overlay. No mouse, keyboard, app or navigation actions. If uncertain, ask for clarification.";
+      const executionFrame = currentFrame;
       const stepRes = await this.#runFastStep({
         annotationOnly,
         clickGuard,
@@ -2051,7 +2056,7 @@ export class LiveLoop {
         userText,
         attachFrames: pendingFrames,
         appendOptions,
-        executionFrame: currentFrame,
+        executionFrame,
         lastClick,
         attempts,
         ephemeral: false,
@@ -2402,8 +2407,24 @@ export class LiveLoop {
           }
         }
 
-        prevLanding =
-          postFrame?.pointerMarker ?? stepRes.lastPointerLanding;
+        if (postFrame?.pointerMarker !== undefined) {
+          prevLanding = postFrame.pointerMarker;
+          prevLandingDims =
+            postFrame.width > 0 && postFrame.height > 0
+              ? { width: postFrame.width, height: postFrame.height }
+              : undefined;
+        } else if (stepRes.lastPointerLanding !== undefined) {
+          prevLanding = stepRes.lastPointerLanding;
+          prevLandingDims =
+            executionFrame !== undefined &&
+            executionFrame.width > 0 &&
+            executionFrame.height > 0
+              ? { width: executionFrame.width, height: executionFrame.height }
+              : undefined;
+        } else {
+          prevLanding = undefined;
+          prevLandingDims = undefined;
+        }
 
         if (!explicitRepeat) {
           if (
@@ -2434,6 +2455,7 @@ export class LiveLoop {
         }
       } else {
         prevLanding = undefined;
+        prevLandingDims = undefined;
       }
 
       // Drain live motion frames accumulated during the step / wait.
