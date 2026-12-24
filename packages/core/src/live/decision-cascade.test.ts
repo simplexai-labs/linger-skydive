@@ -693,6 +693,64 @@ describe("browser navigation on a composite desktop", () => {
       cascade.plan(goal, s.frame, "norm1000", new AbortController().signal);
     return { s, plan };
   }
+  it("rejects a Fast click above a named link without dispatching OCR as a click", async () => {
+    const { s } = browser();
+    s.frame.frontmostApp = "Google Chrome";
+    const obsolete = { ...s.ax, frame_seq: 0 };
+    const cascade = new DecisionCascade(
+      () => ({ meta: s.meta, ax: obsolete }),
+      undefined,
+      undefined,
+      async (_frame, literal) =>
+        literal === "videos"
+          ? [[250 / 1148, 159 / 672, 34 / 1148, 10 / 672]]
+          : [],
+    );
+    const ac = new AbortController();
+    const goal = "呃，点击页面上的videos。";
+    expect(
+      await cascade.plan(goal, s.frame, "norm1000", ac.signal),
+    ).toBeUndefined();
+    const hint = await cascade.fastHint(goal, s.frame, "norm1000", ac.signal);
+    expect(hint?.text).toContain("233 244");
+    expect(hint?.accepts?.(234, 183)).toBe(false);
+    expect(hint?.accepts?.(233, 244)).toBe(true);
+    expect(
+      await cascade.fastHint("不要点击 Videos", s.frame, "norm1000", ac.signal),
+    ).toBeUndefined();
+    expect(
+      await cascade.fastHint(
+        goal,
+        { ...s.frame, secureInput: true },
+        "norm1000",
+        ac.signal,
+      ),
+    ).toBeUndefined();
+    ac.abort();
+    expect(hint?.accepts?.(233, 244)).toBe(false);
+  });
+
+  it("grounds spoken search with polite prefixes, and rejects empty partials", async () => {
+    const { s, plan } = browser();
+    s.ax = {
+      ...s.ax,
+      elements: s.ax.elements.map((e) =>
+        e.role === "AXWindow" ? { ...e, name: "Google Search" } : e,
+      ),
+    };
+    for (const goal of [
+      "哦，你现在帮我搜索一下皮卡丘。",
+      "你现在帮我重新搜索一下皮卡丘吧。",
+      "你帮我搜索一下anthropic。",
+    ]) {
+      const p = await plan(goal);
+      expect(p?.command.verb).toBe("open_url");
+      expect(new URL(String(p!.command.args.url)).searchParams.get("q")).toBe(
+        goal.includes("anthropic") ? "anthropic" : "皮卡丘",
+      );
+    }
+    expect(await plan("帮我搜索一下")).toBeUndefined();
+  });
   it("projects only active-window targets into the large tile and invalidates stale bindings", async () => {
     const { s, plan } = browser();
     const p = await plan("呃，帮我点击页面上的image。");
@@ -891,3 +949,101 @@ describe("browser navigation on a composite desktop", () => {
     ).toBeUndefined();
   });
 });
+
+it("accepts a slower exact AX scan, never a previous observation", async () => {
+  const s = snapshot(2);
+  const executor = new CompanionExecutor({
+    transport: {
+      isClientConnected: true,
+      sendJson() {
+        return true;
+      },
+    },
+  });
+  vi.useFakeTimers();
+  try {
+    executor.onFrameMeta(s.meta);
+    executor.onAxElements(snapshot(1).ax);
+    const cascade = new DecisionCascade(
+      () => ({ meta: s.meta, ax: executor.latestAxElements! }),
+      undefined,
+      (frame, signal, budget) =>
+        executor.alignNavigationFrame(frame, signal, budget),
+    );
+    const ac = new AbortController();
+    const pending = cascade.plan("点击周视图", s.frame, "norm1000", ac.signal);
+    await vi.advanceTimersByTimeAsync(130);
+    executor.onAxElements(s.ax);
+    expect((await pending)?.command.observation?.seq).toBe(2);
+  } finally {
+    executor.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["off-target", "lease_preempted"])(
+  "does not retry a %s click in the same task",
+  async (kind) => {
+    const s = snapshot(1, []);
+    s.frame.frontmostApp = "Google Chrome";
+    const calls: string[] = [];
+    const cascade = new DecisionCascade(
+      () => s,
+      undefined,
+      undefined,
+      async () => [[250 / 1148, 159 / 672, 34 / 1148, 10 / 672]],
+    );
+    const loop = new LiveLoop({
+      os: "macos",
+      cascade,
+      getCoordinateSpace: () => "norm1000",
+      frames: {
+        latest: () => s.frame,
+        capture: async () => s.frame,
+        waitFresh: async () => ({ frame: s.frame, fresh: true }),
+      },
+      model: {
+        async *streamFast() {
+          calls.push("fast");
+          yield kind === "off-target" ? "click 234 183\n" : "click 233 244\n";
+        },
+        async completeSlow() {
+          calls.push("slow");
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 2,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 8192;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(command) {
+          calls.push(command.verb);
+          return {
+            command,
+            ok: false,
+            error: "lease_preempted",
+            startedAt: Date.now(),
+            finishedAt: Date.now(),
+          };
+        },
+      },
+    });
+    try {
+      const ev = await loop.submitTask("点击页面上的 Videos", "voice");
+      expect(calls).toEqual(
+        kind === "off-target" ? ["fast"] : ["fast", "click"],
+      );
+      expect(ev.status).toBe(kind === "off-target" ? "failed" : "paused");
+    } finally {
+      await loop.close();
+    }
+  },
+);

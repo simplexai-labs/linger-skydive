@@ -1982,6 +1982,7 @@ export class LiveLoop {
       // Only final requests and a single browser handoff can enter
       // navigation. New speech cancels the handoff, unlike frame-change notes.
       let proposal: CascadeProposal | undefined;
+      let clickGuard: ((x: number, y: number) => boolean) | undefined;
       if (
         (step === 1 || afterHandoff) &&
         this.#cascade &&
@@ -2007,9 +2008,27 @@ export class LiveLoop {
               proposal.stage === "activate-browser"))
         )
           proposal = undefined;
+        if (
+          !proposal &&
+          currentFrame &&
+          !this.#hasPendingLiveSpeech &&
+          !signal.aborted
+        ) {
+          const hint = await this.#cascade.fastHint(
+            goal,
+            currentFrame,
+            coordSpace,
+            signal,
+          );
+          if (hint && !this.#hasPendingLiveSpeech && !signal.aborted) {
+            userText += "\n" + hint.text;
+            clickGuard = hint.accepts;
+          }
+        }
         this.#logger?.info("skydive.live.cascade", {
           taskId: handle.taskId,
           stage: proposal?.stage ?? "fallback",
+          ...(clickGuard ? { guarded: true } : {}),
           ...(!proposal
             ? { observation: this.#cascade.observationStatus(currentFrame) }
             : {}),
@@ -2024,6 +2043,7 @@ export class LiveLoop {
           "\nOnly annotate the visible target using a colored overlay. No mouse, keyboard, app or navigation actions. If uncertain, ask for clarification.";
       const stepRes = await this.#runFastStep({
         annotationOnly,
+        clickGuard,
         proposal,
         handle,
         step,
@@ -2079,6 +2099,22 @@ export class LiveLoop {
           status: "failed",
           reason: stepRes.fatalErrorReason,
         };
+      }
+
+      // A planner retry cannot repair a lost actuator lease. End the task
+      // so its release-only command can settle any outstanding reservations.
+      const blocked = stepRes.results.find(
+        (r) =>
+          !r.ok &&
+          (r.error === "lease_preempted" || r.error === "stale_lease_epoch"),
+      );
+      if (blocked) {
+        this.#logger?.warn?.("skydive.live.actuation_blocked", {
+          taskId: handle.taskId,
+          step,
+          reason: blocked.error,
+        });
+        return { steps: step, status: "paused", reason: blocked.error };
       }
 
       prevExecutedInfos = [...stepRes.executedInfos];
@@ -2513,6 +2549,28 @@ export class LiveLoop {
           );
       }
 
+      // Fast may switch capture when AX was missing on the original screen.
+      // Rebind exactly once on the resulting working view, before any click.
+      if (
+        step === 1 &&
+        !proposal &&
+        this.#cascade &&
+        !this.#hasPendingLiveSpeech &&
+        !taskHadAnyError &&
+        guiResults.length === 1 &&
+        guiResults[0]!.ok &&
+        guiResults[0]!.command.verb === "switch_display" &&
+        postFrame &&
+        currentFrame === postFrame &&
+        !postFrame.secureInput &&
+        postFrame.activeDisplayId !== beforeAction?.activeDisplayId &&
+        postFrame.activeDisplayId === guiResults[0]!.command.args.display
+      ) {
+        afterHandoff = true;
+        pendingFrames = [postFrame];
+        continue;
+      }
+
       // Fast stop conditions (§9.6).
       const burstCapReached = burst >= maxBurst;
       const maxStepsReached = step >= maxSteps;
@@ -2920,6 +2978,7 @@ export class LiveLoop {
 
   async #runFastStep(input: {
     readonly annotationOnly?: boolean;
+    readonly clickGuard?: (x: number, y: number) => boolean;
     readonly proposal?: CascadeProposal;
     readonly lastClick?: PriorClick;
     readonly attempts?: readonly PriorClick[];
@@ -3129,6 +3188,21 @@ export class LiveLoop {
             }
           }
           continue;
+        }
+
+        if (
+          input.clickGuard &&
+          ["click", "double_click", "right_click"].includes(cmd.verb) &&
+          !input.clickGuard(Number(cmd.args.x), Number(cmd.args.y))
+        ) {
+          // A stale or contradictory point is not a reason to click elsewhere.
+          fatalErrorReason = "target_position_unconfirmed";
+          stopStepCommands = true;
+          this.#logger?.info("skydive.live.target_position_unconfirmed", {
+            taskId: handle.taskId,
+            step,
+          });
+          break;
         }
 
         if (input.annotationOnly && cmd.kind === "gui") {

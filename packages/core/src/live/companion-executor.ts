@@ -877,22 +877,14 @@ export class CompanionExecutor implements LiveExecutor {
       return;
     }
     const cmdId = this.#randomId();
-    const captureMonotonicMs = this.#latestMeta?.capture_monotonic_ms;
-    const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
+    // Match macOS isHeldInputCleanup exactly. Capture metadata would
+    // turn a release into a new action tied to a stale frame/lease.
     const payload: ComputerCommandsData = {
       cmd_id: cmdId,
       mode,
       frame_seq: this.#latestMeta?.seq ?? 0,
       frame_gen: this.#latestMeta?.frame_gen ?? 0,
       batch_seq: ++this.#batchSeq,
-      ...(captureMonotonicMs !== undefined &&
-      Number.isFinite(captureMonotonicMs)
-        ? { input_capture_monotonic_ms: captureMonotonicMs }
-        : {}),
-      ...(captureNtpMs !== undefined && Number.isFinite(captureNtpMs)
-        ? { input_capture_ntp_ms: captureNtpMs }
-        : {}),
-      ...(this.#taskLease ? { lease_epoch: this.#taskLease.epoch } : {}),
       cmds: [{ line: "release all", verb: "release", args: ["all"] }],
     };
     const releaseTimeout = Math.min(
@@ -3230,6 +3222,7 @@ export class CompanionExecutor implements LiveExecutor {
   async alignNavigationFrame(
     frame: LiveFrame,
     signal: AbortSignal,
+    budgetMs = 80,
   ): Promise<void> {
     const meta = this.#latestMeta;
     if (
@@ -3257,7 +3250,7 @@ export class CompanionExecutor implements LiveExecutor {
     }
     await this.#waitForAxBundleAlign(
       meta.frontmost_bundle_id,
-      80,
+      Math.min(240, budgetMs),
       signal,
       meta.seq,
     );

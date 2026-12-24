@@ -408,3 +408,74 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
     executor.dispose();
   });
 });
+
+it("recovers after uncertain input and takeover using the Mac cleanup-only payload", async () => {
+  const sent: ComputerCommandsData[] = [];
+  const session = "recovery";
+  const executor: CompanionExecutor = new CompanionExecutor({
+    getSessionId: () => session,
+    getMode: () => "drive",
+    transport: {
+      isClientConnected: true,
+      sendJson(type, data) {
+        if (type !== "computer.commands") return true;
+        const p = data as unknown as ComputerCommandsData;
+        sent.push(p);
+        // PrivacyAndFence.swift, ComputerCommandsPayload.isHeldInputCleanup.
+        const cleanup =
+          p.cmds.length === 1 &&
+          p.cmds[0]?.line === "release all" &&
+          p.input_capture_monotonic_ms === undefined &&
+          p.input_capture_ntp_ms === undefined &&
+          p.input_capture_pid === undefined &&
+          !p.stream_updates?.length;
+        const code =
+          sent.length === 1
+            ? "effect_unknown"
+            : p.cmds[0]?.verb === "release" && !cleanup
+              ? "stale_lease_epoch"
+              : "ok";
+        queueMicrotask(() =>
+          executor.onCommandResult({
+            cmd_id: p.cmd_id,
+            ok: code === "ok",
+            code,
+            status: code === "ok" ? "succeeded" : "error",
+          }),
+        );
+        return true;
+      },
+    },
+  });
+  try {
+    executor.onFrameMeta({ ...makeFrameMeta(), capture_ntp_ms: Date.now() });
+    executor.beginTask();
+    const signal = new AbortController().signal;
+    const outcome = await executor.execute(
+      parseLiveCommand('type "皮卡丘"')!,
+      makeFrame(),
+      signal,
+    );
+    expect(outcome.ok).toBe(false);
+    expect(executor.hasUnsettledInput(session)).toBe(true);
+    await executor.endTask();
+    expect(executor.hasUnsettledInput(session)).toBe(false);
+    executor.beginTask();
+    const next = await executor.execute(
+      parseLiveCommand("click 234 244")!,
+      makeFrame(),
+      signal,
+    );
+    expect(next.ok).toBe(true);
+    expect(sent.map((p) => p.cmds[0]?.verb)).toEqual([
+      "type",
+      "release",
+      "click",
+    ]);
+    expect(sent[2]?.lease_epoch).toBeGreaterThan(sent[0]!.lease_epoch!);
+    expect(sent[2]?.input_capture_monotonic_ms).toBe(1000);
+    await executor.endTask();
+  } finally {
+    executor.dispose();
+  }
+});

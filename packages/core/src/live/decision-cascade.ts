@@ -170,7 +170,7 @@ function withoutFillers(goal: string) {
     .normalize("NFKC")
     .trim()
     .replace(
-      /^(?:(?:呃+|嗯+|哦+|现在|然后|请|帮我|麻烦|你帮我|please )[,，\s]*)+/u,
+      /^(?:(?:呃+|嗯+|哦+|你现在|现在|然后|请|帮我|麻烦|你帮我|please )[,，\s]*)+/u,
       "",
     )
     .replace(/[。！!]+$/u, "")
@@ -371,10 +371,12 @@ function browserDestination(text: string, frame: LiveFrame) {
 
 function searchTerm(text: string) {
   const match =
-    /^(?:搜索|搜一下|搜一搜|search (?:for )?)(?:一下)?\s*(?:呃+|嗯+)?\s*(.*)$/iu.exec(
+    /^(?:重新)?(?:搜索|搜一下|搜一搜|search (?:for )?)(?:一下)?\s*(?:呃+|嗯+)?\s*(.*)$/iu.exec(
       text,
     );
-  const term = match?.[1]?.trim();
+  const term = match?.[1]
+    ?.trim()
+    .replace(/(?<!贴|网|酒|清|迪|书|氧|唱)吧$/u, "");
   if (
     !term ||
     term.length > 80 ||
@@ -459,6 +461,7 @@ export class DecisionCascade {
     private readonly align?: (
       frame: LiveFrame,
       signal: AbortSignal,
+      budgetMs?: number,
     ) => Promise<void>,
     private readonly lookup?: ScreenTextLookup,
   ) {}
@@ -472,11 +475,91 @@ export class DecisionCascade {
       latest.meta.seq !== frame.companionSeq ||
       latest.ax.frame_seq !== frame.companionSeq
     )
-      return "out_of_sync";
+      return latest.meta.seq !== frame.companionSeq
+        ? "newer_capture"
+        : "ax_pending";
     if (latest.ax.truncated) return "incomplete";
     if (latest.ax.elements.some((e) => e.in_dialog)) return "dialog";
     if (!latest.ax.elements.length) return "empty";
     return "present";
+  }
+
+  // An OCR result can restrict Fast's own click proposal but never dispatch
+  // one. Keep the point in the model's coordinate space, including the mosaic.
+  async fastHint(
+    goal: string,
+    frame: LiveFrame,
+    space: ResolvedCoordinateSpace,
+    signal: AbortSignal,
+  ): Promise<
+    { text: string; accepts?: (x: number, y: number) => boolean } | undefined
+  > {
+    if (signal.aborted || frame.secureInput || /[\r\n]/u.test(goal)) return;
+    const text = navigationText(goal);
+    const snapshot = this.read();
+    if (!snapshot || snapshot.meta.secure_input || excluded.test(text)) return;
+    const { meta } = snapshot;
+    const current = () => {
+      const live = this.read()?.meta;
+      return (
+        !signal.aborted &&
+        !!live &&
+        !live.secure_input &&
+        live.display_id === frame.activeDisplayId &&
+        live.frame_gen === frame.frameGen &&
+        live.capture_pid === meta.capture_pid &&
+        live.frontmost_bundle_id === meta.frontmost_bundle_id &&
+        live.seq === frame.companionSeq
+      );
+    };
+    if (
+      !current() ||
+      (frame.capturePid !== undefined && frame.capturePid !== meta.capture_pid)
+    )
+      return;
+    if (searchTerm(text))
+      return {
+        text: "For a web search, if you can identify the search provider on screen, use one open_url to its HTTPS search endpoint with the exact requested query URL-encoded. Do not navigate to an unverified host. Typing without submitting is not a completed search.",
+      };
+    const req = directRequest(text);
+    if (
+      !req ||
+      req.effect !== "activate" ||
+      req.side ||
+      req.scope ||
+      !frame.frontmostApp ||
+      !isBrowser(frame.frontmostApp) ||
+      !this.lookup ||
+      gridIndex(req.name) ||
+      req.name.length > 64 ||
+      req.name.length < 2
+    )
+      return;
+    try {
+      const budget = AbortSignal.any([signal, AbortSignal.timeout(1100)]);
+      const matches = await this.lookup(frame, req.name, budget);
+      if (budget.aborted || !current() || matches.length !== 1) return;
+      const b = matches[0]!;
+      if (!fromImage(b, meta, frame)) return;
+      const w = space === "norm1000" ? 1000 : frame.width;
+      const h = space === "norm1000" ? 1000 : frame.height;
+      const x = (b[0] + b[2] / 2) * w,
+        y = (b[1] + b[3] / 2) * h;
+      return {
+        text:
+          "The requested text is centered at " +
+          Math.round(x) +
+          " " +
+          Math.round(y) +
+          " in this image. Verify it is the requested clickable control before acting. Do not reuse old coordinates.",
+        accepts: (px, py) =>
+          current() &&
+          Math.abs(px - x) <= (b[2] * w) / 2 + 1 &&
+          Math.abs(py - y) <= (b[3] * h) / 2 + 1,
+      };
+    } catch {
+      return;
+    }
   }
 
   // No speech fragments or coordinates go to the helper during speculation.
@@ -487,6 +570,17 @@ export class DecisionCascade {
     signal: AbortSignal,
   ): Promise<boolean> {
     const text = navigationText(partial);
+    // Start gathering evidence while the user is still speaking. No input,
+    // request text, or screen data is sent to the scoring endpoint here.
+    if (
+      frame &&
+      !frame.secureInput &&
+      !signal.aborted &&
+      (directRequest(text) || searchTerm(text) || isNavigationRequest(text))
+    )
+      void this.align?.(frame, signal, 80).catch(() => undefined);
+    if (/^(?:重新)?(?:搜索|搜一下|搜一搜|search)(?:一下)?$/iu.test(text))
+      return true;
     if (
       directRequest(text)?.effect === "mark" ||
       searchTerm(text) ||
@@ -597,7 +691,13 @@ export class DecisionCascade {
       )
     )
       return;
-    await this.align?.(frame, signal);
+    // Only a grounded request gets the longer native scan budget. Ordinary
+    // conversation and complex plans must not wait for a slow browser tree.
+    await this.align?.(
+      frame,
+      signal,
+      request || searchTerm(text) || indirect || navigationEligible ? 240 : 80,
+    );
     if (signal.aborted) return;
     const obs = this.read();
     if (!obs) return;

@@ -891,8 +891,8 @@ export class LiveSkydiveHost extends EventEmitter {
                 return { meta, ax };
               },
               options.navigation.score,
-              (frame, signal) =>
-                this.#executor.alignNavigationFrame(frame, signal),
+              (frame, signal, budget) =>
+                this.#executor.alignNavigationFrame(frame, signal, budget),
               options.navigation.lookup,
             ),
             beginCascadeStep: () => this.#resetFastStepGuard(),
