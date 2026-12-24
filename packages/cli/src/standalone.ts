@@ -21,7 +21,7 @@ import {
   type SkydiveHostProvisionPayload,
   type SkydiveHostProvisionSpeech,
   type SkydiveLogger,
-} from "@open-skydive/core";
+} from "@linger-skydive/core";
 import {
   buildProvisionFromLingerHome,
   defaultLingerHomeDir,
@@ -84,7 +84,7 @@ export interface StandaloneVoiceStatus {
 }
 
 export function defaultStandaloneRoot(): string {
-  return path.join(os.homedir(), ".open-skydive");
+  return path.join(os.homedir(), ".linger-skydive");
 }
 
 export function defaultStandaloneConfigPath(
@@ -227,7 +227,7 @@ export function formatStartupSummary(options: {
       lines.push(
         provision.speech.stt
           ? `  本地语音 (STT):  SenseVoice (${provision.speech.stt.baseUrl})`
-          : "  本地语音 (STT):  未就绪（可运行 open-skydive setup-voice 下载独立语音模型）",
+          : "  本地语音 (STT):  未就绪（可运行 linger-skydive setup-voice 下载独立语音模型）",
       );
       if (provision.speech.tts) {
         lines.push(`  本地合成 (TTS):  ${provision.speech.tts.baseUrl}`);
@@ -572,7 +572,7 @@ function autoDiscoverMacCompanionApp(): string | undefined {
       "macos",
       ".build",
       "staged",
-      "OpenSkydiveOverlay.app",
+      "LingerSkydiveOverlay.app",
     ),
     "/Applications/Linger.app/Contents/Resources/skydive/native/LingerSkydive.app",
   ];
@@ -882,7 +882,7 @@ export async function runStandalone(
         "MacOS",
         path.basename(resolvedApp) === "LingerSkydive.app"
           ? "linger-skydive"
-          : "OpenSkydiveOverlay",
+          : "LingerSkydiveOverlay",
       )
     : undefined;
 

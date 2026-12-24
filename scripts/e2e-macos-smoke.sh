@@ -45,15 +45,15 @@ bash "$ROOT_DIR/scripts/package-macos-app.sh" --profile standalone --out "$WORK_
 
 echo "==> [3/5] Verifying flat zero-dep direct swiftc compilation ($SWIFT_TARGET)..."
 DIRECT_BIN="$WORK_DIR/linger-skydive-direct"
-swiftc -O -j 2 -package-name OpenSkydiveMacOS -target "$SWIFT_TARGET" \
+swiftc -O -j 2 -package-name LingerSkydiveMacOS -target "$SWIFT_TARGET" \
   "$NATIVE_DIR"/Sources/SkydiveKit/*.swift \
   "$NATIVE_DIR"/Sources/SkydiveApp/main.swift \
   -o "$DIRECT_BIN"
 file "$DIRECT_BIN"
 
 echo "==> [4/5] Checking both package entries and embedded resources..."
-OVERLAY_APP="$WORK_DIR/OpenSkydiveOverlay.app"
-OVERLAY_EXE="$OVERLAY_APP/Contents/MacOS/OpenSkydiveOverlay"
+OVERLAY_APP="$WORK_DIR/LingerSkydiveOverlay.app"
+OVERLAY_EXE="$OVERLAY_APP/Contents/MacOS/LingerSkydiveOverlay"
 FIXTURE_EXE="$WORK_DIR/FixtureApp.app/Contents/MacOS/FixtureApp"
 test -x "$OVERLAY_EXE" && test -x "$FIXTURE_EXE"
 test -x "$OVERLAY_APP/Contents/SharedSupport/SkydiveHelper.app/Contents/MacOS/SkydiveHelper"
@@ -216,7 +216,7 @@ try:
     tcc_ok = (perms.get("screen_recording") == "granted" and perms.get("accessibility") == "granted")
     if not tcc_ok:
         msg = (
-            "TCC preflight missing Screen Recording and/or Accessibility permission for OpenSkydiveOverlay.\n"
+            "TCC preflight missing Screen Recording and/or Accessibility permission for LingerSkydiveOverlay.\n"
             "Grant both in System Settings -> Privacy & Security (or run inside an authorized Aqua GUI session),\n"
             "or pass --allow-no-tcc in headless CI."
         )

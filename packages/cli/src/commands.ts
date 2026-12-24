@@ -22,7 +22,7 @@ import {
   type SkydiveLogger,
   type SkydiveMode,
   type SkydiveModelProvider,
-} from "@open-skydive/core";
+} from "@linger-skydive/core";
 
 export interface DemoCheckResult {
   readonly name: string;
@@ -540,7 +540,7 @@ export function defaultStorageDirectory(
       env.APPDATA && win32.isAbsolute(env.APPDATA)
         ? env.APPDATA
         : win32.join(home, "AppData", "Roaming");
-    return win32.join(data, "OpenSkydive", "skydive-account");
+    return win32.join(data, "LingerSkydive", "skydive-account");
   }
   const data =
     platform === "darwin"
@@ -548,7 +548,7 @@ export function defaultStorageDirectory(
       : env.XDG_DATA_HOME && posix.isAbsolute(env.XDG_DATA_HOME)
         ? env.XDG_DATA_HOME
         : posix.join(home, ".local", "share");
-  return posix.join(data, "OpenSkydive", "skydive-account");
+  return posix.join(data, "LingerSkydive", "skydive-account");
 }
 
 export function serveStorage(
@@ -602,7 +602,7 @@ export async function runServe(
         "MacOS",
         basename(opts.launchApp) === "LingerSkydive.app"
           ? "linger-skydive"
-          : "OpenSkydiveOverlay",
+          : "LingerSkydiveOverlay",
       )
     : undefined;
   if (companion && !existsSync(companion))

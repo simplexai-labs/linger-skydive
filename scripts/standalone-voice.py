@@ -5,17 +5,17 @@ Standalone local voice setup & OpenAI-compatible ASR server.
 Mode 2 (no Linger installation required):
   1) One-command setup (zero 2GB PyTorch!):
        python3 scripts/standalone-voice.py --setup
-     - Creates ~/.open-skydive/venv (prefers `uv`, falls back to `python3 -m venv`)
+     - Creates ~/.linger-skydive/venv (prefers `uv`, falls back to `python3 -m venv`)
      - Installs `sherpa-onnx`, `numpy`, `soundfile`, and `--no-deps silero-vad`
      - Downloads SenseVoice-Small int8 (`model.int8.onnx` + `tokens.txt`) from
        hf-mirror.com (primary) / huggingface.co (fallback) into
-       ~/.open-skydive/models/sensevoice/
+       ~/.linger-skydive/models/sensevoice/
 
   2) Status check:
        python3 scripts/standalone-voice.py --status
 
   3) Run local OpenAI-compatible STT server (`POST /v1/audio/transcriptions`):
-       ~/.open-skydive/venv/bin/python scripts/standalone-voice.py --serve --port 18791
+       ~/.linger-skydive/venv/bin/python scripts/standalone-voice.py --serve --port 18791
 """
 import argparse
 import io
@@ -31,7 +31,7 @@ from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-DEFAULT_ROOT = Path.home() / ".open-skydive"
+DEFAULT_ROOT = Path.home() / ".linger-skydive"
 SENSEVOICE_URLS = (
     "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
     "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",

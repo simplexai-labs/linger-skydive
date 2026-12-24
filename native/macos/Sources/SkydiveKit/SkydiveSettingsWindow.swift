@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Standalone settings snapshot persisted in `~/.open-skydive/config.json`.
+/// Standalone settings snapshot persisted in `~/.linger-skydive/config.json`.
 struct StandaloneSettingsSnapshot {
     var lingerHomeDir: String = (NSHomeDirectory() as NSString).appendingPathComponent(".simplexai")
     var visionProvider: String = "openai-compatible"
@@ -33,7 +33,7 @@ struct StandaloneSettingsSnapshot {
 
     static var configURL: URL {
         URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent(".open-skydive", isDirectory: true)
+            .appendingPathComponent(".linger-skydive", isDirectory: true)
             .appendingPathComponent("config.json")
     }
 
@@ -577,7 +577,7 @@ private struct SkydiveSettingsRootView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(LingerTheme.inkPrimary)
                 }
-                Text("~/.open-skydive/config.json")
+                Text("~/.linger-skydive/config.json")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(LingerTheme.inkFaint)
                     .lineLimit(1)

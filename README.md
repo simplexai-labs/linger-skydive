@@ -11,7 +11,7 @@
 <h1 align="center">Linger-Skydive</h1>
 
 <p align="center">
-  <b>Open-source Skydive engine (<code>@open-skydive/core</code>) and native macOS 14+ overlay — built for <a href="https://github.com/simplexai-labs/linger">Linger</a>, embeddable in any agent runtime.</b>
+  <b>Open-source Skydive engine (<code>@linger-skydive/core</code>) and native macOS 14+ / Windows 11 companion — built for <a href="https://github.com/simplexai-labs/linger">Linger</a>, embeddable in any agent runtime.</b>
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/open-skydive-hero.gif" width="520" alt="Linger-Skydive in motion: summon the Liquid Glass Skydive capsule with Option+Space, type or speak your goal, and watch the virtual cursor complete the task.">
+  <img src="docs/assets/linger-skydive-hero.gif" width="520" alt="Linger-Skydive in motion: summon the Liquid Glass Skydive capsule with Option+Space, type or speak your goal, and watch the virtual cursor complete the task.">
 </p>
 
 - **A native macOS screen sidekick.** Press `Option+Space` anywhere to summon a Liquid Glass capsule that sees your screen, guides you with live callouts, or drives apps alongside you.
@@ -55,7 +55,7 @@ Evaluated head to head against [`walidboulanouar/freefall`](https://github.com/w
 
 ## Quickstart
 
-|                    | **Option 1: Inside [Linger Desktop](https://github.com/simplexai-labs/linger)** _(Recommended · **Coming Soon**)_       | **Option 2: Standalone CLI / Embed (`@open-skydive/core`)** _(Available Today)_ |
+|                    | **Option 1: Inside [Linger Desktop](https://github.com/simplexai-labs/linger)** _(Recommended · **Coming Soon**)_       | **Option 2: Standalone CLI / Embed (`@linger-skydive/core`)** _(Available Today)_ |
 | :----------------- | :---------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------ |
 | **Experience**     | **Zero compilation** — pre-signed `.app` bundle, guided macOS permission cards, shared memory & approval cards          | Build locally with `Node >= 22`, `pnpm`, and Swift (`xcode-select --install`)   |
 | **Models & Voice** | One-click local **Qwen4-35B-A3B** ([PolyStrata](https://github.com/simplexai-labs/PolyStrata)) / BYOK + voice key reuse | Connect any OpenAI-compatible VLM, OpenAI, Anthropic, Gemini, or Codex CLI      |
@@ -77,8 +77,8 @@ pnpm check
 bash scripts/package-macos-app.sh --profile standalone --out native/macos/.build/staged --verify
 
 # Launch the native companion with your running local vision model
-pnpm open-skydive serve \
-  --launch native/macos/.build/staged/OpenSkydiveOverlay.app \
+pnpm linger-skydive serve \
+  --launch native/macos/.build/staged/LingerSkydiveOverlay.app \
   --provider openai-compatible \
   --base-url http://127.0.0.1:18100/v1 \
   --model qwen4-35b-a3b \
@@ -88,8 +88,8 @@ pnpm open-skydive serve \
 To run with a signed-in **Codex CLI** (`gpt-6.3-astra` or `gpt-6.2-sol`):
 
 ```bash
-pnpm open-skydive serve \
-  --launch native/macos/.build/staged/OpenSkydiveOverlay.app \
+pnpm linger-skydive serve \
+  --launch native/macos/.build/staged/LingerSkydiveOverlay.app \
   --provider codex-cli --model gpt-6.3-astra --mode drive
 ```
 
@@ -98,10 +98,10 @@ See [the Codex adapter guide](docs/codex-adapter.md) for streaming and recovery 
 
 ## Embed in Your App
 
-Drop `@open-skydive/core` into any Node.js or Electron app (zero `process.env` reads):
+Drop `@linger-skydive/core` into any Node.js or Electron app (zero `process.env` reads):
 
 ```ts
-import { SkydiveEngine, createModelAdapter } from "@open-skydive/core";
+import { SkydiveEngine, createModelAdapter } from "@linger-skydive/core";
 
 const engine = new SkydiveEngine({
   modelAdapter: createModelAdapter({
@@ -116,14 +116,14 @@ const engine = new SkydiveEngine({
 });
 
 const socketPath = await engine.start();
-// Launch OpenSkydiveOverlay with SKYDIVE_CONTROL_SOCKET=socketPath and SKYDIVE_CONTROL_TOKEN=engine.authToken
+// Launch LingerSkydiveOverlay with SKYDIVE_CONTROL_SOCKET=socketPath and SKYDIVE_CONTROL_TOKEN=engine.authToken
 engine.open();
-await engine.runTurn("Open Skydive Release Notes");
+await engine.runTurn("Open Linger Release Notes");
 ```
 
 For non-Node runtimes (Python, Go, Rust), connect directly to `control.sock` using the wire protocol in [`packages/core/src/protocol/`](packages/core/src/protocol/).
 
 ## License
 
-- **`Linger-Skydive` (`@open-skydive/core`, `@open-skydive/cli`, and `native/macos`):** [MIT License](LICENSE).
+- **`Linger-Skydive` (`@linger-skydive/core`, `@linger-skydive/cli`, `native/macos`, and `native/windows`):** [MIT License](LICENSE).
 - **[Linger](https://github.com/simplexai-labs/linger) (host desktop application & TeamHub platform):** [Linger Open Source License](https://github.com/simplexai-labs/linger/blob/main/LICENSE) (Apache 2.0 with additional hosted-service and frontend-branding conditions).

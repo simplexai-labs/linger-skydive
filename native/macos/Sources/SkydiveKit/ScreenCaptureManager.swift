@@ -660,7 +660,7 @@ struct ClickObservation {
 public enum SelfExclusionHelper {
     public static let defaultExcludedHelperBundleIDs: Set<String> = [
         "com.heylinger.skydive",
-        "com.heylinger.open-skydive",
+        "com.heylinger.linger-skydive",
         "com.heylinger.window-share",
     ]
 
@@ -752,7 +752,7 @@ public enum SelfExclusionHelper {
 
     /// Returns applications matching the current companion process PID or bundle ID
     /// (plus `LingerWindowShare.app` / `FloatingPIP`) so `SCContentFilter` never captures
-    /// `LingerSkydive.app`, `OpenSkydiveOverlay.app`, or `LingerWindowShare.app`.
+    /// `LingerSkydive.app`, `LingerSkydiveOverlay.app`, or `LingerWindowShare.app`.
     public static func matchingSelfApplications(
         in applications: [SCRunningApplication],
         pid: pid_t = ProcessInfo.processInfo.processIdentifier,

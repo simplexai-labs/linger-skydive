@@ -4,7 +4,7 @@ import { runSetupStandaloneVoice, runStandalone } from "./standalone.js";
 function printUsage(): void {
   process.stdout.write(
     [
-      "Usage: open-skydive <command> [options]",
+      "Usage: linger-skydive <command> [options]",
       "",
       "Commands:",
       "  demo                 Run headless fake-brain UDS + safety verification",
@@ -40,7 +40,7 @@ function printUsage(): void {
       "  --print-token        Print generated token to stdout (dev only)",
       "",
       "Session memory:",
-      "  Defaults to skydive-account under OpenSkydive's user data directory.",
+      "  Defaults to skydive-account under LingerSkydive's user data directory.",
       "  Set SKYDIVE_STORAGE_PATH to a private directory, or :memory: to disable persistence.",
       "",
     ].join("\n"),
@@ -96,8 +96,8 @@ export async function main(
 const isMain =
   process.argv[1]?.endsWith("cli.js") ||
   process.argv[1]?.endsWith("cli.ts") ||
-  process.argv[1]?.endsWith("open-skydive.mjs") ||
-  process.argv[1]?.endsWith("open-skydive.js");
+  process.argv[1]?.endsWith("linger-skydive.mjs") ||
+  process.argv[1]?.endsWith("linger-skydive.js");
 if (isMain) {
   main().then(
     (code) => {

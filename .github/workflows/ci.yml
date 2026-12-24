@@ -41,8 +41,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test
-      - run: pnpm open-skydive demo
-      - run: pnpm open-skydive doctor
+      - run: pnpm linger-skydive demo
+      - run: pnpm linger-skydive doctor
 
   macos-swift:
     name: macOS Swift Companion
@@ -60,7 +60,7 @@ jobs:
       - run: swift build -c release --package-path native/macos
       - name: Verify flat zero-dependency swiftc build
         run: |
-          swiftc -O -package-name OpenSkydiveMacOS -target arm64-apple-macos14.0 \
+          swiftc -O -package-name LingerSkydiveMacOS -target arm64-apple-macos14.0 \
             native/macos/Sources/SkydiveKit/*.swift \
             native/macos/Sources/SkydiveApp/main.swift \
             -o "${RUNNER_TEMP}/linger-skydive-flat"

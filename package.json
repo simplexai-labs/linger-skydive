@@ -1,5 +1,5 @@
 {
-  "name": "open-skydive",
+  "name": "linger-skydive",
   "version": "0.1.0",
   "license": "MIT",
   "private": true,
@@ -15,9 +15,9 @@
     "test": "vitest run --config vitest.config.ts",
     "format": "prettier . --write",
     "format:check": "prettier . --check",
-    "open-skydive": "node packages/cli/bin/open-skydive.mjs",
-    "standalone": "node packages/cli/bin/open-skydive.mjs standalone",
-    "standalone:configure": "node packages/cli/bin/open-skydive.mjs standalone --configure",
+    "linger-skydive": "node packages/cli/bin/linger-skydive.mjs",
+    "standalone": "node packages/cli/bin/linger-skydive.mjs standalone",
+    "standalone:configure": "node packages/cli/bin/linger-skydive.mjs standalone --configure",
     "check:brand": "node scripts/check-brand.mjs",
     "check": "pnpm build && pnpm typecheck && pnpm lint && pnpm test && pnpm check:brand"
   },

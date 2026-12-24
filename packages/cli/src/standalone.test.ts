@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { buildProvisionVoiceConfig } from "@open-skydive/core";
+import { buildProvisionVoiceConfig } from "@linger-skydive/core";
 import {
   buildProvisionFromLingerHome,
   discoverLingerHomeInventory,

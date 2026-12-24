@@ -304,6 +304,6 @@ final class ShortcutAgentTests: XCTestCase {
     }
 
     func testStandaloneHasNoBackgroundHost() {
-        XCTAssertNil(ShortcutIdentity.host(of: URL(fileURLWithPath: "/Applications/OpenSkydiveOverlay.app")))
+        XCTAssertNil(ShortcutIdentity.host(of: URL(fileURLWithPath: "/Applications/LingerSkydiveOverlay.app")))
     }
 }

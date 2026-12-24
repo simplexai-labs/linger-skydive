@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "OpenSkydiveMacOS",
+    name: "LingerSkydiveMacOS",
     platforms: [
         .macOS(.v14),
     ],
@@ -12,7 +12,7 @@ let package = Package(
             targets: ["SkydiveKit"]
         ),
         .executable(
-            name: "OpenSkydiveOverlay",
+            name: "LingerSkydiveOverlay",
             targets: ["SkydiveApp"]
         ),
         .executable(name: "SkydiveHelper", targets: ["SkydiveHelper"]),

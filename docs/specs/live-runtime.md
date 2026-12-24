@@ -56,8 +56,8 @@ helper; changing the UDS wire protocol.
 
 ## 2. Package layout
 
-New code lives in `packages/core/src/live/` (inside `@open-skydive/core` so the
-existing `linger` sync pipeline `scripts/sync-open-skydive.mjs` carries it with
+New code lives in `packages/core/src/live/` (inside `@linger-skydive/core` so the
+existing `linger` sync pipeline `scripts/sync-linger-skydive.mjs` carries it with
 no new package plumbing). Exported from `packages/core/src/index.ts` as
 `live/*`.
 

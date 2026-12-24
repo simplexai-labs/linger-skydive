@@ -514,7 +514,7 @@ function computeFrameContentKey(bytes: Uint8Array): string {
 
 /**
  * Perceptual + SHA-256 content-hash frame deduplicator built on
- * `@open-skydive/core`'s `computeVisualDiffRatio` and `LIVE_PARAMS`.
+ * `@linger-skydive/core`'s `computeVisualDiffRatio` and `LIVE_PARAMS`.
  */
 export class PerceptualFrameDedup {
   private readonly diffThreshold: number;
