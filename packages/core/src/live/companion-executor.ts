@@ -3190,12 +3190,28 @@ export class CompanionExecutor implements LiveExecutor {
   ): Promise<void> {
     const meta = this.#latestMeta;
     if (
+      signal.aborted ||
+      !this.#transport.isClientConnected ||
       !meta?.frontmost_bundle_id ||
+      isProtectedBundleId(meta.frontmost_bundle_id) ||
+      isProtectedBundleId(meta.capture_bundle_id) ||
+      meta.frame_gen !== frame.frameGen ||
+      meta.capture_pid === undefined ||
+      (meta.capture_bundle_id && meta.capture_bundle_id !== meta.frontmost_bundle_id) ||
       meta.seq !== frame.companionSeq ||
       this.#isSecureInputActive(frame) ||
       this.#getMode() !== "drive"
     )
       return;
+    // Native AX publishing suppresses identical trees across frames. Ask
+    // for a scan of this exact observation instead of reusing old handles.
+    if (this.#latestAx?.frame_seq !== meta.seq) {
+      this.#transport.sendJson("computer.inspect.request", {
+        request_id: `grounding-${this.#randomId()}`,
+        tier: "standard",
+        ax_frame_seq: meta.seq,
+      });
+    }
     await this.#waitForAxBundleAlign(
       meta.frontmost_bundle_id,
       80,

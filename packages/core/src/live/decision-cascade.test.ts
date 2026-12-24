@@ -576,3 +576,36 @@ it("keeps interruption metadata in the audit trail without prompting Fast to rep
   expect(ledger.messages()[2]?.content).toBe("click 8 9");
   expect(ledger.turns.at(-1)?.text).toBe("# interrupted by user");
 });
+
+it("requests the current AX frame when the native companion deduplicates unchanged elements", async () => {
+  const prev = snapshot(1),
+    next = snapshot(2);
+  const requested: number[] = [];
+  const executor: CompanionExecutor = new CompanionExecutor({
+    transport: {
+      isClientConnected: true,
+      sendJson(type, data) {
+        if (type === "computer.inspect.request") {
+          const req = data as { ax_frame_seq: number };
+          requested.push(req.ax_frame_seq);
+          queueMicrotask(() => executor.onAxElements(next.ax));
+        }
+        return true;
+      },
+    },
+  });
+  executor.onFrameMeta(prev.meta);
+  executor.onAxElements(prev.ax);
+  executor.onFrameMeta(next.meta);
+  const signal = new AbortController().signal;
+  await executor.alignNavigationFrame(next.frame, signal);
+  expect(executor.latestAxElements?.table_id).toBe("t2");
+  await executor.alignNavigationFrame(next.frame, signal);
+  const hidden = snapshot(3);
+  executor.onFrameMeta({ ...hidden.meta, secure_input: true });
+  await executor.alignNavigationFrame(
+    { ...hidden.frame, secureInput: true },
+    signal,
+  );
+  expect(requested).toEqual([2]);
+});
