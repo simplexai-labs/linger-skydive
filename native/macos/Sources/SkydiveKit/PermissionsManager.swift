@@ -18,6 +18,8 @@ public enum SkydivePermissionAction: String, Codable, Sendable {
 
 public final class PermissionsManager: @unchecked Sendable {
     private let initialScreenRecordingGranted: Bool
+    private let lock = NSLock()
+    private var screenRecordingPrompted = false
 
     public init() {
         self.initialScreenRecordingGranted = CGPreflightScreenCaptureAccess()
@@ -27,6 +29,7 @@ public final class PermissionsManager: @unchecked Sendable {
         let screenOK = CGPreflightScreenCaptureAccess()
         let axOK = AXIsProcessTrusted()
         let micStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let prompted = lock.withLock { screenRecordingPrompted }
 
         let screenState = screenOK ? "granted" : "denied"
         let axState = axOK ? "granted" : "denied"
@@ -42,8 +45,10 @@ public final class PermissionsManager: @unchecked Sendable {
             micState = "denied"
         }
 
-        // macOS requires an app restart when Screen Recording is granted after launch.
-        let relaunchRequired = (!initialScreenRecordingGranted && screenOK)
+        // macOS caches Screen Recording denials per process until relaunch, so once
+        // the user has been prompted or sent to System Settings while denied, a
+        // relaunch is required for any new grant to take effect.
+        let relaunchRequired = !initialScreenRecordingGranted && (screenOK || prompted)
 
         return PermissionsSnapshot(
             screenRecording: screenState,
@@ -66,6 +71,9 @@ public final class PermissionsManager: @unchecked Sendable {
     ) {
         switch action {
         case .openSettings:
+            if permission == .screenRecording && !CGPreflightScreenCaptureAccess() {
+                lock.withLock { screenRecordingPrompted = true }
+            }
             openSystemSettings(for: permission)
             completion(currentStatus())
 
@@ -80,6 +88,7 @@ public final class PermissionsManager: @unchecked Sendable {
             case .screenRecording:
                 let granted = CGRequestScreenCaptureAccess()
                 if !granted && !CGPreflightScreenCaptureAccess() {
+                    lock.withLock { screenRecordingPrompted = true }
                     openSystemSettings(for: .screenRecording)
                 }
                 completion(currentStatus())

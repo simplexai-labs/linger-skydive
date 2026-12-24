@@ -1,4 +1,5 @@
 import { runDemo, runDoctor, runServe } from "./commands.js";
+import { runSetupStandaloneVoice, runStandalone } from "./standalone.js";
 
 function printUsage(): void {
   process.stdout.write(
@@ -9,6 +10,16 @@ function printUsage(): void {
       "  demo                 Run headless fake-brain UDS + safety verification",
       "  doctor               Verify Node runtime, 0700 UDS dir, and companion path",
       "  serve [options]      Start Skydive control socket server",
+      "  standalone [options] Launch standalone Skydive + local BYOK/Voice Settings UI",
+      "  setup-voice          One-click download standalone SenseVoice + Silero VAD",
+      "",
+      "Standalone options:",
+      "  --from-linger-home [dir]  Mode 1: reuse Linger BYOK/Qwen4 + SenseVoice + Silero VAD",
+      "  --standalone              Mode 2: standalone BYOK + local/cloud voice config",
+      "  --voice-mode <mode>       local-live | xai-live | gpt-live | gemini-live | off",
+      "  --ui-port <port>          Settings UI loopback port (default: 18790)",
+      "  --no-open-ui              Do not auto-open Settings UI in browser",
+      "  --launch <path.app>       Explicit macOS companion .app path",
       "",
       "Serve options:",
       "  --socket <path>      Custom UDS socket path (<104 bytes)",
@@ -62,6 +73,17 @@ export async function main(
   if (command === "serve") {
     await runServe(rest, env);
     return 0;
+  }
+
+  if (command === "standalone") {
+    await runStandalone(rest, env);
+    return 0;
+  }
+
+  if (command === "setup-voice") {
+    const res = await runSetupStandaloneVoice();
+    process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+    return res.ok ? 0 : 1;
   }
 
   process.stderr.write(`Unknown command: ${command}\n`);

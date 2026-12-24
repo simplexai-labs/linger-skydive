@@ -1,3 +1,4 @@
+import { existsSync, readdirSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
@@ -84,12 +85,29 @@ function expandSimplexHomeCandidates(
     "node_modules",
     ...subpkgParts,
   );
-  return [
+  const out = [
     desktopAgentPkgDir,
     path.join(desktopAgentPkgDir, target.nodeFile),
     modelsPkgDir,
     path.join(modelsPkgDir, target.nodeFile),
   ];
+  const nodeDepsRoot = path.join(homeBase, "infra", "node-deps");
+  if (existsSync(nodeDepsRoot)) {
+    try {
+      for (const entry of readdirSync(nodeDepsRoot)) {
+        const pkgDir = path.join(
+          nodeDepsRoot,
+          entry,
+          "node_modules",
+          ...subpkgParts,
+        );
+        out.push(pkgDir, path.join(pkgDir, target.nodeFile));
+      }
+    } catch {
+      // Ignore unreadable infra directory.
+    }
+  }
+  return out;
 }
 
 function resolveUserHomeDir(

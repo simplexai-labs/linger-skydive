@@ -154,7 +154,7 @@ final class GettingStartedController: NSObject, NSWindowDelegate {
             self.model = model
             let view = NSHostingView(rootView: GettingStartedView(model: model))
             let initialRect = permissionsOnly
-                ? NSRect(x: 0, y: 0, width: 420, height: 258)
+                ? NSRect(x: 0, y: 0, width: 420, height: 296)
                 : NSRect(x: 0, y: 0, width: 620, height: 502)
             let window = NSWindow(
                 contentRect: initialRect,

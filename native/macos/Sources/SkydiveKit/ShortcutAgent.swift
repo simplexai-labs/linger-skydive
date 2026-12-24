@@ -32,6 +32,16 @@ enum ShortcutIdentity {
     }
 
     static func host(of companion: URL) -> URL? {
+        if let rawHost = ProcessInfo.processInfo.environment["SKYDIVE_HOST_APP_PATH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawHost.isEmpty {
+            let explicit = URL(fileURLWithPath: rawHost).standardizedFileURL
+            if explicit.pathExtension == "app",
+               let id = Bundle(url: explicit)?.bundleIdentifier,
+               id.hasPrefix("com.simplexai.linger.") || id.hasPrefix("com.heylinger.") {
+                return explicit
+            }
+        }
         let normalized = companion.standardizedFileURL
         let candidates = [
             "Contents/Resources/skydive/native/LingerSkydive.app",

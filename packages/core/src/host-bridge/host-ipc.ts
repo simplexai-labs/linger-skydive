@@ -45,6 +45,13 @@ export interface SkydiveHostProvisionSpeech {
     readonly voice?: string;
     readonly apiKey?: string;
   };
+  readonly realtime?: {
+    readonly provider: "xai" | "openai" | "gemini";
+    readonly apiKey: string;
+    readonly model?: string;
+    readonly voice?: string;
+    readonly webSocketUrl?: string;
+  };
 }
 
 export interface SkydiveHostProvisionPreferences {
@@ -186,6 +193,35 @@ export function parseHostProvisionPayload(
 
   const stt = parseEndpoint(rawSpeech.stt);
   const tts = parseEndpoint(rawSpeech.tts);
+  let realtime: SkydiveHostProvisionSpeech["realtime"];
+  if (isRecord(rawSpeech.realtime)) {
+    const provider = rawSpeech.realtime.provider;
+    const apiKey =
+      typeof rawSpeech.realtime.apiKey === "string"
+        ? rawSpeech.realtime.apiKey.trim()
+        : "";
+    if (
+      (provider === "xai" || provider === "openai" || provider === "gemini") &&
+      apiKey
+    ) {
+      realtime = {
+        provider,
+        apiKey,
+        ...(typeof rawSpeech.realtime.model === "string" &&
+        rawSpeech.realtime.model.trim()
+          ? { model: rawSpeech.realtime.model.trim() }
+          : {}),
+        ...(typeof rawSpeech.realtime.voice === "string" &&
+        rawSpeech.realtime.voice.trim()
+          ? { voice: rawSpeech.realtime.voice.trim() }
+          : {}),
+        ...(typeof rawSpeech.realtime.webSocketUrl === "string" &&
+        rawSpeech.realtime.webSocketUrl.trim()
+          ? { webSocketUrl: rawSpeech.realtime.webSocketUrl.trim() }
+          : {}),
+      };
+    }
+  }
   const speech: SkydiveHostProvisionSpeech = {
     enabled: rawSpeech.enabled === true,
     ...(typeof rawSpeech.sileroVadOnnxPath === "string" &&
@@ -194,6 +230,7 @@ export function parseHostProvisionPayload(
       : {}),
     ...(stt ? { stt } : {}),
     ...(tts ? { tts } : {}),
+    ...(realtime ? { realtime } : {}),
   };
 
   const rawPrefs = isRecord(raw.preferences) ? raw.preferences : {};
@@ -291,16 +328,46 @@ export function buildProvisionVoiceConfig(
       ]
     : undefined;
 
+  const neuralVadFactory = () =>
+    tryLoadSileroVadBinding({
+      ...(extraPaths ? { extraPaths } : {}),
+    });
+
+  const rt = payload.speech.realtime;
+  if (rt) {
+    return {
+      voiceMode: "xai-live",
+      handsFree: true,
+      ...(rt.provider === "xai"
+        ? {
+            xaiConfig: {
+              apiKey: rt.apiKey,
+              ...(rt.model ? { model: rt.model } : {}),
+              ...(rt.voice ? { voice: rt.voice } : {}),
+              ...(rt.webSocketUrl ? { webSocketUrl: rt.webSocketUrl } : {}),
+            },
+          }
+        : {}),
+      realtimeConfig: {
+        provider: rt.provider,
+        apiKey: rt.apiKey,
+        ...(rt.model ? { model: rt.model } : {}),
+        ...(rt.voice ? { voice: rt.voice } : {}),
+        ...(rt.webSocketUrl ? { webSocketUrl: rt.webSocketUrl } : {}),
+      },
+      ...(stt ? { sttAdapter: stt } : {}),
+      ...(tts ? { ttsAdapter: tts } : {}),
+      neuralVadFactory,
+    };
+  }
+
   return {
     voiceMode: stt ? "local-live" : "off",
     handsFree: Boolean(stt),
     ...(stt ? { sttAdapter: stt } : {}),
     ...(tts ? { ttsAdapter: tts } : {}),
     ...(!stt ? { configError: "Local SenseVoice STT sidecar is not running." } : {}),
-    neuralVadFactory: () =>
-      tryLoadSileroVadBinding({
-        ...(extraPaths ? { extraPaths } : {}),
-      }),
+    neuralVadFactory,
   };
 }
 
@@ -350,7 +417,9 @@ export function buildHostIpcStatusSnapshot(
         }
       : {}),
     speechEnabled: provision.speech.enabled,
-    speechReady: provision.speech.enabled && Boolean(provision.speech.stt),
+    speechReady:
+      provision.speech.enabled &&
+      Boolean(provision.speech.stt || provision.speech.realtime),
     permissions: engine.getPermissions(),
     ...(status.error ? { lastError: status.error } : {}),
   };

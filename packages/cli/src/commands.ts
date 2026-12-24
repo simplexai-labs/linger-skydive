@@ -724,6 +724,13 @@ export async function runServe(
     )
       bridge = await startSettingsSocket(engine, {
         onReady: opts.hostIpc ? undefined : showGuide,
+        relaunchAfterPermissions: opts.hostIpc
+          ? () => {
+              hostIpcHandle?.pushEvent("event.relaunch_requested", {
+                reason: "permissions",
+              });
+            }
+          : undefined,
       });
     if (opts.hostIpc) {
       const initialProvision: SkydiveHostProvisionPayload =
@@ -824,6 +831,7 @@ export async function runServe(
           SKYDIVE_CONTROL_SOCKET: socketPath,
           SKYDIVE_CONTROL_TOKEN_FD: "0",
           SKYDIVE_PARENT_PID: String(process.pid),
+          SKYDIVE_HOST_APP_PATH: env.SKYDIVE_HOST_APP_PATH,
           SKYDIVE_HIDE_FROM_SCREEN_SHARING:
             env.SKYDIVE_HIDE_FROM_SCREEN_SHARING,
           ...bridge?.environment,

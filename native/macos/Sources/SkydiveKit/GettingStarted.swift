@@ -179,13 +179,20 @@ struct GettingStartedView: View {
                 if model.status.relaunchRequired {
                     Divider()
                     if model.needsManualRestart {
-                        Text("\u{8BF7}\u{91CD}\u{65B0}\u{6253}\u{5F00} Linger \u{4EE5}\u{4F7F}\u{5C4F}\u{5E55}\u{5F55}\u{5236}\u{6743}\u{9650}\u{751F}\u{6548}。")
+                        Text("\u{5DF2}\u{5F00}\u{542F}\u{5C4F}\u{5E55}\u{5F55}\u{5236}\u{FF1F}\u{8BF7}\u{91CD}\u{65B0}\u{6253}\u{5F00} Linger \u{4EE5}\u{4F7F}\u{6743}\u{9650}\u{751F}\u{6548}\u{3002}")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     } else {
-                        Button("\u{91CD}\u{65B0}\u{542F}\u{52A8} Skydive") { model.relaunch() }
-                            .controlSize(.regular)
+                        HStack(spacing: 10) {
+                            Text("\u{5F00}\u{542F}\u{5C4F}\u{5E55}\u{5F55}\u{5236}\u{540E}\u{9700}\u{91CD}\u{542F}\u{751F}\u{6548}")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("\u{91CD}\u{542F} Linger") { model.relaunch() }
+                                .controlSize(.regular)
+                                .buttonStyle(.borderedProminent)
+                        }
                     }
                 }
             }
@@ -212,7 +219,7 @@ struct GettingStartedView: View {
         }
         .padding(.horizontal, 24)
         .padding(.vertical, 20)
-        .frame(width: 420, height: model.status.relaunchRequired ? 296 : 258)
+        .frame(width: 420, height: 296)
         .background {
             LinearGradient(
                 colors: [.blue.opacity(0.05), .clear, .indigo.opacity(0.06)],
