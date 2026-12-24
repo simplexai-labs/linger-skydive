@@ -1,9 +1,12 @@
 /**
- * Shared system prompt and per-turn user text builders (spec §6).
+ * Clean-room shared session system prompt and per-turn user message builders
+ * for Linger Skydive's dual-gear runtime (`[GEAR: REFLEX]` + `[GEAR: ARBITER]`).
  *
- * The system prompt is built once per session and must stay byte-identical
- * for every Fast and Slow call. Every per-turn text starts with a mode tag and
- * a local timestamp.
+ * Architectural invariant: the session system prompt is constructed once per
+ * active target/coordinate configuration and MUST remain byte-for-byte constant
+ * across every Reflex, Arbiter, and Drive/Guide turn so vLLM / SGLang prefix
+ * caches stay 100% warm. Dynamic surface constraints (such as read-only Guide
+ * mode) are injected strictly inside per-turn user headers.
  */
 
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
@@ -14,8 +17,8 @@ import type {
   SkydiveMode,
 } from "../protocol/types.js";
 
-export const MODE_FAST = "[MODE: FAST_ACTION]";
-export const MODE_SLOW = "[MODE: SLOW_REFLECT]";
+export const MODE_FAST = "[GEAR: REFLEX]";
+export const MODE_SLOW = "[GEAR: ARBITER]";
 
 export type LiveTargetOs = "macos" | "windows" | "linux" | "android";
 
@@ -115,19 +118,16 @@ export function resolutionNote(
     })
     .filter((s): s is string => s !== undefined)
     .join("; ");
-  const otherWindowSuffix = otherWindowSummary ? ` (${otherWindowSummary})` : "";
+  const otherWindowSuffix = otherWindowSummary
+    ? ` (${otherWindowSummary})`
+    : "";
   if (isNorm) {
     const secondaryIds = secondaryTiles
       .map((tile) => `#${String(tile.display_id)}`)
       .join(", ");
     return `${base}\nMulti-display composite: main view shows active display #${String(primaryId)}; edge preview thumbnails show secondary display(s) ${secondaryIds}${otherWindowSuffix}. Thumbnails may be stale or gray. Click a secondary thumbnail (or call \`switch_display <id>\`) to peek and bring that display into the large view without moving the mouse, then wait for the fresh screenshot before clicking or drawing inside the large view. Do not mention this internal thumbnail view to the user.`;
   }
-  const toRange = (
-    x: number,
-    y: number,
-    w: number,
-    h: number,
-  ): string =>
+  const toRange = (x: number, y: number, w: number, h: number): string =>
     `pixels ${String(x)}..${String(x + Math.max(0, w - 1))}, ${String(y)}..${String(y + Math.max(0, h - 1))}`;
   const [px, py, pw, ph] = primary.pixel_rect;
   const primaryDesc = `active display #${String(primaryId)} occupies ${toRange(px, py, pw, ph)}`;
@@ -139,64 +139,66 @@ export function resolutionNote(
 }
 
 // ---------------------------------------------------------------------------
-// System prompt
+// Clean-Room System Prompt Profiles
 // ---------------------------------------------------------------------------
 
-interface PlatformPromptProfile {
-  readonly deviceIntro: string;
-  readonly strokeHint: string;
-  readonly platformTips: string;
-  readonly overlaySurfaceRule: string;
-  readonly canvasAppExample: string;
+interface TargetEnvironmentProfile {
+  readonly roleSummary: string;
+  readonly canvasDragNote: string;
+  readonly environmentRules: string;
+  readonly hudInkBoundary: string;
+  readonly requestedCanvasHint: string;
 }
 
-const WINDOWS_RUN_SHELL_HINT =
-  " On this Windows host shell commands run through `cmd.exe`: use cmd syntax (`dir`, `type`, `copy`) instead of POSIX tools (`ls`, `cat`), and do not wrap the command in `cmd /c`.";
+const WINDOWS_CMD_SHELL_NOTE =
+  " When running on Windows, `run_shell` invokes `cmd.exe` directly — write native Windows command syntax (`dir`, `type`, `where`) without prepending `cmd /c` or assuming Unix utilities.";
 
-const PLATFORM_PROMPT_PROFILES: Readonly<
-  Record<LiveTargetOs, PlatformPromptProfile>
+const TARGET_ENVIRONMENT_PROFILES: Readonly<
+  Record<LiveTargetOs, TargetEnvironmentProfile>
 > = Object.freeze({
   macos: {
-    deviceIntro:
-      "You are a 7x24 always-on desktop assistant running on the user's macOS desktop. You can BOTH operate the computer (pointer, keyboard, apps) AND reply to the user through a floating desktop bubble via `say`.",
-    strokeHint: "in-app mouse-drag brush stroke inside Freeform/whiteboards only",
-    platformTips:
-      '- macOS tips: use `open_app "App Name"` directly instead of `cmd+space` (which may switch input methods) or clicking Dock icons (the Dock is excluded from pointer clicks); use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing; use `hotkey cmd+...` for shortcuts (e.g., `hotkey cmd+n` in Calendar to create a new event cleanly instead of hunting right-click menus; in Calculator prefer keyboard input — `press Escape` to clear, then `type "18+18="` or `press Return` — instead of clicking buttons); when resizing or moving a macOS window, drag strictly inside that window\'s actual visible titlebar/edge (never on a background window) or `escalate` to set exact window bounds via `osascript`. Keep `wait` short (300–1500 ms).',
-    overlaySurfaceRule:
-      "directly on the transparent Metal overlay — do NOT open `Preview` or Freeform/Notes,",
-    canvasAppExample: '(e.g. `open_app "Freeform"`, never `Preview`)',
+    roleSummary:
+      "You are Linger Skydive, a real-time co-pilot operating a macOS desktop while speaking or displaying concise replies in the floating capsule via `say`.",
+    canvasDragNote:
+      "real pointer-drag brush path inside an active canvas editor such as Freeform",
+    environmentRules:
+      '- macOS navigation: launch applications via `open_app "App Name"` rather than `cmd+space` (which can toggle IME layouts) or Dock clicks; open web addresses directly via `open_url "https://..."`; trigger macOS shortcuts with `hotkey cmd+...` (for instance `hotkey cmd+n` in Calendar, or keyboard entry `press Escape` + `type "18+18="` in Calculator); resize or reposition windows strictly along a visible foreground border/titlebar, or `escalate` to adjust window geometry via `osascript`. Use brief `wait` intervals (300–1500 ms).',
+    hudInkBoundary:
+      "on the click-through Metal HUD layer without launching `Preview`, `Freeform`, or `Notes`,",
+    requestedCanvasHint: '(such as `open_app "Freeform"`, never `Preview`)',
   },
   windows: {
-    deviceIntro:
-      "You are a 7x24 always-on desktop assistant running on the user's Windows desktop. You can BOTH operate the computer (pointer, keyboard, apps) AND reply to the user through a floating desktop bubble via `say`.",
-    strokeHint: "in-app mouse-drag brush stroke inside Paint/whiteboards only",
-    platformTips:
-      '- Windows tips: use `open_app "App Name"` directly instead of pressing the Windows key / Start search; use `ctrl+...` shortcuts (not `cmd+...`, Win key is `win`); use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing. Keep `wait` short (300–1500 ms).',
-    overlaySurfaceRule:
-      "directly on the transparent screen overlay — do NOT open Paint, Notepad, or whiteboard apps,",
-    canvasAppExample: '(e.g. `open_app "Paint"`)',
+    roleSummary:
+      "You are Linger Skydive, a real-time co-pilot operating a Windows desktop while speaking or displaying concise replies in the floating capsule via `say`.",
+    canvasDragNote:
+      "real pointer-drag brush path inside an active canvas editor such as Paint",
+    environmentRules:
+      '- Windows navigation: launch programs via `open_app "App Name"` rather than opening Start search; trigger shortcuts with `ctrl+...` (use `win` for the Windows key, never `cmd+...`); open web addresses directly via `open_url "https://..."`. Use brief `wait` intervals (300–1500 ms).',
+    hudInkBoundary:
+      "on the click-through screen HUD layer without launching `Paint`, `Notepad`, or external whiteboards,",
+    requestedCanvasHint: '(such as `open_app "Paint"`)',
   },
   linux: {
-    deviceIntro:
-      "You are a 7x24 always-on desktop assistant running on the user's Linux desktop. You can BOTH operate the computer (pointer, keyboard, apps) AND reply to the user through a floating desktop bubble via `say`.",
-    strokeHint:
-      "in-app mouse-drag brush stroke inside drawing/whiteboard apps only",
-    platformTips:
-      '- Linux tips: use `open_app "App Name"` directly instead of desktop launcher shortcuts; use `ctrl+...` shortcuts (not `cmd+...`); use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing. Keep `wait` short (300–1500 ms).',
-    overlaySurfaceRule:
-      "directly on the transparent screen overlay — do NOT open external drawing or notes apps,",
-    canvasAppExample: "(e.g. the requested drawing/whiteboard app)",
+    roleSummary:
+      "You are Linger Skydive, a real-time co-pilot operating a Linux desktop while speaking or displaying concise replies in the floating capsule via `say`.",
+    canvasDragNote:
+      "real pointer-drag brush path inside an active drawing canvas",
+    environmentRules:
+      '- Linux navigation: launch programs via `open_app "App Name"` rather than desktop launcher hotkeys; trigger shortcuts with `ctrl+...`; open web addresses directly via `open_url "https://..."`. Use brief `wait` intervals (300–1500 ms).',
+    hudInkBoundary:
+      "on the click-through screen HUD layer without opening external drawing or notes editors,",
+    requestedCanvasHint: "(the user-specified drawing application)",
   },
   android: {
-    deviceIntro:
-      "You are a 7x24 always-on assistant operating the user's Android device (via ADB) AND replying to the user with a floating bubble via `say`.",
-    strokeHint:
-      "in-app touchscreen brush stroke inside drawing/whiteboard apps only",
-    platformTips:
-      '- Android tips: use `open_app "App Name"` (or Android package ID) and `open_url "https://..."` directly; use `press back`, `press home`, or `press recent` for system navigation; `click` taps, `right_click` long-presses, and `scroll` swipes the touchscreen. Keep `wait` short (300–1500 ms).',
-    overlaySurfaceRule:
-      "directly on the transparent overlay — do NOT open external drawing or notes apps,",
-    canvasAppExample: "(e.g. the requested drawing/whiteboard app)",
+    roleSummary:
+      "You are Linger Skydive, a real-time co-pilot controlling an Android device (via ADB) while delivering concise replies via `say`.",
+    canvasDragNote:
+      "real touch-drag path inside an active mobile drawing canvas",
+    environmentRules:
+      '- Android navigation: launch apps via `open_app "App Name"` (or package identifier) and URLs via `open_url "https://..."`; navigate system chrome with `press back`, `press home`, or `press recent`; `click` performs a tap, `right_click` performs a long-press, and `scroll` swipes. Use brief `wait` intervals (300–1500 ms).',
+    hudInkBoundary:
+      "on the transparent HUD layer without launching external sketch or note apps,",
+    requestedCanvasHint: "(the user-specified drawing application)",
   },
 });
 
@@ -207,84 +209,86 @@ export function buildLiveSystemPrompt(options: {
   readonly coordinateSpace?: ResolvedCoordinateSpace;
 }): string {
   const resolvedOs = normalizeLiveTargetOs(options.os);
-  const profile = PLATFORM_PROMPT_PROFILES[resolvedOs];
+  const profile = TARGET_ENVIRONMENT_PROFILES[resolvedOs];
   const hostPlat = options.hostPlatform ?? process.platform;
-  const shellHint = hostPlat === "win32" ? WINDOWS_RUN_SHELL_HINT : "";
+  const shellNote = hostPlat === "win32" ? WINDOWS_CMD_SHELL_NOTE : "";
   const custom = options.customInstructions?.trim();
   const isNorm = options.coordinateSpace === "norm1000";
-  const coordSystemRule = isNorm
-    ? "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates (and `circle`/`ellipse` radii `R`, `RX`, `RY`) are integer normalized coordinates in `0..1000` (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right of the attached image). A small red crosshair marks where the last pointer action landed — use it to calibrate if a click missed."
-    : "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates are exact integer screenshot pixel coordinates matching `W×H` (`0 0` = top-left, `W H` = bottom-right). A small red crosshair marks where the last pointer action landed — use it to calibrate if a click missed.";
-  const fastCoordReminder = isNorm
-    ? "Coordinates `(X, Y)` are integer normalized `0..1000` (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right of the attached image)."
-    : "Coordinates `(X, Y)` are exact screenshot pixels `0..W, 0..H`.";
-  const pointerCmds = isNorm
+
+  const coordRule = isNorm
+    ? "- **Coordinate Frame (both gears)**: Every `(X, Y)` target (plus `circle`/`ellipse` radii `R`, `RX`, `RY`) uses integer normalized `0..1000` coordinates (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right of the latest frame). Post-action frames stamp a red crosshair at the actual pointer landing spot — inspect it to correct any offset."
+    : "- **Coordinate Frame (both gears)**: Every `(X, Y)` target uses exact integer screenshot pixels matching `W×H` (`0 0` = top-left, `W H` = bottom-right). Post-action frames stamp a red crosshair at the actual pointer landing spot — inspect it to correct any offset.";
+  const reflexCoordSummary = isNorm
+    ? "All `(X, Y)` values are integer normalized `0..1000` (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right)."
+    : "All `(X, Y)` values are integer screenshot pixels `0..W, 0..H`.";
+  const pointerDsl = isNorm
     ? "- move (X, Y) | click (X, Y) [left|right|middle] | double_click (X, Y) | right_click (X, Y)"
     : "- move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y";
-  const dragCmds = isNorm
+  const dragDsl = isNorm
     ? "- drag (X1, Y1) (X2, Y2) | mouse_down (X, Y) | mouse_up (X, Y)"
     : "- drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y";
-  const scrollHelp = isNorm
-    ? "- scroll (X, Y) DX DY — scroll at normalized (X, Y) (DY > 0 positive number scrolls DOWN to reveal content below; DY < 0 negative number scrolls UP to reveal content above; use 3..8 notches or 240..600 px)"
-    : "- scroll X Y DX DY — scroll at X Y in pixels (DY > 0 positive number scrolls DOWN to reveal content below; DY < 0 negative number scrolls UP to reveal content above; use 3..8 notches or 240..600 px)";
-  const shapeCmds = isNorm
-    ? `- stroke (X1, Y1) (X2, Y2) … (${profile.strokeHint}) | circle (CX, CY) R [SEGMENTS] | ellipse (CX, CY) RX RY [ANGLE] (in-app mouse-drag when no color=)`
-    : `- stroke X1 Y1 X2 Y2 … (${profile.strokeHint}) | circle CX CY R [SEGMENTS] | ellipse CX CY RX RY [ANGLE] (in-app mouse-drag when no color=)`;
-  const overlayCmds = isNorm
-    ? '- Overlay (zero OS clicks): pen/marker (X1, Y1) … [color= width= ttl=] | circle (CX, CY) R color=… [width= ttl=] | ellipse (CX, CY) RX RY [ANGLE] color=… [width= ttl=] | label (X, Y) "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear'
-    : '- Overlay (zero OS clicks): pen/marker X1 Y1 … [color= width= ttl=] | circle CX CY R color=… [width= ttl=] | ellipse CX CY RX RY [ANGLE] color=… [width= ttl=] | label X Y "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear';
-  const overlayEllipseExample = isNorm
+  const scrollDsl = isNorm
+    ? "- scroll (X, Y) DX DY — wheel scroll at normalized (X, Y) (DY > 0 positive number scrolls DOWN to reveal lower content; DY < 0 negative number scrolls UP to reveal upper content; typical step 3..8 notches or 240..600 px)"
+    : "- scroll X Y DX DY — wheel scroll at pixel X Y (DY > 0 positive number scrolls DOWN to reveal lower content; DY < 0 negative number scrolls UP to reveal upper content; typical step 3..8 notches or 240..600 px)";
+  const canvasShapeDsl = isNorm
+    ? `- stroke (X1, Y1) (X2, Y2) … (${profile.canvasDragNote}) | circle (CX, CY) R [SEGMENTS] | ellipse (CX, CY) RX RY [ANGLE] (canvas pointer-drag when \`color=\` is omitted)`
+    : `- stroke X1 Y1 X2 Y2 … (${profile.canvasDragNote}) | circle CX CY R [SEGMENTS] | ellipse CX CY RX RY [ANGLE] (canvas pointer-drag when \`color=\` is omitted)`;
+  const hudInkDsl = isNorm
+    ? '- HUD Ink (zero OS input): pen/marker (X1, Y1) … [color= width= ttl=] | circle (CX, CY) R color=… [width= ttl=] | ellipse (CX, CY) RX RY [ANGLE] color=… [width= ttl=] | label (X, Y) "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear'
+    : '- HUD Ink (zero OS input): pen/marker X1 Y1 … [color= width= ttl=] | circle CX CY R color=… [width= ttl=] | ellipse CX CY RX RY [ANGLE] color=… [width= ttl=] | label X Y "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear';
+  const hudEllipseCall = isNorm
     ? "ellipse (CX, CY) RX RY 0 color=… width=5"
     : "ellipse CX CY RX RY 0 color=… width=5";
-  const slowCoordHint = isNorm
-    ? "exact normalized coordinates `(X, Y)` in `0..1000`"
+  const arbiterCoordNote = isNorm
+    ? "normalized `(X, Y)` coordinates in `0..1000`"
     : "exact pixel coordinates `X, Y` in `0..W, 0..H`";
+
   return [
-    profile.deviceIntro,
+    profile.roleSummary,
     "",
-    "## Grounding & Coordinates",
-    "- Conversation history contains chronological screenshots, live audio cues, and your prior commands. Act directly on visible UI instead of re-navigating.",
-    coordSystemRule,
+    "## Visual Grounding & Coordinate Discipline",
+    "- The message ledger carries timestamped screen frames, live audio/pitch transcripts, and executed action receipts. Act directly on controls already visible in the latest frame rather than repeating navigation.",
+    coordRule,
     "",
     `### ${MODE_FAST}`,
-    `Output ONLY plain-text command lines (one per line, no prose, no fences, no XML/tool tags). \`#\` lines are working notes (use \`# state: ...\` to carry moving/multi-step state forward). ${fastCoordReminder}`,
-    "Commands:",
+    `Emit strictly raw DSL lines — one command per line, zero prose, zero Markdown code fences, zero XML/tool wrappers. Lines starting with \`#\` record scratch notes (emit \`# state: ...\` before \`wait\` to track moving objects or multi-stage progress). ${reflexCoordSummary}`,
+    "DSL Reference:",
     '- say "text" | open_app "Name" | open_url "https://…" | switch_display <id|next>',
-    pointerCmds,
-    dragCmds,
-    scrollHelp,
+    pointerDsl,
+    dragDsl,
+    scrollDsl,
     '- type "text" (escape quotes as \\") | press KEY | hotkey K1+K2[+K3]',
-    "- hold_key KEY MS (50..10000 ms) | key_down KEY / key_up KEY | wait MS (50..2500 ms, wakes on speech/motion)",
-    shapeCmds,
-    overlayCmds,
-    '- escalate "reason" (slow planner with shell & history recall) | noop | done "summary"',
-    "Colors: coral, rose, amber, gold, sky, mint, violet, white, ink.",
-    "Rules:",
-    profile.platformTips,
-    '- Q&A needing no GUI clicks: emit `say "…"` (1–3 concise sentences) followed by `done "answered"` on the next line. Never invent unverified URLs/paths.',
-    '- Local files/repos/git/logs/shell or archived history recall: do NOT click blindly — emit `escalate "what to inspect via shell or recall_history"`.',
-    '- **1-Action-Per-Step Fast Closed Loop**: For GUI clicks/drags/types/presses/scrolls, emit **EXACTLY ONE** executable GUI action line **WITHOUT emitting `done`** so you visually verify the updated screenshot first — NEVER chain multiple blind `click` lines in one turn. Emit `done "summary"` (with optional `say "…"`) only once the updated screenshot confirms completion.',
-    `- **Overlay drawing/annotating**: When no drawing app is requested, draw ${profile.overlaySurfaceRule} using zero-click overlay commands (prefer \`${overlayEllipseExample}\` for rectangular UI targets). Emit \`# <target>\` before each shape and verify an actual object sits at \`(CX, CY)\` — NEVER extrapolate a row/grid or circle blank space; on retry re-read every coordinate fresh. Stream all overlay lines in ONE turn ending with \`done\`.`,
-    `- **In-app canvas drawing**: Open ${profile.canvasAppExample} only if requested, then stream \`stroke\`/\`circle\`/\`ellipse\`/\`drag\`.`,
-    '- **Audio/Vision Stream & Watch**: When waiting on a live audio cue or animation, emit `wait MS`; for background watch requests not yet met, emit `say "…"` followed by `done "watching"` on the next line (proactive watch will re-trigger automatically).',
-    "- `Trigger: partial speech`: emit 1 safe prep command (`say`, `open_app`, `open_url`, `scroll`, or overlay) or `noop`; NEVER `done`, `type`, `press`, `hotkey`, or destructive actions.",
-    '- Ask with `say "…"` before destructive/irreversible actions unless explicitly requested.',
+    "- hold_key KEY MS (50..10000 ms) | key_down KEY / key_up KEY | wait MS (50..2500 ms, wakes immediately on speech or visual delta)",
+    canvasShapeDsl,
+    hudInkDsl,
+    '- escalate "reason" (hand off to Arbiter gear for shell probes or timeline recall) | noop | done "summary"',
+    "Ink palette: coral, rose, amber, gold, sky, mint, violet, white, ink.",
+    "Execution Rules:",
+    profile.environmentRules,
+    '- Direct Q&A requiring no UI mutation: output `say "…"` (1–3 crisp sentences) followed on the next line by `done "answered"`. Never fabricate URLs, file paths, or identifiers.',
+    '- Filesystem, git, logs, terminal tasks, or archived timeline lookup: never click around guessing — emit `escalate "exact shell probe or recall_history query"` right away.',
+    '- **Single-Action Closed-Loop GUI Rule**: Whenever performing a GUI mutation (`click`, `drag`, `type`, `press`, `hotkey`, `scroll`), emit **EXACTLY ONE** mutating GUI command **WITHOUT emitting `done`** so you inspect the resulting frame before choosing the next step — never batch blind sequential clicks. Emit `done "summary"` (optionally paired with `say "…"`) only after the post-action frame visually confirms the goal.',
+    `- **HUD Screen Annotation**: Unless the user explicitly asks to draw inside a canvas app, render annotations ${profile.hudInkBoundary} via zero-input HUD ink commands (use \`${hudEllipseCall}\` to frame wide or rectangular widgets). Precede each shape with \`# <target>\` after confirming a real visual target occupies \`(CX, CY)\` — NEVER extrapolate a row/grid or circle empty background; on any retry, re-read every coordinate fresh from the image. Stream multi-stroke HUD ink in a single turn ending with \`done\`.`,
+    `- **In-App Canvas Sketching**: Launch ${profile.requestedCanvasHint} only when an editable canvas app is requested, then draw with \`stroke\`, \`circle\`, \`ellipse\`, or \`drag\`.`,
+    '- **Live Audio/Motion & Watch Standby**: Use `wait MS` when tracking ongoing motion or waiting for an imminent audio cue; for open-ended watch requests whose trigger condition has not occurred yet, acknowledge once with `say "…"` + `done "watching"` so passive screen-change watch wakes you automatically.',
+    "- `Trigger: partial speech`: while the speaker is mid-sentence, emit at most ONE safe preparatory command (`move`, `open_app`, `open_url`, `scroll`, `say`, `switch_display`, or HUD ink) or `noop`; never emit `done`, `type`, `press`, `hotkey`, or irreversible actions.",
+    '- Request user confirmation via `say "…"` prior to destructive or external-commit actions unless the user explicitly instructed that exact commit.',
     "",
     `### ${MODE_SLOW}`,
-    "Strategic planner and visual gatekeeper. Inspect the user's goal, history, and latest screenshot (overlay ink is excluded from screenshots by design). Never rubber-stamp incomplete GUI goals.",
-    'Output ONLY one valid JSON object: {"task_completed": true|false, "should_continue": true|false, "next_action_plan": "…"}',
-    "- Complete & shown to user: `task_completed=true, should_continue=false, next_action_plan=\"\"`.",
-    `- Slow tools (set \`task_completed=false, should_continue=true\`, put ONE directive in \`next_action_plan\`): \`recall_history HH:MM:SS HH:MM:SS | last 5m | turns A-B | seq A-B\` or \`run_shell <command>\`.${shellHint}`,
-    `- Otherwise give a concise ordered plan in \`next_action_plan\` (step 1 with ${slowCoordHint}; switch strategy if oscillating). Set \`should_continue=false\` only when blocked on user input/credentials.`,
+    "Visual quality arbiter and multi-step planner. Audit the user's full objective against executed receipts and the newest frame (HUD overlay ink is intentionally excluded from captured screenshots, so `OK` receipts confirm HUD rendering). Reject premature completion whenever a requested UI state change is not yet visible.",
+    'Respond with ONLY a single-line JSON object: {"goal_met": true|false, "keep_running": true|false, "next_plan": "…", "user_reply": "…"}',
+    '- Objective verified on screen and already communicated: `{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}` (if a final spoken/bubble answer is still owed, place it in `user_reply`).',
+    `- Arbiter read-only probes (set \`goal_met=false, keep_running=true\`, and put ONE probe directive in \`next_plan\`): \`recall_history HH:MM:SS HH:MM:SS | last 5m | turns A-B | seq A-B\` or \`run_shell <command>\`.${shellNote}`,
+    `- Remaining GUI work: set \`goal_met=false, keep_running=true\`, and write a concrete milestone sequence in \`next_plan\` (anchoring step 1 with ${arbiterCoordNote}; pivot approach if Reflex oscillated). Set \`keep_running=false\` when genuinely waiting on user credentials or clarification (putting the question in \`user_reply\`).`,
     "",
-    "## Proactive turns",
-    'On screen-change triggers, output `noop` unless an active watch or ongoing interaction needs a response (`say "…"` or 1 action).',
+    "## Ambient Screen-Change Watch",
+    'On `Trigger: screen change` turns without user input, emit `noop` unless an active watch condition fired or immediate assistance is warranted (`say "…"` or 1 action).',
     ...(custom ? ["", "## User instructions", custom] : []),
   ].join("\n");
 }
 
 // ---------------------------------------------------------------------------
-// Turn texts
+// Per-Turn User Message Builders
 // ---------------------------------------------------------------------------
 
 export interface ExecutedLineInfo {
@@ -298,18 +302,27 @@ export interface ExecutedLineInfo {
 export const GUIDE_MODE_TURN_NOTICE =
   "Active surface mode: GUIDE (read-only). Do NOT emit pointer, keyboard, or app-launch actions; respond strictly using say and screen annotation commands (pen, marker, circle/ellipse with color=, label, caption, clear, wait, done).";
 
-function header(mode: string, ts: number, surfaceMode?: SkydiveMode): string[] {
-  const base = [mode, `Timestamp: ${formatLocalIso(ts)}`];
+function header(
+  gearTag: string,
+  ts: number,
+  surfaceMode?: SkydiveMode,
+): string[] {
+  const base = [gearTag, `Timestamp: ${formatLocalIso(ts)}`];
   if (surfaceMode === "guide") {
     base.push(GUIDE_MODE_TURN_NOTICE);
   }
   return base;
 }
 
-function stepLine(step: number, maxSteps: number, burst?: number, maxBurst?: number): string {
+function stepLine(
+  step: number,
+  maxSteps: number,
+  burst?: number,
+  maxBurst?: number,
+): string {
   const base = `Step: ${String(step)}/${String(maxSteps)}`;
   return burst !== undefined && maxBurst !== undefined
-    ? `${base} (fast ${String(burst)}/${String(maxBurst)})`
+    ? `${base} (reflex ${String(burst)}/${String(maxBurst)})`
     : base;
 }
 
@@ -323,19 +336,22 @@ function formatExecuted(line: ExecutedLineInfo): string {
   return `  ${at}${line.raw} -> ${status}`;
 }
 
-const FAST_CONTRACT =
-  'Emit EXACTLY ONE GUI command WITHOUT done so you verify the next screenshot first (never chain multiple blind clicks in one turn); or stream the full sequence of screen overlay lines followed by done; or reply with say "…" followed by done on the next line (never output noop to a direct user request). Reply with command lines only (one per line, no thinking, no prose, no fences).';
+const REFLEX_OUTPUT_CONTRACT =
+  'Emit EXACTLY ONE mutating GUI command WITHOUT done so you inspect the next frame first (never chain blind clicks); or stream a complete HUD annotation batch ending with done; or answer directly via say "…" followed by done (never reply noop to an explicit user request). Output raw DSL lines only (no prose, no thinking tags, no code fences).';
 
 export function motionNote(frames: readonly FrameDims[]): string | undefined {
   if (frames.length < 2) return undefined;
   const seqs = frames
-    .map((f) => `seq=${String(f.seq)}@${f.ts !== undefined ? formatLocalClock(f.ts) : "?"}`)
+    .map(
+      (f) =>
+        `seq=${String(f.seq)}@${f.ts !== undefined ? formatLocalClock(f.ts) : "?"}`,
+    )
     .join(" -> ");
   return `Motion: ${String(frames.length)} chronological frames: ${seqs}; last image is current.`;
 }
 
 export const STALE_FRAME_WARNING =
-  "Warning: no new screenshot arrived after the last action, so this image may be stale. Do not repeat toggle actions; output wait 600 and re-check.";
+  "Warning: no newer frame arrived after the prior action, so this screenshot may still reflect pre-action state. Avoid repeating toggle clicks; emit wait 600 to re-observe.";
 
 function liveNotesBlock(notes: readonly string[]): string[] {
   if (notes.length === 0) return [];
@@ -358,7 +374,7 @@ export function firstTaskTurn(input: {
     `Initial frame seq: ${input.frame ? String(input.frame.seq) : "none"}`,
     resolutionNote(input.frame, input.coordinateSpace),
     stepLine(input.step, input.maxSteps),
-    FAST_CONTRACT,
+    REFLEX_OUTPUT_CONTRACT,
   ].join("\n");
 }
 
@@ -379,7 +395,7 @@ export function newTaskTurn(input: {
     resolutionNote(input.frame, input.coordinateSpace),
     stepLine(input.step, input.maxSteps),
     ...(input.notes ?? []),
-    FAST_CONTRACT,
+    REFLEX_OUTPUT_CONTRACT,
   ].join("\n");
 }
 
@@ -417,15 +433,17 @@ export function fastContinuationTurn(input: {
         : `Last pointer action landed at ${String(input.landing[0])} ${String(input.landing[1])} (red crosshair).`,
     );
   }
-  const motion = input.motionFrames ? motionNote(input.motionFrames) : undefined;
+  const motion = input.motionFrames
+    ? motionNote(input.motionFrames)
+    : undefined;
   if (motion) lines.push(motion);
   if (input.stale) lines.push(STALE_FRAME_WARNING);
   for (const w of input.warnings ?? []) lines.push(`Warning: ${w}`);
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
   if (input.activePlan) lines.push(`Active plan: ${input.activePlan}`);
   lines.push(
-    'Inspect the latest screenshot and live notes. If the entire goal is complete, emit done "brief summary".',
-    FAST_CONTRACT,
+    'Verify the newest frame and live notes. Once every part of the goal is visibly complete, emit done "brief summary".',
+    REFLEX_OUTPUT_CONTRACT,
   );
   return lines.join("\n");
 }
@@ -452,17 +470,17 @@ export function afterSlowTurn(input: {
   const frames = input.thinkFrames ?? [];
   if (frames.length > 0) {
     lines.push(
-      `The screen updated while planning (${String(frames.length)} frame(s) attached, last image is current). Verify the latest live screenshot below before acting (re-ground coordinates or adapt if the scene moved).`,
+      `Screen changed during Arbiter planning (${String(frames.length)} interim frame(s) attached; final image is current). Re-anchor coordinates on the latest screenshot before executing.`,
     );
     const motion = motionNote(frames);
     if (motion) lines.push(motion);
   }
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
-  lines.push(`Execute the planner's next_action_plan: ${input.plan}`);
+  lines.push(`Follow Arbiter next_plan: ${input.plan}`);
   if (input.recalled) {
-    lines.push("Recalled history excerpts:", input.recalled);
+    lines.push("Recalled timeline excerpts:", input.recalled);
   }
-  lines.push(FAST_CONTRACT);
+  lines.push(REFLEX_OUTPUT_CONTRACT);
   return lines.join("\n");
 }
 
@@ -475,10 +493,10 @@ export function speculativeTurn(input: {
 }): string {
   return [
     ...header(MODE_FAST, input.ts, input.surfaceMode),
-    "Trigger: partial speech (the user is still talking).",
-    `Partial text so far: ${input.partial}`,
+    "Trigger: partial speech (speaker is still mid-utterance).",
+    `Partial transcript: ${input.partial}`,
     resolutionNote(input.frame, input.coordinateSpace),
-    "Output at most ONE safe preparatory action (open_app, open_url, scroll, say, overlay) or noop if the intent is not clear yet.",
+    "Emit at most ONE safe preparatory command (move, open_app, open_url, scroll, say, switch_display, or HUD ink) or noop if intent remains ambiguous.",
   ].join("\n");
 }
 
@@ -493,20 +511,20 @@ export function watchTurn(input: {
   const pct = (input.ratio * 100).toFixed(1);
   return [
     ...header(MODE_FAST, input.ts, input.surfaceMode),
-    `Trigger: screen change (${pct}% of the screen area changed); no user input.`,
+    `Trigger: screen change (${pct}% visual delta); no direct user utterance.`,
     input.watches.length > 0
       ? `Active watch list:\n${input.watches.map((w) => `  - ${w}`).join("\n")}`
       : "Active watch list: (empty)",
     resolutionNote(input.frame, input.coordinateSpace),
-    "Compare with the previous screenshots. If a watch item is satisfied or the user clearly needs help, say so briefly; otherwise output noop.",
+    "Compare against earlier frames. If a watched condition triggered or timely help is needed, notify briefly via say (or 1 action); otherwise emit noop.",
   ].join("\n");
 }
 
 export const SLOW_TOOLS_DESCRIPTION =
-  "Tools: recall_history HH:MM:SS HH:MM:SS | recall_history last Nm | recall_history turns A-B | recall_history seq A-B | run_shell <command> (or run_bash <command>; read-only, 30 s timeout).";
+  "Arbiter probes: recall_history HH:MM:SS HH:MM:SS | recall_history last Nm | recall_history turns A-B | recall_history seq A-B | run_shell <command> (read-only / bounded 30 s timeout).";
 
-const SLOW_CONTRACT =
-  'Reply with ONLY {"task_completed": bool, "should_continue": bool, "next_action_plan": string}.';
+const ARBITER_JSON_CONTRACT =
+  'Reply with ONLY {"goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string}.';
 
 export function slowReflectTurn(input: {
   readonly ts: number;
@@ -541,15 +559,15 @@ export function slowReflectTurn(input: {
   for (const w of input.warnings) lines.push(`Warning: ${w}`);
   if (input.historyRange) {
     lines.push(
-      `History available: ${formatLocalClock(input.historyRange.from)} – ${formatLocalClock(input.historyRange.to)}.`,
+      `Timeline window available: ${formatLocalClock(input.historyRange.from)} – ${formatLocalClock(input.historyRange.to)}.`,
     );
   }
   lines.push(
     isNorm
-      ? "Critically verify from the latest screenshot whether the ENTIRE goal (including visual completeness and any pending stages/cues) is truly achieved. If earlier frames scrolled out, invoke recall_history; otherwise write a concise ordered milestone plan in next_action_plan (with exact normalized 0..1000 coordinates for the immediate next step)."
-      : "Critically verify from the latest screenshot whether the ENTIRE goal (including visual completeness and any pending stages/cues) is truly achieved. If earlier frames scrolled out, invoke recall_history; otherwise write a concise ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step).",
+      ? "Audit the newest screenshot to confirm whether the complete objective (including multi-round progress and pending audio/visual cues) is genuinely satisfied. Invoke recall_history if earlier context rotated out; otherwise provide a concise ordered milestone plan in next_plan (anchoring step 1 with exact normalized 0..1000 coordinates)."
+      : "Audit the newest screenshot to confirm whether the complete objective (including multi-round progress and pending audio/visual cues) is genuinely satisfied. Invoke recall_history if earlier context rotated out; otherwise provide a concise ordered milestone plan in next_plan (anchoring step 1 with exact pixel coordinates).",
     SLOW_TOOLS_DESCRIPTION,
-    SLOW_CONTRACT,
+    ARBITER_JSON_CONTRACT,
   );
   return lines.join("\n");
 }
@@ -563,17 +581,17 @@ export function slowToolResultTurn(input: {
 }): string {
   return [
     ...header(MODE_SLOW, input.ts),
-    `Tool round ${String(input.round)}/${String(input.maxRounds)}: ${input.directive}`,
-    "Result:",
+    `Probe round ${String(input.round)}/${String(input.maxRounds)}: ${input.directive}`,
+    "Probe output:",
     input.result,
-    SLOW_CONTRACT,
+    ARBITER_JSON_CONTRACT,
   ].join("\n");
 }
 
 export function slowJsonRescueTurn(ts: number): string {
   return [
     ...header(MODE_SLOW, ts),
-    "Your previous reply had no JSON object. " + SLOW_CONTRACT,
+    "Previous response omitted a valid JSON object. " + ARBITER_JSON_CONTRACT,
   ].join("\n");
 }
 
@@ -584,11 +602,11 @@ export function watchCleanupTurn(input: {
 }): string {
   return [
     ...header(MODE_SLOW, input.ts),
-    `A proactive alert was just shown: ${input.alert}`,
+    `Proactive notification delivered: ${input.alert}`,
     input.watches.length > 0
       ? `Active watch list:\n${input.watches.map((w) => `  - ${w}`).join("\n")}`
       : "Active watch list: (empty)",
-    'Decide which watch items the alert resolved. Reply with ONLY {"resolved_items": string[], "remaining_active_watches": string[], "should_keep_watching": bool}.',
+    'Prune watch items satisfied by this notification. Reply with ONLY {"cleared_items": string[], "active_watches": string[], "continue_watch": bool}.',
   ].join("\n");
 }
 

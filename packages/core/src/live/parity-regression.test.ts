@@ -2145,4 +2145,143 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     exec.dispose();
     await pair.hostTransport.close();
   });
+
+  it("Track 5: enforces [GEAR: REFLEX]/[GEAR: ARBITER] Clean-Room tags, parses goal_met/keep_running/next_plan/user_reply + cleared_items/active_watches/continue_watch, and dispatches user_reply via say", async () => {
+    const {
+      MODE_FAST,
+      MODE_SLOW,
+      buildLiveSystemPrompt,
+      slowReflectTurn,
+      watchCleanupTurn,
+    } = await import("./prompts.js");
+    const { parseSlowDecisionJson, parseWatchCleanupJson } = await import(
+      "./slow-gear.js"
+    );
+    const { LiveLoop } = await import("./loop.js");
+
+    expect(MODE_FAST).toBe("[GEAR: REFLEX]");
+    expect(MODE_SLOW).toBe("[GEAR: ARBITER]");
+
+    const sysMacA = buildLiveSystemPrompt({
+      os: "macos",
+      coordinateSpace: "norm1000",
+    });
+    const sysMacB = buildLiveSystemPrompt({
+      os: "macos",
+      coordinateSpace: "norm1000",
+    });
+    expect(sysMacA).toBe(sysMacB);
+    expect(sysMacA).toContain("[GEAR: REFLEX]");
+    expect(sysMacA).toContain("[GEAR: ARBITER]");
+    expect(sysMacA).toContain('"goal_met"');
+    expect(sysMacA).toContain('"keep_running"');
+    expect(sysMacA).toContain('"next_plan"');
+    expect(sysMacA).toContain('"user_reply"');
+
+    const reflectMsg = slowReflectTurn({
+      ts: 1_700_000_000_000,
+      goal: "inspect commit count",
+      step: 1,
+      maxSteps: 10,
+      executed: [],
+      postFrame: { seq: 1, width: 1280, height: 800 },
+      warnings: [],
+      coordinateSpace: "norm1000",
+    });
+    expect(reflectMsg.startsWith("[GEAR: ARBITER]\n")).toBe(true);
+    expect(reflectMsg).toContain('"goal_met": bool');
+
+    const watchMsg = watchCleanupTurn({
+      ts: 1_700_000_000_000,
+      alert: "Build finished",
+      watches: ["Notify when build finishes", "Watch deploy"],
+    });
+    expect(watchMsg.startsWith("[GEAR: ARBITER]\n")).toBe(true);
+    expect(watchMsg).toContain('"cleared_items": string[]');
+
+    const decision = parseSlowDecisionJson(
+      '{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": "Found 42 commits on main."}',
+    );
+    expect(decision).toEqual({
+      taskCompleted: true,
+      shouldContinue: false,
+      nextActionPlan: "",
+      userReply: "Found 42 commits on main.",
+    });
+
+    const cleanup = parseWatchCleanupJson(
+      '{"cleared_items": ["Notify when build finishes"], "active_watches": ["Watch deploy"], "continue_watch": true}',
+    );
+    expect(cleanup).toEqual({
+      resolvedItems: ["Notify when build finishes"],
+      remainingActiveWatches: ["Watch deploy"],
+      shouldKeepWatching: true,
+    });
+
+    // Verify LiveLoop dispatches `user_reply` as a `say "..."` command when Arbiter completes!
+    const executedVerbs: Array<{ verb: string; text?: unknown }> = [];
+    const seenSystemPrompts = new Set<string>();
+    const stubFrame = {
+      seq: 1,
+      ts: 1_000,
+      width: 1280,
+      height: 800,
+      companionSeq: 1,
+      frameGen: 1,
+      jpeg: new Uint8Array([0xff, 0xd8, 1, 2, 3, 0xff, 0xd9]),
+    };
+    const loop = new LiveLoop({
+      os: "macos",
+      getCoordinateSpace: () => "norm1000",
+      frames: {
+        latest: () => stubFrame,
+        waitFresh: () => Promise.resolve({ frame: stubFrame, fresh: true }),
+        capture: () => Promise.resolve(stubFrame),
+      },
+      executor: {
+        beginTask() {},
+        endTask: () => Promise.resolve(),
+        releaseAll: () => Promise.resolve(),
+        execute(cmd) {
+          executedVerbs.push({ verb: cmd.verb, text: cmd.args.text });
+          return Promise.resolve({
+            command: cmd,
+            ok: true,
+            startedAt: 1_010,
+            finishedAt: 1_020,
+          });
+        },
+      },
+      model: {
+        async *streamFast(messages) {
+          if (typeof messages[0]?.content === "string") {
+            seenSystemPrompts.add(messages[0].content);
+          }
+          await Promise.resolve();
+          yield 'escalate "check git rev-list count"\n';
+        },
+        completeSlow(messages) {
+          if (typeof messages[0]?.content === "string") {
+            seenSystemPrompts.add(messages[0].content);
+          }
+          return Promise.resolve({
+            content:
+              '{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": "Found 42 commits on main."}',
+            elapsedMs: 12,
+          });
+        },
+        prefill: () => Promise.resolve(),
+        detectMaxModelLen: () => Promise.resolve(131_072),
+      },
+    });
+
+    const completed = await loop.submitTask("how many commits are on main?");
+    expect(completed.status).toBe("completed");
+    // System prompt across Reflex and Arbiter calls MUST be 100% byte-identical (1 unique string).
+    expect(seenSystemPrompts.size).toBe(1);
+    expect(executedVerbs).toEqual([
+      { verb: "say", text: "Found 42 commits on main." },
+    ]);
+    await loop.close();
+  });
 });

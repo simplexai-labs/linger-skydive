@@ -36,7 +36,8 @@ afterEach(() => {
 
 describe("check:brand SHA-256 & sentence-fingerprint full-repo hygiene gate", () => {
   it("validates built-in SHA-256 hash tables contain valid 64-hex digests with zero plaintext", () => {
-    expect(FORBIDDEN_TOKEN_SHA256.size).toBeGreaterThanOrEqual(10);
+    expect(FORBIDDEN_TOKEN_SHA256.size).toBeGreaterThanOrEqual(16);
+    expect(FORBIDDEN_FINGERPRINT_SHA256.size).toBeGreaterThanOrEqual(7);
     for (const digest of FORBIDDEN_TOKEN_SHA256) {
       expect(digest).toMatch(/^[0-9a-f]{64}$/);
     }

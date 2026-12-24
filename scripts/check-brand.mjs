@@ -71,6 +71,9 @@ export const FORBIDDEN_TOKEN_SHA256 = new Set([
   "29ddd93d0b34f8919f70b92bb765620d3f179c55ed34325477d38eb0d0248fa8",
   "a568c300fb233d8452a315b4e93ff77b09e4c321efad367e6b2069e5d011896d",
   "fed77e81057b3cb070dc44e8d8cbbb7c384a568c2fe867bf2a6edd7a6361d4a7",
+  "8221c3f0f7be42f1da5928ae7d683c405b44dfd90fa30bbcadf4701b3125782c",
+  "e52e3af7033aa1c81fca1e63a3231999c4d081c33f4e79ec634981b94dd41f42",
+  "5e456793d9a8c551566d34a4e33db5d5261400490d25341e83e8e55243575f38",
 ]);
 
 /**
@@ -80,9 +83,16 @@ const DEFAULT_SUBWINDOW_LENGTHS = [7, 11, 12, 13, 15, 16, 17, 20];
 
 /**
  * SHA-256 digests of normalized forbidden sentence/line fingerprints.
- * Populated with legacy prompt sentence fingerprints once clean-room rewrite lands.
  */
-export const FORBIDDEN_FINGERPRINT_SHA256 = new Set([]);
+export const FORBIDDEN_FINGERPRINT_SHA256 = new Set([
+  "2501fd790290ea3473825e79bf9ffcd75b71b83a9f0dbce3afe4b8d98445eeab",
+  "96baefc12d3b5282a6ab9afa92769165bc26d2473e0c6dba588e5a3b3759c762",
+  "ed21f577e43987e1c2272240bc1b0907502f38bce304737ee6e3dc443b81dff3",
+  "a0d7c690054cd0bc3c05d53d9dda5cf9bf09f0927be97b0c7343cdfd1a3d469f",
+  "04533fb405a240d36600b831f9fe59b9b76b2c50f3263fe546c59bb33a877d1f",
+  "3a4cbf65176c65616be7b111627be1d3cc8bf8525b74445e5938d157b927f4b4",
+  "a2cc4fd9699cde83e49fe512caf2e4b341506780afdf2ea64e1b59806edda7e0",
+]);
 
 export function sha256Hex(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");

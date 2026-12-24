@@ -1079,7 +1079,9 @@ describe("LiveLoop & SlowGear", () => {
     });
 
     expect(macPrompt).toContain("macOS desktop");
-    expect(macPrompt).toContain("1-Action-Per-Step Fast Closed Loop");
+    expect(macPrompt).toContain("Single-Action Closed-Loop GUI Rule");
+    expect(macPrompt).toContain("[GEAR: REFLEX]");
+    expect(macPrompt).toContain("[GEAR: ARBITER]");
     expect(macPrompt).toContain("# state:");
     expect(macPrompt).not.toContain("cmd.exe");
 

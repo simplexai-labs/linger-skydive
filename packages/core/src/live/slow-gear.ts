@@ -113,6 +113,14 @@ const FALLBACK_SANITIZED_PLAN =
   "Inspect the visible screen directly and proceed with the next concrete GUI or reply action.";
 
 const DECISION_KEYS = new Set([
+  "goal_met",
+  "goalMet",
+  "keep_running",
+  "keepRunning",
+  "next_plan",
+  "nextPlan",
+  "user_reply",
+  "userReply",
   "task_completed",
   "taskCompleted",
   "completed",
@@ -130,6 +138,12 @@ const DECISION_KEYS = new Set([
 ]);
 
 const WATCH_CLEANUP_KEYS = new Set([
+  "cleared_items",
+  "clearedItems",
+  "active_watches",
+  "activeWatches",
+  "continue_watch",
+  "continueWatch",
   "resolved_items",
   "resolvedItems",
   "resolved",
@@ -252,30 +266,45 @@ export function parseSlowDecisionJson(
     if (!hasDecisionKey) continue;
 
     const rawCompleted =
-      obj.task_completed ?? obj.taskCompleted ?? obj.completed ?? obj.done;
+      obj.goal_met ??
+      obj.goalMet ??
+      obj.task_completed ??
+      obj.taskCompleted ??
+      obj.completed ??
+      obj.done;
     const rawContinue =
+      obj.keep_running ??
+      obj.keepRunning ??
       obj.should_continue ??
       obj.shouldContinue ??
       obj.need_continue ??
       obj.needContinue ??
       obj.continue;
     const rawPlan =
+      obj.next_plan ??
+      obj.nextPlan ??
       obj.next_action_plan ??
       obj.nextActionPlan ??
       obj.next_step ??
       obj.nextStep ??
       obj.plan;
+    const rawReply = obj.user_reply ?? obj.userReply;
 
     const taskCompleted = coerceBoolean(rawCompleted) ?? false;
     const shouldContinue =
       coerceBoolean(rawContinue) ?? (taskCompleted ? false : Boolean(rawPlan));
     const nextActionPlan =
       typeof rawPlan === "string" ? rawPlan.trim() : "";
+    const userReply =
+      typeof rawReply === "string" && rawReply.trim().length > 0
+        ? rawReply.trim()
+        : undefined;
 
     return {
       taskCompleted,
       shouldContinue,
       nextActionPlan,
+      ...(userReply !== undefined ? { userReply } : {}),
     };
   }
   return undefined;
@@ -283,7 +312,8 @@ export function parseSlowDecisionJson(
 
 /**
  * Parses the watch cleanup JSON object (spec §9.7):
- * `{"resolved_items": string[], "remaining_active_watches": string[], "should_keep_watching": bool}`.
+ * `{"cleared_items": string[], "active_watches": string[], "continue_watch": bool}`
+ * (with tolerant backward-compatible alias support).
  */
 export function parseWatchCleanupJson(
   raw: string | undefined,
@@ -297,17 +327,25 @@ export function parseWatchCleanupJson(
 
     const resolvedItems =
       coerceStringArray(
-        obj.resolved_items ?? obj.resolvedItems ?? obj.resolved,
+        obj.cleared_items ??
+          obj.clearedItems ??
+          obj.resolved_items ??
+          obj.resolvedItems ??
+          obj.resolved,
       ) ?? [];
     const remainingActiveWatches =
       coerceStringArray(
-        obj.remaining_active_watches ??
+        obj.active_watches ??
+          obj.activeWatches ??
+          obj.remaining_active_watches ??
           obj.remainingActiveWatches ??
           obj.active,
       ) ?? [];
     const shouldKeepWatching =
       coerceBoolean(
-        obj.should_keep_watching ??
+        obj.continue_watch ??
+          obj.continueWatch ??
+          obj.should_keep_watching ??
           obj.shouldKeepWatching ??
           obj.keepWatching,
       ) ?? remainingActiveWatches.length > 0;
@@ -441,9 +479,10 @@ function formatDecisionWireText(
   const trimmed = completion.content.trim();
   if (trimmed.length > 0) return trimmed;
   return JSON.stringify({
-    task_completed: decision.taskCompleted,
-    should_continue: decision.shouldContinue,
-    next_action_plan: decision.nextActionPlan,
+    goal_met: decision.taskCompleted,
+    keep_running: decision.shouldContinue,
+    next_plan: decision.nextActionPlan,
+    user_reply: decision.userReply ?? "",
   });
 }
 
@@ -550,7 +589,7 @@ export class SlowGear {
 
     this.#ledger.appendUser(reflectText, images, {
       ts: startedAt,
-      tag: "slow_reflect",
+      tag: "arbiter_verdict",
     });
 
     let decision = await this.#completeAndCommitDecision(
@@ -656,11 +695,11 @@ export class SlowGear {
       completion.content.trim() ||
       (parsed
         ? JSON.stringify({
-            resolved_items: parsed.resolvedItems,
-            remaining_active_watches: parsed.remainingActiveWatches,
-            should_keep_watching: parsed.shouldKeepWatching,
+            cleared_items: parsed.resolvedItems,
+            active_watches: parsed.remainingActiveWatches,
+            continue_watch: parsed.shouldKeepWatching,
           })
-        : '{"resolved_items":[],"remaining_active_watches":[],"should_keep_watching":false}');
+        : '{"cleared_items":[],"active_watches":[],"continue_watch":false}');
     this.#ledger.appendAssistant(commitText, {
       ts: this.#clock(),
       tag: "watch_cleanup",
@@ -682,7 +721,7 @@ export class SlowGear {
       parseWatchCleanupJson(rescue.reasoning);
     this.#ledger.appendAssistant(
       rescue.content.trim() ||
-        '{"resolved_items":[],"remaining_active_watches":[],"should_keep_watching":false}',
+        '{"cleared_items":[],"active_watches":[],"continue_watch":false}',
       { ts: this.#clock(), tag: "watch_cleanup_rescue" },
     );
     return rescued;
