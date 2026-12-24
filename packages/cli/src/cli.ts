@@ -16,6 +16,8 @@ function printUsage(): void {
       "",
       "Standalone options:",
       "  --jev                       Opt into local navigation and PolyStrata text scoring",
+      "  --autoplay-pid <pid>      Start one bounded play session for the foreground app (macOS Drive with --jev)",
+      "  --start-hidden            Start without opening the capsule or activating the microphone",
       "  --configure               Interactive CLI setup for BYOK & optional cloud voice",
       "  --linger-home [dir]       Explicit ~/.simplexai directory to reuse models/BYOK",
       "  --no-linger               Ignore ~/.simplexai and run standalone local mode",

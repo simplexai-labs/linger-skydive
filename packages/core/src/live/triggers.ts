@@ -36,6 +36,7 @@ export interface LiveTriggerTarget {
     text: string,
     source?: LiveTaskSource,
     prepared?: VoiceLaunch,
+    expectedControlPid?: number,
   ): Promise<LiveTaskCompletedEvent>;
   interruptForVoice?(): Promise<void>;
   supersededVoice?(): LiveTaskCompletedEvent;
@@ -911,7 +912,10 @@ export class LiveTriggerRouter {
     return this.#loop.submitTask(trimmed, "voice", prepared);
   }
 
-  async onTypedText(text: string): Promise<LiveTaskCompletedEvent | undefined> {
+  async onTypedText(
+    text: string,
+    expectedControlPid?: number,
+  ): Promise<LiveTaskCompletedEvent | undefined> {
     this.clearPendingSearch();
     this.onUtteranceStart();
     const generation = this.#utteranceId;
@@ -920,6 +924,13 @@ export class LiveTriggerRouter {
       return this.#loop?.supersededVoice?.();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
+    if (expectedControlPid !== undefined)
+      return this.#loop.submitTask(
+        trimmed,
+        "text",
+        undefined,
+        expectedControlPid,
+      );
     return this.#loop.submitTask(trimmed, "text");
   }
 

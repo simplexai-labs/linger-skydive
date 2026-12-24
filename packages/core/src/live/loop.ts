@@ -130,6 +130,7 @@ export interface LiveLoopOptions {
 }
 
 interface ActiveRunHandle {
+  readonly expectedControlPid?: number;
   readonly taskId: string;
   readonly kind: LiveTaskKind;
   readonly abortController: AbortController;
@@ -773,6 +774,7 @@ export class LiveLoop {
     text: string,
     source: LiveTaskSource = "text",
     prepared?: VoiceLaunch,
+    expectedControlPid?: number,
   ): Promise<LiveTaskCompletedEvent> {
     if (this.#closed) {
       return this.#syntheticCompletion("task", "cancelled", "closed");
@@ -852,6 +854,7 @@ export class LiveLoop {
       kind: "task",
       text: trimmed,
       source,
+      expectedControlPid,
     });
   }
 
@@ -1268,6 +1271,7 @@ export class LiveLoop {
   }
 
   #launchRun(input: {
+    readonly expectedControlPid?: number;
     readonly kind: LiveTaskKind;
     readonly text: string;
     readonly source?: LiveTaskSource;
@@ -1277,6 +1281,7 @@ export class LiveLoop {
     const taskId = this.#nextTaskId();
     const ac = new AbortController();
     const handle: ActiveRunHandle = {
+      expectedControlPid: input.expectedControlPid,
       taskId,
       kind: input.kind,
       abortController: ac,
@@ -1863,6 +1868,15 @@ export class LiveLoop {
   }> {
     const signal = handle.abortController.signal;
     const cascade = this.#cascade;
+    if (
+      handle.expectedControlPid !== undefined &&
+      (initialFrame?.capturePid !== handle.expectedControlPid ||
+        !this.#controlEnabled() ||
+        !cascade ||
+        this.#os !== "macos" ||
+        controlIntent(goal)?.kind !== "auto")
+    )
+      return { steps: 0, status: "paused", reason: "control_target_changed" };
     if (!this.#controlEnabled()) this.#control.reset();
     else if (cascade && this.#os === "macos") {
       const outcome = await this.#control.run(
@@ -1873,7 +1887,45 @@ export class LiveLoop {
           frames: this.#frames,
           now: this.#clock,
           score: cascade.score,
-          scope: (f, s) => cascade.controlScope(f, s),
+          scope: async (f, s, expected) => {
+            const bound = await cascade.controlScope(f, s, expected);
+            if (!bound)
+              this.#logger?.info("skydive.live.control_observation", {
+                taskId: handle.taskId,
+                observation: cascade.observationStatus(f),
+                ageMs: this.#clock() - f.ts,
+                display: f.activeDisplayId,
+                owner: f.capturePid,
+              });
+            return bound;
+          },
+          locate: async (f, s) => {
+            const target = cascade.controlDestination(f);
+            if (!target || s.aborted || this.#hasPendingLiveSpeech) return;
+            const cmd = parseLiveCommand(
+              "switch_display " + String(target.display),
+            );
+            if (!cmd || cmd.verb !== "switch_display") return;
+            const result = await this.#executor.execute(cmd, f, s);
+            if (!result.ok || s.aborted) return;
+            let next = this.#frames.latest();
+            if (!next || next.activeDisplayId !== target.display)
+              next = (await this.#frames.waitFresh(next?.ts ?? f.ts, 450))
+                .frame;
+            if (
+              !next ||
+              next.activeDisplayId !== target.display ||
+              next.capturePid !== f.capturePid ||
+              next.companionSeq <= f.companionSeq ||
+              next.secureInput
+            )
+              return;
+            this.#logger?.info("skydive.live.control_display", {
+              from: f.activeDisplayId,
+              to: target.display,
+            });
+            return { frame: next, scope: target.scope };
+          },
           canRefresh: (f) => cascade.canRefreshControl(f),
           allowed: () => {
             const allowed =

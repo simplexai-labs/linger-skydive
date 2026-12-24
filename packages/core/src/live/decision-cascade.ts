@@ -587,28 +587,71 @@ export class DecisionCascade {
 
   // Keep only an in-memory identity, never share titles or AX values with
   // the text scorer. A previously focused editable field is not a motion surface.
-  async controlScope(frame: LiveFrame, signal: AbortSignal) {
+  async controlScope(frame: LiveFrame, signal: AbortSignal, expected?: string) {
     if (!frame.capturePid || frame.secureInput || !frame.activeDisplayId)
       return;
-    await this.align?.(frame, signal, 115);
+    await this.align?.(frame, signal, 170);
+    const obs = this.controlObservation(frame);
+    if (!obs || signal.aborted) return;
+    // Animated surfaces keep capturing while AX scans the requested image.
+    // Only an already bound keyboard session may follow newer frames, and
+    // only with an observation at least as new as the one requested.
+    const exact =
+      obs.meta.seq === frame.companionSeq &&
+      obs.ax.frame_seq === frame.companionSeq;
+    if (
+      !exact &&
+      (!expected ||
+        obs.ax.frame_seq < frame.companionSeq ||
+        obs.ax.frame_seq > obs.meta.seq ||
+        obs.meta.seq - frame.companionSeq > 3)
+    )
+      return;
+    const target = this.controlWindow(frame, obs);
+    if (!target || target.display !== frame.activeDisplayId) return;
+    return !expected || target.scope === expected ? target.scope : undefined;
+  }
+
+  // The pointer can be on a different monitor from the focused window.
+  // An AX PID alone is not evidence that the image contains the owner.
+  controlDestination(frame: LiveFrame) {
     const obs = this.controlObservation(frame);
     if (
       !obs ||
-      signal.aborted ||
-      obs.meta.seq !== frame.companionSeq ||
-      obs.ax.frame_seq !== frame.companionSeq
+      !frame.capturePid ||
+      obs.ax.frame_seq !== frame.companionSeq ||
+      obs.meta.seq < frame.companionSeq ||
+      obs.meta.seq - frame.companionSeq > 3
     )
       return;
-    const windows = obs.ax.elements.filter((e) => e.role === "AXWindow");
-    if (windows.length !== 1) return;
-    return JSON.stringify([
-      frame.activeDisplayId,
+    const target = this.controlWindow(frame, obs);
+    if (target && target.display !== frame.activeDisplayId) return target;
+  }
+
+  private controlWindow(frame: LiveFrame, obs: Observation) {
+    const window = single(obs.ax.elements.filter((e) => e.role === "AXWindow"));
+    if (!window) return;
+    const rect = frame.activeDisplayRect ?? obs.meta.active_display_rect;
+    let display = frame.activeDisplayId;
+    if (rect && !inside(window.bounds, rect)) {
+      const destination = single(
+        (frame.displays ?? []).filter(
+          (d) => d.rect && inside(window.bounds, d.rect),
+        ),
+      );
+      if (!destination || destination.display_id === display) return;
+      display = destination.display_id;
+    }
+    if (!display) return;
+    const identity = JSON.stringify([
+      display,
       frame.capturePid,
       obs.ax.target_bundle_id,
       ...obs.ax.elements
         .filter((e) => e.role === "AXWindow" || e.role === "AXWebArea")
         .map((e) => [e.ax_identifier, e.name, e.bounds]),
     ]);
+    return { display, scope: identity };
   }
 
   // A point predicted on a view toolbar must belong to that window, even

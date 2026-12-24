@@ -2988,20 +2988,15 @@ export class CompanionExecutor implements LiveExecutor {
         return existing;
       }
 
-      const prevRemainingWallMs = existing.expiresAtWallMs - nowMs;
       const hb = this.#leaseManager.heartbeat(existing.leaseId, existing.epoch);
       if (hb.ok) {
         this.#taskLease = hb.lease;
         this.#lastLeaseRefreshClockMs = nowMs;
-        const renewThresholdMs = Math.min(
-          20_000,
-          Math.floor(this.#leaseTtlMs * 0.4),
-        );
-        const shouldResend =
-          approxRemainingMs < renewThresholdMs ||
-          (prevRemainingWallMs >= 0 && prevRemainingWallMs < renewThresholdMs);
+        // Native expiry advances only when it receives session.lease. The
+        // local timer runs every TTL/3, so measuring time since the previous
+        // local heartbeat can suppress every renewal until native expiry.
         if (
-          shouldResend &&
+          hb.lease.expiresAtWallMs > existing.expiresAtWallMs &&
           this.#transport.isClientConnected &&
           this.#shouldSendSessionLease()
         ) {

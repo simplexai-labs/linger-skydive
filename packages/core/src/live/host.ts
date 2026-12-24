@@ -821,6 +821,22 @@ export class LiveSkydiveHost extends EventEmitter {
         if (!needsInspect) {
           return false;
         }
+        // A native stream can be inactive while the host still believes it
+        // is awake. Native wake is idempotent and checks screen permission.
+        if (
+          latest &&
+          now - latest.ts > 1800 &&
+          this.#capturePowerState === "active" &&
+          this.#negotiatedCapabilities.supportsCaptureIdleHibernate &&
+          !this.#privacyHoldActive &&
+          !this.#screenSuspended &&
+          !this.#composition.secureInput
+        ) {
+          this.#server.sendJson("capture.power", {
+            state: "active",
+            reason: "stale_capture",
+          });
+        }
         this.#requestImmediateCompanionFrame("frame_capture_requested");
         return true;
       },
@@ -2508,6 +2524,7 @@ export class LiveSkydiveHost extends EventEmitter {
       readonly taskId?: number;
       readonly targetBundleId?: string;
       readonly requiresVision?: boolean;
+      readonly expectedControlPid?: number;
       readonly maxTurns?: number;
     } = {},
   ): Promise<LiveHostTurnResult> {
@@ -2933,6 +2950,7 @@ export class LiveSkydiveHost extends EventEmitter {
       readonly allowSpokenReply?: boolean;
       readonly taskId?: number;
       readonly requiresVision?: boolean;
+      readonly expectedControlPid?: number;
     } = {},
   ): Promise<LiveHostTurnResult> {
     if (this.#privacyHoldActive || this.#composition.secureInput) {
@@ -3077,9 +3095,18 @@ export class LiveSkydiveHost extends EventEmitter {
       const maybeCompleted =
         source === "voice"
           ? await this.#triggerRouter.onFinalTranscript(text)
-          : await this.#triggerRouter.onTypedText(text);
+          : await this.#triggerRouter.onTypedText(
+              text,
+              options.expectedControlPid,
+            );
       completedEvent =
-        maybeCompleted ?? (await this.#loop.submitTask(text, source));
+        maybeCompleted ??
+        (await this.#loop.submitTask(
+          text,
+          source,
+          undefined,
+          options.expectedControlPid,
+        ));
     } finally {
       if (this.#pendingCollector === collector) {
         this.#pendingCollector = undefined;

@@ -361,6 +361,149 @@ describe("bounded control through ordinary desktop inputs", () => {
     await run("往右走");
     expect(events.at(-1)).toBe("hold_key d 550");
   });
+
+  it("starts play from natural speech without acquiring control on a negation", () => {
+    for (const command of [
+      "开始玩",
+      "你开始玩吧",
+      "开始玩游戏。",
+      "你自己开始玩",
+    ])
+      expect(controlIntent(command)).toEqual({ kind: "auto" });
+    for (const command of ["别开始玩", "我想开始玩什么", "不要自己开始玩"])
+      expect(controlIntent(command)).toBeUndefined();
+  });
+  it("discards an expired direction and replans on a newer frame only", async () => {
+    const { io, run, events } = rig();
+    const latest = io.frames.latest;
+    const first = latest()!;
+    let calls = 0;
+    io.model.streamFast = async function* () {
+      if (++calls === 1) {
+        first.ts -= 2200;
+        const second = scene(2);
+        io.frames.latest = () =>
+          latest() === first
+            ? second
+            : { ...latest()!, companionSeq: latest()!.companionSeq + 1 };
+        yield '{"scene":"active","axis":"right","ms":180}';
+      } else if (calls === 2) yield '{"scene":"active","axis":"left","ms":260}';
+      else yield '{"status":"stop"}';
+    };
+    await run("自己玩");
+    expect(events).toEqual(["hold_key left 260"]);
+  });
+  const menu = {
+    scene: "reward",
+    free: true,
+    options: "1234",
+    names: ["dash", "speed", "shield", "heal"],
+    choice: "2",
+  };
+  function menuRig(plans: unknown[]) {
+    const test = rig();
+    const { io } = test;
+    const latest = io.frames.latest;
+    let offset = 0;
+    io.frames.latest = () => ({
+      ...latest()!,
+      companionSeq: latest()!.companionSeq + offset,
+    });
+    io.frames.waitFresh = async () => {
+      offset++;
+      return { frame: io.frames.latest(), fresh: true };
+    };
+    io.model.streamFast = async function* () {
+      yield JSON.stringify(plans.shift() ?? { status: "stop" });
+    };
+    return test;
+  }
+  it("verifies a free in-run menu across frames and resumes movement", async () => {
+    const { events, run } = menuRig([
+      menu,
+      menu,
+      { scene: "active", axis: "left", ms: 230 },
+    ]);
+    await run("开始玩");
+    expect(events).toEqual(["hold_key 2 90", "hold_key left 230"]);
+  });
+  it("allows back-to-back rewards only for confirmed distinct menus", async () => {
+    const next = { ...menu, names: ["dash", "speed", "power", "luck"] };
+    const reordered = { ...menu, names: [...menu.names].reverse() };
+    const typo = { ...menu, names: ["dash", "speed", "shield", "heal!"] };
+    for (const [a, b, count] of [
+      [next, next, 2],
+      [next, menu, 1],
+      [reordered, reordered, 1],
+      [typo, typo, 1],
+    ] as const) {
+      const { events, run } = menuRig([menu, menu, a, b]);
+      await run("自己玩");
+      expect(events).toEqual(Array(count).fill("hold_key 2 90"));
+    }
+  });
+  it("requires the same selected option and hotkey across two images even after a verification retry", async () => {
+    const changed = { ...menu, names: ["dash", "power", "shield", "heal"] };
+    const conflict = menuRig([menu, changed, menu, changed]);
+    expect(await conflict.run("自己玩")).toMatchObject({
+      reason: "control_reward_unverified",
+    });
+    expect(conflict.events).toEqual([]);
+    const differentChoice = { ...menu, choice: "1" };
+    const stable = menuRig([differentChoice, changed]);
+    await stable.run("自己玩");
+    expect(stable.events).toEqual(["hold_key 1 90"]);
+  });
+  it("does not double-submit or trust changed, ambiguous, paid or malformed choices", async () => {
+    const repeated = menuRig([menu, menu, menu, menu]);
+    await repeated.run("自己玩");
+    expect(repeated.events).toEqual(["hold_key 2 90"]);
+    for (const unsafe of [
+      { options: "12" },
+      { choice: ["2"] },
+      { names: ["one"] },
+      { names: undefined },
+      { choice: "5" },
+      { free: false },
+      { price: 1 },
+      { options: "112" },
+      { key: "x" },
+      { axis: "up" },
+    ]) {
+      const { run, events } = menuRig([menu, { ...menu, ...unsafe }]);
+      await run("自己玩");
+      expect(events).toEqual([]);
+    }
+    const missing = menuRig([menu, menu]);
+    missing.io.frames.waitFresh = async () => ({ fresh: false });
+    expect(await missing.run("自己玩")).toMatchObject({
+      reason: "control_no_feedback",
+    });
+    expect(missing.events).toEqual([]);
+    const focus = menuRig([menu, menu]);
+    focus.io.frames.waitFresh = async () => {
+      focus.change();
+      return { fresh: true };
+    };
+    await focus.run("自己玩");
+    expect(focus.events).toEqual([]);
+  });
+  it("only relocates an unbound capture and revalidates the original window before inference", async () => {
+    for (const valid of [true, false]) {
+      const { run, io, events } = rig();
+      const other = { ...scene(2), activeDisplayId: 3 };
+      io.scope = async (f) =>
+        f.activeDisplayId === 3 ? (valid ? "bound" : "different") : undefined;
+      io.locate = async () => ({ frame: other, scope: "bound" });
+      io.frames.latest = () => other;
+      io.model.streamFast = async function* () {
+        events.push("observed");
+        yield '{"status":"stop"}';
+      };
+      await run("自己玩");
+      expect(events).toEqual(valid ? ["observed"] : []);
+    }
+  });
   it("distinguishes broad translation from a static frame", () => {
     const a = scene(1),
       b = scene(2, 12);
@@ -404,7 +547,37 @@ describe("bounded control through ordinary desktop inputs", () => {
     } as AxElementsData;
     const c = new DecisionCascade(() => ({ meta, ax })),
       s = new AbortController().signal;
-    expect(await c.controlScope(scene(2), s)).toBeTruthy();
+    const bound = await c.controlScope(scene(2), s);
+    expect(bound).toBeTruthy();
+    const ahead = new DecisionCascade(() => ({
+      meta: { ...meta, seq: 3 },
+      ax,
+    }));
+    expect(await ahead.controlScope(scene(2), s)).toBeUndefined();
+    expect(await ahead.controlScope(scene(2), s, bound)).toBe(bound);
+    expect(await ahead.controlScope(scene(2), s, "new window")).toBeUndefined();
+    expect(await ahead.controlScope(scene(3), s, bound)).toBeUndefined();
+    const remote = [256, 0, 256, 144] as const;
+    const cross = new DecisionCascade(() => ({
+      meta: { ...meta, active_display_rect: remote },
+      ax,
+    }));
+    const cursor = {
+      ...scene(2),
+      activeDisplayRect: remote,
+      displays: [
+        { display_id: 2, rect: remote, scale: 1 },
+        { display_id: 3, rect: [0, 0, 256, 144] as const, scale: 1 },
+      ],
+    };
+    expect(await cross.controlScope(cursor, s)).toBeUndefined();
+    expect(cross.controlDestination(cursor)?.display).toBe(3);
+    expect(
+      cross.controlDestination({ ...cursor, displays: [] }),
+    ).toBeUndefined();
+    expect(
+      cross.controlDestination({ ...cursor, secureInput: true }),
+    ).toBeUndefined();
     ax = {
       ...ax,
       elements: [
@@ -527,6 +700,10 @@ it("preempts an in-flight autonomous plan on a voice correction through LiveLoop
     },
   });
   try {
+    expect(
+      await loop.submitTask("自己玩", "text", undefined, 99),
+    ).toMatchObject({ status: "paused", reason: "control_target_changed" });
+    expect(events).toEqual([]);
     const old = loop.submitTask("用WASD自己玩", "voice");
     await started;
     const latest = loop.submitTask("往右走", "voice");

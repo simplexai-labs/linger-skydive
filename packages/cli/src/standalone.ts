@@ -692,6 +692,7 @@ export async function runStandalone(
   let noCompanion = false;
   let jev = false;
   let startHidden = false;
+  let playPid: number | undefined;
   let configMutated = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -770,6 +771,11 @@ export async function runStandalone(
       i += 1;
     } else if (arg === "--jev") {
       jev = true;
+    } else if (arg === "--autoplay-pid") {
+      if (!next || !/^[1-9][0-9]{0,8}$/u.test(next))
+        throw new Error("Expected a foreground process ID");
+      playPid = Number(next);
+      i += 1;
     } else if (arg === "--start-hidden") {
       startHidden = true;
     } else if (arg === "--no-companion") {
@@ -777,6 +783,14 @@ export async function runStandalone(
     }
   }
 
+  if (
+    playPid &&
+    (!jev ||
+      noCompanion ||
+      process.platform !== "darwin" ||
+      config.preferences.mode !== "drive")
+  )
+    throw new Error("Autoplay requires macOS, Drive and --jev");
   let inventory = discoverLingerHomeInventory(config.lingerHomeDir);
   const sourceMode = resolveStandaloneSourceMode({ explicitMode, inventory });
 
@@ -1097,6 +1111,29 @@ export async function runStandalone(
       const connected = () => {
         clearTimeout(timer);
         announce();
+        if (playPid) {
+          const expected = playPid;
+          void (async () => {
+            engine.wakeCapture("autonomous_request");
+            const f = (await engine.frameStore.waitFresh(Date.now(), 2200))
+              .frame;
+            if (
+              engine.isRunning ||
+              !f ||
+              f.secureInput ||
+              f.capturePid !== expected ||
+              Date.now() - f.ts > 650
+            ) {
+              logger.info("skydive.autoplay.unavailable", {
+                frame: !!f,
+                owner: f?.capturePid,
+                display: f?.activeDisplayId,
+              });
+              return;
+            }
+            await engine.runTurn("自己玩", { expectedControlPid: expected });
+          })().catch(() => logger.warn("skydive.autoplay.failed"));
+        }
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
