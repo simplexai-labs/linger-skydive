@@ -18,6 +18,18 @@ export interface VoiceDecisionOptions {
 }
 
 const REVISION_GUARD_MS = 160;
+const CLAUSE_GUARD_MS = 120;
+
+type PendingDecision =
+  | { kind: "score"; text: string; abort: AbortController }
+  | {
+      kind: "rule";
+      app: string;
+      start: number;
+      guard: number;
+      timer: ReturnType<typeof setTimeout>;
+      commit: () => void;
+    };
 
 const criteria = {
   wait: "\u6ca1\u6709\u5b8c\u6574\u7684\u5e94\u7528\u542f\u52a8\u6307\u4ee4、\u53ea\u8bf4\u4e86\u90e8\u5206\u540d\u5b57、\u5426\u5b9a、\u53d6\u6d88、\u542c\u5199\u6216\u5f15\u8ff0。",
@@ -70,7 +82,7 @@ export class VoiceDecisionPlanner {
   readonly #local?: VoiceDecisionOptions & { url: string };
   readonly #confirm?: VoiceConfirmation;
   readonly #useLocal: () => boolean;
-  #pending?: { key: string; abort: AbortController };
+  #pending?: PendingDecision;
   #warm?: AbortController;
   #prepared = false;
 
@@ -106,7 +118,8 @@ export class VoiceDecisionPlanner {
   }
 
   cancel(): void {
-    this.#pending?.abort.abort();
+    if (this.#pending?.kind === "rule") clearTimeout(this.#pending.timer);
+    else this.#pending?.abort.abort();
     this.#pending = undefined;
   }
 
@@ -117,17 +130,51 @@ export class VoiceDecisionPlanner {
     this.#warm = undefined;
   }
 
-  // Repeated observations must not restart the same guard or duplicate an RPC.
-  observe(text: string, route: VoiceLaunchRoute, commit: () => void): void {
-    const key = route.kind === "rule" ? "edit:" + route.app : "score:" + text;
-    if (this.#pending?.key === key) return;
+  // The guard runs in wall time, independent of the recognizer's next packet.
+  // Revisions for the same app can change the deadline, never the start.
+  observe(
+    text: string,
+    route: VoiceLaunchRoute,
+    commit: () => void,
+    hasFollowingClause = false,
+  ): void {
+    const pending = this.#pending;
+    if (route.kind === "rule") {
+      const guard = hasFollowingClause ? CLAUSE_GUARD_MS : REVISION_GUARD_MS;
+      const now = performance.now();
+      let start = now;
+      if (pending?.kind === "rule" && pending.app === route.app) {
+        pending.commit = commit;
+        if (pending.guard === guard) return;
+        start = pending.start;
+      }
+      this.cancel();
+      const timer = setTimeout(
+        () => {
+          const current = this.#pending;
+          if (current?.kind !== "rule" || current.timer !== timer) return;
+          this.#pending = undefined;
+          current.commit();
+        },
+        Math.max(0, guard - (now - start)),
+      );
+      timer.unref();
+      this.#pending = {
+        kind: "rule",
+        app: route.app,
+        start,
+        guard,
+        timer,
+        commit,
+      };
+      return;
+    }
+    if (pending?.kind === "score" && pending.text === text) return;
     this.cancel();
     const abort = new AbortController();
-    const current = (this.#pending = { key, abort });
-    const allowed =
-      route.kind === "rule" ? true : this.#score(text, route.app, abort.signal);
+    const current = (this.#pending = { kind: "score" as const, text, abort });
     void Promise.all([
-      allowed,
+      this.#score(text, route.app, abort.signal),
       wait(REVISION_GUARD_MS, undefined, { signal: abort.signal, ref: false }),
     ])
       .then(([ok]) => {

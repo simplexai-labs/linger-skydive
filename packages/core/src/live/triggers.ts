@@ -269,10 +269,7 @@ export function computePartialNetCharChange(
     while (prefixMatch < minLen && a[prefixMatch] === b[prefixMatch]) {
       prefixMatch += 1;
     }
-    return Math.max(
-      lenDiff,
-      a.length - prefixMatch + (b.length - prefixMatch),
-    );
+    return Math.max(lenDiff, a.length - prefixMatch + (b.length - prefixMatch));
   }
 
   const m = a.length;
@@ -424,8 +421,7 @@ export class LiveTriggerRouter {
     this.#canDispatch = options.canDispatchVoice ?? (() => true);
     this.#loop = options.loop ?? options.target;
     this.#platform =
-      options.platform ??
-      (process.platform === "win32" ? "windows" : "macos");
+      options.platform ?? (process.platform === "win32" ? "windows" : "macos");
     this.#params = resolveLiveParams(options.params);
     this.#metrics = options.metrics;
     this.#logger = options.logger;
@@ -451,6 +447,7 @@ export class LiveTriggerRouter {
 
   setEscPaused(paused: boolean): void {
     this.#escPaused = Boolean(paused);
+    if (paused) this.#decision.cancel();
   }
 
   get consecutiveWatchNoops(): number {
@@ -714,18 +711,30 @@ export class LiveTriggerRouter {
       }
       const commit = () =>
         this.#commitLaunch(route, instant.command, cleaned, generation);
+      // A confirmed audio revision or an explicit takeover can run now.
+      // Otherwise arm a cancellable timer even if ASR never sends a second partial.
       if (
         route.kind === "score" ||
-        (cue && !this.#interrupted && !update.stable)
+        (!update.stable && !(cue && this.#interrupted))
       ) {
-        this.#decision.observe(cleaned, route, () => {
-          void commit();
-        });
+        this.#decision.observe(
+          cleaned,
+          route,
+          () => {
+            if (
+              this.#escPaused ||
+              this.#queryEscPaused?.() ||
+              this.#loop?.state === "running" ||
+              this.#loop?.state === "stopping"
+            )
+              return;
+            void commit();
+          },
+          !cue && !!clause.rest,
+        );
         return { action: "awaiting_confirmation" };
       }
       this.#decision.cancel();
-      if (!update.stable && !(cue && this.#interrupted))
-        return { action: "awaiting_confirmation" };
       return commit();
     }
     this.#decision.cancel();
@@ -779,7 +788,10 @@ export class LiveTriggerRouter {
       this.#params.speculativeMinChars,
       this.#speculativeCount === 0 ? 5 : this.#params.speculativeMinChars,
     );
-    if (isIncompletePartialLeadIn(cleaned) || cleanedLen < firstAttemptMinChars) {
+    if (
+      isIncompletePartialLeadIn(cleaned) ||
+      cleanedLen < firstAttemptMinChars
+    ) {
       return { action: "ignored_filler_or_short" };
     }
 

@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
 import { VoiceDecisionPlanner } from "../voice/decision-planner.js";
@@ -52,8 +52,137 @@ function setup(planner?: VoiceDecisionPlanner, ok = true) {
       revision,
       audio_end_ms: audio,
     });
-  return { router, actions, finals, drafts, part };
+  return { loop, router, actions, finals, drafts, part };
 }
+
+describe("Voice launch timers", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it.each([
+    ["打开日历", 160],
+    ["打开日历，然后按", 120],
+    ["打开日历查看周五的会议", 120],
+    ["打开备忘录，改成日历", 160],
+  ] as const)(
+    "dispatches %s once without waiting for more speech",
+    async (text, ms) => {
+      const s = setup();
+      await s.part(text, 1);
+      await vi.advanceTimersByTimeAsync(ms - 1);
+      expect(s.actions).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(s.actions).toEqual(["Calendar"]);
+      await s.part(text, 2);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(s.actions).toEqual(["Calendar"]);
+    },
+  );
+
+  it("keeps the original start when a clause advances or repeats", async () => {
+    const s = setup();
+    await s.part("打开日历", 1, 0);
+    await vi.advanceTimersByTimeAsync(80);
+    await s.part("打开日历，然后按", 2, 80);
+    await vi.advanceTimersByTimeAsync(30);
+    await s.part("打开日历，然后按回车", 3, 110);
+    await vi.advanceTimersByTimeAsync(9);
+    expect(s.actions).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.actions).toEqual(["Calendar"]);
+    await s.router.onFinalTranscript("打开日历，然后按回车");
+    expect(s.finals).toEqual(["按回车"]);
+  });
+
+  it("replaces the timer on a new target and ignores an obsolete revision", async () => {
+    const s = setup();
+    await s.part("打开日历，然后按", 1, 100);
+    await vi.advanceTimersByTimeAsync(105);
+    await s.part("打开备忘录", 3, 205);
+    await s.part("打开日历，然后按", 2, 180);
+    await vi.advanceTimersByTimeAsync(159);
+    expect(s.actions).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(s.actions).toEqual(["Notes"]);
+  });
+
+  it("cancels a pending launch when speech is negated, stopped or superseded", async () => {
+    for (const text of [
+      "停",
+      "不要打开日历",
+      "打开日历，不对",
+      "打开日",
+      "输入“打开日历”",
+      "打开日历，然后删除文件",
+    ]) {
+      const s = setup();
+      await s.part("打开日历，然后按", 1);
+      await vi.advanceTimersByTimeAsync(90);
+      await s.part(text, 2);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(s.actions, text).toEqual([]);
+    }
+    for (const end of ["onStop", "onUtteranceStart"] as const) {
+      const s = setup();
+      await s.part("打开日历", 1);
+      s.router[end]();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(s.actions).toEqual([]);
+    }
+    const s = setup();
+    await s.part("打开日历", 1);
+    await s.router.onFinalTranscript("取消");
+    await vi.advanceTimersByTimeAsync(400);
+    expect(s.actions).toEqual([]);
+  });
+
+  it("cancels the countdown even if Esc is released before its deadline", async () => {
+    const s = setup();
+    await s.part("打开日历", 1);
+    s.router.setEscPaused(true);
+    s.router.setEscPaused(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(s.actions).toEqual([]);
+  });
+
+  it("takes over with an explicit correction after a timed launch", async () => {
+    const s = setup();
+    await s.part("打开日历", 1, 100);
+    await vi.advanceTimersByTimeAsync(160);
+    expect(s.actions).toEqual(["Calendar"]);
+    await s.part("打开日历，不对，改成备忘录", 2, 330);
+    await vi.advanceTimersByTimeAsync(160);
+    expect(s.actions).toEqual(["Calendar", "Notes"]);
+    await s.router.onFinalTranscript("打开日历，不对，改成备忘录");
+    await vi.advanceTimersByTimeAsync(200);
+    expect(s.actions).toEqual(["Calendar", "Notes"]);
+  });
+
+  it("checks dispatch permission and loop ownership again on expiry", async () => {
+    let allowed = true;
+    const { loop } = setup();
+    const run = vi.fn();
+    const router = new LiveTriggerRouter({
+      loop,
+      platform: "macos",
+      instantExecutor: run,
+      canDispatchVoice: () => allowed,
+    });
+    await router.onPartialTranscript("打开日历");
+    allowed = false;
+    await vi.advanceTimersByTimeAsync(200);
+    allowed = true;
+    router.onUtteranceStart();
+    await router.onPartialTranscript("打开日历");
+    Object.assign(loop, { state: "running" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(run).not.toHaveBeenCalled();
+  });
+});
 
 describe("Streaming voice ownership", () => {
   it("splits an unpunctuated app prefix and only submits the suffix after acknowledgement", async () => {

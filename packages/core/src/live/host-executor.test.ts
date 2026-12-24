@@ -3057,14 +3057,14 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     companion.sendEnvelope("voice.partial_transcript", {
       seq: 1, partial_text: "打开计算器",
     });
-    await new Promise((r) => setTimeout(r, 180));
-    expect(commandDispatches).toBe(0);
+    // The first partial must launch on its own. Neither a repeat nor the
+    // final transcript may issue another command.
+    await vi.waitFor(() => {
+      expect(commandDispatches).toBe(1);
+    });
     companion.sendEnvelope("voice.partial_transcript", {
       seq: 1,
       partial_text: "打开计算器",
-    });
-    await vi.waitFor(() => {
-      expect(commandDispatches).toBe(1);
     });
 
     const res = await host.runTurn("打开计算器", { fromSpeech: true });
