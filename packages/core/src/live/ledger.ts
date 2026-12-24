@@ -109,8 +109,8 @@ function toWire(
 }
 
 export class LiveLedger {
-  readonly #systemPrompt: string;
-  readonly #systemWire: ChatMessage;
+  #systemPrompt: string;
+  #systemWire: ChatMessage;
   readonly #params: LiveParams;
   readonly #reserve: number;
   readonly #clock: LiveClock;
@@ -138,6 +138,29 @@ export class LiveLedger {
 
   get systemPrompt(): string {
     return this.#systemPrompt;
+  }
+
+  /**
+   * Updates Message 0 only when the system prompt actually changes (e.g. target OS hot-switch).
+   * Returns `false` and preserves `prefixEpoch` / KV cache when identical.
+   */
+  setSystemPrompt(nextPrompt: string): boolean {
+    if (nextPrompt === this.#systemPrompt) {
+      return false;
+    }
+    this.#systemPrompt = nextPrompt;
+    this.#systemWire = { role: "system", content: nextPrompt };
+    this.#prefixEpoch += 1;
+    if (this.#turns.length > 0) {
+      this.#needsPrefill = true;
+    }
+    if (this.#lastUsage?.cachedTokens !== undefined) {
+      this.#lastUsage = {
+        promptTokens: this.#lastUsage.promptTokens,
+        completionTokens: this.#lastUsage.completionTokens,
+      };
+    }
+    return true;
   }
 
   get turns(): readonly LedgerTurnView[] {
@@ -546,11 +569,35 @@ export class LiveLedger {
       if (turn.tag === "synthetic") continue;
       const clock = formatLocalClock(turn.ts);
       if (turn.role === "user") {
-        const request = turn.text
+        const imgTag =
+          turn.images.length > 1
+            ? ` [img seq=${String(turn.images[0]!.seq)}..${String(turn.images[turn.images.length - 1]!.seq)}]`
+            : turn.images.length === 1
+              ? ` [img seq=${String(turn.images[0]!.seq)}]`
+              : "";
+        const kept = turn.text
           .split("\n")
           .map((l) => l.trim())
-          .find((l) => /request|goal|cancelled|trigger/i.test(l));
-        if (request) lines.push(`${clock} user: ${request.slice(0, 200)}`);
+          .filter(
+            (l) =>
+              l.length > 0 &&
+              !l.startsWith("[MODE:") &&
+              !l.startsWith("Timestamp:") &&
+              !l.startsWith("Screen:") &&
+              !l.startsWith("Initial frame seq:") &&
+              !l.startsWith("Step:") &&
+              !l.startsWith("Post-action frame") &&
+              !l.startsWith("History available:") &&
+              !l.startsWith("Tools:") &&
+              !l.startsWith("Emit exactly") &&
+              !l.startsWith("Reply with") &&
+              !l.startsWith("Inspect the latest") &&
+              !l.startsWith("Critically verify"),
+          );
+        const snippet = kept.join(" | ").slice(0, 220);
+        if (snippet || imgTag) {
+          lines.push(`${clock} user${imgTag}: ${snippet}`);
+        }
         continue;
       }
       const actions = turn.text

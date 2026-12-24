@@ -353,6 +353,371 @@ function isCatastrophicRmTarget(rawTarget: string): boolean {
   return false;
 }
 
+function isCatastrophicWindowsTarget(rawTarget: string): boolean {
+  const target = stripMatchingQuotes(rawTarget).trim();
+  if (!target) return false;
+  // Drive roots (`C:\`, `C:\*`, `C:/`, `\`, `\*`).
+  if (/^(?:[a-zA-Z]:)?[\\/]+(?:\*+|\.\.)?$/.test(target)) return true;
+  if (/^[a-zA-Z]:\*?$/.test(target)) return true;
+  // Windows user/system roots (`C:\Users`, `C:\Users\Alice`, `C:\Windows`, `C:\Program Files`).
+  if (
+    /^[a-zA-Z]:[\\/](?:windows|program files|program files \(x86\)|programdata)(?:[\\/]+\*?|[\\/])?$/i.test(
+      target,
+    )
+  ) {
+    return true;
+  }
+  if (
+    /^[a-zA-Z]:[\\/]users(?:[\\/][^\\/*]+)?(?:[\\/]+\*?|[\\/])?$/i.test(target)
+  ) {
+    return true;
+  }
+  // Home / profile environment variables (`~`, `$HOME`, `$env:USERPROFILE`, `%USERPROFILE%`, `%SYSTEMDRIVE%`, `%HOMEDRIVE%`).
+  if (
+    /^(?:~|\$HOME|\$\{HOME\}|\$env:(?:USERPROFILE|HOMEDRIVE|SYSTEMDRIVE|SYSTEMROOT|WINDIR)|%(?:USERPROFILE|HOMEDRIVE|SYSTEMDRIVE|SYSTEMROOT|WINDIR)%)(?:[\\/]+\*?|[\\/])?$/i.test(
+      target,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function splitWindowsShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | undefined;
+
+  const pushCurrent = (): void => {
+    const trimmed = current.trim();
+    if (trimmed.length > 0) segments.push(trimmed);
+    current = "";
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i]!;
+    if (quote) {
+      current += ch;
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === ";" || ch === "\n" || ch === "|") {
+      pushCurrent();
+      continue;
+    }
+    if (ch === "&") {
+      pushCurrent();
+      if (command[i + 1] === "&") i += 1;
+      continue;
+    }
+    current += ch;
+  }
+  pushCurrent();
+  return segments;
+}
+
+/**
+ * Windows-aware tokenizer where `\` is preserved as a path separator (e.g.
+ * `C:\Users\Alice` or `"C:\"`) rather than consumed as a POSIX escape char.
+ */
+function tokenizeWindowsShellSegment(segment: string): string[] {
+  const tokens: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | undefined;
+
+  for (let i = 0; i < segment.length; i += 1) {
+    const ch = segment[i]!;
+    if (quote) {
+      if (ch === '"' && quote === '"' && segment[i + 1] === '"') {
+        current += '"';
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = undefined;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        tokens.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+  if (current.length > 0) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
+function hasWindowsSlashSwitch(arg: string, letter: string): boolean {
+  const trimmed = arg.trim();
+  if (!trimmed.startsWith("/")) return false;
+  const switches = trimmed
+    .split("/")
+    .filter((part) => part.length > 0)
+    .map((part) => part.toLowerCase());
+  return switches.some(
+    (sw) => sw === letter.toLowerCase() || /^[sqfqa]+$/.test(sw) && sw.includes(letter.toLowerCase()),
+  );
+}
+
+/**
+ * Unwraps redundant `cmd /c ...` or `cmd.exe /d /s /c "..."` wrappers on
+ * Windows so commands emitted by models reading Windows shell hints execute
+ * cleanly inside `powershell.exe -NoProfile -Command` without double-quoting bugs.
+ */
+export function normalizeShellCommandForPlatform(
+  command: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const trimmed = command.trim();
+  if (platform !== "win32" || !trimmed) return trimmed;
+
+  const match =
+    /^(?:cmd(?:\.exe)?)\s+(?:\/[dDsSqQ]\s+)*\/[cC]\s+([\s\S]+)$/.exec(trimmed);
+  if (!match?.[1]) return trimmed;
+
+  const inner = match[1].trim();
+  if (
+    inner.length >= 2 &&
+    ((inner.startsWith('"') &&
+      inner.endsWith('"') &&
+      !inner.slice(1, -1).includes('"')) ||
+      (inner.startsWith("'") &&
+        inner.endsWith("'") &&
+        !inner.slice(1, -1).includes("'")))
+  ) {
+    return inner.slice(1, -1).trim();
+  }
+  return inner;
+}
+
+/**
+ * Decodes raw process output bytes, preferring strict UTF-8 and falling back
+ * to GBK (`cp936`) on Windows so localized Chinese `cmd.exe` / console output
+ * never turns into mojibake replacement characters.
+ */
+export function decodeShellOutputBytes(
+  raw: Uint8Array | Buffer | string | null | undefined,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (raw === null || raw === undefined) return "";
+  if (typeof raw === "string") return raw;
+  if (raw.byteLength === 0) return "";
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(raw);
+  } catch {
+    if (platform === "win32") {
+      try {
+        return new TextDecoder("gbk", { fatal: false }).decode(raw);
+      } catch {
+        // Fall through to non-fatal UTF-8 replacement decoding.
+      }
+    }
+    return new TextDecoder("utf-8", { fatal: false }).decode(raw);
+  }
+}
+
+function inspectTokenizedCommand(
+  bin: string,
+  args: readonly string[],
+  depth: number,
+): string | undefined {
+  // Inspect nested `sh -c "..."`, `bash -lc "..."`, `powershell -Command "..."`, `cmd /c "..."`.
+  if (SUBSHELL_BINS.has(bin)) {
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i] ?? "";
+      const lower = arg.toLowerCase();
+      if (
+        /^-[a-z]*c[a-z]*$/i.test(arg) ||
+        lower === "-command" ||
+        lower === "/c" ||
+        hasWindowsSlashSwitch(arg, "c")
+      ) {
+        const rest =
+          lower === "/c" || hasWindowsSlashSwitch(arg, "c")
+            ? args.slice(i + 1).join(" ")
+            : (args[i + 1] ?? "");
+        if (rest) {
+          const nestedMatch = findDangerousShellPattern(rest, depth + 1);
+          if (nestedMatch) return nestedMatch;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  // 1. Recursive root/home deletion (POSIX `rm` & PowerShell `Remove-Item` / aliases).
+  if (
+    bin === "rm" ||
+    bin === "remove-item" ||
+    bin === "ri" ||
+    bin === "rmdir" ||
+    bin === "rd" ||
+    bin === "del" ||
+    bin === "erase"
+  ) {
+    let isPosixOrPsRecursive = false;
+    let isWindowsSlashRecursive = false;
+    let endOfFlags = false;
+    const targets: string[] = [];
+
+    for (let i = 0; i < args.length; i += 1) {
+      const arg = args[i] ?? "";
+      if (!endOfFlags && arg === "--") {
+        endOfFlags = true;
+        continue;
+      }
+      if (!endOfFlags && arg.startsWith("--")) {
+        const lowerFlag = arg.toLowerCase();
+        if (
+          bin === "rm" &&
+          (lowerFlag === "--no-preserve-root" ||
+            lowerFlag.startsWith("--no-preserve-root="))
+        ) {
+          return "rm_no_preserve_root";
+        }
+        if (lowerFlag === "--recursive") {
+          isPosixOrPsRecursive = true;
+        }
+        continue;
+      }
+      if (!endOfFlags && arg.startsWith("-") && arg.length > 1) {
+        if (
+          /^-(?:r|rec|recurse)(?::\$true)?$/i.test(arg) ||
+          (bin === "rm" && /^-[a-zA-Z]*r[a-zA-Z]*$/i.test(arg))
+        ) {
+          isPosixOrPsRecursive = true;
+          continue;
+        }
+        if (/^-(?:path|literalpath)$/i.test(arg)) {
+          const nextTarget = args[i + 1];
+          if (nextTarget !== undefined) {
+            targets.push(nextTarget);
+            i += 1;
+          }
+          continue;
+        }
+        continue;
+      }
+      if (
+        !endOfFlags &&
+        (bin === "rd" || bin === "rmdir" || bin === "del" || bin === "erase") &&
+        arg.startsWith("/") &&
+        /^\/[a-zA-Z/]+$/.test(arg) &&
+        !isCatastrophicRmTarget(arg)
+      ) {
+        if (hasWindowsSlashSwitch(arg, "s")) {
+          isWindowsSlashRecursive = true;
+        }
+        continue;
+      }
+      targets.push(arg);
+    }
+
+    const hasCatastrophicTarget = targets.some(
+      (t) => isCatastrophicRmTarget(t) || isCatastrophicWindowsTarget(t),
+    );
+    if (isWindowsSlashRecursive && hasCatastrophicTarget) {
+      return bin === "del" || bin === "erase"
+        ? "windows_del_recursive_root_or_home"
+        : "windows_rmdir_recursive_root_or_home";
+    }
+    if (isPosixOrPsRecursive && hasCatastrophicTarget) {
+      return bin === "rm" && targets.some(isCatastrophicRmTarget)
+        ? "rm_recursive_root_or_home"
+        : "powershell_remove_item_root_or_home";
+    }
+  }
+
+  // 2. Filesystem / raw disk wipe (`mkfs`, `dd ... of=/dev/...`, `diskutil eraseDisk/partitionDisk`, `format ...`).
+  if (
+    bin === "mkfs" ||
+    bin.startsWith("mkfs.") ||
+    bin === "newfs" ||
+    bin.startsWith("newfs_")
+  ) {
+    return "mkfs_filesystem_wipe";
+  }
+
+  if (bin === "dd") {
+    for (const arg of args) {
+      if (
+        /^of=\/dev\/(?!null$|zero$|stdout$|stderr$|fd\/)/i.test(arg.trim())
+      ) {
+        return "dd_raw_device_write";
+      }
+    }
+  }
+
+  if (bin === "diskutil") {
+    const sub = (args[0] ?? "").toLowerCase();
+    const sub2 = (args[1] ?? "").toLowerCase();
+    if (
+      sub === "erasedisk" ||
+      sub === "erasevolume" ||
+      sub === "eraseoptical" ||
+      sub === "partitiondisk" ||
+      sub === "zerodisk" ||
+      sub === "randomdisk" ||
+      sub === "secureerase" ||
+      (sub === "apfs" &&
+        (sub2 === "deletecontainer" || sub2 === "erasevolume"))
+    ) {
+      return `diskutil_${sub}`;
+    }
+  }
+
+  if ((bin === "format" || bin === "format.com") && args.length > 0) {
+    const firstNonFlag =
+      args.find((a) => !a.startsWith("-") && !a.startsWith("/")) ??
+      args[0] ??
+      "";
+    if (
+      /^[a-zA-Z]:/.test(firstNonFlag) ||
+      firstNonFlag.startsWith("/dev/") ||
+      firstNonFlag.startsWith("\\\\.\\") ||
+      args.some((a) => /^\/(?:fs|q|p|x)(?::|\b|$)/i.test(a))
+    ) {
+      return "format_disk";
+    }
+  }
+
+  // 3. System power / halt (`shutdown`, `reboot`, `halt`, `poweroff`, `init 0`, `init 6`).
+  if (
+    bin === "shutdown" ||
+    bin === "reboot" ||
+    bin === "halt" ||
+    bin === "poweroff"
+  ) {
+    return `system_${bin}`;
+  }
+
+  if (bin === "init" || bin === "telinit") {
+    const runlevel = args.find((a) => !a.startsWith("-"));
+    if (runlevel === "0" || runlevel === "6") {
+      return `init_${runlevel}`;
+    }
+  }
+
+  return undefined;
+}
+
 /**
  * Inspects a shell command string before execution and returns a descriptive
  * pattern identifier when the command matches a catastrophic destructive
@@ -372,136 +737,22 @@ export function findDangerousShellPattern(
     }
   }
 
+  // Pass 1: POSIX escape-aware tokenization.
   for (const segment of splitUnquotedShellSegments(trimmed)) {
     const tokens = tokenizeShellSegment(segment);
     const unwrapped = unwrapCommandTokens(tokens);
     if (!unwrapped) continue;
-    const { bin, args } = unwrapped;
+    const hit = inspectTokenizedCommand(unwrapped.bin, unwrapped.args, depth);
+    if (hit) return hit;
+  }
 
-    // Inspect nested `sh -c "..."`, `bash -lc "..."`, `powershell -Command "..."`, `cmd /c "..."`.
-    if (SUBSHELL_BINS.has(bin)) {
-      for (let i = 0; i < args.length; i += 1) {
-        const arg = args[i] ?? "";
-        const lower = arg.toLowerCase();
-        if (
-          /^-[a-z]*c[a-z]*$/i.test(arg) ||
-          lower === "-command" ||
-          lower === "/c"
-        ) {
-          const inner = args[i + 1];
-          if (inner) {
-            const nestedMatch = findDangerousShellPattern(inner, depth + 1);
-            if (nestedMatch) return nestedMatch;
-          }
-        }
-      }
-      continue;
-    }
-
-    // 1. Recursive root/home deletion & `--no-preserve-root`.
-    if (bin === "rm") {
-      let isRecursive = false;
-      let endOfFlags = false;
-      const targets: string[] = [];
-
-      for (const arg of args) {
-        if (!endOfFlags && arg === "--") {
-          endOfFlags = true;
-          continue;
-        }
-        if (!endOfFlags && arg.startsWith("--")) {
-          const lowerFlag = arg.toLowerCase();
-          if (
-            lowerFlag === "--no-preserve-root" ||
-            lowerFlag.startsWith("--no-preserve-root=")
-          ) {
-            return "rm_no_preserve_root";
-          }
-          if (lowerFlag === "--recursive") {
-            isRecursive = true;
-          }
-          continue;
-        }
-        if (!endOfFlags && arg.startsWith("-") && arg.length > 1) {
-          if (/^-[a-zA-Z]*r[a-zA-Z]*$/i.test(arg)) {
-            isRecursive = true;
-          }
-          continue;
-        }
-        targets.push(arg);
-      }
-
-      if (isRecursive && targets.some(isCatastrophicRmTarget)) {
-        return "rm_recursive_root_or_home";
-      }
-    }
-
-    // 2. Filesystem / raw disk wipe (`mkfs`, `dd ... of=/dev/...`, `diskutil eraseDisk/partitionDisk`, `format ...`).
-    if (
-      bin === "mkfs" ||
-      bin.startsWith("mkfs.") ||
-      bin === "newfs" ||
-      bin.startsWith("newfs_")
-    ) {
-      return "mkfs_filesystem_wipe";
-    }
-
-    if (bin === "dd") {
-      for (const arg of args) {
-        if (
-          /^of=\/dev\/(?!null$|zero$|stdout$|stderr$|fd\/)/i.test(arg.trim())
-        ) {
-          return "dd_raw_device_write";
-        }
-      }
-    }
-
-    if (bin === "diskutil") {
-      const sub = (args[0] ?? "").toLowerCase();
-      const sub2 = (args[1] ?? "").toLowerCase();
-      if (
-        sub === "erasedisk" ||
-        sub === "erasevolume" ||
-        sub === "eraseoptical" ||
-        sub === "partitiondisk" ||
-        sub === "zerodisk" ||
-        sub === "randomdisk" ||
-        sub === "secureerase" ||
-        (sub === "apfs" &&
-          (sub2 === "deletecontainer" || sub2 === "erasevolume"))
-      ) {
-        return `diskutil_${sub}`;
-      }
-    }
-
-    if (bin === "format" && args.length > 0) {
-      const firstNonFlag = args.find((a) => !a.startsWith("-")) ?? args[0] ?? "";
-      if (
-        /^[a-zA-Z]:/.test(firstNonFlag) ||
-        firstNonFlag.startsWith("/dev/") ||
-        firstNonFlag.startsWith("\\\\.\\") ||
-        args.some((a) => /^\/(?:fs|q|p|x)\b/i.test(a))
-      ) {
-        return "format_disk";
-      }
-    }
-
-    // 3. System power / halt (`shutdown`, `reboot`, `halt`, `poweroff`, `init 0`, `init 6`).
-    if (
-      bin === "shutdown" ||
-      bin === "reboot" ||
-      bin === "halt" ||
-      bin === "poweroff"
-    ) {
-      return `system_${bin}`;
-    }
-
-    if (bin === "init" || bin === "telinit") {
-      const runlevel = args.find((a) => !a.startsWith("-"));
-      if (runlevel === "0" || runlevel === "6") {
-        return `init_${runlevel}`;
-      }
-    }
+  // Pass 2: Windows backslash-preserving tokenization (catches `C:\Users`, `"C:\"`, `cmd /c`).
+  for (const segment of splitWindowsShellSegments(trimmed)) {
+    const tokens = tokenizeWindowsShellSegment(segment);
+    const unwrapped = unwrapCommandTokens(tokens);
+    if (!unwrapped) continue;
+    const hit = inspectTokenizedCommand(unwrapped.bin, unwrapped.args, depth);
+    if (hit) return hit;
   }
 
   return undefined;
@@ -606,8 +857,8 @@ export class ReadOnlyProbeExecutor {
       };
     }
 
-    const command = probe.command.trim();
-    if (command.length === 0) {
+    const rawCommand = probe.command.trim();
+    if (rawCommand.length === 0) {
       return {
         ok: false,
         kind: "shell",
@@ -617,7 +868,13 @@ export class ReadOnlyProbeExecutor {
       };
     }
 
-    const dangerousPattern = findDangerousShellPattern(command);
+    const command = normalizeShellCommandForPlatform(
+      rawCommand,
+      process.platform,
+    );
+    const dangerousPattern =
+      findDangerousShellPattern(rawCommand) ??
+      findDangerousShellPattern(command);
     if (dangerousPattern !== undefined) {
       return {
         ok: false,
@@ -662,13 +919,19 @@ export class ReadOnlyProbeExecutor {
           ...(cwd ? { cwd } : {}),
           timeout: effectiveTimeoutMs,
           maxBuffer: Math.max(4 * 1024 * 1024, maxOutputChars * 8),
-          encoding: "utf8",
+          encoding: "buffer",
           windowsHide: true,
           ...(ctx.signal ? { signal: ctx.signal } : {}),
         },
         (error, rawStdout, rawStderr) => {
-          const fullStdout = typeof rawStdout === "string" ? rawStdout : "";
-          const fullStderr = typeof rawStderr === "string" ? rawStderr : "";
+          const fullStdout = decodeShellOutputBytes(
+            rawStdout,
+            process.platform,
+          );
+          const fullStderr = decodeShellOutputBytes(
+            rawStderr,
+            process.platform,
+          );
           const stdoutTruncated = fullStdout.length > maxOutputChars;
           const stderrTruncated = fullStderr.length > maxOutputChars;
           const truncated = stdoutTruncated || stderrTruncated;

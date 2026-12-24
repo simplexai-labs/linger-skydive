@@ -6,7 +6,7 @@ import {
   matchSpeculativeTier0,
   type SpeculativePlatform,
 } from "../voice/speculative-preact.js";
-import { quoteLiveArg } from "./grammar.js";
+import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
   LiveClock,
@@ -92,10 +92,100 @@ export interface LivePartialRouteOutcome {
 }
 
 const VOICE_FILLER_TOKEN_RE =
-  /^(?:(?:u+m+|u+h+|e+r+m*|h+m+m*|a+h+|o+h+)\b|(?:\u55ef+|\u5443+|\u989d+|\u554a+|\u54e6+|\u54ce+|\u5509+))[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a…-]*/iu;
+  /^(?:(?:u+m+|u+h+|e+r+m*|h+m+m*|a+h+|o+h+)\b|(?:\u55ef+|\u5443+|\u989d+|\u554a+|\u54e6+|\u54ce+|\u5509+|\u5582+))[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a…-]*/iu;
 
 const EDGE_NOISE_RE =
   /^[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a…-]+|[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a…-]+$/gu;
+
+const STANDALONE_VOICE_FILLERS = new Set<string>([
+  "\u55ef",
+  "\u554a",
+  "\u5443",
+  "\u54e6",
+  "\u5509",
+  "\u5582",
+  "uh",
+  "um",
+  "hm",
+  "hmm",
+  "ah",
+  "oh",
+  "okay",
+  "ok",
+  "yeah",
+  "yep",
+  "yes",
+  "no",
+  "can",
+  "too",
+  "p",
+  "a",
+  "i",
+]);
+
+const INCOMPLETE_PARTIAL_LEADIN_PREFIXES = new Set<string>([
+  "\u4f60\u597d",
+  "\u4f60\u597d\u5e2e",
+  "\u4f60\u597d\u5e2e\u6211",
+  "\u4f60\u597d\u5e2e\u6211\u628a",
+  "\u4f60\u597d\u8bf7",
+  "\u4f60\u597d\u8bf7\u5e2e\u6211",
+  "\u5e2e\u6211",
+  "\u5e2e\u6211\u628a",
+  "\u5e2e\u6211\u770b",
+  "\u5e2e\u6211\u770b\u770b",
+  "\u5e2e\u6211\u6253\u5f00",
+  "\u8bf7\u5e2e\u6211",
+  "\u8bf7\u5e2e\u6211\u628a",
+  "\u8bf7\u5e2e\u6211\u6253\u5f00",
+  "\u8bf7\u95ee",
+  "\u6211\u8bf4\u7684\u662f",
+  "\u6211\u8bf4",
+  "\u6211\u60f3",
+  "\u90a3\u4e2a",
+  "\u5c31\u662f",
+  "\u6253\u5f00",
+  "help me",
+  "can you",
+  "could you",
+  "please",
+  "i want to",
+  "open",
+]);
+
+const CJK_OR_LATIN_ALNUM_RE = /[A-Za-z0-9\u4e00-\u9fff]/u;
+
+/**
+ * Rejects short non-CJK/non-Latin background-music ASR hallucinations
+ * (e.g. stray Devanagari/Thai/symbol fragments <= 18 code points).
+ */
+export function isBackgroundMusicHallucinationPartial(
+  cleaned: string,
+): boolean {
+  const codePoints = Array.from(cleaned);
+  return (
+    codePoints.length > 0 &&
+    codePoints.length <= 18 &&
+    !CJK_OR_LATIN_ALNUM_RE.test(cleaned)
+  );
+}
+
+/**
+ * Returns `true` when a cleaned partial is a bare filler word, a short
+ * non-CJK/non-Latin hallucination, or an incomplete polite lead-in without
+ * an actionable target yet.
+ */
+export function isIncompletePartialLeadIn(cleaned: string): boolean {
+  if (!cleaned) return true;
+  if (isBackgroundMusicHallucinationPartial(cleaned)) return true;
+  const normalized = cleaned.replace(/\s+/gu, " ").trim().toLowerCase();
+  if (STANDALONE_VOICE_FILLERS.has(normalized)) return true;
+  const compactZh = normalized.replace(/\s+/gu, "");
+  return (
+    INCOMPLETE_PARTIAL_LEADIN_PREFIXES.has(normalized) ||
+    INCOMPLETE_PARTIAL_LEADIN_PREFIXES.has(compactZh)
+  );
+}
 
 /**
  * Strips leading/standalone voice filler syllables ("um", "uh", and Mandarin fillers)
@@ -195,46 +285,66 @@ export function matchInstantLiveCommand(
     : "macos",
 ): { readonly key: string; readonly command: LiveCommand } | undefined {
   const match = matchSpeculativeTier0(text, platform);
-  if (!match) return undefined;
-
-  switch (match.kind) {
-    case "overlay_clear":
-      return {
-        key: match.key,
-        command: {
-          verb: "clear",
-          kind: "overlay",
-          args: {},
-          raw: "clear",
-        },
-      };
-    case "open_app": {
-      const app = match.action.target ?? match.action.args?.[0];
-      if (!app) return undefined;
-      return {
-        key: match.key,
-        command: {
-          verb: "open_app",
-          kind: "gui",
-          args: { app },
-          raw: `open_app ${quoteLiveArg(app)}`,
-        },
-      };
-    }
-    case "open_url": {
-      const url = match.action.target ?? match.action.args?.[0];
-      if (!url) return undefined;
-      return {
-        key: match.key,
-        command: {
-          verb: "open_url",
-          kind: "gui",
-          args: { url },
-          raw: `open_url ${quoteLiveArg(url)}`,
-        },
-      };
+  if (match) {
+    switch (match.kind) {
+      case "overlay_clear":
+        return {
+          key: match.key,
+          command: {
+            verb: "clear",
+            kind: "overlay",
+            args: {},
+            raw: "clear",
+          },
+        };
+      case "open_app": {
+        const app = match.action.target ?? match.action.args?.[0];
+        if (!app) return undefined;
+        return {
+          key: match.key,
+          command: {
+            verb: "open_app",
+            kind: "gui",
+            args: { app },
+            raw: `open_app ${quoteLiveArg(app)}`,
+          },
+        };
+      }
+      case "open_url": {
+        const url = match.action.target ?? match.action.args?.[0];
+        if (!url) return undefined;
+        return {
+          key: match.key,
+          command: {
+            verb: "open_url",
+            kind: "gui",
+            args: { url },
+            raw: `open_url ${quoteLiveArg(url)}`,
+          },
+        };
+      }
     }
   }
+
+  // Fallback to mid-sentence target-aware instant prep matcher (`grammar.ts`).
+  const prep = matchInstantPartialPrep(text, platform);
+  if (!prep) return undefined;
+  if (prep.verb === "clear") {
+    return { key: "clear:overlay", command: prep };
+  }
+  if (prep.verb === "open_app" && typeof prep.args.app === "string") {
+    return {
+      key: `open_app:${platform}:${prep.args.app.toLowerCase()}`,
+      command: prep,
+    };
+  }
+  if (prep.verb === "open_url" && typeof prep.args.url === "string") {
+    return {
+      key: `open_url:${prep.args.url.toLowerCase()}`,
+      command: prep,
+    };
+  }
+  return undefined;
 }
 
 export class LiveTriggerRouter {
@@ -326,6 +436,16 @@ export class LiveTriggerRouter {
     this.#lastLiveNoteSpeech = undefined;
     this.#instantExecutedKeys.clear();
     this.resetWatchBackoff();
+  }
+
+  /**
+   * Cancels any queued speculative partial and resets in-utterance state on
+   * explicit session stop or Esc killswitch so stale partials never re-fire.
+   */
+  onStop(): void {
+    this.#userSpeaking = false;
+    this.#asrInFlight = false;
+    this.onUtteranceStart();
   }
 
   onIngestedFrame(ingest: {
@@ -454,7 +574,12 @@ export class LiveTriggerRouter {
     }
 
     const cleaned = stripVoiceFillers(text);
-    if (cleaned.length < this.#params.speculativeMinChars) {
+    const cleanedLen = Array.from(cleaned).length;
+    if (
+      cleanedLen < this.#params.speculativeMinChars ||
+      isBackgroundMusicHallucinationPartial(cleaned) ||
+      STANDALONE_VOICE_FILLERS.has(cleaned.toLowerCase())
+    ) {
       return { action: "ignored_filler_or_short" };
     }
 
@@ -510,6 +635,16 @@ export class LiveTriggerRouter {
         await this.#instantExecutor(instant.command);
         return { action: "executed_instant", command: instant.command };
       }
+    }
+
+    // Block bare polite lead-ins ("你好帮我", "请帮我") and require >= 5 chars
+    // on the first non-instant LLM speculative probe in an utterance.
+    const firstAttemptMinChars = Math.max(
+      this.#params.speculativeMinChars,
+      this.#speculativeCount === 0 ? 5 : this.#params.speculativeMinChars,
+    );
+    if (isIncompletePartialLeadIn(cleaned) || cleanedLen < firstAttemptMinChars) {
+      return { action: "ignored_filler_or_short" };
     }
 
     // §18.1 Subsequent non-instant speculative runs within the same utterance

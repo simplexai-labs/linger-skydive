@@ -7,6 +7,7 @@
  * onto `ModelAdapter.planStream(...)` for non-HTTP adapters (`codex-cli`,
  * `anthropic`, `fake`, or custom in-memory adapters).
  */
+import { randomUUID } from "node:crypto";
 import {
   createModelAdapter,
   SkydiveModelError,
@@ -27,6 +28,7 @@ import {
   createSkydiveSettingsState,
   type SkydiveSettingsState,
 } from "../settings/schema.js";
+import { parseLiveText } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
   ChatContentPart,
@@ -78,6 +80,7 @@ export interface LiveModelFailoverInfo {
 
 export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
   readonly params?: Partial<LiveParams>;
+  readonly sessionId?: string;
   readonly fallbacks?: readonly LiveModelEndpointInput[];
   readonly fallbackAdapters?: readonly ModelAdapter[];
   readonly shouldFailover?: (err: unknown) => boolean;
@@ -106,6 +109,7 @@ interface SseChatUsage {
   readonly output_tokens?: unknown;
   readonly cached_tokens?: unknown;
   readonly cache_read_input_tokens?: unknown;
+  readonly prompt_cache_hit_tokens?: unknown;
   readonly prompt_tokens_details?: {
     readonly cached_tokens?: unknown;
   };
@@ -145,6 +149,19 @@ function isModelAdapterInstance(
     "planStream" in value &&
     typeof value.planStream === "function"
   );
+}
+
+const UNICODE_DASH_RE = /[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]/g;
+const NON_VISIBLE_ASCII_RE = /[^\x21-\x7e]+/g;
+
+export function sanitizeLiveAsciiHeaderField(raw: string | undefined): string {
+  if (!raw) return "";
+  return raw
+    .replace(UNICODE_DASH_RE, "-")
+    .replace(/：/g, ":")
+    .replace(/／/g, "/")
+    .trim()
+    .replace(NON_VISIBLE_ASCII_RE, "");
 }
 
 function normalizeBaseUrl(raw: string | undefined): string {
@@ -230,7 +247,9 @@ export function resolveLiveModelConfig(
     normalizeBaseUrl(adapterBaseUrl) ||
     normalizeBaseUrl(input.settings?.baseUrl);
 
-  const apiKey = (input.apiKey ?? adapterCfg?.apiKey ?? "").trim();
+  const apiKey = sanitizeLiveAsciiHeaderField(
+    input.apiKey ?? adapterCfg?.apiKey ?? "",
+  );
   const model =
     (
       input.model ??
@@ -366,7 +385,8 @@ function parseUsagePayload(raw: SseChatUsage | undefined): Usage | undefined {
   const cached =
     finiteTokenInt(raw.prompt_tokens_details?.cached_tokens) ??
     finiteTokenInt(raw.cached_tokens) ??
-    finiteTokenInt(raw.cache_read_input_tokens);
+    finiteTokenInt(raw.cache_read_input_tokens) ??
+    finiteTokenInt(raw.prompt_cache_hit_tokens);
   if (prompt === undefined && completion === undefined) return undefined;
   return {
     promptTokens: prompt ?? 0,
@@ -668,6 +688,7 @@ async function* iterateSseEvents(
 
 export class LiveModelClient implements LiveModel {
   readonly #params: LiveParams;
+  readonly #sessionId: string;
   readonly #shouldFailover: (err: unknown) => boolean;
   readonly #onFailover?: (reason: string, info: LiveModelFailoverInfo) => void;
   readonly #logger?: LiveLogger;
@@ -685,12 +706,19 @@ export class LiveModelClient implements LiveModel {
 
   constructor(options: LiveModelClientOptions = {}) {
     this.#params = resolveLiveParams(options.params);
+    this.#sessionId =
+      sanitizeLiveAsciiHeaderField(options.sessionId) ||
+      `s_${randomUUID().replace(/-/g, "").slice(0, 16)}`;
     this.#shouldFailover = options.shouldFailover ?? isLiveFailoverError;
     this.#onFailover = options.onFailover;
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
     this.#detectTimeoutMs = Math.max(250, options.detectTimeoutMs ?? 4000);
     this.#endpoints = this.#buildEndpoints(options);
+  }
+
+  get sessionId(): string {
+    return this.#sessionId;
   }
 
   get resolvedConfig(): ResolvedLiveModelConfig {
@@ -816,6 +844,25 @@ export class LiveModelClient implements LiveModel {
           }
         }
 
+        // When Slow reasoning exhausted max_tokens inside `<think>` leaving content
+        // empty, immediately rescue strict JSON with thinking disabled (`enable_thinking: false`, `max_tokens: 512`).
+        if (
+          finalContent.length === 0 &&
+          combinedReasoning.length > 0 &&
+          cfg.transport === "http" &&
+          !signal.aborted
+        ) {
+          const rescued = await this.#rescueSlowJsonWithoutThinking(
+            cfg,
+            messages,
+            combinedReasoning,
+            signal,
+          );
+          if (rescued.length > 0) {
+            finalContent = rescued;
+          }
+        }
+
         const elapsedMs = Math.max(0, Math.round(this.#clock() - startedAt));
         return {
           content: finalContent,
@@ -826,6 +873,28 @@ export class LiveModelClient implements LiveModel {
           elapsedMs,
         };
       } catch (err: unknown) {
+        if (
+          !signal.aborted &&
+          index + 1 >= this.#endpoints.length &&
+          cfg.transport === "http" &&
+          err instanceof LiveHttpStatusError &&
+          err.status === 502
+        ) {
+          const rescued502 = await this.#rescueSlowJsonWithoutThinking(
+            cfg,
+            messages,
+            "",
+            signal,
+          );
+          if (rescued502.length > 0) {
+            const elapsedMs = Math.max(0, Math.round(this.#clock() - startedAt));
+            return {
+              content: rescued502,
+              ...(this.#lastUsage ? { usage: this.#lastUsage } : {}),
+              elapsedMs,
+            };
+          }
+        }
         if (
           signal.aborted ||
           index + 1 >= this.#endpoints.length ||
@@ -903,6 +972,15 @@ export class LiveModelClient implements LiveModel {
       const list = payload.data ?? payload.models ?? [];
       const matched =
         list.find((entry) => entry.id === cfg.model) ??
+        list.find(
+          (entry) =>
+            typeof (
+              entry.max_model_len ??
+              entry.context_length ??
+              entry.max_context_length ??
+              entry.inputTokenLimit
+            ) === "number",
+        ) ??
         (list.length === 1 ? list[0] : undefined);
       if (!matched) {
         this.#detectedMaxModelLen = undefined;
@@ -973,6 +1051,7 @@ export class LiveModelClient implements LiveModel {
   #buildHeaders(cfg: ResolvedLiveModelConfig): Record<string, string> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
+      "x-linger-skydive-session-id": this.#sessionId,
       ...cfg.headers,
     };
     if (
@@ -982,7 +1061,71 @@ export class LiveModelClient implements LiveModel {
     ) {
       headers.authorization = `Bearer ${cfg.apiKey}`;
     }
+    if (
+      (cfg.baseUrl.toLowerCase().includes("opencode.ai") ||
+        cfg.apiKey.startsWith("oc_sk_")) &&
+      headers["x-opencode-session"] === undefined
+    ) {
+      headers["x-opencode-session"] = this.#sessionId.startsWith("ses_")
+        ? this.#sessionId
+        : `ses_${this.#sessionId}`;
+    }
     return headers;
+  }
+
+  async #rescueSlowJsonWithoutThinking(
+    cfg: ResolvedLiveModelConfig,
+    messages: readonly ChatMessage[],
+    reasoning: string,
+    signal: AbortSignal,
+  ): Promise<string> {
+    const excerpt = reasoning.trim().slice(-2000);
+    const rescuePrompt = excerpt
+      ? `[Completed reasoning excerpt]\n${excerpt}\n\nOutput ONLY the final valid JSON object with exact keys: task_completed, should_continue, next_action_plan.`
+      : "Output ONLY the final valid JSON object with exact keys: task_completed, should_continue, next_action_plan (keep next_action_plan concise, max 1-2 sentences).";
+    const rescueMessages: ChatMessage[] = [
+      ...messages,
+      { role: "user", content: rescuePrompt },
+    ];
+    const skipResponseFormat = this.#unsupportedResponseFormatEndpoints.has(
+      this.#endpointKey(cfg),
+    );
+    const rescueBody: Record<string, unknown> = {
+      ...this.#buildRequestBody(cfg, rescueMessages, "fast", true, false, true),
+      max_tokens: 512,
+      ...(skipResponseFormat ? {} : { response_format: { type: "json_object" } }),
+    };
+
+    try {
+      const fetchFn = cfg.fetchFn ?? fetch;
+      const response = await fetchFn(`${cfg.baseUrl}/chat/completions`, {
+        method: "POST",
+        headers: this.#buildHeaders(cfg),
+        body: JSON.stringify(rescueBody),
+        signal,
+      });
+      if (!response.ok) return "";
+      let content = "";
+      for await (const evt of iterateSseEvents(response, signal)) {
+        const rawData = evt.data.trim();
+        if (!rawData || rawData === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(rawData) as SseChatChunk;
+          const usage = parseUsagePayload(parsed.usage);
+          if (usage) this.#lastUsage = usage;
+          const deltaObj =
+            parsed.choices?.[0]?.delta ?? parsed.choices?.[0]?.message;
+          if (typeof deltaObj?.content === "string") {
+            content += deltaObj.content;
+          }
+        } catch {
+          continue;
+        }
+      }
+      return extractThinkTags(content).visibleContent;
+    } catch {
+      return "";
+    }
   }
 
   #endpointKey(cfg: ResolvedLiveModelConfig): string {
@@ -1029,12 +1172,18 @@ export class LiveModelClient implements LiveModel {
     }
 
     if (usesChatTemplateThinkingKwargs(cfg)) {
+      const isDeepSeek = /deepseek/i.test(cfg.model);
       const templateKwargs: Record<string, unknown> = {
         enable_thinking: gear === "slow",
+        ...(isDeepSeek
+          ? { thinking_mode: gear === "slow" ? "thinking" : "chat" }
+          : {}),
       };
       if (gear === "slow" && !skipReasoningEffort) {
         templateKwargs.reasoning_effort = this.#params.slowReasoningEffort;
-        body.reasoning_effort = this.#params.slowReasoningEffort;
+        if (!isDeepSeek) {
+          body.reasoning_effort = this.#params.slowReasoningEffort;
+        }
       }
       body.chat_template_kwargs = templateKwargs;
     } else if (gear === "slow" && !skipReasoningEffort) {
@@ -1097,6 +1246,36 @@ export class LiveModelClient implements LiveModel {
       },
       signal,
     );
+
+    if (gear === "slow") {
+      let collected = "";
+      for await (const delta of adapter.planStream(turnInput, signal)) {
+        signal.throwIfAborted();
+        if (delta.length > 0 && !recordedTtft) {
+          this.#lastTtftMs = Math.max(0, Math.round(this.#clock() - startedAt));
+          recordedTtft = true;
+        }
+        collected += delta;
+      }
+      if (
+        !hasJsonObject(collected) &&
+        parseLiveText(collected).commands.some((c) => c.verb === "done")
+      ) {
+        yield {
+          contentDelta: JSON.stringify({
+            task_completed: true,
+            should_continue: false,
+            next_action_plan: "",
+          }),
+          reasoningDelta: "",
+        };
+        return;
+      }
+      if (collected.length > 0) {
+        yield { contentDelta: collected, reasoningDelta: "" };
+      }
+      return;
+    }
 
     for await (const delta of adapter.planStream(turnInput, signal)) {
       signal.throwIfAborted();

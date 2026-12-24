@@ -191,6 +191,16 @@ const SAFE_APP_CATALOG: Readonly<Record<string, PlatformAppEntry>> = {
   notion: { macos: "Notion", windows: "Notion.exe" },
   wechat: { macos: "WeChat", windows: "WeChat.exe" },
   "\u5fae\u4fe1": { macos: "WeChat", windows: "WeChat.exe" },
+  lark: { macos: "Lark", windows: "Lark.exe" },
+  feishu: { macos: "Feishu", windows: "Feishu.exe" },
+  "\u98de\u4e66": { macos: "Lark", windows: "Lark.exe" },
+  freeform: { macos: "Freeform" },
+  "\u65e0\u8fb9\u8bb0": { macos: "Freeform" },
+  paint: { windows: "mspaint.exe" },
+  "\u753b\u56fe": { windows: "mspaint.exe" },
+  "\u753b\u677f": { macos: "Freeform", windows: "mspaint.exe" },
+  browser: { macos: "Google Chrome", windows: "chrome.exe" },
+  "\u6d4f\u89c8\u5668": { macos: "Google Chrome", windows: "chrome.exe" },
   vscode: { macos: "Visual Studio Code", windows: "Code.exe" },
   "vs code": { macos: "Visual Studio Code", windows: "Code.exe" },
   "visual studio code": { macos: "Visual Studio Code", windows: "Code.exe" },
@@ -216,6 +226,7 @@ const SAFE_SITE_CATALOG: Readonly<Record<string, string>> = {
   "\u767e\u5ea6": "https://www.baidu.com",
   zhihu: "https://www.zhihu.com",
   "\u77e5\u4e4e": "https://www.zhihu.com",
+  arxiv: "https://arxiv.org",
 };
 
 function stripLeadingFillers(text: string): string {
@@ -244,6 +255,13 @@ export function isNoiseOrIncompletePartial(
   if (!trimmed) return true;
   const cleaned = stripLeadingFillers(trimmed);
   if (!cleaned) return true;
+  const codePoints = Array.from(cleaned);
+  if (
+    codePoints.length <= 18 &&
+    !/[A-Za-z0-9\u4e00-\u9fff]/u.test(cleaned)
+  ) {
+    return true;
+  }
   if (INCOMPLETE_LEADIN_RE.test(cleaned)) return true;
   const compactLen = cleaned.replace(/\s+/g, "").length;
   if (compactLen < Math.max(1, minPartialChars)) {

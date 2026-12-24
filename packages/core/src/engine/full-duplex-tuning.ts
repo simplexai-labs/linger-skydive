@@ -67,7 +67,7 @@ export const DEFAULT_FULL_DUPLEX_TUNING: Readonly<FullDuplexRuntimeTuning> =
 
     // Vision & dynamic perception
     watchMaxEdge: 1280,
-    jpegQuality: 60,
+    jpegQuality: 65,
     postActionSettleMs: 180,
     postActionFreshTimeoutMs: 400,
     proactiveScreenWatch: true,

@@ -9,6 +9,7 @@ export interface LiveParams {
   readonly fastMaxTokens: number;
   readonly slowMaxTokens: number;
   readonly slowReasoningEffort: "low";
+  readonly reflectMode: "smart" | "always";
   readonly maxStepsPerTask: number;
   readonly fastBurstMaxSteps: number;
   /** Max executable action lines dispatched within a single Fast turn. */
@@ -83,12 +84,13 @@ export interface LiveParams {
 
 export const LIVE_PARAMS: LiveParams = Object.freeze({
   fastMaxTokens: T.actionMaxTokens,
-  slowMaxTokens: T.reflectMaxTokens,
+  slowMaxTokens: 1536,
   slowReasoningEffort: "low",
+  reflectMode: "smart",
   maxStepsPerTask: T.maxStepsPerTask,
   fastBurstMaxSteps: T.fastBurstMaxSteps,
   fastTurnMaxActions: 8,
-  fastBurstVisualPreemptRatio: 0.08,
+  fastBurstVisualPreemptRatio: 0,
 
   contextWindowTokens: 48_000,
   evictHighRatio: T.evictHighRatio,
@@ -96,13 +98,13 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   evictTargetRatio: T.evictTargetRatio,
   prefillOnRollover: T.prefillOnRollover,
   imageTokenEstimate: T.imageTokenEstimate,
-  localImageStripThreshold: 12,
-  localImageKeepTurns: 4,
+  localImageStripThreshold: 18,
+  localImageKeepTurns: 10,
   remoteImageStripThreshold: 6,
   remoteImageKeepTurns: 3,
 
   frameMaxEdge: T.watchMaxEdge,
-  frameJpegQuality: T.jpegQuality,
+  frameJpegQuality: 65,
   motionFrameMaxEdge: 640,
   motionFrameJpegQuality: 50,
   postActionSettleMs: T.postActionSettleMs,

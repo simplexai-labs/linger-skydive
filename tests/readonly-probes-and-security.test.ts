@@ -17,6 +17,9 @@ import {
 import {
   MAX_FILE_STAT_BYTES,
   ReadOnlyProbeExecutor,
+  decodeShellOutputBytes,
+  findDangerousShellPattern,
+  normalizeShellCommandForPlatform,
 } from "../packages/core/src/engine/readonly-probes.js";
 
 describe("Arbiter envelope parser & unsafe probe rejection", () => {
@@ -329,6 +332,78 @@ describe("ReadOnlyProbeExecutor security invariants", () => {
     expect(timedOut.ok).toBe(false);
     expect(timedOut.reason).toBe("shell_timeout");
     expect(timedOut.data?.timedOut).toBe(true);
+  });
+
+  it("unwraps Windows cmd /c wrappers, blocks Windows destructive shell commands, and decodes cp936/GBK fallback cleanly", async () => {
+    // 1. Windows cmd /c unwrapping (only on win32; preserved verbatim on POSIX).
+    expect(
+      normalizeShellCommandForPlatform('cmd /c "dir C:\\Users"', "win32"),
+    ).toBe("dir C:\\Users");
+    expect(
+      normalizeShellCommandForPlatform(
+        "cmd.exe /d /s /c Get-ChildItem",
+        "win32",
+      ),
+    ).toBe("Get-ChildItem");
+    expect(
+      normalizeShellCommandForPlatform('cmd /c "dir C:\\Users"', "darwin"),
+    ).toBe('cmd /c "dir C:\\Users"');
+
+    // 2. Windows cmd.exe & PowerShell catastrophic destructive patterns MUST be blocked.
+    const dangerousWindowsCommands = [
+      "rd /s /q C:\\Users",
+      "rmdir C:\\Users\\Alice /s /q",
+      'rd /s /q "C:\\"',
+      "del /s /q %USERPROFILE%",
+      "erase /f /s /q $env:USERPROFILE",
+      "format C: /q",
+      "format.com D: /fs:NTFS",
+      "Remove-Item -Recurse -Force C:\\Users",
+      "Remove-Item -Path C:\\Windows -Recurse",
+      "ri C:\\ -r",
+      'powershell -NoProfile -Command "rm -rec ~"',
+      'cmd.exe /c "rd /s /q C:\\Windows"',
+    ];
+    for (const badCmd of dangerousWindowsCommands) {
+      expect(
+        findDangerousShellPattern(badCmd),
+        `expected dangerous pattern for: ${badCmd}`,
+      ).toBeDefined();
+    }
+
+    // Safe read-only Windows inspection commands MUST NOT be false-positived.
+    for (const safeCmd of [
+      "dir C:\\Users",
+      "Get-ChildItem C:\\Users\\Alice\\Desktop",
+      'cmd /c "dir /b C:\\Users"',
+      "Remove-Item C:\\Users\\Alice\\AppData\\Local\\Temp\\scratch.tmp",
+    ]) {
+      expect(
+        findDangerousShellPattern(safeCmd),
+        `expected safe command: ${safeCmd}`,
+      ).toBeUndefined();
+    }
+
+    const executor = new ReadOnlyProbeExecutor({
+      workspaceRoot: workspaceDir,
+      allowShellProbe: true,
+    });
+    const blockedWin = await executor.execute({
+      kind: "shell",
+      command: 'cmd /c "rd /s /q C:\\Users"',
+    });
+    expect(blockedWin.ok).toBe(false);
+    expect(blockedWin.blocked).toBe(true);
+    expect(blockedWin.reason).toBe("dangerous_shell_command");
+
+    // 3. UTF-8 first + GBK (cp936) fallback decoding on Windows.
+    const utf8Bytes = Buffer.from("UTF-8 正常输出", "utf8");
+    expect(decodeShellOutputBytes(utf8Bytes, "win32")).toBe("UTF-8 正常输出");
+    // "中文目录" in GBK / CP936: D6 D0 CE C4 C4 BF C2 BC (invalid UTF-8 sequence).
+    const gbkBytes = Buffer.from([
+      0xd6, 0xd0, 0xce, 0xc4, 0xc4, 0xbf, 0xc2, 0xbc,
+    ]);
+    expect(decodeShellOutputBytes(gbkBytes, "win32")).toBe("中文目录");
   });
 });
 

@@ -1,4 +1,5 @@
 import {
+  mkdirSync,
   appendFileSync,
   mkdtempSync,
   readFileSync,
@@ -12,6 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  ARENA_CUSTOM_INSTRUCTIONS,
   DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET,
   DEFAULT_LIVE_EVAL_MAX_STEPS,
   DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET,
@@ -1145,5 +1147,240 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
     expect(out).toContain("--task-timeout-ms");
     expect(out).toContain("--out-json");
     expect(out).toContain("--out-md");
+  });
+
+  it("avoids doubled system prompts, continues cleanly across Slow-gear paused rounds (B1), and resolves Web Audio PCM SHA-256 voice onset cues", async () => {
+    const arenaDir = createTempDir("skydive-b1-webaudio-arena-");
+    const voiceDir = path.join(arenaDir, "voice");
+    mkdirSync(voiceDir, { recursive: true });
+    const fakeClipSha =
+      "4ce2fa2a80e6281c2c5048a2936b6813ef66e2c263523efcf51b6b64cc5159c8";
+    writeFileSync(
+      path.join(voiceDir, "manifest.json"),
+      JSON.stringify({
+        format: "PCM16 mono 24 kHz",
+        // Mirrors upstream `skydive-arena/voice/manifest.json` (clips keyed by "<lang>.<clip>").
+        clips: {
+          "zh.that_prev_keep": {
+            text: "上一张，帮我留下来。",
+            asr: "上一张帮我留下来",
+            ms: 1600,
+            pcm_sha256: fakeClipSha,
+          },
+        },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      path.join(arenaDir, "index.html"),
+      `<!doctype html><html><head><title>B1 That Photo</title></head><body><div id="goal">Count from voice onset and pick the referenced photo.</div></body></html>`,
+      "utf8",
+    );
+
+    let clickedStart = false;
+    let selectedPhoto = false;
+    let fastCalls = 0;
+    let slowCalls = 0;
+    const queuedCues: string[] = [];
+
+    const mockServer = await startMockOpenAiServer((req) => {
+      // System prompt MUST NOT be doubled: ARENA_CUSTOM_INSTRUCTIONS appears once,
+      // and the core fast/slow system header appears once.
+      const rawSysContent = req.body.messages[0]?.content;
+      const sysText =
+        typeof rawSysContent === "string"
+          ? rawSysContent
+          : JSON.stringify(rawSysContent ?? "");
+      const arenaInstructionOccurrences =
+        sysText.split(ARENA_CUSTOM_INSTRUCTIONS).length - 1;
+      expect(arenaInstructionOccurrences).toBe(1);
+      const userInstructionsHeaderCount =
+        sysText.split("## User instructions").length - 1;
+      expect(userInstructionsHeaderCount).toBe(1);
+
+      const lastMsg = req.body.messages[req.body.messages.length - 1];
+      const lastText =
+        typeof lastMsg?.content === "string"
+          ? lastMsg.content
+          : JSON.stringify(lastMsg?.content ?? "");
+      const isSlow = lastText.includes("[MODE: SLOW_REFLECT]");
+
+      if (isSlow) {
+        slowCalls += 1;
+        if (!selectedPhoto) {
+          // Round 1 Slow reflection yields status="paused" while waiting for slideshow + voice cue!
+          return {
+            body: {
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({
+                      task_completed: false,
+                      should_continue: false,
+                      next_action_plan: "Wait for spoken photo cue.",
+                    }),
+                  },
+                },
+              ],
+              usage: { prompt_tokens: 1_200, completion_tokens: 20 },
+            },
+          };
+        }
+        return {
+          body: {
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    task_completed: true,
+                    should_continue: false,
+                    next_action_plan: "",
+                  }),
+                },
+              },
+            ],
+            usage: { prompt_tokens: 1_400, completion_tokens: 18 },
+          },
+        };
+      }
+
+      fastCalls += 1;
+      if (fastCalls === 1) {
+        return {
+          body: {
+            choices: [{ message: { content: "click 640 420" } }],
+            usage: { prompt_tokens: 1_000, completion_tokens: 10 },
+          },
+        };
+      }
+      if (fastCalls === 2) {
+        // Trigger Slow reflection so Round 1 ends with status === "paused".
+        return {
+          body: {
+            choices: [{ message: { content: 'done "waiting for cue"' } }],
+            usage: { prompt_tokens: 1_100, completion_tokens: 10 },
+          },
+        };
+      }
+
+      // Round 2 (after status === "paused"): verify Web Audio PCM SHA-256 cue + onset frame anchor arrived!
+      const serialized = JSON.stringify(req.body.messages);
+      expect(serialized).toContain("上一张，帮我留下来。");
+      expect(serialized).toContain("voice_onset_frame=seq#");
+      return {
+        body: {
+          choices: [
+            {
+              message: {
+                content: 'click 420 360\ndone "Selected onset-anchored photo"',
+              },
+            },
+          ],
+          usage: { prompt_tokens: 1_300, completion_tokens: 16 },
+        },
+      };
+    });
+
+    try {
+      const vlm = resolveVlmEndpointConfig({
+        baseUrl: mockServer.baseUrl,
+        model: "mock-vlm-b1-webaudio",
+      });
+
+      const browserFactory: LiveEvalBrowserFactory = {
+        async createPage(): Promise<LiveEvalPage> {
+          return {
+            async goto(): Promise<void> {},
+            async setViewportSize(): Promise<void> {},
+            async enterTaskStageIfLobby(): Promise<void> {},
+            async dismissAgentGuide(): Promise<string> {
+              return "Count from voice onset and pick the referenced photo.";
+            },
+            async extractPageContext(): Promise<ArenaPageContext> {
+              return {
+                title: "B1 That Photo",
+                promptText:
+                  "Count from voice onset and pick the referenced photo.",
+                visibleText: clickedStart ? "Slideshow" : "Start",
+                hasAgentGuide: false,
+              };
+            },
+            async inspectCompletion(): Promise<ArenaCompletionSignal> {
+              if (clickedStart && selectedPhoto && slowCalls >= 2) {
+                return {
+                  finished: true,
+                  passed: true,
+                  statusText: "通过 820 / 1000",
+                  score: 820,
+                  pageTextExcerpt: "通过 820 / 1000",
+                };
+              }
+              return {
+                finished: false,
+                passed: "unknown",
+                statusText: "",
+                score: null,
+                pageTextExcerpt: clickedStart ? "Slideshow" : "Ready",
+              };
+            },
+            async screenshotJpeg(): Promise<Uint8Array> {
+              return new Uint8Array([
+                0xff,
+                0xd8,
+                clickedStart ? 77 : 11,
+                selectedPhoto ? 99 : 22,
+                0xff,
+                0xd9,
+              ]);
+            },
+            async mouseClick(x, y): Promise<void> {
+              if (y === 420) {
+                clickedStart = true;
+              } else if (x === 420 && y === 360) {
+                selectedPhoto = true;
+              }
+            },
+            async mouseDblClick(): Promise<void> {},
+            async mouseMove(): Promise<void> {},
+            async mouseDown(): Promise<void> {},
+            async mouseUp(): Promise<void> {},
+            async mouseDrag(): Promise<void> {},
+            async mouseWheel(): Promise<void> {},
+            async keyboardType(): Promise<void> {},
+            async keyboardPress(): Promise<void> {},
+            async drainSpokenCues(): Promise<readonly string[]> {
+              if (clickedStart && slowCalls >= 1 && !selectedPhoto && queuedCues.length === 0) {
+                queuedCues.push(`__pcm_sha256__:${fakeClipSha}@45ms`);
+              }
+              return queuedCues.splice(0, queuedCues.length);
+            },
+            async waitForTimeout(): Promise<void> {},
+            getExternalNetworkViolations(): readonly string[] {
+              return [];
+            },
+            async close(): Promise<void> {},
+          };
+        },
+      };
+
+      const report = await runArenaLiveEval({
+        arenaRoot: arenaDir,
+        vlm,
+        browserFactory,
+        taskCodes: ["B1"],
+        maxSteps: 8,
+        stepTimeoutMs: 5_000,
+        taskTimeoutMs: 15_000,
+      });
+
+      const b1 = report.tasks[0]!;
+      expect(b1.error).toBeNull();
+      expect(b1.passed).toBe(true);
+      expect(b1.score).toBe(820);
+      expect(slowCalls).toBe(2);
+      expect(fastCalls).toBe(3);
+    } finally {
+      await mockServer.close();
+    }
   });
 });

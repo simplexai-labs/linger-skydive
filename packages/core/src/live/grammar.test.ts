@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   isLiveSpeculativeSafe,
+  matchInstantLiveClear,
+  matchInstantPartialPrep,
   parseLiveCommand,
   parseLiveLine,
   parseLiveText,
@@ -244,6 +246,140 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     expect(parsed.commands[4]?.args).toMatchObject({
       points: [10, 20, 110, 120],
       color: "sky",
+    });
+  });
+
+  it("routes circle/ellipse with width= or ttl= to overlay (A-06), supports key=value coords, directional scroll, single quotes, and 71742ef target-aware instant prep", () => {
+    // A-06: circle/ellipse with width=5px or ttl=1200ms (even without color=) routes to overlay, never OS drag.
+    const widthCircle = parseLiveCommand("circle 400 420 60 width=5px");
+    expect(widthCircle).toMatchObject({
+      verb: "circle",
+      kind: "overlay",
+      args: { cx: 400, cy: 420, r: 60, width: 5, color: "coral" },
+    });
+    const ttlEllipse = parseLiveCommand("ellipse 400 420 80 50 ttl=1200ms");
+    expect(ttlEllipse).toMatchObject({
+      verb: "ellipse",
+      kind: "overlay",
+      args: { cx: 400, cy: 420, rx: 80, ry: 50, ttlMs: 1200, color: "coral" },
+    });
+
+    // Named key=value coordinate fallback & semicolon/fullwidth-comma separators
+    expect(parseLiveCommand("click x=510 y=320 button=right")).toMatchObject({
+      verb: "click",
+      args: { x: 510, y: 320, button: "right" },
+    });
+    expect(
+      parseLiveCommand("drag x1=10 y1=20 x2=300 y2=400"),
+    ).toMatchObject({
+      verb: "drag",
+      args: { x1: 10, y1: 20, x2: 300, y2: 400 },
+    });
+    expect(parseLiveCommand("wait ms=450")).toMatchObject({
+      verb: "wait",
+      args: { ms: 450 },
+    });
+    expect(parseLiveCommand('label 100，200 "Target"')).toMatchObject({
+      verb: "label",
+      args: { x: 100, y: 200, text: "Target" },
+    });
+    expect(parseLiveCommand("scroll 500 400 down 320")).toMatchObject({
+      verb: "scroll",
+      args: { x: 500, y: 400, dx: 0, dy: 320 },
+    });
+    expect(parseLiveCommand("open_app 'Safari'")).toMatchObject({
+      verb: "open_app",
+      args: { app: "Safari" },
+    });
+    expect(parseLiveCommand("say It's ready now")).toMatchObject({
+      verb: "say",
+      args: { text: "It's ready now" },
+    });
+
+    // 71742ef natural-language clear + target-aware instant partial prep
+    expect(matchInstantLiveClear("请帮我清除屏幕上的画")?.verb).toBe("clear");
+    expect(matchInstantLiveClear("clear the overlay!")?.verb).toBe("clear");
+    expect(matchInstantLiveClear("delete all files")).toBeUndefined();
+
+    expect(matchInstantPartialPrep("打开画板")?.args.app).toBe("Freeform");
+    expect(matchInstantPartialPrep("打开画板", "windows")?.args.app).toBe(
+      "Paint",
+    );
+    expect(matchInstantPartialPrep("打开记事本", "windows")?.args.app).toBe(
+      "Notepad",
+    );
+    expect(matchInstantPartialPrep("打开访达", "windows")?.args.app).toBe(
+      "Explorer",
+    );
+    expect(matchInstantPartialPrep("打开访达", "linux")?.args.app).toBe(
+      "Files",
+    );
+    expect(
+      matchInstantPartialPrep("打开 Safari 再打开微信", "windows")?.args.app,
+    ).toBe("WeChat");
+    expect(matchInstantPartialPrep("打开QQ", "android")?.args.app).toBe("QQ");
+    expect(matchInstantPartialPrep("打开QQ音乐", "android")).toBeUndefined();
+    expect(
+      matchInstantPartialPrep("帮我关闭浏览器并删除邮件", "macos"),
+    ).toBeUndefined();
+  });
+
+  it("normalizes quoted whitespace and Chinese key aliases to space/enter across press, hotkey, hold_key, key_down, key_up, JSON, and DSML (B2/C1/E1)", () => {
+    expect(parseLiveCommand('press " "')).toMatchObject({
+      verb: "press",
+      args: { key: "space" },
+    });
+    expect(parseLiveCommand("press ' '")).toMatchObject({
+      verb: "press",
+      args: { key: "space" },
+    });
+    expect(parseLiveCommand('press key=" "')).toMatchObject({
+      verb: "press",
+      args: { key: "space" },
+    });
+    expect(parseLiveCommand("press 空格")).toMatchObject({
+      verb: "press",
+      args: { key: "space" },
+    });
+    expect(parseLiveCommand("press spacebar")).toMatchObject({
+      verb: "press",
+      args: { key: "space" },
+    });
+    expect(parseLiveCommand("press 回车")).toMatchObject({
+      verb: "press",
+      args: { key: "enter" },
+    });
+    expect(parseLiveCommand('press " " 250')).toMatchObject({
+      verb: "hold_key",
+      args: { key: "space", ms: 250 },
+    });
+    expect(parseLiveCommand('hold_key " " 300')).toMatchObject({
+      verb: "hold_key",
+      args: { key: "space", ms: 300 },
+    });
+    expect(parseLiveCommand('key_down " "')).toMatchObject({
+      verb: "key_down",
+      args: { key: "space" },
+    });
+    expect(parseLiveCommand('key_up " "')).toMatchObject({
+      verb: "key_up",
+      args: { key: "space" },
+    });
+    expect(parseLiveCommand('hotkey cmd+" "')).toMatchObject({
+      verb: "hotkey",
+      args: { keys: "cmd+space" },
+    });
+    expect(parseLiveCommand('{"verb": "press", "key": " "}')).toMatchObject({
+      verb: "press",
+      args: { key: "space" },
+    });
+    const dsmlSpace = parseLiveText(
+      '<｜DSML｜invoke name="press">\n<｜DSML｜parameter name="key"> </｜DSML｜parameter>\n</｜DSML｜invoke>\n',
+    );
+    expect(dsmlSpace.errors).toHaveLength(0);
+    expect(dsmlSpace.commands[0]).toMatchObject({
+      verb: "press",
+      args: { key: "space" },
     });
   });
 });

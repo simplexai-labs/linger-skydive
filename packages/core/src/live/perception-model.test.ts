@@ -1224,7 +1224,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     });
     expect(slow.reasoning).toContain("Thinking...");
     expect(bodies[0]).toMatchObject({
-      max_tokens: 6144,
+      max_tokens: 1536,
       temperature: 0.2,
       chat_template_kwargs: { enable_thinking: true },
       reasoning_effort: "low",
@@ -1443,5 +1443,141 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     expect(JSON.parse(second.content).task_completed).toBe(true);
     expect(slowBodies).toHaveLength(3);
     expect(slowBodies[2]).not.toHaveProperty("response_format");
+  });
+
+  it("sends x-linger-skydive-session-id, sets DeepSeek thinking_mode kwargs, and rescues <think>-overflow or single-endpoint 502 via no-think JSON call", async () => {
+    const requests: Array<{
+      readonly headers: Record<string, string | string[] | undefined>;
+      readonly body: Record<string, unknown>;
+    }> = [];
+    let callNum = 0;
+
+    const { baseUrl } = await startLocalServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk: Buffer) => {
+        raw += chunk.toString("utf8");
+      });
+      req.on("end", () => {
+        const body = JSON.parse(raw) as Record<string, unknown>;
+        requests.push({ headers: req.headers, body });
+        callNum += 1;
+
+        if (callNum === 1) {
+          // 1. Slow call overflows inside <think> with empty visible content -> triggers no-think rescue (#2)
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    reasoning_content:
+                      "Long reasoning checking button at (420, 310) without closing JSON...",
+                  },
+                },
+              ],
+            })}\n\n`,
+          );
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+
+        if (callNum === 2) {
+          // 2. No-think rescue call returns strict JSON
+          res.writeHead(200, { "content-type": "text/event-stream" });
+          res.write(
+            `data: ${JSON.stringify({
+              choices: [
+                {
+                  delta: {
+                    content: JSON.stringify({
+                      task_completed: false,
+                      should_continue: true,
+                      next_action_plan: "click 420 310",
+                    }),
+                  },
+                },
+              ],
+            })}\n\n`,
+          );
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+
+        if (callNum === 3) {
+          // 3. Single-endpoint HTTP 502 gateway repetition loop-stopper -> triggers no-think rescue (#4)
+          res.writeHead(502, { "content-type": "text/plain" });
+          res.end("Bad Gateway: repetition loop stopped at 8192 chars");
+          return;
+        }
+
+        // 4. Rescue for HTTP 502 succeeds cleanly
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  content: JSON.stringify({
+                    task_completed: true,
+                    should_continue: false,
+                    next_action_plan: "",
+                  }),
+                },
+              },
+            ],
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+      });
+    });
+
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl,
+      model: "deepseek-vl2-live",
+      sessionId: "sess_test_parity",
+      apiKey: "sk-clean-token\u00a0",
+    });
+
+    const overflowRescued = await client.completeSlow(
+      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      new AbortController().signal,
+    );
+    expect(JSON.parse(overflowRescued.content)).toEqual({
+      task_completed: false,
+      should_continue: true,
+      next_action_plan: "click 420 310",
+    });
+    expect(requests[0]?.headers["x-linger-skydive-session-id"]).toBe(
+      "sess_test_parity",
+    );
+    expect(requests[0]?.headers.authorization).toBe("Bearer sk-clean-token");
+    expect(requests[0]?.body.chat_template_kwargs).toEqual({
+      enable_thinking: true,
+      thinking_mode: "thinking",
+      reasoning_effort: "low",
+    });
+    // Rescue payload disabled thinking, capped max_tokens=512, requested json_object, and included reasoning excerpt.
+    expect(requests[1]?.body).toMatchObject({
+      max_tokens: 512,
+      response_format: { type: "json_object" },
+      chat_template_kwargs: {
+        enable_thinking: false,
+        thinking_mode: "chat",
+      },
+    });
+    expect(JSON.stringify(requests[1]?.body.messages)).toContain(
+      "[Completed reasoning excerpt]",
+    );
+
+    const gateway502Rescued = await client.completeSlow(
+      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      new AbortController().signal,
+    );
+    expect(JSON.parse(gateway502Rescued.content).task_completed).toBe(true);
+    expect(requests).toHaveLength(4);
   });
 });

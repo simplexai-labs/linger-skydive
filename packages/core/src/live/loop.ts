@@ -17,6 +17,7 @@ import {
   createLiveGrammarParser,
   isLiveGuiCommand,
   isLiveSpeculativeSafe,
+  matchInstantLiveClear,
   parseLiveCommand,
 } from "./grammar.js";
 import { LiveHistory, type LiveHistoryOptions } from "./history.js";
@@ -38,6 +39,7 @@ import {
   firstTaskTurn,
   interruptedCommit,
   newTaskTurn,
+  normalizeLiveTargetOs,
   speculativeTurn,
   watchTurn,
   type ExecutedLineInfo,
@@ -148,7 +150,7 @@ interface FastStepOutcome {
 }
 
 function defaultTargetOs(): LiveTargetOs {
-  return process.platform === "win32" ? "windows" : "macos";
+  return normalizeLiveTargetOs(undefined);
 }
 
 function defaultDiffRatio(prev: Uint8Array, curr: Uint8Array): number {
@@ -253,10 +255,7 @@ function isUserCancelReason(reason: string | undefined): boolean {
 }
 
 function matchInstantClear(text: string): LiveCommand | undefined {
-  const trimmed = text.trim();
-  if (!trimmed || trimmed.includes("\n")) return undefined;
-  const cmd = parseLiveCommand(trimmed);
-  return cmd?.verb === "clear" && cmd.kind === "overlay" ? cmd : undefined;
+  return matchInstantLiveClear(text);
 }
 
 function extractLeadingSayCommand(plan: string): LiveCommand | undefined {
@@ -329,8 +328,13 @@ export class LiveLoop {
 
   #liveFrames: LiveFrame[] = [];
   #liveNotes: string[] = [];
+  #hasPendingLiveSpeech = false;
   #lastLiveFrameAt = Number.NEGATIVE_INFINITY;
   #waitWaker: ((signal: WaitWakeSignal) => void) | undefined;
+
+  #os: LiveTargetOs;
+  readonly #customInstructions: string | undefined;
+  readonly #hasExplicitSystemPrompt: boolean;
 
   #softPaused = false;
   #softPauseTimer: ReturnType<typeof setTimeout> | undefined;
@@ -357,12 +361,16 @@ export class LiveLoop {
     this.#parserFactory =
       options.parserFactory ?? (() => createLiveGrammarParser());
 
+    this.#os = options.os ? normalizeLiveTargetOs(options.os) : defaultTargetOs();
+    this.#customInstructions = options.customInstructions;
+    this.#hasExplicitSystemPrompt = options.systemPrompt !== undefined;
+
     const systemPrompt =
       options.systemPrompt ??
       buildLiveSystemPrompt({
-        os: options.os ?? defaultTargetOs(),
-        ...(options.customInstructions !== undefined
-          ? { customInstructions: options.customInstructions }
+        os: this.#os,
+        ...(this.#customInstructions !== undefined
+          ? { customInstructions: this.#customInstructions }
           : {}),
       });
 
@@ -439,6 +447,29 @@ export class LiveLoop {
 
   setRemoteEndpoint(isRemote: boolean | (() => boolean)): void {
     this.#isRemoteEndpoint = isRemote;
+  }
+
+  get targetOs(): LiveTargetOs {
+    return this.#os;
+  }
+
+  /**
+   * Synchronizes Message 0 with the active target OS,
+   * preserving `prefixEpoch` when unchanged.
+   */
+  syncTargetPrompt(os?: LiveTargetOs | (string & {})): boolean {
+    if (os !== undefined) {
+      this.#os = normalizeLiveTargetOs(os);
+    }
+    if (this.#hasExplicitSystemPrompt) return false;
+    return this.#ledger.setSystemPrompt(
+      buildLiveSystemPrompt({
+        os: this.#os,
+        ...(this.#customInstructions !== undefined
+          ? { customInstructions: this.#customInstructions }
+          : {}),
+      }),
+    );
   }
 
   addWatch(item: string): void {
@@ -536,8 +567,9 @@ export class LiveLoop {
               this.#liveNotes.length - this.#params.liveNoteCap,
             );
           }
+          this.#hasPendingLiveSpeech = true;
+          this.#wakeWait("speech");
         }
-        this.#wakeWait("speech");
       }
     }
     if (update.frame !== undefined) {
@@ -550,6 +582,16 @@ export class LiveLoop {
           this.#liveFrames.splice(
             0,
             this.#liveFrames.length - this.#params.liveFrameQueueCap,
+          );
+        }
+      }
+      if (typeof update.ratio === "number" && update.ratio > 0) {
+        const ratioNote = `Live screen changed (${(update.ratio * 100).toFixed(1)}%, seq=${String(frame.seq)})`;
+        this.#liveNotes.push(ratioNote);
+        if (this.#liveNotes.length > this.#params.liveNoteCap) {
+          this.#liveNotes.splice(
+            0,
+            this.#liveNotes.length - this.#params.liveNoteCap,
           );
         }
       }
@@ -729,6 +771,7 @@ export class LiveLoop {
     this.#consecutiveWatchNoops = 0;
     this.#liveFrames = [];
     this.#liveNotes = [];
+    this.#hasPendingLiveSpeech = false;
   }
 
   async close(): Promise<void> {
@@ -993,6 +1036,7 @@ export class LiveLoop {
 
     this.#liveFrames = [];
     this.#liveNotes = [];
+    this.#hasPendingLiveSpeech = false;
     this.#lastLiveFrameAt = Number.NEGATIVE_INFINITY;
 
     this.#emit({
@@ -1524,6 +1568,8 @@ export class LiveLoop {
     let nextTurnWarnings: string[] = [];
 
     let taskHadAnyGuiAction = false;
+    let taskHadAnyOverlayAction = false;
+    let taskHadAnyNonWaitAction = false;
     let taskHadAnyError = false;
     const burstExecutedAccumulator: ExecutedLineInfo[] = [];
 
@@ -1672,6 +1718,10 @@ export class LiveLoop {
           !stepRes.sawEscalate);
 
       if (hasGuiAction) taskHadAnyGuiAction = true;
+      if (stepRes.results.some((r) => r.command.kind === "overlay")) {
+        taskHadAnyOverlayAction = true;
+      }
+      if (stepRes.results.length > 0) taskHadAnyNonWaitAction = true;
       if (stepHadError) taskHadAnyError = true;
 
       const onlyWaits =
@@ -1831,13 +1881,27 @@ export class LiveLoop {
 
       // Smart reflect policy (§9.7):
       // Call Slow gear if any GUI action executed in the task, escalate, fast
-      // gave up with noop on a direct request, any error, repeat/cycle, burst
-      // cap, wait cap, or empty stop. Skip for overlay-only successful tasks
-      // and pure Q&A `say` + `done` (or confirmation `say`).
+      // gave up with noop or bare `done` (0 GUI/overlay/say actions) on a direct
+      // request, any error, repeat/cycle, burst cap, wait cap, or empty stop.
+      // Skip for overlay-only successful tasks and pure Q&A `say` + `done`.
+      const bareDoneWithoutAction =
+        !taskHadAnyNonWaitAction &&
+        stepRes.sawDone &&
+        !stepRes.sawEscalate;
+      const overlayOnlySuccess =
+        taskHadAnyOverlayAction &&
+        !taskHadAnyGuiAction &&
+        !taskHadAnyError &&
+        !stepRes.sawEscalate &&
+        (stepRes.sawDone ||
+          (!hasGuiAction &&
+            stepRes.results.some((r) => r.command.kind === "overlay")));
       const shouldCallSlow =
+        (this.#params.reflectMode === "always" && !overlayOnlySuccess) ||
         taskHadAnyGuiAction ||
         stepRes.sawEscalate ||
         gaveUpWithNoop ||
+        bareDoneWithoutAction ||
         taskHadAnyError ||
         cyclePeriod > 0 ||
         waitCapReached ||
@@ -1864,12 +1928,22 @@ export class LiveLoop {
       if (gaveUpWithNoop) {
         slowWarnings.push("Fast gear produced noop on a direct user request.");
       }
+      if (bareDoneWithoutAction) {
+        slowWarnings.push(
+          "Fast gear emitted done without executing any GUI, overlay, or say action — critically verify from the screenshot whether the requested target is genuinely absent/already complete or if an action is still required.",
+        );
+      }
       if (noCommands) {
         slowWarnings.push("Fast gear produced no executable commands.");
       }
       if (burstCapReached) {
         slowWarnings.push(
           `Fast burst limit (${String(maxBurst)} steps) reached.`,
+        );
+      }
+      if (this.#liveNotes.length > 0) {
+        slowWarnings.push(
+          `Pending live stream updates arrived: ${this.#liveNotes.join("; ")}`,
         );
       }
 
@@ -2537,6 +2611,10 @@ export class LiveLoop {
     taskStartedAt: number,
     signal: AbortSignal,
   ): Promise<void> {
+    // If unread live speech arrived before `wait` started, wake in 0 ms without sleeping through it.
+    if (this.#hasPendingLiveSpeech || signal.aborted) {
+      return;
+    }
     const clampedMs = clampWaitMs(requestedMs, this.#params);
     const now = this.#clock();
     const streamActiveWindow = Math.max(
@@ -2622,6 +2700,7 @@ export class LiveLoop {
   }
 
   #drainLiveNotes(): string[] {
+    this.#hasPendingLiveSpeech = false;
     if (this.#liveNotes.length === 0) return [];
     const out = this.#liveNotes;
     this.#liveNotes = [];

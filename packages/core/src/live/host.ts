@@ -189,7 +189,9 @@ function defaultTargetOs(): LiveMetricsTargetOs {
 }
 
 function toPromptTargetOs(os: LiveMetricsTargetOs): LiveTargetOs {
-  return os === "windows" ? "windows" : "macos";
+  if (os === "windows") return "windows";
+  if (os === "linux") return "linux";
+  return "macos";
 }
 
 function validateResolvedAdapterConfigError(
@@ -1302,6 +1304,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
     this.#voice.resetSession();
+    this.#triggerRouter.onStop();
 
     if (reason === "escape_killswitch") {
       this.#triggerRouter.setEscPaused(true);
@@ -2344,13 +2347,20 @@ export class LiveSkydiveHost extends EventEmitter {
 
   /**
    * Injects a live speech / system-audio cue note into `LiveLoop` without
-   * triggering user killswitch matching, waking any active `wait` immediately
-   * and preempting any remaining queued actions in the current Fast turn.
+   * triggering user killswitch matching, waking any active `wait` immediately.
+   * When `options.preempt` is omitted or `true`, also preempts remaining
+   * queued GUI actions in the current Fast turn; pass `{ preempt: false }` for
+   * passive ambient/system audio cues so active clicks/keypresses complete.
    */
-  pushLiveSpeech(text: string): void {
+  pushLiveSpeech(
+    text: string,
+    options?: { readonly preempt?: boolean },
+  ): void {
     const trimmed = text.trim();
     if (!trimmed) return;
-    this.#liveSpeechEpoch += 1;
+    if (options?.preempt !== false) {
+      this.#liveSpeechEpoch += 1;
+    }
     this.#loop.pushLive({ speech: trimmed });
   }
 
@@ -2792,9 +2802,14 @@ export class LiveSkydiveHost extends EventEmitter {
         (hasCommandFailure ? "command_failed" : completedEvent.status))
       : undefined;
 
-    if (!ok && error && !cancelledReason) {
+    if (
+      !ok &&
+      error &&
+      !cancelledReason &&
+      completedEvent.status !== "paused"
+    ) {
       this.#lastError = error;
-    } else if (ok) {
+    } else if (ok || completedEvent.status === "paused") {
       this.#lastError = undefined;
     }
 
@@ -2854,6 +2869,7 @@ export class LiveSkydiveHost extends EventEmitter {
     const result: LiveHostTurnResult = {
       turnId,
       ok,
+      status: completedEvent.status,
       ...(collector.doneSummary !== undefined
         ? { doneSummary: collector.doneSummary }
         : {}),
@@ -3512,6 +3528,10 @@ export class LiveSkydiveHost extends EventEmitter {
         if (msg.data.reason === "escape" || msg.data.reason === "stop") {
           this.#releaseSpeechHold();
           this.#voice.resetSession();
+          this.#triggerRouter.onStop();
+          if (msg.data.reason === "escape") {
+            this.#triggerRouter.setEscPaused(true);
+          }
           void this.#loop.stop(
             msg.data.reason === "escape" ? "user_esc" : "user_stop",
           );

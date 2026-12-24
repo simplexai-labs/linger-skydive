@@ -1,6 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
 import { FrameRing } from "../packages/core/src/index.js";
 import {
+  LiveTriggerRouter,
+  isBackgroundMusicHallucinationPartial,
+  isIncompletePartialLeadIn,
+  matchInstantLiveCommand,
+} from "../packages/core/src/live/triggers.js";
+import type { LiveCommand } from "../packages/core/src/live/types.js";
+import {
   DEFAULT_SYSTEM_AUDIO_CAPTURE_POLICY,
   OnsetFrameAnchorTracker,
   attachOnsetAnchorToUtterance,
@@ -714,5 +721,132 @@ describe("OnsetFrameAnchorTracker & SystemAudioCapturePolicy", () => {
     });
     expect(custom.excludesCurrentProcessAudio).toBe(true);
     expect(custom.requiresPerSessionConsent).toBe(true);
+  });
+});
+
+describe("Streaming Partial ASR Lead-In, Music Hallucination & Mid-Sentence Prep Guards", () => {
+  it("filters non-CJK/non-Latin background-music ASR hallucinations and incomplete polite lead-ins in LiveTriggerRouter", async () => {
+    const musicHallucinations = ["प", "กขคง", "♪ ♫ ♬", "أهلا", "… — …"];
+    for (const sample of musicHallucinations) {
+      expect(
+        isBackgroundMusicHallucinationPartial(sample),
+        `expected music hallucination: ${sample}`,
+      ).toBe(true);
+      expect(
+        isNoiseOrIncompletePartial(sample),
+        `expected noise: ${sample}`,
+      ).toBe(true);
+    }
+
+    const incompleteLeadIns = [
+      "你好",
+      "你好帮",
+      "你好帮我",
+      "你好帮我把",
+      "请帮我",
+      "请帮我把",
+      "帮我看",
+      "帮我看看",
+      "请问",
+      "我说的是",
+      "我想",
+      "那个",
+      "就是",
+    ];
+    for (const leadIn of incompleteLeadIns) {
+      expect(
+        isIncompletePartialLeadIn(leadIn),
+        `expected incomplete lead-in: ${leadIn}`,
+      ).toBe(true);
+    }
+
+    let speculativeCalls = 0;
+    const instantCommands: LiveCommand[] = [];
+    const router = new LiveTriggerRouter({
+      platform: "macos",
+      instantExecutor: (cmd) => {
+        instantCommands.push(cmd);
+      },
+      loop: {
+        state: "idle",
+        lastActionFinishedAt: 0,
+        submitTask: () =>
+          Promise.resolve({
+            type: "task.completed",
+            taskId: "t-1",
+            kind: "task",
+            status: "completed",
+            steps: 1,
+            totalMs: 1,
+            cacheHitRatio: 0,
+          }),
+        submitPartial: () => {
+          speculativeCalls += 1;
+          return Promise.resolve({
+            type: "task.completed",
+            taskId: "p-1",
+            kind: "speculative",
+            status: "completed",
+            steps: 1,
+            totalMs: 1,
+            cacheHitRatio: 0,
+          });
+        },
+        submitScreenWatch: () =>
+          Promise.resolve({
+            type: "task.completed",
+            taskId: "w-1",
+            kind: "watch",
+            status: "noop",
+            steps: 1,
+            totalMs: 1,
+            cacheHitRatio: 0,
+          }),
+        pushLive() {},
+      },
+    });
+
+    for (const sample of [
+      ...musicHallucinations,
+      ...incompleteLeadIns,
+      "点一下", // 3 chars < 5-char first-attempt threshold
+    ]) {
+      const res = await router.onPartialTranscript(sample);
+      expect(res.action).toBe("ignored_filler_or_short");
+    }
+    expect(speculativeCalls).toBe(0);
+    expect(instantCommands).toHaveLength(0);
+
+    // Mid-sentence safe app/site phrases trigger zero-model instant execution!
+    const vsCodeOut = await router.onPartialTranscript(
+      "你需要在VS Code打开这个项目",
+    );
+    expect(vsCodeOut.action).toBe("executed_instant");
+    expect(vsCodeOut.command?.args.app).toBe("Visual Studio Code");
+
+    const bilibiliOut = await router.onPartialTranscript("帮我打开B站看个视频");
+    expect(bilibiliOut.action).toBe("executed_instant");
+    expect(bilibiliOut.command?.args.url).toBe("https://www.bilibili.com");
+
+    // OS-aware catalog parity for Paint/Freeform, Lark, and arXiv.
+    expect(matchInstantLiveCommand("打开画板", "macos")?.command.args.app).toBe(
+      "Freeform",
+    );
+    expect(
+      matchInstantLiveCommand("打开画板", "windows")?.command.args.app,
+    ).toBe("mspaint.exe");
+    expect(matchSpeculativeTier0("打开飞书", "macos")?.action.target).toBe(
+      "Lark",
+    );
+    expect(matchSpeculativeTier0("open arXiv", "windows")?.action.target).toBe(
+      "https://arxiv.org",
+    );
+
+    // Actionable >= 5 char non-instant partial launches speculative fast step.
+    router.onUtteranceStart();
+    const realPartial = await router.onPartialTranscript("点击右上角的设置按钮");
+    expect(realPartial.action).toBe("started_speculative");
+    await realPartial.taskPromise;
+    expect(speculativeCalls).toBe(1);
   });
 });

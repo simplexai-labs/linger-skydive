@@ -298,4 +298,50 @@ describe("LiveLedger", () => {
     expect(ledger.prefixEpoch).toBe(1);
     expect(ledger.stats().attachedImages).toBe(5);
   });
+
+  it("supports setSystemPrompt hot-switch without churning prefixEpoch when unchanged and preserves unique facts/img seqs in compacted summaries", () => {
+    const ledger = new LiveLedger({
+      systemPrompt: "Prompt macOS",
+      params: resolveLiveParams({
+        contextWindowTokens: 6_000,
+        slowMaxTokens: 1_000,
+        evictHighRatio: 0.85,
+        evictTargetRatio: 0.5,
+        imageTokenEstimate: 900,
+      }),
+      reserveOutputTokens: 1_000,
+    });
+    ledger.appendUser("User request: order rabbit=bread", [makeImage(1)]);
+    ledger.appendAssistant("click 100 100");
+    ledger.recordUsage({
+      promptTokens: 500,
+      cachedTokens: 400,
+      completionTokens: 20,
+    });
+
+    // Idempotent setSystemPrompt keeps prefixEpoch and cachedTokens intact.
+    expect(ledger.setSystemPrompt("Prompt macOS")).toBe(false);
+    expect(ledger.prefixEpoch).toBe(0);
+    expect(ledger.needsPrefill).toBe(false);
+    expect(ledger.lastUsage?.cachedTokens).toBe(400);
+
+    // Changing system prompt bumps prefixEpoch and requests prefill.
+    expect(ledger.setSystemPrompt("Prompt Windows")).toBe(true);
+    expect(ledger.systemPrompt).toBe("Prompt Windows");
+    expect(ledger.prefixEpoch).toBe(1);
+    expect(ledger.needsPrefill).toBe(true);
+    expect(ledger.lastUsage?.cachedTokens).toBeUndefined();
+
+    // Push past high watermark so turn 1 evicts into summary; verify rabbit=bread and [img seq=1] survive.
+    for (let i = 2; i <= 7; i += 1) {
+      ledger.appendUser(`Goal: deliver\nLive notes:\n  - cue_${String(i)}`, [
+        makeImage(i),
+      ]);
+      ledger.appendAssistant(`click ${String(i * 20)} 200`);
+    }
+    expect(ledger.evictIfNeeded()).toBe(true);
+    const summaryTurn = ledger.turns.find((t) => t.tag === LEDGER_SUMMARY_TAG);
+    expect(summaryTurn?.text).toContain("rabbit=bread");
+    expect(summaryTurn?.text).toContain("[img seq=1]");
+  });
 });

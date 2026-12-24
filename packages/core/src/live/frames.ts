@@ -1,7 +1,7 @@
 /**
- * Live frame store, JPEG bilinear downscaling, masked 64x36 grayscale diff,
- * idle persistent-motion filter, motion sampling, and pointer crosshair
- * overlay helper (spec §8 & §15).
+ * Live frame store, JPEG anti-aliased Lanczos-3 downscaling, masked 64x36
+ * grayscale diff, idle persistent-motion filter, motion sampling, and pointer
+ * crosshair overlay helper (spec §8 & §15).
  */
 import * as jpegJs from "jpeg-js";
 import type { DisplayTile, MediaFrameMetaData } from "../protocol/types.js";
@@ -184,7 +184,88 @@ function encodeRgbaToJpeg(
   );
 }
 
-function resizeRgbaBilinear(
+const LANCZOS_A = 3;
+
+interface LanczosTapTable {
+  readonly maxTaps: number;
+  readonly starts: Int32Array;
+  readonly counts: Int32Array;
+  readonly weights: Float32Array;
+}
+
+function lanczosKernel3(x: number): number {
+  const ax = Math.abs(x);
+  if (ax < 1e-7) return 1;
+  if (ax >= LANCZOS_A) return 0;
+  const pix = Math.PI * x;
+  const pixOverA = pix / LANCZOS_A;
+  return (Math.sin(pix) / pix) * (Math.sin(pixOverA) / pixOverA);
+}
+
+function buildLanczosTapTable(srcSize: number, dstSize: number): LanczosTapTable {
+  const scale = srcSize / dstSize;
+  const filterScale = Math.max(1, scale);
+  const support = LANCZOS_A * filterScale;
+  const invFilterScale = 1 / filterScale;
+  const maxTaps = Math.max(2, Math.ceil(support * 2) + 2);
+  const starts = new Int32Array(dstSize);
+  const counts = new Int32Array(dstSize);
+  const weights = new Float32Array(dstSize * maxTaps);
+
+  for (let d = 0; d < dstSize; d += 1) {
+    const center = (d + 0.5) * scale;
+    const rawMin = Math.max(0, Math.floor(center - support + 0.5));
+    const rawMax = Math.min(
+      srcSize - 1,
+      Math.min(rawMin + maxTaps - 1, Math.floor(center + support - 0.5)),
+    );
+    const baseOffset = d * maxTaps;
+
+    if (rawMax < rawMin) {
+      const nearest = Math.max(0, Math.min(srcSize - 1, Math.floor(center)));
+      starts[d] = nearest;
+      counts[d] = 1;
+      weights[baseOffset] = 1;
+      continue;
+    }
+
+    const count = rawMax - rawMin + 1;
+    starts[d] = rawMin;
+    counts[d] = count;
+
+    let sum = 0;
+    for (let k = 0; k < count; k += 1) {
+      const sCenter = rawMin + k + 0.5;
+      const w = lanczosKernel3((sCenter - center) * invFilterScale);
+      weights[baseOffset + k] = w;
+      sum += w;
+    }
+
+    if (Math.abs(sum) > 1e-8) {
+      const invSum = 1 / sum;
+      for (let k = 0; k < count; k += 1) {
+        weights[baseOffset + k] = (weights[baseOffset + k] ?? 0) * invSum;
+      }
+    } else {
+      counts[d] = 1;
+      weights[baseOffset] = 1;
+    }
+  }
+
+  return { maxTaps, starts, counts, weights };
+}
+
+function clampByte(value: number): number {
+  const rounded = Math.round(value);
+  return rounded < 0 ? 0 : rounded > 255 ? 255 : rounded;
+}
+
+/**
+ * Separable 2-pass anti-aliased Lanczos-3 RGBA resampler (filter support dilated
+ * by `max(1, src / dst)` on downscale so 1px UI icon strokes, spinbuttons, and
+ * thin text glyphs never alias or drop between sample taps).
+ */
+function resizeRgbaLanczos3(
   src: DecodedRgbaImage,
   dstW: number,
   dstH: number,
@@ -195,58 +276,71 @@ function resizeRgbaBilinear(
   const srcW = src.width;
   const srcH = src.height;
   const srcData = src.data;
+
+  const xTable = buildLanczosTapTable(srcW, dstW);
+  const yTable = buildLanczosTapTable(srcH, dstH);
+
+  // Pass 1: Horizontal (`srcW × srcH` Uint8 RGBA -> `dstW × srcH` Float32 RGB).
+  const horiz = new Float32Array(dstW * srcH * 3);
+  const xStarts = xTable.starts;
+  const xCounts = xTable.counts;
+  const xWeights = xTable.weights;
+  const xMaxTaps = xTable.maxTaps;
+
+  for (let y = 0; y < srcH; y += 1) {
+    const srcRowOffset = y * srcW * 4;
+    const horizRowOffset = y * dstW * 3;
+    for (let dx = 0; dx < dstW; dx += 1) {
+      const startX = xStarts[dx] ?? 0;
+      const tapCount = xCounts[dx] ?? 0;
+      const wBase = dx * xMaxTaps;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      for (let k = 0; k < tapCount; k += 1) {
+        const w = xWeights[wBase + k] ?? 0;
+        const sIdx = srcRowOffset + (startX + k) * 4;
+        r += (srcData[sIdx] ?? 0) * w;
+        g += (srcData[sIdx + 1] ?? 0) * w;
+        b += (srcData[sIdx + 2] ?? 0) * w;
+      }
+      const hIdx = horizRowOffset + dx * 3;
+      horiz[hIdx] = r;
+      horiz[hIdx + 1] = g;
+      horiz[hIdx + 2] = b;
+    }
+  }
+
+  // Pass 2: Vertical (`dstW × srcH` Float32 RGB -> `dstW × dstH` Uint8 RGBA).
   const dstData = new Uint8Array(dstW * dstH * 4);
-  const scaleX = srcW / dstW;
-  const scaleY = srcH / dstH;
+  const yStarts = yTable.starts;
+  const yCounts = yTable.counts;
+  const yWeights = yTable.weights;
+  const yMaxTaps = yTable.maxTaps;
+  const horizStride = dstW * 3;
 
-  for (let y = 0; y < dstH; y += 1) {
-    const syRaw = (y + 0.5) * scaleY - 0.5;
-    const sy = syRaw < 0 ? 0 : syRaw > srcH - 1 ? srcH - 1 : syRaw;
-    const y0 = Math.floor(sy);
-    const y1 = Math.min(srcH - 1, y0 + 1);
-    const wy = sy - y0;
-    const invWy = 1 - wy;
-    const row0Offset = y0 * srcW * 4;
-    const row1Offset = y1 * srcW * 4;
-    const dstRowOffset = y * dstW * 4;
+  for (let dy = 0; dy < dstH; dy += 1) {
+    const startY = yStarts[dy] ?? 0;
+    const tapCount = yCounts[dy] ?? 0;
+    const wBase = dy * yMaxTaps;
+    const dstRowOffset = dy * dstW * 4;
 
-    for (let x = 0; x < dstW; x += 1) {
-      const sxRaw = (x + 0.5) * scaleX - 0.5;
-      const sx = sxRaw < 0 ? 0 : sxRaw > srcW - 1 ? srcW - 1 : sxRaw;
-      const x0 = Math.floor(sx);
-      const x1 = Math.min(srcW - 1, x0 + 1);
-      const wx = sx - x0;
-      const invWx = 1 - wx;
-
-      const w00 = invWx * invWy;
-      const w10 = wx * invWy;
-      const w01 = invWx * wy;
-      const w11 = wx * wy;
-
-      const i00 = row0Offset + x0 * 4;
-      const i10 = row0Offset + x1 * 4;
-      const i01 = row1Offset + x0 * 4;
-      const i11 = row1Offset + x1 * 4;
-      const outIdx = dstRowOffset + x * 4;
-
-      dstData[outIdx] = Math.round(
-        (srcData[i00] ?? 0) * w00 +
-          (srcData[i10] ?? 0) * w10 +
-          (srcData[i01] ?? 0) * w01 +
-          (srcData[i11] ?? 0) * w11,
-      );
-      dstData[outIdx + 1] = Math.round(
-        (srcData[i00 + 1] ?? 0) * w00 +
-          (srcData[i10 + 1] ?? 0) * w10 +
-          (srcData[i01 + 1] ?? 0) * w01 +
-          (srcData[i11 + 1] ?? 0) * w11,
-      );
-      dstData[outIdx + 2] = Math.round(
-        (srcData[i00 + 2] ?? 0) * w00 +
-          (srcData[i10 + 2] ?? 0) * w10 +
-          (srcData[i01 + 2] ?? 0) * w01 +
-          (srcData[i11 + 2] ?? 0) * w11,
-      );
+    for (let dx = 0; dx < dstW; dx += 1) {
+      const colOffset = dx * 3;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      for (let k = 0; k < tapCount; k += 1) {
+        const w = yWeights[wBase + k] ?? 0;
+        const hIdx = (startY + k) * horizStride + colOffset;
+        r += (horiz[hIdx] ?? 0) * w;
+        g += (horiz[hIdx + 1] ?? 0) * w;
+        b += (horiz[hIdx + 2] ?? 0) * w;
+      }
+      const outIdx = dstRowOffset + dx * 4;
+      dstData[outIdx] = clampByte(r);
+      dstData[outIdx + 1] = clampByte(g);
+      dstData[outIdx + 2] = clampByte(b);
       dstData[outIdx + 3] = 255;
     }
   }
@@ -277,7 +371,7 @@ export function downscaleJpegWithDimensions(
   const scale = longest > safeMaxEdge ? safeMaxEdge / longest : 1;
   const targetW = Math.max(1, Math.round(decoded.width * scale));
   const targetH = Math.max(1, Math.round(decoded.height * scale));
-  const resized = resizeRgbaBilinear(decoded, targetW, targetH);
+  const resized = resizeRgbaLanczos3(decoded, targetW, targetH);
   return {
     jpeg: encodeRgbaToJpeg(resized, quality),
     width: targetW,
@@ -314,7 +408,10 @@ function setPixelRgba(
 }
 
 /**
- * Draws a high-contrast red landing crosshair at `(x, y)` in pixel space.
+ * Draws a high-contrast bold red landing crosshair at `(x, y)` in pixel space:
+ * 2px white outer halo, 3px bold `(255, 32, 32)` ring (`r=14`), 2px cross arms
+ * (`r+7 = 21`), and a filled radius-3 red center dot so the marker survives
+ * 4:2:0 JPEG subsampling and VLM ViT patch downsampling.
  * Returns the input buffer unchanged if the input is not a decodable JPEG.
  */
 export function drawPointerCrosshair(
@@ -334,34 +431,45 @@ export function drawPointerCrosshair(
 
   const cx = Math.round(x);
   const cy = Math.round(y);
-  const armRadius = Math.max(
-    6,
-    Math.min(14, Math.round(Math.min(working.width, working.height) * 0.025)),
-  );
-  const ringRadius = Math.max(4, Math.round(armRadius * 0.65));
+  const minDim = Math.min(working.width, working.height);
+  const ringRadius =
+    minDim >= 64 ? 14 : Math.max(4, Math.min(14, Math.floor(minDim * 0.24)));
+  const armRadius =
+    minDim >= 64 ? ringRadius + 7 : Math.max(6, Math.round(ringRadius * 1.45));
+  const dotRadius = minDim >= 64 ? 3 : Math.max(2, Math.round(ringRadius * 0.2));
 
-  // White 1px halo so the red marker stays legible on dark or red surfaces.
-  for (let d = -armRadius - 1; d <= armRadius + 1; d += 1) {
-    for (let t = -2; t <= 2; t += 1) {
-      setPixelRgba(working, cx + d, cy + t, 255, 255, 255);
-      setPixelRgba(working, cx + t, cy + d, 255, 255, 255);
+  const bound = armRadius + 2;
+  const ringHaloInner = ringRadius - 2.0;
+  const ringHaloOuter = ringRadius + 2.5;
+  const ringInner = ringRadius - 1.5;
+  const ringOuter = ringRadius + 1.5;
+
+  // Pass 1: Crisp white outer halo around ring and cross arms for dark/red surfaces.
+  for (let dy = -bound; dy <= bound; dy += 1) {
+    for (let dx = -bound; dx <= bound; dx += 1) {
+      const dist = Math.hypot(dx, dy);
+      const onRingHalo = dist >= ringHaloInner && dist <= ringHaloOuter;
+      const onArmHalo =
+        (Math.abs(dx) <= armRadius + 1 && Math.abs(dy) <= 2) ||
+        (Math.abs(dy) <= armRadius + 1 && Math.abs(dx) <= 2);
+      if (onRingHalo || onArmHalo) {
+        setPixelRgba(working, cx + dx, cy + dy, 255, 255, 255);
+      }
     }
   }
 
-  // Ring outline.
-  const steps = Math.max(24, ringRadius * 8);
-  for (let i = 0; i < steps; i += 1) {
-    const theta = (i / steps) * Math.PI * 2;
-    const rx = cx + Math.round(Math.cos(theta) * ringRadius);
-    const ry = cy + Math.round(Math.sin(theta) * ringRadius);
-    setPixelRgba(working, rx, ry, 235, 24, 24);
-  }
-
-  // Crisp red arms + center dot.
-  for (let d = -armRadius; d <= armRadius; d += 1) {
-    for (let t = -1; t <= 1; t += 1) {
-      setPixelRgba(working, cx + d, cy + t, 235, 24, 24);
-      setPixelRgba(working, cx + t, cy + d, 235, 24, 24);
+  // Pass 2: Bold 3px red circle + 2px red cross arms + filled radius-3 center dot.
+  for (let dy = -bound; dy <= bound; dy += 1) {
+    for (let dx = -bound; dx <= bound; dx += 1) {
+      const dist = Math.hypot(dx, dy);
+      const onRedRing = dist >= ringInner && dist <= ringOuter;
+      const onRedArms =
+        (Math.abs(dx) <= armRadius && Math.abs(dy) <= 1) ||
+        (Math.abs(dy) <= armRadius && Math.abs(dx) <= 1);
+      const onCenterDot = dist <= dotRadius;
+      if (onRedRing || onRedArms || onCenterDot) {
+        setPixelRgba(working, cx + dx, cy + dy, 255, 32, 32);
+      }
     }
   }
 
@@ -756,7 +864,7 @@ export class LiveFrameStore implements LiveFrameSource {
         const scale = this.#params.frameMaxEdge / longest;
         scaledWidth = Math.max(1, Math.round(decoded.width * scale));
         scaledHeight = Math.max(1, Math.round(decoded.height * scale));
-        const resized = resizeRgbaBilinear(decoded, scaledWidth, scaledHeight);
+        const resized = resizeRgbaLanczos3(decoded, scaledWidth, scaledHeight);
         scaledJpeg = encodeRgbaToJpeg(resized, this.#params.frameJpegQuality);
         currGrid = buildLumaGrid(resized);
       } else {

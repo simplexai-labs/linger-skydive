@@ -9,6 +9,7 @@
  * CRLF, reasoning blocks) is tolerated.
  */
 
+import { normalizeLiveTargetOs, type LiveTargetOs } from "./prompts.js";
 import type {
   LiveCommand,
   LiveCommandArgValue,
@@ -422,6 +423,20 @@ function normalizeQuotes(src: string): string {
     .replace(/[\u2018\u2019]/g, "'");
 }
 
+function hasMatchingSingleQuote(src: string, start: number): boolean {
+  let i = start + 1;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (ch === "\\" && i + 1 < src.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "'") return true;
+    i += 1;
+  }
+  return false;
+}
+
 function tokenize(input: string): TokenizeResult {
   const src = normalizeQuotes(input);
   const tokens: Token[] = [];
@@ -433,7 +448,10 @@ function tokenize(input: string): TokenizeResult {
       i += 1;
       continue;
     }
-    if (QUOTE_CHARS.has(ch)) {
+    if (
+      QUOTE_CHARS.has(ch) ||
+      (ch === "'" && hasMatchingSingleQuote(src, i))
+    ) {
       const q = readQuoted(src, i);
       tokens.push({ text: q.value, quoted: true });
       if (!q.terminated) unterminatedQuote = true;
@@ -451,7 +469,11 @@ function tokenize(input: string): TokenizeResult {
         key = word.toLowerCase();
         word = "";
         j += 1;
-        if (j < src.length && QUOTE_CHARS.has(src[j]!)) {
+        if (
+          j < src.length &&
+          (QUOTE_CHARS.has(src[j]!) ||
+            (src[j] === "'" && hasMatchingSingleQuote(src, j)))
+        ) {
           const q = readQuoted(src, j);
           word = q.value;
           quotedValue = true;
@@ -459,6 +481,19 @@ function tokenize(input: string): TokenizeResult {
           j = q.end;
           break;
         }
+        continue;
+      }
+      if (
+        word.endsWith("+") &&
+        (QUOTE_CHARS.has(c) ||
+          (c === "'" && hasMatchingSingleQuote(src, j)))
+      ) {
+        const q = readQuoted(src, j);
+        if (!q.terminated) unterminatedQuote = true;
+        const seg =
+          q.value.length > 0 && q.value.trim() === "" ? "space" : q.value;
+        word += seg;
+        j = q.end;
         continue;
       }
       word += c;
@@ -487,7 +522,7 @@ function parseNumberToken(text: string): number | undefined {
   return Number.isFinite(value) ? value : undefined;
 }
 
-/** Split tokens like `100,200` or `(100, 200)` into separate numeric tokens. */
+/** Split tokens like `100,200`, `100;200`, `100，200`, or `(100, 200)` into separate numeric tokens. */
 function expandNumericTokens(tokens: readonly Token[]): Token[] {
   const out: Token[] = [];
   for (const token of tokens) {
@@ -496,8 +531,8 @@ function expandNumericTokens(tokens: readonly Token[]): Token[] {
       continue;
     }
     const stripped = token.text.replace(/[()[\]{}]/g, "");
-    if (/^[-+\d.,]+$/.test(stripped) && stripped.includes(",")) {
-      for (const part of stripped.split(",")) {
+    if (/^[-+\d.,;，]+$/.test(stripped) && /[,;，]/.test(stripped)) {
+      for (const part of stripped.split(/[,;，]+/)) {
         if (part.trim()) out.push({ text: part.trim(), quoted: false });
       }
       continue;
@@ -664,8 +699,11 @@ function applyOptions(
         args.bg = parseOnOff(value);
         break;
       case "width": {
-        const width = parseNumberToken(value);
-        if (width !== undefined) args.width = Math.max(1, Math.round(width));
+        const cleaned = value.trim().replace(/px$/i, "");
+        const width = parseNumberToken(cleaned);
+        if (width !== undefined && width > 0) {
+          args.width = Math.max(1, Math.round(width));
+        }
         break;
       }
       case "ttl": {
@@ -681,12 +719,48 @@ function applyOptions(
   }
 }
 
+const KEY_TOKEN_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  spacebar: "space",
+  空格: "space",
+  空格键: "space",
+  回车: "enter",
+  回车键: "enter",
+  退格: "backspace",
+  退格键: "backspace",
+  删除键: "delete",
+  esc键: "escape",
+  tab键: "tab",
+  方向上: "up",
+  方向下: "down",
+  方向左: "left",
+  方向右: "right",
+});
+
+function normalizeSingleKeyToken(token: Token): string {
+  if (token.quoted && token.text.length > 0 && token.text.trim() === "") {
+    if (token.text.includes("\t")) return "tab";
+    if (token.text.includes("\n") || token.text.includes("\r")) return "enter";
+    return "space";
+  }
+  if (token.quoted && /\+[ ]+$/.test(token.text)) {
+    return token.text.replace(/\+[ ]+$/, "+space");
+  }
+  return token.text;
+}
+
+function normalizeKeyPart(rawPart: string): string {
+  const trimmed = rawPart.trim();
+  if (!trimmed) return "";
+  const alias = KEY_TOKEN_ALIASES[trimmed.toLowerCase()];
+  return alias ?? trimmed;
+}
+
 function normalizeKeyCombo(tokens: readonly Token[]): string {
   return tokens
-    .map((t) => t.text)
+    .map(normalizeSingleKeyToken)
     .join("")
     .split("+")
-    .map((part) => part.trim())
+    .map(normalizeKeyPart)
     .filter(Boolean)
     .join("+");
 }
@@ -720,6 +794,28 @@ function requirePointCount(points: number[], min: number): void {
   }
 }
 
+function optionMap(options: readonly Token[]): Map<string, Token> {
+  const map = new Map<string, Token>();
+  for (const opt of options) {
+    if (opt.key) map.set(opt.key, opt);
+  }
+  return map;
+}
+
+function positionalOrNamedCoords(
+  numeric: readonly Token[],
+  optMap: ReadonlyMap<string, Token>,
+  names: readonly string[],
+): Token[] {
+  if (numeric.length >= names.length) return [...numeric];
+  const out = [...numeric];
+  for (let i = out.length; i < names.length; i += 1) {
+    const found = optMap.get(names[i]!);
+    if (found) out.push({ text: found.text, quoted: false });
+  }
+  return out;
+}
+
 function parseVerbArgs(
   verb: LiveGrammarVerb,
   allRest: readonly Token[],
@@ -727,36 +823,59 @@ function parseVerbArgs(
   options: readonly Token[],
 ): ParsedArgs {
   const numeric = expandNumericTokens(positionalRaw);
+  const optMap = optionMap(options);
   const args: Record<string, LiveCommandArgValue> = {};
   switch (verb) {
     case "say":
-      args.text = requiredTextArg(allRest, 0, "text");
+      args.text =
+        positionalRaw.length > 0
+          ? requiredTextArg(allRest, 0, "text")
+          : (optMap.get("text")?.text ??
+            optMap.get("message")?.text ??
+            requiredTextArg(allRest, 0, "text"));
       return { kind: "reply", args };
     case "open_app":
-      args.app = requiredTextArg(allRest, 0, "app");
+      args.app =
+        positionalRaw.length > 0
+          ? requiredTextArg(allRest, 0, "app")
+          : (optMap.get("app")?.text ??
+            optMap.get("text")?.text ??
+            requiredTextArg(allRest, 0, "app"));
       return { kind: "gui", args };
     case "open_url":
-      args.url = requiredTextArg(allRest, 0, "url");
+      args.url =
+        positionalRaw.length > 0
+          ? requiredTextArg(allRest, 0, "url")
+          : (optMap.get("url")?.text ??
+            optMap.get("text")?.text ??
+            requiredTextArg(allRest, 0, "url"));
       return { kind: "gui", args };
     case "type":
-      args.text = requiredTextArg(allRest, 0, "text");
+      args.text =
+        positionalRaw.length > 0
+          ? requiredTextArg(allRest, 0, "text")
+          : (optMap.get("text")?.text ?? requiredTextArg(allRest, 0, "text"));
       return { kind: "gui", args };
     case "move":
     case "double_click":
     case "right_click":
     case "mouse_down":
     case "mouse_up": {
-      const [x, y] = coordPairAt(numeric, 0, 1, "x", "y");
+      const coords = positionalOrNamedCoords(numeric, optMap, ["x", "y"]);
+      const [x, y] = coordPairAt(coords, 0, 1, "x", "y");
       args.x = x;
       args.y = y;
       if (verb === "right_click") args.button = "right";
       return { kind: "gui", args };
     }
     case "click": {
-      const [x, y] = coordPairAt(numeric, 0, 1, "x", "y");
+      const coords = positionalOrNamedCoords(numeric, optMap, ["x", "y"]);
+      const [x, y] = coordPairAt(coords, 0, 1, "x", "y");
       args.x = x;
       args.y = y;
-      const button = numeric[2]?.text.toLowerCase();
+      const button = (
+        coords[2]?.text ?? optMap.get("button")?.text
+      )?.toLowerCase();
       if (button !== undefined && !["left", "right", "middle"].includes(button)) {
         throw new ArgError("invalid_button");
       }
@@ -764,8 +883,14 @@ function parseVerbArgs(
       return { kind: "gui", args };
     }
     case "drag": {
-      const [x1, y1] = coordPairAt(numeric, 0, 1, "x1", "y1");
-      const [x2, y2] = coordPairAt(numeric, 2, 3, "x2", "y2");
+      const coords = positionalOrNamedCoords(numeric, optMap, [
+        "x1",
+        "y1",
+        "x2",
+        "y2",
+      ]);
+      const [x1, y1] = coordPairAt(coords, 0, 1, "x1", "y1");
+      const [x2, y2] = coordPairAt(coords, 2, 3, "x2", "y2");
       args.x1 = x1;
       args.y1 = y1;
       args.x2 = x2;
@@ -773,15 +898,32 @@ function parseVerbArgs(
       return { kind: "gui", args };
     }
     case "scroll": {
-      const [x, y] = coordPairAt(numeric, 0, 1, "x", "y");
+      const coords = positionalOrNamedCoords(numeric, optMap, [
+        "x",
+        "y",
+        "dx",
+        "dy",
+      ]);
+      const [x, y] = coordPairAt(coords, 0, 1, "x", "y");
       args.x = x;
       args.y = y;
-      if (numeric.length >= 4) {
-        args.dx = intAt(numeric, 2, "dx");
-        args.dy = intAt(numeric, 3, "dy");
+      const dirToken = coords[2]?.text.toLowerCase();
+      if (
+        dirToken === "down" ||
+        dirToken === "up" ||
+        dirToken === "left" ||
+        dirToken === "right"
+      ) {
+        const mag =
+          coords[3] !== undefined ? Math.abs(intAt(coords, 3, "dy")) : 240;
+        args.dx = dirToken === "right" ? mag : dirToken === "left" ? -mag : 0;
+        args.dy = dirToken === "down" ? mag : dirToken === "up" ? -mag : 0;
+      } else if (coords.length >= 4) {
+        args.dx = intAt(coords, 2, "dx");
+        args.dy = intAt(coords, 3, "dy");
       } else {
         args.dx = 0;
-        args.dy = intAt(numeric, 2, "dy");
+        args.dy = intAt(coords, 2, "dy");
       }
       return { kind: "gui", args };
     }
@@ -801,13 +943,31 @@ function parseVerbArgs(
           return { verb: "hold_key", kind: "gui", args };
         }
       }
-      const key = normalizeKeyCombo(positionalRaw);
+      const key =
+        positionalRaw.length > 0
+          ? normalizeKeyCombo(positionalRaw)
+          : normalizeKeyCombo(
+              optMap.get("key")
+                ? [optMap.get("key")!]
+                : optMap.get("keys")
+                  ? [optMap.get("keys")!]
+                  : [],
+            );
       if (!key) throw new ArgError("missing_key");
       args.key = key;
       return { kind: "gui", args };
     }
     case "hotkey": {
-      const keys = normalizeKeyCombo(positionalRaw);
+      const keys =
+        positionalRaw.length > 0
+          ? normalizeKeyCombo(positionalRaw)
+          : normalizeKeyCombo(
+              optMap.get("keys")
+                ? [optMap.get("keys")!]
+                : optMap.get("key")
+                  ? [optMap.get("key")!]
+                  : [],
+            );
       if (!keys) throw new ArgError("missing_keys");
       args.keys = keys;
       return { kind: "gui", args };
@@ -876,7 +1036,10 @@ function parseVerbArgs(
       return { kind: "gui", args };
     }
     case "wait": {
-      const raw = positionalRaw[0]?.text;
+      const raw =
+        positionalRaw[0]?.text ??
+        optMap.get("ms")?.text ??
+        optMap.get("duration")?.text;
       const requested = raw !== undefined ? parseWaitMs(raw) : undefined;
       if (requested === undefined) throw new ArgError("invalid_ms");
       args.requestedMs = Math.round(requested);
@@ -903,14 +1066,17 @@ function parseVerbArgs(
       return { kind: "overlay", args };
     }
     case "circle": {
-      let circleNumeric = numeric;
+      let circleNumeric =
+        numeric.length >= 3
+          ? numeric
+          : positionalOrNamedCoords(numeric, optMap, ["cx", "cy", "r"]);
       let trailingColor: string | undefined;
-      if (numeric.length >= 4) {
-        const last = numeric[numeric.length - 1]!;
+      if (circleNumeric.length >= 4) {
+        const last = circleNumeric[circleNumeric.length - 1]!;
         if (parseNumberToken(last.text) === undefined) {
           trailingColor = resolveColorToken(last.text);
           if (trailingColor !== undefined) {
-            circleNumeric = numeric.slice(0, -1);
+            circleNumeric = circleNumeric.slice(0, -1);
           }
         }
       }
@@ -925,18 +1091,29 @@ function parseVerbArgs(
       if (trailingColor !== undefined) {
         args.color = trailingColor;
       }
-      applyOptions(args, options);
-      return { kind: args.color !== undefined ? "overlay" : "gui", args };
+      const shapeOpts = options.filter(
+        (o) => !["cx", "cy", "r"].includes(o.key ?? ""),
+      );
+      applyOptions(args, shapeOpts);
+      const isOverlay =
+        args.color !== undefined ||
+        args.width !== undefined ||
+        args.ttlMs !== undefined;
+      if (isOverlay) args.color ??= LIVE_DEFAULT_COLOR;
+      return { kind: isOverlay ? "overlay" : "gui", args };
     }
     case "ellipse": {
-      let ellipseNumeric = numeric;
+      let ellipseNumeric =
+        numeric.length >= 4
+          ? numeric
+          : positionalOrNamedCoords(numeric, optMap, ["cx", "cy", "rx", "ry"]);
       let trailingColor: string | undefined;
-      if (numeric.length >= 5) {
-        const last = numeric[numeric.length - 1]!;
+      if (ellipseNumeric.length >= 5) {
+        const last = ellipseNumeric[ellipseNumeric.length - 1]!;
         if (parseNumberToken(last.text) === undefined) {
           trailingColor = resolveColorToken(last.text);
           if (trailingColor !== undefined) {
-            ellipseNumeric = numeric.slice(0, -1);
+            ellipseNumeric = ellipseNumeric.slice(0, -1);
           }
         }
       }
@@ -952,8 +1129,16 @@ function parseVerbArgs(
       if (trailingColor !== undefined) {
         args.color = trailingColor;
       }
-      applyOptions(args, options);
-      return { kind: args.color !== undefined ? "overlay" : "gui", args };
+      const shapeOpts = options.filter(
+        (o) => !["cx", "cy", "rx", "ry"].includes(o.key ?? ""),
+      );
+      applyOptions(args, shapeOpts);
+      const isOverlay =
+        args.color !== undefined ||
+        args.width !== undefined ||
+        args.ttlMs !== undefined;
+      if (isOverlay) args.color ??= LIVE_DEFAULT_COLOR;
+      return { kind: isOverlay ? "overlay" : "gui", args };
     }
     case "label": {
       // label X Y "text" (supports `100 200`, `100,200`, and `0.5 0.3`)
@@ -1078,11 +1263,15 @@ function tryParseJsonActionLine(line: string): LiveLineOutcome | undefined {
       const val = rec.keys ?? rec.key;
       if (Array.isArray(val)) {
         const keys = val
-          .map((item) => toScalarString(item))
+          .map((item) =>
+            typeof item === "string" && item.length > 0 && item.trim() === ""
+              ? "space"
+              : toScalarString(item),
+          )
           .filter((s): s is string => s !== undefined);
         if (keys.length > 0) parts.push(keys.join("+"));
       } else if (typeof val === "string") {
-        parts.push(val);
+        parts.push(val.length > 0 && val.trim() === "" ? "space" : val);
       }
     } else if (verb === "wait") {
       const ms = toScalarString(rec.ms);
@@ -1182,7 +1371,17 @@ function dsmlBlockToLine(verbRaw: string, inner: string): string | undefined {
   DSML_PARAM_RE.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = DSML_PARAM_RE.exec(inner)) !== null) {
-    params.set(match[1]!.trim().toLowerCase(), match[2]!.trim());
+    const paramName = match[1]!.trim().toLowerCase();
+    const rawVal = match[2]!;
+    const trimmedVal = rawVal.trim();
+    const effectiveVal =
+      (paramName === "key" || paramName === "keys") &&
+      rawVal.length > 0 &&
+      trimmedVal === "" &&
+      !rawVal.includes("\n")
+        ? "space"
+        : trimmedVal;
+    params.set(paramName, effectiveVal);
   }
   const v = resolveVerb(verbRaw);
   if (!v) return undefined;
@@ -1418,4 +1617,138 @@ export function parseLiveText(text: string): LiveParsedText {
 export function parseLiveCommand(line: string): LiveCommand | undefined {
   const outcome = parseLiveLine(line);
   return outcome.type === "command" ? outcome.command : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-LLM instant overlay clear & platform-aware partial prep (`71742ef`)
+// ---------------------------------------------------------------------------
+
+const INSTANT_CLEAR_PHRASE_RE =
+  /^(?:请?(?:帮我)?(?:(?:清除|清空|清屏|擦掉|清掉|删掉)(?:一下)?(?:这朵花|这幅画|屏幕上的画|画笔|涂鸦|字幕|标注|画)|擦掉画)(?:一下)?|(?:please\s+)?clear\s+(?:the\s+)?(?:ink|drawing|overlay|captions|flower))[\s。.!！]*$/i;
+
+const DESTRUCTIVE_PARTIAL_RE =
+  /(?:删|清空|卸载|发送|发出|提交|付款|支付|关闭|退出|重启|关机|\b(?:delete|remove|rm|send|submit|pay|purchase|close|quit|exit|kill|shutdown)\b)/i;
+
+const OPEN_VERB_RE =
+  /(?:打开|启动|切到|切换|进入|回到|进一下|开一下|\b(?:open|launch|start|go to|visit|switch to)\b)/i;
+
+const INSTANT_SITES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/(?:bilibili|b站|哔哩哔哩|beli\s*beli)/i, "https://www.bilibili.com"],
+  [/\bgithub\b/i, "https://github.com"],
+  [/\barxiv\b/i, "https://arxiv.org"],
+  [/(?:\byoutube\b|油管)/i, "https://www.youtube.com"],
+  [/(?:\bgoogle\b|谷歌搜索)/i, "https://www.google.com"],
+  [/(?:百度|\bbaidu\b)/i, "https://www.baidu.com"],
+];
+
+const INSTANT_APPS_BY_TARGET: Readonly<
+  Record<LiveTargetOs, ReadonlyArray<readonly [RegExp, string]>>
+> = Object.freeze({
+  macos: [
+    [/(?:vs\s*code|visual\s*studio\s*code)/i, "Visual Studio Code"],
+    [/(?:谷歌浏览器|浏览器|\bchrome\b)/i, "Google Chrome"],
+    [/\bsafari\b/i, "Safari"],
+    [/(?:终端|\bterminal\b)/i, "Terminal"],
+    [/(?:备忘录|\bnotes\b)/i, "Notes"],
+    [/(?:计算器|\bcalculator\b)/i, "Calculator"],
+    [/(?:微信|\bwechat\b)/i, "WeChat"],
+    [/(?:飞书|\blark\b|\bfeishu\b)/i, "Lark"],
+    [/(?:无边记|画板|白板|\bfreeform\b)/i, "Freeform"],
+    [/(?:访达|\bfinder\b)/i, "Finder"],
+    [/(?:系统设置|\bsettings\b)/i, "System Settings"],
+    [/(?:邮件|\bmail\b)/i, "Mail"],
+    [/(?:日历|\bcalendar\b)/i, "Calendar"],
+  ],
+  windows: [
+    [/(?:vs\s*code|visual\s*studio\s*code)/i, "Visual Studio Code"],
+    [/(?:谷歌浏览器|浏览器|\bchrome\b)/i, "Google Chrome"],
+    [/(?:终端|\bterminal\b)/i, "Terminal"],
+    [/(?:记事本|备忘录|\bnotepad\b|\bnotes\b)/i, "Notepad"],
+    [/(?:计算器|\bcalculator\b)/i, "Calculator"],
+    [/(?:微信|\bwechat\b)/i, "WeChat"],
+    [/(?:飞书|\blark\b|\bfeishu\b)/i, "Lark"],
+    [/(?:画板|白板|画图|\bmspaint\b|\bpaint\b)/i, "Paint"],
+    [/(?:访达|\bfinder\b)/i, "Explorer"],
+    [/(?:系统设置|\bsettings\b)/i, "Settings"],
+  ],
+  linux: [
+    [/(?:vs\s*code|visual\s*studio\s*code)/i, "Visual Studio Code"],
+    [/(?:谷歌浏览器|浏览器|\bchrome\b)/i, "Google Chrome"],
+    [/(?:终端|\bterminal\b)/i, "Terminal"],
+    [/(?:计算器|\bcalculator\b)/i, "Calculator"],
+    [/(?:微信|\bwechat\b)/i, "WeChat"],
+    [/(?:飞书|\blark\b|\bfeishu\b)/i, "Lark"],
+    [/(?:访达|\bfinder\b)/i, "Files"],
+    [/(?:系统设置|\bsettings\b)/i, "Settings"],
+  ],
+  android: [
+    [/(?:谷歌浏览器|浏览器|\bchrome\b)/i, "Google Chrome"],
+    [/(?:计算器|\bcalculator\b)/i, "Calculator"],
+    [/(?:微信|\bwechat\b)/i, "WeChat"],
+    [/(?:飞书|\blark\b|\bfeishu\b)/i, "Lark"],
+    [/(?:系统设置|\bsettings\b)/i, "Settings"],
+    [/(?:日历|\bcalendar\b)/i, "Calendar"],
+    [/(?<![a-z])qq(?![a-z]|音乐)/i, "QQ"],
+    [/(?:淘宝|\btaobao\b)/i, "Taobao"],
+    [/京东/i, "JD"],
+    [/(?:美团|\bmeituan\b)/i, "Meituan"],
+    [/(?:抖音|\bdouyin\b)/i, "Douyin"],
+    [/快手/i, "快手"],
+    [/(?:小红书|\brednote\b)/i, "RedNote"],
+    [/(?:高德地图|高德|\bamap\b)/i, "Amap"],
+    [/(?:钉钉|\bdingtalk\b)/i, "DingTalk"],
+    [/网易云音乐/i, "网易云音乐"],
+  ],
+});
+
+/** Matches standalone natural-language or literal `clear` overlay requests. */
+export function matchInstantLiveClear(text: string): LiveCommand | undefined {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes("\n")) return undefined;
+  const direct = parseLiveCommand(trimmed);
+  if (direct?.verb === "clear" && direct.kind === "overlay") return direct;
+  if (INSTANT_CLEAR_PHRASE_RE.test(trimmed)) {
+    return { verb: "clear", kind: "overlay", args: {}, raw: "clear" };
+  }
+  return undefined;
+}
+
+/**
+ * Zero-LLM overlay clear or speculative reversible app/site pre-launch mid-sentence,
+ * backed by per-target app keyword tables.
+ */
+export function matchInstantPartialPrep(
+  partialText: string,
+  target?: LiveTargetOs | (string & {}),
+): LiveCommand | undefined {
+  const text = partialText.trim();
+  if (!text) return undefined;
+  const clear = matchInstantLiveClear(text);
+  if (clear) return clear;
+  if (DESTRUCTIVE_PARTIAL_RE.test(text) || !OPEN_VERB_RE.test(text)) {
+    return undefined;
+  }
+  for (const [pattern, url] of INSTANT_SITES) {
+    if (pattern.test(text)) {
+      return {
+        verb: "open_url",
+        kind: "gui",
+        args: { url },
+        raw: `open_url ${quoteLiveArg(url)}`,
+      };
+    }
+  }
+  const resolvedTarget =
+    target !== undefined ? normalizeLiveTargetOs(target) : "macos";
+  for (const [pattern, app] of INSTANT_APPS_BY_TARGET[resolvedTarget]) {
+    if (pattern.test(text)) {
+      return {
+        verb: "open_app",
+        kind: "gui",
+        args: { app },
+        raw: `open_app ${quoteLiveArg(app)}`,
+      };
+    }
+  }
+  return undefined;
 }

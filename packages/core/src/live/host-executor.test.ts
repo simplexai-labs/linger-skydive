@@ -30,7 +30,12 @@ import { SkydiveControlClient } from "../transport/uds-client.js";
 import { SKYDIVE_LOOPBACK_WS_TEST_TOKEN } from "../voice/realtime-provider.js";
 import type { TtsAdapter } from "../voice/tts-adapter.js";
 import { CompanionExecutor } from "./companion-executor.js";
-import { LiveFrameStore } from "./frames.js";
+import {
+  downscaleJpegWithDimensions,
+  drawPointerCrosshair,
+  LiveFrameStore,
+} from "./frames.js";
+import { LIVE_PARAMS } from "./params.js";
 import {
   isLiveSpeculativeSafe,
   LIVE_HELD_INPUT_VERBS,
@@ -2461,5 +2466,427 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     expect(Buffer.compare(Buffer.from(latest!.jpeg), Buffer.from(rawPostActionJpeg))).not.toBe(0);
 
     await host.stop("shutdown");
+  });
+
+  it("pushLiveSpeech({ preempt: false }) wakes wait and records speech note without aborting queued GUI actions", async () => {
+    const { hostTransport } = createInMemoryCompanionTransportPair();
+    const executedCommands: string[] = [];
+    const seenUserMessages: string[] = [];
+    let fastCallCount = 0;
+
+    const hostRef: { current?: LiveSkydiveHost } = {};
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      params: {
+        fastTurnMaxActions: 8,
+        fastBurstVisualPreemptRatio: 0,
+        postActionSettleMs: 5,
+        postActionFreshTimeoutMs: 25,
+      },
+      liveExecutor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd) {
+          executedCommands.push(cmd.raw);
+          if (cmd.raw.startsWith("click 320 200")) {
+            // Passive ambient/Arena audio cue must NOT preempt the second queued click!
+            hostRef.current?.pushLiveSpeech(
+              "[Arena spoken audio cue]: 上一张，帮我留下来。",
+              { preempt: false },
+            );
+          }
+          const now = Date.now();
+          return {
+            command: cmd,
+            ok: true,
+            startedAt: now,
+            finishedAt: now,
+          };
+        },
+      },
+      liveModel: {
+        async *streamFast(messages): AsyncIterable<string> {
+          fastCallCount += 1;
+          const lastMsg = messages[messages.length - 1];
+          const text =
+            typeof lastMsg?.content === "string"
+              ? lastMsg.content
+              : (lastMsg?.content
+                  .filter((p) => p.type === "text")
+                  .map((p) => p.text)
+                  .join("\n") ?? "");
+          seenUserMessages.push(text);
+          if (fastCallCount === 1) {
+            yield "click 320 200\n";
+            yield "click 640 400\n";
+          } else {
+            yield 'done "selected previous photo"\n';
+          }
+        },
+        completeSlow(): Promise<LiveSlowCompletion> {
+          return Promise.resolve({
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          });
+        },
+        prefill(): Promise<void> {
+          return Promise.resolve();
+        },
+        detectMaxModelLen(): Promise<number | undefined> {
+          return Promise.resolve(undefined);
+        },
+      },
+    });
+    hostRef.current = host;
+    await host.start();
+
+    const result = await host.runTurn("Listen to the spoken cue and choose");
+    expect(result.ok).toBe(true);
+    expect(result.status).toBe("completed");
+    expect(fastCallCount).toBe(2);
+    // Both queued GUI clicks completed without preemption, and step 2 received the live speech note.
+    expect(executedCommands).toEqual(["click 320 200", "click 640 400"]);
+    expect(seenUserMessages[1]).toContain("上一张，帮我留下来");
+
+    await host.stop("shutdown");
+  });
+
+  it("stopSession clears queued speculative partials in LiveTriggerRouter and stamps bold red crosshair with white halo", async () => {
+    // 1. Verify bold high-visibility crosshair geometry (r=14 3px red ring, white outer halo, filled center dot).
+    const baseJpeg = makeSolidJpeg(160, 120, 40, 44, 52);
+    const stamped = drawPointerCrosshair(baseJpeg, 80, 60, 95);
+    const decoded = jpegJs.decode(stamped, { useTArray: true });
+    const pixelAt = (px: number, py: number): [number, number, number] => {
+      const idx = (py * decoded.width + px) * 4;
+      return [
+        decoded.data[idx] ?? 0,
+        decoded.data[idx + 1] ?? 0,
+        decoded.data[idx + 2] ?? 0,
+      ];
+    };
+    const [centerR, centerG, centerB] = pixelAt(80, 60);
+    expect(centerR).toBeGreaterThan(210);
+    expect(centerG).toBeLessThan(80);
+    expect(centerB).toBeLessThan(80);
+
+    // r=14 right edge of red ring: strong red dominance.
+    const [ringR, ringG] = pixelAt(80 + 14, 60);
+    expect(ringR).toBeGreaterThan(190);
+    expect(ringR - ringG).toBeGreaterThan(90);
+
+    // r=16 diagonal outer halo (around 45 deg at dx=11, dy=12 -> dist=16.27): bright white halo contrast over dark background (40,44,52).
+    const [haloR, haloG, haloB] = pixelAt(80 + 11, 60 + 12);
+    expect(haloR).toBeGreaterThan(130);
+    expect(haloG).toBeGreaterThan(130);
+    expect(haloB).toBeGreaterThan(130);
+
+    // 2. Verify stopSession cancels queued speculative partial in LiveTriggerRouter so it never fires post-stop.
+    const { hostTransport } = createInMemoryCompanionTransportPair();
+    const partialPrompts: string[] = [];
+    let releaseFirstSpeculative: (() => void) | undefined;
+
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      params: {
+        postActionSettleMs: 5,
+        postActionFreshTimeoutMs: 20,
+      },
+      liveModel: {
+        async *streamFast(messages, signal): AsyncIterable<string> {
+          const last = messages[messages.length - 1];
+          const text =
+            typeof last?.content === "string"
+              ? last.content
+              : (last?.content
+                  .filter((p) => p.type === "text")
+                  .map((p) => p.text)
+                  .join("\n") ?? "");
+          partialPrompts.push(text);
+          if (partialPrompts.length === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirstSpeculative = resolve;
+              signal?.addEventListener("abort", () => resolve(), { once: true });
+            });
+          }
+          yield "noop\n";
+        },
+        completeSlow(): Promise<LiveSlowCompletion> {
+          return Promise.resolve({
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          });
+        },
+        prefill(): Promise<void> {
+          return Promise.resolve();
+        },
+        detectMaxModelLen(): Promise<number | undefined> {
+          return Promise.resolve(undefined);
+        },
+      },
+    });
+    await host.start();
+    host.frameStore.ingestCompanionFrame(
+      makeFrameMeta(1, { capture_monotonic_ms: 1_000 }),
+      baseJpeg,
+    );
+
+    const firstOut = await host.triggerRouter.onPartialTranscript(
+      "scroll down the document",
+    );
+    expect(firstOut.action).toBe("started_speculative");
+    await new Promise((r) => setTimeout(r, 15));
+    expect(partialPrompts).toHaveLength(1);
+
+    const queuedOut = await host.triggerRouter.onPartialTranscript(
+      "scroll down the document further please",
+    );
+    expect(queuedOut.action).toBe("queued_speculative");
+    expect(host.triggerRouter.queuedPartial).toBe(
+      "scroll down the document further please",
+    );
+
+    // User presses Stop while speculative #1 is in flight and speculative #2 is queued.
+    host.stopSession("user_stop");
+    expect(host.triggerRouter.queuedPartial).toBeUndefined();
+    releaseFirstSpeculative?.();
+    await firstOut.taskPromise;
+    await new Promise((r) => setTimeout(r, 25));
+
+    // Queued partial #2 MUST NOT have launched after stopSession!
+    expect(partialPrompts).toHaveLength(1);
+
+    await host.stop("shutdown");
+  });
+
+  it("enforces post-action fresh frame timestamp > action_end and adaptive proactive watch backoff -> archive_only", async () => {
+    // 1. Post-action fresh frame wait: ignores pre-action frame and resolves on post-action arrival.
+    let clockMs = 5_000;
+    const store = new LiveFrameStore({
+      clock: () => clockMs,
+      params: { postActionFreshTimeoutMs: 60 },
+    });
+    store.ingestCompanionFrame(
+      makeFrameMeta(1, { capture_monotonic_ms: 4_950 }),
+      makeSolidJpeg(160, 90, 20, 20, 20),
+    );
+
+    const actionFinishedAt = 5_050;
+    // Frame captured BEFORE actionFinishedAt (5_020 <= 5_050) must NOT satisfy waitFresh(5_050).
+    let settledEarly = false;
+    const waitPromise = store.waitFresh(actionFinishedAt, 120).then((res) => {
+      settledEarly = true;
+      return res;
+    });
+    clockMs = 5_030;
+    store.ingestCompanionFrame(
+      makeFrameMeta(2, { capture_monotonic_ms: 5_020 }),
+      makeSolidJpeg(160, 90, 60, 60, 60),
+    );
+    await Promise.resolve();
+    expect(settledEarly).toBe(false);
+
+    // Frame captured AFTER actionFinishedAt (5_090 > 5_050) resolves immediately with fresh=true!
+    clockMs = 5_095;
+    store.ingestCompanionFrame(
+      makeFrameMeta(3, { capture_monotonic_ms: 5_090 }),
+      makeSolidJpeg(160, 90, 180, 180, 180),
+    );
+    const freshOut = await waitPromise;
+    expect(freshOut.fresh).toBe(true);
+    expect(freshOut.frame?.companionSeq).toBe(3);
+
+    // 2. Proactive watch adaptive backoff: 3 noops -> higher ratio/interval backoff; 6 noops -> archive_only (0 VLM calls).
+    const archivedSeqs: number[] = [];
+    let watchCalls = 0;
+    let fakeNow = 10_000;
+    const { LiveTriggerRouter } = await import("./triggers.js");
+    const router = new LiveTriggerRouter({
+      clock: () => fakeNow,
+      onArchiveOnlyFrame: (frame) => {
+        archivedSeqs.push(frame.seq);
+      },
+      loop: {
+        state: "idle",
+        lastActionFinishedAt: 0,
+        submitTask: () =>
+          Promise.resolve({
+            type: "task.completed",
+            taskId: "t",
+            kind: "task",
+            status: "completed",
+            steps: 1,
+            totalMs: 1,
+            cacheHitRatio: 0,
+          }),
+        submitPartial: () =>
+          Promise.resolve({
+            type: "task.completed",
+            taskId: "p",
+            kind: "speculative",
+            status: "noop",
+            steps: 1,
+            totalMs: 1,
+            cacheHitRatio: 0,
+          }),
+        submitScreenWatch: () => {
+          watchCalls += 1;
+          return Promise.resolve({
+            type: "task.completed",
+            taskId: `w-${String(watchCalls)}`,
+            kind: "watch",
+            status: "noop",
+            steps: 1,
+            totalMs: 1,
+            cacheHitRatio: 0,
+          });
+        },
+        pushLive() {},
+      },
+    });
+
+    const dummyFrame = (seq: number): LiveFrame => ({
+      seq,
+      companionSeq: seq,
+      frameGen: 1,
+      ts: fakeNow,
+      width: 160,
+      height: 90,
+      jpeg: freshOut.frame!.jpeg,
+    });
+
+    // First 3 watches at ratio 0.05 (spaced 1s apart) run and accumulate 3 consecutive noops.
+    for (let i = 1; i <= 3; i += 1) {
+      fakeNow += 1_000;
+      const out = router.onFrame(dummyFrame(i), 0.05);
+      expect(out.action).toBe("submitted_watch");
+      await out.watchPromise;
+    }
+    expect(router.consecutiveWatchNoops).toBe(3);
+
+    // At 3 noops (backoff active), ratio 0.05 (< 0.12 backoff ratio) is skipped!
+    fakeNow += 3_000;
+    expect(router.onFrame(dummyFrame(4), 0.05).action).toBe("skipped_backoff");
+    expect(watchCalls).toBe(3);
+
+    // High-change frames (ratio 0.20 >= 0.15, spaced >= 6000ms idleWatchBackoffIntervalMs) advance noops from 3 -> 6.
+    for (let i = 5; i <= 7; i += 1) {
+      fakeNow += 6_500;
+      const out = router.onFrame(dummyFrame(i), 0.2);
+      expect(out.action).toBe("submitted_watch");
+      await out.watchPromise;
+    }
+    expect(router.consecutiveWatchNoops).toBe(6);
+    expect(watchCalls).toBe(6);
+
+    // At 6 noops, zero model calls occur; ratio >= 0.18 after 5s routes to archive_only!
+    fakeNow += 6_000;
+    const arch = router.onFrame(dummyFrame(8), 0.22);
+    expect(arch.action).toBe("archive_only");
+    expect(watchCalls).toBe(6);
+    expect(archivedSeqs).toEqual([8]);
+
+    // New user speech resets watch backoff immediately.
+    router.onUtteranceStart();
+    expect(router.consecutiveWatchNoops).toBe(0);
+  });
+
+  it("anti-aliased Lanczos-3 downscaler @ q=65 preserves 1px fine UI strokes on 3x and 1.5x downscale without column/row drop", () => {
+    expect(LIVE_PARAMS.frameJpegQuality).toBe(65);
+
+    // 3x downscale (300x180 -> 100x60): unfiltered 2x2 bilinear samples only x = 3k + 1,
+    // completely dropping a 1px vertical white stroke at x = 30 to literal 0!
+    // Anti-aliased Lanczos-3 integrates all contributing taps and preserves clear visible stroke energy.
+    const srcW = 300;
+    const srcH = 180;
+    const rgba = new Uint8Array(srcW * srcH * 4);
+    for (let y = 0; y < srcH; y += 1) {
+      for (let x = 0; x < srcW; x += 1) {
+        const isStroke = x === 30 || y === 45;
+        const v = isStroke ? 255 : 16;
+        const idx = (y * srcW + x) * 4;
+        rgba[idx] = v;
+        rgba[idx + 1] = v;
+        rgba[idx + 2] = v;
+        rgba[idx + 3] = 255;
+      }
+    }
+    const highQSource = jpegJs.encode({ width: srcW, height: srcH, data: rgba }, 100);
+    const srcBytes = new Uint8Array(
+      highQSource.data.buffer,
+      highQSource.data.byteOffset,
+      highQSource.data.byteLength,
+    );
+
+    const out = downscaleJpegWithDimensions(srcBytes, 100);
+    expect(out.width).toBe(100);
+    expect(out.height).toBe(60);
+
+    const decoded = jpegJs.decode(out.jpeg, { useTArray: true });
+    // Column ~10 (from x=30 / 3) at row 20 (away from y=45 horizontal line) must remain clearly brighter than background (16).
+    let peakVerticalStrokeLuma = 0;
+    for (let dx = 9; dx <= 11; dx += 1) {
+      const idx = (20 * decoded.width + dx) * 4;
+      peakVerticalStrokeLuma = Math.max(
+        peakVerticalStrokeLuma,
+        decoded.data[idx] ?? 0,
+      );
+    }
+    const bgIdx = (20 * decoded.width + 50) * 4;
+    const bgLuma = decoded.data[bgIdx] ?? 0;
+    expect(peakVerticalStrokeLuma).toBeGreaterThan(bgLuma + 45);
+
+    // Also verify native 1920x1080 -> 1280x720 (1.5x) downscale retains sharp 1px UI icon/border features.
+    const fhdW = 1920;
+    const fhdH = 1080;
+    const fhdRgba = new Uint8Array(fhdW * fhdH * 4);
+    for (let i = 0; i < fhdW * fhdH; i += 1) {
+      const idx = i * 4;
+      fhdRgba[idx] = 20;
+      fhdRgba[idx + 1] = 22;
+      fhdRgba[idx + 2] = 26;
+      fhdRgba[idx + 3] = 255;
+    }
+    // Draw a 1px white vertical spinbutton/icon stroke at x = 961 and 1px horizontal stroke at y = 541.
+    for (let y = 200; y < 880; y += 1) {
+      const idx = (y * fhdW + 961) * 4;
+      fhdRgba[idx] = 255;
+      fhdRgba[idx + 1] = 255;
+      fhdRgba[idx + 2] = 255;
+    }
+    for (let x = 300; x < 1620; x += 1) {
+      const idx = (541 * fhdW + x) * 4;
+      fhdRgba[idx] = 255;
+      fhdRgba[idx + 1] = 255;
+      fhdRgba[idx + 2] = 255;
+    }
+    const fhdEncoded = jpegJs.encode(
+      { width: fhdW, height: fhdH, data: fhdRgba },
+      100,
+    );
+    const fhdBytes = new Uint8Array(
+      fhdEncoded.data.buffer,
+      fhdEncoded.data.byteOffset,
+      fhdEncoded.data.byteLength,
+    );
+    const hdOut = downscaleJpegWithDimensions(fhdBytes, 1280);
+    expect(hdOut.width).toBe(1280);
+    expect(hdOut.height).toBe(720);
+    const hdDecoded = jpegJs.decode(hdOut.jpeg, { useTArray: true });
+    let hdVertPeak = 0;
+    for (let dx = 639; dx <= 642; dx += 1) {
+      const idx = (250 * hdDecoded.width + dx) * 4;
+      hdVertPeak = Math.max(hdVertPeak, hdDecoded.data[idx] ?? 0);
+    }
+    let hdHorizPeak = 0;
+    for (let dy = 359; dy <= 362; dy += 1) {
+      const idx = (dy * hdDecoded.width + 300) * 4;
+      hdHorizPeak = Math.max(hdHorizPeak, hdDecoded.data[idx] ?? 0);
+    }
+    const hdBg = hdDecoded.data[(250 * hdDecoded.width + 100) * 4] ?? 0;
+    expect(hdVertPeak).toBeGreaterThan(hdBg + 70);
+    expect(hdHorizPeak).toBeGreaterThan(hdBg + 70);
   });
 });

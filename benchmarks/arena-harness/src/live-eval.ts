@@ -1605,16 +1605,62 @@ export async function callVlmChatCompletion(params: {
   };
 }
 
+export const ARENA_CUSTOM_INSTRUCTIONS = [
+  `Skydive-Arena Browser Evaluation Mode: viewport is ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} image pixels.`,
+  "If the stage displays a Start / Begin / 开始 button, click it first.",
+  'Perform actions directly inside the Arena canvas/stage and emit `done "summary"` immediately once completion, pass/fail, or final score is visible.',
+].join("\n");
+
 export function buildArenaSystemPrompt(): string {
   const osTarget = process.platform === "win32" ? "windows" : "macos";
   return buildLiveSystemPrompt({
     os: osTarget,
-    customInstructions: [
-      `Skydive-Arena Browser Evaluation Mode: viewport is ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} image pixels.`,
-      "If the stage displays a Start / Begin / 开始 button, click it first.",
-      "Perform actions directly inside the Arena canvas/stage and emit `done \"summary\"` immediately once completion, pass/fail, or final score is visible.",
-    ].join("\n"),
+    customInstructions: ARENA_CUSTOM_INSTRUCTIONS,
   });
+}
+
+function loadArenaVoiceManifestMap(arenaRootDir: string): Map<string, string> {
+  const map = new Map<string, string>();
+  const manifestPath = path.join(arenaRootDir, "voice", "manifest.json");
+  if (!existsSync(manifestPath)) return map;
+  try {
+    interface ArenaVoiceClipEntry {
+      readonly pcm_sha256?: unknown;
+      readonly text?: unknown;
+      readonly asr?: unknown;
+    }
+    const parsed = JSON.parse(readFileSync(manifestPath, "utf8")) as {
+      readonly clips?:
+        | readonly ArenaVoiceClipEntry[]
+        | Readonly<Record<string, ArenaVoiceClipEntry>>;
+    };
+    // Upstream `voice/manifest.json` keys `clips` by `"<lang>.<clip>"`; also accept arrays.
+    const rawClips = parsed.clips;
+    const clipList: readonly ArenaVoiceClipEntry[] = Array.isArray(rawClips)
+      ? (rawClips as readonly ArenaVoiceClipEntry[])
+      : rawClips && typeof rawClips === "object"
+        ? Object.values(rawClips as Readonly<Record<string, ArenaVoiceClipEntry>>)
+        : [];
+    for (const clip of clipList) {
+      if (!clip || typeof clip !== "object") continue;
+      const sha =
+        typeof clip.pcm_sha256 === "string"
+          ? clip.pcm_sha256.trim().toLowerCase()
+          : "";
+      const text =
+        typeof clip.text === "string" && clip.text.trim().length > 0
+          ? clip.text.trim()
+          : typeof clip.asr === "string" && clip.asr.trim().length > 0
+            ? clip.asr.trim()
+            : "";
+      if (sha && text) {
+        map.set(sha, text);
+      }
+    }
+  } catch {
+    // Ignore optional voice manifest read errors on custom synthetic test arenas.
+  }
+  return map;
 }
 
 function buildArenaLiveTaskPrompt(params: {
@@ -2473,7 +2519,7 @@ export async function runArenaLiveEval(
     /\/chat\/completions\/?$/i,
     "",
   );
-  const systemPrompt = buildArenaSystemPrompt();
+  const voiceManifestMap = loadArenaVoiceManifestMap(arenaRootDir);
   const staticServer = await startArenaStaticServer(arenaRootDir);
 
   const taskResults: LiveEvalTaskResult[] = [];
@@ -2593,7 +2639,7 @@ export async function runArenaLiveEval(
               baseUrl: hostBaseUrl,
               supportsVision: true,
               spokenRepliesEnabled: false,
-              customInstructions: systemPrompt,
+              systemPrompt: ARENA_CUSTOM_INSTRUCTIONS,
             },
             modelConfigResolver: () => ({
               provider: "openai-compatible",
@@ -2606,8 +2652,8 @@ export async function runArenaLiveEval(
             params: {
               maxStepsPerTask: maxSteps,
               fastMaxTokens: maxTokensPerStep,
-              postActionSettleMs: 30,
-              postActionFreshTimeoutMs: 350,
+              postActionSettleMs: 120,
+              postActionFreshTimeoutMs: 400,
             },
           });
 
@@ -2645,6 +2691,22 @@ export async function runArenaLiveEval(
           const sessionCreatedPromise = new Promise<void>((resolve) => {
             resolveSessionCreated = resolve;
           });
+
+          const recentCompanionFrames: Array<{
+            readonly seq: number;
+            readonly pushedAtMs: number;
+          }> = [];
+          const resolveAnchorFrameSeq = (
+            onsetMs: number,
+          ): number | undefined => {
+            for (let i = recentCompanionFrames.length - 1; i >= 0; i -= 1) {
+              const entry = recentCompanionFrames[i];
+              if (entry && entry.pushedAtMs <= onsetMs + 60) {
+                return entry.seq;
+              }
+            }
+            return recentCompanionFrames[0]?.seq;
+          };
 
           const pushCompanionViewportFrame = async (opts?: {
             readonly requestId?: string;
@@ -2712,10 +2774,21 @@ export async function runArenaLiveEval(
               ...(opts?.requestId ? { request_id: opts.requestId } : {}),
             };
             if (companion.isConnected) {
+              const frameTimestamp = now();
+              recentCompanionFrames.push({
+                seq: companionSeq,
+                pushedAtMs: frameTimestamp,
+              });
+              if (recentCompanionFrames.length > 24) {
+                recentCompanionFrames.splice(
+                  0,
+                  recentCompanionFrames.length - 24,
+                );
+              }
               companion.sendJson("media.frame.meta", meta);
               companion.sendBinary(
                 BINARY_KIND_JPEG,
-                now(),
+                frameTimestamp,
                 companionSeq,
                 jpegBytes,
               );
@@ -2727,16 +2800,36 @@ export async function runArenaLiveEval(
           const drainAndForwardSpokenCues = async (): Promise<void> => {
             if (!page.drainSpokenCues || !host) return;
             const cues = await page.drainSpokenCues();
+            const drainAtMs = now();
             for (const rawCue of cues) {
-              const cue = rawCue.trim();
-              if (cue.length > 0) {
-                const formatted = `[Arena spoken audio cue]: ${cue}`;
+              const trimmedRaw = rawCue.trim();
+              if (!trimmedRaw) continue;
+              let resolvedCue = trimmedRaw;
+              let onsetAnchorTag = "";
+              const pcmMatch =
+                /^__pcm_sha256__:([0-9a-f]{64})(?:@(\d+)ms)?$/i.exec(
+                  trimmedRaw,
+                );
+              if (pcmMatch?.[1]) {
+                const mapped = voiceManifestMap.get(pcmMatch[1].toLowerCase());
+                if (!mapped) continue;
+                resolvedCue = mapped;
+                const ageMs = pcmMatch[2] ? Number(pcmMatch[2]) : 0;
+                const onsetMs =
+                  drainAtMs - (Number.isFinite(ageMs) ? Math.max(0, ageMs) : 0);
+                const anchorSeq = resolveAnchorFrameSeq(onsetMs);
+                if (anchorSeq !== undefined) {
+                  onsetAnchorTag = ` (voice_onset_frame=seq#${String(anchorSeq)})`;
+                }
+              }
+              if (resolvedCue.length > 0) {
+                const formatted = `[Arena spoken audio cue${onsetAnchorTag}]: ${resolvedCue}`;
                 recentSpokenCues.push(formatted);
                 if (recentSpokenCues.length > 12) {
                   recentSpokenCues.splice(0, recentSpokenCues.length - 12);
                 }
                 if (host.isRunning) {
-                  host.pushLiveSpeech(formatted);
+                  host.pushLiveSpeech(formatted, { preempt: false });
                 }
               }
             }
@@ -2800,7 +2893,7 @@ export async function runArenaLiveEval(
                       return;
                     }
 
-                    await page.waitForTimeout(40);
+                    await page.waitForTimeout(80);
                     await drainAndForwardSpokenCues();
                     const frameDecision = await pushCompanionViewportFrame({
                       observeDedup: true,
@@ -2962,8 +3055,14 @@ export async function runArenaLiveEval(
                 firstActionMs = roundResult.telemetry.ttfaMs;
               }
 
+              const isNonFatalRoundYield =
+                roundResult.status === "paused" ||
+                roundResult.error === "paused" ||
+                roundResult.status === "max_steps" ||
+                roundResult.error === "max_steps";
               if (
                 !roundResult.ok &&
+                !isNonFatalRoundYield &&
                 !arenaFinishedEarly &&
                 !roundResult.cancelledReason
               ) {
@@ -3385,31 +3484,172 @@ export async function createPlaywrightLiveEvalBrowser(
       });
       if (typeof context.addInitScript === "function") {
         await context.addInitScript(() => {
+          interface SpokenCueRecord {
+            readonly seq: number;
+            readonly text: string;
+            readonly onsetPerfMs?: number;
+          }
+          interface AudioBufferLike {
+            readonly sampleRate: number;
+            readonly numberOfChannels: number;
+            readonly length: number;
+            getChannelData(channel: number): Float32Array;
+          }
+          interface AudioBufferSourceLike {
+            readonly buffer?: AudioBufferLike | null;
+            readonly context?: { readonly currentTime: number } | null;
+            __skydiveCueCancel?: () => void;
+            start(when?: number, offset?: number, duration?: number): void;
+            stop(when?: number): void;
+          }
           const g = globalThis as unknown as {
-            __skydiveSpokenCues?: Array<{
-              readonly seq: number;
-              readonly text: string;
-            }>;
+            __skydiveSpokenCues?: SpokenCueRecord[];
             __skydiveSpokenCueSeq?: number;
             speechSynthesis?: {
               speak?: (utterance: { readonly text?: unknown }) => void;
             };
+            AudioBufferSourceNode?: {
+              readonly prototype?: AudioBufferSourceLike;
+            };
+            crypto?: {
+              readonly subtle?: {
+                digest(
+                  algorithm: string,
+                  data: Uint8Array,
+                ): Promise<ArrayBuffer>;
+              };
+            };
           };
           g.__skydiveSpokenCues = [];
           g.__skydiveSpokenCueSeq = 0;
+
+          const pushCue = (text: string, onsetPerfMs?: number): void => {
+            if (!text) return;
+            g.__skydiveSpokenCueSeq = (g.__skydiveSpokenCueSeq ?? 0) + 1;
+            g.__skydiveSpokenCues?.push({
+              seq: g.__skydiveSpokenCueSeq,
+              text,
+              ...(onsetPerfMs !== undefined ? { onsetPerfMs } : {}),
+            });
+          };
+
           const synth = g.speechSynthesis;
           if (synth && typeof synth.speak === "function") {
             const origSpeak = synth.speak.bind(synth);
             synth.speak = (utterance: { readonly text?: unknown }) => {
               const txt = String(utterance?.text ?? "").trim();
               if (txt.length > 0) {
-                g.__skydiveSpokenCueSeq = (g.__skydiveSpokenCueSeq ?? 0) + 1;
-                g.__skydiveSpokenCues?.push({
-                  seq: g.__skydiveSpokenCueSeq,
-                  text: txt,
-                });
+                pushCue(txt);
               }
               return origSpeak(utterance);
+            };
+          }
+
+          // Also capture Web Audio 24 kHz mono PCM16 voice clips at actual playback onset.
+          const proto = g.AudioBufferSourceNode?.prototype;
+          if (
+            proto &&
+            typeof proto.start === "function" &&
+            typeof proto.stop === "function"
+          ) {
+            const origStart = proto.start;
+            const origStop = proto.stop;
+
+            proto.start = function (
+              this: AudioBufferSourceLike,
+              when?: number,
+              offset?: number,
+              duration?: number,
+            ): void {
+              const buf = this.buffer;
+              if (
+                buf &&
+                buf.numberOfChannels === 1 &&
+                buf.sampleRate === 24_000 &&
+                buf.length >= 1_200 &&
+                g.crypto?.subtle
+              ) {
+                try {
+                  const ch = buf.getChannelData(0);
+                  const pcmBytes = new Uint8Array(ch.length * 2);
+                  const view = new DataView(pcmBytes.buffer);
+                  for (let i = 0; i < ch.length; i += 1) {
+                    const sample = ch[i] ?? 0;
+                    const s16 = Math.max(
+                      -32_768,
+                      Math.min(32_767, Math.round(sample * 32_768)),
+                    );
+                    view.setInt16(i * 2, s16, true);
+                  }
+                  const nowAudioSec = this.context?.currentTime ?? 0;
+                  const delayMs =
+                    typeof when === "number" && when > nowAudioSec
+                      ? Math.round((when - nowAudioSec) * 1000)
+                      : 0;
+                  let cancelled = false;
+                  let timerId: ReturnType<typeof setTimeout> | undefined;
+                  this.__skydiveCueCancel = () => {
+                    cancelled = true;
+                    if (timerId !== undefined) {
+                      clearTimeout(timerId);
+                      timerId = undefined;
+                    }
+                  };
+                  const subtle = g.crypto.subtle;
+                  const emitAtOnset = (): void => {
+                    if (cancelled) return;
+                    const onsetPerfMs = Math.round(performance.now());
+                    void subtle
+                      .digest("SHA-256", pcmBytes)
+                      .then((hashBuf) => {
+                        if (cancelled) return;
+                        const bytes = new Uint8Array(hashBuf);
+                        let hex = "";
+                        for (let i = 0; i < bytes.length; i += 1) {
+                          hex += (bytes[i] ?? 0).toString(16).padStart(2, "0");
+                        }
+                        pushCue(`__pcm_sha256__:${hex}`, onsetPerfMs);
+                      })
+                      .catch(() => {});
+                  };
+                  if (delayMs <= 0) {
+                    emitAtOnset();
+                  } else {
+                    timerId = setTimeout(emitAtOnset, delayMs);
+                  }
+                } catch {
+                  // Ignore non-standard audio buffer access errors.
+                }
+              }
+              if (duration !== undefined) {
+                origStart.call(this, when, offset, duration);
+              } else if (offset !== undefined) {
+                origStart.call(this, when, offset);
+              } else if (when !== undefined) {
+                origStart.call(this, when);
+              } else {
+                origStart.call(this);
+              }
+            };
+
+            proto.stop = function (
+              this: AudioBufferSourceLike,
+              when?: number,
+            ): void {
+              const nowAudioSec = this.context?.currentTime ?? 0;
+              if (when === undefined || when <= nowAudioSec + 0.005) {
+                this.__skydiveCueCancel?.();
+              } else {
+                const stopDelayMs = Math.round((when - nowAudioSec) * 1000);
+                setTimeout(() => {
+                  this.__skydiveCueCancel?.();
+                }, stopDelayMs);
+              }
+              if (when !== undefined) {
+                origStop.call(this, when);
+              } else {
+                origStop.call(this);
+              }
             };
           }
         });
@@ -3773,6 +4013,7 @@ export async function createPlaywrightLiveEvalBrowser(
               __skydiveSpokenCues?: Array<{
                 readonly seq: number;
                 readonly text: string;
+                readonly onsetPerfMs?: number;
               }>;
             }
             interface FrameElementLike {
@@ -3783,6 +4024,7 @@ export async function createPlaywrightLiveEvalBrowser(
                 querySelector(selector: string): FrameElementLike | null;
               };
             };
+            const nowPerfMs = Math.round(performance.now());
             const collected: string[] = [];
             const drainFrom = (w: CueWindowLike | null | undefined): void => {
               if (!w || !Array.isArray(w.__skydiveSpokenCues)) return;
@@ -3792,7 +4034,16 @@ export async function createPlaywrightLiveEvalBrowser(
               );
               for (const item of items) {
                 if (item && typeof item.text === "string" && item.text.trim()) {
-                  collected.push(item.text.trim());
+                  const raw = item.text.trim();
+                  if (
+                    raw.startsWith("__pcm_sha256__:") &&
+                    typeof item.onsetPerfMs === "number"
+                  ) {
+                    const ageMs = Math.max(0, nowPerfMs - item.onsetPerfMs);
+                    collected.push(`${raw}@${String(ageMs)}ms`);
+                  } else {
+                    collected.push(raw);
+                  }
                 }
               }
             };

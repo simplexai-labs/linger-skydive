@@ -102,6 +102,7 @@ export interface VoiceSessionControllerOptions {
   readonly useNeuralVad?: boolean;
   readonly watchdogMs?: number;
   readonly minVoicedMs?: number;
+  readonly slidingWindowPartialSttMs?: number;
   readonly logger?: SkydiveLogger;
   readonly handsFree?: boolean;
   readonly speculativePrefetchEnabled?: boolean;
@@ -169,6 +170,7 @@ export class VoiceSessionController {
   #lastSpeculativeAtVoicedMs = 0;
   readonly #baseThresholdDb: number;
   readonly #minVoicedMs: number;
+  readonly #slidingWindowPartialSttMs: number;
   readonly #logger: SkydiveLogger;
   readonly #watchdogMs: number;
   readonly #getUserMode: () => SkydiveMode;
@@ -266,6 +268,12 @@ export class VoiceSessionController {
       options.speculativePrefetchEnabled ?? true;
     this.#baseThresholdDb = options.vadOptions?.minDb ?? -38;
     this.#minVoicedMs = options.minVoicedMs ?? MIN_VOICED_UTTERANCE_MS;
+    this.#slidingWindowPartialSttMs = Math.max(
+      150,
+      Math.round(
+        options.slidingWindowPartialSttMs ?? SLIDING_WINDOW_PARTIAL_STT_MS,
+      ),
+    );
     this.#vadOptions = options.vadOptions;
     this.#vad = new EnergyVAD(this.#vadOptions);
     this.#watchdogMs = options.watchdogMs ?? DEFAULT_WATCHDOG_MS;
@@ -1278,26 +1286,20 @@ export class VoiceSessionController {
     ) {
       const voicedMs = activeVad.currentVoicedMs();
       const utteranceMs = activeVad.currentUtteranceMs();
+      const windowMs = this.#slidingWindowPartialSttMs;
       if (
         voicedMs >= this.#minVoicedMs &&
-        voicedMs - this.#lastSpeculativeAtVoicedMs >=
-          SLIDING_WINDOW_PARTIAL_STT_MS &&
-        utteranceMs - this.#lastSlidingSpeculativeAtUtteranceMs >=
-          SLIDING_WINDOW_PARTIAL_STT_MS
+        voicedMs - this.#lastSpeculativeAtVoicedMs >= windowMs &&
+        utteranceMs - this.#lastSlidingSpeculativeAtUtteranceMs >= windowMs
       ) {
-        while (
-          this.#lastSpeculativeAtVoicedMs + SLIDING_WINDOW_PARTIAL_STT_MS <=
-          voicedMs
-        ) {
-          this.#lastSpeculativeAtVoicedMs += SLIDING_WINDOW_PARTIAL_STT_MS;
+        while (this.#lastSpeculativeAtVoicedMs + windowMs <= voicedMs) {
+          this.#lastSpeculativeAtVoicedMs += windowMs;
         }
         while (
-          this.#lastSlidingSpeculativeAtUtteranceMs +
-            SLIDING_WINDOW_PARTIAL_STT_MS <=
+          this.#lastSlidingSpeculativeAtUtteranceMs + windowMs <=
           utteranceMs
         ) {
-          this.#lastSlidingSpeculativeAtUtteranceMs +=
-            SLIDING_WINDOW_PARTIAL_STT_MS;
+          this.#lastSlidingSpeculativeAtUtteranceMs += windowMs;
         }
         const snapshotPcm = activeVad.currentUtterancePcm();
         if (snapshotPcm.byteLength >= 2) {

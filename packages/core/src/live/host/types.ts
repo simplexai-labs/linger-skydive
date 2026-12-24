@@ -44,6 +44,7 @@ import type {
   LiveModel,
   LiveTaskCompletedEvent,
   LiveTaskSource,
+  LiveTaskStatus,
 } from "../types.js";
 
 export type LiveExecutedVerdictRule =
@@ -98,6 +99,7 @@ export interface LiveHostTurnTelemetry {
 export interface LiveHostTurnResult {
   readonly turnId: string;
   readonly ok: boolean;
+  readonly status?: LiveTaskStatus;
   readonly doneSummary?: string;
   readonly cancelledReason?: string;
   readonly errorCode?: string;
@@ -183,6 +185,7 @@ export interface LiveTriggerRouterController {
   onPartialTranscript(text: string): Promise<void> | void;
   onFinalTranscript(text: string): Promise<LiveTaskCompletedEvent | void> | void;
   onTypedText(text: string): Promise<LiveTaskCompletedEvent | void> | void;
+  onStop?(): void;
   setSpeaking?(speaking: boolean): void;
   setEscPaused?(paused: boolean): void;
   recordAction?(atMs?: number): void;

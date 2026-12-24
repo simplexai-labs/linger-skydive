@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
-import { STALE_FRAME_WARNING } from "./prompts.js";
+import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
 import {
   parseShellDirective,
   parseSlowDecisionJson,
@@ -609,6 +609,27 @@ describe("LiveLoop & SlowGear", () => {
     expect(guiRes.status).toBe("completed");
     expect(model.slowRequests).toHaveLength(1);
 
+    // 4. Bare `done` without any GUI/overlay/`say` action -> Slow MUST verify (OSWorld-G P0 guard).
+    model.enqueueFast(
+      ['done "absent"\n'],
+      ['click 420 310\ndone "clicked subtle icon"\n'],
+    );
+    model.enqueueSlow(
+      {
+        content:
+          '{"task_completed": false, "should_continue": true, "next_action_plan": "click 420 310"}',
+        elapsedMs: 25,
+      },
+      {
+        content:
+          '{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
+        elapsedMs: 20,
+      },
+    );
+    const bareDoneRes = await loop.submitTask("Click the tiny toolbar icon");
+    expect(bareDoneRes.status).toBe("completed");
+    expect(model.slowRequests).toHaveLength(3);
+
     await loop.close();
   });
 
@@ -1015,6 +1036,124 @@ describe("LiveLoop & SlowGear", () => {
     expect(afterSlowUserText).toContain(
       "Inspect the visible screen directly and proceed with the next concrete GUI or reply action.",
     );
+
+    await loop.close();
+  });
+
+  it("builds 71742ef platform-aware system prompts without macOS leaks, syncs target prompt idempotently, wakes wait in 0ms on pre-queued live speech, and honors Slow should_continue:false as paused even with pending live speech", async () => {
+    // 1. Platform prompt profiles & Windows cmd.exe hint parity (`71742ef`)
+    const macPrompt = buildLiveSystemPrompt({
+      os: "macos",
+      hostPlatform: "darwin",
+    });
+    const winPrompt = buildLiveSystemPrompt({
+      os: "windows",
+      hostPlatform: "win32",
+    });
+    const linuxPrompt = buildLiveSystemPrompt({
+      os: "linux",
+      hostPlatform: "linux",
+    });
+    const androidPrompt = buildLiveSystemPrompt({
+      os: "phone",
+      hostPlatform: "linux",
+    });
+
+    expect(macPrompt).toContain("macOS desktop");
+    expect(macPrompt).toContain("1-Action-Per-Step Fast Closed Loop");
+    expect(macPrompt).toContain("# state:");
+    expect(macPrompt).not.toContain("cmd.exe");
+
+    expect(winPrompt).toContain("Windows desktop");
+    expect(winPrompt).toContain("cmd.exe");
+    expect(linuxPrompt).toContain("Linux desktop");
+    expect(androidPrompt).toContain("Android device (via ADB)");
+
+    for (const nonMac of [winPrompt, linuxPrompt, androidPrompt]) {
+      for (const forbidden of [
+        "macOS",
+        "cmd+space",
+        "Freeform",
+        "Preview",
+        "Metal",
+      ]) {
+        expect(nonMac).not.toContain(forbidden);
+      }
+    }
+
+    // 2. LiveLoop target OS hot-switch (`syncTargetPrompt`) + 0ms wait wake + honoring Slow `should_continue: false` -> `status: "paused"`
+    const clock = new FakeClock();
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+
+    let sleptDuringPreSpeechWait = false;
+    const trackingSleep = (ms: number, signal?: AbortSignal): Promise<void> => {
+      if (ms >= 1000) {
+        sleptDuringPreSpeechWait = true;
+      }
+      if (signal?.aborted) return Promise.resolve();
+      clock.advance(ms);
+      return new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+    };
+
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      os: "windows",
+      clock: clock.fn,
+      sleep: trackingSleep,
+    });
+
+    expect(loop.syncTargetPrompt("win32")).toBe(false);
+    expect(loop.ledger.prefixEpoch).toBe(0);
+    expect(loop.syncTargetPrompt("android")).toBe(true);
+    expect(loop.targetOs).toBe("android");
+    expect(loop.ledger.prefixEpoch).toBe(1);
+
+    // Step 1: live speech arrives WHILE model is streaming `wait 1800` (before wait executes) -> 0ms wait!
+    // Step 2: clicks Start (`click 640 400`) + `done`, while another speech note arrives before Slow reflect;
+    // Slow sees the pending live update in `slowWarnings` and returns `should_continue: false` -> loop MUST honor `status: "paused"`!
+    model.enqueueFast(
+      async function* () {
+        loop.pushLive({
+          speech: "[Arena spoken audio cue]: Ready...",
+          frame: makeFrame(2, clock.now),
+          ratio: 0.14,
+        });
+        yield "wait 1800\n";
+      },
+      async function* () {
+        loop.pushLive({
+          speech: "[Arena spoken audio cue]: Confirm before proceeding",
+        });
+        yield 'click 640 400\ndone "started"\n';
+      },
+    );
+    model.enqueueSlow({
+      content:
+        '{"task_completed": false, "should_continue": false, "next_action_plan": "Waiting for user to confirm deletion"}',
+      elapsedMs: 25,
+    });
+
+    const pausedRes = await loop.submitTask("Listen and click that target");
+    expect(pausedRes.status).toBe("paused");
+    expect(sleptDuringPreSpeechWait).toBe(false);
+    expect(model.fastRequests).toHaveLength(2);
+    // Step 2 received both the pre-wait speech AND the screen change ratio note!
+    const step2Text = extractMessageText(
+      model.fastRequests[1]![model.fastRequests[1]!.length - 1],
+    );
+    expect(step2Text).toContain("Ready...");
+    expect(step2Text).toContain("Live screen changed (14.0%, seq=2)");
+    // Slow request received the speech that arrived during Step 2 in its warnings!
+    const slowText = extractMessageText(
+      model.slowRequests[0]![model.slowRequests[0]!.length - 1],
+    );
+    expect(slowText).toContain("Confirm before proceeding");
 
     await loop.close();
   });
