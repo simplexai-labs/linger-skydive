@@ -3017,8 +3017,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             else { self.overlayController.setVisibility(visible: true, openComposer: true) }
         }
         handleEscapeDismiss(fromComposer: false)
-        controller.show(shortcut: activeShortcut ?? "Not assigned", modelName: guideModel, automatic: automatic)
-        if permissionsOnly { controller.model?.move(to: .permissions) }
+        controller.show(
+            shortcut: activeShortcut ?? "Not assigned",
+            modelName: guideModel,
+            automatic: automatic,
+            permissionsOnly: permissionsOnly
+        )
     }
 
     @MainActor private func finishSettingsCheck(_ id: String, response: [String: JSONValue]?) {

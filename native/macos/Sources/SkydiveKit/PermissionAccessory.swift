@@ -133,24 +133,44 @@ final class GettingStartedController: NSObject, NSWindowDelegate {
         self.permissions = permissions
     }
 
-    func show(shortcut: String, modelName: String, automatic: Bool) {
+    func show(shortcut: String, modelName: String, automatic: Bool, permissionsOnly: Bool = false) {
         if automatic && UserDefaults.standard.string(forKey: GuideModel.key) == GuideStep.complete.rawValue { return }
+        if let existingModel = model, existingModel.permissionsOnly != permissionsOnly {
+            window?.close()
+        }
         if window == nil {
-            let model = GuideModel(status: permissions.currentStatus(), shortcut: shortcut, model: modelName)
+            let model = GuideModel(
+                status: permissions.currentStatus(),
+                shortcut: shortcut,
+                model: modelName,
+                permissionsOnly: permissionsOnly
+            )
             model.openSettings = { [weak self] in self?.onSettings() }
             model.grant = { [weak self] in self?.prompt($0) }
             model.openLauncher = { [weak self] in self?.finish() }
+            model.dismiss = { [weak self] reopen in self?.closeModal(reopenLauncher: reopen) }
             model.relaunch = { [weak self] in self?.onRelaunch() }
             accessory.back = { [weak self] in self?.present() }
             self.model = model
             let view = NSHostingView(rootView: GettingStartedView(model: model))
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 502),
-                styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+            let initialRect = permissionsOnly
+                ? NSRect(x: 0, y: 0, width: 420, height: 258)
+                : NSRect(x: 0, y: 0, width: 620, height: 502)
+            let window = NSWindow(
+                contentRect: initialRect,
+                styleMask: [.titled, .closable, .fullSizeContentView],
+                backing: .buffered,
+                defer: false
+            )
             window.title = "Skydive"
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
-            window.isMovableByWindowBackground = false
+            window.isMovableByWindowBackground = true
             window.isReleasedWhenClosed = false
+            // Always float above Linger / foreground apps so background LSUIElement
+            // permission prompts are never hidden underneath the host window.
+            window.level = .floating
+            window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
             window.delegate = self
             window.contentView = view
             window.center()
@@ -190,11 +210,15 @@ final class GettingStartedController: NSObject, NSWindowDelegate {
     }
     private func present() {
         NSApplication.shared.activate(ignoringOtherApps: true)
+        window?.orderFrontRegardless()
         window?.makeKeyAndOrderFront(nil)
     }
-    private func finish() {
+    private func closeModal(reopenLauncher: Bool) {
         window?.close()
-        onOpen()
+        if reopenLauncher { onOpen() }
+    }
+    private func finish() {
+        closeModal(reopenLauncher: true)
     }
     func windowWillClose(_ notification: Notification) {
         poll?.invalidate()

@@ -83,6 +83,7 @@ enum GuideStep: String, CaseIterable {
 @MainActor
 final class GuideModel: ObservableObject {
     @Published private(set) var step: GuideStep
+    @Published var permissionsOnly: Bool
     @Published var status: PermissionsSnapshot
     @Published var shortcut: String
     @Published var modelName: String
@@ -94,25 +95,48 @@ final class GuideModel: ObservableObject {
     var openSettings: () -> Void = {}
     var relaunch: () -> Void = {}
     var openLauncher: () -> Void = {}
+    var dismiss: (Bool) -> Void = { _ in }
 
-    init(status: PermissionsSnapshot, shortcut: String, model: String, defaults: UserDefaults = .standard) {
+    init(
+        status: PermissionsSnapshot,
+        shortcut: String,
+        model: String,
+        permissionsOnly: Bool = false,
+        defaults: UserDefaults = .standard
+    ) {
         self.defaults = defaults
+        self.permissionsOnly = permissionsOnly
         self.status = status
         self.shortcut = shortcut
         self.modelName = model
-        let saved = defaults.string(forKey: Self.key) ?? ""
-        let restored = GuideStep.restored(from: saved)
-        step = restored ?? .welcome
-        if let restored, restored.rawValue != saved {
-            defaults.set(restored.rawValue, forKey: Self.key)
+        if permissionsOnly {
+            step = .permissions
+        } else {
+            let saved = defaults.string(forKey: Self.key) ?? ""
+            let restored = GuideStep.restored(from: saved)
+            step = restored ?? .welcome
+            if let restored, restored.rawValue != saved {
+                defaults.set(restored.rawValue, forKey: Self.key)
+            }
         }
     }
 
+    var allRequiredPermissionsGranted: Bool {
+        status.screenRecording == "granted"
+            && status.accessibility == "granted"
+            && !status.relaunchRequired
+    }
+
     func reviewIfCompleted() {
+        guard !permissionsOnly else { return }
         if step == .complete { move(to: .welcome) }
     }
 
     func move(to target: GuideStep) {
+        if permissionsOnly {
+            if target == .complete { dismiss(allRequiredPermissionsGranted) }
+            return
+        }
         guard step != target else { return }
         solved = false
         step = target
@@ -129,6 +153,76 @@ struct GettingStartedView: View {
     private var step: GuideStep { model.step }
 
     var body: some View {
+        if model.permissionsOnly {
+            permissionsOnlyBody
+        } else {
+            fullGuideBody
+        }
+    }
+
+    private var permissionsOnlyBody: some View {
+        VStack(spacing: 16) {
+            VStack(spacing: 6) {
+                Text(GuideStep.permissions.title)
+                    .font(.system(size: 19, weight: .semibold))
+                Text(GuideStep.permissions.instruction)
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+            }
+            .multilineTextAlignment(.center)
+            .padding(.top, 8)
+
+            VStack(spacing: 12) {
+                permissionRow(.screenRecording, "\u{5C4F}\u{5E55}\u{5F55}\u{5236}", "rectangle.dashed.badge.record", model.status.screenRecording)
+                Divider()
+                permissionRow(.accessibility, "\u{8F85}\u{52A9}\u{529F}\u{80FD}", "accessibility", model.status.accessibility)
+                if model.status.relaunchRequired {
+                    Divider()
+                    if model.needsManualRestart {
+                        Text("\u{8BF7}\u{91CD}\u{65B0}\u{6253}\u{5F00} Linger \u{4EE5}\u{4F7F}\u{5C4F}\u{5E55}\u{5F55}\u{5236}\u{6743}\u{9650}\u{751F}\u{6548}。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    } else {
+                        Button("\u{91CD}\u{65B0}\u{542F}\u{52A8} Skydive") { model.relaunch() }
+                            .controlSize(.regular)
+                    }
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(.primary.opacity(0.08)))
+
+            HStack(spacing: 12) {
+                if model.allRequiredPermissionsGranted {
+                    Button("\u{5B8C}\u{6210}") { model.dismiss(true) }
+                        .controlSize(.large)
+                        .buttonStyle(.borderedProminent)
+                        .buttonBorderShape(.capsule)
+                        .keyboardShortcut(.defaultAction)
+                } else {
+                    Button("\u{7A0D}\u{540E}\u{518D}\u{8BD5}") { model.dismiss(false) }
+                        .controlSize(.regular)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .keyboardShortcut(.cancelAction)
+                }
+            }
+        }
+        .padding(.horizontal, 24)
+        .padding(.vertical, 20)
+        .frame(width: 420, height: model.status.relaunchRequired ? 296 : 258)
+        .background {
+            LinearGradient(
+                colors: [.blue.opacity(0.05), .clear, .indigo.opacity(0.06)],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+        }
+    }
+
+    private var fullGuideBody: some View {
         VStack(spacing: 0) {
             HStack {
                 if step != .welcome {
