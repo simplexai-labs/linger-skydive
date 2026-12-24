@@ -377,9 +377,20 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
         );
       }
       expect(writer.stats().entryCount).toBe(500);
+
+      // Measure live-session `< 10ms` keyword recall across all 500 encrypted records (decrypting <= 6 JPEG blobs):
+      const liveT0 = performance.now();
+      const liveRecalled = writer.recall('recall_history "INVOICE-9942"', {
+        maxFrames: 6,
+      });
+      const liveElapsedMs = performance.now() - liveT0;
+      expect(liveElapsedMs).toBeLessThan(10);
+      expect(liveRecalled.totalMatchedEntries).toBeGreaterThanOrEqual(2);
+      expect(liveRecalled.frames.length).toBeGreaterThanOrEqual(1);
+      expect(liveRecalled.frames.length).toBeLessThanOrEqual(6);
       writer.close();
 
-      // Re-open on disk -> verify < 2ms startup hydration of timeBounds, turnCount, and sessionSummary
+      // Re-open on disk -> verify startup hydration of timeBounds, turnCount, and sessionSummary
       const reopened = new LiveHistory({ dbPath });
       expect(reopened.hasUserRequests).toBe(true);
       expect(reopened.turnCount).toBe(250);
@@ -389,7 +400,8 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
       });
       expect(reopened.sessionSummary({ maxTurns: 6 })).toContain("routine step 249");
 
-      // Warm SQLite statement cache once, then measure pure keyword search over 500 encrypted records:
+      // Warm SQLite page/statement cache once, then assert `< 10ms` keyword recall on reopened Vault:
+      reopened.recall('recall_history "warmup-nonexistent"', { maxFrames: 0 });
       const t0 = performance.now();
       const recalled = reopened.recall('recall_history "INVOICE-9942"', {
         maxFrames: 6,
