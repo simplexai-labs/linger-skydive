@@ -1325,7 +1325,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
                   lastSuppressedReason == nil, snapshotSource != nil, backgroundTarget == nil,
                   captureMode == .drive || captureMode == .guide,
                   generation > 0, generation == frameFence.currentSnapshot().frameGen,
-                  activeDisplayID != displayID, pendingPeek == nil,
+                  activeDisplayID != displayID, (pendingPeek == nil || allowSingleDisplay),
                   cachedDisplays.contains(where: { $0.displayId == displayID }) else { return false }
             pendingPeek = (displayID, requestID)
             peekCursorDisplay = cursorDisplay
@@ -3749,6 +3749,12 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             "tile_budget_tier": .string(tier.rawValue),
             "tile_count": .int(Int64(tiles)),
         ]
+        if displays.count > 1 {
+            let otherWindows = visibleOtherDisplayWindows(excluding: currentDisplayID, displays: displays)
+            if !otherWindows.isEmpty {
+                meta["other_display_windows"] = .array(otherWindows)
+            }
+        }
         if let verification, let observed,
            let unchanged = verification.unchanged(on: observed, using: diffDetector, ignoring: normalizedExcluded) {
             meta["verification_cmd_id"] = .string(verification.cmdID)
@@ -3925,6 +3931,58 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             return (app?.bundleIdentifier, app?.localizedName, app?.processIdentifier, cursor)
         }
         return Thread.isMainThread ? front() : DispatchQueue.main.sync(execute: front)
+    }
+
+    private func visibleOtherDisplayWindows(
+        excluding activeDisplayID: CGDirectDisplayID,
+        displays: [DisplayDescriptor]
+    ) -> [JSONValue] {
+        guard displays.count > 1,
+              let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        let ownPID = getpid()
+        let allowedDisplayIDs = Set(displays.map(\.displayId)).subtracting([activeDisplayID])
+        var seen = Set<String>()
+        var out: [JSONValue] = []
+        for entry in list {
+            guard out.count < 6 else { break }
+            guard (entry[kCGWindowLayer as String] as? Int ?? -1) == 0,
+                  let pid = (entry[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+                  pid > 0, pid != ownPID,
+                  let appName = (entry[kCGWindowOwnerName as String] as? String)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !appName.isEmpty,
+                  !privacyPolicy.isProtectedAppName(appName),
+                  let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+                  let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+                  rect.width >= 120, rect.height >= 80 else {
+                continue
+            }
+            if let running = NSRunningApplication(processIdentifier: pid),
+               let bundle = running.bundleIdentifier,
+               privacyPolicy.isProtectedBundleID(bundle) {
+                continue
+            }
+            let center = CGPoint(x: rect.midX, y: rect.midY)
+            guard let displayID = displayIDForPoint(center),
+                  allowedDisplayIDs.contains(displayID) else {
+                continue
+            }
+            let dedupeKey = "\(displayID)|\(appName.lowercased())"
+            guard seen.insert(dedupeKey).inserted else { continue }
+            var obj: [String: JSONValue] = [
+                "display_id": .int(Int64(displayID)),
+                "app": .string(String(appName.prefix(48))),
+            ]
+            if let rawTitle = (entry[kCGWindowName as String] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawTitle.isEmpty {
+                obj["title"] = .string(String(rawTitle.prefix(64)))
+            }
+            out.append(.object(obj))
+        }
+        return out
     }
 
     private func displayIDForPoint(_ point: CGPoint) -> CGDirectDisplayID? {

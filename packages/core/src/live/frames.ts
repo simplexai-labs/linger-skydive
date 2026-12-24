@@ -1199,6 +1199,9 @@ export class LiveFrameStore implements LiveFrameSource {
       ...(scaledTiles ? { tiles: scaledTiles } : {}),
       ...(meta.tiles && meta.tiles.length > 0 ? { rawTiles: meta.tiles } : {}),
       ...(meta.displays.length > 0 ? { displays: meta.displays } : {}),
+      ...(meta.other_display_windows && meta.other_display_windows.length > 0
+        ? { otherDisplayWindows: meta.other_display_windows }
+        : {}),
       ...(meta.capture_monotonic_ms !== undefined
         ? { captureMonotonicMs: meta.capture_monotonic_ms }
         : {}),
@@ -1347,6 +1350,10 @@ export class LiveFrameStore implements LiveFrameSource {
       tiles: scaledTiles,
       rawTiles: meta.tiles && meta.tiles.length > 0 ? meta.tiles : undefined,
       displays: meta.displays.length > 0 ? meta.displays : undefined,
+      otherDisplayWindows:
+        meta.other_display_windows && meta.other_display_windows.length > 0
+          ? meta.other_display_windows
+          : undefined,
       ...(meta.capture_monotonic_ms !== undefined
         ? { captureMonotonicMs: meta.capture_monotonic_ms }
         : {}),

@@ -261,6 +261,12 @@ function toFrameDims(frame: LiveFrame | undefined): FrameDims | undefined {
       ? { activeDisplayId: frame.activeDisplayId }
       : {}),
     ...(frame.tiles && frame.tiles.length > 0 ? { tiles: frame.tiles } : {}),
+    ...(frame.displays && frame.displays.length > 0
+      ? { displays: frame.displays }
+      : {}),
+    ...(frame.otherDisplayWindows && frame.otherDisplayWindows.length > 0
+      ? { otherDisplayWindows: frame.otherDisplayWindows }
+      : {}),
   };
 }
 

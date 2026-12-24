@@ -602,6 +602,12 @@ export interface VoiceSpeechResumedData {
   readonly monotonic_ms?: number;
 }
 
+export interface OtherDisplayWindowInfo {
+  readonly display_id: number;
+  readonly app: string;
+  readonly title?: string;
+}
+
 export interface DisplayInfo {
   readonly display_id: number;
   readonly rect?: readonly [number, number, number, number];
@@ -676,6 +682,7 @@ export interface MediaFrameMetaData {
   readonly scale: number;
   readonly active_display_rect: readonly [number, number, number, number];
   readonly displays: readonly DisplayInfo[];
+  readonly other_display_windows?: readonly OtherDisplayWindowInfo[];
   readonly frontmost_bundle_id?: string;
   readonly frontmost_app?: string;
   readonly cursor: CursorPoint;

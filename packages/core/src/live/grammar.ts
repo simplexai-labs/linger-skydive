@@ -91,6 +91,7 @@ export const LIVE_GRAMMAR_VERBS = [
   "say",
   "open_app",
   "open_url",
+  "switch_display",
   "move",
   "click",
   "double_click",
@@ -141,6 +142,7 @@ export const LIVE_SPECULATIVE_SAFE_VERBS: ReadonlySet<string> = new Set([
   "say",
   "open_app",
   "open_url",
+  "switch_display",
   "scroll",
   "wait",
   "noop",
@@ -166,6 +168,9 @@ const VERB_ALIASES: Readonly<Record<string, LiveGrammarVerb>> = {
   swipe: "drag",
   openapp: "open_app",
   openurl: "open_url",
+  switchdisplay: "switch_display",
+  focus_display: "switch_display",
+  focusdisplay: "switch_display",
   mousedown: "mouse_down",
   mouseup: "mouse_up",
   holdkey: "hold_key",
@@ -850,6 +855,24 @@ function parseVerbArgs(
             optMap.get("text")?.text ??
             requiredTextArg(allRest, 0, "url"));
       return { kind: "gui", args };
+    case "switch_display": {
+      const rawTarget = (
+        positionalRaw[0]?.text ??
+        optMap.get("display")?.text ??
+        optMap.get("id")?.text ??
+        "next"
+      )
+        .trim()
+        .replace(/^#/, "");
+      const asNum = Number(rawTarget);
+      args.display =
+        rawTarget.length > 0 &&
+        Number.isInteger(asNum) &&
+        asNum > 0
+          ? asNum
+          : "next";
+      return { kind: "gui", args };
+    }
     case "type":
       args.text =
         positionalRaw.length > 0
