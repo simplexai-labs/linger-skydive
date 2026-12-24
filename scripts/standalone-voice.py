@@ -26,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import urllib.request
+import wave
 from email.parser import BytesParser
 from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,18 +46,30 @@ def venv_python_path(root: Path) -> Path:
     return root / "venv" / "bin" / "python"
 
 
-def model_dir_path(root: Path) -> Path:
-    return root / "models" / "sensevoice"
+def model_dir_path(root: Path, explicit_model_dir: str = "") -> Path:
+    if explicit_model_dir:
+        return Path(explicit_model_dir).expanduser().resolve()
+    primary = root / "models" / "sensevoice"
+    if all((primary / f).is_file() for f in SENSEVOICE_FILES):
+        return primary
+    fallback_candidates = (
+        Path.home() / "whi1597" / "models" / "speech" / "sensevoice-small",
+        Path.home() / ".cache" / "sherpa-onnx" / "sensevoice",
+    )
+    for cand in fallback_candidates:
+        if all((cand / f).is_file() for f in SENSEVOICE_FILES):
+            return cand
+    return primary
 
 
-def check_status(root: Path) -> dict:
+def check_status(root: Path, explicit_model_dir: str = "") -> dict:
     py = venv_python_path(root)
-    mdir = model_dir_path(root)
+    mdir = model_dir_path(root, explicit_model_dir)
     venv_ready = py.is_file()
     sherpa_ready = False
     if venv_ready:
         res = subprocess.run(
-            [str(py), "-c", "import sherpa_onnx, numpy, soundfile"],
+            [str(py), "-c", "import sherpa_onnx, numpy"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -162,12 +175,41 @@ def extract_multipart_file(content_type: str, body: bytes) -> bytes:
     raise ValueError("Missing multipart file field")
 
 
-def run_server(root: Path, host: str, port: int) -> None:
+def decode_wav_float32_mono(wav_bytes: bytes):
+    import numpy as np
+
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            channels = max(1, wf.getnchannels())
+            sampwidth = wf.getsampwidth()
+            sr = wf.getframerate()
+            nframes = wf.getnframes()
+            raw = wf.readframes(nframes)
+        if sampwidth == 2:
+            arr = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+        elif sampwidth == 4:
+            arr = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+        elif sampwidth == 1:
+            arr = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        else:
+            raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+        if channels > 1:
+            arr = arr.reshape(-1, channels).mean(axis=1)
+        return arr, sr
+    except Exception:
+        import soundfile as sf
+
+        samples, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32", always_2d=False)
+        if samples.ndim > 1:
+            samples = samples.mean(axis=1)
+        return samples, sr
+
+
+def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -> None:
     import numpy as np
     import sherpa_onnx
-    import soundfile as sf
 
-    mdir = model_dir_path(root)
+    mdir = model_dir_path(root, explicit_model_dir)
     model_path = mdir / "model.int8.onnx"
     tokens_path = mdir / "tokens.txt"
     if not model_path.is_file() or not tokens_path.is_file():
@@ -217,9 +259,7 @@ def run_server(root: Path, host: str, port: int) -> None:
                     if "multipart/form-data" in ctype.lower()
                     else body
                 )
-                samples, sr = sf.read(io.BytesIO(wav_bytes), dtype="float32", always_2d=False)
-                if samples.ndim > 1:
-                    samples = samples.mean(axis=1)
+                samples, sr = decode_wav_float32_mono(wav_bytes)
                 if sr != 16000 and len(samples) > 0:
                     x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
                     new_len = max(1, int(round(len(samples) * 16000 / sr)))
@@ -250,6 +290,7 @@ def run_server(root: Path, host: str, port: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", default=str(DEFAULT_ROOT))
+    parser.add_argument("--model-dir", default="")
     parser.add_argument("--setup", action="store_true")
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--serve", action="store_true")
@@ -259,11 +300,11 @@ def main() -> None:
     root = Path(args.root).expanduser().resolve()
 
     if args.status:
-        print(json.dumps(check_status(root)), flush=True)
+        print(json.dumps(check_status(root, args.model_dir)), flush=True)
     elif args.setup:
         run_setup(root)
     elif args.serve:
-        run_server(root, args.host, args.port)
+        run_server(root, args.host, args.port, args.model_dir)
     else:
         parser.print_help()
 

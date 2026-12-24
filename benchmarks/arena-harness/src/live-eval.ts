@@ -9,6 +9,7 @@
  * reports including `FullDuplexRuntimeSnapshot` telemetry.
  */
 
+import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
@@ -21,22 +22,28 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
+import { fileURLToPath } from "node:url";
 import {
   BINARY_KIND_JPEG,
   DEFAULT_HOST_CAPABILITIES,
   LIVE_PARAMS,
   LiveSkydiveHost,
   MODE_SLOW,
+  OpenAiCompatibleSttAdapter,
   SkydiveControlClient,
+  VoiceSessionController,
   buildLiveSystemPrompt,
   computeVisualDiffRatio,
   parseLiveCommand,
+  resolveEffectiveCoordinateSpace,
   type ComputerCommandItem,
   type ComputerCommandsData,
   type FullDuplexRuntimeSnapshot,
   type HostToCompanionMessage,
   type LiveCommand,
   type MediaFrameMetaData,
+  type ResolvedCoordinateSpace,
+  type SttAdapter,
 } from "../../../packages/core/dist/index.js";
 import {
   ARENA_DIMENSIONS,
@@ -53,9 +60,17 @@ export const LIVE_EVAL_VIEWPORT = Object.freeze({
   height: 800,
 });
 
+export type ArenaEvalAudioMode = "acoustic-live" | "manifest-oracle";
+export type ArenaEvalGameMode = "ladder" | "single";
+
+export const DEFAULT_LIVE_EVAL_AUDIO_MODE: ArenaEvalAudioMode = "acoustic-live";
+export const DEFAULT_LIVE_EVAL_ARENA_MODE: ArenaEvalGameMode = "ladder";
 export const DEFAULT_LIVE_EVAL_MAX_STEPS = 24;
+export const DEFAULT_LADDER_LIVE_EVAL_MAX_STEPS = 120;
 export const DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS = 30_000;
 export const DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS = 120_000;
+export const DEFAULT_LADDER_LIVE_EVAL_TASK_TIMEOUT_MS = 420_000;
+export const ARENA_PASS_SCORE_THRESHOLD = 700;
 export const DEFAULT_LIVE_EVAL_MAX_RECENT_IMAGES = 2;
 export const DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET = 400_000;
 export const DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET = 10_000_000;
@@ -147,6 +162,7 @@ export interface LiveEvalPage {
     lang: ArenaLocale,
     seed: string,
   ): Promise<void>;
+  configureArenaMode?(mode: ArenaEvalGameMode): Promise<void>;
   dismissAgentGuide(): Promise<string>;
   extractPageContext(): Promise<ArenaPageContext>;
   inspectCompletion(): Promise<ArenaCompletionSignal>;
@@ -220,6 +236,8 @@ export interface LiveEvalDimensionSummary {
   readonly failedTasks: number;
   readonly unknownTasks: number;
   readonly passRate: number;
+  readonly avgScore: number;
+  readonly scoredTasks: number;
   readonly avgSteps: number;
   readonly avgDurationMs: number;
   readonly totalTokens: number;
@@ -231,6 +249,8 @@ export interface LiveEvalSummary {
   readonly failedTasks: number;
   readonly unknownTasks: number;
   readonly passRate: number;
+  readonly avgScore: number;
+  readonly scoredTasks: number;
   readonly avgSteps: number;
   readonly avgDurationMs: number;
   readonly totalPromptTokens: number;
@@ -246,6 +266,9 @@ export interface LiveEvalSummary {
   readonly avgCacheHitRatio?: number;
   readonly avgTtftMs?: number | null;
   readonly activeProviderProfile?: string;
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
+  readonly audioMode?: ArenaEvalAudioMode;
+  readonly arenaMode?: ArenaEvalGameMode;
   readonly model: string;
   readonly lang: ArenaLocale;
   readonly seed: string;
@@ -269,6 +292,12 @@ export interface LiveEvalOptions {
   readonly taskCodes?: readonly string[];
   readonly lang?: ArenaLocale;
   readonly seed?: string;
+  readonly audioMode?: ArenaEvalAudioMode;
+  readonly arenaMode?: ArenaEvalGameMode;
+  readonly sttAdapter?: SttAdapter;
+  readonly sttBaseUrl?: string;
+  readonly sttModel?: string;
+  readonly sttApiKey?: string;
   readonly maxSteps?: number;
   readonly stepTimeoutMs?: number;
   readonly taskTimeoutMs?: number;
@@ -1609,15 +1638,18 @@ export async function callVlmChatCompletion(params: {
 }
 
 export const ARENA_CUSTOM_INSTRUCTIONS = [
-  `Skydive-Arena Browser Evaluation Mode: viewport is ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} image pixels.`,
+  "Skydive-Arena Browser Evaluation Mode: interact strictly inside the visible Arena stage.",
   "If the stage displays a Start / Begin / 开始 button, click it first.",
   'Perform actions directly inside the Arena canvas/stage and emit `done "summary"` immediately once completion, pass/fail, or final score is visible.',
 ].join("\n");
 
-export function buildArenaSystemPrompt(): string {
+export function buildArenaSystemPrompt(
+  coordinateSpace: ResolvedCoordinateSpace = "pixels",
+): string {
   const osTarget = process.platform === "win32" ? "windows" : "macos";
   return buildLiveSystemPrompt({
     os: osTarget,
+    coordinateSpace,
     customInstructions: ARENA_CUSTOM_INSTRUCTIONS,
   });
 }
@@ -1666,16 +1698,28 @@ function loadArenaVoiceManifestMap(arenaRootDir: string): Map<string, string> {
   return map;
 }
 
-function buildArenaLiveTaskPrompt(params: {
+export function buildArenaLiveTaskPrompt(params: {
   readonly task: ArenaTaskSpec;
   readonly lang: ArenaLocale;
   readonly seed: string;
   readonly pageContext: ArenaPageContext;
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
+  readonly arenaMode?: ArenaEvalGameMode;
 }): string {
+  const coordSpace = params.coordinateSpace ?? "pixels";
+  const coordLine =
+    coordSpace === "norm1000"
+      ? `Coordinate space: normalized 0..1000 x 0..1000 across the ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} stage (emit parenthesized coordinates such as \`click (500, 525)\`).`
+      : `Viewport resolution: ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} pixels (use exact pixel coordinates 0..${LIVE_EVAL_VIEWPORT.width} x 0..${LIVE_EVAL_VIEWPORT.height}).`;
   const lines: string[] = [
     `Complete Interactive Arena task ${params.task.code} (${params.task.id}, dimension ${params.task.dimension}, locale=${params.lang}, seed=${params.seed}).`,
-    `Viewport resolution: ${LIVE_EVAL_VIEWPORT.width}x${LIVE_EVAL_VIEWPORT.height} pixels (use exact pixel coordinates 0..${LIVE_EVAL_VIEWPORT.width} x 0..${LIVE_EVAL_VIEWPORT.height}).`,
+    coordLine,
   ];
+  if (params.arenaMode === "ladder") {
+    lines.push(
+      "Evaluation Mode: L1–L5 Continuous Ladder (levels advance automatically after a 4s intermission; continue playing until the final settlement screen appears).",
+    );
+  }
   if (params.pageContext.title) {
     lines.push(`Page Title: ${params.pageContext.title}`);
   }
@@ -1694,7 +1738,7 @@ function buildArenaLiveTaskPrompt(params: {
 }
 
 const NEGATED_PASS_PHRASES_RE =
-  /未通过|不通过|没通过|未能通过|未完成|没完成/g;
+  /未通过|不通过|没通过|未能通过|未完成|没完成|通过\s*\d+\s*\/\s*\d+/g;
 
 function stripNegatedPassPhrases(text: string): string {
   return text.replace(NEGATED_PASS_PHRASES_RE, " ");
@@ -1773,7 +1817,7 @@ export function classifyCompletionFromSignals(signals: {
       ) {
         passed = true;
       } else if (rawScore !== null) {
-        passed = rawScore >= 600;
+        passed = rawScore >= ARENA_PASS_SCORE_THRESHOLD;
       }
       return {
         finished: true,
@@ -1825,10 +1869,13 @@ export function classifyCompletionFromSignals(signals: {
     };
   }
 
+  const isLadderSummary =
+    /测试完成|\btest\s+complete\b/i.test(combinedStatus) ||
+    /测试完成|\btest\s+complete\b/i.test(bodyExcerpt);
   const passRegex =
-    /\b(?:PASS|PASSED|SUCCESS|COMPLETED|WELL DONE|VICTORY)\b|任务完成|挑战完成|挑战成功|通关|恭喜完成|已通过|通过/i;
+    /\b(?:PASS|PASSED|SUCCESS|COMPLETED|WELL DONE|VICTORY|CLEARED)\b|任务完成|挑战完成|挑战成功|通关|恭喜完成|已通过|通过/i;
   const failRegex =
-    /\b(?:FAIL|FAILED|GAME OVER|TIMED OUT|TIMEOUT)\b|未通过|不通过|没通过|挑战失败|任务失败|失败|超时/i;
+    /\b(?:FAIL|FAILED|GAME OVER|TIMED OUT|TIMEOUT|INVALID ROUND|TEST STOPPED|KEEP GOING)\b|未通过|不通过|没通过|挑战失败|任务失败|失败|超时|本轮无效|测试已停止|再试一次/i;
 
   const sanitizedCombined = stripNegatedPassPhrases(combinedStatus);
   const sanitizedExcerpt = stripNegatedPassPhrases(bodyExcerpt);
@@ -1840,6 +1887,7 @@ export function classifyCompletionFromSignals(signals: {
   const finished =
     Boolean(signals.doneSelectorVisible) ||
     Boolean(signals.resultText && signals.resultText.trim().length > 0) ||
+    isLadderSummary ||
     hasPassSignal ||
     hasFailSignal;
 
@@ -1847,10 +1895,12 @@ export function classifyCompletionFromSignals(signals: {
     let passed: boolean | "unknown" = "unknown";
     if (hasFailSignal && !hasPassSignal) {
       passed = false;
+    } else if (isLadderSummary && score !== null) {
+      passed = score >= ARENA_PASS_SCORE_THRESHOLD;
     } else if (hasPassSignal && !hasFailSignal) {
       passed = true;
     } else if (score !== null) {
-      passed = score >= 600;
+      passed = score >= ARENA_PASS_SCORE_THRESHOLD;
     }
     return {
       finished: true,
@@ -1882,6 +1932,19 @@ export function formatLiveEvalReportMarkdown(
   report: Omit<LiveEvalReport, "markdown">,
 ): string {
   const { summary, dimensions, tasks, offlineViolations } = report;
+  const summaryAvgScore =
+    typeof summary.avgScore === "number" && Number.isFinite(summary.avgScore)
+      ? summary.avgScore
+      : tasks.length > 0
+        ? tasks.reduce((acc, t) => acc + (t.score ?? 0), 0) / tasks.length
+        : 0;
+  const summaryScoredTasks =
+    typeof summary.scoredTasks === "number" &&
+    Number.isFinite(summary.scoredTasks)
+      ? summary.scoredTasks
+      : tasks.filter(
+          (t) => typeof t.score === "number" && Number.isFinite(t.score),
+        ).length;
   const lines: string[] = [
     "# Skydive-Arena Live VLM Evaluation Report",
     "",
@@ -1889,9 +1952,18 @@ export function formatLiveEvalReportMarkdown(
     ...(summary.activeProviderProfile
       ? [`- **Provider Profile**: \`${summary.activeProviderProfile}\``]
       : []),
+    ...(summary.coordinateSpace
+      ? [`- **Coordinate Space**: \`${summary.coordinateSpace}\``]
+      : []),
+    ...(summary.arenaMode || summary.audioMode
+      ? [
+          `- **Arena Mode**: \`${summary.arenaMode ?? "ladder"}\` | **Audio Mode**: \`${summary.audioMode ?? "acoustic-live"}\``,
+        ]
+      : []),
     `- **Locale**: \`${summary.lang}\``,
     `- **Seed**: \`${summary.seed}\``,
     `- **Generated At**: \`${summary.generatedAt}\``,
+    `- **Mean Score (0..1000)**: **${summaryAvgScore.toFixed(1)} / 1000** (scored tasks: ${summaryScoredTasks}/${summary.totalTasks})`,
     `- **Pass Rate**: **${summary.passedTasks}/${summary.totalTasks}** (${(summary.passRate * 100).toFixed(1)}%) — Failed: ${summary.failedTasks}, Unknown: ${summary.unknownTasks}`,
     `- **Avg Steps**: ${summary.avgSteps.toFixed(1)} | **Avg Duration**: ${Math.round(summary.avgDurationMs)} ms${summary.avgTtftMs !== undefined && summary.avgTtftMs !== null ? ` | **Avg TTFT**: ${Math.round(summary.avgTtftMs)} ms` : ""}`,
     `- **Total Tokens**: ${summary.totalTokens} (prompt: ${summary.totalPromptTokens}, completion: ${summary.totalCompletionTokens}, cached: ${summary.totalCachedTokens}${summary.avgCacheHitRatio !== undefined ? `, cache hit: ${(summary.avgCacheHitRatio * 100).toFixed(1)}%` : ""})`,
@@ -1901,15 +1973,19 @@ export function formatLiveEvalReportMarkdown(
     "",
     "## Dimension Summary (A–E)",
     "",
-    "| Dim | Name | Passed | Failed | Unknown | Pass Rate | Avg Steps | Avg Duration (ms) | Tokens |",
-    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    "| Dim | Name | Mean Score | Passed | Failed | Unknown | Pass Rate | Avg Steps | Avg Duration (ms) | Tokens |",
+    "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
   ];
 
   for (const dim of dimensions) {
     const label =
       summary.lang === "zh" ? `${dim.labelZh} (${dim.labelEn})` : dim.labelEn;
+    const dimAvgScore =
+      typeof dim.avgScore === "number" && Number.isFinite(dim.avgScore)
+        ? dim.avgScore
+        : 0;
     lines.push(
-      `| ${dim.dimension} | ${label} | ${dim.passedTasks}/${dim.totalTasks} | ${dim.failedTasks} | ${dim.unknownTasks} | ${(dim.passRate * 100).toFixed(1)}% | ${dim.avgSteps.toFixed(1)} | ${Math.round(dim.avgDurationMs)} | ${dim.totalTokens} |`,
+      `| ${dim.dimension} | ${label} | ${dimAvgScore.toFixed(1)} | ${dim.passedTasks}/${dim.totalTasks} | ${dim.failedTasks} | ${dim.unknownTasks} | ${(dim.passRate * 100).toFixed(1)}% | ${dim.avgSteps.toFixed(1)} | ${Math.round(dim.avgDurationMs)} | ${dim.totalTokens} |`,
     );
   }
 
@@ -2510,11 +2586,416 @@ function bytesIdentical(a: Uint8Array | null, b: Uint8Array): boolean {
   return Buffer.compare(a, b) === 0;
 }
 
+const MIDI_NOTE_NAMES = [
+  "C",
+  "C#",
+  "D",
+  "D#",
+  "E",
+  "F",
+  "F#",
+  "G",
+  "G#",
+  "A",
+  "A#",
+  "B",
+] as const;
+
+export function hzToMidiNoteLabel(hz: number): {
+  readonly midi: number;
+  readonly note: string;
+  readonly hz: number;
+} {
+  const midi = Math.round(69 + 12 * Math.log2(Math.max(1, hz) / 440));
+  const octave = Math.floor(midi / 12) - 1;
+  const name = MIDI_NOTE_NAMES[((midi % 12) + 12) % 12] ?? "C";
+  return {
+    midi,
+    note: `${name}${String(octave)}`,
+    hz: Math.round(hz),
+  };
+}
+
+/**
+ * YIN cumulative-mean-normalized-difference fundamental frequency estimator
+ * (de Cheveigné & Kawahara 2002) for causal black-box musical melody perception.
+ */
+export function detectYinFundamentalHz(
+  samples: Float32Array,
+  sampleRate: number,
+  minHz = 240,
+  maxHz = 880,
+  aperiodicityThreshold = 0.18,
+): { readonly hz: number; readonly aperiodicity: number } | null {
+  if (samples.length < 256 || sampleRate <= 0) return null;
+  let sumSq = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    const v = samples[i] ?? 0;
+    sumSq += v * v;
+  }
+  const rms = Math.sqrt(sumSq / samples.length);
+  if (rms < 0.01) return null;
+
+  const minTau = Math.max(2, Math.floor(sampleRate / maxHz));
+  const maxTau = Math.min(
+    Math.floor(samples.length / 2),
+    Math.ceil(sampleRate / minHz),
+  );
+  if (maxTau <= minTau + 2) return null;
+
+  const windowLen = samples.length - maxTau;
+  const diff = new Float32Array(maxTau + 1);
+  const cmnd = new Float32Array(maxTau + 1);
+  cmnd[0] = 1;
+  let runningSum = 0;
+
+  for (let tau = 1; tau <= maxTau; tau += 1) {
+    let d = 0;
+    for (let j = 0; j < windowLen; j += 1) {
+      const delta = (samples[j] ?? 0) - (samples[j + tau] ?? 0);
+      d += delta * delta;
+    }
+    diff[tau] = d;
+    runningSum += d;
+    cmnd[tau] = runningSum > 0 ? (d * tau) / runningSum : 1;
+  }
+
+  let bestTau = -1;
+  for (let tau = minTau; tau <= maxTau; tau += 1) {
+    if ((cmnd[tau] ?? 1) < aperiodicityThreshold) {
+      while (
+        tau + 1 <= maxTau &&
+        (cmnd[tau + 1] ?? 1) < (cmnd[tau] ?? 1)
+      ) {
+        tau += 1;
+      }
+      bestTau = tau;
+      break;
+    }
+  }
+
+  if (bestTau < 0) {
+    let minVal = 1;
+    for (let tau = minTau; tau <= maxTau; tau += 1) {
+      const val = cmnd[tau] ?? 1;
+      if (val < minVal) {
+        minVal = val;
+        bestTau = tau;
+      }
+    }
+    if (bestTau < 0 || minVal > aperiodicityThreshold * 1.35) {
+      return null;
+    }
+  }
+
+  const aperiodicity = cmnd[bestTau] ?? 1;
+  let refinedTau = bestTau;
+  if (bestTau > 1 && bestTau < maxTau) {
+    const s0 = cmnd[bestTau - 1] ?? aperiodicity;
+    const s1 = aperiodicity;
+    const s2 = cmnd[bestTau + 1] ?? aperiodicity;
+    const denom = 2 * (2 * s1 - s2 - s0);
+    if (Math.abs(denom) > 1e-6) {
+      refinedTau = bestTau + (s2 - s0) / denom;
+    }
+  }
+
+  const hz = sampleRate / Math.max(1, refinedTau);
+  if (!Number.isFinite(hz) || hz < minHz * 0.95 || hz > maxHz * 1.05) {
+    return null;
+  }
+  return { hz, aperiodicity };
+}
+
+export function resolveSystemChromiumExecutable(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string | undefined {
+  const localAppData = env.LOCALAPPDATA?.trim();
+  const candidates = [
+    env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?.trim(),
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    localAppData
+      ? path.join(
+          localAppData,
+          "Google",
+          "Chrome",
+          "Application",
+          "chrome.exe",
+        )
+      : undefined,
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+  ].filter((p): p is string => Boolean(p && p.length > 0));
+  return candidates.find((p) => existsSync(p));
+}
+
+interface ManagedLocalSttSidecar {
+  readonly adapter: SttAdapter;
+  close(): Promise<void>;
+}
+
+function findLocalSenseVoicePythonAndModel(): {
+  readonly pythonBin: string;
+  readonly modelDir: string;
+  readonly scriptPath: string;
+} | null {
+  const repoRoot = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "../../..",
+  );
+  const scriptPath = path.join(repoRoot, "scripts", "standalone-voice.py");
+  if (!existsSync(scriptPath)) return null;
+
+  const home = os.homedir();
+  const modelCandidates = [
+    process.env.SKYDIVE_SENSEVOICE_MODEL_DIR?.trim(),
+    path.join(home, ".linger-skydive", "models", "sensevoice"),
+    path.join(home, "whi1597", "models", "speech", "sensevoice-small"),
+    path.join(home, ".cache", "sherpa-onnx", "sensevoice"),
+  ].filter((p): p is string => Boolean(p));
+
+  const modelDir = modelCandidates.find(
+    (dir) =>
+      existsSync(path.join(dir, "model.int8.onnx")) &&
+      existsSync(path.join(dir, "tokens.txt")),
+  );
+  if (!modelDir) return null;
+
+  const isWin = process.platform === "win32";
+  const venvBinRel = isWin
+    ? path.join("Scripts", "python.exe")
+    : path.join("bin", "python");
+  const pythonCandidates = [
+    process.env.SKYDIVE_VOICE_PYTHON?.trim(),
+    path.join(home, ".linger-skydive", "venv", venvBinRel),
+    path.join(repoRoot, ".venv", venvBinRel),
+  ].filter((p): p is string => Boolean(p));
+
+  const pythonBin = pythonCandidates.find((p) => existsSync(p));
+  if (!pythonBin) return null;
+
+  return { pythonBin, modelDir, scriptPath };
+}
+
+async function resolveAcousticLiveSttSidecar(
+  options: LiveEvalOptions,
+  fetchImpl: typeof fetch,
+): Promise<ManagedLocalSttSidecar | null> {
+  if (options.sttAdapter) {
+    return {
+      adapter: options.sttAdapter,
+      async close() {},
+    };
+  }
+
+  const explicitSttBaseUrl =
+    options.sttBaseUrl?.trim() || process.env.SKYDIVE_STT_BASE_URL?.trim();
+  if (explicitSttBaseUrl) {
+    const adapter = new OpenAiCompatibleSttAdapter({
+      baseUrl: explicitSttBaseUrl,
+      model:
+        options.sttModel?.trim() ||
+        process.env.SKYDIVE_STT_MODEL?.trim() ||
+        "sensevoice-small-int8",
+      apiKey:
+        options.sttApiKey?.trim() ||
+        process.env.SKYDIVE_STT_API_KEY?.trim() ||
+        "",
+      preferredSampleRate: 24_000,
+      fetchFn: fetchImpl,
+    });
+    return {
+      adapter,
+      async close() {},
+    };
+  }
+
+  const localInstall = findLocalSenseVoicePythonAndModel();
+  if (!localInstall) return null;
+
+  const child: ChildProcess = spawn(
+    localInstall.pythonBin,
+    [
+      localInstall.scriptPath,
+      "--serve",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "0",
+      "--model-dir",
+      localInstall.modelDir,
+    ],
+    {
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+
+  let readyBaseUrl: string;
+  try {
+    readyBaseUrl = await new Promise<string>((resolve, reject) => {
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      const timer = setTimeout(() => {
+        reject(
+          new Error(
+            `Timed out starting local SenseVoice STT sidecar (${stderrBuf.slice(0, 200)})`,
+          ),
+        );
+      }, 15_000);
+      timer.unref?.();
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdoutBuf += chunk.toString("utf8");
+        for (const line of stdoutBuf.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("{")) continue;
+          try {
+            const parsed = JSON.parse(trimmed) as {
+              readonly event?: unknown;
+              readonly baseUrl?: unknown;
+            };
+            if (
+              parsed.event === "ready" &&
+              typeof parsed.baseUrl === "string"
+            ) {
+              clearTimeout(timer);
+              resolve(parsed.baseUrl);
+              return;
+            }
+          } catch {
+            // Wait for complete JSON line.
+          }
+        }
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderrBuf += chunk.toString("utf8");
+      });
+      child.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(
+          new Error(
+            `Local SenseVoice STT exited early (${String(code)}): ${stderrBuf.slice(0, 200)}`,
+          ),
+        );
+      });
+    });
+  } catch {
+    child.kill("SIGTERM");
+    return null;
+  }
+
+  const adapter = new OpenAiCompatibleSttAdapter({
+    baseUrl: readyBaseUrl,
+    model: "sensevoice-small-int8",
+    preferredSampleRate: 24_000,
+    fetchFn: fetchImpl,
+  });
+
+  return {
+    adapter,
+    async close() {
+      if (child.exitCode === null && !child.killed) {
+        child.kill("SIGTERM");
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Ignore
+            }
+            resolve();
+          }, 1_500);
+          timer.unref?.();
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+    },
+  };
+}
+
+async function transcribePcm24kViaVoiceSession(
+  pcm24kBytes: Uint8Array,
+  sttAdapter: SttAdapter,
+  lang: ArenaLocale,
+): Promise<string> {
+  if (pcm24kBytes.byteLength < 960) return "";
+  let capturedTranscript = "";
+  const voiceSession = new VoiceSessionController({
+    sttAdapter,
+    voiceMode: "push-to-talk",
+    handsFree: false,
+    useNeuralVad: false,
+    minVoicedMs: 120,
+    vadOptions: {
+      sampleRate: 24_000,
+      energyThresholdDb: -45,
+    },
+    isAgentBusy: () => false,
+    onSendAudioClear: () => {},
+    onTranscript: (text) => {
+      capturedTranscript = text.trim();
+    },
+    onStopRequested: () => {},
+  });
+
+  try {
+    voiceSession.handleAudioStart(24_000, true);
+    const frameBytes = 960; // 20 ms @ 24 kHz mono PCM16
+    let seq = 0;
+    for (
+      let offset = 0;
+      offset < pcm24kBytes.byteLength;
+      offset += frameBytes
+    ) {
+      seq += 1;
+      const chunk = pcm24kBytes.subarray(
+        offset,
+        Math.min(pcm24kBytes.byteLength, offset + frameBytes),
+      );
+      voiceSession.handleMicPcm16(chunk, seq);
+    }
+    const returned = await voiceSession.handleAudioEnd(true);
+    const resolved = (returned ?? capturedTranscript).trim();
+    if (resolved.length > 0) {
+      return resolved;
+    }
+    // Fallback direct WAV transcription if clip envelope had soft onset below EnergyVAD floor
+    const { encodePcm16ToWav } = await import(
+      "../../../packages/core/dist/index.js"
+    );
+    const wav = encodePcm16ToWav(pcm24kBytes, 24_000, 1);
+    const direct = await sttAdapter.transcribe(wav, {
+      language: lang === "zh" ? "zh" : "en",
+    });
+    return direct.text.trim();
+  } catch {
+    return "";
+  } finally {
+    voiceSession.dispose();
+  }
+}
+
 export async function runArenaLiveEval(
   options: LiveEvalOptions,
 ): Promise<LiveEvalReport> {
   const lang: ArenaLocale = options.lang ?? "zh";
   const seed = options.seed ?? OFFICIAL_ARENA_SEED;
+  const audioMode: ArenaEvalAudioMode =
+    options.audioMode ?? DEFAULT_LIVE_EVAL_AUDIO_MODE;
+  const arenaMode: ArenaEvalGameMode =
+    options.arenaMode ?? DEFAULT_LIVE_EVAL_ARENA_MODE;
   const maxSteps = options.maxSteps ?? DEFAULT_LIVE_EVAL_MAX_STEPS;
   const stepTimeoutMs =
     options.stepTimeoutMs ?? DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS;
@@ -2528,11 +3009,20 @@ export async function runArenaLiveEval(
     options.dailyTokenBudget ?? DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const now = options.now ?? (() => Date.now());
-  const secrets = options.vlm.apiKey ? [options.vlm.apiKey] : [];
+  const secrets = [options.vlm.apiKey, options.sttApiKey ?? ""].filter(
+    (s) => s.trim().length > 0,
+  );
 
   if (!Number.isInteger(maxSteps) || maxSteps < 1) {
     throw new Error(`maxSteps must be a positive integer, received ${maxSteps}`);
   }
+
+  const effectiveCoordinateSpace: ResolvedCoordinateSpace =
+    resolveEffectiveCoordinateSpace(
+      "auto",
+      "openai-compatible",
+      options.vlm.model,
+    );
 
   const tasks = resolveSelectedTasks(options.taskCodes);
   const resolvedRoot = path.resolve(options.arenaRoot);
@@ -2544,7 +3034,15 @@ export async function runArenaLiveEval(
     /\/chat\/completions\/?$/i,
     "",
   );
-  const voiceManifestMap = loadArenaVoiceManifestMap(arenaRootDir);
+  // Strictly forbid reading `voice/manifest.json` in `acoustic-live` mode!
+  const voiceManifestMap =
+    audioMode === "manifest-oracle"
+      ? loadArenaVoiceManifestMap(arenaRootDir)
+      : new Map<string, string>();
+  const sttSidecar =
+    audioMode === "acoustic-live"
+      ? await resolveAcousticLiveSttSidecar(options, fetchImpl)
+      : null;
   const staticServer = await startArenaStaticServer(arenaRootDir);
 
   const taskResults: LiveEvalTaskResult[] = [];
@@ -2598,6 +3096,9 @@ export async function runArenaLiveEval(
         );
         await page.goto(taskUrl);
         await page.enterTaskStageIfLobby(task, lang, seed);
+        if (page.configureArenaMode) {
+          await page.configureArenaMode(arenaMode);
+        }
 
         const guidePrompt = await page.dismissAgentGuide();
         let pageContext = await page.extractPageContext();
@@ -2829,32 +3330,72 @@ export async function runArenaLiveEval(
             for (const rawCue of cues) {
               const trimmedRaw = rawCue.trim();
               if (!trimmedRaw) continue;
-              let resolvedCue = trimmedRaw;
+              let resolvedCue = "";
               let onsetAnchorTag = "";
-              const pcmMatch =
+              let isPitchCue = false;
+
+              const pcmLiveMatch =
+                /^__pcm16_24k_b64__:([A-Za-z0-9+/=]+)(?:@(\d+)ms)?$/i.exec(
+                  trimmedRaw,
+                );
+              const pcmOracleMatch =
                 /^__pcm_sha256__:([0-9a-f]{64})(?:@(\d+)ms)?$/i.exec(
                   trimmedRaw,
                 );
-              if (pcmMatch?.[1]) {
-                const mapped = voiceManifestMap.get(pcmMatch[1].toLowerCase());
-                if (!mapped) continue;
-                resolvedCue = mapped;
-                const ageMs = pcmMatch[2] ? Number(pcmMatch[2]) : 0;
+
+              if (pcmLiveMatch?.[1]) {
+                if (audioMode === "acoustic-live" && sttSidecar) {
+                  const pcmBytes = new Uint8Array(
+                    Buffer.from(pcmLiveMatch[1], "base64"),
+                  );
+                  resolvedCue = await transcribePcm24kViaVoiceSession(
+                    pcmBytes,
+                    sttSidecar.adapter,
+                    lang,
+                  );
+                }
+                const ageMs = pcmLiveMatch[2] ? Number(pcmLiveMatch[2]) : 0;
                 const onsetMs =
                   drainAtMs - (Number.isFinite(ageMs) ? Math.max(0, ageMs) : 0);
                 const anchorSeq = resolveAnchorFrameSeq(onsetMs);
                 if (anchorSeq !== undefined) {
                   onsetAnchorTag = ` (voice_onset_frame=seq#${String(anchorSeq)})`;
                 }
+              } else if (pcmOracleMatch?.[1]) {
+                if (audioMode !== "manifest-oracle") {
+                  continue;
+                }
+                const mapped = voiceManifestMap.get(
+                  pcmOracleMatch[1].toLowerCase(),
+                );
+                if (!mapped) continue;
+                resolvedCue = mapped;
+                const ageMs = pcmOracleMatch[2] ? Number(pcmOracleMatch[2]) : 0;
+                const onsetMs =
+                  drainAtMs - (Number.isFinite(ageMs) ? Math.max(0, ageMs) : 0);
+                const anchorSeq = resolveAnchorFrameSeq(onsetMs);
+                if (anchorSeq !== undefined) {
+                  onsetAnchorTag = ` (voice_onset_frame=seq#${String(anchorSeq)})`;
+                }
+              } else if (trimmedRaw.startsWith("[AUDIO PITCH]")) {
+                isPitchCue = true;
+                resolvedCue = trimmedRaw;
+              } else {
+                resolvedCue = trimmedRaw;
               }
+
               if (resolvedCue.length > 0) {
-                const formatted = `[Arena spoken audio cue${onsetAnchorTag}]: ${resolvedCue}`;
+                const formatted = isPitchCue
+                  ? resolvedCue
+                  : `[Arena spoken audio cue${onsetAnchorTag}]: ${resolvedCue}`;
                 recentSpokenCues.push(formatted);
                 if (recentSpokenCues.length > 12) {
                   recentSpokenCues.splice(0, recentSpokenCues.length - 12);
                 }
                 if (host.isRunning) {
-                  host.pushLiveSpeech(formatted, { preempt: false });
+                  // Spoken task updates preempt stale queued Fast actions in real time,
+                  // whereas continuous musical pitch observations wake `wait` non-destructively.
+                  host.pushLiveSpeech(formatted, { preempt: !isPitchCue });
                 }
               }
             }
@@ -3040,6 +3581,8 @@ export async function runArenaLiveEval(
             lang,
             seed,
             pageContext,
+            coordinateSpace: effectiveCoordinateSpace,
+            arenaMode,
           });
           let lastDoneSummary: string | undefined;
           let fallbackInputTokens = 0;
@@ -3255,6 +3798,9 @@ export async function runArenaLiveEval(
       options.onTaskComplete?.(taskResult);
     }
   } finally {
+    if (sttSidecar) {
+      await sttSidecar.close().catch(() => {});
+    }
     await staticServer.close();
     if (options.browserFactory.close) {
       await options.browserFactory.close();
@@ -3268,6 +3814,14 @@ export async function runArenaLiveEval(
       const passedTasks = dimTasks.filter((t) => t.passed === true).length;
       const failedTasks = dimTasks.filter((t) => t.passed === false).length;
       const unknownTasks = dimTasks.filter((t) => t.passed === "unknown").length;
+      const scoredTasks = dimTasks.filter(
+        (t) => typeof t.score === "number" && Number.isFinite(t.score),
+      ).length;
+      const avgScore =
+        dimTasks.length > 0
+          ? dimTasks.reduce((acc, t) => acc + (t.score ?? 0), 0) /
+            dimTasks.length
+          : 0;
       return {
         dimension: dim,
         labelEn: meta.labelEn,
@@ -3277,6 +3831,8 @@ export async function runArenaLiveEval(
         failedTasks,
         unknownTasks,
         passRate: dimTasks.length > 0 ? passedTasks / dimTasks.length : 0,
+        avgScore,
+        scoredTasks,
         avgSteps: computeAvg(dimTasks.map((t) => t.stepsTaken)),
         avgDurationMs: computeAvg(dimTasks.map((t) => t.durationMs)),
         totalTokens: dimTasks.reduce(
@@ -3290,6 +3846,14 @@ export async function runArenaLiveEval(
   const passedTasks = taskResults.filter((t) => t.passed === true).length;
   const failedTasks = taskResults.filter((t) => t.passed === false).length;
   const unknownTasks = taskResults.filter((t) => t.passed === "unknown").length;
+  const scoredTasks = taskResults.filter(
+    (t) => typeof t.score === "number" && Number.isFinite(t.score),
+  ).length;
+  const avgScore =
+    taskResults.length > 0
+      ? taskResults.reduce((acc, t) => acc + (t.score ?? 0), 0) /
+        taskResults.length
+      : 0;
   const totalPromptTokens = taskResults.reduce(
     (acc, t) => acc + t.promptTokens,
     0,
@@ -3316,6 +3880,8 @@ export async function runArenaLiveEval(
     failedTasks,
     unknownTasks,
     passRate: taskResults.length > 0 ? passedTasks / taskResults.length : 0,
+    avgScore,
+    scoredTasks,
     avgSteps: computeAvg(taskResults.map((t) => t.stepsTaken)),
     avgDurationMs: computeAvg(taskResults.map((t) => t.durationMs)),
     totalPromptTokens,
@@ -3342,6 +3908,9 @@ export async function runArenaLiveEval(
     ...(snapshots[0]?.activeProviderProfile
       ? { activeProviderProfile: snapshots[0].activeProviderProfile }
       : {}),
+    coordinateSpace: effectiveCoordinateSpace,
+    audioMode,
+    arenaMode,
     model: scrubSecrets(options.vlm.model, secrets),
     lang,
     seed,
@@ -3378,7 +3947,10 @@ interface PlaywrightBrowserLike {
 }
 
 interface PlaywrightContextLike {
-  addInitScript?(script: (() => void) | string): Promise<void>;
+  addInitScript?<A = undefined>(
+    script: ((arg: A) => void) | string,
+    arg?: A,
+  ): Promise<void>;
   newPage(): Promise<PlaywrightPageLike>;
   close(): Promise<void>;
 }
@@ -3471,17 +4043,19 @@ export async function createPlaywrightLiveEvalBrowser(
   playwright: PlaywrightLike,
   options: {
     readonly headless: boolean;
+    readonly audioMode?: ArenaEvalAudioMode;
     readonly windowPosition?: { readonly x: number; readonly y: number };
     readonly windowSize?: { readonly width: number; readonly height: number };
   },
 ): Promise<LiveEvalBrowserFactory> {
-  const chromeCandidates = [
-    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?.trim(),
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ].filter((p): p is string => Boolean(p));
-  const existingChrome = chromeCandidates.find((p) => existsSync(p));
+  const existingChrome = resolveSystemChromiumExecutable(process.env);
+  const effectiveAudioMode: ArenaEvalAudioMode =
+    options.audioMode ?? DEFAULT_LIVE_EVAL_AUDIO_MODE;
 
-  const launchArgs = ["--enable-unsafe-swiftshader"];
+  const launchArgs = [
+    "--enable-unsafe-swiftshader",
+    "--autoplay-policy=no-user-gesture-required",
+  ];
   if (!options.headless && options.windowPosition) {
     launchArgs.push(
       `--window-position=${options.windowPosition.x},${options.windowPosition.y}`,
@@ -3508,7 +4082,7 @@ export async function createPlaywrightLiveEvalBrowser(
         },
       });
       if (typeof context.addInitScript === "function") {
-        await context.addInitScript(() => {
+        await context.addInitScript((audioMode: ArenaEvalAudioMode) => {
           interface SpokenCueRecord {
             readonly seq: number;
             readonly text: string;
@@ -3518,7 +4092,40 @@ export async function createPlaywrightLiveEvalBrowser(
             readonly sampleRate: number;
             readonly numberOfChannels: number;
             readonly length: number;
+            readonly duration?: number;
             getChannelData(channel: number): Float32Array;
+          }
+          interface BiquadFilterLike {
+            type: string;
+            readonly frequency: { value: number };
+            readonly Q: { value: number };
+            connect(dest: unknown): unknown;
+          }
+          interface AnalyserLike {
+            fftSize: number;
+            getFloatTimeDomainData(array: Float32Array): void;
+            connect(dest: unknown): unknown;
+          }
+          interface GainNodeLike {
+            readonly gain: { value: number };
+            connect(dest: unknown): unknown;
+          }
+          interface AudioContextLike {
+            readonly currentTime: number;
+            readonly sampleRate: number;
+            readonly destination: unknown;
+            __skydivePitchTapped?: boolean;
+            createBiquadFilter(): BiquadFilterLike;
+            createAnalyser(): AnalyserLike;
+            createGain(): GainNodeLike;
+          }
+          interface AudioNodeProtoLike {
+            readonly context?: AudioContextLike | null;
+            connect(
+              destination: unknown,
+              output?: number,
+              input?: number,
+            ): unknown;
           }
           interface AudioBufferSourceLike {
             readonly buffer?: AudioBufferLike | null;
@@ -3530,8 +4137,12 @@ export async function createPlaywrightLiveEvalBrowser(
           const g = globalThis as unknown as {
             __skydiveSpokenCues?: SpokenCueRecord[];
             __skydiveSpokenCueSeq?: number;
+            btoa?: (bin: string) => string;
             speechSynthesis?: {
               speak?: (utterance: { readonly text?: unknown }) => void;
+            };
+            AudioNode?: {
+              readonly prototype?: AudioNodeProtoLike;
             };
             AudioBufferSourceNode?: {
               readonly prototype?: AudioBufferSourceLike;
@@ -3547,6 +4158,7 @@ export async function createPlaywrightLiveEvalBrowser(
           };
           g.__skydiveSpokenCues = [];
           g.__skydiveSpokenCueSeq = 0;
+          let activeSpeechClips = 0;
 
           const pushCue = (text: string, onsetPerfMs?: number): void => {
             if (!text) return;
@@ -3556,6 +4168,18 @@ export async function createPlaywrightLiveEvalBrowser(
               text,
               ...(onsetPerfMs !== undefined ? { onsetPerfMs } : {}),
             });
+          };
+
+          const encodeBase64 = (bytes: Uint8Array): string => {
+            let binary = "";
+            const chunk = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunk) {
+              const sub = bytes.subarray(i, Math.min(bytes.length, i + chunk));
+              for (let j = 0; j < sub.length; j += 1) {
+                binary += String.fromCharCode(sub[j] ?? 0);
+              }
+            }
+            return typeof g.btoa === "function" ? g.btoa(binary) : "";
           };
 
           const synth = g.speechSynthesis;
@@ -3570,7 +4194,205 @@ export async function createPlaywrightLiveEvalBrowser(
             };
           }
 
-          // Also capture Web Audio 24 kHz mono PCM16 voice clips at actual playback onset.
+          // Causal black-box Web Audio YIN pitch tap at AudioContext.destination
+          // for pure-melody challenges (B2 Chorus, E1 Duet).
+          const noteNames = [
+            "C",
+            "C#",
+            "D",
+            "D#",
+            "E",
+            "F",
+            "F#",
+            "G",
+            "G#",
+            "A",
+            "A#",
+            "B",
+          ];
+          const yinEstimateHz = (
+            samples: Float32Array,
+            sr: number,
+          ): number | null => {
+            let sumSq = 0;
+            for (let i = 0; i < samples.length; i += 1) {
+              const v = samples[i] ?? 0;
+              sumSq += v * v;
+            }
+            if (Math.sqrt(sumSq / samples.length) < 0.012) return null;
+            const minTau = Math.max(2, Math.floor(sr / 880));
+            const maxTau = Math.min(
+              Math.floor(samples.length / 2),
+              Math.ceil(sr / 240),
+            );
+            if (maxTau <= minTau + 2) return null;
+            const win = samples.length - maxTau;
+            const cmnd = new Float32Array(maxTau + 1);
+            cmnd[0] = 1;
+            let runSum = 0;
+            for (let tau = 1; tau <= maxTau; tau += 1) {
+              let d = 0;
+              for (let j = 0; j < win; j += 1) {
+                const diff = (samples[j] ?? 0) - (samples[j + tau] ?? 0);
+                d += diff * diff;
+              }
+              runSum += d;
+              cmnd[tau] = runSum > 0 ? (d * tau) / runSum : 1;
+            }
+            let bestTau = -1;
+            for (let tau = minTau; tau <= maxTau; tau += 1) {
+              if ((cmnd[tau] ?? 1) < 0.18) {
+                while (
+                  tau + 1 <= maxTau &&
+                  (cmnd[tau + 1] ?? 1) < (cmnd[tau] ?? 1)
+                ) {
+                  tau += 1;
+                }
+                bestTau = tau;
+                break;
+              }
+            }
+            if (bestTau < 0) return null;
+            let refined = bestTau;
+            if (bestTau > 1 && bestTau < maxTau) {
+              const s0 = cmnd[bestTau - 1] ?? 0;
+              const s1 = cmnd[bestTau] ?? 0;
+              const s2 = cmnd[bestTau + 1] ?? 0;
+              const denom = 2 * (2 * s1 - s2 - s0);
+              if (Math.abs(denom) > 1e-6) {
+                refined = bestTau + (s2 - s0) / denom;
+              }
+            }
+            const hz = sr / Math.max(1, refined);
+            return Number.isFinite(hz) && hz >= 230 && hz <= 900 ? hz : null;
+          };
+
+          const nodeProto = g.AudioNode?.prototype;
+          if (
+            audioMode === "acoustic-live" &&
+            nodeProto &&
+            typeof nodeProto.connect === "function"
+          ) {
+            const origConnect = nodeProto.connect;
+            let internalTapConnect = false;
+            nodeProto.connect = function (
+              this: AudioNodeProtoLike,
+              destination: unknown,
+              output?: number,
+              input?: number,
+            ): unknown {
+              const res =
+                input !== undefined
+                  ? origConnect.call(this, destination, output, input)
+                  : output !== undefined
+                    ? origConnect.call(this, destination, output)
+                    : origConnect.call(this, destination);
+              const ctx = this.context;
+              if (
+                !internalTapConnect &&
+                ctx &&
+                destination === ctx.destination &&
+                !ctx.__skydivePitchTapped &&
+                typeof ctx.createBiquadFilter === "function" &&
+                typeof ctx.createAnalyser === "function" &&
+                typeof ctx.createGain === "function"
+              ) {
+                ctx.__skydivePitchTapped = true;
+                try {
+                  internalTapConnect = true;
+                  const hp = ctx.createBiquadFilter();
+                  hp.type = "highpass";
+                  hp.frequency.value = 235;
+                  hp.Q.value = 0.707;
+                  const analyser = ctx.createAnalyser();
+                  analyser.fftSize = 2048;
+                  const zeroGain = ctx.createGain();
+                  zeroGain.gain.value = 0;
+                  origConnect.call(this, hp);
+                  hp.connect(analyser);
+                  analyser.connect(zeroGain);
+                  zeroGain.connect(ctx.destination);
+
+                  const buf = new Float32Array(2048);
+                  let candidateMidi = -1;
+                  let candidateFrames = 0;
+                  let lastEmittedMidi = -1;
+                  let silentFrames = 0;
+                  const phraseNotes: string[] = [];
+                  const flushPhrase = (): void => {
+                    if (phraseNotes.length === 0) return;
+                    const seqText = phraseNotes.splice(0, phraseNotes.length);
+                    pushCue(`[AUDIO PITCH] ${seqText.join(" -> ")}`);
+                  };
+
+                  let prevRms = 0;
+                  const pitchTimer = setInterval(() => {
+                    if ((ctx as { readonly state?: string }).state === "closed") {
+                      flushPhrase();
+                      clearInterval(pitchTimer);
+                      return;
+                    }
+                    if (activeSpeechClips > 0) {
+                      candidateMidi = -1;
+                      candidateFrames = 0;
+                      return;
+                    }
+                    analyser.getFloatTimeDomainData(buf);
+                    let sumSq = 0;
+                    for (let i = 0; i < buf.length; i += 1) {
+                      const v = buf[i] ?? 0;
+                      sumSq += v * v;
+                    }
+                    const curRms = Math.sqrt(sumSq / buf.length);
+                    if (prevRms > 0.01 && curRms > prevRms * 1.45) {
+                      // Re-articulated note attack onset allows repeated identical notes.
+                      lastEmittedMidi = -1;
+                    }
+                    prevRms = curRms;
+                    const hz = yinEstimateHz(buf, ctx.sampleRate || 48_000);
+                    if (hz === null) {
+                      silentFrames += 1;
+                      candidateMidi = -1;
+                      candidateFrames = 0;
+                      if (silentFrames >= 2) {
+                        lastEmittedMidi = -1;
+                      }
+                      if (silentFrames >= 10 && phraseNotes.length > 0) {
+                        flushPhrase();
+                      }
+                      return;
+                    }
+                    silentFrames = 0;
+                    const midi = Math.round(69 + 12 * Math.log2(hz / 440));
+                    if (midi === candidateMidi) {
+                      candidateFrames += 1;
+                    } else {
+                      candidateMidi = midi;
+                      candidateFrames = 1;
+                    }
+                    if (candidateFrames >= 2 && midi !== lastEmittedMidi) {
+                      lastEmittedMidi = midi;
+                      const oct = Math.floor(midi / 12) - 1;
+                      const nm = noteNames[((midi % 12) + 12) % 12] ?? "C";
+                      phraseNotes.push(
+                        `${nm}${String(oct)}(${String(Math.round(hz))}Hz)`,
+                      );
+                      if (phraseNotes.length >= 5) {
+                        flushPhrase();
+                      }
+                    }
+                  }, 25);
+                } catch {
+                  // Ignore non-standard Web Audio tap failures.
+                } finally {
+                  internalTapConnect = false;
+                }
+              }
+              return res;
+            };
+          }
+
+          // Capture Web Audio 24 kHz mono PCM16 voice clips at actual causal playback onset.
           const proto = g.AudioBufferSourceNode?.prototype;
           if (
             proto &&
@@ -3589,58 +4411,124 @@ export async function createPlaywrightLiveEvalBrowser(
               const buf = this.buffer;
               if (
                 buf &&
-                buf.numberOfChannels === 1 &&
-                buf.sampleRate === 24_000 &&
-                buf.length >= 1_200 &&
-                g.crypto?.subtle
+                buf.numberOfChannels >= 1 &&
+                buf.sampleRate >= 8_000 &&
+                buf.length >= Math.floor(buf.sampleRate * 0.15)
               ) {
                 try {
+                  const srcRate = buf.sampleRate;
                   const ch = buf.getChannelData(0);
-                  const pcmBytes = new Uint8Array(ch.length * 2);
+                  const startSample =
+                    typeof offset === "number" && offset > 0
+                      ? Math.min(ch.length, Math.floor(offset * srcRate))
+                      : 0;
+                  const maxSamples =
+                    typeof duration === "number" && duration > 0
+                      ? Math.floor(duration * srcRate)
+                      : ch.length - startSample;
+                  const slice = ch.subarray(
+                    startSample,
+                    Math.min(ch.length, startSample + Math.max(0, maxSamples)),
+                  );
+
+                  const targetLen =
+                    srcRate === 24_000
+                      ? slice.length
+                      : Math.max(
+                          1,
+                          Math.round((slice.length * 24_000) / srcRate),
+                        );
+                  const pcmBytes = new Uint8Array(targetLen * 2);
                   const view = new DataView(pcmBytes.buffer);
-                  for (let i = 0; i < ch.length; i += 1) {
-                    const sample = ch[i] ?? 0;
+                  let sumSq = 0;
+                  for (let i = 0; i < targetLen; i += 1) {
+                    const srcIdx =
+                      srcRate === 24_000
+                        ? i
+                        : Math.min(
+                            slice.length - 1,
+                            Math.floor((i * srcRate) / 24_000),
+                          );
+                    const sample = slice[srcIdx] ?? 0;
+                    sumSq += sample * sample;
                     const s16 = Math.max(
                       -32_768,
                       Math.min(32_767, Math.round(sample * 32_768)),
                     );
                     view.setInt16(i * 2, s16, true);
                   }
-                  const nowAudioSec = this.context?.currentTime ?? 0;
-                  const delayMs =
-                    typeof when === "number" && when > nowAudioSec
-                      ? Math.round((when - nowAudioSec) * 1000)
-                      : 0;
-                  let cancelled = false;
-                  let timerId: ReturnType<typeof setTimeout> | undefined;
-                  this.__skydiveCueCancel = () => {
-                    cancelled = true;
-                    if (timerId !== undefined) {
-                      clearTimeout(timerId);
-                      timerId = undefined;
-                    }
-                  };
-                  const subtle = g.crypto.subtle;
-                  const emitAtOnset = (): void => {
-                    if (cancelled) return;
-                    const onsetPerfMs = Math.round(performance.now());
-                    void subtle
-                      .digest("SHA-256", pcmBytes)
-                      .then((hashBuf) => {
-                        if (cancelled) return;
-                        const bytes = new Uint8Array(hashBuf);
-                        let hex = "";
-                        for (let i = 0; i < bytes.length; i += 1) {
-                          hex += (bytes[i] ?? 0).toString(16).padStart(2, "0");
+                  const rms =
+                    targetLen > 0 ? Math.sqrt(sumSq / targetLen) : 0;
+
+                  if (rms >= 0.004 && targetLen >= 2_400) {
+                    const nowAudioSec = this.context?.currentTime ?? 0;
+                    const delayMs =
+                      typeof when === "number" && when > nowAudioSec
+                        ? Math.round((when - nowAudioSec) * 1000)
+                        : 0;
+                    const playDurationMs = Math.round(
+                      (targetLen / 24_000) * 1000,
+                    );
+                    let cancelled = false;
+                    let speechActive = false;
+                    let timerId: ReturnType<typeof setTimeout> | undefined;
+                    let endTimerId: ReturnType<typeof setTimeout> | undefined;
+                    this.__skydiveCueCancel = () => {
+                      cancelled = true;
+                      if (speechActive) {
+                        speechActive = false;
+                        activeSpeechClips = Math.max(0, activeSpeechClips - 1);
+                      }
+                      if (timerId !== undefined) {
+                        clearTimeout(timerId);
+                        timerId = undefined;
+                      }
+                      if (endTimerId !== undefined) {
+                        clearTimeout(endTimerId);
+                        endTimerId = undefined;
+                      }
+                    };
+                    const emitAtOnset = (): void => {
+                      if (cancelled) return;
+                      speechActive = true;
+                      activeSpeechClips += 1;
+                      endTimerId = setTimeout(() => {
+                        if (speechActive) {
+                          speechActive = false;
+                          activeSpeechClips = Math.max(
+                            0,
+                            activeSpeechClips - 1,
+                          );
                         }
-                        pushCue(`__pcm_sha256__:${hex}`, onsetPerfMs);
-                      })
-                      .catch(() => {});
-                  };
-                  if (delayMs <= 0) {
-                    emitAtOnset();
-                  } else {
-                    timerId = setTimeout(emitAtOnset, delayMs);
+                      }, playDurationMs);
+                      const onsetPerfMs = Math.round(performance.now());
+                      if (audioMode === "manifest-oracle" && g.crypto?.subtle) {
+                        void g.crypto.subtle
+                          .digest("SHA-256", pcmBytes)
+                          .then((hashBuf) => {
+                            if (cancelled) return;
+                            const bytes = new Uint8Array(hashBuf);
+                            let hex = "";
+                            for (let i = 0; i < bytes.length; i += 1) {
+                              hex += (bytes[i] ?? 0)
+                                .toString(16)
+                                .padStart(2, "0");
+                            }
+                            pushCue(`__pcm_sha256__:${hex}`, onsetPerfMs);
+                          })
+                          .catch(() => {});
+                      } else if (audioMode === "acoustic-live") {
+                        const b64 = encodeBase64(pcmBytes);
+                        if (b64.length > 0) {
+                          pushCue(`__pcm16_24k_b64__:${b64}`, onsetPerfMs);
+                        }
+                      }
+                    };
+                    if (delayMs <= 0) {
+                      emitAtOnset();
+                    } else {
+                      timerId = setTimeout(emitAtOnset, delayMs);
+                    }
                   }
                 } catch {
                   // Ignore non-standard audio buffer access errors.
@@ -3677,7 +4565,7 @@ export async function createPlaywrightLiveEvalBrowser(
               }
             };
           }
-        });
+        }, effectiveAudioMode);
       }
       const page = await context.newPage();
       const violations: string[] = [];
@@ -3763,6 +4651,42 @@ export async function createPlaywrightLiveEvalBrowser(
             }
             await tile.click();
             await page.waitForTimeout(300);
+          }
+        },
+        async configureArenaMode(mode: ArenaEvalGameMode): Promise<void> {
+          if (mode === "ladder") return;
+          // `cups.html` uses `#modes .mode[data-v="drill"]` for single-level runs.
+          const cupDrillBtn = await resolveLocator(
+            '#modes .mode[data-v="drill"]',
+          );
+          if (
+            (await cupDrillBtn.count()) > 0 &&
+            (await cupDrillBtn.isVisible())
+          ) {
+            await cupDrillBtn.click().catch(() => {});
+            await page.waitForTimeout(100);
+            return;
+          }
+          // `arena.js` tasks open `#choose` -> `#mode [data-value="single"]` -> `#save`.
+          const chooseBtn = await resolveLocator("#choose");
+          if ((await chooseBtn.count()) > 0 && (await chooseBtn.isVisible())) {
+            await chooseBtn.click().catch(() => {});
+            await page.waitForTimeout(120);
+            const singleBtn = await resolveLocator(
+              '#mode [data-value="single"]',
+            );
+            if (
+              (await singleBtn.count()) > 0 &&
+              (await singleBtn.isVisible())
+            ) {
+              await singleBtn.click().catch(() => {});
+              await page.waitForTimeout(80);
+            }
+            const saveBtn = await resolveLocator("#save");
+            if ((await saveBtn.count()) > 0 && (await saveBtn.isVisible())) {
+              await saveBtn.click().catch(() => {});
+              await page.waitForTimeout(120);
+            }
           }
         },
         async dismissAgentGuide(): Promise<string> {
@@ -3887,6 +4811,9 @@ export async function createPlaywrightLiveEvalBrowser(
             }
             interface DomWindowLike {
               readonly __arenaResult?: unknown;
+              readonly localStorage?: {
+                getItem(key: string): string | null;
+              };
               getComputedStyle(el: DomElementLike): {
                 readonly display: string;
                 readonly visibility: string;
@@ -3921,22 +4848,103 @@ export async function createPlaywrightLiveEvalBrowser(
                 }
                 return "";
               };
-              const arenaResult = w.__arenaResult ?? null;
-              const doneEl = d.querySelector(".done, [data-done='true']");
-              const doneSelectorVisible = isElemVisible(doneEl);
+              let arenaResult: unknown = w.__arenaResult ?? null;
+              const isFinalArenaResultDom =
+                isElemVisible(d.querySelector(".result #retry")) &&
+                !isElemVisible(d.querySelector(".result #stopRun"));
+              const isFinalCupsResultDom = isElemVisible(
+                d.querySelector("#ovResults.show #resultsCard, #rAgain"),
+              );
+
+              if (!arenaResult && w.localStorage) {
+                try {
+                  if (isFinalArenaResultDom) {
+                    const rawHist = w.localStorage.getItem("lca.2.history");
+                    const parsedHist = rawHist
+                      ? (JSON.parse(rawHist) as unknown)
+                      : null;
+                    if (Array.isArray(parsedHist) && parsedHist.length > 0) {
+                      const newest = parsedHist[0] as Record<string, unknown>;
+                      if (
+                        newest &&
+                        typeof newest.score === "number" &&
+                        Number.isFinite(newest.score)
+                      ) {
+                        const heading = visibleTextOf([".result > h2"]);
+                        arenaResult = {
+                          done: true,
+                          score: newest.score,
+                          passed: newest.score >= 700,
+                          status:
+                            heading ||
+                            `${String(newest.plan ?? "finished")} score=${String(newest.score)}`,
+                        };
+                      }
+                    }
+                  } else if (isFinalCupsResultDom) {
+                    const rawRuns = w.localStorage.getItem(
+                      "livecua.arena.A1.runs.v1.1",
+                    );
+                    const parsedRuns = rawRuns
+                      ? (JSON.parse(rawRuns) as unknown)
+                      : null;
+                    if (Array.isArray(parsedRuns) && parsedRuns.length > 0) {
+                      const latest = parsedRuns[
+                        parsedRuns.length - 1
+                      ] as Record<string, unknown>;
+                      const sum = latest?.summary as
+                        | Record<string, unknown>
+                        | undefined;
+                      if (
+                        sum &&
+                        typeof sum.score === "number" &&
+                        Number.isFinite(sum.score)
+                      ) {
+                        const maxPts =
+                          typeof sum.max === "number" && sum.max > 0
+                            ? sum.max
+                            : 1000;
+                        const normScore = Math.round(
+                          (sum.score / maxPts) * 1000,
+                        );
+                        arenaResult = {
+                          done: true,
+                          score: normScore,
+                          passed: normScore >= 700,
+                          status: `A1 cups finished (${String(sum.correct ?? 0)}/${String(sum.rounds ?? 0)}, score=${String(normScore)}/1000)`,
+                        };
+                      }
+                    }
+                  }
+                } catch {
+                  // Fall back to DOM selectors below.
+                }
+              }
+
+              const doneEl = d.querySelector(
+                ".done, [data-done='true'], .result #retry, #ovResults.show #rAgain",
+              );
+              const doneSelectorVisible =
+                isElemVisible(doneEl) &&
+                !isElemVisible(d.querySelector(".result #stopRun"));
               const resultText = visibleTextOf([
                 "#result",
                 "[data-result]",
                 ".result",
+                "#ovResults.show #resultsCard",
                 ".done",
               ]);
               const scoreText = visibleTextOf([
+                ".result > .big",
+                "#resultsCard .big",
                 "#scoreValue",
                 "#score",
                 "[data-score]",
                 ".result .score",
               ]);
               const statusText = visibleTextOf([
+                ".result > h2",
+                "#resultsCard h2",
                 "#statusValue",
                 "[data-status]",
                 ".status",
@@ -4072,7 +5080,8 @@ export async function createPlaywrightLiveEvalBrowser(
                 if (item && typeof item.text === "string" && item.text.trim()) {
                   const raw = item.text.trim();
                   if (
-                    raw.startsWith("__pcm_sha256__:") &&
+                    (raw.startsWith("__pcm_sha256__:") ||
+                      raw.startsWith("__pcm16_24k_b64__:")) &&
                     typeof item.onsetPerfMs === "number"
                   ) {
                     const ageMs = Math.max(0, nowPerfMs - item.onsetPerfMs);
