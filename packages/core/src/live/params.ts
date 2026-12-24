@@ -56,6 +56,8 @@ export interface LiveParams {
   readonly speculativeMinChars: number;
   readonly speculativeMinDeltaChars: number;
   readonly speculativeMaxPerUtterance: number;
+  /** Speculative left-click policy (`"safe_click"` executes SafetyGate-approved low-risk clicks; `"hover_only"` moves cursor and defers click). */
+  readonly speculativeClickPolicy: "safe_click" | "hover_only";
 
   readonly slowShellTimeoutMs: number;
   readonly slowMaxToolRounds: number;
@@ -129,6 +131,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   speculativeMinChars: T.earlyActionMinChars,
   speculativeMinDeltaChars: 4,
   speculativeMaxPerUtterance: T.earlyActionMaxPerUtterance,
+  speculativeClickPolicy: "safe_click",
 
   slowShellTimeoutMs: T.slowShellTimeoutMs,
   slowMaxToolRounds: T.slowMaxToolRounds,

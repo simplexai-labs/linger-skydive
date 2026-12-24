@@ -102,7 +102,7 @@ import { SkydiveControlServer } from "../transport/uds-server.js";
 import {
   hasExplicitDesktopActionIntent,
   hasScreenObservationIntent,
-  isSpokenStop,
+  triageUtterance,
   VoiceSessionController,
   type SkydiveVoiceRuntimeConfig,
   type SttAdapter,
@@ -117,7 +117,7 @@ import {
   drawPointerCrosshair,
   LiveFrameStore,
 } from "./frames.js";
-import { parseLiveLine } from "./grammar.js";
+import { parseLiveCommand, parseLiveLine } from "./grammar.js";
 import {
   applyLiveHostSettingUpdate,
   settingTriggersCompanionSync,
@@ -473,7 +473,14 @@ export class LiveSkydiveHost extends EventEmitter {
   #speechHoldEpoch = 0;
   #speechHeld = false;
   #pendingSpeechSeq: number | undefined;
+  #speechHoldStartedAtMs: number | undefined;
   #speechHoldWatchdogTimer: ReturnType<typeof setTimeout> | undefined;
+  #speechHoldMaxCapTimer: ReturnType<typeof setTimeout> | undefined;
+  #recentDroppedVoiceTimestamps: number[] = [];
+  #adaptiveHoldBypassUntilMs = 0;
+  #lastAgentSayText: string | undefined;
+  #lastAgentSayAtMs: number | undefined;
+  #directActionAbort: AbortController | undefined;
 
   #liveSpeechEpoch = 0;
   #fastStepSpeechEpoch = 0;
@@ -930,6 +937,15 @@ export class LiveSkydiveHost extends EventEmitter {
       },
       getCoordinateSpace: () => this.#resolveEffectiveCoordinateSpace(),
       getMode: () => this.#settings.mode,
+      assessSpeculativeClick: (cmd, frame) => {
+        if (this.#settings.mode !== "drive") return false;
+        const verdict = this.#executor.assessCommandSafetySync(cmd, frame);
+        return (
+          verdict !== undefined &&
+          verdict.outcome === "allow" &&
+          verdict.risk <= 0.25
+        );
+      },
     });
 
     this.#metrics.bind({
@@ -1043,22 +1059,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#sendTtsBinaryChunk(pcm24k);
       },
       onTranscript: (text) => {
-        const trimmed = text.trim();
-        this.#logger.info("skydive.voice.final", { text: trimmed });
-        this.#releaseSpeechHold();
-        if (!trimmed) return;
-        this.#sendUserCaption(trimmed, true, "voice");
-        this.emit("voiceTranscript", trimmed);
-        if (isSpokenStop(trimmed, this.isRunning || this.#loop.isSoftPaused)) {
-          this.stopSession("user_stop");
-          return;
-        }
-        void this.#runLiveTask(trimmed, "voice", {
-          fromSpeech: true,
-          allowSpokenReply: true,
-        }).then((res) => {
-          this.emit("turnCompleted", res);
-        });
+        this.#handleFinalVoiceUtterance(text);
       },
       onRealtimeTranscript: (text, isFinal) => {
         const trimmed = text.trim();
@@ -1143,7 +1144,44 @@ export class LiveSkydiveHost extends EventEmitter {
           req.signal?.removeEventListener("abort", onAbort);
         }
       },
-      onStopRequested: (reason) => {
+      onExecuteDirectActionLine: async (rawLine, mode) => {
+        const cmd = parseLiveCommand(rawLine);
+        if (!cmd) return;
+        if (cmd.kind === "control") {
+          if (cmd.verb === "wait") {
+            const ms = Math.max(
+              50,
+              Math.min(2_500, Number(cmd.args.ms ?? 250)),
+            );
+            await new Promise<void>((resolve) => {
+              const t = setTimeout(resolve, ms);
+              t.unref?.();
+            });
+          }
+          return;
+        }
+        if (cmd.kind === "gui" && mode === "guide") {
+          return;
+        }
+        const controller = new AbortController();
+        this.#directActionAbort = controller;
+        const exec = this.#customExecutor ?? this.#executor;
+        exec.beginTask();
+        try {
+          await exec.execute(cmd, this.#frameStore.latest(), controller.signal);
+        } finally {
+          await exec.endTask().catch(() => undefined);
+          if (this.#directActionAbort === controller) {
+            this.#directActionAbort = undefined;
+          }
+        }
+      },
+      onStopRequested: (reason, automatic) => {
+        if (!automatic) {
+          this.#metrics.recordVoiceTriage("stop");
+        }
+        this.#directActionAbort?.abort();
+        this.#releaseSpeechHold();
         this.stopSession(reason);
       },
       onBargeIn: () => {
@@ -1462,6 +1500,7 @@ export class LiveSkydiveHost extends EventEmitter {
   stopSession(reason: SkydiveStopReason = "user_stop"): void {
     if (reason === "shutdown") this.#retiring = true;
     this.emit("openCancelled");
+    this.#directActionAbort?.abort();
     this.#releaseSpeechHold();
     this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
@@ -4105,14 +4144,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
 
         if (msg.data.source === "voice") {
-          this.#sendUserCaption(msg.data.text, true, "voice");
-          this.emit("voiceTranscript", msg.data.text);
-          void this.#runLiveTask(msg.data.text, "voice", {
-            fromSpeech: true,
-            allowSpokenReply: true,
-          }).then((res) => {
-            this.emit("turnCompleted", res);
-          });
+          this.#handleFinalVoiceUtterance(msg.data.text);
           break;
         }
 
@@ -4208,6 +4240,15 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const ingested = this.#frameStore.ingestCompanionFrame(meta, jpegBytes);
+    if (
+      !meta.secure_input &&
+      !this.#privacyHoldActive &&
+      !this.#screenSuspended
+    ) {
+      this.#voice.sendVideoFrame(ingested.frame.jpeg, {
+        lumaDiffRatio: ingested.diffRatio,
+      });
+    }
     if (ingested.deduplicated) {
       this.#metrics.recordFrameDeduped();
       return;
@@ -4277,21 +4318,150 @@ export class LiveSkydiveHost extends EventEmitter {
       clearTimeout(this.#speechHoldWatchdogTimer);
       this.#speechHoldWatchdogTimer = undefined;
     }
+    if (this.#speechHoldMaxCapTimer !== undefined) {
+      clearTimeout(this.#speechHoldMaxCapTimer);
+      this.#speechHoldMaxCapTimer = undefined;
+    }
+  }
+
+  #acknowledgeCompanionHoldRelease(speechSeq?: number): void {
+    if (
+      speechSeq !== undefined &&
+      this.#server.isClientConnected &&
+      this.#companionCapabilities.has("speech_hold_v2")
+    ) {
+      this.#speechHoldEpoch += 1;
+      this.#sendComputerHold(false, speechSeq);
+    }
+  }
+
+  #handleFinalVoiceUtterance(rawText: string): void {
+    const now = this.#clock();
+    const trimmed = rawText.trim();
+    this.#logger.info("skydive.voice.final", { text: trimmed });
+    if (!trimmed) {
+      this.#releaseSpeechHold();
+      return;
+    }
+
+    const triage = triageUtterance(trimmed, {
+      activeTaskRunning: this.#loop.hasActiveTask,
+      mode: this.#settings.mode,
+      dictationActive: false,
+      pendingConfirm: this.#executor.hasPendingConfirmation,
+      lastSayText: this.#lastAgentSayText,
+      lastSayAtMs: this.#lastAgentSayAtMs,
+      nowMs: now,
+    });
+    this.#metrics.recordVoiceTriage(triage.decision);
+    this.#logger.info("skydive.voice.triage", {
+      decision: triage.decision,
+      reason: triage.reason,
+    });
+
+    if (triage.decision === "drop") {
+      const windowCutoff = now - 20_000;
+      this.#recentDroppedVoiceTimestamps =
+        this.#recentDroppedVoiceTimestamps.filter((ts) => ts >= windowCutoff);
+      this.#recentDroppedVoiceTimestamps.push(now);
+      if (this.#recentDroppedVoiceTimestamps.length >= 3) {
+        this.#adaptiveHoldBypassUntilMs = now + 20_000;
+      }
+      // Transient UI caption only: zero Vault, ledger, sessionHistory, or memory persistence.
+      this.#sendUserCaption(trimmed, true, "voice");
+      this.#releaseSpeechHold();
+      return;
+    }
+
+    this.#recentDroppedVoiceTimestamps = [];
+    this.#adaptiveHoldBypassUntilMs = 0;
+
+    if (triage.decision === "stop") {
+      this.#sendUserCaption(trimmed, true, "voice");
+      this.emit("voiceTranscript", trimmed);
+      this.#directActionAbort?.abort();
+      this.#releaseSpeechHold();
+      this.stopSession("user_stop");
+      return;
+    }
+
+    if (triage.decision === "steer") {
+      this.#sendUserCaption(trimmed, true, "voice");
+      this.emit("voiceTranscript", trimmed);
+      // Strict concurrency ordering (F7):
+      // 1) Increment `#liveSpeechEpoch` first so any queued/in-flight candidate is invalidated.
+      // 2) Amend active task goal + push live speech note into `LiveLoop`.
+      // 3) Release speech hold last so no stale candidate slips out before preemption.
+      this.#liveSpeechEpoch += 1;
+      const steered = this.#loop.amendActiveTask(trimmed, now);
+      this.#releaseSpeechHold();
+      if (steered) {
+        return;
+      }
+    }
+
+    this.#releaseSpeechHold();
+    this.#sendUserCaption(trimmed, true, "voice");
+    this.emit("voiceTranscript", trimmed);
+    void this.#runLiveTask(trimmed, "voice", {
+      fromSpeech: true,
+      allowSpokenReply: true,
+    }).then((res) => {
+      this.emit("turnCompleted", res);
+    });
   }
 
   #holdForSpeech(speechSeq?: number): void {
     this.#triggerRouter.onUtteranceStart();
+    if (this.#settings.mode === "guide") {
+      // Guide mode is read-only (zero pointer/keyboard actuation), so never lock computer hold.
+      this.#acknowledgeCompanionHoldRelease(speechSeq);
+      return;
+    }
+    const now = this.#clock();
+    if (
+      this.#loop.hasActiveTask &&
+      this.#settings.mode === "drive" &&
+      now < this.#adaptiveHoldBypassUntilMs
+    ) {
+      this.#metrics.recordSpeechHoldBypass();
+      this.#logger.info("skydive.voice.speech_hold_bypassed", {
+        speechSeq,
+        bypassUntilMs: this.#adaptiveHoldBypassUntilMs,
+      });
+      this.#acknowledgeCompanionHoldRelease(speechSeq);
+      return;
+    }
     this.#triggerRouter.setUserSpeaking(true);
     if (this.isRunning) {
       this.#loop.softPause(true);
     }
     this.#speechHoldEpoch += 1;
     this.#speechHeld = true;
+    this.#speechHoldStartedAtMs = now;
     if (speechSeq !== undefined) {
       this.#pendingSpeechSeq = speechSeq;
     }
     this.#sendComputerHold(true, this.#pendingSpeechSeq);
     this.#clearSpeechHoldWatchdog();
+
+    // Hard 2.5 s per-utterance hold cap (F6) so continuous room/TV audio can
+    // never starve an active Drive task indefinitely.
+    const capEpoch = this.#speechHoldEpoch;
+    const capTimer = setTimeout(() => {
+      this.#speechHoldMaxCapTimer = undefined;
+      if (this.#speechHoldEpoch !== capEpoch || !this.#speechHeld) {
+        return;
+      }
+      this.#logger.info("skydive.voice.speech_hold_cap_released", {
+        speechSeq,
+        holdEpoch: capEpoch,
+      });
+      this.#releaseSpeechHold();
+    }, 2_500);
+    capTimer.unref?.();
+    this.#speechHoldMaxCapTimer = capTimer;
+
     // In server-STT mode (Silero neural VAD on host + RMS VAD on companion),
     // a brief non-speech sound (mouse click, breath, desk noise) can trip the
     // companion's RMS detector and lock `speech_hold_v2` while Silero rightly
@@ -4490,6 +4660,11 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #releaseSpeechHold(): void {
     this.#clearSpeechHoldWatchdog();
+    if (this.#speechHoldStartedAtMs !== undefined) {
+      const heldMs = Math.max(0, this.#clock() - this.#speechHoldStartedAtMs);
+      this.#speechHoldStartedAtMs = undefined;
+      this.#metrics.recordSpeechHoldDuration(heldMs);
+    }
     this.#triggerRouter.setUserSpeaking(false);
     this.#triggerRouter.setAsrInFlight(false);
     this.#loop.softPause(false);
@@ -4865,6 +5040,8 @@ export class LiveSkydiveHost extends EventEmitter {
   #dispatchSay(text: string, speak: boolean): void {
     const trimmed = text.trim();
     if (!trimmed) return;
+    this.#lastAgentSayText = trimmed;
+    this.#lastAgentSayAtMs = this.#clock();
     const shouldSpeak = Boolean(
       speak &&
         this.#settings.spokenRepliesEnabled &&
