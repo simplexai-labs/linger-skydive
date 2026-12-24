@@ -266,7 +266,11 @@ public enum AXTreeCompactor {
         return node.replacing(children: out)
     }
 
+    private static let preserveImageTiles = ProcessInfo.processInfo.environment["SKYDIVE_AX_NAVIGATION"] == "1"
+
     private static func containsControl(_ node: AXRawNode) -> Bool {
+        // Keep geometry of image children when flattening pressable links.
+        (preserveImageTiles && node.role == "AXImage") ||
         selectableRoles.contains(node.role) || inputRoles.contains(node.role) ||
             node.actions.contains("AXPress") || node.children.contains(where: containsControl)
     }
@@ -1084,12 +1088,12 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 role == "AXCell" || role == "AXRow" ||
                 (actions.contains(kAXPressAction as String) && role != "AXWindow")
 
-            let scrollPane = Self.navigationEnabled && role == "AXScrollArea" && !rowContainsSecure
-            let isEmptyContainer = !scrollPane && Self.containerRoles.contains(role) &&
+            let navigationGeometry = Self.navigationEnabled && (role == "AXScrollArea" || role == "AXImage") && !rowContainsSecure
+            let isEmptyContainer = !navigationGeometry && Self.containerRoles.contains(role) &&
                 !isActionable && name.isEmpty && (rawValue == nil)
 
             let isInteresting = !role.isEmpty && !isEmptyContainer && (
-                scrollPane || isActionable ||
+                navigationGeometry || isActionable ||
                 !name.isEmpty ||
                 rawValue != nil ||
                 role == "AXWindow"

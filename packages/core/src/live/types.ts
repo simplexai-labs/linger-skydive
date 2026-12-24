@@ -32,6 +32,8 @@ export interface LiveFrame {
   sourceHeight?: number;
   /** Active display identifier (`meta.display_id`). */
   activeDisplayId?: number;
+  /** Native capture owner for stale pointer rejection across app switches. */
+  capturePid?: number;
   /** Active display global bounds `[x, y, width, height]` (`meta.active_display_rect`). */
   activeDisplayRect?: readonly [number, number, number, number];
   /** Composite mosaic tiles scaled proportionally into this `LiveFrame`'s `width × height` pixel space. */
@@ -74,6 +76,7 @@ export interface LiveCommand {
   /** Internal AX binding. Never parsed from model-generated commands. */
   observation?: {
     tableId: string;
+    destinationDisplay?: number;
     seq: number;
     frameGen: number;
     pid: number;

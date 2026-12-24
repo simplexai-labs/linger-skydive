@@ -1137,6 +1137,43 @@ export class CompanionExecutor implements LiveExecutor {
     signal: AbortSignal,
     startedAt: number,
   ): Promise<LiveActionResult> {
+    const moved = () => {
+      const meta = this.#latestMeta;
+      if (
+        !frame ||
+        !meta ||
+        (typeof cmd.args.x !== "number" && typeof cmd.args.x1 !== "number")
+      )
+        return false;
+      return (
+        (frame.activeDisplayId !== undefined &&
+          frame.activeDisplayId !== meta.display_id) ||
+        (frame.capturePid !== undefined &&
+          frame.capturePid !== meta.capture_pid) ||
+        !!frame.activeDisplayRect?.some(
+          (v, i) => v !== meta.active_display_rect[i],
+        )
+      );
+    };
+    if (moved())
+      return this.#finishResult(cmd, startedAt, false, "stale_display_frame");
+    // Bound browser activations and search URLs go through host-open before the wire lease check.
+    // Revalidate here too, including after a speech hold or display handoff.
+    const bound = cmd.observation;
+    if (
+      bound &&
+      (this.#getMode() !== "drive" ||
+        !this.#transport.isClientConnected ||
+        this.#isSecureInputActive(frame) ||
+        bound.seq !== this.#latestMeta?.seq ||
+        bound.frameGen !== this.#latestMeta.frame_gen ||
+        bound.pid !== this.#latestMeta.capture_pid ||
+        bound.tableId !== this.#latestAx?.table_id ||
+        bound.seq !== this.#latestAx.frame_seq ||
+        bound.pid !== this.#latestAx.target_pid ||
+        frame?.activeDisplayId !== this.#latestMeta.display_id)
+    )
+      return this.#finishResult(cmd, startedAt, false, "stale_context");
     if (cmd.verb === "type" && this.#isSecureInputActive(frame)) {
       return this.#finishResult(cmd, startedAt, false, "secure_input_blocked");
     }
@@ -1288,6 +1325,8 @@ export class CompanionExecutor implements LiveExecutor {
 
       const cmdId = this.#randomId();
       const sessionId = this.#getSessionId();
+      if (moved())
+        return this.#finishResult(cmd, startedAt, false, "stale_display_frame");
       // A candidate never authorizes a raw coordinate retry or a different
       // element under the same point. Re-check after any lease negotiation.
       const bound = cmd.observation;
@@ -1525,7 +1564,10 @@ export class CompanionExecutor implements LiveExecutor {
         this.#latestMeta?.seq,
         this.#latestAx?.table_id,
       );
-      const urlTargetDisplay = this.#findOtherDisplayForBrowser();
+      // A grounded search already has a browser on the working display.
+      const urlTargetDisplay = cmd.observation
+        ? undefined
+        : this.#findOtherDisplayForBrowser();
       const res = await execFileAsync("open", [normalizedUrl], 5_000, signal);
       if (!res.ok) {
         return this.#finishResult(
@@ -1609,7 +1651,8 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     if (this.#transport.isClientConnected && !signal.aborted) {
-      const appTargetDisplay = this.#findOtherDisplayForApp(resolved, rawApp);
+      const appTargetDisplay = cmd.observation?.destinationDisplay ??
+        this.#findOtherDisplayForApp(resolved, rawApp);
       if (appTargetDisplay !== undefined) {
         await this.#switchCaptureToDisplay(appTargetDisplay, frame, signal);
       } else {
@@ -1724,7 +1767,7 @@ export class CompanionExecutor implements LiveExecutor {
     if (typeof rawTarget === "number" && Number.isInteger(rawTarget) && rawTarget > 0) {
       targetId = displays.some((d) => d.display_id === rawTarget)
         ? rawTarget
-        : displays.find((d) => d.display_id !== currentId)?.display_id;
+        : undefined;
     } else {
       targetId = displays.find((d) => d.display_id !== currentId)?.display_id;
     }

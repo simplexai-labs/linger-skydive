@@ -26,7 +26,7 @@ export function normal(s: string) {
   return s.normalize("NFKC").toLowerCase().trim().replace(/\s+/gu, " ");
 }
 
-function inside(inner: Box, outer: Box) {
+export function inside(inner: Box, outer: Box) {
   const [x, y, w, h] = inner,
     [l, t, width, height] = outer;
   return (
@@ -49,6 +49,15 @@ function samePlace(a: Box, b: Box) {
   return overlap >= 0.8 * Math.min(w * h, width * height);
 }
 
+export function searchField(e: AxElementEntry) {
+  return (
+    e.role === "AXSearchField" ||
+    (["AXTextField", "AXComboBox"].includes(e.role) &&
+      /^(?:search|search box|search field|搜索|搜索框|搜索栏)$/iu.test(
+        e.name.trim(),
+      ))
+  );
+}
 // Geometry and the original AX handle remain local. An OCR hit never acquires
 // the ability to press an element, even when a control sits underneath it.
 export function screenObjects(
@@ -61,6 +70,9 @@ export function screenObjects(
   );
   const allowed = new Set(table.candidates.map((c) => c.element.n));
   const add = (label: string, bounds: Box, element?: AxElementEntry) => {
+    // The native AX compactor formats links as [label](origin).
+    if (element?.role === "AXLink")
+      label = /^\[(.+)\]\(https?:\/\/[^()\s]+\)$/iu.exec(label)?.[1] ?? label;
     label = normal(label);
     if (
       !label ||
@@ -76,13 +88,17 @@ export function screenObjects(
     const owners = windows.filter((w) => inside(bounds, w.bounds));
     const canSelect =
       !!element &&
-      allowed.has(element.n) &&
-      element.role === "AXTab" &&
+      // A local exact match can inspect the full sanitized tree even when
+      // the model's 51 candidate slots overflow.
+      ((element.role === "AXTab" && allowed.has(element.n)) ||
+        element.role === "AXLink" ||
+        searchField(element) ||
+        element.role === "AXImage") &&
       element.enabled !== false &&
       !element.in_dialog &&
       !element.is_default &&
       !element.is_cancel &&
-      element.actions.includes("AXPress");
+      (searchField(element) || element.actions.includes("AXPress"));
     list.push({
       label,
       bounds,
@@ -95,12 +111,20 @@ export function screenObjects(
   for (const e of table.sanitizedAx.elements) {
     if (
       !e.in_dialog &&
-      !e.is_focused_editable &&
-      !/AX(?:TextArea|TextField|SearchField|Window|Application|ScrollBar)$/u.test(
-        e.role,
-      )
+      (!e.is_focused_editable || searchField(e)) &&
+      (searchField(e) ||
+        !/AX(?:TextArea|TextField|Window|Application|ScrollBar)$/u.test(e.role))
     )
-      add(e.name, e.bounds, e);
+      add(
+        e.name ||
+          (e.role === "AXSearchField"
+            ? "search field"
+            : e.role === "AXImage"
+              ? "image"
+              : ""),
+        e.bounds,
+        e,
+      );
   }
   for (const v of meta.visual_labels ?? []) add(v.text, v.bounds);
   return { list, add };
@@ -108,7 +132,10 @@ export function screenObjects(
 
 // Normalized image region for the working display. Secondary tiles are
 // previews only. They must never supply evidence for the active surface.
-function viewport(meta: MediaFrameMetaData, frame: LiveFrame): Box | undefined {
+export function viewport(
+  meta: MediaFrameMetaData,
+  frame: LiveFrame,
+): Box | undefined {
   const raw = frame.rawTiles ?? meta.tiles;
   const tiles = raw ?? frame.tiles;
   if (!tiles?.length) return [0, 0, 1, 1];
@@ -179,7 +206,7 @@ function reference(raw: string) {
 // qualifier such as a window or section name to force a substring match.
 export function directRequest(text: string) {
   const activation =
-    /^(?:点击|点一下|点|切换?到|选择|click |select |switch to )\s*(.+)$/u.exec(
+    /^(?:点击|点一下|点开|点|打开(?:这个)?页面上的|切换?到|选择|click |select |switch to )\s*(.+)$/u.exec(
       text,
     ) ?? /^(?:去|打开)(.+(?:标签页|选项卡))$/u.exec(text);
   const annotation =
@@ -190,7 +217,11 @@ export function directRequest(text: string) {
   const raw = (activation ?? annotation)?.[1];
   if (!raw) return;
   const effect: Effect = activation ? "activate" : "mark";
-  const ref = reference(raw);
+  const ref = reference(
+    effect === "activate"
+      ? raw.replace(/^(?:这个)?(?:页面|网页|屏幕)上的/u, "")
+      : raw,
+  );
   if (!ref.name) return;
   return { ...ref, effect };
 }
@@ -199,7 +230,17 @@ export function resolveObject(
   list: ScreenObject[],
   ref: ReturnType<typeof reference>,
 ) {
-  const hits = list.filter((o) => o.label === ref.name);
+  let hits = list.filter((o) => o.label === ref.name);
+  if (!hits.length && !ref.side) {
+    if (/^(?:搜索框|搜索栏|search (?:box|field|bar))$/u.test(ref.name))
+      hits = list.filter((o) => o.element && searchField(o.element));
+    else if (/^[a-z]{3,}$/u.test(ref.name))
+      hits = list.filter(
+        (o) =>
+          o.element?.role === "AXLink" &&
+          (o.label === ref.name + "s" || o.label + "s" === ref.name),
+      );
+  }
   if (!ref.side) return hits.length === 1 ? hits[0] : undefined;
   const axis = ref.side === "left" || ref.side === "right" ? 0 : 1;
   const reverse = ref.side === "right" || ref.side === "bottom";
@@ -265,4 +306,65 @@ export function markObject(
     "ellipse " + coords.join(" ") + " 0 color=coral width=4",
   );
   return cmd?.kind === "overlay" ? cmd : undefined;
+}
+
+// Use the visible layout, never traversal order or guessed model coordinates.
+export function gridIndex(name: string) {
+  const m =
+    /^第?([一二三四五六七八九十两]|\d{1,2})行的?第?([一二三四五六七八九十两]|\d{1,2})(?:张|个|列的?)?(?:图片|照片|图像|缩略图|图)$/u.exec(
+      name,
+    );
+  if (!m) return;
+  const index = (s: string) =>
+    Number(s) || "〇一二三四五六七八九十".indexOf(s.replace("两", "二"));
+  return { row: index(m[1]!), column: index(m[2]!) };
+}
+export function imageTile(
+  list: ScreenObject[],
+  index: { row: number; column: number },
+) {
+  const images = list
+    .filter(
+      (o) =>
+        o.element?.role === "AXImage" && o.bounds[2] >= 32 && o.bounds[3] >= 32,
+    )
+    .sort((a, b) => a.bounds[1] - b.bounds[1]);
+  const rows: ScreenObject[][] = [];
+  for (const image of images) {
+    const row = rows.at(-1);
+    const anchor = row?.[0];
+    if (
+      !row ||
+      !anchor ||
+      image.bounds[1] >= anchor.bounds[1] + anchor.bounds[3] * 0.6
+    )
+      rows.push([image]);
+    else row.push(image);
+  }
+  const row = rows.filter((items) => items.length >= 2)[index.row - 1];
+  if (!row) return;
+  row.sort((a, b) => a.bounds[0] - b.bounds[0]);
+  const tile = row[index.column - 1];
+  if (
+    !tile ||
+    row.some(
+      (o, i) =>
+        o.window !== tile.window ||
+        (i > 0 && row[i - 1]!.bounds[0] + row[i - 1]!.bounds[2] > o.bounds[0]),
+    )
+  )
+    return;
+  if (tile.canSelect) return tile;
+  // AX images are frequently children of pressable links. The link must
+  // belong to this one tile, not an entire card group.
+  const parents = list.filter(
+    (o) =>
+      o.window === tile.window &&
+      o.element?.role === "AXLink" &&
+      o.canSelect &&
+      inside(tile.bounds, o.bounds) &&
+      o.bounds[2] <= tile.bounds[2] * 1.3 &&
+      o.bounds[3] <= tile.bounds[3] * 1.6,
+  );
+  return parents.length === 1 ? parents[0] : undefined;
 }

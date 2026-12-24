@@ -15,6 +15,11 @@ import type { LiveCommand, LiveFrame } from "./types.js";
 
 import {
   directRequest,
+  inside,
+  gridIndex,
+  imageTile,
+  searchField,
+  viewport,
   fromImage,
   markObject,
   maskedReference,
@@ -47,6 +52,9 @@ export type JevScorer = (
 
 export interface CascadeProposal {
   stage:
+    | "search"
+    | "peek"
+    | "activate-browser"
     | "instant"
     | "ax"
     | "scroll"
@@ -57,6 +65,7 @@ export interface CascadeProposal {
     | "jev-mark"
     | "clarify";
   command: LiveCommand;
+  requiresVisibleChange?: boolean;
   current(): boolean;
   verified(frame: LiveFrame): Promise<boolean>;
 }
@@ -156,12 +165,19 @@ function scroll(
     amount: zh?.[2] === "半页" || en?.[2] === " half a page" ? 0.5 : 0.25,
   };
 }
-function navigationText(goal: string) {
+function withoutFillers(goal: string) {
   return goal
-    .toLowerCase()
-    .replace(/^(?:(?:请|帮我|麻烦|please )\s*)+/u, "")
-    .replace(/[。！!.]+$/u, "")
+    .normalize("NFKC")
+    .trim()
+    .replace(
+      /^(?:(?:呃+|嗯+|哦+|现在|然后|请|帮我|麻烦|你帮我|please )[,，\s]*)+/u,
+      "",
+    )
+    .replace(/[。！!]+$/u, "")
     .trim();
+}
+function navigationText(goal: string) {
+  return normal(withoutFillers(goal)).replace(/\.$/u, "");
 }
 // This path has authority for one reversible navigation action only.
 function isNavigationRequest(text: string) {
@@ -194,20 +210,21 @@ function aligned(
   frame: LiveFrame,
   annotation = false,
 ) {
-  if (
-    !obs ||
-    frame.secureInput ||
-    (!annotation && frame.tiles?.length && frame.tiles.length > 1) ||
-    (!annotation && frame.rawTiles?.length && frame.rawTiles.length > 1)
-  )
-    return;
+  if (!obs || frame.secureInput || !viewport(obs.meta, frame)) return;
   const { meta, ax } = obs;
   if (
     meta.seq !== frame.companionSeq ||
     meta.frame_gen !== frame.frameGen ||
     (frame.activeDisplayId !== undefined &&
       meta.display_id !== frame.activeDisplayId) ||
-    (!annotation && (meta.tiles?.length ?? 0) > 1) ||
+    (frame.activeDisplayRect &&
+      frame.activeDisplayRect.some(
+        (v, i) => v !== meta.active_display_rect[i],
+      )) ||
+    (!annotation &&
+      (meta.tiles?.length ?? 0) > 1 &&
+      !frame.rawTiles &&
+      !frame.tiles) ||
     meta.capture_pid !== ax.target_pid ||
     meta.frontmost_bundle_id !== ax.target_bundle_id ||
     ax.truncated ||
@@ -219,7 +236,7 @@ function aligned(
     frameMeta: meta,
     axElements: ax,
   });
-  if (!table || table.overflowCount || table.strippedSecureCount) return;
+  if (!table || table.strippedSecureCount) return;
   return table;
 }
 
@@ -244,11 +261,16 @@ function point(
     )
   )
     return;
+  const view = viewport(meta, frame);
+  if (!view) return;
+  const [vx, vy, vw, vh] = view;
   const fx = Math.round(
-    ((x + w / 2 - rx) / rw) * (space === "norm1000" ? 1000 : frame.width),
+    (vx + (vw * (x + w / 2 - rx)) / rw) *
+      (space === "norm1000" ? 1000 : frame.width),
   );
   const fy = Math.round(
-    ((y + h / 2 - ry) / rh) * (space === "norm1000" ? 1000 : frame.height),
+    (vy + (vh * (y + h / 2 - ry)) / rh) *
+      (space === "norm1000" ? 1000 : frame.height),
   );
   return String(fx) + " " + String(fy);
 }
@@ -315,6 +337,121 @@ async function choose(
   return choices[keys.indexOf(choice) - 2];
 }
 
+function isBrowser(app: string) {
+  return /^(?:Google Chrome(?: Canary)?|Safari(?: Technology Preview)?|Firefox|Arc|Brave Browser|Microsoft Edge|Chromium|Vivaldi)$/iu.test(
+    app.trim(),
+  );
+}
+
+// A peek is capture-only. Never press a thumbnail, reuse a previous table or
+// switch to an arbitrary second monitor when the requested display disappears.
+function browserDestination(text: string, frame: LiveFrame) {
+  const req = directRequest(text);
+  const pageGoal =
+    req?.effect === "activate" &&
+    (gridIndex(req.name) || /(?:网页|页面)上的/u.test(text));
+  if (!pageGoal && !searchTerm(text)) return;
+  if (!frame.frontmostApp || excluded.test(text)) return;
+  const only = single(
+    (frame.otherDisplayWindows ?? []).filter((w) => isBrowser(w.app)),
+  );
+  if (
+    !only ||
+    only.display_id === frame.activeDisplayId ||
+    !frame.displays?.some((d) => d.display_id === only.display_id)
+  )
+    return;
+  if (
+    isBrowser(frame.frontmostApp) &&
+    normal(frame.frontmostApp) !== normal(only.app)
+  )
+    return;
+  return only;
+}
+
+function searchTerm(text: string) {
+  const match =
+    /^(?:搜索|搜一下|搜一搜|search (?:for )?)(?:一下)?\s*(?:呃+|嗯+)?\s*(.*)$/iu.exec(
+      text,
+    );
+  const term = match?.[1]?.trim();
+  if (
+    !term ||
+    term.length > 80 ||
+    excluded.test(text) ||
+    /^(?:一下|呃+|嗯+|框|栏|按钮|这个|它|刚才的)$/u.test(term) ||
+    /(?:然后|并且|密码|验证码|密钥|口令|token|password|secret|key\b|https?:|@|[\r\n])/iu.test(
+      term,
+    )
+  )
+    return;
+  return term;
+}
+
+function sameWindow(
+  before: AxCandidateTable,
+  after: AxCandidateTable,
+  owner: number,
+) {
+  const find = (table: AxCandidateTable) =>
+    table.sanitizedAx.elements.find(
+      (e) => e.role === "AXWindow" && e.n === owner,
+    );
+  const a = find(before),
+    b = find(after);
+  return (
+    !!a &&
+    !!b &&
+    a.ax_identifier === b.ax_identifier &&
+    a.bounds.every((v, i) => Math.abs(v - b.bounds[i]!) <= 2)
+  );
+}
+
+// Never forward a query to an arbitrary URL extracted from page content.
+// Recognize the active provider by both browser window and local link evidence.
+function searchSurface(table: AxCandidateTable) {
+  if (
+    !/^(?:com\.google\.Chrome(?:\.canary)?|com\.apple\.Safari|org\.mozilla\.firefox|com\.microsoft\.edgemac|com\.brave\.Browser|company\.thebrowser\.Browser)$/iu.test(
+      table.binding.targetBundleId,
+    )
+  )
+    return;
+  const nodes = table.sanitizedAx.elements;
+  const field = single(
+    nodes.filter((e) => searchField(e) && e.enabled !== false),
+  );
+  if (!field) return;
+  const owner = single(
+    nodes.filter(
+      (e) => e.role === "AXWindow" && inside(field.bounds, e.bounds),
+    ),
+  );
+  if (!owner) return;
+  const engines = [
+    {
+      title: /(?:google (?:search|搜索)|^google$|google 图片)/iu,
+      host: "www.google.com",
+      path: "/search",
+    },
+    { title: /\bbing\b|必应/iu, host: "www.bing.com", path: "/search" },
+    { title: /\bduckduckgo\b/iu, host: "duckduckgo.com", path: "/" },
+  ];
+  const engine = single(
+    engines.filter(
+      ({ title, host }) =>
+        title.test(owner.name) &&
+        nodes.some(
+          (e) =>
+            e.role === "AXLink" &&
+            e.name.endsWith("](https://" + host + ")") &&
+            inside(e.bounds, owner.bounds),
+        ),
+    ),
+  );
+  if (!engine) return;
+  return { field, owner, engine };
+}
+
 export class DecisionCascade {
   constructor(
     private readonly read: () => Observation | undefined,
@@ -326,6 +463,22 @@ export class DecisionCascade {
     private readonly lookup?: ScreenTextLookup,
   ) {}
 
+  // Diagnostics for fallbacks. Never log window titles, labels, queries or coordinates.
+  observationStatus(frame: LiveFrame | undefined) {
+    if (!frame || frame.secureInput) return "unavailable";
+    const latest = this.read();
+    if (!latest || latest.meta.secure_input) return "unavailable";
+    if (
+      latest.meta.seq !== frame.companionSeq ||
+      latest.ax.frame_seq !== frame.companionSeq
+    )
+      return "out_of_sync";
+    if (latest.ax.truncated) return "incomplete";
+    if (latest.ax.elements.some((e) => e.in_dialog)) return "dialog";
+    if (!latest.ax.elements.length) return "empty";
+    return "present";
+  }
+
   // No speech fragments or coordinates go to the helper during speculation.
   // An empty goal requests only a prefix prefill, never an action.
   async preparePartial(
@@ -334,7 +487,12 @@ export class DecisionCascade {
     signal: AbortSignal,
   ): Promise<boolean> {
     const text = navigationText(partial);
-    if (directRequest(text)?.effect === "mark") return true;
+    if (
+      directRequest(text)?.effect === "mark" ||
+      searchTerm(text) ||
+      (frame && browserDestination(text, frame))
+    )
+      return true;
     if (!isNavigationRequest(text)) return false;
     if (
       !frame ||
@@ -366,35 +524,49 @@ export class DecisionCascade {
 
   // The same effect limit also applies to later visual and planner retries.
   annotationOnly(goal: string) {
-    const text = normal(navigationText(goal));
+    const text = navigationText(goal);
     if (/[;；,，]|然后|接着|再|同时|之后|并|\b(?:and|then)\b/iu.test(text))
       return false;
     return directRequest(text)?.effect === "mark";
   }
 
-  // A model score can suggest an annotation, never grant permission to press.
-  async #classifyEffect(masked: string, signal: AbortSignal) {
+  // Scoring can veto a grounded activation. It cannot invent an object or
+  // grant a non-actionable object click authority.
+  async #classifyEffect(
+    masked: string,
+    signal: AbortSignal,
+    effect: "activate" | "mark" = "mark",
+  ) {
     if (!this.score) return false;
-    const criteria = {
-      mark: "只在屏幕上指出或标注一个已有对象的位置，不操作它",
-      activate: "实际点击一个控件或切换标签页",
-      scroll: "滚动页面",
-      defer: "否定、撤回、提问内容、多个步骤、其它或不确定",
-    };
+    const criteria: Record<string, string> =
+      effect === "activate"
+        ? {
+            activate: "进入或查看目标页面，前往这个位置，点击链接或选择标签",
+            defer: "否定、仅标注、取消或其他任务",
+          }
+        : {
+            mark: "只在屏幕上指出或标注一个已有对象的位置，不操作它",
+            activate: "实际点击一个控件或切换标签页",
+            scroll: "滚动页面",
+            defer: "否定、撤回、提问内容、多个步骤、其它或不确定",
+          };
     try {
       const result = await this.score(
         {
           state: { app: "当前窗口", goal: masked },
-          instructions: "选择用户要求的效果。只指示位置时不操作对象。",
+          instructions:
+            effect === "activate"
+              ? "判断最后的请求。已有唯一匹配的可操作控件。请选择用户的意图。"
+              : "选择用户要求的效果。只指示位置时不操作对象。",
           criteria,
         },
         AbortSignal.any([signal, AbortSignal.timeout(450)]),
       );
       return (
         !signal.aborted &&
-        result.choice === "mark" &&
+        result.choice === effect &&
         validDistribution(criteria, result.probabilities) &&
-        result.probabilities.mark! >= 0.8
+        result.probabilities[effect]! >= (effect === "mark" ? 0.8 : 0.9)
       );
     } catch {
       return false;
@@ -408,10 +580,14 @@ export class DecisionCascade {
     signal: AbortSignal,
   ): Promise<CascadeProposal | undefined> {
     if (!frame || signal.aborted || frame.secureInput) return;
-    const text = normal(navigationText(goal));
+    const text = navigationText(goal);
     const instant = matchStandaloneInstantCommand(goal, "macos");
     if (!text || text.length > 96 || /[\r\n]/u.test(goal)) return;
-    const request = directRequest(text);
+    const indirect =
+      /^((?:带我去|带我到|我想进入|我想切换到|帮我进入|进入|take me to |go to )\s*)(.+?)(\s*看看)?$/u.exec(
+        text,
+      );
+    const request = directRequest(indirect ? "点击" + indirect[2]! : text);
     const navigationEligible =
       isNavigationRequest(text) && !excluded.test(text);
     if (
@@ -438,6 +614,117 @@ export class DecisionCascade {
       );
     };
 
+    const destination = browserDestination(text, frame);
+    if (destination) {
+      const { display_id: display, app } = destination;
+      const target = frame.displays?.find((d) => d.display_id === display);
+      const windows = obs.ax.elements.filter((e) => e.role === "AXWindow");
+      const focused = normal(frame.frontmostApp ?? "") === normal(app);
+      // A macOS peek only changes capture. It does not transfer focus or
+      // change which app owns the AX tree. Activate a visible browser through
+      // the existing launcher, which aligns capture to its window on macOS.
+      const onOtherDisplay =
+        !focused ||
+        (target?.rect &&
+          windows.length > 0 &&
+          windows.every((w) => inside(w.bounds, target.rect!)));
+      if (
+        onOtherDisplay &&
+        current() &&
+        obs.meta.other_display_windows?.some(
+          (w) => w.display_id === display && w.app === app,
+        )
+      ) {
+        const command = parseLiveCommand(
+          focused
+            ? "switch_display " + String(display)
+            : "open_app " + JSON.stringify(app),
+        );
+        if (!command) return;
+        if (!focused) {
+          command.observation = {
+            tableId: obs.ax.table_id,
+            seq: obs.meta.seq,
+            pid: obs.ax.target_pid,
+            frameGen: obs.meta.frame_gen,
+            destinationDisplay: display,
+          };
+        }
+        return {
+          stage: focused ? "peek" : "activate-browser",
+          command,
+          current,
+          verified: async (after) =>
+            !signal.aborted &&
+            !after.secureInput &&
+            after.companionSeq > frame.companionSeq &&
+            after.activeDisplayId === display &&
+            normal(after.frontmostApp ?? "") === normal(app),
+        };
+      }
+    }
+
+    const freshTable = async (after: LiveFrame) => {
+      if (
+        signal.aborted ||
+        after.companionSeq <= frame.companionSeq ||
+        after.frameGen !== frame.frameGen
+      )
+        return;
+      await this.align?.(after, signal);
+      const live = this.read();
+      if (
+        signal.aborted ||
+        !live ||
+        live.meta.display_id !== obs.meta.display_id ||
+        live.ax.target_pid !== obs.ax.target_pid ||
+        live.ax.target_bundle_id !== obs.ax.target_bundle_id
+      )
+        return;
+      return aligned(live, after);
+    };
+    const query = searchTerm(withoutFillers(goal));
+    if (query) {
+      const surface = searchSurface(table);
+      if (
+        !surface ||
+        !current() ||
+        normal(surface.field.value ?? "") === normal(query)
+      )
+        return;
+      const url = new URL(
+        "https://" + surface.engine.host + surface.engine.path,
+      );
+      url.searchParams.set("q", query);
+      const command = parseLiveCommand("open_url " + JSON.stringify(url.href));
+      if (!command) return;
+      command.observation = {
+        tableId: obs.ax.table_id,
+        seq: obs.meta.seq,
+        pid: obs.ax.target_pid,
+        frameGen: obs.meta.frame_gen,
+      };
+      return {
+        stage: "search",
+        requiresVisibleChange: true,
+        command,
+        current,
+        verified: async (after) => {
+          const fresh = await freshTable(after);
+          const next = fresh && searchSurface(fresh);
+          return (
+            !!fresh &&
+            !!next &&
+            sameWindow(table, fresh, surface.owner.n) &&
+            next.owner.n === surface.owner.n &&
+            next.engine.host === surface.engine.host &&
+            normal(next.field.value ?? "") === normal(query)
+          );
+        },
+      };
+    }
+
+    if (indirect && (excluded.test(text) || !request)) return;
     if (instant?.verb === "open_app" && !request) {
       // LiveLoop already handles a successful standalone app launch.
       return {
@@ -470,7 +757,17 @@ export class DecisionCascade {
                 request.scope,
           )
         : scene.list;
-    let obj = request ? resolveObject(candidates(), request) : undefined;
+    const grid =
+      request?.effect === "activate" && !request.side && !request.scope
+        ? gridIndex(request.name)
+        : undefined;
+    let obj = grid
+      ? imageTile(candidates(), grid)
+      : request
+        ? resolveObject(candidates(), request)
+        : undefined;
+    if (grid && !obj && scene.list.some((o) => o.element?.role === "AXImage"))
+      return clarify("无法唯一确定这行的图片，请指明目标。");
     let scored = false;
     if (
       !obj &&
@@ -533,8 +830,7 @@ export class DecisionCascade {
     ) {
       return clarify("只看到文字，暂时无法确认可点击的控件。");
     }
-    // Arbitrary names can bind only to an explicitly requested tab. Other
-    // presses still require the safe navigation capability catalog.
+    // Only grounded controls may grant an activation. Never press an OCR box.
     let selected: ScreenObject | undefined;
     if (
       obj?.canSelect &&
@@ -545,6 +841,18 @@ export class DecisionCascade {
       )
     )
       selected = obj;
+    if (indirect) {
+      if (
+        !selected ||
+        !(await this.#classifyEffect(
+          indirect[1]! + "【目标】" + (indirect[3] ?? ""),
+          signal,
+          "activate",
+        ))
+      )
+        return;
+      scored = true;
+    }
     if (!selected && (!navigationEligible || request?.effect === "mark"))
       return;
     if (!selected && (request?.side || request?.scope)) return;
@@ -617,6 +925,18 @@ export class DecisionCascade {
     const button = "button" in pick ? pick.button : undefined;
     const el = button?.element ?? pane;
     if (!el) return;
+    const windows = table.sanitizedAx.elements.filter(
+      (e) => e.role === "AXWindow",
+    );
+    const composite =
+      (frame.rawTiles ?? obs.meta.tiles ?? frame.tiles ?? []).length > 1;
+    if (
+      (composite || windows.length) &&
+      windows.filter((w) => inside(el.bounds, w.bounds)).length !== 1
+    )
+      return;
+    // Never choose among only the first model slots on a crowded screen.
+    if (table.overflowCount && !selected) return;
     const coords = point(el, obs.meta, frame, space);
     if (!coords) return;
     let line = "click " + coords;
@@ -685,6 +1005,7 @@ export class DecisionCascade {
       index: button?.element.n,
     };
     return {
+      requiresVisibleChange: el.role === "AXLink" || el.role === "AXImage",
       stage: button
         ? scored
           ? "jev-ax"
@@ -695,20 +1016,34 @@ export class DecisionCascade {
       command,
       current,
       verified: async (after) => {
-        await this.align?.(after, signal);
-        if (signal.aborted) return false;
-        const live = this.read();
-        const fresh = aligned(live, after);
+        const fresh = await freshTable(after);
+        if (!fresh) return false;
         if (
-          !fresh ||
-          !live ||
-          fresh.binding.windowIdentity !== table.binding.windowIdentity ||
-          after.companionSeq <= frame.companionSeq ||
-          live.meta.display_id !== obs.meta.display_id ||
-          after.frameGen !== frame.frameGen ||
-          live.ax.target_pid !== obs.ax.target_pid ||
-          live.ax.target_bundle_id !== obs.ax.target_bundle_id
-        )
+          selected?.window !== undefined &&
+          (el.role === "AXLink" || el.role === "AXImage" || searchField(el))
+        ) {
+          const owner = selected.window;
+          if (!sameWindow(table, fresh, owner)) return false;
+          const matched = (t: AxCandidateTable) => {
+            const nodes = t.sanitizedAx.elements;
+            const win = nodes.find(
+              (e) => e.role === "AXWindow" && e.n === owner,
+            );
+            if (!win) return false;
+            return nodes.some(
+              (e) =>
+                inside(e.bounds, win.bounds) &&
+                (searchField(el)
+                  ? e.n === el.n && searchField(e) && !!e.is_focused_editable
+                  : (e.role === "AXHeading" ||
+                      e.role === "AXWebArea" ||
+                      e.role === "AXWindow") &&
+                    normal(e.name) === selected.label),
+            );
+          };
+          return !matched(table) && matched(fresh);
+        }
+        if (fresh.binding.windowIdentity !== table.binding.windowIdentity)
           return false;
         return check(fresh);
       },

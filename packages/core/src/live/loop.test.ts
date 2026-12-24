@@ -1,3 +1,4 @@
+import { DecisionCascade } from "./decision-cascade.js";
 import { describe, expect, it } from "vitest";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
@@ -1515,4 +1516,55 @@ describe("LiveLoop & SlowGear", () => {
 
     await loop.close();
   });
+});
+
+it("remembers an ineffective click through Slow and a switch away and back", async () => {
+  const clock = new FakeClock();
+  const page = (seq: number, display = 3) => ({
+    ...makeFrame(seq, clock.now, { byteSeed: display }),
+    activeDisplayId: display,
+    frontmostApp: "Chrome",
+  });
+  const frames = new FakeFrameSource(clock, page(1));
+  frames.capture = async () => frames.latest()!;
+  const executor = new FakeExecutor(clock);
+  const model = new FakeModel();
+  let seq = 1;
+  executor.onExecute = (cmd) => {
+    frames.setLatest(
+      page(++seq, cmd.verb === "switch_display" ? Number(cmd.args.display) : 3),
+    );
+  };
+  model.enqueueFast(
+    ['click 230 275\ndone "sent"\n'],
+    ["switch_display 2\n"],
+    ["switch_display 3\n"],
+    ["click 231 274\n"],
+    ["click 230 275\n"],
+  );
+  model.enqueueSlow({
+    content:
+      '{"task_completed":false,"should_continue":true,"next_action_plan":"try the same point again"}',
+    elapsedMs: 32,
+  });
+  const loop = new LiveLoop({
+    model,
+    frames,
+    executor,
+    cascade: new DecisionCascade(() => undefined),
+    clock: clock.fn,
+    sleep: fastSleep(clock),
+  });
+  try {
+    const event = await loop.submitTask("打开这个游戏");
+    expect(model.slowRequests.length).toBeGreaterThan(0);
+    expect(executor.calls.map((c) => c.command.verb)).toEqual([
+      "click",
+      "switch_display",
+      "switch_display",
+    ]);
+    expect(event.status).toBe("paused");
+  } finally {
+    await loop.close();
+  }
 });

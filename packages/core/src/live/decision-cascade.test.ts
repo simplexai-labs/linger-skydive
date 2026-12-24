@@ -272,6 +272,17 @@ describe("closed-set navigation", () => {
       expect(
         (await executor.execute(req!.command, state.frame, ac.signal)).ok,
       ).toBe(false);
+      // A raw Fast/Slow click cannot be retried against another display.
+      executor.onFrameMeta({
+        ...state.meta,
+        seq: 3,
+        frame_gen: 9,
+        display_id: 2,
+      });
+      const raw = { ...req!.command, observation: undefined };
+      expect((await executor.execute(raw, state.frame, ac.signal)).error).toBe(
+        "stale_display_frame",
+      );
       expect(sent).toHaveLength(1);
     } finally {
       await executor.endTask();
@@ -280,78 +291,98 @@ describe("closed-set navigation", () => {
   });
 });
 describe("navigation in LiveLoop", () => {
-  it.each(["verified", "unverified", "new speech", "model-only", "disabled"])(
-    "preserves fallback and avoids replay in %s",
-    async (scenario) => {
-      const score = vi.fn(async (t: JevQuestion) => vote(t, "周视图"));
-      const { state, cascade } = setup(score);
-      const calls: string[] = [];
-      const loop = new LiveLoop({
-        os: "macos",
-        cascade: scenario === "disabled" ? undefined : cascade,
-        frames: {
-          latest: () => state.frame,
-          capture: async () => state.frame,
-          waitFresh: async () => ({ frame: state.frame, fresh: true }),
+  it.each([
+    "verified",
+    "unverified",
+    "new speech",
+    "model-only",
+    "disabled",
+    "unchanged link",
+  ])("preserves fallback and avoids replay in %s", async (scenario) => {
+    const score = vi.fn(async (t: JevQuestion) => vote(t, "周视图"));
+    const { state, cascade } = setup(score);
+    const link = { ...control(2, "Journal"), role: "AXLink" };
+    if (scenario === "unchanged link")
+      Object.assign(state, snapshot(1, [link]));
+    const calls: string[] = [];
+    const loop = new LiveLoop({
+      os: "macos",
+      cascade: scenario === "disabled" ? undefined : cascade,
+      frames: {
+        latest: () => state.frame,
+        capture: async () => state.frame,
+        waitFresh: async () => ({ frame: state.frame, fresh: true }),
+      },
+      model: {
+        async *streamFast() {
+          calls.push("fast");
+          yield "done ok\n";
         },
-        model: {
-          async *streamFast() {
-            calls.push("fast");
-            yield "done ok\n";
-          },
-          async completeSlow() {
-            calls.push("slow");
-            return {
-              content:
-                '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
-              elapsedMs: 1,
-            };
-          },
-          async prefill() {},
-          async detectMaxModelLen() {
-            return 8192;
-          },
+        async completeSlow() {
+          calls.push("slow");
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
         },
-        executor: {
-          beginTask() {},
-          async releaseAll() {},
-          async endTask() {},
-          async execute(command: LiveCommand) {
-            calls.push(command.verb);
-            const startedAt = Date.now();
-            Object.assign(
-              state,
-              snapshot(2, [control(2, "Week", scenario !== "unverified")]),
-            );
-            if (scenario === "new speech")
-              loop.pushLive({ speech: "改成月视图" });
-            return { command, ok: true, startedAt, finishedAt: Date.now() };
-          },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 8192;
         },
-      });
-      try {
-        if (scenario === "verified") {
-          await loop.submitPartial("换成一次能看到七天的那种");
-          expect(calls).toEqual([]);
-          expect(score.mock.calls[0]?.[0].state.goal).toBe("");
-        }
-        const event = await loop.submitTask(
-          scenario === "model-only" ? "看一下明天的安排" : "点击周视图",
-          "voice",
-        );
-        expect(event.status).toBe("completed");
-        expect(calls).toEqual(
-          scenario === "verified"
-            ? ["click"]
-            : scenario === "unverified" || scenario === "new speech"
-              ? ["click", "slow"]
-              : ["fast", "slow"],
-        );
-      } finally {
-        await loop.close();
+      },
+      executor: {
+        beginTask() {},
+        async releaseAll() {},
+        async endTask() {},
+        async execute(command: LiveCommand) {
+          calls.push(command.verb);
+          const startedAt = Date.now();
+          Object.assign(
+            state,
+            snapshot(2, [control(2, "Week", scenario !== "unverified")]),
+          );
+          if (scenario === "unchanged link") {
+            Object.assign(state, snapshot(2, [link]));
+            state.frame.jpeg = Uint8Array.of(1, 1, 3);
+          }
+          if (scenario === "new speech")
+            loop.pushLive({ speech: "改成月视图" });
+          return { command, ok: true, startedAt, finishedAt: Date.now() };
+        },
+      },
+    });
+    try {
+      if (scenario === "verified") {
+        await loop.submitPartial("换成一次能看到七天的那种");
+        expect(calls).toEqual([]);
+        expect(score.mock.calls[0]?.[0].state.goal).toBe("");
       }
-    },
-  );
+      const event = await loop.submitTask(
+        scenario === "unchanged link"
+          ? "点击 Journal"
+          : scenario === "model-only"
+            ? "看一下明天的安排"
+            : "点击周视图",
+        "voice",
+      );
+      if (scenario === "unchanged link") {
+        expect(calls).toEqual(["click", "slow"]);
+        expect(event.status).toBe("paused");
+        return;
+      }
+      expect(event.status).toBe("completed");
+      expect(calls).toEqual(
+        scenario === "verified"
+          ? ["click"]
+          : scenario === "unverified" || scenario === "new speech"
+            ? ["click", "slow"]
+            : ["fast", "slow"],
+      );
+    } finally {
+      await loop.close();
+    }
+  });
 });
 
 describe("screen objects and bounded effects", () => {
@@ -608,4 +639,255 @@ it("requests the current AX frame when the native companion deduplicates unchang
     signal,
   );
   expect(requested).toEqual([2]);
+});
+
+describe("browser navigation on a composite desktop", () => {
+  function browser() {
+    const s = snapshot(1, [
+      {
+        ...control(1, "[Images](https://www.google.com)"),
+        role: "AXLink",
+        bounds: [-800, 100, 100, 40],
+      },
+      {
+        ...control(2, "Search"),
+        role: "AXSearchField",
+        actions: [],
+        bounds: [-700, 40, 200, 36],
+      },
+      {
+        ...control(3, "[Journal](https://example.com)"),
+        role: "AXLink",
+        bounds: [-630, 290, 110, 28],
+      },
+      {
+        ...control(4, "Browser"),
+        role: "AXWindow",
+        actions: [],
+        bounds: [-990, 0, 980, 790],
+      },
+    ]);
+    const app = "com.google.Chrome";
+    const tiles = [
+      { display_id: 3, pixel_rect: [0, 0, 800, 800] as const },
+      { display_id: 2, pixel_rect: [800, 0, 200, 200] as const },
+    ];
+    s.meta = {
+      ...s.meta,
+      tiles,
+      display_id: 3,
+      frontmost_bundle_id: app,
+      capture_bundle_id: app,
+      active_display_rect: [-1000, 0, 1000, 800],
+    };
+    s.ax = { ...s.ax, target_bundle_id: app };
+    Object.assign(s.frame, {
+      activeDisplayId: 3,
+      activeDisplayRect: s.meta.active_display_rect,
+      rawTiles: tiles,
+      sourceWidth: 1000,
+      sourceHeight: 800,
+    });
+    const cascade = new DecisionCascade(() => s);
+    const plan = (goal: string) =>
+      cascade.plan(goal, s.frame, "norm1000", new AbortController().signal);
+    return { s, plan };
+  }
+  it("projects only active-window targets into the large tile and invalidates stale bindings", async () => {
+    const { s, plan } = browser();
+    const p = await plan("呃，帮我点击页面上的image。");
+    expect(p?.command).toMatchObject({
+      verb: "click",
+      args: { x: 200, y: 150 },
+      observation: { index: 1 },
+    });
+    expect((await plan("点击 Journal"))?.command.observation?.index).toBe(3);
+    expect((await plan("点击搜索框"))?.command.observation?.index).toBe(2);
+    expect(await plan("不要点击 Journal")).toBeUndefined();
+    s.meta = { ...s.meta, display_id: 2 };
+    expect(p?.current()).toBe(false);
+    expect(await plan("点击 Journal")).toBeUndefined();
+  });
+  it("counts visible AX image tiles by row and binds the enclosing link, never the preview", async () => {
+    const { s, plan } = browser();
+    const cards = [3, 1, 2, 0, 5, 4].flatMap((i) => {
+      const bounds: [number, number, number, number] = [
+        -980 + i * 140,
+        155 + (i % 3),
+        120,
+        100,
+      ];
+      return [
+        { ...control(10 + i, "Preview " + i), role: "AXLink", bounds },
+        { ...control(20 + i, ""), role: "AXImage", bounds, actions: [] },
+      ];
+    });
+    s.ax = { ...s.ax, elements: [...s.ax.elements, ...cards] };
+    const p = await plan("呃，然后帮我点开第一行的第三个图片。");
+    expect(p?.command.observation?.index).toBe(12);
+    expect((await plan("点击第1行第3张图片"))?.command.observation?.index).toBe(
+      12,
+    );
+    expect((await plan("点击第1行第9张图片"))?.command.kind).not.toBe("gui");
+    expect((await plan("不要点第一行第三张图片"))?.command.kind).not.toBe(
+      "gui",
+    );
+    s.ax = { ...s.ax, truncated: true };
+    expect(await plan("点击第1行第3张图片")).toBeUndefined();
+  });
+  it("activates a unique other browser before relying on its display and AX table", async () => {
+    const { s, plan } = browser();
+    s.frame.frontmostApp = "Notes";
+    s.frame.otherDisplayWindows = [{ display_id: 2, app: "Google Chrome" }];
+    s.frame.displays = [
+      { display_id: 2, scale: 1 },
+      { display_id: 3, scale: 1 },
+    ];
+    s.meta = {
+      ...s.meta,
+      frontmost_bundle_id: "com.apple.Notes",
+      capture_bundle_id: "com.apple.Notes",
+      frontmost_app: "Notes",
+      other_display_windows: s.frame.otherDisplayWindows,
+    };
+    s.ax = { ...s.ax, target_bundle_id: "com.apple.Notes" };
+    const p = await plan("点开第一行第三张图片");
+    expect(p?.command).toMatchObject({
+      verb: "open_app",
+      args: { app: "Google Chrome" },
+    });
+    expect(await p?.verified(s.frame)).toBe(false);
+    const peekOnly = {
+      ...s.frame,
+      frameGen: 8,
+      seq: 2,
+      companionSeq: 2,
+      activeDisplayId: 2,
+    };
+    // A display peek alone leaves Notes in the foreground.
+    expect(await p?.verified(peekOnly)).toBe(false);
+    expect(
+      await p?.verified({ ...peekOnly, frontmostApp: "Google Chrome" }),
+    ).toBe(true);
+    expect(await plan("点击提交")).toBeUndefined();
+    s.frame.otherDisplayWindows = [
+      ...s.frame.otherDisplayWindows,
+      { display_id: 4, app: "Safari" },
+    ];
+    expect(await plan("点开第一行第三张图片")).toBeUndefined();
+  });
+
+  it("peeks without relaunching only when the foreground browser window is on the other display", async () => {
+    const { s, plan } = browser();
+    s.frame.frontmostApp = "Google Chrome";
+    s.frame.otherDisplayWindows = [{ display_id: 2, app: "Google Chrome" }];
+    s.frame.displays = [
+      { display_id: 2, scale: 1, rect: [0, 0, 1000, 800] },
+      { display_id: 3, scale: 1, rect: [-1000, 0, 1000, 800] },
+    ];
+    s.meta = {
+      ...s.meta,
+      frontmost_app: "Google Chrome",
+      other_display_windows: s.frame.otherDisplayWindows,
+    };
+    expect((await plan("点击页面上的image"))?.command.verb).toBe("click");
+    s.ax = {
+      ...s.ax,
+      elements: [
+        {
+          ...control(1, "Browser"),
+          role: "AXWindow",
+          bounds: [0, 0, 990, 780],
+        },
+      ],
+    };
+    expect((await plan("点击页面上的image"))?.command).toMatchObject({
+      verb: "switch_display",
+      args: { display: 2 },
+    });
+    s.ax = { ...s.ax, truncated: true };
+    expect(await plan("点击页面上的image")).toBeUndefined();
+  });
+  it("uses the current search provider only with a grounded search surface and verifies the new query", async () => {
+    const { s, plan } = browser();
+    const goal = "现在帮我搜索一下呃呃宝可梦。";
+    expect(await plan(goal)).toBeUndefined();
+    const old = s.ax.elements.map((e) =>
+      e.role === "AXWindow" ? { ...e, name: "Google Search" } : e,
+    );
+    s.ax = { ...s.ax, elements: old };
+    const p = await plan(goal);
+    expect(p?.command.verb).toBe("open_url");
+    expect(new URL(String(p?.command.args.url)).searchParams.get("q")).toBe(
+      "宝可梦",
+    );
+    expect(await p?.verified(s.frame)).toBe(false);
+    expect(await plan("搜索一下")).toBeUndefined();
+    expect(await plan("搜索邮件然后发送")).toBeUndefined();
+    s.frame = { ...s.frame, seq: 2, companionSeq: 2 };
+    s.meta = { ...s.meta, seq: 2 };
+    s.ax = {
+      ...s.ax,
+      frame_seq: 2,
+      table_id: "t2",
+      elements: old.map((e) =>
+        e.role === "AXSearchField" ? { ...e, value: "宝可梦" } : e,
+      ),
+    };
+    expect(await p?.verified(s.frame)).toBe(true);
+  });
+  it("requires fresh, matching destination evidence, not just a click receipt", async () => {
+    const { s, plan } = browser();
+    const p = await plan("点击 Journal");
+    s.frame = { ...s.frame, seq: 2, companionSeq: 2 };
+    s.meta = { ...s.meta, seq: 2 };
+    s.ax = { ...s.ax, frame_seq: 2, table_id: "t2" };
+    expect(await p?.verified(s.frame)).toBe(false);
+    s.ax = {
+      ...s.ax,
+      elements: [
+        ...s.ax.elements,
+        {
+          ...control(22, "Journal"),
+          role: "AXHeading",
+          actions: [],
+          bounds: [-900, 320, 120, 28],
+        },
+      ],
+    };
+    expect(await p?.verified(s.frame)).toBe(true);
+    s.ax = {
+      ...s.ax,
+      elements: s.ax.elements.map((e) =>
+        e.role === "AXWindow" ? { ...e, n: 54 } : e,
+      ),
+    };
+    expect(await p?.verified(s.frame)).toBe(false);
+  });
+  it("scores indirect navigation with the label masked and leaves low confidence to Fast", async () => {
+    const { s } = browser();
+    const score = vi.fn(async (t: JevQuestion) => vote(t, "进入或查看", 0.98));
+    const c = new DecisionCascade(() => s, score);
+    const plan = () =>
+      c.plan(
+        "带我去 Journal 看看",
+        s.frame,
+        "norm1000",
+        new AbortController().signal,
+      );
+    expect((await plan())?.stage).toBe("jev-ax");
+    expect(JSON.stringify(score.mock.calls)).not.toMatch(
+      /journal|example.com/i,
+    );
+    score.mockImplementationOnce(async (t) => vote(t, "进入或查看", 0.53));
+    expect(await plan()).toBeUndefined();
+    expect(
+      await c.plan(
+        "带我去 Journal 然后删除",
+        s.frame,
+        "norm1000",
+        new AbortController().signal,
+      ),
+    ).toBeUndefined();
+  });
 });

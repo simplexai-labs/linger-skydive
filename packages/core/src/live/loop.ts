@@ -31,11 +31,7 @@ import {
   type LedgerAppendOptions,
   type LedgerImage,
 } from "./ledger.js";
-import {
-  clampWaitMs,
-  resolveLiveParams,
-  type LiveParams,
-} from "./params.js";
+import { clampWaitMs, resolveLiveParams, type LiveParams } from "./params.js";
 import {
   afterSlowTurn,
   buildLiveSystemPrompt,
@@ -1553,6 +1549,16 @@ export class LiveLoop {
             current.seq === prev.seq
               ? 0
               : this.#diffRatio(prev.jpeg, current.jpeg);
+          // A visually similar newer frame may carry a different AX table,
+          // display or window. Use the current binding for local decisions.
+          if (
+            this.#cascade &&
+            (current.companionSeq !== prev.companionSeq ||
+              current.frameGen !== prev.frameGen ||
+              current.activeDisplayId !== prev.activeDisplayId)
+          ) {
+            return { frame: current, alreadyAttachedInLedger: false };
+          }
           if (diff < this.#params.finalVoiceFrameReuseMaxDiff) {
             return { frame: prev, alreadyAttachedInLedger: true };
           }
@@ -1829,6 +1835,11 @@ export class LiveLoop {
     const maxBurst = this.#params.fastBurstMaxSteps;
     const explicitRepeat = isExplicitRepeatRequest(goal);
     let lastClick: PriorClick | undefined;
+    // Per-task, deliberately survives Slow reflection and display peeks.
+    const attempts: PriorClick[] = [];
+    let reflected = false;
+    let afterHandoff = false;
+    let pendingNavigation: LiveFrame | undefined;
     let refreshedClick = false;
     const cycleWindow = new SignatureWindow(this.#params.cycleWindow);
 
@@ -1867,6 +1878,7 @@ export class LiveLoop {
       step += 1;
       burst += 1;
       const stepTs = this.#clock();
+      const pendingSpeech = this.#hasPendingLiveSpeech;
       const drainedNotes = this.#drainLiveNotes();
 
       const promptFrameDims =
@@ -1967,14 +1979,14 @@ export class LiveLoop {
       const preStepLatestSeq =
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
-      // Final user requests only. Never auto-click on partial speech,
-      // background watches, continuations, corrections or resumed plans.
+      // Only final requests and a single browser handoff can enter
+      // navigation. New speech cancels the handoff, unlike frame-change notes.
       let proposal: CascadeProposal | undefined;
       if (
-        step === 1 &&
+        (step === 1 || afterHandoff) &&
         this.#cascade &&
         this.#os === "macos" &&
-        !drainedNotes.length &&
+        (!drainedNotes.length || (afterHandoff && !pendingSpeech)) &&
         !explicitRepeat
       ) {
         this.#beginCascadeStep?.();
@@ -1986,15 +1998,27 @@ export class LiveLoop {
         );
         if (signal.aborted)
           return { steps: 0, status: handle.interruptStatus ?? "cancelled" };
-        if (this.#liveNotes.length || this.#softPaused || !proposal?.current())
+        if (
+          this.#liveNotes.length ||
+          this.#softPaused ||
+          !proposal?.current() ||
+          (afterHandoff &&
+            (proposal.stage === "peek" ||
+              proposal.stage === "activate-browser"))
+        )
           proposal = undefined;
         this.#logger?.info("skydive.live.cascade", {
           taskId: handle.taskId,
           stage: proposal?.stage ?? "fallback",
+          ...(!proposal
+            ? { observation: this.#cascade.observationStatus(currentFrame) }
+            : {}),
+          display: currentFrame?.activeDisplayId,
           elapsedMs: this.#clock() - stepTs,
         });
       }
 
+      afterHandoff = false;
       if (annotationOnly && !proposal)
         userText +=
           "\nOnly annotate the visible target using a colored overlay. No mouse, keyboard, app or navigation actions. If uncertain, ask for clarification.";
@@ -2009,6 +2033,7 @@ export class LiveLoop {
         appendOptions,
         executionFrame: currentFrame,
         lastClick,
+        attempts,
         ephemeral: false,
         speculative: false,
         onFirstAction,
@@ -2058,6 +2083,18 @@ export class LiveLoop {
 
       prevExecutedInfos = [...stepRes.executedInfos];
       burstExecutedAccumulator.push(...stepRes.executedInfos);
+
+      if (stepRes.clickDeferred && attempts.length && reflected) {
+        this.#logger?.info("skydive.live.click_no_progress", {
+          taskId: handle.taskId,
+          step,
+        });
+        return {
+          steps: step,
+          status: "paused",
+          reason: "target_unchanged_after_replan",
+        };
+      }
 
       // A newer image may have arrived while Fast was generating a second
       // click. Re-plan once with fresh evidence or escalate to Slow.
@@ -2189,6 +2226,7 @@ export class LiveLoop {
       const standaloneOpenSatisfied =
         this.#params.reflectMode === "smart" &&
         step === 1 &&
+        proposal?.stage !== "activate-browser" &&
         standaloneInstantGoal !== undefined &&
         (standaloneInstantGoal.verb === "open_app" ||
           standaloneInstantGoal.verb === "open_url") &&
@@ -2343,6 +2381,10 @@ export class LiveLoop {
               before: beforeAction,
               stale: prevStale,
             };
+            if (this.#cascade && beforeAction && !beforeAction.secureInput) {
+              attempts.push(lastClick);
+              if (attempts.length > 8) attempts.shift();
+            }
           }
           const stepSig = guiResults
             .map((r) => commandSignature(r.command.raw))
@@ -2447,7 +2489,22 @@ export class LiveLoop {
           taskId: handle.taskId,
           stage: verified ? "verified" : "reflect",
         });
-        if (verified && this.#params.reflectMode === "smart") {
+        if (
+          !verified &&
+          proposal.requiresVisibleChange &&
+          beforeAction &&
+          !beforeAction.secureInput
+        )
+          pendingNavigation = beforeAction;
+        const handoff =
+          proposal.stage === "peek" || proposal.stage === "activate-browser";
+        if (handoff && verified && step === 1 && postFrame) {
+          // Exactly one browser handoff, then plan from the new AX table.
+          afterHandoff = true;
+          pendingFrames = [postFrame];
+          continue;
+        }
+        if (verified && !handoff && this.#params.reflectMode === "smart") {
           return { steps: step, status: "completed" };
         }
         if (!verified)
@@ -2668,6 +2725,28 @@ export class LiveLoop {
       burstExecutedAccumulator.length = 0;
 
       if (slowRes.decision.taskCompleted) {
+        // The model cannot turn an unchanged page into a successful link
+        // activation. A delayed navigation is still visible on the latest frame.
+        if (pendingNavigation) {
+          const latest = this.#frames.latest();
+          if (
+            !latest ||
+            latest.secureInput ||
+            latest.seq <= pendingNavigation.seq ||
+            latest.activeDisplayId !== pendingNavigation.activeDisplayId ||
+            this.#diffRatio(pendingNavigation.jpeg, latest.jpeg) < 0.012
+          ) {
+            this.#logger?.info("skydive.live.navigation_unconfirmed", {
+              taskId: handle.taskId,
+              step,
+            });
+            return {
+              steps: step,
+              status: "paused",
+              reason: "navigation_unconfirmed",
+            };
+          }
+        }
         const leadingSay = extractLeadingSayCommand(
           slowRes.decision.nextActionPlan,
         );
@@ -2745,6 +2824,7 @@ export class LiveLoop {
         };
       }
 
+      reflected = true;
       activePlan = sanitizeSlowPlanForFastGear(slowRes.decision.nextActionPlan);
       recalledSummary = slowRes.recalledSummary;
       burst = 0;
@@ -2783,6 +2863,29 @@ export class LiveLoop {
     };
   }
 
+  #sameAttempt(previous: PriorClick, cmd: LiveCommand, frame: LiveFrame) {
+    const before = previous.before;
+    const args = previous.result.command.args;
+    if (
+      !before ||
+      cmd.verb !== "click" ||
+      cmd.args.button !== args.button ||
+      before.activeDisplayId !== frame.activeDisplayId ||
+      before.frontmostApp !== frame.frontmostApp ||
+      before.width !== frame.width ||
+      before.height !== frame.height
+    )
+      return false;
+    // Allow a different control or a materially changed page. Cursor motion,
+    // tiny coordinate jitter and a new screenshot sequence are not progress.
+    const dx = Number(cmd.args.x) - Number(args.x);
+    const dy = Number(cmd.args.y) - Number(args.y);
+    if (Math.hypot(dx, dy) > 5) return false;
+    return (
+      frame.secureInput || this.#diffRatio(before.jpeg, frame.jpeg) < 0.012
+    );
+  }
+
   #shouldDeferClick(
     previous: PriorClick,
     cmd: LiveCommand,
@@ -2819,6 +2922,7 @@ export class LiveLoop {
     readonly annotationOnly?: boolean;
     readonly proposal?: CascadeProposal;
     readonly lastClick?: PriorClick;
+    readonly attempts?: readonly PriorClick[];
     readonly handle: ActiveRunHandle;
     readonly step: number;
     readonly taskStartedAt: number;
@@ -3040,10 +3144,17 @@ export class LiveLoop {
           break;
         }
         if (
-          input.lastClick &&
           input.executionFrame &&
           results.length === 0 &&
-          this.#shouldDeferClick(input.lastClick, cmd, input.executionFrame)
+          ((input.lastClick &&
+            this.#shouldDeferClick(
+              input.lastClick,
+              cmd,
+              input.executionFrame,
+            )) ||
+            input.attempts?.some((attempt) =>
+              this.#sameAttempt(attempt, cmd, input.executionFrame!),
+            ))
         ) {
           clickDeferred = true;
           stopStepCommands = true;
