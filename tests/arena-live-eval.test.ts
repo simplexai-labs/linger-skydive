@@ -504,57 +504,31 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         };
       }
 
-      if (callIndex === 1) {
+      const fastReplies = [
+        "click 640 200",
+        'type "cup-2"',
+        "press enter",
+        "```text\ndrag 128 80 1152 720\n```",
+        "scroll 640 400 0 240",
+        '{"action":"done","summary":"Clicked winning cup"}',
+      ];
+      const stepReply = fastReplies[callIndex - 1];
+      if (stepReply !== undefined) {
         return {
           body: {
             choices: [
               {
                 message: {
-                  content: 'click 640 200\ntype "cup-2"\npress enter',
+                  content: stepReply,
                 },
               },
             ],
             usage: {
-              prompt_tokens: 420,
-              completion_tokens: 18,
-              prompt_tokens_details: { cached_tokens: 0 },
-            },
-          },
-        };
-      }
-      if (callIndex === 2) {
-        return {
-          body: {
-            choices: [
-              {
-                message: {
-                  content:
-                    "```text\ndrag 128 80 1152 720\nscroll 640 400 0 240\n```",
-                },
+              prompt_tokens: 420 + (callIndex - 1) * 30,
+              completion_tokens: 16,
+              prompt_tokens_details: {
+                cached_tokens: callIndex === 1 ? 0 : 300 + (callIndex - 2) * 30,
               },
-            ],
-            usage: {
-              prompt_tokens: 480,
-              completion_tokens: 22,
-              prompt_tokens_details: { cached_tokens: 300 },
-            },
-          },
-        };
-      }
-      if (callIndex === 3) {
-        return {
-          body: {
-            choices: [
-              {
-                message: {
-                  content: '{"action":"done","summary":"Clicked winning cup"}',
-                },
-              },
-            ],
-            usage: {
-              prompt_tokens: 510,
-              completion_tokens: 14,
-              prompt_tokens_details: { cached_tokens: 400 },
             },
           },
         };
@@ -710,7 +684,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         taskCodes: ["A1", "A2"],
         lang: "zh",
         seed: "live-01",
-        maxSteps: 5,
+        maxSteps: 8,
         stepTimeoutMs: 5_000,
         taskTimeoutMs: 15_000,
       });
@@ -724,7 +698,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       );
 
       // 2. Verify LiveModelClient streaming requests + SlowGear reflection call.
-      expect(mockServer.requests).toHaveLength(5);
+      expect(mockServer.requests).toHaveLength(8);
       const req1 = mockServer.requests[0]!;
       expect(req1.authorization).toBe(`Bearer ${secretKey}`);
       expect(req1.body.model).toBe("mock-vlm-vision-35b");
@@ -773,8 +747,8 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       expect(a1.error).toBeNull();
       expect(a1.runtimeSnapshot).toBeDefined();
       expect(a1.runtimeSnapshot?.activeProviderProfile).toBe("local-vllm");
-      expect(a1.stepsTaken).toBe(3);
-      expect(a1.runtimeSnapshot?.dualGearTurns).toBe(3);
+      expect(a1.stepsTaken).toBe(6);
+      expect(a1.runtimeSnapshot?.dualGearTurns).toBe(6);
       expect(a1.runtimeSnapshot?.slowGearCalls).toBe(1);
       expect(a1.runtimeSnapshot?.framesIngested).toBeGreaterThanOrEqual(2);
 

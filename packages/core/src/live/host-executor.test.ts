@@ -3160,8 +3160,10 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
           fastStep += 1;
           if (fastStep === 1) {
             yield 'type "18+18="\ndone "typed"\n';
+          } else if (fastStep === 2) {
+            yield "click 216 455\n";
           } else {
-            yield 'click 216 455\nclick 289 500\ndone "36"\n';
+            yield 'click 289 500\ndone "36"\n';
           }
         },
         async completeSlow() {

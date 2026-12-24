@@ -68,12 +68,15 @@ export const FORBIDDEN_TOKEN_SHA256 = new Set([
   "7a101f491be1fd8480ae98e1937d3bbb04a3ac825021a2999887e231eba7bf85",
   "22acebad52b03fa39951c5d410804d3991047264dd273399ff89dafcb7c331d7",
   "23ecf01c0a8449db64807c2468f5738efe86e772e627449e5d82e8bd564b1290",
+  "29ddd93d0b34f8919f70b92bb765620d3f179c55ed34325477d38eb0d0248fa8",
+  "a568c300fb233d8452a315b4e93ff77b09e4c321efad367e6b2069e5d011896d",
+  "fed77e81057b3cb070dc44e8d8cbbb7c384a568c2fe867bf2a6edd7a6361d4a7",
 ]);
 
 /**
  * Character lengths of default forbidden tokens for compound-identifier sub-window checks.
  */
-const DEFAULT_SUBWINDOW_LENGTHS = [7, 11, 12, 13, 17, 20];
+const DEFAULT_SUBWINDOW_LENGTHS = [7, 11, 12, 13, 15, 16, 17, 20];
 
 /**
  * SHA-256 digests of normalized forbidden sentence/line fingerprints.

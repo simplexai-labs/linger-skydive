@@ -11,6 +11,7 @@ import type {
   DisplayInfo,
   DisplayTile,
   OtherDisplayWindowInfo,
+  SkydiveMode,
 } from "../protocol/types.js";
 
 export const MODE_FAST = "[MODE: FAST_ACTION]";
@@ -294,8 +295,15 @@ export interface ExecutedLineInfo {
   readonly skipped?: string;
 }
 
-function header(mode: string, ts: number): string[] {
-  return [mode, `Timestamp: ${formatLocalIso(ts)}`];
+export const GUIDE_MODE_TURN_NOTICE =
+  "Active surface mode: GUIDE (read-only). Do NOT emit pointer, keyboard, or app-launch actions; respond strictly using say and screen annotation commands (pen, marker, circle/ellipse with color=, label, caption, clear, wait, done).";
+
+function header(mode: string, ts: number, surfaceMode?: SkydiveMode): string[] {
+  const base = [mode, `Timestamp: ${formatLocalIso(ts)}`];
+  if (surfaceMode === "guide") {
+    base.push(GUIDE_MODE_TURN_NOTICE);
+  }
+  return base;
 }
 
 function stepLine(step: number, maxSteps: number, burst?: number, maxBurst?: number): string {
@@ -342,9 +350,10 @@ export function firstTaskTurn(input: {
   readonly step: number;
   readonly maxSteps: number;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
+  readonly surfaceMode?: SkydiveMode;
 }): string {
   return [
-    ...header(MODE_FAST, input.ts),
+    ...header(MODE_FAST, input.ts, input.surfaceMode),
     `User request (${input.source}): ${input.request}`,
     `Initial frame seq: ${input.frame ? String(input.frame.seq) : "none"}`,
     resolutionNote(input.frame, input.coordinateSpace),
@@ -362,9 +371,10 @@ export function newTaskTurn(input: {
   readonly maxSteps: number;
   readonly notes?: readonly string[];
   readonly coordinateSpace?: ResolvedCoordinateSpace;
+  readonly surfaceMode?: SkydiveMode;
 }): string {
   return [
-    ...header(MODE_FAST, input.ts),
+    ...header(MODE_FAST, input.ts, input.surfaceMode),
     `New user request (${input.source}): ${input.request}`,
     resolutionNote(input.frame, input.coordinateSpace),
     stepLine(input.step, input.maxSteps),
@@ -389,9 +399,10 @@ export function fastContinuationTurn(input: {
   readonly activePlan?: string;
   readonly warnings?: readonly string[];
   readonly coordinateSpace?: ResolvedCoordinateSpace;
+  readonly surfaceMode?: SkydiveMode;
 }): string {
   const lines = [
-    ...header(MODE_FAST, input.ts),
+    ...header(MODE_FAST, input.ts, input.surfaceMode),
     `Goal: ${input.goal}`,
     resolutionNote(input.frame, input.coordinateSpace),
     stepLine(input.step, input.maxSteps, input.burst, input.maxBurst),
@@ -430,9 +441,10 @@ export function afterSlowTurn(input: {
   readonly liveNotes?: readonly string[];
   readonly recalled?: string;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
+  readonly surfaceMode?: SkydiveMode;
 }): string {
   const lines = [
-    ...header(MODE_FAST, input.ts),
+    ...header(MODE_FAST, input.ts, input.surfaceMode),
     `Goal: ${input.goal}`,
     resolutionNote(input.frame, input.coordinateSpace),
     stepLine(input.step, input.maxSteps),
@@ -459,9 +471,10 @@ export function speculativeTurn(input: {
   readonly partial: string;
   readonly frame: FrameDims | undefined;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
+  readonly surfaceMode?: SkydiveMode;
 }): string {
   return [
-    ...header(MODE_FAST, input.ts),
+    ...header(MODE_FAST, input.ts, input.surfaceMode),
     "Trigger: partial speech (the user is still talking).",
     `Partial text so far: ${input.partial}`,
     resolutionNote(input.frame, input.coordinateSpace),
@@ -475,10 +488,11 @@ export function watchTurn(input: {
   readonly watches: readonly string[];
   readonly frame: FrameDims | undefined;
   readonly coordinateSpace?: ResolvedCoordinateSpace;
+  readonly surfaceMode?: SkydiveMode;
 }): string {
   const pct = (input.ratio * 100).toFixed(1);
   return [
-    ...header(MODE_FAST, input.ts),
+    ...header(MODE_FAST, input.ts, input.surfaceMode),
     `Trigger: screen change (${pct}% of the screen area changed); no user input.`,
     input.watches.length > 0
       ? `Active watch list:\n${input.watches.map((w) => `  - ${w}`).join("\n")}`
@@ -504,10 +518,11 @@ export function slowReflectTurn(input: {
   readonly warnings: readonly string[];
   readonly historyRange?: { readonly from: number; readonly to: number };
   readonly coordinateSpace?: ResolvedCoordinateSpace;
+  readonly surfaceMode?: SkydiveMode;
 }): string {
   const isNorm = input.coordinateSpace === "norm1000";
   const lines = [
-    ...header(MODE_SLOW, input.ts),
+    ...header(MODE_SLOW, input.ts, input.surfaceMode),
     `Goal: ${input.goal}`,
     stepLine(input.step, input.maxSteps),
   ];

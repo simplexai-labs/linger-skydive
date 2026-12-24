@@ -1,4 +1,5 @@
 import { runDemo, runDoctor, runServe } from "./commands.js";
+import { runDedupGateway } from "./dedup-gateway.js";
 import { runSetupStandaloneVoice, runStandalone } from "./standalone.js";
 
 function printUsage(): void {
@@ -12,6 +13,7 @@ function printUsage(): void {
       "  serve [options]      Start Skydive control socket server",
       "  standalone [options] Auto-detect ~/.simplexai or download local voice & run Skydive",
       "  setup-voice          Download standalone SenseVoice + Silero VAD models",
+      "  dedup-gateway        Start session-isolated linger-blob:// frame deduplication gateway",
       "",
       "Standalone options:",
       "  --configure               Interactive CLI setup for BYOK & optional cloud voice",
@@ -86,6 +88,11 @@ export async function main(
     const res = await runSetupStandaloneVoice();
     process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
     return res.ok ? 0 : 1;
+  }
+
+  if (command === "dedup-gateway") {
+    await runDedupGateway(rest, env);
+    return 0;
   }
 
   process.stderr.write(`Unknown command: ${command}\n`);
