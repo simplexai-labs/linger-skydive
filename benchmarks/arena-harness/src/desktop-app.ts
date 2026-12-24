@@ -736,6 +736,14 @@ export async function runArenaDesktopAppEval(
         failedTasks,
         unknownTasks,
         passRate: dimTasks.length > 0 ? passedTasks / dimTasks.length : 0,
+        avgScore:
+          dimTasks.length > 0
+            ? dimTasks.reduce((acc, t) => acc + (t.score ?? 0), 0) /
+              dimTasks.length
+            : 0,
+        scoredTasks: dimTasks.filter(
+          (t) => typeof t.score === "number" && Number.isFinite(t.score),
+        ).length,
         avgSteps: computeAvg(dimTasks.map((t) => t.stepsTaken)),
         avgDurationMs: computeAvg(dimTasks.map((t) => t.durationMs)),
         totalTokens: 0,
@@ -746,6 +754,14 @@ export async function runArenaDesktopAppEval(
   const passedTasks = taskResults.filter((t) => t.passed === true).length;
   const failedTasks = taskResults.filter((t) => t.passed === false).length;
   const unknownTasks = taskResults.filter((t) => t.passed === "unknown").length;
+  const scoredTasks = taskResults.filter(
+    (t) => typeof t.score === "number" && Number.isFinite(t.score),
+  ).length;
+  const avgScore =
+    taskResults.length > 0
+      ? taskResults.reduce((acc, t) => acc + (t.score ?? 0), 0) /
+        taskResults.length
+      : 0;
   // Note: `FullDuplexRuntimeSnapshot` counters inside `/Applications/Linger.app`
   // are cumulative across the desktop process lifetime, so take the latest
   // snapshot's provider profile / cache hit ratio and delta or max safely.
@@ -763,6 +779,8 @@ export async function runArenaDesktopAppEval(
     failedTasks,
     unknownTasks,
     passRate: taskResults.length > 0 ? passedTasks / taskResults.length : 0,
+    avgScore,
+    scoredTasks,
     avgSteps: computeAvg(taskResults.map((t) => t.stepsTaken)),
     avgDurationMs: computeAvg(taskResults.map((t) => t.durationMs)),
     totalPromptTokens: 0,

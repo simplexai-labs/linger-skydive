@@ -14,14 +14,21 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ARENA_CUSTOM_INSTRUCTIONS,
+  ARENA_PASS_SCORE_THRESHOLD,
+  DEFAULT_LADDER_LIVE_EVAL_MAX_STEPS,
+  DEFAULT_LIVE_EVAL_ARENA_MODE,
+  DEFAULT_LIVE_EVAL_AUDIO_MODE,
   DEFAULT_LIVE_EVAL_DAILY_TOKEN_BUDGET,
   DEFAULT_LIVE_EVAL_MAX_STEPS,
   DEFAULT_LIVE_EVAL_TASK_TOKEN_BUDGET,
   LIVE_EVAL_VIEWPORT,
   PerceptualFrameDedup,
+  buildArenaLiveTaskPrompt,
   buildChatCompletionsUrl,
   classifyCompletionFromSignals,
   computeUncachedTokens,
+  detectYinFundamentalHz,
+  hzToMidiNoteLabel,
   isAllowedLoopbackUrl,
   mapNormalizedToViewport,
   normalizePlaywrightKeyCombo,
@@ -36,6 +43,7 @@ import {
   type LiveEvalBrowserFactory,
   type LiveEvalPage,
 } from "../benchmarks/arena-harness/src/live-eval.js";
+import { FakeSttAdapter } from "../packages/core/dist/index.js";
 import {
   findLatestLingerDesktopLog,
   parseDesktopLogLineForLiveTask,
@@ -341,24 +349,80 @@ describe("arena live-eval unit helpers", () => {
     expect(finalWeiTongGuo.passed).toBe(false);
     expect(finalWeiTongGuo.score).toBe(550);
 
-    // Final settlement with numeric score 0..1000 and no explicit pass/fail text uses score >= 600.
+    // Final settlement with numeric score 0..1000 and no explicit pass/fail text uses score >= 700.
+    expect(ARENA_PASS_SCORE_THRESHOLD).toBe(700);
     const numericBelowThreshold = classifyCompletionFromSignals({
-      doneSelectorVisible: true,
-      scoreText: "550 / 1000",
-      bodyText: "最终得分: 550 / 1000",
-    });
-    expect(numericBelowThreshold.finished).toBe(true);
-    expect(numericBelowThreshold.passed).toBe(false);
-    expect(numericBelowThreshold.score).toBe(550);
-
-    const numericAboveThreshold = classifyCompletionFromSignals({
       doneSelectorVisible: true,
       scoreText: "680 / 1000",
       bodyText: "最终得分: 680 / 1000",
     });
+    expect(numericBelowThreshold.finished).toBe(true);
+    expect(numericBelowThreshold.passed).toBe(false);
+    expect(numericBelowThreshold.score).toBe(680);
+
+    const numericAboveThreshold = classifyCompletionFromSignals({
+      doneSelectorVisible: true,
+      scoreText: "720 / 1000",
+      bodyText: "最终得分: 720 / 1000",
+    });
     expect(numericAboveThreshold.finished).toBe(true);
     expect(numericAboveThreshold.passed).toBe(true);
-    expect(numericAboveThreshold.score).toBe(680);
+    expect(numericAboveThreshold.score).toBe(720);
+
+    // Ladder summary ("测试完成" + "通过 0 / 5 个有效回合") must NOT false-positive pass on "通过 0 / 5"!
+    const ladderZeroAvg = classifyCompletionFromSignals({
+      doneSelectorVisible: true,
+      statusText: "测试完成",
+      scoreText: "120 / 1000 平均分",
+      resultText: "测试完成 120 / 1000 平均分 通过 0 / 5 个有效回合",
+      bodyText: "测试完成 120 / 1000 平均分 通过 0 / 5 个有效回合",
+    });
+    expect(ladderZeroAvg.finished).toBe(true);
+    expect(ladderZeroAvg.passed).toBe(false);
+    expect(ladderZeroAvg.score).toBe(120);
+  });
+
+  it("aligns task prompt coordinate space with norm1000 models and detects YIN musical pitch", () => {
+    expect(DEFAULT_LIVE_EVAL_AUDIO_MODE).toBe("acoustic-live");
+    expect(DEFAULT_LIVE_EVAL_ARENA_MODE).toBe("ladder");
+    expect(DEFAULT_LADDER_LIVE_EVAL_MAX_STEPS).toBe(120);
+
+    const normPrompt = buildArenaLiveTaskPrompt({
+      task: {
+        code: "A1",
+        id: "cups",
+        dimension: "A",
+        titleEn: "Where's the Ball?",
+        titleZh: "三仙归洞",
+        isEmbeddedCups: true,
+      },
+      lang: "zh",
+      seed: "live-01",
+      pageContext: {
+        title: "A1",
+        promptText: "Track the ball",
+        visibleText: "Start",
+        hasAgentGuide: false,
+      },
+      coordinateSpace: "norm1000",
+      arenaMode: "ladder",
+    });
+    expect(normPrompt).toContain("normalized 0..1000 x 0..1000");
+    expect(normPrompt).not.toContain("use exact pixel coordinates 0..1280");
+    expect(ARENA_CUSTOM_INSTRUCTIONS).not.toContain("1280x800 image pixels");
+
+    // Synthesize 2048 samples of E4 (329.63 Hz) @ 48 kHz and verify YIN pitch + MIDI note label.
+    const sr = 48_000;
+    const samples = new Float32Array(2048);
+    for (let i = 0; i < samples.length; i += 1) {
+      samples[i] = 0.25 * Math.sin((2 * Math.PI * 329.63 * i) / sr);
+    }
+    const pitch = detectYinFundamentalHz(samples, sr);
+    expect(pitch).not.toBeNull();
+    expect(Math.abs((pitch?.hz ?? 0) - 329.63)).toBeLessThan(2);
+    const label = hzToMidiNoteLabel(pitch!.hz);
+    expect(label.note).toBe("E4");
+    expect(label.midi).toBe(64);
   });
 
   it("computes uncached token usage excluding KV-cached prefix tokens", () => {
@@ -1111,6 +1175,9 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       encoding: "utf8",
     });
     expect(out).toContain("--mode <verify|run|live-eval|desktop-app>");
+    expect(out).toContain("--audio-mode <acoustic-live|manifest-oracle>");
+    expect(out).toContain("--arena-mode <ladder|single>");
+    expect(out).toContain("--stt-base-url");
     expect(out).toContain("--linger-log-dir");
     expect(out).toContain("--capsule-shortcut");
     expect(out).toContain("--byok-config");
@@ -1261,6 +1328,22 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         model: "mock-vlm-b1-webaudio",
       });
 
+      // Synthesize a real 320ms 24kHz mono PCM16 voiced sine wave for acoustic-live VAD + STT!
+      const pcmSamples = Math.floor(24_000 * 0.32);
+      const pcmBytes = new Uint8Array(pcmSamples * 2);
+      const pcmView = new DataView(pcmBytes.buffer);
+      for (let i = 0; i < pcmSamples; i += 1) {
+        const s16 = Math.round(12_000 * Math.sin((2 * Math.PI * 220 * i) / 24_000));
+        pcmView.setInt16(i * 2, s16, true);
+      }
+      const pcmB64 = Buffer.from(pcmBytes).toString("base64");
+      let sttCalls = 0;
+      let emittedClip = false;
+      const sttAdapter = new FakeSttAdapter(() => {
+        sttCalls += 1;
+        return "上一张，帮我留下来。";
+      });
+
       const browserFactory: LiveEvalBrowserFactory = {
         async createPage(): Promise<LiveEvalPage> {
           return {
@@ -1323,8 +1406,17 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
             async keyboardType(): Promise<void> {},
             async keyboardPress(): Promise<void> {},
             async drainSpokenCues(): Promise<readonly string[]> {
-              if (clickedStart && slowCalls >= 1 && !selectedPhoto && queuedCues.length === 0) {
+              if (
+                clickedStart &&
+                slowCalls >= 1 &&
+                !selectedPhoto &&
+                !emittedClip
+              ) {
+                emittedClip = true;
+                // Push BOTH a manifest-oracle hash (MUST be ignored in default acoustic-live!)
+                // AND a raw 24kHz PCM16 chunk (transcribed via real VoiceSessionController + sttAdapter!).
                 queuedCues.push(`__pcm_sha256__:${fakeClipSha}@45ms`);
+                queuedCues.push(`__pcm16_24k_b64__:${pcmB64}@45ms`);
               }
               return queuedCues.splice(0, queuedCues.length);
             },
@@ -1341,6 +1433,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         arenaRoot: arenaDir,
         vlm,
         browserFactory,
+        sttAdapter,
         taskCodes: ["B1"],
         maxSteps: 8,
         stepTimeoutMs: 5_000,
@@ -1351,6 +1444,9 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       expect(b1.error).toBeNull();
       expect(b1.passed).toBe(true);
       expect(b1.score).toBe(820);
+      expect(report.summary.avgScore).toBe(820);
+      expect(report.summary.audioMode).toBe("acoustic-live");
+      expect(sttCalls).toBe(1);
       expect(slowCalls).toBe(2);
       expect(fastCalls).toBe(3);
     } finally {
