@@ -102,10 +102,10 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   evictTargetRatio: T.evictTargetRatio,
   prefillOnRollover: T.prefillOnRollover,
   imageTokenEstimate: T.imageTokenEstimate,
-  localImageStripThreshold: 8,
+  localImageStripThreshold: 0,
   localImageKeepTurns: 4,
-  remoteImageStripThreshold: 6,
-  remoteImageKeepTurns: 3,
+  remoteImageStripThreshold: 12,
+  remoteImageKeepTurns: 4,
 
   frameMaxEdge: T.watchMaxEdge,
   frameJpegQuality: 65,

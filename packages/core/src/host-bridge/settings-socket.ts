@@ -11,6 +11,8 @@ import type { LiveSkydiveHost } from "../live/host.js";
 
 export interface SettingsHost {
   openSettings?: () => void;
+  standaloneSettings?: boolean;
+  reloadStandaloneConfig?: () => void | Promise<void>;
   relaunchAfterPermissions?: () => void;
   measureLauncher?: () =>
     | { x: number; y: number; diameter: number }
@@ -47,6 +49,7 @@ export async function startSettingsSocket(
     refresh: true,
     hostUI,
     hasSettingsWindow: !!host.openSettings,
+    standaloneSettings: host.standaloneSettings === true,
     canRelaunch: !!host.relaunchAfterPermissions,
   });
   function refresh() {
@@ -74,6 +77,10 @@ export async function startSettingsSocket(
     if (line === "relaunch-after-permissions")
       return host.relaunchAfterPermissions?.();
     if (line === "open-settings") return host.openSettings?.();
+    if (line === "reload-standalone-config") {
+      void Promise.resolve(host.reloadStandaloneConfig?.()).catch(() => undefined);
+      return;
+    }
     if (line.startsWith("agent-ready ")) return host.onReady?.(line.slice(12));
     if (line.startsWith("remove-mini-shortcut "))
       return host.removeMiniShortcut?.(line.slice(21));

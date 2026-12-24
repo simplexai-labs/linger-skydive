@@ -227,6 +227,37 @@ public enum TileBudgetScaler {
     }
 }
 
+/// Extracts a top-down 64x36 8-bit grayscale grid (2,304 bytes) directly from
+/// a `CGImage` via CoreGraphics hardware-backed bilinear downsampling so the
+/// Node host can perform visual change detection and persistent-motion masking
+/// with zero main-thread JPEG decoding.
+public enum LumaGrid64x36 {
+    public static let width: Int = 64
+    public static let height: Int = 36
+    public static let byteCount: Int = width * height
+
+    public static func extract(from image: CGImage) -> Data? {
+        guard image.width > 0, image.height > 0 else { return nil }
+        var data = Data(count: byteCount)
+        let rendered = data.withUnsafeMutableBytes { rawBuf -> Bool in
+            guard let base = rawBuf.baseAddress else { return false }
+            guard let ctx = CGContext(
+                data: base,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width,
+                space: CGColorSpaceCreateDeviceGray(),
+                bitmapInfo: CGImageAlphaInfo.none.rawValue
+            ) else { return false }
+            ctx.interpolationQuality = .low
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        return rendered ? data : nil
+    }
+}
+
 /// Zero-dependency in-memory CoreGraphics renderer that composites a high-contrast
 /// white-haloed red reticle onto a copy of a post-action VLM frame for in-memory
 /// post-action reticle calibration on canvas/game UIs without ever rendering a
@@ -3590,6 +3621,7 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
               jpegData.count <= SkydiveProtocolConstants.maxScreenFrameBytes else {
             return
         }
+        let lumaGrid64x36B64 = LumaGrid64x36.extract(from: publishedImage)?.base64EncodedString()
         #if SKYDIVE_VOICE_LAB
         let encodingFinished = SkydiveProtocolConstants.monotonicNowMs()
         #endif
@@ -3755,6 +3787,9 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
         }
         if let marker = pointerMarkerPixels, marker.count == 2 {
             meta["last_pointer_marker"] = .array([.int(Int64(marker[0])), .int(Int64(marker[1]))])
+        }
+        if let lumaGrid64x36B64 {
+            meta["luma_grid_64x36_b64"] = .string(lumaGrid64x36B64)
         }
 
         roiPublishGate.withLock {

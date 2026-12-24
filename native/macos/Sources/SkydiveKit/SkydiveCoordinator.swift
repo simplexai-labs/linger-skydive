@@ -206,6 +206,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var textProbeQueued = false // textPrivacyQueue only
     private let permissionsManager: PermissionsManager
     @MainActor private var guideController: GettingStartedController?
+    private var settingsWindowController: SkydiveSettingsWindowController?
     private let overlayController: OverlayWindowController
     private let axObserverMonitor: AXObserverMonitor
 
@@ -1051,15 +1052,31 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
         overlayController.onOpenSettings = { [weak self] in
             guard let self else { return }
-            let fallback: @Sendable () -> Void = { [weak self] in
+            let openStandalone: @Sendable () -> Void = { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    let controller = self.settingsWindowController ?? SkydiveSettingsWindowController(
+                        permissionsManager: self.permissionsManager,
+                        onApply: { [weak self] in
+                            self?.settingsChannel?.request("reload-standalone-config", fallback: {})
+                        }
+                    )
+                    self.settingsWindowController = controller
+                    controller.show()
+                }
+            }
+            let fallbackMenu: @Sendable () -> Void = { [weak self] in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, let session = self.stateLock.withLock({ self.sessionId }) else { return }
                     let id = self.overlayController.composerMenu.requestSettings(session: session)
                     self.socketClient.sendText(type: "ui.action", id: id, data: ["action": .string("open_settings")])
                 }
             }
-            if let channel = self.settingsChannel { channel.request("open-settings", fallback: fallback) }
-            else { fallback() }
+            if let channel = self.settingsChannel {
+                channel.openSettings(openStandalone: openStandalone, fallbackMenu: fallbackMenu)
+            } else {
+                fallbackMenu()
+            }
         }
 
         overlayController.onStop = { [weak self] in
@@ -1195,6 +1212,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             self.axBuilder.forceNextKeyframe()
             if let pid = app?.processIdentifier, pid > 0, pid != getpid() {
                 self.axObserverMonitor.observe(pid: pid)
+                if case .allowed = self.privacyPolicy.evaluate(frontmostBundleID: app?.bundleIdentifier) {
+                    if self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid) == nil {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(180)) { [weak self] in
+                            guard let self,
+                                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                            _ = self.captureManager.alignWithFrontmostWindowDisplayIfNeeded(frontmostPIDOverride: pid)
+                        }
+                    }
+                }
             }
 
             self.stateLock.withLock {
@@ -1229,6 +1255,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let start = stateLock.withLock({ labSpeechStartMs }) { data["lab_partial_ms"] = .double(time - start) }
         #endif
         socketClient.sendText(type: "voice.partial_transcript", data: data)
+        overlayController.showUserCaption(text, isFinal: false, source: "voice")
     }
 
     private func handleMicAudioChunk(_ pcmData: Data, captureEndMs: Double? = nil,
@@ -1332,6 +1359,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 }
             }
             cancelPendingConfirmIfAny()
+            DispatchQueue.main.async { [weak self] in
+                self?.overlayController.leaveEditorForVoice()
+            }
             if stateLock.withLock({ currentMode != .dryRun }) && CGPreflightScreenCaptureAccess() {
                 captureManager.requestWarmupFrame()
             }
@@ -1608,7 +1638,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 // warm-up image. A confirmation's turn.cancel is still strict.
                 let seq = envelope.data["cleared_before_seq"]?.intValue.flatMap { UInt64(exactly: $0) }
                 let speechFlush = clearReason == "user_barge_in" && seq.map(commandExecutor.awaitsSpeechReply) == true
-                if clearReason == "escape" || clearReason == "stop" { overlayController.hideReplyBubble() }
+                if clearReason == "escape" || clearReason == "stop" {
+                    overlayController.hideReplyBubble()
+                    overlayController.hideUserCaption()
+                }
                 cancelActiveExecutionFromHost(recordInputBoundary: !speechFlush,
                                               pauseForSpeech: clearReason == "user_barge_in")
             }
@@ -1631,8 +1664,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             guard commandExecutor.receiveSpeechHold(epoch: UInt64(rawEpoch), held: held, sequence: seq) else { return }
             if held {
                 cancelActiveExecutionFromHost(recordInputBoundary: false, pauseForSpeech: true)
-            } else if let id = takeover.resumeAfterSpeech(at: SkydiveProtocolConstants.monotonicNowMs()) {
-                requestResumeFrame(id)
+            } else {
+                if let id = takeover.resumeAfterSpeech(at: SkydiveProtocolConstants.monotonicNowMs()) {
+                    requestResumeFrame(id)
+                }
+                if stateLock.withLock({ currentMode != .dryRun }) && CGPreflightScreenCaptureAccess() {
+                    captureManager.requestWarmupFrame()
+                }
             }
 
         case "mic.control":
@@ -1668,6 +1706,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
         case "confirm.request":
             handleConfirmRequest(envelope.data)
+
+        case "user.caption":
+            let text = envelope.data["text"]?.stringValue ?? ""
+            let isFinal = envelope.data["is_final"]?.boolValue ?? true
+            let source = envelope.data["source"]?.stringValue ?? "voice"
+            if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                overlayController.hideUserCaption()
+            } else {
+                overlayController.showUserCaption(text, isFinal: isFinal, source: source)
+            }
 
         case "say":
             guard mayPresentReply else { return }

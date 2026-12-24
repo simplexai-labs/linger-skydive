@@ -8,6 +8,7 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
+import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import {
   SignatureWindow,
   commandSignature,
@@ -114,6 +115,10 @@ export interface LiveLoopOptions {
   readonly isRemoteEndpoint?: boolean | (() => boolean);
   readonly diffRatio?: LiveDiffRatioFn;
   readonly sampleMotion?: LiveSampleMotionFn;
+  /** Invoked if `softPause` auto-resumes via `softPauseAutoResumeMs` timeout. */
+  readonly onSoftPauseAutoResume?: () => void;
+  /** Coordinate space emitted by the planner (`"pixels"` or `"norm1000"`). Defaults to `"pixels"`. */
+  readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
 }
 
 interface ActiveRunHandle {
@@ -377,6 +382,8 @@ export class LiveLoop {
   #softPaused = false;
   #softPauseTimer: ReturnType<typeof setTimeout> | undefined;
   #softPauseWaiters = new Set<() => void>();
+  readonly #onSoftPauseAutoResume: (() => void) | undefined;
+  readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
 
   #maxModelLenChecked = false;
   #lastCommittedFrame: LiveFrame | undefined;
@@ -395,6 +402,8 @@ export class LiveLoop {
     this.#logger = options.logger;
     this.#diffRatio = options.diffRatio ?? defaultDiffRatio;
     this.#customSampleMotion = options.sampleMotion;
+    this.#onSoftPauseAutoResume = options.onSoftPauseAutoResume;
+    this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
     this.#parserFactory =
       options.parserFactory ?? (() => createLiveGrammarParser());
@@ -407,6 +416,7 @@ export class LiveLoop {
       options.systemPrompt ??
       buildLiveSystemPrompt({
         os: this.#os,
+        coordinateSpace: this.#getCoordinateSpace(),
         ...(this.#customInstructions !== undefined
           ? { customInstructions: this.#customInstructions }
           : {}),
@@ -446,6 +456,7 @@ export class LiveLoop {
           : {}),
         ...(this.#metrics !== undefined ? { metrics: this.#metrics } : {}),
         clock: this.#clock,
+        getCoordinateSpace: this.#getCoordinateSpace,
       });
   }
 
@@ -503,6 +514,7 @@ export class LiveLoop {
     return this.#ledger.setSystemPrompt(
       buildLiveSystemPrompt({
         os: this.#os,
+        coordinateSpace: this.#getCoordinateSpace(),
         ...(this.#customInstructions !== undefined
           ? { customInstructions: this.#customInstructions }
           : {}),
@@ -578,6 +590,7 @@ export class LiveLoop {
       const timer = setTimeout(() => {
         this.#softPauseTimer = undefined;
         this.softPause(false);
+        this.#onSoftPauseAutoResume?.();
       }, this.#params.softPauseAutoResumeMs);
       timer.unref?.();
       this.#softPauseTimer = timer;
@@ -1516,6 +1529,7 @@ export class LiveLoop {
       ts,
       partial: partialText,
       frame: toFrameDims(frame),
+      coordinateSpace: this.#getCoordinateSpace(),
     });
 
     const stepRes = await this.#runFastStep({
@@ -1602,6 +1616,7 @@ export class LiveLoop {
       ratio,
       watches: watchesSnapshot,
       frame: toFrameDims(frame),
+      coordinateSpace: this.#getCoordinateSpace(),
     });
 
     const stepRes = await this.#runFastStep({
@@ -1794,6 +1809,19 @@ export class LiveLoop {
       let userText: string;
       let appendOptions: LedgerAppendOptions;
 
+      const coordSpace = this.#getCoordinateSpace();
+      const promptLanding: readonly [number, number] | undefined =
+        prevLanding !== undefined &&
+        coordSpace === "norm1000" &&
+        promptFrameDims !== undefined &&
+        promptFrameDims.width > 0 &&
+        promptFrameDims.height > 0
+          ? [
+              Math.round((prevLanding[0] / promptFrameDims.width) * 1000),
+              Math.round((prevLanding[1] / promptFrameDims.height) * 1000),
+            ]
+          : prevLanding;
+
       if (step === 1) {
         if (this.#ledger.turns.length === 0) {
           userText = firstTaskTurn({
@@ -1803,6 +1831,7 @@ export class LiveLoop {
             frame: promptFrameDims,
             step: 1,
             maxSteps,
+            coordinateSpace: coordSpace,
           });
           appendOptions = { pinned: true, tag: "first_task", ts: stepTs };
         } else {
@@ -1814,6 +1843,7 @@ export class LiveLoop {
             step: 1,
             maxSteps,
             notes: drainedNotes,
+            coordinateSpace: coordSpace,
           });
           appendOptions = { tag: "new_task", ts: stepTs };
         }
@@ -1833,6 +1863,7 @@ export class LiveLoop {
           ...(recalledSummary !== undefined
             ? { recalled: recalledSummary }
             : {}),
+          coordinateSpace: coordSpace,
         });
         appendOptions = { tag: "after_slow", ts: stepTs };
         justReflected = false;
@@ -1850,7 +1881,7 @@ export class LiveLoop {
           burst,
           maxBurst,
           previous: prevExecutedInfos,
-          ...(prevLanding !== undefined ? { landing: prevLanding } : {}),
+          ...(promptLanding !== undefined ? { landing: promptLanding } : {}),
           ...(motionDims.length >= 2 ? { motionFrames: motionDims } : {}),
           ...(prevStale ? { stale: true } : {}),
           liveNotes: drainedNotes,
@@ -1858,6 +1889,7 @@ export class LiveLoop {
           ...(nextTurnWarnings.length > 0
             ? { warnings: nextTurnWarnings }
             : {}),
+          coordinateSpace: coordSpace,
         });
         appendOptions = { tag: "fast_continuation", ts: stepTs };
       }
@@ -2770,7 +2802,19 @@ export class LiveLoop {
         );
         this.#lastActionFinishedAt = res.finishedAt;
 
-        const targetPoint = res.landing ?? inferCommandTargetPoint(cmd);
+        const rawInferred = res.landing ? undefined : inferCommandTargetPoint(cmd);
+        const targetPoint: readonly [number, number] | undefined =
+          res.landing ??
+          (rawInferred &&
+          this.#getCoordinateSpace() === "norm1000" &&
+          input.executionFrame !== undefined &&
+          input.executionFrame.width > 0 &&
+          input.executionFrame.height > 0
+            ? [
+                Math.round((rawInferred[0] / 1000) * input.executionFrame.width),
+                Math.round((rawInferred[1] / 1000) * input.executionFrame.height),
+              ]
+            : rawInferred);
         if (targetPoint && isLiveGuiCommand(cmd)) {
           lastPointerLanding = targetPoint;
         }

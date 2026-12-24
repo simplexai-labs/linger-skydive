@@ -444,9 +444,27 @@ function findLocalmodelsKitLauncher(
   return undefined;
 }
 
+async function isLoopbackSpeechAlive(baseUrl: string): Promise<boolean> {
+  const root = baseUrl.replace(/\/+$/, "").replace(/\/v1$/i, "");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1_000);
+  timer.unref?.();
+  try {
+    const resp = await fetch(`${root}/health`, {
+      method: "GET",
+      signal: controller.signal,
+    });
+    return resp.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Cold-wakes Linger's installed SenseVoice speech sidecar if downloaded on disk
- * (`state/speech/models/*.json`) and not currently running in `runtime-index.json`.
+ * (`state/speech/models/*.json`) and not currently running or responsive on `/health`.
  */
 export async function wakeLingerSpeechSidecar(
   homeDir = defaultLingerHomeDir(),
@@ -457,7 +475,7 @@ export async function wakeLingerSpeechSidecar(
   readonly detail: string;
 }> {
   const initial = discoverLingerHomeInventory(homeDir);
-  if (initial.stt) {
+  if (initial.stt && (await isLoopbackSpeechAlive(initial.stt.baseUrl))) {
     return {
       woke: true,
       stt: initial.stt,

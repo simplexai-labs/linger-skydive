@@ -1175,6 +1175,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     private var confirmAnchor: CGPoint?
     private var clickReviewPill: ClickPausePill?
 
+    // Floating User-Input Subtitle / Caption Bar
+    private var userCaptionView: UserCaptionBarView?
+
     // Floating Reply Bubble (rendered OUTSIDE the capsule, Codex-style)
     private var replyShadowView: NSView?
     private var replyBubbleView: NSView?
@@ -1747,6 +1750,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
                 self.dragStartMouseScreenPoint = nil
                 self.setComposerOpen(false)
                 self.hideReplyBubbleImmediate()
+                self.userCaptionView?.hideImmediate()
                 self.clearAllCanvasesInkAndCursor()
                 self.dismissConfirmPill(sendResponse: true)
                 self.invalidateReview()
@@ -2346,6 +2350,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             let candidates: [NSView?] = [
                 self.capsuleShadowView,
                 self.workingPill,
+                self.userCaptionView,
                 self.replyShadowView,
                 self.confirmShadowView,
                 self.bannerView,
@@ -2635,6 +2640,10 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         replyContainer.isHidden = true
         root.addSubview(replyContainer)
 
+        let captionBar = UserCaptionBarView(frame: NSRect(x: 0, y: 0, width: 280, height: 36))
+        root.addSubview(captionBar)
+        self.userCaptionView = captionBar
+
         let banner = buildBannerView()
         banner.isHidden = true
         root.addSubview(banner)
@@ -2851,6 +2860,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             CATransaction.commit()
             self.repositionConfirmPill()
             self.repositionReplyBubble()
+            self.repositionUserCaptionBar()
             self.positionWorkingPill()
             self.refreshCachedOverlayRectsOnMain()
         }
@@ -3161,7 +3171,10 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             label.frame = labelFrame
         }
         // The expansion control is interactive before the last token arrives.
-        if !shadow.isHidden { refreshCachedOverlayRectsOnMain() }
+        if !shadow.isHidden {
+            repositionUserCaptionBar()
+            refreshCachedOverlayRectsOnMain()
+        }
     }
 
     private func scheduleReplyAutoHide(forLength charCount: Int) {
@@ -3213,6 +3226,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         replyLabel?.stringValue = ""
         replyIsPresented = false
         currentReplyText = nil
+        repositionUserCaptionBar()
         replyShadowView?.layer?.removeAllAnimations()
         replyShadowView?.isHidden = true
         refreshMousePassthrough(screenPoint: NSEvent.mouseLocation)
@@ -3544,6 +3558,8 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         let status = display.isPlaceholder || Self.shouldShowStopButton(for: currentState) ? "Control computer" : display.text
         switch micStatus {
         case .starting: stateLabel?.stringValue = "Connecting…"
+        case .listening:
+            stateLabel?.stringValue = (currentState == .idle || currentState == .done || currentState == .listening) ? "Listening…" : status
         case .muted, .paused, .unavailable: stateLabel?.stringValue = micStatus.accessibilityValue
         default: stateLabel?.stringValue = status
         }
@@ -3760,6 +3776,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
         repositionConfirmPill()
         repositionReplyBubble()
+        repositionUserCaptionBar()
         positionWorkingPill(frame: targetFrame)
         repositionBanner()
         if refreshPointer { refreshMousePassthrough(screenPoint: NSEvent.mouseLocation) }
@@ -3775,7 +3792,6 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         )
         let caption: String
         switch currentState {
-        case .listening: caption = "Listening"
         case .thinking: caption = status.isPlaceholder ? "Thinking" : status.text
         case .working: caption = status.isPlaceholder ? "Working" : status.text
         case .waiting: caption = status.isPlaceholder ? "Waiting" : status.text
@@ -3783,29 +3799,99 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         default: caption = ""
         }
         let available = isVisible && !replyIsPresented && confirmShadowView?.isHidden != false
-        let standalone = available && isMicActive && !isComposerOpen && currentState != .error
-        if isVisible { capsuleShadowView?.isHidden = standalone }
-        let text = showingSafetyWait ? "Checking this action for safety…" : (standalone && caption.isEmpty ? "Listening" : caption)
+        // Always keep the main capsule HUD visible (do not swap to the blue blossom orb).
+        if isVisible { capsuleShadowView?.isHidden = false }
+        let text = showingSafetyWait ? "Checking this action for safety…" : caption
         workingPill?.display(showingSafetyWait ? .waiting : currentState, caption: text,
-            visible: available && (showingSafetyWait || currentState != .listening || isMicActive),
-            level: smoothedAudioLevel, standalone: standalone)
+            visible: available && (showingSafetyWait || !text.isEmpty),
+            level: smoothedAudioLevel, standalone: false)
         positionWorkingPill()
+        repositionUserCaptionBar()
     }
 
     private func positionWorkingPill(frame: CGRect? = nil) {
         guard let panel, let pill = workingPill, let target = frame ?? capsuleShadowView?.frame else { return }
         let screen = panel.canvas.convertToScreen(target)
         let visible = screenVisibleFrame(for: CGPoint(x: screen.midX, y: screen.midY))
-        let hasOrb = pill.standalone || (currentState == .listening && isMicActive && !showingSafetyWait)
-        let height: CGFloat = hasOrb ? 84 : WorkingPill.captionHeight
-        let gap: CGFloat = hasOrb ? 7 : 6
+        let height: CGFloat = WorkingPill.captionHeight
+        let gap: CGFloat = 6
         let width = min(280, visible.width - 32)
         let x = min(visible.maxX - width - 16, max(visible.minX + 16, screen.midX - width / 2))
         let below = screen.minY - height - gap
-        let y = pill.standalone ? max(visible.minY + 12, min(visible.maxY - height - 12, screen.maxY - height))
-            : (below < visible.minY + 12 ? screen.maxY + gap : below)
+        let y = below < visible.minY + 12 ? screen.maxY + gap : below
         pill.frame = panel.canvas.convertFromScreen(CGRect(x: x, y: y, width: width, height: height))
         if isVisible, !pill.isHidden { panel.fitControls(target) }
+    }
+
+    public func showUserCaption(_ text: String, isFinal: Bool, source: String = "voice") {
+        // Show floating transcript captions ONLY for voice input (never for typed text).
+        guard source == "voice" else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                self.userCaptionView?.hideImmediate()
+                self.refreshCachedOverlayRectsOnMain()
+                return
+            }
+            if !self.isVisible { return }
+            guard let caption = self.userCaptionView else { return }
+            caption.update(text: trimmed, isFinal: isFinal, source: source, autoHideAfter: 5.5) { [weak self] in
+                self?.refreshCachedOverlayRectsOnMain()
+            }
+            self.repositionUserCaptionBar()
+            self.refreshCachedOverlayRectsOnMain()
+        }
+    }
+
+    public func hideUserCaption() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.userCaptionView?.hideImmediate()
+            self.refreshCachedOverlayRectsOnMain()
+        }
+    }
+
+    private func repositionUserCaptionBar() {
+        guard let panel, let caption = userCaptionView, !caption.isHidden,
+              let target = capsuleShadowView?.frame else { return }
+        let screen = panel.canvas.convertToScreen(target)
+        let visible = screenVisibleFrame(for: CGPoint(x: screen.midX, y: screen.midY))
+        let size = caption.preferredSize(for: caption.currentText, maxAvailableWidth: visible.width - 48)
+        let x = min(visible.maxX - size.width - 16, max(visible.minX + 16, screen.midX - size.width / 2))
+        let gap: CGFloat = 10
+
+        // Never overlap the model's Reply Bubble or WorkingPill.
+        let capsuleInUpperHalf = screen.midY > visible.midY
+        let y: CGFloat
+        if capsuleInUpperHalf {
+            var lowestEdge = screen.minY
+            if let pill = workingPill, !pill.isHidden {
+                let pillScreen = panel.canvas.convertToScreen(pill.frame)
+                if pillScreen.minY < lowestEdge { lowestEdge = pillScreen.minY }
+            }
+            if let reply = replyShadowView, !reply.isHidden, reply.alphaValue > 0.01 {
+                let replyScreen = panel.canvas.convertToScreen(reply.frame)
+                if replyScreen.minY < lowestEdge { lowestEdge = replyScreen.minY }
+            }
+            y = max(visible.minY + 12, lowestEdge - size.height - gap)
+        } else {
+            var highestEdge = screen.maxY
+            if let pill = workingPill, !pill.isHidden {
+                let pillScreen = panel.canvas.convertToScreen(pill.frame)
+                if pillScreen.maxY > highestEdge { highestEdge = pillScreen.maxY }
+            }
+            if let reply = replyShadowView, !reply.isHidden, reply.alphaValue > 0.01 {
+                let replyScreen = panel.canvas.convertToScreen(reply.frame)
+                if replyScreen.maxY > highestEdge { highestEdge = replyScreen.maxY }
+            }
+            let above = highestEdge + gap
+            y = above + size.height <= visible.maxY - 12
+                ? above
+                : max(visible.minY + 12, screen.minY - size.height - gap)
+        }
+        caption.frame = panel.canvas.convertFromScreen(CGRect(x: x, y: y, width: size.width, height: size.height))
+        if isVisible { panel.fitControls(target) }
     }
 
     private func computeReplyOrigin(forSize replySize: CGSize) -> CGPoint? {
@@ -4099,6 +4185,16 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     public var displayedWorkingPillCaption: String? {
         guard let pill = workingPill, !pill.isHidden else { return nil }
         return pill.captionText
+    }
+
+    public var isUserCaptionVisible: Bool {
+        guard let caption = userCaptionView else { return false }
+        return !caption.isHidden && !caption.currentText.isEmpty
+    }
+
+    public var displayedUserCaptionText: String? {
+        guard let caption = userCaptionView, !caption.isHidden, !caption.currentText.isEmpty else { return nil }
+        return caption.currentText
     }
 
     public var isConfirmCardVisible: Bool {

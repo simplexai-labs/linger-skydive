@@ -449,6 +449,12 @@ export interface SayData {
   readonly speak: boolean;
 }
 
+export interface UserCaptionData {
+  readonly text: string;
+  readonly is_final: boolean;
+  readonly source: "voice" | "text";
+}
+
 export interface InkDrawData {
   readonly shape: SkydiveInkShape;
   readonly points?: readonly (readonly [number, number])[];
@@ -657,6 +663,8 @@ export interface MediaFrameMetaData {
   readonly roi_native_1x?: boolean;
   /** Frame-pixel coordinates where the companion drew an in-memory post-action crosshair. */
   readonly last_pointer_marker?: readonly [number, number];
+  /** Optional base64-encoded top-down 64x36 8-bit grayscale grid (2,304 raw bytes) for zero-decode diffing. */
+  readonly luma_grid_64x36_b64?: string;
   readonly capture_pid?: number;
   readonly capture_bundle_id?: string;
   readonly request_id?: string;
@@ -817,6 +825,7 @@ export type HostToCompanionMessage =
   | SkydiveEnvelope<"computer.safety.finished", ComputerSafetyEventData>
   | SkydiveEnvelope<"confirm.request", ConfirmRequestData>
   | SkydiveEnvelope<"say", SayData>
+  | SkydiveEnvelope<"user.caption", UserCaptionData>
   | SkydiveEnvelope<"audio.clear", AudioClearData>
   | SkydiveEnvelope<"ink.draw", InkDrawData>
   | SkydiveEnvelope<"ink.clear", InkClearData>

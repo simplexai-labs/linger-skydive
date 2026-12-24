@@ -1,0 +1,846 @@
+import { describe, expect, it, vi } from "vitest";
+import type { HostToCompanionMessage } from "../protocol/types.js";
+import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
+import {
+  CompanionExecutor,
+  resolveMacAppName,
+} from "./companion-executor.js";
+import { LiveSkydiveHost } from "./host.js";
+import { LiveModelClient } from "./model-client.js";
+import { LIVE_PARAMS } from "./params.js";
+import {
+  checkDangerousShellCommand,
+  createSafeBashRunner,
+} from "./safe-bash.js";
+
+describe("Skydive parity regression tests (WHI-1903)", () => {
+  it("resolves Chinese and English macOS application aliases cleanly", () => {
+    expect(resolveMacAppName("计算器")).toBe("Calculator");
+    expect(resolveMacAppName("calculator")).toBe("Calculator");
+    expect(resolveMacAppName("飞书")).toBe("Lark");
+    expect(resolveMacAppName("微信")).toBe("WeChat");
+    expect(resolveMacAppName("浏览器")).toBe("Google Chrome");
+    expect(resolveMacAppName("终端")).toBe("Terminal");
+    expect(resolveMacAppName("系统设置")).toBe("System Settings");
+    expect(resolveMacAppName("CustomApp")).toBe("CustomApp");
+  });
+
+  it("preserves KV-cache prefix by disabling local image stripping by default", () => {
+    expect(LIVE_PARAMS.localImageStripThreshold).toBe(0);
+  });
+
+  it("enables chat_template_kwargs on custom OpenAI-compatible BYOK models and supports /_dedup_health + cache://", async () => {
+    const seenBodies: Array<Record<string, unknown>> = [];
+    let callCount = 0;
+
+    const fetchFn: typeof fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === "string"
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.endsWith("/_dedup_health")) {
+        return new Response(JSON.stringify({ image_dedup: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+
+      callCount += 1;
+      const rawBody = typeof init?.body === "string" ? init.body : "{}";
+      const body = JSON.parse(rawBody) as Record<
+        string,
+        unknown
+      >;
+      seenBodies.push(body);
+
+      const sse =
+        'data: {"choices":[{"delta":{"content":"done ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":5}}\n\n' +
+        "data: [DONE]\n\n";
+      return new Response(sse, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    });
+
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl: "http://192.168.10.118:3425/v1",
+      model: "custom-vision-alias-35b",
+      fetchFn,
+      enableImageDedupProbe: true,
+    });
+
+    const dataUrl = "data:image/jpeg;base64,AAAA";
+    const msgs = [
+      {
+        role: "user" as const,
+        content: [
+          { type: "text" as const, text: "open calculator" },
+          { type: "image_url" as const, image_url: { url: dataUrl } },
+        ],
+      },
+    ];
+
+    for await (const _chunk of client.streamFast(
+      msgs,
+      new AbortController().signal,
+    )) {
+      // drain
+    }
+    for await (const _chunk of client.streamFast(
+      msgs,
+      new AbortController().signal,
+    )) {
+      // drain
+    }
+
+    expect(callCount).toBe(2);
+    expect(seenBodies[0]?.chat_template_kwargs).toEqual({
+      enable_thinking: false,
+    });
+
+    const firstImg = (
+      seenBodies[0]?.messages as Array<{
+        content: Array<{ image_url?: { url: string; cache_key?: string } }>;
+      }>
+    )[0]?.content[1]?.image_url;
+    const secondImg = (
+      seenBodies[1]?.messages as Array<{
+        content: Array<{ image_url?: { url: string } }>;
+      }>
+    )[0]?.content[1]?.image_url;
+    expect(firstImg?.url).toBe(dataUrl);
+    expect(typeof firstImg?.cache_key).toBe("string");
+    expect(secondImg?.url).toBe(`cache://${firstImg?.cache_key}`);
+  });
+
+  it("unblocks speculative partial pre-act under speech_hold_v2 and emits user.caption", async () => {
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    const sentToCompanion: HostToCompanionMessage[] = [];
+
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      enableHostDirectOpen: false,
+      enableLocalScreenCaptureFallback: false,
+      settings: {
+        mode: "drive",
+        speculativeVoicePrefetch: true,
+      },
+      modelConfigResolver: () => ({
+        provider: "fake",
+        model: "fake-v1",
+      }),
+    });
+
+    await host.start();
+    const companion = createCompanionClient();
+    companion.on("message", (env: HostToCompanionMessage) => {
+      sentToCompanion.push(env);
+      if (env.type === "computer.commands") {
+        queueMicrotask(() => {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: env.data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+          });
+        });
+      }
+    });
+
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 7070,
+      capabilities: ["protocol.v1.1", "speech_hold_v2", "hold_epoch"],
+    });
+    companion.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    host.open();
+    companion.sendEnvelope("mic.state", { state: "listening" });
+
+    // Simulate active speech_hold_v2 onset followed by partial transcript.
+    companion.sendEnvelope("voice.speech_onset", {
+      seq: 1,
+      monotonic_ms: 1000,
+    });
+    companion.sendEnvelope("voice.partial_transcript", {
+      seq: 1,
+      partial_text: "打开计算器",
+      monotonic_ms: 1200,
+    });
+
+    await new Promise((r) => setTimeout(r, 50));
+
+    const captionMsg = sentToCompanion.find((m) => m.type === "user.caption");
+    expect(captionMsg).toBeDefined();
+    if (captionMsg?.type === "user.caption") {
+      expect(captionMsg.data).toEqual({
+        text: "打开计算器",
+        is_final: false,
+        source: "voice",
+      });
+    }
+
+    const openCmd = sentToCompanion.find(
+      (m) =>
+        m.type === "computer.commands" && m.data.cmds[0]?.verb === "open",
+    );
+    expect(openCmd).toBeDefined();
+
+    await host.stop("shutdown");
+  });
+
+  it("blocks dangerous shell commands and runs safe commands in createSafeBashRunner", async () => {
+    expect(checkDangerousShellCommand("rm -rf /")).toBeDefined();
+    expect(checkDangerousShellCommand("rm -rf ~")).toBeDefined();
+    expect(checkDangerousShellCommand("shutdown -h now")).toBeDefined();
+    expect(checkDangerousShellCommand(":(){ :|:& };:")).toBeDefined();
+    expect(checkDangerousShellCommand("ls -la /tmp")).toBeUndefined();
+
+    const runner = createSafeBashRunner();
+    const blocked = await runner("rm -rf /", {
+      timeoutMs: 2_000,
+      signal: new AbortController().signal,
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.reason).toBe("blocked_dangerous_command");
+
+    const okRes = await runner("echo skydive_ok", {
+      timeoutMs: 2_000,
+      signal: new AbortController().signal,
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.stdout?.trim()).toBe("skydive_ok");
+  });
+
+  it("normalizes macOS Chinese app alias in CompanionExecutor wire open command", async () => {
+    const sent: Array<{ type: string; data: unknown }> = [];
+    const executor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          sent.push({ type, data });
+          if (type === "computer.commands") {
+            const cmdId = (data as { cmd_id: string }).cmd_id;
+            queueMicrotask(() => {
+              executor.onCommandResult({ cmd_id: cmdId, ok: true });
+            });
+          }
+          return true;
+        },
+      },
+      enableHostDirectOpen: false,
+    });
+
+    const res = await executor.execute(
+      {
+        verb: "open_app",
+        kind: "gui",
+        args: { app: "计算器" },
+        raw: 'open_app "计算器"',
+      },
+      undefined,
+      new AbortController().signal,
+    );
+
+    expect(res.ok).toBe(true);
+    const cmdPayload = sent.find((m) => m.type === "computer.commands")
+      ?.data as { cmds: Array<{ verb: string; args: string[] }> };
+    if (process.platform === "darwin") {
+      expect(cmdPayload.cmds[0]?.args[0]).toBe("Calculator");
+    }
+    executor.dispose();
+  });
+
+  it("keeps hands-free recording active after user_barge_in audio.clear", async () => {
+    const { VoiceSessionController } = await import(
+      "../voice/voice-session.js"
+    );
+    const ctrl = new VoiceSessionController({
+      voiceMode: "local-live",
+      handsFree: true,
+      useNeuralVad: false,
+      sttAdapter: {
+        id: "fake",
+        async transcribe() {
+          return { text: "打开计算器", durationMs: 10 };
+        },
+      },
+      onTranscript: () => {},
+      onSendAudioClear: () => {},
+      onStopRequested: () => {},
+      isAgentBusy: () => false,
+    });
+    ctrl.handleAudioStart(24_000, false);
+    expect(ctrl.isRecording).toBe(true);
+    ctrl.handleAudioClear("user_barge_in");
+    expect(ctrl.isRecording).toBe(true);
+    ctrl.handleAudioClear("stop");
+    expect(ctrl.isRecording).toBe(false);
+    ctrl.dispose();
+  });
+
+  it("normalizes quiet laptop microphone PCM16 utterances before STT without amplifying silence", async () => {
+    const { normalizeUtterancePcm16ForStt } = await import(
+      "../voice/voice-session.js"
+    );
+    // Quiet speech (~260 peak, -42 dBFS) gets boosted cleanly into SenseVoice's sweet spot.
+    const quiet = new Uint8Array(64);
+    const qv = new DataView(quiet.buffer);
+    for (let i = 0; i < 32; i += 1) {
+      qv.setInt16(i * 2, i % 2 === 0 ? 260 : -260, true);
+    }
+    const boosted = normalizeUtterancePcm16ForStt(quiet);
+    const bv = new DataView(boosted.buffer);
+    expect(Math.abs(bv.getInt16(0, true))).toBe(260 * 32);
+
+    // Pure ambient silence (<40 peak) stays untouched.
+    const silent = new Uint8Array(64);
+    const sv = new DataView(silent.buffer);
+    sv.setInt16(0, 15, true);
+    expect(normalizeUtterancePcm16ForStt(silent)).toBe(silent);
+  });
+
+  it("releases false-positive companion speech_hold_v2 locks automatically when server VAD sees no speech", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://parity-speech-hold-watchdog",
+    });
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      storagePath: ":memory:",
+      settings: { mode: "drive", voiceMode: "local-live" },
+      voiceConfigResolver: () => ({
+        voiceMode: "local-live",
+        sttAdapter: {
+          id: "test-stt",
+          async transcribe() {
+            return { text: "", durationMs: 10 };
+          },
+        },
+      }),
+      liveModel: {
+        async *streamFast() {
+          yield 'done "ok"\n';
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+    await host.start();
+
+    const holds: Array<{ hold_epoch: number; held: boolean; speech_seq?: number }> = [];
+    const companion = pair.createCompanionClient();
+    companion.on("message", (msg) => {
+      if (msg.type === "computer.hold") {
+        holds.push(
+          msg.data as { hold_epoch: number; held: boolean; speech_seq?: number },
+        );
+      }
+    });
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9394,
+      capabilities: ["protocol.v1.1", "speech_hold_v2", "mic_control"],
+    });
+    companion.sendEnvelope("mic.state", { state: "listening" });
+    companion.sendEnvelope("voice.speech_onset", {
+      seq: 42,
+      monotonic_ms: 2000,
+    });
+
+    await vi.waitFor(
+      () => {
+        expect(holds.some((h) => h.held === true && h.speech_seq === 42)).toBe(
+          true,
+        );
+      },
+      { timeout: 1_000 },
+    );
+
+    // Watchdog auto-releases the speech hold (~1.2s) because host VAD never saw speech.
+    await vi.waitFor(
+      () => {
+        expect(holds.some((h) => h.held === false && h.speech_seq === 42)).toBe(
+          true,
+        );
+      },
+      { timeout: 3_000 },
+    );
+
+    await host.stop();
+  });
+
+  it("allows 10+ zero-click overlay ellipses in one Fast turn without hitting the GUI 8-action burst cap", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://parity-overlay-burst",
+    });
+    const drawn: unknown[] = [];
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      storagePath: ":memory:",
+      settings: { mode: "drive" },
+      liveModel: {
+        async *streamFast() {
+          const lines: string[] = [];
+          for (let i = 0; i < 12; i += 1) {
+            lines.push(
+              `# avatar-${String(i + 1)}\nellipse ${String(100 + i * 50)} 200 24 24 0 color=coral width=4`,
+            );
+          }
+          lines.push('done "circled all 12"');
+          yield `${lines.join("\n")}\n`;
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+    await host.start();
+
+    const companion = pair.createCompanionClient();
+    companion.on("message", (msg) => {
+      if (msg.type === "ink.draw") {
+        drawn.push(msg.data);
+      }
+    });
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9395,
+      capabilities: ["protocol.v1.1", "speech_hold_v2"],
+    });
+
+    const res = await host.runTurn("把所有头像都圈出来");
+    expect(res.ok).toBe(true);
+    expect(drawn).toHaveLength(12);
+
+    await host.stop();
+  });
+
+  it("includes strict overlay visual grounding and macOS window resize rules in the system prompt", async () => {
+    const { buildLiveSystemPrompt } = await import("./prompts.js");
+    const prompt = buildLiveSystemPrompt({ os: "macos" });
+    expect(prompt).toContain("NEVER extrapolate a row/grid");
+    expect(prompt).toContain("re-read every coordinate fresh");
+    expect(prompt).toContain("osascript");
+    expect(prompt).toContain("WITHOUT emitting `done`");
+  });
+
+  it("auto-selects norm1000 coordinate space for Qwen4-VL and projects 0..1000 clicks & ellipses accurately to global display points", async () => {
+    const { resolveEffectiveCoordinateSpace } = await import(
+      "../display/composition.js"
+    );
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "auto",
+        "openai-compatible",
+        "gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl",
+      ),
+    ).toBe("norm1000");
+    expect(
+      resolveEffectiveCoordinateSpace(
+        "pixels",
+        "openai-compatible",
+        "gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl",
+      ),
+    ).toBe("pixels");
+
+    const { CompanionExecutor } = await import("./companion-executor.js");
+    const { parseLiveCommand } = await import("./grammar.js");
+    const sent: Array<{ type: string; data: unknown }> = [];
+    const exec = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          sent.push({ type, data });
+          if (type === "computer.commands") {
+            const cmdId = (data as { cmd_id: string }).cmd_id;
+            queueMicrotask(() => {
+              exec.onCommandResult({
+                cmd_id: cmdId,
+                ok: true,
+                status: "succeeded",
+                code: "ok",
+              });
+            });
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+      shouldSendSessionLease: () => false,
+    });
+
+    // Simulate secondary 2560x1440 monitor at x=1470 captured as 1152x648 frame.
+    exec.onFrameMeta({
+      seq: 10,
+      frame_gen: 1,
+      display_id: 2,
+      width: 1152,
+      height: 648,
+      scale: 1,
+      active_display_rect: [1470, 0, 2560, 1440],
+      displays: [
+        {
+          display_id: 2,
+          rect: [1470, 0, 2560, 1440],
+          scale: 1,
+          is_active: true,
+          is_primary: false,
+        },
+      ],
+      cursor: { x: 1600, y: 100 },
+      capture_monotonic_ms: 5_000,
+    });
+
+    const frame = {
+      seq: 10,
+      ts: 5_000,
+      jpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      width: 1152,
+      height: 648,
+      companionSeq: 10,
+      frameGen: 1,
+      captureMonotonicMs: 5_000,
+    };
+
+    // Normalized (500, 500) -> center of 2560x1440 monitor at x=1470 => (2750, 720), frame landing (576, 324).
+    const clickCmd = parseLiveCommand("click 500 500")!;
+    const clickRes = await exec.execute(
+      clickCmd,
+      frame,
+      new AbortController().signal,
+    );
+    expect(clickRes.ok).toBe(true);
+    expect(clickRes.landing).toEqual([576, 324]);
+    const cmdPayload = sent.find((m) => m.type === "computer.commands")
+      ?.data as { cmds: Array<{ target?: { x: number; y: number } }> };
+    expect(cmdPayload.cmds[0]?.target?.x).toBeCloseTo(2750, 0);
+    expect(cmdPayload.cmds[0]?.target?.y).toBeCloseTo(720, 0);
+
+    // Normalized ellipse (655, 900, 50, 50) -> center at x=1470+0.655*2560=3146.8, y=0.9*1440=1296.
+    const ellipseCmd = parseLiveCommand(
+      "ellipse 655 900 50 50 0 color=coral width=4",
+    )!;
+    const ellipseRes = await exec.execute(
+      ellipseCmd,
+      frame,
+      new AbortController().signal,
+    );
+    expect(ellipseRes.ok).toBe(true);
+    const inkPayload = sent.find((m) => m.type === "ink.draw")?.data as {
+      rect: [number, number, number, number];
+    };
+    expect(inkPayload.rect[0] + inkPayload.rect[2] / 2).toBeCloseTo(3146.8, 0);
+    expect(inkPayload.rect[1] + inkPayload.rect[3] / 2).toBeCloseTo(1296, 0);
+
+    exec.dispose();
+  });
+
+  it("falls back to raw coordinate click on AX stale_target:outside_window, skips AX snap on right_click and stale frame_seq", async () => {
+    const { CompanionExecutor } = await import("./companion-executor.js");
+    const { parseLiveCommand } = await import("./grammar.js");
+    const dispatched: Array<{
+      cmds: Array<{
+        verb: string;
+        args: unknown[];
+        element?: { table_id: string; index: number };
+        target?: { x: number; y: number; display?: number };
+      }>;
+    }> = [];
+
+    const exec = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.commands") {
+            const payload = data as {
+              cmd_id: string;
+              cmds: Array<{
+                verb: string;
+                args: unknown[];
+                element?: { table_id: string; index: number };
+                target?: { x: number; y: number; display?: number };
+              }>;
+            };
+            dispatched.push({ cmds: payload.cmds });
+            const hasAxElement = payload.cmds.some((c) => c.element !== undefined);
+            queueMicrotask(() => {
+              if (hasAxElement) {
+                exec.onCommandResult({
+                  cmd_id: payload.cmd_id,
+                  ok: false,
+                  status: "skipped",
+                  code: "stale_context",
+                  error: "stale_target:outside_window",
+                });
+              } else {
+                exec.onCommandResult({
+                  cmd_id: payload.cmd_id,
+                  ok: true,
+                  status: "succeeded",
+                  code: "ok",
+                });
+              }
+            });
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      getCoordinateSpace: () => "pixels",
+      shouldSendSessionLease: () => false,
+    });
+
+    exec.onFrameMeta({
+      seq: 20,
+      frame_gen: 1,
+      display_id: 1,
+      width: 1000,
+      height: 800,
+      scale: 1,
+      active_display_rect: [0, 0, 1000, 800],
+      displays: [
+        {
+          display_id: 1,
+          rect: [0, 0, 1000, 800],
+          scale: 1,
+          is_active: true,
+          is_primary: true,
+        },
+      ],
+      cursor: { x: 460, y: 450 },
+      capture_monotonic_ms: 8_000,
+      frontmost_bundle_id: "com.apple.iCal",
+      capture_bundle_id: "com.apple.iCal",
+      capture_pid: 515,
+    });
+    exec.onAxElements({
+      table_id: "cal-ax-20",
+      frame_seq: 20,
+      target_bundle_id: "com.apple.iCal",
+      target_pid: 515,
+      truncated: false,
+      elements: [
+        {
+          n: 4,
+          role: "AXButton",
+          name: "Background Day Cell",
+          bounds: [440, 430, 84, 36], // center (482, 448)
+          actions: ["AXPress"],
+        },
+      ],
+    });
+
+    const frame = {
+      seq: 20,
+      ts: 8_000,
+      jpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      width: 1000,
+      height: 800,
+      companionSeq: 20,
+      frameGen: 1,
+      captureMonotonicMs: 8_000,
+    };
+
+    // 1. Left click hits AX #4, companion rejects with stale_target:outside_window (e.g. popup menu on top),
+    //    executor automatically retries as direct coordinate click at (460, 450) and succeeds!
+    const clickRes = await exec.execute(
+      parseLiveCommand("click 460 450")!,
+      frame,
+      new AbortController().signal,
+    );
+    expect(clickRes.ok).toBe(true);
+    expect(dispatched).toHaveLength(2);
+    expect(dispatched[0]?.cmds[0]?.element).toEqual({
+      table_id: "cal-ax-20",
+      index: 4,
+    });
+    expect(dispatched[1]?.cmds[0]?.element).toBeUndefined();
+    expect(dispatched[1]?.cmds[0]?.target).toMatchObject({ x: 460, y: 450 });
+
+    // 2. right_click never AX-snaps (lands directly on exact coordinate 460, 450 in 1 attempt).
+    dispatched.length = 0;
+    const rightClickRes = await exec.execute(
+      parseLiveCommand("right_click 460 450")!,
+      frame,
+      new AbortController().signal,
+    );
+    expect(rightClickRes.ok).toBe(true);
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]?.cmds[0]?.element).toBeUndefined();
+    expect(dispatched[0]?.cmds[0]?.target).toMatchObject({ x: 460, y: 450 });
+
+    // 3. Stale AX table (frame_seq 20 vs meta.seq 21) never hijacks left click.
+    dispatched.length = 0;
+    exec.onFrameMeta({
+      seq: 21,
+      frame_gen: 1,
+      display_id: 1,
+      width: 1000,
+      height: 800,
+      scale: 1,
+      active_display_rect: [0, 0, 1000, 800],
+      displays: [
+        {
+          display_id: 1,
+          rect: [0, 0, 1000, 800],
+          scale: 1,
+          is_active: true,
+          is_primary: true,
+        },
+      ],
+      cursor: { x: 460, y: 450 },
+      capture_monotonic_ms: 8_200,
+      frontmost_bundle_id: "com.apple.iCal",
+      capture_bundle_id: "com.apple.iCal",
+      capture_pid: 515,
+    });
+    const staleAxRes = await exec.execute(
+      parseLiveCommand("click 460 450")!,
+      { ...frame, seq: 21, companionSeq: 21 },
+      new AbortController().signal,
+    );
+    expect(staleAxRes.ok).toBe(true);
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]?.cmds[0]?.element).toBeUndefined();
+    expect(dispatched[0]?.cmds[0]?.target).toMatchObject({ x: 460, y: 450 });
+
+    exec.dispose();
+  });
+
+  it("projects norm1000 clicks inside a multi-display secondary thumbnail onto the secondary monitor", async () => {
+    const { CompanionExecutor } = await import("./companion-executor.js");
+    const { parseLiveCommand } = await import("./grammar.js");
+    const sent: Array<{ type: string; data: unknown }> = [];
+    const exec = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          sent.push({ type, data });
+          if (type === "computer.commands") {
+            const cmdId = (data as { cmd_id: string }).cmd_id;
+            queueMicrotask(() => {
+              exec.onCommandResult({
+                cmd_id: cmdId,
+                ok: true,
+                status: "succeeded",
+                code: "ok",
+              });
+            });
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+      shouldSendSessionLease: () => false,
+    });
+
+    // Composite 1000x800 mosaic:
+    // - Display 1 (primary 1470x956) occupies [0, 0, 1000, 600]
+    // - Display 2 (external 2560x1440 at x=1470) thumbnail occupies [0, 600, 400, 200]
+    exec.onFrameMeta({
+      seq: 30,
+      frame_gen: 1,
+      display_id: 1,
+      width: 1000,
+      height: 800,
+      scale: 1,
+      active_display_rect: [0, 0, 1470, 956],
+      displays: [
+        {
+          display_id: 1,
+          rect: [0, 0, 1470, 956],
+          scale: 2,
+          is_active: true,
+          is_primary: true,
+        },
+        {
+          display_id: 2,
+          rect: [1470, 0, 2560, 1440],
+          scale: 1,
+          is_active: false,
+          is_primary: false,
+        },
+      ],
+      tiles: [
+        {
+          display_id: 1,
+          pixel_rect: [0, 0, 1000, 600],
+        },
+        {
+          display_id: 2,
+          pixel_rect: [0, 600, 400, 200],
+        },
+      ],
+      cursor: { x: 500, y: 400 },
+      capture_monotonic_ms: 9_000,
+    });
+
+    const frame = {
+      seq: 30,
+      ts: 9_000,
+      jpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      width: 1000,
+      height: 800,
+      companionSeq: 30,
+      frameGen: 1,
+      captureMonotonicMs: 9_000,
+    };
+
+    // Normalized (200, 875) -> pixel (200, 700), exact center of Display 2 thumbnail [0..400, 600..800]
+    // -> maps to center of Display 2: (1470 + 1280, 720) = (2750, 720) on display 2!
+    const res = await exec.execute(
+      parseLiveCommand("click 200 875")!,
+      frame,
+      new AbortController().signal,
+    );
+    expect(res.ok).toBe(true);
+    const cmdPayload = sent.find((m) => m.type === "computer.commands")
+      ?.data as {
+      cmds: Array<{ target?: { x: number; y: number; display: number } }>;
+    };
+    expect(cmdPayload.cmds[0]?.target?.display).toBe(2);
+    expect(cmdPayload.cmds[0]?.target?.x).toBeCloseTo(2750, 0);
+    expect(cmdPayload.cmds[0]?.target?.y).toBeCloseTo(720, 0);
+
+    exec.dispose();
+  });
+});

@@ -7,7 +7,7 @@
  * onto `ModelAdapter.planStream(...)` for non-HTTP adapters (`codex-cli`,
  * `anthropic`, `fake`, or custom in-memory adapters).
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
   createModelAdapter,
   SkydiveModelError,
@@ -88,6 +88,8 @@ export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
   readonly detectTimeoutMs?: number;
+  /** When true, probes `GET {baseRoot}/_dedup_health` once per endpoint to enable `cache://<sha256>` image dedup. */
+  readonly enableImageDedupProbe?: boolean;
 }
 
 interface SseChatDelta {
@@ -361,13 +363,31 @@ export function isLiveFailoverError(err: unknown): boolean {
 function usesChatTemplateThinkingKwargs(cfg: ResolvedLiveModelConfig): boolean {
   const key = cfg.providerProfile.key;
   if (key === "local-vllm" || key === "polystrata") return true;
+  const provider = cfg.provider.trim().toLowerCase();
+  const baseUrl = cfg.baseUrl.trim().toLowerCase();
   if (
-    cfg.provider === "openai-compatible" &&
-    /(?:qwen|vllm|sglang|deepseek)/i.test(cfg.model)
+    provider === "openai" ||
+    provider === "gemini" ||
+    provider === "xai" ||
+    provider === "anthropic"
   ) {
-    return true;
+    return false;
   }
-  return false;
+  if (
+    baseUrl.includes("api.openai.com") ||
+    baseUrl.includes("generativelanguage.googleapis.com") ||
+    baseUrl.includes("api.x.ai") ||
+    baseUrl.includes("opencode.ai") ||
+    cfg.apiKey.startsWith("oc_sk_")
+  ) {
+    return false;
+  }
+  return cfg.transport === "http" && baseUrl.length > 0;
+}
+
+function resolveBaseRoot(baseUrl: string): string {
+  const trimmed = baseUrl.replace(/\/+$/, "");
+  return trimmed.endsWith("/v1") ? trimmed.slice(0, -3) : trimmed;
 }
 
 function finiteTokenInt(value: unknown): number | undefined {
@@ -694,6 +714,7 @@ export class LiveModelClient implements LiveModel {
   readonly #logger?: LiveLogger;
   readonly #clock: LiveClock;
   readonly #detectTimeoutMs: number;
+  readonly #enableImageDedupProbe: boolean;
 
   #endpoints: ResolvedLiveModelConfig[];
   #activeIndex = 0;
@@ -703,6 +724,10 @@ export class LiveModelClient implements LiveModel {
   #detectedMaxModelLen: number | undefined;
   readonly #unsupportedReasoningEffortEndpoints = new Set<string>();
   readonly #unsupportedResponseFormatEndpoints = new Set<string>();
+  readonly #unsupportedChatTemplateKwargsEndpoints = new Set<string>();
+  #dedupCheckedForBase: string | undefined;
+  #dedupEnabled = false;
+  readonly #uploadedImageKeys = new Set<string>();
 
   constructor(options: LiveModelClientOptions = {}) {
     this.#params = resolveLiveParams(options.params);
@@ -714,6 +739,7 @@ export class LiveModelClient implements LiveModel {
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
     this.#detectTimeoutMs = Math.max(250, options.detectTimeoutMs ?? 4000);
+    this.#enableImageDedupProbe = options.enableImageDedupProbe ?? false;
     this.#endpoints = this.#buildEndpoints(options);
   }
 
@@ -768,6 +794,10 @@ export class LiveModelClient implements LiveModel {
       this.#detectedMaxModelLen = undefined;
       this.#unsupportedReasoningEffortEndpoints.clear();
       this.#unsupportedResponseFormatEndpoints.clear();
+      this.#unsupportedChatTemplateKwargsEndpoints.clear();
+      this.#dedupCheckedForBase = undefined;
+      this.#dedupEnabled = false;
+      this.#uploadedImageKeys.clear();
     }
     return nextPrimary;
   }
@@ -1036,6 +1066,9 @@ export class LiveModelClient implements LiveModel {
 
   #activateFallback(fromIndex: number, toIndex: number, err: unknown): void {
     this.#activeIndex = toIndex;
+    this.#dedupCheckedForBase = undefined;
+    this.#dedupEnabled = false;
+    this.#uploadedImageKeys.clear();
     const reason =
       err instanceof Error && err.message.length > 0
         ? err.message
@@ -1046,6 +1079,114 @@ export class LiveModelClient implements LiveModel {
       toIndex,
     });
     this.#onFailover?.(reason, { reason, error: err, fromIndex, toIndex });
+  }
+
+  async #ensureDedupProbe(
+    cfg: ResolvedLiveModelConfig,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (!this.#enableImageDedupProbe || !cfg.baseUrl) {
+      return false;
+    }
+    const baseRoot = resolveBaseRoot(cfg.baseUrl);
+    if (this.#dedupCheckedForBase === baseRoot) {
+      return this.#dedupEnabled;
+    }
+    this.#dedupCheckedForBase = baseRoot;
+    this.#dedupEnabled = false;
+    this.#uploadedImageKeys.clear();
+
+    // Only probe local / LAN OpenAI-compatible proxies, not public cloud providers.
+    const lower = baseRoot.toLowerCase();
+    if (
+      lower.includes("api.openai.com") ||
+      lower.includes("generativelanguage.googleapis.com") ||
+      lower.includes("api.x.ai") ||
+      lower.includes("api.anthropic.com")
+    ) {
+      return false;
+    }
+
+    const fetchFn = cfg.fetchFn ?? fetch;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 1_200);
+    timer.unref?.();
+    const combinedSignal = AbortSignal.any([signal, controller.signal]);
+    try {
+      const resp = await fetchFn(`${baseRoot}/_dedup_health`, {
+        method: "GET",
+        signal: combinedSignal,
+      });
+      if (resp.ok) {
+        const body = (await resp.json().catch(() => null)) as {
+          readonly image_dedup?: unknown;
+        } | null;
+        if (body?.image_dedup === true) {
+          this.#dedupEnabled = true;
+          this.#logger?.info?.("skydive.live.image_dedup_enabled", {
+            baseRoot,
+          });
+        }
+      }
+    } catch {
+      this.#dedupEnabled = false;
+    } finally {
+      clearTimeout(timer);
+    }
+    return this.#dedupEnabled;
+  }
+
+  #compressImagesForDedup(
+    messages: readonly ChatMessage[],
+    forceUploadKeys?: ReadonlySet<string>,
+  ): {
+    readonly messages: readonly ChatMessage[];
+    readonly newlySent: readonly string[];
+  } {
+    if (!this.#dedupEnabled) {
+      return { messages, newlySent: [] };
+    }
+    const newlySent: string[] = [];
+    const out: ChatMessage[] = [];
+    for (const msg of messages) {
+      if (!Array.isArray(msg.content)) {
+        out.push(msg);
+        continue;
+      }
+      let changed = false;
+      const parts: ChatContentPart[] = [];
+      for (const part of msg.content) {
+        if (
+          part.type === "image_url" &&
+          typeof part.image_url?.url === "string" &&
+          part.image_url.url.startsWith("data:image/")
+        ) {
+          const url = part.image_url.url;
+          const key = createHash("sha256").update(url, "ascii").digest("hex").slice(0, 24);
+          changed = true;
+          if (
+            this.#uploadedImageKeys.has(key) &&
+            !forceUploadKeys?.has(key)
+          ) {
+            parts.push({
+              type: "image_url",
+              image_url: { url: `cache://${key}` },
+            });
+          } else {
+            const dedupPart: ChatContentPart = {
+              type: "image_url",
+              image_url: { url, cache_key: key } as { url: string },
+            };
+            parts.push(dedupPart);
+            newlySent.push(key);
+          }
+          continue;
+        }
+        parts.push(part);
+      }
+      out.push(changed ? { ...msg, content: parts } : msg);
+    }
+    return { messages: out, newlySent };
   }
 
   #buildHeaders(cfg: ResolvedLiveModelConfig): Record<string, string> {
@@ -1139,6 +1280,7 @@ export class LiveModelClient implements LiveModel {
     omitReasoningEffort = false,
     omitStreamOptions = false,
     omitResponseFormat = false,
+    omitChatTemplateKwargs = false,
   ): Record<string, unknown> {
     const maxTokens =
       gear === "prefill"
@@ -1166,12 +1308,15 @@ export class LiveModelClient implements LiveModel {
     const skipResponseFormat =
       omitResponseFormat ||
       this.#unsupportedResponseFormatEndpoints.has(endpointKey);
+    const skipChatTemplateKwargs =
+      omitChatTemplateKwargs ||
+      this.#unsupportedChatTemplateKwargsEndpoints.has(endpointKey);
 
     if (gear === "slow" && !skipResponseFormat) {
       body.response_format = { type: "json_object" };
     }
 
-    if (usesChatTemplateThinkingKwargs(cfg)) {
+    if (!skipChatTemplateKwargs && usesChatTemplateThinkingKwargs(cfg)) {
       const isDeepSeek = /deepseek/i.test(cfg.model);
       const templateKwargs: Record<string, unknown> = {
         enable_thinking: gear === "slow",
@@ -1313,19 +1458,25 @@ export class LiveModelClient implements LiveModel {
     this.#lastUsage = undefined;
 
     signal.throwIfAborted();
+    await this.#ensureDedupProbe(cfg, signal);
 
     let omitReasoningEffort = false;
     let omitStreamOptions = false;
     let omitResponseFormat = false;
+    let omitChatTemplateKwargs = false;
     const endpointKey = this.#endpointKey(cfg);
+
+    let { messages: wireMessages, newlySent } =
+      this.#compressImagesForDedup(messages);
 
     let currentBody = this.#buildRequestBody(
       cfg,
-      messages,
+      wireMessages,
       gear,
       omitReasoningEffort,
       omitStreamOptions,
       omitResponseFormat,
+      omitChatTemplateKwargs,
     );
 
     let response = await fetchFn(url, {
@@ -1335,14 +1486,53 @@ export class LiveModelClient implements LiveModel {
       signal,
     });
 
+    // Dedup proxy cache miss (HTTP 409): re-upload missing base64 keys once.
+    if (!response.ok && response.status === 409 && this.#dedupEnabled) {
+      const bodyJson = (await response.json().catch(() => null)) as {
+        readonly missing_keys?: readonly string[];
+      } | null;
+      const missing = new Set<string>(
+        Array.isArray(bodyJson?.missing_keys) && bodyJson.missing_keys.length > 0
+          ? bodyJson.missing_keys.filter((k): k is string => typeof k === "string")
+          : [...this.#uploadedImageKeys],
+      );
+      for (const key of missing) {
+        this.#uploadedImageKeys.delete(key);
+      }
+      const compressed = this.#compressImagesForDedup(messages, missing);
+      wireMessages = compressed.messages;
+      newlySent = compressed.newlySent;
+      currentBody = this.#buildRequestBody(
+        cfg,
+        wireMessages,
+        gear,
+        omitReasoningEffort,
+        omitStreamOptions,
+        omitResponseFormat,
+        omitChatTemplateKwargs,
+      );
+      response = await fetchFn(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(currentBody),
+        signal,
+      });
+    }
+
     // Graceful retry if an older vLLM/SGLang or strict cloud endpoint rejects
-    // `response_format`, `reasoning_effort`, or `stream_options` with HTTP 400.
-    for (let attempt = 0; attempt < 2 && !response.ok && response.status === 400; attempt += 1) {
+    // `chat_template_kwargs`, `response_format`, `reasoning_effort`, or `stream_options` with HTTP 400.
+    for (let attempt = 0; attempt < 3 && !response.ok && response.status === 400; attempt += 1) {
       const errText = await response.text().catch(() => "");
       const sentStreamOpts = "stream_options" in currentBody;
       const sentResponseFormat = "response_format" in currentBody;
       const sentReasoningEffort = "reasoning_effort" in currentBody;
+      const sentChatTemplateKwargs = "chat_template_kwargs" in currentBody;
 
+      const rejectChatTemplateKwargs =
+        sentChatTemplateKwargs &&
+        (/chat_template_kwargs|enable_thinking/i.test(errText) ||
+          (!/reasoning_effort|response_format|stream_options/i.test(errText) &&
+            /extra_forbidden|unrecognized|unknown field/i.test(errText)));
       const rejectStreamOpts = sentStreamOpts && /stream_options/i.test(errText);
       const rejectResponseFormat =
         gear === "slow" &&
@@ -1352,20 +1542,24 @@ export class LiveModelClient implements LiveModel {
         gear === "slow" &&
         sentReasoningEffort &&
         (/reasoning_effort/i.test(errText) ||
-          (!rejectStreamOpts && !rejectResponseFormat));
+          (!rejectChatTemplateKwargs && !rejectStreamOpts && !rejectResponseFormat));
       const rejectGenericResponseFormat =
         gear === "slow" &&
         sentResponseFormat &&
+        !rejectChatTemplateKwargs &&
         !rejectStreamOpts &&
         !rejectResponseFormat &&
         !rejectEffort;
 
+      const nextOmitChatTemplateKwargs: boolean =
+        omitChatTemplateKwargs || rejectChatTemplateKwargs;
       const nextOmitStreamOpts: boolean = omitStreamOptions || rejectStreamOpts;
       const nextOmitResponseFormat: boolean =
         omitResponseFormat || rejectResponseFormat || rejectGenericResponseFormat;
       const nextOmitEffort: boolean = omitReasoningEffort || rejectEffort;
 
       if (
+        nextOmitChatTemplateKwargs === omitChatTemplateKwargs &&
         nextOmitStreamOpts === omitStreamOptions &&
         nextOmitResponseFormat === omitResponseFormat &&
         nextOmitEffort === omitReasoningEffort
@@ -1377,17 +1571,19 @@ export class LiveModelClient implements LiveModel {
         );
       }
 
+      omitChatTemplateKwargs = nextOmitChatTemplateKwargs;
       omitStreamOptions = nextOmitStreamOpts;
       omitResponseFormat = nextOmitResponseFormat;
       omitReasoningEffort = nextOmitEffort;
 
       currentBody = this.#buildRequestBody(
         cfg,
-        messages,
+        wireMessages,
         gear,
         omitReasoningEffort,
         omitStreamOptions,
         omitResponseFormat,
+        omitChatTemplateKwargs,
       );
       response = await fetchFn(url, {
         method: "POST",
@@ -1396,6 +1592,9 @@ export class LiveModelClient implements LiveModel {
         signal,
       });
       if (response.ok) {
+        if (omitChatTemplateKwargs) {
+          this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
+        }
         if (omitReasoningEffort) {
           this.#unsupportedReasoningEffortEndpoints.add(endpointKey);
         }
@@ -1412,6 +1611,12 @@ export class LiveModelClient implements LiveModel {
         `Chat completion failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
         errText,
       );
+    }
+
+    if (this.#dedupEnabled && newlySent.length > 0) {
+      for (const key of newlySent) {
+        this.#uploadedImageKeys.add(key);
+      }
     }
 
     for await (const evt of iterateSseEvents(response, signal)) {

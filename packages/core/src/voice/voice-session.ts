@@ -152,6 +152,37 @@ function computeFrameDbfs(pcm16: Uint8Array): number {
   return 20 * Math.log10(Math.max(rms, 1e-5));
 }
 
+/**
+ * Software AGC peak normalization for quiet laptop microphones (e.g. raw
+ * multi-channel MacBook arrays captured without VoiceProcessingIO AGC).
+ * Silero VAD reliably detects speech down to ~130 peak (-48 dBFS), whereas
+ * SenseVoice-small int8 drops quiet utterances below ~900 peak to empty text.
+ * Boosts quiet speech utterances cleanly toward 16,000 peak (capped at 32x).
+ */
+export function normalizeUtterancePcm16ForStt(pcm16: Uint8Array): Uint8Array {
+  const sampleCount = pcm16.byteLength >> 1;
+  if (sampleCount <= 0) return pcm16;
+  const dv = new DataView(pcm16.buffer, pcm16.byteOffset, sampleCount * 2);
+  let peak = 0;
+  for (let i = 0; i < sampleCount; i += 1) {
+    const a = Math.abs(dv.getInt16(i * 2, true));
+    if (a > peak) peak = a;
+  }
+  if (peak < 40 || peak >= 8_000) {
+    return pcm16;
+  }
+  const gain = Math.min(32, 16_000 / peak);
+  const out = new Uint8Array(sampleCount * 2);
+  const ov = new DataView(out.buffer);
+  for (let i = 0; i < sampleCount; i += 1) {
+    const scaled = Math.round(dv.getInt16(i * 2, true) * gain);
+    const clamped =
+      scaled > 32_767 ? 32_767 : scaled < -32_768 ? -32_768 : scaled;
+    ov.setInt16(i * 2, clamped, true);
+  }
+  return out;
+}
+
 export class VoiceSessionController {
   readonly #vadOptions?: EnergyVadOptions;
   #vad: EnergyVAD;
@@ -707,7 +738,7 @@ export class VoiceSessionController {
     // only for speculative recognition, never for executing a partial task.
     const effectiveVadOpts: EnergyVadOptions = {
       sampleRate: this.#sampleRate,
-      ...(this.isHandsFree ? { hangoverMs: 1_200, maxUtteranceS: 25 } : {}),
+      ...(this.isHandsFree ? { hangoverMs: 350, maxUtteranceS: 25 } : {}),
       ...this.#vadOptions,
     };
     this.#vad = new EnergyVAD(effectiveVadOpts);
@@ -1103,7 +1134,7 @@ export class VoiceSessionController {
       this.#disableNeuralVadAndFallback("predict", err);
       this.#vad = new EnergyVAD({
         sampleRate: this.#sampleRate,
-        ...(this.isHandsFree ? { hangoverMs: 1_200, maxUtteranceS: 25 } : {}),
+        ...(this.isHandsFree ? { hangoverMs: 350, maxUtteranceS: 25 } : {}),
         ...this.#vadOptions,
       });
       // Replay any pre-crash buffered frames so mid-utterance fallback never drops speech.
@@ -1349,7 +1380,12 @@ export class VoiceSessionController {
     if (this.#voiceMode === "xai-live") this.#cancelSpeculativePrefetch();
     else this.supersedePendingRecognition(reason);
     this.#clearWatchdog();
-    this.#recording = false;
+    // In continuous hands-free mode, a mid-speech barge-in clears agent audio
+    // without stopping the live companion mic stream; keep `#recording = true`
+    // so the ongoing/next utterance is never silently dropped.
+    if (!(this.isHandsFree && reason === "user_barge_in")) {
+      this.#recording = false;
+    }
     this.#maxTalkCapLogged = false;
     this.#zeroAndClearManualChunks();
     this.#voicedSamplesInCurrentRecording = 0;
@@ -1802,7 +1838,7 @@ export class VoiceSessionController {
       this.#neuralModel = model;
       this.#sileroVad = new SileroVAD(model, {
         sampleRate: this.#sampleRate,
-        ...(this.isHandsFree ? { hangoverMs: 1_200, maxUtteranceS: 25 } : {}),
+        ...(this.isHandsFree ? { hangoverMs: 350, maxUtteranceS: 25 } : {}),
         ...this.#vadOptions,
       });
       this.#enqueueAsyncVadStep(async () => {
@@ -1848,7 +1884,7 @@ export class VoiceSessionController {
         this.#neuralModel = resolved;
         this.#sileroVad = new SileroVAD(resolved, {
           sampleRate: this.#sampleRate,
-          ...(this.isHandsFree ? { hangoverMs: 1_200, maxUtteranceS: 25 } : {}),
+          ...(this.isHandsFree ? { hangoverMs: 350, maxUtteranceS: 25 } : {}),
           ...this.#vadOptions,
         });
         const ok = await this.#sileroVad.warmCheck();
@@ -1897,7 +1933,8 @@ export class VoiceSessionController {
           targetRate === this.#sampleRate
             ? pcm
             : resamplePcm16Bytes(pcm, this.#sampleRate, targetRate);
-        const wav = encodePcm16ToWav(resampledPcm, targetRate, 1);
+        const normalizedPcm = normalizeUtterancePcm16ForStt(resampledPcm);
+        const wav = encodePcm16ToWav(normalizedPcm, targetRate, 1);
         const res = await adapter.transcribe(wav, {
           signal: controller.signal,
         });
@@ -2016,7 +2053,8 @@ export class VoiceSessionController {
         targetRate === this.#sampleRate
           ? pcm
           : resamplePcm16Bytes(pcm, this.#sampleRate, targetRate);
-      const wav = encodePcm16ToWav(resampledPcm, targetRate, 1);
+      const normalizedPcm = normalizeUtterancePcm16ForStt(resampledPcm);
+      const wav = encodePcm16ToWav(normalizedPcm, targetRate, 1);
       const res = await adapter.transcribe(wav, {
         signal: controller.signal,
       });

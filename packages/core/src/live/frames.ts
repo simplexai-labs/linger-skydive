@@ -3,6 +3,11 @@
  * grayscale diff, idle persistent-motion filter, motion sampling, and pointer
  * crosshair overlay helper (spec §8 & §15).
  */
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { readFile, unlink } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import * as jpegJs from "jpeg-js";
 import type { DisplayTile, MediaFrameMetaData } from "../protocol/types.js";
 import { LIVE_PARAMS, resolveLiveParams, type LiveParams } from "./params.js";
@@ -17,6 +22,10 @@ import type {
 const DIFF_GRID_COLS = 64;
 const DIFF_GRID_ROWS = 36;
 const DIFF_GRID_CELLS = DIFF_GRID_COLS * DIFF_GRID_ROWS;
+export const LUMA_GRID_64X36_BYTES = DIFF_GRID_CELLS;
+const MAX_LUMA_GRID_B64_CHARS = 4096;
+const BASE64_RE = /^[A-Za-z0-9+/]+=*$/;
+const lumaGridCache = new WeakMap<Uint8Array, Float32Array>();
 const DIFF_CELL_DELTA_THRESHOLD = 15;
 const DIFF_DENOMINATOR = 35 * 64;
 const BOTTOM_HUD_START_ROW = Math.floor(DIFF_GRID_ROWS * 0.76);
@@ -106,6 +115,11 @@ export interface LiveFrameStoreOptions {
   readonly clock?: LiveClock;
   /** Optional hook to request an on-demand screenshot when `capture()` is called. */
   readonly captureFrame?: () => Promise<LiveFrame | undefined>;
+  /**
+   * Optional local fallback screenshot hook invoked when `requestCompanionCapture`
+   * yields no frame (e.g. companion paused or first frame not yet delivered).
+   */
+  readonly fallbackCaptureFrame?: () => Promise<LiveFrame | undefined>;
   /**
    * Optional hook to nudge the companion stream (or request `computer.inspect.request`)
    * on `capture()`. Returning `false` skips waiting and returns `latest()` immediately.
@@ -611,9 +625,83 @@ function fallbackSyntheticDiffRatio(a: Uint8Array, b: Uint8Array): number {
 }
 
 /**
+ * Decodes a base64-encoded 64x36 8-bit top-down grayscale grid (`2,304` raw bytes)
+ * emitted by the native companion so Node can run visual diffing with zero JPEG decode.
+ */
+export function parseLumaGrid64x36Base64(
+  b64: string | undefined,
+): Float32Array | undefined {
+  if (
+    typeof b64 !== "string" ||
+    b64.length === 0 ||
+    b64.length > MAX_LUMA_GRID_B64_CHARS ||
+    !BASE64_RE.test(b64)
+  ) {
+    return undefined;
+  }
+  const raw = Buffer.from(b64, "base64");
+  if (raw.byteLength !== DIFF_GRID_CELLS) {
+    return undefined;
+  }
+  const grid = new Float32Array(DIFF_GRID_CELLS);
+  for (let i = 0; i < DIFF_GRID_CELLS; i += 1) {
+    grid[i] = raw[i]!;
+  }
+  return grid;
+}
+
+/**
+ * Reads JPEG pixel dimensions directly from SOF header markers without
+ * decompressing image pixels (< 5 microseconds).
+ */
+export function readJpegDimensions(
+  jpeg: Uint8Array,
+): { readonly width: number; readonly height: number } | undefined {
+  if (jpeg.byteLength < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+    return undefined;
+  }
+  let offset = 2;
+  while (offset + 3 < jpeg.byteLength) {
+    while (offset < jpeg.byteLength && jpeg[offset] === 0xff) {
+      offset += 1;
+    }
+    if (offset >= jpeg.byteLength) return undefined;
+    const marker = jpeg[offset]!;
+    offset += 1;
+    if (marker === 0xd9 || marker === 0xda) {
+      return undefined;
+    }
+    if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      continue;
+    }
+    if (offset + 1 >= jpeg.byteLength) return undefined;
+    const segLen = (jpeg[offset]! << 8) | jpeg[offset + 1]!;
+    if (segLen < 2 || offset + segLen > jpeg.byteLength) {
+      return undefined;
+    }
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof && segLen >= 7) {
+      const height = (jpeg[offset + 3]! << 8) | jpeg[offset + 4]!;
+      const width = (jpeg[offset + 5]! << 8) | jpeg[offset + 6]!;
+      if (width > 0 && height > 0) {
+        return { width, height };
+      }
+      return undefined;
+    }
+    offset += segLen;
+  }
+  return undefined;
+}
+
+/**
  * Computes the visual change ratio between two JPEGs on a 64x36 bilinear
  * grayscale grid, masking row 0 (top menu bar) and the bottom-center HUD
- * region (spec §8).
+ * region (spec §8). Reuses cached companion/decoded 64x36 grids when available
+ * to avoid redundant pure-JS JPEG decodes.
  */
 export function computeVisualDiffRatio(
   prevJpeg: Uint8Array | undefined,
@@ -623,14 +711,26 @@ export function computeVisualDiffRatio(
   if (!prevJpeg) return 1;
   if (byteEquals(prevJpeg, currJpeg)) return 0;
 
-  const prevDecoded = decodeJpegSafe(prevJpeg);
-  const currDecoded = decodeJpegSafe(currJpeg);
-  if (!prevDecoded || !currDecoded) {
-    return fallbackSyntheticDiffRatio(prevJpeg, currJpeg);
+  let prevGrid = lumaGridCache.get(prevJpeg);
+  let currGrid = lumaGridCache.get(currJpeg);
+
+  if (!prevGrid) {
+    const prevDecoded = decodeJpegSafe(prevJpeg);
+    if (!prevDecoded) {
+      return fallbackSyntheticDiffRatio(prevJpeg, currJpeg);
+    }
+    prevGrid = buildLumaGrid(prevDecoded);
+    lumaGridCache.set(prevJpeg, prevGrid);
+  }
+  if (!currGrid) {
+    const currDecoded = decodeJpegSafe(currJpeg);
+    if (!currDecoded) {
+      return fallbackSyntheticDiffRatio(prevJpeg, currJpeg);
+    }
+    currGrid = buildLumaGrid(currDecoded);
+    lumaGridCache.set(currJpeg, currGrid);
   }
 
-  const prevGrid = buildLumaGrid(prevDecoded);
-  const currGrid = buildLumaGrid(currDecoded);
   return computeGridDiffRatio(prevGrid, currGrid, options);
 }
 
@@ -646,11 +746,83 @@ function isFrameFreshAfter(frame: LiveFrame, afterTs: number): boolean {
   return frame.ts > afterTs;
 }
 
+/**
+ * Captures the primary macOS display via `/usr/sbin/screencapture -x -t jpg`
+ * and downscales it to `maxEdge`, returning a `LiveFrame` for fallback use
+ * when the Swift companion hasn't delivered a live frame yet.
+ */
+export async function captureMacLocalScreenFrame(options: {
+  readonly maxEdge?: number;
+  readonly quality?: number;
+  readonly seq?: number;
+  readonly clock?: LiveClock;
+} = {}): Promise<LiveFrame | undefined> {
+  if (process.platform !== "darwin") return undefined;
+  const tmpPath = path.join(
+    os.tmpdir(),
+    `skydive-fallback-${randomUUID()}.jpg`,
+  );
+  try {
+    const ok = await new Promise<boolean>((resolve) => {
+      execFile(
+        "/usr/sbin/screencapture",
+        ["-x", "-t", "jpg", tmpPath],
+        { timeout: 3_000 },
+        (err) => resolve(err === null),
+      );
+    });
+    if (!ok) return undefined;
+    const maxEdge = Math.max(
+      1,
+      Math.round(options.maxEdge ?? LIVE_PARAMS.frameMaxEdge),
+    );
+    const quality = Math.min(
+      100,
+      Math.max(1, Math.round(options.quality ?? LIVE_PARAMS.frameJpegQuality)),
+    );
+    // Prefer macOS native CoreGraphics/ImageIO downscaling (`sips`) in a child
+    // process so 6MP Retina fallback captures never block Node's event loop.
+    const sipsOk = await new Promise<boolean>((resolve) => {
+      execFile(
+        "/usr/bin/sips",
+        ["-Z", String(maxEdge), "-s", "formatOptions", String(quality), tmpPath],
+        { timeout: 3_000 },
+        (err) => resolve(err === null),
+      );
+    });
+    const raw = await readFile(tmpPath);
+    if (raw.byteLength < 100) return undefined;
+    const sipsDims = sipsOk ? readJpegDimensions(raw) : undefined;
+    const scaled: DownscaledJpegResult =
+      sipsDims && Math.max(sipsDims.width, sipsDims.height) <= maxEdge
+        ? { jpeg: raw, width: sipsDims.width, height: sipsDims.height }
+        : downscaleJpegWithDimensions(raw, maxEdge, quality);
+    const ts = (options.clock ?? Date.now)();
+    return {
+      seq: options.seq ?? 1,
+      ts,
+      jpeg: scaled.jpeg,
+      width: scaled.width,
+      height: scaled.height,
+      companionSeq: 0,
+      frameGen: 0,
+      sourceWidth: scaled.width,
+      sourceHeight: scaled.height,
+      secureInput: false,
+    };
+  } catch {
+    return undefined;
+  } finally {
+    await unlink(tmpPath).catch(() => undefined);
+  }
+}
+
 export class LiveFrameStore implements LiveFrameSource {
   readonly #params: LiveParams;
   readonly #metrics?: LiveMetricsSink;
   readonly #clock: LiveClock;
   readonly #captureFrame?: () => Promise<LiveFrame | undefined>;
+  readonly #fallbackCaptureFrame?: () => Promise<LiveFrame | undefined>;
   readonly #requestCompanionCapture?: () =>
     | boolean
     | void
@@ -664,6 +836,8 @@ export class LiveFrameStore implements LiveFrameSource {
   #lastRawCompanionJpeg: Uint8Array | undefined;
   #lastLumaGrid: Float32Array | undefined;
   #lastGridTs: number | undefined;
+  #zeroDecodeIngests = 0;
+  #jpegDecodeIngests = 0;
   #idleMode = true;
   readonly #flipCount = new Uint16Array(DIFF_GRID_CELLS);
   readonly #flipStartTs = new Float64Array(DIFF_GRID_CELLS);
@@ -675,6 +849,7 @@ export class LiveFrameStore implements LiveFrameSource {
     this.#metrics = options.metrics;
     this.#clock = options.clock ?? Date.now;
     this.#captureFrame = options.captureFrame;
+    this.#fallbackCaptureFrame = options.fallbackCaptureFrame;
     this.#requestCompanionCapture = options.requestCompanionCapture;
     this.#captureTimeoutMs = Math.max(
       1,
@@ -725,6 +900,16 @@ export class LiveFrameStore implements LiveFrameSource {
       if (this.#persistentMask[i] !== 0) count += 1;
     }
     return count;
+  }
+
+  /** Number of companion frames ingested via the native 64x36 luma-grid zero-decode fast path. */
+  get zeroDecodeIngests(): number {
+    return this.#zeroDecodeIngests;
+  }
+
+  /** Number of companion frames that fell back to pure-JS JPEG decoding. */
+  get jpegDecodeIngests(): number {
+    return this.#jpegDecodeIngests;
   }
 
   reset(): void {
@@ -780,10 +965,23 @@ export class LiveFrameStore implements LiveFrameSource {
       const requested = await this.#requestCompanionCapture();
       if (requested === false) {
         cancel();
-        return this.#latestFrame;
+        if (this.#latestFrame) return this.#latestFrame;
+      } else {
+        const fresh = await promise;
+        const resolved = fresh.frame ?? this.#latestFrame;
+        if (resolved) return resolved;
       }
-      const fresh = await promise;
-      return fresh.frame ?? this.#latestFrame;
+    }
+    if (this.#latestFrame) {
+      return this.#latestFrame;
+    }
+    if (this.#fallbackCaptureFrame) {
+      const local = await this.#fallbackCaptureFrame().catch(() => undefined);
+      if (local) {
+        this.#latestFrame = local;
+        this.#notifyFreshWaiters(local);
+        return local;
+      }
     }
     return this.#latestFrame;
   }
@@ -852,31 +1050,55 @@ export class LiveFrameStore implements LiveFrameSource {
       };
     }
 
-    const decoded = decodeJpegSafe(jpeg);
     let scaledJpeg: Uint8Array;
     let scaledWidth: number;
     let scaledHeight: number;
     let currGrid: Float32Array | undefined;
 
-    if (decoded) {
-      const longest = Math.max(decoded.width, decoded.height);
-      if (longest > this.#params.frameMaxEdge) {
-        const scale = this.#params.frameMaxEdge / longest;
-        scaledWidth = Math.max(1, Math.round(decoded.width * scale));
-        scaledHeight = Math.max(1, Math.round(decoded.height * scale));
-        const resized = resizeRgbaLanczos3(decoded, scaledWidth, scaledHeight);
-        scaledJpeg = encodeRgbaToJpeg(resized, this.#params.frameJpegQuality);
-        currGrid = buildLumaGrid(resized);
-      } else {
-        scaledWidth = decoded.width;
-        scaledHeight = decoded.height;
-        scaledJpeg = jpeg;
-        currGrid = buildLumaGrid(decoded);
-      }
-    } else {
+    const precomputedGrid = parseLumaGrid64x36Base64(
+      meta.luma_grid_64x36_b64,
+    );
+    const metaFitsMaxEdge =
+      meta.width > 0 &&
+      meta.height > 0 &&
+      Math.max(meta.width, meta.height) <= this.#params.frameMaxEdge;
+
+    if (precomputedGrid && metaFitsMaxEdge) {
+      // Zero-decode hot path: native companion already scaled the frame to
+      // <= frameMaxEdge and supplied its CoreGraphics 64x36 grayscale grid.
       scaledJpeg = jpeg;
-      scaledWidth = Math.max(0, Math.round(meta.width));
-      scaledHeight = Math.max(0, Math.round(meta.height));
+      scaledWidth = Math.round(meta.width);
+      scaledHeight = Math.round(meta.height);
+      currGrid = precomputedGrid;
+      this.#zeroDecodeIngests += 1;
+    } else {
+      const decoded = decodeJpegSafe(jpeg);
+      if (decoded) {
+        this.#jpegDecodeIngests += 1;
+        const longest = Math.max(decoded.width, decoded.height);
+        if (longest > this.#params.frameMaxEdge) {
+          const scale = this.#params.frameMaxEdge / longest;
+          scaledWidth = Math.max(1, Math.round(decoded.width * scale));
+          scaledHeight = Math.max(1, Math.round(decoded.height * scale));
+          const resized = resizeRgbaLanczos3(decoded, scaledWidth, scaledHeight);
+          scaledJpeg = encodeRgbaToJpeg(resized, this.#params.frameJpegQuality);
+          currGrid = buildLumaGrid(resized);
+        } else {
+          scaledWidth = decoded.width;
+          scaledHeight = decoded.height;
+          scaledJpeg = jpeg;
+          currGrid = precomputedGrid ?? buildLumaGrid(decoded);
+        }
+      } else {
+        scaledJpeg = jpeg;
+        scaledWidth = Math.max(0, Math.round(meta.width));
+        scaledHeight = Math.max(0, Math.round(meta.height));
+        currGrid = precomputedGrid;
+      }
+    }
+
+    if (currGrid) {
+      lumaGridCache.set(scaledJpeg, currGrid);
     }
 
     this.#lastRawCompanionJpeg = jpeg;

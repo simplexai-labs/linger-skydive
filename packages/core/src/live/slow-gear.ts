@@ -2,6 +2,7 @@
  * Slow gear verifier/planner, JSON decision parser, bounded read-only tool
  * loop, and proactive watch cleanup (spec §9.7, §10.1–§10.2).
  */
+import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import {
   ReadOnlyProbeExecutor,
   type ProbeExecutionResult,
@@ -68,6 +69,7 @@ export interface SlowGearOptions {
   readonly shellRunner?: LiveShellRunner;
   readonly metrics?: LiveMetricsSink;
   readonly clock?: LiveClock;
+  readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
 }
 
 export interface SlowGearReflectInput {
@@ -435,6 +437,7 @@ export class SlowGear {
   readonly #shellRunner: LiveShellRunner;
   readonly #metrics: LiveMetricsSink | undefined;
   readonly #clock: LiveClock;
+  readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
 
   constructor(options: SlowGearOptions) {
     this.#model = options.model;
@@ -444,6 +447,7 @@ export class SlowGear {
     this.#sessionDir = options.sessionDir;
     this.#metrics = options.metrics;
     this.#clock = options.clock ?? Date.now;
+    this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
 
     if (options.shellRunner) {
       this.#shellRunner = options.shellRunner;
@@ -509,6 +513,7 @@ export class SlowGear {
       executed: input.executed,
       postFrame: frameDims,
       warnings: input.warnings,
+      coordinateSpace: this.#getCoordinateSpace(),
       ...(this.#history.timeBounds()
         ? { historyRange: this.#history.timeBounds() }
         : {}),

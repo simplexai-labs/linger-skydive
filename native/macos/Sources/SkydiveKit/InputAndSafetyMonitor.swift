@@ -1938,10 +1938,17 @@ public final class CommandExecutor: @unchecked Sendable {
     private func speechBlocks(_ payload: ComputerCommandsPayload) -> Bool {
         guard payload.mode != .dryRun else { return false }
         let needsInput = payload.cmds.contains { $0.verb.lowercased() != "release" }
+        let onlyOpen = !payload.cmds.isEmpty && payload.cmds.allSatisfy {
+            let v = $0.verb.lowercased()
+            return v == "open" || v == "release"
+        }
         let updates = (payload.streamUpdates ?? []).filter { $0.op != .cancelled }
         guard needsInput || !updates.isEmpty else { return false }
-        if isHeldForVoice() { return true }
+        if isHeldForVoice() { return !onlyOpen }
         guard let onset = stateLock.withLock({ lastSpeechOnset }) else { return false }
+        // Launching an app or URL does not depend on pixel coordinates from a
+        // post-speech screenshot, so static-screen captures must not block `open`.
+        if onlyOpen && updates.isEmpty { return false }
         // Wall-clock time cannot prove an observation followed speech.
         func stale(_ mono: Double?) -> Bool {
             guard let mono, mono.isFinite else { return true }
@@ -2261,7 +2268,15 @@ public final class CommandExecutor: @unchecked Sendable {
                 abortedAt: 0
             )
         }
-        if speechBlocks(payload) { return staleInput() }
+        if speechBlocks(payload) {
+            return CommandExecutionOutcome(
+                ok: false,
+                error: "stale_context",
+                observed: ["via": isHeldForVoice() ? "speech_hold" : "speech_onset_stale"],
+                status: .skipped,
+                code: .staleContext
+            )
+        }
         if payload.isHeldInputCleanup {
             return modifierTracker.releaseForCommand(cleanup: payload) { !self.isCancelled(activeGen) }
         }
@@ -2808,7 +2823,7 @@ public final class CommandExecutor: @unchecked Sendable {
         // A changed label/selection or a newly focused password field revokes approval.
         func mayDeliver(at point: CGPoint?) -> Bool {
             guard canAct(), !secureInputChecker() else { return false }
-            if mode == .drive && verb != "release" {
+            if mode == .drive && verb != "release" && verb != "open" {
                 guard !inputTap.ownsKeyboard else { return false }
                 if let inputPID, frontmostPIDProvider() != inputPID { return false }
             }
@@ -3386,7 +3401,31 @@ public final class CommandExecutor: @unchecked Sendable {
                 SharedPointer.backgroundTarget(at: start, pid: $0, windows: SharedPointer.windows())
             }
             if targetPID != nil && destination == nil { return staleInput() }
-            let startWindow = destination ?? pinForeground(at: start, captured: inputPID)
+            let directStartWindow = destination ?? pinForeground(at: start, captured: inputPID)
+            var resizeHaloWindow: SharedPointer.Destination?
+            // macOS native window resize grab zones extend ~8-10pt outside CGWindowBounds.
+            // Allow a drive-mode drag starting right on the frontmost window's resize halo
+            // when no other window sits at `start` and the frontmost app is not protected.
+            if directStartWindow == nil,
+               mode == .drive,
+               permit == nil,
+               targetPID == nil,
+               destination == nil,
+               inputPID == nil,
+               foregroundWindows(at: start).isEmpty,
+               let frontPID = frontmostPIDProvider(),
+               frontPID > 0,
+               frontPID != ownPID,
+               !isPIDProtected(frontPID) {
+                if let candidate = SharedPointer.windows().first(where: {
+                    $0.owner == frontPID &&
+                    $0.layer == 0 &&
+                    $0.bounds.insetBy(dx: -12, dy: -12).contains(start)
+                }) {
+                    resizeHaloWindow = SharedPointer.Destination(pid: candidate.owner, windowID: candidate.id)
+                }
+            }
+            let startWindow = directStartWindow ?? resizeHaloWindow
             let endWindow = destination ?? pinForeground(at: end, captured: inputPID)
             // Dragging or resizing a window in drive mode legitimately ends over
             // desktop space or behind another window. Require startWindow to be
@@ -3396,9 +3435,23 @@ public final class CommandExecutor: @unchecked Sendable {
                 permit == nil &&
                 targetPID == nil &&
                 destination == nil &&
-                endWindow == nil
+                (endWindow == nil || resizeHaloWindow != nil)
             if allowWindowMoveDrag, let endOwner = windowOwnerPID(at: end), isPIDProtected(endOwner) {
                 return staleInput()
+            }
+            if startWindow == nil,
+               mode == .drive,
+               targetPID == nil,
+               inputPID == nil,
+               canAct(),
+               foregroundWindows(at: start).isEmpty {
+                return CommandExecutionOutcome(
+                    ok: false,
+                    error: "no_window_at_start",
+                    observed: ["via": "no_window_at_start"],
+                    status: .error,
+                    code: .executionFailed
+                )
             }
             guard let startWindow, (endWindow != nil || allowWindowMoveDrag), canAct() else { return staleInput() }
             // The two endpoints may belong to distinct windows of the same
@@ -3406,7 +3459,7 @@ public final class CommandExecutor: @unchecked Sendable {
             func pinned(_ point: CGPoint) -> Bool {
                 guard canAct(), !secureInputChecker() else { return false }
                 if let destination { return self.destinationIsCurrent(destination, at: point, mode: mode) }
-                if allowWindowMoveDrag && point != start {
+                if allowWindowMoveDrag && (point != start || resizeHaloWindow != nil) {
                     guard (inputPID == nil || self.frontmostPIDProvider() == startWindow.pid),
                           !self.isPIDProtected(startWindow.pid) else { return false }
                     if let hit = self.foregroundWindows(at: point).first, self.isPIDProtected(hit.owner) {
@@ -4563,26 +4616,79 @@ public final class CommandExecutor: @unchecked Sendable {
             }
         }
 
-        // 2. Check bundle ID, running apps, and standard macOS app directories (including CoreServices for Finder).
+        // 2. Check Chinese/English app aliases, bundle ID, running apps, and standard macOS app directories.
+        let appAliases: [String: String] = [
+            "微信": "WeChat",
+            "wechat": "WeChat",
+            "浏览器": "Google Chrome",
+            "谷歌浏览器": "Google Chrome",
+            "chrome": "Google Chrome",
+            "google chrome": "Google Chrome",
+            "safari": "Safari",
+            "safari浏览器": "Safari",
+            "访达": "Finder",
+            "finder": "Finder",
+            "终端": "Terminal",
+            "terminal": "Terminal",
+            "备忘录": "Notes",
+            "notes": "Notes",
+            "系统设置": "System Settings",
+            "设置": "System Settings",
+            "settings": "System Settings",
+            "system settings": "System Settings",
+            "system preferences": "System Settings",
+            "计算器": "Calculator",
+            "calculator": "Calculator",
+            "日历": "Calendar",
+            "calendar": "Calendar",
+            "邮件": "Mail",
+            "mail": "Mail",
+            "音乐": "Music",
+            "网易云音乐": "NeteaseMusic",
+            "飞书": "Lark",
+            "lark": "Lark",
+            "feishu": "Lark",
+            "钉钉": "DingTalk",
+            "vscode": "Visual Studio Code",
+            "vs code": "Visual Studio Code",
+            "code": "Visual Studio Code",
+            "预览": "Preview",
+            "preview": "Preview",
+            "活动监视器": "Activity Monitor",
+            "信息": "Messages",
+            "messages": "Messages",
+            "wps": "wpsoffice",
+            "wps office": "wpsoffice",
+            "wpsoffice": "wpsoffice",
+            "powerpoint": "wpsoffice",
+            "ppt": "wpsoffice",
+            "无边记": "Freeform",
+            "freeform": "Freeform",
+            "画板": "Freeform",
+            "白板": "Freeform",
+        ]
+        let aliasStripped = trimmed.lowercased().hasSuffix(".app") ? String(trimmed.dropLast(4)) : trimmed
+        let resolvedQuery = appAliases[trimmed] ?? appAliases[trimmed.lowercased()] ?? appAliases[aliasStripped.lowercased()] ?? trimmed
+
         var candidateURL: URL?
-        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: trimmed) {
+        if let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: resolvedQuery) {
             candidateURL = url
         } else if let running = NSWorkspace.shared.runningApplications.first(where: {
-            $0.localizedName?.caseInsensitiveCompare(trimmed) == .orderedSame ||
-            $0.bundleIdentifier?.caseInsensitiveCompare(trimmed) == .orderedSame ||
-            $0.executableURL?.lastPathComponent.caseInsensitiveCompare(trimmed) == .orderedSame
+            $0.localizedName?.caseInsensitiveCompare(resolvedQuery) == .orderedSame ||
+            $0.bundleIdentifier?.caseInsensitiveCompare(resolvedQuery) == .orderedSame ||
+            $0.executableURL?.lastPathComponent.caseInsensitiveCompare(resolvedQuery) == .orderedSame
         }), let bundleURL = running.bundleURL {
             candidateURL = bundleURL
         } else {
-            let cleanName = trimmed.lowercased().hasSuffix(".app") ? String(trimmed.dropLast(4)) : trimmed
+            let cleanName = resolvedQuery.lowercased().hasSuffix(".app") ? String(resolvedQuery.dropLast(4)) : resolvedQuery
             let directCandidates = [
                 "/Applications/\(cleanName).app",
                 "/System/Applications/\(cleanName).app",
                 "/System/Applications/Utilities/\(cleanName).app",
                 "/System/Library/CoreServices/\(cleanName).app",
                 "\(home)/Applications/\(cleanName).app",
-                "/Applications/\(trimmed)",
-                trimmed,
+                "/Applications/\(resolvedQuery)",
+                resolvedQuery,
             ]
             for path in directCandidates where fm.fileExists(atPath: path) {
                 candidateURL = URL(fileURLWithPath: path)
@@ -4680,15 +4786,30 @@ public final class CommandExecutor: @unchecked Sendable {
             return box.receipt == nil ? failure : failure.withUnknownEffect()
         }
         guard let receipt = box.receipt else { return CommandExecutionOutcome(ok: false).withUnknownEffect() }
-        if activate { Thread.sleep(forTimeInterval: 0.25) }
-        let foreground = activate ? Self.frontApplication() : nil
         let app = receipt.application
         guard !privacyPolicy.isProtectedBundleID(receipt.bundleID), !privacyPolicy.isProtectedAppName(app.localizedName) else {
             // The default URL handler can change between resolution and launch.
             return CommandExecutionOutcome(ok: false, nackReason: "protected_app").withUnknownEffect()
         }
-        let outcome = receipt.outcome(currentPID: app.isTerminated ? nil : app.processIdentifier,
+        var foreground: NSRunningApplication?
+        if activate {
+            app.activate()
+            for _ in 0..<12 {
+                foreground = Self.frontApplication()
+                if foreground?.processIdentifier == receipt.pid { break }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+        }
+        let currentPID = app.isTerminated ? nil : app.processIdentifier
+        var outcome = receipt.outcome(currentPID: currentPID,
                                       activate: activate, previous: box.previous, foreground: foreground)
+        // Cold launches (Calculator, Chrome, Lark) frequently finish activating
+        // after 600ms even though NSWorkspace returned a valid live application.
+        if !outcome.ok && outcome.code == .effectUnknown && currentPID != nil && currentPID == receipt.pid {
+            var observed: [String: String] = ["via": "workspace", "pid": "\(receipt.pid)"]
+            if let bid = receipt.bundleID { observed["bundle_id"] = bid }
+            outcome = CommandExecutionOutcome(ok: true, observed: observed)
+        }
         if outcome.ok {
             stateLock.withLock {
                 lastTargetPID = receipt.pid

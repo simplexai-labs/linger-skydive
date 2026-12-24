@@ -191,8 +191,8 @@ public struct VoiceActivityEndpointDetector: Sendable {
         speechStartThreshold: Double = 0.16,
         speechContinueThreshold: Double = 0.10,
         minSpeechChunks: Int = 3,
-        speculativePauseChunks: Int = 10,
-        silenceCommitChunks: Int = 30,
+        speculativePauseChunks: Int = 5,
+        silenceCommitChunks: Int = 9,
         maxUtteranceChunks: Int = 625,
         idleWatchdogChunks: Int = 500,
         initialNoiseFloor: Double = 0.08,
@@ -2224,6 +2224,7 @@ public final class MicAudioCapture: @unchecked Sendable {
     private var tapInstalled = false
     private var engineTouchedInputNode = false
     private var converter: AVAudioConverter?
+    private var monoSourceFormat: AVAudioFormat?
     private var converterSourceSampleRate: Double = 0.0
     private var converterSourceChannels: AVAudioChannelCount = 0
     private var configObserver: NSObjectProtocol?
@@ -2502,6 +2503,7 @@ public final class MicAudioCapture: @unchecked Sendable {
             if let pending = pendingHotSwapState {
                 sampleWindow.transition(to: .off)
                 converter = nil
+                monoSourceFormat = nil
                 converterSourceSampleRate = 0.0
                 converterSourceChannels = 0
                 return pending
@@ -2511,6 +2513,7 @@ public final class MicAudioCapture: @unchecked Sendable {
             }
             sampleWindow.transition(to: .off)
             converter = nil
+            monoSourceFormat = nil
             converterSourceSampleRate = 0.0
             converterSourceChannels = 0
             return micState
@@ -2653,10 +2656,12 @@ public final class MicAudioCapture: @unchecked Sendable {
             return false
         }
 
-        guard let initialConverter = converterFactory(inputFormat, targetFormat) else {
+        let (initialConverter, initialMonoFormat) = makeConverter(for: inputFormat)
+        guard let initialConverter else {
             fputs("skydive.mic: converter creation failed for sr=\(inputFormat.sampleRate) ch=\(inputFormat.channelCount)\n", stderr)
             lock.withLock {
                 converter = nil
+                monoSourceFormat = nil
                 converterSourceSampleRate = 0.0
                 converterSourceChannels = 0
             }
@@ -2666,6 +2671,7 @@ public final class MicAudioCapture: @unchecked Sendable {
         chunker.reset()
         lock.withLock {
             converter = initialConverter
+            monoSourceFormat = initialMonoFormat
             converterSourceSampleRate = inputFormat.sampleRate
             converterSourceChannels = inputFormat.channelCount
         }
@@ -2685,11 +2691,34 @@ public final class MicAudioCapture: @unchecked Sendable {
             teardownInputTapOnQueue()
             lock.withLock {
                 converter = nil
+                monoSourceFormat = nil
                 converterSourceSampleRate = 0.0
                 converterSourceChannels = 0
             }
             return false
         }
+    }
+
+    /// Apple Silicon built-in mics (3-channel beamformed arrays) and multi-channel
+    /// USB/virtual interfaces expose >1 deinterleaved Float32 channels without a
+    /// standard AVAudioChannelLayout. Passing them straight to AVAudioConverter
+    /// targeting 1-channel Int16 silently outputs all-zero digital silence.
+    /// Extract an active mono Float32 channel first before resampling.
+    private func makeConverter(for inputFormat: AVAudioFormat) -> (AVAudioConverter?, AVAudioFormat?) {
+        if inputFormat.channelCount > 1,
+           inputFormat.commonFormat == .pcmFormatFloat32,
+           !inputFormat.isInterleaved,
+           let mono = AVAudioFormat(standardFormatWithSampleRate: inputFormat.sampleRate, channels: 1),
+           let conv = converterFactory(mono, targetFormat) {
+            return (conv, mono)
+        }
+        guard let conv = converterFactory(inputFormat, targetFormat) else {
+            return (nil, nil)
+        }
+        if inputFormat.channelCount > 1 {
+            conv.channelMap = [0]
+        }
+        return (conv, nil)
     }
 
     public func setMuted(_ muted: Bool) { changeGate { $0.muted = muted } }
@@ -2738,6 +2767,7 @@ public final class MicAudioCapture: @unchecked Sendable {
                 sampleWindow.transition(to: .off)
                 gate.stopped()
                 converter = nil
+                monoSourceFormat = nil
                 converterSourceSampleRate = 0.0
                 converterSourceChannels = 0
                 return (act, list)
@@ -2833,20 +2863,21 @@ public final class MicAudioCapture: @unchecked Sendable {
             reportGap(epoch: epoch)
             return
         }
-        let (conv, failedWhileListening) = lock.withLock { () -> (AVAudioConverter?, Bool) in
-            guard micState == .listening, sampleWindow.epoch == epoch else { return (nil, false) }
+        let (conv, activeMonoFmt, failedWhileListening) = lock.withLock { () -> (AVAudioConverter?, AVAudioFormat?, Bool) in
+            guard micState == .listening, sampleWindow.epoch == epoch else { return (nil, nil, false) }
             if converter == nil ||
                 converterSourceSampleRate != bufFormat.sampleRate ||
                 converterSourceChannels != bufFormat.channelCount {
-                let rebuilt = converterFactory(bufFormat, targetFormat)
+                let (rebuilt, rebuiltMono) = makeConverter(for: bufFormat)
                 converter = rebuilt
+                monoSourceFormat = rebuiltMono
                 converterSourceSampleRate = rebuilt != nil ? bufFormat.sampleRate : 0.0
                 converterSourceChannels = rebuilt != nil ? bufFormat.channelCount : 0
                 if rebuilt == nil {
-                    return (nil, true)
+                    return (nil, nil, true)
                 }
             }
-            return (converter, false)
+            return (converter, monoSourceFormat, false)
         }
         if failedWhileListening {
             reportGap(epoch: epoch)
@@ -2869,8 +2900,36 @@ public final class MicAudioCapture: @unchecked Sendable {
         if reset { conv.reset() }
         guard lock.withLock({ sampleWindow.epoch == epoch && micState == .listening }) else { return }
 
-        let ratio = targetFormat.sampleRate / max(1.0, buffer.format.sampleRate)
-        let capacity = AVAudioFrameCount(max(256, Int((Double(buffer.frameLength) * ratio).rounded(.up))))
+        var sourceBuffer = buffer
+        if let monoFmt = activeMonoFmt,
+           let srcChannels = buffer.floatChannelData,
+           buffer.frameLength > 0,
+           let monoBuf = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: buffer.frameLength),
+           let dstChannels = monoBuf.floatChannelData {
+            monoBuf.frameLength = buffer.frameLength
+            let chCount = Int(buffer.format.channelCount)
+            let frameLen = Int(buffer.frameLength)
+            var bestCh = 0
+            var bestPeak: Float = 0
+            let probeCount = min(frameLen, 128)
+            for c in 0..<max(1, chCount) {
+                var peak: Float = 0
+                for i in 0..<probeCount {
+                    let v = abs(srcChannels[c][i])
+                    if v > peak { peak = v }
+                }
+                if peak > bestPeak {
+                    bestPeak = peak
+                    bestCh = c
+                    if c == 0 && peak > 1e-5 { break }
+                }
+            }
+            memcpy(dstChannels[0], srcChannels[bestCh], frameLen * MemoryLayout<Float>.size)
+            sourceBuffer = monoBuf
+        }
+
+        let ratio = targetFormat.sampleRate / max(1.0, sourceBuffer.format.sampleRate)
+        let capacity = AVAudioFrameCount(max(256, Int((Double(sourceBuffer.frameLength) * ratio).rounded(.up))))
         guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else {
             reportGap(epoch: epoch)
             return
@@ -2885,7 +2944,7 @@ public final class MicAudioCapture: @unchecked Sendable {
             }
             provided = true
             outStatus.pointee = .haveData
-            return buffer
+            return sourceBuffer
         }
 
         guard status == .haveData || status == .inputRanDry,

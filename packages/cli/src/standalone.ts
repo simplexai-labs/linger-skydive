@@ -15,6 +15,7 @@ import {
   buildProvisionModelConfig,
   buildProvisionVoiceConfig,
   closeAllCodexAppServers,
+  createSafeBashRunner,
   startHostIpcServer,
   startSettingsSocket,
   type SkydiveHostProvisionPayload,
@@ -67,6 +68,10 @@ export interface StandaloneConfig {
   readonly preferences: {
     readonly mode: "drive" | "guide" | "dry-run";
     readonly launcherShortcut: string;
+    readonly opensWithVoice?: boolean;
+    readonly proactiveWatch?: boolean;
+    readonly spokenReplies?: boolean;
+    readonly singleDisplay?: boolean;
   };
 }
 
@@ -119,6 +124,10 @@ export function createDefaultStandaloneConfig(
         (process.platform === "darwin"
           ? "Command+Shift+Space"
           : "Ctrl+Shift+Space"),
+      opensWithVoice: overrides.preferences?.opensWithVoice ?? true,
+      proactiveWatch: overrides.preferences?.proactiveWatch ?? false,
+      spokenReplies: overrides.preferences?.spokenReplies ?? false,
+      singleDisplay: overrides.preferences?.singleDisplay ?? false,
     },
   };
 }
@@ -677,7 +686,7 @@ export async function runStandalone(
 
   let explicitMode: StandaloneSourceMode | undefined;
   let configure = false;
-  let watchEnabled = false;
+  let watchEnabled: boolean = config.preferences.proactiveWatch ?? false;
   let launchApp: string | undefined;
   let noCompanion = false;
   let configMutated = false;
@@ -698,6 +707,8 @@ export async function runStandalone(
       configure = true;
     } else if (arg === "--watch") {
       watchEnabled = true;
+    } else if (arg === "--no-watch") {
+      watchEnabled = false;
     } else if (arg === "--provider" && next) {
       if (next === "anthropic" || next === "openai-compatible") {
         config = { ...config, vision: { ...config.vision, provider: next } };
@@ -880,10 +891,21 @@ export async function runStandalone(
     allowHardwareVerifiedSpeakerFullDuplex:
       !!companion && process.platform === "darwin",
     idleCaptureHibernateMs: 0,
+    params: {
+      slowMaxTokens: 6144,
+      contextWindowTokens: 131_072,
+      localImageStripThreshold: 0,
+    },
+    shellRunner: createSafeBashRunner({ defaultCwd: os.homedir() }),
     logger,
     settingsDefaults: {
       mode: provision.preferences.mode,
       launcherShortcut: provision.preferences.launcherShortcut,
+      opensWithVoice:
+        config.voice.backend !== "off" &&
+        (config.preferences.opensWithVoice ?? true),
+      spokenRepliesEnabled: config.preferences.spokenReplies ?? false,
+      singleDisplay: config.preferences.singleDisplay ?? false,
       provider: provision.visionModel?.provider ?? "openai-compatible",
       modelName: provision.visionModel?.model ?? "unconfigured",
       baseUrl: provision.visionModel?.baseUrl ?? "",
@@ -892,6 +914,11 @@ export async function runStandalone(
     settings: {
       mode: provision.preferences.mode,
       launcherShortcut: provision.preferences.launcherShortcut,
+      opensWithVoice:
+        config.voice.backend !== "off" &&
+        (config.preferences.opensWithVoice ?? true),
+      spokenRepliesEnabled: config.preferences.spokenReplies ?? false,
+      singleDisplay: config.preferences.singleDisplay ?? false,
       ...(provision.visionModel
         ? {
             provider: provision.visionModel.provider,
@@ -906,6 +933,23 @@ export async function runStandalone(
   });
   engine.setProactiveWatchEnabled(watchEnabled);
 
+  let loggedFirstMicChunk = false;
+  engine.on("permissions", (status: unknown) => {
+    logger.info("skydive.standalone.permissions", { status });
+  });
+  engine.on("micState", (data: unknown) => {
+    logger.info("skydive.standalone.mic_state", { data });
+  });
+  engine.on("micAudio", () => {
+    if (!loggedFirstMicChunk) {
+      loggedFirstMicChunk = true;
+      logger.info("skydive.standalone.mic_audio_streaming", { active: true });
+    }
+  });
+  engine.on("voiceTranscript", (text: unknown) => {
+    logger.info("skydive.standalone.voice_transcript", { text });
+  });
+
   let bridge: Awaited<ReturnType<typeof startSettingsSocket>> | undefined;
   let hostIpc: Awaited<ReturnType<typeof startHostIpcServer>> | undefined;
   let child: ChildProcess | undefined;
@@ -913,10 +957,59 @@ export async function runStandalone(
   try {
     const socketPath = await engine.start();
     bridge = await startSettingsSocket(engine, {
-      openSettings: () => {
-        process.stderr.write(
-          "[skydive] 请在终端运行 `pnpm standalone:configure` 修改 BYOK 或选填云端语音配置。\n",
+      standaloneSettings: true,
+      reloadStandaloneConfig: async () => {
+        const refreshedConfig = loadStandaloneConfig(configPath);
+        config = refreshedConfig;
+        const nextInv = discoverLingerHomeInventory(refreshedConfig.lingerHomeDir);
+        const nextSource = resolveStandaloneSourceMode({
+          explicitMode,
+          inventory: nextInv,
+        });
+        provision = buildStandaloneProvision({
+          sourceMode: nextSource,
+          config: refreshedConfig,
+          env,
+          storageDir,
+          inventory: nextInv,
+          managedAsr,
+        });
+        engine.updateSetting("mode", refreshedConfig.preferences.mode);
+        engine.updateSetting(
+          "launcherShortcut",
+          refreshedConfig.preferences.launcherShortcut,
         );
+        engine.updateSetting(
+          "opensWithVoice",
+          String(
+            refreshedConfig.voice.backend !== "off" &&
+              (refreshedConfig.preferences.opensWithVoice ?? true),
+          ),
+        );
+        engine.updateSetting(
+          "spokenRepliesEnabled",
+          String(refreshedConfig.preferences.spokenReplies ?? false),
+        );
+        engine.updateSetting(
+          "singleDisplay",
+          String(refreshedConfig.preferences.singleDisplay ?? false),
+        );
+        engine.setProactiveWatchEnabled(
+          refreshedConfig.preferences.proactiveWatch ?? false,
+        );
+        if (provision.visionModel) {
+          engine.updateSetting("provider", provision.visionModel.provider);
+          engine.updateSetting("modelName", provision.visionModel.model);
+          engine.updateSetting("baseUrl", provision.visionModel.baseUrl);
+        }
+        await engine.reconfigureModelAdapter();
+        await engine.reconfigureVoice(buildProvisionVoiceConfig(provision));
+        logger.info("skydive.standalone.config_reloaded", {
+          visionModel: provision.visionModel?.model ?? null,
+          visionBaseUrl: provision.visionModel?.baseUrl ?? null,
+          voiceBackend: refreshedConfig.voice.backend,
+          mode: refreshedConfig.preferences.mode,
+        });
       },
     });
     hostIpc = await startHostIpcServer(engine, {
@@ -988,6 +1081,7 @@ export async function runStandalone(
           SKYDIVE_CONTROL_SOCKET: socketPath,
           SKYDIVE_CONTROL_TOKEN_FD: "0",
           SKYDIVE_PARENT_PID: String(process.pid),
+          SKYDIVE_STANDALONE_SETTINGS: "1",
           ...bridge?.environment,
         },
       });

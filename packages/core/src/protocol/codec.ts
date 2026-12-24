@@ -769,6 +769,9 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
           (d.roi_native_1x === undefined || isBoolean(d.roi_native_1x)) &&
           (d.last_pointer_marker === undefined ||
             isTuple2Numbers(d.last_pointer_marker)) &&
+          (d.luma_grid_64x36_b64 === undefined ||
+            (typeof d.luma_grid_64x36_b64 === "string" &&
+              d.luma_grid_64x36_b64.length <= 4096)) &&
           isTuple4Numbers(d.active_display_rect) &&
           Array.isArray(d.displays) &&
           validDisplayTiles(d) &&
@@ -1209,6 +1212,16 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
         typeof d.text === "string" && isBoolean(d.speak),
         env.type,
         "requires text and speak",
+      );
+      return env as unknown as HostToCompanionMessage;
+
+    case "user.caption":
+      assertFields(
+        typeof d.text === "string" &&
+          isBoolean(d.is_final) &&
+          (d.source === "voice" || d.source === "text"),
+        env.type,
+        "requires text, is_final, and source ('voice' | 'text')",
       );
       return env as unknown as HostToCompanionMessage;
 
