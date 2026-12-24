@@ -2201,7 +2201,7 @@ public final class MicAudioCapture: @unchecked Sendable {
     public typealias LevelHandler = @Sendable (Double) -> Void
     public typealias StateHandler = @Sendable (MicAudioState) -> Void
 
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private let lock = NSLock()
     private let recoveryQueue = DispatchQueue(label: "com.heylinger.skydive.mic.recovery", qos: .userInitiated)
     // Never stop a player from AVFAudio's tap queue. Even a synchronous
@@ -2213,17 +2213,25 @@ public final class MicAudioCapture: @unchecked Sendable {
     private var micQueueOwnerThread: pthread_t?
     private let chunker = PCMChunker(chunkSamples: PCMChunker.defaultChunkSamples)
     private let converterFactory: @Sendable (AVAudioFormat, AVAudioFormat) -> AVAudioConverter?
+    private let authorizationProvider: @Sendable () -> Bool
+    private let tapStarterOverride: (@Sendable () -> Bool)?
+    private let hotSwapRetryDelays: [TimeInterval]
+    private let startRetryDelaySeconds: TimeInterval
     private var micState: MicAudioState = .off
     private var gate = MicrophoneGate()
     private var sampleWindow = MicSampleWindow()
     private var remainderStartMs: Double?
     private var tapInstalled = false
+    private var engineTouchedInputNode = false
     private var converter: AVAudioConverter?
     private var converterSourceSampleRate: Double = 0.0
     private var converterSourceChannels: AVAudioChannelCount = 0
     private var configObserver: NSObjectProtocol?
     private var coreAudioInputListenerBlock: AudioObjectPropertyListenerBlock?
     private var reconfigurationCount: Int = 0
+    private var hotSwapRetryGeneration: UInt64 = 0
+    private var pendingHotSwapRetry: DispatchWorkItem?
+    private var pendingHotSwapState: MicAudioState?
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: 24_000,
@@ -2269,20 +2277,36 @@ public final class MicAudioCapture: @unchecked Sendable {
     public var onLevelChanged: LevelHandler?
     public var onStateChanged: StateHandler?
 
-    public init(
+    public convenience init(
         converterFactory: @escaping @Sendable (AVAudioFormat, AVAudioFormat) -> AVAudioConverter? = {
             AVAudioConverter(from: $0, to: $1)
         }
     ) {
+        self.init(
+            converterFactory: converterFactory,
+            authorizationProvider: { AVCaptureDevice.authorizationStatus(for: .audio) == .authorized },
+            tapStarterOverride: nil,
+            hotSwapRetryDelays: [0.25, 0.55, 1.0],
+            startRetryDelaySeconds: 0.15
+        )
+    }
+
+    init(
+        converterFactory: @escaping @Sendable (AVAudioFormat, AVAudioFormat) -> AVAudioConverter? = {
+            AVAudioConverter(from: $0, to: $1)
+        },
+        authorizationProvider: @escaping @Sendable () -> Bool,
+        tapStarterOverride: (@Sendable () -> Bool)?,
+        hotSwapRetryDelays: [TimeInterval],
+        startRetryDelaySeconds: TimeInterval
+    ) {
         self.converterFactory = converterFactory
+        self.authorizationProvider = authorizationProvider
+        self.tapStarterOverride = tapStarterOverride
+        self.hotSwapRetryDelays = hotSwapRetryDelays
+        self.startRetryDelaySeconds = startRetryDelaySeconds
         recoveryQueue.setSpecific(key: micQueueSpecificKey, value: true)
-        configObserver = NotificationCenter.default.addObserver(
-            forName: .AVAudioEngineConfigurationChange,
-            object: engine,
-            queue: nil
-        ) { [weak self] _ in
-            self?.scheduleHotSwapRecovery()
-        }
+        installEngineConfigObserver(for: engine)
         var inputAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultInputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -2292,7 +2316,7 @@ public final class MicAudioCapture: @unchecked Sendable {
             _ inNumberAddresses: UInt32,
             _ inAddresses: UnsafePointer<AudioObjectPropertyAddress>
         ) in
-            self?.scheduleHotSwapRecovery()
+            self?.scheduleHotSwapRecovery(for: nil)
         }
         coreAudioInputListenerBlock = listener
         _ = AudioObjectAddPropertyListenerBlock(
@@ -2304,7 +2328,13 @@ public final class MicAudioCapture: @unchecked Sendable {
     }
 
     deinit {
-        if let obs = configObserver {
+        pendingHotSwapRetry?.cancel()
+        let observer = lock.withLock { () -> NSObjectProtocol? in
+            let current = configObserver
+            configObserver = nil
+            return current
+        }
+        if let obs = observer {
             NotificationCenter.default.removeObserver(obs)
         }
         if let listener = coreAudioInputListenerBlock {
@@ -2319,6 +2349,28 @@ public final class MicAudioCapture: @unchecked Sendable {
                 recoveryQueue,
                 listener
             )
+        }
+    }
+
+    private func installEngineConfigObserver(for targetEngine: AVAudioEngine) {
+        let previous = lock.withLock { () -> NSObjectProtocol? in
+            let prev = configObserver
+            configObserver = nil
+            return prev
+        }
+        if let previous {
+            NotificationCenter.default.removeObserver(previous)
+        }
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: targetEngine,
+            queue: nil
+        ) { [weak self, weak targetEngine] _ in
+            guard let self, let observedEngine = targetEngine else { return }
+            self.scheduleHotSwapRecovery(for: observedEngine)
+        }
+        lock.withLock {
+            configObserver = observer
         }
     }
 
@@ -2358,21 +2410,22 @@ public final class MicAudioCapture: @unchecked Sendable {
     /// Never lazily instantiates `engine.inputNode` (`AUHAL` bind) while microphone TCC is not
     /// `.authorized` or while capture is `.off` (prevents `coreaudiod` IPC stall & surprise orange mic dot).
     public var isVoiceProcessingDisabled: Bool {
-        let isActiveCapture = lock.withLock {
-            micState == .listening || micState == .muted || micState == .paused
+        let (isActiveCapture, activeEngine) = lock.withLock {
+            (micState == .listening || micState == .muted || micState == .paused, engine)
         }
         guard isActiveCapture,
-              AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
+              authorizationProvider(),
               CoreAudioLatencyEstimator.isAudioDeviceAlive(isInput: true) else {
             return true
         }
-        return !engine.inputNode.isVoiceProcessingEnabled
+        return !activeEngine.inputNode.isVoiceProcessingEnabled
     }
 
     @discardableResult
     public func start() -> Bool {
         performOnMicQueueSync { () -> Bool in
-            guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            guard authorizationProvider() else {
+                cancelPendingHotSwapRetryOnQueue()
                 if setMicStateLocked(.unavailable) {
                     onStateChanged?(.unavailable)
                 }
@@ -2382,10 +2435,12 @@ public final class MicAudioCapture: @unchecked Sendable {
             if current == .listening || current == .starting || current == .muted || current == .paused {
                 return true
             }
+            cancelPendingHotSwapRetryOnQueue()
             if setMicStateLocked(.starting) {
                 onStateChanged?(.starting)
             }
-            guard configureAndStartInputTapOnQueue() else {
+            guard configureAndStartWithFreshEngineFallbackOnQueue() else {
+                rebuildEngineOnQueue()
                 if setMicStateLocked(.unavailable) {
                     onStateChanged?(.unavailable)
                 }
@@ -2399,29 +2454,50 @@ public final class MicAudioCapture: @unchecked Sendable {
     }
 
     /// Synchronously exercises the input device hot-swap recovery path for deterministic tests.
-    public func simulateEngineConfigurationChangeForTesting(engineStopped: Bool = true) {
+    public func simulateEngineConfigurationChangeForTesting(
+        engineStopped: Bool = true,
+        allowAsyncRetry: Bool = false
+    ) {
         _ = engineStopped
         performOnMicQueueSync {
-            if let st = self.recoverFromHotSwapOnQueue() {
+            if let st = self.recoverFromHotSwapOnQueue(allowAsyncRetry: allowAsyncRetry) {
                 self.onStateChanged?(st)
             }
         }
     }
 
-    private func scheduleHotSwapRecovery() {
+    private func scheduleHotSwapRecovery(for observedEngine: AVAudioEngine?) {
         recoveryQueue.async { [weak self] in
             guard let self else { return }
-            if let st = self.recoverFromHotSwapOnQueue() {
+            if let observedEngine {
+                let matchesCurrent = self.lock.withLock { self.engine === observedEngine }
+                guard matchesCurrent else { return }
+            }
+            if let st = self.recoverFromHotSwapOnQueue(allowAsyncRetry: true) {
                 self.onStateChanged?(st)
             }
         }
+    }
+
+    private func cancelPendingHotSwapRetryOnQueue() {
+        hotSwapRetryGeneration &+= 1
+        pendingHotSwapRetry?.cancel()
+        pendingHotSwapRetry = nil
+        pendingHotSwapState = nil
     }
 
     /// Runs strictly serialized on `recoveryQueue` alongside `start()` and `stop()` so
     /// hot-swap recovery can NEVER resurrect a stopped microphone or collide on bus 0 [C2B P1-5, P1-7].
-    private func recoverFromHotSwapOnQueue() -> MicAudioState? {
+    private func recoverFromHotSwapOnQueue(allowAsyncRetry: Bool = true) -> MicAudioState? {
         let preservedState = lock.withLock { () -> MicAudioState? in
             reconfigurationCount += 1
+            if let pending = pendingHotSwapState {
+                sampleWindow.transition(to: .off)
+                converter = nil
+                converterSourceSampleRate = 0.0
+                converterSourceChannels = 0
+                return pending
+            }
             guard micState == .listening || micState == .muted || micState == .paused else {
                 return nil
             }
@@ -2431,40 +2507,135 @@ public final class MicAudioCapture: @unchecked Sendable {
             converterSourceChannels = 0
             return micState
         }
-        guard let preservedState else { return nil }
+        guard let preservedState else {
+            // Even while idle, drop any previously bound AUHAL graph so the next `start()`
+            // binds cleanly to newly connected headphones / input hardware.
+            if engineTouchedInputNode || tapInstalled || engine.isRunning {
+                rebuildEngineOnQueue()
+            }
+            return nil
+        }
+
+        cancelPendingHotSwapRetryOnQueue()
         // An utterance cannot span physical input devices. Invalidate the
         // recognition immediately, before starting a replacement tap.
         if preservedState == .listening { onInputDeviceReset?() }
 
-        teardownInputTapOnQueue()
+        rebuildEngineOnQueue()
         chunker.reset()
 
-        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized,
-              configureAndStartInputTapOnQueue() else {
+        guard authorizationProvider() else {
             return setMicStateLocked(.unavailable) ? .unavailable : nil
         }
-        // `recoveryQueue` is strictly serial with `stop()`, so `micState` cannot have raced,
-        // and we preserve exact pre-swap logical state (`.listening`, `.muted`, or `.paused`).
-        _ = setMicStateLocked(preservedState)
-        if preservedState == .listening, onInputDeviceReset != nil { invalidateInput() }
-        return preservedState
+        if configureAndStartInputTapOnQueue() {
+            let restored = restoreActiveMicStateLocked(fallback: preservedState)
+            if restored == .listening, onInputDeviceReset != nil { invalidateInput() }
+            return restored
+        }
+        if allowAsyncRetry && !hotSwapRetryDelays.isEmpty {
+            pendingHotSwapState = preservedState
+            let changed = setMicStateLocked(.starting)
+            scheduleHotSwapRetryOnQueue(attemptIndex: 0, generation: hotSwapRetryGeneration)
+            return changed ? .starting : nil
+        }
+        return setMicStateLocked(.unavailable) ? .unavailable : nil
+    }
+
+    private func scheduleHotSwapRetryOnQueue(attemptIndex: Int, generation: UInt64) {
+        guard attemptIndex < hotSwapRetryDelays.count else { return }
+        let delay = max(0.0, hotSwapRetryDelays[attemptIndex])
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard self.hotSwapRetryGeneration == generation,
+                  let preservedState = self.pendingHotSwapState else {
+                return
+            }
+            guard self.authorizationProvider() else {
+                self.cancelPendingHotSwapRetryOnQueue()
+                if self.setMicStateLocked(.unavailable) {
+                    self.onStateChanged?(.unavailable)
+                }
+                return
+            }
+            self.rebuildEngineOnQueue()
+            self.chunker.reset()
+            if self.configureAndStartInputTapOnQueue() {
+                self.pendingHotSwapRetry = nil
+                self.pendingHotSwapState = nil
+                let restored = self.restoreActiveMicStateLocked(fallback: preservedState)
+                if restored == .listening, self.onInputDeviceReset != nil { self.invalidateInput() }
+                self.onStateChanged?(restored)
+                return
+            }
+            if attemptIndex + 1 < self.hotSwapRetryDelays.count {
+                self.scheduleHotSwapRetryOnQueue(attemptIndex: attemptIndex + 1, generation: generation)
+            } else {
+                self.pendingHotSwapRetry = nil
+                self.pendingHotSwapState = nil
+                if self.setMicStateLocked(.unavailable) {
+                    self.onStateChanged?(.unavailable)
+                }
+            }
+        }
+        pendingHotSwapRetry = workItem
+        recoveryQueue.asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func teardownInputTapOnQueue() {
+        let currentEngine = lock.withLock { engine }
         if tapInstalled {
-            engine.inputNode.removeTap(onBus: 0)
+            currentEngine.inputNode.removeTap(onBus: 0)
             tapInstalled = false
         }
-        if engine.isRunning {
-            engine.stop()
+        if currentEngine.isRunning {
+            currentEngine.stop()
+        }
+        if engineTouchedInputNode {
+            currentEngine.reset()
+            engineTouchedInputNode = false
         }
     }
 
+    /// Tears down and replaces `AVAudioEngine` on `recoveryQueue` so macOS CoreAudio/AUHAL
+    /// drops stale device/sample-rate bindings after Bluetooth or USB headset transitions.
+    private func rebuildEngineOnQueue() {
+        teardownInputTapOnQueue()
+        let freshEngine = AVAudioEngine()
+        lock.withLock {
+            engine = freshEngine
+        }
+        installEngineConfigObserver(for: freshEngine)
+    }
+
+    private func configureAndStartWithFreshEngineFallbackOnQueue() -> Bool {
+        if configureAndStartInputTapOnQueue() {
+            return true
+        }
+        rebuildEngineOnQueue()
+        if configureAndStartInputTapOnQueue() {
+            return true
+        }
+        if startRetryDelaySeconds > 0 {
+            Thread.sleep(forTimeInterval: startRetryDelaySeconds)
+            guard authorizationProvider() else { return false }
+            rebuildEngineOnQueue()
+            return configureAndStartInputTapOnQueue()
+        }
+        return false
+    }
+
     private func configureAndStartInputTapOnQueue() -> Bool {
+        if let tapStarterOverride {
+            return tapStarterOverride()
+        }
         guard CoreAudioLatencyEstimator.isAudioDeviceAlive(isInput: true) else {
+            fputs("skydive.mic: configure skipped (default input device not alive)\n", stderr)
             return false
         }
-        let inputNode = engine.inputNode
+        teardownInputTapOnQueue()
+        let currentEngine = lock.withLock { engine }
+        let inputNode = currentEngine.inputNode
+        engineTouchedInputNode = true
         // Never enable VoiceProcessingIO on the uplink-only capture engine to prevent
         // Bluetooth A2DP -> HFP downgrade when headphones are connected.
         if inputNode.isVoiceProcessingEnabled {
@@ -2472,10 +2643,12 @@ public final class MicAudioCapture: @unchecked Sendable {
         }
         let inputFormat = inputNode.outputFormat(forBus: 0)
         guard inputFormat.sampleRate > 0, inputFormat.channelCount > 0 else {
+            fputs("skydive.mic: invalid input format sr=\(inputFormat.sampleRate) ch=\(inputFormat.channelCount)\n", stderr)
             return false
         }
 
         guard let initialConverter = converterFactory(inputFormat, targetFormat) else {
+            fputs("skydive.mic: converter creation failed for sr=\(inputFormat.sampleRate) ch=\(inputFormat.channelCount)\n", stderr)
             lock.withLock {
                 converter = nil
                 converterSourceSampleRate = 0.0
@@ -2491,7 +2664,6 @@ public final class MicAudioCapture: @unchecked Sendable {
             converterSourceChannels = inputFormat.channelCount
         }
 
-        teardownInputTapOnQueue()
         // Pass `format: nil` so AVAudioEngine binds atomically to the live hardware bus format
         // instead of throwing an Objective-C precondition exception if sample rate shifts mid-call [C2B P1-7].
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: nil) { [weak self] buffer, time in
@@ -2500,9 +2672,10 @@ public final class MicAudioCapture: @unchecked Sendable {
         tapInstalled = true
 
         do {
-            try engine.start()
+            try currentEngine.start()
             return true
         } catch {
+            fputs("skydive.mic: AVAudioEngine.start() failed: \(error)\n", stderr)
             teardownInputTapOnQueue()
             lock.withLock {
                 converter = nil
@@ -2551,6 +2724,7 @@ public final class MicAudioCapture: @unchecked Sendable {
     @discardableResult
     func stopCapture(flushRemainder: Bool, onFlush: (@Sendable (Data, Double?) -> Bool)?) -> Bool {
         performOnMicQueueSync {
+            cancelPendingHotSwapRetryOnQueue()
             let (active, wasListening) = lock.withLock { () -> (Bool, Bool) in
                 let act = (micState == .starting || micState == .listening || micState == .muted || micState == .paused)
                 let list = (micState == .listening)
@@ -2570,8 +2744,8 @@ public final class MicAudioCapture: @unchecked Sendable {
                 chunker.reset()
                 remainderToEmit = nil
             }
-            if active || tapInstalled || engine.isRunning {
-                teardownInputTapOnQueue()
+            if active || tapInstalled || engineTouchedInputNode || engine.isRunning {
+                rebuildEngineOnQueue()
             }
             if let remainder = remainderToEmit {
                 let level = PCMChunker.normalizedRmsLevel(pcm16: remainder)
@@ -2585,6 +2759,21 @@ public final class MicAudioCapture: @unchecked Sendable {
             onLevelChanged?(0.0)
             onStateChanged?(.off)
             return accepted
+        }
+    }
+
+    @discardableResult
+    private func restoreActiveMicStateLocked(fallback: MicAudioState) -> MicAudioState {
+        lock.withLock {
+            let next: MicAudioState
+            if fallback == .listening || fallback == .muted || fallback == .paused {
+                next = gate.activeState
+            } else {
+                next = fallback
+            }
+            micState = next
+            sampleWindow.transition(to: next)
+            return next
         }
     }
 

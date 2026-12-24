@@ -2972,11 +2972,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     )
                 }
             } else {
+                let micAuthorized = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
                 socketClient.sendText(
                     type: "mic.state",
                     data: [
                         "state": .string(MicAudioState.unavailable.rawValue),
-                        "reason": .string("microphone_permission_denied"),
+                        "reason": .string(micAuthorized ? "audio_device_unavailable" : "microphone_permission_denied"),
                     ]
                 )
             }
@@ -3220,11 +3221,15 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     )
                 }
             } else {
-                overlayController.showBanner("Microphone permission required")
-                permissionsManager.handlePrompt(permission: .microphone, action: .prompt) { [weak self] status in
-                    guard let self else { return }
-                    self.stateLock.withLock { self.lastSentPermissions = status }
-                    self.socketClient.sendText(type: "permissions.status", data: status.toJSONObject())
+                if AVCaptureDevice.authorizationStatus(for: .audio) != .authorized {
+                    overlayController.showBanner("Microphone permission required")
+                    permissionsManager.handlePrompt(permission: .microphone, action: .prompt) { [weak self] status in
+                        guard let self else { return }
+                        self.stateLock.withLock { self.lastSentPermissions = status }
+                        self.socketClient.sendText(type: "permissions.status", data: status.toJSONObject())
+                    }
+                } else {
+                    overlayController.showBanner("Audio device is switching — try again in a moment")
                 }
             }
         }
