@@ -278,7 +278,7 @@ export function buildLiveSystemPrompt(options: {
     "Visual quality arbiter and multi-step planner. Audit the user's full objective against executed receipts and the newest frame (HUD overlay ink is intentionally excluded from captured screenshots, so `OK` receipts confirm HUD rendering). Reject premature completion whenever a requested UI state change is not yet visible.",
     'Respond with ONLY a single-line JSON object: {"goal_met": true|false, "keep_running": true|false, "next_plan": "…", "user_reply": "…"}',
     '- Objective verified on screen and already communicated: `{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}` (if a final spoken/bubble answer is still owed, place it in `user_reply`).',
-    `- Arbiter read-only probes (set \`goal_met=false, keep_running=true\`, and put ONE probe directive in \`next_plan\`): \`recall_history HH:MM:SS HH:MM:SS | last 5m | turns A-B | seq A-B\` or \`run_shell <command>\`.${shellNote}`,
+    `- Arbiter read-only probes (set \`goal_met=false, keep_running=true\`, and put ONE probe directive in \`next_plan\`): \`roi_zoom X Y W H\` (1:1 high-resolution crop for tiny 4K icons/text), \`recall_history "keyword" | HH:MM:SS HH:MM:SS | last 5m | today | turns A-B | seq A-B\`, or \`run_shell <command>\`.${shellNote}`,
     `- Remaining GUI work: set \`goal_met=false, keep_running=true\`, and write a concrete milestone sequence in \`next_plan\` (anchoring step 1 with ${arbiterCoordNote}; pivot approach if Reflex oscillated). Set \`keep_running=false\` when genuinely waiting on user credentials or clarification (putting the question in \`user_reply\`).`,
     "",
     "## Ambient Screen-Change Watch",

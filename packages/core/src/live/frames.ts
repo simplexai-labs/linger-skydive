@@ -9,6 +9,10 @@ import { readFile, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import * as jpegJs from "jpeg-js";
+import {
+  HARD_CAP_SETTLED_MOTION_KEYFRAMES,
+  selectSettledMotionKeyframes,
+} from "../perception/temporal-frame-pipeline.js";
 import type { DisplayTile, MediaFrameMetaData } from "../protocol/types.js";
 import { LIVE_PARAMS, resolveLiveParams, type LiveParams } from "./params.js";
 import type {
@@ -196,6 +200,121 @@ function encodeRgbaToJpeg(
     encoded.data.byteOffset,
     encoded.data.byteLength,
   );
+}
+
+export interface CroppedJpegRegionResult {
+  readonly jpeg: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+  readonly pixelRect: readonly [number, number, number, number];
+  readonly sourceWidth: number;
+  readonly sourceHeight: number;
+}
+
+/**
+ * Crops a 1:1 native-resolution sub-rectangle from a JPEG image without
+ * pre-downscaling, accepting either `"norm1000"` (`0..1000`) or `"pixels"`
+ * coordinates (evaluated against `referenceDimensions` when `space === "pixels"`).
+ */
+export function cropJpegRegion(
+  jpeg: Uint8Array,
+  rect: readonly [number, number, number, number],
+  space: "pixels" | "norm1000",
+  options?: {
+    readonly quality?: number;
+    readonly maxEdge?: number;
+    readonly referenceDimensions?: {
+      readonly width: number;
+      readonly height: number;
+    };
+  },
+): CroppedJpegRegionResult | undefined {
+  const decoded = decodeJpegSafe(jpeg);
+  if (!decoded) return undefined;
+  const srcW = decoded.width;
+  const srcH = decoded.height;
+  const [rx, ry, rw, rh] = rect;
+  if (
+    !Number.isFinite(rx) ||
+    !Number.isFinite(ry) ||
+    !Number.isFinite(rw) ||
+    !Number.isFinite(rh) ||
+    rw <= 0 ||
+    rh <= 0
+  ) {
+    return undefined;
+  }
+
+  let px: number;
+  let py: number;
+  let pw: number;
+  let ph: number;
+  if (space === "norm1000") {
+    px = Math.round((rx / 1000) * srcW);
+    py = Math.round((ry / 1000) * srcH);
+    pw = Math.round((rw / 1000) * srcW);
+    ph = Math.round((rh / 1000) * srcH);
+  } else {
+    const refW =
+      options?.referenceDimensions && options.referenceDimensions.width > 0
+        ? options.referenceDimensions.width
+        : srcW;
+    const refH =
+      options?.referenceDimensions && options.referenceDimensions.height > 0
+        ? options.referenceDimensions.height
+        : srcH;
+    const sx = srcW / refW;
+    const sy = srcH / refH;
+    px = Math.round(rx * sx);
+    py = Math.round(ry * sy);
+    pw = Math.round(rw * sx);
+    ph = Math.round(rh * sy);
+  }
+
+  const x0 = Math.max(0, Math.min(srcW - 1, px));
+  const y0 = Math.max(0, Math.min(srcH - 1, py));
+  const x1 = Math.max(x0 + 1, Math.min(srcW, Math.max(px + pw, x0 + 1)));
+  const y1 = Math.max(y0 + 1, Math.min(srcH, Math.max(py + ph, y0 + 1)));
+  const cropW = x1 - x0;
+  const cropH = y1 - y0;
+
+  const croppedData = new Uint8Array(cropW * cropH * 4);
+  for (let row = 0; row < cropH; row += 1) {
+    const srcStart = ((y0 + row) * srcW + x0) * 4;
+    const dstStart = row * cropW * 4;
+    croppedData.set(
+      decoded.data.subarray(srcStart, srcStart + cropW * 4),
+      dstStart,
+    );
+  }
+
+  const encoded = encodeRgbaToJpeg(
+    { width: cropW, height: cropH, data: croppedData },
+    options?.quality ?? 90,
+  );
+  const maxEdge = options?.maxEdge ?? 2048;
+  if (Math.max(cropW, cropH) > maxEdge) {
+    const scaled = downscaleJpegWithDimensions(encoded, maxEdge, options?.quality ?? 90, {
+      width: cropW,
+      height: cropH,
+    });
+    return {
+      jpeg: scaled.jpeg,
+      width: scaled.width,
+      height: scaled.height,
+      pixelRect: [x0, y0, cropW, cropH],
+      sourceWidth: srcW,
+      sourceHeight: srcH,
+    };
+  }
+  return {
+    jpeg: encoded,
+    width: cropW,
+    height: cropH,
+    pixelRect: [x0, y0, cropW, cropH],
+    sourceWidth: srcW,
+    sourceHeight: srcH,
+  };
 }
 
 const LANCZOS_A = 3;
@@ -1240,6 +1359,34 @@ export class LiveFrameStore implements LiveFrameSource {
     return computeVisualDiffRatio(prevJpeg, currJpeg);
   }
 
+  /**
+   * Crops a 1:1 high-resolution region from the latest un-downscaled raw
+   * companion JPEG (falling back to `fallbackFrame.jpeg` or `this.#latestFrame.jpeg`).
+   */
+  cropLatestHighResRegion(
+    rect: readonly [number, number, number, number],
+    space: "pixels" | "norm1000",
+    fallbackFrame?: LiveFrame,
+  ): CroppedJpegRegionResult | undefined {
+    const refFrame = fallbackFrame ?? this.#latestFrame;
+    if (refFrame?.secureInput === true) return undefined;
+    const sourceJpeg =
+      this.#lastRawCompanionJpeg ?? refFrame?.jpeg;
+    if (!sourceJpeg) return undefined;
+    return cropJpegRegion(sourceJpeg, rect, space, {
+      quality: 90,
+      maxEdge: 2048,
+      ...(refFrame && refFrame.width > 0 && refFrame.height > 0
+        ? {
+            referenceDimensions: {
+              width: refFrame.width,
+              height: refFrame.height,
+            },
+          }
+        : {}),
+    });
+  }
+
   sampleMotion(
     frames: readonly LiveFrame[],
     maxFrames: number = this.#params.motionSampleMaxFrames,
@@ -1247,25 +1394,15 @@ export class LiveFrameStore implements LiveFrameSource {
     const attachable = frames.filter((f) => !f.secureInput);
     if (attachable.length === 0) return [];
 
-    const cap = Math.max(1, Math.floor(maxFrames));
-    let picked: LiveFrame[];
-    if (attachable.length <= cap) {
-      picked = [...attachable];
-    } else if (cap === 1) {
-      const last = attachable[attachable.length - 1];
-      picked = last ? [last] : [];
-    } else {
-      const indices: number[] = [];
-      for (let i = 0; i < cap; i += 1) {
-        const idx = Math.round((i * (attachable.length - 1)) / (cap - 1));
-        if (indices.length === 0 || indices[indices.length - 1] !== idx) {
-          indices.push(idx);
-        }
-      }
-      picked = indices
-        .map((idx) => attachable[idx])
-        .filter((f): f is LiveFrame => f !== undefined);
-    }
+    const cap = Math.min(
+      HARD_CAP_SETTLED_MOTION_KEYFRAMES,
+      Math.max(1, Math.floor(maxFrames)),
+    );
+    const picked = selectSettledMotionKeyframes(
+      attachable,
+      (prev, curr) => computeVisualDiffRatio(prev.jpeg, curr.jpeg),
+      { maxFrames: cap },
+    );
 
     const result: LiveFrame[] = picked.map((frame, index) => {
       if (index === picked.length - 1) {

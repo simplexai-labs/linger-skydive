@@ -39,7 +39,12 @@ export interface LiveHistoryOptions {
   readonly clock?: LiveClock;
 }
 
-export type LiveRecallMode = "time_range" | "last_duration" | "turns" | "seq";
+export type LiveRecallMode =
+  | "time_range"
+  | "last_duration"
+  | "turns"
+  | "seq"
+  | "keyword";
 
 export interface LiveRecallDirective {
   readonly mode: LiveRecallMode;
@@ -88,17 +93,32 @@ interface FrameMetaRecord {
   readonly frontmostApp?: string;
 }
 
+const RECALL_CMD_PREFIX = String.raw`(?:recall_history|search_history)`;
 const CLOCK_TOKEN_SOURCE = String.raw`\d{1,2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?`;
 const TIME_RANGE_RE = new RegExp(
-  String.raw`^recall_history\s+(${CLOCK_TOKEN_SOURCE})\s+(${CLOCK_TOKEN_SOURCE})(?:\s+(.+))?$`,
+  String.raw`^${RECALL_CMD_PREFIX}\s+(${CLOCK_TOKEN_SOURCE})(?:\s*(?:\s+|-|\.\.|to)\s*)(${CLOCK_TOKEN_SOURCE})(?:\s+(.+))?$`,
   "i",
 );
-const LAST_DURATION_RE =
-  /^recall_history\s+last\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs)(?:\s+(.+))?$/i;
-const TURNS_RANGE_RE =
-  /^recall_history\s+turns?\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$/i;
-const SEQ_RANGE_RE =
-  /^recall_history\s+seqs?\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$/i;
+const RELATIVE_DAY_RE = new RegExp(
+  String.raw`^${RECALL_CMD_PREFIX}\s+(today|yesterday|今天|昨天)(?:\s+(.+))?$`,
+  "i",
+);
+const LAST_DURATION_RE = new RegExp(
+  String.raw`^${RECALL_CMD_PREFIX}\s+last\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs)(?:\s+(.+))?$`,
+  "i",
+);
+const TURNS_RANGE_RE = new RegExp(
+  String.raw`^${RECALL_CMD_PREFIX}\s+turns?\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$`,
+  "i",
+);
+const SEQ_RANGE_RE = new RegExp(
+  String.raw`^${RECALL_CMD_PREFIX}\s+seqs?\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$`,
+  "i",
+);
+const KEYWORD_ONLY_RE = new RegExp(
+  String.raw`^${RECALL_CMD_PREFIX}\s+(.+)$`,
+  "i",
+);
 
 function stripWrappingQuotesOrTicks(text: string): string {
   let out = text.trim();
@@ -206,6 +226,19 @@ export function parseRecallDirective(
     };
   }
 
+  const dayMatch = RELATIVE_DAY_RE.exec(normalized);
+  if (dayMatch?.[1]) {
+    const dayToken = dayMatch[1];
+    const keyword = cleanKeyword(dayMatch[2]);
+    return {
+      mode: "time_range",
+      raw: normalized,
+      startClock: dayToken,
+      endClock: dayToken,
+      ...(keyword !== undefined ? { keyword } : {}),
+    };
+  }
+
   const timeMatch = TIME_RANGE_RE.exec(normalized);
   if (timeMatch) {
     const startClock = timeMatch[1] ?? "";
@@ -221,6 +254,27 @@ export function parseRecallDirective(
       endClock,
       ...(keyword !== undefined ? { keyword } : {}),
     };
+  }
+
+  const keywordMatch = KEYWORD_ONLY_RE.exec(normalized);
+  if (keywordMatch?.[1]) {
+    const rawArg = keywordMatch[1].trim();
+    // Reject malformed bare numeric clock ranges or empty arguments so invalid
+    // clock syntax like `recall_history 25:99 26:00` still fails cleanly.
+    if (/^\d{1,2}:\d{2}/.test(rawArg)) {
+      return undefined;
+    }
+    if (/^(?:turns?|seqs?|last)(?:\s|$)/i.test(rawArg)) {
+      return undefined;
+    }
+    const keyword = cleanKeyword(rawArg);
+    if (keyword) {
+      return {
+        mode: "keyword",
+        raw: normalized,
+        keyword,
+      };
+    }
   }
 
   return undefined;
@@ -280,6 +334,26 @@ export class LiveHistory {
       now: this.#clock,
     };
     this.#vault = new EpisodicTimelineVault(vaultOpts);
+    this.#hydrateFromVault();
+  }
+
+  #hydrateFromVault(): void {
+    try {
+      const hydrated = this.#vault.getTimelineHydrationBounds();
+      if (hydrated.firstTs !== undefined && hydrated.lastTs !== undefined) {
+        this.#firstTs = hydrated.firstTs;
+        this.#lastTs = hydrated.lastTs;
+      }
+      this.#userRequestCount = hydrated.userInputCount;
+      if (hydrated.turnSpans.length > 0) {
+        this.#turnSpans = hydrated.turnSpans.map((span) => ({
+          startEntryId: span.startEntryId,
+          endEntryId: span.endEntryId,
+        }));
+      }
+    } catch {
+      // Best-effort hydration on startup.
+    }
   }
 
   get vault(): EpisodicTimelineVault {
@@ -603,6 +677,20 @@ export class LiveHistory {
             nowMs,
           });
         }
+        break;
+      }
+      case "keyword": {
+        result = this.#vault.recallWindow({
+          ...(directive.keyword !== undefined
+            ? { keyword: directive.keyword }
+            : {}),
+          maxImages: Math.min(6, maxImages),
+          ...(options.maxEntries !== undefined
+            ? { maxEntries: options.maxEntries }
+            : {}),
+          scanLimit: 500,
+          nowMs,
+        });
         break;
       }
     }

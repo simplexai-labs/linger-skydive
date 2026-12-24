@@ -53,6 +53,7 @@ import {
 import {
   SlowGear,
   sanitizeSlowPlanForFastGear,
+  type LiveRoiInspector,
   type LiveShellRunner,
   type LiveWatchCleanupResult,
 } from "./slow-gear.js";
@@ -104,10 +105,12 @@ export interface LiveLoopOptions {
   readonly systemPrompt?: string;
   readonly ledger?: LiveLedger;
   readonly history?: LiveHistory;
+  readonly ownsHistory?: boolean;
   readonly historyOptions?: LiveHistoryOptions;
   readonly slowGear?: SlowGear;
   readonly sessionDir?: string;
   readonly shellRunner?: LiveShellRunner;
+  readonly inspectRoi?: LiveRoiInspector;
   readonly parserFactory?: LiveGrammarParserFactory;
   readonly params?: Partial<LiveParams>;
   readonly metrics?: LiveMetricsSink;
@@ -454,7 +457,7 @@ export class LiveLoop {
 
     if (options.history) {
       this.#history = options.history;
-      this.#ownsHistory = false;
+      this.#ownsHistory = options.ownsHistory === true;
     } else {
       this.#history = new LiveHistory({
         ...options.historyOptions,
@@ -475,6 +478,9 @@ export class LiveLoop {
           : {}),
         ...(options.shellRunner !== undefined
           ? { shellRunner: options.shellRunner }
+          : {}),
+        ...(options.inspectRoi !== undefined
+          ? { inspectRoi: options.inspectRoi }
           : {}),
         ...(this.#metrics !== undefined ? { metrics: this.#metrics } : {}),
         clock: this.#clock,

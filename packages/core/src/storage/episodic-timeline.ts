@@ -24,6 +24,8 @@ import { isProtectedBundleId } from "../protocol/index.js";
 export const DEFAULT_TIMELINE_RETENTION_MS = 72 * 60 * 60 * 1000;
 export const DEFAULT_MAX_TOTAL_BLOB_BYTES = 256 * 1024 * 1024;
 export const DEFAULT_RECALL_MAX_IMAGES = 4;
+export const HARD_CAP_RECALL_IMAGES = 6;
+export const DEFAULT_RECALL_SCAN_LIMIT = 500;
 export const DEFAULT_STARTUP_DIGEST_MAX_TURNS = 12;
 export const DEFAULT_STARTUP_DIGEST_MAX_CHARS = 2400;
 
@@ -183,7 +185,20 @@ export interface RecallWindowOptions {
   readonly keyword?: string;
   readonly maxImages?: number;
   readonly maxEntries?: number;
+  /** Maximum lightweight metadata rows scanned when no explicit entryRange/seqRange is set (default 500, keeping synchronous recall < 10ms). */
+  readonly scanLimit?: number;
   readonly nowMs?: number;
+}
+
+export interface TimelineHydrationBounds {
+  readonly firstTs?: number;
+  readonly lastTs?: number;
+  readonly maxEntryId: number;
+  readonly userInputCount: number;
+  readonly turnSpans: ReadonlyArray<{
+    readonly startEntryId: number;
+    readonly endEntryId: number;
+  }>;
 }
 
 export interface RecalledEntry {
@@ -394,7 +409,7 @@ function parseTimeBound(
   const lower = trimmed.toLowerCase();
   const ref = new Date(referenceNowMs);
 
-  if (lower === "today") {
+  if (lower === "today" || trimmed === "今天") {
     return new Date(
       ref.getFullYear(),
       ref.getMonth(),
@@ -406,7 +421,7 @@ function parseTimeBound(
     ).getTime();
   }
 
-  if (lower === "yesterday") {
+  if (lower === "yesterday" || trimmed === "昨天") {
     return new Date(
       ref.getFullYear(),
       ref.getMonth(),
@@ -928,9 +943,9 @@ export class EpisodicTimelineVault {
   recallWindow(options: RecallWindowOptions = {}): RecallWindowResult {
     this.#assertOpen();
     const referenceNowMs = options.nowMs ?? this.#now();
-    const maxImages = Math.max(
-      0,
-      Math.floor(options.maxImages ?? DEFAULT_RECALL_MAX_IMAGES),
+    const maxImages = Math.min(
+      HARD_CAP_RECALL_IMAGES,
+      Math.max(0, Math.floor(options.maxImages ?? DEFAULT_RECALL_MAX_IMAGES)),
     );
 
     const whereClauses: string[] = [];
@@ -1001,14 +1016,25 @@ export class EpisodicTimelineVault {
 
     const whereSql =
       whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
-    const candidateRows = this.#sql
+    const hasExplicitIdWindow =
+      options.entryRange !== undefined || options.seqRange !== undefined;
+    const scanLimit = Math.max(
+      1,
+      Math.floor(
+        options.scanLimit ??
+          (hasExplicitIdWindow ? 2048 : DEFAULT_RECALL_SCAN_LIMIT),
+      ),
+    );
+    const newestFirstRows = this.#sql
       .prepare(
         `SELECT id, session_id, aad_nonce, timestamp_ms, kind, frame_seq, payload_sealed, blob_bytes, redacted
          FROM entries
          ${whereSql}
-         ORDER BY timestamp_ms ASC, id ASC`,
+         ORDER BY timestamp_ms DESC, id DESC
+         LIMIT ?`,
       )
-      .all(...bindings) as unknown as RawEntryRow[];
+      .all(...bindings, scanLimit) as unknown as RawEntryRow[];
+    const candidateRows = [...newestFirstRows].reverse();
 
     const decryptedWindow: DecryptedRow[] = candidateRows.map((row) => {
       const payload = this.#decryptEntryPayload(row);
@@ -1206,6 +1232,78 @@ export class EpisodicTimelineVault {
       entryCount: Number(entryRow?.count ?? 0),
       blobCount: Number(blobRow?.count ?? 0),
       totalBlobBytes: Number(blobRow?.total_bytes ?? 0),
+    };
+  }
+
+  /**
+   * Fast `<0.5ms` zero-decryption SQLite index query used on `LiveHistory`
+   * startup to hydrate session time bounds and turn spans from a persistent Vault.
+   */
+  getTimelineHydrationBounds(maxTurns = 512): TimelineHydrationBounds {
+    this.#assertOpen();
+    const boundsRow = this.#sql
+      .prepare(
+        "SELECT MIN(timestamp_ms) AS min_ts, MAX(timestamp_ms) AS max_ts, COALESCE(MAX(id), 0) AS max_id FROM entries",
+      )
+      .get() as
+      | {
+          readonly min_ts?: number | null;
+          readonly max_ts?: number | null;
+          readonly max_id?: number | null;
+        }
+      | undefined;
+    const maxEntryId = Number(boundsRow?.max_id ?? 0);
+    if (
+      !boundsRow ||
+      boundsRow.min_ts === null ||
+      boundsRow.min_ts === undefined ||
+      maxEntryId <= 0
+    ) {
+      return {
+        maxEntryId: 0,
+        userInputCount: 0,
+        turnSpans: [],
+      };
+    }
+
+    const userCountRow = this.#sql
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM entries WHERE kind = 'user_input'",
+      )
+      .get() as { readonly cnt?: number } | undefined;
+
+    const boundaryRows = this.#sql
+      .prepare(
+        `SELECT id FROM entries
+         WHERE kind IN ('user_input', 'arbiter_decision')
+         ORDER BY id DESC
+         LIMIT ?`,
+      )
+      .all(Math.max(1, Math.floor(maxTurns))) as unknown as Array<{
+      readonly id: number;
+    }>;
+    const boundaryIds = boundaryRows.map((r) => Number(r.id)).reverse();
+    const turnSpans: Array<{ startEntryId: number; endEntryId: number }> = [];
+    if (boundaryIds.length === 0) {
+      turnSpans.push({ startEntryId: 1, endEntryId: maxEntryId });
+    } else {
+      for (let i = 0; i < boundaryIds.length; i += 1) {
+        const startId = boundaryIds[i]!;
+        const nextStart = boundaryIds[i + 1];
+        const endId =
+          nextStart !== undefined
+            ? Math.max(startId, nextStart - 1)
+            : Math.max(startId, maxEntryId);
+        turnSpans.push({ startEntryId: startId, endEntryId: endId });
+      }
+    }
+
+    return {
+      firstTs: Number(boundsRow.min_ts),
+      lastTs: Number(boundsRow.max_ts ?? boundsRow.min_ts),
+      maxEntryId,
+      userInputCount: Number(userCountRow?.cnt ?? 0),
+      turnSpans,
     };
   }
 
