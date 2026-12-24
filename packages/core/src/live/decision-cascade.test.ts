@@ -298,6 +298,7 @@ describe("navigation in LiveLoop", () => {
     "model-only",
     "disabled",
     "unchanged link",
+    "web promise",
   ])("preserves fallback and avoids replay in %s", async (scenario) => {
     const score = vi.fn(async (t: JevQuestion) => vote(t, "周视图"));
     const { state, cascade } = setup(score);
@@ -316,6 +317,10 @@ describe("navigation in LiveLoop", () => {
       model: {
         async *streamFast() {
           calls.push("fast");
+          if (scenario === "web promise") {
+            yield 'say "我来帮你搜"\ndone "ok"\n';
+            return;
+          }
           yield "done ok\n";
         },
         async completeSlow() {
@@ -357,6 +362,18 @@ describe("navigation in LiveLoop", () => {
         await loop.submitPartial("换成一次能看到七天的那种");
         expect(calls).toEqual([]);
         expect(score.mock.calls[0]?.[0].state.goal).toBe("");
+      }
+      if (scenario === "web promise") {
+        const event = await loop.submitTask(
+          "你帮我打开网页搜一下openI的最新新闻。",
+          "voice",
+        );
+        expect(event).toMatchObject({
+          status: "paused",
+          reason: "search_unconfirmed",
+        });
+        expect(calls).toContain("slow");
+        return;
       }
       const event = await loop.submitTask(
         scenario === "unchanged link"
@@ -754,7 +771,44 @@ describe("browser navigation on a composite desktop", () => {
         goal.includes("anthropic") ? "anthropic" : "皮卡丘",
       );
     }
-    expect(await plan("帮我搜索一下")).toBeUndefined();
+    for (const goal of [
+      "你帮我打开网页搜一下openI的最新新闻。",
+      "打开浏览器，然后搜一下openI的最新新闻。",
+      "在网页上搜索openI的最新新闻。",
+    ]) {
+      const p = await plan(goal);
+      expect(p?.stage).toBe("search");
+      expect(new URL(String(p?.command.args.url)).searchParams.get("q")).toBe(
+        "openI的最新新闻",
+      );
+    }
+    for (const goal of [
+      "不要打开网页搜一下新闻",
+      "帮我搜索一下",
+      "打开浏览器搜索密码",
+      "打开网页搜一下A然后发给他",
+      "啊，帮我打开一下openI的最新闻。",
+    ])
+      expect((await plan(goal))?.stage).not.toBe("search");
+    const pending = new DecisionCascade(() => undefined);
+    expect(
+      (
+        await pending.fastHint(
+          "打开网页搜一下 Open AI",
+          s.frame,
+          "norm1000",
+          new AbortController().signal,
+        )
+      )?.text,
+    ).toContain("default search");
+    expect(
+      await pending.fastHint(
+        "打开网页搜一下密码",
+        s.frame,
+        "norm1000",
+        new AbortController().signal,
+      ),
+    ).toBeUndefined();
   });
   it("projects only active-window targets into the large tile and invalidates stale bindings", async () => {
     const { s, plan } = browser();
@@ -898,6 +952,66 @@ describe("browser navigation on a composite desktop", () => {
       ),
     };
     expect(await p?.verified(s.frame)).toBe(true);
+  });
+  it("verifies a new native search observation even when the JPEG is deduplicated", async () => {
+    const { s } = browser();
+    s.ax = {
+      ...s.ax,
+      elements: s.ax.elements.map((e) =>
+        e.role === "AXWindow" ? { ...e, name: "Google Search" } : e,
+      ),
+    };
+    const calls: string[] = [];
+    const loop = new LiveLoop({
+      os: "macos",
+      cascade: new DecisionCascade(() => s),
+      frames: {
+        latest: () => s.frame,
+        capture: async () => s.frame,
+        waitFresh: async () => ({ frame: s.frame, fresh: true }),
+      },
+      model: {
+        async *streamFast() {
+          calls.push("fast");
+          yield 'done "ok"\n';
+        },
+        async completeSlow() {
+          throw new Error("unexpected repeat");
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 8192;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(command) {
+          calls.push(command.verb);
+          const ts = Date.now();
+          s.frame = { ...s.frame, ts, companionSeq: 2 };
+          s.meta = { ...s.meta, seq: 2 };
+          s.ax = {
+            ...s.ax,
+            frame_seq: 2,
+            table_id: "t2",
+            elements: s.ax.elements.map((e) =>
+              e.role === "AXSearchField" ? { ...e, value: "寂寞克" } : e,
+            ),
+          };
+          return { command, ok: true, startedAt: ts, finishedAt: ts };
+        },
+      },
+    });
+    try {
+      expect(
+        (await loop.submitTask("打开网页搜一下寂寞克。", "voice")).status,
+      ).toBe("completed");
+      expect(calls).toEqual(["open_url"]);
+    } finally {
+      await loop.close();
+    }
   });
   it("requires fresh, matching destination evidence, not just a click receipt", async () => {
     const { s, plan } = browser();

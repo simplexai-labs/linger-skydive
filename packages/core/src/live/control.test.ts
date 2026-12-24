@@ -17,7 +17,7 @@ import type {
 import type { LiveFrame } from "./types.js";
 import { estimateTranslation } from "./frames.js";
 
-function scene(seq: number, shift = 0): LiveFrame {
+function scene(seq: number, shift = 0, vertical = 0): LiveFrame {
   const width = 256,
     height = 144,
     data = Buffer.alloc(width * height * 4, 255);
@@ -26,8 +26,8 @@ function scene(seq: number, shift = 0): LiveFrame {
       const i = (y * width + x) * 4;
       const v =
         (Math.imul((x + shift) >> 2, 71) +
-          Math.imul(y >> 2, 113) +
-          ((x + shift) >> 2) * (y >> 2) * 3) %
+          Math.imul((y + vertical) >> 2, 113) +
+          ((x + shift) >> 2) * ((y + vertical) >> 2) * 3) %
         256;
       data[i] = data[i + 1] = data[i + 2] = v;
     }
@@ -62,7 +62,7 @@ function rig() {
       async *streamFast() {
         events.push("fast");
         yield events.filter((v) => v === "fast").length === 1
-          ? '{"key":"left","axis":"left","ms":350}'
+          ? '{"scene":"active","key":"left","axis":"left","ms":350}'
           : '{"status":"stop"}';
       },
       async completeSlow() {
@@ -131,6 +131,79 @@ describe("bounded control through ordinary desktop inputs", () => {
     expect(controlIntent("按住A两分钟")).toBeUndefined();
     expect(controlIntent("按住A三秒然后关掉窗口")).toBeUndefined();
   });
+  it("handles a spoken movement followed by an autonomous handoff exactly once", async () => {
+    const { run, events, io } = rig();
+    io.model.streamFast = async function* () {
+      events.push("fast");
+      yield events.length === 2
+        ? '{"scene":"active","axis":"left","ms":260,"repeat":2}'
+        : '{"status":"stop"}';
+    };
+    const raw = "往上走往上走往上走，自己开始玩吧，你自己玩。";
+    expect(controlIntent(raw)).toMatchObject({
+      kind: "move",
+      directions: ["up"],
+      auto: true,
+    });
+    expect(controlIntent("可以可以往下走。")).toMatchObject({
+      directions: ["down"],
+    });
+    expect(controlIntent("往上走往上走往下走。")).toMatchObject({
+      directions: ["up", "down"],
+    });
+    expect(controlIntent("上上下下")).toBeUndefined();
+    expect(controlIntent("上上下下", true)).toMatchObject({
+      directions: ["up", "up", "down", "down"],
+    });
+    for (const invalid of [
+      "往左走，不要自己玩",
+      "他怎么不往下走？",
+      "自己玩了再发消息",
+      "请搜索自己玩",
+      "一直往右走然后自己玩",
+      "王左王左",
+      "往上走，自己玩？",
+    ])
+      expect(controlIntent(invalid, true)).toBeUndefined();
+    // Give the rig a matching vertical translation for the directed action.
+    const execute = io.execute;
+    io.execute = async (...args) => {
+      const result = await execute(...args);
+      if (events.length <= 4) {
+        const f = io.frames.latest()!;
+        f.jpeg = scene(f.seq, (f.seq - 2) * 8, 8).jpeg;
+      }
+      return result;
+    };
+    await run(raw);
+    expect(events).toEqual([
+      "hold_key up 550",
+      "fast",
+      "hold_key left 260",
+      "hold_key left 260",
+      "fast",
+    ]);
+  });
+  it("retries one newer AX capture only with a matching prior window", async () => {
+    for (const changed of [false, true]) {
+      const { run, io, events } = rig();
+      await run("听我指挥");
+      const next = scene(2);
+      const latest = io.frames.latest;
+      let advanced = false;
+      io.scope = async (f) => {
+        if (f.seq === 1) {
+          advanced = true;
+          return;
+        }
+        return changed ? "surface2" : "surface1";
+      };
+      io.canRefresh = () => true;
+      io.frames.latest = () => (advanced ? next : latest());
+      await run("往下走");
+      expect(events).toEqual(changed ? [] : ["hold_key down 550"]);
+    }
+  });
   it("replans on fresh images and switches to directed mode on uncertainty", async () => {
     const { run, events, session } = rig();
     await run("你自己玩吧");
@@ -169,10 +242,24 @@ describe("bounded control through ordinary desktop inputs", () => {
     expect(await run("用ZXPO往左走")).toMatchObject({ status: "superseded" });
     expect(events).toEqual([]);
     io.model.streamFast = async function* () {
-      yield '{"axis":"left","key":"cmd+q"}';
+      yield '{"scene":"active","axis":"left","key":"cmd+q"}';
     };
     await run("你自己玩吧");
     expect(events).toEqual(["slow"]);
+  });
+  it("never acts on a direction when scene classification is missing or inactive", async () => {
+    for (const output of [
+      '{"scene":"inactive","axis":"up"}',
+      '{"axis":"up"}',
+      '{"scene":"active","status":"stop","axis":"up"}',
+    ]) {
+      const { run, io, events } = rig();
+      io.model.streamFast = async function* () {
+        yield output;
+      };
+      await run("自己玩");
+      expect(events.filter((e) => e.startsWith("hold_key"))).toEqual([]);
+    }
   });
   it("steers an active run without waiting on a stale planner and keeps the goal on resume", async () => {
     const { session, run, io, events } = rig();
@@ -182,7 +269,7 @@ describe("bounded control through ordinary desktop inputs", () => {
       events.push("fast");
       if (plans.length === 1) {
         session.interrupt();
-        yield '{"axis":"left","key":"left","ms":250}';
+        yield '{"scene":"active","axis":"left","key":"left","ms":250}';
       } else yield '{"status":"stop"}';
     };
     await run("听我指挥");
@@ -192,7 +279,7 @@ describe("bounded control through ordinary desktop inputs", () => {
     await run("往右走");
     expect(events).toEqual(["fast", "hold_key right 550", "fast"]);
     expect(plans[1]).toContain("优先往右边");
-    expect(plans[1]).toContain("自主控制可移动主体");
+    expect(plans[1]).toContain("autonomous play");
     await run("听我指挥");
     await run("左");
     expect(events.at(-1)).toBe("hold_key left 550");
@@ -204,7 +291,7 @@ describe("bounded control through ordinary desktop inputs", () => {
       const first = !events.length;
       events.push("fast");
       yield first
-        ? '{"axis":"right","key":"right","ms":260,"repeat":2}'
+        ? '{"scene":"active","axis":"right","key":"right","ms":260,"repeat":2}'
         : '{"status":"stop"}';
     };
     await run("自己玩");
@@ -224,7 +311,7 @@ describe("bounded control through ordinary desktop inputs", () => {
       return result;
     };
     io.model.streamFast = async function* () {
-      yield '{"axis":"right","key":"right","ms":260,"repeat":2}';
+      yield '{"scene":"active","axis":"right","key":"right","ms":260,"repeat":2}';
     };
     expect(await run("自己玩")).toMatchObject({
       reason: "control_target_changed",
@@ -233,7 +320,7 @@ describe("bounded control through ordinary desktop inputs", () => {
     const stale = rig();
     stale.io.model.streamFast = async function* () {
       stale.io.now = () => Date.now() + 2500;
-      yield '{"axis":"left","key":"left","ms":200}';
+      yield '{"scene":"active","axis":"left","key":"left","ms":200}';
     };
     expect(await stale.run("自己玩")).toMatchObject({
       reason: "control_plan_expired",
@@ -261,7 +348,9 @@ describe("bounded control through ordinary desktop inputs", () => {
     io.model.streamFast = async function* () {
       const first = !events.length;
       events.push("fast");
-      yield first ? '{"axis":"left","ms":300}' : '{"status":"stop"}';
+      yield first
+        ? '{"scene":"active","axis":"left","ms":300}'
+        : '{"status":"stop"}';
     };
     await run("用ESDF自己玩");
     expect(events).toEqual(["fast", "hold_key s 300", "fast"]);
@@ -391,7 +480,7 @@ it("preempts an in-flight autonomous plan on a voice correction through LiveLoop
       await new Promise<void>((resolve) =>
         signal.addEventListener("abort", () => resolve(), { once: true }),
       );
-      yield '{"axis":"left","ms":250}';
+      yield '{"scene":"active","axis":"left","ms":250}';
     } else yield '{"status":"stop"}';
   };
   const cascade = new DecisionCascade(() => {

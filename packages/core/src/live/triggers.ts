@@ -14,6 +14,8 @@ import {
   VoiceLaunchGuard,
   type VoiceLaunch,
 } from "../voice/launch-guard.js";
+import { controlIntent } from "./control.js";
+import { searchRequest } from "./search-request.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
@@ -396,7 +398,12 @@ export class LiveTriggerRouter {
 
   // A final that lacks its search term is not executable. Remember only
   // the scope and timing, never a query, audio, or partial transcript.
-  #pendingSearch?: { scope: string; at: number; started?: number };
+  #pendingSearch?: {
+    scope: string;
+    at: number;
+    web: boolean;
+    started?: number;
+  };
   #utteranceId = 0;
   #speculativeCount = 0;
   #speculativeInFlight = false;
@@ -471,13 +478,10 @@ export class LiveTriggerRouter {
       .trim()
       .replace(/[。.!！]+$/u, "")
       .trim();
-    if (
-      /^(?:(?:哦+|呃+|嗯+|然后|你现在|现在|请|麻烦|你帮我|帮我)[,，\s]*)*(?:重新)?(?:搜索(?:一下)?|搜一下|搜一搜)$/u.test(
-        raw,
-      )
-    ) {
+    const request = searchRequest(raw);
+    if (request?.empty) {
       this.onStop();
-      this.#pendingSearch = { scope, at: now };
+      this.#pendingSearch = { scope, at: now, web: request.web };
       return;
     }
     if (
@@ -488,15 +492,24 @@ export class LiveTriggerRouter {
       now - pending.started > 4000
     )
       return text;
+    // A mixed-language noun phrase can begin with the English launch
+    // verb. Keep rejecting actual launches, including "Open <app>".
+    const topic =
+      pending.web &&
+      /^open [a-z0-9.+_-]+ *的[\p{Script=Han}]{1,16}$/iu.test(raw) &&
+      !readVoiceLaunch(raw, this.#platform);
     // Keep the actual final ASR spelling. A new action, correction, question
     // or sensitive fragment must never be turned into a search.
     if (
       !/^[\p{L}\p{N}][\p{L}\p{N} .+_-]{0,63}$/u.test(raw) ||
       !/\p{L}/u.test(raw) ||
+      (!topic && /^open\b/iu.test(raw)) ||
+      !!searchRequest(raw) ||
+      !!controlIntent(raw, true) ||
       isIncompletePartialLeadIn(raw) ||
       isVoiceInterruption(raw) ||
       blockVoicePartial(text, raw) ||
-      /^(?:嗯|呃|哦|好[的了吧]?$|谢谢|不用|不|别|停|先|等|撤|算了|取消|重来|换|改|搜|查|请|帮我|你|我要|刚才|然后|再|点|打开|关闭|切|启动|圈|滚|滑|拖|按|输入|写|发送|复制|粘贴|删除|怎么|为什么|什么|能否|可以|\b(?:stop|no|wait|cancel|click|open|close|type|scroll|search|find|press|switch|instead|actually|please|why|what|how)\b)/iu.test(
+      /^(?:嗯|呃|哦|好[的了吧]?$|谢谢|不用|不|别|停|先|等|撤|算了|取消|重来|换|改|搜|查|请|帮我|你|我要|刚才|然后|再|点|打开|关闭|切|启动|圈|滚|滑|拖|按|输入|写|发送|复制|粘贴|删除|怎么|为什么|什么|能否|可以|\b(?:stop|no|wait|cancel|click|close|type|scroll|search|find|press|switch|instead|actually|please|why|what|how)\b)/iu.test(
         raw,
       ) ||
       /(?:密码|口令|验证码|密钥|身份证|银行卡|电话|password|secret|token|api.?key|\d{6}|吗$|呢$)/iu.test(
@@ -508,7 +521,7 @@ export class LiveTriggerRouter {
       gapMs: pending.started - pending.at,
       transcriptionMs: now - pending.started,
     });
-    return "搜索" + text;
+    return (pending.web ? "在浏览器里搜索" : "搜索") + text;
   }
 
   onUtteranceStart(): void {
@@ -681,7 +694,8 @@ export class LiveTriggerRouter {
     const cleanedLen = Array.from(cleaned).length;
     const loop = this.#loop;
     const interrupt = isVoiceInterruption(cleaned);
-    const blocked = blockVoicePartial(text, cleaned);
+    const blocked =
+      blockVoicePartial(text, cleaned) || !!searchRequest(text)?.web;
     const launch =
       !blocked && this.#instantExecutor
         ? readVoiceLaunch(cleaned, this.#platform)

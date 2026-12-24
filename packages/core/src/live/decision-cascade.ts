@@ -10,6 +10,7 @@ import type {
   AxElementsData,
   MediaFrameMetaData,
 } from "../protocol/types.js";
+import { searchRequest } from "./search-request.js";
 import { matchStandaloneInstantCommand, parseLiveCommand } from "./grammar.js";
 import type { LiveCommand, LiveFrame } from "./types.js";
 
@@ -238,7 +239,10 @@ function withoutFillers(goal: string) {
     .trim();
 }
 function navigationText(goal: string) {
-  return normal(withoutFillers(goal)).replace(/\.$/u, "");
+  return normal(searchRequest(goal)?.text ?? withoutFillers(goal)).replace(
+    /\.$/u,
+    "",
+  );
 }
 // This path has authority for one reversible navigation action only.
 // A closed vocabulary for presentation requests. Only these public words
@@ -542,22 +546,21 @@ export class DecisionCascade {
     private readonly lookup?: ScreenTextLookup,
   ) {}
 
-  // Keep only an in-memory identity, never share titles or AX values with
-  // the text scorer. A previously focused editable field is not a motion surface.
-  async controlScope(frame: LiveFrame, signal: AbortSignal) {
-    if (!frame.capturePid || frame.secureInput || !frame.activeDisplayId)
-      return;
-    await this.align?.(frame, signal, 115);
+  explicitWebQuery(goal: string) {
+    const request = searchRequest(goal);
+    return request?.web ? searchTerm(request.text) : undefined;
+  }
+
+  private controlObservation(frame: LiveFrame) {
     const obs = this.read();
     if (
-      signal.aborted ||
       !obs ||
+      frame.secureInput ||
       obs.meta.secure_input ||
       obs.meta.capture_pid !== frame.capturePid ||
       obs.ax.target_pid !== frame.capturePid ||
       obs.meta.frontmost_bundle_id !== obs.ax.target_bundle_id ||
       obs.meta.display_id !== frame.activeDisplayId ||
-      obs.ax.frame_seq !== frame.companionSeq ||
       obs.meta.frame_gen !== frame.frameGen ||
       (obs.meta.capture_bundle_id &&
         obs.meta.capture_bundle_id !== obs.ax.target_bundle_id) ||
@@ -572,6 +575,28 @@ export class DecisionCascade {
           e.is_focused_editable ||
           /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
       )
+    )
+      return;
+    return obs;
+  }
+
+  canRefreshControl(frame: LiveFrame): boolean {
+    const obs = this.controlObservation(frame);
+    return !!obs && obs.meta.seq > frame.companionSeq;
+  }
+
+  // Keep only an in-memory identity, never share titles or AX values with
+  // the text scorer. A previously focused editable field is not a motion surface.
+  async controlScope(frame: LiveFrame, signal: AbortSignal) {
+    if (!frame.capturePid || frame.secureInput || !frame.activeDisplayId)
+      return;
+    await this.align?.(frame, signal, 115);
+    const obs = this.controlObservation(frame);
+    if (
+      !obs ||
+      signal.aborted ||
+      obs.meta.seq !== frame.companionSeq ||
+      obs.ax.frame_seq !== frame.companionSeq
     )
       return;
     const windows = obs.ax.elements.filter((e) => e.role === "AXWindow");
@@ -672,7 +697,13 @@ export class DecisionCascade {
     if (signal.aborted || frame.secureInput || /[\r\n]/u.test(goal)) return;
     const text = navigationText(goal);
     const snapshot = this.read();
-    if (!snapshot || snapshot.meta.secure_input || excluded.test(text)) return;
+    if (snapshot?.meta.secure_input || excluded.test(text)) return;
+    if (searchRequest(goal)?.web && searchTerm(text)) {
+      return {
+        text: "Explicit web search. Preserve the user's query exactly. If a trusted provider is visible, open its verified HTTPS search URL with the encoded query. Otherwise bring the browser forward, open a new tab and verify address-bar focus before entering and submitting the query via the browser's default search. Never type in the current page or invent a host. Verify results before done.",
+      };
+    }
+    if (!snapshot) return;
     const { meta } = snapshot;
     const current = () => {
       const live = this.read()?.meta;
@@ -855,7 +886,9 @@ export class DecisionCascade {
   ): Promise<CascadeProposal | undefined> {
     if (!frame || signal.aborted || frame.secureInput) return;
     const text = navigationText(goal);
-    const instant = matchStandaloneInstantCommand(goal, "macos");
+    const instant = searchRequest(goal)
+      ? undefined
+      : matchStandaloneInstantCommand(goal, "macos");
     if (!text || text.length > 96 || /[\r\n]/u.test(goal)) return;
     const indirect =
       /^((?:带我去|带我到|我想进入|我想切换到|帮我进入|进入|take me to |go to )\s*)(.+?)(\s*看看)?$/u.exec(
@@ -969,7 +1002,7 @@ export class DecisionCascade {
         return;
       return aligned(live, after, false, request?.name ?? style ?? text);
     };
-    const query = searchTerm(withoutFillers(goal));
+    const query = searchTerm(searchRequest(goal)?.text ?? withoutFillers(goal));
     if (query) {
       const surface = searchSurface(table);
       if (

@@ -8,7 +8,7 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
-import { ControlSession } from "./control.js";
+import { ControlSession, controlIntent } from "./control.js";
 import { resolveMacAppName } from "./companion-executor.js";
 import {
   viewRequest,
@@ -362,6 +362,16 @@ export class LiveLoop {
   readonly #control = new ControlSession();
   get controlActive() {
     return this.#control.active;
+  }
+  handlesControlPartial(text: string) {
+    return (
+      this.controlActive ||
+      (this.#os === "macos" &&
+        !!this.#cascade &&
+        this.#controlEnabled() &&
+        (!!controlIntent(text) ||
+          /^(?:往|向|朝)[上下左右](?:走|移动|跑)?/u.test(text.trim())))
+    );
   }
   interruptControl() {
     this.#control.interrupt();
@@ -1864,12 +1874,23 @@ export class LiveLoop {
           now: this.#clock,
           score: cascade.score,
           scope: (f, s) => cascade.controlScope(f, s),
-          allowed: () =>
-            this.#controlEnabled() &&
-            !this.#closed &&
-            !this.#softPaused &&
-            !this.#hasPendingLiveSpeech &&
-            !signal.aborted,
+          canRefresh: (f) => cascade.canRefreshControl(f),
+          allowed: () => {
+            const allowed =
+              this.#controlEnabled() &&
+              !this.#closed &&
+              !this.#softPaused &&
+              !this.#hasPendingLiveSpeech &&
+              !signal.aborted;
+            if (!allowed)
+              this.#logger?.info("skydive.live.control_blocked", {
+                taskId: handle.taskId,
+                paused: this.#softPaused,
+                pendingSpeech: this.#hasPendingLiveSpeech,
+                cancelled: signal.aborted,
+              });
+            return allowed;
+          },
           note: (event, fields) =>
             this.#logger?.info("skydive.live.control_" + event, {
               taskId: handle.taskId,
@@ -1937,10 +1958,15 @@ export class LiveLoop {
     let consecutiveStaleContextSteps = 0;
     let firstStepTtftMs: number | undefined;
     const annotationOnly = this.#cascade?.annotationOnly(goal) === true;
-    const standaloneInstantGoal = matchStandaloneInstantCommand(
-      goal,
-      this.#os,
-    );
+    const webSearch =
+      this.#os === "macos" && this.#controlEnabled()
+        ? this.#cascade?.explicitWebQuery(goal)
+        : undefined;
+    let queryEntered = false;
+    let searchDispatched = false;
+    const standaloneInstantGoal = webSearch
+      ? undefined
+      : matchStandaloneInstantCommand(goal, this.#os);
 
     let currentFrame = initialFrame;
     let pendingFrames: LiveFrame[] =
@@ -2297,6 +2323,28 @@ export class LiveLoop {
           !stepRes.sawEscalate);
 
       if (hasGuiAction) taskHadAnyGuiAction = true;
+      if (webSearch) {
+        // A browser handoff, typing or a spoken promise alone never
+        // establishes submission. Slow still has to check the results.
+        for (const { command } of succeededGuiResults) {
+          if (command.verb === "type")
+            queryEntered = command.args.text === webSearch;
+          if (command.verb === "open_url") {
+            const url = URL.parse(String(command.args.url));
+            searchDispatched ||=
+              !!url && [...url.searchParams.values()].includes(webSearch);
+          } else if (
+            queryEntered &&
+            (command.verb === "click" ||
+              (command.verb === "press" &&
+                /^(enter|return)$/iu.test(String(command.args.key))))
+          ) {
+            searchDispatched = true;
+          }
+          if (["open_app", "open_url", "switch_display"].includes(command.verb))
+            queryEntered = false;
+        }
+      }
       if (stepRes.results.some((r) => r.command.kind === "overlay")) {
         taskHadAnyOverlayAction = true;
       }
@@ -2438,6 +2486,14 @@ export class LiveLoop {
       lastClick = undefined;
       refreshedClick = false;
 
+      // Identical pixels share the same cached image seq. A later native
+      // capture can still carry a changed AX query. Only the search verifier
+      // may use this, with exact owner, provider and query checks below.
+      const freshForStep = (frame: LiveFrame) =>
+        frame.seq > preStepLatestSeq ||
+        (proposal?.stage === "search" &&
+          !!beforeAction &&
+          frame.companionSeq > beforeAction.companionSeq);
       // Post-action settle + fresh-frame wait (§9.5).
       if (hasGuiAction) {
         consecutiveWaitSteps = 0;
@@ -2447,7 +2503,7 @@ export class LiveLoop {
         const companionAlreadyDeliveredFreshFrame =
           succeededGuiResults.length > 0 &&
           latestBeforeWait !== undefined &&
-          latestBeforeWait.seq > preStepLatestSeq &&
+          freshForStep(latestBeforeWait) &&
           latestBeforeWait.ts >= lastGui.startedAt;
         const hasAnyFrameSource =
           currentFrame !== undefined ||
@@ -2691,7 +2747,7 @@ export class LiveLoop {
           guiResults[0]!.ok &&
           postFrame &&
           currentFrame === postFrame &&
-          postFrame.seq > preStepLatestSeq &&
+          freshForStep(postFrame) &&
           postFrame.ts >= guiResults[0]!.startedAt &&
           (await proposal.verified(postFrame)) &&
           !this.#hasPendingLiveSpeech &&
@@ -2787,7 +2843,13 @@ export class LiveLoop {
         (stepRes.sawDone ||
           (!hasGuiAction &&
             stepRes.results.some((r) => r.command.kind === "overlay")));
+      const searchPending = webSearch && !searchDispatched;
+      if (searchPending)
+        slowWarnings.push(
+          "Browser search submission is missing. Do not mark the task complete based on a reply, opening a browser or typing alone. Check current focus and visible results before acting.",
+        );
       const shouldCallSlow =
+        searchPending ||
         (this.#params.reflectMode === "always" && !overlayOnlySuccess) ||
         taskHadAnyGuiAction ||
         stepRes.sawEscalate ||
@@ -2960,6 +3022,12 @@ export class LiveLoop {
       burstExecutedAccumulator.length = 0;
 
       if (slowRes.decision.taskCompleted) {
+        if (searchPending)
+          return {
+            steps: step,
+            status: "paused",
+            reason: "search_unconfirmed",
+          };
         if (pendingSelection)
           return {
             steps: step,
@@ -3021,6 +3089,11 @@ export class LiveLoop {
         };
       }
 
+      if (proposal?.stage === "search" && succeededGuiResults.length > 0) {
+        // A submitted navigation might still be loading. Never turn a
+        // missing result into permission to retype or rewrite the query.
+        return { steps: step, status: "paused", reason: "search_unconfirmed" };
+      }
       if (!slowRes.decision.shouldContinue) {
         const leadingSay = extractLeadingSayCommand(
           slowRes.decision.nextActionPlan,

@@ -40,8 +40,27 @@ describe("hands-free search continuation", () => {
     expect(finish("Anthropic。")).toBe("搜索Anthropic。");
   });
 
+  it("keeps explicit browser scope and does not splice new controls into the query", async () => {
+    const { start, finish, router } = fixture();
+    expect(
+      await router.onPartialTranscript("打开网页搜一下新闻"),
+    ).toMatchObject({ action: "blocked_partial" });
+    expect(finish("你帮我打开网页搜一下。")).toBeUndefined();
+    start(100);
+    expect(finish("Open AI 的最新新闻。")).toBe(
+      "在浏览器里搜索Open AI 的最新新闻。",
+    );
+    expect(finish("打开浏览器，然后搜索。")).toBeUndefined();
+    start(200);
+    expect(finish("上海新闻。")).toBe("在浏览器里搜索上海新闻。");
+  });
+
   it.each([
     "取消。",
+    "往上走。",
+    "自己玩吧。",
+    "往下走往下走。",
+    "上上下下。",
     "不要了。",
     "等一下。",
     "点击新闻。",
@@ -165,6 +184,85 @@ it("dispatches just one host search for two consecutive local speech segments", 
       "voice",
     ]);
     await submit.mock.results[0]!.value;
+  } finally {
+    await host.stop();
+  }
+});
+
+it("does not let a late RMS pause freeze the next task after a hands-free final", async () => {
+  const pair = createInMemoryCompanionTransportPair();
+  const host = new LiveSkydiveHost({
+    dbPath: ":memory:",
+    transport: pair.hostTransport,
+    navigation: {},
+    targetOs: "macos",
+    enableHostDirectOpen: false,
+    enableLocalScreenCaptureFallback: false,
+    settings: { mode: "drive", voiceMode: "local-live" },
+    sttAdapter: {
+      id: "stub",
+      async transcribe() {
+        return { text: "", durationMs: 1 };
+      },
+    },
+    liveModel: {
+      async *streamFast() {
+        yield 'done "ok"\n';
+      },
+      async completeSlow() {
+        throw new Error("unexpected slow call");
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return 8192;
+      },
+    },
+  });
+  await host.start();
+  const companion = pair.createCompanionClient();
+  const submit = vi.spyOn(host.loop, "submitPartial");
+  const pause = vi.spyOn(host.loop, "softPause");
+  const processed = vi.spyOn(host.voice, "handleSpeculativePause");
+  try {
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0-test",
+      pid: 99,
+      capabilities: ["protocol.v1.1", "speech_hold_v2", "mic_control"],
+    });
+    const onset = (seq: number) =>
+      companion.sendEnvelope("voice.speech_onset", {
+        seq,
+        monotonic_ms: 1000 + seq,
+      });
+    const silence = (seq: number) =>
+      companion.sendEnvelope("voice.speculative_pause", {
+        seq,
+        onset_seq: seq - 1,
+        monotonic_ms: 1500 + seq,
+        pause_ms: 400,
+      });
+    onset(3);
+    silence(4);
+    await vi.waitFor(() => expect(host.loop.isSoftPaused).toBe(true));
+    voice.onNoSpeech?.("too_short");
+    expect(host.loop.isSoftPaused).toBe(false);
+    onset(5);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    voice.onSpeculativeTranscript?.("往上走往上走。", 1);
+    expect(submit).not.toHaveBeenCalled();
+    voice.onTranscript("往上走往上走。");
+    pause.mockClear();
+    silence(6);
+    await vi.waitFor(() => expect(processed).toHaveBeenCalledTimes(2));
+    expect(pause).not.toHaveBeenCalledWith(true);
+    onset(7);
+    silence(8);
+    await vi.waitFor(() => expect(host.loop.isSoftPaused).toBe(true));
+    expect(processed).toHaveBeenCalledTimes(3);
   } finally {
     await host.stop();
   }

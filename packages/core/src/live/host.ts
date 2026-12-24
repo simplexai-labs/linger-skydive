@@ -1091,7 +1091,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#sendUserCaption(trimmed, isFinal, "voice");
         if (!isFinal) {
           if (
-            !this.#loop.controlActive &&
+            !this.#loop.handlesControlPartial(trimmed) &&
             this.#settings.speculativeVoicePrefetch &&
             !this.#hasKnownPermissionBlockForMode(this.#settings.mode)
           ) {
@@ -1142,7 +1142,7 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#sendUserCaption(trimmed, false, "voice");
         }
         if (
-          this.#loop.controlActive ||
+          this.#loop.handlesControlPartial(trimmed) ||
           !this.#settings.speculativeVoicePrefetch ||
           this.#hasKnownPermissionBlockForMode(this.#settings.mode)
         ) {
@@ -3381,6 +3381,19 @@ export class LiveSkydiveHost extends EventEmitter {
         case "task.completed": {
           if (
             event.kind === "task" &&
+            (event.reason === "nack:user_takeover" ||
+              event.reason === "search_unconfirmed")
+          ) {
+            this.#server.sendJson("computer.label.updated", {
+              state: "listening",
+              label:
+                event.reason === "search_unconfirmed"
+                  ? "未确认搜索提交，任务已暂停"
+                  : "检测到手动接管，任务已停止",
+            });
+          }
+          if (
+            event.kind === "task" &&
             event.status === "paused" &&
             event.reason &&
             (event.reason.startsWith("control_") ||
@@ -3910,7 +3923,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         if (this.#voice.handleStopPartial(msg.data.partial_text)) break;
         if (
-          !this.#loop.controlActive &&
+          !this.#loop.handlesControlPartial(partialTrimmed) &&
           this.#settings.speculativeVoicePrefetch &&
           !this.#hasKnownPermissionBlockForMode(this.#settings.mode)
         ) {
@@ -3921,7 +3934,22 @@ export class LiveSkydiveHost extends EventEmitter {
 
       case "voice.speculative_pause": {
         if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
-        this.#loop.softPause(true);
+        // With server STT, RMS trailing silence can arrive after Silero's
+        // final released the same hold. It must not create a new hold on
+        // the just-dispatched task. Preserve new onsets and stop detection.
+        const trailingPause =
+          this.#resolvedVoiceSttMode() === "server" &&
+          this.#voice.isHandsFree &&
+          !this.#speechHeld &&
+          this.#pendingSpeechSeq === undefined &&
+          !this.#voice.isVadActive &&
+          !this.#voice.hasInFlightStt;
+        if (trailingPause) {
+          this.#logger.info("skydive.voice.trailing_pause_ignored", {
+            seq: msg.data.seq,
+            onsetSeq: msg.data.onset_seq,
+          });
+        } else this.#loop.softPause(true);
         this.#voice.handleSpeculativePause(
           msg.data.seq,
           msg.data.pause_ms,
