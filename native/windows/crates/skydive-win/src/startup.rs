@@ -2,10 +2,10 @@
 use skydive_proto::Result;
 use std::mem::{size_of, size_of_val};
 use windows::{
-    core::PWSTR,
+    core::{PCWSTR, PWSTR},
     Win32::{
         Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT},
-        Graphics::Gdi::*,
+        Graphics::{Dwm::*, Gdi::*},
         Security::*,
         System::{RemoteDesktop::*, StationsAndDesktops::*, Threading::*},
         UI::{HiDpi::*, WindowsAndMessaging::*},
@@ -109,8 +109,6 @@ fn token(process: HANDLE) -> Result<Owned> {
     Ok(Owned(handle))
 }
 
-// Both TOKEN_USER and TOKEN_MANDATORY_LABEL contain a SID_AND_ATTRIBUTES.
-// Keep the backing storage stable, since Windows returns pointers into this buffer.
 fn token_sid(token: &Owned, kind: TOKEN_INFORMATION_CLASS, buf: &mut [usize; 128]) -> Result<PSID> {
     unsafe {
         let mut length = 0;
@@ -156,6 +154,7 @@ pub fn protected(name: &str) -> bool {
             | "werfaultsecure.exe"
             | "securityhealthhost.exe"
             | "windowssecurity.exe"
+            | "sechealthui.exe"
             | "wlrmdr.exe"
             | "1password.exe"
             | "bitwarden.exe"
@@ -166,8 +165,106 @@ pub fn protected(name: &str) -> bool {
             | "protonpass.exe"
             | "winlogon.exe"
             | "lsass.exe"
-            | "applicationframehost.exe"
     )
+}
+
+unsafe fn query_process_exe_lowercase(pid: u32) -> Option<String> {
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    let owned = Owned(process);
+    let mut path = [0u16; 2048];
+    let mut len = path.len() as u32;
+    QueryFullProcessImageNameW(
+        owned.0,
+        PROCESS_NAME_FORMAT(0),
+        PWSTR(path.as_mut_ptr()),
+        &mut len,
+    )
+    .ok()?;
+    let full = String::from_utf16(&path[..len as usize]).ok()?;
+    let file = full.rsplit('\\').next()?.to_ascii_lowercase();
+    if file.is_empty() {
+        None
+    } else {
+        Some(file)
+    }
+}
+
+unsafe fn window_is_visible_uncloaked(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() || !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast(),
+        4,
+    )
+    .is_ok()
+        && cloaked != 0
+    {
+        return false;
+    }
+    let mut rect = RECT::default();
+    if GetWindowRect(hwnd, &mut rect).is_err() || rect.right <= rect.left || rect.bottom <= rect.top
+    {
+        return false;
+    }
+    true
+}
+
+unsafe fn frame_host_contains_protected_child(parent: HWND) -> bool {
+    let mut prev: Option<HWND> = None;
+    for _ in 0..256 {
+        let Ok(child) = FindWindowExW(Some(parent), prev, PCWSTR::null(), PCWSTR::null()) else {
+            break;
+        };
+        if child.0.is_null() {
+            break;
+        }
+        prev = Some(child);
+        if let Ok(pid) = owner(child) {
+            if let Some(exe) = query_process_exe_lowercase(pid) {
+                if protected(&exe) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Pre-encode `< 1 frame` scan checking whether ANY visible, uncloaked top-level
+/// window on the desktop belongs to a protected credential, security, or password-manager process.
+pub fn has_visible_protected_window() -> bool {
+    unsafe {
+        let mut prev: Option<HWND> = None;
+        for _ in 0..1024 {
+            let Ok(curr) = FindWindowExW(None, prev, PCWSTR::null(), PCWSTR::null()) else {
+                break;
+            };
+            if curr.0.is_null() {
+                break;
+            }
+            prev = Some(curr);
+            if !window_is_visible_uncloaked(curr) {
+                continue;
+            }
+            let Ok(pid) = owner(curr) else {
+                continue;
+            };
+            match query_process_exe_lowercase(pid) {
+                Some(exe) if protected(&exe) => return true,
+                Some(exe) if exe == "applicationframehost.exe" => {
+                    if frame_host_contains_protected_child(curr) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 pub fn process_name(pid: u32) -> Result<String> {
@@ -192,23 +289,23 @@ pub fn process_name(pid: u32) -> Result<String> {
         if level > integrity(&own)? || level >= 0x3000 {
             return Err("uipi_blocked");
         }
-        let mut path = [0u16; 2048];
-        let mut len = path.len() as u32;
-        QueryFullProcessImageNameW(
-            process.0,
-            PROCESS_NAME_FORMAT(0),
-            PWSTR(path.as_mut_ptr()),
-            &mut len,
-        )
-        .map_err(|_| "protected_app")?;
-        let path = String::from_utf16(&path[..len as usize]).map_err(|_| "protected_app")?;
-        let file = path
-            .rsplit('\\')
-            .next()
-            .ok_or("protected_app")?
-            .to_ascii_lowercase();
-        if file.is_empty() || protected(&file) {
+        let file = query_process_exe_lowercase(pid).ok_or("protected_app")?;
+        if protected(&file) {
             return Err("protected_app");
+        }
+        Ok(file)
+    }
+}
+
+pub fn process_name_for_monitor(pid: u32, hwnd: HWND) -> Result<String> {
+    unsafe {
+        let Some(file) = query_process_exe_lowercase(pid) else {
+            return Ok("desktop.exe".to_owned());
+        };
+        if protected(&file)
+            || (file == "applicationframehost.exe" && frame_host_contains_protected_child(hwnd))
+        {
+            return Err("privacy_suppressed");
         }
         Ok(file)
     }
@@ -223,6 +320,7 @@ pub struct Target {
     pub screen: RECT,
     pub window: RECT,
     pub scale: f64,
+    pub unrestricted: bool,
 }
 
 pub fn owner(window: HWND) -> Result<u32> {
@@ -238,12 +336,66 @@ pub fn owner(window: HWND) -> Result<u32> {
 
 impl Target {
     pub fn current() -> Result<Self> {
-        interactive()?;
+        Self::current_with_mode(false)
+    }
+
+    pub fn current_with_mode(unrestricted: bool) -> Result<Self> {
+        if let Err(err) = interactive() {
+            if unrestricted && err == "secure_input" {
+                return Err("privacy_suppressed");
+            }
+            return Err(err);
+        }
+        if unrestricted && has_visible_protected_window() {
+            return Err("privacy_suppressed");
+        }
         unsafe {
-            let hwnd = GetForegroundWindow();
-            let pid = owner(hwnd)?;
-            let app = process_name(pid)?;
-            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+            let raw_fg = GetForegroundWindow();
+            if !unrestricted {
+                let pid = owner(raw_fg)?;
+                let app = process_name(pid)?;
+                let monitor = MonitorFromWindow(raw_fg, MONITOR_DEFAULTTONULL);
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if monitor.is_invalid() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                    return Err("stale_display_frame");
+                }
+                let mut x = 0;
+                let mut y = 0;
+                GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y)
+                    .map_err(|_| "dpi_unavailable")?;
+                if x == 0 || x != y {
+                    return Err("dpi_unavailable");
+                }
+                let mut window = RECT::default();
+                GetWindowRect(raw_fg, &mut window).map_err(|_| "stale_context")?;
+                let target = Self {
+                    hwnd: raw_fg,
+                    pid,
+                    app,
+                    monitor,
+                    screen: info.rcMonitor,
+                    window,
+                    scale: x as f64 / 96.0,
+                    unrestricted: false,
+                };
+                target.check(None)?;
+                return Ok(target);
+            }
+
+            let hwnd = if raw_fg.is_invalid() {
+                GetDesktopWindow()
+            } else {
+                raw_fg
+            };
+            let pid = owner(hwnd).unwrap_or_else(|_| GetCurrentProcessId());
+            let app = process_name_for_monitor(pid, hwnd)?;
+            let mut monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor.is_invalid() {
+                monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            }
             let mut info = MONITORINFO {
                 cbSize: size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -251,16 +403,17 @@ impl Target {
             if monitor.is_invalid() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
                 return Err("stale_display_frame");
             }
-            let mut x = 0;
-            let mut y = 0;
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y)
-                .map_err(|_| "dpi_unavailable")?;
-            if x == 0 || x != y {
-                return Err("dpi_unavailable");
+            let mut x = 96;
+            let mut y = 96;
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y);
+            if x == 0 {
+                x = 96;
             }
-            let mut window = RECT::default();
-            GetWindowRect(hwnd, &mut window).map_err(|_| "stale_context")?;
-            let target = Self {
+            let mut window = info.rcMonitor;
+            if !raw_fg.is_invalid() {
+                let _ = GetWindowRect(raw_fg, &mut window);
+            }
+            Ok(Self {
                 hwnd,
                 pid,
                 app,
@@ -268,13 +421,32 @@ impl Target {
                 screen: info.rcMonitor,
                 window,
                 scale: x as f64 / 96.0,
-            };
-            target.check(None)?;
-            Ok(target)
+                unrestricted: true,
+            })
         }
     }
 
     pub fn check(&self, point: Option<POINT>) -> Result<()> {
+        if self.unrestricted {
+            if has_visible_protected_window() {
+                return Err("privacy_suppressed");
+            }
+            if let Some(pt) = point {
+                unsafe {
+                    if MonitorFromPoint(pt, MONITOR_DEFAULTTONULL) != self.monitor {
+                        return Err("stale_display_frame");
+                    }
+                    let hit_hwnd = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+                    if !hit_hwnd.is_invalid() {
+                        if let Ok(hit_pid) = owner(hit_hwnd) {
+                            let _ = process_name_for_monitor(hit_pid, hit_hwnd)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         unsafe {
             if GetForegroundWindow() != self.hwnd || owner(self.hwnd)? != self.pid {
                 return Err("stale_context");
@@ -329,6 +501,7 @@ mod tests {
             "werfaultsecure.exe",
             "securityhealthhost.exe",
             "windowssecurity.exe",
+            "sechealthui.exe",
             "wlrmdr.exe",
             "1password.exe",
             "bitwarden.exe",
@@ -341,5 +514,6 @@ mod tests {
             assert!(protected(exe));
         }
         assert!(!protected("notepad.exe"));
+        assert!(!protected("applicationframehost.exe"));
     }
 }

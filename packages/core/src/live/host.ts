@@ -4108,6 +4108,12 @@ export class LiveSkydiveHost extends EventEmitter {
         break;
       }
 
+      case "privacy.suppressed": {
+        this.#updatePrivacyState(msg.data.active, msg.data.active);
+        this.emit("privacySuppressed", msg.data);
+        break;
+      }
+
       case "permissions.status":
       case "permissions.request": {
         const { text_only_safe: _textOnlySafe, ...status } = msg.data;

@@ -41,7 +41,7 @@ pub trait Backend: Sized {
     fn activate(&mut self, on: bool, _cancel: &Cancel) -> Result<()> {
         self.active(on)
     }
-    fn poll(&mut self) -> Vec<(&'static str, Value)>; // launcher.event {action,press_id}, computer.input.nack, session.revoked, audio.route
+    fn poll(&mut self) -> Vec<(&'static str, Value)>; // launcher.event {action,press_id}, computer.input.nack, session.revoked, audio.route, guardian.key
     fn capture(&mut self) -> Result<Frame>;
     fn target_rect(&self) -> Option<[i32; 4]> {
         None
@@ -60,5 +60,6 @@ pub trait Backend: Sized {
     fn shortcut(&mut self, _accelerator: &str) -> Result<()> {
         Ok(())
     }
+    fn set_confirm_pending(&mut self, _pending: bool) {}
 }
 pub mod image;

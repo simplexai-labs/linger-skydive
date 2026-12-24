@@ -7,7 +7,7 @@ use std::{
     cell::{Cell, RefCell},
     mem::size_of,
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender},
         Arc,
     },
@@ -67,6 +67,8 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 0
             };
             if kind != 0 {
+                PREVIOUS.set(None);
+                ANCHOR.set(Some(event.pt));
                 SIGNAL.with_borrow(|signal| {
                     if let Some(signal) = signal {
                         signal.fetch_max(kind, Ordering::SeqCst);
@@ -78,7 +80,12 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     CallNextHookEx(None, code, w, l)
 }
 
-unsafe fn keyboard(l: LPARAM, signal: &AtomicU8) {
+unsafe fn keyboard(
+    l: LPARAM,
+    signal: &AtomicU8,
+    confirm_pending: &AtomicBool,
+    tx: &SyncSender<Event>,
+) {
     let mut data = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     let received = GetRawInputData(
@@ -100,6 +107,17 @@ unsafe fn keyboard(l: LPARAM, signal: &AtomicU8) {
         return;
     }
     if info.ExtraInformation == TAG as u32 && data.header.hDevice.is_invalid() {
+        return;
+    }
+    if matches!(info.VKey, k if k == VK_TAB.0 || k == VK_ESCAPE.0)
+        && confirm_pending.swap(false, Ordering::SeqCst)
+    {
+        if info.VKey == VK_TAB.0 {
+            let _ = tx.try_send(("guardian.key", json!({"key":"tab"})));
+            return;
+        }
+        let _ = tx.try_send(("guardian.key", json!({"key":"escape"})));
+        signal.fetch_max(ESCAPE, Ordering::SeqCst);
         return;
     }
     let kind = if info.VKey == VK_ESCAPE.0 {
@@ -130,7 +148,9 @@ fn accelerator(text: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
     let mut vk = None;
     for component in text.split('+') {
         match component.trim().to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => modifiers |= MOD_CONTROL,
+            "ctrl" | "control" | "cmd" | "command" | "commandorcontrol" => {
+                modifiers |= MOD_CONTROL
+            }
             "alt" | "option" => modifiers |= MOD_ALT,
             "shift" => modifiers |= MOD_SHIFT,
             name if vk.is_none() => vk = Some(key(name)?.0 as u32),
@@ -155,6 +175,7 @@ pub struct Hooks {
     tasks: SyncSender<(Task, Reply)>,
     events: Receiver<Event>,
     signal: Arc<AtomicU8>,
+    confirm_pending: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -163,19 +184,26 @@ impl Hooks {
         let (tasks, rx) = sync_channel(4);
         let (tx, events) = sync_channel(16);
         let signal = Arc::new(AtomicU8::new(0));
+        let confirm_pending = Arc::new(AtomicBool::new(false));
         let state = signal.clone();
+        let pending = confirm_pending.clone();
         let worker = thread::Builder::new()
             .name("input-guard".into())
-            .spawn(move || unsafe { pump(rx, tx, state, held) })
+            .spawn(move || unsafe { pump(rx, tx, state, pending, held) })
             .map_err(|_| "takeover_unavailable")?;
         let hooks = Self {
             tasks,
             events,
             signal,
+            confirm_pending,
             worker: Some(worker),
         };
         hooks.active(false)?;
         Ok(hooks)
+    }
+
+    pub fn set_confirm_pending(&self, pending: bool) {
+        self.confirm_pending.store(pending, Ordering::SeqCst);
     }
 
     fn task(&self, task: Task) -> Result<()> {
@@ -206,7 +234,7 @@ impl Hooks {
 
     pub fn poll(&self) -> Vec<Event> {
         let mut events: Vec<_> = self.events.try_iter().collect();
-        let signal = self.signal.load(Ordering::SeqCst);
+        let signal = self.signal.swap(0, Ordering::SeqCst);
         if signal != 0 {
             let scope = match signal {
                 KEYBOARD => "keyboard",
@@ -239,6 +267,7 @@ unsafe fn pump(
     rx: Receiver<(Task, Reply)>,
     tx: SyncSender<Event>,
     signal: Arc<AtomicU8>,
+    confirm_pending: Arc<AtomicBool>,
     held: Held,
 ) {
     let Ok(window) = CreateWindowExW(
@@ -323,7 +352,7 @@ unsafe fn pump(
                 id = id.wrapping_add(1);
                 pressed = Some((Instant::now(), false));
             } else if msg.message == WM_INPUT && hook.is_some() {
-                keyboard(msg.lParam, &signal);
+                keyboard(msg.lParam, &signal, &confirm_pending, &tx);
             }
             DispatchMessageW(&msg);
         }
@@ -348,6 +377,10 @@ unsafe fn pump(
                 .is_some_and(|(old, at)| old == pt && at.elapsed() < Duration::from_millis(30));
             if !accessible || (!arrived && !transitioning) {
                 signal.fetch_max(POINTER, Ordering::SeqCst);
+                if accessible {
+                    PREVIOUS.set(None);
+                    ANCHOR.set(Some(pt));
+                }
             }
             held.watchdog(&signal);
         }
@@ -370,6 +403,9 @@ mod tests {
         let (mods, vk) = accelerator("Alt+Shift+Space").unwrap();
         assert_eq!(mods, MOD_ALT | MOD_SHIFT | MOD_NOREPEAT);
         assert_eq!(vk, VK_SPACE.0 as u32);
+        let (cross_mods, cross_vk) = accelerator("CommandOrControl+Shift+Space").unwrap();
+        assert_eq!(cross_mods, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT);
+        assert_eq!(cross_vk, VK_SPACE.0 as u32);
         for text in ["Space", "Ctrl", "Ctrl+K+L", "Win+L", "Alt+Shift+"] {
             assert!(accelerator(text).is_err());
         }

@@ -1021,6 +1021,15 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "privacy.suppressed":
+      assertFields(
+        isBoolean(d.active) &&
+          (d.reason === undefined || typeof d.reason === "string"),
+        env.type,
+        "requires active boolean and optional reason",
+      );
+      return env as unknown as CompanionToHostMessage;
+
     default:
       throw new ProtocolValidationError(
         "UNKNOWN_MESSAGE_TYPE",

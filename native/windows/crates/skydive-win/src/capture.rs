@@ -1,5 +1,5 @@
-//! Capture a single verified foreground surface. Keep its coordinates in the
-//! enclosing monitor, but never send pixels from other visible applications.
+//! Full-monitor desktop capture (`CreateForMonitor` + `GetDC(None)` `BitBlt` fallback)
+//! with optional single-HWND isolation when `SKYDIVE_RESTRICT_WINDOW` is set.
 use crate::startup::Target;
 use skydive_proto::Result;
 use std::{
@@ -12,6 +12,7 @@ use windows::{
     Graphics::{
         Capture::*,
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+        SizeInt32,
     },
     Win32::{
         Foundation::{HMODULE, RECT},
@@ -44,6 +45,29 @@ impl Capture {
     }
 
     pub fn image(&mut self, target: &Target) -> Result<Vec<u8>> {
+        if target.unrestricted {
+            return self.image_monitor(target);
+        }
+        self.image_single_window(target)
+    }
+
+    fn image_monitor(&mut self, target: &Target) -> Result<Vec<u8>> {
+        let (width, height) = dimensions(target.screen)?;
+        let gpu_frame = self
+            .gpu
+            .as_mut()
+            .and_then(|gpu| unsafe { gpu.monitor(target.monitor, width, height).ok() });
+        let rgb = match gpu_frame {
+            Some(pixels) => pixels,
+            None => unsafe { gdi_monitor(target.screen, width, height)? },
+        };
+        if rgb.iter().all(|&v| v == 0) {
+            return Err("capture_unavailable");
+        }
+        Ok(rgb)
+    }
+
+    fn image_single_window(&mut self, target: &Target) -> Result<Vec<u8>> {
         let (width, height) = dimensions(target.screen)?;
         let mut rgb = vec![0; width * height * 3];
         eligible(target)?;
@@ -56,8 +80,6 @@ impl Capture {
         let pixels = match frame {
             Some(pixels) => pixels,
             None => {
-                // Desktop duplication would include unrelated windows and
-                // notifications. Fall back only to the same window's own DC.
                 eligible(target)?;
                 target.check(None)?;
                 unsafe { gdi(target, bounds, w, h)? }
@@ -141,10 +163,27 @@ fn visible_bounds(target: &Target) -> Result<RECT> {
     Ok(rect)
 }
 
+struct MonitorStream {
+    monitor: isize,
+    size: SizeInt32,
+    _item: GraphicsCaptureItem,
+    pool: Direct3D11CaptureFramePool,
+    session: GraphicsCaptureSession,
+    last_rgb: Option<Vec<u8>>,
+}
+
+impl Drop for MonitorStream {
+    fn drop(&mut self) {
+        let _ = self.session.Close();
+        let _ = self.pool.Close();
+    }
+}
+
 struct Gpu {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     interop: IDirect3DDevice,
+    monitor_stream: Option<MonitorStream>,
 }
 
 impl Gpu {
@@ -170,7 +209,103 @@ impl Gpu {
             device,
             context,
             interop,
+            monitor_stream: None,
         })
+    }
+
+    unsafe fn monitor(
+        &mut self,
+        monitor: HMONITOR,
+        w: usize,
+        h: usize,
+    ) -> windows::core::Result<Vec<u8>> {
+        let monitor_key = monitor.0 as isize;
+        let needs_recreate = self
+            .monitor_stream
+            .as_ref()
+            .is_none_or(|s| s.monitor != monitor_key || s.size.Width as usize != w || s.size.Height as usize != h);
+
+        if needs_recreate {
+            self.monitor_stream = None;
+            let interop_factory = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            let item: GraphicsCaptureItem = interop_factory.CreateForMonitor(monitor)?;
+            let size = item.Size()?;
+            if size.Width as usize != w || size.Height as usize != h {
+                return Err(windows::core::Error::empty());
+            }
+            let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                &self.interop,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                size,
+            )?;
+            let session = pool.CreateCaptureSession(&item)?;
+            let _ = session.SetIsCursorCaptureEnabled(false);
+            session.StartCapture()?;
+            self.monitor_stream = Some(MonitorStream {
+                monitor: monitor_key,
+                size,
+                _item: item,
+                pool,
+                session,
+                last_rgb: None,
+            });
+        }
+
+        let start = Instant::now();
+        let wait_budget = if self
+            .monitor_stream
+            .as_ref()
+            .and_then(|s| s.last_rgb.as_ref())
+            .is_some()
+        {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(120)
+        };
+
+        loop {
+            let mut latest_frame = None;
+            if let Some(stream) = self.monitor_stream.as_ref() {
+                while let Ok(f) = stream.pool.TryGetNextFrame() {
+                    if let Some(prev) = latest_frame.replace(f) {
+                        let _ = prev.Close();
+                    }
+                }
+            }
+            if let Some(frame) = latest_frame {
+                let expected_size = self
+                    .monitor_stream
+                    .as_ref()
+                    .map(|s| s.size)
+                    .unwrap_or_default();
+                if frame.ContentSize()? != expected_size {
+                    let _ = frame.Close();
+                    self.monitor_stream = None;
+                    return Err(windows::core::Error::empty());
+                }
+                let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
+                let texture: ID3D11Texture2D = surface.GetInterface()?;
+                let rgb = self.read(&texture, w, h)?;
+                let _ = frame.Close();
+                if let Some(stream) = self.monitor_stream.as_mut() {
+                    stream.last_rgb = Some(rgb.clone());
+                }
+                return Ok(rgb);
+            }
+            if start.elapsed() >= wait_budget {
+                if let Some(cached) = self
+                    .monitor_stream
+                    .as_ref()
+                    .and_then(|s| s.last_rgb.clone())
+                {
+                    return Ok(cached);
+                }
+                self.monitor_stream = None;
+                return Err(windows::core::Error::empty());
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
     }
 
     unsafe fn window(&self, target: &Target, w: usize, h: usize) -> windows::core::Result<Vec<u8>> {
@@ -258,6 +393,64 @@ unsafe fn packed(data: *const u8, pitch: usize, w: usize, h: usize) -> Option<Ve
         }
     }
     Some(rgb)
+}
+
+unsafe fn gdi_monitor(screen: RECT, w: usize, h: usize) -> Result<Vec<u8>> {
+    let dc = GetDC(None);
+    if dc.is_invalid() {
+        return Err("capture_unavailable");
+    }
+    let copy = CreateCompatibleDC(Some(dc));
+    let result = (|| {
+        if copy.is_invalid() {
+            return Err("capture_unavailable");
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: -(h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0)
+            .map_err(|_| "capture_unavailable")?;
+        let old = SelectObject(copy, HGDIOBJ(bitmap.0));
+        let success = !old.is_invalid()
+            && BitBlt(
+                copy,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                Some(dc),
+                screen.left,
+                screen.top,
+                SRCCOPY,
+            )
+            .is_ok()
+            && GdiFlush().as_bool();
+        let rgb = if success {
+            packed(bits.cast(), w * 4, w, h)
+        } else {
+            None
+        };
+        if !old.is_invalid() {
+            SelectObject(copy, old);
+        }
+        let _ = DeleteObject(HGDIOBJ(bitmap.0));
+        rgb.ok_or("capture_unavailable")
+    })();
+    if !copy.is_invalid() {
+        let _ = DeleteDC(copy);
+    }
+    let _ = ReleaseDC(None, dc);
+    result
 }
 
 unsafe fn gdi(target: &Target, bounds: RECT, w: usize, h: usize) -> Result<Vec<u8>> {

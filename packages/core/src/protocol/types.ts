@@ -874,4 +874,10 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"permissions.request", SkydivePermissionsStatus>
   | SkydiveEnvelope<"settings.get", SettingsRequestData>
   | SkydiveEnvelope<"settings.set", SettingsRequestData>
-  | SkydiveEnvelope<"capture.state", CaptureStateData>;
+  | SkydiveEnvelope<"capture.state", CaptureStateData>
+  | SkydiveEnvelope<"privacy.suppressed", PrivacySuppressedData>;
+
+export interface PrivacySuppressedData {
+  readonly active: boolean;
+  readonly reason?: string;
+}
