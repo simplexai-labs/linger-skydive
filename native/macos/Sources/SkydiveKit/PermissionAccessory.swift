@@ -189,6 +189,11 @@ final class GettingStartedController: NSObject, NSWindowDelegate {
     }
 
     private func prompt(_ permission: SkydivePermissionKind) {
+        // Hide the floating modal before opening System Settings so it never
+        // covers the Privacy & Security toggle list.
+        if permission != .microphone {
+            window?.orderOut(nil)
+        }
         accessory.watch(permission)
         permissions.handlePrompt(permission: permission, action: .prompt) { [weak self] _ in
             DispatchQueue.main.async { self?.refresh() }
@@ -196,6 +201,9 @@ final class GettingStartedController: NSObject, NSWindowDelegate {
     }
 
     func watchPermission(_ permission: SkydivePermissionKind) {
+        if permission != .microphone {
+            window?.orderOut(nil)
+        }
         accessory.watch(permission)
         refresh()
     }
@@ -205,6 +213,10 @@ final class GettingStartedController: NSObject, NSWindowDelegate {
         if model.status != status {
             model.status = status
             onStatus()
+        }
+        if NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "com.apple.systempreferences",
+           window?.isVisible == true {
+            window?.orderOut(nil)
         }
         accessory.refresh(status)
     }
