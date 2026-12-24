@@ -2077,25 +2077,20 @@ export class LiveLoop {
         const lastGui = guiResults[guiResults.length - 1]!;
         const actionEnd = lastGui.finishedAt;
         const latestBeforeWait = this.#frames.latest();
-        const isOpenOnlyStep =
+        const companionAlreadyDeliveredFreshFrame =
           succeededGuiResults.length > 0 &&
-          succeededGuiResults.every(
-            (r) =>
-              r.command.verb === "open_app" || r.command.verb === "open_url",
-          );
-        const openAlreadyDeliveredFreshFrame =
-          isOpenOnlyStep &&
           latestBeforeWait !== undefined &&
           latestBeforeWait.seq > preStepLatestSeq &&
-          latestBeforeWait.ts >= succeededGuiResults[0]!.startedAt;
+          latestBeforeWait.ts >= lastGui.startedAt;
         const hasAnyFrameSource =
           currentFrame !== undefined ||
           latestBeforeWait !== undefined ||
           this.#liveFrames.length > 0;
 
-        if (openAlreadyDeliveredFreshFrame && latestBeforeWait) {
-          // `CompanionExecutor` already awaited post-open window activation and
-          // ingested the newly focused app's frame before `finishedAt`.
+        if (companionAlreadyDeliveredFreshFrame && latestBeforeWait) {
+          // Companion ActionSettler / post-open activation already delivered a
+          // settled post-action frame before `finishedAt` — reuse it immediately
+          // instead of stalling for `postActionSettleMs + 400ms waitFresh`.
           postFrame = latestBeforeWait;
           currentFrame = latestBeforeWait;
           this.#history.recordFrame(latestBeforeWait, "post_action");

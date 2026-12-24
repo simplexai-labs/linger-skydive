@@ -2260,6 +2260,14 @@ public final class MicAudioCapture: @unchecked Sendable {
         }
     }
 
+    func recoverFromTransientGap() {
+        lock.withLock {
+            guard micState == .listening else { return }
+            sampleWindow.transition(to: .listening)
+            chunker.reset()
+        }
+    }
+
     func invalidateInput() {
         let epoch = lock.withLock { sampleWindow.epoch }
         reportGap(epoch: epoch)
@@ -2529,7 +2537,6 @@ public final class MicAudioCapture: @unchecked Sendable {
         }
         if configureAndStartInputTapOnQueue() {
             let restored = restoreActiveMicStateLocked(fallback: preservedState)
-            if restored == .listening, onInputDeviceReset != nil { invalidateInput() }
             return restored
         }
         if allowAsyncRetry && !hotSwapRetryDelays.isEmpty {
@@ -2563,7 +2570,6 @@ public final class MicAudioCapture: @unchecked Sendable {
                 self.pendingHotSwapRetry = nil
                 self.pendingHotSwapState = nil
                 let restored = self.restoreActiveMicStateLocked(fallback: preservedState)
-                if restored == .listening, self.onInputDeviceReset != nil { self.invalidateInput() }
                 self.onStateChanged?(restored)
                 return
             }

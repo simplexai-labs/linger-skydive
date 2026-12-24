@@ -677,6 +677,7 @@ export async function runStandalone(
 
   let explicitMode: StandaloneSourceMode | undefined;
   let configure = false;
+  let watchEnabled = false;
   let launchApp: string | undefined;
   let noCompanion = false;
   let configMutated = false;
@@ -695,6 +696,8 @@ export async function runStandalone(
       explicitMode = "standalone";
     } else if (arg === "--configure" || arg === "--config") {
       configure = true;
+    } else if (arg === "--watch") {
+      watchEnabled = true;
     } else if (arg === "--provider" && next) {
       if (next === "anthropic" || next === "openai-compatible") {
         config = { ...config, vision: { ...config.vision, provider: next } };
@@ -901,6 +904,7 @@ export async function runStandalone(
     modelConfigResolver: () => buildProvisionModelConfig(provision),
     voiceConfigResolver: () => buildProvisionVoiceConfig(provision),
   });
+  engine.setProactiveWatchEnabled(watchEnabled);
 
   let bridge: Awaited<ReturnType<typeof startSettingsSocket>> | undefined;
   let hostIpc: Awaited<ReturnType<typeof startHostIpcServer>> | undefined;

@@ -464,6 +464,10 @@ export class LiveSkydiveHost extends EventEmitter {
   #lastIngestedCompanionSeq = -1;
   #lastPointerLanding: [number, number] | undefined;
 
+  #speechHoldEpoch = 0;
+  #speechHeld = false;
+  #pendingSpeechSeq: number | undefined;
+
   #liveSpeechEpoch = 0;
   #fastStepSpeechEpoch = 0;
   #fastStepActionCount = 0;
@@ -998,7 +1002,9 @@ export class LiveSkydiveHost extends EventEmitter {
       onSpeculativeTranscript: (text) => {
         if (
           !this.#settings.speculativeVoicePrefetch ||
-          this.#hasKnownPermissionBlockForMode(this.#settings.mode)
+          this.#hasKnownPermissionBlockForMode(this.#settings.mode) ||
+          (this.#speechHeld &&
+            this.#companionCapabilities.has("speech_hold_v2"))
         ) {
           return;
         }
@@ -3212,6 +3218,9 @@ export class LiveSkydiveHost extends EventEmitter {
       }
       this.#launcher = { visible: false, working: false, returning: false };
       this.#lastError = undefined;
+      this.#speechHoldEpoch = 0;
+      this.#speechHeld = false;
+      this.#pendingSpeechSeq = undefined;
 
       this.#server.sendJson("session.created", {
         session_id: this.#sessionId,
@@ -3305,6 +3314,9 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#clearPlaybackEchoState();
       this.#audioOutputRoute = "speaker";
       this.#launcher = { visible: false, working: false, returning: false };
+      this.#speechHoldEpoch = 0;
+      this.#speechHeld = false;
+      this.#pendingSpeechSeq = undefined;
       this.#releaseSpeechHold();
       this.#abortStreamingTts();
       this.#voice.resetSession();
@@ -3631,8 +3643,23 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "voice.speech_onset": {
-        if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
-        this.#holdForSpeech();
+        if (this.#micSuppressed() || this.#isSpeakerEchoGated()) {
+          // Even when ignored on the host, acknowledge & release the companion's
+          // speech_hold_v2 lock so subsequent commands never deadlock on stale_context.
+          if (
+            this.#server.isClientConnected &&
+            this.#companionCapabilities.has("speech_hold_v2")
+          ) {
+            this.#speechHoldEpoch += 1;
+            this.#server.sendJson("computer.hold", {
+              hold_epoch: this.#speechHoldEpoch,
+              held: false,
+              speech_seq: msg.data.seq,
+            });
+          }
+          break;
+        }
+        this.#holdForSpeech(msg.data.seq);
         break;
       }
 
@@ -3641,7 +3668,11 @@ export class LiveSkydiveHost extends EventEmitter {
         if (this.#voice.handleStopPartial(msg.data.partial_text)) break;
         if (
           this.#settings.speculativeVoicePrefetch &&
-          !this.#hasKnownPermissionBlockForMode(this.#settings.mode)
+          !this.#hasKnownPermissionBlockForMode(this.#settings.mode) &&
+          !(
+            this.#speechHeld &&
+            this.#companionCapabilities.has("speech_hold_v2")
+          )
         ) {
           void this.#triggerRouter.onPartialTranscript(msg.data.partial_text);
         }
@@ -3966,12 +3997,28 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
-  #holdForSpeech(): void {
+  #sendComputerHold(held: boolean, speechSeq?: number): void {
+    if (!this.#server.isClientConnected) return;
+    const v2 = this.#companionCapabilities.has("speech_hold_v2");
+    this.#server.sendJson("computer.hold", {
+      hold_epoch: this.#speechHoldEpoch,
+      held,
+      ...(v2 && speechSeq !== undefined ? { speech_seq: speechSeq } : {}),
+    });
+  }
+
+  #holdForSpeech(speechSeq?: number): void {
     this.#triggerRouter.onUtteranceStart();
     this.#triggerRouter.setUserSpeaking(true);
     if (this.isRunning) {
       this.#loop.softPause(true);
     }
+    this.#speechHoldEpoch += 1;
+    this.#speechHeld = true;
+    if (speechSeq !== undefined) {
+      this.#pendingSpeechSeq = speechSeq;
+    }
+    this.#sendComputerHold(true, this.#pendingSpeechSeq);
   }
 
   #resolveEffectivePermissions(): {
@@ -4139,6 +4186,12 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#triggerRouter.setUserSpeaking(false);
     this.#triggerRouter.setAsrInFlight(false);
     this.#loop.softPause(false);
+    if (this.#speechHeld || this.#pendingSpeechSeq !== undefined) {
+      const seq = this.#pendingSpeechSeq;
+      this.#speechHeld = false;
+      this.#pendingSpeechSeq = undefined;
+      this.#sendComputerHold(false, seq);
+    }
   }
 
   #resolveEffectiveModelConfig(): ResolvedLiveModelConfig {

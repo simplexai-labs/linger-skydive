@@ -721,9 +721,23 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
 
         micCapture.onAudioGap = { [weak self] in
-            guard let self, self.stateLock.withLock({ self.isMicStreaming }) else { return }
-            self.stopMicIfNeeded(commit: false)
-            self.overlayController.showBanner("Audio interrupted. Please try again.")
+            guard let self else { return }
+            let (streaming, isNative) = self.stateLock.withLock {
+                (self.isMicStreaming, self.voiceSttMode == .native)
+            }
+            guard streaming else { return }
+            if isNative {
+                self.stopMicIfNeeded(commit: false)
+                self.overlayController.showBanner("Audio interrupted. Please try again.")
+            } else {
+                // In continuous `.server` STT mode (SenseVoice / Silero VAD / Realtime),
+                // keep the mic stream alive across transient jitter or route switches.
+                self.stateLock.withLock {
+                    self.vadDetector.reset()
+                    self.speechStop = SpeechStopWindow()
+                }
+                self.micCapture.recoverFromTransientGap()
+            }
         }
 
         nativeTranscriber.onAlternateStop = { [weak self] text, sequence in
@@ -2455,8 +2469,14 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     // Do not attach a partial, an as-yet undecoded request, or its suffix
     // to the new foreground application or a more powerful mode.
     private func retireSpeechForTargetChange() {
-        let spoken = stateLock.withLock {
-            isMicStreaming && vadDetector.requiresDelivery(0)
+        let (isNative, spoken) = stateLock.withLock {
+            (voiceSttMode == .native, isMicStreaming && vadDetector.requiresDelivery(0))
+        }
+        guard isNative else {
+            // In continuous `.server` STT mode (SenseVoice / Silero VAD / Realtime),
+            // foreground app activation (such as the agent opening an app) is normal
+            // and must NEVER tear down the active microphone with "Audio interrupted".
+            return
         }
         if spoken || nativeTranscriber.hasUnsubmittedSpeech {
             micCapture.invalidateInput()

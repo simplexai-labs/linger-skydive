@@ -3069,4 +3069,68 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     await host.stop();
   });
+
+  it("acknowledges and releases speech_hold_v2 computer.hold with matching speech_seq so voice tasks never deadlock on stale_context", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://host-speech-hold-v2",
+    });
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      storagePath: ":memory:",
+      settings: { mode: "drive" },
+      liveModel: {
+        async *streamFast() {
+          yield "done\n";
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+    await host.start();
+
+    const holds: Array<{ hold_epoch: number; held: boolean; speech_seq?: number }> = [];
+    const companion = pair.createCompanionClient();
+    companion.on("message", (msg) => {
+      if (msg.type === "computer.hold") {
+        holds.push(
+          msg.data as { hold_epoch: number; held: boolean; speech_seq?: number },
+        );
+      }
+    });
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9393,
+      capabilities: ["protocol.v1.1", "speech_hold_v2", "mic_control"],
+    });
+
+    companion.sendEnvelope("voice.speech_onset", {
+      seq: 7,
+      monotonic_ms: 1000,
+    });
+    await vi.waitFor(() => {
+      expect(holds.length).toBeGreaterThanOrEqual(1);
+    });
+    expect(holds[0]).toMatchObject({ held: true, speech_seq: 7 });
+
+    companion.sendEnvelope("audio.clear", { reason: "stop" });
+    await vi.waitFor(() => {
+      expect(holds.length).toBeGreaterThanOrEqual(2);
+    });
+    expect(holds[1]).toMatchObject({ held: false, speech_seq: 7 });
+
+    await host.stop();
+  });
 });
