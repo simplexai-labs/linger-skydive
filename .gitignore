@@ -8,4 +8,6 @@ coverage/
 .env.*
 .build/
 native/macos/.build/
+native/windows/target/
+dist-bundles/
 .cache/

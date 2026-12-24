@@ -19,6 +19,9 @@ function printUsage(): void {
       "  --mode <mode>        dry-run | background | drive | guide",
       "  --launcher-shortcut <keys>     e.g. Command+Shift+Space",
       "  --launch <path.app>   Start the macOS companion with this server",
+      "  --launch-win <exe>    Start the Windows stdio helper with this server",
+      "  --provision-stdin     Read SkydiveHostProvisionPayload JSON from stdin",
+      "  --host-ipc            Start thin-host NDJSON control socket",
       "  --vision / --no-vision",
       "  --review-pending     Review prior unverified actions at startup",
       "  --print-token        Print generated token to stdout (dev only)",
@@ -67,7 +70,10 @@ export async function main(
 }
 
 const isMain =
-  process.argv[1]?.endsWith("cli.js") || process.argv[1]?.endsWith("cli.ts");
+  process.argv[1]?.endsWith("cli.js") ||
+  process.argv[1]?.endsWith("cli.ts") ||
+  process.argv[1]?.endsWith("open-skydive.mjs") ||
+  process.argv[1]?.endsWith("open-skydive.js");
 if (isMain) {
   main().then(
     (code) => {

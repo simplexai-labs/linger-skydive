@@ -25,6 +25,7 @@ import { generateAuthToken, verifyAuthToken } from "./socket-dir.js";
 export type SkydiveTransportKind =
   | "uds"
   | "named-pipe"
+  | "stdio"
   | "loopback-ws"
   | "in-memory";
 

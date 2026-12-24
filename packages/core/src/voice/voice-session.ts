@@ -43,7 +43,7 @@ const DEFAULT_WATCHDOG_MS = 30_000;
 const MIN_VOICED_UTTERANCE_MS = 240; // Reject isolated clicks/coughs (P0-01, A01)
 const ECHO_BARGE_IN_DB_BOOST = 8;
 const ECHO_BARGE_IN_MS = 120;
-export const SLIDING_WINDOW_PARTIAL_STT_MS = 650;
+export const SLIDING_WINDOW_PARTIAL_STT_MS = 300;
 
 export type VoiceVadBackend = "silero" | "energy";
 

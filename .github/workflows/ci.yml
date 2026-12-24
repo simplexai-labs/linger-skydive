@@ -59,3 +59,22 @@ jobs:
           file "${RUNNER_TEMP}/linger-skydive-flat"
       - name: Run macOS companion UDS smoke (headless CI mode)
         run: bash scripts/e2e-macos-smoke.sh --allow-no-tcc
+
+  windows-rust:
+    name: Windows Rust Helper (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run cargo workspace tests
+        run: cargo test --manifest-path native/windows/Cargo.toml --workspace
+      - name: Verify helper protocol self-test (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cargo build --manifest-path native/windows/Cargo.toml --release -p skydive-helper
+          ./native/windows/target/release/skydive-helper.exe --self-test-protocol

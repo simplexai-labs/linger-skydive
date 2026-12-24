@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+default-members = ["crates/skydive-proto","crates/skydive-helper"]
+
+[profile.release]
+strip = true

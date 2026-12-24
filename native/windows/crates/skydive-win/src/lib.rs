@@ -1,0 +1,247 @@
+#![cfg(windows)]
+mod audio;
+mod capture;
+mod hooks;
+mod input;
+mod open;
+mod startup;
+mod table;
+mod uia;
+
+use serde_json::{json, Value};
+use skydive_proto::{Backend, Cancel, Frame, Result};
+use std::{
+    sync::mpsc::Receiver,
+    time::{Duration, Instant},
+};
+
+pub struct Platform {
+    hooks: hooks::Hooks,
+    held: input::Held,
+    capture: capture::Capture,
+    automation: uia::Automation,
+    routes: Receiver<&'static str>,
+    last_route: Option<&'static str>,
+    active: bool,
+    owner: Option<(usize, u32)>,
+    restricted: Option<(usize, u32)>,
+    launcher_target: Option<(usize, u32)>,
+    interrupted_at: Option<Instant>,
+    bounds: Option<[i32; 4]>,
+    hotkey: bool,
+    host: Option<u32>,
+    recent: table::Recent,
+}
+
+impl Backend for Platform {
+    fn new() -> Result<Self> {
+        startup::init()?;
+        let held = input::Held::default();
+        Ok(Self {
+            hooks: hooks::Hooks::new(held.clone())?,
+            held,
+            capture: capture::Capture::new(),
+            automation: uia::Automation::new()?,
+            routes: audio::watch(),
+            last_route: None,
+            active: false,
+            owner: None,
+            restricted: std::env::var_os("SKYDIVE_RESTRICT_WINDOW")
+                .map(|v| parse_window(v.to_str().ok_or("invalid_window")?))
+                .transpose()?,
+            launcher_target: None,
+            interrupted_at: None,
+            bounds: None,
+            hotkey: false,
+            host: None,
+            recent: table::Recent::default(),
+        })
+    }
+
+    fn session_type(&self) -> &'static str {
+        "windows"
+    }
+
+    fn capabilities(&self) -> Vec<&'static str> {
+        let mut caps = vec!["capture", "ax", "audio_route"];
+        if self.hotkey {
+            caps.push("hotkey");
+        }
+        if self.active && self.hooks.check().is_ok() {
+            caps.extend(["input", "takeover"]);
+        }
+        caps
+    }
+
+    fn begin_task(&mut self) {
+        self.recent = table::Recent::default();
+        self.owner = self.restricted.or(self.launcher_target.take());
+    }
+    fn active(&mut self, enabled: bool) -> Result<()> {
+        self.active = false;
+        self.interrupted_at = None;
+        self.release_checked()?;
+        if enabled {
+            self.held.check()?;
+            startup::interactive()?;
+        }
+        self.hooks.active(enabled)?;
+        self.active = enabled;
+        Ok(())
+    }
+
+    fn host_pid(&mut self, pid: u32) {
+        self.host = Some(pid);
+    }
+    fn poll(&mut self) -> Vec<(&'static str, Value)> {
+        let mut events = self.hooks.poll();
+        // The hotkey belongs to this helper. Only its authenticated host may
+        // focus the composer, and only following a user launcher gesture.
+        if let Some(pid) = self.host {
+            if events.iter().any(|(k, d)| {
+                *k == "launcher.event" && matches!(d["action"].as_str(), Some("tap" | "hold_start"))
+            }) {
+                // Remember the original foreground window before the composer opens.
+                // An unresolved target remains unusable until another launcher gesture.
+                let hwnd =
+                    unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                self.launcher_target = Some((hwnd.0 as usize, startup::owner(hwnd).unwrap_or(0)));
+                let _ = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid)
+                };
+            }
+        }
+        if self.active && self.held.check().is_err() {
+            events.push(("session.revoked", json!({"reason":"release_unverified"})));
+        }
+        if let Ok(route) = self.routes.try_recv() {
+            if self.last_route != Some(route) {
+                self.last_route = Some(route);
+                events.push(("audio.route", json!({"route":route})));
+            }
+        }
+        events
+    }
+
+    fn target_rect(&self) -> Option<[i32; 4]> {
+        self.bounds
+    }
+    fn capture(&mut self) -> Result<Frame> {
+        self.check_input()?;
+        // A short foreground transition must not expose the incoming window.
+        // Return to the message pump so stop and takeover remain responsive.
+        let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        if let Some((id, pid)) = self.owner {
+            if hwnd.0 as usize != id || startup::owner(hwnd).ok() != Some(pid) {
+                self.release_checked()?;
+                if self
+                    .interrupted_at
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    < Duration::from_millis(850)
+                {
+                    return Err("foreground_transition");
+                }
+                return Err("stale_context");
+            }
+        }
+        let target = startup::Target::current()?;
+        if target.hwnd != hwnd || self.owner.is_some_and(|(_, pid)| pid != target.pid) {
+            return Err("stale_context");
+        }
+        self.owner = Some((hwnd.0 as usize, target.pid));
+        self.interrupted_at = None;
+        let before = self.automation.inspect(&target, None, true)?;
+        self.check_input()?;
+        let rgb = self.capture.image(&target)?;
+        let after = self.automation.inspect(&target, None, false)?;
+        if before.focus != after.focus || startup::Target::current()? != target {
+            return Err("stale_context");
+        }
+        self.check_input()?;
+        let cursor = input::cursor()?;
+        let rect = target.rect();
+        let r = target.window;
+        self.bounds = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
+        let table = self.recent.resolve(&before.focus, before.table);
+        Ok(Frame {
+            rgb,
+            width: rect[2] as u32,
+            height: rect[3] as u32,
+            rect,
+            display_id: target.display(),
+            scale: target.scale,
+            cursor: [cursor.x, cursor.y],
+            pid: target.pid,
+            app_id: target.app,
+            focus: before.focus,
+            elements: table.elements,
+            truncated: table.truncated,
+        })
+    }
+
+    fn execute(&mut self, item: &Value, expected: &Frame, cancel: &Cancel) -> Result<()> {
+        self.check_input()?;
+        if self.restricted.is_some() && !input::allowed_in_window(item) {
+            return Err("window_restricted");
+        }
+        let result = input::execute(
+            item,
+            expected,
+            cancel,
+            &self.hooks,
+            &self.automation,
+            &self.held,
+        );
+        if result.is_err() {
+            self.release_checked()?;
+        }
+        result
+    }
+
+    fn check_input(&mut self) -> Result<()> {
+        if !self.active {
+            return Err("tcc_denied");
+        }
+        self.held.check()?;
+        self.hooks.check()
+    }
+
+    fn release(&mut self) {
+        self.held.clear();
+        self.recent = table::Recent::default();
+    }
+    fn release_checked(&mut self) -> Result<()> {
+        self.release();
+        self.held.check()
+    }
+    fn shortcut(&mut self, text: &str) -> Result<()> {
+        let result = self.hooks.shortcut(text);
+        self.hotkey = result.is_ok();
+        result
+    }
+}
+
+impl Drop for Platform {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+fn parse_window(value: &str) -> Result<(usize, u32)> {
+    let (pid, hwnd) = value.split_once(':').ok_or("invalid_window")?;
+    let pid = pid.parse::<u32>().map_err(|_| "invalid_window")?;
+    let hwnd = hwnd.parse::<usize>().map_err(|_| "invalid_window")?;
+    if pid == 0 || hwnd == 0 || hwnd == usize::MAX {
+        return Err("invalid_window");
+    }
+    Ok((hwnd, pid))
+}
+
+#[test]
+fn window_restriction_requires_both_ids() {
+    assert_eq!(parse_window("123:456"), Ok((456, 123)));
+    for value in ["", "1", "3:0", "0:1", "3:4:5", "1:-1"] {
+        assert!(parse_window(value).is_err());
+    }
+}
