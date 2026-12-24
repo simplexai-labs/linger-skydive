@@ -987,4 +987,30 @@ describe("Display navigation and annotation payloads", () => {
     );
     expect(() => ink({ clip: [12] })).toThrow(ProtocolValidationError);
   });
+
+  it("validates privacy.suppressed companion pause/resume envelopes", () => {
+    const paused = validateCompanionMessage({
+      ...envelope,
+      type: "privacy.suppressed",
+      data: { active: true, reason: "privacy_suppressed" },
+    });
+    expect(paused.type).toBe("privacy.suppressed");
+    if (paused.type === "privacy.suppressed") {
+      expect(paused.data.active).toBe(true);
+      expect(paused.data.reason).toBe("privacy_suppressed");
+    }
+    const resumed = validateCompanionMessage({
+      ...envelope,
+      type: "privacy.suppressed",
+      data: { active: false },
+    });
+    expect(resumed.type).toBe("privacy.suppressed");
+    expect(() =>
+      validateCompanionMessage({
+        ...envelope,
+        type: "privacy.suppressed",
+        data: { active: "yes" },
+      }),
+    ).toThrow(ProtocolValidationError);
+  });
 });

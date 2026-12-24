@@ -294,7 +294,8 @@ impl Held {
             if state
                 .since
                 .is_none_or(|since| since.elapsed() > Duration::from_secs(10))
-                || unsafe { GetForegroundWindow().0 as usize } != state.owner
+                || (state.owner != 0
+                    && unsafe { GetForegroundWindow().0 as usize } != state.owner)
             {
                 signal.fetch_max(1, Ordering::SeqCst);
             }
@@ -332,7 +333,11 @@ impl Held {
         }
         inject(&[b.event(true)])?;
         state.down.push(b);
-        state.owner = guard.target.hwnd.0 as usize;
+        state.owner = if guard.target.unrestricted {
+            0
+        } else {
+            guard.target.hwnd.0 as usize
+        };
         state.cancel = Some(guard.cancel.clone());
         state.since.get_or_insert_with(Instant::now);
         Ok(())
@@ -431,8 +436,11 @@ impl Guard<'_> {
     fn verify(&self, p: Option<POINT>, element: Option<&Value>) -> Result<()> {
         self.check(p)?;
         interactive()?;
+        if self.target.unrestricted && element.is_none() {
+            return self.check(p);
+        }
         let scan = self.automation.inspect(self.target, p, false)?;
-        if scan.focus != self.focus {
+        if !self.target.unrestricted && scan.focus != self.focus {
             return Err("stale_context");
         }
         if let Some(old) = element {
@@ -606,19 +614,26 @@ pub fn execute(
     hooks: &Hooks,
     automation: &Automation,
     held: &Held,
+    unrestricted: bool,
 ) -> Result<()> {
     let verb = item["verb"].as_str().ok_or("invalid_command")?;
     let args = item["args"].as_array().ok_or("invalid_command")?;
     if verb == "release" {
         return held.up(Button::parse(args)?);
     }
-    let target = Target::current()?;
-    if target.pid != expected.pid
-        || target.app != expected.app_id
-        || target.scale != expected.scale
-        || target.rect() != expected.rect
-        || target.display() != expected.display_id
-    {
+    let target = Target::current_with_mode(unrestricted)?;
+    let stale_target = if unrestricted {
+        target.scale != expected.scale
+            || target.rect() != expected.rect
+            || target.display() != expected.display_id
+    } else {
+        target.pid != expected.pid
+            || target.app != expected.app_id
+            || target.scale != expected.scale
+            || target.rect() != expected.rect
+            || target.display() != expected.display_id
+    };
+    if stale_target {
         return Err("stale_display_frame");
     }
     let mut guard = Guard {
@@ -743,6 +758,9 @@ pub fn execute(
                 guard.wait(20)?;
                 guard.verify(Some(p()?), element)?;
             }
+            if target.unrestricted && automation.inspect(&target, None, false)?.focused_password {
+                return Err("secure_input");
+            }
             guard.text(args.last().and_then(Value::as_str).ok_or("invalid_text")?)
         }
         "press" => {
@@ -752,6 +770,9 @@ pub fn execute(
                 || !keys[..keys.len() - 1].iter().all(|v| modifier(*v))
             {
                 return Err("invalid_key");
+            }
+            if target.unrestricted && automation.inspect(&target, None, false)?.focused_password {
+                return Err("secure_input");
             }
             guard.verify(None, None)?;
             for &v in &keys {

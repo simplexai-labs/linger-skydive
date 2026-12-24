@@ -20,6 +20,8 @@ use windows::Win32::{
 
 pub struct Scan {
     pub focus: String,
+    pub focused_password: bool,
+    pub password_rects: Vec<[i32; 4]>,
     pub table: Option<Table>,
     pub hit: Option<Value>,
 }
@@ -28,6 +30,7 @@ struct Query {
     window: usize,
     pid: u32,
     bounds: RECT,
+    unrestricted: bool,
     point: Option<POINT>,
     tree: bool,
     reply: SyncSender<Result<Scan>>,
@@ -81,13 +84,23 @@ impl Automation {
                 window: target.hwnd.0 as usize,
                 pid: target.pid,
                 bounds: target.window,
+                unrestricted: target.unrestricted,
                 point,
                 tree,
                 reply,
             })
             .map_err(|_| "accessibility_unavailable")?;
-        recv.recv_timeout(Duration::from_millis(150))
-            .map_err(|_| "accessibility_timeout")?
+        match recv.recv_timeout(Duration::from_millis(150)) {
+            Ok(res) => res,
+            Err(_) if target.unrestricted => Ok(Scan {
+                focus: format!("monitor-{:x}", target.monitor.0 as usize),
+                focused_password: false,
+                password_rects: Vec::new(),
+                table: Some(Table::unavailable()),
+                hit: None,
+            }),
+            Err(_) => Err("accessibility_timeout"),
+        }
     }
 }
 
@@ -112,6 +125,7 @@ impl Client {
             UIA_RuntimeIdPropertyId,
             UIA_ProcessIdPropertyId,
             UIA_IsOffscreenPropertyId,
+            UIA_BoundingRectanglePropertyId,
         ] {
             guard.AddProperty(id)?;
             cache.AddProperty(id)?;
@@ -120,7 +134,6 @@ impl Client {
             UIA_NamePropertyId,
             UIA_ControlTypePropertyId,
             UIA_IsEnabledPropertyId,
-            UIA_BoundingRectanglePropertyId,
             UIA_IsInvokePatternAvailablePropertyId,
             UIA_IsSelectionItemPatternAvailablePropertyId,
             UIA_IsTogglePatternAvailablePropertyId,
@@ -143,13 +156,116 @@ impl Client {
         })
     }
 
+    unsafe fn collect_password_rects(&self, window: &IUIAutomationElement) -> Vec<[i32; 4]> {
+        let mut out = Vec::new();
+        let Ok(passwords) = window.FindAllBuildCache(TreeScope_Subtree, &self.password, &self.guard)
+        else {
+            return out;
+        };
+        let Ok(len) = passwords.Length() else {
+            return out;
+        };
+        for i in 0..len.min(64) {
+            let Ok(el) = passwords.GetElement(i) else {
+                continue;
+            };
+            if el
+                .CachedIsOffscreen()
+                .map(|b| b.as_bool())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Ok(r) = el.CachedBoundingRectangle() {
+                if r.right > r.left && r.bottom > r.top {
+                    out.push([r.left, r.top, r.right, r.bottom]);
+                }
+            }
+        }
+        out
+    }
+
     unsafe fn inspect(&self, query: &Query, tree: bool) -> Result<Scan> {
+        if query.unrestricted {
+            let focus_el = self.automation.GetFocusedElementBuildCache(&self.guard).ok();
+            let focused_password = focus_el
+                .as_ref()
+                .and_then(|f| f.CachedIsPassword().ok())
+                .is_some_and(|b| b.as_bool());
+            let focus_id = focus_el
+                .as_ref()
+                .and_then(|f| identity(query.window, f).ok())
+                .unwrap_or_else(|| format!("win-{:x}", query.window));
+
+            let window_opt = self
+                .automation
+                .ElementFromHandle(HWND(query.window as _))
+                .ok();
+            let password_rects = window_opt
+                .as_ref()
+                .map(|w| self.collect_password_rects(w))
+                .unwrap_or_default();
+
+            let mut hit = None;
+            if let Some(point) = query.point {
+                if let Ok(full) = self.automation.ElementFromPointBuildCache(point, &self.cache) {
+                    if !full
+                        .CachedIsPassword()
+                        .map(|b| b.as_bool())
+                        .unwrap_or(false)
+                    {
+                        hit = entry(&full, 0, query).ok().flatten();
+                    }
+                }
+            }
+
+            let table = tree.then(|| {
+                let Some(ref window) = window_opt else {
+                    return Table::unavailable();
+                };
+                let Ok(all) =
+                    window.FindAllBuildCache(TreeScope_Descendants, &self.visible, &self.cache)
+                else {
+                    return Table::unavailable();
+                };
+                let start = Instant::now();
+                let Ok(length) = all.Length() else {
+                    return Table::unavailable();
+                };
+                Table::collect(
+                    length,
+                    || start.elapsed() > Duration::from_millis(100),
+                    |i, n| {
+                        let element = all.GetElement(i).map_err(|_| ())?;
+                        if element
+                            .CachedIsPassword()
+                            .map_err(|_| ())?
+                            .as_bool()
+                            || element
+                                .CachedIsOffscreen()
+                                .map_err(|_| ())?
+                                .as_bool()
+                        {
+                            return Err(());
+                        }
+                        entry(&element, n, query)
+                    },
+                )
+            });
+
+            return Ok(Scan {
+                focus: focus_id,
+                focused_password,
+                password_rects,
+                table,
+                hit,
+            });
+        }
+
         let focus = self
             .automation
             .GetFocusedElementBuildCache(&self.guard)
             .map_err(|_| "secure_input")?;
-        // A foreign focus during a foreground switch is not a password
-        // verdict on our window. Do not read it or start a capture.
         if focus.CachedProcessId().map_err(|_| "secure_input")? as u32 != query.pid
             && windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0 as usize
                 != query.window
@@ -162,8 +278,6 @@ impl Client {
             .automation
             .ElementFromHandle(HWND(query.window as _))
             .map_err(|_| "secure_input")?;
-        // A background password field may still contribute pixels. Reject the entire
-        // foreground window without asking for its text, value, or labels.
         let passwords = window
             .FindAllBuildCache(TreeScope_Subtree, &self.password, &self.guard)
             .map_err(|_| "secure_input")?;
@@ -214,6 +328,8 @@ impl Client {
         });
         Ok(Scan {
             focus: identity,
+            focused_password: false,
+            password_rects: Vec::new(),
             table,
             hit,
         })
@@ -236,8 +352,6 @@ unsafe fn safe(element: &IUIAutomationElement, pid: u32) -> Result<()> {
     Ok(())
 }
 
-// Hash the cached runtime ID instead of exposing native handles or
-// incurring one cross-process round trip per item.
 unsafe fn identity(window: usize, el: &IUIAutomationElement) -> Result<String> {
     let variant = el
         .GetCachedPropertyValue(UIA_RuntimeIdPropertyId)
@@ -291,7 +405,6 @@ unsafe fn entry(
     if left >= right || top >= bottom {
         return Ok(None);
     }
-    // Static text provides read-only evidence, never a pointer action target.
     if role == "AXStaticText"
         && (n == 0
             || !inside(

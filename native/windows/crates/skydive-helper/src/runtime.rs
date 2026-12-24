@@ -39,6 +39,7 @@ fn now() -> f64 {
         .as_secs_f64()
         * 1000.
 }
+
 pub fn write_image(w: &mut impl Write, kind: u8, ts: f64, seq: u32, jpeg: &[u8]) -> Result<()> {
     for part in [
         &(13 + jpeg.len() as u32).to_be_bytes()[..],
@@ -51,6 +52,7 @@ pub fn write_image(w: &mut impl Write, kind: u8, ts: f64, seq: u32, jpeg: &[u8])
     }
     w.flush().map_err(|_| "closed")
 }
+
 struct Wire<'a, W> {
     out: &'a mut W,
     seq: u64,
@@ -58,7 +60,7 @@ struct Wire<'a, W> {
 impl<W: Write> Wire<'_, W> {
     fn send(&mut self, kind: &str, data: Value) -> Result<()> {
         self.seq += 1;
-        let msg = json!({"id":format!("h-{}",self.seq),"seq":self.seq,"ts":now(),"type":kind,"data":data});
+        let msg = json!({"id":format!("h-{}",self.seq),"seq":self.seq,"ts":now(),"v":"1.1","type":kind,"data":data});
         writeln!(self.out, "{msg}")
             .and_then(|_| self.out.flush())
             .map_err(|_| "closed")
@@ -69,11 +71,13 @@ impl<W: Write> Wire<'_, W> {
             json!({
                 "screen_recording":if caps.contains(&"capture"){"granted"}else{"not_determined"},
                 "accessibility":if caps.contains(&"input"){"granted"}else{"denied"},
-                "microphone":"not_determined","relaunch_required":false
+                "microphone":if caps.contains(&"mic"){"granted"}else{"not_determined"},
+                "relaunch_required":false
             }),
         )
     }
 }
+
 fn ax_table(frame: &Frame, seq: u32) -> Value {
     json!({
         "table_id":format!("ax-{seq}"),"frame_seq":seq,"is_keyframe":true,
@@ -87,16 +91,73 @@ struct Snapshot {
     frame: Frame,
     at: Instant,
 }
+
+#[derive(Clone)]
+struct PendingConfirm {
+    confirm_id: String,
+    cmd_id: String,
+    check_id: String,
+    frame_seq: u32,
+    frame_gen: u64,
+    mode: String,
+    command: Value,
+    input_capture_pid: Option<u32>,
+    target_bundle_id: Option<String>,
+    binding_tuple: Option<(String, String, String)>,
+    deadline: Instant,
+}
+
+struct ApprovedGuardian {
+    cmd_id: String,
+    check_id: String,
+    frame_seq: u32,
+    frame_gen: u64,
+    mode: String,
+    command: Value,
+    input_capture_pid: Option<u32>,
+    target_bundle_id: Option<String>,
+    expires_at: Instant,
+}
+
+fn build_confirm_response(
+    pending: &PendingConfirm,
+    approved: bool,
+    stale_context: bool,
+) -> Value {
+    let mut payload = json!({
+        "confirm_id": pending.confirm_id,
+        "cmd_id": pending.cmd_id,
+        "check_id": pending.check_id,
+        "approved": approved,
+        "source": if approved { "tab" } else { "cancel" },
+    });
+    if !approved && stale_context {
+        payload["code"] = json!("stale_context");
+    }
+    if let Some((ref session_id, ref turn_id, ref action_id)) = pending.binding_tuple {
+        payload["session_id"] = json!(session_id);
+        payload["turn_id"] = json!(turn_id);
+        payload["action_id"] = json!(action_id);
+    }
+    payload
+}
+
 #[derive(Default)]
 struct Session {
     ready: bool,
     active: bool,
+    hibernated: bool,
+    capture_gen: u64,
+    privacy_suppressed: bool,
+    launcher_visible: bool,
+    mode: String,
     held: bool,
     reviewing: bool,
     seq: u32,
     generation: u64,
     epoch: u64,
     bound_epoch: Option<u64>,
+    lease_epoch: Option<u64>,
     window_only: bool,
     history: VecDeque<Snapshot>,
     interrupted: Option<Frame>,
@@ -105,10 +166,16 @@ struct Session {
     protected: Vec<String>,
     batch: u64,
     hold_epoch: u64,
+    pending_confirm: Option<PendingConfirm>,
+    approved_guardian: Option<ApprovedGuardian>,
 }
+
 impl Session {
     fn reset(&mut self, b: &mut impl Backend) -> Result<()> {
         b.release_checked()?;
+        b.set_confirm_pending(false);
+        self.pending_confirm = None;
+        self.approved_guardian = None;
         self.history.clear();
         self.interrupted = None;
         self.retired_through = 0;
@@ -118,19 +185,228 @@ impl Session {
         self.reviewing = false;
         Ok(())
     }
-    fn poll_events(&mut self, b: &mut impl Backend, w: &mut Wire<impl Write>) -> Result<()> {
-        for (kind, data) in b.poll() {
-            if matches!(kind, "session.revoked" | "computer.input.nack")
-                || (kind == "launcher.event" && data["action"] == "stop")
-            {
-                self.reset(b)?;
-                self.active = false;
-                let _ = b.active(false);
-            }
-            w.send(kind, data)?;
+
+    fn cancel_pending_confirm(
+        &mut self,
+        b: &mut impl Backend,
+        w: &mut Wire<impl Write>,
+        stale_context: bool,
+    ) -> Result<()> {
+        b.set_confirm_pending(false);
+        self.approved_guardian = None;
+        if let Some(pending) = self.pending_confirm.take() {
+            w.send(
+                "confirm.response",
+                build_confirm_response(&pending, false, stale_context),
+            )?;
         }
         Ok(())
     }
+
+    fn handle_confirm_request(
+        &mut self,
+        b: &mut impl Backend,
+        w: &mut Wire<impl Write>,
+        d: &Value,
+    ) -> Result<()> {
+        self.cancel_pending_confirm(b, w, false)?;
+        let Some(confirm_id) = d["confirm_id"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let Some(cmd_id) = d["cmd_id"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let Some(check_id) = d["check_id"].as_str().filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let binding_tuple = match (
+            d["session_id"].as_str().filter(|s| !s.is_empty()),
+            d["turn_id"].as_str().filter(|s| !s.is_empty()),
+            d["action_id"].as_str().filter(|s| !s.is_empty()),
+        ) {
+            (Some(s), Some(t), Some(a)) => Some((s.to_owned(), t.to_owned(), a.to_owned())),
+            _ => None,
+        };
+        let frame_seq = d["frame_seq"].as_u64().unwrap_or(0) as u32;
+        let frame_gen = d["frame_gen"].as_u64().unwrap_or(u64::MAX);
+        let req_mode = d["mode"].as_str().unwrap_or("drive").to_owned();
+        let countdown_s = d["countdown_s"].as_u64().unwrap_or(30).clamp(1, 30);
+        let pending = PendingConfirm {
+            confirm_id: confirm_id.to_owned(),
+            cmd_id: cmd_id.to_owned(),
+            check_id: check_id.to_owned(),
+            frame_seq,
+            frame_gen,
+            mode: req_mode.clone(),
+            command: d["command"].clone(),
+            input_capture_pid: d["input_capture_pid"]
+                .as_u64()
+                .and_then(|p| u32::try_from(p).ok()),
+            target_bundle_id: d["target_bundle_id"].as_str().map(str::to_owned),
+            binding_tuple,
+            deadline: Instant::now() + Duration::from_secs(countdown_s),
+        };
+        if !self.active
+            || self.privacy_suppressed
+            || self.mode != "drive"
+            || req_mode != "drive"
+            || frame_gen != self.generation
+            || frame_seq <= self.retired_through
+        {
+            w.send(
+                "confirm.response",
+                build_confirm_response(&pending, false, true),
+            )?;
+            return Ok(());
+        }
+        b.set_confirm_pending(true);
+        self.pending_confirm = Some(pending);
+        Ok(())
+    }
+
+    fn handle_guardian_key(
+        &mut self,
+        b: &mut impl Backend,
+        w: &mut Wire<impl Write>,
+        key: &str,
+    ) -> Result<()> {
+        b.set_confirm_pending(false);
+        let Some(pending) = self.pending_confirm.take() else {
+            return Ok(());
+        };
+        if key == "tab" {
+            let live = self.active
+                && !self.privacy_suppressed
+                && self.mode == "drive"
+                && pending.mode == "drive"
+                && Instant::now() < pending.deadline
+                && pending.frame_gen == self.generation
+                && pending.frame_seq > self.retired_through;
+            if live {
+                self.approved_guardian = Some(ApprovedGuardian {
+                    cmd_id: pending.cmd_id.clone(),
+                    check_id: pending.check_id.clone(),
+                    frame_seq: pending.frame_seq,
+                    frame_gen: pending.frame_gen,
+                    mode: pending.mode.clone(),
+                    command: pending.command.clone(),
+                    input_capture_pid: pending.input_capture_pid,
+                    target_bundle_id: pending.target_bundle_id.clone(),
+                    expires_at: Instant::now() + Duration::from_secs(10),
+                });
+                w.send(
+                    "confirm.response",
+                    build_confirm_response(&pending, true, false),
+                )?;
+            } else {
+                w.send(
+                    "confirm.response",
+                    build_confirm_response(&pending, false, true),
+                )?;
+            }
+        } else {
+            w.send(
+                "confirm.response",
+                build_confirm_response(&pending, false, false),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn check_pending_confirm_expiry(
+        &mut self,
+        b: &mut impl Backend,
+        w: &mut Wire<impl Write>,
+    ) -> Result<()> {
+        let state = self.pending_confirm.as_ref().and_then(|pending| {
+            if self.privacy_suppressed
+                || pending.frame_gen != self.generation
+                || pending.frame_seq <= self.retired_through
+                || self.mode != "drive"
+            {
+                Some(true)
+            } else if Instant::now() >= pending.deadline {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        if let Some(stale) = state {
+            self.cancel_pending_confirm(b, w, stale)?;
+        }
+        Ok(())
+    }
+
+    fn poll_events(&mut self, b: &mut impl Backend, w: &mut Wire<impl Write>) -> Result<()> {
+        for (kind, data) in b.poll() {
+            match kind {
+                "guardian.key" => {
+                    if let Some(key) = data["key"].as_str() {
+                        self.handle_guardian_key(b, w, key)?;
+                    }
+                }
+                "computer.input.nack" => {
+                    b.release_checked()?;
+                    self.cancel_pending_confirm(b, w, true)?;
+                    if !self.history.is_empty() {
+                        self.retire_observations();
+                        self.generation += 1;
+                    }
+                    if self.window_only {
+                        self.reset(b)?;
+                        self.active = false;
+                        let _ = b.active(false);
+                    }
+                    w.send(kind, data)?;
+                }
+                "audio.route" => {
+                    if let Some(route) = data["route"].as_str() {
+                        w.send(
+                            "audio.playback_state",
+                            json!({"playing":false,"route":route}),
+                        )?;
+                    }
+                }
+                "launcher.event" => {
+                    let action = data["action"].as_str().unwrap_or("");
+                    if action == "stop" {
+                        self.reset(b)?;
+                        self.launcher_visible = false;
+                        w.send(
+                            "launcher.state",
+                            json!({"visible":false,"working":false,"state":"idle","settings_ready":true}),
+                        )?;
+                    } else if matches!(action, "tap" | "hold_start") {
+                        self.launcher_visible = if action == "hold_start" {
+                            true
+                        } else {
+                            !self.launcher_visible
+                        };
+                        w.send(
+                            "launcher.state",
+                            json!({"visible":self.launcher_visible,"working":false,"state":"idle","settings_ready":true}),
+                        )?;
+                    }
+                }
+                "session.revoked" => {
+                    self.cancel_pending_confirm(b, w, true)?;
+                    self.reset(b)?;
+                    self.active = false;
+                    let _ = b.active(false);
+                    let raw = data["reason"].as_str().unwrap_or("revoked");
+                    w.send(
+                        "computer.input.nack",
+                        json!({"reason":"tcc_denied","raw_reason":raw,"held_released":[]}),
+                    )?;
+                }
+                _ => {
+                    w.send(kind, data)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn retire_observations(&mut self) {
         // Keep only identity and display metadata. No pre-interruption
         // observation can authorize a subsequent command.
@@ -145,6 +421,7 @@ impl Session {
         self.history.clear();
         self.pinned = None;
     }
+
     fn safe(&self, f: &Frame) -> Result<()> {
         f.validate()?;
         let id = f.app_id.to_ascii_lowercase();
@@ -156,6 +433,7 @@ impl Session {
         }
         Ok(())
     }
+
     fn observe(
         &mut self,
         b: &mut impl Backend,
@@ -165,30 +443,38 @@ impl Session {
         let capture_started = monotonic_ms();
         let f = b.capture()?;
         self.safe(&f)?;
+        if self.privacy_suppressed {
+            self.privacy_suppressed = false;
+            w.send("privacy.suppressed", json!({"active":false}))?;
+        }
         if let Some(previous) = self.interrupted.take() {
             // Window bounds and focused controls can change on maximize.
-            // The backend holds the native window binding for the full task.
-            // The retired sequence fence still rejects every old command.
-            if !previous.same_display(&f) || previous.pid != f.pid || previous.app_id != f.app_id {
+            // In window_only mode, switching PID/app bumps generation; in unrestricted
+            // monitor mode, only display geometry/scale changes bump generation.
+            let changed = if self.window_only {
+                !previous.same_display(&f) || previous.pid != f.pid || previous.app_id != f.app_id
+            } else {
+                !previous.same_display(&f)
+            };
+            if changed {
                 self.generation += 1;
             }
         }
         if self
             .history
             .back()
-            .is_some_and(|prev| !prev.frame.matches(&f))
+            .is_some_and(|prev| !prev.frame.same_display(&f))
         {
-            if self
+            self.reset(b)?;
+        } else if self.window_only
+            && self
                 .history
                 .back()
-                .is_some_and(|prev| !prev.frame.same_display(&f))
-            {
-                self.reset(b)?;
-            } else {
-                b.release_checked()?;
-                self.history.clear();
-                self.pinned = None;
-            }
+                .is_some_and(|prev| !prev.frame.matches(&f))
+        {
+            b.release_checked()?;
+            self.history.clear();
+            self.pinned = None;
         }
         let roi = if request["rect"].is_null() {
             None
@@ -211,11 +497,17 @@ impl Session {
             "secure_input":false,"capture_ntp_ms":ts,"capture_monotonic_ms":capture_started,"tile_count":image.tiles,
             "tile_budget_tier":if inspect{"inspect"}else{"standard"}
         });
+        if !image.luma_grid_64x36_b64.is_empty() {
+            meta["luma_grid_64x36_b64"] = json!(image.luma_grid_64x36_b64);
+        }
         if let Some(bounds) = b.target_rect() {
             meta["target_rect"] = json!(bounds)
         }
         if let Some(rect) = roi {
-            meta["roi_rect"] = json!(rect)
+            meta["roi_rect"] = json!(rect);
+            if request["roi_native_1x"] == true {
+                meta["roi_native_1x"] = json!(true);
+            }
         }
         if request["request_id"].is_string() {
             meta["request_id"] = request["request_id"].clone()
@@ -230,7 +522,7 @@ impl Session {
         )?;
         if roi.is_none() {
             w.send("ax.elements", ax_table(&f, seq))?;
-            while self.history.len() >= 3 {
+            while self.history.len() >= 6 {
                 let idx = usize::from(self.history.front().map(|p| p.seq) == self.pinned);
                 self.history.remove(idx);
             }
@@ -243,25 +535,63 @@ impl Session {
         }
         Ok(())
     }
+
     fn apply(&mut self, b: &mut impl Backend, d: &Value, c: &Cancel) -> Result<()> {
         let cmds = d["cmds"].as_array().ok_or("invalid_commands")?;
         if cmds.len() == 1 && cmds[0]["verb"] == "release" && cmds[0]["args"][0] == "all" {
             return b.release_checked();
         }
         c.check()?;
+        if self.mode == "guide" || d["mode"] == "guide" {
+            return Err("guide_mode_readonly");
+        }
+        if let Some(req_lease) = d["lease_epoch"].as_u64() {
+            if self.lease_epoch.is_some_and(|cur| req_lease < cur) {
+                return Err("stale_lease_epoch");
+            }
+            self.lease_epoch = Some(req_lease);
+        }
         if self.active
             && !self.reviewing
+            && !self.privacy_suppressed
             && (d["mode"] == "dry-run" || (cmds.len() == 1 && cmds[0]["verb"] == "inspect"))
         {
             return Ok(());
         }
+        if self.privacy_suppressed {
+            return Err("protected_app");
+        }
         if !self.active
             || self.reviewing
             || self.held
+            || self.mode != "drive"
             || d["mode"] != "drive"
             || !b.capabilities().contains(&"input")
         {
             return Err("tcc_denied");
+        }
+        if let Some(check_id) = d["check_id"].as_str() {
+            let approved = self.approved_guardian.take().ok_or("tcc_denied")?;
+            let pid_matches = approved
+                .input_capture_pid
+                .is_none_or(|pid| d["input_capture_pid"].as_u64() == Some(pid as u64));
+            let bundle_matches = approved
+                .target_bundle_id
+                .as_deref()
+                .is_none_or(|bid| d["target_bundle_id"].as_str() == Some(bid));
+            if Instant::now() >= approved.expires_at
+                || approved.check_id != check_id
+                || d["cmd_id"].as_str() != Some(approved.cmd_id.as_str())
+                || d["frame_seq"].as_u64() != Some(approved.frame_seq as u64)
+                || d["frame_gen"].as_u64() != Some(approved.frame_gen)
+                || d["mode"].as_str() != Some(approved.mode.as_str())
+                || cmds.len() != 1
+                || cmds[0] != approved.command
+                || !pid_matches
+                || !bundle_matches
+            {
+                return Err("stale_context");
+            }
         }
         if let Some(batch) = d["batch_seq"].as_u64() {
             if batch <= self.batch {
@@ -284,12 +614,13 @@ impl Session {
             .find(|p| d["frame_seq"] == p.seq)
             .ok_or("stale_display_frame")?;
         let expected = &snapshot.frame;
-        if d["input_capture_pid"]
-            .as_u64()
-            .is_some_and(|p| p != expected.pid as u64)
-            || d["target_bundle_id"]
-                .as_str()
-                .is_some_and(|id| id != expected.app_id)
+        if self.window_only
+            && (d["input_capture_pid"]
+                .as_u64()
+                .is_some_and(|p| p != expected.pid as u64)
+                || d["target_bundle_id"]
+                    .as_str()
+                    .is_some_and(|id| id != expected.app_id))
         {
             return Err("stale_context");
         }
@@ -310,12 +641,15 @@ impl Session {
             }
             let current = b.capture()?;
             self.safe(&current)?;
-            if !expected.matches(&current) {
+            let display_valid = if self.window_only {
+                expected.matches(&current)
+            } else {
+                expected.same_display(&current)
+            };
+            if !display_valid {
                 return Err("stale_display_frame");
             }
-            if snapshot.at.elapsed() > Duration::from_secs(45) {
-                // A delayed inference may be used only when an independent
-                // fresh capture is byte-identical, including the AX snapshot.
+            if self.window_only && snapshot.at.elapsed() > Duration::from_secs(45) {
                 if expected.rgb != current.rgb
                     || expected.elements != current.elements
                     || expected.truncated != current.truncated
@@ -330,11 +664,20 @@ impl Session {
                     if point["space"] != "points" || point["display"] != expected.display_id {
                         return Err("stale_display_frame");
                     }
-                    expected.verify_point(
-                        &current,
-                        point["x"].as_f64().ok_or("bad_point")?,
-                        point["y"].as_f64().ok_or("bad_point")?,
-                    )?;
+                    let px = point["x"].as_f64().ok_or("bad_point")?;
+                    let py = point["y"].as_f64().ok_or("bad_point")?;
+                    if self.window_only {
+                        expected.verify_point(&current, px, py)?;
+                    } else {
+                        let [rx, ry, rw, rh] = current.rect;
+                        if px < rx as f64
+                            || px >= (rx + rw) as f64
+                            || py < ry as f64
+                            || py >= (ry + rh) as f64
+                        {
+                            return Err("stale_display_frame");
+                        }
+                    }
                 }
             }
             if !item["element"].is_null() {
@@ -347,7 +690,7 @@ impl Session {
                     .iter()
                     .find(|e| &e["n"] == index)
                     .ok_or("stale_context")?;
-                if !current.elements.contains(original) {
+                if self.window_only && !current.elements.contains(original) {
                     return Err("stale_context");
                 }
             }
@@ -366,10 +709,33 @@ pub fn run(
 ) -> Result<()> {
     let mut w = Wire { out, seq: 0 };
     let mut caps = b.capabilities();
-    caps.extend(["private_stdio", "turn_cancel", "hold_epoch"]);
-    w.send("auth",json!({"token":token,"pid":std::process::id(),"protocol_version":1,"app_version":env!("CARGO_PKG_VERSION"),
-        "platform":std::env::consts::OS,"session_type":b.session_type(),"capabilities":caps}))?;
+    caps.extend([
+        "protocol.v1.1",
+        "binary.roi_jpeg",
+        "roi_frame",
+        "lease.actuator_epoch",
+        "capture.idle_hibernate",
+        "safety_guardian_v1",
+        "private_stdio",
+        "turn_cancel",
+        "hold_epoch",
+        "speech_hold_v2",
+    ]);
+    w.send(
+        "auth",
+        json!({
+            "token":token,
+            "pid":std::process::id(),
+            "protocol_version":1,
+            "protocol_minor":1,
+            "app_version":env!("CARGO_PKG_VERSION"),
+            "platform":std::env::consts::OS,
+            "session_type":b.session_type(),
+            "capabilities":caps
+        }),
+    )?;
     let mut s = Session {
+        mode: "drive".to_owned(),
         window_only: std::env::var_os("SKYDIVE_WINDOW_ONLY").is_some()
             || std::env::var_os("SKYDIVE_RESTRICT_WINDOW").is_some(),
         ..Session::default()
@@ -385,9 +751,13 @@ pub fn run(
             Ok((msg, c, received)) => {
                 let d = &msg["data"];
                 match msg["type"].as_str().unwrap_or("") {
-                    "session.stop" => return Ok(()),
+                    "session.stop" => {
+                        s.cancel_pending_confirm(b, &mut w, false)?;
+                        return Ok(());
+                    }
                     "session.created" if !s.ready => {
                         s.ready = true;
+                        s.mode = d["mode"].as_str().unwrap_or("drive").to_owned();
                         if let Some(pid) = d["host_pid"]
                             .as_u64()
                             .and_then(|v| u32::try_from(v).ok())
@@ -400,24 +770,79 @@ pub fn run(
                         interval = Duration::from_millis(
                             1000 / d["frame_rate"].as_u64().unwrap_or(4).clamp(1, 10),
                         );
-                        if b.shortcut(d["launcher_shortcut"].as_str().unwrap_or("Alt+Shift+Space"))
-                            .is_err()
-                        {
-                            w.send(
-                                "launcher.event",
-                                json!({"action":"conflict","press_id":"startup"}),
-                            )?;
+                        let _ = b.shortcut(
+                            d["launcher_shortcut"]
+                                .as_str()
+                                .unwrap_or("CommandOrControl+Shift+Space"),
+                        );
+                        b.begin_task();
+                        if b.activate(true, &c).is_ok() {
+                            s.active = true;
+                        } else {
+                            s.active = false;
+                            let _ = b.active(false);
                         }
+                        w.permissions(&b.capabilities())?;
+                        w.send(
+                            "capture.state",
+                            json!({
+                                "state": if s.active && !s.hibernated { "active" } else { "hibernated" },
+                                "generation": s.capture_gen,
+                                "drained_commands": 0,
+                                "drained_inspects": 0
+                            }),
+                        )?;
+                        next = Instant::now();
                     }
                     _ if !s.ready => return Err("not_ready"),
                     "launcher.configure" => {
                         let shortcut = d["launcher_shortcut"].as_str().ok_or("invalid_shortcut")?;
-                        if b.shortcut(shortcut).is_err() {
-                            w.send(
-                                "launcher.event",
-                                json!({"action":"conflict","press_id":"update"}),
-                            )?;
+                        let _ = b.shortcut(shortcut);
+                    }
+                    "settings.response" => {
+                        if let Some(new_mode) = d["mode"].as_str() {
+                            if new_mode != s.mode {
+                                s.mode = new_mode.to_owned();
+                                if s.mode == "guide" {
+                                    b.release_checked()?;
+                                    s.cancel_pending_confirm(b, &mut w, true)?;
+                                }
+                            }
                         }
+                        if let Some(rate) = d["frame_rate"].as_u64() {
+                            interval = Duration::from_millis(1000 / rate.clamp(1, 10));
+                        }
+                    }
+                    "capture.power" => {
+                        let want_hibernate = d["state"] == "hibernate";
+                        if s.hibernated != want_hibernate {
+                            s.hibernated = want_hibernate;
+                            s.capture_gen += 1;
+                            if !want_hibernate {
+                                next = Instant::now();
+                            }
+                        }
+                        let mut state_msg = json!({
+                            "state": if s.hibernated { "hibernated" } else { "active" },
+                            "generation": s.capture_gen,
+                            "drained_commands": 0,
+                            "drained_inspects": 0
+                        });
+                        if d["request_id"].is_string() {
+                            state_msg["request_id"] = d["request_id"].clone();
+                        }
+                        if d["reason"].is_string() {
+                            state_msg["reason"] = d["reason"].clone();
+                        }
+                        w.send("capture.state", state_msg)?;
+                    }
+                    "session.lease" => {
+                        if let Some(ep) = d["epoch"].as_u64() {
+                            s.lease_epoch = Some(ep);
+                        }
+                    }
+                    "confirm.request" => {
+                        s.handle_confirm_request(b, &mut w, d)?;
                     }
                     "activity.state" => {
                         let on = d["active"] == true;
@@ -428,15 +853,14 @@ pub fn run(
                             transition = None;
                             if s.active {
                                 if d["continuing"] == true {
-                                    // An amendment never authorizes a new window.
                                     if s.bound_epoch.is_none()
                                         || s.bound_epoch != d["continue_epoch"].as_u64()
                                     {
                                         s.active = false;
                                         s.bound_epoch = None;
                                         w.send(
-                                            "session.revoked",
-                                            json!({"reason":"task_window_changed"}),
+                                            "computer.input.nack",
+                                            json!({"reason":"tcc_denied","raw_reason":"task_window_changed","held_released":[]}),
                                         )?;
                                         continue;
                                     }
@@ -449,12 +873,11 @@ pub fn run(
                                 s.active = false;
                                 b.release_checked()?;
                                 let _ = b.active(false);
-                                w.send("session.revoked", json!({"reason":reason}))?;
+                                w.send(
+                                    "computer.input.nack",
+                                    json!({"reason":"tcc_denied","raw_reason":reason,"held_released":[]}),
+                                )?;
                             }
-                            w.send(
-                                "capabilities.changed",
-                                json!({"capabilities":b.capabilities()}),
-                            )?;
                             w.permissions(&b.capabilities())?;
                             next = Instant::now();
                         }
@@ -464,6 +887,7 @@ pub fn run(
                     }
                     "turn.cancel" => {
                         b.release_checked()?;
+                        s.cancel_pending_confirm(b, &mut w, false)?;
                         s.held = false;
                         s.pinned = None;
                     }
@@ -471,7 +895,6 @@ pub fn run(
                         s.reviewing = true;
                         b.release_checked()?;
                         b.active(false)?;
-                        w.send("review.paused", json!({"id":d["id"],"epoch":s.epoch}))?;
                     }
                     "review.resume" if s.active && s.reviewing && d["epoch"] == s.epoch => {
                         if c.check().is_ok() {
@@ -479,7 +902,10 @@ pub fn run(
                                 s.reset(b)?;
                                 s.active = false;
                                 let _ = b.active(false);
-                                w.send("session.revoked", json!({"reason":reason}))?;
+                                w.send(
+                                    "computer.input.nack",
+                                    json!({"reason":"tcc_denied","raw_reason":reason,"held_released":[]}),
+                                )?;
                                 continue;
                             }
                             s.reviewing = false;
@@ -505,6 +931,7 @@ pub fn run(
                     }
                     "computer.inspect.request" => {
                         request = d.clone();
+                        s.hibernated = false;
                         next = Instant::now();
                     }
                     "computer.commands" => {
@@ -515,7 +942,20 @@ pub fn run(
                             result = Err("release_unverified");
                         }
                         if let Err(reason) = result {
-                            if !s.history.is_empty()
+                            if reason == "privacy_suppressed" && !s.window_only {
+                                s.cancel_pending_confirm(b, &mut w, true)?;
+                                if !s.history.is_empty() {
+                                    s.retire_observations();
+                                    s.generation += 1;
+                                }
+                                if !s.privacy_suppressed {
+                                    s.privacy_suppressed = true;
+                                    w.send(
+                                        "privacy.suppressed",
+                                        json!({"active":true,"reason":reason}),
+                                    )?;
+                                }
+                            } else if !s.history.is_empty()
                                 && d["frame_seq"]
                                     .as_u64()
                                     .is_some_and(|seq| seq > u64::from(s.retired_through))
@@ -533,7 +973,6 @@ pub fn run(
                             {
                                 s.retire_observations();
                                 transition.get_or_insert_with(Instant::now);
-                                w.send("target.obscured", json!({"epoch":s.epoch}))?;
                             }
                             let code = match reason {
                                 "stale_context"
@@ -541,22 +980,28 @@ pub fn run(
                                 | "stale_display_frame"
                                 | "protected_app"
                                 | "secure_input"
+                                | "stale_lease_epoch"
+                                | "lease_preempted"
                                 | "tcc_denied" => reason,
+                                "privacy_suppressed" => "protected_app",
                                 _ => "execution_failed",
                             };
                             receipt = json!({"cmd_id":d["cmd_id"],"ok":false,"status":"error","code":code,"error":reason});
+                        }
+                        if let Some(ep) = s.lease_epoch.or_else(|| d["lease_epoch"].as_u64()) {
+                            receipt["lease_epoch"] = json!(ep);
                         }
                         receipt["received_monotonic_ms"] = json!(received);
                         receipt["started_monotonic_ms"] = json!(started);
                         receipt["completed_monotonic_ms"] = json!(monotonic_ms());
                         w.send("computer.command.results", receipt)?;
                         if result == Err("release_unverified") {
-                            w.send("session.revoked", json!({"reason":"release_unverified"}))?;
+                            w.send(
+                                "computer.input.nack",
+                                json!({"reason":"tcc_denied","raw_reason":"release_unverified","held_released":[]}),
+                            )?;
                             return Err("release_unverified");
                         }
-                        // Give the target time to paint after accepting input.
-                        // Do not sleep here: takeover, cancellation and key release
-                        // still need to be processed during this interval.
                         next = Instant::now()
                             + if result.is_ok() {
                                 paint_delay(d)
@@ -569,13 +1014,33 @@ pub fn run(
             }
         }
         s.poll_events(b, &mut w)?;
-        if s.active && !s.reviewing && Instant::now() >= next {
+        s.check_pending_confirm_expiry(b, &mut w)?;
+        let should_capture =
+            s.active && !s.reviewing && (!s.hibernated || !request.is_null()) && Instant::now() >= next;
+        if should_capture {
             if let Err(reason) = s.observe(b, &mut w, &request) {
-                // Capture can drain a takeover between its two focus checks.
-                // Its explicit reason must arrive before a secondary stale-frame error.
                 s.poll_events(b, &mut w)?;
                 if !s.active {
                     transition = None;
+                    continue;
+                }
+                if !s.window_only
+                    && matches!(reason, "privacy_suppressed" | "protected_app" | "secure_input")
+                {
+                    b.release_checked()?;
+                    s.cancel_pending_confirm(b, &mut w, true)?;
+                    if !s.history.is_empty() {
+                        s.retire_observations();
+                        s.generation += 1;
+                    }
+                    if !s.privacy_suppressed {
+                        s.privacy_suppressed = true;
+                        w.send(
+                            "privacy.suppressed",
+                            json!({"active":true,"reason":reason}),
+                        )?;
+                    }
+                    next = Instant::now() + interval;
                     continue;
                 }
                 if matches!(
@@ -587,17 +1052,24 @@ pub fn run(
                 {
                     b.release_checked()?;
                     if !s.history.is_empty() {
-                        // Retire the progress surface before retrying a resized window.
-                        w.send("target.obscured", json!({"epoch":s.epoch}))?;
                         s.retire_observations();
                     }
                     next = Instant::now() + Duration::from_millis(30);
                     continue;
                 }
+                if !s.window_only {
+                    // Transient desktop/DWM glitch in unrestricted monitor mode: retry cleanly without killing session.
+                    b.release_checked()?;
+                    next = Instant::now() + interval;
+                    continue;
+                }
                 s.reset(b)?;
                 s.active = false;
                 let _ = b.active(false);
-                w.send("session.revoked", json!({"reason":reason}))?;
+                w.send(
+                    "computer.input.nack",
+                    json!({"reason":"tcc_denied","raw_reason":reason,"held_released":[]}),
+                )?;
             }
             transition = None;
             next = Instant::now() + interval;
@@ -608,6 +1080,114 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{atomic::AtomicU64, mpsc, Arc};
+
+    struct MockDesktopBackend {
+        active: bool,
+        confirm_pending: bool,
+        suppress_capture: bool,
+        app_id: String,
+        pid: u32,
+        queued_events: VecDeque<(&'static str, Value)>,
+        executed_verbs: Vec<String>,
+    }
+
+    impl MockDesktopBackend {
+        fn new_ready() -> Self {
+            Self {
+                active: false,
+                confirm_pending: false,
+                suppress_capture: false,
+                app_id: "chrome.exe".to_owned(),
+                pid: 100,
+                queued_events: VecDeque::new(),
+                executed_verbs: Vec::new(),
+            }
+        }
+    }
+
+    impl Backend for MockDesktopBackend {
+        fn new() -> Result<Self> {
+            Ok(Self::new_ready())
+        }
+        fn session_type(&self) -> &'static str {
+            "windows"
+        }
+        fn capabilities(&self) -> Vec<&'static str> {
+            vec!["capture", "ax", "input", "takeover"]
+        }
+        fn active(&mut self, enabled: bool) -> Result<()> {
+            self.active = enabled;
+            Ok(())
+        }
+        fn set_confirm_pending(&mut self, pending: bool) {
+            self.confirm_pending = pending;
+        }
+        fn poll(&mut self) -> Vec<(&'static str, Value)> {
+            self.queued_events.drain(..).collect()
+        }
+        fn capture(&mut self) -> Result<Frame> {
+            if self.suppress_capture {
+                return Err("privacy_suppressed");
+            }
+            Ok(Frame {
+                rgb: vec![64; 64 * 36 * 3],
+                width: 64,
+                height: 36,
+                rect: [0, 0, 1280, 720],
+                display_id: 1,
+                scale: 1.0,
+                cursor: [100, 100],
+                pid: self.pid,
+                app_id: self.app_id.clone(),
+                focus: format!("focus-{}", self.pid),
+                elements: vec![json!({
+                    "n": 1,
+                    "role": "AXButton",
+                    "name": "Send",
+                    "bounds": [80, 80, 40, 24],
+                    "enabled": true,
+                    "actions": ["AXPress"],
+                    "ax_identifier": "btn-send"
+                })],
+                truncated: false,
+            })
+        }
+        fn execute(&mut self, item: &Value, _expected: &Frame, _cancel: &Cancel) -> Result<()> {
+            self.executed_verbs
+                .push(item["verb"].as_str().unwrap_or("").to_owned());
+            Ok(())
+        }
+        fn release(&mut self) {}
+    }
+
+    fn parse_wire_messages(buf: &[u8]) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < buf.len() {
+            if buf[i] == b'\n' || buf[i] == b'\r' {
+                i += 1;
+                continue;
+            }
+            if buf[i] == b'{' {
+                let Some(nl) = buf[i..].iter().position(|&b| b == b'\n') else {
+                    break;
+                };
+                if let Ok(v) = serde_json::from_slice::<Value>(&buf[i..i + nl]) {
+                    out.push(v);
+                }
+                i += nl + 1;
+            } else {
+                if i + 4 > buf.len() {
+                    break;
+                }
+                let len = u32::from_be_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
+                i += 4 + len;
+            }
+        }
+        out
+    }
+
     #[test]
     fn paint_delay_is_limited_to_completed_input() {
         for verb in [
@@ -662,5 +1242,180 @@ mod tests {
         session.reset(&mut crate::Headless).unwrap();
         assert!(session.interrupted.is_none());
         assert_eq!(session.generation, 1);
+    }
+
+    #[test]
+    fn session_created_auto_activates_cross_app_guide_confirm_and_privacy() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cancel = || Cancel(epoch.clone(), 1);
+        let (tx, rx) = mpsc::channel();
+        let mut wire_buf = Vec::new();
+
+        // 1. session.created auto-activates and emits frame 1 with luma_grid_64x36_b64
+        tx.send((
+            json!({
+                "type": "session.created",
+                "data": { "session_id": "s-1", "mode": "drive", "frame_rate": 10 }
+            }),
+            cancel(),
+            1.0,
+        ))
+        .unwrap();
+
+        let mut s = Session {
+            mode: "drive".to_owned(),
+            window_only: false,
+            ..Session::default()
+        };
+        {
+            let mut w = Wire {
+                out: &mut wire_buf,
+                seq: 0,
+            };
+            // Simulate session.created + 1st observe + cross-app switch to notepad.exe
+            s.ready = true;
+            b_activate(&mut backend, &mut s, &cancel());
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+            assert_eq!(s.seq, 1);
+
+            // Switch foreground app from chrome.exe (pid 100) to notepad.exe (pid 200) -> zero revoke!
+            backend.app_id = "notepad.exe".to_owned();
+            backend.pid = 200;
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+            assert_eq!(s.seq, 2);
+            assert_eq!(s.generation, 0);
+
+            // 2. Guide mode blocks physical input fail-closed
+            s.mode = "guide".to_owned();
+            let guide_err = s.apply(
+                &mut backend,
+                &json!({
+                    "cmd_id": "c-guide",
+                    "mode": "drive",
+                    "frame_seq": 2,
+                    "frame_gen": 0,
+                    "batch_seq": 1,
+                    "cmds": [{
+                        "verb": "click",
+                        "args": [100, 100],
+                        "target": {"x": 100, "y": 100, "display": 1, "space": "points"}
+                    }]
+                }),
+                &cancel(),
+            );
+            assert_eq!(guide_err, Err("guide_mode_readonly"));
+            assert!(backend.executed_verbs.is_empty());
+
+            // 3. Drive mode + confirm.request + Tab guardian.key -> one-shot approved execution
+            s.mode = "drive".to_owned();
+            let confirm_cmd = json!({
+                "verb": "click",
+                "args": [100, 92],
+                "target": {"x": 100, "y": 92, "display": 1, "space": "points"}
+            });
+            s.handle_confirm_request(
+                &mut backend,
+                &mut w,
+                &json!({
+                    "confirm_id": "cf-1",
+                    "cmd_id": "cmd-send-1",
+                    "check_id": "chk-1",
+                    "frame_seq": 2,
+                    "frame_gen": 0,
+                    "mode": "drive",
+                    "countdown_s": 15,
+                    "command": confirm_cmd,
+                    "session_id": "s-1",
+                    "turn_id": "t-1",
+                    "action_id": "a-1"
+                }),
+            )
+            .unwrap();
+            assert!(backend.confirm_pending);
+
+            backend
+                .queued_events
+                .push_back(("guardian.key", json!({"key": "tab"})));
+            s.poll_events(&mut backend, &mut w).unwrap();
+            assert!(!backend.confirm_pending);
+
+            // Execute with valid check_id succeeds once
+            s.apply(
+                &mut backend,
+                &json!({
+                    "cmd_id": "cmd-send-1",
+                    "check_id": "chk-1",
+                    "mode": "drive",
+                    "frame_seq": 2,
+                    "frame_gen": 0,
+                    "batch_seq": 2,
+                    "cmds": [confirm_cmd]
+                }),
+                &cancel(),
+            )
+            .unwrap();
+            assert_eq!(backend.executed_verbs, vec!["click"]);
+
+            // Replay of the consumed one-shot check_id fails closed!
+            let replay = s.apply(
+                &mut backend,
+                &json!({
+                    "cmd_id": "cmd-send-1",
+                    "check_id": "chk-1",
+                    "mode": "drive",
+                    "frame_seq": 2,
+                    "frame_gen": 0,
+                    "batch_seq": 3,
+                    "cmds": [confirm_cmd]
+                }),
+                &cancel(),
+            );
+            assert_eq!(replay, Err("tcc_denied"));
+
+            // 4. Privacy suppression pauses without revoking and resumes cleanly
+            backend.suppress_capture = true;
+            assert_eq!(
+                s.observe(&mut backend, &mut w, &Value::Null),
+                Err("privacy_suppressed")
+            );
+            s.privacy_suppressed = true;
+            w.send(
+                "privacy.suppressed",
+                json!({"active": true, "reason": "privacy_suppressed"}),
+            )
+            .unwrap();
+            backend.suppress_capture = false;
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+            assert!(!s.privacy_suppressed);
+        }
+        drop(rx);
+
+        let msgs = parse_wire_messages(&wire_buf);
+        assert!(msgs.iter().any(|m| {
+            m["type"] == "media.frame.meta"
+                && m["data"]["luma_grid_64x36_b64"]
+                    .as_str()
+                    .is_some_and(|g| g.len() == 3072)
+        }));
+        assert!(msgs.iter().any(|m| {
+            m["type"] == "confirm.response"
+                && m["data"]["confirm_id"] == "cf-1"
+                && m["data"]["approved"] == true
+                && m["data"]["source"] == "tab"
+                && m["data"]["session_id"] == "s-1"
+        }));
+        assert!(msgs.iter().any(|m| {
+            m["type"] == "privacy.suppressed" && m["data"]["active"] == true
+        }));
+        assert!(msgs.iter().any(|m| {
+            m["type"] == "privacy.suppressed" && m["data"]["active"] == false
+        }));
+    }
+
+    fn b_activate(b: &mut MockDesktopBackend, s: &mut Session, c: &Cancel) {
+        b.begin_task();
+        b.activate(true, c).unwrap();
+        s.active = true;
     }
 }

@@ -91,3 +91,10 @@ jobs:
         run: |
           cargo build --manifest-path native/windows/Cargo.toml --release -p skydive-helper
           ./native/windows/target/release/skydive-helper.exe --self-test-protocol
+      - name: Upload Windows release skydive-helper.exe artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: skydive-helper-win32-x64
+          path: native/windows/target/release/skydive-helper.exe
+          retention-days: 7
