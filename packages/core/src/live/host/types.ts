@@ -13,6 +13,9 @@ import type {
   SkydiveCaptureLifecycleState,
   SkydiveControlOption,
   SkydiveLogger,
+  SkydiveMode,
+  SkydivePermissionName,
+  SkydivePermissionsStatus,
   SkydiveSafetyOutcome,
   SkydiveSettingsSection,
 } from "../../protocol/types.js";
@@ -130,6 +133,14 @@ export interface LiveCaptureHibernateResult {
   readonly epoch: number;
   readonly companionAcked: boolean;
   readonly drainedHost: boolean;
+}
+
+export interface SkydivePermissionBlockInfo {
+  readonly missing: readonly SkydivePermissionName[];
+  readonly relaunchRequired: boolean;
+  readonly mode: SkydiveMode;
+  readonly source: LiveTaskSource | "open";
+  readonly permissions: SkydivePermissionsStatus;
 }
 
 export interface LivePushInput {
@@ -252,6 +263,12 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly speechHoldTimeoutMs?: number;
   readonly turnTimeoutMs?: number;
   readonly nowMs?: LiveClock;
+  readonly hostPermissionChecker?: () =>
+    | Partial<SkydivePermissionsStatus>
+    | undefined;
+  readonly onPermissionBlocked?: (
+    info: SkydivePermissionBlockInfo,
+  ) => void | Promise<void>;
 
   // Test-only dependency injection hooks (spec §1 & §16.1).
   readonly params?: Partial<LiveParams>;

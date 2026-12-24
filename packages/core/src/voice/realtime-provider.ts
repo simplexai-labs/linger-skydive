@@ -19,6 +19,7 @@ import {
   VoiceToolAuthorizer,
   VoiceToolExecutionQueue,
 } from "./tool-authorizer.js";
+import { hasExplicitDesktopActionIntent } from "./voice-intent-router.js";
 import {
   XaiRealtimeVoiceSession,
   type XaiDelegatedTurnRequest,
@@ -1308,10 +1309,14 @@ export class OpenAiRealtimeVoiceProvider implements RealtimeVoiceProvider {
       return;
     }
 
+    const rawUserRequested = parsedArgs.user_requested_action;
+    const activeTranscript = this.#authorizer.activeGrantTranscript ?? "";
     const userRequested =
       name === "skydive_guide"
         ? true
-        : parsedArgs.user_requested_action === true;
+        : rawUserRequested === true ||
+          rawUserRequested === "true" ||
+          hasExplicitDesktopActionIntent(activeTranscript);
     // Never let authorize bind a later user's grant to a previous response,
     // including stop, which the shared authorizer treats specially.
     const inputId = this.#responseInputId;

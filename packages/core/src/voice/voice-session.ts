@@ -1465,6 +1465,13 @@ export class VoiceSessionController {
     this.#realtimeProvider?.note(text);
   }
 
+  prewarmRealtimeSession(): void {
+    if (this.#disposed || this.#closed || this.#voiceMode !== "xai-live") {
+      return;
+    }
+    void this.#ensureXaiSessionConnected();
+  }
+
   dispose(): void {
     this.#closeEpoch += 1;
     this.#disposed = true;

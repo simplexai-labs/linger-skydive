@@ -3,6 +3,7 @@ import {
   isLiveSpeculativeSafe,
   matchInstantLiveClear,
   matchInstantPartialPrep,
+  matchStandaloneInstantCommand,
   parseLiveCommand,
   parseLiveLine,
   parseLiveText,
@@ -381,5 +382,53 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       verb: "press",
       args: { key: "space" },
     });
+  });
+
+  it("matches standalone single-intent open/clear utterances while rejecting compound multi-step instructions", () => {
+    expect(matchStandaloneInstantCommand("打开计算器", "macos")).toMatchObject({
+      verb: "open_app",
+      args: { app: "Calculator" },
+    });
+    expect(
+      matchStandaloneInstantCommand("嗯，帮我把计算器打开吧！", "macos"),
+    ).toMatchObject({
+      verb: "open_app",
+      args: { app: "Calculator" },
+    });
+    expect(
+      matchStandaloneInstantCommand("Please open Safari.", "macos"),
+    ).toMatchObject({
+      verb: "open_app",
+      args: { app: "Safari" },
+    });
+    expect(
+      matchStandaloneInstantCommand("打开 B站", "macos"),
+    ).toMatchObject({
+      verb: "open_url",
+      args: { url: "https://www.bilibili.com" },
+    });
+    expect(
+      matchStandaloneInstantCommand("open https://linear.app", "windows"),
+    ).toMatchObject({
+      verb: "open_url",
+      args: { url: "https://linear.app" },
+    });
+
+    // Compound multi-step utterances MUST never match as standalone instant commands.
+    expect(
+      matchStandaloneInstantCommand("打开计算器算 55+55", "macos"),
+    ).toBeUndefined();
+    expect(
+      matchStandaloneInstantCommand("打开计算器帮我算一下 12+34", "macos"),
+    ).toBeUndefined();
+    expect(
+      matchStandaloneInstantCommand("打开浏览器搜索今天的天气", "macos"),
+    ).toBeUndefined();
+    expect(
+      matchStandaloneInstantCommand("Open Calculator and compute 55+55", "macos"),
+    ).toBeUndefined();
+    expect(
+      matchStandaloneInstantCommand("打开系统设置", "macos"),
+    ).toBeUndefined();
   });
 });

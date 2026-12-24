@@ -275,6 +275,78 @@ export function isSpokenContinue(text: string): boolean {
   );
 }
 
+const CONVERSATIONAL_NON_ACTION_RE =
+  /^(?:(?:hello|hi|hey|good (?:morning|afternoon|evening|night)|who are you|what(?:'s| is) your name|how are you|what time is it|what(?:'s| is) the weather|tell me a (?:joke|story)|can you hear me|testing(?: 1 2 3)?)\b|\u4f60\u597d(?:\u5440|\u554a)?|\u60a8\u597d|\u55e8|\u54c8\u55bd|\u65e9\u4e0a\u597d|\u4e0b\u5348\u597d|\u665a\u4e0a\u597d|\u4f60\u662f\u8c01|\u4f60\u53eb\u4ec0\u4e48(?:\u540d\u5b57)?|\u73b0\u5728\u51e0\u70b9(?:\u4e86)?|\u4eca\u5929(?:\u5929\u6c14|\u661f\u671f\u51e0|\u51e0\u53f7)|\u8bb2\u4e2a\u7b11\u8bdd|\u80fd\u542c\u5230(?:\u6211\u8bf4\u8bdd)?\u5417|\u5728\u5417)[\s,.!?\u3002\uff0c\uff01\uff1f]*$/iu;
+
+const ZH_EXPLICIT_DESKTOP_ACTION_RE =
+  /^(?:(?:\u8bf7|\u5e2e\u6211|\u8bf7\u5e2e\u6211|\u9ebb\u70e6(?:\u4f60)?|\u5e2e\u5fd9|\u5148|\u518d|\u63a5\u7740|\u73b0\u5728|\u7acb\u523b|\u9a6c\u4e0a|\u5feb|\u53bb|\u7ed9\u6211|\u66ff\u6211)[\s,\uff0c]*)*(?:(?:\u6253\u5f00|\u542f\u52a8|\u5f00\u542f|\u8fd0\u884c|\u5173\u95ed|\u5173\u6389|\u9000\u51fa|\u70b9\u51fb|\u70b9\u4e00\u4e0b|\u70b9\u5f00|\u5355\u51fb|\u53cc\u51fb|\u53f3\u952e|\u6309\u4f4f|\u62d6\u52a8|\u62d6\u62fd|\u62d6\u5230|\u79fb\u52a8\u5230?|\u6eda\u52a8|\u5f80\u4e0b\u7ffb|\u5f80\u4e0a\u7ffb|\u4e0b\u6ed1|\u4e0a\u6ed1|\u8f93\u5165|\u6253\u5b57|\u586b\u5165|\u586b\u5199|\u5199\u5165|\u6309\u4e0b|\u6309\u4e00\u4e0b|\u641c\u7d22|\u67e5\u627e|\u5207\u6362\u5230?|\u5207\u5230|\u5207\u56de|\u56de\u5230|\u805a\u7126|\u590d\u5236|\u7c98\u8d34|\u526a\u5207|\u5168\u9009|\u4fdd\u5b58|\u5220\u9664|\u65b0\u5efa|\u521b\u5efa|\u53d1\u9001|\u63d0\u4ea4|\u6700\u5927\u5316|\u6700\u5c0f\u5316|\u5237\u65b0|\u622a\u56fe|\u622a\u5c4f|\u653e\u5927|\u7f29\u5c0f|\u8ba1\u7b97|\u7b97\u4e00\u4e0b|\u7b97\u4e00\u7b97|\u770b(?:\u4e00)?\u4e0b\u5c4f\u5e55|\u770b\u770b\u5c4f\u5e55|\u770b\u5c4f\u5e55|\u5708\u51fa|\u6807\u51fa|\u9ad8\u4eae).+|\u628a.{1,40}(?:\u6253\u5f00|\u5173\u6389|\u5173\u95ed|\u9000\u51fa|\u70b9\u5f00|\u70b9\u51fb|\u62d6\u5230|\u79fb\u5230|\u586b\u5165|\u586b\u5199|\u8f93\u5165|\u6539\u6210|\u8bbe\u4e3a|\u53d1\u7ed9|\u4fdd\u5b58|\u5220\u9664).*|\u5728.{1,36}(?:\u91cc|\u4e2d|\u4e0a|\u5185)?\s*(?:\u8f93\u5165|\u641c\u7d22?|\u67e5\u627e|\u70b9\u51fb|\u70b9|\u6253\u5f00|\u5199|\u586b|\u7b97).+)$/u;
+
+const EN_EXPLICIT_DESKTOP_ACTION_RE =
+  /^(?:(?:please|can you|could you|would you|help me|go ahead and)\s+)*(?:open|launch|start|quit|close|click|tap|double[- ]click|right[- ]click|press|type|enter|fill|write|scroll|drag|move|switch\s+to|focus|search(?:\s+for)?|find|select|copy|paste|save|refresh|reload|maximize|minimize|calculate|compute|check\s+(?:the\s+|my\s+)?screen|look\s+at\s+(?:the\s+|my\s+)?screen|inspect\s+(?:the\s+|my\s+)?screen)\s+\S+/iu;
+
+const PERMISSION_OR_META_HOWTO_RE =
+  /^(?:\u5982\u4f55|\u600e\u4e48|\u4e3a\u4ec0\u4e48|\u89e3\u91ca|\u521a\u624d|\u4e0a\u4e00\u6761|\u4e4b\u524d|how (?:do|can|to)\b|what did\b|why\b|explain\b)|(?:\u8981?\u600e\u4e48(?:\u505a|\u5f00|\u5f00\u542f|\u6388\u6743|\u8bbe\u7f6e)|\u5982\u4f55(?:\u5f00\u542f|\u6388\u6743|\u8bbe\u7f6e)|\u5728\u54ea(?:\u91cc)?(?:\u5f00|\u5f00\u542f|\u6388\u6743|\u8bbe\u7f6e))/iu;
+
+const READONLY_SCREEN_OVERRIDE_RE =
+  /(?:\u4e0d\u8981\u64cd\u4f5c|\u522b\u64cd\u4f5c|\u4e0d\u8981\u70b9|\u53ea\u544a\u8bc9\u6211|without (?:clicking|acting|operating)|do not (?:click|act|operate))/iu;
+
+const SCREEN_OBSERVATION_INTENT_RE =
+  /(?:\u5c4f\u5e55\u4e0a|\u5c4f\u5e55\u4e2d|\u770b\u5c4f\u5e55|\u770b\u4e00?\u4e0b\u5c4f\u5e55|\u770b\u770b\u5c4f\u5e55|\u5f53\u524d\u7a97\u53e3|\u8bf7?\u5708\u51fa|\u5e2e\u6211\u5708|\u6807\u51fa|\u9ad8\u4eae|\u5728\u5c4f\u5e55|\u5f53\u524d\u9875\u9762)|\b(?:on (?:my |the )?screen|on[- ]screen|current window|circle|highlight|read (?:.*?\s+)?on (?:my |the )?screen|read (?:my |the )?screen|look at (?:my |the )?screen|check (?:my |the )?screen|inspect (?:my |the )?screen)\b/iu;
+
+/**
+ * Deterministic check for whether an utterance asks to inspect, read, or
+ * visually annotate the live screen (requires Screen Recording, not necessarily
+ * Accessibility actuation).
+ */
+export function hasScreenObservationIntent(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  if (
+    isAmbientBackchannelOrNonCommand(trimmed, false) ||
+    isSpokenStop(trimmed, false) ||
+    isSpokenContinue(trimmed) ||
+    retractsSpokenAction(trimmed) ||
+    CONVERSATIONAL_NON_ACTION_RE.test(trimmed) ||
+    PERMISSION_OR_META_HOWTO_RE.test(trimmed)
+  ) {
+    return false;
+  }
+  return SCREEN_OBSERVATION_INTENT_RE.test(trimmed);
+}
+
+/**
+ * Deterministic check for whether a final human voice transcript expresses an
+ * explicit desktop GUI action or screen inspection request (used to prevent
+ * false `missing_explicit_action_intent` denials when a Realtime LLM omits
+ * `user_requested_action`, and to dispatch unambiguous GUI turns immediately on
+ * final transcription without waiting 3-4s for cloud LLM tool-call generation).
+ */
+export function hasExplicitDesktopActionIntent(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  if (
+    isAmbientBackchannelOrNonCommand(trimmed, false) ||
+    isSpokenStop(trimmed, false) ||
+    isSpokenContinue(trimmed) ||
+    retractsSpokenAction(trimmed) ||
+    CONVERSATIONAL_NON_ACTION_RE.test(trimmed) ||
+    PERMISSION_OR_META_HOWTO_RE.test(trimmed)
+  ) {
+    return false;
+  }
+  const effective = extractEffectiveSpokenInstruction(trimmed);
+  if (
+    PERMISSION_OR_META_HOWTO_RE.test(effective) ||
+    READONLY_SCREEN_OVERRIDE_RE.test(effective)
+  ) {
+    return false;
+  }
+  return (
+    ZH_EXPLICIT_DESKTOP_ACTION_RE.test(effective) ||
+    EN_EXPLICIT_DESKTOP_ACTION_RE.test(effective)
+  );
+}
+
 const MODIFIER_ALIASES: Readonly<Record<string, string>> = {
   cmd: "cmd",
   command: "cmd",

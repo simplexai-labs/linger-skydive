@@ -38,6 +38,10 @@ export interface LiveParams {
   readonly motionFrameJpegQuality: number;
   readonly postActionSettleMs: number;
   readonly postActionFreshTimeoutMs: number;
+  /** Time window (ms) within which a speculative instant open/clear satisfies a standalone final utterance. */
+  readonly instantDedupWindowMs: number;
+  /** Consecutive `stale_context` GUI failure steps before failing fast when capture fails to advance. */
+  readonly maxConsecutiveStaleContextSteps: number;
   readonly watchMinIntervalMs: number;
   readonly watchMinChangeRatio: number;
   readonly watchPostActionCooldownMs: number;
@@ -107,8 +111,10 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   frameJpegQuality: 65,
   motionFrameMaxEdge: 640,
   motionFrameJpegQuality: 50,
-  postActionSettleMs: T.postActionSettleMs,
+  postActionSettleMs: 90,
   postActionFreshTimeoutMs: T.postActionFreshTimeoutMs,
+  instantDedupWindowMs: 12_000,
+  maxConsecutiveStaleContextSteps: 2,
   watchMinIntervalMs: T.watchMinIntervalMs,
   watchMinChangeRatio: T.watchMinChangeRatio,
   watchPostActionCooldownMs: T.watchPostActionCooldownMs,

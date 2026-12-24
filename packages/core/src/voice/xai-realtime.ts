@@ -7,9 +7,15 @@ import {
 } from "../transport/tls-ws-client.js";
 import { Pcm16FrameChunker } from "./resampler.js";
 import {
+  clampVoiceToolMode,
   VoiceToolAuthorizer,
   VoiceToolExecutionQueue,
 } from "./tool-authorizer.js";
+import {
+  extractEffectiveSpokenInstruction,
+  hasExplicitDesktopActionIntent,
+  isSpokenStop,
+} from "./voice-intent-router.js";
 import {
   RealtimeInputTranscript,
   summarizeVoiceTurnResult,
@@ -79,6 +85,7 @@ export interface XaiRealtimeVoiceSessionOptions {
   readonly sessionTimeoutMs?: number;
   readonly allowCustomEndpoint?: boolean;
   readonly allowInsecureLoopbackWsForTesting?: boolean;
+  readonly earlyActionDispatch?: boolean;
   readonly logger?: SkydiveLogger;
   readonly getUserMode: () => SkydiveMode;
   readonly getPlayedMs?: () => number | undefined;
@@ -330,6 +337,14 @@ export class XaiRealtimeVoiceSession {
   #textCallSeq = 0;
   #pendingFollowUpResponse = false;
   #responseEpoch = 0;
+  #earlyDispatchedTurn?: {
+    readonly inputId: string;
+    readonly epoch: number;
+    readonly promise: Promise<
+      | { readonly stale: true }
+      | { readonly stale: false; readonly value: TurnRunResult }
+    >;
+  };
   #pendingInputEdit:
     | {
         responseId?: string;
@@ -483,6 +498,7 @@ export class XaiRealtimeVoiceSession {
     this.#authorizer.revokeAll();
     // Always cancel ALL queued/pending tools across `response.done` boundaries (`R2-P0-04`).
     this.#responseEpoch += 1;
+    this.#earlyDispatchedTurn = undefined;
     this.#conversationInput = undefined;
     this.#pendingFollowUpResponse = false;
     this.#toolQueue.cancelAllPending();
@@ -574,6 +590,7 @@ export class XaiRealtimeVoiceSession {
     this.#input.resetSocket();
     this.#lastInputId = undefined;
     this.#responseEpoch += 1;
+    this.#earlyDispatchedTurn = undefined;
     this.#response = undefined;
     this.#conversationInput = undefined;
     this.#pendingFollowUpResponse = false;
@@ -893,6 +910,77 @@ export class XaiRealtimeVoiceSession {
           this.#conversationInput = { id: input.id, text: input.text };
         this.#lastInputId = input.id;
         this.#options.onTranscript?.(input.text, true);
+
+        if (isSpokenStop(input.text, true)) {
+          this.#authorizer.revokeAll();
+          this.bargeIn({ localSpeech: false });
+          this.#options.onStopRequested("user_stop");
+          return;
+        }
+
+        if (
+          this.#options.earlyActionDispatch !== false &&
+          hasExplicitDesktopActionIntent(input.text)
+        ) {
+          const approvedUserMode = this.#options.getUserMode();
+          const effectiveMode = clampVoiceToolMode(
+            approvedUserMode,
+            "skydive_act",
+          );
+          if (effectiveMode) {
+            if (
+              this.#response &&
+              !this.#response.canceled &&
+              this.#response.inputId === input.id &&
+              !this.#response.afterTool
+            ) {
+              this.#response.silenced = true;
+              this.#response.heldAudio.length = 0;
+            }
+            const earlyCallId = `early-${input.id}`;
+            const earlyInstruction = extractEffectiveSpokenInstruction(
+              input.text,
+            );
+            const dispatchedEpoch = this.#responseEpoch;
+            const ticket = {
+              sessionId: this.#options.sessionId,
+              generation: this.#options.generation,
+              responseId:
+                this.#response?.inputId === input.id
+                  ? this.#response.id
+                  : `early-resp-${input.id}`,
+              callId: earlyCallId,
+            };
+            const promise = this.#toolQueue.enqueue(ticket, async () => {
+              if (this.#options.getUserMode() !== approvedUserMode) {
+                return {
+                  turnId: `denied-${earlyCallId}`,
+                  ok: false,
+                  records: [],
+                  parseErrors: [],
+                  error: "mode_changed",
+                };
+              }
+              const toolAbort = new AbortController();
+              this.#inFlightToolAborts.add(toolAbort);
+              try {
+                return await this.#options.onExecuteTurn({
+                  instruction: earlyInstruction,
+                  mode: effectiveMode,
+                  callId: earlyCallId,
+                  signal: toolAbort.signal,
+                });
+              } finally {
+                this.#inFlightToolAborts.delete(toolAbort);
+              }
+            });
+            this.#earlyDispatchedTurn = {
+              inputId: input.id,
+              epoch: dispatchedEpoch,
+              promise,
+            };
+          }
+        }
         return;
       }
 
@@ -905,6 +993,12 @@ export class XaiRealtimeVoiceSession {
         const isUpdate = typeof metadata?.update_id === "string";
         const toolsAllowed = metadata?.tools !== "none" && !isUpdate;
         const boundInputId = isUpdate ? undefined : this.#lastInputId;
+        const afterTool = metadata?.tool_result === "true";
+        const hasEarlyTurnForInput =
+          !afterTool &&
+          boundInputId !== undefined &&
+          this.#earlyDispatchedTurn?.inputId === boundInputId &&
+          this.#earlyDispatchedTurn.epoch === this.#responseEpoch;
         if (toolsAllowed && boundInputId) {
           this.#authorizer.bindActiveGrantToResponse(respId, boundInputId);
         }
@@ -914,7 +1008,7 @@ export class XaiRealtimeVoiceSession {
           id: respId,
           isBackgroundUpdate: isUpdate,
           toolsAllowed,
-          afterTool: metadata?.tool_result === "true",
+          afterTool,
           inputId: boundInputId,
           itemId: undefined,
           audioStarted: false,
@@ -925,7 +1019,7 @@ export class XaiRealtimeVoiceSession {
           heldText: "",
           heldAudio: [],
           markupBuf: undefined,
-          silenced: false,
+          silenced: hasEarlyTurnForInput,
           repeatBuf: undefined,
           assistantText: "",
         };
@@ -1253,9 +1347,12 @@ export class XaiRealtimeVoiceSession {
         ? parsedArgs.mode
         : undefined;
 
+    const rawFlag = parsedArgs.user_requested_action;
+    const activeTranscript = this.#authorizer.activeGrantTranscript ?? "";
     const userRequestedAction =
-      parsedArgs.user_requested_action === true ||
-      parsedArgs.user_requested_action === "true";
+      rawFlag === true ||
+      rawFlag === "true" ||
+      hasExplicitDesktopActionIntent(activeTranscript);
 
     // Native and written calls must belong to the response's original input.
     if (this.#response !== resp || resp.canceled) return;
@@ -1371,34 +1468,47 @@ export class XaiRealtimeVoiceSession {
 
     const effectiveMode = decision.effectiveMode;
     const dispatchedEpoch = this.#responseEpoch;
-    void this.#toolQueue
-      .enqueue(ticket, async () => {
-        // Never reinterpret a queued dry run as an action in a newer mode.
-        if (
-          !effectiveMode ||
-          this.#options.getUserMode() !== approvedUserMode
-        ) {
-          return {
-            turnId: `denied-${callId}`,
-            ok: false,
-            records: [],
-            parseErrors: [],
-            error: "mode_changed",
-          };
-        }
-        const toolAbort = new AbortController();
-        this.#inFlightToolAborts.add(toolAbort);
-        try {
-          return await this.#options.onExecuteTurn({
-            instruction,
-            mode: effectiveMode,
-            callId,
-            signal: toolAbort.signal,
-          });
-        } finally {
-          this.#inFlightToolAborts.delete(toolAbort);
-        }
-      })
+    const matchingEarly =
+      decision.toolName === "skydive_act" &&
+      resp.inputId !== undefined &&
+      this.#earlyDispatchedTurn?.inputId === resp.inputId &&
+      this.#earlyDispatchedTurn.epoch === dispatchedEpoch
+        ? this.#earlyDispatchedTurn
+        : undefined;
+    if (matchingEarly) {
+      this.#earlyDispatchedTurn = undefined;
+    }
+    const executionPromise = matchingEarly
+      ? matchingEarly.promise
+      : this.#toolQueue.enqueue(ticket, async () => {
+          // Never reinterpret a queued dry run as an action in a newer mode.
+          if (
+            !effectiveMode ||
+            this.#options.getUserMode() !== approvedUserMode
+          ) {
+            return {
+              turnId: `denied-${callId}`,
+              ok: false,
+              records: [],
+              parseErrors: [],
+              error: "mode_changed",
+            };
+          }
+          const toolAbort = new AbortController();
+          this.#inFlightToolAborts.add(toolAbort);
+          try {
+            return await this.#options.onExecuteTurn({
+              instruction,
+              mode: effectiveMode,
+              callId,
+              signal: toolAbort.signal,
+            });
+          } finally {
+            this.#inFlightToolAborts.delete(toolAbort);
+          }
+        });
+
+    void executionPromise
       .then((outcome) => {
         const set = this.#pendingCallsByResponse.get(resp.id);
         set?.delete(callId);

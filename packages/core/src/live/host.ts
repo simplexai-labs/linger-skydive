@@ -98,6 +98,8 @@ import {
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
 import { SkydiveControlServer } from "../transport/uds-server.js";
 import {
+  hasExplicitDesktopActionIntent,
+  hasScreenObservationIntent,
   isSpokenStop,
   VoiceSessionController,
   type SkydiveVoiceRuntimeConfig,
@@ -124,6 +126,7 @@ import type {
   LiveSettingUpdateReply,
   LiveSkydiveHostOptions,
   LiveTurnParseError,
+  SkydivePermissionBlockInfo,
 } from "./host/types.js";
 import { LiveLoop } from "./loop.js";
 import {
@@ -164,6 +167,7 @@ export type {
   LiveSettingUpdateReply,
   LiveSkydiveHostOptions,
   LiveTurnParseError,
+  SkydivePermissionBlockInfo,
 } from "./host/types.js";
 
 const DEFAULT_SPEAKER_ECHO_TAIL_MS = 450;
@@ -516,6 +520,13 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #lastError: string | undefined;
   #lastVoiceWarning: string | undefined;
+  #companionReportedPermissions = false;
+  readonly #hostPermissionChecker:
+    | (() => Partial<SkydivePermissionsStatus> | undefined)
+    | undefined;
+  readonly #onPermissionBlocked:
+    | ((info: SkydivePermissionBlockInfo) => void | Promise<void>)
+    | undefined;
   #permissions: SkydivePermissionsStatus = {
     screen_recording: "not_determined",
     accessibility: "denied",
@@ -539,6 +550,8 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#enabled = options.enabled ?? true;
     this.#allowHardwareVerifiedSpeakerFullDuplex =
       options.allowHardwareVerifiedSpeakerFullDuplex ?? true;
+    this.#hostPermissionChecker = options.hostPermissionChecker;
+    this.#onPermissionBlocked = options.onPermissionBlocked;
 
     if (options.storagePath !== undefined || options.dbPath !== undefined) {
       this.#storage = {
@@ -693,6 +706,15 @@ export class LiveSkydiveHost extends EventEmitter {
       receiptTimeoutMs: this.#params.receiptTimeoutMs,
       isSecureInputActive: () =>
         this.#privacyHoldActive || this.#composition.secureInput,
+      isScreenCaptureAvailable: () => {
+        const eff = this.#resolveEffectivePermissions();
+        if (!eff.known) return !this.#screenSuspended;
+        return (
+          eff.status.screen_recording === "granted" &&
+          !eff.status.relaunch_required &&
+          !this.#screenSuspended
+        );
+      },
       onRequestWakeCapture: (reason) => {
         if (this.#companionConnected && this.#server.isClientConnected) {
           this.#requestImmediateCompanionFrame(reason);
@@ -822,13 +844,14 @@ export class LiveSkydiveHost extends EventEmitter {
       metrics: this.#metrics,
       logger: liveLogger,
       clock: this.#clock,
-      instantExecutor: async (cmd) => {
+      instantExecutor: async (cmd, partialText) => {
         const exec = this.#customExecutor ?? this.#executor;
-        await exec.execute(
+        const res = await exec.execute(
           cmd,
           this.#frameStore.latest(),
           new AbortController().signal,
         );
+        this.#loop.recordInstantCommand(partialText ?? cmd.raw, cmd, res);
       },
       onArchiveOnlyFrame: (frame) => {
         this.#loop.history.recordFrame(frame, "watch_archive");
@@ -936,7 +959,10 @@ export class LiveSkydiveHost extends EventEmitter {
         const trimmed = text.trim();
         if (!trimmed) return;
         if (!isFinal) {
-          if (this.#settings.speculativeVoicePrefetch) {
+          if (
+            this.#settings.speculativeVoicePrefetch &&
+            !this.#hasKnownPermissionBlockForMode(this.#settings.mode)
+          ) {
             void this.#triggerRouter.onPartialTranscript(trimmed);
           }
           return;
@@ -970,7 +996,12 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#releaseSpeechHold();
       },
       onSpeculativeTranscript: (text) => {
-        if (!this.#settings.speculativeVoicePrefetch) return;
+        if (
+          !this.#settings.speculativeVoicePrefetch ||
+          this.#hasKnownPermissionBlockForMode(this.#settings.mode)
+        ) {
+          return;
+        }
         void this.#triggerRouter.onPartialTranscript(text);
       },
       onExecuteDelegatedTurn: async (req) => {
@@ -1214,6 +1245,14 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#launcher.returning = false;
     this.#triggerRouter.setEscPaused(false);
     this.wakeCapture("capsule_open");
+    if (
+      !this.#screenSuspended &&
+      (this.#frameStore.latest() === undefined ||
+        this.#clock() - (this.#frameStore.latest()?.ts ?? 0) > 1_000)
+    ) {
+      this.#requestImmediateCompanionFrame("capsule_open");
+    }
+    this.#voice.prewarmRealtimeSession();
     const opensWithVoice =
       !this.#hostMic &&
       !this.#privacyHoldActive &&
@@ -1225,7 +1264,15 @@ export class LiveSkydiveHost extends EventEmitter {
       ...(opensWithVoice ? { focus_composer: false } : {}),
       anchor,
     });
-    if (
+    const openBlock = this.#evaluatePermissionBlock({
+      text: "",
+      mode: this.#settings.mode,
+      source: "open",
+      checkMic: opensWithVoice,
+    });
+    if (openBlock) {
+      this.#notifyPermissionBlocked(openBlock, { showReplyBubble: false });
+    } else if (
       opensWithVoice &&
       (this.#companionMicState === "off" ||
         this.#companionMicState === "unavailable")
@@ -2709,9 +2756,79 @@ export class LiveSkydiveHost extends EventEmitter {
       readonly fromSpeech?: boolean;
       readonly allowSpokenReply?: boolean;
       readonly taskId?: number;
+      readonly requiresVision?: boolean;
     } = {},
   ): Promise<LiveHostTurnResult> {
+    const taskStartedAt = this.#clock();
     this.#triggerRouter.setEscPaused(false);
+    const targetMode = options.mode ?? this.#settings.mode;
+    const permBlock = this.#evaluatePermissionBlock({
+      text,
+      mode: targetMode,
+      source,
+      requiresVision: options.requiresVision,
+      checkMic: source === "voice",
+    });
+    if (permBlock) {
+      const turnId = `perm-blocked-${randomUUID()}`;
+      const primaryError = permBlock.relaunchRequired
+        ? "screen_recording_relaunch_required"
+        : permBlock.missing.includes("screen_recording")
+          ? "screen_recording_denied"
+          : permBlock.missing.includes("accessibility")
+            ? "accessibility_denied"
+            : "microphone_denied";
+      this.#lastError = primaryError;
+      this.#notifyPermissionBlocked(permBlock, { showReplyBubble: true });
+      const elapsedMs = Math.max(0, this.#clock() - taskStartedAt);
+      this.#logger.warn("skydive.live.permission_blocked", {
+        turnId,
+        mode: targetMode,
+        source,
+        missing: permBlock.missing,
+        relaunchRequired: permBlock.relaunchRequired,
+        elapsedMs,
+      });
+      this.#hostEvents.publish({
+        kind: "turn.failed",
+        summary: `Turn blocked by missing permission (${primaryError})`,
+        metadata: {
+          turnId,
+          ok: false,
+          mode: targetMode,
+          actionsExecuted: 0,
+          errorCode: "permission_denied",
+        },
+      });
+      this.#logger.info("skydive.turn_finished", {
+        ok: false,
+        cancelled: false,
+        turns: 0,
+        total_ms: elapsedMs,
+        error: primaryError,
+        full_duplex: this.getFullDuplexRuntimeSnapshot(),
+      });
+      this.#emitStatus();
+      return {
+        turnId,
+        ok: false,
+        status: "paused",
+        errorCode: "permission_denied",
+        error: primaryError,
+        records: [],
+        parseErrors: [],
+        telemetry: {
+          turnsUsed: 0,
+          totalMs: elapsedMs,
+          inputTokens: 0,
+          outputTokens: 0,
+          parseErrorCount: 0,
+          emptyActionCount: 0,
+          validationRetryCount: 0,
+        },
+      };
+    }
+
     this.wakeCapture("turn_started");
 
     const prevMode = this.#settings.mode;
@@ -3170,6 +3287,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#server.on("disconnected", () => {
       this.#hostMic?.finish?.(false);
       this.#companionConnected = false;
+      this.#companionReportedPermissions = false;
       this.#companionCapabilities.clear();
       this.#negotiatedCapabilities = negotiateSkydiveCapabilities(
         DEFAULT_HOST_CAPABILITIES,
@@ -3391,6 +3509,18 @@ export class LiveSkydiveHost extends EventEmitter {
         };
         if (msg.data.visible || msg.data.working) {
           this.wakeCapture("companion_capsule_visible");
+          if (
+            !wasVisible &&
+            msg.data.visible &&
+            !this.#screenSuspended &&
+            (this.#frameStore.latest() === undefined ||
+              this.#clock() - (this.#frameStore.latest()?.ts ?? 0) > 1_000)
+          ) {
+            this.#requestImmediateCompanionFrame("companion_capsule_visible");
+          }
+          if (!wasVisible && msg.data.visible) {
+            this.#voice.prewarmRealtimeSession();
+          }
         } else if (wasVisible && !this.isRunning) {
           void this.drainAndHibernateCapture("companion_capsule_hidden");
         } else {
@@ -3426,9 +3556,20 @@ export class LiveSkydiveHost extends EventEmitter {
           status.screen_recording !== "granted" &&
           (this.#permissions.screen_recording === "granted" ||
             this.#frameRing.latestComplete() !== undefined);
+        this.#companionReportedPermissions = true;
         this.#permissions = status;
         this.#screenSuspended = status.screen_recording !== "granted";
         if (this.#screenSuspended) this.#frameRing.clearSensitive();
+        if (!this.#screenSuspended && this.#lastError?.endsWith("_denied")) {
+          const remaining = this.#evaluatePermissionBlock({
+            text: "",
+            mode: this.#settings.mode,
+            source: "open",
+          });
+          if (!remaining) {
+            this.#lastError = undefined;
+          }
+        }
         if (lostScreen) {
           void this.#loop.stop("screen_permission_revoked");
         }
@@ -3498,7 +3639,10 @@ export class LiveSkydiveHost extends EventEmitter {
       case "voice.partial_transcript": {
         if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
         if (this.#voice.handleStopPartial(msg.data.partial_text)) break;
-        if (this.#settings.speculativeVoicePrefetch) {
+        if (
+          this.#settings.speculativeVoicePrefetch &&
+          !this.#hasKnownPermissionBlockForMode(this.#settings.mode)
+        ) {
           void this.#triggerRouter.onPartialTranscript(msg.data.partial_text);
         }
         break;
@@ -3827,6 +3971,167 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#triggerRouter.setUserSpeaking(true);
     if (this.isRunning) {
       this.#loop.softPause(true);
+    }
+  }
+
+  #resolveEffectivePermissions(): {
+    readonly known: boolean;
+    readonly status: SkydivePermissionsStatus;
+  } {
+    const hostOverride = this.#hostPermissionChecker?.();
+    const hasHostOverride =
+      hostOverride !== undefined &&
+      (hostOverride.screen_recording !== undefined ||
+        hostOverride.accessibility !== undefined ||
+        hostOverride.microphone !== undefined ||
+        hostOverride.relaunch_required !== undefined);
+    const known = this.#companionReportedPermissions || hasHostOverride;
+    if (!hasHostOverride) {
+      return { known, status: this.#permissions };
+    }
+    // Prefer companion-observed state when connected unless either side sees a denial/relaunch requirement.
+    const mergeGrant = (
+      comp: SkydivePermissionsStatus["screen_recording"],
+      hostVal: SkydivePermissionsStatus["screen_recording"] | undefined,
+    ): SkydivePermissionsStatus["screen_recording"] => {
+      if (!this.#companionReportedPermissions) {
+        return hostVal ?? comp;
+      }
+      if (hostVal === undefined) return comp;
+      if (comp !== "granted") return comp;
+      return hostVal;
+    };
+    return {
+      known,
+      status: {
+        screen_recording: mergeGrant(
+          this.#permissions.screen_recording,
+          hostOverride.screen_recording,
+        ),
+        accessibility:
+          !this.#companionReportedPermissions
+            ? (hostOverride.accessibility ?? this.#permissions.accessibility)
+            : this.#permissions.accessibility !== "granted"
+              ? this.#permissions.accessibility
+              : (hostOverride.accessibility ?? this.#permissions.accessibility),
+        microphone: mergeGrant(
+          this.#permissions.microphone,
+          hostOverride.microphone,
+        ),
+        relaunch_required: Boolean(
+          this.#permissions.relaunch_required || hostOverride.relaunch_required,
+        ),
+      },
+    };
+  }
+
+  #hasKnownPermissionBlockForMode(mode: SkydiveMode): boolean {
+    return (
+      this.#evaluatePermissionBlock({
+        text: "",
+        mode,
+        source: "open",
+      }) !== undefined
+    );
+  }
+
+  #evaluatePermissionBlock(params: {
+    readonly text: string;
+    readonly mode: SkydiveMode;
+    readonly source: LiveTaskSource | "open";
+    readonly requiresVision?: boolean;
+    readonly checkMic?: boolean;
+  }): SkydivePermissionBlockInfo | undefined {
+    if (params.mode === "dry-run") return undefined;
+    const { known, status } = this.#resolveEffectivePermissions();
+    if (!known) return undefined;
+
+    let needsScreen = params.requiresVision !== false;
+    let needsAccessibility =
+      params.mode === "drive" || params.mode === "background";
+
+    if (params.source !== "open" && params.text.trim().length > 0) {
+      const trimmed = params.text.trim();
+      const isAction = hasExplicitDesktopActionIntent(trimmed);
+      const isScreenObs = hasScreenObservationIntent(trimmed);
+      if (!isAction && !isScreenObs) {
+        // Pure conversational Q&A, recall, or permission-help questions remain
+        // available in text-only sessions without interrupting on Screen/AX TCC.
+        needsScreen = false;
+        needsAccessibility = false;
+      } else if (!isAction && isScreenObs) {
+        // View-only screen questions ("read the code on my screen", "请圈出日期")
+        // only require Screen Recording, not Accessibility actuation.
+        needsAccessibility = false;
+      }
+    }
+
+    const missing: SkydivePermissionName[] = [];
+    if (needsScreen && status.screen_recording !== "granted") {
+      missing.push("screen_recording");
+    }
+    if (needsAccessibility && status.accessibility !== "granted") {
+      missing.push("accessibility");
+    }
+    if (params.checkMic === true && status.microphone === "denied") {
+      missing.push("microphone");
+    }
+    const relaunchRequired =
+      needsScreen && status.relaunch_required === true;
+    if (missing.length === 0 && !relaunchRequired) {
+      return undefined;
+    }
+    return {
+      missing,
+      relaunchRequired,
+      mode: params.mode,
+      source: params.source,
+      permissions: status,
+    };
+  }
+
+  #notifyPermissionBlocked(
+    info: SkydivePermissionBlockInfo,
+    ui: { readonly showReplyBubble: boolean },
+  ): void {
+    const namesZh: Record<SkydivePermissionName, string> = {
+      screen_recording: "\u5c4f\u5e55\u5f55\u5236 (Screen Recording)",
+      accessibility: "\u8f85\u52a9\u529f\u80fd (Accessibility)",
+      microphone: "\u9ea6\u514b\u98ce (Microphone)",
+    };
+    const missingList = info.missing.map((m) => namesZh[m]).join("\u3001");
+    const shortLabel = info.relaunchRequired
+      ? "\u8bf7\u91cd\u542f Linger \u4ee5\u5e94\u7528\u5c4f\u5e55\u5f55\u5236\u6743\u9650"
+      : `\u9700\u8981\u6388\u6743: ${info.missing
+          .map((m) =>
+            m === "screen_recording"
+              ? "\u5c4f\u5e55\u5f55\u5236"
+              : m === "accessibility"
+                ? "\u8f85\u52a9\u529f\u80fd"
+                : "\u9ea6\u514b\u98ce",
+          )
+          .join(" + ")}`;
+    const bubbleMessage = info.relaunchRequired
+      ? "\u5c4f\u5e55\u5f55\u5236\u6743\u9650\u5df2\u53d8\u66f4\uff0c\u8bf7\u91cd\u65b0\u542f\u52a8 Linger \u540e\u518d\u8bd5\u3002"
+      : `\u672a\u6388\u4e88 ${missingList} \u6743\u9650\uff0c\u5df2\u4e3a\u60a8\u6253\u5f00\u7cfb\u7edf\u8bbe\u7f6e\uff0c\u8bf7\u5f00\u542f Linger \u7684\u5f00\u5173\u540e\u91cd\u8bd5\u3002`;
+
+    if (this.#server.isClientConnected) {
+      this.#server.sendJson("computer.label.updated", {
+        state: "error",
+        label: shortLabel,
+      });
+      if (ui.showReplyBubble) {
+        this.#server.sendJson("say", {
+          text: bubbleMessage,
+          speak: false,
+        });
+      }
+    }
+    this.emit("permissionBlocked", info);
+    if (this.#onPermissionBlocked) {
+      void Promise.resolve(this.#onPermissionBlocked(info)).catch(
+        () => undefined,
+      );
     }
   }
 

@@ -1,4 +1,5 @@
 import type { SkydiveMode } from "../protocol/types.js";
+import { hasExplicitDesktopActionIntent } from "./voice-intent-router.js";
 
 export type VoiceToolName = "skydive_act" | "skydive_guide" | "skydive_stop";
 
@@ -198,6 +199,10 @@ export class VoiceToolAuthorizer {
     this.#activeGrant = undefined;
   }
 
+  get activeGrantTranscript(): string | undefined {
+    return this.#activeGrant?.transcript;
+  }
+
   onReplyCompleted(responseHadPendingTools: boolean): void {
     if (!responseHadPendingTools) {
       this.#activeGrant = undefined;
@@ -268,10 +273,11 @@ export class VoiceToolAuthorizer {
       grant.boundResponseId = respId;
     }
 
-    if (
-      params.toolName === "skydive_act" &&
-      params.userRequestedAction !== true
-    ) {
+    const hasExplicitIntent =
+      params.userRequestedAction === true ||
+      (params.userRequestedAction === undefined &&
+        hasExplicitDesktopActionIntent(grant.transcript));
+    if (params.toolName === "skydive_act" && !hasExplicitIntent) {
       return { authorized: false, reason: "missing_explicit_action_intent" };
     }
 

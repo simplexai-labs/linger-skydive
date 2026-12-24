@@ -57,7 +57,7 @@ import type {
 const DEFAULT_TASK_LEASE_TTL_MS = 60_000;
 const DEFAULT_OVERLAY_TTL_MS = 4_000;
 const DEFAULT_STALE_CONTEXT_META_WAIT_MS = 650;
-const DEFAULT_POST_OPEN_META_WAIT_MS = 300;
+const DEFAULT_POST_OPEN_META_WAIT_MS = 120;
 const DEFAULT_POST_OPEN_AX_ALIGN_WAIT_MS = 40;
 const HOLD_KEY_MIN_MS = 50;
 const HOLD_KEY_MAX_MS = 10_000;
@@ -145,6 +145,7 @@ export interface CompanionExecutorOptions {
   readonly staleContextFreshMetaTimeoutMs?: number;
   readonly postOpenFreshMetaTimeoutMs?: number;
   readonly isSecureInputActive?: () => boolean;
+  readonly isScreenCaptureAvailable?: () => boolean;
   readonly onRequestWakeCapture?: (reason: string) => void;
   readonly onBeforeDispatch?: (cmdId: string, summary: string) => void;
   readonly onAbortDispatch?: (cmdId: string) => void;
@@ -371,6 +372,7 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #staleContextFreshMetaTimeoutMs: number;
   readonly #postOpenFreshMetaTimeoutMs: number;
   readonly #isExternalSecureInput: (() => boolean) | undefined;
+  readonly #isScreenCaptureAvailable: (() => boolean) | undefined;
   readonly #onRequestWakeCapture: ((reason: string) => void) | undefined;
   readonly #onBeforeDispatch:
     | ((cmdId: string, summary: string) => void)
@@ -443,6 +445,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#postOpenFreshMetaTimeoutMs =
       options.postOpenFreshMetaTimeoutMs ?? DEFAULT_POST_OPEN_META_WAIT_MS;
     this.#isExternalSecureInput = options.isSecureInputActive;
+    this.#isScreenCaptureAvailable = options.isScreenCaptureAvailable;
     this.#onRequestWakeCapture = options.onRequestWakeCapture;
     this.#onBeforeDispatch = options.onBeforeDispatch;
     this.#onAbortDispatch = options.onAbortDispatch;
@@ -1117,6 +1120,15 @@ export class CompanionExecutor implements LiveExecutor {
           receipt.error === "stale_context" ||
           code === "stale_display_frame")
       ) {
+        if (this.#isScreenCaptureAvailable?.() === false) {
+          return this.#finishResult(
+            cmd,
+            startedAt,
+            false,
+            "screen_recording_denied",
+            built.landing,
+          );
+        }
         retriedContext = true;
         await this.#waitForFreshFrameMeta(
           frameSeq,
@@ -1397,6 +1409,9 @@ export class CompanionExecutor implements LiveExecutor {
           receipt.error === "stale_context" ||
           code === "stale_display_frame")
       ) {
+        if (this.#isScreenCaptureAvailable?.() === false) {
+          return { sent: true, ok: false, error: "screen_recording_denied" };
+        }
         retriedContext = true;
         await this.#waitForFreshFrameMeta(
           frameSeq,
@@ -1406,7 +1421,7 @@ export class CompanionExecutor implements LiveExecutor {
           signal,
           code === "stale_display_frame"
             ? "stale_display_frame_retry"
-            : "stale_context_retry",
+            : "stale_display_frame_retry",
         );
         continue;
       }

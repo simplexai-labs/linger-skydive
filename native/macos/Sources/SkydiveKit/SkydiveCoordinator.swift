@@ -1774,6 +1774,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             let rawAction = envelope.data["action"]?.stringValue ?? "prompt"
             let perm = SkydivePermissionKind(rawValue: rawPerm) ?? .screenRecording
             let action = SkydivePermissionAction(rawValue: rawAction) ?? .prompt
+            if perm != .microphone && (action == .prompt || action == .openSettings) {
+                DispatchQueue.main.async { [weak self] in
+                    self?.showGuide(automatic: false, permissionsOnly: true)
+                    self?.guideController?.watchPermission(perm)
+                }
+            }
             permissionsManager.handlePrompt(permission: perm, action: action) { [weak self] status in
                 guard let self else { return }
                 self.activateCapabilitiesForGrantedPermissions(status)

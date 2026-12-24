@@ -2889,4 +2889,184 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     expect(hdVertPeak).toBeGreaterThan(hdBg + 70);
     expect(hdHorizPeak).toBeGreaterThan(hdBg + 70);
   });
+
+  it("fails fast (<150ms) with permissionBlocked callback, capsule banner, and 0 VLM calls when Screen Recording or Accessibility is ungranted", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://host-permission-preflight",
+    });
+    let fastCalls = 0;
+    const blockedEvents: Array<{
+      readonly missing: readonly string[];
+      readonly relaunchRequired: boolean;
+      readonly source: string;
+    }> = [];
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      settings: { mode: "drive" },
+      onPermissionBlocked: (info) => {
+        blockedEvents.push({
+          missing: info.missing,
+          relaunchRequired: info.relaunchRequired,
+          source: info.source,
+        });
+      },
+      liveModel: {
+        async *streamFast() {
+          fastCalls += 1;
+          yield 'open_app "Calculator"\n';
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+    await host.start();
+
+    const companion = pair.createCompanionClient();
+    const receivedMessages: Array<{ type: string; data: unknown }> = [];
+    companion.on("message", (msg) => {
+      receivedMessages.push({ type: msg.type, data: msg.data });
+    });
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9191,
+      capabilities: ["protocol.v1.1", "mic_control", "turn_cancel"],
+    });
+    companion.sendEnvelope("permissions.status", {
+      screen_recording: "denied",
+      accessibility: "denied",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+
+    // Speculative partial speech must NOT execute blind instant open_app when permissions are ungranted.
+    companion.sendEnvelope("voice.partial_transcript", {
+      seq: 1,
+      partial_text: "打开计算器",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(
+      receivedMessages.some((m) => m.type === "computer.commands"),
+    ).toBe(false);
+
+    // Submitting a drive task fails fast with 0 VLM calls and triggers permissionBlocked + capsule error label/reply.
+    const t0 = performance.now();
+    const turn = await host.runTurn("打开计算器算 55+55", {
+      fromSpeech: true,
+    });
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(150);
+    expect(turn.ok).toBe(false);
+    expect(turn.errorCode).toBe("permission_denied");
+    expect(turn.error).toBe("screen_recording_denied");
+    expect(fastCalls).toBe(0);
+    expect(blockedEvents).toEqual([
+      {
+        missing: ["screen_recording", "accessibility"],
+        relaunchRequired: false,
+        source: "voice",
+      },
+    ]);
+    expect(
+      receivedMessages.some(
+        (m) =>
+          m.type === "computer.label.updated" &&
+          (m.data as { state?: string }).state === "error",
+      ),
+    ).toBe(true);
+    expect(receivedMessages.some((m) => m.type === "say")).toBe(true);
+
+    await host.stop();
+  });
+
+  it("wires speculative partial instant open_app into loop.recordInstantCommand so standalone final utterance completes in 0 VLM calls", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://host-instant-ledger-wiring",
+    });
+    let fastCalls = 0;
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      settings: { mode: "drive", speculativeVoicePrefetch: true },
+      liveModel: {
+        async *streamFast() {
+          fastCalls += 1;
+          yield 'open_app "Calculator"\n';
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+    await host.start();
+
+    const companion = pair.createCompanionClient();
+    let commandDispatches = 0;
+    companion.on("message", (msg) => {
+      if (msg.type === "computer.commands") {
+        commandDispatches += 1;
+        const data = msg.data as ComputerCommandsData;
+        companion.sendEnvelope("computer.command.results", {
+          cmd_id: data.cmd_id,
+          ok: true,
+          status: "executed",
+          lease_epoch: data.lease_epoch,
+        });
+      }
+    });
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9292,
+      capabilities: [
+        "protocol.v1.1",
+        "lease.actuator_epoch",
+        "mic_control",
+        "turn_cancel",
+      ],
+    });
+    companion.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+
+    companion.sendEnvelope("voice.partial_transcript", {
+      seq: 1,
+      partial_text: "打开计算器",
+    });
+    await vi.waitFor(() => {
+      expect(commandDispatches).toBe(1);
+    });
+
+    const res = await host.runTurn("打开计算器", { fromSpeech: true });
+    expect(res.ok).toBe(true);
+    expect(fastCalls).toBe(0);
+    expect(commandDispatches).toBe(1);
+
+    await host.stop();
+  });
 });

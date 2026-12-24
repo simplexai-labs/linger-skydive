@@ -16,6 +16,9 @@ final class GettingStartedTests: XCTestCase {
             XCTAssertFalse(GuidePermissionPrompt.needed(prompt, mode: .drive, permissions: denied))
         }
         XCTAssertTrue(GuidePermissionPrompt.needed("请点击登录", mode: .drive, permissions: viewOnly))
+        XCTAssertTrue(GuidePermissionPrompt.needed("打开计算器算 55+55", mode: .drive, permissions: denied))
+        XCTAssertTrue(GuidePermissionPrompt.needed("打开计算器", mode: .drive, permissions: viewOnly))
+        XCTAssertTrue(GuidePermissionPrompt.needed("Open Calculator", mode: .drive, permissions: viewOnly))
         XCTAssertFalse(GuidePermissionPrompt.needed("Click login", mode: .dryRun, permissions: denied))
     }
 

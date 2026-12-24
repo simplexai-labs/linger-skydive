@@ -18,6 +18,7 @@ import {
   isLiveGuiCommand,
   isLiveSpeculativeSafe,
   matchInstantLiveClear,
+  matchStandaloneInstantCommand,
   parseLiveCommand,
 } from "./grammar.js";
 import { LiveHistory, type LiveHistoryOptions } from "./history.js";
@@ -136,6 +137,7 @@ interface WaitWakeSignal {
 interface FastStepOutcome {
   readonly interrupted: boolean;
   readonly error?: unknown;
+  readonly fatalErrorReason?: string;
   readonly results: readonly LiveActionResult[];
   readonly executedInfos: readonly ExecutedLineInfo[];
   readonly deferredCount: number;
@@ -147,6 +149,41 @@ interface FastStepOutcome {
   readonly escalateReason?: string;
   readonly lastPointerLanding?: readonly [number, number];
   readonly ttftMs?: number;
+}
+
+interface RecentInstantEntry {
+  readonly command: LiveCommand;
+  readonly at: number;
+}
+
+const FATAL_PERMISSION_ERROR_RE =
+  /\b(?:tcc_denied|permission_denied|screen_recording_denied|screen_capture_denied|screen_recording_not_granted|accessibility_denied|accessibility_not_granted|not_authorized|assistive_access)\b|nack:tcc_denied|not allowed (?:to send keystrokes|assistive access)|osascript[\s\S]*\berror\s*1002\b|\(1002\)/i;
+
+const STALE_CONTEXT_ERROR_RE =
+  /\b(?:stale_context|stale_display_frame|no_frame_mapping)\b/i;
+
+function classifyFatalPermissionError(
+  error: string | undefined,
+): string | undefined {
+  if (!error) return undefined;
+  const trimmed = error.trim();
+  if (!trimmed) return undefined;
+  return FATAL_PERMISSION_ERROR_RE.test(trimmed) ? trimmed : undefined;
+}
+
+function isStaleContextError(error: string | undefined): boolean {
+  return Boolean(error && STALE_CONTEXT_ERROR_RE.test(error));
+}
+
+function canonicalInstantCommandKey(cmd: LiveCommand): string {
+  if (cmd.verb === "clear") return "clear";
+  if (cmd.verb === "open_app" && typeof cmd.args.app === "string") {
+    return `open_app:${cmd.args.app.trim().toLowerCase()}`;
+  }
+  if (cmd.verb === "open_url" && typeof cmd.args.url === "string") {
+    return `open_url:${cmd.args.url.trim().toLowerCase().replace(/\/$/, "")}`;
+  }
+  return cmd.raw.trim().toLowerCase();
 }
 
 function defaultTargetOs(): LiveTargetOs {
@@ -331,6 +368,7 @@ export class LiveLoop {
   #hasPendingLiveSpeech = false;
   #lastLiveFrameAt = Number.NEGATIVE_INFINITY;
   #waitWaker: ((signal: WaitWakeSignal) => void) | undefined;
+  readonly #recentInstantCommands = new Map<string, RecentInstantEntry>();
 
   #os: LiveTargetOs;
   readonly #customInstructions: string | undefined;
@@ -600,6 +638,66 @@ export class LiveLoop {
     }
   }
 
+  /**
+   * Records a zero-model speculative instant action (`open_app` / `open_url` / `clear`)
+   * executed during partial speech so the shared KV-cache ledger stays coherent
+   * and a matching standalone final utterance completes immediately without
+   * spinning a redundant Fast + Slow VLM turn.
+   */
+  recordInstantCommand(
+    partialText: string,
+    command: LiveCommand,
+    result?: {
+      readonly ok?: boolean;
+      readonly error?: string;
+      readonly startedAt?: number;
+      readonly finishedAt?: number;
+    },
+  ): void {
+    if (this.#closed) return;
+    const now = this.#clock();
+    const cleaned = partialText.trim();
+    if (cleaned) {
+      this.#history.recordUserInput(cleaned, "voice_partial", now);
+    }
+    const ok = result?.ok ?? true;
+    const actionRes: LiveActionResult = {
+      command,
+      ok,
+      ...(result?.error !== undefined ? { error: result.error } : {}),
+      startedAt: result?.startedAt ?? now,
+      finishedAt: result?.finishedAt ?? now,
+    };
+    this.#history.recordActionResult(1, actionRes);
+    const key = canonicalInstantCommandKey(command);
+    if (!ok) {
+      this.#recentInstantCommands.delete(key);
+      return;
+    }
+    this.#lastActionFinishedAt = actionRes.finishedAt;
+    const userNote = [
+      "[MODE: FAST_ACTION]",
+      "Trigger: partial_speech (instant action)",
+      `Partial user speech: ${cleaned || command.raw}`,
+    ].join("\n");
+    this.#ledger.appendUser(userNote, [], {
+      tag: "speculative_instant",
+      ts: now,
+    });
+    this.#ledger.appendAssistant(command.raw, {
+      tag: "speculative_instant_reply",
+      ts: actionRes.finishedAt,
+    });
+    this.#history.recordAssistantReply(command.raw, actionRes.finishedAt);
+    if (this.#ledger.evictIfNeeded()) {
+      this.#metrics?.increment("evictions");
+    }
+    this.#recentInstantCommands.set(key, {
+      command,
+      at: actionRes.finishedAt,
+    });
+  }
+
   async submitTask(
     text: string,
     source: LiveTaskSource = "text",
@@ -634,7 +732,29 @@ export class LiveLoop {
     // Instant overlay `clear` fast-path (§9.2): no frame capture, no model call.
     const instantClear = matchInstantClear(trimmed);
     if (instantClear) {
+      this.#recentInstantCommands.delete(
+        canonicalInstantCommandKey(instantClear),
+      );
       return this.#runInstantClear(trimmed, source, instantClear);
+    }
+
+    // Speculative pre-act instant completion: when partial ASR already ran the
+    // exact standalone `open_app` / `open_url` command cleanly moments ago and
+    // the full utterance has no additional instructions, finish immediately.
+    const standaloneInstant = matchStandaloneInstantCommand(trimmed, this.#os);
+    if (standaloneInstant) {
+      const key = canonicalInstantCommandKey(standaloneInstant);
+      const prior = this.#recentInstantCommands.get(key);
+      if (prior) {
+        this.#recentInstantCommands.delete(key);
+        if (this.#clock() - prior.at <= this.#params.instantDedupWindowMs) {
+          return this.#completePreExecutedInstantTask(
+            trimmed,
+            source,
+            standaloneInstant,
+          );
+        }
+      }
     }
 
     return this.#launchRun({
@@ -753,6 +873,9 @@ export class LiveLoop {
     }
 
     // When `stop` was called while idle, still honour user cancel semantics.
+    if (isUserCancelReason(reason)) {
+      this.#recentInstantCommands.clear();
+    }
     if (!hadActive && isUserCancelReason(reason)) {
       this.clearWatches();
       const lastTurn = this.#ledger.turns[this.#ledger.turns.length - 1];
@@ -772,6 +895,7 @@ export class LiveLoop {
     this.#liveFrames = [];
     this.#liveNotes = [];
     this.#hasPendingLiveSpeech = false;
+    this.#recentInstantCommands.clear();
   }
 
   async close(): Promise<void> {
@@ -984,6 +1108,66 @@ export class LiveLoop {
       ...(firstActionMs !== undefined ? { firstActionMs } : {}),
       totalMs,
       cacheHitRatio: completed.cacheHitRatio,
+    });
+    return completed;
+  }
+
+  #completePreExecutedInstantTask(
+    text: string,
+    source: LiveTaskSource,
+    command: LiveCommand,
+  ): LiveTaskCompletedEvent {
+    const taskId = this.#nextTaskId();
+    const startedAt = this.#clock();
+
+    this.#setState("running");
+    this.#emit({
+      type: "task.started",
+      taskId,
+      kind: "task",
+      text,
+      source,
+    });
+    this.#logger?.info("skydive.live.task_started", {
+      taskId,
+      kind: "task",
+      source,
+      instantPreExecuted: command.verb,
+    });
+    this.#history.recordUserInput(text, source, startedAt);
+
+    const latest = this.#frames.latest();
+    if (latest) {
+      this.#history.recordFrame(latest, "post_instant");
+      if (latest.secureInput !== true) {
+        this.#lastCommittedFrame = latest;
+      }
+    }
+
+    const totalMs = Math.max(0, this.#clock() - startedAt);
+    this.#metrics?.recordTaskTotal?.(totalMs);
+    this.#setState("idle");
+
+    const completed: LiveTaskCompletedEvent = {
+      type: "task.completed",
+      taskId,
+      kind: "task",
+      status: "completed",
+      steps: 0,
+      totalMs,
+      firstActionMs: 0,
+      cacheHitRatio: this.#ledger.cacheHitRatio,
+    };
+    this.#emit(completed);
+    this.#logger?.info("skydive.live.task_finished", {
+      taskId,
+      kind: "task",
+      status: "completed",
+      steps: 0,
+      firstActionMs: 0,
+      totalMs,
+      cacheHitRatio: completed.cacheHitRatio,
+      instantPreExecuted: command.verb,
     });
     return completed;
   }
@@ -1369,7 +1553,16 @@ export class LiveLoop {
       };
     }
 
-    const acted = stepRes.results.length > 0;
+    if (stepRes.fatalErrorReason !== undefined) {
+      return {
+        steps: 1,
+        ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
+        status: "failed",
+        reason: stepRes.fatalErrorReason,
+      };
+    }
+
+    const acted = stepRes.results.some((r) => r.ok);
     const specResult = acted ? "acted" : "noop";
     this.#emit({
       type: "speculative",
@@ -1431,6 +1624,15 @@ export class LiveLoop {
         ...(handle.interruptReason !== undefined
           ? { reason: handle.interruptReason }
           : {}),
+      };
+    }
+
+    if (stepRes.fatalErrorReason !== undefined) {
+      return {
+        steps: 1,
+        ...(stepRes.ttftMs !== undefined ? { ttftMs: stepRes.ttftMs } : {}),
+        status: "failed",
+        reason: stepRes.fatalErrorReason,
       };
     }
 
@@ -1551,7 +1753,12 @@ export class LiveLoop {
     let step = 0;
     let burst = 0;
     let consecutiveWaitSteps = 0;
+    let consecutiveStaleContextSteps = 0;
     let firstStepTtftMs: number | undefined;
+    const standaloneInstantGoal = matchStandaloneInstantCommand(
+      goal,
+      this.#os,
+    );
 
     let currentFrame = initialFrame;
     let pendingFrames: LiveFrame[] =
@@ -1657,6 +1864,8 @@ export class LiveLoop {
 
       prevStale = false;
       nextTurnWarnings = [];
+      const preStepLatestSeq =
+        currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
       const stepRes = await this.#runFastStep({
         handle,
@@ -1702,12 +1911,24 @@ export class LiveLoop {
         };
       }
 
+      if (stepRes.fatalErrorReason !== undefined) {
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined
+            ? { ttftMs: firstStepTtftMs }
+            : {}),
+          status: "failed",
+          reason: stepRes.fatalErrorReason,
+        };
+      }
+
       prevExecutedInfos = [...stepRes.executedInfos];
       burstExecutedAccumulator.push(...stepRes.executedInfos);
 
       const guiResults = stepRes.results.filter((r) =>
         isLiveGuiCommand(r.command),
       );
+      const succeededGuiResults = guiResults.filter((r) => r.ok);
       const hasGuiAction = guiResults.length > 0;
       const stepHadError =
         stepRes.results.some((r) => !r.ok) ||
@@ -1723,6 +1944,110 @@ export class LiveLoop {
       }
       if (stepRes.results.length > 0) taskHadAnyNonWaitAction = true;
       if (stepHadError) taskHadAnyError = true;
+
+      // Fail-fast circuit breaker on blind `0`-frame `stale_context` loops:
+      // never spin through 16 Fast + Slow steps or shell workarounds when
+      // Screen Recording / capture is delivering zero frames.
+      const allGuiFailedStale =
+        hasGuiAction &&
+        guiResults.every((r) => !r.ok && isStaleContextError(r.error));
+      if (allGuiFailedStale) {
+        const staleReason = guiResults[0]?.error ?? "stale_context";
+        if (
+          currentFrame === undefined &&
+          this.#frames.latest() === undefined &&
+          this.#liveFrames.length === 0
+        ) {
+          const recovered =
+            (await this.#frames.capture()) ?? this.#frames.latest();
+          if (!recovered) {
+            return {
+              steps: step,
+              ...(firstStepTtftMs !== undefined
+                ? { ttftMs: firstStepTtftMs }
+                : {}),
+              status: "failed",
+              reason: staleReason,
+            };
+          }
+          currentFrame = recovered;
+          this.#history.recordFrame(recovered, "post_action");
+          consecutiveStaleContextSteps += 1;
+          if (
+            consecutiveStaleContextSteps >=
+            this.#params.maxConsecutiveStaleContextSteps
+          ) {
+            return {
+              steps: step,
+              ...(firstStepTtftMs !== undefined
+                ? { ttftMs: firstStepTtftMs }
+                : {}),
+              status: "failed",
+              reason: staleReason,
+            };
+          }
+          pendingFrames =
+            recovered.secureInput === true ? [] : [recovered];
+          continue;
+        }
+        consecutiveStaleContextSteps += 1;
+        if (
+          consecutiveStaleContextSteps >=
+          this.#params.maxConsecutiveStaleContextSteps
+        ) {
+          return {
+            steps: step,
+            ...(firstStepTtftMs !== undefined
+              ? { ttftMs: firstStepTtftMs }
+              : {}),
+            status: "failed",
+            reason: staleReason,
+          };
+        }
+      } else if (succeededGuiResults.length > 0) {
+        consecutiveStaleContextSteps = 0;
+      }
+
+      // Single-intent standalone launch fast completion (`open_app` / `open_url`):
+      // when the entire user utterance is strictly opening one app or URL and
+      // the OS launch succeeded cleanly on Step 1, finish directly without
+      // burning post-action settle + 400 ms waitFresh + Slow thinking reflection.
+      const standaloneOpenSatisfied =
+        this.#params.reflectMode === "smart" &&
+        step === 1 &&
+        standaloneInstantGoal !== undefined &&
+        (standaloneInstantGoal.verb === "open_app" ||
+          standaloneInstantGoal.verb === "open_url") &&
+        !stepHadError &&
+        !taskHadAnyError &&
+        !stepRes.sawEscalate &&
+        stepRes.waitCount === 0 &&
+        this.#liveNotes.length === 0 &&
+        guiResults.length === 1 &&
+        guiResults[0]!.ok &&
+        guiResults[0]!.command.verb === standaloneInstantGoal.verb &&
+        stepRes.results.every(
+          (r) =>
+            r.command.verb === standaloneInstantGoal.verb ||
+            r.command.verb === "say" ||
+            r.command.kind === "overlay",
+        );
+      if (standaloneOpenSatisfied) {
+        const latestAfterOpen = this.#frames.latest();
+        if (latestAfterOpen && latestAfterOpen.seq > preStepLatestSeq) {
+          this.#history.recordFrame(latestAfterOpen, "post_action");
+          if (latestAfterOpen.secureInput !== true) {
+            this.#lastCommittedFrame = latestAfterOpen;
+          }
+        }
+        return {
+          steps: step,
+          ...(firstStepTtftMs !== undefined
+            ? { ttftMs: firstStepTtftMs }
+            : {}),
+          status: "completed",
+        };
+      }
 
       const onlyWaits =
         stepRes.results.length === 0 &&
@@ -1751,35 +2076,79 @@ export class LiveLoop {
         consecutiveWaitSteps = 0;
         const lastGui = guiResults[guiResults.length - 1]!;
         const actionEnd = lastGui.finishedAt;
-
-        await this.#sleep(this.#params.postActionSettleMs, signal);
-        if (signal.aborted) {
-          return {
-            steps: step,
-            ...(firstStepTtftMs !== undefined
-              ? { ttftMs: firstStepTtftMs }
-              : {}),
-            status: handle.interruptStatus ?? "cancelled",
-            ...(handle.interruptReason !== undefined
-              ? { reason: handle.interruptReason }
-              : {}),
-          };
-        }
-
-        const freshRes = await this.#frames.waitFresh(
-          actionEnd,
-          this.#params.postActionFreshTimeoutMs,
-        );
-        if (freshRes.frame) {
-          postFrame = freshRes.frame;
-          currentFrame = freshRes.frame;
-          this.#history.recordFrame(freshRes.frame, "post_action");
-        }
-        if (!freshRes.fresh) {
-          prevStale = true;
-          slowWarnings.push(
-            "No fresh screenshot arrived within 400 ms after the last GUI action; the image may be stale.",
+        const latestBeforeWait = this.#frames.latest();
+        const isOpenOnlyStep =
+          succeededGuiResults.length > 0 &&
+          succeededGuiResults.every(
+            (r) =>
+              r.command.verb === "open_app" || r.command.verb === "open_url",
           );
+        const openAlreadyDeliveredFreshFrame =
+          isOpenOnlyStep &&
+          latestBeforeWait !== undefined &&
+          latestBeforeWait.seq > preStepLatestSeq &&
+          latestBeforeWait.ts >= succeededGuiResults[0]!.startedAt;
+        const hasAnyFrameSource =
+          currentFrame !== undefined ||
+          latestBeforeWait !== undefined ||
+          this.#liveFrames.length > 0;
+
+        if (openAlreadyDeliveredFreshFrame && latestBeforeWait) {
+          // `CompanionExecutor` already awaited post-open window activation and
+          // ingested the newly focused app's frame before `finishedAt`.
+          postFrame = latestBeforeWait;
+          currentFrame = latestBeforeWait;
+          this.#history.recordFrame(latestBeforeWait, "post_action");
+        } else if (!hasAnyFrameSource) {
+          // Frameless session: probe once without burning 90ms + 400ms dead wait.
+          const captured = await this.#frames.capture();
+          if (captured) {
+            postFrame = captured;
+            currentFrame = captured;
+            this.#history.recordFrame(captured, "post_action");
+          }
+        } else if (succeededGuiResults.length === 0) {
+          // All GUI actions failed: skip post-action UI settle sleep.
+          const freshRes = await this.#frames.waitFresh(
+            actionEnd,
+            Math.min(80, this.#params.postActionFreshTimeoutMs),
+          );
+          if (freshRes.frame && freshRes.fresh) {
+            postFrame = freshRes.frame;
+            currentFrame = freshRes.frame;
+            this.#history.recordFrame(freshRes.frame, "post_action");
+            consecutiveStaleContextSteps = 0;
+          }
+        } else {
+          await this.#sleep(this.#params.postActionSettleMs, signal);
+          if (signal.aborted) {
+            return {
+              steps: step,
+              ...(firstStepTtftMs !== undefined
+                ? { ttftMs: firstStepTtftMs }
+                : {}),
+              status: handle.interruptStatus ?? "cancelled",
+              ...(handle.interruptReason !== undefined
+                ? { reason: handle.interruptReason }
+                : {}),
+            };
+          }
+
+          const freshRes = await this.#frames.waitFresh(
+            actionEnd,
+            this.#params.postActionFreshTimeoutMs,
+          );
+          if (freshRes.frame) {
+            postFrame = freshRes.frame;
+            currentFrame = freshRes.frame;
+            this.#history.recordFrame(freshRes.frame, "post_action");
+          }
+          if (!freshRes.fresh) {
+            prevStale = true;
+            slowWarnings.push(
+              "No fresh screenshot arrived within 400 ms after the last GUI action; the image may be stale.",
+            );
+          }
         }
 
         prevLanding =
@@ -2245,6 +2614,7 @@ export class LiveLoop {
     let sawDone = false;
     let sawEscalate = false;
     let escalateReason: string | undefined;
+    let fatalErrorReason: string | undefined;
     let lastPointerLanding: readonly [number, number] | undefined;
     let stopStepCommands = false;
 
@@ -2424,6 +2794,21 @@ export class LiveLoop {
           taskId: handle.taskId,
           result: res,
         });
+
+        if (!res.ok) {
+          const fatalPerm = classifyFatalPermissionError(res.error);
+          if (fatalPerm !== undefined) {
+            fatalErrorReason = fatalPerm;
+            stopStepCommands = true;
+          } else if (
+            isStaleContextError(res.error) &&
+            input.executionFrame === undefined &&
+            this.#frames.latest() === undefined &&
+            this.#liveFrames.length === 0
+          ) {
+            stopStepCommands = true;
+          }
+        }
       }
     })();
 
@@ -2524,6 +2909,7 @@ export class LiveLoop {
       return {
         interrupted: true,
         ...(streamError !== undefined ? { error: streamError } : {}),
+        ...(fatalErrorReason !== undefined ? { fatalErrorReason } : {}),
         results,
         executedInfos,
         deferredCount,
@@ -2575,6 +2961,7 @@ export class LiveLoop {
 
     return {
       interrupted: false,
+      ...(fatalErrorReason !== undefined ? { fatalErrorReason } : {}),
       results,
       executedInfos,
       deferredCount,

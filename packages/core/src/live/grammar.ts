@@ -1752,3 +1752,346 @@ export function matchInstantPartialPrep(
   }
   return undefined;
 }
+
+const STANDALONE_LEADING_FILLER_RE =
+  /^(?:(?:u+m+|u+h+|e+r+m*|h+m+m*|a+h+|o+h+|like|well|so|okay|ok|hey|hi|hello|yo|please|pls|just|actually)\b|(?:嗯+|呃+|额+|啊+|哦+|唉+|唉+|喂+|那个|就是|然后|好的|好吧|你好|您好|嗨|哈喽))[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a~～…-]*/iu;
+
+const STANDALONE_EDGE_PUNCT_RE =
+  /^[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a~～…-]+|[\s,.\u3002\uff0c!\uff01?\uff1f\u3001;:\uff1b\uff1a~～…-]+$/gu;
+
+const STANDALONE_COMPOUND_CLAUSE_RE =
+  /\b(?:and|then|after|before|while|to\s+[a-z]+|search|find|type|write|click|press|calculate|compute|check)\b|(?:然后|并且|再|接着|顺便|之后|帮我算|算一下|计算一下|算\s*[\d(（]|搜|搜索|查一下|查询|输入|点击|点一下|发消息|发送|看看)/iu;
+
+const STANDALONE_OPEN_EN_RE =
+  /^(?:(?:please|pls|can\s+you|could\s+you|would\s+you|will\s+you|help\s+me(?:\s+to)?)\s+)*(?:open|launch|start|switch\s+to|go\s+to|visit)\s+(?:up\s+)?(?:the\s+)?(.+?)(?:\s+(?:app|application|website|site|page|please))?$/iu;
+
+const STANDALONE_OPEN_ZH_RE =
+  /^(?:请|帮我|请帮我|麻烦|麻烦帮我|给我)*(?:打开|启动|切到|切换到|进入|开一下)(?:一下)?\s*(.+?)(?:\s*(?:一下|应用|软件|程序|app))?[吧啊呢哦呀嘛]?$/iu;
+
+const STANDALONE_OPEN_BA_ZH_RE =
+  /^(?:请|帮我|请帮我|麻烦|麻烦帮我|给我)*把\s*(.+?)\s*(?:打开|启动)(?:一下)?[吧啊呢哦呀嘛]?$/iu;
+
+const STANDALONE_PROTECTED_TARGETS = new Set<string>([
+  "keychain",
+  "keychain access",
+  "钥匙串",
+  "钥匙串访问",
+  "passwords",
+  "密码",
+  "system settings",
+  "system preferences",
+  "系统设置",
+  "系统偏好设置",
+  "settings",
+  "设置",
+  "regedit",
+  "registry editor",
+  "注册表",
+  "powershell",
+  "cmd",
+  "cmd.exe",
+]);
+
+const STANDALONE_SITE_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  bilibili: "https://www.bilibili.com",
+  "b站": "https://www.bilibili.com",
+  哔哩哔哩: "https://www.bilibili.com",
+  "beli beli": "https://www.bilibili.com",
+  github: "https://github.com",
+  arxiv: "https://arxiv.org",
+  youtube: "https://www.youtube.com",
+  油管: "https://www.youtube.com",
+  google: "https://www.google.com",
+  谷歌: "https://www.google.com",
+  谷歌搜索: "https://www.google.com",
+  baidu: "https://www.baidu.com",
+  百度: "https://www.baidu.com",
+  gmail: "https://mail.google.com",
+  wikipedia: "https://www.wikipedia.org",
+  linear: "https://linear.app",
+  figma: "https://www.figma.com",
+  zhihu: "https://www.zhihu.com",
+  知乎: "https://www.zhihu.com",
+});
+
+const STANDALONE_APPS_BY_TARGET: Readonly<
+  Record<LiveTargetOs, Readonly<Record<string, string>>>
+> = Object.freeze({
+  macos: Object.freeze({
+    calculator: "Calculator",
+    计算器: "Calculator",
+    safari: "Safari",
+    chrome: "Google Chrome",
+    "google chrome": "Google Chrome",
+    谷歌浏览器: "Google Chrome",
+    浏览器: "Google Chrome",
+    browser: "Google Chrome",
+    edge: "Microsoft Edge",
+    "microsoft edge": "Microsoft Edge",
+    vscode: "Visual Studio Code",
+    "vs code": "Visual Studio Code",
+    "visual studio code": "Visual Studio Code",
+    terminal: "Terminal",
+    终端: "Terminal",
+    notes: "Notes",
+    备忘录: "Notes",
+    finder: "Finder",
+    访达: "Finder",
+    wechat: "WeChat",
+    微信: "WeChat",
+    lark: "Lark",
+    feishu: "Feishu",
+    飞书: "Lark",
+    freeform: "Freeform",
+    无边记: "Freeform",
+    画板: "Freeform",
+    白板: "Freeform",
+    mail: "Mail",
+    邮件: "Mail",
+    calendar: "Calendar",
+    日历: "Calendar",
+    slack: "Slack",
+    spotify: "Spotify",
+    notion: "Notion",
+    music: "Music",
+    messages: "Messages",
+  }),
+  windows: Object.freeze({
+    calculator: "Calculator",
+    "calc.exe": "Calculator",
+    计算器: "Calculator",
+    chrome: "Google Chrome",
+    "chrome.exe": "Google Chrome",
+    "google chrome": "Google Chrome",
+    谷歌浏览器: "Google Chrome",
+    浏览器: "Google Chrome",
+    browser: "Google Chrome",
+    edge: "Microsoft Edge",
+    "msedge.exe": "Microsoft Edge",
+    "microsoft edge": "Microsoft Edge",
+    vscode: "Visual Studio Code",
+    "code.exe": "Visual Studio Code",
+    "vs code": "Visual Studio Code",
+    "visual studio code": "Visual Studio Code",
+    terminal: "Terminal",
+    "wt.exe": "Terminal",
+    终端: "Terminal",
+    notepad: "Notepad",
+    "notepad.exe": "Notepad",
+    notes: "Notepad",
+    记事本: "Notepad",
+    备忘录: "Notepad",
+    explorer: "Explorer",
+    "explorer.exe": "Explorer",
+    "file explorer": "Explorer",
+    文件资源管理器: "Explorer",
+    资源管理器: "Explorer",
+    访达: "Explorer",
+    wechat: "WeChat",
+    "wechat.exe": "WeChat",
+    微信: "WeChat",
+    lark: "Lark",
+    "lark.exe": "Lark",
+    feishu: "Feishu",
+    飞书: "Lark",
+    paint: "Paint",
+    mspaint: "Paint",
+    "mspaint.exe": "Paint",
+    画图: "Paint",
+    画板: "Paint",
+    白板: "Paint",
+  }),
+  linux: Object.freeze({
+    calculator: "Calculator",
+    计算器: "Calculator",
+    chrome: "Google Chrome",
+    "google chrome": "Google Chrome",
+    谷歌浏览器: "Google Chrome",
+    浏览器: "Google Chrome",
+    browser: "Google Chrome",
+    vscode: "Visual Studio Code",
+    "vs code": "Visual Studio Code",
+    "visual studio code": "Visual Studio Code",
+    terminal: "Terminal",
+    终端: "Terminal",
+    files: "Files",
+    finder: "Files",
+    访达: "Files",
+    wechat: "WeChat",
+    微信: "WeChat",
+    lark: "Lark",
+    feishu: "Feishu",
+    飞书: "Lark",
+  }),
+  android: Object.freeze({
+    calculator: "Calculator",
+    计算器: "Calculator",
+    chrome: "Google Chrome",
+    "google chrome": "Google Chrome",
+    谷歌浏览器: "Google Chrome",
+    浏览器: "Google Chrome",
+    wechat: "WeChat",
+    微信: "WeChat",
+    lark: "Lark",
+    feishu: "Feishu",
+    飞书: "Lark",
+    calendar: "Calendar",
+    日历: "Calendar",
+    qq: "QQ",
+    taobao: "Taobao",
+    淘宝: "Taobao",
+    jd: "JD",
+    京东: "JD",
+    meituan: "Meituan",
+    美团: "Meituan",
+    douyin: "Douyin",
+    抖音: "Douyin",
+    快手: "快手",
+    rednote: "RedNote",
+    小红书: "RedNote",
+    amap: "Amap",
+    高德: "Amap",
+    高德地图: "Amap",
+    dingtalk: "DingTalk",
+    钉钉: "DingTalk",
+    网易云音乐: "网易云音乐",
+  }),
+});
+
+function normalizeStandaloneHttpUrl(rawTarget: string): string | undefined {
+  const trimmed = rawTarget.trim();
+  if (!trimmed || /\s/.test(trimmed)) return undefined;
+  const candidate = /^https?:\/\//i.test(trimmed)
+    ? trimmed
+    : /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z]{2,})+(?:\/[^\s]*)?$/i.test(
+          trimmed,
+        )
+      ? `https://${trimmed}`
+      : undefined;
+  if (!candidate) return undefined;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return undefined;
+    }
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      return undefined;
+    }
+    if (!parsed.hostname || !parsed.hostname.includes(".")) {
+      return undefined;
+    }
+    return parsed.toString().replace(/\/$/, "");
+  } catch {
+    return undefined;
+  }
+}
+
+function stripStandaloneFillers(raw: string): string {
+  let current = raw.replace(STANDALONE_EDGE_PUNCT_RE, "").trim();
+  for (let i = 0; i < 8; i += 1) {
+    const next = current
+      .replace(STANDALONE_LEADING_FILLER_RE, "")
+      .replace(STANDALONE_EDGE_PUNCT_RE, "")
+      .trim();
+    if (next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * Matches ONLY unambiguous single-intent standalone commands (`clear`,
+ * `open_app`, `open_url`) where the entire utterance contains no follow-up
+ * instructions (never matches compound tasks like "打开计算器算 55+55").
+ */
+export function matchStandaloneInstantCommand(
+  text: string,
+  target?: LiveTargetOs | (string & {}),
+): LiveCommand | undefined {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.includes("\n")) return undefined;
+
+  const clear = matchInstantLiveClear(trimmed);
+  if (clear) return clear;
+
+  if (DESTRUCTIVE_PARTIAL_RE.test(trimmed)) return undefined;
+
+  if (/^(?:open_app|open_url)\s+/i.test(trimmed)) {
+    const direct = parseLiveCommand(trimmed);
+    if (direct?.verb === "open_app" && typeof direct.args.app === "string") {
+      const lowerApp = direct.args.app.trim().toLowerCase();
+      if (!lowerApp || STANDALONE_PROTECTED_TARGETS.has(lowerApp)) {
+        return undefined;
+      }
+      return direct;
+    }
+    if (direct?.verb === "open_url" && typeof direct.args.url === "string") {
+      const safeUrl = normalizeStandaloneHttpUrl(direct.args.url);
+      if (!safeUrl) return undefined;
+      return {
+        verb: "open_url",
+        kind: "gui",
+        args: { url: safeUrl },
+        raw: `open_url ${quoteLiveArg(safeUrl)}`,
+      };
+    }
+  }
+
+  const cleaned = stripStandaloneFillers(trimmed);
+  if (!cleaned || STANDALONE_COMPOUND_CLAUSE_RE.test(cleaned)) {
+    return undefined;
+  }
+
+  const openMatch =
+    STANDALONE_OPEN_EN_RE.exec(cleaned) ??
+    STANDALONE_OPEN_BA_ZH_RE.exec(cleaned) ??
+    STANDALONE_OPEN_ZH_RE.exec(cleaned);
+  if (!openMatch?.[1]) return undefined;
+
+  const rawTarget = openMatch[1]
+    .replace(STANDALONE_EDGE_PUNCT_RE, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (!rawTarget || STANDALONE_COMPOUND_CLAUSE_RE.test(rawTarget)) {
+    return undefined;
+  }
+
+  const lowerTarget = rawTarget.toLowerCase();
+  if (STANDALONE_PROTECTED_TARGETS.has(lowerTarget)) {
+    return undefined;
+  }
+
+  const resolvedTarget =
+    target !== undefined ? normalizeLiveTargetOs(target) : "macos";
+  const app = STANDALONE_APPS_BY_TARGET[resolvedTarget][lowerTarget];
+  if (app) {
+    return {
+      verb: "open_app",
+      kind: "gui",
+      args: { app },
+      raw: `open_app ${quoteLiveArg(app)}`,
+    };
+  }
+
+  const site = STANDALONE_SITE_ALIASES[lowerTarget];
+  if (site) {
+    return {
+      verb: "open_url",
+      kind: "gui",
+      args: { url: site },
+      raw: `open_url ${quoteLiveArg(site)}`,
+    };
+  }
+
+  const explicitUrl = normalizeStandaloneHttpUrl(rawTarget);
+  if (explicitUrl) {
+    return {
+      verb: "open_url",
+      kind: "gui",
+      args: { url: explicitUrl },
+      raw: `open_url ${quoteLiveArg(explicitUrl)}`,
+    };
+  }
+
+  return undefined;
+}

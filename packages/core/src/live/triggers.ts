@@ -47,7 +47,10 @@ export interface LiveTriggerRouterOptions {
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
   /** Zero-model instant executor for unambiguous `open_app` / `open_url` / `clear` partials. */
-  readonly instantExecutor?: (command: LiveCommand) => Promise<void> | void;
+  readonly instantExecutor?: (
+    command: LiveCommand,
+    partialText: string,
+  ) => Promise<void> | void;
   /** Archive-only hook invoked after 6 consecutive idle watch `noop`s at ratio >= 0.18 (max every 5s). */
   readonly onArchiveOnlyFrame?: (frame: LiveFrame, ratio: number) => void;
   readonly isUserSpeaking?: () => boolean;
@@ -354,7 +357,10 @@ export class LiveTriggerRouter {
   readonly #metrics?: LiveMetricsSink;
   readonly #logger?: LiveLogger;
   readonly #clock: LiveClock;
-  readonly #instantExecutor?: (command: LiveCommand) => Promise<void> | void;
+  readonly #instantExecutor?: (
+    command: LiveCommand,
+    partialText: string,
+  ) => Promise<void> | void;
   readonly #onArchiveOnlyFrame?: (frame: LiveFrame, ratio: number) => void;
   readonly #queryUserSpeaking?: () => boolean;
   readonly #queryAsrInFlight?: () => boolean;
@@ -378,6 +384,7 @@ export class LiveTriggerRouter {
   #lastSpeculativePartialNormalized: string | undefined;
   #lastLiveNoteSpeech: string | undefined;
   readonly #instantExecutedKeys = new Set<string>();
+  #inFlightInstantPromise: Promise<void> | undefined;
 
   constructor(options: LiveTriggerRouterOptions = {}) {
     this.#loop = options.loop ?? options.target;
@@ -596,7 +603,7 @@ export class LiveTriggerRouter {
             };
           }
           this.#instantExecutedKeys.add(instant.key);
-          await this.#instantExecutor(instant.command);
+          await this.#runInstantTracked(instant.command, cleaned);
           return { action: "executed_instant", command: instant.command };
         }
       }
@@ -632,7 +639,7 @@ export class LiveTriggerRouter {
           result: "instant",
           verb: instant.command.verb,
         });
-        await this.#instantExecutor(instant.command);
+        await this.#runInstantTracked(instant.command, cleaned);
         return { action: "executed_instant", command: instant.command };
       }
     }
@@ -675,12 +682,37 @@ export class LiveTriggerRouter {
     return { action: "started_speculative", taskPromise };
   }
 
+  async #runInstantTracked(
+    command: LiveCommand,
+    cleanedPartial: string,
+  ): Promise<void> {
+    if (!this.#instantExecutor) return;
+    const prev = this.#inFlightInstantPromise;
+    const run = (async () => {
+      if (prev) {
+        await prev.catch(() => undefined);
+      }
+      await this.#instantExecutor!(command, cleanedPartial);
+    })();
+    this.#inFlightInstantPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.#inFlightInstantPromise === run) {
+        this.#inFlightInstantPromise = undefined;
+      }
+    }
+  }
+
   async onFinalTranscript(
     text: string,
   ): Promise<LiveTaskCompletedEvent | undefined> {
     this.#userSpeaking = false;
     this.#asrInFlight = false;
     this.#lastSpeculativePartialNormalized = undefined;
+    if (this.#inFlightInstantPromise) {
+      await this.#inFlightInstantPromise.catch(() => undefined);
+    }
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
@@ -689,6 +721,9 @@ export class LiveTriggerRouter {
 
   async onTypedText(text: string): Promise<LiveTaskCompletedEvent | undefined> {
     this.#lastSpeculativePartialNormalized = undefined;
+    if (this.#inFlightInstantPromise) {
+      await this.#inFlightInstantPromise.catch(() => undefined);
+    }
     this.onUtteranceStart();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;

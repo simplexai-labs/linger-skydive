@@ -1176,4 +1176,149 @@ describe("LiveLoop & SlowGear", () => {
 
     await loop.close();
   });
+
+  it("fails fast immediately on permission errors and 0-frame stale_context without spinning Slow gear or shell workarounds", async () => {
+    // 1. Hard permission error (`tcc_denied` / `permission_denied` / `osascript error 1002`)
+    //    halts remaining queued actions in the burst and aborts in 1 step with 0 Slow calls.
+    const permClock = new FakeClock();
+    const permFrames = new FakeFrameSource(
+      permClock,
+      makeFrame(1, permClock.now),
+    );
+    const permExec = new FakeExecutor(permClock);
+    permExec.onExecute = () => ({ ok: false, error: "tcc_denied" });
+    const permModel = new FakeModel();
+    permModel.enqueueFast(['click 120 140\ntype "55+55"\npress return\n']);
+
+    const permLoop = new LiveLoop({
+      model: permModel,
+      executor: permExec,
+      frames: permFrames,
+      clock: permClock.fn,
+      sleep: fastSleep(permClock),
+    });
+
+    const permStarted = permClock.now;
+    const permRes = await permLoop.submitTask("打开计算器算 55+55");
+    expect(permRes.status).toBe("failed");
+    expect(permRes.reason).toBe("tcc_denied");
+    expect(permRes.steps).toBe(1);
+    expect(permExec.calls).toHaveLength(1);
+    expect(permModel.slowRequests).toHaveLength(0);
+    expect(permFrames.waitFreshCalls).toHaveLength(0);
+    expect(permClock.now - permStarted).toBeLessThan(100);
+    await permLoop.close();
+
+    // 2. Blind `0`-frame `stale_context` (Screen Recording ungranted -> `framesIngested: 0`)
+    //    fails fast on Step 1 in < 100 ms simulated time instead of spinning 16 Fast + Slow steps.
+    const blindClock = new FakeClock();
+    const deadFrames: LiveFrameSource = {
+      latest: () => undefined,
+      waitFresh: async () => {
+        blindClock.advance(400);
+        return { fresh: false };
+      },
+      capture: async () => undefined,
+    };
+    const blindExec = new FakeExecutor(blindClock);
+    blindExec.onExecute = () => ({ ok: false, error: "stale_context" });
+    const blindModel = new FakeModel();
+    for (let i = 0; i < 6; i += 1) {
+      blindModel.enqueueFast(['open_app "Calculator"\n']);
+    }
+
+    const blindLoop = new LiveLoop({
+      model: blindModel,
+      executor: blindExec,
+      frames: deadFrames,
+      clock: blindClock.fn,
+      sleep: fastSleep(blindClock),
+    });
+
+    const blindStarted = blindClock.now;
+    const blindRes = await blindLoop.submitTask("打开计算器算 55+55");
+    expect(blindRes.status).toBe("failed");
+    expect(blindRes.reason).toBe("stale_context");
+    expect(blindRes.steps).toBe(1);
+    expect(blindModel.fastRequests).toHaveLength(1);
+    expect(blindModel.slowRequests).toHaveLength(0);
+    expect(blindClock.now - blindStarted).toBeLessThan(100);
+    await blindLoop.close();
+  });
+
+  it("completes standalone open_app requests without Slow reflection overhead and deduplicates pre-executed speculative instant opens while keeping compound tasks multi-step", async () => {
+    const clock = new FakeClock();
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      os: "macos",
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+
+    // 1. Standalone typed "打开计算器": completes right after Step 1 `open_app` with 0 Slow calls and 0 post-action waitFresh sleeps.
+    model.enqueueFast(['open_app "Calculator"\ndone "Calculator opened"\n']);
+    const standaloneRes = await loop.submitTask("打开计算器", "text");
+    expect(standaloneRes.status).toBe("completed");
+    expect(standaloneRes.steps).toBe(1);
+    expect(model.fastRequests).toHaveLength(1);
+    expect(model.slowRequests).toHaveLength(0);
+    expect(frames.waitFreshCalls).toHaveLength(0);
+
+    // 2. Speculative instant pre-act recorded during partial speech + matching standalone final utterance:
+    //    completes in 0 VLM calls and 0 duplicate `open_app` dispatches.
+    const fastBeforeVoice = model.fastRequests.length;
+    const execBeforeVoice = executor.calls.length;
+    loop.recordInstantCommand("打开计算器", {
+      verb: "open_app",
+      kind: "gui",
+      args: { app: "Calculator" },
+      raw: 'open_app "Calculator"',
+    });
+    const dedupRes = await loop.submitTask("打开计算器", "voice");
+    expect(dedupRes.status).toBe("completed");
+    expect(dedupRes.steps).toBe(0);
+    expect(model.fastRequests).toHaveLength(fastBeforeVoice);
+    expect(model.slowRequests).toHaveLength(0);
+    expect(executor.calls).toHaveLength(execBeforeVoice);
+
+    // 3. Compound multi-step utterance ("打开计算器算 55+55") is NEVER short-circuited:
+    //    runs full multi-step Fast loop + Slow verification, and avoids 400ms waitFresh timeout
+    //    when `open_app` already delivered a fresh frame during execution.
+    executor.onExecute = (cmd) => {
+      if (cmd.verb === "open_app") {
+        clock.advance(20);
+        frames.setLatest(makeFrame(10, clock.now));
+      }
+    };
+    model.enqueueFast(
+      ['open_app "Calculator"\n'],
+      ['type "55+55"\npress return\nsay "110"\ndone "computed"\n'],
+    );
+    model.enqueueSlow({
+      content:
+        '{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
+      elapsedMs: 20,
+    });
+
+    const compoundRes = await loop.submitTask("打开计算器算 55+55", "text");
+    expect(compoundRes.status).toBe("completed");
+    expect(compoundRes.steps).toBe(2);
+    expect(model.slowRequests).toHaveLength(1);
+    // Step 1 (`open_app`) consumed the fresh frame ingested during `open_app` without `waitFresh` or stale warning!
+    expect(frames.waitFreshCalls).toHaveLength(1);
+    const step2Prompt = extractMessageText(
+      model.fastRequests[model.fastRequests.length - 1]![
+        model.fastRequests[model.fastRequests.length - 1]!.length - 1
+      ],
+    );
+    expect(step2Prompt).not.toContain(STALE_FRAME_WARNING);
+
+    await loop.close();
+  });
 });
