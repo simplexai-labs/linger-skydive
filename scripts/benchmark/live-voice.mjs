@@ -14,7 +14,7 @@ const cases = JSON.parse(
 const cfg = {
   provider: "openai-compatible",
   model: process.env.SKYDIVE_MODEL,
-  apiKey: process.env.STRATA_API_KEY,
+  apiKey: process.env.SKYDIVE_BENCH_API_KEY,
   baseUrl: process.env.SKYDIVE_BENCH_URL ?? "http://127.0.0.1:18427/v1",
 };
 if (!cfg.model) throw new Error("SKYDIVE_MODEL is required");
@@ -122,29 +122,6 @@ async function run(id, test, rep) {
       return 8192;
     },
   };
-  const voiceDecision = {
-    ...cfg,
-    fetchFn: async (url, init) => {
-      const pre = JSON.parse(init.body).options.kv_cache.prepare;
-      const start = now();
-      log(pre ? "warm" : "score");
-      try {
-        const res = await fetch(url, init);
-        const json = await res.json();
-        log(pre ? "warmResult" : "scoreResult", {
-          status: res.status,
-          choice: json.answers?.voice?.choice,
-          confidence: json.answers?.voice?.confidence,
-          usage: json.usage,
-          duration: now() - start,
-        });
-        return Response.json(json, { status: res.status });
-      } catch (e) {
-        log("scoreEnd", { pre, reason: e.name, duration: now() - start });
-        throw e;
-      }
-    },
-  };
   const host = new LiveSkydiveHost({
     transport: pair.hostTransport,
     targetOs: "macos",
@@ -183,7 +160,6 @@ async function run(id, test, rep) {
         }
       : { modelConfigResolver: () => cfg, liveModel }),
     isPlannerEndpointRemote: () => mode === "adapter",
-    voiceDecision,
     voiceConfigResolver: () => ({
       voiceMode: "local-live",
       handsFree: true,
@@ -207,15 +183,6 @@ async function run(id, test, rep) {
   });
   const companion = pair.createCompanionClient();
   await host.start();
-  // Exclude session startup and static-prefix prefill, retain their duration in the trace.
-  if (trace.some((e) => e.type === "warm")) {
-    const until = now() + 8300;
-    while (
-      !trace.some((e) => e.type === "warmResult" || e.type === "scoreEnd") &&
-      now() < until
-    )
-      await delay(10);
-  }
   companion.connect();
   companion.sendEnvelope("auth", {
     token: host.authToken,
@@ -305,15 +272,7 @@ for (let rep = 0; rep < Number(reps); rep++) {
         row.name,
         JSON.stringify(
           row.trace.filter((e) =>
-            [
-              "cmd",
-              "oldAbort",
-              "scoreResult",
-              "prior",
-              "error",
-              "fast",
-              "scoreEnd",
-            ].includes(e.type),
+            ["cmd", "oldAbort", "prior", "error", "fast"].includes(e.type),
           ),
         ),
       );

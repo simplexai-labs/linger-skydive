@@ -83,8 +83,6 @@ def score(row):
         "misfire_before_final": bool(errors), "errors": " ".join(sorted(errors)),
         "actions": " / ".join(f'{e["verb"]} {json.dumps(e["args"],ensure_ascii=False)} @{e["ms"]:.1f}' for e in commands),
         "completed": next((e["status"] for e in select("completed")), ""),
-        "score_calls": len(select("score")), "scores": len(select("scoreResult")),
-        "timeouts": sum(not e["pre"] and e["reason"]=="TimeoutError" for e in select("scoreEnd")),
         "adapter_calls": len(select("adapter")), "fast_calls": len(select("fast")),
     }
 
@@ -93,7 +91,7 @@ def summarize(rows):
     return dict(n=len(rows), eligible=sum(bool(r["target"]) for r in rows),
                 **{f: sum(r[f] for r in rows) for f in (
                     "target_before_final", "clean_before_final", "misfire_before_final",
-                    "score_calls", "scores", "timeouts", "adapter_calls", "fast_calls")},
+                    "adapter_calls", "fast_calls")},
                 **{f: metric(r[f] for r in rows) for f in (
                     "command_ms", "ready_to_correct_ms", "cue_to_correct_ms", "cue_to_abort_ms", "cue_to_end_ms", "lead_ms")},
                 errors=dict(Counter(k for r in rows for k in r["errors"].split())))
@@ -117,11 +115,6 @@ def main(path):
         for k in sorted({r["group"] for r in sub}):
             groups[k] = [r for r in sub if r["group"] == k]
         report[v] = {k: summarize(g) for k, g in groups.items()}
-        events = [e for r in raw if r["id"] == v for e in r["trace"]]
-        scores = [e for e in events if e["type"] == "scoreResult"]
-        report[v]["kv"] = dict(prepare=metric(e["duration"] for e in events if e["type"]=="warmResult"),
-                                cached=metric(e.get("usage",{}).get("prompt_tokens_details",{}).get("cached_tokens") for e in scores),
-                                score_ms=metric(e["duration"] for e in scores))
         for k, group in groups.items():
             x = report[v][k]
             print(path.stem, v, k, x["n"], "hit", x["target_before_final"], "/", x["eligible"],

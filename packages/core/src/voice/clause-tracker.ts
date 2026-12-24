@@ -25,19 +25,7 @@ const apps = new Map<string, string>([
   ["vs code", "Visual Studio Code"],
   ["visual studio code", "Visual Studio Code"],
 ]);
-// Reuse the exact local aliases when building the closed-set model question.
-export const voiceAppCriteria: Readonly<Record<string, string>> =
-  Object.fromEntries(
-    [...new Set(apps.values())].map((app) => [
-      app,
-      [...apps]
-        .filter(([, name]) => name === app)
-        .map(([alias]) => alias)
-        .join(" / "),
-    ]),
-  );
-// Closed-set grounding for less literal requests. The classifier still has
-// to decide if this is a launch. Never select a name by substring or list order.
+// Resolve indirect requests to a single known app before asking for confirmation.
 export function indirectVoiceApp(raw: string): string | undefined {
   if (raw.length > 128) return;
   const text = raw

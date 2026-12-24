@@ -573,16 +573,6 @@ export async function runServe(
 
   const engine = new LiveSkydiveHost({
     ...serveStorage(env),
-    voiceDecision:
-      env.SKYDIVE_VOICE_DECISION_KV === "1" &&
-      opts.provider === "openai-compatible" &&
-      opts.baseUrl &&
-      opts.model &&
-      /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/iu.test(
-        opts.baseUrl,
-      )
-        ? { baseUrl: opts.baseUrl, model: opts.model, apiKey: opts.apiKey }
-        : undefined,
     allowHardwareVerifiedSpeakerFullDuplex:
       !!companion && process.platform === "darwin",
     socketPath: opts.socketPath,

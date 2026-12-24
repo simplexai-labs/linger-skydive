@@ -218,8 +218,6 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly logger?: SkydiveLogger;
   readonly settingsDefaults?: Partial<SkydiveSettingsState>;
   readonly settings?: Partial<SkydiveSettingsState>;
-  /** Optional loopback classifier. Subscriptions always use the active Fast adapter. */
-  readonly voiceDecision?: import("../../voice/decision-planner.js").VoiceDecisionOptions;
   readonly modelAdapter?: ModelAdapter;
   readonly modelConfigResolver?: (
     settings: SkydiveSettingsState,

@@ -14,11 +14,12 @@ import {
   reviseWeekday,
 } from "../voice/clause-tracker.js";
 import {
-  VoiceDecisionPlanner,
+  VoiceLaunchGuard,
+  type VoiceConfirmation,
   blockedVoicePartial,
   routeVoiceLaunch,
   type VoiceLaunchRoute,
-} from "../voice/decision-planner.js";
+} from "../voice/launch-guard.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
@@ -57,7 +58,7 @@ export interface LiveTriggerTarget {
 export interface LiveTriggerRouterOptions {
   readonly loop?: LiveTriggerTarget;
   readonly target?: LiveTriggerTarget;
-  readonly decisionPlanner?: VoiceDecisionPlanner;
+  readonly confirmLaunch?: VoiceConfirmation;
   readonly canDispatchVoice?: () => boolean;
   readonly platform?: SpeculativePlatform;
   readonly params?: Partial<LiveParams>;
@@ -397,7 +398,7 @@ export class LiveTriggerRouter {
   #consecutiveWatchNoops = 0;
   #inputGeneration = 0;
 
-  readonly #decision: VoiceDecisionPlanner;
+  readonly #launchGuard: VoiceLaunchGuard;
   readonly #canDispatch: () => boolean;
   #clauses = new ClauseTracker();
   #revision = 0;
@@ -417,7 +418,7 @@ export class LiveTriggerRouter {
   #inFlightInstantPromise: Promise<void> | undefined;
 
   constructor(options: LiveTriggerRouterOptions = {}) {
-    this.#decision = options.decisionPlanner ?? new VoiceDecisionPlanner();
+    this.#launchGuard = new VoiceLaunchGuard(options.confirmLaunch);
     this.#canDispatch = options.canDispatchVoice ?? (() => true);
     this.#loop = options.loop ?? options.target;
     this.#platform =
@@ -447,7 +448,7 @@ export class LiveTriggerRouter {
 
   setEscPaused(paused: boolean): void {
     this.#escPaused = Boolean(paused);
-    if (paused) this.#decision.cancel();
+    if (paused) this.#launchGuard.cancel();
   }
 
   get consecutiveWatchNoops(): number {
@@ -468,7 +469,7 @@ export class LiveTriggerRouter {
   }
 
   onUtteranceStart(): void {
-    this.#decision.cancel();
+    this.#launchGuard.cancel();
     this.#instantAbort?.abort();
     this.#instantAbort = undefined;
     this.#clauses = new ClauseTracker();
@@ -491,7 +492,6 @@ export class LiveTriggerRouter {
    * explicit session stop or Esc killswitch so stale partials never re-fire.
    */
   onStop(): void {
-    this.#decision.reset();
     this.#userSpeaking = false;
     this.#asrInFlight = false;
     this.onUtteranceStart();
@@ -634,7 +634,7 @@ export class LiveTriggerRouter {
     });
     if (!update) return { action: "stale_partial" };
     if (!cleaned || isBackgroundMusicHallucinationPartial(cleaned)) {
-      this.#decision.cancel();
+      this.#launchGuard.cancel();
       return { action: "ignored_filler_or_short" };
     }
     const previous = this.#lastText;
@@ -667,7 +667,7 @@ export class LiveTriggerRouter {
       isDestructiveOrIrreversibleUtterance(text) ||
       /算了|先停|停一下|暂停|\b(?:stop|cancel)\b/iu.test(cleaned)
     ) {
-      this.#decision.cancel();
+      this.#launchGuard.cancel();
       this.#queuedPartial = undefined;
       this.#instantAbort?.abort();
       return { action: "blocked_partial" };
@@ -676,11 +676,11 @@ export class LiveTriggerRouter {
       cleanedLen < this.#params.speculativeMinChars ||
       STANDALONE_VOICE_FILLERS.has(cleaned.toLowerCase())
     ) {
-      this.#decision.cancel();
+      this.#launchGuard.cancel();
       return { action: "ignored_filler_or_short" };
     }
     if (loop?.state === "running" && (!cue || !loop.interruptForVoice)) {
-      this.#decision.cancel();
+      this.#launchGuard.cancel();
       if (this.#lastLiveNoteSpeech !== cleaned) {
         this.#lastLiveNoteSpeech = cleaned;
         loop.pushLive({ speech: cleaned });
@@ -690,7 +690,7 @@ export class LiveTriggerRouter {
     if (this.#instantExecutor && route) {
       this.#queuedPartial = undefined;
       if (!this.#canDispatch()) {
-        this.#decision.cancel();
+        this.#launchGuard.cancel();
         return { action: "blocked_partial" };
       }
       const instant = matchInstantLiveCommand(
@@ -698,15 +698,15 @@ export class LiveTriggerRouter {
         this.#platform,
       );
       if (!instant || instant.command.verb !== "open_app") {
-        this.#decision.cancel();
+        this.#launchGuard.cancel();
         return { action: "blocked_partial" };
       }
       if (this.#lastApp === route.app) {
-        this.#decision.cancel();
+        this.#launchGuard.cancel();
         return { action: "deduplicated_instant", command: instant.command };
       }
       if (this.#lastApp && !cue) {
-        this.#decision.cancel();
+        this.#launchGuard.cancel();
         return { action: "blocked_partial" };
       }
       const commit = () =>
@@ -714,10 +714,10 @@ export class LiveTriggerRouter {
       // A confirmed audio revision or an explicit takeover can run now.
       // Otherwise arm a cancellable timer even if ASR never sends a second partial.
       if (
-        route.kind === "score" ||
+        route.kind === "confirm" ||
         (!update.stable && !(cue && this.#interrupted))
       ) {
-        this.#decision.observe(
+        this.#launchGuard.observe(
           cleaned,
           route,
           () => {
@@ -734,10 +734,10 @@ export class LiveTriggerRouter {
         );
         return { action: "awaiting_confirmation" };
       }
-      this.#decision.cancel();
+      this.#launchGuard.cancel();
       return commit();
     }
-    this.#decision.cancel();
+    this.#launchGuard.cancel();
     if (
       loop &&
       this.#speculativeCount >= this.#params.speculativeMaxPerUtterance
@@ -887,7 +887,7 @@ export class LiveTriggerRouter {
   ): Promise<LiveTaskCompletedEvent | undefined> {
     this.#userSpeaking = false;
     this.#asrInFlight = false;
-    this.#decision.cancel();
+    this.#launchGuard.cancel();
     this.#queuedPartial = undefined;
     const generation = this.#utteranceId;
     if (this.#inFlightInstantPromise) await this.#inFlightInstantPromise;
@@ -944,7 +944,7 @@ export class LiveTriggerRouter {
   }
 
   async onTypedText(text: string): Promise<LiveTaskCompletedEvent | undefined> {
-    this.#decision.cancel();
+    this.#launchGuard.cancel();
     this.#lastSpeculativePartialNormalized = undefined;
     if (this.#inFlightInstantPromise) {
       await this.#inFlightInstantPromise.catch(() => undefined);

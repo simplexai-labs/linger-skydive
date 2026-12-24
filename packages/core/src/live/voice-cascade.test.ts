@@ -1,13 +1,14 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { setTimeout as sleep } from "node:timers/promises";
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
-import { VoiceDecisionPlanner } from "../voice/decision-planner.js";
+import type { VoiceConfirmation } from "../voice/launch-guard.js";
 import { reviseWeekday } from "../voice/clause-tracker.js";
 import { LiveSkydiveHost } from "./host.js";
+import { LiveModelClient } from "./model-client.js";
 import { LiveTriggerRouter, type LiveTriggerTarget } from "./triggers.js";
 import type { LiveCommand, LiveTaskCompletedEvent } from "./types.js";
 
-function setup(planner?: VoiceDecisionPlanner, ok = true) {
+function setup(confirmLaunch?: VoiceConfirmation, ok = true) {
   const actions: string[] = [];
   const finals: string[] = [];
   const drafts: string[] = [];
@@ -39,7 +40,7 @@ function setup(planner?: VoiceDecisionPlanner, ok = true) {
   const router = new LiveTriggerRouter({
     loop,
     platform: "macos",
-    decisionPlanner: planner,
+    confirmLaunch,
     instantExecutor: async (cmd) => {
       actions.push(String(cmd.args.app));
       return ok;
@@ -299,19 +300,20 @@ describe("Streaming voice ownership", () => {
     await s.router.onFinalTranscript("打开日历，改成备忘录");
     expect(s.actions).toEqual(["Calendar", "Notes"]);
   });
-  it("keeps held partials and late score results out of the executor", async () => {
+  it("keeps held partials and late confirmations out of the executor", async () => {
     let finish!: (answer: boolean) => void;
-    const classify = vi.fn(
+    const confirm = vi.fn<VoiceConfirmation>(
       () =>
         new Promise<boolean>((resolve) => {
           finish = resolve;
         }),
     );
-    const s = setup(new VoiceDecisionPlanner(undefined, classify));
+    const s = setup(confirm);
     await s.part("麻烦你把日历打开", 1);
     await s.part("麻烦你把日历打开", 2);
-    expect(classify).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledTimes(1);
     await s.part("不对", 3);
+    expect(confirm.mock.calls[0]?.[2].aborted).toBe(true);
     finish(true);
     await sleep(185);
     expect(s.actions).toEqual([]);
@@ -337,46 +339,28 @@ describe("Streaming voice ownership", () => {
     expect(s.drafts).toEqual(["点击右上角的设置按钮"]);
     expect(s.actions).toEqual([]);
   });
-  it("does not override a local abstention or a different predicted app", async () => {
-    const fallback = vi.fn(async () => true);
-    const fetchFn = vi.fn(async () =>
-      Response.json({
-        model: "local",
-        usage: { completion_tokens: 0 },
-        answers: {
-          voice: {
-            choice: "Notes",
-            confidence: 0.99,
-            probabilities: { Notes: 0.99 },
-          },
-        },
-      }),
-    );
-    const s = setup(
-      new VoiceDecisionPlanner(
-        { model: "local", baseUrl: "http://127.0.0.1:8000/v1", fetchFn },
-        fallback,
-      ),
-    );
+  it("defers an indirect request to final if confirmation fails", async () => {
+    const s = setup(async () => {
+      throw new Error("endpoint unavailable");
+    });
     await s.part("麻烦你把日历打开", 1);
     await sleep(195);
-    expect(fetchFn).toHaveBeenCalledOnce();
-    expect(fallback).not.toHaveBeenCalled();
     expect(s.actions).toEqual([]);
+    await s.router.onFinalTranscript("麻烦你把日历打开");
+    expect(s.finals).toEqual(["麻烦你把日历打开"]);
   });
 });
 
-function hostFixture(answer = "YES") {
+function hostFixture(answer = "YES", liveModel?: LiveModelClient) {
   const pair = createInMemoryCompanionTransportPair();
   const actions: LiveCommand[] = [];
-  const classifier = vi.fn(async () => Response.json({}));
   const requests: unknown[] = [];
   const host = new LiveSkydiveHost({
     transport: pair.hostTransport,
     targetOs: "macos",
     settings: {
       mode: "drive",
-      provider: "codex-cli",
+      provider: liveModel ? "openai-compatible" : "codex-cli",
       voiceMode: "local-live",
       speculativeVoicePrefetch: true,
     },
@@ -385,21 +369,19 @@ function hostFixture(answer = "YES") {
       handsFree: true,
       fallbackTrack: "native",
     }),
-    modelAdapter: {
-      id: "subscription",
-      provider: "codex-cli",
-      supportsVision: true,
-      model: "sub",
-      async *planStream(input) {
-        requests.push(input);
-        yield answer;
-      },
-    },
-    voiceDecision: {
-      baseUrl: "http://127.0.0.1:9841/v1",
-      model: "sub",
-      fetchFn: classifier,
-    },
+    liveModel,
+    modelAdapter: liveModel
+      ? undefined
+      : {
+          id: "subscription",
+          provider: "codex-cli",
+          supportsVision: true,
+          model: "sub",
+          async *planStream(input) {
+            requests.push(input);
+            yield answer;
+          },
+        },
     liveExecutor: {
       beginTask() {},
       async endTask() {},
@@ -415,14 +397,65 @@ function hostFixture(answer = "YES") {
       },
     },
   });
-  return { pair, host, actions, requests, classifier };
+  return { pair, host, actions, requests };
 }
 
 describe("Live host ASR and subscriptions", () => {
+  it("confirms a single candidate through the configured chat endpoint", async () => {
+    const requests: unknown[] = [];
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl: "http://127.0.0.1:1234/v1",
+      model: "local",
+      fetchFn: async (url, init) => {
+        if (typeof init?.body !== "string") throw new Error("Expected JSON");
+        requests.push({ url, body: JSON.parse(init.body) as unknown });
+        const chunks = ["Y", "ES"].map((content) =>
+          JSON.stringify({ choices: [{ delta: { content } }] }),
+        );
+        return new Response(
+          [...chunks, "[DONE]"].map((x) => "data: " + x + "\n\n").join(""),
+          {
+            headers: { "content-type": "text/event-stream" },
+          },
+        );
+      },
+    });
+    const { host, actions } = hostFixture("YES", client);
+    const transcript = "麻烦你把日历打开";
+    try {
+      await host.start();
+      await host.triggerRouter.onPartialTranscript(transcript);
+      await vi.waitFor(() =>
+        expect(actions.map((x) => x.args.app)).toEqual(["Calendar"]),
+      );
+      expect(requests).toMatchObject([
+        {
+          url: "http://127.0.0.1:1234/v1/chat/completions",
+          body: {
+            model: "local",
+            stream: true,
+            messages: [
+              {
+                role: "system",
+                content: expect.stringContaining("Answer YES"),
+              },
+              {
+                role: "user",
+                content: JSON.stringify({ app: "Calendar", transcript }),
+              },
+            ],
+          },
+        },
+      ]);
+    } finally {
+      await host.stop();
+    }
+  });
   it.each(["YES", "NO", 'YES\nopen_app "Mail"'])(
     "uses a text-only subscription and accepts only exact confirmation %s",
     async (answer) => {
-      const { host, actions, requests, classifier } = hostFixture(answer);
+      const { host, actions, requests } = hostFixture(answer);
       try {
         await host.start();
         await host.triggerRouter.onPartialTranscript("麻烦你把日历打开");
@@ -436,7 +469,6 @@ describe("Live host ASR and subscriptions", () => {
           maxOutputTokens: 8,
         });
         expect(requests[0]).not.toHaveProperty("frameJpeg");
-        expect(classifier).not.toHaveBeenCalled();
         expect(actions.map((x) => x.args.app)).toEqual(
           answer === "YES" ? ["Calendar"] : [],
         );
