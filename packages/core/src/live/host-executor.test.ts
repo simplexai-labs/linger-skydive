@@ -3133,4 +3133,124 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     await host.stop();
   });
+
+  it("does not emit false command_failed error when a turn recovers from an intermediate command failure and completes", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://host-recovered-command-failure",
+    });
+    let fastStep = 0;
+    let slowStep = 0;
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      storagePath: ":memory:",
+      settings: { mode: "drive" },
+      liveModel: {
+        async *streamFast() {
+          fastStep += 1;
+          if (fastStep === 1) {
+            yield 'type "18+18="\ndone "typed"\n';
+          } else {
+            yield 'click 216 455\nclick 289 500\ndone "36"\n';
+          }
+        },
+        async completeSlow() {
+          slowStep += 1;
+          if (slowStep === 1) {
+            return {
+              content:
+                '{"task_completed":false,"should_continue":true,"next_action_plan":"Click buttons instead"}',
+              elapsedMs: 1,
+            };
+          }
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 32768;
+        },
+      },
+    });
+    await host.start();
+
+    const errorLabels: Array<{ state?: string; label?: string }> = [];
+    const companion = pair.createCompanionClient();
+    companion.on("message", (msg) => {
+      if (msg.type === "computer.label.updated") {
+        const d = msg.data as { state?: string; label?: string };
+        if (d.state === "error") {
+          errorLabels.push(d);
+        }
+      }
+      if (msg.type === "computer.commands") {
+        const data = msg.data as ComputerCommandsData;
+        const firstVerb = data.cmds[0]?.verb;
+        if (firstVerb === "type") {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: data.cmd_id,
+            ok: false,
+            status: "skipped",
+            code: "stale_context",
+            error: "stale_context",
+            lease_epoch: data.lease_epoch,
+          });
+        } else {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            lease_epoch: data.lease_epoch,
+          });
+        }
+      }
+    });
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9494,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    companion.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    companion.sendEnvelope(
+      "media.frame.meta",
+      makeFrameMeta(1, { capture_monotonic_ms: 1000 }),
+    );
+    companion.sendBinary(
+      BINARY_KIND_JPEG,
+      Date.now(),
+      1,
+      makeSolidJpeg(32, 32, 10, 10, 10),
+    );
+
+    const res = await host.runTurn("点击计算 18+18 的值");
+    expect(res.ok).toBe(true);
+    expect(res.status).toBe("completed");
+    expect(res.errorCode).toBeUndefined();
+    expect(res.error).toBeUndefined();
+    expect(errorLabels).toHaveLength(0);
+    // Intermediate failure is still preserved in records for auditability.
+    expect(res.records.some((r) => !r.executed && r.verdict.outcome === "block")).toBe(true);
+    expect(res.records.some((r) => r.executed && r.verdict.rule !== "non_acting")).toBe(true);
+
+    // An unrecovered command failure must still report command_failed.
+    fastStep = 0;
+    slowStep = 1;
+    const failedRes = await host.runTurn("再次输入失败且无恢复");
+    expect(failedRes.ok).toBe(false);
+    expect(failedRes.errorCode).toBe("command_failed");
+    expect(errorLabels.some((e) => e.label === "command_failed")).toBe(true);
+
+    await host.stop();
+  });
 });

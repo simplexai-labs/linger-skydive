@@ -3686,12 +3686,13 @@ public final class CommandExecutor: @unchecked Sendable {
 
         case "type":
             func typeToActiveWindowWithoutAXEditor(_ text: String, owner: pid_t) -> CommandExecutionOutcome {
+                let hasNonASCII = text.unicodeScalars.contains(where: { !$0.isASCII })
                 let delivery = postUnicodeText(
                     text,
                     targetPID: nil,
                     inputPID: inputPID ?? owner,
                     generation: generation,
-                    groupForIME: Self.isIMEInputModeActive(),
+                    groupForIME: Self.isIMEInputModeActive() && hasNonASCII,
                     validate: {
                         canAct() &&
                         (permit == nil || canDeliver()) &&
@@ -3828,7 +3829,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 mode == .drive &&
                 cmd.element == nil &&
                 cmd.inputFocus == nil &&
-                rawFocus == nil &&
+                rawFocus?.target.secure != true &&
                 !axBuilder.isFocusedElementSecure(pid: owner) &&
                 !mail &&
                 !NativeGuardian.isMail(appBundleID(for: owner)) &&
@@ -3854,7 +3855,16 @@ public final class CommandExecutor: @unchecked Sendable {
                 let result = axBuilder.performAXTypeFocused(focus: focus, text: text, canAct: canDeliver)
                 if let outcome = backgroundAXOutcome(result, pid: owner, generation: generation) { return outcome }
             }
-            return typeWithKeys(text, owner: owner, focus: focus)
+            let keyOutcome = typeWithKeys(text, owner: owner, focus: focus)
+            if !keyOutcome.ok,
+               keyOutcome.code == .staleContext,
+               allowWindowFallback,
+               !focus.target.secure,
+               focus.current(),
+               axBuilder.keyboardTarget(pid: owner, text: text, tableId: nil, index: nil, focus: focus) == nil {
+                return typeToActiveWindowWithoutAXEditor(text, owner: owner)
+            }
+            return keyOutcome
 
         case "focus":
             guard let elRef = cmd.element else {

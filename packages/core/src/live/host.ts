@@ -3005,22 +3005,36 @@ export class LiveSkydiveHost extends EventEmitter {
     const turnId = completedEvent.taskId;
     this.#activeCollectors.delete(turnId);
 
-    const hasCommandFailure = collector.records.some(
-      (r) => !r.executed && r.verdict.outcome === "block",
-    );
+    let lastBlockedIndex = -1;
+    let lastSucceededActionIndex = -1;
+    for (let i = 0; i < collector.records.length; i += 1) {
+      const r = collector.records[i]!;
+      if (!r.executed && r.verdict.outcome === "block") {
+        lastBlockedIndex = i;
+      } else if (r.executed && r.verdict.rule !== "non_acting") {
+        lastSucceededActionIndex = i;
+      }
+    }
+    const hasUnrecoveredCommandFailure =
+      lastBlockedIndex >= 0 &&
+      (completedEvent.status !== "completed" ||
+        lastSucceededActionIndex < lastBlockedIndex);
     const ok =
       (completedEvent.status === "completed" ||
         completedEvent.status === "noop") &&
-      !hasCommandFailure;
+      !hasUnrecoveredCommandFailure;
     const cancelledReason =
       completedEvent.status === "cancelled" ||
       completedEvent.status === "superseded"
         ? (completedEvent.reason ?? completedEvent.status)
         : undefined;
-    const errorCode = !ok && hasCommandFailure ? "command_failed" : undefined;
+    const errorCode =
+      !ok && hasUnrecoveredCommandFailure ? "command_failed" : undefined;
     const error = !ok
       ? (completedEvent.reason ??
-        (hasCommandFailure ? "command_failed" : completedEvent.status))
+        (hasUnrecoveredCommandFailure
+          ? "command_failed"
+          : completedEvent.status))
       : undefined;
 
     if (
