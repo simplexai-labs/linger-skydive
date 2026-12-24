@@ -7,14 +7,14 @@ import {
   buildProvisionFromLingerHome,
   discoverLingerHomeInventory,
 } from "./linger-home.js";
-import { buildStandaloneProvision } from "./standalone.js";
 import {
+  buildStandaloneProvision,
   createDefaultStandaloneConfig,
+  formatStartupSummary,
   loadStandaloneConfig,
-  redactStandaloneConfig,
+  resolveStandaloneSourceMode,
   saveStandaloneConfig,
-  startStandaloneSettingsUi,
-} from "./standalone-ui.js";
+} from "./standalone.js";
 
 const tempDirs: string[] = [];
 
@@ -30,8 +30,8 @@ afterEach(() => {
   }
 });
 
-describe("standalone Mode 1 (--from-linger-home) and Mode 2 (BYOK + local/cloud voice)", () => {
-  it("Mode 1 discovers BYOK, SenseVoice, Kokoro TTS, and infra/node-deps Silero VAD from Linger home", () => {
+describe("standalone CLI auto-detection (.simplexai vs standalone local voice)", () => {
+  it("auto-detects .simplexai BYOK, SenseVoice, and Silero VAD and formats startup summary", () => {
     const home = makeTempDir("skydive-linger-home-");
     const stateDir = path.join(home, "runtime", "localmodels", "state");
     mkdirSync(path.join(stateDir, "speech", "models"), { recursive: true });
@@ -74,6 +74,13 @@ describe("standalone Mode 1 (--from-linger-home) and Mode 2 (BYOK + local/cloud 
     );
 
     const inv = discoverLingerHomeInventory(home);
+    expect(resolveStandaloneSourceMode({ inventory: inv })).toBe("linger-home");
+    expect(
+      resolveStandaloneSourceMode({
+        explicitMode: "standalone",
+        inventory: inv,
+      }),
+    ).toBe("standalone");
     expect(inv.byok?.model).toBe("gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl");
     expect(inv.byok?.baseUrl).toBe("http://192.168.10.118:3425/v1");
     expect(inv.stt?.baseUrl).toBe("http://127.0.0.1:18101/v1");
@@ -88,13 +95,28 @@ describe("standalone Mode 1 (--from-linger-home) and Mode 2 (BYOK + local/cloud 
     const voiceCfg = buildProvisionVoiceConfig(payload);
     expect(voiceCfg.voiceMode).toBe("local-live");
     expect(voiceCfg.sttAdapter?.isLocalOnly).toBe(true);
+
+    const summary = formatStartupSummary({
+      sourceMode: "linger-home",
+      inventory: inv,
+      provision: payload,
+      voiceBackend: "local-live",
+    });
+    expect(summary).toContain("gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl");
+    expect(summary).toContain("http://127.0.0.1:18101/v1");
+    expect(summary).not.toContain("linger-byok-key");
   });
 
-  it("Mode 2 builds standalone BYOK + cloud Realtime (xAI / GPT-Live / Gemini-Live) voice configs", () => {
+  it("falls back to standalone mode when .simplexai has no models, and supports optional cloud voice", () => {
+    const emptyHome = makeTempDir("skydive-empty-home-");
+    const emptyInv = discoverLingerHomeInventory(emptyHome);
+    expect(resolveStandaloneSourceMode({ inventory: emptyInv })).toBe(
+      "standalone",
+    );
+
     const dir = makeTempDir("skydive-standalone-cfg-");
     const cfgPath = path.join(dir, "config.json");
     const cfg = createDefaultStandaloneConfig({
-      sourceMode: "standalone",
       vision: {
         provider: "openai-compatible",
         baseUrl: "http://127.0.0.1:8000/v1",
@@ -116,12 +138,9 @@ describe("standalone Mode 1 (--from-linger-home) and Mode 2 (BYOK + local/cloud 
     saveStandaloneConfig(cfg, cfgPath);
     const loaded = loadStandaloneConfig(cfgPath);
     expect(loaded.vision.apiKey).toBe("my-byok-secret");
-    const redacted = redactStandaloneConfig(loaded);
-    expect(redacted.vision.hasApiKey).toBe(true);
-    expect(JSON.stringify(redacted)).not.toContain("my-byok-secret");
-    expect(JSON.stringify(redacted)).not.toContain("xai-secret-key");
 
     const xaiPayload = buildStandaloneProvision({
+      sourceMode: "standalone",
       config: loaded,
       env: {},
       storageDir: path.join(dir, "storage"),
@@ -132,6 +151,7 @@ describe("standalone Mode 1 (--from-linger-home) and Mode 2 (BYOK + local/cloud 
     expect(xaiVoice.realtimeConfig?.provider).toBe("xai");
 
     const gptPayload = buildStandaloneProvision({
+      sourceMode: "standalone",
       config: { ...loaded, voice: { ...loaded.voice, backend: "gpt-live" } },
       env: {},
       storageDir: path.join(dir, "storage"),
@@ -140,43 +160,5 @@ describe("standalone Mode 1 (--from-linger-home) and Mode 2 (BYOK + local/cloud 
     expect(gptVoice.voiceMode).toBe("xai-live");
     expect(gptVoice.realtimeConfig?.provider).toBe("openai");
     expect(gptVoice.realtimeConfig?.apiKey).toBe("sk-gpt-live");
-  });
-
-  it("serves the loopback standalone Settings UI and accepts hot config updates", async () => {
-    let savedPatch: Record<string, unknown> | undefined;
-    const cfg = createDefaultStandaloneConfig();
-    const ui = await startStandaloneSettingsUi(
-      {
-        getState: async () => ({
-          config: redactStandaloneConfig(cfg),
-          runtime: { mode: "drive" },
-          localVoice: { ready: false },
-        }),
-        updateConfig: async (patch) => {
-          savedPatch = patch;
-          return { ok: true };
-        },
-        triggerSetupVoice: async () => ({ ok: true, detail: "done" }),
-        triggerWakeLingerSpeech: async () => ({ ok: true, detail: "woke" }),
-        openLauncher: () => {},
-        stopSession: () => {},
-      },
-      { port: 0 },
-    );
-    try {
-      const htmlRes = await fetch(ui.url);
-      expect(htmlRes.status).toBe(200);
-      expect(await htmlRes.text()).toContain("Skydive Standalone Settings");
-
-      const postRes = await fetch(`${ui.url}/api/config`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sourceMode: "linger-home" }),
-      });
-      expect(postRes.status).toBe(200);
-      expect(savedPatch?.sourceMode).toBe("linger-home");
-    } finally {
-      await ui.close();
-    }
   });
 });

@@ -1,11 +1,17 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
   LiveSkydiveHost,
-  applyHostProvisionPayload,
-  buildHostIpcStatusSnapshot,
   buildProvisionModelConfig,
   buildProvisionVoiceConfig,
   closeAllCodexAppServers,
@@ -20,16 +26,8 @@ import {
   defaultLingerHomeDir,
   discoverLingerHomeInventory,
   wakeLingerSpeechSidecar,
+  type LingerHomeInventory,
 } from "./linger-home.js";
-import {
-  defaultStandaloneConfigPath,
-  defaultStandaloneRoot,
-  loadStandaloneConfig,
-  redactStandaloneConfig,
-  saveStandaloneConfig,
-  startStandaloneSettingsUi,
-  type StandaloneConfig,
-} from "./standalone-ui.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "../../..");
@@ -39,12 +37,227 @@ const STANDALONE_VOICE_SCRIPT = path.join(
   "standalone-voice.py",
 );
 
+export type StandaloneSourceMode = "linger-home" | "standalone";
+export type StandaloneVoiceBackend =
+  | "local-live"
+  | "xai-live"
+  | "gpt-live"
+  | "gemini-live"
+  | "off";
+
+export interface StandaloneConfig {
+  readonly lingerHomeDir: string;
+  readonly vision: {
+    readonly provider: "openai-compatible" | "anthropic";
+    readonly baseUrl: string;
+    readonly model: string;
+    readonly apiKey: string;
+  };
+  readonly voice: {
+    readonly backend: StandaloneVoiceBackend;
+    readonly xaiApiKey: string;
+    readonly xaiVoice: string;
+    readonly openaiApiKey: string;
+    readonly openaiModel: string;
+    readonly openaiVoice: string;
+    readonly geminiApiKey: string;
+    readonly geminiModel: string;
+    readonly geminiVoice: string;
+  };
+  readonly preferences: {
+    readonly mode: "drive" | "guide" | "dry-run";
+    readonly launcherShortcut: string;
+  };
+}
+
 export interface StandaloneVoiceStatus {
   readonly ready: boolean;
   readonly venvReady: boolean;
   readonly modelReady: boolean;
   readonly venvPython: string;
   readonly modelDir: string;
+}
+
+export function defaultStandaloneRoot(): string {
+  return path.join(os.homedir(), ".open-skydive");
+}
+
+export function defaultStandaloneConfigPath(
+  root = defaultStandaloneRoot(),
+): string {
+  return path.join(root, "config.json");
+}
+
+export function createDefaultStandaloneConfig(
+  overrides: Partial<StandaloneConfig> = {},
+): StandaloneConfig {
+  return {
+    lingerHomeDir: overrides.lingerHomeDir ?? defaultLingerHomeDir(),
+    vision: {
+      provider: overrides.vision?.provider ?? "openai-compatible",
+      baseUrl: overrides.vision?.baseUrl ?? "",
+      model: overrides.vision?.model ?? "",
+      apiKey: overrides.vision?.apiKey ?? "",
+    },
+    voice: {
+      backend: overrides.voice?.backend ?? "local-live",
+      xaiApiKey: overrides.voice?.xaiApiKey ?? "",
+      xaiVoice: overrides.voice?.xaiVoice ?? "Ara",
+      openaiApiKey: overrides.voice?.openaiApiKey ?? "",
+      openaiModel: overrides.voice?.openaiModel ?? "gpt-realtime",
+      openaiVoice: overrides.voice?.openaiVoice ?? "alloy",
+      geminiApiKey: overrides.voice?.geminiApiKey ?? "",
+      geminiModel:
+        overrides.voice?.geminiModel ??
+        "gemini-2.5-flash-native-audio-preview-09-2025",
+      geminiVoice: overrides.voice?.geminiVoice ?? "Puck",
+    },
+    preferences: {
+      mode: overrides.preferences?.mode ?? "drive",
+      launcherShortcut:
+        overrides.preferences?.launcherShortcut ??
+        (process.platform === "darwin"
+          ? "Command+Shift+Space"
+          : "Ctrl+Shift+Space"),
+    },
+  };
+}
+
+export function loadStandaloneConfig(
+  configPath = defaultStandaloneConfigPath(),
+): StandaloneConfig {
+  const defaults = createDefaultStandaloneConfig();
+  if (!existsSync(configPath)) return defaults;
+  try {
+    const raw = JSON.parse(
+      readFileSync(configPath, "utf8"),
+    ) as Partial<StandaloneConfig>;
+    return createDefaultStandaloneConfig({
+      lingerHomeDir:
+        typeof raw.lingerHomeDir === "string" && raw.lingerHomeDir.trim()
+          ? raw.lingerHomeDir.trim()
+          : defaults.lingerHomeDir,
+      vision: { ...defaults.vision, ...(raw.vision ?? {}) },
+      voice: { ...defaults.voice, ...(raw.voice ?? {}) },
+      preferences: { ...defaults.preferences, ...(raw.preferences ?? {}) },
+    });
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveStandaloneConfig(
+  config: StandaloneConfig,
+  configPath = defaultStandaloneConfigPath(),
+): void {
+  mkdirSync(path.dirname(configPath), { recursive: true, mode: 0o700 });
+  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, {
+    encoding: "utf8",
+    mode: 0o600,
+  });
+  if (process.platform !== "win32") {
+    chmodSync(configPath, 0o600);
+  }
+}
+
+export function hasLingerHomeModels(inventory: LingerHomeInventory): boolean {
+  return Boolean(
+    inventory.byok ||
+      inventory.localVision ||
+      inventory.stt ||
+      inventory.speechInstalled,
+  );
+}
+
+export function resolveStandaloneSourceMode(options: {
+  readonly explicitMode?: StandaloneSourceMode;
+  readonly inventory: LingerHomeInventory;
+}): StandaloneSourceMode {
+  if (options.explicitMode) return options.explicitMode;
+  return hasLingerHomeModels(options.inventory) ? "linger-home" : "standalone";
+}
+
+export function formatStartupSummary(options: {
+  readonly sourceMode: StandaloneSourceMode;
+  readonly inventory?: LingerHomeInventory;
+  readonly provision: SkydiveHostProvisionPayload;
+  readonly voiceBackend: StandaloneVoiceBackend;
+  readonly managedAsrUrl?: string;
+}): string {
+  const lines: string[] = [];
+  const { sourceMode, inventory, provision, voiceBackend, managedAsrUrl } =
+    options;
+
+  if (sourceMode === "linger-home" && inventory) {
+    lines.push(`[skydive] 已自动识别 Linger 环境 (${inventory.homeDir})`);
+    if (inventory.byok) {
+      lines.push(
+        `  BYOK 视觉模型:   ${inventory.byok.model} (${inventory.byok.baseUrl})`,
+      );
+    }
+    if (inventory.localVision) {
+      lines.push(
+        `  本地视觉模型:    ${inventory.localVision.model} (${inventory.localVision.baseUrl})`,
+      );
+    }
+    if (
+      provision.visionModel &&
+      provision.visionModel.model !== inventory.byok?.model &&
+      provision.visionModel.model !== inventory.localVision?.model
+    ) {
+      lines.push(
+        `  覆盖视觉模型:    ${provision.visionModel.model} (${provision.visionModel.baseUrl})`,
+      );
+    }
+    if (!provision.visionModel) {
+      lines.push(
+        "  视觉模型:        未检测到（可传 --base-url --model --api-key 或运行 --configure）",
+      );
+    }
+    if (voiceBackend === "local-live") {
+      lines.push(
+        provision.speech.stt
+          ? `  本地语音 (STT):  SenseVoice (${provision.speech.stt.baseUrl})`
+          : "  本地语音 (STT):  未就绪（可运行 open-skydive setup-voice 下载独立语音模型）",
+      );
+      if (provision.speech.tts) {
+        lines.push(`  本地合成 (TTS):  ${provision.speech.tts.baseUrl}`);
+      }
+      lines.push(
+        `  本地 VAD:        ${inventory.sileroVadPath ? "Silero VAD (已就绪)" : "内置能量 VAD"}`,
+      );
+    }
+  } else {
+    lines.push("[skydive] 独立本地模式 (未检测到 ~/.simplexai 或已指定 --no-linger)");
+    lines.push(
+      provision.visionModel
+        ? `  BYOK 视觉模型:   ${provision.visionModel.model} (${provision.visionModel.baseUrl})`
+        : "  BYOK 视觉模型:   未配置（可运行 pnpm standalone:configure 填写）",
+    );
+    if (voiceBackend === "local-live") {
+      lines.push(
+        managedAsrUrl
+          ? `  本地语音 (STT):  SenseVoice (${managedAsrUrl})`
+          : "  本地语音 (STT):  未就绪",
+      );
+    }
+  }
+
+  if (voiceBackend === "off") {
+    lines.push("  语音通道:        已关闭 (--voice-mode off)");
+  } else if (voiceBackend !== "local-live") {
+    lines.push(
+      provision.speech.realtime
+        ? `  云端实时语音:    ${voiceBackend} (${provision.speech.realtime.provider}, 已配置 Key)`
+        : `  云端实时语音:    ${voiceBackend} (缺少 API Key，请运行 --configure 或设置环境变量)`,
+    );
+  } else {
+    lines.push(
+      "  云端语音(选填):  未启用（默认优先本地；需要时可传 --voice-mode xai-live|gpt-live|gemini-live）",
+    );
+  }
+
+  return lines.join("\n");
 }
 
 export function queryStandaloneVoiceStatus(
@@ -118,9 +331,7 @@ export function runSetupStandaloneVoice(
       err += text;
       process.stderr.write(text);
     });
-    child.once("error", (e) =>
-      resolve({ ok: false, detail: e.message }),
-    );
+    child.once("error", (e) => resolve({ ok: false, detail: e.message }));
     child.once("exit", (code) => {
       if (code === 0) {
         resolve({
@@ -130,7 +341,9 @@ export function runSetupStandaloneVoice(
       } else {
         resolve({
           ok: false,
-          detail: (err || out || `exit code ${String(code)}`).trim().slice(-400),
+          detail: (err || out || `exit code ${String(code)}`)
+            .trim()
+            .slice(-400),
         });
       }
     });
@@ -235,18 +448,21 @@ function buildRealtimeFromConfig(
 }
 
 export function buildStandaloneProvision(options: {
+  readonly sourceMode: StandaloneSourceMode;
   readonly config: StandaloneConfig;
   readonly env: NodeJS.ProcessEnv;
   readonly storageDir: string;
+  readonly inventory?: LingerHomeInventory;
   readonly managedAsr?: ManagedLocalAsr;
 }): SkydiveHostProvisionPayload {
-  const { config, env, storageDir, managedAsr } = options;
+  const { sourceMode, config, env, storageDir, managedAsr } = options;
   const realtime = buildRealtimeFromConfig(config, env);
   const speechEnabled = config.voice.backend !== "off";
 
-  if (config.sourceMode === "linger-home") {
-    const inventory = discoverLingerHomeInventory(config.lingerHomeDir);
-    return buildProvisionFromLingerHome({
+  if (sourceMode === "linger-home") {
+    const inventory =
+      options.inventory ?? discoverLingerHomeInventory(config.lingerHomeDir);
+    const payload = buildProvisionFromLingerHome({
       inventory,
       storageDir,
       mode: config.preferences.mode,
@@ -265,8 +481,29 @@ export function buildStandaloneProvision(options: {
           }
         : {}),
     });
+    if (
+      speechEnabled &&
+      config.voice.backend === "local-live" &&
+      !payload.speech.stt &&
+      managedAsr
+    ) {
+      return {
+        ...payload,
+        speech: {
+          ...payload.speech,
+          stt: { baseUrl: managedAsr.baseUrl, model: managedAsr.model },
+        },
+      };
+    }
+    return payload;
   }
 
+  const baseUrl =
+    config.vision.baseUrl ||
+    env.SKYDIVE_BASE_URL?.trim() ||
+    env.OPENAI_BASE_URL?.trim() ||
+    "";
+  const model = config.vision.model || env.SKYDIVE_MODEL?.trim() || "";
   const visionApiKey =
     config.vision.apiKey ||
     (config.vision.provider === "anthropic"
@@ -277,13 +514,13 @@ export function buildStandaloneProvision(options: {
   return {
     schemaVersion: 1,
     storageDir,
-    ...(config.vision.baseUrl && config.vision.model
+    ...(baseUrl && model
       ? {
           visionModel: {
             source: "byok",
             provider: config.vision.provider,
-            baseUrl: config.vision.baseUrl,
-            model: config.vision.model,
+            baseUrl,
+            model,
             ...(visionApiKey ? { apiKey: visionApiKey } : {}),
             supportsVision: true,
           },
@@ -333,20 +570,100 @@ function autoDiscoverMacCompanionApp(): string | undefined {
   return candidates.find((p) => existsSync(p));
 }
 
-function openUrlInBrowser(url: string): void {
-  const cmd =
-    process.platform === "darwin"
-      ? "open"
-      : process.platform === "win32"
-        ? "cmd"
-        : "xdg-open";
-  const args =
-    process.platform === "win32" ? ["/c", "start", "", url] : [url];
+async function promptInteractiveConfig(
+  current: StandaloneConfig,
+  detectedByok?: { baseUrl: string; model: string },
+): Promise<StandaloneConfig> {
+  const rl = createInterface({
+    input: process.stdin,
+    output: process.stderr,
+  });
+  const ask = async (label: string, fallback: string): Promise<string> => {
+    const suffix = fallback ? ` [${fallback}]` : "";
+    const answer = (await rl.question(`${label}${suffix}: `)).trim();
+    return answer || fallback;
+  };
   try {
-    const child = spawn(cmd, args, { stdio: "ignore", detached: true });
-    child.unref();
-  } catch {
-    // Ignore if headless.
+    process.stderr.write(
+      "\n[skydive] 配置独立测试参数（直接回车保留括号内默认值）\n",
+    );
+    if (detectedByok) {
+      process.stderr.write(
+        `  当前已从 ~/.simplexai 识别到 BYOK: ${detectedByok.model} (${detectedByok.baseUrl})\n  留空则继续复用 Linger BYOK。\n`,
+      );
+    }
+    const providerRaw = await ask(
+      "  1) 视觉模型协议 (openai-compatible / anthropic)",
+      current.vision.provider,
+    );
+    const provider: "openai-compatible" | "anthropic" =
+      providerRaw === "anthropic" ? "anthropic" : "openai-compatible";
+    const baseUrl = await ask(
+      "  2) BYOK Base URL (如 http://127.0.0.1:8000/v1)",
+      current.vision.baseUrl,
+    );
+    const model = await ask(
+      "  3) BYOK Model ID",
+      current.vision.model,
+    );
+    const keyHint = current.vision.apiKey ? "已保存，回车保持" : "可留空";
+    const apiKeyInput = (
+      await rl.question(`  4) BYOK API Key (${keyHint}): `)
+    ).trim();
+    const apiKey = apiKeyInput || current.vision.apiKey;
+
+    const voiceRaw = await ask(
+      "  5) 语音通道 [选填云端: local-live / xai-live / gpt-live / gemini-live / off]",
+      current.voice.backend,
+    );
+    const backend: StandaloneVoiceBackend =
+      voiceRaw === "xai-live" ||
+      voiceRaw === "gpt-live" ||
+      voiceRaw === "gemini-live" ||
+      voiceRaw === "off"
+        ? voiceRaw
+        : "local-live";
+
+    let xaiApiKey = current.voice.xaiApiKey;
+    let openaiApiKey = current.voice.openaiApiKey;
+    let geminiApiKey = current.voice.geminiApiKey;
+
+    if (backend === "xai-live") {
+      const k = (
+        await rl.question(
+          `  6) xAI API Key (${xaiApiKey ? "已保存，回车保持" : "必填"}): `,
+        )
+      ).trim();
+      if (k) xaiApiKey = k;
+    } else if (backend === "gpt-live") {
+      const k = (
+        await rl.question(
+          `  6) OpenAI GPT-Live API Key (${openaiApiKey ? "已保存，回车保持" : "必填"}): `,
+        )
+      ).trim();
+      if (k) openaiApiKey = k;
+    } else if (backend === "gemini-live") {
+      const k = (
+        await rl.question(
+          `  6) Gemini Live API Key (${geminiApiKey ? "已保存，回车保持" : "必填"}): `,
+        )
+      ).trim();
+      if (k) geminiApiKey = k;
+    }
+
+    return {
+      ...current,
+      vision: { provider, baseUrl, model, apiKey },
+      voice: {
+        ...current.voice,
+        backend,
+        xaiApiKey,
+        openaiApiKey,
+        geminiApiKey,
+      },
+    };
+  } finally {
+    rl.close();
   }
 }
 
@@ -358,21 +675,44 @@ export async function runStandalone(
   const configPath = defaultStandaloneConfigPath(root);
   let config = loadStandaloneConfig(configPath);
 
-  let uiPort = 18790;
-  let openBrowserOnStart = true;
+  let explicitMode: StandaloneSourceMode | undefined;
+  let configure = false;
   let launchApp: string | undefined;
   let noCompanion = false;
+  let configMutated = false;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
     const next = args[i + 1];
-    if (arg === "--from-linger-home") {
+    if (arg === "--linger-home" || arg === "--from-linger-home") {
       const homeArg =
         next && !next.startsWith("--") ? next : defaultLingerHomeDir();
       if (next && !next.startsWith("--")) i += 1;
-      config = { ...config, sourceMode: "linger-home", lingerHomeDir: homeArg };
-    } else if (arg === "--standalone") {
-      config = { ...config, sourceMode: "standalone" };
+      explicitMode = "linger-home";
+      config = { ...config, lingerHomeDir: homeArg };
+      configMutated = true;
+    } else if (arg === "--no-linger" || arg === "--standalone") {
+      explicitMode = "standalone";
+    } else if (arg === "--configure" || arg === "--config") {
+      configure = true;
+    } else if (arg === "--provider" && next) {
+      if (next === "anthropic" || next === "openai-compatible") {
+        config = { ...config, vision: { ...config.vision, provider: next } };
+        configMutated = true;
+      }
+      i += 1;
+    } else if (arg === "--base-url" && next) {
+      config = { ...config, vision: { ...config.vision, baseUrl: next } };
+      configMutated = true;
+      i += 1;
+    } else if (arg === "--model" && next) {
+      config = { ...config, vision: { ...config.vision, model: next } };
+      configMutated = true;
+      i += 1;
+    } else if (arg === "--api-key" && next) {
+      config = { ...config, vision: { ...config.vision, apiKey: next } };
+      configMutated = true;
+      i += 1;
     } else if (arg === "--voice-mode" && next) {
       if (
         next === "local-live" ||
@@ -381,13 +721,23 @@ export async function runStandalone(
         next === "gemini-live" ||
         next === "off"
       ) {
-        config = {
-          ...config,
-          voice: { ...config.voice, backend: next },
-        };
+        config = { ...config, voice: { ...config.voice, backend: next } };
+        configMutated = true;
       } else {
         throw new Error(`Unsupported --voice-mode: ${next}`);
       }
+      i += 1;
+    } else if (arg === "--xai-api-key" && next) {
+      config = { ...config, voice: { ...config.voice, xaiApiKey: next } };
+      configMutated = true;
+      i += 1;
+    } else if (arg === "--openai-api-key" && next) {
+      config = { ...config, voice: { ...config.voice, openaiApiKey: next } };
+      configMutated = true;
+      i += 1;
+    } else if (arg === "--gemini-api-key" && next) {
+      config = { ...config, voice: { ...config.voice, geminiApiKey: next } };
+      configMutated = true;
       i += 1;
     } else if (arg === "--mode" && next) {
       if (next === "drive" || next === "guide" || next === "dry-run") {
@@ -395,13 +745,9 @@ export async function runStandalone(
           ...config,
           preferences: { ...config.preferences, mode: next },
         };
+        configMutated = true;
       }
       i += 1;
-    } else if (arg === "--ui-port" && next) {
-      uiPort = Number(next) || 18790;
-      i += 1;
-    } else if (arg === "--no-open-ui") {
-      openBrowserOnStart = false;
     } else if (arg === "--launch" && next) {
       launchApp = next;
       i += 1;
@@ -410,50 +756,92 @@ export async function runStandalone(
     }
   }
 
-  saveStandaloneConfig(config, configPath);
+  let inventory = discoverLingerHomeInventory(config.lingerHomeDir);
+  const sourceMode = resolveStandaloneSourceMode({ explicitMode, inventory });
 
-  // Mode 1: auto-wake Linger's installed SenseVoice sidecar if stopped.
-  if (
-    config.sourceMode === "linger-home" &&
-    config.voice.backend === "local-live"
-  ) {
-    const wake = await wakeLingerSpeechSidecar(config.lingerHomeDir);
-    process.stderr.write(
-      `[standalone] Linger SenseVoice: ${wake.detail}\n`,
+  // Interactive setup when explicitly requested or when standalone mode has no BYOK yet.
+  const hasVision =
+    sourceMode === "linger-home"
+      ? Boolean(
+          inventory.byok ||
+            inventory.localVision ||
+            (config.vision.baseUrl && config.vision.model),
+        )
+      : Boolean(
+          (config.vision.baseUrl ||
+            env.SKYDIVE_BASE_URL?.trim() ||
+            env.OPENAI_BASE_URL?.trim()) &&
+            (config.vision.model || env.SKYDIVE_MODEL?.trim()),
+        );
+
+  if ((configure || !hasVision) && process.stdin.isTTY) {
+    config = await promptInteractiveConfig(
+      config,
+      sourceMode === "linger-home" && inventory.byok
+        ? { baseUrl: inventory.byok.baseUrl, model: inventory.byok.model }
+        : undefined,
     );
+    configMutated = true;
   }
 
-  // Mode 2: start managed standalone SenseVoice server if installed.
+  if (configMutated) {
+    saveStandaloneConfig(config, configPath);
+  }
+
+  // Local voice setup:
+  // - In linger-home mode: auto-wake Linger's SenseVoice sidecar; fallback to standalone download if not installed.
+  // - In standalone mode: auto-download standalone SenseVoice + Silero VAD if missing!
   let managedAsr: ManagedLocalAsr | undefined;
-  const ensureManagedAsr = async () => {
-    if (
-      config.sourceMode !== "standalone" ||
-      config.voice.backend !== "local-live"
-    ) {
-      return;
+  if (config.voice.backend === "local-live") {
+    if (sourceMode === "linger-home" && inventory.speechInstalled) {
+      const wake = await wakeLingerSpeechSidecar(config.lingerHomeDir);
+      process.stderr.write(`[skydive] Linger SenseVoice: ${wake.detail}\n`);
+      inventory = discoverLingerHomeInventory(config.lingerHomeDir);
     }
-    if (managedAsr) return;
-    const st = await queryStandaloneVoiceStatus(root);
-    if (st.ready) {
-      managedAsr = await startManagedStandaloneAsr(root, st);
-      if (managedAsr) {
+
+    const needStandaloneAsr =
+      sourceMode === "standalone" || !inventory.stt;
+    if (needStandaloneAsr) {
+      let voiceStatus = await queryStandaloneVoiceStatus(root);
+      if (!voiceStatus.ready) {
         process.stderr.write(
-          `[standalone] Local SenseVoice ASR ready at ${managedAsr.baseUrl}\n`,
+          "[skydive] 未检测到本地语音模型，开始自动下载 SenseVoice + Silero VAD...\n",
         );
+        const setup = await runSetupStandaloneVoice(root);
+        process.stderr.write(
+          `[skydive] 语音模型下载${setup.ok ? "完成" : "失败"}: ${setup.detail}\n`,
+        );
+        if (setup.ok) {
+          voiceStatus = await queryStandaloneVoiceStatus(root);
+        }
+      }
+      if (voiceStatus.ready) {
+        managedAsr = await startManagedStandaloneAsr(root, voiceStatus);
       }
     }
-  };
-  await ensureManagedAsr();
+  }
 
   const storageDir = path.join(root, "storage");
   mkdirSync(storageDir, { recursive: true, mode: 0o700 });
 
   let provision = buildStandaloneProvision({
+    sourceMode,
     config,
     env,
     storageDir,
+    inventory,
     managedAsr,
   });
+
+  process.stderr.write(
+    `${formatStartupSummary({
+      sourceMode,
+      inventory,
+      provision,
+      voiceBackend: config.voice.backend,
+      managedAsrUrl: managedAsr?.baseUrl,
+    })}\n`,
+  );
 
   const logger: SkydiveLogger = {
     info: (event, fields) =>
@@ -514,30 +902,17 @@ export async function runStandalone(
     voiceConfigResolver: () => buildProvisionVoiceConfig(provision),
   });
 
-  let uiUrl = "";
   let bridge: Awaited<ReturnType<typeof startSettingsSocket>> | undefined;
   let hostIpc: Awaited<ReturnType<typeof startHostIpcServer>> | undefined;
-  let uiServer:
-    | Awaited<ReturnType<typeof startStandaloneSettingsUi>>
-    | undefined;
   let child: ChildProcess | undefined;
-
-  const applyLatestConfig = async () => {
-    await ensureManagedAsr();
-    provision = buildStandaloneProvision({
-      config,
-      env,
-      storageDir,
-      managedAsr,
-    });
-    await applyHostProvisionPayload(engine, provision);
-  };
 
   try {
     const socketPath = await engine.start();
     bridge = await startSettingsSocket(engine, {
       openSettings: () => {
-        if (uiUrl) openUrlInBrowser(uiUrl);
+        process.stderr.write(
+          "[skydive] 请在终端运行 `pnpm standalone:configure` 修改 BYOK 或选填云端语音配置。\n",
+        );
       },
     });
     hostIpc = await startHostIpcServer(engine, {
@@ -550,169 +925,6 @@ export async function runStandalone(
       },
     });
 
-    uiServer = await startStandaloneSettingsUi(
-      {
-        getState: async () => {
-          const localVoice = await queryStandaloneVoiceStatus(root);
-          const lingerInv =
-            config.sourceMode === "linger-home"
-              ? discoverLingerHomeInventory(config.lingerHomeDir)
-              : undefined;
-          return {
-            config: redactStandaloneConfig(config),
-            runtime: {
-              ...buildHostIpcStatusSnapshot(engine, provision),
-              voiceBackend: config.voice.backend,
-              voiceActiveTrack: engine.getActiveVoiceTrack(),
-              companionApp: resolvedApp ?? null,
-              settingsUrl: uiUrl,
-            },
-            localVoice: { ...localVoice, running: Boolean(managedAsr) },
-            ...(lingerInv
-              ? {
-                  lingerSummary: {
-                    homeDir: lingerInv.homeDir,
-                    byokModel: lingerInv.byok?.model ?? null,
-                    byokBaseUrl: lingerInv.byok?.baseUrl ?? null,
-                    localVisionModel: lingerInv.localVision?.model ?? null,
-                    senseVoiceRunning: Boolean(lingerInv.stt),
-                    senseVoiceUrl: lingerInv.stt?.baseUrl ?? null,
-                    speechInstalled: lingerInv.speechInstalled,
-                    ttsRunning: Boolean(lingerInv.tts),
-                    sileroVadReady: Boolean(lingerInv.sileroVadPath),
-                  },
-                }
-              : {}),
-          };
-        },
-        updateConfig: async (patch) => {
-          const pVision = (patch.vision ?? {}) as Partial<
-            StandaloneConfig["vision"]
-          >;
-          const pVoice = (patch.voice ?? {}) as Partial<
-            StandaloneConfig["voice"]
-          >;
-          const pPrefs = (patch.preferences ?? {}) as Partial<
-            StandaloneConfig["preferences"]
-          >;
-          config = {
-            sourceMode:
-              patch.sourceMode === "linger-home" ||
-              patch.sourceMode === "standalone"
-                ? patch.sourceMode
-                : config.sourceMode,
-            lingerHomeDir:
-              typeof patch.lingerHomeDir === "string" &&
-              patch.lingerHomeDir.trim()
-                ? patch.lingerHomeDir.trim()
-                : config.lingerHomeDir,
-            vision: {
-              provider:
-                pVision.provider === "anthropic" ||
-                pVision.provider === "openai-compatible"
-                  ? pVision.provider
-                  : config.vision.provider,
-              baseUrl:
-                typeof pVision.baseUrl === "string"
-                  ? pVision.baseUrl
-                  : config.vision.baseUrl,
-              model:
-                typeof pVision.model === "string"
-                  ? pVision.model
-                  : config.vision.model,
-              apiKey:
-                typeof pVision.apiKey === "string" && pVision.apiKey.trim()
-                  ? pVision.apiKey.trim()
-                  : config.vision.apiKey,
-            },
-            voice: {
-              backend:
-                pVoice.backend === "local-live" ||
-                pVoice.backend === "xai-live" ||
-                pVoice.backend === "gpt-live" ||
-                pVoice.backend === "gemini-live" ||
-                pVoice.backend === "off"
-                  ? pVoice.backend
-                  : config.voice.backend,
-              xaiApiKey:
-                typeof pVoice.xaiApiKey === "string" && pVoice.xaiApiKey.trim()
-                  ? pVoice.xaiApiKey.trim()
-                  : config.voice.xaiApiKey,
-              xaiVoice:
-                typeof pVoice.xaiVoice === "string" && pVoice.xaiVoice.trim()
-                  ? pVoice.xaiVoice.trim()
-                  : config.voice.xaiVoice,
-              openaiApiKey:
-                typeof pVoice.openaiApiKey === "string" &&
-                pVoice.openaiApiKey.trim()
-                  ? pVoice.openaiApiKey.trim()
-                  : config.voice.openaiApiKey,
-              openaiModel:
-                typeof pVoice.openaiModel === "string" &&
-                pVoice.openaiModel.trim()
-                  ? pVoice.openaiModel.trim()
-                  : config.voice.openaiModel,
-              openaiVoice:
-                typeof pVoice.openaiVoice === "string" &&
-                pVoice.openaiVoice.trim()
-                  ? pVoice.openaiVoice.trim()
-                  : config.voice.openaiVoice,
-              geminiApiKey:
-                typeof pVoice.geminiApiKey === "string" &&
-                pVoice.geminiApiKey.trim()
-                  ? pVoice.geminiApiKey.trim()
-                  : config.voice.geminiApiKey,
-              geminiModel:
-                typeof pVoice.geminiModel === "string" &&
-                pVoice.geminiModel.trim()
-                  ? pVoice.geminiModel.trim()
-                  : config.voice.geminiModel,
-              geminiVoice:
-                typeof pVoice.geminiVoice === "string" &&
-                pVoice.geminiVoice.trim()
-                  ? pVoice.geminiVoice.trim()
-                  : config.voice.geminiVoice,
-            },
-            preferences: {
-              mode:
-                pPrefs.mode === "drive" ||
-                pPrefs.mode === "guide" ||
-                pPrefs.mode === "dry-run"
-                  ? pPrefs.mode
-                  : config.preferences.mode,
-              launcherShortcut:
-                typeof pPrefs.launcherShortcut === "string" &&
-                pPrefs.launcherShortcut.trim()
-                  ? pPrefs.launcherShortcut.trim()
-                  : config.preferences.launcherShortcut,
-            },
-          };
-          saveStandaloneConfig(config, configPath);
-          await applyLatestConfig();
-          return { ok: true, provision };
-        },
-        triggerSetupVoice: async () => {
-          const res = await runSetupStandaloneVoice(root);
-          if (res.ok) await applyLatestConfig();
-          return res;
-        },
-        triggerWakeLingerSpeech: async () => {
-          const res = await wakeLingerSpeechSidecar(config.lingerHomeDir);
-          await applyLatestConfig();
-          return { ok: res.woke, detail: res.detail };
-        },
-        openLauncher: () => {
-          engine.open(undefined, true);
-          bridge?.open();
-        },
-        stopSession: () => {
-          engine.stopSession("user_stop");
-        },
-      },
-      { port: uiPort },
-    );
-    uiUrl = uiServer.url;
-
     const announce = () => {
       if (companion) {
         engine.open();
@@ -720,9 +932,9 @@ export async function runStandalone(
       process.stdout.write(
         `${JSON.stringify({
           event: "ready",
-          mode: config.sourceMode,
-          settings_url: uiUrl,
+          mode: sourceMode,
           vision_model: provision.visionModel?.model ?? null,
+          vision_base_url: provision.visionModel?.baseUrl ?? null,
           voice_backend: config.voice.backend,
           speech_ready: Boolean(
             provision.speech.enabled &&
@@ -733,7 +945,6 @@ export async function runStandalone(
           host_ipc_socket: hostIpc?.socketPath,
         })}\n`,
       );
-      if (openBrowserOnStart) openUrlInBrowser(uiUrl);
     };
 
     await new Promise<void>((done, fail) => {
@@ -790,7 +1001,6 @@ export async function runStandalone(
     });
   } finally {
     managedAsr?.stop();
-    await uiServer?.close().catch(() => undefined);
     await hostIpc?.close().catch(() => undefined);
     await bridge?.close().catch(() => undefined);
     await engine.stop("shutdown").catch(() => undefined);

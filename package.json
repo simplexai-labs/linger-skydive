@@ -16,9 +16,8 @@
     "format": "prettier . --write",
     "format:check": "prettier . --check",
     "open-skydive": "node packages/cli/bin/open-skydive.mjs",
-    "standalone": "node packages/cli/bin/open-skydive.mjs standalone --standalone",
-    "standalone:linger": "node packages/cli/bin/open-skydive.mjs standalone --from-linger-home",
-    "standalone:setup-voice": "node packages/cli/bin/open-skydive.mjs setup-voice",
+    "standalone": "node packages/cli/bin/open-skydive.mjs standalone",
+    "standalone:configure": "node packages/cli/bin/open-skydive.mjs standalone --configure",
     "check:brand": "node scripts/check-brand.mjs",
     "check": "pnpm build && pnpm typecheck && pnpm lint && pnpm test && pnpm check:brand"
   },
