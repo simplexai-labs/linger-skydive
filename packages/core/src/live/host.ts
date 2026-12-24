@@ -714,7 +714,39 @@ export class LiveSkydiveHost extends EventEmitter {
       transport: this.#server,
       getMode: () => this.#settings.mode,
       getSessionId: () => this.#sessionId,
+      getActiveTurnId: () => this.#currentCollectorTaskId ?? "live-turn",
       getCoordinateSpace: () => this.#resolveEffectiveCoordinateSpace(),
+      supportsCompanionConfirm: () =>
+        this.#companionConnected &&
+        this.#companionCapabilities.has("safety_guardian_v1"),
+      onConfirmRequested: (request) => {
+        this.#hostEvents.publish({
+          kind: "safety.confirm_requested",
+          summary: request.summary,
+          metadata: {
+            confirmId: request.confirm_id,
+            cmdId: request.cmd_id,
+            checkId: request.check_id,
+            countdownSeconds: request.countdown_s,
+          },
+        });
+        this.emit("confirmRequested", request);
+      },
+      onConfirmResolved: (response) => {
+        this.#hostEvents.publish({
+          kind: "safety.confirm_resolved",
+          summary: response.approved
+            ? "Action confirmed by user"
+            : "Action confirmation cancelled",
+          metadata: {
+            confirmId: response.confirm_id,
+            cmdId: response.cmd_id,
+            checkId: response.check_id,
+            approved: response.approved,
+          },
+        });
+        this.emit("confirmResolved", response);
+      },
       leaseManager: this.#actuatorLeaseManager,
       leaseTtlMs,
       preemptLease: options.preemptActuatorLease ?? false,
@@ -2071,6 +2103,13 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
+  respondToConfirmation(confirmId: string, approved: boolean): boolean {
+    return this.#executor.respondPendingConfirmationFromHost(
+      confirmId,
+      approved,
+    );
+  }
+
   getPermissions(): SkydivePermissionsStatus {
     return this.#permissions;
   }
@@ -3302,33 +3341,51 @@ export class LiveSkydiveHost extends EventEmitter {
             if (cmd.verb === "say" && typeof cmd.args.text === "string") {
               col.replies.push(cmd.args.text);
             }
+            const isPreempted =
+              typeof event.result.error === "string" &&
+              event.result.error.startsWith("preempted:");
+            const gateVerdict = event.result.verdict;
             const isDryRunPreview =
+              gateVerdict === undefined &&
               this.#settings.mode === "dry-run" &&
               cmd.kind === "gui" &&
               (cmd.verb === "press" || cmd.verb === "hotkey") &&
               String(cmd.args.keys ?? cmd.args.key ?? "")
                 .toLowerCase()
                 .includes("delete");
-            const isPreempted =
-              typeof event.result.error === "string" &&
-              event.result.error.startsWith("preempted:");
             col.records.push({
               cmdId: randomUUID(),
               command: mapLiveCommandToParsed(cmd),
-              verdict: {
-                outcome: !event.result.ok
-                  ? "block"
-                  : isDryRunPreview
-                    ? "would_confirm"
-                    : "allow",
-                risk: 0,
-                rule: cmd.kind === "gui" ? "rule4_fast_decider" : "non_acting",
-                reason: isPreempted
-                  ? event.result.error!
-                  : event.result.ok
-                    ? "executed"
-                    : (event.result.error ?? "failed"),
-              },
+              verdict:
+                gateVerdict && !isPreempted
+                  ? {
+                      ...gateVerdict,
+                      outcome: !event.result.ok
+                        ? "block"
+                        : gateVerdict.outcome === "confirm"
+                          ? "allow"
+                          : gateVerdict.outcome,
+                      reason: event.result.ok
+                        ? gateVerdict.reason
+                        : (event.result.error ?? gateVerdict.reason),
+                    }
+                  : {
+                      outcome: !event.result.ok
+                        ? "block"
+                        : isDryRunPreview
+                          ? "would_confirm"
+                          : "allow",
+                      risk: 0,
+                      rule:
+                        cmd.kind === "gui"
+                          ? "rule4_fast_decider"
+                          : "non_acting",
+                      reason: isPreempted
+                        ? event.result.error!
+                        : event.result.ok
+                          ? "executed"
+                          : (event.result.error ?? "failed"),
+                    },
               executed: event.result.ok && !isPreempted,
             });
           }
@@ -4075,6 +4132,12 @@ export class LiveSkydiveHost extends EventEmitter {
         }).then((res) => {
           this.emit("turnCompleted", res);
         });
+        break;
+      }
+
+      case "confirm.response": {
+        this.#executor.onConfirmResponse(msg.data);
+        this.emit("confirmResponse", msg.data);
         break;
       }
 

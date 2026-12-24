@@ -1,5 +1,12 @@
+import net from "node:net";
 import { describe, expect, it, vi } from "vitest";
-import type { HostToCompanionMessage } from "../protocol/types.js";
+import { startHostIpcServer } from "../host-bridge/host-ipc.js";
+import {
+  BINARY_KIND_JPEG,
+  type ComputerCommandsData,
+  type ConfirmRequestData,
+  type HostToCompanionMessage,
+} from "../protocol/types.js";
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
 import {
   CompanionExecutor,
@@ -1708,5 +1715,313 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     expect(res.stdout).toContain("Bearer [REDACTED]");
     expect(res.stdout).not.toContain("sk-proj-1234567890abcdefghijklmnop");
     expect(res.stdout).not.toContain("topsecret_token_abcdef123456");
+  });
+
+  it("Track 2: wires SafetyGate <-> CompanionExecutor <-> NativeGuardian Tab confirm.request/response, stale-frame revocation, Calculator Clear exemption, and host-ipc bridge", async () => {
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://track2-safety-guardian",
+    });
+
+    let scriptedLine = 'open_url "javascript:alert(1)"\n';
+    const host = new LiveSkydiveHost({
+      transport: pair.hostTransport,
+      storagePath: ":memory:",
+      enableHostDirectOpen: false,
+      settings: { mode: "drive" },
+      liveModel: {
+        async *streamFast() {
+          const line = scriptedLine;
+          scriptedLine = 'done "finished"\n';
+          yield line;
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 2,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 65536;
+        },
+      },
+    });
+    await host.start();
+
+    const ipc = await startHostIpcServer(host, {
+      initialProvision: {
+        schemaVersion: 1,
+        storageDir: "/tmp/track2-ipc-test",
+        speech: { enabled: false },
+        preferences: { mode: "drive", launcherShortcut: "Option+S" },
+      },
+    });
+
+    const ipcEvents: Array<{ event?: string; data?: unknown }> = [];
+    const ipcClient = net.createConnection(ipc.socketPath);
+    let ipcBuf = "";
+    ipcClient.setEncoding("utf8");
+    ipcClient.on("data", (chunk: string) => {
+      ipcBuf += chunk;
+      let nl = ipcBuf.indexOf("\n");
+      while (nl !== -1) {
+        const line = ipcBuf.slice(0, nl);
+        ipcBuf = ipcBuf.slice(nl + 1);
+        if (line.trim()) {
+          ipcEvents.push(
+            JSON.parse(line) as { event?: string; data?: unknown },
+          );
+        }
+        nl = ipcBuf.indexOf("\n");
+      }
+    });
+    await new Promise<void>((resolve) => {
+      ipcClient.once("connect", () => {
+        ipcClient.write(`${ipc.authToken}\n`);
+        resolve();
+      });
+    });
+
+    const companion = pair.createCompanionClient();
+    const confirmRequests: ConfirmRequestData[] = [];
+    const dispatchedBatches: ComputerCommandsData[] = [];
+    let confirmBehavior: "approve_tab" | "decline" | "swap_frame_gen" | "hold_for_ipc" =
+      "approve_tab";
+
+    companion.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "confirm.request") {
+        confirmRequests.push(msg.data);
+        if (confirmBehavior === "approve_tab") {
+          queueMicrotask(() => {
+            companion.sendEnvelope("confirm.response", {
+              confirm_id: msg.data.confirm_id,
+              cmd_id: msg.data.cmd_id,
+              check_id: msg.data.check_id,
+              approved: true,
+              source: "tab",
+              session_id: msg.data.session_id,
+              turn_id: msg.data.turn_id,
+              action_id: msg.data.action_id,
+            });
+          });
+        } else if (confirmBehavior === "decline") {
+          queueMicrotask(() => {
+            companion.sendEnvelope("confirm.response", {
+              confirm_id: msg.data.confirm_id,
+              cmd_id: msg.data.cmd_id,
+              check_id: msg.data.check_id,
+              approved: false,
+              source: "cancel",
+              session_id: msg.data.session_id,
+              turn_id: msg.data.turn_id,
+              action_id: msg.data.action_id,
+            });
+          });
+        } else if (confirmBehavior === "swap_frame_gen") {
+          queueMicrotask(() => {
+            companion.sendEnvelope("media.frame.meta", {
+              seq: 99,
+              frame_gen: msg.data.frame_gen + 1,
+              display_id: 1,
+              width: 1000,
+              height: 800,
+              scale: 1,
+              active_display_rect: [0, 0, 1000, 800],
+              displays: [
+                {
+                  display_id: 1,
+                  rect: [0, 0, 1000, 800],
+                  scale: 1,
+                  is_active: true,
+                },
+              ],
+              frontmost_bundle_id: "com.apple.Safari",
+              frontmost_app: "Safari",
+              capture_pid: 777,
+              cursor: { x: 100, y: 100 },
+              capture_monotonic_ms: 5000,
+            });
+          });
+        }
+      } else if (msg.type === "computer.commands") {
+        dispatchedBatches.push(msg.data);
+        queueMicrotask(() => {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+            lease_epoch: msg.data.lease_epoch,
+          });
+        });
+      }
+    });
+
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 5151,
+      capabilities: [
+        "protocol.v1.1",
+        "lease.actuator_epoch",
+        "safety_guardian_v1",
+      ],
+    });
+    companion.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+
+    const pushDesktopContext = (
+      seq: number,
+      frameGen: number,
+      bundleId: string,
+      appName: string,
+      buttonName: string,
+    ): void => {
+      companion.sendEnvelope("media.frame.meta", {
+        seq,
+        frame_gen: frameGen,
+        display_id: 1,
+        width: 1000,
+        height: 800,
+        scale: 1,
+        active_display_rect: [0, 0, 1000, 800],
+        displays: [
+          {
+            display_id: 1,
+            rect: [0, 0, 1000, 800],
+            scale: 1,
+            is_active: true,
+          },
+        ],
+        frontmost_bundle_id: bundleId,
+        frontmost_app: appName,
+        capture_pid: 4321,
+        cursor: { x: 100, y: 100 },
+        capture_monotonic_ms: 1000 + seq * 100,
+      });
+      companion.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        seq,
+        new Uint8Array([0xff, 0xd8, seq, 0xff, 0xd9]),
+      );
+      companion.sendEnvelope("ax.elements", {
+        table_id: `tbl-${String(seq)}`,
+        frame_seq: seq,
+        target_bundle_id: bundleId,
+        target_pid: 4321,
+        truncated: false,
+        elements: [
+          {
+            n: 1,
+            role: "AXButton",
+            name: buttonName,
+            bounds: [450, 380, 100, 40],
+            actions: ["AXPress"],
+            enabled: true,
+          },
+        ],
+      });
+    };
+
+    pushDesktopContext(1, 10, "com.example.chat", "ChatApp", "发送");
+
+    // 1. Hard-block disallowed open_url scheme with 0 wire commands.
+    scriptedLine = 'open_url "javascript:alert(1)"\n';
+    const blockedRes = await host.runTurn("open bad url");
+    expect(dispatchedBatches).toHaveLength(0);
+    expect(blockedRes.records[0]?.verdict.outcome).toBe("block");
+
+    // 2. High-risk AXButton ("发送") triggers confirm.request -> Tab approval -> computer.commands with exact 9-field NativeGuardian binding.
+    confirmBehavior = "approve_tab";
+    scriptedLine = "click 500 400\n";
+    const approvedRes = await host.runTurn("click send");
+    expect(approvedRes.ok).toBe(true);
+    expect(confirmRequests).toHaveLength(1);
+    const req = confirmRequests[0]!;
+    expect(req.countdown_s).toBe(15);
+    expect(req.mode).toBe("drive");
+    expect(req.input_capture_pid).toBe(4321);
+    expect(req.target_bundle_id).toBeUndefined();
+    expect(req.session_id).toBeTruthy();
+    expect(req.turn_id).toBeTruthy();
+    expect(req.action_id).toBeTruthy();
+    expect((req.expires_at_ms ?? 0) > 0).toBe(true);
+    expect(dispatchedBatches).toHaveLength(1);
+    const batch = dispatchedBatches[0]!;
+    expect(batch.cmd_id).toBe(req.cmd_id);
+    expect(batch.check_id).toBe(req.check_id);
+    expect(batch.input_capture_pid).toBe(req.input_capture_pid);
+    expect(batch.target_bundle_id).toBe(req.target_bundle_id);
+    expect(batch.frame_seq).toBe(req.frame_seq);
+    expect(batch.frame_gen).toBe(req.frame_gen);
+    expect(batch.cmds).toEqual([req.command]);
+
+    // 3. Window switch (frame_gen bump) mid-confirmation immediately revokes pending confirmation and dispatches 0 commands.
+    confirmBehavior = "swap_frame_gen";
+    scriptedLine = "click 500 400\n";
+    const staleRes = await host.runTurn("click send while window switches");
+    expect(dispatchedBatches).toHaveLength(1);
+    expect(
+      staleRes.records.some(
+        (r) =>
+          !r.executed &&
+          String(r.verdict.reason).includes("confirm_stale_context"),
+      ),
+    ).toBe(true);
+
+    // 4. Calculator Clear/Delete ("全部清除") button is exempted in parity with Guardian.swift (0 confirm.request).
+    const prevConfirmCount = confirmRequests.length;
+    pushDesktopContext(
+      100,
+      20,
+      "com.apple.calculator",
+      "Calculator",
+      "全部清除",
+    );
+    scriptedLine = "click 500 400\n";
+    const calcRes = await host.runTurn("tap the calculator AC button");
+    expect(calcRes.ok).toBe(true);
+    expect(confirmRequests).toHaveLength(prevConfirmCount);
+    expect(dispatchedBatches).toHaveLength(2);
+
+    // 5. host-ipc.sock receives event.confirm_requested, rejects forged IPC approval when native safety_guardian_v1 owns Tab, and honors IPC cancel.
+    pushDesktopContext(101, 21, "com.example.chat", "ChatApp", "Delete Account");
+    confirmBehavior = "hold_for_ipc";
+    scriptedLine = "click 500 400\n";
+    const pendingTurnPromise = host.runTurn("click delete account");
+    await vi.waitFor(() => {
+      expect(confirmRequests.length).toBe(prevConfirmCount + 1);
+      expect(
+        ipcEvents.some((e) => e.event === "event.confirm_requested"),
+      ).toBe(true);
+    });
+    const heldConfirm = confirmRequests[confirmRequests.length - 1]!;
+    // Forged host IPC approval cannot bypass native hardware Tab permit.
+    expect(host.respondToConfirmation(heldConfirm.confirm_id, true)).toBe(
+      false,
+    );
+    // Host IPC cancel immediately aborts the pending confirmation.
+    ipcClient.write(
+      `${JSON.stringify({
+        id: "c-cancel",
+        method: "confirm.respond",
+        params: { confirmId: heldConfirm.confirm_id, approved: false },
+      })}\n`,
+    );
+    await pendingTurnPromise;
+    expect(dispatchedBatches).toHaveLength(2);
+
+    ipcClient.destroy();
+    await ipc.close();
+    await host.stop();
   });
 });

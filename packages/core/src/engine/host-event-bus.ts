@@ -17,6 +17,8 @@ export type SkydiveHostEventKind =
   | "turn.completed"
   | "turn.failed"
   | "safety.blocked"
+  | "safety.confirm_requested"
+  | "safety.confirm_resolved"
   | "delegation.completed"
   | "delegation.rejected";
 
