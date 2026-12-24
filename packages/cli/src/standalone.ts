@@ -691,6 +691,7 @@ export async function runStandalone(
   let launchApp: string | undefined;
   let noCompanion = false;
   let jev = false;
+  let startHidden = false;
   let configMutated = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -769,6 +770,8 @@ export async function runStandalone(
       i += 1;
     } else if (arg === "--jev") {
       jev = true;
+    } else if (arg === "--start-hidden") {
+      startHidden = true;
     } else if (arg === "--no-companion") {
       noCompanion = true;
     }
@@ -1053,7 +1056,8 @@ export async function runStandalone(
     });
 
     const announce = () => {
-      if (companion) {
+      // A background restart must not reopen the mic after the user closed it.
+      if (companion && !startHidden) {
         engine.open();
       }
       process.stdout.write(

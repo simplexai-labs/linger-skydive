@@ -394,6 +394,9 @@ export class LiveTriggerRouter {
   #consecutiveWatchNoops = 0;
   #inputGeneration = 0;
 
+  // A final that lacks its search term is not executable. Remember only
+  // the scope and timing, never a query, audio, or partial transcript.
+  #pendingSearch?: { scope: string; at: number; started?: number };
   #utteranceId = 0;
   #speculativeCount = 0;
   #speculativeInFlight = false;
@@ -453,7 +456,73 @@ export class LiveTriggerRouter {
     this.#inputGeneration += 1;
   }
 
+  clearPendingSearch(): void {
+    this.#pendingSearch = undefined;
+  }
+
+  /** Only the local hands-free final callback may join two utterances. */
+  resolveSpokenSearch(text: string, scope: string): string | undefined {
+    const pending = this.#pendingSearch;
+    this.clearPendingSearch();
+    if (!scope || this.#escPaused || text.length > 100 || /[\r\n]/u.test(text))
+      return text;
+    const now = this.#clock();
+    const raw = text
+      .trim()
+      .replace(/[。.!！]+$/u, "")
+      .trim();
+    if (
+      /^(?:(?:哦+|呃+|嗯+|然后|你现在|现在|请|麻烦|你帮我|帮我)[,，\s]*)*(?:重新)?(?:搜索(?:一下)?|搜一下|搜一搜)$/u.test(
+        raw,
+      )
+    ) {
+      this.onStop();
+      this.#pendingSearch = { scope, at: now };
+      return;
+    }
+    if (
+      !pending ||
+      pending.scope !== scope ||
+      pending.started === undefined ||
+      now < pending.started ||
+      now - pending.started > 4000
+    )
+      return text;
+    // Keep the actual final ASR spelling. A new action, correction, question
+    // or sensitive fragment must never be turned into a search.
+    if (
+      !/^[\p{L}\p{N}][\p{L}\p{N} .+_-]{0,63}$/u.test(raw) ||
+      !/\p{L}/u.test(raw) ||
+      isIncompletePartialLeadIn(raw) ||
+      isVoiceInterruption(raw) ||
+      blockVoicePartial(text, raw) ||
+      /^(?:嗯|呃|哦|好[的了吧]?$|谢谢|不用|不|别|停|先|等|撤|算了|取消|重来|换|改|搜|查|请|帮我|你|我要|刚才|然后|再|点|打开|关闭|切|启动|圈|滚|滑|拖|按|输入|写|发送|复制|粘贴|删除|怎么|为什么|什么|能否|可以|\b(?:stop|no|wait|cancel|click|open|close|type|scroll|search|find|press|switch|instead|actually|please|why|what|how)\b)/iu.test(
+        raw,
+      ) ||
+      /(?:密码|口令|验证码|密钥|身份证|银行卡|电话|password|secret|token|api.?key|\d{6}|吗$|呢$)/iu.test(
+        raw,
+      )
+    )
+      return text;
+    this.#logger?.info("skydive.live.voice_search_joined", {
+      gapMs: pending.started - pending.at,
+      transcriptionMs: now - pending.started,
+    });
+    return "搜索" + text;
+  }
+
   onUtteranceStart(): void {
+    const pending = this.#pendingSearch;
+    if (pending) {
+      const now = this.#clock();
+      if (
+        pending.started !== undefined ||
+        now < pending.at ||
+        now - pending.at > 1200
+      )
+        this.clearPendingSearch();
+      else pending.started = now;
+    }
     this.#utteranceId += 1;
     this.#launchGuard.finish();
     this.#instantAbort?.abort();
@@ -473,6 +542,7 @@ export class LiveTriggerRouter {
    * explicit session stop or Esc killswitch so stale partials never re-fire.
    */
   onStop(): void {
+    this.clearPendingSearch();
     this.#userSpeaking = false;
     this.#asrInFlight = false;
     this.onUtteranceStart();
@@ -603,6 +673,10 @@ export class LiveTriggerRouter {
       this.resetWatchBackoff();
     }
 
+    if (this.#pendingSearch) {
+      if (isVoiceInterruption(stripVoiceFillers(text))) this.onStop();
+      return { action: "blocked_partial" };
+    }
     const cleaned = stripVoiceFillers(text);
     const cleanedLen = Array.from(cleaned).length;
     const loop = this.#loop;
@@ -824,6 +898,7 @@ export class LiveTriggerRouter {
   }
 
   async onTypedText(text: string): Promise<LiveTaskCompletedEvent | undefined> {
+    this.clearPendingSearch();
     this.onUtteranceStart();
     const generation = this.#utteranceId;
     if (this.#inFlightInstantPromise) await this.#inFlightInstantPromise;

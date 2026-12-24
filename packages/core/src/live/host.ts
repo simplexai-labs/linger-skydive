@@ -1051,7 +1051,28 @@ export class LiveSkydiveHost extends EventEmitter {
           this.stopSession("user_stop");
           return;
         }
-        void this.#runLiveTask(trimmed, "voice", {
+        const meta = this.#executor.latestFrameMeta;
+        const scope =
+          options.navigation &&
+          this.#voice.isHandsFree &&
+          this.#settings.mode === "drive" &&
+          !this.#settings.systemPrompt.trim() &&
+          !this.#privacyHoldActive &&
+          !this.#micSuppressed() &&
+          !meta?.secure_input &&
+          meta?.capture_pid &&
+          !this.isRunning
+            ? [this.#sessionId, meta.capture_pid, meta.display_id].join("/")
+            : "";
+        const request = this.#triggerRouter.resolveSpokenSearch(trimmed, scope);
+        if (request === undefined) {
+          this.#server.sendJson("computer.label.updated", {
+            state: "listening",
+            label: "请继续说搜索词",
+          });
+          return;
+        }
+        void this.#runLiveTask(request, "voice", {
           fromSpeech: true,
           allowSpokenReply: true,
         }).then((res) => {
@@ -1401,6 +1422,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   hide(): void {
+    this.#triggerRouter.clearPendingSearch();
     this.emit("openCancelled");
     this.#launcher.visible = false;
     this.#releaseSpeechHold();
@@ -2915,6 +2937,7 @@ export class LiveSkydiveHost extends EventEmitter {
         parseErrors: [],
       };
     }
+    this.#triggerRouter.clearPendingSearch();
     const taskStartedAt = this.#clock();
     this.#triggerRouter.setEscPaused(false);
     if (this.#speechHeld || this.#pendingSpeechSeq !== undefined) {
@@ -3650,6 +3673,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "computer.input.nack": {
+        this.#triggerRouter.clearPendingSearch();
         this.#logger.warn("skydive.live.input_nack", {
           reason: msg.data.reason,
           scope: msg.data.scope,
@@ -3693,6 +3717,7 @@ export class LiveSkydiveHost extends EventEmitter {
       case "launcher.state": {
         const wasVisible = this.#launcher.visible;
         if (this.#launcher.visible && !msg.data.visible) {
+          this.#triggerRouter.clearPendingSearch();
           this.emit("openCancelled");
           this.#releaseSpeechHold();
           void this.#voice.handleAudioEnd(false);
@@ -3991,6 +4016,7 @@ export class LiveSkydiveHost extends EventEmitter {
           }
           break;
         }
+        if (msg.data.state !== "listening") this.#triggerRouter.clearPendingSearch();
         const wasSuppressed = this.#micSuppressed();
         this.#companionMicState = msg.data.state;
         if (!wasSuppressed && this.#micSuppressed()) {
@@ -4167,6 +4193,7 @@ export class LiveSkydiveHost extends EventEmitter {
   ): void {
     this.#executor.setSecureInput(isSecureInput || isPrivacyProtected);
     if (isPrivacyProtected) {
+      this.#triggerRouter.clearPendingSearch();
       this.#privacyHoldActive = true;
       this.#memory?.setPrivacyHold(true);
       if (!isSecureInput) {
