@@ -2,7 +2,12 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { openLogitsExperiment, runLogits, type LogitsTask } from "./logits.js";
+import {
+  createJevScorer,
+  openLogitsExperiment,
+  runLogits,
+  type LogitsTask,
+} from "./logits.js";
 
 const task: LogitsTask = {
   state: { goal: "original", app: "test" },
@@ -181,4 +186,29 @@ describe("independent Decision Mode experiments", () => {
     );
     expect(classify).toHaveBeenCalledOnce();
   });
+});
+
+it("warms a prefix for a partial and reuses the independent bridge for a final navigation decision", async () => {
+  const { load, classify, ensureDecisionServer, answer } = fixture();
+  const scorer = await createJevScorer(load);
+  const question = {
+    state: { app: "test", goal: "" },
+    instructions: "Select a direction",
+    criteria: { up: "Up", down: "Down" },
+  };
+  const ac = new AbortController();
+  expect((await scorer(question, ac.signal)).choice).toBe("");
+  question.state = { app: "test", goal: "scroll down" };
+  expect((await scorer(question, ac.signal)).probabilities).toEqual(
+    answer.probabilities,
+  );
+  expect(classify.mock.calls.map(([x]) => x.prepare)).toEqual([true, false]);
+  expect(ensureDecisionServer).toHaveBeenCalledOnce();
+  answer.calibrated = false;
+  await expect(scorer(question, ac.signal)).rejects.toThrow("calibrated");
+  ac.abort();
+  await expect(scorer(question, ac.signal)).rejects.toMatchObject({
+    name: "AbortError",
+  });
+  expect(classify).toHaveBeenCalledTimes(3);
 });

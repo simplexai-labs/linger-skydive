@@ -41,3 +41,22 @@ Repeat `--goal` to replace the sample goal and score several texts in order. The
 - With 2–9 choices, `score_type` is `raw_logits`. With 10–16, the same `logits` field holds two-step joint log scores (`trie_log_scores`). Use the calibrated `probabilities` directly. They cover only the given choices.
 - `elapsed_ms` includes the helper request and response. It excludes server startup, prefix preparation, UI observation and execution. Compare `cache_n` with `stable_prefix_tokens` to check reuse.
 - The CLI module also exports `openLogitsExperiment(task)`. Call the returned `score(goal, signal)` with an AbortSignal to discard stale revisions. Open a new experiment when the controls, order or instructions change.
+
+## Optional macOS navigation in standalone
+
+After building both packages and the matching companion, enable the experimental path explicitly. Use one standalone instance at a time.
+
+```sh
+pnpm build
+bash scripts/package-macos-app.sh --profile linger --out native/macos/.build/staged-darwin-arm64 --verify
+pnpm standalone --jev --launch native/macos/.build/staged-darwin-arm64/LingerSkydive.app
+```
+
+Omit `--jev` to use the original loop. The flag is per process. It keeps your existing Fast and Slow configuration. With this flag, **drive mode can perform real actions**. The separate classifier receives eligible short navigation requests, a generic app category and fixed action descriptions via the configured helper. It receives no screenshots, coordinates, arbitrary AX labels, field values or audio. Fast and Slow retain their existing inputs. During a navigation partial, only the prefix can be prepared with an empty goal. Existing speculative app-launch guards still apply.
+
+1. On a final task the host checks the foreground process, active display, current frame, AX table and privacy state. It can wait up to 80 ms for the matching AX scan. Guide mode, custom system instructions, truncated or ambiguous observations and multi-display mosaics bypass the shortcut.
+2. Simple catalog app opens, explicit single scrolls in one pane and unique matches on allowlisted navigation controls use local rules. For eligible paraphrases a single question combines routing and selection. It includes wait, plan and up to seven concrete candidates. Require a calibrated probability of at least 0.9 and the same button on a permuted second pass. The two calls share a 500 ms deadline. A missing helper, a timeout, a compound task, an unsupported control or insufficient evidence before dispatch leaves the task to the original Fast and Slow path.
+3. A navigation command goes through the normal command queue, lease and executor. A bound click cannot retry as a raw coordinate click. The native companion exposes otherwise unnamed scroll areas and numeric scroll and tab state only for the opt-in session.
+4. A single successful dispatch can finish in smart mode when the same surface reports a newly selected target or a scrollbar change in the requested direction. Unverified actions go to Slow for visual review before any further step. A successful standalone application launch uses the existing receipt rule.
+
+Look for `skydive.jev.ready`, `skydive.live.cascade` and `skydive.live.cascade_check` in standalone logs. The last two describe the selected stage and whether the host verified the effect or asked Slow to inspect it. If the isolated server is unavailable, local rules and the original models still work.

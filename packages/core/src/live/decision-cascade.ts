@@ -1,0 +1,532 @@
+import type { ResolvedCoordinateSpace } from "../display/composition.js";
+import {
+  buildAxCandidateTable,
+  deterministicCandidatePermutation,
+  verifyCandidateBinding,
+  type AxCandidateTable,
+} from "../engine/ax-candidate-selector.js";
+import type {
+  AxElementEntry,
+  AxElementsData,
+  MediaFrameMetaData,
+} from "../protocol/types.js";
+import { matchStandaloneInstantCommand, parseLiveCommand } from "./grammar.js";
+import type { LiveCommand, LiveFrame } from "./types.js";
+
+interface Observation {
+  meta: MediaFrameMetaData;
+  ax: AxElementsData;
+}
+
+export interface JevQuestion {
+  state: { app: string; goal: string };
+  instructions: string;
+  criteria: Record<string, string>;
+}
+
+export type JevScorer = (
+  task: JevQuestion,
+  signal: AbortSignal,
+) => Promise<{
+  choice: string;
+  probabilities: Record<string, number>;
+}>;
+
+export interface CascadeProposal {
+  stage: "instant" | "ax" | "scroll" | "jev-ax" | "jev-scroll";
+  command: LiveCommand;
+  current(): boolean;
+  verified(frame: LiveFrame): Promise<boolean>;
+}
+
+// Share only canonical navigation descriptions. Arbitrary AX labels, values,
+// window titles, selected text and coordinates never enter the classifier.
+const navigation = [
+  ["日视图", "日", "day", "day view"],
+  ["周视图", "周", "week", "week view"],
+  ["月视图", "月", "month", "month view"],
+  ["年视图", "年", "year", "year view"],
+  ["今天", "today"],
+  ["上一页", "previous page"],
+  ["下一页", "next page"],
+  ["返回", "后退", "back"],
+  ["前进", "forward"],
+  ["首页", "home"],
+  ["列表视图", "list view"],
+  ["网格视图", "grid view"],
+  ["显示边栏", "show sidebar"],
+  ["隐藏边栏", "hide sidebar"],
+  ["搜索", "search"],
+  ["放大", "zoom in"],
+  ["缩小", "zoom out"],
+];
+const directions = ["up", "down", "left", "right"] as const;
+type Direction = (typeof directions)[number];
+interface Button {
+  name: string;
+  element: AxElementEntry;
+}
+type Choice = { button: Button } | { direction: Direction };
+
+function canonical(text: string, calendar: boolean) {
+  const key = text.trim().toLowerCase();
+  return navigation.find(
+    (labels, i) => (calendar || i >= 5) && labels.includes(key),
+  )?.[0];
+}
+function buttons(table: AxCandidateTable, calendar: boolean): Button[] {
+  const out: Button[] = [];
+  for (const { element } of table.candidates) {
+    if (
+      !["AXButton", "AXTab", "AXRadioButton"].includes(element.role) ||
+      element.in_dialog ||
+      element.is_default ||
+      element.is_cancel ||
+      !element.actions.includes("AXPress")
+    )
+      continue;
+    const name = canonical(element.name, calendar);
+    if (name) out.push({ name, element });
+  }
+  return out;
+}
+function single<T>(items: readonly T[]) {
+  return items.length === 1 ? items[0] : undefined;
+}
+function region(table: AxCandidateTable) {
+  const nodes = table.sanitizedAx.elements;
+  const panes = nodes.filter(
+    (e) => e.role === "AXScrollArea" && e.enabled !== false,
+  );
+  return panes.length
+    ? single(panes)
+    : single(
+        nodes.filter((e) => e.role === "AXWebArea" && e.enabled !== false),
+      );
+}
+function offset(table: AxCandidateTable, horizontal: boolean) {
+  const bar = single(
+    table.sanitizedAx.elements.filter(
+      (e) =>
+        e.role === "AXScrollBar" &&
+        (horizontal ? e.bounds[2] > e.bounds[3] : e.bounds[3] > e.bounds[2]),
+    ),
+  );
+  if (!bar?.value?.trim()) return;
+  const n = Number(bar.value);
+  return Number.isFinite(n) && n >= 0 && n <= 1 ? n : undefined;
+}
+function scroll(
+  text: string,
+): { direction: Direction; amount: number } | undefined {
+  const zh =
+    /^(?:往|向)?([上下左右])(?:滑动?|滚动?|翻)(一点点?|一下|半页)?$/u.exec(
+      text,
+    );
+  const en =
+    /^scroll (up|down|left|right)( a bit| a little| half a page)?$/i.exec(text);
+  const dir = zh
+    ? directions["上下左右".indexOf(zh[1]!)]
+    : (en?.[1] as Direction | undefined);
+  if (!dir) return;
+  return {
+    direction: dir,
+    amount: zh?.[2] === "半页" || en?.[2] === " half a page" ? 0.5 : 0.25,
+  };
+}
+function navigationText(goal: string) {
+  return goal
+    .toLowerCase()
+    .replace(/^(?:(?:请|帮我|麻烦|please )\s*)+/u, "")
+    .replace(/[。！!.]+$/u, "")
+    .trim();
+}
+// This path has authority for one reversible navigation action only.
+function isNavigationRequest(text: string) {
+  if (!text || text.length > 64) return false;
+  if (/^(?:点|切换?到|选择|click |select |switch to )/iu.test(text))
+    return true;
+  // A request to read content is not a request to change its presentation.
+  if (
+    /(?:安排|日程|会议|内容|邮件|消息|提醒|活动|总结|解释|schedule|appointment|meeting|message|email|describe|summari[sz]e)/iu.test(
+      text,
+    )
+  )
+    return false;
+  if (/(?:滚|翻|滑|scroll)/iu.test(text)) return true;
+  return (
+    /^(?:切|换|显示|只显示|把|回到|想看|看一下|show |switch |go )/iu.test(
+      text,
+    ) &&
+    /(?:视图|模式|一天|七天|整周|一周|一个月|整个月|日期|首页|列表|网格|侧栏|边栏|上页|下页|\b(?:week|day|month|today|view|home|page|sidebar)\b)/iu.test(
+      text,
+    )
+  );
+}
+
+const excluded =
+  /[\n,，;；。?!？！]|不|别|停|取消|算了|改成|直到|找到|为止|然后|之后|接着|再|并|同时|如果|两次|双击|右键|拖|删除|提交|发送|付款|输入|打开|什么|多少|告诉|\b(?:and|then|until|if|when|before|after|stop|cancel|don't|not|never|delete|send|submit|pay|type|drag|twice|double|right.click|what|how|why)\b/iu;
+
+function aligned(obs: Observation | undefined, frame: LiveFrame) {
+  if (
+    !obs ||
+    frame.secureInput ||
+    (frame.tiles?.length && frame.tiles.length > 1) ||
+    (frame.rawTiles?.length && frame.rawTiles.length > 1)
+  )
+    return;
+  const { meta, ax } = obs;
+  if (
+    meta.seq !== frame.companionSeq ||
+    meta.frame_gen !== frame.frameGen ||
+    (frame.activeDisplayId !== undefined &&
+      meta.display_id !== frame.activeDisplayId) ||
+    (meta.tiles?.length ?? 0) > 1 ||
+    meta.capture_pid !== ax.target_pid ||
+    meta.frontmost_bundle_id !== ax.target_bundle_id ||
+    ax.truncated ||
+    ax.elements.some((e) => e.in_dialog)
+  )
+    return;
+  const table = buildAxCandidateTable({
+    userText: "",
+    frameMeta: meta,
+    axElements: ax,
+  });
+  if (!table || table.overflowCount || table.strippedSecureCount) return;
+  return table;
+}
+
+function point(
+  element: AxElementEntry,
+  meta: MediaFrameMetaData,
+  frame: LiveFrame,
+  space: ResolvedCoordinateSpace,
+) {
+  const [x, y, w, h] = element.bounds;
+  const [rx, ry, rw, rh] = meta.active_display_rect;
+  if (
+    !(
+      rw > 0 &&
+      rh > 0 &&
+      w > 0 &&
+      h > 0 &&
+      x >= rx &&
+      y >= ry &&
+      x + w <= rx + rw &&
+      y + h <= ry + rh
+    )
+  )
+    return;
+  const fx = Math.round(
+    ((x + w / 2 - rx) / rw) * (space === "norm1000" ? 1000 : frame.width),
+  );
+  const fy = Math.round(
+    ((y + h / 2 - ry) / rh) * (space === "norm1000" ? 1000 : frame.height),
+  );
+  return String(fx) + " " + String(fy);
+}
+
+const instructions =
+  "根据最后一句话选择唯一明确的一步导航操作。控件不存在、任务复杂、需要读屏或不确定时交给规划器。没说完或叫停时等待。";
+
+function question(
+  goal: string,
+  choices: Choice[],
+  calendar: boolean,
+): JevQuestion {
+  const criteria: Record<string, string> = {
+    wait: "等待，不操作",
+    plan: "交给规划器",
+  };
+  const labels = {
+    up: "向上滚动",
+    down: "向下滚动",
+    left: "向左滚动",
+    right: "向右滚动",
+  };
+  choices.forEach((choice, i) => {
+    criteria["c" + String(i)] =
+      "button" in choice
+        ? "点击" + choice.button.name + "按钮"
+        : labels[choice.direction];
+  });
+  return {
+    state: { app: calendar ? "日历" : "当前窗口", goal },
+    instructions,
+    criteria,
+  };
+}
+
+// The provider already calibrates its probabilities. Never softmax its raw
+// logits a second time. Reordering tests for slot bias, not label ambiguity.
+async function choose(
+  score: JevScorer,
+  task: JevQuestion,
+  choices: Choice[],
+  signal: AbortSignal,
+) {
+  const { choice, probabilities: p } = await score(task, signal);
+  signal.throwIfAborted();
+  const keys = Object.keys(task.criteria);
+  if (
+    !keys.includes(choice) ||
+    !keys.every((k) => Number.isFinite(p[k]) && p[k]! >= 0 && p[k]! <= 1) ||
+    Math.abs(keys.reduce((s, k) => s + p[k]!, 0) - 1) > 0.001 ||
+    p[choice]! < 0.9
+  )
+    return;
+  return choices[keys.indexOf(choice) - 2];
+}
+
+export class DecisionCascade {
+  constructor(
+    private readonly read: () => Observation | undefined,
+    private readonly score?: JevScorer,
+    private readonly align?: (
+      frame: LiveFrame,
+      signal: AbortSignal,
+    ) => Promise<void>,
+  ) {}
+
+  // No speech fragments or coordinates go to the helper during speculation.
+  // An empty goal requests only a prefix prefill, never an action.
+  async preparePartial(
+    partial: string,
+    frame: LiveFrame | undefined,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    const text = navigationText(partial);
+    if (!isNavigationRequest(text)) return false;
+    if (
+      !frame ||
+      signal.aborted ||
+      excluded.test(text) ||
+      !this.score ||
+      scroll(text)
+    )
+      return true;
+    const obs = this.read();
+    const table = aligned(obs, frame);
+    if (!table || !obs) return true;
+    const calendar = obs.ax.target_bundle_id === "com.apple.iCal";
+    const choices: Choice[] = /(滚|翻|滑|scroll|page)/iu.test(text)
+      ? directions.map((direction) => ({ direction }))
+      : buttons(table, calendar).map((button) => ({ button }));
+    if (choices.length && choices.length <= 7) {
+      try {
+        await this.score(
+          question("", choices, calendar),
+          AbortSignal.any([signal, AbortSignal.timeout(180)]),
+        );
+      } catch {
+        /* optional prefill */
+      }
+    }
+    return true;
+  }
+
+  async plan(
+    goal: string,
+    frame: LiveFrame | undefined,
+    space: ResolvedCoordinateSpace,
+    signal: AbortSignal,
+  ): Promise<CascadeProposal | undefined> {
+    if (!frame || signal.aborted || frame.secureInput) return;
+    const text = navigationText(goal);
+    const instant = matchStandaloneInstantCommand(goal, "macos");
+    if (
+      instant?.verb !== "open_app" &&
+      (!isNavigationRequest(text) || excluded.test(text))
+    )
+      return;
+    await this.align?.(frame, signal);
+    if (signal.aborted) return;
+    const obs = this.read();
+    if (!obs) return;
+    const table = aligned(obs, frame);
+    if (!table) return;
+    const current = () => {
+      const live = this.read();
+      return (
+        !signal.aborted &&
+        live?.ax.table_id === obs.ax.table_id &&
+        !live.ax.truncated &&
+        !live.ax.elements.some((e) => e.in_dialog) &&
+        verifyCandidateBinding(table, live.meta, live.ax).valid
+      );
+    };
+
+    if (instant?.verb === "open_app") {
+      // LiveLoop already handles a successful standalone app launch.
+      return {
+        stage: "instant",
+        command: instant,
+        current,
+        verified: async () => false,
+      };
+    }
+
+    const calendar = obs.ax.target_bundle_id === "com.apple.iCal";
+    const controls = buttons(table, calendar);
+    const pane = region(table);
+    const shift = scroll(text);
+    const target =
+      /^(?:点击|点一下|点|切换?到|选择|click |select |switch to )\s*(.+)$/u.exec(
+        text,
+      )?.[1];
+    const requested = target && canonical(target, calendar);
+    let pick: Choice | undefined;
+    let scored = false;
+    if (shift && pane) pick = { direction: shift.direction };
+    else if (requested) {
+      const exact = single(controls.filter((c) => c.name === requested));
+      if (!exact) return;
+      pick = { button: exact };
+    } else {
+      // Missing literal targets (especially dates, images or custom controls)
+      // require the full visual path. Never substitute the nearest button.
+      if (
+        !this.score ||
+        shift ||
+        target ||
+        /[0-9]|滚到|滑到|翻到|第|到底|顶部|底部|到头|\b(?:top|bottom|to the end)\b/iu.test(
+          text,
+        )
+      )
+        return;
+      const choices: Choice[] = [];
+      if (pane && /(滚|翻|滑|scroll|page)/iu.test(text)) {
+        if (
+          !/(上|下|前|后|左|右|回|up|down|back|forward|left|right)/iu.test(text)
+        )
+          return;
+        choices.push(...directions.map((direction) => ({ direction })));
+      } else if (!/(滚|翻|滑|scroll)/iu.test(text)) {
+        if (new Set(controls.map((c) => c.name)).size !== controls.length)
+          return;
+        choices.push(...controls.map((button) => ({ button })));
+      }
+      if (!choices.length || choices.length > 7) return;
+      const budget = AbortSignal.any([signal, AbortSignal.timeout(500)]);
+      try {
+        pick = await choose(
+          this.score,
+          question(text, choices, calendar),
+          choices,
+          budget,
+        );
+        if (!pick) return;
+        if ("button" in pick) {
+          const reordered = deterministicCandidatePermutation(
+            choices.length,
+            table.binding.tableId,
+          ).map((i) => choices[i]!);
+          if (
+            choices.length < 2 ||
+            (await choose(
+              this.score,
+              question(text, reordered, calendar),
+              reordered,
+              budget,
+            )) !== pick
+          )
+            return;
+        }
+      } catch {
+        return;
+      }
+      scored = true;
+    }
+    if (!current()) return;
+    const button = "button" in pick ? pick.button : undefined;
+    const el = button?.element ?? pane;
+    if (!el) return;
+    const coords = point(el, obs.meta, frame, space);
+    if (!coords) return;
+    let line = "click " + coords;
+    let check: (after: AxCandidateTable) => boolean;
+    if ("direction" in pick) {
+      const d = pick.direction;
+      const horizontal = d === "left" || d === "right";
+      const sign = d === "left" || d === "up" ? -1 : 1;
+      const delta =
+        sign *
+        Math.max(
+          1,
+          Math.round(el.bounds[horizontal ? 2 : 3] * (shift?.amount ?? 0.25)),
+        );
+      line =
+        "scroll " +
+        coords +
+        " " +
+        (horizontal ? String(delta) + " 0" : "0 " + String(delta));
+      const before = offset(table, horizontal);
+      check = (after) => {
+        const next = offset(after, horizontal);
+        const area = region(after);
+        return (
+          !!area &&
+          area.bounds.every((v, i) => v === el.bounds[i]) &&
+          before !== undefined &&
+          next !== undefined &&
+          (next - before) * sign > 0
+        );
+      };
+    } else {
+      const name = pick.button.name;
+      check = (after) => {
+        const next = single(
+          buttons(after, calendar).filter((c) => c.name === name),
+        )?.element;
+        return (
+          !!next &&
+          next.role === el.role &&
+          next.ax_identifier === el.ax_identifier &&
+          next.bounds.every((v, i) => Math.abs(v - el.bounds[i]!) <= 2) &&
+          (el.role === "AXRadioButton" || el.role === "AXTab") &&
+          (el.value === "0" || el.value === "false") &&
+          (next.value === "1" || next.value === "true")
+        );
+      };
+    }
+    const command = parseLiveCommand(line);
+    if (!command) return;
+    command.observation = {
+      tableId: obs.ax.table_id,
+      seq: obs.meta.seq,
+      pid: obs.ax.target_pid,
+      frameGen: obs.meta.frame_gen,
+      index: button?.element.n,
+    };
+    return {
+      stage: button
+        ? scored
+          ? "jev-ax"
+          : "ax"
+        : scored
+          ? "jev-scroll"
+          : "scroll",
+      command,
+      current,
+      verified: async (after) => {
+        await this.align?.(after, signal);
+        if (signal.aborted) return false;
+        const live = this.read();
+        const fresh = aligned(live, after);
+        if (
+          !fresh ||
+          !live ||
+          fresh.binding.windowIdentity !== table.binding.windowIdentity ||
+          after.companionSeq <= frame.companionSeq ||
+          live.meta.display_id !== obs.meta.display_id ||
+          after.frameGen !== frame.frameGen ||
+          live.ax.target_pid !== obs.ax.target_pid ||
+          live.ax.target_bundle_id !== obs.ax.target_bundle_id
+        )
+          return false;
+        return check(fresh);
+      },
+    };
+  }
+}

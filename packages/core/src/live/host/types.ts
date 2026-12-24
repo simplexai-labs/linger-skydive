@@ -208,6 +208,8 @@ export interface LiveTriggerRouterController {
 }
 
 export interface LiveSkydiveHostOptions extends AccountStorageOptions {
+  /** Explicit opt-in for local navigation and optional closed-set scoring. */
+  readonly navigation?: { score?: import("../decision-cascade.js").JevScorer };
   readonly enabled?: boolean;
   readonly transport?: SkydiveCompanionTransport;
   readonly socketPath?: string;

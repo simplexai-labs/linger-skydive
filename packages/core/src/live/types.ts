@@ -71,6 +71,14 @@ export type LiveCommandKind = "gui" | "overlay" | "reply" | "control";
 export type LiveCommandArgValue = string | number | boolean | number[];
 
 export interface LiveCommand {
+  /** Internal AX binding. Never parsed from model-generated commands. */
+  observation?: {
+    tableId: string;
+    seq: number;
+    frameGen: number;
+    pid: number;
+    index?: number;
+  };
   verb: string;
   kind: LiveCommandKind;
   args: Record<string, LiveCommandArgValue>;

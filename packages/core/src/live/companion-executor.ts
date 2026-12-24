@@ -318,6 +318,7 @@ interface FreshMetaWaiter {
 }
 
 interface FreshAxWaiter {
+  readonly frameSeq?: number;
   readonly expectedBundleId: string;
   readonly resolve: (aligned: boolean) => void;
   readonly timer: ReturnType<typeof setTimeout>;
@@ -728,7 +729,11 @@ export class CompanionExecutor implements LiveExecutor {
     }
     if (this.#axAlignWaiters.size > 0) {
       for (const waiter of [...this.#axAlignWaiters]) {
-        if (sanitized.target_bundle_id === waiter.expectedBundleId) {
+        if (
+          sanitized.target_bundle_id === waiter.expectedBundleId &&
+          (waiter.frameSeq === undefined ||
+            sanitized.frame_seq === waiter.frameSeq)
+        ) {
           this.#axAlignWaiters.delete(waiter);
           clearTimeout(waiter.timer);
           waiter.cleanupAbort();
@@ -1218,6 +1223,26 @@ export class CompanionExecutor implements LiveExecutor {
 
       const cmdId = this.#randomId();
       const sessionId = this.#getSessionId();
+      // A candidate never authorizes a raw coordinate retry or a different
+      // element under the same point. Re-check after any lease negotiation.
+      const bound = cmd.observation;
+      if (bound) {
+        const hit = built.cmds[0]?.element;
+        if (
+          this.#isSecureInputActive(frame) ||
+          mode !== "drive" ||
+          bound.seq !== this.#latestMeta?.seq ||
+          bound.frameGen !== this.#latestMeta.frame_gen ||
+          bound.pid !== this.#latestMeta.capture_pid ||
+          bound.seq !== this.#latestAx?.frame_seq ||
+          bound.pid !== this.#latestAx.target_pid ||
+          bound.tableId !== this.#latestAx.table_id ||
+          (bound.index !== undefined &&
+            (hit?.table_id !== bound.tableId || hit.index !== bound.index))
+        ) {
+          return this.#finishResult(cmd, startedAt, false, "stale_context");
+        }
+      }
       const summary = built.cmds.map((c) => c.line).join("; ") || cmd.raw;
       const frameSeq = this.#latestMeta?.seq ?? frame?.companionSeq ?? 0;
       const frameGen = this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0;
@@ -1292,6 +1317,7 @@ export class CompanionExecutor implements LiveExecutor {
       if (
         !receipt.ok &&
         !retriedAxFallback &&
+        !cmd.observation &&
         !signal.aborted &&
         built.cmds.some((c) => c.element !== undefined) &&
         isAxElementTargetFailure(code, receipt.error)
@@ -1309,6 +1335,7 @@ export class CompanionExecutor implements LiveExecutor {
       if (
         !receipt.ok &&
         !retriedContext &&
+        !cmd.observation &&
         !signal.aborted &&
         (code === "stale_context" ||
           receipt.error === "stale_context" ||
@@ -2992,15 +3019,41 @@ export class CompanionExecutor implements LiveExecutor {
     });
   }
 
+  // AX traversal runs asynchronously after a capture. Do not substitute a
+  // previous table just because the same application is still foreground.
+  async alignNavigationFrame(
+    frame: LiveFrame,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const meta = this.#latestMeta;
+    if (
+      !meta?.frontmost_bundle_id ||
+      meta.seq !== frame.companionSeq ||
+      this.#isSecureInputActive(frame) ||
+      this.#getMode() !== "drive"
+    )
+      return;
+    await this.#waitForAxBundleAlign(
+      meta.frontmost_bundle_id,
+      80,
+      signal,
+      meta.seq,
+    );
+  }
+
   #waitForAxBundleAlign(
     expectedBundleId: string,
     timeoutMs: number,
     signal: AbortSignal,
+    frameSeq?: number,
   ): Promise<boolean> {
     if (signal.aborted || !this.#transport.isClientConnected) {
       return Promise.resolve(false);
     }
-    if (this.#latestAx?.target_bundle_id === expectedBundleId) {
+    if (
+      this.#latestAx?.target_bundle_id === expectedBundleId &&
+      (frameSeq === undefined || frameSeq === this.#latestAx.frame_seq)
+    ) {
       return Promise.resolve(true);
     }
     const bounded = Math.max(1, Math.round(timeoutMs));
@@ -3018,6 +3071,7 @@ export class CompanionExecutor implements LiveExecutor {
       timer.unref?.();
 
       const waiter: FreshAxWaiter = {
+        frameSeq,
         expectedBundleId,
         resolve,
         timer,

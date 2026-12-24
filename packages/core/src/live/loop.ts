@@ -8,6 +8,7 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
+import type { CascadeProposal, DecisionCascade } from "./decision-cascade.js";
 import type { VoiceLaunch } from "../voice/launch-guard.js";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import {
@@ -96,6 +97,8 @@ export type LiveSampleMotionFn = (
 ) => LiveFrame[];
 
 export interface LiveLoopOptions {
+  readonly cascade?: DecisionCascade;
+  readonly beginCascadeStep?: () => void;
   readonly model: LiveModel;
   readonly executor: LiveExecutor;
   readonly frames: LiveFrameSource;
@@ -354,6 +357,8 @@ async function nextChunkOrAbort(
 
 export class LiveLoop {
   #model: LiveModel;
+  readonly #cascade?: DecisionCascade;
+  readonly #beginCascadeStep?: () => void;
   readonly #executor: LiveExecutor;
   readonly #frames: LiveFrameSource;
   readonly #params: LiveParams;
@@ -410,6 +415,8 @@ export class LiveLoop {
     this.#model = options.model;
     this.#executor = options.executor;
     this.#frames = options.frames;
+    this.#cascade = options.cascade;
+    this.#beginCascadeStep = options.beginCascadeStep;
     this.#params = resolveLiveParams(options.params);
     this.#clock = options.clock ?? Date.now;
     this.#sleep = options.sleep ?? defaultSleep;
@@ -1571,8 +1578,18 @@ export class LiveLoop {
     reason?: string;
   }> {
     const ts = this.#clock();
-    const attachable =
-      frame && frame.secureInput !== true ? [frame] : [];
+    const attachable = frame && frame.secureInput !== true ? [frame] : [];
+    if (
+      this.#os === "macos" &&
+      this.#cascade &&
+      (await this.#cascade.preparePartial(
+        partialText,
+        frame,
+        handle.abortController.signal,
+      ))
+    ) {
+      return { steps: 0, status: "noop", reason: "navigation_pending_final" };
+    }
     const prompt = speculativeTurn({
       ts,
       partial: partialText,
@@ -1949,7 +1966,36 @@ export class LiveLoop {
       const preStepLatestSeq =
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
+      // Final user requests only. Never auto-click on partial speech,
+      // background watches, continuations, corrections or resumed plans.
+      let proposal: CascadeProposal | undefined;
+      if (
+        step === 1 &&
+        this.#cascade &&
+        this.#os === "macos" &&
+        !drainedNotes.length &&
+        !explicitRepeat
+      ) {
+        this.#beginCascadeStep?.();
+        proposal = await this.#cascade.plan(
+          goal,
+          currentFrame,
+          coordSpace,
+          signal,
+        );
+        if (signal.aborted)
+          return { steps: 0, status: handle.interruptStatus ?? "cancelled" };
+        if (this.#liveNotes.length || this.#softPaused || !proposal?.current())
+          proposal = undefined;
+        this.#logger?.info("skydive.live.cascade", {
+          taskId: handle.taskId,
+          stage: proposal?.stage ?? "fallback",
+          elapsedMs: this.#clock() - stepTs,
+        });
+      }
+
       const stepRes = await this.#runFastStep({
+        proposal,
         handle,
         step,
         taskStartedAt,
@@ -2367,10 +2413,42 @@ export class LiveLoop {
         currentFrame = nextMotionFrames[nextMotionFrames.length - 1];
       }
 
+      // A receipt alone only proves dispatch. Require positive evidence
+      // on a fresh, matching surface before skipping the visual reflection.
+      if (proposal) {
+        // A live frame difference is expected here. Only new speech changes
+        // the goal. The AX check below must still match the most recent frame.
+        const verified =
+          !signal.aborted &&
+          !taskHadAnyError &&
+          !this.#hasPendingLiveSpeech &&
+          guiResults.length === 1 &&
+          guiResults[0]!.ok &&
+          postFrame &&
+          currentFrame === postFrame &&
+          postFrame.seq > preStepLatestSeq &&
+          postFrame.ts >= guiResults[0]!.startedAt &&
+          (await proposal.verified(postFrame)) &&
+          !this.#hasPendingLiveSpeech &&
+          !signal.aborted;
+        this.#logger?.info("skydive.live.cascade_check", {
+          taskId: handle.taskId,
+          stage: verified ? "verified" : "reflect",
+        });
+        if (verified && this.#params.reflectMode === "smart") {
+          return { steps: step, status: "completed" };
+        }
+        if (!verified)
+          slowWarnings.push(
+            "Navigation attempted once. Verify the effect from the latest screen before considering any further action.",
+          );
+      }
+
       // Fast stop conditions (§9.6).
       const burstCapReached = burst >= maxBurst;
       const maxStepsReached = step >= maxSteps;
       const stopFast =
+        proposal !== undefined ||
         noCommands ||
         stepRes.sawDone ||
         stepRes.sawEscalate ||
@@ -2726,6 +2804,7 @@ export class LiveLoop {
   }
 
   async #runFastStep(input: {
+    readonly proposal?: CascadeProposal;
     readonly lastClick?: PriorClick;
     readonly handle: ActiveRunHandle;
     readonly step: number;
@@ -3024,29 +3103,34 @@ export class LiveLoop {
     let streamError: unknown;
     let abortedMidStream = false;
 
-    this.#metrics?.increment("dualGearTurns");
-
     try {
-      const iterable = this.#model.streamFast(requestMessages, signal);
-      const iterator = iterable[Symbol.asyncIterator]();
-      try {
-        while (true) {
-          const next = await nextChunkOrAbort(iterator, signal);
-          if (next === "aborted") {
-            abortedMidStream = true;
+      if (input.proposal) {
+        // Use the same FIFO, history, safety gate and receipt handling as Fast.
+        rawChunks.push(input.proposal.command.raw);
+        enqueue([input.proposal.command]);
+      } else {
+        this.#metrics?.increment("dualGearTurns");
+        const iterable = this.#model.streamFast(requestMessages, signal);
+        const iterator = iterable[Symbol.asyncIterator]();
+        try {
+          while (true) {
+            const next = await nextChunkOrAbort(iterator, signal);
+            if (next === "aborted") {
+              abortedMidStream = true;
+              void iterator.return?.().catch(() => {});
+              break;
+            }
+            if (next.done) break;
+            const delta = next.value;
+            if (delta) {
+              rawChunks.push(delta);
+              enqueue(parser.feed(delta));
+            }
+          }
+        } finally {
+          if (signal.aborted) {
             void iterator.return?.().catch(() => {});
-            break;
           }
-          if (next.done) break;
-          const delta = next.value;
-          if (delta) {
-            rawChunks.push(delta);
-            enqueue(parser.feed(delta));
-          }
-        }
-      } finally {
-        if (signal.aborted) {
-          void iterator.return?.().catch(() => {});
         }
       }
     } catch (err) {
@@ -3076,11 +3160,11 @@ export class LiveLoop {
       signal.removeEventListener("abort", onSignalAbort);
     }
 
-    const ttftMs = this.#model.lastTtftMs;
+    const ttftMs = input.proposal ? undefined : this.#model.lastTtftMs;
     if (ttftMs !== undefined) {
       this.#metrics?.recordTtft?.(ttftMs);
     }
-    const usage = this.#model.lastUsage;
+    const usage = input.proposal ? undefined : this.#model.lastUsage;
     this.#ledger.recordUsage(usage);
     if (usage) {
       this.#metrics?.recordUsage?.(usage);
@@ -3165,16 +3249,24 @@ export class LiveLoop {
     // Measure time to the first executable line separately from TTFT.
     // Only count comments here, without logging the model's text.
     const leadingCommentChars =
-      rawChunks.join("").match(/^(?:[ \t]*#[^\n]*\n)*/u)?.[0].trim().length ?? 0;
-    this.#logger?.info("skydive.live.fast_step", {
-      firstCommandMs,
-      leadingCommentChars,
-      taskId: handle.taskId,
-      step,
-      ...(ttftMs !== undefined ? { ttftMs } : {}),
-      actions: actionCount,
-      ...(usage !== undefined ? { usage } : {}),
-    });
+      rawChunks
+        .join("")
+        .match(/^(?:[ \t]*#[^\n]*\n)*/u)?.[0]
+        .trim().length ?? 0;
+    this.#logger?.info(
+      input.proposal
+        ? "skydive.live.navigation_step"
+        : "skydive.live.fast_step",
+      {
+        firstCommandMs,
+        leadingCommentChars,
+        taskId: handle.taskId,
+        step,
+        ...(ttftMs !== undefined ? { ttftMs } : {}),
+        actions: actionCount,
+        ...(usage !== undefined ? { usage } : {}),
+      },
+    );
 
     return {
       interrupted: false,

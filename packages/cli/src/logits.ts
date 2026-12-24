@@ -1,5 +1,5 @@
-// Explicit, text-only experiments. No desktop executor, ASR subscription,
-// chat endpoint or shared model settings participate in these calls.
+// Text-only bridge. Desktop control and chat settings stay outside this module.
+import type { JevScorer } from "@open-skydive/core";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -147,6 +147,36 @@ function requestFailure(error: unknown): Error {
       ? "Decision request timed out."
       : "Decision request failed. No score was accepted.",
   );
+}
+
+/** Start once outside the latency budget. Normal requests populate the
+ * helper's stable prefix cache without an extra prepare round trip. */
+export async function createJevScorer(load = loadBridge): Promise<JevScorer> {
+  const bridge = await load();
+  try {
+    await bridge.ensureDecisionServer();
+  } catch {
+    throw new Error(
+      "Could not start the independent PolyStrata #1025 service.",
+    );
+  }
+  return async (task, signal) => {
+    signal.throwIfAborted();
+    const prepare = task.state.goal === "";
+    const response = await bridge.classify({
+      ...task,
+      cache: true,
+      prepare,
+      timeoutMs: 450,
+      signal,
+    });
+    signal.throwIfAborted();
+    if (prepare) return { choice: "", probabilities: {} };
+    const answer = response.answers?.next;
+    if (!answer?.calibrated || response.usage.completion_tokens !== 0)
+      throw new Error("Expected calibrated scores without generation.");
+    return { choice: answer.choice, probabilities: answer.probabilities };
+  };
 }
 
 // Keep credentials and lifecycle in the installed helper. Prepare once per

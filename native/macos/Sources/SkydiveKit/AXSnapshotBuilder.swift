@@ -693,11 +693,17 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         "AXMenuButton", "AXPopUpButton", "AXLink", "AXDisclosureTriangle",
         "AXTab", "AXMenuBarItem",
     ]
+    // Only the opt-in navigation path needs pane geometry and scroll position.
+    // Keep the default AX snapshot and its element indexes unchanged.
+    private static let navigationEnabled = ProcessInfo.processInfo.environment["SKYDIVE_AX_NAVIGATION"] == "1"
     private static let valueRoles: Set<String> = [
         "AXTextField", "AXTextArea", "AXSearchField", "AXStaticText",
         "AXComboBox", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
         "AXSlider", "AXIncrementor",
     ]
+    private static func readsValue(_ role: String) -> Bool {
+        valueRoles.contains(role) || (navigationEnabled && (role == "AXScrollBar" || role == "AXTab"))
+    }
     private static let containerRoles: Set<String> = [
         "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
         "AXGenericElement", "AXApplication", "AXWindow", "AXWebArea",
@@ -944,7 +950,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 let ch = cachedProps[kAXChildrenAttribute as String] as CFTypeRef?
                 props = [pos, sz, title, desc, placeholder, ident, en, ch]
                 // Fetch AXValue per-node strictly AFTER secure-field stripping (P0.5).
-                if !inheritedSensitiveRow && Self.valueRoles.contains(role) {
+                if !inheritedSensitiveRow && Self.readsValue(role) {
                     var valRef: CFTypeRef?
                     let ok = AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success
                     rawUncensoredValue = ok ? Self.truncatedValue(valRef, maxLength: 160) : nil
@@ -969,7 +975,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 var keys = [kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute,
                             kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXIdentifierAttribute,
                             kAXEnabledAttribute, kAXChildrenAttribute]
-                if !inheritedSensitiveRow && Self.valueRoles.contains(role) { keys.append(kAXValueAttribute) }
+                if !inheritedSensitiveRow && Self.readsValue(role) { keys.append(kAXValueAttribute) }
                 props = attributes(of: el, keys)
                 rawUncensoredValue = props.count > 8 ? Self.truncatedValue(props[8], maxLength: 160) : nil
                 if role == "AXWindow" || role == "AXSheet" || role == "AXDialog" {
@@ -1043,7 +1049,15 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 return false
             }()
             if !rowContainsSecure { selectionAllowed.insert(el) }
-            rawValue = AXSecurityFilter.sanitizeValue(rawUncensoredValue, inSensitiveRow: rowContainsSecure)
+            // Do not expose text from controls added for navigation.
+            if role == "AXScrollBar" || role == "AXTab" {
+                rawValue = rowContainsSecure ? nil : rawUncensoredValue.flatMap { text in
+                    guard let number = Double(text), (0...1).contains(number) else { return nil }
+                    return number == 1 ? "1" : (number == 0 ? "0" : String(number))
+                }
+            } else {
+                rawValue = AXSecurityFilter.sanitizeValue(rawUncensoredValue, inSensitiveRow: rowContainsSecure)
+            }
 
             let bounds = Self.bounds(position: props[0], size: props[1])
             let hasValidBounds = bounds.count == 4 && bounds[2] > 0 && bounds[3] > 0
@@ -1070,11 +1084,12 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 role == "AXCell" || role == "AXRow" ||
                 (actions.contains(kAXPressAction as String) && role != "AXWindow")
 
-            let isEmptyContainer = Self.containerRoles.contains(role) &&
+            let scrollPane = Self.navigationEnabled && role == "AXScrollArea" && !rowContainsSecure
+            let isEmptyContainer = !scrollPane && Self.containerRoles.contains(role) &&
                 !isActionable && name.isEmpty && (rawValue == nil)
 
             let isInteresting = !role.isEmpty && !isEmptyContainer && (
-                isActionable ||
+                scrollPane || isActionable ||
                 !name.isEmpty ||
                 rawValue != nil ||
                 role == "AXWindow"

@@ -3254,3 +3254,105 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     await host.stop();
   });
 });
+
+it("routes consecutive navigation turns through the live host using only fresh bound controls", async () => {
+  const { hostTransport, createCompanionClient } =
+    createInMemoryCompanionTransportPair();
+  const calls: string[] = [];
+  const host = new LiveSkydiveHost({
+    transport: hostTransport,
+    targetOs: "macos",
+    dbPath: ":memory:",
+    navigation: {},
+    params: { fastTurnMaxActions: 1 },
+    settings: { mode: "drive" },
+    liveModel: {
+      async *streamFast() {
+        calls.push("fast");
+        yield 'done "fallback"\n';
+      },
+      async completeSlow() {
+        calls.push("slow");
+        return {
+          content:
+            '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+          elapsedMs: 0,
+        };
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return undefined;
+      },
+    },
+  });
+  await host.start();
+  try {
+    const client = createCompanionClient();
+    let seq = 0;
+    function publish(selected: number) {
+      seq += 1;
+      client.sendEnvelope(
+        "media.frame.meta",
+        makeFrameMeta(seq, {
+          capture_monotonic_ms: 9000 + seq * 100,
+          frontmost_bundle_id: "com.apple.iCal",
+          capture_bundle_id: "com.apple.iCal",
+          frontmost_app: "Calendar",
+        }),
+      );
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        seq,
+        makeSolidJpeg(160, 100, seq * 60, 10, 15),
+      );
+      client.sendEnvelope("ax.elements", {
+        table_id: "tab" + String(seq),
+        frame_seq: seq,
+        truncated: false,
+        target_pid: 4242,
+        target_bundle_id: "com.apple.iCal",
+        elements: ["日视图", "周视图"].map((name, i) => ({
+          name,
+          n: i + 1,
+          role: "AXRadioButton",
+          actions: ["AXPress"],
+          bounds: [200 + 400 * i, 100, 150, 70] as const,
+          value: i + 1 === selected ? "1" : "0",
+        })),
+      });
+    }
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type !== "computer.commands") return;
+      const target = msg.data.cmds[0]?.element;
+      if (target) calls.push(target.table_id + "/" + String(target.index));
+      queueMicrotask(() => {
+        if (target) publish(target.index);
+        client.sendEnvelope("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+        });
+      });
+    });
+    client.connect();
+    client.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 7070,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    publish(1);
+    await vi.waitFor(() =>
+      expect(host.executor.latestAxElements?.frame_seq).toBe(1),
+    );
+    expect((await host.runTurn("点击周视图")).ok).toBe(true);
+    expect((await host.runTurn("点击日视图")).ok).toBe(true);
+    expect(calls).toEqual(["tab1/2", "tab2/1"]);
+  } finally {
+    await host.stop("shutdown");
+  }
+});

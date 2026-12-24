@@ -689,6 +689,7 @@ export async function runStandalone(
   let watchEnabled: boolean = config.preferences.proactiveWatch ?? false;
   let launchApp: string | undefined;
   let noCompanion = false;
+  let jev = false;
   let configMutated = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -765,6 +766,8 @@ export async function runStandalone(
     } else if (arg === "--launch" && next) {
       launchApp = next;
       i += 1;
+    } else if (arg === "--jev") {
+      jev = true;
     } else if (arg === "--no-companion") {
       noCompanion = true;
     }
@@ -886,7 +889,29 @@ export async function runStandalone(
       )
     : undefined;
 
+  const navigation: { score?: import("@open-skydive/core").JevScorer } = {};
+  if (jev) {
+    // A cold model start must never block the original voice / vision loop.
+    logger.info("skydive.jev.starting");
+    void import("./logits.js")
+      .then(({ createJevScorer }) => createJevScorer())
+      .then((score) => {
+        navigation.score = score;
+        logger.info("skydive.jev.ready");
+      })
+      .catch(() => logger.warn("skydive.jev.unavailable"));
+  }
   const engine = new LiveSkydiveHost({
+    ...(jev
+      ? {
+          navigation: {
+            score: (task, signal) => {
+              if (!navigation.score) throw new Error("Jev is not ready.");
+              return navigation.score(task, signal);
+            },
+          },
+        }
+      : {}),
     storagePath: storageDir,
     allowHardwareVerifiedSpeakerFullDuplex:
       !!companion && process.platform === "darwin",
@@ -1083,6 +1108,7 @@ export async function runStandalone(
           SKYDIVE_CONTROL_TOKEN_FD: "0",
           SKYDIVE_PARENT_PID: String(process.pid),
           SKYDIVE_STANDALONE_SETTINGS: "1",
+          ...(jev ? { SKYDIVE_AX_NAVIGATION: "1" } : {}),
           ...bridge?.environment,
         },
       });

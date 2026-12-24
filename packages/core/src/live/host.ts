@@ -145,6 +145,7 @@ import {
   resolveLiveModelConfig,
   type ResolvedLiveModelConfig,
 } from "./model-client.js";
+import { DecisionCascade } from "./decision-cascade.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type { LiveTargetOs } from "./prompts.js";
 import { LiveTriggerRouter } from "./triggers.js";
@@ -871,6 +872,31 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#customExecutor ?? this.#executor,
       ),
       frames: this.#frameStore,
+      ...(options.navigation && !this.#customExecutor
+        ? {
+            cascade: new DecisionCascade(
+              () => {
+                const meta = this.#executor.latestFrameMeta;
+                const ax = this.#executor.latestAxElements;
+                if (
+                  !meta ||
+                  !ax ||
+                  this.#settings.mode !== "drive" ||
+                  this.#settings.systemPrompt.trim() ||
+                  this.#screenSuspended ||
+                  this.#privacyHoldActive ||
+                  this.#composition.secureInput
+                )
+                  return;
+                return { meta, ax };
+              },
+              options.navigation.score,
+              (frame, signal) =>
+                this.#executor.alignNavigationFrame(frame, signal),
+            ),
+            beginCascadeStep: () => this.#resetFastStepGuard(),
+          }
+        : {}),
       os: toPromptTargetOs(this.#targetOs),
       ...(mergedCustomInstructions
         ? { customInstructions: mergedCustomInstructions }
@@ -2531,17 +2557,21 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
-  async *#guardedStreamFast(
-    baseModel: LiveModel,
-    messages: ChatMessage[],
-    signal: AbortSignal,
-  ): AsyncIterable<string> {
+  #resetFastStepGuard(): void {
     this.#fastStepSpeechEpoch = this.#liveSpeechEpoch;
     this.#fastStepActionCount = 0;
     this.#fastStepOverlayCount = 0;
     this.#fastStepPreempted = false;
     this.#fastStepActionPreempted = false;
     this.#fastStepBaselineFrame = this.#frameStore.latest();
+  }
+
+  async *#guardedStreamFast(
+    baseModel: LiveModel,
+    messages: ChatMessage[],
+    signal: AbortSignal,
+  ): AsyncIterable<string> {
+    this.#resetFastStepGuard();
 
     const stepAbort = new AbortController();
     this.#fastStepStreamAbort = stepAbort;

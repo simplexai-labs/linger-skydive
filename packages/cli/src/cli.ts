@@ -15,6 +15,7 @@ function printUsage(): void {
       "  setup-voice          Download standalone SenseVoice + Silero VAD models",
       "",
       "Standalone options:",
+      "  --jev                       Opt into local navigation and PolyStrata text scoring",
       "  --configure               Interactive CLI setup for BYOK & optional cloud voice",
       "  --linger-home [dir]       Explicit ~/.simplexai directory to reuse models/BYOK",
       "  --no-linger               Ignore ~/.simplexai and run standalone local mode",
