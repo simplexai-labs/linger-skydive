@@ -116,8 +116,10 @@ import {
   captureMacLocalScreenFrame,
   drawPointerCrosshair,
   LiveFrameStore,
+  readJpegDimensions,
 } from "./frames.js";
 import { parseLiveCommand, parseLiveLine } from "./grammar.js";
+import { LiveHistory, type LiveRecallDirective } from "./history.js";
 import {
   applyLiveHostSettingUpdate,
   settingTriggersCompanionSync,
@@ -882,6 +884,12 @@ export class LiveSkydiveHost extends EventEmitter {
         ? path.join(options.storagePath, "episodic-timeline.sqlite")
         : ":memory:");
 
+    const liveHistory = new LiveHistory({
+      dbPath: historyDbPath,
+      ...(options.episodicVaultKey ? { key: options.episodicVaultKey } : {}),
+      clock: this.#clock,
+    });
+
     const startupDigestLines: string[] = [];
     if (this.#memory) {
       try {
@@ -897,6 +905,14 @@ export class LiveSkydiveHost extends EventEmitter {
         }
       } catch {
         // Ignore memory read errors on startup.
+      }
+    }
+    if (startupDigestLines.length === 0) {
+      const vaultDigest = liveHistory
+        .sessionSummary({ maxTurns: 6, maxChars: 900 })
+        .trim();
+      if (vaultDigest.length > 0) {
+        startupDigestLines.push(vaultDigest);
       }
     }
     const mergedCustomInstructions = [
@@ -918,13 +934,11 @@ export class LiveSkydiveHost extends EventEmitter {
       ...(mergedCustomInstructions
         ? { customInstructions: mergedCustomInstructions }
         : {}),
-      historyOptions: {
-        dbPath: historyDbPath,
-        ...(options.episodicVaultKey ? { key: options.episodicVaultKey } : {}),
-        clock: this.#clock,
-      },
+      history: liveHistory,
+      ownsHistory: true,
       ...(options.storagePath ? { sessionDir: options.storagePath } : {}),
       ...(options.shellRunner ? { shellRunner: options.shellRunner } : {}),
+      inspectRoi: (params) => this.#inspectRoiRegion(params),
       params: this.#params,
       metrics: this.#metrics,
       logger: liveLogger,
@@ -2436,6 +2450,258 @@ export class LiveSkydiveHost extends EventEmitter {
 
   getFullDuplexRuntimeSnapshot(): FullDuplexRuntimeSnapshot {
     return this.#metrics.snapshot();
+  }
+
+  /**
+   * Queries the AES-256-GCM `EpisodicTimelineVault` backing `LiveHistory`
+   * (scanning lightweight summaries only and decrypting `<= 6` matched JPEG blobs).
+   */
+  recallTimeline(
+    input:
+      | string
+      | LiveRecallDirective
+      | {
+          readonly mode?: undefined;
+          readonly query?: string;
+          readonly keyword?: string;
+          readonly lastSeconds?: number;
+          readonly start?: number | string;
+          readonly end?: number | string;
+          readonly maxFrames?: number;
+          readonly maxChars?: number;
+          readonly maxEntries?: number;
+          readonly includeFrameBase64?: boolean;
+        },
+  ): {
+    readonly text: string;
+    readonly totalMatchedEntries: number;
+    readonly totalMatchedFrames: number;
+    readonly entries: ReadonlyArray<{
+      readonly id: number;
+      readonly timestampMs: number;
+      readonly kind: string;
+      readonly summary: string;
+      readonly seq?: number;
+      readonly redacted?: boolean;
+    }>;
+    readonly frames: ReadonlyArray<{
+      readonly seq: number;
+      readonly ts: number;
+      readonly width: number;
+      readonly height: number;
+      readonly jpegBase64?: string;
+    }>;
+  } {
+    if (
+      typeof input === "string" ||
+      input.mode !== undefined
+    ) {
+      const rawQuery: string | LiveRecallDirective =
+        typeof input === "string"
+          ? /^(?:recall_history|search_history)\b/i.test(input.trim())
+            ? input.trim()
+            : `recall_history ${input.trim()}`
+          : input;
+      const recalled = this.#loop.history.recall(rawQuery);
+      return {
+        text: recalled.text,
+        totalMatchedEntries: recalled.totalMatchedEntries,
+        totalMatchedFrames: recalled.totalMatchedFrames,
+        entries: recalled.entries.map((e) => ({
+          id: e.id,
+          timestampMs: e.timestampMs,
+          kind: e.kind,
+          summary: e.summary,
+          ...(e.seq !== undefined ? { seq: e.seq } : {}),
+          ...(e.redacted !== undefined ? { redacted: e.redacted } : {}),
+        })),
+        frames: recalled.frames.map((f) => ({
+          seq: f.seq,
+          ts: f.ts,
+          width: f.width,
+          height: f.height,
+        })),
+      };
+    }
+
+    if (typeof input.query === "string" && input.query.trim().length > 0) {
+      const q = input.query.trim();
+      const directiveStr = /^(?:recall_history|search_history)\b/i.test(q)
+        ? q
+        : `recall_history ${q}`;
+      const recalled = this.#loop.history.recall(directiveStr, {
+        ...(input.maxFrames !== undefined
+          ? { maxFrames: Math.min(6, input.maxFrames) }
+          : {}),
+        ...(input.maxChars !== undefined ? { maxChars: input.maxChars } : {}),
+        ...(input.maxEntries !== undefined
+          ? { maxEntries: input.maxEntries }
+          : {}),
+      });
+      return {
+        text: recalled.text,
+        totalMatchedEntries: recalled.totalMatchedEntries,
+        totalMatchedFrames: recalled.totalMatchedFrames,
+        entries: recalled.entries.map((e) => ({
+          id: e.id,
+          timestampMs: e.timestampMs,
+          kind: e.kind,
+          summary: e.summary,
+          ...(e.seq !== undefined ? { seq: e.seq } : {}),
+          ...(e.redacted !== undefined ? { redacted: e.redacted } : {}),
+        })),
+        frames: recalled.frames.map((f) => ({
+          seq: f.seq,
+          ts: f.ts,
+          width: f.width,
+          height: f.height,
+          ...(input.includeFrameBase64
+            ? {
+                jpegBase64: Buffer.from(
+                  f.jpeg.buffer,
+                  f.jpeg.byteOffset,
+                  f.jpeg.byteLength,
+                ).toString("base64"),
+              }
+            : {}),
+        })),
+      };
+    }
+
+    const res = this.#loop.history.vault.recallWindow({
+      ...(input.start !== undefined ? { start: input.start } : {}),
+      ...(input.end !== undefined ? { end: input.end } : {}),
+      ...(input.lastSeconds !== undefined
+        ? { lastSeconds: input.lastSeconds }
+        : {}),
+      ...(input.keyword !== undefined ? { keyword: input.keyword } : {}),
+      maxImages: Math.min(6, input.maxFrames ?? 4),
+      ...(input.maxEntries !== undefined
+        ? { maxEntries: input.maxEntries }
+        : {}),
+      scanLimit: 500,
+      nowMs: this.#clock(),
+    });
+    return {
+      text: res.formatText(input.maxChars ?? 4000),
+      totalMatchedEntries: res.totalMatchedEntries,
+      totalMatchedFrames: res.totalMatchedFrames,
+      entries: res.entries.map((e) => ({
+        id: e.id,
+        timestampMs: e.timestampMs,
+        kind: e.kind,
+        summary: e.summary,
+        ...(e.seq !== undefined ? { seq: e.seq } : {}),
+        ...(e.redacted !== undefined ? { redacted: e.redacted } : {}),
+      })),
+      frames: res.frames.map((f) => ({
+        seq: f.seq,
+        ts: f.timestampMs,
+        width: f.width,
+        height: f.height,
+        ...(input.includeFrameBase64
+          ? {
+              jpegBase64: Buffer.from(
+                f.bytes.buffer,
+                f.bytes.byteOffset,
+                f.bytes.byteLength,
+              ).toString("base64"),
+            }
+          : {}),
+      })),
+    };
+  }
+
+  async #inspectRoiRegion(params: {
+    readonly rect: readonly [number, number, number, number];
+    readonly coordinateSpace: ResolvedCoordinateSpace;
+    readonly frame?: LiveFrame;
+    readonly signal: AbortSignal;
+  }): Promise<
+    | {
+        readonly jpeg: Uint8Array;
+        readonly width: number;
+        readonly height: number;
+        readonly source: "companion_inspect" | "frame_crop";
+      }
+    | undefined
+  > {
+    if (this.#privacyHoldActive || this.#screenSuspended) {
+      return undefined;
+    }
+    const refFrame = params.frame ?? this.#frameStore.latest();
+    if (refFrame?.secureInput === true) {
+      return undefined;
+    }
+
+    if (this.#companionConnected && this.#server.isClientConnected) {
+      const latestMeta = this.#executor.latestFrameMeta;
+      const displayRect =
+        refFrame?.activeDisplayRect ?? latestMeta?.active_display_rect;
+      if (displayRect && displayRect[2] > 0 && displayRect[3] > 0) {
+        const [dx, dy, dw, dh] = displayRect;
+        const [rx, ry, rw, rh] = params.rect;
+        let gx: number;
+        let gy: number;
+        let gw: number;
+        let gh: number;
+        if (params.coordinateSpace === "norm1000") {
+          gx = dx + (rx / 1000) * dw;
+          gy = dy + (ry / 1000) * dh;
+          gw = (rw / 1000) * dw;
+          gh = (rh / 1000) * dh;
+        } else {
+          const fw = Math.max(1, refFrame?.width ?? latestMeta?.width ?? dw);
+          const fh = Math.max(1, refFrame?.height ?? latestMeta?.height ?? dh);
+          gx = dx + (rx / fw) * dw;
+          gy = dy + (ry / fh) * dh;
+          gw = (rw / fw) * dw;
+          gh = (rh / fh) * dh;
+        }
+        const x0 = Math.max(dx, Math.min(dx + dw - 1, Math.round(gx)));
+        const y0 = Math.max(dy, Math.min(dy + dh - 1, Math.round(gy)));
+        const x1 = Math.max(x0 + 1, Math.min(dx + dw, Math.round(gx + gw)));
+        const y1 = Math.max(y0 + 1, Math.min(dy + dh, Math.round(gy + gh)));
+        const requestId = `roi-${randomUUID()}`;
+        const minSeq = latestMeta?.seq ?? 0;
+        const waitPromise = this.#frameRing.waitForRoiFrame(
+          (f) =>
+            f.meta.request_id === requestId ||
+            (f.seq > minSeq &&
+              (f.meta.roi_rect !== undefined || f.meta.roi_native_1x === true)),
+          650,
+          params.signal,
+        );
+        this.#server.sendJson("computer.inspect.request", {
+          request_id: requestId,
+          rect: [x0, y0, x1 - x0, y1 - y0],
+          tier: "inspect",
+        });
+        const roiFrame = await waitPromise;
+        if (roiFrame && !roiFrame.meta.secure_input) {
+          const dims = readJpegDimensions(roiFrame.roiJpeg);
+          return {
+            jpeg: roiFrame.roiJpeg,
+            width: dims?.width ?? Math.max(1, roiFrame.meta.width),
+            height: dims?.height ?? Math.max(1, roiFrame.meta.height),
+            source: "companion_inspect",
+          };
+        }
+      }
+    }
+
+    const cropped = this.#frameStore.cropLatestHighResRegion(
+      params.rect,
+      params.coordinateSpace,
+      refFrame,
+    );
+    if (!cropped) return undefined;
+    return {
+      jpeg: cropped.jpeg,
+      width: cropped.width,
+      height: cropped.height,
+      source: "frame_crop",
+    };
   }
 
   addProactiveWatch(watchRequest: string): void {

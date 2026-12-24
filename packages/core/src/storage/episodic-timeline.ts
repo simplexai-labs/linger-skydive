@@ -24,6 +24,8 @@ import { isProtectedBundleId } from "../protocol/index.js";
 export const DEFAULT_TIMELINE_RETENTION_MS = 72 * 60 * 60 * 1000;
 export const DEFAULT_MAX_TOTAL_BLOB_BYTES = 256 * 1024 * 1024;
 export const DEFAULT_RECALL_MAX_IMAGES = 4;
+export const HARD_CAP_RECALL_IMAGES = 6;
+export const DEFAULT_RECALL_SCAN_LIMIT = 500;
 export const DEFAULT_STARTUP_DIGEST_MAX_TURNS = 12;
 export const DEFAULT_STARTUP_DIGEST_MAX_CHARS = 2400;
 
@@ -183,7 +185,20 @@ export interface RecallWindowOptions {
   readonly keyword?: string;
   readonly maxImages?: number;
   readonly maxEntries?: number;
+  /** Maximum lightweight metadata rows scanned when no explicit entryRange/seqRange is set (default 500, keeping synchronous recall < 10ms). */
+  readonly scanLimit?: number;
   readonly nowMs?: number;
+}
+
+export interface TimelineHydrationBounds {
+  readonly firstTs?: number;
+  readonly lastTs?: number;
+  readonly maxEntryId: number;
+  readonly userInputCount: number;
+  readonly turnSpans: ReadonlyArray<{
+    readonly startEntryId: number;
+    readonly endEntryId: number;
+  }>;
 }
 
 export interface RecalledEntry {
@@ -394,7 +409,7 @@ function parseTimeBound(
   const lower = trimmed.toLowerCase();
   const ref = new Date(referenceNowMs);
 
-  if (lower === "today") {
+  if (lower === "today" || trimmed === "今天") {
     return new Date(
       ref.getFullYear(),
       ref.getMonth(),
@@ -406,7 +421,7 @@ function parseTimeBound(
     ).getTime();
   }
 
-  if (lower === "yesterday") {
+  if (lower === "yesterday" || trimmed === "昨天") {
     return new Date(
       ref.getFullYear(),
       ref.getMonth(),
@@ -569,6 +584,7 @@ export class EpisodicTimelineVault {
   readonly #retentionMs: number;
   readonly #maxTotalBlobBytes: number;
   readonly #now: () => number;
+  readonly #payloadCache = new Map<number, TimelineEntryPayload>();
   #closed = false;
 
   constructor(options: EpisodicTimelineVaultOptions = {}) {
@@ -928,9 +944,9 @@ export class EpisodicTimelineVault {
   recallWindow(options: RecallWindowOptions = {}): RecallWindowResult {
     this.#assertOpen();
     const referenceNowMs = options.nowMs ?? this.#now();
-    const maxImages = Math.max(
-      0,
-      Math.floor(options.maxImages ?? DEFAULT_RECALL_MAX_IMAGES),
+    const maxImages = Math.min(
+      HARD_CAP_RECALL_IMAGES,
+      Math.max(0, Math.floor(options.maxImages ?? DEFAULT_RECALL_MAX_IMAGES)),
     );
 
     const whereClauses: string[] = [];
@@ -1001,20 +1017,25 @@ export class EpisodicTimelineVault {
 
     const whereSql =
       whereClauses.length > 0 ? `WHERE ${whereClauses.join(" AND ")}` : "";
-    const candidateRows = this.#sql
+    const hasExplicitIdWindow =
+      options.entryRange !== undefined || options.seqRange !== undefined;
+    const scanLimit = Math.max(
+      1,
+      Math.floor(
+        options.scanLimit ??
+          (hasExplicitIdWindow ? 2048 : DEFAULT_RECALL_SCAN_LIMIT),
+      ),
+    );
+    const newestFirstRows = this.#sql
       .prepare(
         `SELECT id, session_id, aad_nonce, timestamp_ms, kind, frame_seq, payload_sealed, blob_bytes, redacted
          FROM entries
          ${whereSql}
-         ORDER BY timestamp_ms ASC, id ASC`,
+         ORDER BY timestamp_ms DESC, id DESC
+         LIMIT ?`,
       )
-      .all(...bindings) as unknown as RawEntryRow[];
-
-    const decryptedWindow: DecryptedRow[] = candidateRows.map((row) => {
-      const payload = this.#decryptEntryPayload(row);
-      const entry = this.#toRecalledEntry(row, payload);
-      return { row, payload, entry };
-    });
+      .all(...bindings, scanLimit) as unknown as RawEntryRow[];
+    const candidateRows = [...newestFirstRows].reverse();
 
     let matchedRows: DecryptedRow[];
     const trimmedKeyword = options.keyword?.trim() ?? "";
@@ -1026,32 +1047,46 @@ export class EpisodicTimelineVault {
         .split(/\s+/)
         .filter((token) => token.length > 0);
 
-      const searchable = decryptedWindow.map((item) =>
-        extractSearchableText(item.payload),
+      const decryptedPayloads = new Array<TimelineEntryPayload | undefined>(
+        candidateRows.length,
       );
+      const getPayloadAt = (idx: number): TimelineEntryPayload => {
+        const cached = decryptedPayloads[idx];
+        if (cached !== undefined) return cached;
+        const p = this.#decryptEntryPayload(candidateRows[idx]!);
+        decryptedPayloads[idx] = p;
+        return p;
+      };
 
-      let directHitIndices: number[] = [];
-      for (let i = 0; i < searchable.length; i++) {
-        const text = searchable[i];
-        if (
-          text !== undefined &&
-          tokens.every((token) => text.includes(token))
-        ) {
-          directHitIndices.push(i);
+      const scanMatchingIndices = (
+        includeFrames: boolean,
+        matchAllTokens: boolean,
+      ): number[] => {
+        const hits: number[] = [];
+        for (let i = 0; i < candidateRows.length; i += 1) {
+          const row = candidateRows[i]!;
+          if (!includeFrames && row.kind === "frame") continue;
+          if (includeFrames && row.kind !== "frame") continue;
+          const text = extractSearchableText(getPayloadAt(i));
+          const ok = matchAllTokens
+            ? tokens.every((token) => text.includes(token))
+            : tokens.some((token) => text.includes(token));
+          if (ok) hits.push(i);
         }
+        return hits;
+      };
+
+      // Phase 1: Match lightweight non-frame text entries first (skips decrypting hundreds of frame rows!).
+      let directHitIndices = scanMatchingIndices(false, true);
+      if (directHitIndices.length === 0) {
+        // Fallback: check frame labels if no text entry matched (e.g. searching by label/seq).
+        directHitIndices = scanMatchingIndices(true, true);
       }
-
       if (directHitIndices.length === 0 && tokens.length > 1) {
-        directHitIndices = [];
-        for (let i = 0; i < searchable.length; i++) {
-          const text = searchable[i];
-          if (
-            text !== undefined &&
-            tokens.some((token) => text.includes(token))
-          ) {
-            directHitIndices.push(i);
-          }
-        }
+        directHitIndices = [
+          ...scanMatchingIndices(false, false),
+          ...scanMatchingIndices(true, false),
+        ].sort((a, b) => a - b);
       }
 
       const selectedIndices = new Set<number>(directHitIndices);
@@ -1059,26 +1094,26 @@ export class EpisodicTimelineVault {
       const NEIGHBOR_TIME_WINDOW_MS = 60_000;
 
       for (const hitIdx of directHitIndices) {
-        const hitItem = decryptedWindow[hitIdx];
-        if (!hitItem) {
+        const hitRow = candidateRows[hitIdx];
+        if (!hitRow) {
           continue;
         }
-        const hitTs = hitItem.row.timestamp_ms;
+        const hitTs = hitRow.timestamp_ms;
 
-        // Nearest preceding screenshot within the window
+        // Nearest preceding screenshot within the window (checked via unencrypted `row.kind` & `row.timestamp_ms`!)
         for (
           let back = hitIdx - 1;
           back >= Math.max(0, hitIdx - NEIGHBOR_STEP_WINDOW);
           back--
         ) {
-          const prev = decryptedWindow[back];
-          if (!prev) {
+          const prevRow = candidateRows[back];
+          if (!prevRow) {
             break;
           }
-          if (hitTs - prev.row.timestamp_ms > NEIGHBOR_TIME_WINDOW_MS) {
+          if (hitTs - prevRow.timestamp_ms > NEIGHBOR_TIME_WINDOW_MS) {
             break;
           }
-          if (prev.row.kind === "frame") {
+          if (prevRow.kind === "frame") {
             selectedIndices.add(back);
             break;
           }
@@ -1088,17 +1123,17 @@ export class EpisodicTimelineVault {
         for (
           let fwd = hitIdx + 1;
           fwd <=
-          Math.min(decryptedWindow.length - 1, hitIdx + NEIGHBOR_STEP_WINDOW);
+          Math.min(candidateRows.length - 1, hitIdx + NEIGHBOR_STEP_WINDOW);
           fwd++
         ) {
-          const next = decryptedWindow[fwd];
-          if (!next) {
+          const nextRow = candidateRows[fwd];
+          if (!nextRow) {
             break;
           }
-          if (next.row.timestamp_ms - hitTs > NEIGHBOR_TIME_WINDOW_MS) {
+          if (nextRow.timestamp_ms - hitTs > NEIGHBOR_TIME_WINDOW_MS) {
             break;
           }
-          if (next.row.kind === "frame") {
+          if (nextRow.kind === "frame") {
             selectedIndices.add(fwd);
             break;
           }
@@ -1106,11 +1141,24 @@ export class EpisodicTimelineVault {
       }
 
       const orderedIndices = [...selectedIndices].sort((a, b) => a - b);
-      matchedRows = orderedIndices
-        .map((idx) => decryptedWindow[idx])
-        .filter((item): item is DecryptedRow => item !== undefined);
+      matchedRows = orderedIndices.map((idx) => {
+        const row = candidateRows[idx]!;
+        const payload = getPayloadAt(idx);
+        return {
+          row,
+          payload,
+          entry: this.#toRecalledEntry(row, payload),
+        };
+      });
     } else {
-      matchedRows = decryptedWindow;
+      matchedRows = candidateRows.map((row) => {
+        const payload = this.#decryptEntryPayload(row);
+        return {
+          row,
+          payload,
+          entry: this.#toRecalledEntry(row, payload),
+        };
+      });
     }
 
     const totalMatchedEntries = matchedRows.length;
@@ -1209,8 +1257,81 @@ export class EpisodicTimelineVault {
     };
   }
 
+  /**
+   * Fast `<0.5ms` zero-decryption SQLite index query used on `LiveHistory`
+   * startup to hydrate session time bounds and turn spans from a persistent Vault.
+   */
+  getTimelineHydrationBounds(maxTurns = 512): TimelineHydrationBounds {
+    this.#assertOpen();
+    const boundsRow = this.#sql
+      .prepare(
+        "SELECT MIN(timestamp_ms) AS min_ts, MAX(timestamp_ms) AS max_ts, COALESCE(MAX(id), 0) AS max_id FROM entries",
+      )
+      .get() as
+      | {
+          readonly min_ts?: number | null;
+          readonly max_ts?: number | null;
+          readonly max_id?: number | null;
+        }
+      | undefined;
+    const maxEntryId = Number(boundsRow?.max_id ?? 0);
+    if (
+      !boundsRow ||
+      boundsRow.min_ts === null ||
+      boundsRow.min_ts === undefined ||
+      maxEntryId <= 0
+    ) {
+      return {
+        maxEntryId: 0,
+        userInputCount: 0,
+        turnSpans: [],
+      };
+    }
+
+    const userCountRow = this.#sql
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM entries WHERE kind = 'user_input'",
+      )
+      .get() as { readonly cnt?: number } | undefined;
+
+    const boundaryRows = this.#sql
+      .prepare(
+        `SELECT id FROM entries
+         WHERE kind IN ('user_input', 'arbiter_decision')
+         ORDER BY id DESC
+         LIMIT ?`,
+      )
+      .all(Math.max(1, Math.floor(maxTurns))) as unknown as Array<{
+      readonly id: number;
+    }>;
+    const boundaryIds = boundaryRows.map((r) => Number(r.id)).reverse();
+    const turnSpans: Array<{ startEntryId: number; endEntryId: number }> = [];
+    if (boundaryIds.length === 0) {
+      turnSpans.push({ startEntryId: 1, endEntryId: maxEntryId });
+    } else {
+      for (let i = 0; i < boundaryIds.length; i += 1) {
+        const startId = boundaryIds[i]!;
+        const nextStart = boundaryIds[i + 1];
+        const endId =
+          nextStart !== undefined
+            ? Math.max(startId, nextStart - 1)
+            : Math.max(startId, maxEntryId);
+        turnSpans.push({ startEntryId: startId, endEntryId: endId });
+      }
+    }
+
+    return {
+      firstTs: Number(boundsRow.min_ts),
+      lastTs: Number(boundsRow.max_ts ?? boundsRow.min_ts),
+      maxEntryId,
+      userInputCount: Number(userCountRow?.cnt ?? 0),
+      turnSpans,
+    };
+  }
+
   clearAll(): void {
     this.#assertOpen();
+    this.#payloadCache.clear();
     this.#inTransaction(() => {
       this.#sql.exec("DELETE FROM frame_blobs; DELETE FROM entries;");
     });
@@ -1221,6 +1342,7 @@ export class EpisodicTimelineVault {
       return;
     }
     this.#closed = true;
+    this.#payloadCache.clear();
     try {
       if (this.path !== ":memory:") {
         try {
@@ -1258,7 +1380,7 @@ export class EpisodicTimelineVault {
   ): number {
     const aadNonce = randomUUID();
     const sealedPayload = this.#sealJson(`entry:${aadNonce}:${kind}`, payload);
-    return this.#inTransaction(() => {
+    const id = this.#inTransaction(() => {
       const res = this.#sql
         .prepare(
           `INSERT INTO entries(session_id, aad_nonce, timestamp_ms, kind, frame_seq, payload_sealed, blob_bytes, redacted)
@@ -1276,6 +1398,18 @@ export class EpisodicTimelineVault {
         );
       return Number(res.lastInsertRowid);
     });
+    this.#rememberCachedPayload(id, payload);
+    return id;
+  }
+
+  #rememberCachedPayload(id: number, payload: TimelineEntryPayload): void {
+    if (this.#payloadCache.size >= 2048) {
+      const oldest = this.#payloadCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.#payloadCache.delete(oldest);
+      }
+    }
+    this.#payloadCache.set(id, payload);
   }
 
   #enforceBlobCapInTransaction(): {
@@ -1385,10 +1519,16 @@ export class EpisodicTimelineVault {
   }
 
   #decryptEntryPayload(row: RawEntryRow): TimelineEntryPayload {
-    return this.#openJson<TimelineEntryPayload>(
+    const cached = this.#payloadCache.get(row.id);
+    if (cached !== undefined) {
+      return cached;
+    }
+    const decrypted = this.#openJson<TimelineEntryPayload>(
       `entry:${row.aad_nonce}:${row.kind}`,
       row.payload_sealed,
     );
+    this.#rememberCachedPayload(row.id, decrypted);
+    return decrypted;
   }
 
   #toRecalledEntry(

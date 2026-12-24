@@ -50,6 +50,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash -n scripts/e2e-macos-smoke.sh
+      - name: Cache compiled SkydiveAEC3 static archive
+        uses: actions/cache@v4
+        with:
+          path: native/macos/.build/aec3-2.1
+          key: skydive-aec3-2.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/macos/AEC3/**') }}
       - name: Build SkydiveAEC3 and run Swift unit tests (with AEC3 + fallback)
         run: |
           arch="$(uname -m)"

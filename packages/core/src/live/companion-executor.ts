@@ -904,7 +904,6 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   onFrameMeta(meta: MediaFrameMetaData): void {
-    this.#latestMeta = meta;
     this.#secureInputFlag = Boolean(meta.secure_input);
     if (this.#pendingConfirm) {
       const pending = this.#pendingConfirm;
@@ -920,6 +919,11 @@ export class CompanionExecutor implements LiveExecutor {
         this.#cancelPendingConfirm("confirm_stale_context");
       }
     }
+    if (meta.roi_native_1x === true || meta.roi_rect !== undefined) {
+      // ROI crop inspect frames do not replace the full-screen click-authorizing snapshot.
+      return;
+    }
+    this.#latestMeta = meta;
     if (
       this.#latestAx &&
       !this.#axByCompanionSeq.has(meta.seq) &&

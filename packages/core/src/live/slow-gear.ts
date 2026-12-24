@@ -6,6 +6,7 @@ import os from "node:os";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type { SkydiveMode } from "../protocol/types.js";
 import { createSafeBashRunner } from "./safe-bash.js";
+import { cropJpegRegion } from "./frames.js";
 import { parseLiveLine } from "./grammar.js";
 import {
   parseRecallDirective,
@@ -60,6 +61,28 @@ export type LiveShellRunner = (
   },
 ) => Promise<LiveShellExecutionResult>;
 
+export interface LiveRoiZoomDirective {
+  readonly raw: string;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface LiveRoiZoomResult {
+  readonly jpeg: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+  readonly source: "companion_inspect" | "frame_crop";
+}
+
+export type LiveRoiInspector = (params: {
+  readonly rect: readonly [number, number, number, number];
+  readonly coordinateSpace: ResolvedCoordinateSpace;
+  readonly frame?: LiveFrame;
+  readonly signal: AbortSignal;
+}) => Promise<LiveRoiZoomResult | undefined>;
+
 export interface SlowGearOptions {
   readonly model: LiveModel;
   readonly ledger: LiveLedger;
@@ -67,6 +90,7 @@ export interface SlowGearOptions {
   readonly params?: LiveParams;
   readonly sessionDir?: string;
   readonly shellRunner?: LiveShellRunner;
+  readonly inspectRoi?: LiveRoiInspector;
   readonly metrics?: LiveMetricsSink;
   readonly clock?: LiveClock;
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
@@ -97,6 +121,8 @@ const SHELL_FENCE_UNWRAP_RE =
   /^```(?:bash|sh|zsh|shell|cmd|bat|powershell|ps1)?\s*\r?\n([\s\S]*?)\r?\n```$/;
 const EXPLICIT_SHELL_DIRECTIVE_RE = /^run_(?:shell|bash)(?:\s+([\s\S]+))?$/i;
 const BARE_BASH_DIRECTIVE_RE = /^bash(?:\s+([\s\S]+))$/i;
+const ROI_ZOOM_DIRECTIVE_RE =
+  /^roi_zoom\s+[([{\s]*([+-]?\d+(?:\.\d+)?)\s*[,;\s]+\s*([+-]?\d+(?:\.\d+)?)\s*[)\]}\s,]*[,;\s]*([+-]?\d+(?:\.\d+)?)\s*[,;\s]+\s*([+-]?\d+(?:\.\d+)?)\s*[)\]}\s]*$/i;
 const PROSE_BASH_FOLLOWING_WORDS = new Set([
   "button",
   "tab",
@@ -393,6 +419,54 @@ export function parseShellDirective(plan: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Parses `roi_zoom X Y W H` (supporting optional parentheses/commas or `0..1`
+ * fractional coordinates scaled to `0..1000`).
+ */
+export function parseRoiZoomDirective(
+  plan: string,
+): LiveRoiZoomDirective | undefined {
+  let trimmed = plan.trim();
+  if (
+    !trimmed.includes("\n") &&
+    ((trimmed.startsWith("`") && trimmed.endsWith("`")) ||
+      (trimmed.startsWith('"') && trimmed.endsWith('"')))
+  ) {
+    trimmed = trimmed.slice(1, -1).trim();
+  }
+  if (!trimmed || trimmed.includes("\n")) return undefined;
+  const match = ROI_ZOOM_DIRECTIVE_RE.exec(trimmed);
+  if (!match) return undefined;
+  const rawNums = [match[1]!, match[2]!, match[3]!, match[4]!];
+  const parsed = rawNums.map((s) => Number(s));
+  if (parsed.some((n) => !Number.isFinite(n))) return undefined;
+  let [x, y, w, h] = parsed as [number, number, number, number];
+  if (w <= 0 || h <= 0) return undefined;
+  const allFractional =
+    rawNums.every((s) => s.includes(".")) &&
+    x >= 0 &&
+    x <= 1 &&
+    y >= 0 &&
+    y <= 1 &&
+    w > 0 &&
+    w <= 1 &&
+    h > 0 &&
+    h <= 1;
+  if (allFractional) {
+    x *= 1000;
+    y *= 1000;
+    w *= 1000;
+    h *= 1000;
+  }
+  return {
+    raw: trimmed,
+    x: Math.max(0, Math.round(x)),
+    y: Math.max(0, Math.round(y)),
+    width: Math.max(1, Math.round(w)),
+    height: Math.max(1, Math.round(h)),
+  };
+}
+
 const HEREDOC_START_RE = /<<-?\s*(?:(['"])([A-Za-z_]\w*)\1|([A-Za-z_]\w*))/;
 
 /**
@@ -403,7 +477,10 @@ const HEREDOC_START_RE = /<<-?\s*(?:(['"])([A-Za-z_]\w*)\1|([A-Za-z_]\w*))/;
 export function sanitizeSlowPlanForFastGear(plan: string): string {
   const trimmed = plan.trim();
   if (!trimmed) return "";
-  if (parseRecallDirective(trimmed) !== undefined) {
+  if (
+    parseRecallDirective(trimmed) !== undefined ||
+    parseRoiZoomDirective(trimmed) !== undefined
+  ) {
     return FALLBACK_SANITIZED_PLAN;
   }
   if (
@@ -439,7 +516,10 @@ export function sanitizeSlowPlanForFastGear(plan: string): string {
       if (keptLines.length > 0) keptLines.push(line);
       continue;
     }
-    if (parseRecallDirective(candidate) !== undefined) {
+    if (
+      parseRecallDirective(candidate) !== undefined ||
+      parseRoiZoomDirective(candidate) !== undefined
+    ) {
       continue;
     }
     if (parseShellDirective(candidate) !== undefined) {
@@ -517,6 +597,7 @@ export class SlowGear {
   readonly #params: LiveParams;
   readonly #sessionDir: string | undefined;
   readonly #shellRunner: LiveShellRunner;
+  readonly #inspectRoi: LiveRoiInspector | undefined;
   readonly #metrics: LiveMetricsSink | undefined;
   readonly #clock: LiveClock;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
@@ -528,6 +609,7 @@ export class SlowGear {
     this.#history = options.history;
     this.#params = options.params ?? LIVE_PARAMS;
     this.#sessionDir = options.sessionDir;
+    this.#inspectRoi = options.inspectRoi;
     this.#metrics = options.metrics;
     this.#clock = options.clock ?? Date.now;
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
@@ -603,6 +685,24 @@ export class SlowGear {
     while (toolRounds < maxRounds && !input.signal.aborted) {
       const plan = decision.nextActionPlan.trim();
       if (!plan || decision.taskCompleted) break;
+
+      const roiDirective = parseRoiZoomDirective(plan);
+      if (roiDirective) {
+        toolRounds += 1;
+        this.#metrics?.increment("toolRounds");
+        await this.#executeRoiZoomTool(
+          roiDirective,
+          attachableFrame,
+          toolRounds,
+          maxRounds,
+          input.signal,
+        );
+        decision = await this.#completeAndCommitDecision(
+          input.step,
+          input.signal,
+        );
+        continue;
+      }
 
       const recallDirective = parseRecallDirective(plan);
       if (recallDirective) {
@@ -858,6 +958,115 @@ export class SlowGear {
     this.#ledger.appendUser(turnText, [], {
       ts,
       tag: "slow_tool_shell",
+    });
+  }
+
+  async #executeRoiZoomTool(
+    directive: LiveRoiZoomDirective,
+    frame: LiveFrame | undefined,
+    round: number,
+    maxRounds: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const ts = this.#clock();
+    const coordSpace = this.#getCoordinateSpace();
+    const rect = [
+      directive.x,
+      directive.y,
+      directive.width,
+      directive.height,
+    ] as const;
+
+    let roiRes: LiveRoiZoomResult | undefined;
+    if (this.#inspectRoi) {
+      try {
+        roiRes = await this.#inspectRoi({
+          rect,
+          coordinateSpace: coordSpace,
+          ...(frame ? { frame } : {}),
+          signal,
+        });
+      } catch {
+        roiRes = undefined;
+      }
+    }
+    if (!roiRes && frame && frame.secureInput !== true) {
+      const cropped = cropJpegRegion(frame.jpeg, rect, coordSpace, {
+        quality: 90,
+        maxEdge: 2048,
+        ...(frame.width > 0 && frame.height > 0
+          ? {
+              referenceDimensions: {
+                width: frame.width,
+                height: frame.height,
+              },
+            }
+          : {}),
+      });
+      if (cropped) {
+        roiRes = {
+          jpeg: cropped.jpeg,
+          width: cropped.width,
+          height: cropped.height,
+          source: "frame_crop",
+        };
+      }
+    }
+
+    if (!roiRes) {
+      this.#history.recordProbe(
+        "roi_zoom",
+        `${directive.raw} -> unavailable`,
+        ts,
+      );
+      const turnText = slowToolResultTurn({
+        ts,
+        directive: directive.raw,
+        result:
+          "ROI crop unavailable (no unredacted screenshot available). Proceed from the latest full-screen frame.",
+        round,
+        maxRounds,
+      });
+      this.#ledger.appendUser(turnText, [], {
+        ts,
+        tag: "slow_tool_roi",
+      });
+      return;
+    }
+
+    this.#history.recordProbe(
+      "roi_zoom",
+      `${directive.raw} -> ${String(roiRes.width)}x${String(roiRes.height)} (${roiRes.source})`,
+      ts,
+    );
+    const b64 = Buffer.from(
+      roiRes.jpeg.buffer,
+      roiRes.jpeg.byteOffset,
+      roiRes.jpeg.byteLength,
+    ).toString("base64");
+    const image: LedgerImage = {
+      seq: (frame?.seq ?? 0) + round * 1_000_000,
+      ts,
+      width: roiRes.width,
+      height: roiRes.height,
+      dataUrl: `data:image/jpeg;base64,${b64}`,
+    };
+    const xEnd = directive.x + directive.width;
+    const yEnd = directive.y + directive.height;
+    const resultText =
+      `Attached 1:1 high-resolution crop (${String(roiRes.width)}x${String(roiRes.height)}, source=${roiRes.source}) covering full-screen ${coordSpace} box ` +
+      `x=${String(directive.x)}..${String(xEnd)}, y=${String(directive.y)}..${String(yEnd)}. ` +
+      `Map any target inside this crop back into full-screen ${coordSpace} coordinates when writing next_plan.`;
+    const turnText = slowToolResultTurn({
+      ts,
+      directive: directive.raw,
+      result: resultText,
+      round,
+      maxRounds,
+    });
+    this.#ledger.appendUser(turnText, [image], {
+      ts,
+      tag: "slow_tool_roi",
     });
   }
 }

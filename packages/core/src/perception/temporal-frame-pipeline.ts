@@ -308,6 +308,236 @@ export function sampleMotionTrajectory(
   return { primary, extras };
 }
 
+export const DEFAULT_MOTION_BURST_DIFF_THRESHOLD = 0.035;
+export const DEFAULT_MOTION_SETTLED_DIFF_THRESHOLD = 0.012;
+export const DEFAULT_SETTLED_MOTION_MAX_KEYFRAMES = 5;
+export const HARD_CAP_SETTLED_MOTION_KEYFRAMES = 8;
+
+export interface SettledMotionKeyframesOptions {
+  readonly maxFrames?: number;
+  readonly burstDiffThreshold?: number;
+  readonly settledDiffThreshold?: number;
+}
+
+/**
+ * Segments a chronological sequence of frames via 64x36 inter-frame visual
+ * deltas (`diffAt(i)`) into `[pre-burst onset anchor, peak-motion transition(s),
+ * post-burst settled anchor, latest frame]`, bounded strictly to `<= 8` frames.
+ */
+export function selectSettledMotionKeyframes<T>(
+  frames: readonly T[],
+  diffBetween: (prev: T, curr: T) => number,
+  options: SettledMotionKeyframesOptions = {},
+): T[] {
+  if (frames.length === 0) return [];
+  const cap = Math.min(
+    HARD_CAP_SETTLED_MOTION_KEYFRAMES,
+    Math.max(
+      1,
+      Math.floor(options.maxFrames ?? DEFAULT_SETTLED_MOTION_MAX_KEYFRAMES),
+    ),
+  );
+  if (frames.length <= cap) return [...frames];
+  if (cap === 1) {
+    const last = frames[frames.length - 1];
+    return last !== undefined ? [last] : [];
+  }
+
+  const burstThreshold = Math.max(
+    0.005,
+    options.burstDiffThreshold ?? DEFAULT_MOTION_BURST_DIFF_THRESHOLD,
+  );
+  const settledThreshold = Math.max(
+    0.001,
+    Math.min(
+      burstThreshold,
+      options.settledDiffThreshold ?? DEFAULT_MOTION_SETTLED_DIFF_THRESHOLD,
+    ),
+  );
+
+  const diffs = new Float32Array(frames.length);
+  for (let i = 1; i < frames.length; i += 1) {
+    const prev = frames[i - 1]!;
+    const curr = frames[i]!;
+    const d = diffBetween(prev, curr);
+    diffs[i] = Number.isFinite(d) && d >= 0 ? d : 0;
+  }
+
+  const candidateIndices = new Set<number>([0, frames.length - 1]);
+  let inBurst = false;
+  let burstPeakIdx = -1;
+  let burstPeakDiff = -1;
+
+  for (let i = 1; i < frames.length; i += 1) {
+    const d = diffs[i] ?? 0;
+    if (!inBurst) {
+      if (d >= burstThreshold) {
+        inBurst = true;
+        candidateIndices.add(Math.max(0, i - 1)); // Pre-burst onset anchor
+        burstPeakIdx = i;
+        burstPeakDiff = d;
+      }
+    } else if (d <= settledThreshold) {
+      if (burstPeakIdx >= 0) {
+        candidateIndices.add(burstPeakIdx); // Peak-motion transition keyframe
+      }
+      candidateIndices.add(i); // Post-burst settled anchor
+      inBurst = false;
+      burstPeakIdx = -1;
+      burstPeakDiff = -1;
+    } else if (d > burstPeakDiff) {
+      burstPeakIdx = i;
+      burstPeakDiff = d;
+    }
+  }
+  if (inBurst && burstPeakIdx >= 0) {
+    candidateIndices.add(burstPeakIdx);
+  }
+
+  let sorted = [...candidateIndices].sort((a, b) => a - b);
+
+  // If fewer than `cap` keyframes were identified and `cap >= 3`, backfill
+  // evenly spaced intermediate indices so temporal continuity stays visible.
+  if (sorted.length < cap) {
+    for (let k = 0; k < cap; k += 1) {
+      const idx = Math.round((k * (frames.length - 1)) / (cap - 1));
+      candidateIndices.add(idx);
+      if (candidateIndices.size >= cap) break;
+    }
+    sorted = [...candidateIndices].sort((a, b) => a - b);
+  }
+
+  // If multiple bursts produced more than `cap` anchors, preserve index 0,
+  // the final settled frame (`frames.length - 1`), and the highest-priority
+  // settled/peak anchors evenly across the trajectory.
+  if (sorted.length > cap) {
+    const reduced: number[] = [];
+    for (let k = 0; k < cap; k += 1) {
+      const pos = Math.round((k * (sorted.length - 1)) / (cap - 1));
+      const idx = sorted[pos]!;
+      if (reduced.length === 0 || reduced[reduced.length - 1] !== idx) {
+        reduced.push(idx);
+      }
+    }
+    if (reduced[reduced.length - 1] !== frames.length - 1) {
+      reduced[reduced.length - 1] = frames.length - 1;
+    }
+    sorted = reduced;
+  }
+
+  return sorted
+    .map((idx) => frames[idx])
+    .filter((item): item is T => item !== undefined);
+}
+
+export interface SettledMotionTrackerOptions
+  extends SettledMotionKeyframesOptions {
+  readonly maxHistoryFrames?: number;
+  readonly diffOptions?: MaskedVisualDiffOptions;
+}
+
+/**
+ * Stateful 64x36 luma-grid burst/settle tracker for streaming desktop frames.
+ */
+export class SettledMotionTracker {
+  readonly #maxKeyframes: number;
+  readonly #maxHistoryFrames: number;
+  readonly #burstDiffThreshold: number;
+  readonly #settledDiffThreshold: number;
+  readonly #diffOptions: MaskedVisualDiffOptions;
+  #history: CapturedFrame[] = [];
+  #inBurst = false;
+
+  constructor(options: SettledMotionTrackerOptions = {}) {
+    this.#maxKeyframes = Math.min(
+      HARD_CAP_SETTLED_MOTION_KEYFRAMES,
+      Math.max(
+        1,
+        Math.floor(options.maxFrames ?? DEFAULT_SETTLED_MOTION_MAX_KEYFRAMES),
+      ),
+    );
+    this.#maxHistoryFrames = Math.max(
+      this.#maxKeyframes * 4,
+      Math.floor(options.maxHistoryFrames ?? 48),
+    );
+    this.#burstDiffThreshold = Math.max(
+      0.005,
+      options.burstDiffThreshold ?? DEFAULT_MOTION_BURST_DIFF_THRESHOLD,
+    );
+    this.#settledDiffThreshold = Math.max(
+      0.001,
+      Math.min(
+        this.#burstDiffThreshold,
+        options.settledDiffThreshold ?? DEFAULT_MOTION_SETTLED_DIFF_THRESHOLD,
+      ),
+    );
+    this.#diffOptions = options.diffOptions ?? {};
+  }
+
+  get inBurst(): boolean {
+    return this.#inBurst;
+  }
+
+  get bufferedCount(): number {
+    return this.#history.length;
+  }
+
+  pushFrame(frame: CapturedFrame): number {
+    const prev = this.#history[this.#history.length - 1];
+    let diff = prev ? 1 : 0;
+    if (prev) {
+      if (prev.lumaGrid && frame.lumaGrid) {
+        diff = computeMaskedVisualDiffRatio(
+          prev.lumaGrid,
+          frame.lumaGrid,
+          this.#diffOptions,
+        );
+      } else if (uint8ArraysEqual(prev.bytes, frame.bytes)) {
+        diff = 0;
+      }
+    }
+    if (!this.#inBurst && diff >= this.#burstDiffThreshold) {
+      this.#inBurst = true;
+    } else if (this.#inBurst && diff <= this.#settledDiffThreshold) {
+      this.#inBurst = false;
+    }
+    this.#history.push(frame);
+    if (this.#history.length > this.#maxHistoryFrames) {
+      this.#history.splice(0, this.#history.length - this.#maxHistoryFrames);
+    }
+    return diff;
+  }
+
+  flushKeyframes(maxFrames = this.#maxKeyframes): CapturedFrame[] {
+    const keyframes = selectSettledMotionKeyframes(
+      this.#history,
+      (a, b) =>
+        a.lumaGrid && b.lumaGrid
+          ? computeMaskedVisualDiffRatio(
+              a.lumaGrid,
+              b.lumaGrid,
+              this.#diffOptions,
+            )
+          : uint8ArraysEqual(a.bytes, b.bytes)
+            ? 0
+            : 1,
+      {
+        maxFrames,
+        burstDiffThreshold: this.#burstDiffThreshold,
+        settledDiffThreshold: this.#settledDiffThreshold,
+      },
+    );
+    this.#history = [];
+    this.#inBurst = false;
+    return keyframes;
+  }
+
+  reset(): void {
+    this.#history = [];
+    this.#inBurst = false;
+  }
+}
+
 export const DEFAULT_MIN_CHANGE_RATIO = 0.015;
 export const DEFAULT_MAX_BUFFERED_FRAMES = 24;
 export const DEFAULT_MOTION_POLL_INTERVAL_MS = 250;

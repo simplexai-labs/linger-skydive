@@ -606,6 +606,38 @@ export async function startHostIpcServer(
           sendLine(sock, { id, ok: true, result: engine.getPermissions() });
           return;
         }
+        case "timeline.recall": {
+          const recalled = engine.recallTimeline({
+            ...(typeof params.query === "string"
+              ? { query: params.query }
+              : {}),
+            ...(typeof params.keyword === "string"
+              ? { keyword: params.keyword }
+              : {}),
+            ...(typeof params.lastSeconds === "number"
+              ? { lastSeconds: params.lastSeconds }
+              : {}),
+            ...(typeof params.start === "number" ||
+            typeof params.start === "string"
+              ? { start: params.start }
+              : {}),
+            ...(typeof params.end === "number" || typeof params.end === "string"
+              ? { end: params.end }
+              : {}),
+            ...(typeof params.maxFrames === "number"
+              ? { maxFrames: params.maxFrames }
+              : {}),
+            ...(typeof params.maxChars === "number"
+              ? { maxChars: params.maxChars }
+              : {}),
+            ...(typeof params.maxEntries === "number"
+              ? { maxEntries: params.maxEntries }
+              : {}),
+            includeFrameBase64: params.includeFrameBase64 === true,
+          });
+          sendLine(sock, { id, ok: true, result: recalled });
+          return;
+        }
         case "permissions.request": {
           const permission = params.permission as SkydivePermissionName;
           if (
