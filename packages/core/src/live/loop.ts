@@ -8,6 +8,7 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
+import type { VoiceLaunch } from "../voice/launch-guard.js";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import {
   SignatureWindow,
@@ -705,15 +706,29 @@ export class LiveLoop {
     if (this.#ledger.evictIfNeeded()) {
       this.#metrics?.increment("evictions");
     }
+    // Only the latest preparation can still describe the active target.
+    this.#recentInstantCommands.clear();
     this.#recentInstantCommands.set(key, {
       command,
       at: actionRes.finishedAt,
     });
   }
 
+  async interruptForVoice(): Promise<void> {
+    ++this.#submissionTicket;
+    this.#cancelPrefill();
+    this.#dropQueuedPartial("superseded", "voice_correction");
+    await this.#interruptActive("superseded", "voice_correction");
+  }
+
+  supersededVoice(): LiveTaskCompletedEvent {
+    return this.#syntheticCompletion("task", "superseded", "newer_utterance");
+  }
+
   async submitTask(
     text: string,
     source: LiveTaskSource = "text",
+    prepared?: VoiceLaunch,
   ): Promise<LiveTaskCompletedEvent> {
     if (this.#closed) {
       return this.#syntheticCompletion("task", "cancelled", "closed");
@@ -754,6 +769,25 @@ export class LiveLoop {
     // Speculative pre-act instant completion: when partial ASR already ran the
     // exact standalone `open_app` / `open_url` command cleanly moments ago and
     // the full utterance has no additional instructions, finish immediately.
+    // Verify the same utterance's receipt against the actual executor ledger.
+    // Never drop the prefix on failure, mismatch, or an expired receipt.
+    if (source === "voice" && prepared) {
+      const key = `open_app:${prepared.app.toLowerCase()}`;
+      const prior = this.#recentInstantCommands.get(key);
+      this.#recentInstantCommands.delete(key);
+      if (
+        prior &&
+        this.#clock() - prior.at <= this.#params.instantDedupWindowMs
+      ) {
+        if (!prepared.rest)
+          return this.#completePreExecutedInstantTask(
+            trimmed,
+            source,
+            prior.command,
+          );
+        return this.#launchRun({ kind: "task", text: prepared.rest, source });
+      }
+    }
     const standaloneInstant = matchStandaloneInstantCommand(trimmed, this.#os);
     if (standaloneInstant) {
       const key = canonicalInstantCommandKey(standaloneInstant);

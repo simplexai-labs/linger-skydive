@@ -6,6 +6,14 @@ import {
   matchSpeculativeTier0,
   type SpeculativePlatform,
 } from "../voice/speculative-preact.js";
+import {
+  blockVoicePartial,
+  isLaunchFragment,
+  isVoiceInterruption,
+  readVoiceLaunch,
+  VoiceLaunchGuard,
+  type VoiceLaunch,
+} from "../voice/launch-guard.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
@@ -25,7 +33,10 @@ export interface LiveTriggerTarget {
   submitTask(
     text: string,
     source?: LiveTaskSource,
+    prepared?: VoiceLaunch,
   ): Promise<LiveTaskCompletedEvent>;
+  interruptForVoice?(): Promise<void>;
+  supersededVoice?(): LiveTaskCompletedEvent;
   submitPartial(text: string): Promise<LiveTaskCompletedEvent>;
   submitScreenWatch(
     frame: LiveFrame,
@@ -46,11 +57,13 @@ export interface LiveTriggerRouterOptions {
   readonly metrics?: LiveMetricsSink;
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
-  /** Zero-model instant executor for unambiguous `open_app` / `open_url` / `clear` partials. */
+  readonly canDispatchVoice?: () => boolean;
+  /** Return true only for a confirmed instant action. Void executors cannot trim a goal. */
   readonly instantExecutor?: (
     command: LiveCommand,
     partialText: string,
-  ) => Promise<void> | void;
+    signal: AbortSignal,
+  ) => Promise<void | boolean> | void | boolean;
   /** Archive-only hook invoked after 6 consecutive idle watch `noop`s at ratio >= 0.18 (max every 5s). */
   readonly onArchiveOnlyFrame?: (frame: LiveFrame, ratio: number) => void;
   readonly isUserSpeaking?: () => boolean;
@@ -78,6 +91,7 @@ export interface LiveFrameRouteOutcome {
 }
 
 export type LivePartialRouteAction =
+  | "blocked_partial"
   | "ignored_filler_or_short"
   | "throttled_delta"
   | "pushed_live_note"
@@ -357,10 +371,13 @@ export class LiveTriggerRouter {
   readonly #metrics?: LiveMetricsSink;
   readonly #logger?: LiveLogger;
   readonly #clock: LiveClock;
-  readonly #instantExecutor?: (
-    command: LiveCommand,
-    partialText: string,
-  ) => Promise<void> | void;
+  readonly #instantExecutor: LiveTriggerRouterOptions["instantExecutor"];
+  readonly #canDispatchVoice?: () => boolean;
+  readonly #launchGuard = new VoiceLaunchGuard();
+  #instantAbort?: AbortController;
+  #cutover?: Promise<void>;
+  #openedApp?: string;
+  #confirmedApp?: string;
   readonly #onArchiveOnlyFrame?: (frame: LiveFrame, ratio: number) => void;
   readonly #queryUserSpeaking?: () => boolean;
   readonly #queryAsrInFlight?: () => boolean;
@@ -389,13 +406,13 @@ export class LiveTriggerRouter {
   constructor(options: LiveTriggerRouterOptions = {}) {
     this.#loop = options.loop ?? options.target;
     this.#platform =
-      options.platform ??
-      (process.platform === "win32" ? "windows" : "macos");
+      options.platform ?? (process.platform === "win32" ? "windows" : "macos");
     this.#params = resolveLiveParams(options.params);
     this.#metrics = options.metrics;
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
     this.#instantExecutor = options.instantExecutor;
+    this.#canDispatchVoice = options.canDispatchVoice;
     this.#onArchiveOnlyFrame = options.onArchiveOnlyFrame;
     this.#queryUserSpeaking = options.isUserSpeaking;
     this.#queryAsrInFlight = options.isAsrInFlight;
@@ -416,6 +433,7 @@ export class LiveTriggerRouter {
 
   setEscPaused(paused: boolean): void {
     this.#escPaused = Boolean(paused);
+    if (paused) this.onStop();
   }
 
   get consecutiveWatchNoops(): number {
@@ -437,6 +455,11 @@ export class LiveTriggerRouter {
 
   onUtteranceStart(): void {
     this.#utteranceId += 1;
+    this.#launchGuard.finish();
+    this.#instantAbort?.abort();
+    this.#cutover = undefined;
+    this.#openedApp = undefined;
+    this.#confirmedApp = undefined;
     this.#speculativeCount = 0;
     this.#queuedPartial = undefined;
     this.#lastSpeculativePartialNormalized = undefined;
@@ -582,6 +605,35 @@ export class LiveTriggerRouter {
 
     const cleaned = stripVoiceFillers(text);
     const cleanedLen = Array.from(cleaned).length;
+    const loop = this.#loop;
+    const interrupt = isVoiceInterruption(cleaned);
+    const blocked = blockVoicePartial(text, cleaned);
+    const launch =
+      !blocked && this.#instantExecutor
+        ? readVoiceLaunch(cleaned, this.#platform)
+        : undefined;
+
+    // Short cues ("等等", "停") must arrive before the length/noise filter.
+    // Drop the queue before aborting: the old promise drains it in finally.
+    if (blocked || interrupt || launch) {
+      this.#queuedPartial = undefined;
+      if (
+        loop &&
+        (loop.state === "speculative" ||
+          loop.state === "watching" ||
+          (interrupt && loop.state === "running"))
+      ) {
+        this.#cutover = loop.interruptForVoice?.();
+      }
+    }
+    if (!launch) {
+      this.#launchGuard.finish();
+      if (!this.#openedApp) this.#instantAbort?.abort();
+    }
+    if (blocked || (interrupt && !launch) || !this.#voiceAllowed()) {
+      this.#instantAbort?.abort();
+      return { action: "blocked_partial" };
+    }
     if (
       cleanedLen < this.#params.speculativeMinChars ||
       isBackgroundMusicHallucinationPartial(cleaned) ||
@@ -590,28 +642,9 @@ export class LiveTriggerRouter {
       return { action: "ignored_filler_or_short" };
     }
 
-    const loop = this.#loop;
-    if (!loop) {
-      // Instant executor can still run in unit tests even without a loop bound.
-      if (this.#instantExecutor) {
-        const instant = matchInstantLiveCommand(cleaned, this.#platform);
-        if (instant) {
-          if (this.#instantExecutedKeys.has(instant.key)) {
-            return {
-              action: "deduplicated_instant",
-              command: instant.command,
-            };
-          }
-          this.#instantExecutedKeys.add(instant.key);
-          await this.#runInstantTracked(instant.command, cleaned);
-          return { action: "executed_instant", command: instant.command };
-        }
-      }
-      return { action: "no_target" };
-    }
-
     // §11.2 While a real task is running, partials push live speech notes.
-    if (loop.state === "running") {
+    if (loop?.state === "running" && !(interrupt && this.#cutover)) {
+      this.#launchGuard.finish();
       if (this.#lastLiveNoteSpeech !== cleaned) {
         this.#lastLiveNoteSpeech = cleaned;
         loop.pushLive({ speech: cleaned });
@@ -619,29 +652,42 @@ export class LiveTriggerRouter {
       return { action: "pushed_live_note" };
     }
 
-    if (this.#speculativeCount >= this.#params.speculativeMaxPerUtterance) {
-      return { action: "cap_reached" };
+    if (this.#instantExecutor && launch) {
+      const command: LiveCommand = {
+        verb: "open_app",
+        kind: "gui",
+        args: { app: launch.app },
+        raw: `open_app ${quoteLiveArg(launch.app)}`,
+      };
+      if (this.#openedApp === launch.app) {
+        this.#launchGuard.finish();
+        return { action: "deduplicated_instant", command };
+      }
+      // After dispatch only a spoken correction may start another app early.
+      if (this.#openedApp && !launch.corrected) {
+        this.#launchGuard.finish();
+        return { action: "blocked_partial" };
+      }
+      return this.#runInstantTracked(command, cleaned, launch);
     }
-
-    // §11.2 Zero-model instant prep matcher (open_app / open_url / clear).
     if (this.#instantExecutor) {
       const instant = matchInstantLiveCommand(cleaned, this.#platform);
-      if (instant) {
+      // A substring match is not sufficient evidence for an app launch.
+      if (instant && instant.command.verb !== "open_app") {
         if (this.#instantExecutedKeys.has(instant.key)) {
-          return {
-            action: "deduplicated_instant",
-            command: instant.command,
-          };
+          return { action: "deduplicated_instant", command: instant.command };
         }
         this.#instantExecutedKeys.add(instant.key);
-        this.#logger?.info("skydive.live.speculative", {
-          chars: cleaned.length,
-          result: "instant",
-          verb: instant.command.verb,
-        });
-        await this.#runInstantTracked(instant.command, cleaned);
-        return { action: "executed_instant", command: instant.command };
+        return this.#runInstantTracked(instant.command, cleaned);
       }
+      if (isLaunchFragment(cleaned) && !isIncompletePartialLeadIn(cleaned)) {
+        this.#queuedPartial = undefined;
+        return { action: "blocked_partial" };
+      }
+    }
+    if (!loop) return { action: "no_target" };
+    if (this.#speculativeCount >= this.#params.speculativeMaxPerUtterance) {
+      return { action: "cap_reached" };
     }
 
     // Block bare polite lead-ins ("你好帮我", "请帮我") and require >= 5 chars
@@ -650,7 +696,10 @@ export class LiveTriggerRouter {
       this.#params.speculativeMinChars,
       this.#speculativeCount === 0 ? 5 : this.#params.speculativeMinChars,
     );
-    if (isIncompletePartialLeadIn(cleaned) || cleanedLen < firstAttemptMinChars) {
+    if (
+      isIncompletePartialLeadIn(cleaned) ||
+      cleanedLen < firstAttemptMinChars
+    ) {
       return { action: "ignored_filler_or_short" };
     }
 
@@ -682,24 +731,64 @@ export class LiveTriggerRouter {
     return { action: "started_speculative", taskPromise };
   }
 
+  #voiceAllowed(): boolean {
+    return (
+      !this.#escPaused &&
+      !this.#queryEscPaused?.() &&
+      this.#canDispatchVoice?.() !== false
+    );
+  }
+
   async #runInstantTracked(
     command: LiveCommand,
-    cleanedPartial: string,
-  ): Promise<void> {
-    if (!this.#instantExecutor) return;
-    const prev = this.#inFlightInstantPromise;
+    cleaned: string,
+    launch?: VoiceLaunch,
+  ): Promise<LivePartialRouteOutcome> {
+    const previous = this.#inFlightInstantPromise;
+    const cutover = this.#cutover;
+    const guard = launch ? this.#launchGuard.observe(launch) : undefined;
+    this.#instantAbort?.abort();
+    const controller = new AbortController();
+    this.#instantAbort = controller;
+    const { signal } = controller;
+    let executed = false;
     const run = (async () => {
-      if (prev) {
-        await prev.catch(() => undefined);
-      }
-      await this.#instantExecutor!(command, cleanedPartial);
-    })();
+      if (previous) await previous;
+      if (guard && !(await guard)) return;
+      if (cutover) await cutover;
+      if (
+        signal.aborted ||
+        !this.#voiceAllowed() ||
+        this.#loop?.state === "running" ||
+        this.#loop?.state === "stopping"
+      )
+        return;
+      this.#openedApp = launch?.app;
+      this.#confirmedApp = undefined;
+      this.#logger?.info("skydive.live.speculative", {
+        chars: cleaned.length,
+        result: "instant",
+        verb: command.verb,
+      });
+      const ok = await this.#instantExecutor!(command, cleaned, signal);
+      executed = ok !== false && !signal.aborted;
+      if (ok === true && !signal.aborted) this.#confirmedApp = launch?.app;
+    })().catch(() => {
+      this.#logger?.warn?.("skydive.live.instant_failed", {
+        verb: command.verb,
+      });
+    });
     this.#inFlightInstantPromise = run;
     try {
       await run;
+      return {
+        action: executed ? "executed_instant" : "blocked_partial",
+        command,
+      };
     } finally {
       if (this.#inFlightInstantPromise === run) {
         this.#inFlightInstantPromise = undefined;
+        this.#instantAbort = undefined;
       }
     }
   }
@@ -709,22 +798,37 @@ export class LiveTriggerRouter {
   ): Promise<LiveTaskCompletedEvent | undefined> {
     this.#userSpeaking = false;
     this.#asrInFlight = false;
-    this.#lastSpeculativePartialNormalized = undefined;
-    if (this.#inFlightInstantPromise) {
-      await this.#inFlightInstantPromise.catch(() => undefined);
-    }
-    this.onUtteranceStart();
+    this.#queuedPartial = undefined;
+    const generation = this.#utteranceId;
     const trimmed = text.trim();
+    const cleaned = stripVoiceFillers(trimmed);
+    const candidate = readVoiceLaunch(cleaned, this.#platform);
+    const launch =
+      candidate &&
+      !blockVoicePartial(candidate.rest ? cleaned : trimmed, cleaned)
+        ? candidate
+        : undefined;
+    // A matching final can release the timer immediately. Never initiate a
+    // new action from a final-only match or infer success from dispatch.
+    const released = this.#launchGuard.finish(launch?.app);
+    if (!released && this.#openedApp && launch?.app !== this.#openedApp)
+      this.#instantAbort?.abort();
+    if (this.#inFlightInstantPromise) await this.#inFlightInstantPromise;
+    if (generation !== this.#utteranceId)
+      return this.#loop?.supersededVoice?.();
+    const prepared =
+      launch && launch.app === this.#confirmedApp ? launch : undefined;
+    this.onUtteranceStart();
     if (!trimmed || !this.#loop) return undefined;
-    return this.#loop.submitTask(trimmed, "voice");
+    return this.#loop.submitTask(trimmed, "voice", prepared);
   }
 
   async onTypedText(text: string): Promise<LiveTaskCompletedEvent | undefined> {
-    this.#lastSpeculativePartialNormalized = undefined;
-    if (this.#inFlightInstantPromise) {
-      await this.#inFlightInstantPromise.catch(() => undefined);
-    }
     this.onUtteranceStart();
+    const generation = this.#utteranceId;
+    if (this.#inFlightInstantPromise) await this.#inFlightInstantPromise;
+    if (generation !== this.#utteranceId)
+      return this.#loop?.supersededVoice?.();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
     return this.#loop.submitTask(trimmed, "text");

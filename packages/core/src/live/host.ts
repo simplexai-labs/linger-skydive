@@ -910,14 +910,22 @@ export class LiveSkydiveHost extends EventEmitter {
       metrics: this.#metrics,
       logger: liveLogger,
       clock: this.#clock,
-      instantExecutor: async (cmd, partialText) => {
+      canDispatchVoice: () =>
+        this.#settings.speculativeVoicePrefetch &&
+        !this.#privacyHoldActive &&
+        !this.#micSuppressed() &&
+        !this.#evaluatePermissionBlock({
+          text: "",
+          mode: this.#settings.mode,
+          source: "open",
+          checkMic: true,
+        }),
+      instantExecutor: async (cmd, partialText, signal) => {
         const exec = this.#customExecutor ?? this.#executor;
-        const res = await exec.execute(
-          cmd,
-          this.#frameStore.latest(),
-          new AbortController().signal,
-        );
-        this.#loop.recordInstantCommand(partialText ?? cmd.raw, cmd, res);
+        const res = await exec.execute(cmd, this.#frameStore.latest(), signal);
+        if (signal.aborted) return false;
+        this.#loop.recordInstantCommand(partialText, cmd, res);
+        return res.ok;
       },
       onArchiveOnlyFrame: (frame) => {
         this.#loop.history.recordFrame(frame, "watch_archive");
@@ -1064,7 +1072,11 @@ export class LiveSkydiveHost extends EventEmitter {
       onSpeechOnset: () => {
         this.#holdForSpeech();
       },
+      onSpeculativeCancelled: (_generation, reason) => {
+        if (reason === "spoken_stop") this.#triggerRouter.onStop();
+      },
       onNoSpeech: (reason) => {
+        this.#triggerRouter.onStop();
         this.#logger.info("skydive.voice.no_speech", { reason });
         this.#releaseSpeechHold();
       },
@@ -1252,6 +1264,7 @@ export class LiveSkydiveHost extends EventEmitter {
     reason: SkydiveStopReason = "shutdown",
     timeoutMs = 450,
   ): Promise<void> {
+    this.#triggerRouter.onStop();
     this.#retiring = true;
     const deadline = performance.now() + Math.max(60, timeoutMs);
     this.#voiceRevision += 1;
@@ -1558,6 +1571,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#settings = normalized.nextState;
 
     if (prevMode !== this.#settings.mode) {
+      this.#triggerRouter.onStop();
       this.#voice.supersedeRecognition();
       void this.#loop.stop("mode_changed");
       this.#frameRing.clearSensitive();
@@ -2874,6 +2888,7 @@ export class LiveSkydiveHost extends EventEmitter {
       checkMic: source === "voice",
     });
     if (permBlock) {
+      this.#triggerRouter.onStop();
       const turnId = `perm-blocked-${randomUUID()}`;
       const primaryError = permBlock.relaunchRequired
         ? "screen_recording_relaunch_required"
@@ -3439,6 +3454,7 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#pendingSpeechSeq = undefined;
       this.#releaseSpeechHold();
       this.#abortStreamingTts();
+      this.#triggerRouter.onStop();
       this.#voice.resetSession();
       void this.#loop.stop("companion_disconnected");
       this.#executor.onDisconnected();
@@ -3711,6 +3727,7 @@ export class LiveSkydiveHost extends EventEmitter {
           }
         }
         if (lostScreen) {
+          this.#triggerRouter.onStop();
           void this.#loop.stop("screen_permission_revoked");
         }
         if (this.#pendingPermissionsWaiter) {
@@ -3937,6 +3954,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#companionMicState = msg.data.state;
         if (!wasSuppressed && this.#micSuppressed()) {
           this.#releaseSpeechHold();
+          this.#triggerRouter.onStop();
           this.#voice.handleAudioClear("voice_reconfigure");
         } else if (
           msg.data.state === "listening" &&

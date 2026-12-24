@@ -192,11 +192,15 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       });
     }
 
-    const openCmd = sentToCompanion.find(
-      (m) =>
-        m.type === "computer.commands" && m.data.cmds[0]?.verb === "open",
-    );
-    expect(openCmd).toBeDefined();
+    // Captions are immediate. A lone app name now waits for an ASR revision
+    // while speech_hold_v2 remains active, then commits without a final.
+    const openCommands = () =>
+      sentToCompanion.filter(
+        (m) =>
+          m.type === "computer.commands" && m.data.cmds[0]?.verb === "open",
+      );
+    expect(openCommands()).toHaveLength(0);
+    await vi.waitFor(() => expect(openCommands()).toHaveLength(1));
 
     await host.stop("shutdown");
   });
