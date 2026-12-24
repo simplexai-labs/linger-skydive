@@ -774,6 +774,17 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
               d.luma_grid_64x36_b64.length <= 4096)) &&
           isTuple4Numbers(d.active_display_rect) &&
           Array.isArray(d.displays) &&
+          (d.other_display_windows === undefined ||
+            (Array.isArray(d.other_display_windows) &&
+              d.other_display_windows.every(
+                (w) =>
+                  isRecord(w) &&
+                  isFiniteNumber(w.display_id) &&
+                  Number.isInteger(w.display_id) &&
+                  w.display_id > 0 &&
+                  isNonEmptyString(w.app) &&
+                  (w.title === undefined || typeof w.title === "string"),
+              ))) &&
           validDisplayTiles(d) &&
           isRecord(d.cursor) &&
           isFiniteNumber(d.cursor.x) &&

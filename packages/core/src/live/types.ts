@@ -6,7 +6,11 @@
  * against these shapes in parallel.
  */
 
-import type { DisplayInfo, DisplayTile } from "../protocol/types.js";
+import type {
+  DisplayInfo,
+  DisplayTile,
+  OtherDisplayWindowInfo,
+} from "../protocol/types.js";
 
 // ---------------------------------------------------------------------------
 // Frames
@@ -36,6 +40,8 @@ export interface LiveFrame {
   rawTiles?: readonly DisplayTile[];
   /** Connected display descriptors (`meta.displays`). */
   displays?: readonly DisplayInfo[];
+  /** Non-protected visible windows on other connected displays (when single-display capture is active). */
+  otherDisplayWindows?: readonly OtherDisplayWindowInfo[];
   /** Companion monotonic capture clock; preferred over `ts` for freshness. */
   captureMonotonicMs?: number;
   /** Where the companion drew the last pointer crosshair, frame pixel space. */

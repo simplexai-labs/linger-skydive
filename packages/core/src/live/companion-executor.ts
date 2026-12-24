@@ -311,6 +311,7 @@ interface FreshMetaWaiter {
   readonly prevSeq: number;
   readonly prevGen: number;
   readonly prevMono: number | undefined;
+  readonly requiredDisplayId?: number;
   readonly resolve: (fresh: boolean) => void;
   readonly timer: ReturnType<typeof setTimeout>;
   readonly cleanupAbort: () => void;
@@ -698,6 +699,8 @@ export class CompanionExecutor implements LiveExecutor {
     if (this.#frameMetaWaiters.size > 0) {
       for (const waiter of [...this.#frameMetaWaiters]) {
         if (
+          (waiter.requiredDisplayId === undefined ||
+            meta.display_id === waiter.requiredDisplayId) &&
           this.#isMetaNewer(
             meta,
             waiter.prevSeq,
@@ -1121,6 +1124,10 @@ export class CompanionExecutor implements LiveExecutor {
       return await this.#executeHoldKey(cmd, frame, signal, startedAt);
     }
 
+    if (cmd.verb === "switch_display") {
+      return await this.#executeSwitchDisplay(cmd, frame, signal, startedAt);
+    }
+
     if (
       this.#enableHostDirectOpen &&
       process.platform === "darwin" &&
@@ -1426,6 +1433,7 @@ export class CompanionExecutor implements LiveExecutor {
         this.#latestMeta?.seq,
         this.#latestAx?.table_id,
       );
+      const urlTargetDisplay = this.#findOtherDisplayForBrowser();
       const res = await execFileAsync("open", [normalizedUrl], 5_000, signal);
       if (!res.ok) {
         return this.#finishResult(
@@ -1436,14 +1444,18 @@ export class CompanionExecutor implements LiveExecutor {
         );
       }
       if (this.#transport.isClientConnected && !signal.aborted) {
-        await this.#waitForFreshFrameMeta(
-          frameSeq,
-          frameGen,
-          captureMonotonicMs,
-          this.#postOpenFreshMetaTimeoutMs,
-          signal,
-          "post_open_activation",
-        );
+        if (urlTargetDisplay !== undefined) {
+          await this.#switchCaptureToDisplay(urlTargetDisplay, frame, signal);
+        } else {
+          await this.#waitForFreshFrameMeta(
+            frameSeq,
+            frameGen,
+            captureMonotonicMs,
+            this.#postOpenFreshMetaTimeoutMs,
+            signal,
+            "post_open_activation",
+          );
+        }
       }
       return this.#finishResult(cmd, startedAt, true);
     }
@@ -1505,17 +1517,144 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     if (this.#transport.isClientConnected && !signal.aborted) {
-      await this.#waitForFreshFrameMeta(
-        frameSeq,
-        frameGen,
-        captureMonotonicMs,
-        this.#postOpenFreshMetaTimeoutMs,
-        signal,
-        "post_open_activation",
-      );
+      const appTargetDisplay = this.#findOtherDisplayForApp(resolved, rawApp);
+      if (appTargetDisplay !== undefined) {
+        await this.#switchCaptureToDisplay(appTargetDisplay, frame, signal);
+      } else {
+        await this.#waitForFreshFrameMeta(
+          frameSeq,
+          frameGen,
+          captureMonotonicMs,
+          this.#postOpenFreshMetaTimeoutMs,
+          signal,
+          "post_open_activation",
+        );
+      }
     }
 
     return this.#finishResult(cmd, startedAt, true);
+  }
+
+  #findOtherDisplayForApp(resolved: string, rawApp: string): number | undefined {
+    const meta = this.#latestMeta;
+    const windows = meta?.other_display_windows;
+    if (!meta || !windows || windows.length === 0) return undefined;
+    const needles = [resolved, rawApp]
+      .map((s) => s.trim().toLowerCase())
+      .filter((s) => s.length > 0);
+    for (const w of windows) {
+      if (w.display_id === meta.display_id) continue;
+      const appLower = w.app.trim().toLowerCase();
+      if (
+        needles.some(
+          (n) => appLower === n || appLower.includes(n) || n.includes(appLower),
+        )
+      ) {
+        return w.display_id;
+      }
+    }
+    return undefined;
+  }
+
+  #findOtherDisplayForBrowser(): number | undefined {
+    const meta = this.#latestMeta;
+    const windows = meta?.other_display_windows;
+    if (!meta || !windows || windows.length === 0) return undefined;
+    const browsers = [
+      "google chrome",
+      "chrome",
+      "safari",
+      "arc",
+      "firefox",
+      "microsoft edge",
+      "edge",
+      "brave",
+      "dia",
+      "orion",
+      "vivaldi",
+      "opera",
+    ];
+    for (const w of windows) {
+      if (w.display_id === meta.display_id) continue;
+      const appLower = w.app.trim().toLowerCase();
+      if (browsers.some((b) => appLower.includes(b))) {
+        return w.display_id;
+      }
+    }
+    return undefined;
+  }
+
+  async #switchCaptureToDisplay(
+    targetDisplayId: number,
+    frame: LiveFrame | undefined,
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (signal.aborted || !this.#transport.isClientConnected) return false;
+    const meta = this.#latestMeta;
+    if (meta?.display_id === targetDisplayId) return true;
+    const frameSeq = meta?.seq ?? frame?.companionSeq ?? 0;
+    const frameGen = meta?.frame_gen ?? frame?.frameGen ?? 0;
+    const captureMonotonicMs =
+      meta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
+    if (frameGen <= 0) return false;
+    const sent = this.#transport.sendJson("computer.inspect", {
+      request_id: `switch-display-${this.#randomId()}`,
+      tier: "standard",
+      peek_display_id: targetDisplayId,
+      source_frame_gen: frameGen,
+    });
+    if (!sent) return false;
+    return await this.#waitForFreshFrameMeta(
+      frameSeq,
+      frameGen,
+      captureMonotonicMs,
+      Math.max(1_500, this.#postOpenFreshMetaTimeoutMs),
+      signal,
+      "switch_display",
+      targetDisplayId,
+    );
+  }
+
+  async #executeSwitchDisplay(
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+    signal: AbortSignal,
+    startedAt: number,
+  ): Promise<LiveActionResult> {
+    if (signal.aborted) {
+      return this.#finishResult(cmd, startedAt, false, "aborted");
+    }
+    const meta = this.#latestMeta;
+    const displays = meta?.displays ?? frame?.displays ?? [];
+    const currentId = meta?.display_id ?? frame?.activeDisplayId;
+    const rawTarget = cmd.args.display;
+    let targetId: number | undefined;
+    if (typeof rawTarget === "number" && Number.isInteger(rawTarget) && rawTarget > 0) {
+      targetId = displays.some((d) => d.display_id === rawTarget)
+        ? rawTarget
+        : displays.find((d) => d.display_id !== currentId)?.display_id;
+    } else {
+      targetId = displays.find((d) => d.display_id !== currentId)?.display_id;
+    }
+    if (targetId === undefined) {
+      return this.#finishResult(cmd, startedAt, false, "no_other_display");
+    }
+    if (targetId === currentId) {
+      return this.#finishResult(cmd, startedAt, true);
+    }
+    this.#onStatusLabel?.(
+      "working",
+      `Switching to Display #${String(targetId)}...`,
+      this.#latestMeta?.seq,
+      this.#latestAx?.table_id,
+    );
+    const switched = await this.#switchCaptureToDisplay(targetId, frame, signal);
+    return this.#finishResult(
+      cmd,
+      startedAt,
+      switched,
+      switched ? undefined : "display_switch_timeout",
+    );
   }
 
   async #executeHoldKey(
@@ -2800,12 +2939,16 @@ export class CompanionExecutor implements LiveExecutor {
     timeoutMs: number,
     signal: AbortSignal,
     reason: string,
+    requiredDisplayId?: number,
   ): Promise<boolean> {
     if (signal.aborted || !this.#transport.isClientConnected) {
       return Promise.resolve(false);
     }
+    const matchesDisplay = (m: MediaFrameMetaData): boolean =>
+      requiredDisplayId === undefined || m.display_id === requiredDisplayId;
     if (
       this.#latestMeta &&
+      matchesDisplay(this.#latestMeta) &&
       this.#isMetaNewer(this.#latestMeta, prevSeq, prevGen, prevMono)
     ) {
       return Promise.resolve(true);
@@ -2817,6 +2960,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#onRequestWakeCapture?.(reason);
     if (
       this.#latestMeta &&
+      matchesDisplay(this.#latestMeta) &&
       this.#isMetaNewer(this.#latestMeta, prevSeq, prevGen, prevMono)
     ) {
       return Promise.resolve(true);
@@ -2838,6 +2982,7 @@ export class CompanionExecutor implements LiveExecutor {
         prevSeq,
         prevGen,
         prevMono,
+        ...(requiredDisplayId !== undefined ? { requiredDisplayId } : {}),
         resolve,
         timer,
         cleanupAbort: () => signal.removeEventListener("abort", onAbort),

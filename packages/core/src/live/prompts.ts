@@ -7,7 +7,11 @@
  */
 
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
-import type { DisplayTile } from "../protocol/types.js";
+import type {
+  DisplayInfo,
+  DisplayTile,
+  OtherDisplayWindowInfo,
+} from "../protocol/types.js";
 
 export const MODE_FAST = "[MODE: FAST_ACTION]";
 export const MODE_SLOW = "[MODE: SLOW_REFLECT]";
@@ -62,6 +66,8 @@ export interface FrameDims {
   readonly ts?: number;
   readonly activeDisplayId?: number;
   readonly tiles?: readonly DisplayTile[];
+  readonly displays?: readonly DisplayInfo[];
+  readonly otherDisplayWindows?: readonly OtherDisplayWindowInfo[];
 }
 
 export function resolutionNote(
@@ -74,7 +80,24 @@ export function resolutionNote(
     ? `Screen: frame seq=${String(frame.seq)}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).`
     : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.`;
   if (!frame.tiles || frame.tiles.length <= 1) {
-    return base;
+    const otherDisplays = (frame.displays ?? []).filter(
+      (d) =>
+        frame.activeDisplayId === undefined ||
+        d.display_id !== frame.activeDisplayId,
+    );
+    if (otherDisplays.length === 0) {
+      return base;
+    }
+    const windows = frame.otherDisplayWindows ?? [];
+    const perDisplay = otherDisplays.map((d) => {
+      const wins = windows
+        .filter((w) => w.display_id === d.display_id)
+        .map((w) => (w.title ? `${w.app} ("${w.title}")` : w.app));
+      return wins.length > 0
+        ? `Display #${String(d.display_id)} shows ${wins.join(", ")}`
+        : `Display #${String(d.display_id)}`;
+    });
+    return `${base}\nOther connected displays (not shown in this screenshot): ${perDisplay.join("; ")}. Call \`switch_display <id>\` (or \`open_app "App Name"\`) to switch view to another display.`;
   }
   const primary = frame.tiles[0]!;
   const primaryId = frame.activeDisplayId ?? primary.display_id;
@@ -197,7 +220,7 @@ export function buildLiveSystemPrompt(options: {
     `### ${MODE_FAST}`,
     `Output ONLY plain-text command lines (one per line, no prose, no fences, no XML/tool tags). The FIRST line must be an executable command. Do not copy # state: preambles from previous turns. Only append a short note AFTER a command when tracking a moving target. ${fastCoordReminder}`,
     "Commands:",
-    '- say "text" | open_app "Name" | open_url "https://…"',
+    '- say "text" | open_app "Name" | open_url "https://…" | switch_display <id|next>',
     "- move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y",
     "- drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y",
     scrollHelp,

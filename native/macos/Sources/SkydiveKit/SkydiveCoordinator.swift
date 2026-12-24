@@ -2485,7 +2485,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let displayID = payload.peekDisplayID {
             guard let gen = payload.sourceFrameGen, payload.tier == .standard, payload.axFrameSeq == nil,
                   payload.readLabels != true, !payload.requestId.isEmpty else { return }
-            if captureManager.peek(displayID: displayID, generation: gen, requestID: payload.requestId) {
+            if captureManager.peek(displayID: displayID, generation: gen, requestID: payload.requestId, allowSingleDisplay: true) {
                 commandExecutor.cancelCurrentExecution()
                 stateLock.withLock { axObservations.reset() }
                 axBuilder.forceNextKeyframe()

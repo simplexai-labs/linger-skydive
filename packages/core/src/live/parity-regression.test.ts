@@ -868,4 +868,116 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
 
     exec.dispose();
   });
+
+  it("surfaces other-display windows in resolutionNote and switches displays cleanly via switch_display", async () => {
+    const { resolutionNote } = await import("./prompts.js");
+    const { parseLiveCommand, isLiveSpeculativeSafe } = await import(
+      "./grammar.js"
+    );
+    const { CompanionExecutor } = await import("./companion-executor.js");
+
+    const note = resolutionNote(
+      {
+        seq: 42,
+        width: 1084,
+        height: 704,
+        activeDisplayId: 1,
+        displays: [
+          {
+            display_id: 1,
+            rect: [0, 0, 1470, 956],
+            scale: 2,
+            is_active: true,
+          },
+          {
+            display_id: 2,
+            rect: [1470, 0, 1920, 1080],
+            scale: 1,
+            is_active: false,
+          },
+        ],
+        otherDisplayWindows: [
+          {
+            display_id: 2,
+            app: "Google Chrome",
+            title: "Jensen Huang - Google Search",
+          },
+        ],
+      },
+      "norm1000",
+    );
+    expect(note).toContain("Display #2 shows Google Chrome");
+    expect(note).toContain("Jensen Huang - Google Search");
+    expect(note).toContain("switch_display");
+
+    const switchCmd = parseLiveCommand("switch_display 2")!;
+    expect(switchCmd.verb).toBe("switch_display");
+    expect(switchCmd.args.display).toBe(2);
+    expect(isLiveSpeculativeSafe(switchCmd)).toBe(true);
+
+    const inspectSent: Array<Record<string, unknown>> = [];
+    const exec = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.inspect") {
+            inspectSent.push(data as Record<string, unknown>);
+            queueMicrotask(() => {
+              exec.onFrameMeta({
+                seq: 43,
+                frame_gen: 2,
+                display_id: 2,
+                width: 1152,
+                height: 648,
+                scale: 1,
+                active_display_rect: [1470, 0, 1920, 1080],
+                displays: [
+                  { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: false },
+                  { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: true },
+                ],
+                cursor: { x: 500, y: 400 },
+                capture_monotonic_ms: 9_500,
+              });
+            });
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      shouldSendSessionLease: () => false,
+    });
+
+    exec.onFrameMeta({
+      seq: 42,
+      frame_gen: 1,
+      display_id: 1,
+      width: 1084,
+      height: 704,
+      scale: 2,
+      active_display_rect: [0, 0, 1470, 956],
+      displays: [
+        { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: true },
+        { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: false },
+      ],
+      other_display_windows: [
+        { display_id: 2, app: "Google Chrome", title: "Jensen Huang - Google Search" },
+      ],
+      cursor: { x: 500, y: 400 },
+      capture_monotonic_ms: 9_000,
+    });
+
+    const res = await exec.execute(
+      switchCmd,
+      undefined,
+      new AbortController().signal,
+    );
+    expect(res.ok).toBe(true);
+    expect(inspectSent).toHaveLength(1);
+    expect(inspectSent[0]).toMatchObject({
+      tier: "standard",
+      peek_display_id: 2,
+      source_frame_gen: 1,
+    });
+    exec.dispose();
+  });
 });
