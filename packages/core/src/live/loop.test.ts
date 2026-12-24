@@ -400,6 +400,142 @@ describe("LiveLoop & SlowGear", () => {
     }
   });
 
+  it.each(["查看一下周三下午的日历", "点击一次", "点1下", "一遍", "1 times"])(
+    "keeps the cycle guard for a single request: %s",
+    (goal) => {
+      expect(isExplicitRepeatRequest(goal)).toBe(false);
+    },
+  );
+  it.each([
+    "点两下",
+    "点击十一次",
+    "点 10 次",
+    "再试几遍",
+    "click twice",
+    "press 5 three times",
+  ])("allows an explicit repeat: %s", (goal) => {
+    expect(isExplicitRepeatRequest(goal)).toBe(true);
+  });
+
+  it("rechecks a late-arriving screen instead of repeating a cross-step click", async () => {
+    const clock = new FakeClock();
+    const frames = new FakeFrameSource(clock);
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    executor.onExecute = (cmd) => {
+      if (cmd.verb === "click") {
+        // A snapshot was attached before the actuator acknowledged.
+        frames.setLatest(makeFrame(2, clock.now));
+      }
+    };
+    model.enqueueFast(
+      ["click 495 475\n"],
+      async function* () {
+        // The UI settles while the model is deciding on its second click.
+        frames.setLatest(makeFrame(3, clock.advance(200)));
+        yield 'click 495 475 left\npress return\ndone "bad"\n';
+      },
+      ['say "checked"\ndone "ok"\n'],
+    );
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    try {
+      const res = await loop.submitTask("查看一下明天的日历", "voice");
+      expect(res.status).toBe("completed");
+      expect(executor.calls.map((c) => c.command.verb)).toEqual([
+        "click",
+        "say",
+      ]);
+      expect(model.slowRequests).toHaveLength(1);
+      const step3 = model.fastRequests[2]!;
+      expect(extractMessageText(step3.at(-2))).toContain(
+        "duplicate click skipped",
+      );
+      const prompt = extractMessageText(step3.at(-1));
+      expect(prompt).toContain("frame seq=3");
+      expect(prompt).toContain("SKIPPED(awaiting_fresh_frame)");
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each([false, true])(
+    "does not blind-retry when refresh times out or is private (secure=%s)",
+    async (secure) => {
+      const clock = new FakeClock();
+      const frames = new FakeFrameSource(clock);
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      frames.nextFreshQueue.push(
+        { frame: makeFrame(2, clock.now + 200, { byteSeed: 1 }), fresh: true },
+        {
+          frame: makeFrame(3, clock.now + 500, { secureInput: secure }),
+          fresh: secure,
+        },
+      );
+      model.enqueueFast(["click 495 475\n"], ["click 495 475\n"]);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      try {
+        await loop.submitTask("查看一下明天的安排");
+        expect(executor.calls).toHaveLength(1);
+        expect(frames.waitFreshCalls.at(-1)?.timeoutMs).toBe(180);
+        expect(model.slowRequests).toHaveLength(1);
+        expect(extractMessageText(model.slowRequests[0]?.at(-1))).toContain(
+          "Duplicate click skipped",
+        );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each([
+    ["点两下", "click 495 475", false],
+    ["查看一下", "double_click 495 475", false],
+    ["打开下一页", "click 495 475", true],
+    ["右键单击", "right_click 495 475", false],
+  ] as const)(
+    "keeps distinct or intentional input for %s",
+    async (goal, second, changed) => {
+      const clock = new FakeClock();
+      const frames = new FakeFrameSource(clock);
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      frames.nextFreshQueue.push({
+        frame: makeFrame(2, clock.now + 200, { byteSeed: changed ? 2 : 1 }),
+        fresh: true,
+      });
+      model.enqueueFast(["click 495 475\n"], [second + "\n"], ['done "ok"\n']);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      try {
+        await loop.submitTask(goal);
+        expect(executor.calls.map((c) => c.command.raw)).toEqual([
+          "click 495 475",
+          second,
+        ]);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
   it("dispatches the first streamed command BEFORE the Fast stream finishes (spec §16.1 case 1)", async () => {
     const clock = new FakeClock();
     const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));

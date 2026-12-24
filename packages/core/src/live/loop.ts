@@ -141,7 +141,14 @@ interface WaitWakeSignal {
   readonly reason: "speech" | "frame";
 }
 
+interface PriorClick {
+  readonly result: LiveActionResult;
+  readonly before?: LiveFrame;
+  readonly stale: boolean;
+}
+
 interface FastStepOutcome {
+  readonly clickDeferred?: boolean;
   readonly interrupted: boolean;
   readonly error?: unknown;
   readonly fatalErrorReason?: string;
@@ -1798,6 +1805,8 @@ export class LiveLoop {
     const maxSteps = this.#params.maxStepsPerTask;
     const maxBurst = this.#params.fastBurstMaxSteps;
     const explicitRepeat = isExplicitRepeatRequest(goal);
+    let lastClick: PriorClick | undefined;
+    let refreshedClick = false;
     const cycleWindow = new SignatureWindow(this.#params.cycleWindow);
 
     let step = 0;
@@ -1942,6 +1951,7 @@ export class LiveLoop {
         attachFrames: pendingFrames,
         appendOptions,
         executionFrame: currentFrame,
+        lastClick,
         ephemeral: false,
         speculative: false,
         onFirstAction,
@@ -1991,6 +2001,46 @@ export class LiveLoop {
 
       prevExecutedInfos = [...stepRes.executedInfos];
       burstExecutedAccumulator.push(...stepRes.executedInfos);
+
+      // A newer image may have arrived while Fast was generating a second
+      // click. Re-plan once with fresh evidence or escalate to Slow.
+      if (
+        stepRes.clickDeferred &&
+        lastClick &&
+        currentFrame &&
+        !refreshedClick &&
+        step < maxSteps &&
+        burst < maxBurst
+      ) {
+        const after = Math.max(lastClick.result.finishedAt, currentFrame.ts);
+        const latest = this.#frames.latest();
+        const fresh =
+          latest && latest.seq > currentFrame.seq && latest.ts > after
+            ? { fresh: true, frame: latest }
+            : await this.#frames.waitFresh(
+                after,
+                Math.min(180, this.#params.postActionFreshTimeoutMs),
+              );
+        if (signal.aborted) break;
+        const frame = fresh.frame;
+        if (
+          fresh.fresh &&
+          frame &&
+          !frame.secureInput &&
+          frame.seq > currentFrame.seq
+        ) {
+          refreshedClick = true;
+          lastClick = { ...lastClick, stale: false };
+          this.#drainLiveFrames();
+          this.#history.recordFrame(frame, "post_action");
+          currentFrame = frame;
+          pendingFrames = [frame];
+          nextTurnWarnings.push(
+            "Duplicate click skipped. Inspect the new frame before choosing another action.",
+          );
+          continue;
+        }
+      }
 
       const guiResults = stepRes.results.filter((r) =>
         isLiveGuiCommand(r.command),
@@ -2137,6 +2187,14 @@ export class LiveLoop {
       let postFrame: LiveFrame | undefined;
       let cyclePeriod = 0;
       const slowWarnings: string[] = [];
+      if (stepRes.clickDeferred) {
+        slowWarnings.push(
+          "Duplicate click skipped. Verify the previous click before proceeding.",
+        );
+      }
+      const beforeAction = currentFrame;
+      lastClick = undefined;
+      refreshedClick = false;
 
       // Post-action settle + fresh-frame wait (§9.5).
       if (hasGuiAction) {
@@ -2217,6 +2275,18 @@ export class LiveLoop {
           postFrame?.pointerMarker ?? stepRes.lastPointerLanding;
 
         if (!explicitRepeat) {
+          if (
+            guiResults.length === 1 &&
+            lastGui.ok &&
+            !lastGui.error &&
+            lastGui.command.verb === "click"
+          ) {
+            lastClick = {
+              result: lastGui,
+              before: beforeAction,
+              stale: prevStale,
+            };
+          }
           const stepSig = guiResults
             .map((r) => commandSignature(r.command.raw))
             .join(" | ");
@@ -2584,6 +2654,7 @@ export class LiveLoop {
       burst = 0;
       consecutiveWaitSteps = 0;
       cycleWindow.clear();
+      lastClick = undefined;
       justReflected = true;
 
       const attachableThink = thinkFrames.filter(
@@ -2616,7 +2687,40 @@ export class LiveLoop {
     };
   }
 
+  #shouldDeferClick(
+    previous: PriorClick,
+    cmd: LiveCommand,
+    frame: LiveFrame,
+  ): boolean {
+    const last = previous.result;
+    const args = last.command.args;
+    if (
+      cmd.verb !== "click" ||
+      cmd.args.x !== args.x ||
+      cmd.args.y !== args.y ||
+      cmd.args.button !== args.button
+    )
+      return false;
+    // Only compare images on an identical cross-step click. A changed
+    // screen captured after acknowledgement may legitimately reuse a point.
+    if (
+      frame.secureInput ||
+      previous.stale ||
+      frame.ts <= last.finishedAt ||
+      (this.#frames.latest()?.seq ?? 0) > frame.seq
+    )
+      return true;
+    const before = previous.before;
+    return (
+      !!before &&
+      !before.secureInput &&
+      before.activeDisplayId === frame.activeDisplayId &&
+      this.#diffRatio(before.jpeg, frame.jpeg) === 0
+    );
+  }
+
   async #runFastStep(input: {
+    readonly lastClick?: PriorClick;
     readonly handle: ActiveRunHandle;
     readonly step: number;
     readonly taskStartedAt: number;
@@ -2681,6 +2785,7 @@ export class LiveLoop {
     let fatalErrorReason: string | undefined;
     let lastPointerLanding: readonly [number, number] | undefined;
     let stopStepCommands = false;
+    let clickDeferred = false;
 
     const drainParserErrors = (): void => {
       const errors = parser.drainErrors?.() ?? [];
@@ -2822,6 +2927,27 @@ export class LiveLoop {
             }
           }
           continue;
+        }
+
+        if (
+          input.lastClick &&
+          input.executionFrame &&
+          results.length === 0 &&
+          this.#shouldDeferClick(input.lastClick, cmd, input.executionFrame)
+        ) {
+          clickDeferred = true;
+          stopStepCommands = true;
+          executedInfos.push({
+            raw: cmd.raw,
+            ok: false,
+            skipped: "awaiting_fresh_frame",
+          });
+          this.#logger?.info("skydive.live.duplicate_click_deferred", {
+            taskId: handle.taskId,
+            step,
+            frameSeq: input.executionFrame.seq,
+          });
+          break;
         }
 
         const dispatchAt = this.#clock();
@@ -3011,7 +3137,9 @@ export class LiveLoop {
           this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
         }
       }
-      const assistantText = rawChunks.join("").trim() || "noop";
+      const assistantText = clickDeferred
+        ? "# duplicate click skipped pending a fresh screenshot"
+        : rawChunks.join("").trim() || "noop";
       this.#ledger.appendAssistant(commandFirstHistory(assistantText), {
         ts: this.#clock(),
         tag: "fast_action",
@@ -3044,6 +3172,7 @@ export class LiveLoop {
 
     return {
       interrupted: false,
+      clickDeferred,
       ...(fatalErrorReason !== undefined ? { fatalErrorReason } : {}),
       results,
       executedInfos,

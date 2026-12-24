@@ -28,8 +28,10 @@ export function commandSignature(raw: string): string {
   return raw.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
+// "查看一下" is a polite request. A single count ("点一次", "1 time")
+// must keep cycle detection enabled. Preserve explicit repetitions.
 const REPEAT_REQUEST_RE =
-  /\b(?:\d+|two|three|four|five|six|seven|eight|nine|ten|several|multiple)\s+times\b|\btwice\b|\bthrice\b|\brepeat(?:edly)?\b|\bagain and again\b|\bkeep (?:pressing|clicking|scrolling|tapping)\b|[0-9\u4e00\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u51e0]+\s*(?:\u6b21|\u904d|\u4e0b)|\u91cd\u590d|\u8fde\u7eed|\u4e00\u76f4/iu;
+  /\b(?:[2-9]|[1-9]\d+|two|three|four|five|six|seven|eight|nine|ten|several|multiple)\s+times\b|\btwice\b|\bthrice\b|\brepeat(?:edly)?\b|\bagain and again\b|\bkeep (?:pressing|clicking|scrolling|tapping)\b|(?:[2-9]|[1-9]\d+|[二两三四五六七八九十百千几多]|[十百千]一)\s*(?:次|遍|下(?!午|周|月|班))|重复|连续|一直/iu;
 
 /** True when the user explicitly asked for a repeated action. */
 export function isExplicitRepeatRequest(text: string): boolean {
