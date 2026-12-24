@@ -478,6 +478,8 @@ export class LiveSkydiveHost extends EventEmitter {
   #liveSpeechEpoch = 0;
   #fastStepSpeechEpoch = 0;
   #fastStepActionCount = 0;
+  #fastStepMoveCount = 0;
+  #fastStepCanvasCount = 0;
   #fastStepOverlayCount = 0;
   #fastStepPreempted = false;
   #fastStepActionPreempted = false;
@@ -688,7 +690,9 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#modelClient = new LiveModelClient({
       params: this.#params,
       settings: this.#settings,
-      enableImageDedupProbe: options.transport === undefined,
+      ...(options.frameDedup !== undefined
+        ? { frameDedup: options.frameDedup }
+        : {}),
       ...(this.#modelConfigResolver
         ? { modelConfigResolver: this.#modelConfigResolver }
         : {}),
@@ -893,6 +897,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#releaseSpeechHold();
       },
       getCoordinateSpace: () => this.#resolveEffectiveCoordinateSpace(),
+      getMode: () => this.#settings.mode,
     });
 
     this.#metrics.bind({
@@ -2524,6 +2529,8 @@ export class LiveSkydiveHost extends EventEmitter {
   ): AsyncIterable<string> {
     this.#fastStepSpeechEpoch = this.#liveSpeechEpoch;
     this.#fastStepActionCount = 0;
+    this.#fastStepMoveCount = 0;
+    this.#fastStepCanvasCount = 0;
     this.#fastStepOverlayCount = 0;
     this.#fastStepPreempted = false;
     this.#fastStepActionPreempted = false;
@@ -2541,8 +2548,14 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const maxActions = Math.max(1, this.#params.fastTurnMaxActions);
+    const maxWaitActions = Math.max(maxActions, 2);
+    const maxMoveActions = Math.max(maxActions, 2);
+    const maxCanvasActions = Math.max(maxActions, 24);
     const maxOverlayActions = Math.max(maxActions, 48);
-    let streamedGuiOrWait = 0;
+    let streamedGui = 0;
+    let streamedWait = 0;
+    let streamedMove = 0;
+    let streamedCanvas = 0;
     let streamedOverlay = 0;
     let streamedGuiOrOverlay = 0;
     let buffer = "";
@@ -2569,23 +2582,48 @@ export class LiveSkydiveHost extends EventEmitter {
             return { stop: true };
           }
           const isOverlay = cmd.kind === "overlay";
+          const isWait = cmd.verb === "wait";
+          const isMove = cmd.kind === "gui" && cmd.verb === "move";
+          const isCanvas =
+            cmd.kind === "gui" &&
+            (cmd.verb === "stroke" ||
+              cmd.verb === "circle" ||
+              cmd.verb === "ellipse");
           const limitReached = isOverlay
             ? streamedOverlay >= maxOverlayActions
-            : streamedGuiOrWait >= maxActions;
+            : isWait
+              ? streamedWait >= maxWaitActions
+              : isMove
+                ? streamedMove >= maxMoveActions
+                : isCanvas
+                  ? streamedGui > 0 || streamedCanvas >= maxCanvasActions
+                  : streamedCanvas > 0 || streamedGui >= maxActions;
           if (limitReached) {
             this.#fastStepPreempted = true;
             this.#fastStepActionPreempted = true;
             stepAbort.abort();
             this.#logger.warn("skydive.live.fast_burst_capped", {
-              maxActions: isOverlay ? maxOverlayActions : maxActions,
+              maxActions: isOverlay
+                ? maxOverlayActions
+                : isWait
+                  ? maxWaitActions
+                  : isCanvas
+                    ? maxCanvasActions
+                    : maxActions,
               skipped: cmd.raw,
             });
             return { stop: true };
           }
           if (isOverlay) {
             streamedOverlay += 1;
+          } else if (isWait) {
+            streamedWait += 1;
+          } else if (isMove) {
+            streamedMove += 1;
+          } else if (isCanvas) {
+            streamedCanvas += 1;
           } else {
-            streamedGuiOrWait += 1;
+            streamedGui += 1;
           }
           if (cmd.kind === "gui" || cmd.kind === "overlay") {
             streamedGuiOrOverlay += 1;
@@ -2676,7 +2714,15 @@ export class LiveSkydiveHost extends EventEmitter {
       execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
         if (cmd.kind === "gui" || cmd.kind === "overlay") {
           const isOverlay = cmd.kind === "overlay";
+          const isMove = cmd.kind === "gui" && cmd.verb === "move";
+          const isCanvas =
+            cmd.kind === "gui" &&
+            (cmd.verb === "stroke" ||
+              cmd.verb === "circle" ||
+              cmd.verb === "ellipse");
           const maxCap = Math.max(1, this.#params.fastTurnMaxActions);
+          const maxMoveCap = Math.max(maxCap, 2);
+          const maxCanvasCap = Math.max(maxCap, 24);
           const maxOverlayCap = Math.max(maxCap, 48);
           let preemptReason: string | undefined;
           if (this.#fastStepPreempted) {
@@ -2684,7 +2730,13 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (
             isOverlay
               ? this.#fastStepOverlayCount >= maxOverlayCap
-              : this.#fastStepActionCount >= maxCap
+              : isMove
+                ? this.#fastStepMoveCount >= maxMoveCap
+                : isCanvas
+                  ? this.#fastStepActionCount > 0 ||
+                    this.#fastStepCanvasCount >= maxCanvasCap
+                  : this.#fastStepCanvasCount > 0 ||
+                    this.#fastStepActionCount >= maxCap
           ) {
             preemptReason = "burst_cap";
           } else if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
@@ -2728,6 +2780,10 @@ export class LiveSkydiveHost extends EventEmitter {
 
           if (isOverlay) {
             this.#fastStepOverlayCount += 1;
+          } else if (isMove) {
+            this.#fastStepMoveCount += 1;
+          } else if (isCanvas) {
+            this.#fastStepCanvasCount += 1;
           } else {
             this.#fastStepActionCount += 1;
           }
@@ -4026,14 +4082,11 @@ export class LiveSkydiveHost extends EventEmitter {
         if (msg.data.action === "stop") {
           this.stopSession("user_stop");
         } else if (msg.data.action === "toggle_mode") {
-          const order: readonly SkydiveSettingsState["mode"][] = [
-            "dry-run",
-            "background",
-            "drive",
-            "guide",
-          ];
-          const idx = order.indexOf(this.#settings.mode);
-          const next = order[(idx + 1) % order.length] ?? "dry-run";
+          const order = ["drive", "guide"] as const;
+          const idx = order.indexOf(
+            this.#settings.mode === "guide" ? "guide" : "drive",
+          );
+          const next = order[(idx + 1) % order.length] ?? "drive";
           this.updateSetting("mode", next);
         }
         const handled = this.emit("uiAction", msg.data);

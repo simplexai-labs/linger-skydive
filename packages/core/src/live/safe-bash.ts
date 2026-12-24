@@ -1,14 +1,42 @@
 /**
- * Controlled async Bash runner for the Slow Planner/Verifier model.
+ * Controlled async shell runner for the Slow Planner/Verifier model.
  *
  * Allows the Slow gear to inspect local files/processes/clipboard or run
- * quick shell helpers directly while blocking catastrophic destructive
- * commands and bounding execution time & output size.
+ * bounded multi-line/Heredoc shell helpers directly while blocking catastrophic
+ * destructive commands, unwrapping Windows `cmd /c` wrappers, executing via
+ * `cmd.exe /d /s /c` on Windows (matching prompt contract), defaulting `cwd` to
+ * `os.homedir()`, and decoding output with strict UTF-8 -> GBK fallback.
  */
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import {
+  decodeShellOutputBytes,
+  findDangerousShellPattern,
+  normalizeShellCommandForPlatform,
+} from "../engine/readonly-probes.js";
 import type { LiveShellExecutionResult, LiveShellRunner } from "./slow-gear.js";
 
 const DEFAULT_MAX_OUTPUT_CHARS = 8_000;
+
+const SECRET_TOKEN_PATTERNS: readonly (readonly [RegExp, string])[] = [
+  [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, "$1[REDACTED]"],
+  [/\b(?:sk|xai|rk|pk)-[A-Za-z0-9_-]{16,}\b/g, "[REDACTED]"],
+  [/\bAIza[0-9A-Za-z_-]{20,}\b/g, "[REDACTED]"],
+  [
+    /\b([A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD)[A-Z0-9_]*\s*[:=]\s*)(?:"[^"\r\n]+"|'[^'\r\n]+'|[^\s"'`]+)/gi,
+    "$1[REDACTED]",
+  ],
+];
+
+export function redactShellSecrets(text: string): string {
+  if (!text) return text;
+  let out = text;
+  for (const [pattern, replacement] of SECRET_TOKEN_PATTERNS) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
 
 const UNIX_DANGEROUS_PATTERNS: readonly (readonly [RegExp, string])[] = [
   [
@@ -83,6 +111,8 @@ export function checkDangerousShellCommand(
       if (pattern.test(trimmed) || pattern.test(unquoted)) return reason;
     }
   }
+  const tokenizedHit = findDangerousShellPattern(trimmed);
+  if (tokenizedHit) return tokenizedHit;
   return undefined;
 }
 
@@ -98,6 +128,7 @@ export function createSafeBashRunner(
     512,
     options.maxOutputChars ?? DEFAULT_MAX_OUTPUT_CHARS,
   );
+  const maxByteCapture = maxOutputChars * 4 + 256;
 
   return async (
     command: string,
@@ -108,7 +139,13 @@ export function createSafeBashRunner(
     },
   ): Promise<LiveShellExecutionResult> => {
     const trimmed = command.trim();
-    const blockedReason = checkDangerousShellCommand(trimmed);
+    const normalized = normalizeShellCommandForPlatform(
+      trimmed,
+      process.platform,
+    );
+    const blockedReason =
+      checkDangerousShellCommand(trimmed, process.platform) ??
+      checkDangerousShellCommand(normalized, process.platform);
     if (blockedReason) {
       return {
         ok: false,
@@ -125,25 +162,43 @@ export function createSafeBashRunner(
       };
     }
 
-    const cwd = runOpts.cwd || options.defaultCwd || process.cwd();
+    const cwd = runOpts.cwd || options.defaultCwd || os.homedir();
     const timeoutMs = Math.max(500, Math.min(60_000, runOpts.timeoutMs));
 
     return await new Promise<LiveShellExecutionResult>((resolve) => {
       const isWin = process.platform === "win32";
-      const child = spawn(
-        isWin ? "cmd.exe" : "/bin/sh",
-        isWin ? ["/c", trimmed] : ["-c", trimmed],
-        {
-          cwd,
-          stdio: ["ignore", "pipe", "pipe"],
-          env: process.env,
-        },
-      );
+      const posixShell = fs.existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
+      const child = isWin
+        ? spawn("cmd.exe", ["/d", "/s", "/c", `"${normalized}"`], {
+            cwd,
+            stdio: ["ignore", "pipe", "pipe"],
+            windowsVerbatimArguments: true,
+            windowsHide: true,
+          })
+        : spawn(posixShell, ["-c", normalized], {
+            cwd,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
 
-      let stdout = "";
-      let stderr = "";
+      const stdoutChunks: Buffer[] = [];
+      let stdoutBytes = 0;
+      const stderrChunks: Buffer[] = [];
+      let stderrBytes = 0;
       let timedOut = false;
       let settled = false;
+
+      const decodeCollected = (chunks: readonly Buffer[]): string => {
+        if (chunks.length === 0) return "";
+        const full = redactShellSecrets(
+          decodeShellOutputBytes(
+            Buffer.concat(chunks),
+            process.platform,
+          ),
+        );
+        return full.length > maxOutputChars
+          ? `${full.slice(0, maxOutputChars)}\n...[truncated]`
+          : full;
+      };
 
       const finish = (res: LiveShellExecutionResult): void => {
         if (settled) return;
@@ -154,6 +209,18 @@ export function createSafeBashRunner(
       };
 
       const terminate = (): void => {
+        if (isWin && child.pid !== undefined) {
+          try {
+            const killer = spawn(
+              "taskkill.exe",
+              ["/T", "/F", "/PID", String(child.pid)],
+              { stdio: "ignore", windowsHide: true },
+            );
+            killer.on("error", () => undefined);
+          } catch {
+            // Fall through to child.kill below.
+          }
+        }
         try {
           child.kill("SIGTERM");
         } catch {
@@ -175,8 +242,8 @@ export function createSafeBashRunner(
           ok: false,
           reason: "aborted",
           summary: "Shell command aborted",
-          stdout: stdout.slice(0, maxOutputChars),
-          stderr: stderr.slice(0, maxOutputChars),
+          stdout: decodeCollected(stdoutChunks),
+          stderr: decodeCollected(stderrChunks),
         });
       };
 
@@ -189,13 +256,17 @@ export function createSafeBashRunner(
       runOpts.signal.addEventListener("abort", onAbort, { once: true });
 
       child.stdout?.on("data", (chunk: Buffer) => {
-        if (stdout.length < maxOutputChars) {
-          stdout += chunk.toString("utf8");
+        if (stdoutBytes < maxByteCapture) {
+          const slice = chunk.subarray(0, maxByteCapture - stdoutBytes);
+          stdoutChunks.push(slice);
+          stdoutBytes += slice.byteLength;
         }
       });
       child.stderr?.on("data", (chunk: Buffer) => {
-        if (stderr.length < maxOutputChars) {
-          stderr += chunk.toString("utf8");
+        if (stderrBytes < maxByteCapture) {
+          const slice = chunk.subarray(0, maxByteCapture - stderrBytes);
+          stderrChunks.push(slice);
+          stderrBytes += slice.byteLength;
         }
       });
 
@@ -209,14 +280,8 @@ export function createSafeBashRunner(
       });
 
       child.once("close", (code) => {
-        const outTrim =
-          stdout.length > maxOutputChars
-            ? `${stdout.slice(0, maxOutputChars)}\n...[truncated]`
-            : stdout;
-        const errTrim =
-          stderr.length > maxOutputChars
-            ? `${stderr.slice(0, maxOutputChars)}\n...[truncated]`
-            : stderr;
+        const outTrim = decodeCollected(stdoutChunks);
+        const errTrim = decodeCollected(stderrChunks);
         const ok = !timedOut && code === 0;
         finish({
           ok,
@@ -228,7 +293,7 @@ export function createSafeBashRunner(
           summary: timedOut
             ? `Command timed out after ${String(timeoutMs)}ms`
             : ok
-              ? `Command exited 0`
+              ? "Command exited 0"
               : `Command exited ${String(code ?? "null")}`,
         });
       });

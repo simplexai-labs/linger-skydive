@@ -1284,7 +1284,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     private var globalMouseMonitor: Any?
     private var localMouseMonitor: Any?
     private var currentState: BuddyState = .idle
-    private var currentMode: SkydiveMode = .dryRun
+    private var currentMode: SkydiveMode = .drive
     private var currentAnchor: SkydiveAnchor?
     private var flightAnchor: SkydiveAnchor?
     private var workingPill: WorkingPill?

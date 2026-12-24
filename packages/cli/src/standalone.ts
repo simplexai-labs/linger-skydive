@@ -125,7 +125,7 @@ export function createDefaultStandaloneConfig(
           ? "Command+Shift+Space"
           : "Ctrl+Shift+Space"),
       opensWithVoice: overrides.preferences?.opensWithVoice ?? true,
-      proactiveWatch: overrides.preferences?.proactiveWatch ?? false,
+      proactiveWatch: overrides.preferences?.proactiveWatch ?? true,
       spokenReplies: overrides.preferences?.spokenReplies ?? false,
       singleDisplay: overrides.preferences?.singleDisplay ?? false,
     },
@@ -686,7 +686,7 @@ export async function runStandalone(
 
   let explicitMode: StandaloneSourceMode | undefined;
   let configure = false;
-  let watchEnabled: boolean = config.preferences.proactiveWatch ?? false;
+  let watchEnabled: boolean = config.preferences.proactiveWatch ?? true;
   let launchApp: string | undefined;
   let noCompanion = false;
   let configMutated = false;

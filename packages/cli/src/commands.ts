@@ -59,6 +59,7 @@ export async function runDemo(
   const engine = new LiveSkydiveHost({
     logger,
     settings: { mode: "dry-run", provider: "fake", modelName: "fake-v1" },
+    params: { fastTurnMaxActions: 8 },
   });
 
   const socketPath = await engine.start();

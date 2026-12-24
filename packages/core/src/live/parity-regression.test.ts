@@ -29,91 +29,287 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     expect(LIVE_PARAMS.localImageStripThreshold).toBe(0);
   });
 
-  it("enables chat_template_kwargs on custom OpenAI-compatible BYOK models and supports /_dedup_health + cache://", async () => {
+  it("enables chat_template_kwargs on custom BYOK models, compresses frames via linger-blob:// with 409 missingKeys recovery, and warms dual DeepSeek prefill prefixes", async () => {
     const seenBodies: Array<Record<string, unknown>> = [];
     let callCount = 0;
+    let trigger409Once = false;
+    let missingKeyToRequest = "";
 
-    const fetchFn: typeof fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      const url =
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url;
-      if (url.endsWith("/_dedup_health")) {
-        return new Response(JSON.stringify({ image_dedup: true }), {
+    const fetchFn: typeof fetch = vi.fn(
+      async (_input: string | URL | Request, init?: RequestInit) => {
+        callCount += 1;
+        const rawBody = typeof init?.body === "string" ? init.body : "{}";
+        const body = JSON.parse(rawBody) as Record<string, unknown>;
+        seenBodies.push(body);
+
+        if (trigger409Once) {
+          trigger409Once = false;
+          return new Response(
+            JSON.stringify({
+              error: "missing_frame_blobs",
+              missingKeys: [missingKeyToRequest],
+            }),
+            {
+              status: 409,
+              headers: { "content-type": "application/json" },
+            },
+          );
+        }
+
+        const sse =
+          'data: {"choices":[{"delta":{"content":"done ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":5}}\n\n' +
+          "data: [DONE]\n\n";
+        return new Response(sse, {
           status: 200,
-          headers: { "content-type": "application/json" },
+          headers: { "content-type": "text/event-stream" },
         });
-      }
-
-      callCount += 1;
-      const rawBody = typeof init?.body === "string" ? init.body : "{}";
-      const body = JSON.parse(rawBody) as Record<
-        string,
-        unknown
-      >;
-      seenBodies.push(body);
-
-      const sse =
-        'data: {"choices":[{"delta":{"content":"done ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":5}}\n\n' +
-        "data: [DONE]\n\n";
-      return new Response(sse, {
-        status: 200,
-        headers: { "content-type": "text/event-stream" },
-      });
-    });
+      },
+    );
 
     const client = new LiveModelClient({
       provider: "openai-compatible",
       baseUrl: "http://192.168.10.118:3425/v1",
       model: "custom-vision-alias-35b",
       fetchFn,
-      enableImageDedupProbe: true,
+      frameDedup: true,
     });
 
-    const dataUrl = "data:image/jpeg;base64,AAAA";
-    const msgs = [
+    const dataUrlA = "data:image/jpeg;base64,AAAA";
+    const dataUrlB = "data:image/jpeg;base64,BBBB";
+    const msgs1 = [
       {
         role: "user" as const,
         content: [
           { type: "text" as const, text: "open calculator" },
-          { type: "image_url" as const, image_url: { url: dataUrl } },
+          { type: "image_url" as const, image_url: { url: dataUrlA } },
         ],
       },
     ];
 
     for await (const _chunk of client.streamFast(
-      msgs,
+      msgs1,
       new AbortController().signal,
     )) {
-      // drain
+      // drain turn 1
     }
+
+    const firstImg = (
+      seenBodies[0]?.messages as Array<{
+        content: Array<{ image_url?: { url: string; blob_key?: string } }>;
+      }>
+    )[0]?.content[1]?.image_url;
+    expect(firstImg?.url).toBe(dataUrlA);
+    expect(firstImg?.blob_key).toMatch(/^[0-9a-f]{24}$/);
+    const keyA = firstImg!.blob_key!;
+
+    // Turn 2: A is replaced with linger-blob://<keyA>, B is uploaded fresh.
+    const msgs2 = [
+      ...msgs1,
+      {
+        role: "user" as const,
+        content: [
+          { type: "text" as const, text: "next step" },
+          { type: "image_url" as const, image_url: { url: dataUrlB } },
+        ],
+      },
+    ];
     for await (const _chunk of client.streamFast(
-      msgs,
+      msgs2,
       new AbortController().signal,
     )) {
-      // drain
+      // drain turn 2
     }
 
     expect(callCount).toBe(2);
     expect(seenBodies[0]?.chat_template_kwargs).toEqual({
       enable_thinking: false,
     });
+    const turn2Msgs = seenBodies[1]?.messages as Array<{
+      content: Array<{ image_url?: { url: string; blob_key?: string } }>;
+    }>;
+    expect(turn2Msgs[0]?.content[1]?.image_url?.url).toBe(
+      `linger-blob://${keyA}`,
+    );
+    const keyB = turn2Msgs[1]?.content[1]?.image_url?.blob_key ?? "";
+    expect(keyB).toMatch(/^[0-9a-f]{24}$/);
 
-    const firstImg = (
-      seenBodies[0]?.messages as Array<{
-        content: Array<{ image_url?: { url: string; cache_key?: string } }>;
-      }>
-    )[0]?.content[1]?.image_url;
-    const secondImg = (
-      seenBodies[1]?.messages as Array<{
-        content: Array<{ image_url?: { url: string } }>;
-      }>
-    )[0]?.content[1]?.image_url;
-    expect(firstImg?.url).toBe(dataUrl);
-    expect(typeof firstImg?.cache_key).toBe("string");
-    expect(secondImg?.url).toBe(`cache://${firstImg?.cache_key}`);
+    // Turn 3: Simulate gateway returning HTTP 409 missing ONLY keyA while keeping keyB cached!
+    trigger409Once = true;
+    missingKeyToRequest = keyA;
+    for await (const _chunk of client.streamFast(
+      msgs2,
+      new AbortController().signal,
+    )) {
+      // drain turn 3 (409 + automatic incremental resend)
+    }
+
+    expect(callCount).toBe(4);
+    const retryMsgs = seenBodies[3]?.messages as Array<{
+      content: Array<{ image_url?: { url: string; blob_key?: string } }>;
+    }>;
+    // keyA re-hydrated as data:image/..., while keyB remained deduplicated as linger-blob://!
+    expect(retryMsgs[0]?.content[1]?.image_url?.url).toBe(dataUrlA);
+    expect(retryMsgs[0]?.content[1]?.image_url?.blob_key).toBe(keyA);
+    expect(retryMsgs[1]?.content[1]?.image_url?.url).toBe(
+      `linger-blob://${keyB}`,
+    );
+
+    // DeepSeek dual-prefix rollover prefill warms BOTH chat & thinking prefixes in parallel.
+    seenBodies.length = 0;
+    const dsClient = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl: "http://192.168.10.118:3425/v1",
+      model: "deepseek-vl2-reasoner",
+      fetchFn,
+    });
+    await dsClient.prefill(
+      [{ role: "system", content: "sys" }],
+      new AbortController().signal,
+    );
+    expect(seenBodies).toHaveLength(2);
+    const modes = seenBodies
+      .map(
+        (b) =>
+          (b.chat_template_kwargs as { thinking_mode?: string } | undefined)
+            ?.thinking_mode,
+      )
+      .sort();
+    expect(modes).toEqual(["chat", "thinking"]);
+    expect(seenBodies.every((b) => b.max_tokens === 1)).toBe(true);
+  });
+
+  it("enforces LIVE_PARAMS golden defaults, Drive/Guide 2-mode slimming, Guide per-turn notice with byte-constant System Prompt, and multi-line Heredoc shell directives", async () => {
+    expect(LIVE_PARAMS.slowMaxTokens).toBe(6144);
+    expect(LIVE_PARAMS.fastTurnMaxActions).toBe(1);
+    expect(LIVE_PARAMS.contextWindowTokens).toBe(131_072);
+
+    const { parseShellDirective, sanitizeSlowPlanForFastGear } = await import(
+      "./slow-gear.js"
+    );
+    const heredocPlan = [
+      "run_shell python3 - <<'PY'",
+      "import platform",
+      "print(platform.system())",
+      "PY",
+    ].join("\n");
+    expect(parseShellDirective(heredocPlan)).toBe(
+      ["python3 - <<'PY'", "import platform", "print(platform.system())", "PY"].join(
+        "\n",
+      ),
+    );
+    expect(parseShellDirective("bash ls -la ~/Desktop")).toBe("ls -la ~/Desktop");
+    expect(parseShellDirective("bash button is on top left")).toBeUndefined();
+    // Unexecuted multi-line Heredoc directive must be completely stripped before Fast gear.
+    expect(sanitizeSlowPlanForFastGear(heredocPlan)).not.toContain("python3");
+    expect(sanitizeSlowPlanForFastGear(heredocPlan)).not.toContain("PY");
+
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    const seenFastMessages: Array<readonly { role: string; content: unknown }[]> =
+      [];
+
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      enableHostDirectOpen: false,
+      enableLocalScreenCaptureFallback: false,
+      settings: { mode: "drive" },
+      liveModel: {
+        lastTtftMs: 12,
+        lastUsage: { promptTokens: 50, completionTokens: 4, cachedTokens: 40 },
+        async *streamFast(messages) {
+          seenFastMessages.push(messages);
+          yield 'say "Guide or Drive reply"\ndone "ok"\n';
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 10,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 131_072;
+        },
+      },
+    });
+
+    await host.start();
+    const companion = createCompanionClient();
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 7171,
+      capabilities: ["protocol.v1.1", "settings"],
+    });
+    companion.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+
+    // User-visible settings expose strictly Drive & Guide.
+    const modeControl = host
+      .getSettings()
+      .flatMap((s) => s.controls)
+      .find((c) => c.id === "mode");
+    expect(modeControl?.choices?.map((c) => c.value)).toEqual([
+      "drive",
+      "guide",
+    ]);
+
+    // External background mode write normalizes to drive.
+    host.updateSetting("mode", "background");
+    expect(host.getSettingsState().mode).toBe("drive");
+
+    // Run 1 turn in Drive mode.
+    await host.runTurn("check calculator");
+
+    // Capsule toggle_mode rotates strictly drive -> guide -> drive.
+    companion.sendEnvelope("ui.action", { action: "toggle_mode" });
+    await vi.waitFor(() => expect(host.getSettingsState().mode).toBe("guide"));
+
+    // Run 1 turn in Guide mode.
+    await host.runTurn("point to button 9");
+
+    companion.sendEnvelope("ui.action", { action: "toggle_mode" });
+    await vi.waitFor(() => expect(host.getSettingsState().mode).toBe("drive"));
+
+    expect(seenFastMessages.length).toBeGreaterThanOrEqual(2);
+    const driveSys = seenFastMessages[0]?.[0]?.content;
+    const guideSys = seenFastMessages[1]?.[0]?.content;
+    // System prompt MUST stay 100% byte-identical across Drive <-> Guide switches!
+    expect(typeof driveSys).toBe("string");
+    expect(guideSys).toBe(driveSys);
+
+    const extractTurnText = (rawContent: unknown): string => {
+      if (typeof rawContent === "string") return rawContent;
+      if (Array.isArray(rawContent)) {
+        return rawContent
+          .map((p) =>
+            typeof (p as { text?: unknown })?.text === "string"
+              ? (p as { text: string }).text
+              : "",
+          )
+          .join("\n");
+      }
+      return "";
+    };
+    const driveUserText = extractTurnText(
+      seenFastMessages[0]?.[seenFastMessages[0].length - 1]?.content,
+    );
+    const guideUserText = extractTurnText(
+      seenFastMessages[1]?.[seenFastMessages[1].length - 1]?.content,
+    );
+    expect(driveUserText).not.toContain("Active surface mode: GUIDE");
+    expect(guideUserText).toContain("Active surface mode: GUIDE (read-only)");
+
+    companion.close();
+    await host.stop("shutdown");
   });
 
   it("unblocks speculative partial pre-act under speech_hold_v2 and emits user.caption", async () => {
@@ -1499,5 +1695,18 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     expect(capturedUserTexts[1]).toContain(
       "Last pointer action landed at (500, 500) (red crosshair).",
     );
+  });
+
+  it("redacts API keys and Bearer tokens from createSafeBashRunner stdout/stderr", async () => {
+    const runner = createSafeBashRunner();
+    const res = await runner(
+      'printf "OPENAI_API_KEY=sk-proj-1234567890abcdefghijklmnop\\nAuthorization: Bearer topsecret_token_abcdef123456\\n"',
+      { timeoutMs: 5_000, signal: new AbortController().signal },
+    );
+    expect(res.ok).toBe(true);
+    expect(res.stdout).toContain("OPENAI_API_KEY=[REDACTED]");
+    expect(res.stdout).toContain("Bearer [REDACTED]");
+    expect(res.stdout).not.toContain("sk-proj-1234567890abcdefghijklmnop");
+    expect(res.stdout).not.toContain("topsecret_token_abcdef123456");
   });
 });

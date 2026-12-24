@@ -1296,7 +1296,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     });
     expect(slow.reasoning).toContain("Thinking...");
     expect(bodies[0]).toMatchObject({
-      max_tokens: 1536,
+      max_tokens: 6144,
       temperature: 0.2,
       chat_template_kwargs: { enable_thinking: true },
       reasoning_effort: "low",

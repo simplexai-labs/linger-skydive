@@ -88,15 +88,15 @@ export interface LiveParams {
 
 export const LIVE_PARAMS: LiveParams = Object.freeze({
   fastMaxTokens: T.actionMaxTokens,
-  slowMaxTokens: 1536,
+  slowMaxTokens: 6144,
   slowReasoningEffort: "low",
   reflectMode: "smart",
   maxStepsPerTask: T.maxStepsPerTask,
   fastBurstMaxSteps: T.fastBurstMaxSteps,
-  fastTurnMaxActions: 8,
+  fastTurnMaxActions: 1,
   fastBurstVisualPreemptRatio: 0,
 
-  contextWindowTokens: 48_000,
+  contextWindowTokens: 131_072,
   evictHighRatio: T.evictHighRatio,
   rolloverIdleRatio: T.rolloverIdleRatio,
   evictTargetRatio: T.evictTargetRatio,

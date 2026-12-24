@@ -9,6 +9,7 @@
  * prefill.
  */
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
+import type { SkydiveMode } from "../protocol/types.js";
 import {
   SignatureWindow,
   commandSignature,
@@ -119,6 +120,8 @@ export interface LiveLoopOptions {
   readonly onSoftPauseAutoResume?: () => void;
   /** Coordinate space emitted by the planner (`"pixels"` or `"norm1000"`). Defaults to `"pixels"`. */
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
+  /** Active surface operating mode (`"drive"` | `"guide"` | `"dry-run"`). */
+  readonly getMode?: () => SkydiveMode;
 }
 
 interface ActiveRunHandle {
@@ -390,6 +393,7 @@ export class LiveLoop {
   #softPauseWaiters = new Set<() => void>();
   readonly #onSoftPauseAutoResume: (() => void) | undefined;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
+  readonly #getMode: () => SkydiveMode;
 
   #maxModelLenChecked = false;
   #lastCommittedFrame: LiveFrame | undefined;
@@ -410,6 +414,7 @@ export class LiveLoop {
     this.#customSampleMotion = options.sampleMotion;
     this.#onSoftPauseAutoResume = options.onSoftPauseAutoResume;
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
+    this.#getMode = options.getMode ?? (() => "drive");
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
     this.#parserFactory =
       options.parserFactory ?? (() => createLiveGrammarParser());
@@ -463,6 +468,7 @@ export class LiveLoop {
         ...(this.#metrics !== undefined ? { metrics: this.#metrics } : {}),
         clock: this.#clock,
         getCoordinateSpace: this.#getCoordinateSpace,
+        getMode: this.#getMode,
       });
   }
 
@@ -1536,6 +1542,7 @@ export class LiveLoop {
       partial: partialText,
       frame: toFrameDims(frame),
       coordinateSpace: this.#getCoordinateSpace(),
+      surfaceMode: this.#getMode(),
     });
 
     const stepRes = await this.#runFastStep({
@@ -1623,6 +1630,7 @@ export class LiveLoop {
       watches: watchesSnapshot,
       frame: toFrameDims(frame),
       coordinateSpace: this.#getCoordinateSpace(),
+      surfaceMode: this.#getMode(),
     });
 
     const stepRes = await this.#runFastStep({
@@ -1833,6 +1841,7 @@ export class LiveLoop {
           : prevLanding;
 
       if (step === 1) {
+        const surfaceMode = this.#getMode();
         if (this.#ledger.turns.length === 0) {
           userText = firstTaskTurn({
             ts: stepTs,
@@ -1842,6 +1851,7 @@ export class LiveLoop {
             step: 1,
             maxSteps,
             coordinateSpace: coordSpace,
+            surfaceMode,
           });
           appendOptions = { pinned: true, tag: "first_task", ts: stepTs };
         } else {
@@ -1854,6 +1864,7 @@ export class LiveLoop {
             maxSteps,
             notes: drainedNotes,
             coordinateSpace: coordSpace,
+            surfaceMode,
           });
           appendOptions = { tag: "new_task", ts: stepTs };
         }
@@ -1874,6 +1885,7 @@ export class LiveLoop {
             ? { recalled: recalledSummary }
             : {}),
           coordinateSpace: coordSpace,
+          surfaceMode: this.#getMode(),
         });
         appendOptions = { tag: "after_slow", ts: stepTs };
         justReflected = false;
@@ -1900,6 +1912,7 @@ export class LiveLoop {
             ? { warnings: nextTurnWarnings }
             : {}),
           coordinateSpace: coordSpace,
+          surfaceMode: this.#getMode(),
         });
         appendOptions = { tag: "fast_continuation", ts: stepTs };
       }

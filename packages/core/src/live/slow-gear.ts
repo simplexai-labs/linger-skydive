@@ -2,11 +2,11 @@
  * Slow gear verifier/planner, JSON decision parser, bounded read-only tool
  * loop, and proactive watch cleanup (spec §9.7, §10.1–§10.2).
  */
+import os from "node:os";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
-import {
-  ReadOnlyProbeExecutor,
-  type ProbeExecutionResult,
-} from "../engine/readonly-probes.js";
+import type { SkydiveMode } from "../protocol/types.js";
+import { createSafeBashRunner } from "./safe-bash.js";
+import { parseLiveLine } from "./grammar.js";
 import {
   parseRecallDirective,
   type LiveHistory,
@@ -70,6 +70,7 @@ export interface SlowGearOptions {
   readonly metrics?: LiveMetricsSink;
   readonly clock?: LiveClock;
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
+  readonly getMode?: () => SkydiveMode;
 }
 
 export interface SlowGearReflectInput {
@@ -92,7 +93,22 @@ export interface SlowGearReflectOutput {
 
 const THINK_BLOCK_RE = /<(?:think|thinking|reasoning)>[\s\S]*?<\/(?:think|thinking|reasoning)>/gi;
 const CODE_FENCE_RE = /```(?:json|jsonc)?\s*([\s\S]*?)```/gi;
-const SHELL_DIRECTIVE_RE = /^run_(?:shell|bash)(?:\s+([\s\S]+))?$/i;
+const SHELL_FENCE_UNWRAP_RE =
+  /^```(?:bash|sh|zsh|shell|cmd|bat|powershell|ps1)?\s*\r?\n([\s\S]*?)\r?\n```$/;
+const EXPLICIT_SHELL_DIRECTIVE_RE = /^run_(?:shell|bash)(?:\s+([\s\S]+))?$/i;
+const BARE_BASH_DIRECTIVE_RE = /^bash(?:\s+([\s\S]+))$/i;
+const PROSE_BASH_FOLLOWING_WORDS = new Set([
+  "button",
+  "tab",
+  "window",
+  "terminal",
+  "icon",
+  "menu",
+  "prompt",
+  "panel",
+  "session",
+  "app",
+]);
 const FALLBACK_SANITIZED_PLAN =
   "Inspect the visible screen directly and proceed with the next concrete GUI or reply action.";
 
@@ -306,47 +322,99 @@ export function parseWatchCleanupJson(
 }
 
 /**
- * Parses `run_shell <cmd>` or `run_bash <cmd>` when `nextActionPlan` is a shell
- * tool directive.
+ * Parses `run_shell <cmd>`, `run_bash <cmd>`, or `bash <cmd>` (including
+ * multi-line scripts and Heredocs) when `nextActionPlan` is a shell tool directive.
  */
 export function parseShellDirective(plan: string): string | undefined {
   let trimmed = plan.trim();
-  if (
+  const fenced = SHELL_FENCE_UNWRAP_RE.exec(trimmed);
+  if (fenced?.[1] !== undefined) {
+    trimmed = fenced[1].trim();
+  } else if (
     !trimmed.includes("\n") &&
     ((trimmed.startsWith("`") && trimmed.endsWith("`")) ||
       (trimmed.startsWith('"') && trimmed.endsWith('"')))
   ) {
     trimmed = trimmed.slice(1, -1).trim();
   }
-  if (trimmed.includes("\n")) return undefined;
-  const match = SHELL_DIRECTIVE_RE.exec(trimmed);
-  if (!match) return undefined;
-  return (match[1] ?? "").trim();
+  if (!trimmed) return undefined;
+
+  const explicit = EXPLICIT_SHELL_DIRECTIVE_RE.exec(trimmed);
+  if (explicit) {
+    return (explicit[1] ?? "").trim();
+  }
+
+  const bareBash = BARE_BASH_DIRECTIVE_RE.exec(trimmed);
+  if (bareBash?.[1]) {
+    const body = bareBash[1].trim();
+    const firstWord = body.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
+    if (firstWord && !PROSE_BASH_FOLLOWING_WORDS.has(firstWord)) {
+      return body;
+    }
+  }
+  return undefined;
 }
+
+const HEREDOC_START_RE = /<<-?\s*(?:(['"])([A-Za-z_]\w*)\1|([A-Za-z_]\w*))/;
 
 /**
  * Strips any unexecuted Slow-gear tool directive (`recall_history`,
- * `run_shell`, or `run_bash`) before handing `nextActionPlan` to Fast gear.
+ * `run_shell`, `run_bash`, or `bash`, including multi-line scripts and Heredocs)
+ * before handing `nextActionPlan` to Fast gear.
  */
 export function sanitizeSlowPlanForFastGear(plan: string): string {
   const trimmed = plan.trim();
   if (!trimmed) return "";
+  if (parseRecallDirective(trimmed) !== undefined) {
+    return FALLBACK_SANITIZED_PLAN;
+  }
   if (
-    parseRecallDirective(trimmed) !== undefined ||
+    SHELL_FENCE_UNWRAP_RE.test(trimmed) &&
     parseShellDirective(trimmed) !== undefined
   ) {
     return FALLBACK_SANITIZED_PLAN;
   }
-  const keptLines = trimmed
-    .split(/\r?\n/)
-    .filter((line) => {
-      const candidate = line.trim();
-      if (!candidate) return true;
-      return (
-        parseRecallDirective(candidate) === undefined &&
-        parseShellDirective(candidate) === undefined
-      );
-    });
+
+  const lines = trimmed.split(/\r?\n/);
+  const keptLines: string[] = [];
+  let inMultilineShell = false;
+  let heredocDelimiter: string | undefined;
+
+  for (const line of lines) {
+    const candidate = line.trim();
+    if (heredocDelimiter !== undefined) {
+      if (candidate === heredocDelimiter) {
+        heredocDelimiter = undefined;
+        inMultilineShell = false;
+      }
+      continue;
+    }
+    if (inMultilineShell) {
+      if (!candidate) continue;
+      if (parseLiveLine(candidate).type === "command") {
+        inMultilineShell = false;
+      } else {
+        continue;
+      }
+    }
+    if (!candidate) {
+      if (keptLines.length > 0) keptLines.push(line);
+      continue;
+    }
+    if (parseRecallDirective(candidate) !== undefined) {
+      continue;
+    }
+    if (parseShellDirective(candidate) !== undefined) {
+      const heredoc = HEREDOC_START_RE.exec(candidate);
+      if (heredoc) {
+        heredocDelimiter = heredoc[2] ?? heredoc[3];
+      }
+      inMultilineShell = true;
+      continue;
+    }
+    keptLines.push(line);
+  }
+
   const joined = keptLines.join("\n").trim();
   return joined.length > 0 ? joined : FALLBACK_SANITIZED_PLAN;
 }
@@ -377,31 +445,6 @@ function formatDecisionWireText(
     should_continue: decision.shouldContinue,
     next_action_plan: decision.nextActionPlan,
   });
-}
-
-function formatProbeToShellResult(
-  probeRes: ProbeExecutionResult,
-): LiveShellExecutionResult {
-  const data = probeRes.data;
-  const stdout =
-    typeof data?.stdout === "string" ? data.stdout : undefined;
-  const stderr =
-    typeof data?.stderr === "string" ? data.stderr : undefined;
-  const exitCode =
-    typeof data?.exitCode === "number" || data?.exitCode === null
-      ? data.exitCode
-      : undefined;
-  const timedOut =
-    typeof data?.timedOut === "boolean" ? data.timedOut : undefined;
-  return {
-    ok: probeRes.ok,
-    summary: probeRes.summary,
-    ...(stdout !== undefined ? { stdout } : {}),
-    ...(stderr !== undefined ? { stderr } : {}),
-    ...(exitCode !== undefined ? { exitCode } : {}),
-    ...(timedOut !== undefined ? { timedOut } : {}),
-    ...(probeRes.reason !== undefined ? { reason: probeRes.reason } : {}),
-  };
 }
 
 function formatShellOutputForPrompt(res: LiveShellExecutionResult): string {
@@ -438,6 +481,7 @@ export class SlowGear {
   readonly #metrics: LiveMetricsSink | undefined;
   readonly #clock: LiveClock;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
+  readonly #getMode: () => SkydiveMode;
 
   constructor(options: SlowGearOptions) {
     this.#model = options.model;
@@ -448,28 +492,12 @@ export class SlowGear {
     this.#metrics = options.metrics;
     this.#clock = options.clock ?? Date.now;
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
-
-    if (options.shellRunner) {
-      this.#shellRunner = options.shellRunner;
-    } else {
-      const probeExecutor = new ReadOnlyProbeExecutor({
-        allowShellProbe: true,
-        shellTimeoutMs: this.#params.slowShellTimeoutMs,
-        ...(this.#sessionDir ? { workspaceRoot: this.#sessionDir } : {}),
+    this.#getMode = options.getMode ?? (() => "drive");
+    this.#shellRunner =
+      options.shellRunner ??
+      createSafeBashRunner({
+        defaultCwd: this.#sessionDir ?? os.homedir(),
       });
-      this.#shellRunner = async (command, runOpts) => {
-        const probeRes = await probeExecutor.execute(
-          {
-            kind: "shell",
-            command,
-            ...(runOpts.cwd ? { cwd: runOpts.cwd } : {}),
-            timeoutMs: runOpts.timeoutMs,
-          },
-          { signal: runOpts.signal },
-        );
-        return formatProbeToShellResult(probeRes);
-      };
-    }
   }
 
   setModel(model: LiveModel): void {
@@ -514,6 +542,7 @@ export class SlowGear {
       postFrame: frameDims,
       warnings: input.warnings,
       coordinateSpace: this.#getCoordinateSpace(),
+      surfaceMode: this.#getMode(),
       ...(this.#history.timeBounds()
         ? { historyRange: this.#history.timeBounds() }
         : {}),
