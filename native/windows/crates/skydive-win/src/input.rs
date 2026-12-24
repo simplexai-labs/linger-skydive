@@ -564,15 +564,26 @@ impl Guard<'_> {
             self.verify(Some(end), None)?;
         }
         self.move_to(start)?;
-        self.wait(10)?;
+        self.wait(6)?;
         self.verify(Some(start), None)?;
         self.on_target(start)?;
         held.down(Button::Left, self, Some(start))?;
-        self.wait(8)?;
-        for &pt in &waypoints[1..] {
+        let tail = &waypoints[1..];
+        let total_budget = Duration::from_millis(110);
+        let drag_t0 = Instant::now();
+        let count = tail.len().max(1) as u64;
+        for (idx, &pt) in tail.iter().enumerate() {
             self.check(Some(pt))?;
             self.move_to(pt)?;
-            thread::sleep(Duration::from_millis(3));
+            let target_ms = (total_budget.as_millis() as u64 * (idx as u64 + 1)) / count;
+            let elapsed_ms = drag_t0.elapsed().as_millis() as u64;
+            // Windows default timer quantum is ~15.6ms; only sleep when >= 16ms ahead of schedule
+            // so 80..256 Catmull-Rom waypoints complete smoothly in ~110..145ms instead of N * 15.6ms.
+            if elapsed_ms + 16 <= target_ms {
+                thread::sleep(Duration::from_millis(1));
+            } else {
+                thread::yield_now();
+            }
             self.hooks.check()?;
         }
         self.on_target(end)?;
