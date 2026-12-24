@@ -8,7 +8,7 @@ use std::{
     collections::VecDeque,
     mem::size_of,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender},
         Arc, Mutex,
     },
@@ -87,7 +87,6 @@ pub struct AudioEngine {
     mic_rx: Receiver<Vec<u8>>,
     tts_queue: Arc<Mutex<TtsQueue>>,
     events_rx: Receiver<(&'static str, Value)>,
-    latest_gen: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -98,7 +97,6 @@ impl AudioEngine {
         let (mic_tx, mic_rx) = sync_channel::<Vec<u8>>(64);
         let tts_queue = Arc::new(Mutex::new(TtsQueue::default()));
         let (events_tx, events_rx) = sync_channel::<(&'static str, Value)>(32);
-        let latest_gen = Arc::new(AtomicU64::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         {
@@ -112,11 +110,10 @@ impl AudioEngine {
 
         {
             let queue = tts_queue.clone();
-            let gen_ref = latest_gen.clone();
             let stop = shutdown.clone();
             let _ = thread::Builder::new()
                 .name("wasapi-tts".into())
-                .spawn(move || unsafe { tts_worker(queue, events_tx, gen_ref, stop) });
+                .spawn(move || unsafe { tts_worker(queue, events_tx, stop) });
         }
 
         Self {
@@ -125,7 +122,6 @@ impl AudioEngine {
             mic_rx,
             tts_queue,
             events_rx,
-            latest_gen,
             shutdown,
         }
     }
@@ -191,10 +187,6 @@ impl AudioEngine {
             q.samples.clear();
             q.clear_requested = true;
         }
-    }
-
-    pub fn playback_gen(&self) -> u64 {
-        self.latest_gen.load(Ordering::SeqCst)
     }
 }
 
@@ -285,7 +277,6 @@ unsafe fn mic_worker(
                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
                     .is_err()
                 {
-                    packet_frames = 0;
                     break;
                 }
                 let byte_count = (num_frames as usize) * size_of::<i16>();
@@ -314,7 +305,6 @@ unsafe fn mic_worker(
 unsafe fn tts_worker(
     queue: Arc<Mutex<TtsQueue>>,
     events_tx: SyncSender<(&'static str, Value)>,
-    latest_gen: Arc<AtomicU64>,
     shutdown: Arc<AtomicBool>,
 ) {
     if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -466,7 +456,6 @@ unsafe fn tts_worker(
                     q.speaking = true;
                     q.playback_gen = q.playback_gen.saturating_add(1);
                     q.played_samples = 0;
-                    latest_gen.store(q.playback_gen, Ordering::SeqCst);
                     started_event = Some(q.playback_gen);
                 }
                 chunk_samples.reserve(take_n);
@@ -528,11 +517,16 @@ mod tests {
     #[test]
     fn pcm16_24k_format_has_consistent_alignment() {
         let fmt = pcm16_mono_24k_format();
-        assert_eq!(fmt.nChannels, 1);
-        assert_eq!(fmt.nSamplesPerSec, 24_000);
-        assert_eq!(fmt.wBitsPerSample, 16);
-        assert_eq!(fmt.nBlockAlign, 2);
-        assert_eq!(fmt.nAvgBytesPerSec, 48_000);
+        let channels = fmt.nChannels;
+        let sample_rate = fmt.nSamplesPerSec;
+        let bits = fmt.wBitsPerSample;
+        let block_align = fmt.nBlockAlign;
+        let avg_bytes = fmt.nAvgBytesPerSec;
+        assert_eq!(channels, 1);
+        assert_eq!(sample_rate, 24_000);
+        assert_eq!(bits, 16);
+        assert_eq!(block_align, 2);
+        assert_eq!(avg_bytes, 48_000);
         assert_eq!(MIC_CHUNK_BYTES, 480 * 2);
     }
 }
