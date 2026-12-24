@@ -642,12 +642,28 @@ impl Session {
                 }
                 continue;
             }
-            let current = b.capture()?;
-            self.safe(&current)?;
-            let display_valid = if self.window_only {
-                expected.matches(&current)
+            let owned_current;
+            let current = if !self.window_only {
+                if let Some(latest) = self
+                    .history
+                    .back()
+                    .filter(|p| p.at.elapsed() <= Duration::from_millis(250))
+                {
+                    b.check_input()?;
+                    &latest.frame
+                } else {
+                    owned_current = b.capture()?;
+                    &owned_current
+                }
             } else {
-                expected.same_display(&current)
+                owned_current = b.capture()?;
+                &owned_current
+            };
+            self.safe(current)?;
+            let display_valid = if self.window_only {
+                expected.matches(current)
+            } else {
+                expected.same_display(current)
             };
             if !display_valid {
                 return Err("stale_display_frame");
@@ -670,7 +686,7 @@ impl Session {
                     let px = point["x"].as_f64().ok_or("bad_point")?;
                     let py = point["y"].as_f64().ok_or("bad_point")?;
                     if self.window_only {
-                        expected.verify_point(&current, px, py)?;
+                        expected.verify_point(current, px, py)?;
                     } else {
                         let [rx, ry, rw, rh] = current.rect;
                         if px < rx as f64

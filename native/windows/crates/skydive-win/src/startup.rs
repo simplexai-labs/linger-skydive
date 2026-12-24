@@ -507,9 +507,11 @@ impl Target {
                         return Err("stale_display_frame");
                     }
                     let hit_hwnd = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-                    if !hit_hwnd.is_invalid() {
+                    if !hit_hwnd.is_invalid() && hit_hwnd != self.hwnd {
                         if let Ok(hit_pid) = owner(hit_hwnd) {
-                            let _ = process_name_for_monitor(hit_pid, hit_hwnd)?;
+                            if hit_pid != self.pid {
+                                let _ = process_name_for_monitor(hit_pid, hit_hwnd)?;
+                            }
                         }
                     }
                 }
