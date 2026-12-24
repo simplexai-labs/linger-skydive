@@ -302,8 +302,10 @@ try:
         time.sleep(0.1)
     assert btn_frame, "FixtureApp did not emit ready event"
 
+    session_id = "smoke-sess-1"
+    lease_epoch = 1
     send_ws_text(conn, make_env("session.created", {
-        "session_id": "smoke-sess-1",
+        "session_id": session_id,
         "mode": "dry-run",
         "protocol_version": 1,
         "capabilities": [
@@ -314,13 +316,44 @@ try:
             "audio_pcm16_24k",
             "settings",
             "permissions",
+            "lease.actuator_epoch",
         ],
         "protected_bundle_ids": [],
+    }))
+    send_ws_text(conn, make_env("session.lease", {
+        "session_id": session_id,
+        "owner": "skydive",
+        "lease_id": "smoke-lease-1",
+        "epoch": lease_epoch,
+        "expires_at_ms": time.time() * 1000.0 + 30_000.0,
     }))
 
     got_jpeg = False
     got_meta = False
     got_ax = False
+    latest_frame = {}
+
+    def is_number(val):
+        return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+    def record_frame_meta(d):
+        capture_mono = d.get("capture_monotonic_ms")
+        if (
+            d.get("width", 0) > 0
+            and d.get("height", 0) > 0
+            and d.get("frame_gen", 0) >= 1
+            and is_number(capture_mono)
+            and capture_mono > 0
+        ):
+            latest_frame["seq"] = int(d.get("seq", 1))
+            latest_frame["frame_gen"] = int(d["frame_gen"])
+            latest_frame["capture_monotonic_ms"] = float(capture_mono)
+            capture_ntp = d.get("capture_ntp_ms")
+            if is_number(capture_ntp):
+                latest_frame["capture_ntp_ms"] = float(capture_ntp)
+            return True
+        return False
+
     deadline = time.time() + 6.0
     while time.time() < deadline and not (got_jpeg and got_meta and got_ax):
         r, _, _ = select.select([conn], [], [], 0.5)
@@ -344,7 +377,7 @@ try:
                     and "display_id" in displays[0]
                     and "scale" in displays[0]
                 )
-                if d.get("width", 0) > 0 and d.get("height", 0) > 0 and d.get("frame_gen", 0) >= 1 and display_shape_ok:
+                if display_shape_ok and record_frame_meta(d):
                     got_meta = True
             elif msg["type"] == "ax.elements":
                 raw_dump = json.dumps(msg["data"])
@@ -353,11 +386,33 @@ try:
                     got_ax = True
 
     assert got_jpeg, "Expected >= 1 ScreenCaptureKit JPEG frame"
-    assert got_meta, "Expected valid media.frame.meta with width>0, height>0, frame_gen>=1 and displays[].rect[4]"
+    assert got_meta and latest_frame, "Expected valid media.frame.meta with width>0, height>0, frame_gen>=1, capture_monotonic_ms>0 and displays[].rect[4]"
     assert got_ax, "Fixture button and public input missing from ax.elements"
     print("  [ok] Real SCStream JPEG frame, media.frame.meta & AX snapshot (AXSecureTextField omitted) verified")
 
     results = {}
+
+    def command_frame_fields(include_lease=False):
+        fields = {
+            "frame_seq": latest_frame["seq"],
+            "frame_gen": latest_frame["frame_gen"],
+            "input_capture_monotonic_ms": latest_frame["capture_monotonic_ms"],
+        }
+        if "capture_ntp_ms" in latest_frame:
+            fields["input_capture_ntp_ms"] = latest_frame["capture_ntp_ms"]
+        if include_lease:
+            fields["lease_epoch"] = lease_epoch
+        return fields
+
+    def drain_pending_frames():
+        while select.select([conn], [], [], 0.0)[0]:
+            op, payload = read_ws_frame(conn)
+            if op == 0x1:
+                msg = json.loads(payload.decode("utf-8"))
+                if msg["type"] == "media.frame.meta":
+                    record_frame_meta(msg["data"])
+                elif msg["type"] == "computer.command.results":
+                    results[msg["data"]["cmd_id"]] = msg["data"]
 
     def await_results(expected_ids, timeout_s=4.0):
         deadline = time.time() + timeout_s
@@ -368,17 +423,19 @@ try:
             op, payload = read_ws_frame(conn)
             if op == 0x1:
                 msg = json.loads(payload.decode("utf-8"))
-                if msg["type"] == "computer.command.results":
+                if msg["type"] == "media.frame.meta":
+                    record_frame_meta(msg["data"])
+                elif msg["type"] == "computer.command.results":
                     results[msg["data"]["cmd_id"]] = msg["data"]
 
     # Dry-run click with omitted target.space (defaults to global points) must succeed with 0 clicks on FixtureApp
+    drain_pending_frames()
     cx = btn_frame[0] + btn_frame[2] / 2.0
     cy = btn_frame[1] + btn_frame[3] / 2.0
     send_ws_text(conn, make_env("computer.commands", {
         "cmd_id": "smoke-dry-1",
         "mode": "dry-run",
-        "frame_seq": 1,
-        "frame_gen": 1,
+        **command_frame_fields(),
         "cmds": [{
             "line": f"click {int(cx)} {int(cy)}",
             "verb": "click",
@@ -390,8 +447,7 @@ try:
     send_ws_text(conn, make_env("computer.commands", {
         "cmd_id": "smoke-dry-norm",
         "mode": "dry-run",
-        "frame_seq": 1,
-        "frame_gen": 1,
+        **command_frame_fields(),
         "cmds": [{
             "line": "click 500 500",
             "verb": "click",
@@ -410,8 +466,7 @@ try:
     send_ws_text(conn, make_env("computer.commands", {
         "cmd_id": "smoke-guide-1",
         "mode": "guide",
-        "frame_seq": 1,
-        "frame_gen": 1,
+        **command_frame_fields(),
         "cmds": [{
             "line": f"click {int(cx)} {int(cy)}",
             "verb": "click",
@@ -423,8 +478,7 @@ try:
     send_ws_text(conn, make_env("computer.commands", {
         "cmd_id": "smoke-guide-2",
         "mode": "guide",
-        "frame_seq": 1,
-        "frame_gen": 1,
+        **command_frame_fields(),
         "cmds": [{
             "line": f"circle {int(cx)} {int(cy)} 32",
             "verb": "circle",
@@ -443,8 +497,7 @@ try:
     send_ws_text(conn, make_env("computer.commands", {
         "cmd_id": "smoke-bg-1",
         "mode": "background",
-        "frame_seq": 1,
-        "frame_gen": 1,
+        **command_frame_fields(include_lease=True),
         "cmds": [{
             "line": "press cmd+space",
             "verb": "press",
