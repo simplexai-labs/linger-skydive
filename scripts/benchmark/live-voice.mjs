@@ -140,20 +140,10 @@ async function run(id, test, rep) {
             provider: "codex-cli",
             model: cfg.model,
             supportsVision: false,
-            async *planStream(input, signal) {
-              if (
-                input.purpose !== "voice_intent" ||
-                input.mode !== "dry-run" ||
-                input.frameJpeg
-              )
-                throw new Error("Expected a text-only voice adapter call");
+            async *planStream() {
               log("adapter");
-              yield* liveModel.streamFast(
-                [
-                  { role: "system", content: input.systemPrompt },
-                  { role: "user", content: input.userText },
-                ],
-                signal,
+              throw new Error(
+                "Local launch fixtures must not call the subscription",
               );
             },
           },
@@ -255,6 +245,11 @@ async function run(id, test, rep) {
   } else log("cutoff");
   await host.stop();
   await prior;
+  if (
+    mode === "adapter" &&
+    trace.some((e) => e.type === "adapter" || e.type === "fast")
+  )
+    throw new Error("Unexpected model call on " + name);
   return { id, mode, rep, name, kind, target, anchor, trace };
 }
 for (let rep = 0; rep < Number(reps); rep++) {

@@ -25,22 +25,23 @@ const apps = new Map<string, string>([
   ["vs code", "Visual Studio Code"],
   ["visual studio code", "Visual Studio Code"],
 ]);
-// Resolve indirect requests to a single known app before asking for confirmation.
-export function indirectVoiceApp(raw: string): string | undefined {
-  if (raw.length > 128) return;
-  const text = raw
-    .trim()
-    .replace(/[。.!！]+$/u, "")
-    .trim();
+
+// Match the entire launch clause. A mention, status question, or choice
+// between several apps must never resolve to a single launch.
+function launchApp(head: string): string | undefined {
+  if (head.length > 128) return;
   const name =
-    /^(?:(?:\u8bf7|\u9ebb\u70e6\u4f60?|\u5e2e\u6211|\u7ed9\u6211|\u80fd\u4e0d\u80fd|\u53ef\u4ee5|\u5e2e\u5fd9|\u8bf7\u4f60|\u5148)\s*){0,3}(?:\u628a|\u5c06)?\s*(.+?)\s*(?:\u6253\u5f00|\u542f\u52a8|\u8c03\u51fa\u6765|\u8c03\u5230\u524d\u53f0|\u5207\u5230\u524d\u53f0|\u5524\u8d77)(?:\u4e00\u4e0b)?(?:\u597d\u5417|\u5427|\u5417)?$/u.exec(
-      text,
+    /^(?:(?:请(?:帮我|你)?|帮我|麻烦你?|给我|先)\s*){0,2}(?:打开|启动|切换到|切到|调出|唤醒)\s*(.+)$/u.exec(
+      head,
     )?.[1] ??
-    /^(?:(?:\u8bf7|\u9ebb\u70e6\u4f60?|\u5e2e\u6211|\u7ed9\u6211|\u80fd\u4e0d\u80fd|\u53ef\u4ee5|\u8bf7\u4f60|\u5148)\s*){1,3}(?:\u6253\u5f00|\u542f\u52a8|\u8c03\u51fa|\u5207\u5230|\u5524\u8d77)\s*(.+?)$/u.exec(
-      text,
+    /^(?:(?:麻烦你?|请你?|帮我|帮忙|给我|先)\s*){0,2}(?:把|将)\s*(.+?)\s*(?:打开|启动|调出来|调到前台|切到前台|唤醒)(?:一下)?(?:吧|好吗)?$/u.exec(
+      head,
     )?.[1] ??
-    /^(?:can you |could you |would you |please )?(?:please )?(?:bring up|pull up|switch to|open|launch) (.+?)$/iu.exec(
-      text,
+    /^(?:可以|能不能)(?:帮我)?把\s*(.+?)\s*(?:打开|启动|调出来)(?:一下)?(?:吗)?$/u.exec(
+      head,
+    )?.[1] ??
+    /^(?:(?:can|could|would) you )?(?:please )?(?:bring up|pull up|switch to|open|launch)\s+(.+)$/iu.exec(
+      head,
     )?.[1];
   return name ? apps.get(name.trim().toLowerCase()) : undefined;
 }
@@ -49,11 +50,11 @@ export function indirectVoiceApp(raw: string): string | undefined {
 // separates clauses when the recognizer emits no punctuation.
 function markAppBoundary(text: string): string {
   const match =
-    /^((?:\u8bf7(?:\u5e2e\u6211)?|\u5e2e\u6211)?(?:\u6253\u5f00|\u542f\u52a8|\u5207\u6362\u5230|\u5207\u5230)\s*)(.+?)(\u5e2e\u6211(?:\u67e5|\u627e|\u641c|\u770b)|\u67e5\u627e|\u641c\u7d22|\u67e5\u770b|\u627e\u4e00\u4e0b|\u770b\u770b|\u663e\u793a)(.+)$/u.exec(
+    /^(.+?)(帮我(?:查|找|搜|看)|查找|搜索|查看|找一下|看看|显示)(.+)$/u.exec(
       text,
     );
-  if (!match || !apps.has(match[2]!.trim().toLowerCase())) return text;
-  return match[1]! + match[2]! + "，" + match[3]! + match[4]!;
+  if (!match || !launchApp(match[1]!)) return text;
+  return match[1]! + "，" + match[2]! + match[3]!;
 }
 
 const boundary =
@@ -117,9 +118,10 @@ export function readVoiceClause(raw: string): VoiceClause {
     // known preparation may bypass it. Don't authorize a nested quotation.
     if (
       interruptionTail(tail) === undefined &&
-      /^(?:(?:\u8bf7|\u5e2e\u6211|\u5148|\u518d|please\s+)){0,3}(?:\u6253\u5f00|\u542f\u52a8|\u5207\u5230|\u5207\u6362\u5230|open\s|launch\s|focus\s|\u70b9\u51fb\u641c\u7d22\u6846)/iu.test(
-        tail,
-      )
+      (launchApp(tail) ||
+        /^(?:(?:\u8bf7|\u5e2e\u6211|\u5148|\u518d|please\s+)){0,3}(?:\u6253\u5f00|\u542f\u52a8|\u5207\u5230|\u5207\u6362\u5230|open\s|launch\s|focus\s|\u70b9\u51fb\u641c\u7d22\u6846)/iu.test(
+          tail,
+        ))
     ) {
       const next = readVoiceClause(tail.replace(/^(?:\u5148|\u518d)/u, ""));
       if (next.prep && !next.rest) return { ...next, corrected: true };
@@ -141,7 +143,8 @@ export function readVoiceClause(raw: string): VoiceClause {
     const app = apps.get(replacement[1]!.trim().toLowerCase());
     if (app) return { ...result, corrected: true, prep: { kind: "app", app } };
   }
-  const pieces = text.split(correction);
+  // "Switch to" can itself be the first verb of an explicit launch.
+  const pieces = launchApp(text) ? [text] : text.split(correction);
   const corrected = pieces.length > 1;
   const last = pieces.at(-1)!.trim();
   if (
@@ -211,18 +214,12 @@ export function readVoiceClause(raw: string): VoiceClause {
           ),
       )
     : "";
-  const open =
-    /^(?:\u6253\u5f00|\u5207\u6362\u5230|\u5207\u5230|\u542f\u52a8|open\s+|launch\s+)\s*(.+)$/iu.exec(
-      head,
-    );
   const revisingApp =
-    corrected &&
-    /^(?:\u8bf7|\u5e2e\u6211|please\s+)?(?:\u6253\u5f00|\u542f\u52a8|\u5207\u5230|\u5207\u6362\u5230|open\s+|launch\s+)/iu.test(
-      text,
-    );
+    corrected && launchApp(clean(pieces[0]!.split(boundary)[0]!));
   const app =
     !corrected || revisingApp
-      ? apps.get((open?.[1] ?? (revisingApp ? head : "")).trim().toLowerCase())
+      ? (launchApp(head) ??
+        (revisingApp ? apps.get(head.toLowerCase()) : undefined))
       : undefined;
   if (app)
     return {

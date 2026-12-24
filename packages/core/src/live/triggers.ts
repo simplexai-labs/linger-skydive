@@ -15,10 +15,8 @@ import {
 } from "../voice/clause-tracker.js";
 import {
   VoiceLaunchGuard,
-  type VoiceConfirmation,
   blockedVoicePartial,
-  routeVoiceLaunch,
-  type VoiceLaunchRoute,
+  localLaunchApp,
 } from "../voice/launch-guard.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
@@ -58,7 +56,6 @@ export interface LiveTriggerTarget {
 export interface LiveTriggerRouterOptions {
   readonly loop?: LiveTriggerTarget;
   readonly target?: LiveTriggerTarget;
-  readonly confirmLaunch?: VoiceConfirmation;
   readonly canDispatchVoice?: () => boolean;
   readonly platform?: SpeculativePlatform;
   readonly params?: Partial<LiveParams>;
@@ -398,7 +395,7 @@ export class LiveTriggerRouter {
   #consecutiveWatchNoops = 0;
   #inputGeneration = 0;
 
-  readonly #launchGuard: VoiceLaunchGuard;
+  readonly #launchGuard = new VoiceLaunchGuard();
   readonly #canDispatch: () => boolean;
   #clauses = new ClauseTracker();
   #revision = 0;
@@ -418,7 +415,6 @@ export class LiveTriggerRouter {
   #inFlightInstantPromise: Promise<void> | undefined;
 
   constructor(options: LiveTriggerRouterOptions = {}) {
-    this.#launchGuard = new VoiceLaunchGuard(options.confirmLaunch);
     this.#canDispatch = options.canDispatchVoice ?? (() => true);
     this.#loop = options.loop ?? options.target;
     this.#platform =
@@ -660,10 +656,11 @@ export class LiveTriggerRouter {
         }
       }
     }
-    const route = routeVoiceLaunch(text.trim(), clause);
+    const app = localLaunchApp(text.trim(), clause);
     if (
       clause.control !== "listen" ||
       blockedVoicePartial.test(text) ||
+      (!app && /[吗么]$/u.test(cleaned)) ||
       isDestructiveOrIrreversibleUtterance(text) ||
       /算了|先停|停一下|暂停|\b(?:stop|cancel)\b/iu.test(cleaned)
     ) {
@@ -687,21 +684,21 @@ export class LiveTriggerRouter {
       }
       return { action: "pushed_live_note" };
     }
-    if (this.#instantExecutor && route) {
+    if (this.#instantExecutor && app) {
       this.#queuedPartial = undefined;
       if (!this.#canDispatch()) {
         this.#launchGuard.cancel();
         return { action: "blocked_partial" };
       }
       const instant = matchInstantLiveCommand(
-        "open " + route.app,
+        "open " + app,
         this.#platform,
       );
       if (!instant || instant.command.verb !== "open_app") {
         this.#launchGuard.cancel();
         return { action: "blocked_partial" };
       }
-      if (this.#lastApp === route.app) {
+      if (this.#lastApp === app) {
         this.#launchGuard.cancel();
         return { action: "deduplicated_instant", command: instant.command };
       }
@@ -710,16 +707,12 @@ export class LiveTriggerRouter {
         return { action: "blocked_partial" };
       }
       const commit = () =>
-        this.#commitLaunch(route, instant.command, cleaned, generation);
+        this.#commitLaunch(app, instant.command, cleaned, generation);
       // A confirmed audio revision or an explicit takeover can run now.
       // Otherwise arm a cancellable timer even if ASR never sends a second partial.
-      if (
-        route.kind === "confirm" ||
-        (!update.stable && !(cue && this.#interrupted))
-      ) {
+      if (!update.stable && !(cue && this.#interrupted)) {
         this.#launchGuard.observe(
-          cleaned,
-          route,
+          app,
           () => {
             if (
               this.#escPaused ||
@@ -824,24 +817,24 @@ export class LiveTriggerRouter {
   }
 
   async #commitLaunch(
-    route: VoiceLaunchRoute,
+    app: string,
     command: LiveCommand,
     text: string,
     generation: number,
   ): Promise<LivePartialRouteOutcome> {
     if (
       generation !== this.#utteranceId ||
-      this.#lastApp === route.app ||
+      this.#lastApp === app ||
       !this.#canDispatch()
     )
       return { action: "stale_partial" };
-    this.#lastApp = route.app;
+    this.#lastApp = app;
     this.#receipt = undefined;
     const ok = await this.#runInstantTracked(command, text, () => {
-      if (generation === this.#utteranceId && this.#lastApp === route.app)
-        this.#receipt = { app: route.app, command };
+      if (generation === this.#utteranceId && this.#lastApp === app)
+        this.#receipt = { app, command };
     });
-    if (ok && generation === this.#utteranceId && this.#lastApp === route.app) {
+    if (ok && generation === this.#utteranceId && this.#lastApp === app) {
       return { action: "executed_instant", command };
     }
     return { action: "blocked_partial" };
@@ -905,38 +898,33 @@ export class LiveTriggerRouter {
         ? JSON.stringify({ kind: "app", app: this.#receipt.app })
         : undefined,
     );
-    const route = routeVoiceLaunch(final, clause);
+    const app = localLaunchApp(final, clause);
     // A final may be the first complete target (or the first explicit edit).
-    // Only use locally grounded standalone launches, never indirect guesses.
     if (
       this.#lastText &&
       this.#instantExecutor &&
-      route?.kind === "rule" &&
+      app &&
       !clause.rest &&
       !isDestructiveOrIrreversibleUtterance(trimmed) &&
-      this.#lastApp !== route.app &&
+      this.#lastApp !== app &&
       this.#canDispatch()
     ) {
       const instant = matchInstantLiveCommand(
-        "open " + route.app,
+        "open " + app,
         this.#platform,
       );
       if (instant?.command.verb === "open_app") {
         if (this.#loop.interruptForVoice && this.#loop.state !== "idle") {
           this.#cutover = this.#loop.interruptForVoice();
         }
-        await this.#commitLaunch(route, instant.command, final, generation);
+        await this.#commitLaunch(app, instant.command, final, generation);
         if (generation !== this.#utteranceId)
           return this.#loop.supersededVoice?.();
       }
     }
     const receipt = this.#receipt;
     this.onUtteranceStart();
-    if (
-      receipt &&
-      route?.app === receipt.app &&
-      !blockedVoicePartial.test(trimmed)
-    ) {
+    if (receipt && app === receipt.app) {
       if (clause.rest) return this.#loop.submitTask(clause.rest, "voice");
       return this.#loop.submitTask(final, "voice", receipt.command);
     }
