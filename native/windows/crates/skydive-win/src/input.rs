@@ -489,9 +489,10 @@ impl Guard<'_> {
             0,
         )])?;
         let posted = Instant::now();
-        while prior != p && cursor()? == prior && posted.elapsed() < Duration::from_millis(30) {
+        while prior != p && cursor()? == prior && posted.elapsed() < Duration::from_millis(25) {
             self.check(Some(p))?;
-            thread::sleep(Duration::from_millis(1));
+            std::hint::spin_loop();
+            thread::yield_now();
         }
         self.on_target(p)
     }

@@ -1366,7 +1366,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     exec.dispose();
   });
 
-  it("uses parenthesized (X, Y) norm1000 prompt templates, parses every command form, strengthens scroll sign, and omits pixel dims in slowReflectTurn", async () => {
+  it("uses space-separated X Y norm1000 prompt templates, parses both bare and parenthesized (X, Y) command forms, strengthens scroll sign, and omits pixel dims in slowReflectTurn", async () => {
     const { buildLiveSystemPrompt, slowReflectTurn } = await import("./prompts.js");
     const { parseLiveLine } = await import("./grammar.js");
 
@@ -1375,17 +1375,17 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       coordinateSpace: "norm1000",
     });
     expect(normPrompt).toContain(
-      "move (X, Y) | click (X, Y) [left|right|middle] | double_click (X, Y) | right_click (X, Y)",
+      "move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y",
     );
     expect(normPrompt).toContain(
-      "drag (X1, Y1) (X2, Y2) | mouse_down (X, Y) | mouse_up (X, Y)",
+      "drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y",
     );
-    expect(normPrompt).toContain("scroll (X, Y) DX DY");
+    expect(normPrompt).toContain("scroll X Y DX DY");
     expect(normPrompt).toContain("DY > 0 positive number scrolls DOWN");
     expect(normPrompt).toContain("DY < 0 negative number scrolls UP");
-    expect(normPrompt).toContain("circle (CX, CY) R color=…");
-    expect(normPrompt).toContain("ellipse (CX, CY) RX RY [ANGLE] color=…");
-    expect(normPrompt).toContain('label (X, Y) "text"');
+    expect(normPrompt).toContain("circle CX CY R color=…");
+    expect(normPrompt).toContain("ellipse CX CY RX RY [ANGLE] color=…");
+    expect(normPrompt).toContain('label X Y "text"');
 
     // Every parenthesized command form parses cleanly through parseLiveLine.
     const samples: Array<{
@@ -1481,8 +1481,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       { seq: 12, width: 1152, height: 648 },
       "norm1000",
     );
-    expect(normResNote).toContain("(0, 0) = top-left");
-    expect(normResNote).toContain("(1000, 1000) = bottom-right");
+    expect(normResNote).toContain("0 0 = top-left");
+    expect(normResNote).toContain("1000 1000 = bottom-right");
     expect(normResNote).not.toContain("1152");
     expect(normResNote).not.toContain("648");
 
@@ -1699,10 +1699,10 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     await loop.close();
     expect(res.status).toBe("completed");
     expect(capturedUserTexts.length).toBeGreaterThanOrEqual(2);
-    // Must normalize [576, 324] against frame1 (1152x648) -> (500, 500),
-    // NOT against frame2 (1084x704) -> (531, 460).
+    // Must normalize [576, 324] against frame1 (1152x648) -> 500 500,
+    // NOT against frame2 (1084x704) -> 531 460.
     expect(capturedUserTexts[1]).toContain(
-      "Last pointer action landed at (500, 500) (red crosshair).",
+      "Last pointer action landed at 500 500 (red crosshair).",
     );
   });
 
