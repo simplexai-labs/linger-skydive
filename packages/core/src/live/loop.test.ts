@@ -630,6 +630,25 @@ describe("LiveLoop & SlowGear", () => {
     expect(bareDoneRes.status).toBe("completed");
     expect(model.slowRequests).toHaveLength(3);
 
+    // When no screenshot frame is attached (pure voice/text Q&A before screen stream),
+    // bare `done "9604"` completes directly without calling visual Slow gatekeeper.
+    const framelessLoop = new LiveLoop({
+      model,
+      executor,
+      frames: {
+        latest: () => undefined,
+        waitFresh: () => Promise.resolve({ fresh: false }),
+        capture: () => Promise.resolve(undefined),
+      },
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    model.enqueueFast(['done "9604"\n']);
+    const mathRes = await framelessLoop.submitTask("98 * 98?");
+    expect(mathRes.status).toBe("completed");
+    expect(model.slowRequests).toHaveLength(3);
+    await framelessLoop.close();
+
     await loop.close();
   });
 

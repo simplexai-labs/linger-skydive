@@ -1887,7 +1887,9 @@ export class LiveLoop {
       const bareDoneWithoutAction =
         !taskHadAnyNonWaitAction &&
         stepRes.sawDone &&
-        !stepRes.sawEscalate;
+        !stepRes.sawEscalate &&
+        currentFrame !== undefined &&
+        currentFrame.secureInput !== true;
       const overlayOnlySuccess =
         taskHadAnyOverlayAction &&
         !taskHadAnyGuiAction &&
