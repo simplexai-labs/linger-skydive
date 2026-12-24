@@ -1,6 +1,10 @@
 //! Session and process checks. Never request elevated access or change the input desktop.
 use skydive_proto::Result;
-use std::mem::{size_of, size_of_val};
+use std::{
+    mem::{size_of, size_of_val},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use windows::{
     core::{PCWSTR, PWSTR},
     Win32::{
@@ -272,34 +276,62 @@ pub(crate) unsafe fn visible_uncloaked_top_windows(
     out
 }
 
+static PROTECTED_SCAN_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+
 /// Pre-encode `< 1 frame` scan checking whether ANY visible, uncloaked top-level
 /// window on the desktop belongs to a protected credential, security, or password-manager process.
 pub fn has_visible_protected_window() -> bool {
-    unsafe {
-        let mut prev: Option<HWND> = None;
-        for _ in 0..1024 {
-            let Ok(curr) = FindWindowExW(None, prev, PCWSTR::null(), PCWSTR::null()) else {
-                break;
-            };
-            if curr.0.is_null() {
-                break;
+    let found = unsafe { scan_visible_protected_window() };
+    if let Ok(mut slot) = PROTECTED_SCAN_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .try_lock()
+    {
+        *slot = Some((Instant::now(), found));
+    }
+    found
+}
+
+/// Bounded sub-frame cache (`<= max_age`, e.g. `35ms`) used inside high-frequency
+/// Catmull-Rom `drag_waypoints` cursor steps so 80-waypoint strokes don't repeat
+/// 250 full-desktop `OpenProcess` enumerations while still enforcing `< 35ms` detection.
+fn has_visible_protected_window_cached(max_age: Duration) -> bool {
+    if let Ok(slot) = PROTECTED_SCAN_CACHE
+        .get_or_init(|| Mutex::new(None))
+        .try_lock()
+    {
+        if let Some((at, cached)) = *slot {
+            if at.elapsed() <= max_age {
+                return cached;
             }
-            prev = Some(curr);
-            if !window_is_visible_uncloaked(curr) {
-                continue;
-            }
-            let Ok(pid) = owner(curr) else {
-                continue;
-            };
-            match query_process_exe_lowercase(pid) {
-                Some(exe) if protected(&exe) => return true,
-                Some(exe) if exe == "applicationframehost.exe" => {
-                    if frame_host_contains_protected_child(curr) {
-                        return true;
-                    }
+        }
+    }
+    has_visible_protected_window()
+}
+
+unsafe fn scan_visible_protected_window() -> bool {
+    let mut prev: Option<HWND> = None;
+    for _ in 0..1024 {
+        let Ok(curr) = FindWindowExW(None, prev, PCWSTR::null(), PCWSTR::null()) else {
+            break;
+        };
+        if curr.0.is_null() {
+            break;
+        }
+        prev = Some(curr);
+        if !window_is_visible_uncloaked(curr) {
+            continue;
+        }
+        let Ok(pid) = owner(curr) else {
+            continue;
+        };
+        match query_process_exe_lowercase(pid) {
+            Some(exe) if protected(&exe) => return true,
+            Some(exe) if exe == "applicationframehost.exe" => {
+                if frame_host_contains_protected_child(curr) {
+                    return true;
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
     false
@@ -466,7 +498,7 @@ impl Target {
 
     pub fn check(&self, point: Option<POINT>) -> Result<()> {
         if self.unrestricted {
-            if has_visible_protected_window() {
+            if has_visible_protected_window_cached(Duration::from_millis(35)) {
                 return Err("privacy_suppressed");
             }
             if let Some(pt) = point {
