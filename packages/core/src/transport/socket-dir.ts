@@ -8,11 +8,55 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { MAX_SOCKET_PATH_BYTES } from "../protocol/types.js";
 
 export const SOCKET_OWNER_METADATA_FILE = "owner.json";
+export const WINDOWS_NAMED_PIPE_PREFIX = "\\\\.\\pipe\\";
+const MAX_WINDOWS_NAMED_PIPE_CHARS = 256;
 const UNMARKED_STALE_MIN_AGE_MS = 30_000;
+
+export function isWindowsNamedPipePath(socketPath: string): boolean {
+  return socketPath.startsWith(WINDOWS_NAMED_PIPE_PREFIX);
+}
+
+export function buildWindowsNamedPipePath(
+  sessionId: string,
+  socketName = "control.sock",
+  randomSuffix = randomBytes(4).toString("hex"),
+): string {
+  const sanitizedSession =
+    sessionId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 32) || "session";
+  const baseName = socketName
+    .replace(/\.sock$/i, "")
+    .replace(/[^a-zA-Z0-9_-]/g, "")
+    .slice(0, 24);
+  const channelSegment =
+    baseName && baseName !== "control" ? `${baseName}-` : "";
+  const sanitizedSuffix =
+    randomSuffix.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 16) ||
+    randomBytes(4).toString("hex");
+  return `${WINDOWS_NAMED_PIPE_PREFIX}linger-skydive-${channelSegment}${sanitizedSession}-${sanitizedSuffix}`;
+}
+
+export function defaultSocketBaseDir(
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const sysTmp = tmpdir();
+  if (platform === "win32") {
+    return sysTmp;
+  }
+  const worstCase = path.join(
+    sysTmp,
+    "linger-skydive-999999-ffffffff",
+    "settings.sock",
+  );
+  if (Buffer.byteLength(worstCase, "utf8") <= MAX_SOCKET_PATH_BYTES) {
+    return sysTmp;
+  }
+  return "/tmp";
+}
 
 export interface SocketDirOwnerMetadata {
   readonly pid: number;
@@ -28,6 +72,7 @@ export interface SocketDirOptions {
   readonly ownerPid?: number;
   readonly startedAtWallMs?: number;
   readonly cleanupStale?: boolean;
+  readonly platform?: NodeJS.Platform;
 }
 
 export interface SecureSocketLocation {
@@ -62,7 +107,7 @@ function defaultIsProcessAlive(pid: number): boolean {
 export function cleanupStaleSkydiveSocketDirs(
   options: CleanupStaleSocketDirsOptions = {},
 ): readonly string[] {
-  const baseDir = options.baseDir ?? "/tmp";
+  const baseDir = options.baseDir ?? defaultSocketBaseDir();
   const currentPid = options.currentPid ?? process.pid;
   const nowWallMs = options.nowWallMs ?? Date.now();
   const isAlive = options.isProcessAlive ?? defaultIsProcessAlive;
@@ -162,7 +207,24 @@ export function verifyAuthToken(
   return timingSafeEqual(expectedBuf, candidateBuf);
 }
 
-export function assertValidSocketPathLength(socketPath: string): void {
+export function assertValidSocketPathLength(
+  socketPath: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform === "win32" || isWindowsNamedPipePath(socketPath)) {
+    if (isWindowsNamedPipePath(socketPath)) {
+      const pipeName = socketPath.slice(WINDOWS_NAMED_PIPE_PREFIX.length);
+      if (pipeName.length === 0 || pipeName.includes("\\")) {
+        throw new Error(`Invalid Windows named pipe path: ${socketPath}`);
+      }
+      if (socketPath.length > MAX_WINDOWS_NAMED_PIPE_CHARS) {
+        throw new Error(
+          `Windows named pipe path exceeds ${MAX_WINDOWS_NAMED_PIPE_CHARS} characters (${socketPath.length}): ${socketPath}`,
+        );
+      }
+    }
+    return;
+  }
   const bytes = Buffer.byteLength(socketPath, "utf8");
   if (bytes > MAX_SOCKET_PATH_BYTES) {
     throw new Error(
@@ -171,13 +233,19 @@ export function assertValidSocketPathLength(socketPath: string): void {
   }
 }
 
-export function verifySecureSocketDir(dirPath: string): void {
+export function verifySecureSocketDir(
+  dirPath: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
   const stat = lstatSync(dirPath);
   if (stat.isSymbolicLink()) {
     throw new Error(`Socket directory must not be a symlink: ${dirPath}`);
   }
   if (!stat.isDirectory()) {
     throw new Error(`Socket path parent is not a directory: ${dirPath}`);
+  }
+  if (platform === "win32") {
+    return;
   }
   const currentUid =
     typeof process.getuid === "function" ? process.getuid() : undefined;
@@ -197,6 +265,7 @@ export function verifySecureSocketDir(dirPath: string): void {
 export function createSecureSocketDir(
   options: SocketDirOptions = {},
 ): SecureSocketLocation {
+  const platform = options.platform ?? process.platform;
   if (options.baseDir !== undefined) {
     const baseStat = lstatSync(options.baseDir);
     if (baseStat.isSymbolicLink()) {
@@ -208,7 +277,7 @@ export function createSecureSocketDir(
       throw new Error(`Socket baseDir is not a directory: ${options.baseDir}`);
     }
   }
-  const baseDir = options.baseDir ?? "/tmp";
+  const baseDir = options.baseDir ?? defaultSocketBaseDir(platform);
   if (options.cleanupStale !== false) {
     cleanupStaleSkydiveSocketDirs({
       baseDir,
@@ -218,14 +287,18 @@ export function createSecureSocketDir(
   }
   const socketName = options.socketName ?? "control.sock";
   const currentUid =
-    typeof process.getuid === "function" ? process.getuid() : undefined;
+    platform !== "win32" && typeof process.getuid === "function"
+      ? process.getuid()
+      : undefined;
   const uid = currentUid !== undefined ? String(currentUid) : "user";
   const suffix = randomBytes(4).toString("hex");
   const dirPath = path.join(baseDir, `linger-skydive-${uid}-${suffix}`);
 
   mkdirSync(dirPath, { recursive: false, mode: 0o700 });
-  chmodSync(dirPath, 0o700);
-  verifySecureSocketDir(dirPath);
+  if (platform !== "win32") {
+    chmodSync(dirPath, 0o700);
+  }
+  verifySecureSocketDir(dirPath, platform);
 
   const owner: SocketDirOwnerMetadata = {
     pid: options.ownerPid ?? process.pid,
@@ -239,8 +312,11 @@ export function createSecureSocketDir(
     { mode: 0o600 },
   );
 
-  const socketPath = path.join(dirPath, socketName);
-  assertValidSocketPathLength(socketPath);
+  const socketPath =
+    platform === "win32"
+      ? buildWindowsNamedPipePath(owner.sessionId, socketName, suffix)
+      : path.join(dirPath, socketName);
+  assertValidSocketPathLength(socketPath, platform);
 
   return {
     dirPath,
@@ -250,10 +326,17 @@ export function createSecureSocketDir(
   };
 }
 
-export function prepareExistingSocketPath(socketPath: string): void {
-  assertValidSocketPathLength(socketPath);
+export function prepareExistingSocketPath(
+  socketPath: string,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  if (platform === "win32" || isWindowsNamedPipePath(socketPath)) {
+    assertValidSocketPathLength(socketPath, platform);
+    return;
+  }
+  assertValidSocketPathLength(socketPath, platform);
   const dirPath = path.dirname(socketPath);
-  verifySecureSocketDir(dirPath);
+  verifySecureSocketDir(dirPath, platform);
   try {
     const existing = lstatSync(socketPath);
     if (existing.isSymbolicLink() || !existing.isSocket()) {

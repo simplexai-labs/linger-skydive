@@ -18,25 +18,45 @@ const apps = new Map<string, string>([
   ["\u98de\u4e66", "Lark"],
   ["lark", "Lark"],
   ["safari", "Safari"],
-  ["\u6d4f\u89c8\u5668", "Safari"],
+  ["\u6d4f\u89c8\u5668", "Google Chrome"],
   ["\u8c37\u6b4c\u6d4f\u89c8\u5668", "Google Chrome"],
   ["chrome", "Google Chrome"],
   ["google chrome", "Google Chrome"],
   ["vs code", "Visual Studio Code"],
   ["visual studio code", "Visual Studio Code"],
 ]);
-export const voiceAppBundles: Readonly<Record<string, string>> = {
-  Calendar: "com.apple.iCal",
-  Notes: "com.apple.Notes",
-  Calculator: "com.apple.calculator",
-  Finder: "com.apple.finder",
-  Mail: "com.apple.mail",
-  WeChat: "com.tencent.xinWeChat",
-  Lark: "com.electron.lark",
-  Safari: "com.apple.Safari",
-  "Google Chrome": "com.google.Chrome",
-  "Visual Studio Code": "com.microsoft.VSCode",
-};
+// Reuse the exact local aliases when building the closed-set model question.
+export const voiceAppCriteria: Readonly<Record<string, string>> =
+  Object.fromEntries(
+    [...new Set(apps.values())].map((app) => [
+      app,
+      [...apps]
+        .filter(([, name]) => name === app)
+        .map(([alias]) => alias)
+        .join(" / "),
+    ]),
+  );
+// Closed-set grounding for less literal requests. The classifier still has
+// to decide if this is a launch. Never select a name by substring or list order.
+export function indirectVoiceApp(raw: string): string | undefined {
+  if (raw.length > 128) return;
+  const text = raw
+    .trim()
+    .replace(/[。.!！]+$/u, "")
+    .trim();
+  const name =
+    /^(?:(?:\u8bf7|\u9ebb\u70e6\u4f60?|\u5e2e\u6211|\u7ed9\u6211|\u80fd\u4e0d\u80fd|\u53ef\u4ee5|\u5e2e\u5fd9|\u8bf7\u4f60|\u5148)\s*){0,3}(?:\u628a|\u5c06)?\s*(.+?)\s*(?:\u6253\u5f00|\u542f\u52a8|\u8c03\u51fa\u6765|\u8c03\u5230\u524d\u53f0|\u5207\u5230\u524d\u53f0|\u5524\u8d77)(?:\u4e00\u4e0b)?(?:\u597d\u5417|\u5427|\u5417)?$/u.exec(
+      text,
+    )?.[1] ??
+    /^(?:(?:\u8bf7|\u9ebb\u70e6\u4f60?|\u5e2e\u6211|\u7ed9\u6211|\u80fd\u4e0d\u80fd|\u53ef\u4ee5|\u8bf7\u4f60|\u5148)\s*){1,3}(?:\u6253\u5f00|\u542f\u52a8|\u8c03\u51fa|\u5207\u5230|\u5524\u8d77)\s*(.+?)$/u.exec(
+      text,
+    )?.[1] ??
+    /^(?:can you |could you |would you |please )?(?:please )?(?:bring up|pull up|switch to|open|launch) (.+?)$/iu.exec(
+      text,
+    )?.[1];
+  return name ? apps.get(name.trim().toLowerCase()) : undefined;
+}
+
 // A new verb immediately after a *known, complete* app target also
 // separates clauses when the recognizer emits no punctuation.
 function markAppBoundary(text: string): string {
@@ -86,60 +106,6 @@ function interruptionTail(text: string): string | undefined {
         .slice(cue[0].length)
         .replace(/^[\s,，。.!！?？:：;；、\u2013\u2014-]+/u, "")
     : undefined;
-}
-
-// Only clear multi-step/screen requests qualify for speculative planning.
-// Leave app launches, shortcuts and dictation to their existing routes.
-export function isVoicePlanCandidate(raw: string, updating = false): boolean {
-  const text = raw.trim();
-  if (text.length > 1024) return false;
-  const replacement = interruptionTail(text);
-  const tail = replacement ?? text;
-  if (
-    /^(?:\u8bf7)?(?:\u5e2e\u6211)?(?:\u8f93\u5165|\u542c\u5199|\u5199\u4e0b|\u8f6c\u8ff0|\u5047\u5982|\u5982\u679c|type\b|dictate\b|if\b|["“「‘])/iu.test(
-      tail,
-    )
-  )
-    return false;
-  // A substantial update to a held task need not begin with a known verb.
-  // This fallback only warms the model. The final still routes normally.
-  if (
-    updating &&
-    !/^(?:(?:please\s+)?(?:type|dictate|press|open|launch|wait\s+for)\b|\u6309\u4e0b|\u6253\u5f00)/iu.test(
-      tail,
-    ) &&
-    ((tail.match(/\p{Script=Han}/gu)?.length ?? 0) >= 10 ||
-      (tail.match(/\p{L}+/gu)?.length ?? 0) >= 8)
-  )
-    return true;
-
-  // A correction often includes a lead-in ("hold on — before …, save …").
-  // Inspect each clause for a concrete new target without stripping constraints
-  // from the prompt. A hold with no target only cancels.
-  const parts =
-    replacement === undefined ? [tail] : tail.split(/[,，。;；:：!！]/u);
-  return parts.some((part) => {
-    const fragment = part.trim();
-    const zh = fragment.replace(
-      /^(?:\u8bf7|\u5e2e\u6211|\u5148|\u518d|\u9ebb\u70e6|\u73b0\u5728|\u7136\u540e){0,4}/u,
-      "",
-    );
-    const en = fragment.replace(
-      /^(?:(?:please|first|now|then|instead|actually)[\s,.:;-]+){1,4}/iu,
-      "",
-    );
-    return (
-      /^(?:\u628a|\u5c06).{2,}(?:\u5907\u4efd|\u4fdd\u5b58|\u53e6\u5b58|\u5206\u7c7b|\u6539|\u590d\u5236|\u6574\u7406|\u5220|\u79fb|\u52a0|\u6392\u5e8f)/u.test(
-        zh,
-      ) ||
-      /^(?:\u67e5\u770b|\u67e5\u627e|\u641c\u7d22|\u627e\u4e00\u4e0b|\u70b9\u51fb|\u6539\u6210|\u6539\u4e3a|\u6362\u6210|\u5907\u4efd|\u4fdd\u5b58|\u53e6\u5b58\u4e3a|\u5bfc\u51fa|\u7b5b\u9009|\u6392\u5e8f|\u6574\u7406|\u4fee\u6539|\u79fb\u9664|\u5220\u9664|\u88c1\u6210|\u590d\u5236|\u6dfb\u52a0|\u53ea\u4fdd\u7559|\u8c03\u6574|\u6211\u6539\u4e00\u4e0b|\u6211\u7ea0\u6b63|\u4e0d\u662f\u8fd9\u4e2a|\u4e0d\u8981\u505a).{3,}/u.test(
-        zh,
-      ) ||
-      /^(?:save|back up|sort|export|find|search|show|change|move|switch|resize|add|remove|insert|replace|undo|copy|rename|create|edit|select|apply|filter|update|trim|bring|i meant|i changed my mind|correction:)\s+\S.{3,}/iu.test(
-        en,
-      )
-    );
-  });
 }
 
 export function readVoiceClause(raw: string): VoiceClause {
@@ -220,7 +186,7 @@ export function readVoiceClause(raw: string): VoiceClause {
     if (
       first.prep &&
       tail &&
-      !/^(?:\u4e0d\u5bf9|\u6539\u6210|\u6539\u4e3a|\u6362\u6210|\u4e0d\u662f|\u4e0d\u8981|\u522b\u6253\u5f00|actually|instead)/iu.test(
+      !/^(?:\u4e0d\u5bf9|\u8bf4\u9519\u4e86|\u6539\u6210|\u6539\u4e3a|\u6362\u6210|\u4e0d\u662f|\u4e0d\u8981|\u522b\u6253\u5f00|actually|instead)/iu.test(
         tail,
       )
     ) {

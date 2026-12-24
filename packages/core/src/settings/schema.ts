@@ -8,6 +8,8 @@ import type {
   SkydiveVoiceMode,
 } from "../protocol/types.js";
 
+export type SkydiveCloudVoiceProvider = "auto" | "xai" | "openai" | "gemini";
+
 export interface SkydiveSettingsState {
   readonly mode: SkydiveMode;
   readonly provider: SkydiveModelProvider;
@@ -21,9 +23,9 @@ export interface SkydiveSettingsState {
   readonly sendSystemAudio: boolean;
   readonly voiceSttEnabled: boolean;
   readonly voiceMode: SkydiveVoiceMode;
+  readonly voiceCloudProvider: SkydiveCloudVoiceProvider;
   readonly xaiVoice: string;
   readonly speculativeVoicePrefetch: boolean;
-  readonly voiceEarlyActions: boolean;
   readonly enablePrivateSPI: boolean;
   readonly instantCommandsEnabled: boolean;
   readonly displayFrameRate: number;
@@ -51,9 +53,9 @@ export const DEFAULT_SKYDIVE_SETTINGS: SkydiveSettingsState = {
   sendSystemAudio: false,
   voiceSttEnabled: false,
   voiceMode: "off",
+  voiceCloudProvider: "auto",
   xaiVoice: "Carina",
   speculativeVoicePrefetch: true,
-  voiceEarlyActions: true,
   enablePrivateSPI: true,
   instantCommandsEnabled: true,
   displayFrameRate: 4,
@@ -75,12 +77,12 @@ export interface SkydiveSettingsExtraInfo {
   readonly providerChoices?: readonly SkydiveControlOption[];
   readonly modelChoices?: readonly SkydiveControlOption[];
   readonly resolvedPlannerIsRemote?: boolean;
-  readonly reusedVoiceKeyProvider?: "xai" | "openai";
+  readonly reusedVoiceKeyProvider?: "xai" | "openai" | "gemini";
   readonly reusedByokSummary?: string;
 }
 
-const SYSTEM_AUDIO_UNAVAILABLE =
-  "System audio capture is unavailable. Voice input uses the microphone only.";
+const SYSTEM_AUDIO_HINT =
+  "Captures desktop system audio alongside microphone (excludes Skydive playback to avoid echo).";
 const STOP_SHORTCUT_HINT =
   "The stop shortcut is fixed. If unavailable, press Esc twice within one second.";
 const INPUT_STATUS_HINT =
@@ -112,8 +114,6 @@ export function createSkydiveSettingsState(
 
   return {
     ...merged,
-    // Older profiles could store true even though the capture path is mic-only.
-    sendSystemAudio: false,
     stopShortcut: DEFAULT_SKYDIVE_SETTINGS.stopShortcut,
     showInputStatusHUD: DEFAULT_SKYDIVE_SETTINGS.showInputStatusHUD,
     voiceMode: effectiveVoiceMode,
@@ -311,7 +311,13 @@ export function buildSkydiveSettingsSections(
               : state.voiceMode === "xai-live" &&
                   extras.reusedVoiceKeyProvider === "xai"
                 ? "[Reusing Linger Voice Key] Using the xAI API key already configured in Linger Settings -> Voice for low-latency Grok Live voice."
-                : "Local Live keeps all speech recognition and synthesis strictly on-device (127.0.0.1 sidecars) and never falls back to cloud voice. Pair with a local Vision model for 100% on-device data flow.",
+                : state.voiceMode === "xai-live" &&
+                    extras.reusedVoiceKeyProvider === "openai"
+                  ? "[Reusing Linger Voice Key] Using the OpenAI API key already configured in Linger Settings -> Voice for low-latency GPT-Live 1.1 voice."
+                  : state.voiceMode === "xai-live" &&
+                      extras.reusedVoiceKeyProvider === "gemini"
+                    ? "[Reusing Linger Voice Key] Using the Google Gemini API key already configured in Linger Settings -> Voice for low-latency Gemini Live voice."
+                    : "Local Live keeps all speech recognition and synthesis strictly on-device (127.0.0.1 sidecars) and never falls back to cloud voice. Pair with a local Vision model for 100% on-device data flow.",
           choices: [
             {
               value: "off",
@@ -326,15 +332,29 @@ export function buildSkydiveSettingsSections(
             },
             {
               value: "xai-live",
-              label: "xAI Grok Live (Cloud Realtime)",
+              label: "Cloud Realtime (xAI / GPT-Live / Gemini)",
               caption:
-                "Full-duplex 24 kHz Grok speech-to-speech delegating screen actions to Vision Planner",
+                "Full-duplex cloud realtime speech-to-speech delegating screen actions to Vision Planner",
             },
             {
               value: "push-to-talk",
               label: "Push-to-Talk (STT)",
               caption: "Hold or toggle mic to transcribe single commands",
             },
+          ],
+        },
+        {
+          id: "voiceCloudProvider",
+          label: "Cloud Realtime Provider",
+          kind: "choice",
+          value: state.voiceCloudProvider,
+          enabled: state.voiceMode === "xai-live",
+          hint: "Select the cloud realtime speech provider when Cloud Realtime mode is active.",
+          choices: [
+            { value: "auto", label: "Auto" },
+            { value: "xai", label: "xAI Grok Live" },
+            { value: "openai", label: "OpenAI GPT-Live 1.1" },
+            { value: "gemini", label: "Google Gemini Live" },
           ],
         },
         {
@@ -364,9 +384,9 @@ export function buildSkydiveSettingsSections(
           id: "sendSystemAudio",
           label: "Include System Audio",
           kind: "toggle",
-          value: "false",
-          enabled: false,
-          hint: SYSTEM_AUDIO_UNAVAILABLE,
+          value: String(state.sendSystemAudio),
+          enabled: true,
+          hint: SYSTEM_AUDIO_HINT,
         },
         {
           id: "voiceSttEnabled",
@@ -376,20 +396,12 @@ export function buildSkydiveSettingsSections(
           enabled: true,
         },
         {
-          id: "voiceEarlyActions",
-          label: "Act While Listening",
-          kind: "toggle",
-          value: String(state.voiceEarlyActions),
-          enabled: state.voiceMode === "local-live",
-          hint: "In Drive, prepare stable local voice commands before the end of speech. Corrections cancel pending steps.",
-        },
-        {
           id: "speculativeVoicePrefetch",
           label: "Speculative Voice Prefetch",
           kind: "toggle",
           value: String(state.speculativeVoicePrefetch),
           enabled: true,
-          hint: "Pre-runs zero-action transcription and text intent routing on short speech pauses (~380 ms) for lower latency.",
+          hint: "Use partial speech to start reversible actions before you finish speaking. The active planner may receive partial transcripts.",
         },
       ],
     },
@@ -532,8 +544,17 @@ export function applySkydiveSettingUpdate(
       }
       return { ok: true, nextState: { ...state, launcherShortcut: trimmed } };
     }
-    case "sendSystemAudio":
-      return { ok: false, nextState: state, error: SYSTEM_AUDIO_UNAVAILABLE };
+    case "sendSystemAudio": {
+      const parsed = parseBooleanValue(value);
+      if (parsed === undefined) {
+        return {
+          ok: false,
+          nextState: state,
+          error: 'sendSystemAudio expects "true" or "false"',
+        };
+      }
+      return { ok: true, nextState: { ...state, sendSystemAudio: parsed } };
+    }
     case "stopShortcut":
       return { ok: false, nextState: state, error: STOP_SHORTCUT_HINT };
     case "showInputStatusHUD":
@@ -542,7 +563,6 @@ export function applySkydiveSettingUpdate(
     case "compositeVideoCursor":
     case "opensWithVoice":
     case "spokenRepliesEnabled":
-    case "voiceEarlyActions":
     case "speculativeVoicePrefetch":
     case "enablePrivateSPI":
     case "instantCommandsEnabled":
@@ -643,6 +663,21 @@ export function applySkydiveSettingUpdate(
           voiceSttEnabled: value !== "off",
         },
       };
+    }
+    case "voiceCloudProvider": {
+      if (
+        value !== "auto" &&
+        value !== "xai" &&
+        value !== "openai" &&
+        value !== "gemini"
+      ) {
+        return {
+          ok: false,
+          nextState: state,
+          error: `Invalid voiceCloudProvider: ${value}`,
+        };
+      }
+      return { ok: true, nextState: { ...state, voiceCloudProvider: value } };
     }
     case "xaiVoice": {
       const trimmed = value.trim();

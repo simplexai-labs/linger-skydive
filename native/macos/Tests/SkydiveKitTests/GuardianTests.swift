@@ -542,4 +542,14 @@ final class GuardianTests: XCTestCase {
         XCTAssertFalse(apply(.delta, "secret"))
         XCTAssertEqual(recorder.lock.withLock { recorder.typed }, "")
     }
+
+    func testTraditionalChineseEquivalentsMatchSimplifiedAndEnglishSensitivity() {
+        for label in ["\u{522a}\u{9664}", "\u{8f49}\u{5e33}", "\u{8cfc}\u{8cb7}", "\u{7d50}\u{5e33}",
+                      "\u{767c}\u{9001}", "\u{7fa4}\u{767c}", "\u{767c}\u{4f48}", "\u{92b7}\u{6bc0}",
+                      "\u{5378}\u{8f09}", "\u{8a3b}\u{92b7}\u{5e33}\u{865f}", "\u{63d0}\u{4ea4}\u{8a02}\u{55ae}",
+                      "\u{78ba}\u{8a8d}\u{652f}\u{4ed8}", "\u{79fb}\u{5230}\u{5783}\u{573e}\u{6876}",
+                      "\u{6e05}\u{7a7a}\u{5783}\u{573e}\u{6876}"] {
+            XCTAssertTrue(NativeGuardian.isSensitive(label), label)
+        }
+    }
 }

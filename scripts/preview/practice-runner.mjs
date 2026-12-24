@@ -360,6 +360,7 @@ export async function runPracticeSession({
   });
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
+  let primaryError, cleanupError;
   try {
     const profile = { pid: host.pid, run, backend };
     const ready = await until(
@@ -886,6 +887,7 @@ export async function runPracticeSession({
       delete env.SKYDIVE_EXPECT_PRACTICE_WINDOW;
     }
   } catch (err) {
+    primaryError = err;
     record({
       event: "failure",
       name: current,
@@ -894,7 +896,6 @@ export async function runPracticeSession({
       reason: failure(err),
       editorState,
     });
-    throw err;
   } finally {
     // Never remove the target of a still-running turn. No signal or forced quit.
     try {
@@ -923,12 +924,14 @@ export async function runPracticeSession({
       );
     } catch (err) {
       record({ event: "quit_failed", reason: failure(err) });
-      throw err;
+      if (!primaryError) cleanupError = err;
     } finally {
       process.off("SIGINT", interrupt);
       process.off("SIGTERM", interrupt);
     }
   }
+  if (primaryError) throw primaryError;
+  if (cleanupError) throw cleanupError;
 }
 
 // A new LaunchServices instance keeps screen and Accessibility consent scoped

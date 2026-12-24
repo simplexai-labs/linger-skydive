@@ -1,8 +1,3 @@
-import {
-  isVoicePlanCandidate,
-  readVoiceClause,
-  voiceAppBundles,
-} from "./clause-tracker.js";
 import { randomUUID } from "node:crypto";
 
 import type { FetchLike, ModelAdapter } from "../models/adapters.js";
@@ -50,6 +45,61 @@ export function isSpokenStop(text: string, busy: boolean): boolean {
   );
 }
 
+/**
+ * Deterministic zero-latency ambient/backchannel filter.
+ * Recognizes filler interjections, acknowledgements, and off-mic chatter
+ * (e.g. "uh", "hmm", "yeah", "okay", "\u55ef", "\u54e6", "\u54c8\u54c8",
+ * "\u597d\u7684", "\u8c22\u8c22") so speech_onset hold can silently release
+ * and resume any active task without interrupting or invoking the planner.
+ * Never call when dictation mode is active.
+ */
+export function isAmbientBackchannelOrNonCommand(
+  text: string,
+  activeTaskRunning: boolean,
+): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  if (trimmed.length > 48) return false;
+  const cleaned = trimmed
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[,.!?\u2026\u3002\uff0c\uff01\uff1f\u3001~`'"()[\]{}\-_]+/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+  if (!cleaned) return true;
+
+  // English backchannel / filler / laughter / gratitude (exact phrase only).
+  if (
+    /^(?:uh+|um+|er+|ah+|oh+|oo+h*|hm+|mm+|mhm|uh huh|ha(?:ha)+|he(?:he)+|lol|yeah|yep|yup|nope|ok|okay|sure|alright|right|cool|nice|great|got it|thanks|thank you|no worries|never ?mind)(?:\s+(?:yeah|ok|okay|sure|right|thanks|cool|nice))?$/iu.test(
+      cleaned,
+    )
+  ) {
+    return true;
+  }
+
+  const compact = cleaned.replaceAll(" ", "");
+  // Chinese backchannel / filler / laughter / acknowledgements (exact phrase only).
+  if (
+    /^(?:\u55ef+|\u54e6+|\u5594+|\u554a+|\u5443+|\u989d+|\u8bf6+|\u54ce+|\u54ce\u5440|\u54ce\u54df|\u54c8{2,}|\u5475{2,}|\u563b{2,}|\u55ef\u54fc|\u597d\u7684|\u597d\u5427|\u597d\u4e86|\u597d\u5440|\u597d\u554a|\u884c|\u884c\u5427|\u53ef\u4ee5|\u6ca1\u4e8b|\u6ca1\u5173\u7cfb|\u6ca1\u95ee\u9898|\u8c22\u8c22|\u8c22\u4e86|\u591a\u8c22|\u54c7|\u54c7\u585e|\u77e5\u9053\u4e86|\u660e\u767d|\u660e\u767d\u4e86|\u6536\u5230|\u5bf9|\u5bf9\u7684|\u662f\u7684|\u662f\u5440|\u7b97\u4e86|\u4e0d\u7528\u4e86)+$/u.test(
+      compact,
+    )
+  ) {
+    return true;
+  }
+
+  // While a task is actively running, isolated 1-character non-command noise
+  // (excluding explicit stop/continue/key glyphs) should not hijack the task.
+  if (
+    activeTaskRunning &&
+    compact.length === 1 &&
+    !/^(?:\u505c|\u53d6|\u7ee7|[a-z0-9])$/iu.test(compact)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 /** A retracted launch must not turn back into an open_app shortcut. */
 export function retractsSpokenLaunch(text: string): boolean {
   if (text.length > 256) return false;
@@ -81,7 +131,7 @@ export function retractsSpokenLaunch(text: string): boolean {
       : !target || target === "\u5b83" || target === zh[1];
   }
   const en =
-    /^(?:please )?(?:(?:open|launch) (.*?)(?: no)? )?(?:do not|don['\u2019]t) (?:open|launch)(?: (.+))?$/u.exec(
+    /^(?:please )?(?:(?:open|launch) (.*?)(?: (?:no|actually|wait|wait no))? )?(?:do not|don['\u2019]t) (?:open|launch)(?: (.+))?$/u.exec(
       phrase,
     );
   if (!en) return false;
@@ -89,6 +139,123 @@ export function retractsSpokenLaunch(text: string): boolean {
   return en[1] === undefined
     ? !/\b(?:open|launch)\b/u.test(target)
     : !target || target === "it" || target === "that" || target === en[1];
+}
+
+function hasPositiveSelfCorrectionPivot(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return (
+    /^.+?(?:[,.!?\u2026]+|\s+)(?:wait\s+no|no\s+wait|actually\s+no|sorry\s+no|no\s+instead)[,.\s]+(?:please\s+)?(?:click|press|tap|select|choose|activate|open|launch)\b.+$/iu.test(
+      trimmed,
+    ) ||
+    /^.+?(?:[,.!?\u2026\u3002\uff0c\u3001]+|\s*)(?:\u4e0d\u5bf9|\u8bf4\u9519\u4e86|\u4e0d\u662f|\u7b49\u4e0b\u4e0d\u5bf9)[,.\s\uff0c\u3001]*(?:\u8bf7)?(?:\u70b9\u51fb|\u70b9|\u6309|\u9009\u62e9|\u6253\u5f00|\u542f\u52a8).+$/u.test(
+      trimmed,
+    )
+  );
+}
+
+/**
+ * Detects spoken retractions or negations of app launches OR UI control
+ * activations (e.g. "open Calculator, actually don't open it", "click Save,
+ * never mind", "click Save, no, don't click it") while returning `false` when
+ * the speaker pivots to a different positive target ("click Save... wait no,
+ * click Cancel").
+ */
+export function retractsSpokenAction(text: string): boolean {
+  if (hasPositiveSelfCorrectionPivot(text)) return false;
+  if (retractsSpokenLaunch(text)) return true;
+  if (text.length > 256) return false;
+  const phrase = text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[,.!?\s\u2026\u3002\u3001\uff0c\uff01\uff1f]+/gu, " ")
+    .trim();
+  if (!phrase) return false;
+  const compact = phrase.replaceAll(" ", "");
+
+  // Chinese UI control retraction without replacement target (guarding against "click Cancel" / "\u70b9\u51fb\u53d6\u6d88")
+  if (
+    /^(?:\u8bf7)?(?:\u70b9\u51fb|\u70b9|\u6309|\u9009\u62e9|\u6fc0\u6d3b).+?(?:\u7b97\u4e86|\u53d6\u6d88\u64cd\u4f5c|\u4e0d\u7528\u4e86|\u522b\u70b9\u4e86|\u4e0d\u8981\u70b9\u4e86)$/u.test(
+      compact,
+    )
+  ) {
+    return true;
+  }
+  const zhAct =
+    /^\u8bf7?(?:(?:\u70b9\u51fb|\u70b9|\u6309|\u9009\u62e9|\u6fc0\u6d3b)(.*?)(?:\u4e0d|\u7b49\u7b49|\u7b97\u4e86)?)?(?:\u5148)?(?:\u522b|\u4e0d\u8981)(?:\u70b9\u51fb|\u70b9|\u6309|\u9009\u62e9|\u6fc0\u6d3b)(.*)$/u.exec(
+      compact,
+    );
+  if (zhAct) {
+    const target = (zhAct[2] ?? "").replace(/\u4e86$/u, "");
+    return !zhAct[1]
+      ? !/(?:\u70b9\u51fb|\u70b9|\u6309|\u9009\u62e9|\u6fc0\u6d3b|\u6253\u5f00|\u542f\u52a8)/u.test(
+          target,
+        )
+      : !target || target === "\u5b83" || target === zhAct[1];
+  }
+
+  // English UI control retraction without replacement target (never bare "cancel" which names a Cancel button)
+  if (
+    /^(?:please )?(?:click|press|tap|select|choose|activate) .+ (?:cancel that|never ?mind|forget it|actually (?:do not|don['\u2019]t))$/u.test(
+      phrase,
+    )
+  ) {
+    return true;
+  }
+  const enAct =
+    /^(?:please )?(?:(?:click|press|tap|select|choose|activate) (.*?)(?: (?:no|actually|wait|wait no))? )?(?:do not|don['\u2019]t) (?:click|press|tap|select|choose|activate)(?: (.+))?$/u.exec(
+      phrase,
+    );
+  if (!enAct) return false;
+  const actTarget = enAct[2] ?? "";
+  return enAct[1] === undefined
+    ? !/\b(?:click|press|tap|select|choose|activate|open|launch)\b/u.test(
+        actTarget,
+      )
+    : !actTarget ||
+        actTarget === "it" ||
+        actTarget === "that" ||
+        actTarget === enAct[1];
+}
+
+/**
+ * Normalizes a transcript for strict 3-way speculative reuse verification.
+ * Always operates on the raw transcript so any mid-sentence self-correction or
+ * extra qualification mismatches the partial pause transcript.
+ */
+export function normalizeTranscriptForSpeculativeReuse(text: string): string {
+  return text
+    .normalize("NFKC")
+    .trim()
+    .replace(/[.!?\u3002\uff01\uff1f]+$/gu, "")
+    .replace(/\s+/gu, " ")
+    .toLowerCase();
+}
+
+/**
+ * Extracts the post-correction instruction when the speaker explicitly revises
+ * an action mid-utterance (e.g. "click Save... wait no, click Cancel" ->
+ * "click Cancel"), so the retracted prefix target cannot pollute final
+ * candidate scoring. Never used to compare speculative vs final transcripts.
+ */
+export function extractEffectiveSpokenInstruction(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed || retractsSpokenAction(trimmed)) return trimmed;
+  const enPivot =
+    /^.+?(?:[,.!?\u2026]+|\s+)(?:wait\s+no|no\s+wait|actually\s+no|sorry\s+no|no\s+instead)[,.\s]+((?:please\s+)?(?:click|press|tap|select|choose|activate|open|launch)\b.+)$/iu.exec(
+      trimmed,
+    );
+  if (enPivot?.[1]) {
+    return enPivot[1].trim();
+  }
+  const zhPivot =
+    /^.+?(?:[,.!?\u2026\u3002\uff0c\u3001]+|\s*)(?:\u4e0d\u5bf9|\u8bf4\u9519\u4e86|\u4e0d\u662f|\u7b49\u4e0b\u4e0d\u5bf9)[,.\s\uff0c\u3001]*((?:\u8bf7)?(?:\u70b9\u51fb|\u70b9|\u6309|\u9009\u62e9|\u6253\u5f00|\u542f\u52a8).+)$/u.exec(
+      trimmed,
+    );
+  if (zhPivot?.[1]) {
+    return zhPivot[1].trim();
+  }
+  return trimmed;
 }
 
 /** Only an explicit, complete correction can release a speech hold. */
@@ -105,6 +272,78 @@ export function isSpokenContinue(text: string): boolean {
     /^(?:\u8bf7)?(?:(?:\u4e0d\u8981|\u522b)\u505c(?:\u6b62)?(?:[,\uff0c]?\u7ee7\u7eed)?|\u7ee7\u7eed(?:\u6267\u884c)?|\u6062\u590d\u6267\u884c)$/u.test(
       spoken.replace(/\s+/gu, ""),
     )
+  );
+}
+
+const CONVERSATIONAL_NON_ACTION_RE =
+  /^(?:(?:hello|hi|hey|good (?:morning|afternoon|evening|night)|who are you|what(?:'s| is) your name|how are you|what time is it|what(?:'s| is) the weather|tell me a (?:joke|story)|can you hear me|testing(?: 1 2 3)?)\b|\u4f60\u597d(?:\u5440|\u554a)?|\u60a8\u597d|\u55e8|\u54c8\u55bd|\u65e9\u4e0a\u597d|\u4e0b\u5348\u597d|\u665a\u4e0a\u597d|\u4f60\u662f\u8c01|\u4f60\u53eb\u4ec0\u4e48(?:\u540d\u5b57)?|\u73b0\u5728\u51e0\u70b9(?:\u4e86)?|\u4eca\u5929(?:\u5929\u6c14|\u661f\u671f\u51e0|\u51e0\u53f7)|\u8bb2\u4e2a\u7b11\u8bdd|\u80fd\u542c\u5230(?:\u6211\u8bf4\u8bdd)?\u5417|\u5728\u5417)[\s,.!?\u3002\uff0c\uff01\uff1f]*$/iu;
+
+const ZH_EXPLICIT_DESKTOP_ACTION_RE =
+  /^(?:(?:\u8bf7|\u5e2e\u6211|\u8bf7\u5e2e\u6211|\u9ebb\u70e6(?:\u4f60)?|\u5e2e\u5fd9|\u5148|\u518d|\u63a5\u7740|\u73b0\u5728|\u7acb\u523b|\u9a6c\u4e0a|\u5feb|\u53bb|\u7ed9\u6211|\u66ff\u6211)[\s,\uff0c]*)*(?:(?:\u6253\u5f00|\u542f\u52a8|\u5f00\u542f|\u8fd0\u884c|\u5173\u95ed|\u5173\u6389|\u9000\u51fa|\u70b9\u51fb|\u70b9\u4e00\u4e0b|\u70b9\u5f00|\u5355\u51fb|\u53cc\u51fb|\u53f3\u952e|\u6309\u4f4f|\u62d6\u52a8|\u62d6\u62fd|\u62d6\u5230|\u79fb\u52a8\u5230?|\u6eda\u52a8|\u5f80\u4e0b\u7ffb|\u5f80\u4e0a\u7ffb|\u4e0b\u6ed1|\u4e0a\u6ed1|\u8f93\u5165|\u6253\u5b57|\u586b\u5165|\u586b\u5199|\u5199\u5165|\u6309\u4e0b|\u6309\u4e00\u4e0b|\u641c\u7d22|\u67e5\u627e|\u5207\u6362\u5230?|\u5207\u5230|\u5207\u56de|\u56de\u5230|\u805a\u7126|\u590d\u5236|\u7c98\u8d34|\u526a\u5207|\u5168\u9009|\u4fdd\u5b58|\u5220\u9664|\u65b0\u5efa|\u521b\u5efa|\u53d1\u9001|\u63d0\u4ea4|\u6700\u5927\u5316|\u6700\u5c0f\u5316|\u5237\u65b0|\u622a\u56fe|\u622a\u5c4f|\u653e\u5927|\u7f29\u5c0f|\u8ba1\u7b97|\u7b97\u4e00\u4e0b|\u7b97\u4e00\u7b97|\u770b(?:\u4e00)?\u4e0b\u5c4f\u5e55|\u770b\u770b\u5c4f\u5e55|\u770b\u5c4f\u5e55|\u5708\u51fa|\u6807\u51fa|\u9ad8\u4eae).+|\u628a.{1,40}(?:\u6253\u5f00|\u5173\u6389|\u5173\u95ed|\u9000\u51fa|\u70b9\u5f00|\u70b9\u51fb|\u62d6\u5230|\u79fb\u5230|\u586b\u5165|\u586b\u5199|\u8f93\u5165|\u6539\u6210|\u8bbe\u4e3a|\u53d1\u7ed9|\u4fdd\u5b58|\u5220\u9664).*|\u5728.{1,36}(?:\u91cc|\u4e2d|\u4e0a|\u5185)?\s*(?:\u8f93\u5165|\u641c\u7d22?|\u67e5\u627e|\u70b9\u51fb|\u70b9|\u6253\u5f00|\u5199|\u586b|\u7b97).+)$/u;
+
+const EN_EXPLICIT_DESKTOP_ACTION_RE =
+  /^(?:(?:please|can you|could you|would you|help me|go ahead and)\s+)*(?:open|launch|start|quit|close|click|tap|double[- ]click|right[- ]click|press|type|enter|fill|write|scroll|drag|move|switch\s+to|focus|search(?:\s+for)?|find|select|copy|paste|save|refresh|reload|maximize|minimize|calculate|compute|check\s+(?:the\s+|my\s+)?screen|look\s+at\s+(?:the\s+|my\s+)?screen|inspect\s+(?:the\s+|my\s+)?screen)\s+\S+/iu;
+
+const PERMISSION_OR_META_HOWTO_RE =
+  /^(?:\u5982\u4f55|\u600e\u4e48|\u4e3a\u4ec0\u4e48|\u89e3\u91ca|\u521a\u624d|\u4e0a\u4e00\u6761|\u4e4b\u524d|how (?:do|can|to)\b|what did\b|why\b|explain\b)|(?:\u8981?\u600e\u4e48(?:\u505a|\u5f00|\u5f00\u542f|\u6388\u6743|\u8bbe\u7f6e)|\u5982\u4f55(?:\u5f00\u542f|\u6388\u6743|\u8bbe\u7f6e)|\u5728\u54ea(?:\u91cc)?(?:\u5f00|\u5f00\u542f|\u6388\u6743|\u8bbe\u7f6e))/iu;
+
+const READONLY_SCREEN_OVERRIDE_RE =
+  /(?:\u4e0d\u8981\u64cd\u4f5c|\u522b\u64cd\u4f5c|\u4e0d\u8981\u70b9|\u53ea\u544a\u8bc9\u6211|without (?:clicking|acting|operating)|do not (?:click|act|operate))/iu;
+
+const SCREEN_OBSERVATION_INTENT_RE =
+  /(?:\u5c4f\u5e55\u4e0a|\u5c4f\u5e55\u4e2d|\u770b\u5c4f\u5e55|\u770b\u4e00?\u4e0b\u5c4f\u5e55|\u770b\u770b\u5c4f\u5e55|\u5f53\u524d\u7a97\u53e3|\u8bf7?\u5708\u51fa|\u5e2e\u6211\u5708|\u6807\u51fa|\u9ad8\u4eae|\u5728\u5c4f\u5e55|\u5f53\u524d\u9875\u9762)|\b(?:on (?:my |the )?screen|on[- ]screen|current window|circle|highlight|read (?:.*?\s+)?on (?:my |the )?screen|read (?:my |the )?screen|look at (?:my |the )?screen|check (?:my |the )?screen|inspect (?:my |the )?screen)\b/iu;
+
+/**
+ * Deterministic check for whether an utterance asks to inspect, read, or
+ * visually annotate the live screen (requires Screen Recording, not necessarily
+ * Accessibility actuation).
+ */
+export function hasScreenObservationIntent(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  if (
+    isAmbientBackchannelOrNonCommand(trimmed, false) ||
+    isSpokenStop(trimmed, false) ||
+    isSpokenContinue(trimmed) ||
+    retractsSpokenAction(trimmed) ||
+    CONVERSATIONAL_NON_ACTION_RE.test(trimmed) ||
+    PERMISSION_OR_META_HOWTO_RE.test(trimmed)
+  ) {
+    return false;
+  }
+  return SCREEN_OBSERVATION_INTENT_RE.test(trimmed);
+}
+
+/**
+ * Deterministic check for whether a final human voice transcript expresses an
+ * explicit desktop GUI action or screen inspection request (used to prevent
+ * false `missing_explicit_action_intent` denials when a Realtime LLM omits
+ * `user_requested_action`, and to dispatch unambiguous GUI turns immediately on
+ * final transcription without waiting 3-4s for cloud LLM tool-call generation).
+ */
+export function hasExplicitDesktopActionIntent(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 512) return false;
+  if (
+    isAmbientBackchannelOrNonCommand(trimmed, false) ||
+    isSpokenStop(trimmed, false) ||
+    isSpokenContinue(trimmed) ||
+    retractsSpokenAction(trimmed) ||
+    CONVERSATIONAL_NON_ACTION_RE.test(trimmed) ||
+    PERMISSION_OR_META_HOWTO_RE.test(trimmed)
+  ) {
+    return false;
+  }
+  const effective = extractEffectiveSpokenInstruction(trimmed);
+  if (
+    PERMISSION_OR_META_HOWTO_RE.test(effective) ||
+    READONLY_SCREEN_OVERRIDE_RE.test(effective)
+  ) {
+    return false;
+  }
+  return (
+    ZH_EXPLICIT_DESKTOP_ACTION_RE.test(effective) ||
+    EN_EXPLICIT_DESKTOP_ACTION_RE.test(effective)
   );
 }
 
@@ -162,7 +401,6 @@ export type VoiceRouteDecision =
   | { readonly intent: "look" };
 
 export interface VoiceRouteContext {
-  readonly localLive?: boolean;
   readonly dictationActive?: boolean;
   readonly activeTaskRunning?: boolean;
   readonly frontmostApp?: string;
@@ -272,75 +510,6 @@ function sanitizeDictatedText(
     return undefined;
   }
   return text;
-}
-
-// Only accept entire utterances. App openings and corrections use the same
-// grammar as the partial tracker. Keys and dictation are final-only actions.
-const localKeys = new Map([
-  ["\u56de\u8f66", "return"],
-  ["\u7a7a\u683c", "space"],
-  ["\u5236\u8868", "tab"],
-  ["\u4e0a", "up"],
-  ["\u4e0b", "down"],
-  ["\u5de6", "left"],
-  ["\u53f3", "right"],
-]);
-function localVoiceIntent(
-  text: string,
-  directToPlanner: boolean,
-): VoiceRouteDecision | undefined {
-  const clause = readVoiceClause(text);
-  if (clause.control === "stop") return { intent: "stop" };
-  if (clause.control === "hold") return { intent: "ignore" };
-  if (clause.prep?.kind === "app" && !clause.rest)
-    return { intent: "open_app", app: voiceAppBundles[clause.prep.app]! };
-
-  const single = text.replace(/[.!\u3002\uff01]+$/u, "").trim();
-  const keyMatch =
-    /^(?:(?:\u8bf7)?(?:\u6309\u4e0b|\u6309\u4e00\u4e0b|\u6309)\s*([^\s]+?)\u952e?|(?:please\s+)?press\s+(enter|return|escape|esc|space|tab|up|down|left|right))$/iu.exec(
-      single,
-    );
-  if (keyMatch) {
-    if (keyMatch[1]?.length === 1 && !single.endsWith("\u952e")) return;
-    const key = keyMatch[1]
-      ? localKeys.get(keyMatch[1])
-      : normalizeRouterKeyChord(keyMatch[2]!);
-    if (key) return { intent: "press_key", key };
-  }
-  const quoted =
-    /^(?:\u8f93\u5165|\u542c\u5199|type\s+|dictate\s+)\s*(?:\u201c([^\u201c\u201d\r\n]+)\u201d|"([^"\r\n]+)"|\u300c([^\u300c\u300d\r\n]+)\u300d)$/iu.exec(
-      single,
-    );
-  const counted =
-    /^\u8f93\u5165([^\s\r\n]{1,9})\u8fd9([\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d])\u4e2a\u5b57$/u.exec(
-      single,
-    );
-  const literal =
-    quoted?.slice(1).find(Boolean) ??
-    (counted &&
-    [...counted[1]!].length ===
-      "\u4e00\u4e8c\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d".indexOf(
-        counted[2]!,
-      ) +
-        1
-      ? counted[1]
-      : undefined);
-  if (literal && literal.length <= MAX_DICTATE_CHARS && !literal.includes("\0"))
-    return { intent: "dictate", text: literal };
-
-  // Avoid asking the same planner to first classify an obvious screen task.
-  // An explicitly configured dedicated router still owns these decisions.
-  if (
-    directToPlanner &&
-    (clause.prep?.kind === "search" ||
-      isVoicePlanCandidate(single) ||
-      !!clause.rest ||
-      /^(?:\u8bf7)?(?:\u5e2e\u6211)?(?:\u67e5\u770b|\u67e5\u627e|\u641c\u7d22|\u627e\u4e00\u4e0b|\u67e5|\u70b9\u51fb|\u4e0d\u5bf9|\u6539\u6210|\u6362\u6210).+/u.test(
-        single,
-      ))
-  )
-    return { intent: "look" };
-  return undefined;
 }
 
 function extractFirstJsonObject(
@@ -573,9 +742,6 @@ export function createVoiceRouterFromModelAdapter(
         {
           turnId: `route-${randomUUID()}`,
           purpose: "voice_intent",
-          voicePurpose: "route",
-          // Dictation can copy a long transcript verbatim.
-          maxOutputTokens: userPrompt.length > 180 ? undefined : 128,
           userText: userPrompt,
           mode: "dry-run",
           coordinateSpace: "norm1000",
@@ -597,9 +763,9 @@ export function createVoiceRouterFromModelAdapter(
 }
 
 /**
- * Text-only language-agnostic pre-router sitting after `InstantCommandMatcher`
- * and before vision `PlannerLoop`. Tracks continuous dictation mode and fails
- * safe to `{ intent: "look" }` on any timeout, error, or malformed output.
+ * Text-only language-agnostic voice pre-router. Tracks continuous dictation
+ * mode and fails safe to `{ intent: "look" }` on any timeout, error, or
+ * malformed output.
  */
 export class VoiceIntentRouter {
   #model: VoiceRouterModel | undefined;
@@ -622,14 +788,14 @@ export class VoiceIntentRouter {
     return this.#dictationActive;
   }
 
-  get hasDedicatedModel(): boolean {
-    return this.#model !== undefined;
-  }
-
   get isConfigured(): boolean {
     if (this.#model) return true;
     const fallback = this.#getFallbackAdapter?.();
-    return Boolean(fallback && fallback.provider !== "fake");
+    return Boolean(
+      fallback &&
+      fallback.provider !== "fake" &&
+      fallback.provider !== "codex-cli",
+    );
   }
 
   setModel(model: VoiceRouterModel | undefined): void {
@@ -656,14 +822,6 @@ export class VoiceIntentRouter {
     const trimmed = transcript.trim();
     if (trimmed.length === 0) {
       return { intent: "ignore" };
-    }
-    if (
-      !signal?.aborted &&
-      context.localLive &&
-      !(context.dictationActive ?? this.#dictationActive)
-    ) {
-      const local = localVoiceIntent(trimmed, !this.#model);
-      if (local) return local;
     }
     const routerModel = this.#resolveRouterModel();
     if (!routerModel) {
@@ -715,12 +873,32 @@ export class VoiceIntentRouter {
     signal?.addEventListener("abort", onExternalAbort, { once: true });
 
     try {
-      const raw = await routerModel.classify(
+      const ABORT_SENTINEL = Symbol("voice_router_aborted");
+      let onRaceAbort: (() => void) | undefined;
+      const abortPromise = new Promise<typeof ABORT_SENTINEL>((resolve) => {
+        if (timeoutAbort.signal.aborted) {
+          resolve(ABORT_SENTINEL);
+          return;
+        }
+        onRaceAbort = () => resolve(ABORT_SENTINEL);
+        timeoutAbort.signal.addEventListener("abort", onRaceAbort, {
+          once: true,
+        });
+      });
+      const classifyPromise = routerModel.classify(
         payload,
         VOICE_ROUTER_SYSTEM_PROMPT,
         timeoutAbort.signal,
       );
-      if (timeoutAbort.signal.aborted) return fallback();
+      // Prevent unhandled rejection if an abort-ignoring provider rejects later.
+      classifyPromise.catch(() => {});
+      const raw = await Promise.race([classifyPromise, abortPromise]);
+      if (onRaceAbort) {
+        timeoutAbort.signal.removeEventListener("abort", onRaceAbort);
+      }
+      if (raw === ABORT_SENTINEL || timeoutAbort.signal.aborted) {
+        return fallback();
+      }
       return parseVoiceRouteResponse(raw);
     } catch {
       return fallback();
@@ -757,7 +935,12 @@ export class VoiceIntentRouter {
   #resolveRouterModel(): VoiceRouterModel | undefined {
     if (this.#model) return this.#model;
     const adapter = this.#getFallbackAdapter?.();
-    if (!adapter || adapter.provider === "fake") return undefined;
+    if (
+      !adapter ||
+      adapter.provider === "fake" ||
+      adapter.provider === "codex-cli"
+    )
+      return undefined;
     return createVoiceRouterFromModelAdapter(adapter);
   }
 }

@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  hasExplicitDesktopActionIntent,
   VoiceIntentRouter,
   type VoiceRouterModel,
 } from "./voice-intent-router.js";
+import { VoiceToolAuthorizer } from "./tool-authorizer.js";
 
 function fixture(classify: VoiceRouterModel["classify"]) {
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -144,5 +146,95 @@ describe("voice routing diagnostics", () => {
     );
     expect(logger.info).not.toHaveBeenCalled();
     expect(logger.warn).not.toHaveBeenCalled();
+  });
+
+  it("enforces timeoutMs even when the router provider ignores AbortSignal", async () => {
+    vi.useFakeTimers();
+    const { router, logger } = fixture(() => new Promise<string>(() => {}));
+    const pending = router.classify("open calculator", {});
+    await vi.advanceTimersByTimeAsync(150);
+    expect(await pending).toEqual({ intent: "look" });
+    expect(logger.warn).toHaveBeenCalledWith("skydive.voice.router_fallback", {
+      reason: "timeout",
+      prefetch: false,
+      active: false,
+    });
+  });
+
+  it("skips slow codex-cli fallback adapters when no dedicated router model is set", async () => {
+    const planStream = vi.fn();
+    const router = new VoiceIntentRouter({
+      getFallbackAdapter: () =>
+        ({
+          id: "codex-cli:gpt-6.3-astra",
+          provider: "codex-cli",
+          planStream,
+        }) as never,
+    });
+    expect(router.isConfigured).toBe(false);
+    expect(await router.classify("open calculator", {})).toEqual({
+      intent: "look",
+    });
+    expect(planStream).not.toHaveBeenCalled();
+  });
+
+  it("detects explicit desktop GUI action intent in Chinese and English while rejecting small talk and retractions", () => {
+    expect(hasExplicitDesktopActionIntent("打开计算器算 55+55")).toBe(true);
+    expect(hasExplicitDesktopActionIntent("帮我打开计算器")).toBe(true);
+    expect(hasExplicitDesktopActionIntent("请点击保存按钮")).toBe(true);
+    expect(hasExplicitDesktopActionIntent("在搜索框输入 hello")).toBe(true);
+    expect(hasExplicitDesktopActionIntent("Open Calculator and compute 55+55")).toBe(true);
+    expect(hasExplicitDesktopActionIntent("Please click the Submit button")).toBe(true);
+
+    expect(hasExplicitDesktopActionIntent("你好")).toBe(false);
+    expect(hasExplicitDesktopActionIntent("What time is it?")).toBe(false);
+    expect(hasExplicitDesktopActionIntent("如何开启屏幕录制权限")).toBe(false);
+    expect(hasExplicitDesktopActionIntent("打开计算器，算了别开了")).toBe(false);
+    expect(hasExplicitDesktopActionIntent("停止")).toBe(false);
+  });
+
+  it("authorizes skydive_act when Realtime LLM omits user_requested_action on an explicit action transcript, while still rejecting non-action small talk", () => {
+    const auth = new VoiceToolAuthorizer("sess-1", 1);
+    expect(
+      auth.grantFromFinalHumanTranscript({
+        sessionId: "sess-1",
+        generation: 1,
+        inputItemId: "item-act",
+        transcript: "打开计算器算 55+55",
+      }),
+    ).toBe(true);
+    const allowed = auth.authorize({
+      sessionId: "sess-1",
+      generation: 1,
+      responseId: "resp-1",
+      callId: "call-1",
+      toolName: "skydive_act",
+      userMode: "drive",
+      userRequestedAction: undefined,
+    });
+    expect(allowed.authorized).toBe(true);
+
+    const authSmallTalk = new VoiceToolAuthorizer("sess-1", 1);
+    expect(
+      authSmallTalk.grantFromFinalHumanTranscript({
+        sessionId: "sess-1",
+        generation: 1,
+        inputItemId: "item-chat",
+        transcript: "你好",
+      }),
+    ).toBe(true);
+    const denied = authSmallTalk.authorize({
+      sessionId: "sess-1",
+      generation: 1,
+      responseId: "resp-2",
+      callId: "call-2",
+      toolName: "skydive_act",
+      userMode: "drive",
+      userRequestedAction: undefined,
+    });
+    expect(denied).toEqual({
+      authorized: false,
+      reason: "missing_explicit_action_intent",
+    });
   });
 });

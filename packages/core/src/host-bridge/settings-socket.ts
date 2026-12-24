@@ -4,9 +4,10 @@ import { once } from "node:events";
 import {
   createSecureSocketDir,
   generateAuthToken,
+  isWindowsNamedPipePath,
   verifyAuthToken,
 } from "../transport/socket-dir.js";
-import type { SkydiveEngine } from "../engine/skydive-engine.js";
+import type { LiveSkydiveHost } from "../live/host.js";
 
 export interface SettingsHost {
   openSettings?: () => void;
@@ -22,7 +23,7 @@ export interface SettingsHost {
 
 /** Optional host channel. No media or command authority is granted by this token. */
 export async function startSettingsSocket(
-  engine: SkydiveEngine,
+  engine: LiveSkydiveHost,
   host: SettingsHost = {},
 ) {
   const location = createSecureSocketDir({ socketName: "settings.sock" });
@@ -164,7 +165,12 @@ export async function startSettingsSocket(
   try {
     server.listen(location.socketPath);
     await once(server, "listening");
-    chmodSync(location.socketPath, 0o600);
+    if (
+      process.platform !== "win32" &&
+      !isWindowsNamedPipePath(location.socketPath)
+    ) {
+      chmodSync(location.socketPath, 0o600);
+    }
   } catch (error) {
     server.close();
     rmSync(location.dirPath, { recursive: true, force: true });

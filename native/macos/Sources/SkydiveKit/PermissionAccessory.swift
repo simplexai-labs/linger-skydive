@@ -174,6 +174,11 @@ final class GettingStartedController: NSObject, NSWindowDelegate {
             DispatchQueue.main.async { self?.refresh() }
         }
     }
+
+    func watchPermission(_ permission: SkydivePermissionKind) {
+        accessory.watch(permission)
+        refresh()
+    }
     private func refresh() {
         guard let model else { return }
         let status = permissions.currentStatus()

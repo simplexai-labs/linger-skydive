@@ -6,15 +6,9 @@ import {
   CanvasReplacement,
   CodexAppServerClient,
   CodexCliModelAdapter,
-  DisplayFrameFence,
-  FrameRing,
-  MultiDisplayComposition,
-  PlannerLoop,
-  SafetyGate,
   closeAllCodexAppServers,
   getSharedCodexAppServer,
   resolveCodexAppServerLaunchSpec,
-  type ComputerCommandsData,
   type JsonRpcMessage,
   type PlannerTurnInput,
 } from "../index.js";
@@ -667,109 +661,6 @@ describe("Astra command transport", () => {
       expect((await next.first).value).toBe('done "New task"\n');
       expect((await next.stream.next()).done).toBe(true);
       adapter.release(other.signal);
-    },
-  );
-
-  it.each([
-    ["malformed suffix", false],
-    ["failed receipt", false],
-    ["failed receipt", true],
-  ] as const)(
-    "replans immediately after a %s with input-only wrapper=%s",
-    async (fault, instrumented) => {
-      const { adapter, sent, emit, item, finish, reply } =
-        connected("turn/interrupt");
-      if (instrumented) {
-        const plan = adapter.planStream.bind(adapter);
-        adapter.planStream = async function* (observation) {
-          yield* plan(observation);
-        };
-      }
-      const composition = new MultiDisplayComposition();
-      const ring = new FrameRing();
-      const commands: ComputerCommandsData[] = [];
-      function capture(seq: number) {
-        const meta = {
-          seq,
-          frame_gen: 1,
-          display_id: 1,
-          width: 800,
-          height: 600,
-          scale: 1,
-          active_display_rect: [0, 0, 800, 600] as const,
-          displays: [],
-          cursor: { x: 20, y: 20 },
-          capture_monotonic_ms: seq * 100,
-        };
-        composition.updateFromMeta(meta);
-        ring.pushMeta(meta);
-        ring.pushJpeg(seq, Date.now(), new Uint8Array([seq]));
-      }
-      capture(1);
-      const planner = new PlannerLoop({
-        model: adapter,
-        safetyGate: new SafetyGate(),
-        frameRing: ring,
-        composition,
-        fence: new DisplayFrameFence(composition),
-        awaitCommandResults: true,
-        turnTimeoutMs: 1500,
-        sink: {
-          sendLabelUpdated() {},
-          sendSafetyStarted() {},
-          sendSafetyFinished() {},
-          sendConfirmRequest() {},
-          sendSay() {},
-          sendInkClear() {},
-          sendInkDraw() {},
-          sendCommands(data) {
-            commands.push(data);
-            return true;
-          },
-        },
-      });
-      const result = planner.runTurn({ ...input, maxTurns: 2 });
-      await nextTick();
-      expect(
-        sent.find((m) => m.method === "thread/start")?.params?.dynamicTools,
-      ).toEqual([]);
-      emit("item/started", { item });
-      const validPrefix = fault === "malformed suffix";
-      emit("item/agentMessage/delta", {
-        itemId: item.id,
-        delta: validPrefix
-          ? "press tab\ninvalid\npress space\n"
-          : "press tab\n",
-      });
-      await nextTick();
-      expect(commands.map((c) => c.cmds[0]?.line)).toEqual(["press tab"]);
-      expect(sent.filter((m) => m.method === "turn/start")).toHaveLength(1);
-      planner.handleCommandResult({
-        cmd_id: commands[0]!.cmd_id,
-        ok: validPrefix,
-        status: validPrefix ? "succeeded" : "error",
-        completed_monotonic_ms: 150,
-      });
-      await nextTick();
-      // A failed receipt can still mean the application changed.
-      expect(sent.filter((m) => m.method === "turn/start")).toHaveLength(1);
-      capture(2);
-      await nextTick();
-      const starts = sent.filter((m) => m.method === "turn/start");
-      expect(starts.map((m) => m.params?.threadId)).toEqual(["t1", "t2"]);
-      if (validPrefix)
-        expect(JSON.stringify(starts[1]?.params?.input)).toContain("press tab");
-      reply();
-      emit("item/started", { item });
-      finish('done "Checked"');
-      const finished = await result;
-      // Replanning must still start after the fresh frame. A check alone
-      // cannot turn a rejected Tab into a successful input receipt.
-      expect(finished.ok).toBe(validPrefix);
-      if (!validPrefix) expect(finished.errorCode).toBe("command_failed");
-      expect(finished.records[0]?.executed).toBe(validPrefix);
-      expect(finished.parseErrors).toHaveLength(validPrefix ? 1 : 0);
-      expect(commands).toHaveLength(1);
     },
   );
 

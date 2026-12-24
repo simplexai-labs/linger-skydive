@@ -1,0 +1,1205 @@
+/**
+ * Live frame store, JPEG anti-aliased Lanczos-3 downscaling, masked 64x36
+ * grayscale diff, idle persistent-motion filter, motion sampling, and pointer
+ * crosshair overlay helper (spec §8 & §15).
+ */
+import * as jpegJs from "jpeg-js";
+import type { DisplayTile, MediaFrameMetaData } from "../protocol/types.js";
+import { LIVE_PARAMS, resolveLiveParams, type LiveParams } from "./params.js";
+import type {
+  LiveClock,
+  LiveFrame,
+  LiveFrameSource,
+  LiveFreshFrameResult,
+  LiveMetricsSink,
+} from "./types.js";
+
+const DIFF_GRID_COLS = 64;
+const DIFF_GRID_ROWS = 36;
+const DIFF_GRID_CELLS = DIFF_GRID_COLS * DIFF_GRID_ROWS;
+const DIFF_CELL_DELTA_THRESHOLD = 15;
+const DIFF_DENOMINATOR = 35 * 64;
+const BOTTOM_HUD_START_ROW = Math.floor(DIFF_GRID_ROWS * 0.76);
+const BOTTOM_HUD_START_COL = Math.floor(DIFF_GRID_COLS * 0.22);
+const BOTTOM_HUD_END_COL = Math.floor(DIFF_GRID_COLS * 0.78);
+
+/** Threshold separating wall-clock epoch ms (>= year 2001) from boot monotonic ms. */
+const WALL_CLOCK_EPOCH_THRESHOLD_MS = 100_000_000_000;
+
+const DEFAULT_PERSISTENT_MOTION_MIN_MS = 3000;
+const MAX_PERSISTENT_MOTION_FRACTION = 0.25;
+const DEFAULT_CAPTURE_REQUEST_TIMEOUT_MS = 600;
+
+/**
+ * Scales composite mosaic `DisplayTile` pixel rectangles proportionally from
+ * `srcW × srcH` into `dstW × dstH` without seam gaps.
+ */
+export function scaleDisplayTiles(
+  tiles: readonly DisplayTile[] | undefined,
+  srcW: number,
+  srcH: number,
+  dstW: number,
+  dstH: number,
+): readonly DisplayTile[] | undefined {
+  if (!tiles || tiles.length === 0) return undefined;
+  if (
+    srcW <= 0 ||
+    srcH <= 0 ||
+    dstW <= 0 ||
+    dstH <= 0 ||
+    (srcW === dstW && srcH === dstH)
+  ) {
+    return tiles.map((tile) => ({
+      display_id: tile.display_id,
+      pixel_rect: [
+        tile.pixel_rect[0],
+        tile.pixel_rect[1],
+        tile.pixel_rect[2],
+        tile.pixel_rect[3],
+      ] as const,
+    }));
+  }
+  const sx = dstW / srcW;
+  const sy = dstH / srcH;
+  return tiles.map((tile) => {
+    const [tx, ty, tw, th] = tile.pixel_rect;
+    const x0 = Math.max(0, Math.min(dstW - 1, Math.round(tx * sx)));
+    const y0 = Math.max(0, Math.min(dstH - 1, Math.round(ty * sy)));
+    const x1 = Math.max(x0 + 1, Math.min(dstW, Math.round((tx + tw) * sx)));
+    const y1 = Math.max(y0 + 1, Math.min(dstH, Math.round((ty + th) * sy)));
+    return {
+      display_id: tile.display_id,
+      pixel_rect: [x0, y0, x1 - x0, y1 - y0] as const,
+    };
+  });
+}
+
+interface DecodedRgbaImage {
+  readonly width: number;
+  readonly height: number;
+  readonly data: Uint8Array;
+}
+
+export interface DownscaledJpegResult {
+  readonly jpeg: Uint8Array;
+  readonly width: number;
+  readonly height: number;
+}
+
+export interface VisualDiffOptions {
+  /** Per-cell grayscale delta threshold; defaults to 15 (spec §8). */
+  readonly cellDeltaThreshold?: number;
+  /** Optional cell mask (`length === 64 * 36`, non-zero = masked) for idle persistent motion. */
+  readonly persistentMask?: Uint8Array;
+}
+
+export interface LiveIngestFrameResult {
+  readonly frame: LiveFrame;
+  readonly deduplicated: boolean;
+  readonly diffRatio: number;
+  readonly prevFrame?: LiveFrame;
+}
+
+export interface LiveFrameStoreOptions {
+  readonly params?: Partial<LiveParams>;
+  readonly metrics?: LiveMetricsSink;
+  readonly clock?: LiveClock;
+  /** Optional hook to request an on-demand screenshot when `capture()` is called. */
+  readonly captureFrame?: () => Promise<LiveFrame | undefined>;
+  /**
+   * Optional hook to nudge the companion stream (or request `computer.inspect.request`)
+   * on `capture()`. Returning `false` skips waiting and returns `latest()` immediately.
+   */
+  readonly requestCompanionCapture?: () =>
+    | boolean
+    | void
+    | Promise<boolean | void>;
+  /** Maximum wait duration in ms after `requestCompanionCapture` (defaults to 600 ms, §20.3). */
+  readonly captureTimeoutMs?: number;
+  /** Minimum continuous flip duration before an idle cell is treated as persistent noise (§15). */
+  readonly persistentMotionMinMs?: number;
+  /** Whether idle persistent-motion masking is enabled; defaults to `true`. */
+  readonly enablePersistentMotionFilter?: boolean;
+}
+
+interface FreshFrameWaiter {
+  readonly afterTs: number;
+  readonly wakeOnAnyArrival?: boolean;
+  readonly resolve: (result: LiveFreshFrameResult) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+function byteEquals(a: Uint8Array, b: Uint8Array): boolean {
+  if (a === b) return true;
+  if (a.byteLength !== b.byteLength) return false;
+  return Buffer.compare(a, b) === 0;
+}
+
+function decodeJpegSafe(jpeg: Uint8Array): DecodedRgbaImage | undefined {
+  if (jpeg.byteLength < 4 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8) {
+    return undefined;
+  }
+  try {
+    const decoded = jpegJs.decode(jpeg, {
+      useTArray: true,
+      formatAsRGBA: true,
+      tolerantDecoding: true,
+      maxResolutionInMP: 64,
+      maxMemoryUsageInMB: 512,
+    });
+    if (
+      decoded.width <= 0 ||
+      decoded.height <= 0 ||
+      decoded.data.byteLength < decoded.width * decoded.height * 4
+    ) {
+      return undefined;
+    }
+    return {
+      width: decoded.width,
+      height: decoded.height,
+      data: decoded.data,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function encodeRgbaToJpeg(
+  image: DecodedRgbaImage,
+  quality: number,
+): Uint8Array {
+  const clampedQuality = Math.min(100, Math.max(1, Math.round(quality)));
+  const encoded = jpegJs.encode(
+    {
+      width: image.width,
+      height: image.height,
+      data: image.data,
+    },
+    clampedQuality,
+  );
+  return new Uint8Array(
+    encoded.data.buffer,
+    encoded.data.byteOffset,
+    encoded.data.byteLength,
+  );
+}
+
+const LANCZOS_A = 3;
+
+interface LanczosTapTable {
+  readonly maxTaps: number;
+  readonly starts: Int32Array;
+  readonly counts: Int32Array;
+  readonly weights: Float32Array;
+}
+
+function lanczosKernel3(x: number): number {
+  const ax = Math.abs(x);
+  if (ax < 1e-7) return 1;
+  if (ax >= LANCZOS_A) return 0;
+  const pix = Math.PI * x;
+  const pixOverA = pix / LANCZOS_A;
+  return (Math.sin(pix) / pix) * (Math.sin(pixOverA) / pixOverA);
+}
+
+function buildLanczosTapTable(srcSize: number, dstSize: number): LanczosTapTable {
+  const scale = srcSize / dstSize;
+  const filterScale = Math.max(1, scale);
+  const support = LANCZOS_A * filterScale;
+  const invFilterScale = 1 / filterScale;
+  const maxTaps = Math.max(2, Math.ceil(support * 2) + 2);
+  const starts = new Int32Array(dstSize);
+  const counts = new Int32Array(dstSize);
+  const weights = new Float32Array(dstSize * maxTaps);
+
+  for (let d = 0; d < dstSize; d += 1) {
+    const center = (d + 0.5) * scale;
+    const rawMin = Math.max(0, Math.floor(center - support + 0.5));
+    const rawMax = Math.min(
+      srcSize - 1,
+      Math.min(rawMin + maxTaps - 1, Math.floor(center + support - 0.5)),
+    );
+    const baseOffset = d * maxTaps;
+
+    if (rawMax < rawMin) {
+      const nearest = Math.max(0, Math.min(srcSize - 1, Math.floor(center)));
+      starts[d] = nearest;
+      counts[d] = 1;
+      weights[baseOffset] = 1;
+      continue;
+    }
+
+    const count = rawMax - rawMin + 1;
+    starts[d] = rawMin;
+    counts[d] = count;
+
+    let sum = 0;
+    for (let k = 0; k < count; k += 1) {
+      const sCenter = rawMin + k + 0.5;
+      const w = lanczosKernel3((sCenter - center) * invFilterScale);
+      weights[baseOffset + k] = w;
+      sum += w;
+    }
+
+    if (Math.abs(sum) > 1e-8) {
+      const invSum = 1 / sum;
+      for (let k = 0; k < count; k += 1) {
+        weights[baseOffset + k] = (weights[baseOffset + k] ?? 0) * invSum;
+      }
+    } else {
+      counts[d] = 1;
+      weights[baseOffset] = 1;
+    }
+  }
+
+  return { maxTaps, starts, counts, weights };
+}
+
+function clampByte(value: number): number {
+  const rounded = Math.round(value);
+  return rounded < 0 ? 0 : rounded > 255 ? 255 : rounded;
+}
+
+/**
+ * Separable 2-pass anti-aliased Lanczos-3 RGBA resampler (filter support dilated
+ * by `max(1, src / dst)` on downscale so 1px UI icon strokes, spinbuttons, and
+ * thin text glyphs never alias or drop between sample taps).
+ */
+function resizeRgbaLanczos3(
+  src: DecodedRgbaImage,
+  dstW: number,
+  dstH: number,
+): DecodedRgbaImage {
+  if (src.width === dstW && src.height === dstH) {
+    return src;
+  }
+  const srcW = src.width;
+  const srcH = src.height;
+  const srcData = src.data;
+
+  const xTable = buildLanczosTapTable(srcW, dstW);
+  const yTable = buildLanczosTapTable(srcH, dstH);
+
+  // Pass 1: Horizontal (`srcW × srcH` Uint8 RGBA -> `dstW × srcH` Float32 RGB).
+  const horiz = new Float32Array(dstW * srcH * 3);
+  const xStarts = xTable.starts;
+  const xCounts = xTable.counts;
+  const xWeights = xTable.weights;
+  const xMaxTaps = xTable.maxTaps;
+
+  for (let y = 0; y < srcH; y += 1) {
+    const srcRowOffset = y * srcW * 4;
+    const horizRowOffset = y * dstW * 3;
+    for (let dx = 0; dx < dstW; dx += 1) {
+      const startX = xStarts[dx] ?? 0;
+      const tapCount = xCounts[dx] ?? 0;
+      const wBase = dx * xMaxTaps;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      for (let k = 0; k < tapCount; k += 1) {
+        const w = xWeights[wBase + k] ?? 0;
+        const sIdx = srcRowOffset + (startX + k) * 4;
+        r += (srcData[sIdx] ?? 0) * w;
+        g += (srcData[sIdx + 1] ?? 0) * w;
+        b += (srcData[sIdx + 2] ?? 0) * w;
+      }
+      const hIdx = horizRowOffset + dx * 3;
+      horiz[hIdx] = r;
+      horiz[hIdx + 1] = g;
+      horiz[hIdx + 2] = b;
+    }
+  }
+
+  // Pass 2: Vertical (`dstW × srcH` Float32 RGB -> `dstW × dstH` Uint8 RGBA).
+  const dstData = new Uint8Array(dstW * dstH * 4);
+  const yStarts = yTable.starts;
+  const yCounts = yTable.counts;
+  const yWeights = yTable.weights;
+  const yMaxTaps = yTable.maxTaps;
+  const horizStride = dstW * 3;
+
+  for (let dy = 0; dy < dstH; dy += 1) {
+    const startY = yStarts[dy] ?? 0;
+    const tapCount = yCounts[dy] ?? 0;
+    const wBase = dy * yMaxTaps;
+    const dstRowOffset = dy * dstW * 4;
+
+    for (let dx = 0; dx < dstW; dx += 1) {
+      const colOffset = dx * 3;
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      for (let k = 0; k < tapCount; k += 1) {
+        const w = yWeights[wBase + k] ?? 0;
+        const hIdx = (startY + k) * horizStride + colOffset;
+        r += (horiz[hIdx] ?? 0) * w;
+        g += (horiz[hIdx + 1] ?? 0) * w;
+        b += (horiz[hIdx + 2] ?? 0) * w;
+      }
+      const outIdx = dstRowOffset + dx * 4;
+      dstData[outIdx] = clampByte(r);
+      dstData[outIdx + 1] = clampByte(g);
+      dstData[outIdx + 2] = clampByte(b);
+      dstData[outIdx + 3] = 255;
+    }
+  }
+
+  return { width: dstW, height: dstH, data: dstData };
+}
+
+/**
+ * Downscales and re-encodes a JPEG so its longest edge is `<= maxEdge` at the
+ * requested JPEG `quality`, returning both bytes and resulting dimensions.
+ * Gracefully preserves synthetic/non-JPEG test buffers without throwing.
+ */
+export function downscaleJpegWithDimensions(
+  jpeg: Uint8Array,
+  maxEdge: number = LIVE_PARAMS.frameMaxEdge,
+  quality: number = LIVE_PARAMS.frameJpegQuality,
+  fallbackDims?: { readonly width: number; readonly height: number },
+): DownscaledJpegResult {
+  const safeMaxEdge = Math.max(1, Math.round(maxEdge));
+  const decoded = decodeJpegSafe(jpeg);
+  if (!decoded) {
+    const rawW = Math.max(0, Math.round(fallbackDims?.width ?? 0));
+    const rawH = Math.max(0, Math.round(fallbackDims?.height ?? 0));
+    return { jpeg, width: rawW, height: rawH };
+  }
+
+  const longest = Math.max(decoded.width, decoded.height);
+  const scale = longest > safeMaxEdge ? safeMaxEdge / longest : 1;
+  const targetW = Math.max(1, Math.round(decoded.width * scale));
+  const targetH = Math.max(1, Math.round(decoded.height * scale));
+  const resized = resizeRgbaLanczos3(decoded, targetW, targetH);
+  return {
+    jpeg: encodeRgbaToJpeg(resized, quality),
+    width: targetW,
+    height: targetH,
+  };
+}
+
+/**
+ * Downscales and re-encodes a JPEG so its longest edge is `<= maxEdge` at the
+ * requested JPEG `quality`.
+ */
+export function downscaleJpeg(
+  jpeg: Uint8Array,
+  maxEdge: number = LIVE_PARAMS.frameMaxEdge,
+  quality: number = LIVE_PARAMS.frameJpegQuality,
+): Uint8Array {
+  return downscaleJpegWithDimensions(jpeg, maxEdge, quality).jpeg;
+}
+
+function setPixelRgba(
+  image: DecodedRgbaImage,
+  x: number,
+  y: number,
+  r: number,
+  g: number,
+  b: number,
+): void {
+  if (x < 0 || y < 0 || x >= image.width || y >= image.height) return;
+  const idx = (y * image.width + x) * 4;
+  image.data[idx] = r;
+  image.data[idx + 1] = g;
+  image.data[idx + 2] = b;
+  image.data[idx + 3] = 255;
+}
+
+/**
+ * Draws a high-contrast bold red landing crosshair at `(x, y)` in pixel space:
+ * 2px white outer halo, 3px bold `(255, 32, 32)` ring (`r=14`), 2px cross arms
+ * (`r+7 = 21`), and a filled radius-3 red center dot so the marker survives
+ * 4:2:0 JPEG subsampling and VLM ViT patch downsampling.
+ * Returns the input buffer unchanged if the input is not a decodable JPEG.
+ */
+export function drawPointerCrosshair(
+  jpeg: Uint8Array,
+  x: number,
+  y: number,
+  quality: number = LIVE_PARAMS.frameJpegQuality,
+): Uint8Array {
+  const decoded = decodeJpegSafe(jpeg);
+  if (!decoded) return jpeg;
+
+  const working: DecodedRgbaImage = {
+    width: decoded.width,
+    height: decoded.height,
+    data: new Uint8Array(decoded.data),
+  };
+
+  const cx = Math.round(x);
+  const cy = Math.round(y);
+  const minDim = Math.min(working.width, working.height);
+  const ringRadius =
+    minDim >= 64 ? 14 : Math.max(4, Math.min(14, Math.floor(minDim * 0.24)));
+  const armRadius =
+    minDim >= 64 ? ringRadius + 7 : Math.max(6, Math.round(ringRadius * 1.45));
+  const dotRadius = minDim >= 64 ? 3 : Math.max(2, Math.round(ringRadius * 0.2));
+
+  const bound = armRadius + 2;
+  const ringHaloInner = ringRadius - 2.0;
+  const ringHaloOuter = ringRadius + 2.5;
+  const ringInner = ringRadius - 1.5;
+  const ringOuter = ringRadius + 1.5;
+
+  // Pass 1: Crisp white outer halo around ring and cross arms for dark/red surfaces.
+  for (let dy = -bound; dy <= bound; dy += 1) {
+    for (let dx = -bound; dx <= bound; dx += 1) {
+      const dist = Math.hypot(dx, dy);
+      const onRingHalo = dist >= ringHaloInner && dist <= ringHaloOuter;
+      const onArmHalo =
+        (Math.abs(dx) <= armRadius + 1 && Math.abs(dy) <= 2) ||
+        (Math.abs(dy) <= armRadius + 1 && Math.abs(dx) <= 2);
+      if (onRingHalo || onArmHalo) {
+        setPixelRgba(working, cx + dx, cy + dy, 255, 255, 255);
+      }
+    }
+  }
+
+  // Pass 2: Bold 3px red circle + 2px red cross arms + filled radius-3 center dot.
+  for (let dy = -bound; dy <= bound; dy += 1) {
+    for (let dx = -bound; dx <= bound; dx += 1) {
+      const dist = Math.hypot(dx, dy);
+      const onRedRing = dist >= ringInner && dist <= ringOuter;
+      const onRedArms =
+        (Math.abs(dx) <= armRadius && Math.abs(dy) <= 1) ||
+        (Math.abs(dy) <= armRadius && Math.abs(dx) <= 1);
+      const onCenterDot = dist <= dotRadius;
+      if (onRedRing || onRedArms || onCenterDot) {
+        setPixelRgba(working, cx + dx, cy + dy, 255, 32, 32);
+      }
+    }
+  }
+
+  return encodeRgbaToJpeg(working, quality);
+}
+
+function sampleBilinearLuma(
+  image: DecodedRgbaImage,
+  sx: number,
+  sy: number,
+): number {
+  const clampedX = sx < 0 ? 0 : sx > image.width - 1 ? image.width - 1 : sx;
+  const clampedY = sy < 0 ? 0 : sy > image.height - 1 ? image.height - 1 : sy;
+  const x0 = Math.floor(clampedX);
+  const x1 = Math.min(image.width - 1, x0 + 1);
+  const y0 = Math.floor(clampedY);
+  const y1 = Math.min(image.height - 1, y0 + 1);
+  const wx = clampedX - x0;
+  const wy = clampedY - y0;
+  const invWx = 1 - wx;
+  const invWy = 1 - wy;
+
+  const w00 = invWx * invWy;
+  const w10 = wx * invWy;
+  const w01 = invWx * wy;
+  const w11 = wx * wy;
+
+  const data = image.data;
+  const i00 = (y0 * image.width + x0) * 4;
+  const i10 = (y0 * image.width + x1) * 4;
+  const i01 = (y1 * image.width + x0) * 4;
+  const i11 = (y1 * image.width + x1) * 4;
+
+  const r =
+    (data[i00] ?? 0) * w00 +
+    (data[i10] ?? 0) * w10 +
+    (data[i01] ?? 0) * w01 +
+    (data[i11] ?? 0) * w11;
+  const g =
+    (data[i00 + 1] ?? 0) * w00 +
+    (data[i10 + 1] ?? 0) * w10 +
+    (data[i01 + 1] ?? 0) * w01 +
+    (data[i11 + 1] ?? 0) * w11;
+  const b =
+    (data[i00 + 2] ?? 0) * w00 +
+    (data[i10 + 2] ?? 0) * w10 +
+    (data[i01 + 2] ?? 0) * w01 +
+    (data[i11 + 2] ?? 0) * w11;
+
+  return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+/**
+ * Computes a 64x36 grayscale luma grid via cell-bounded bilinear sampling so
+ * row/column masks never bleed across cell boundaries.
+ */
+function buildLumaGrid(image: DecodedRgbaImage): Float32Array {
+  const grid = new Float32Array(DIFF_GRID_CELLS);
+  const srcW = image.width;
+  const srcH = image.height;
+  const multiTap = srcW >= DIFF_GRID_COLS * 2 && srcH >= DIFF_GRID_ROWS * 2;
+
+  for (let row = 0; row < DIFF_GRID_ROWS; row += 1) {
+    const yStart = (row * srcH) / DIFF_GRID_ROWS;
+    const yEnd = Math.max(yStart, ((row + 1) * srcH) / DIFF_GRID_ROWS - 1);
+    const yMid = (yStart + yEnd) * 0.5;
+    const yA = yStart + (yEnd - yStart) * 0.25;
+    const yB = yStart + (yEnd - yStart) * 0.75;
+
+    for (let col = 0; col < DIFF_GRID_COLS; col += 1) {
+      const xStart = (col * srcW) / DIFF_GRID_COLS;
+      const xEnd = Math.max(xStart, ((col + 1) * srcW) / DIFF_GRID_COLS - 1);
+      const idx = row * DIFF_GRID_COLS + col;
+
+      if (!multiTap) {
+        const xMid = (xStart + xEnd) * 0.5;
+        grid[idx] = sampleBilinearLuma(image, xMid, yMid);
+      } else {
+        const xA = xStart + (xEnd - xStart) * 0.25;
+        const xB = xStart + (xEnd - xStart) * 0.75;
+        grid[idx] =
+          (sampleBilinearLuma(image, xA, yA) +
+            sampleBilinearLuma(image, xB, yA) +
+            sampleBilinearLuma(image, xA, yB) +
+            sampleBilinearLuma(image, xB, yB)) *
+          0.25;
+      }
+    }
+  }
+
+  return grid;
+}
+
+function isStaticMaskedCell(row: number, col: number): boolean {
+  if (row === 0) return true;
+  if (
+    row >= BOTTOM_HUD_START_ROW &&
+    col >= BOTTOM_HUD_START_COL &&
+    col < BOTTOM_HUD_END_COL
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function computeGridDiffRatio(
+  prevGrid: Float32Array,
+  currGrid: Float32Array,
+  options?: VisualDiffOptions,
+): number {
+  const threshold = options?.cellDeltaThreshold ?? DIFF_CELL_DELTA_THRESHOLD;
+  const persistentMask = options?.persistentMask;
+  let changed = 0;
+
+  for (let row = 0; row < DIFF_GRID_ROWS; row += 1) {
+    for (let col = 0; col < DIFF_GRID_COLS; col += 1) {
+      if (isStaticMaskedCell(row, col)) continue;
+      const idx = row * DIFF_GRID_COLS + col;
+      if (persistentMask && persistentMask[idx] !== 0) continue;
+      const delta = Math.abs((currGrid[idx] ?? 0) - (prevGrid[idx] ?? 0));
+      if (delta >= threshold) {
+        changed += 1;
+      }
+    }
+  }
+
+  return Math.min(1, changed / DIFF_DENOMINATOR);
+}
+
+function fallbackSyntheticDiffRatio(a: Uint8Array, b: Uint8Array): number {
+  if (byteEquals(a, b)) return 0;
+  const len = Math.max(1, Math.max(a.byteLength, b.byteLength));
+  const minLen = Math.min(a.byteLength, b.byteLength);
+  let diff = Math.abs(a.byteLength - b.byteLength);
+  for (let i = 0; i < minLen; i += 1) {
+    if (a[i] !== b[i]) diff += 1;
+  }
+  return Math.min(1, diff / len);
+}
+
+/**
+ * Computes the visual change ratio between two JPEGs on a 64x36 bilinear
+ * grayscale grid, masking row 0 (top menu bar) and the bottom-center HUD
+ * region (spec §8).
+ */
+export function computeVisualDiffRatio(
+  prevJpeg: Uint8Array | undefined,
+  currJpeg: Uint8Array,
+  options?: VisualDiffOptions,
+): number {
+  if (!prevJpeg) return 1;
+  if (byteEquals(prevJpeg, currJpeg)) return 0;
+
+  const prevDecoded = decodeJpegSafe(prevJpeg);
+  const currDecoded = decodeJpegSafe(currJpeg);
+  if (!prevDecoded || !currDecoded) {
+    return fallbackSyntheticDiffRatio(prevJpeg, currJpeg);
+  }
+
+  const prevGrid = buildLumaGrid(prevDecoded);
+  const currGrid = buildLumaGrid(currDecoded);
+  return computeGridDiffRatio(prevGrid, currGrid, options);
+}
+
+function isFrameFreshAfter(frame: LiveFrame, afterTs: number): boolean {
+  if (frame.captureMonotonicMs !== undefined) {
+    const afterIsWallClock =
+      afterTs >= WALL_CLOCK_EPOCH_THRESHOLD_MS &&
+      frame.captureMonotonicMs < WALL_CLOCK_EPOCH_THRESHOLD_MS;
+    if (!afterIsWallClock) {
+      return frame.captureMonotonicMs > afterTs;
+    }
+  }
+  return frame.ts > afterTs;
+}
+
+export class LiveFrameStore implements LiveFrameSource {
+  readonly #params: LiveParams;
+  readonly #metrics?: LiveMetricsSink;
+  readonly #clock: LiveClock;
+  readonly #captureFrame?: () => Promise<LiveFrame | undefined>;
+  readonly #requestCompanionCapture?: () =>
+    | boolean
+    | void
+    | Promise<boolean | void>;
+  readonly #captureTimeoutMs: number;
+  readonly #persistentMotionMinMs: number;
+  readonly #enablePersistentMotionFilter: boolean;
+
+  #nextSeq = 1;
+  #latestFrame: LiveFrame | undefined;
+  #lastRawCompanionJpeg: Uint8Array | undefined;
+  #lastLumaGrid: Float32Array | undefined;
+  #lastGridTs: number | undefined;
+  #idleMode = true;
+  readonly #flipCount = new Uint16Array(DIFF_GRID_CELLS);
+  readonly #flipStartTs = new Float64Array(DIFF_GRID_CELLS);
+  readonly #persistentMask = new Uint8Array(DIFF_GRID_CELLS);
+  readonly #waiters = new Set<FreshFrameWaiter>();
+
+  constructor(options: LiveFrameStoreOptions = {}) {
+    this.#params = resolveLiveParams(options.params);
+    this.#metrics = options.metrics;
+    this.#clock = options.clock ?? Date.now;
+    this.#captureFrame = options.captureFrame;
+    this.#requestCompanionCapture = options.requestCompanionCapture;
+    this.#captureTimeoutMs = Math.max(
+      1,
+      Math.round(
+        options.captureTimeoutMs ??
+          Math.max(
+            DEFAULT_CAPTURE_REQUEST_TIMEOUT_MS,
+            this.#params.postActionFreshTimeoutMs,
+          ),
+      ),
+    );
+    this.#persistentMotionMinMs = Math.max(
+      500,
+      options.persistentMotionMinMs ?? DEFAULT_PERSISTENT_MOTION_MIN_MS,
+    );
+    this.#enablePersistentMotionFilter =
+      options.enablePersistentMotionFilter ?? true;
+  }
+
+  latest(): LiveFrame | undefined {
+    return this.#latestFrame;
+  }
+
+  /** Returns the latest frame only when `secureInput` is not active (spec §8). */
+  latestAttachable(): LiveFrame | undefined {
+    return this.#latestFrame?.secureInput ? undefined : this.#latestFrame;
+  }
+
+  /** Toggle idle mode so persistent-motion masking applies only while idle (§15). */
+  setIdleMode(idle: boolean): void {
+    const next = Boolean(idle);
+    if (this.#idleMode === next) return;
+    this.#idleMode = next;
+    if (!next) {
+      this.resetPersistentMotionFilter();
+    }
+  }
+
+  resetPersistentMotionFilter(): void {
+    this.#flipCount.fill(0);
+    this.#flipStartTs.fill(0);
+    this.#persistentMask.fill(0);
+  }
+
+  get persistentMaskedCellCount(): number {
+    let count = 0;
+    for (let i = 0; i < DIFF_GRID_CELLS; i += 1) {
+      if (this.#persistentMask[i] !== 0) count += 1;
+    }
+    return count;
+  }
+
+  reset(): void {
+    this.#latestFrame = undefined;
+    this.#lastRawCompanionJpeg = undefined;
+    this.#lastLumaGrid = undefined;
+    this.#lastGridTs = undefined;
+    this.resetPersistentMotionFilter();
+    for (const waiter of [...this.#waiters]) {
+      clearTimeout(waiter.timer);
+      this.#waiters.delete(waiter);
+      waiter.resolve({ frame: undefined, fresh: false });
+    }
+  }
+
+  waitFresh(
+    afterTs: number,
+    timeoutMs: number = this.#params.postActionFreshTimeoutMs,
+  ): Promise<LiveFreshFrameResult> {
+    const current = this.#latestFrame;
+    if (current && isFrameFreshAfter(current, afterTs)) {
+      return Promise.resolve({ frame: current, fresh: true });
+    }
+
+    const boundedTimeout = Math.max(1, Math.round(timeoutMs));
+    return new Promise<LiveFreshFrameResult>((resolve) => {
+      const waiter: FreshFrameWaiter = {
+        afterTs,
+        resolve,
+        timer: setTimeout(() => {
+          this.#waiters.delete(waiter);
+          resolve({ frame: this.#latestFrame, fresh: false });
+        }, boundedTimeout),
+      };
+      this.#waiters.add(waiter);
+    });
+  }
+
+  /** Alias matching the spec §8 prose spelling (`waitFreshFrame`). */
+  waitFreshFrame(
+    afterTs: number,
+    timeoutMs: number = this.#params.postActionFreshTimeoutMs,
+  ): Promise<LiveFreshFrameResult> {
+    return this.waitFresh(afterTs, timeoutMs);
+  }
+
+  async capture(): Promise<LiveFrame | undefined> {
+    if (this.#captureFrame) {
+      return this.#captureFrame();
+    }
+    if (this.#requestCompanionCapture) {
+      const { promise, cancel } = this.#waitNextArrival(this.#captureTimeoutMs);
+      const requested = await this.#requestCompanionCapture();
+      if (requested === false) {
+        cancel();
+        return this.#latestFrame;
+      }
+      const fresh = await promise;
+      return fresh.frame ?? this.#latestFrame;
+    }
+    return this.#latestFrame;
+  }
+
+  #waitNextArrival(timeoutMs: number): {
+    readonly promise: Promise<LiveFreshFrameResult>;
+    readonly cancel: () => void;
+  } {
+    const boundedTimeout = Math.max(1, Math.round(timeoutMs));
+    let activeWaiter: FreshFrameWaiter | undefined;
+    const promise = new Promise<LiveFreshFrameResult>((resolve) => {
+      const waiter: FreshFrameWaiter = {
+        afterTs: this.#clock(),
+        wakeOnAnyArrival: true,
+        resolve,
+        timer: setTimeout(() => {
+          this.#waiters.delete(waiter);
+          resolve({ frame: this.#latestFrame, fresh: false });
+        }, boundedTimeout),
+      };
+      activeWaiter = waiter;
+      this.#waiters.add(waiter);
+    });
+    return {
+      promise,
+      cancel: () => {
+        if (activeWaiter && this.#waiters.delete(activeWaiter)) {
+          clearTimeout(activeWaiter.timer);
+          activeWaiter.resolve({ frame: this.#latestFrame, fresh: false });
+        }
+      },
+    };
+  }
+
+  ingestCompanionFrame(
+    meta: MediaFrameMetaData,
+    jpeg: Uint8Array,
+  ): LiveIngestFrameResult {
+    const ts = this.#clock();
+    const prevFrame = this.#latestFrame;
+    const pointerMarker: [number, number] | undefined = meta.last_pointer_marker
+      ? [meta.last_pointer_marker[0], meta.last_pointer_marker[1]]
+      : undefined;
+    const secureInput = meta.secure_input === true;
+
+    // Fast path: raw input bytes identical to previous companion frame.
+    if (
+      prevFrame &&
+      this.#lastRawCompanionJpeg &&
+      byteEquals(this.#lastRawCompanionJpeg, jpeg)
+    ) {
+      const refreshed = this.#refreshDeduplicatedFrame(
+        prevFrame,
+        meta,
+        ts,
+        pointerMarker,
+        secureInput,
+      );
+      this.#latestFrame = refreshed;
+      this.#notifyFreshWaiters(refreshed);
+      return {
+        frame: refreshed,
+        deduplicated: true,
+        diffRatio: 0,
+        prevFrame,
+      };
+    }
+
+    const decoded = decodeJpegSafe(jpeg);
+    let scaledJpeg: Uint8Array;
+    let scaledWidth: number;
+    let scaledHeight: number;
+    let currGrid: Float32Array | undefined;
+
+    if (decoded) {
+      const longest = Math.max(decoded.width, decoded.height);
+      if (longest > this.#params.frameMaxEdge) {
+        const scale = this.#params.frameMaxEdge / longest;
+        scaledWidth = Math.max(1, Math.round(decoded.width * scale));
+        scaledHeight = Math.max(1, Math.round(decoded.height * scale));
+        const resized = resizeRgbaLanczos3(decoded, scaledWidth, scaledHeight);
+        scaledJpeg = encodeRgbaToJpeg(resized, this.#params.frameJpegQuality);
+        currGrid = buildLumaGrid(resized);
+      } else {
+        scaledWidth = decoded.width;
+        scaledHeight = decoded.height;
+        scaledJpeg = jpeg;
+        currGrid = buildLumaGrid(decoded);
+      }
+    } else {
+      scaledJpeg = jpeg;
+      scaledWidth = Math.max(0, Math.round(meta.width));
+      scaledHeight = Math.max(0, Math.round(meta.height));
+    }
+
+    this.#lastRawCompanionJpeg = jpeg;
+
+    // Scaled output bytes identical to previous stored frame -> deduplicate.
+    if (prevFrame && byteEquals(prevFrame.jpeg, scaledJpeg)) {
+      const refreshed = this.#refreshDeduplicatedFrame(
+        prevFrame,
+        meta,
+        ts,
+        pointerMarker,
+        secureInput,
+      );
+      this.#latestFrame = refreshed;
+      this.#notifyFreshWaiters(refreshed);
+      return {
+        frame: refreshed,
+        deduplicated: true,
+        diffRatio: 0,
+        prevFrame,
+      };
+    }
+
+    //Scale pointerMarker if the companion JPEG was downscaled relative to meta.width/height.
+    const scaledPointerMarker: [number, number] | undefined = pointerMarker
+      ? [
+          Math.round(
+            pointerMarker[0] *
+              (meta.width > 0 && scaledWidth > 0 ? scaledWidth / meta.width : 1),
+          ),
+          Math.round(
+            pointerMarker[1] *
+              (meta.height > 0 && scaledHeight > 0
+                ? scaledHeight / meta.height
+                : 1),
+          ),
+        ]
+      : undefined;
+
+    if (
+      prevFrame?.frontmostApp &&
+      meta.frontmost_app &&
+      prevFrame.frontmostApp !== meta.frontmost_app
+    ) {
+      this.resetPersistentMotionFilter();
+    }
+
+    let diffRatio: number;
+    if (!prevFrame) {
+      diffRatio = 1;
+    } else if (currGrid && this.#lastLumaGrid) {
+      const frameTs = meta.capture_monotonic_ms ?? ts;
+      if (this.#enablePersistentMotionFilter && this.#idleMode) {
+        this.#updatePersistentMotion(
+          this.#lastLumaGrid,
+          currGrid,
+          this.#lastGridTs ?? frameTs,
+          frameTs,
+        );
+      }
+      diffRatio = computeGridDiffRatio(this.#lastLumaGrid, currGrid, {
+        ...(this.#enablePersistentMotionFilter && this.#idleMode
+          ? { persistentMask: this.#persistentMask }
+          : {}),
+      });
+    } else {
+      diffRatio = computeVisualDiffRatio(prevFrame.jpeg, scaledJpeg);
+    }
+
+    if (currGrid) {
+      this.#lastLumaGrid = currGrid;
+      this.#lastGridTs = meta.capture_monotonic_ms ?? ts;
+    }
+
+    const seq = this.#nextSeq;
+    this.#nextSeq += 1;
+
+    const scaledTiles = scaleDisplayTiles(
+      meta.tiles,
+      meta.width,
+      meta.height,
+      scaledWidth,
+      scaledHeight,
+    );
+
+    const frame: LiveFrame = {
+      seq,
+      ts,
+      jpeg: scaledJpeg,
+      width: scaledWidth,
+      height: scaledHeight,
+      companionSeq: meta.seq,
+      frameGen: meta.frame_gen,
+      sourceWidth: meta.width,
+      sourceHeight: meta.height,
+      activeDisplayId: meta.display_id,
+      activeDisplayRect: meta.active_display_rect,
+      ...(scaledTiles ? { tiles: scaledTiles } : {}),
+      ...(meta.tiles && meta.tiles.length > 0 ? { rawTiles: meta.tiles } : {}),
+      ...(meta.displays.length > 0 ? { displays: meta.displays } : {}),
+      ...(meta.capture_monotonic_ms !== undefined
+        ? { captureMonotonicMs: meta.capture_monotonic_ms }
+        : {}),
+      ...(scaledPointerMarker ? { pointerMarker: scaledPointerMarker } : {}),
+      secureInput,
+      ...(meta.frontmost_app !== undefined
+        ? { frontmostApp: meta.frontmost_app }
+        : {}),
+    };
+
+    this.#latestFrame = frame;
+    this.#metrics?.increment("framesIngested");
+    this.#notifyFreshWaiters(frame);
+
+    return {
+      frame,
+      deduplicated: false,
+      diffRatio,
+      ...(prevFrame ? { prevFrame } : {}),
+    };
+  }
+
+  diffRatio(
+    prevJpeg: Uint8Array | undefined,
+    currJpeg: Uint8Array,
+    options?: VisualDiffOptions,
+  ): number {
+    if (options) {
+      return computeVisualDiffRatio(prevJpeg, currJpeg, options);
+    }
+    if (this.#enablePersistentMotionFilter && this.#idleMode) {
+      return computeVisualDiffRatio(prevJpeg, currJpeg, {
+        persistentMask: this.#persistentMask,
+      });
+    }
+    return computeVisualDiffRatio(prevJpeg, currJpeg);
+  }
+
+  sampleMotion(
+    frames: readonly LiveFrame[],
+    maxFrames: number = this.#params.motionSampleMaxFrames,
+  ): LiveFrame[] {
+    const attachable = frames.filter((f) => !f.secureInput);
+    if (attachable.length === 0) return [];
+
+    const cap = Math.max(1, Math.floor(maxFrames));
+    let picked: LiveFrame[];
+    if (attachable.length <= cap) {
+      picked = [...attachable];
+    } else if (cap === 1) {
+      const last = attachable[attachable.length - 1];
+      picked = last ? [last] : [];
+    } else {
+      const indices: number[] = [];
+      for (let i = 0; i < cap; i += 1) {
+        const idx = Math.round((i * (attachable.length - 1)) / (cap - 1));
+        if (indices.length === 0 || indices[indices.length - 1] !== idx) {
+          indices.push(idx);
+        }
+      }
+      picked = indices
+        .map((idx) => attachable[idx])
+        .filter((f): f is LiveFrame => f !== undefined);
+    }
+
+    const result: LiveFrame[] = picked.map((frame, index) => {
+      if (index === picked.length - 1) {
+        return frame;
+      }
+      const scaled = downscaleJpegWithDimensions(
+        frame.jpeg,
+        this.#params.motionFrameMaxEdge,
+        this.#params.motionFrameJpegQuality,
+        { width: frame.width, height: frame.height },
+      );
+      const baseTiles = frame.rawTiles ?? frame.tiles;
+      const baseW = frame.rawTiles
+        ? (frame.sourceWidth ?? frame.width)
+        : frame.width;
+      const baseH = frame.rawTiles
+        ? (frame.sourceHeight ?? frame.height)
+        : frame.height;
+      const motionTiles = scaleDisplayTiles(
+        baseTiles,
+        baseW,
+        baseH,
+        scaled.width,
+        scaled.height,
+      );
+      return {
+        ...frame,
+        jpeg: scaled.jpeg,
+        width: scaled.width,
+        height: scaled.height,
+        ...(motionTiles ? { tiles: motionTiles } : {}),
+      };
+    });
+
+    if (result.length >= 2) {
+      this.#metrics?.increment("motionSamplesRecorded", result.length);
+    }
+    return result;
+  }
+
+  #refreshDeduplicatedFrame(
+    prevFrame: LiveFrame,
+    meta: MediaFrameMetaData,
+    ts: number,
+    pointerMarker: [number, number] | undefined,
+    secureInput: boolean,
+  ): LiveFrame {
+    const scaledPointerMarker: [number, number] | undefined = pointerMarker
+      ? [
+          Math.round(
+            pointerMarker[0] *
+              (meta.width > 0 && prevFrame.width > 0
+                ? prevFrame.width / meta.width
+                : 1),
+          ),
+          Math.round(
+            pointerMarker[1] *
+              (meta.height > 0 && prevFrame.height > 0
+                ? prevFrame.height / meta.height
+                : 1),
+          ),
+        ]
+      : undefined;
+
+    const scaledTiles = scaleDisplayTiles(
+      meta.tiles,
+      meta.width,
+      meta.height,
+      prevFrame.width,
+      prevFrame.height,
+    );
+
+    return {
+      ...prevFrame,
+      ts,
+      companionSeq: meta.seq,
+      frameGen: meta.frame_gen,
+      sourceWidth: meta.width,
+      sourceHeight: meta.height,
+      activeDisplayId: meta.display_id,
+      activeDisplayRect: meta.active_display_rect,
+      tiles: scaledTiles,
+      rawTiles: meta.tiles && meta.tiles.length > 0 ? meta.tiles : undefined,
+      displays: meta.displays.length > 0 ? meta.displays : undefined,
+      ...(meta.capture_monotonic_ms !== undefined
+        ? { captureMonotonicMs: meta.capture_monotonic_ms }
+        : {}),
+      ...(scaledPointerMarker ? { pointerMarker: scaledPointerMarker } : {}),
+      secureInput,
+      ...(meta.frontmost_app !== undefined
+        ? { frontmostApp: meta.frontmost_app }
+        : {}),
+    };
+  }
+
+  #notifyFreshWaiters(frame: LiveFrame): void {
+    if (this.#waiters.size === 0) return;
+    for (const waiter of [...this.#waiters]) {
+      if (
+        waiter.wakeOnAnyArrival === true ||
+        isFrameFreshAfter(frame, waiter.afterTs)
+      ) {
+        clearTimeout(waiter.timer);
+        this.#waiters.delete(waiter);
+        waiter.resolve({ frame, fresh: true });
+      }
+    }
+  }
+
+  #updatePersistentMotion(
+    prevGrid: Float32Array,
+    currGrid: Float32Array,
+    prevTs: number,
+    currTs: number,
+  ): void {
+    // Count unmasked changed cells first: full-window switches (> 25% of screen)
+    // are genuine scene changes rather than localized blinking cursors/clocks.
+    let changedTotal = 0;
+    for (let row = 1; row < DIFF_GRID_ROWS; row += 1) {
+      for (let col = 0; col < DIFF_GRID_COLS; col += 1) {
+        if (isStaticMaskedCell(row, col)) continue;
+        const idx = row * DIFF_GRID_COLS + col;
+        if (
+          Math.abs((currGrid[idx] ?? 0) - (prevGrid[idx] ?? 0)) >=
+          DIFF_CELL_DELTA_THRESHOLD
+        ) {
+          changedTotal += 1;
+        }
+      }
+    }
+
+    if (changedTotal / DIFF_DENOMINATOR > MAX_PERSISTENT_MOTION_FRACTION) {
+      this.resetPersistentMotionFilter();
+      return;
+    }
+
+    for (let idx = 0; idx < DIFF_GRID_CELLS; idx += 1) {
+      const delta = Math.abs((currGrid[idx] ?? 0) - (prevGrid[idx] ?? 0));
+      if (delta >= DIFF_CELL_DELTA_THRESHOLD) {
+        const prevFlips = this.#flipCount[idx] ?? 0;
+        if (prevFlips === 0) {
+          this.#flipCount[idx] = 1;
+          this.#flipStartTs[idx] = prevTs;
+        } else {
+          const nextFlips = Math.min(65_535, prevFlips + 1);
+          this.#flipCount[idx] = nextFlips;
+          const startedAt = this.#flipStartTs[idx] ?? prevTs;
+          if (
+            nextFlips >= 3 &&
+            currTs - startedAt > this.#persistentMotionMinMs
+          ) {
+            this.#persistentMask[idx] = 1;
+          }
+        }
+      } else {
+        this.#flipCount[idx] = 0;
+        this.#flipStartTs[idx] = 0;
+        this.#persistentMask[idx] = 0;
+      }
+    }
+  }
+}

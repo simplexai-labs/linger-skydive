@@ -144,7 +144,7 @@ const SENSITIVE_OPERATION =
   /(?<![a-z0-9_])(?:rm|rmdir|unlink|trash|erase|delete|remove|move\s+to\s+(?:the\s+)?bin|empty\s+bin|pay|payment|purchase|buy|checkout|transfer|wire|(?:place|submit)\s+order|format|destroy|uninstall|revoke|publish|(?:sign|log)[\s-]*out|(?:cancel|close|deactivate)\s+account)(?![a-z0-9_])/iu;
 const ACTIVATION_ONLY = /(?<![a-z0-9_])(?:send|resend)(?![a-z0-9_])/iu;
 const SENSITIVE_CHINESE =
-  /\u79fb\u5230\u5e9f\u7eb8\u7bd3|\u79fb\u81f3\u5e9f\u7eb8\u7bd3|\u6e05\u5012\u5e9f\u7eb8\u7bd3|\u6e05\u7a7a\u5e9f\u7eb8\u7bd3|\u6e05\u7a7a\u56de\u6536\u7ad9|\u786e\u8ba4\u53d1\u9001|\u63d0\u4ea4\u8ba2\u5355|\u7acb\u5373\u8d2d\u4e70|\u7acb\u5373\u652f\u4ed8|\u786e\u8ba4\u652f\u4ed8|\u786e\u8ba4\u8f6c\u8d26|\u64a4\u9500\u6743\u9650|\u9000\u51fa\u767b\u5f55|\u6ce8\u9500\u8d26\u53f7|\u683c\u5f0f\u5316|\u5220\u9664|\u4ed8\u6b3e|\u652f\u4ed8|\u8f6c\u8d26|\u8d2d\u4e70|\u7ed3\u8d26|\u4e0b\u5355|\u53d1\u9001|\u7fa4\u53d1|\u53d1\u5e03|\u62b9\u6389|\u9500\u6bc1|\u5378\u8f7d|\u540a\u9500|\u767b\u51fa|\u91cd\u53d1/u;
+  /\u79fb\u5230\u5e9f\u7eb8\u7bd3|\u79fb\u81f3\u5e9f\u7eb8\u7bd3|\u6e05\u5012\u5e9f\u7eb8\u7bd3|\u6e05\u7a7a\u5e9f\u7eb8\u7bd3|\u6e05\u7a7a\u56de\u6536\u7ad9|\u79fb\u5230\u5783\u573e\u6876|\u79fb\u81f3\u5783\u573e\u6876|\u6e05\u7a7a\u5783\u573e\u6876|\u6e05\u7a7a\u8cc7\u6e90\u56de\u6536\u7b52|\u786e\u8ba4\u53d1\u9001|\u78ba\u8a8d\u767c\u9001|\u63d0\u4ea4\u8ba2\u5355|\u63d0\u4ea4\u8a02\u55ae|\u7acb\u5373\u8d2d\u4e70|\u7acb\u5373\u8cfc\u8cb7|\u7acb\u5373\u652f\u4ed8|\u786e\u8ba4\u652f\u4ed8|\u78ba\u8a8d\u652f\u4ed8|\u786e\u8ba4\u8f6c\u8d26|\u78ba\u8a8d\u8f49\u5e33|\u64a4\u9500\u6743\u9650|\u64a4\u92b7\u6b0a\u9650|\u9000\u51fa\u767b\u5f55|\u9000\u51fa\u767b\u9304|\u6ce8\u9500\u8d26\u53f7|\u8a3b\u92b7\u5e33\u865f|\u683c\u5f0f\u5316|\u5220\u9664|\u522a\u9664|\u4ed8\u6b3e|\u652f\u4ed8|\u8f6c\u8d26|\u8f49\u5e33|\u8d2d\u4e70|\u8cfc\u8cb7|\u7ed3\u8d26|\u7d50\u5e33|\u4e0b\u5355|\u4e0b\u55ae|\u53d1\u9001|\u767c\u9001|\u7fa4\u53d1|\u7fa4\u767c|\u53d1\u5e03|\u767c\u4f48|\u62b9\u6389|\u9500\u6bc1|\u92b7\u6bc0|\u5378\u8f7d|\u5378\u8f09|\u540a\u9500|\u540a\u92b7|\u767b\u51fa|\u91cd\u53d1|\u91cd\u767c/u;
 
 type OperationPurpose = "activation" | "editing";
 
@@ -943,6 +943,10 @@ export interface ConfirmPromptOutcome {
 export interface QueuedTurnItem<TResult = void> {
   readonly cmdId: string;
   readonly command: ParsedCommand;
+  /** Exp 07 optional single-winner epoch key `(turnId, sideEffectEpoch, frameSeq)`. */
+  readonly proposalBatchEpochKey?: string;
+  /** Exp 07 optional winning proposal owner ID for `proposalBatchEpochKey`. */
+  readonly proposalOwnerId?: string;
   readonly isCancelled?: () => boolean;
   readonly assess: (signal: AbortSignal) => Promise<SafetyVerdict>;
   readonly onSafetyStarted?: (cmdId: string) => void;
@@ -974,6 +978,68 @@ export class TurnExecutionQueue {
   #abortController = new AbortController();
   #pendingCancelHook: ((reason: string) => void) | undefined;
   #idleResolvers: Array<() => void> = [];
+  readonly #claimedProposalEpochs = new Map<string, string>();
+  readonly #invalidatedProposalEpochs = new Set<string>();
+  #admittedProposalEpochsCount = 0;
+  #discardedSiblingProposalsCount = 0;
+
+  claimProposalEpoch(epochKey: string, proposalOwnerId: string): boolean {
+    if (this.#invalidatedProposalEpochs.has(epochKey)) {
+      this.#discardedSiblingProposalsCount += 1;
+      return false;
+    }
+    const existing = this.#claimedProposalEpochs.get(epochKey);
+    if (existing !== undefined) {
+      if (existing === proposalOwnerId) return true;
+      this.#discardedSiblingProposalsCount += 1;
+      return false;
+    }
+    this.#claimedProposalEpochs.set(epochKey, proposalOwnerId);
+    while (this.#claimedProposalEpochs.size > 256) {
+      const oldest = this.#claimedProposalEpochs.keys().next().value;
+      if (oldest === undefined) break;
+      this.#claimedProposalEpochs.delete(oldest);
+    }
+    this.#admittedProposalEpochsCount += 1;
+    return true;
+  }
+
+  invalidateProposalEpoch(epochKey: string): number {
+    this.#invalidatedProposalEpochs.add(epochKey);
+    while (this.#invalidatedProposalEpochs.size > 256) {
+      const oldest = this.#invalidatedProposalEpochs.values().next().value;
+      if (oldest === undefined) break;
+      this.#invalidatedProposalEpochs.delete(oldest);
+    }
+    let dropped = 0;
+    const retained: InternalQueueEntry[] = [];
+    for (const entry of this.#entries) {
+      if (
+        entry !== this.#executing &&
+        entry.item.proposalBatchEpochKey === epochKey
+      ) {
+        dropped += 1;
+        entry.resolve(false);
+      } else {
+        retained.push(entry);
+      }
+    }
+    this.#entries = retained;
+    if (!this.#draining && this.#entries.length === 0) {
+      this.#notifyIdle();
+    }
+    return dropped;
+  }
+
+  getProposalEpochStats(): {
+    readonly admittedProposalEpochsCount: number;
+    readonly discardedSiblingProposalsCount: number;
+  } {
+    return {
+      admittedProposalEpochsCount: this.#admittedProposalEpochsCount,
+      discardedSiblingProposalsCount: this.#discardedSiblingProposalsCount,
+    };
+  }
 
   get pendingCount(): number {
     return this.#entries.length;
@@ -1032,6 +1098,17 @@ export class TurnExecutionQueue {
   }
 
   enqueue(item: QueuedTurnItem<unknown>): Promise<boolean> {
+    if (item.proposalBatchEpochKey !== undefined) {
+      if (
+        !item.proposalOwnerId ||
+        !this.claimProposalEpoch(
+          item.proposalBatchEpochKey,
+          item.proposalOwnerId,
+        )
+      ) {
+        return Promise.resolve(false);
+      }
+    }
     const epoch = this.#epoch;
     const signal = this.#abortController.signal;
 
@@ -1055,6 +1132,14 @@ export class TurnExecutionQueue {
   cancelAll(reason: string): number {
     const dropped = this.#entries.length;
     this.#epoch += 1;
+    for (const claimedKey of this.#claimedProposalEpochs.keys()) {
+      this.#invalidatedProposalEpochs.add(claimedKey);
+    }
+    while (this.#invalidatedProposalEpochs.size > 256) {
+      const oldest = this.#invalidatedProposalEpochs.values().next().value;
+      if (oldest === undefined) break;
+      this.#invalidatedProposalEpochs.delete(oldest);
+    }
     this.releaseHold();
     this.#abortController.abort(new Error(reason));
     this.#abortController = new AbortController();
@@ -1090,7 +1175,14 @@ export class TurnExecutionQueue {
           if (epoch !== this.#epoch || this.#entries.length === 0) break;
         }
         const entry = this.#entries[0]!;
-        if (entry.item.isCancelled?.()) {
+        const epochInvalid =
+          entry.item.proposalBatchEpochKey !== undefined &&
+          (this.#invalidatedProposalEpochs.has(
+            entry.item.proposalBatchEpochKey,
+          ) ||
+            this.#claimedProposalEpochs.get(entry.item.proposalBatchEpochKey) !==
+              entry.item.proposalOwnerId);
+        if (epochInvalid || entry.item.isCancelled?.()) {
           if (this.#entries[0] !== entry) continue;
           this.#entries.shift();
           entry.resolve(false);
@@ -1194,6 +1286,18 @@ export class TurnExecutionQueue {
         }
 
         if (this.#entries[0] !== entry) continue;
+        if (
+          entry.item.proposalBatchEpochKey !== undefined &&
+          (this.#invalidatedProposalEpochs.has(
+            entry.item.proposalBatchEpochKey,
+          ) ||
+            this.#claimedProposalEpochs.get(entry.item.proposalBatchEpochKey) !==
+              entry.item.proposalOwnerId)
+        ) {
+          this.#entries.shift();
+          entry.resolve(false);
+          continue;
+        }
         try {
           this.#executing = entry;
           await entry.item.execute(verdict);

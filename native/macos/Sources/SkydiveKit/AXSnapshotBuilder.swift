@@ -947,7 +947,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 if !inheritedSensitiveRow && Self.valueRoles.contains(role) {
                     var valRef: CFTypeRef?
                     let ok = AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success
-                    rawUncensoredValue = ok ? Self.truncatedValue(valRef, maxLength: 160, preserveEmpty: true) : nil
+                    rawUncensoredValue = ok ? Self.truncatedValue(valRef, maxLength: 160) : nil
                 } else {
                     rawUncensoredValue = nil
                 }
@@ -971,7 +971,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                             kAXEnabledAttribute, kAXChildrenAttribute]
                 if !inheritedSensitiveRow && Self.valueRoles.contains(role) { keys.append(kAXValueAttribute) }
                 props = attributes(of: el, keys)
-                rawUncensoredValue = props.count > 8 ? Self.truncatedValue(props[8], maxLength: 160, preserveEmpty: true) : nil
+                rawUncensoredValue = props.count > 8 ? Self.truncatedValue(props[8], maxLength: 160) : nil
                 if role == "AXWindow" || role == "AXSheet" || role == "AXDialog" {
                     defaultBtn = copyElementAttribute(el, kAXDefaultButtonAttribute as CFString) ?? inheritedDefault
                     cancelBtn = copyElementAttribute(el, kAXCancelButtonAttribute as CFString) ?? inheritedCancel
@@ -1043,7 +1043,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 return false
             }()
             if !rowContainsSecure { selectionAllowed.insert(el) }
-            rawValue = Self.snapshotValue(rawUncensoredValue as CFTypeRef?, role: role, sensitive: rowContainsSecure)
+            rawValue = AXSecurityFilter.sanitizeValue(rawUncensoredValue, inSensitiveRow: rowContainsSecure)
 
             let bounds = Self.bounds(position: props[0], size: props[1])
             let hasValidBounds = bounds.count == 4 && bounds[2] > 0 && bounds[3] > 0
@@ -2968,17 +2968,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         return value
     }
 
-    // Missing or filtered values are unknown. Preserve observed empty text
-    // separately so a voice command can focus an empty search field.
-    static func snapshotValue(_ raw: CFTypeRef?, role: String, sensitive: Bool) -> String? {
-        if !sensitive, role == "AXSearchField" || role == "AXTextField",
-           let value = raw as? String, value.isEmpty {
-            return ""
-        }
-        return AXSecurityFilter.sanitizeValue(truncatedValue(raw, maxLength: 160), inSensitiveRow: sensitive)
-    }
-
-    private static func truncatedValue(_ raw: CFTypeRef?, maxLength: Int, preserveEmpty: Bool = false) -> String? {
+    private static func truncatedValue(_ raw: CFTypeRef?, maxLength: Int) -> String? {
         let str: String?
         if let s = raw as? String {
             str = s
@@ -2987,7 +2977,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         } else {
             str = nil
         }
-        guard let str, preserveEmpty || !str.isEmpty else { return nil }
+        guard let str, !str.isEmpty else { return nil }
         if str.count <= maxLength {
             return str
         }

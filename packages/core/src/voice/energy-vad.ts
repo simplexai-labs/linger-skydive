@@ -77,6 +77,8 @@ export class EnergyVAD {
   #voicedMs = 0;
   #silenceMs = 0;
   #utteranceMs = 0;
+  #activeMinDb = 0;
+  #activeMaxDb = -120;
   #preRoll: Uint8Array[] = [];
   #utteranceChunks: Uint8Array[] = [];
 
@@ -99,17 +101,27 @@ export class EnergyVAD {
     return this.#active;
   }
 
-  // Snapshot only at decode cadence, not on every incoming PCM packet.
-  get voicedSnapshotMs(): number {
-    return this.#active && !this.#silenceMs ? this.#utteranceMs : 0;
+  get noiseFloorDb(): number {
+    return this.#noiseDb;
   }
 
-  snapshot(): Uint8Array {
+  currentUtterancePcm(): Uint8Array {
+    if (!this.#active || this.#utteranceChunks.length === 0) {
+      return new Uint8Array(0);
+    }
     return concatChunks(this.#utteranceChunks);
   }
 
-  get noiseFloorDb(): number {
-    return this.#noiseDb;
+  currentVoicedMs(): number {
+    return this.#active ? this.#voicedMs : 0;
+  }
+
+  currentUtteranceMs(): number {
+    return this.#active ? this.#utteranceMs : 0;
+  }
+
+  currentSilenceMs(): number {
+    return this.#active ? this.#silenceMs : 0;
   }
 
   reset(): void {
@@ -119,6 +131,8 @@ export class EnergyVAD {
     this.#voicedMs = 0;
     this.#silenceMs = 0;
     this.#utteranceMs = 0;
+    this.#activeMinDb = 0;
+    this.#activeMaxDb = -120;
     this.#preRoll = [];
     this.#utteranceChunks = [];
   }
@@ -152,6 +166,8 @@ export class EnergyVAD {
         // Pre-roll is context for recognition. Do not count leading silence
         // against the speaking time limit or minimum speech duration.
         this.#utteranceMs = this.#voicedMs;
+        this.#activeMinDb = db;
+        this.#activeMaxDb = db;
         this.#utteranceChunks = [...this.#preRoll];
         this.#preRoll = [];
         events.push({ kind: "start" });
@@ -165,6 +181,21 @@ export class EnergyVAD {
 
     this.#utteranceChunks.push(copy);
     this.#utteranceMs += chunkMs;
+    if (db < this.#activeMinDb) this.#activeMinDb = db;
+    if (db > this.#activeMaxDb) this.#activeMaxDb = db;
+    // Stationary room/fan noise has almost flat energy (< 6 dB spread over > 2s),
+    // whereas human speech modulates across syllables. Gently raise the noise floor
+    // when stationary noise latches the VAD so it cannot hit the 20s limit loop.
+    if (
+      this.#utteranceMs >= 2_500 &&
+      this.#activeMaxDb - this.#activeMinDb < 6.0 &&
+      this.#activeMinDb < -18.0
+    ) {
+      this.#noiseDb = Math.min(
+        -18.0,
+        0.9 * this.#noiseDb + 0.1 * (this.#activeMinDb + 1.0),
+      );
+    }
     events.push({ kind: "speech", pcm: copy });
 
     if (voiced) {
@@ -216,11 +247,21 @@ export class EnergyVAD {
   #finish(reason: "silence" | "limit" | "flush"): VadEvent {
     const pcm = concatChunks(this.#utteranceChunks);
     const voicedMs = this.#voicedMs;
+    if (reason === "limit" && this.#activeMinDb < -18.0) {
+      // Adapt floor upward after a limit hit so steady ambient noise cannot
+      // immediately re-latch into another 20s voice_request_too_long loop.
+      this.#noiseDb = Math.min(
+        -18.0,
+        Math.max(this.#noiseDb, this.#activeMinDb + 1.0),
+      );
+    }
     this.#active = false;
     this.#speculativeEmitted = false;
     this.#voicedMs = 0;
     this.#silenceMs = 0;
     this.#utteranceMs = 0;
+    this.#activeMinDb = 0;
+    this.#activeMaxDb = -120;
     this.#utteranceChunks = [];
     this.#preRoll = [];
     return { kind: "end", pcm, reason, voicedMs };

@@ -1050,6 +1050,8 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
             isWindowIdList(d.excluded_window_ids)) &&
           (d.visible === undefined || isBoolean(d.visible)) &&
           (d.single_display === undefined || isBoolean(d.single_display)) &&
+          (d.send_system_audio === undefined ||
+            isBoolean(d.send_system_audio)) &&
           (d.voice_partial_enabled === undefined ||
             isBoolean(d.voice_partial_enabled)) &&
           (d.voice_stt_mode === undefined ||
@@ -1287,6 +1289,8 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           (d.excluded_window_ids === undefined ||
             isWindowIdList(d.excluded_window_ids)) &&
           (d.single_display === undefined || isBoolean(d.single_display)) &&
+          (d.send_system_audio === undefined ||
+            isBoolean(d.send_system_audio)) &&
           (d.voice_partial_enabled === undefined ||
             isBoolean(d.voice_partial_enabled)) &&
           (d.voice_stt_mode === undefined ||

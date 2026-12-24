@@ -923,32 +923,13 @@ export class SessionMemory {
   context(taskId?: number): string | undefined {
     return this.contextForTurn(taskId).text;
   }
-  // A preview never reserves an ID or starts a task. If the selection or
-  // sequence changes, the final planner input will no longer match the draft.
-  previewTurn(taskId?: number): { taskId: number; text?: string } | undefined {
-    if (this.#db.writesSuspended) return;
-    const selected =
-      taskId ?? this.listTasks({ state: "active", limit: 1 })[0]?.id;
-    const id =
-      selected ??
-      Number(
-        this.#db.sql.prepare("SELECT next_task_id FROM state").get()
-          ?.next_task_id,
-      );
-    if (!Number.isSafeInteger(id) || id <= 0) return;
-    return { taskId: id, text: this.contextForTurn(taskId, "background").text };
-  }
-
-  contextForTurn(
-    taskId?: number,
-    source: "user" | "background" = "user",
-  ): { text?: string; longMemoryBytes: number } {
+  contextForTurn(taskId?: number): { text?: string; longMemoryBytes: number } {
     if (this.#db.writesSuspended) return { longMemoryBytes: 0 };
     const selected =
       taskId ??
       this.#current?.taskId ??
       this.listTasks({ state: "active", limit: 1 })[0]?.id;
-    const turns = this.history(24, undefined, undefined, source);
+    const turns = this.history(24);
     if (selected !== undefined) {
       const previous = this.history(6, selected, undefined, "background");
       const prioritized = new Set(previous.map((turn) => turn.id));

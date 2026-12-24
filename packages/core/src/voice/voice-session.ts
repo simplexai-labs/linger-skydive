@@ -1,4 +1,4 @@
-import type { TurnRunResult } from "../engine/planner-loop.js";
+import type { LiveHostTurnResult as TurnRunResult } from "../live/host/types.js";
 import type {
   SkydiveAudioClearReason,
   SkydiveLogger,
@@ -7,7 +7,17 @@ import type {
 } from "../protocol/types.js";
 import { createNoopLogger } from "../protocol/types.js";
 import { isSpokenStop } from "./voice-intent-router.js";
-import { EnergyVAD, type EnergyVadOptions } from "./energy-vad.js";
+import {
+  EnergyVAD,
+  type EnergyVadOptions,
+  type VadEvent,
+} from "./energy-vad.js";
+import {
+  SileroVAD,
+  tryLoadSileroVadBinding,
+  type NeuralVadFactory,
+  type NeuralVadModel,
+} from "./silero-vad.js";
 import {
   SKYDIVE_LOOPBACK_WS_TEST_TOKEN,
   SKYDIVE_TRUSTED_SYSTEM_PROXY_TOKEN,
@@ -33,6 +43,9 @@ const DEFAULT_WATCHDOG_MS = 30_000;
 const MIN_VOICED_UTTERANCE_MS = 240; // Reject isolated clicks/coughs (P0-01, A01)
 const ECHO_BARGE_IN_DB_BOOST = 8;
 const ECHO_BARGE_IN_MS = 120;
+export const SLIDING_WINDOW_PARTIAL_STT_MS = 650;
+
+export type VoiceVadBackend = "silero" | "energy";
 
 export interface XaiLiveEndpointConfig {
   readonly apiKey: string;
@@ -56,9 +69,25 @@ export interface SkydiveVoiceRuntimeConfig {
   readonly realtimeConfig?: RealtimeVoiceEndpointConfig;
   readonly fallbackTrack?: "native";
   readonly configError?: string;
+  readonly neuralVadFactory?: NeuralVadFactory | false;
 }
 
-export type PartialCadence = "verify" | "settled" | "literal";
+export type SpeculativeCancelReason =
+  | "speech_resumed"
+  | "spoken_stop"
+  | "user_takeover"
+  | "superseded"
+  | "audio_clear"
+  | "disabled";
+
+export interface VoiceSpeculativePauseMetrics {
+  readonly pauseSignalsReceived: number;
+  readonly speculativeSttStarted: number;
+  readonly speculativeTranscriptsEmitted: number;
+  readonly cancelledCount: number;
+  readonly cancelledOnSpeechResume: number;
+  readonly stopPreemptions: number;
+}
 
 export interface VoiceSessionControllerOptions {
   readonly sttAdapter?: SttAdapter;
@@ -69,8 +98,11 @@ export interface VoiceSessionControllerOptions {
   readonly fallbackTrack?: "native";
   readonly owner?: VoiceSessionOwner;
   readonly vadOptions?: EnergyVadOptions;
+  readonly neuralVadFactory?: NeuralVadFactory | false;
+  readonly useNeuralVad?: boolean;
   readonly watchdogMs?: number;
   readonly minVoicedMs?: number;
+  readonly slidingWindowPartialSttMs?: number;
   readonly logger?: SkydiveLogger;
   readonly handsFree?: boolean;
   readonly speculativePrefetchEnabled?: boolean;
@@ -85,19 +117,20 @@ export interface VoiceSessionControllerOptions {
     clearedBeforeSeq?: number,
   ) => void;
   readonly onSendTtsPcmChunk?: (pcm24k: Uint8Array) => void;
-  readonly enableLivePartials?: () => boolean;
-  readonly onLivePartial?: (
-    text: string,
-    audioEndMs: number,
-    utterance: number,
-  ) => void | PartialCadence;
   readonly onTranscript: (text: string) => void;
   readonly onRealtimeTranscript?: (text: string, isFinal: boolean) => void;
   readonly onAssistantText?: (text: string) => void;
   readonly onConversation?: (user: string, reply: string) => void;
+  readonly onUtteranceStart?: (seq: number) => void;
   readonly onSpeechOnset?: (seq: number) => void;
+  readonly onNoSpeech?: (
+    reason: "too_short" | "empty_transcript" | "stt_error",
+  ) => void;
   readonly onSpeculativeTranscript?: (text: string, generation: number) => void;
-  readonly onSpeculativeCancelled?: (generation: number) => void;
+  readonly onSpeculativeCancelled?: (
+    generation: number,
+    reason?: SpeculativeCancelReason,
+  ) => void;
   readonly onExecuteDelegatedTurn?: (
     request: XaiDelegatedTurnRequest,
   ) => Promise<TurnRunResult>;
@@ -122,8 +155,22 @@ function computeFrameDbfs(pcm16: Uint8Array): number {
 export class VoiceSessionController {
   readonly #vadOptions?: EnergyVadOptions;
   #vad: EnergyVAD;
+  #sileroVad?: SileroVAD;
+  #neuralVadEnabled: boolean;
+  #neuralVadFactory?: NeuralVadFactory;
+  #neuralModel?: NeuralVadModel;
+  #neuralModelWarmed = false;
+  #neuralModelLoading = false;
+  #neuralVadFailed = false;
+  #sileroFallbackLogged = false;
+  #micVadQueue: Promise<void> = Promise.resolve();
+  #pendingAsyncVadOps = 0;
+  #insideMicVadWorker = false;
+  #lastSlidingSpeculativeAtUtteranceMs = 0;
+  #lastSpeculativeAtVoicedMs = 0;
   readonly #baseThresholdDb: number;
   readonly #minVoicedMs: number;
+  readonly #slidingWindowPartialSttMs: number;
   readonly #logger: SkydiveLogger;
   readonly #watchdogMs: number;
   readonly #getUserMode: () => SkydiveMode;
@@ -143,11 +190,17 @@ export class VoiceSessionController {
     | undefined;
   readonly #onAssistantText: ((text: string) => void) | undefined;
   readonly #onConversation: VoiceSessionControllerOptions["onConversation"];
+  readonly #onUtteranceStart: ((seq: number) => void) | undefined;
   readonly #onSpeechOnset: ((seq: number) => void) | undefined;
+  readonly #onNoSpeech:
+    | ((reason: "too_short" | "empty_transcript" | "stt_error") => void)
+    | undefined;
   readonly #onSpeculativeTranscript:
     | ((text: string, generation: number) => void)
     | undefined;
-  readonly #onSpeculativeCancelled: ((generation: number) => void) | undefined;
+  readonly #onSpeculativeCancelled:
+    | ((generation: number, reason?: SpeculativeCancelReason) => void)
+    | undefined;
   readonly #onExecuteDelegatedTurn:
     | ((request: XaiDelegatedTurnRequest) => Promise<TurnRunResult>)
     | undefined;
@@ -156,12 +209,6 @@ export class VoiceSessionController {
   readonly #onVoiceError?: (code: string) => void;
   readonly #owner: VoiceSessionOwner;
 
-  readonly #enableLivePartials: () => boolean;
-  readonly #onLivePartial: VoiceSessionControllerOptions["onLivePartial"];
-  #utterance = 0;
-  #partialAbort?: AbortController;
-  #nextPartialMs = 320;
-  #decodeMs = 0;
   #generation = 1;
   #sessionId = "voice-1";
   #disposed = false;
@@ -182,6 +229,8 @@ export class VoiceSessionController {
   #manualBufferedBytes = 0;
   #voicedSamplesInCurrentRecording = 0;
   #consecutiveVoicedSamples = 0;
+  #xaiBargeInLatched = false;
+  #pcmChunkCount = 0;
   #wasEchoGated = false;
   #lastAudioSeq = 0;
   #maxTalkCapLogged = false;
@@ -193,8 +242,17 @@ export class VoiceSessionController {
   #speculativePending?: {
     readonly gen: number;
     readonly voiceGen: number;
+    readonly pcmByteLength: number;
+    readonly slidingWindow: boolean;
+    readonly voicedMs?: number;
     readonly promise: Promise<string | undefined>;
   };
+  #pauseSignalsReceived = 0;
+  #speculativeSttStarted = 0;
+  #speculativeTranscriptsEmitted = 0;
+  #speculativeCancelledCount = 0;
+  #speculativeCancelledOnResume = 0;
+  #speculativeStopPreemptions = 0;
 
   constructor(options: VoiceSessionControllerOptions) {
     this.#sttAdapter = options.sttAdapter;
@@ -210,6 +268,12 @@ export class VoiceSessionController {
       options.speculativePrefetchEnabled ?? true;
     this.#baseThresholdDb = options.vadOptions?.minDb ?? -38;
     this.#minVoicedMs = options.minVoicedMs ?? MIN_VOICED_UTTERANCE_MS;
+    this.#slidingWindowPartialSttMs = Math.max(
+      150,
+      Math.round(
+        options.slidingWindowPartialSttMs ?? SLIDING_WINDOW_PARTIAL_STT_MS,
+      ),
+    );
     this.#vadOptions = options.vadOptions;
     this.#vad = new EnergyVAD(this.#vadOptions);
     this.#watchdogMs = options.watchdogMs ?? DEFAULT_WATCHDOG_MS;
@@ -223,18 +287,47 @@ export class VoiceSessionController {
     this.#onSendAudioClear = options.onSendAudioClear;
     this.#onSendTtsPcmChunk = options.onSendTtsPcmChunk;
     this.#onTranscript = options.onTranscript;
-    this.#enableLivePartials = options.enableLivePartials ?? (() => false);
-    this.#onLivePartial = options.onLivePartial;
     this.#onRealtimeTranscript = options.onRealtimeTranscript;
     this.#onAssistantText = options.onAssistantText;
     this.#onConversation = options.onConversation;
+    this.#onUtteranceStart = options.onUtteranceStart;
     this.#onSpeechOnset = options.onSpeechOnset;
+    this.#onNoSpeech = options.onNoSpeech;
     this.#onSpeculativeTranscript = options.onSpeculativeTranscript;
     this.#onSpeculativeCancelled = options.onSpeculativeCancelled;
     this.#onExecuteDelegatedTurn = options.onExecuteDelegatedTurn;
     this.#onStopRequested = options.onStopRequested;
     this.#onBargeIn = options.onBargeIn;
     this.#onVoiceError = options.onVoiceError;
+
+    this.#neuralVadEnabled =
+      options.neuralVadFactory !== false &&
+      (typeof options.neuralVadFactory === "function" ||
+        options.useNeuralVad === true);
+    if (this.#neuralVadEnabled) {
+      this.#neuralVadFactory =
+        typeof options.neuralVadFactory === "function"
+          ? options.neuralVadFactory
+          : () => tryLoadSileroVadBinding();
+      this.#initializeNeuralVad(this.#neuralVadFactory);
+    }
+  }
+
+  get vadBackend(): VoiceVadBackend {
+    if (
+      this.#neuralVadEnabled &&
+      !this.#neuralVadFailed &&
+      (this.#neuralModel !== undefined ||
+        this.#sileroVad !== undefined ||
+        this.#neuralModelLoading)
+    ) {
+      return "silero";
+    }
+    return "energy";
+  }
+
+  waitForVadIdle(): Promise<void> {
+    return this.#micVadQueue;
   }
 
   get generation(): number {
@@ -261,12 +354,22 @@ export class VoiceSessionController {
     return this.#manualBufferedBytes;
   }
 
-  get ttsAdapter(): TtsAdapter | undefined {
-    return this.#ttsAdapter;
+  get pcmChunkCount(): number {
+    return this.#pcmChunkCount;
   }
 
-  get sttAdapter(): SttAdapter | undefined {
-    return this.#sttAdapter;
+  get isVadActive(): boolean {
+    return this.#sileroVad ? this.#sileroVad.isActive : this.#vad.isActive;
+  }
+
+  get hasInFlightStt(): boolean {
+    return (
+      this.#inFlightStt !== undefined || this.#speculativePending !== undefined
+    );
+  }
+
+  get ttsAdapter(): TtsAdapter | undefined {
+    return this.#ttsAdapter;
   }
 
   get hasSttAdapter(): boolean {
@@ -337,6 +440,7 @@ export class VoiceSessionController {
   cancelActiveSpeech(): void {
     this.#cancelSpeculativePrefetch();
     this.#consecutiveVoicedSamples = 0;
+    this.#xaiBargeInLatched = false;
     if (this.#voiceMode === "xai-live" && this.#realtimeProvider) {
       this.#realtimeProvider.bargeIn({ localSpeech: false });
     }
@@ -380,6 +484,26 @@ export class VoiceSessionController {
           config.handsFree ??
           (config.voiceMode === "local-live" ||
             config.voiceMode === "xai-live");
+        if (config.neuralVadFactory !== undefined) {
+          if (config.neuralVadFactory === false) {
+            this.#neuralVadEnabled = false;
+            this.#neuralVadFactory = undefined;
+            this.#sileroVad?.close();
+            this.#sileroVad = undefined;
+            this.#neuralModel = undefined;
+            this.#neuralModelLoading = false;
+          } else if (config.neuralVadFactory !== this.#neuralVadFactory) {
+            this.#neuralVadEnabled = true;
+            this.#neuralVadFailed = false;
+            this.#sileroFallbackLogged = false;
+            this.#neuralVadFactory = config.neuralVadFactory;
+            this.#sileroVad?.close();
+            this.#sileroVad = undefined;
+            this.#neuralModel = undefined;
+            this.#neuralModelWarmed = false;
+            this.#initializeNeuralVad(config.neuralVadFactory);
+          }
+        }
         if (config.configError) {
           this.#onVoiceError?.(config.configError);
         }
@@ -403,11 +527,31 @@ export class VoiceSessionController {
   setSpeculativePrefetchEnabled(enabled: boolean): void {
     this.#speculativePrefetchEnabled = enabled;
     if (!enabled) {
-      this.#cancelSpeculativePrefetch();
+      this.#cancelSpeculativePrefetch(true, "disabled");
     }
   }
 
-  /** The shared stop channel never authorizes a new action. */
+  getSpeculativePauseMetrics(): VoiceSpeculativePauseMetrics {
+    return {
+      pauseSignalsReceived: this.#pauseSignalsReceived,
+      speculativeSttStarted: this.#speculativeSttStarted,
+      speculativeTranscriptsEmitted: this.#speculativeTranscriptsEmitted,
+      cancelledCount: this.#speculativeCancelledCount,
+      cancelledOnSpeechResume: this.#speculativeCancelledOnResume,
+      stopPreemptions: this.#speculativeStopPreemptions,
+    };
+  }
+
+  resetSpeculativePauseMetrics(): void {
+    this.#pauseSignalsReceived = 0;
+    this.#speculativeSttStarted = 0;
+    this.#speculativeTranscriptsEmitted = 0;
+    this.#speculativeCancelledCount = 0;
+    this.#speculativeCancelledOnResume = 0;
+    this.#speculativeStopPreemptions = 0;
+  }
+
+  /** The only effect permitted from an incomplete utterance is a stop. */
   handleStopPartial(text: string): boolean {
     if (
       this.#disposed ||
@@ -417,6 +561,8 @@ export class VoiceSessionController {
       !isSpokenStop(text, true)
     )
       return false;
+    this.#speculativeStopPreemptions += 1;
+    this.#cancelSpeculativePrefetch(true, "spoken_stop");
     this.#onStopRequested("user_stop");
     return true;
   }
@@ -432,12 +578,19 @@ export class VoiceSessionController {
     partialText?: string,
   ): void {
     if (this.#disposed || this.#isSpeakerEchoGated()) return;
+    this.#pauseSignalsReceived += 1;
     const trimmed = partialText?.trim();
     if (trimmed && this.handleStopPartial(trimmed)) return;
+    if (trimmed && isSpokenStop(trimmed, false)) {
+      this.#speculativeStopPreemptions += 1;
+      this.#cancelSpeculativePrefetch(true, "spoken_stop");
+      return;
+    }
     if (!this.#speculativePrefetchEnabled || this.waitsForRelease) return;
     if (trimmed) {
-      this.#cancelSpeculativePrefetch(false);
+      this.#cancelSpeculativePrefetch(false, "superseded");
       this.#speculativeGen += 1;
+      this.#speculativeTranscriptsEmitted += 1;
       this.#onSpeculativeTranscript?.(trimmed, this.#speculativeGen);
       return;
     }
@@ -454,7 +607,9 @@ export class VoiceSessionController {
         pcm.set(c, offset);
         offset += c.byteLength;
       }
-      this.#startSpeculativeStt(pcm, this.#generation);
+      this.#startSpeculativeStt(pcm, this.#generation, {
+        slidingWindow: false,
+      });
     }
   }
 
@@ -465,8 +620,16 @@ export class VoiceSessionController {
   handleSpeechResumed(_seq?: number): void {
     // A recognizer may finish after the user resumes, even without prefetch.
     // Preserve the live VAD buffer and the current realtime input item.
-    if (this.#inFlightStt) this.supersedePendingRecognition();
-    else this.#cancelSpeculativePrefetch();
+    // Mid-speech 650 ms sliding-window partial STT must NOT be aborted when
+    // the user continues speaking (§18.1).
+    if (this.#inFlightStt) {
+      this.supersedePendingRecognition("speech_resumed");
+      return;
+    }
+    if (this.#speculativePending?.slidingWindow) {
+      return;
+    }
+    this.#cancelSpeculativePrefetch(true, "speech_resumed");
   }
 
   resetSession(sessionId?: string): void {
@@ -475,11 +638,20 @@ export class VoiceSessionController {
   }
 
   /** A native onset can arrive after the first PCM packets. Preserve them. */
-  supersedePendingRecognition(reason?: SkydiveAudioClearReason): void {
-    this.#cancelPartial();
+  supersedePendingRecognition(
+    reason?: SkydiveAudioClearReason | "speech_resumed" | "user_takeover",
+  ): void {
     if (this.#voiceMode === "xai-live") return;
     this.#generation++;
-    this.#cancelSpeculativePrefetch();
+    const cancelReason: SpeculativeCancelReason =
+      reason === "speech_resumed"
+        ? "speech_resumed"
+        : reason === "user_takeover"
+          ? "user_takeover"
+          : reason === "stop" || reason === "escape"
+            ? "spoken_stop"
+            : "audio_clear";
+    this.#cancelSpeculativePrefetch(true, cancelReason);
     this.#inFlightStt?.abort(
       reason ? new Error(`audio_clear:${reason}`) : undefined,
     );
@@ -489,126 +661,67 @@ export class VoiceSessionController {
   /** Resume and cooperative takeover retain the already accepted turn. */
   supersedeRecognition(reason?: "continue" | "user_takeover"): void {
     if (this.#voiceMode === "xai-live") {
-      this.#cancelSpeculativePrefetch();
+      this.#cancelSpeculativePrefetch(
+        true,
+        reason === "user_takeover" ? "user_takeover" : "superseded",
+      );
       this.#consecutiveVoicedSamples = 0;
+      this.#xaiBargeInLatched = false;
       this.#realtimeProvider?.invalidatePendingInput(reason);
       return;
     }
-    this.supersedePendingRecognition();
+    this.supersedePendingRecognition(
+      reason === "user_takeover" ? "user_takeover" : undefined,
+    );
     this.#zeroAndClearManualChunks();
-    this.#vad.reset();
+    this.#resetActiveVad();
     this.#voicedSamplesInCurrentRecording = 0;
-  }
-
-  get currentUtterance(): number {
-    return this.#utterance;
-  }
-
-  #canDecodePartial(): boolean {
-    return (
-      this.#voiceMode === "local-live" &&
-      this.isHandsFree &&
-      !this.#isMicSuppressed() &&
-      !this.#isSpeakerEchoGated() &&
-      !this.#owner.isSwitching &&
-      this.#recording &&
-      this.#sttAdapter?.isLocalOnly === true &&
-      !!this.#onLivePartial &&
-      this.#enableLivePartials()
-    );
-  }
-
-  #cancelPartial(): void {
-    this.#partialAbort?.abort();
-    this.#partialAbort = undefined;
-  }
-
-  #decodePartial(): void {
-    const adapter = this.#sttAdapter;
-    const ms = this.#vad.voicedSnapshotMs;
-    if (
-      !adapter ||
-      this.#partialAbort ||
-      ms < this.#nextPartialMs ||
-      !this.#canDecodePartial()
-    )
-      return;
-    const utterance = this.#utterance;
-    const abort = new AbortController();
-    this.#partialAbort = abort;
-    const started = performance.now();
-    const rate = adapter.preferredSampleRate ?? this.#sampleRate;
-    const pcm = this.#vad.snapshot();
-    const wav = encodePcm16ToWav(
-      rate === this.#sampleRate
-        ? pcm
-        : resamplePcm16Bytes(pcm, this.#sampleRate, rate),
-      rate,
-      1,
-    );
-    void (async () => {
-      try {
-        const { text } = await adapter.transcribe(wav, {
-          signal: abort.signal,
-        });
-        if (
-          abort.signal.aborted ||
-          utterance !== this.#utterance ||
-          !this.#vad.isActive ||
-          !this.#canDecodePartial()
-        )
-          return;
-        if (this.handleStopPartial(text)) return;
-        const elapsed = performance.now() - started;
-        this.#decodeMs = this.#decodeMs
-          ? (this.#decodeMs + elapsed) / 2
-          : elapsed;
-        const hint = this.#onLivePartial?.(text.trim(), ms, utterance);
-        if (abort.signal.aborted || utterance !== this.#utterance) return;
-        // Verify a possible action quickly. After a receipt or a dictation
-        // prefix, keep listening for edits without decoding every few frames.
-        const interval =
-          hint === "verify"
-            ? 220
-            : hint === "settled"
-              ? 640
-              : hint === "literal"
-                ? 800
-                : 420;
-        this.#nextPartialMs =
-          ms + Math.min(1200, Math.max(interval, 1.5 * this.#decodeMs));
-      } catch {
-        if (!abort.signal.aborted) this.#nextPartialMs = ms + 1000;
-      } finally {
-        if (this.#partialAbort === abort) this.#partialAbort = undefined;
-      }
-    })();
+    this.#lastSlidingSpeculativeAtUtteranceMs = 0;
+    this.#lastSpeculativeAtVoicedMs = 0;
   }
 
   handleAudioStart(sampleRate: number, untilRelease = false): void {
-    this.#cancelPartial();
     if (this.#disposed || this.#owner.isSwitching) return;
     if (this.localSpeechUnavailable) {
       this.#onVoiceError?.("local_voice_sidecar_unavailable");
       return;
     }
     this.#untilRelease = untilRelease && this.#voiceMode !== "xai-live";
-    this.handleSpeechResumed();
+    if (this.#inFlightStt) {
+      this.supersedePendingRecognition("speech_resumed");
+    } else {
+      this.#cancelSpeculativePrefetch(true, "speech_resumed");
+    }
     this.#sampleRate = sampleRate > 0 ? sampleRate : DEFAULT_SAMPLE_RATE;
     this.#recording = true;
     this.#maxTalkCapLogged = false;
     this.#zeroAndClearManualChunks();
     this.#voicedSamplesInCurrentRecording = 0;
     this.#consecutiveVoicedSamples = 0;
+    this.#xaiBargeInLatched = false;
+    this.#lastSlidingSpeculativeAtUtteranceMs = 0;
+    this.#lastSpeculativeAtVoicedMs = 0;
     this.#wasEchoGated = false;
     // Hands-free PCM and the native VoiceActivityEndpointDetector must
     // agree on the end of a sentence (30 x 40 ms). An earlier pause is
     // only for speculative recognition, never for executing a partial task.
-    this.#vad = new EnergyVAD({
+    const effectiveVadOpts: EnergyVadOptions = {
       sampleRate: this.#sampleRate,
       ...(this.isHandsFree ? { hangoverMs: 1_200, maxUtteranceS: 25 } : {}),
       ...this.#vadOptions,
-    });
+    };
+    this.#vad = new EnergyVAD(effectiveVadOpts);
+    if (this.#neuralVadEnabled && !this.#neuralVadFailed && this.#neuralModel) {
+      try {
+        this.#neuralModel.reset();
+        this.#sileroVad = new SileroVAD(this.#neuralModel, {
+          ...effectiveVadOpts,
+          prewarmed: this.#neuralModelWarmed,
+        });
+      } catch (err) {
+        this.#disableNeuralVadAndFallback("reset", err);
+      }
+    }
 
     if (this.#voiceMode === "xai-live") {
       void this.#ensureXaiSessionConnected();
@@ -629,57 +742,63 @@ export class VoiceSessionController {
     // A voice onset may still interrupt speech or a pending confirmation
     // even if transcription has gone offline. No adapter means no dispatch.
     if (this.#disposed || pcm.byteLength < 2) return;
+    this.#pcmChunkCount += 1;
     this.#lastAudioSeq = seq;
     const captureGen = this.#generation;
 
-    // Route-aware acoustic echo gate: while audio is playing out of built-in
-    // speakers (or during its post-playout acoustic decay tail), never stream
-    // speaker echo to xAI's server-side VAD and never trigger echo barge-in.
-    if (this.#isSpeakerEchoGated()) {
-      this.#consecutiveVoicedSamples = 0;
-      if (!this.#wasEchoGated) {
-        this.#wasEchoGated = true;
-        this.#cancelPartial();
-        this.#vad.reset();
-      }
-      return;
-    }
-    this.#wasEchoGated = false;
-
-    const frameDb = computeFrameDbfs(pcm);
-    const speakingNow = this.#isAgentSpeaking();
-
-    // Echo-resistant barge-in detection when loudspeakers are active without VPIO AEC.
-    const requiredBargeDb = speakingNow
-      ? this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST
-      : this.#baseThresholdDb;
-    if (frameDb >= requiredBargeDb) {
-      this.#consecutiveVoicedSamples += pcm.byteLength >> 1;
-      if (
-        !speakingNow ||
-        this.#consecutiveVoicedSamples >= this.#sampleRate * 0.08
-      ) {
-        this.#voicedSamplesInCurrentRecording += pcm.byteLength >> 1;
-      }
-    } else {
-      this.#consecutiveVoicedSamples = 0;
-    }
-
-    // Count samples, not packets: transports may batch or split 40 ms blocks.
-    const bargeSamples = Math.ceil(
-      (this.#sampleRate * ECHO_BARGE_IN_MS) / 1000,
-    );
-    const crossedThreshold =
-      this.#consecutiveVoicedSamples >= bargeSamples &&
-      this.#consecutiveVoicedSamples - (pcm.byteLength >> 1) < bargeSamples;
     if (this.#voiceMode === "xai-live") {
-      if (!this.#recording) return;
-      if ((speakingNow || this.#isAgentBusy()) && crossedThreshold) {
-        this.#logger.info("skydive.voice.barge_in", { seq, mode: "xai-live" });
-        this.#realtimeProvider?.bargeIn({ localSpeech: true });
-        this.#onSendAudioClear("user_barge_in", seq);
-        this.#onBargeIn?.();
+      if (this.#isSpeakerEchoGated()) {
+        this.#consecutiveVoicedSamples = 0;
+        this.#xaiBargeInLatched = false;
+        if (!this.#wasEchoGated) {
+          this.#wasEchoGated = true;
+          this.#resetActiveVad();
+        }
+        return;
       }
+      this.#wasEchoGated = false;
+
+      if (this.vadBackend === "silero" || this.#pendingAsyncVadOps > 0) {
+        if (!this.#recording) return;
+        // Always stream mic PCM immediately to the Realtime provider without
+        // waiting on local neural VAD inference (§19.2).
+        if (
+          this.#realtimeProvider?.isConnected ||
+          this.#realtimeProvider?.isHibernatedForIdle
+        ) {
+          this.#realtimeProvider.sendMicPcm16(pcm);
+        }
+        const pcmCopy = new Uint8Array(pcm.byteLength);
+        pcmCopy.set(pcm);
+        const speakingAtCapture = this.#isAgentSpeaking();
+        const busyAtCapture = this.#isAgentBusy();
+        this.#enqueueAsyncVadStep(async () => {
+          if (
+            this.#disposed ||
+            this.#generation !== captureGen ||
+            !this.#recording ||
+            this.#voiceMode !== "xai-live"
+          ) {
+            return;
+          }
+          await this.#processXaiLiveMicChunkSilero(
+            pcmCopy,
+            seq,
+            captureGen,
+            speakingAtCapture,
+            busyAtCapture,
+          );
+        });
+        return;
+      }
+
+      this.#evaluateXaiLiveEnergyBargeIn(
+        pcm,
+        seq,
+        this.#isAgentSpeaking(),
+        this.#isAgentBusy(),
+      );
+      if (!this.#recording) return;
       if (
         this.#realtimeProvider?.isConnected ||
         this.#realtimeProvider?.isHibernatedForIdle
@@ -693,28 +812,394 @@ export class VoiceSessionController {
       return;
     }
 
-    const events = this.#vad.push(pcm);
-    // VAD may have started before a 120 ms barge-in is safe. A new start
-    // event is not guaranteed at the threshold, particularly with 10 ms PCM.
-    const started = events.some((evt) => evt.kind === "start");
-    if (started) {
-      this.#utterance++;
-      this.#nextPartialMs = 320;
-      this.#decodeMs = 0;
-      this.#cancelPartial();
-      if (this.#canDecodePartial()) {
-        this.#inFlightStt?.abort();
-        this.#cancelSpeculativePrefetch();
+    if (this.vadBackend === "silero" || this.#pendingAsyncVadOps > 0) {
+      const pcmCopy = new Uint8Array(pcm.byteLength);
+      pcmCopy.set(pcm);
+      const speakingAtCapture = this.#isAgentSpeaking();
+      const echoGatedAtCapture = this.#isSpeakerEchoGated();
+      this.#enqueueAsyncVadStep(async () => {
+        if (this.#disposed || this.#generation !== captureGen) return;
+        await this.#processLocalMicChunkSilero(
+          pcmCopy,
+          seq,
+          captureGen,
+          speakingAtCapture,
+          echoGatedAtCapture,
+        );
+      });
+      return;
+    }
+
+    this.#processLocalMicChunkEnergy(
+      pcm,
+      seq,
+      captureGen,
+      this.#isAgentSpeaking(),
+      this.#isSpeakerEchoGated(),
+    );
+  }
+
+  #evaluateXaiLiveEnergyBargeIn(
+    pcm: Uint8Array,
+    seq: number,
+    speakingAtCapture: boolean,
+    busyAtCapture: boolean,
+  ): void {
+    const frameDb = computeFrameDbfs(pcm);
+    const speakingNow = speakingAtCapture || this.#isAgentSpeaking();
+    const busyNow = busyAtCapture || this.#isAgentBusy();
+    const requiredBargeDb = speakingNow
+      ? this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST
+      : this.#baseThresholdDb;
+    const prevConsecutive = this.#consecutiveVoicedSamples;
+    if (frameDb >= requiredBargeDb) {
+      this.#consecutiveVoicedSamples += pcm.byteLength >> 1;
+      if (
+        !speakingNow ||
+        this.#consecutiveVoicedSamples >= this.#sampleRate * 0.08
+      ) {
+        this.#voicedSamplesInCurrentRecording += pcm.byteLength >> 1;
+      }
+    } else {
+      this.#consecutiveVoicedSamples = 0;
+      this.#xaiBargeInLatched = false;
+    }
+
+    if (!this.#recording) return;
+    const bargeSamples = Math.ceil(
+      (this.#sampleRate * ECHO_BARGE_IN_MS) / 1000,
+    );
+    const crossedThreshold =
+      this.#consecutiveVoicedSamples >= bargeSamples &&
+      prevConsecutive < bargeSamples;
+    if (
+      (speakingNow || busyNow) &&
+      crossedThreshold &&
+      !this.#xaiBargeInLatched
+    ) {
+      this.#xaiBargeInLatched = true;
+      this.#logger.info("skydive.voice.barge_in", {
+        seq,
+        mode: "xai-live",
+        vadBackend: "energy",
+      });
+      this.#realtimeProvider?.bargeIn({ localSpeech: true });
+      this.#onSendAudioClear("user_barge_in", seq);
+      this.#onBargeIn?.();
+    }
+  }
+
+  async #processXaiLiveMicChunkSilero(
+    pcm: Uint8Array,
+    seq: number,
+    captureGen: number,
+    speakingAtCapture: boolean,
+    busyAtCapture: boolean,
+  ): Promise<void> {
+    if (
+      this.#disposed ||
+      this.#generation !== captureGen ||
+      this.#voiceMode !== "xai-live"
+    ) {
+      return;
+    }
+    if (this.#isSpeakerEchoGated()) {
+      this.#consecutiveVoicedSamples = 0;
+      this.#xaiBargeInLatched = false;
+      if (!this.#wasEchoGated) {
+        this.#wasEchoGated = true;
+        this.#resetActiveVad();
+      }
+      return;
+    }
+    this.#wasEchoGated = false;
+
+    const silero = this.#sileroVad;
+    if (!silero) {
+      this.#evaluateXaiLiveEnergyBargeIn(
+        pcm,
+        seq,
+        speakingAtCapture,
+        busyAtCapture,
+      );
+      return;
+    }
+
+    let result;
+    try {
+      result = await silero.pushAsyncDetailed(pcm);
+      this.#neuralModelWarmed = true;
+    } catch (err) {
+      if (this.#disposed || this.#generation !== captureGen) return;
+      this.#disableNeuralVadAndFallback("predict", err);
+      this.#evaluateXaiLiveEnergyBargeIn(
+        pcm,
+        seq,
+        speakingAtCapture,
+        busyAtCapture,
+      );
+      return;
+    }
+
+    if (
+      this.#disposed ||
+      this.#generation !== captureGen ||
+      !this.#recording ||
+      this.#voiceMode !== "xai-live"
+    ) {
+      return;
+    }
+
+    const frameDb = computeFrameDbfs(pcm);
+    const speakingNow = speakingAtCapture || this.#isAgentSpeaking();
+    const busyNow = busyAtCapture || this.#isAgentBusy();
+    const echoBoostThresholdDb =
+      this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST;
+    const prevConsecutive = this.#consecutiveVoicedSamples;
+
+    if (result.totalWindows > 0) {
+      const neuralVoiced = result.voicedWindows > 0;
+      const passesEchoDb = !speakingNow || frameDb >= echoBoostThresholdDb;
+      if (neuralVoiced && passesEchoDb) {
+        this.#consecutiveVoicedSamples += result.voicedInputSamples;
+        if (
+          !speakingNow ||
+          this.#consecutiveVoicedSamples >= this.#sampleRate * 0.08
+        ) {
+          this.#voicedSamplesInCurrentRecording += result.voicedInputSamples;
+        }
+      } else {
+        this.#consecutiveVoicedSamples = 0;
+        this.#xaiBargeInLatched = false;
       }
     }
-    if (
-      speakingNow
-        ? this.#vad.isActive &&
-          (crossedThreshold ||
-            (started && this.#consecutiveVoicedSamples >= bargeSamples))
-        : started && this.#isAgentBusy()
-    ) {
-      this.#logger.info("skydive.voice.barge_in", { seq });
+
+    const bargeSamples = Math.ceil(
+      (this.#sampleRate * ECHO_BARGE_IN_MS) / 1000,
+    );
+    const crossedThreshold =
+      this.#consecutiveVoicedSamples >= bargeSamples &&
+      prevConsecutive < bargeSamples;
+    const started = result.events.some((evt) => evt.kind === "start");
+    const shouldBargeIn =
+      !this.#xaiBargeInLatched &&
+      (speakingNow || busyNow) &&
+      (!speakingNow || frameDb >= echoBoostThresholdDb) &&
+      silero.isActive &&
+      (crossedThreshold ||
+        (started && this.#consecutiveVoicedSamples >= bargeSamples));
+
+    if (shouldBargeIn) {
+      this.#xaiBargeInLatched = true;
+      this.#logger.info("skydive.voice.barge_in", {
+        seq,
+        mode: "xai-live",
+        vadBackend: "silero",
+      });
+      this.#realtimeProvider?.bargeIn({ localSpeech: true });
+      this.#onSendAudioClear("user_barge_in", seq);
+      this.#onBargeIn?.();
+    }
+  }
+
+  #processLocalMicChunkEnergy(
+    pcm: Uint8Array,
+    seq: number,
+    captureGen: number,
+    speakingAtCapture: boolean,
+    echoGatedAtCapture: boolean,
+  ): void {
+    if (this.#disposed || this.#generation !== captureGen) return;
+    if (echoGatedAtCapture || this.#isSpeakerEchoGated()) {
+      this.#consecutiveVoicedSamples = 0;
+      if (!this.#wasEchoGated) {
+        this.#wasEchoGated = true;
+        this.#resetActiveVad();
+      }
+      return;
+    }
+    this.#wasEchoGated = false;
+
+    const frameDb = computeFrameDbfs(pcm);
+    const speakingNow = speakingAtCapture || this.#isAgentSpeaking();
+    const requiredBargeDb = speakingNow
+      ? this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST
+      : this.#baseThresholdDb;
+    const prevConsecutive = this.#consecutiveVoicedSamples;
+    if (frameDb >= requiredBargeDb) {
+      this.#consecutiveVoicedSamples += pcm.byteLength >> 1;
+      if (
+        !speakingNow ||
+        this.#consecutiveVoicedSamples >= this.#sampleRate * 0.08
+      ) {
+        this.#voicedSamplesInCurrentRecording += pcm.byteLength >> 1;
+      }
+    } else {
+      this.#consecutiveVoicedSamples = 0;
+    }
+
+    const bargeSamples = Math.ceil(
+      (this.#sampleRate * ECHO_BARGE_IN_MS) / 1000,
+    );
+    const crossedThreshold =
+      this.#consecutiveVoicedSamples >= bargeSamples &&
+      prevConsecutive < bargeSamples;
+
+    const events = this.#vad.push(pcm);
+    const started = events.some((evt) => evt.kind === "start");
+    const shouldBargeIn = speakingNow
+      ? this.#vad.isActive &&
+        (crossedThreshold ||
+          (started && this.#consecutiveVoicedSamples >= bargeSamples))
+      : started && this.#isAgentBusy();
+
+    this.#handleLocalVadPostPush(
+      pcm,
+      seq,
+      captureGen,
+      events,
+      this.#vad,
+      shouldBargeIn,
+    );
+  }
+
+  async #processLocalMicChunkSilero(
+    pcm: Uint8Array,
+    seq: number,
+    captureGen: number,
+    speakingAtCapture: boolean,
+    echoGatedAtCapture: boolean,
+  ): Promise<void> {
+    if (this.#disposed || this.#generation !== captureGen) return;
+    const silero = this.#sileroVad;
+    if (!silero) {
+      this.#processLocalMicChunkEnergy(
+        pcm,
+        seq,
+        captureGen,
+        speakingAtCapture,
+        echoGatedAtCapture,
+      );
+      return;
+    }
+
+    if (echoGatedAtCapture || this.#isSpeakerEchoGated()) {
+      this.#consecutiveVoicedSamples = 0;
+      if (!this.#wasEchoGated) {
+        this.#wasEchoGated = true;
+        this.#resetActiveVad();
+      }
+      return;
+    }
+    this.#wasEchoGated = false;
+
+    let result;
+    try {
+      result = await silero.pushAsyncDetailed(pcm);
+      this.#neuralModelWarmed = true;
+    } catch (err) {
+      if (this.#disposed || this.#generation !== captureGen) return;
+      const bufferedBeforeCrash = silero.drainBufferedPcm();
+      this.#disableNeuralVadAndFallback("predict", err);
+      this.#vad = new EnergyVAD({
+        sampleRate: this.#sampleRate,
+        ...(this.isHandsFree ? { hangoverMs: 1_200, maxUtteranceS: 25 } : {}),
+        ...this.#vadOptions,
+      });
+      // Replay any pre-crash buffered frames so mid-utterance fallback never drops speech.
+      // Note: `drainBufferedPcm()` already includes the current `pcm` bytes appended before failure.
+      const replayChunks =
+        bufferedBeforeCrash.length > 0 ? bufferedBeforeCrash : [pcm];
+      for (const replayChunk of replayChunks) {
+        if (this.#disposed || this.#generation !== captureGen) return;
+        this.#processLocalMicChunkEnergy(
+          replayChunk,
+          seq,
+          captureGen,
+          speakingAtCapture,
+          false,
+        );
+      }
+      return;
+    }
+
+    if (this.#disposed || this.#generation !== captureGen) return;
+
+    const frameDb = computeFrameDbfs(pcm);
+    const speakingNow = speakingAtCapture || this.#isAgentSpeaking();
+    const echoBoostThresholdDb =
+      this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST;
+    const prevConsecutive = this.#consecutiveVoicedSamples;
+
+    // Gate local speech barge-in and voiced-sample accumulation strictly on
+    // Silero neural speech activity (ignoring -20 dBFS keyboard clacks!).
+    // When agent TTS is speaking, ALSO require the echo-boosted dB threshold.
+    if (result.totalWindows > 0) {
+      const neuralVoiced = result.voicedWindows > 0;
+      const passesEchoDb = !speakingNow || frameDb >= echoBoostThresholdDb;
+      if (neuralVoiced && passesEchoDb) {
+        this.#consecutiveVoicedSamples += result.voicedInputSamples;
+        if (
+          !speakingNow ||
+          this.#consecutiveVoicedSamples >= this.#sampleRate * 0.08
+        ) {
+          this.#voicedSamplesInCurrentRecording += result.voicedInputSamples;
+        }
+      } else {
+        this.#consecutiveVoicedSamples = 0;
+      }
+    }
+
+    const bargeSamples = Math.ceil(
+      (this.#sampleRate * ECHO_BARGE_IN_MS) / 1000,
+    );
+    const crossedThreshold =
+      this.#consecutiveVoicedSamples >= bargeSamples &&
+      prevConsecutive < bargeSamples;
+    const started = result.events.some((evt) => evt.kind === "start");
+    const shouldBargeIn = speakingNow
+      ? silero.isActive &&
+        frameDb >= echoBoostThresholdDb &&
+        (crossedThreshold ||
+          (started && this.#consecutiveVoicedSamples >= bargeSamples))
+      : started && this.#isAgentBusy();
+
+    this.#handleLocalVadPostPush(
+      pcm,
+      seq,
+      captureGen,
+      result.events,
+      silero,
+      shouldBargeIn,
+    );
+  }
+
+  #handleLocalVadPostPush(
+    pcm: Uint8Array,
+    seq: number,
+    captureGen: number,
+    events: readonly VadEvent[],
+    activeVad: {
+      readonly isActive: boolean;
+      currentUtterancePcm(): Uint8Array;
+      currentVoicedMs(): number;
+      currentUtteranceMs(): number;
+      currentSilenceMs(): number;
+    },
+    shouldBargeIn: boolean,
+  ): void {
+    const started = events.some((evt) => evt.kind === "start");
+    if (started) {
+      this.#lastSlidingSpeculativeAtUtteranceMs = 0;
+      this.#lastSpeculativeAtVoicedMs = 0;
+      this.#onUtteranceStart?.(seq);
+    }
+
+    if (shouldBargeIn) {
+      this.#logger.info("skydive.voice.barge_in", {
+        seq,
+        vadBackend: this.vadBackend,
+      });
       this.#onSendAudioClear("user_barge_in", seq);
       if (this.#onSpeechOnset && this.#sttAdapter) {
         this.#onSpeechOnset(seq);
@@ -722,10 +1207,11 @@ export class VoiceSessionController {
         this.#onBargeIn?.();
       }
     }
+
+    let sawEnd = false;
     for (const evt of events) {
       if (this.#disposed || this.#generation !== captureGen) return;
       if (evt.kind === "speculative_pause") {
-        this.#cancelPartial();
         if (
           !this.#untilRelease &&
           evt.voicedMs >= this.#minVoicedMs &&
@@ -733,12 +1219,29 @@ export class VoiceSessionController {
           this.#recording &&
           this.#sttAdapter
         ) {
-          this.#startSpeculativeStt(evt.pcm, captureGen);
+          this.#lastSlidingSpeculativeAtUtteranceMs =
+            activeVad.currentUtteranceMs();
+          this.#lastSpeculativeAtVoicedMs = evt.voicedMs;
+          if (
+            !(
+              this.#speculativePending &&
+              this.#speculativePending.voiceGen === captureGen &&
+              !this.#speculativePending.slidingWindow &&
+              this.#speculativePending.voicedMs === evt.voicedMs
+            )
+          ) {
+            this.#startSpeculativeStt(evt.pcm, captureGen, {
+              slidingWindow: false,
+              voicedMs: evt.voicedMs,
+            });
+          }
         }
       } else if (evt.kind === "speech_resumed") {
         this.handleSpeechResumed();
       } else if (evt.kind === "end" && this.#recording && this.#sttAdapter) {
-        this.#cancelPartial();
+        sawEnd = true;
+        this.#lastSlidingSpeculativeAtUtteranceMs = 0;
+        this.#lastSpeculativeAtVoicedMs = 0;
         if (this.#untilRelease) continue;
         if (evt.reason === "limit") {
           // No silence or explicit release: the remaining words could qualify
@@ -750,19 +1253,64 @@ export class VoiceSessionController {
         }
         if (this.#handsFree) {
           // In handsFree mode, ONLY VAD segment completion owns submission (P1-03, A12).
-          if (evt.voicedMs >= this.#minVoicedMs)
-            void this.#transcribeAndDispatch(evt.pcm, captureGen);
+          if (evt.voicedMs >= this.#minVoicedMs) {
+            void this.#transcribeAndDispatch(
+              evt.pcm,
+              captureGen,
+              evt.voicedMs,
+            );
+          } else {
+            this.#onNoSpeech?.("too_short");
+          }
         } else if (
           this.#voicedSamplesInCurrentRecording >= this.#minVoicedSamples
         ) {
           void this.handleAudioEnd(true);
           return;
+        } else {
+          this.#onNoSpeech?.("too_short");
         }
       }
     }
 
-    if (this.#vad.isActive && this.#generation === captureGen)
-      this.#decodePartial();
+    // Spec §18.1: Periodic 650 ms mid-speech sliding-window partial STT.
+    if (
+      !sawEnd &&
+      activeVad.isActive &&
+      activeVad.currentSilenceMs() === 0 &&
+      this.#recording &&
+      !this.#untilRelease &&
+      this.#speculativePrefetchEnabled &&
+      this.#sttAdapter &&
+      (this.#onSpeculativeTranscript !== undefined || this.#isAgentBusy())
+    ) {
+      const voicedMs = activeVad.currentVoicedMs();
+      const utteranceMs = activeVad.currentUtteranceMs();
+      const windowMs = this.#slidingWindowPartialSttMs;
+      if (
+        voicedMs >= this.#minVoicedMs &&
+        voicedMs - this.#lastSpeculativeAtVoicedMs >= windowMs &&
+        utteranceMs - this.#lastSlidingSpeculativeAtUtteranceMs >= windowMs
+      ) {
+        while (this.#lastSpeculativeAtVoicedMs + windowMs <= voicedMs) {
+          this.#lastSpeculativeAtVoicedMs += windowMs;
+        }
+        while (
+          this.#lastSlidingSpeculativeAtUtteranceMs + windowMs <=
+          utteranceMs
+        ) {
+          this.#lastSlidingSpeculativeAtUtteranceMs += windowMs;
+        }
+        const snapshotPcm = activeVad.currentUtterancePcm();
+        if (snapshotPcm.byteLength >= 2) {
+          this.#startSpeculativeStt(snapshotPcm, captureGen, {
+            slidingWindow: true,
+            voicedMs,
+          });
+        }
+      }
+    }
+
     if (!this.#recording || this.isHandsFree || !this.#sttAdapter) {
       return;
     }
@@ -795,7 +1343,6 @@ export class VoiceSessionController {
   }
 
   handleAudioClear(reason: SkydiveAudioClearReason): void {
-    this.#cancelPartial();
     this.#untilRelease = false;
     // A final VAD dispatch may already be awaiting a prefetch. Invalidate its
     // generation before aborting so it cannot retry the discarded recording.
@@ -807,8 +1354,11 @@ export class VoiceSessionController {
     this.#zeroAndClearManualChunks();
     this.#voicedSamplesInCurrentRecording = 0;
     this.#consecutiveVoicedSamples = 0;
+    this.#xaiBargeInLatched = false;
+    this.#lastSlidingSpeculativeAtUtteranceMs = 0;
+    this.#lastSpeculativeAtVoicedMs = 0;
     this.#wasEchoGated = false;
-    this.#vad.reset();
+    this.#resetActiveVad();
     if (this.#voiceMode === "xai-live" && this.#realtimeProvider) {
       // Only an actual interruption owns the new input. A mute, privacy
       // pause or timeout must retire it without killing accepted work.
@@ -821,29 +1371,49 @@ export class VoiceSessionController {
   }
 
   async handleAudioEnd(commit: boolean): Promise<string | undefined> {
-    this.#cancelPartial();
     if (this.#disposed) return undefined;
     if (!commit && this.#voiceMode !== "xai-live") {
       this.handleAudioClear("stop");
       return undefined;
     }
-    const handsFree = this.isHandsFree;
-    const held = this.#untilRelease;
-    this.#untilRelease = false;
     const captureGen = this.#generation;
-    this.#clearWatchdog();
-    this.#recording = false;
-    this.#maxTalkCapLogged = false;
-    this.#consecutiveVoicedSamples = 0;
 
     if (this.#voiceMode === "xai-live") {
+      this.#untilRelease = false;
+      this.#clearWatchdog();
+      this.#recording = false;
+      this.#maxTalkCapLogged = false;
+      this.#consecutiveVoicedSamples = 0;
+      this.#lastSlidingSpeculativeAtUtteranceMs = 0;
+      this.#lastSpeculativeAtVoicedMs = 0;
       this.#zeroAndClearManualChunks();
-      this.#vad.reset();
+      this.#resetActiveVad();
       this.#realtimeProvider?.handleAudioEnd(commit);
       return undefined;
     }
 
-    const vadFlush = this.#vad.flush();
+    // Drain any in-flight async Silero VAD predictions before flushing so
+    // trailing mic PCM chunks queued right before `handleAudioEnd` are never lost.
+    if (!this.#insideMicVadWorker && this.#pendingAsyncVadOps > 0) {
+      await this.#micVadQueue;
+      if (this.#disposed || this.#generation !== captureGen) {
+        return undefined;
+      }
+    }
+
+    const handsFree = this.isHandsFree;
+    const held = this.#untilRelease;
+    this.#untilRelease = false;
+    this.#clearWatchdog();
+    this.#recording = false;
+    this.#maxTalkCapLogged = false;
+    this.#consecutiveVoicedSamples = 0;
+    this.#lastSlidingSpeculativeAtUtteranceMs = 0;
+    this.#lastSpeculativeAtVoicedMs = 0;
+
+    const vadFlush = this.#sileroVad
+      ? this.#sileroVad.flush()
+      : this.#vad.flush();
     const recordedChunks = this.#manualChunks;
     const totalBytes = this.#manualBufferedBytes;
     const voicedSamples = this.#voicedSamplesInCurrentRecording;
@@ -860,7 +1430,14 @@ export class VoiceSessionController {
         vadFlush.kind === "end" &&
         vadFlush.voicedMs >= this.#minVoicedMs
       ) {
-        return this.#transcribeAndDispatch(vadFlush.pcm, captureGen);
+        return this.#transcribeAndDispatch(
+          vadFlush.pcm,
+          captureGen,
+          vadFlush.voicedMs,
+        );
+      }
+      if (vadFlush && vadFlush.kind === "end") {
+        this.#onNoSpeech?.("too_short");
       }
       return undefined;
     }
@@ -870,6 +1447,7 @@ export class VoiceSessionController {
       !voicedSamples ||
       (held && voicedSamples < this.#minVoicedSamples)
     ) {
+      if (commit) this.#onNoSpeech?.("too_short");
       return undefined;
     }
 
@@ -887,10 +1465,21 @@ export class VoiceSessionController {
     this.#realtimeProvider?.note(text);
   }
 
+  prewarmRealtimeSession(): void {
+    if (this.#disposed || this.#closed || this.#voiceMode !== "xai-live") {
+      return;
+    }
+    void this.#ensureXaiSessionConnected();
+  }
+
   dispose(): void {
     this.#closeEpoch += 1;
     this.#disposed = true;
     this.#rotateGeneration("stop");
+    this.#sileroVad?.close();
+    this.#sileroVad = undefined;
+    this.#neuralModel = undefined;
+    this.#neuralModelLoading = false;
     this.#disposed = true;
   }
 
@@ -898,6 +1487,10 @@ export class VoiceSessionController {
     this.#closeEpoch += 1;
     this.#closed = true;
     this.#disposed = true;
+    this.#sileroVad?.close();
+    this.#sileroVad = undefined;
+    this.#neuralModel = undefined;
+    this.#neuralModelLoading = false;
     await this.#owner.switchTrack({
       nextTrack: "off",
       cancelAndTeardownOldTrack: async () => {
@@ -929,7 +1522,6 @@ export class VoiceSessionController {
     nextSessionId?: string,
   ): void {
     this.#cancelSpeculativePrefetch();
-    this.#cancelPartial();
     this.#generation += 1;
     this.#sessionId = nextSessionId ?? `voice-${this.#generation}`;
     this.#clearWatchdog();
@@ -938,8 +1530,11 @@ export class VoiceSessionController {
     this.#zeroAndClearManualChunks();
     this.#voicedSamplesInCurrentRecording = 0;
     this.#consecutiveVoicedSamples = 0;
+    this.#xaiBargeInLatched = false;
+    this.#lastSlidingSpeculativeAtUtteranceMs = 0;
+    this.#lastSpeculativeAtVoicedMs = 0;
     this.#wasEchoGated = false;
-    this.#vad.reset();
+    this.#resetActiveVad();
     if (this.#inFlightStt) {
       this.#inFlightStt.abort(new Error(`voice_gen_rotated:${reason}`));
       this.#inFlightStt = undefined;
@@ -1118,19 +1713,165 @@ export class VoiceSessionController {
     }
   }
 
-  #cancelSpeculativePrefetch(notify = true): void {
+  #cancelSpeculativePrefetch(
+    notify = true,
+    reason: SpeculativeCancelReason = "superseded",
+  ): void {
+    const hadActive =
+      this.#speculativeAbort !== undefined ||
+      this.#speculativePending !== undefined;
     this.#speculativeGen += 1;
     if (this.#speculativeAbort) {
       this.#speculativeAbort.abort(new Error("speculative_cancelled"));
       this.#speculativeAbort = undefined;
     }
     this.#speculativePending = undefined;
+    if (hadActive) {
+      this.#speculativeCancelledCount += 1;
+      if (reason === "speech_resumed") {
+        this.#speculativeCancelledOnResume += 1;
+      }
+    }
     if (notify) {
-      this.#onSpeculativeCancelled?.(this.#speculativeGen);
+      this.#onSpeculativeCancelled?.(this.#speculativeGen, reason);
     }
   }
 
-  #startSpeculativeStt(pcm: Uint8Array, expectedVoiceGen: number): void {
+  #resetActiveVad(): void {
+    this.#vad.reset();
+    this.#sileroVad?.reset();
+  }
+
+  #enqueueAsyncVadStep(step: () => Promise<void>): void {
+    this.#pendingAsyncVadOps += 1;
+    const run = async (): Promise<void> => {
+      const prevInside = this.#insideMicVadWorker;
+      this.#insideMicVadWorker = true;
+      try {
+        await step();
+      } finally {
+        this.#insideMicVadWorker = prevInside;
+        this.#pendingAsyncVadOps = Math.max(0, this.#pendingAsyncVadOps - 1);
+      }
+    };
+    const next = this.#micVadQueue.then(run, run);
+    this.#micVadQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+  }
+
+  #disableNeuralVadAndFallback(stage: string, err: unknown): void {
+    this.#neuralVadFailed = true;
+    this.#neuralModelLoading = false;
+    const prevSilero = this.#sileroVad;
+    this.#sileroVad = undefined;
+    const prevModel = this.#neuralModel;
+    this.#neuralModel = undefined;
+    prevSilero?.close();
+    try {
+      prevModel?.close?.();
+    } catch {
+      // Ignore model teardown errors during fallback.
+    }
+    if (!this.#sileroFallbackLogged) {
+      this.#sileroFallbackLogged = true;
+      this.#logger.warn("skydive.voice.silero_vad_fallback", {
+        stage,
+        fallback: "energy",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  #initializeNeuralVad(factory: NeuralVadFactory): void {
+    let loaded: ReturnType<NeuralVadFactory>;
+    try {
+      loaded = factory();
+    } catch (err) {
+      this.#disableNeuralVadAndFallback("load", err);
+      return;
+    }
+
+    if (!loaded) {
+      this.#disableNeuralVadAndFallback("load", "binding_unavailable");
+      return;
+    }
+
+    const attachAndWarm = (model: NeuralVadModel): void => {
+      this.#neuralModel = model;
+      this.#sileroVad = new SileroVAD(model, {
+        sampleRate: this.#sampleRate,
+        ...(this.isHandsFree ? { hangoverMs: 1_200, maxUtteranceS: 25 } : {}),
+        ...this.#vadOptions,
+      });
+      this.#enqueueAsyncVadStep(async () => {
+        if (
+          this.#disposed ||
+          this.#neuralVadFailed ||
+          this.#neuralModel !== model ||
+          !this.#sileroVad
+        ) {
+          return;
+        }
+        const ok = await this.#sileroVad.warmCheck();
+        if (!ok && this.#neuralModel === model) {
+          this.#disableNeuralVadAndFallback("warm_check", "warm_check_failed");
+        } else if (ok && this.#neuralModel === model) {
+          this.#neuralModelWarmed = true;
+        }
+      });
+    };
+
+    if (
+      typeof (loaded as Promise<NeuralVadModel | undefined>).then === "function"
+    ) {
+      this.#neuralModelLoading = true;
+      const pendingPromise = loaded as Promise<NeuralVadModel | undefined>;
+      this.#enqueueAsyncVadStep(async () => {
+        let resolved: NeuralVadModel | undefined;
+        try {
+          resolved = await pendingPromise;
+        } catch (err) {
+          this.#disableNeuralVadAndFallback("load_async", err);
+          return;
+        }
+        this.#neuralModelLoading = false;
+        if (this.#disposed || this.#neuralVadFailed) return;
+        if (!resolved) {
+          this.#disableNeuralVadAndFallback(
+            "load_async",
+            "binding_unavailable",
+          );
+          return;
+        }
+        this.#neuralModel = resolved;
+        this.#sileroVad = new SileroVAD(resolved, {
+          sampleRate: this.#sampleRate,
+          ...(this.isHandsFree ? { hangoverMs: 1_200, maxUtteranceS: 25 } : {}),
+          ...this.#vadOptions,
+        });
+        const ok = await this.#sileroVad.warmCheck();
+        if (!ok) {
+          this.#disableNeuralVadAndFallback("warm_check", "warm_check_failed");
+        } else {
+          this.#neuralModelWarmed = true;
+        }
+      });
+      return;
+    }
+
+    attachAndWarm(loaded as NeuralVadModel);
+  }
+
+  #startSpeculativeStt(
+    pcm: Uint8Array,
+    expectedVoiceGen: number,
+    options?: {
+      readonly slidingWindow?: boolean;
+      readonly voicedMs?: number;
+    },
+  ): void {
     const adapter = this.#sttAdapter;
     if (
       !this.#speculativePrefetchEnabled ||
@@ -1141,8 +1882,11 @@ export class VoiceSessionController {
     ) {
       return;
     }
-    this.#cancelSpeculativePrefetch(false);
+    this.#cancelSpeculativePrefetch(false, "superseded");
+    this.#speculativeSttStarted += 1;
     const specGen = this.#speculativeGen;
+    const slidingWindow = options?.slidingWindow === true;
+    const pcmByteLength = pcm.byteLength;
     const controller = new AbortController();
     this.#speculativeAbort = controller;
 
@@ -1172,6 +1916,12 @@ export class VoiceSessionController {
           this.handleStopPartial(text)
         )
           return undefined;
+        if (isSpokenStop(text, false)) {
+          this.#speculativeStopPreemptions += 1;
+          this.#onSpeculativeCancelled?.(specGen, "spoken_stop");
+          return text;
+        }
+        this.#speculativeTranscriptsEmitted += 1;
         this.#onSpeculativeTranscript?.(text, specGen);
         return text;
       } catch {
@@ -1186,6 +1936,11 @@ export class VoiceSessionController {
     this.#speculativePending = {
       gen: specGen,
       voiceGen: expectedVoiceGen,
+      pcmByteLength,
+      slidingWindow,
+      ...(options?.voicedMs !== undefined
+        ? { voicedMs: options.voicedMs }
+        : {}),
       promise,
     };
   }
@@ -1193,6 +1948,7 @@ export class VoiceSessionController {
   async #transcribeAndDispatch(
     pcm: Uint8Array,
     expectedGen: number,
+    finalVoicedMs?: number,
   ): Promise<string | undefined> {
     const adapter = this.#sttAdapter;
     if (
@@ -1204,28 +1960,48 @@ export class VoiceSessionController {
       return undefined;
     }
 
-    // Reuse an in-flight or completed speculative STT prefetch from the same
-    // utterance generation (zero extra STT round trip when user didn't resume).
+    // Full-utterance finalization guard (§18.1):
+    // - Mid-speech sliding-window snapshots (`slidingWindow === true`) are ONLY
+    //   reusable if `pendingSpec.pcmByteLength === pcm.byteLength`; otherwise
+    //   cancel the partial request and transcribe the full `pcm` so trailing
+    //   words are never truncated.
+    // - Pause-based prefetches (`slidingWindow === false`) already include the
+    //   post-speech pause tail and may be reused when no additional voiced
+    //   speech occurred (`voicedMs === finalVoicedMs` or `pcmByteLength === pcm.byteLength`).
     const pendingSpec = this.#speculativePending;
-    if (pendingSpec && pendingSpec.voiceGen === expectedGen) {
-      this.#speculativePending = undefined;
-      const specText = await pendingSpec.promise;
-      // Resumed speech invalidates the paused clause without starting a new
-      // voice session. Do not fall back to transcribing that stale audio.
-      if (
-        this.#disposed ||
-        this.#generation !== expectedGen ||
-        pendingSpec.gen !== this.#speculativeGen
-      ) {
-        return undefined;
-      }
-      if (specText && specText.length > 0) {
-        if (isSpokenStop(specText, this.#isAgentBusy())) {
-          this.#onStopRequested("user_stop");
+    let reusedPendingSpec: typeof pendingSpec;
+    if (pendingSpec) {
+      const canReuse =
+        pendingSpec.voiceGen === expectedGen &&
+        (pendingSpec.slidingWindow
+          ? pendingSpec.pcmByteLength === pcm.byteLength
+          : finalVoicedMs !== undefined && pendingSpec.voicedMs !== undefined
+            ? pendingSpec.voicedMs === finalVoicedMs
+            : pendingSpec.pcmByteLength === pcm.byteLength);
+
+      if (canReuse) {
+        reusedPendingSpec = pendingSpec;
+        this.#speculativePending = undefined;
+        const specText = await pendingSpec.promise;
+        // Resumed speech invalidates the paused clause without starting a new
+        // voice session. Do not fall back to transcribing that stale audio.
+        if (
+          this.#disposed ||
+          this.#generation !== expectedGen ||
+          pendingSpec.gen !== this.#speculativeGen
+        ) {
+          return undefined;
+        }
+        if (specText && specText.length > 0) {
+          if (isSpokenStop(specText, this.#isAgentBusy())) {
+            this.#onStopRequested("user_stop");
+            return specText;
+          }
+          this.#onTranscript(specText);
           return specText;
         }
-        this.#onTranscript(specText);
-        return specText;
+      } else {
+        this.#cancelSpeculativePrefetch(false, "superseded");
       }
     }
 
@@ -1248,12 +2024,15 @@ export class VoiceSessionController {
         controller.signal.aborted ||
         this.#disposed ||
         this.#generation !== expectedGen ||
-        (pendingSpec && pendingSpec.gen !== this.#speculativeGen)
+        (reusedPendingSpec && reusedPendingSpec.gen !== this.#speculativeGen)
       ) {
         return undefined;
       }
       const text = res.text.trim();
-      if (text.length === 0) return undefined;
+      if (text.length === 0 || !/[\p{L}\p{N}]/u.test(text)) {
+        this.#onNoSpeech?.("empty_transcript");
+        return undefined;
+      }
 
       if (isSpokenStop(text, this.#isAgentBusy())) {
         this.#onStopRequested("user_stop");
@@ -1272,6 +2051,7 @@ export class VoiceSessionController {
           this.#onVoiceError?.("local_voice_transcription_failed");
         else
           this.#logger.warn("skydive.voice.stt_failed", { code: "stt_error" });
+        this.#onNoSpeech?.("stt_error");
       }
       return undefined;
     } finally {

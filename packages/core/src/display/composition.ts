@@ -7,6 +7,7 @@ import {
   type MediaFrameMetaData,
   type SkydiveCoordinateSpace,
 } from "../protocol/index.js";
+import { AXTreeDiffer } from "./ax-differ.js";
 
 type FrameGeometry = Pick<MediaFrameMetaData, "width" | "height" | "tiles">;
 
@@ -241,7 +242,15 @@ export class MultiDisplayComposition {
 
   updateFromMeta(meta: MediaFrameMetaData): {
     readonly displayChanged: boolean;
+    readonly ignoredStaleGeneration?: boolean;
   } {
+    if (
+      this.#frameGen > 0 &&
+      meta.frame_gen > 0 &&
+      meta.frame_gen < this.#frameGen
+    ) {
+      return { displayChanged: false, ignoredStaleGeneration: true };
+    }
     const prevDisplay = this.#activeDisplayId;
     const prevRect = this.#activeRect;
     const rectChanged =
@@ -374,6 +383,8 @@ export interface BufferedFrame {
   readonly meta?: MediaFrameMetaData;
   readonly jpeg?: Uint8Array;
   readonly roiJpeg?: Uint8Array;
+  readonly arrivedMonoMs?: number;
+  readonly arrivedClockRef?: () => number;
 }
 
 export interface CompleteFrame extends BufferedFrame {
@@ -387,23 +398,326 @@ export interface CompleteRoiFrame extends BufferedFrame {
   readonly roiJpeg: Uint8Array;
 }
 
+export type FrameRingDropReason =
+  | "seq_stale"
+  | "gen_mismatch"
+  | "idle_motion_filtered"
+  | "evicted";
+
+export interface FrameRingStats {
+  readonly completeFrames: number;
+  readonly completeRoiFrames: number;
+  readonly drops: Readonly<Record<FrameRingDropReason, number>>;
+}
+
+export interface IdlePersistentMotionFilterOptions {
+  readonly enabled?: boolean;
+  readonly gridWidth?: number;
+  readonly gridHeight?: number;
+  readonly cellDeltaCutoff?: number;
+  readonly persistenceStreakThreshold?: number;
+  readonly maxMaskedAreaFraction?: number;
+}
+
+export interface IdleFrameCandidateInput {
+  readonly seq: number;
+  readonly frameGen: number;
+  readonly displayId: number;
+  readonly capturePid?: number;
+  readonly lumaGrid: Uint8Array;
+  readonly isExplicitRequest?: boolean;
+  readonly isPostActionVerification?: boolean;
+  readonly previousAx?: AxElementsData;
+  readonly currentAx?: AxElementsData;
+}
+
+export interface IdleFrameFilterVerdict {
+  readonly suppress: boolean;
+  readonly reason:
+    | "disabled"
+    | "explicit_request"
+    | "post_action_verification"
+    | "scope_changed"
+    | "static_unchanged"
+    | "ax_changed_or_unconfirmed"
+    | "new_region_motion"
+    | "area_exceeds_mask_cap"
+    | "idle_motion_filtered";
+  readonly changedCellCount: number;
+  readonly outsidePersistentCellCount: number;
+}
+
+/**
+ * Exp 03 gated idle persistent-motion region filter (no global time throttler).
+ * Suppresses redundant idle frames ONLY when enabled, strictly on the idle
+ * branch (explicit inspect requests, display switches, and command-bound
+ * post-action verification frames pass straight through), every changed cell
+ * lies inside an already-established continuously-moving region (cursor,
+ * subtitles, spinner), and AXTreeDiffer positively confirms zero control or
+ * focus changes.
+ */
+export class IdlePersistentMotionFilter {
+  #enabled: boolean;
+  readonly #gridWidth: number;
+  readonly #gridHeight: number;
+  readonly #cellDeltaCutoff: number;
+  readonly #persistenceStreakThreshold: number;
+  readonly #maxMaskedAreaFraction: number;
+  #streaks: Uint16Array;
+  #previousGrid: Uint8Array | undefined;
+  #lastScopeKey: string | undefined;
+  #suppressedCount = 0;
+
+  constructor(options: IdlePersistentMotionFilterOptions = {}) {
+    this.#enabled = options.enabled ?? false;
+    this.#gridWidth = Math.max(4, options.gridWidth ?? 32);
+    this.#gridHeight = Math.max(4, options.gridHeight ?? 20);
+    this.#cellDeltaCutoff = Math.max(1, options.cellDeltaCutoff ?? 8);
+    this.#persistenceStreakThreshold = Math.max(
+      2,
+      options.persistenceStreakThreshold ?? 3,
+    );
+    this.#maxMaskedAreaFraction = Math.min(
+      0.8,
+      Math.max(0.05, options.maxMaskedAreaFraction ?? 0.35),
+    );
+    this.#streaks = new Uint16Array(this.#gridWidth * this.#gridHeight);
+  }
+
+  get enabled(): boolean {
+    return this.#enabled;
+  }
+
+  setEnabled(enabled: boolean): void {
+    this.#enabled = enabled;
+    if (!enabled) {
+      this.reset();
+    }
+  }
+
+  get suppressedCount(): number {
+    return this.#suppressedCount;
+  }
+
+  reset(): void {
+    this.#streaks.fill(0);
+    this.#previousGrid = undefined;
+    this.#lastScopeKey = undefined;
+  }
+
+  evaluate(candidate: IdleFrameCandidateInput): IdleFrameFilterVerdict {
+    const totalCells = this.#gridWidth * this.#gridHeight;
+    const scopeKey = `${candidate.displayId}:${candidate.frameGen}:${candidate.capturePid ?? "none"}`;
+
+    if (candidate.isExplicitRequest) {
+      if (candidate.lumaGrid.length === totalCells) {
+        this.#previousGrid = Uint8Array.from(candidate.lumaGrid);
+      }
+      this.#lastScopeKey = scopeKey;
+      return {
+        suppress: false,
+        reason: "explicit_request",
+        changedCellCount: 0,
+        outsidePersistentCellCount: 0,
+      };
+    }
+
+    if (candidate.isPostActionVerification) {
+      this.#streaks.fill(0);
+      if (candidate.lumaGrid.length === totalCells) {
+        this.#previousGrid = Uint8Array.from(candidate.lumaGrid);
+      }
+      this.#lastScopeKey = scopeKey;
+      return {
+        suppress: false,
+        reason: "post_action_verification",
+        changedCellCount: 0,
+        outsidePersistentCellCount: 0,
+      };
+    }
+
+    if (
+      this.#lastScopeKey !== undefined &&
+      this.#lastScopeKey !== scopeKey
+    ) {
+      this.reset();
+      if (candidate.lumaGrid.length === totalCells) {
+        this.#previousGrid = Uint8Array.from(candidate.lumaGrid);
+      }
+      this.#lastScopeKey = scopeKey;
+      return {
+        suppress: false,
+        reason: "scope_changed",
+        changedCellCount: totalCells,
+        outsidePersistentCellCount: totalCells,
+      };
+    }
+
+    this.#lastScopeKey = scopeKey;
+    if (
+      !this.#previousGrid ||
+      candidate.lumaGrid.length !== totalCells ||
+      this.#previousGrid.length !== totalCells
+    ) {
+      if (candidate.lumaGrid.length === totalCells) {
+        this.#previousGrid = Uint8Array.from(candidate.lumaGrid);
+      }
+      return {
+        suppress: false,
+        reason: this.#enabled ? "new_region_motion" : "disabled",
+        changedCellCount: totalCells,
+        outsidePersistentCellCount: totalCells,
+      };
+    }
+
+    let changedCells = 0;
+    let outsidePersistentCells = 0;
+    let persistentCellsTotal = 0;
+    for (let i = 0; i < totalCells; i += 1) {
+      const delta = Math.abs(
+        (candidate.lumaGrid[i] ?? 0) - (this.#previousGrid[i] ?? 0),
+      );
+      if (delta >= this.#cellDeltaCutoff) {
+        changedCells += 1;
+        const nextStreak = Math.min(0xffff, (this.#streaks[i] ?? 0) + 1);
+        this.#streaks[i] = nextStreak;
+        if (nextStreak < this.#persistenceStreakThreshold) {
+          outsidePersistentCells += 1;
+        }
+      } else {
+        this.#streaks[i] = 0;
+      }
+      if ((this.#streaks[i] ?? 0) >= this.#persistenceStreakThreshold) {
+        persistentCellsTotal += 1;
+      }
+    }
+
+    this.#previousGrid = Uint8Array.from(candidate.lumaGrid);
+
+    if (!this.#enabled) {
+      return {
+        suppress: false,
+        reason: "disabled",
+        changedCellCount: changedCells,
+        outsidePersistentCellCount: outsidePersistentCells,
+      };
+    }
+
+    if (changedCells === 0) {
+      return {
+        suppress: false,
+        reason: "static_unchanged",
+        changedCellCount: 0,
+        outsidePersistentCellCount: 0,
+      };
+    }
+
+    const axConfirmed = AXTreeDiffer.canConfirmIdleUnchanged(
+      candidate.previousAx,
+      candidate.currentAx,
+      candidate.seq,
+    );
+    if (!axConfirmed) {
+      return {
+        suppress: false,
+        reason: "ax_changed_or_unconfirmed",
+        changedCellCount: changedCells,
+        outsidePersistentCellCount: outsidePersistentCells,
+      };
+    }
+
+    if (persistentCellsTotal > totalCells * this.#maxMaskedAreaFraction) {
+      return {
+        suppress: false,
+        reason: "area_exceeds_mask_cap",
+        changedCellCount: changedCells,
+        outsidePersistentCellCount: outsidePersistentCells,
+      };
+    }
+
+    if (outsidePersistentCells > 0) {
+      return {
+        suppress: false,
+        reason: "new_region_motion",
+        changedCellCount: changedCells,
+        outsidePersistentCellCount: outsidePersistentCells,
+      };
+    }
+
+    this.#suppressedCount += 1;
+    return {
+      suppress: true,
+      reason: "idle_motion_filtered",
+      changedCellCount: changedCells,
+      outsidePersistentCellCount: 0,
+    };
+  }
+}
+
 export class FrameRing {
   readonly #arrivals = new Set<(frame: CompleteFrame) => void>();
   readonly #roiArrivals = new Set<(frame: CompleteRoiFrame) => void>();
   readonly #axArrivals = new Set<(ax: AxElementsData) => void>();
   readonly #drainWaiters = new Set<() => void>();
+  readonly #clearSensitiveListeners = new Set<() => void>();
   readonly #capacity: number;
   readonly #frames: BufferedFrame[] = [];
   #latestAx: AxElementsData | undefined;
   #strippedSecureIndices = new Set<number>();
   #frameVersion = 0;
   #axVersion = 0;
+  #minAcceptedFrameGen = 0;
+  #maxSeenSeq = 0;
+  #maxEvictedSeq = 0;
+  #completeFramesCount = 0;
+  #completeRoiFramesCount = 0;
+  readonly #drops: Record<FrameRingDropReason, number> = {
+    seq_stale: 0,
+    gen_mismatch: 0,
+    idle_motion_filtered: 0,
+    evicted: 0,
+  };
+  #nowMs: (() => number) | undefined;
 
   constructor(capacity = 8) {
     if (!Number.isInteger(capacity) || capacity < 1) {
       throw new RangeError("FrameRing capacity must be >= 1");
     }
     this.#capacity = capacity;
+  }
+
+  setClock(nowMs: () => number): void {
+    this.#nowMs = nowMs;
+  }
+
+  onClearSensitive(listener: () => void): () => void {
+    this.#clearSensitiveListeners.add(listener);
+    return () => {
+      this.#clearSensitiveListeners.delete(listener);
+    };
+  }
+
+  recordDrop(reason: FrameRingDropReason, count = 1): void {
+    if (count > 0) {
+      this.#drops[reason] += count;
+    }
+  }
+
+  getStats(): FrameRingStats {
+    return {
+      completeFrames: this.#completeFramesCount,
+      completeRoiFrames: this.#completeRoiFramesCount,
+      drops: { ...this.#drops },
+    };
+  }
+
+  resetStats(): void {
+    this.#completeFramesCount = 0;
+    this.#completeRoiFramesCount = 0;
+    this.#drops.seq_stale = 0;
+    this.#drops.gen_mismatch = 0;
+    this.#drops.idle_motion_filtered = 0;
+    this.#drops.evicted = 0;
   }
 
   get size(): number {
@@ -628,10 +942,54 @@ export class FrameRing {
   }
 
   pushMeta(meta: MediaFrameMetaData, ts = Date.now()): void {
+    if (
+      this.#minAcceptedFrameGen > 0 &&
+      meta.frame_gen > 0 &&
+      meta.frame_gen < this.#minAcceptedFrameGen
+    ) {
+      this.#drops.gen_mismatch += 1;
+      return;
+    }
     const existing = this.#frames.find((entry) => entry.seq === meta.seq);
+    if (
+      !existing &&
+      (meta.seq <= 0 ||
+        meta.seq <= this.#maxEvictedSeq ||
+        meta.seq < this.#maxSeenSeq)
+    ) {
+      this.#drops.seq_stale += 1;
+      return;
+    }
+    if (meta.frame_gen > this.#minAcceptedFrameGen) {
+      this.#minAcceptedFrameGen = meta.frame_gen;
+    }
+    this.#maxSeenSeq = Math.max(this.#maxSeenSeq, meta.seq);
     if (existing) {
+      const wasComplete = Boolean(existing.meta && existing.jpeg?.byteLength);
+      const wasCompleteRoi = Boolean(
+        existing.meta && existing.roiJpeg?.byteLength,
+      );
       const idx = this.#frames.indexOf(existing);
-      this.#frames[idx] = { ...existing, meta, frameGen: meta.frame_gen, ts };
+      const clock = this.#nowMs;
+      const stamped =
+        existing.jpeg?.byteLength &&
+        clock &&
+        existing.arrivedMonoMs === undefined
+          ? { arrivedMonoMs: clock(), arrivedClockRef: clock }
+          : {};
+      this.#frames[idx] = {
+        ...existing,
+        meta,
+        frameGen: meta.frame_gen,
+        ts,
+        ...stamped,
+      };
+      if (!wasComplete && Boolean(this.#frames[idx].jpeg?.byteLength)) {
+        this.#completeFramesCount += 1;
+      }
+      if (!wasCompleteRoi && Boolean(this.#frames[idx].roiJpeg?.byteLength)) {
+        this.#completeRoiFramesCount += 1;
+      }
       this.#notify(this.#frames[idx]);
       return;
     }
@@ -644,11 +1002,42 @@ export class FrameRing {
   }
 
   pushJpeg(seq: number, ts: number, jpeg: Uint8Array, frameGen = 0): void {
-    this.#frameVersion += 1;
+    if (
+      this.#minAcceptedFrameGen > 0 &&
+      frameGen > 0 &&
+      frameGen < this.#minAcceptedFrameGen
+    ) {
+      this.#drops.gen_mismatch += 1;
+      return;
+    }
     const existing = this.#frames.find((entry) => entry.seq === seq);
+    if (
+      !existing &&
+      (seq <= 0 || seq <= this.#maxEvictedSeq || seq < this.#maxSeenSeq)
+    ) {
+      this.#drops.seq_stale += 1;
+      return;
+    }
+    if (frameGen > this.#minAcceptedFrameGen) {
+      this.#minAcceptedFrameGen = frameGen;
+    }
+    this.#maxSeenSeq = Math.max(this.#maxSeenSeq, seq);
+    this.#frameVersion += 1;
     if (existing) {
+      const wasComplete = Boolean(existing.meta && existing.jpeg?.byteLength);
       const idx = this.#frames.indexOf(existing);
-      this.#frames[idx] = { ...existing, jpeg, ts };
+      const clock = this.#nowMs;
+      const stamped =
+        existing.meta &&
+        jpeg.byteLength &&
+        clock &&
+        existing.arrivedMonoMs === undefined
+          ? { arrivedMonoMs: clock(), arrivedClockRef: clock }
+          : {};
+      this.#frames[idx] = { ...existing, jpeg, ts, ...stamped };
+      if (!wasComplete && Boolean(existing.meta && jpeg.byteLength)) {
+        this.#completeFramesCount += 1;
+      }
       this.#notify(this.#frames[idx]);
       return;
     }
@@ -666,10 +1055,35 @@ export class FrameRing {
     roiJpeg: Uint8Array,
     frameGen = 0,
   ): void {
+    if (
+      this.#minAcceptedFrameGen > 0 &&
+      frameGen > 0 &&
+      frameGen < this.#minAcceptedFrameGen
+    ) {
+      this.#drops.gen_mismatch += 1;
+      return;
+    }
     const existing = this.#frames.find((entry) => entry.seq === seq);
+    if (
+      !existing &&
+      (seq <= 0 || seq <= this.#maxEvictedSeq || seq < this.#maxSeenSeq)
+    ) {
+      this.#drops.seq_stale += 1;
+      return;
+    }
+    if (frameGen > this.#minAcceptedFrameGen) {
+      this.#minAcceptedFrameGen = frameGen;
+    }
+    this.#maxSeenSeq = Math.max(this.#maxSeenSeq, seq);
     if (existing) {
+      const wasCompleteRoi = Boolean(
+        existing.meta && existing.roiJpeg?.byteLength,
+      );
       const idx = this.#frames.indexOf(existing);
       this.#frames[idx] = { ...existing, roiJpeg, ts };
+      if (!wasCompleteRoi && Boolean(existing.meta && roiJpeg.byteLength)) {
+        this.#completeRoiFramesCount += 1;
+      }
       this.#notify(this.#frames[idx]);
       return;
     }
@@ -682,8 +1096,10 @@ export class FrameRing {
   }
 
   setAxElements(data: AxElementsData): AxElementsData {
-    if (this.#latestAx && data.frame_seq < this.#latestAx.frame_seq)
+    if (this.#latestAx && data.frame_seq < this.#latestAx.frame_seq) {
+      this.#drops.seq_stale += 1;
       return this.#latestAx;
+    }
     const preStripped = getStrippedSecureIndices(data);
     const sanitized = sanitizeAxElements(data);
     const postStripped = getStrippedSecureIndices(sanitized);
@@ -738,6 +1154,11 @@ export class FrameRing {
     this.#frames.length = 0;
     this.#latestAx = undefined;
     this.#strippedSecureIndices.clear();
+    this.#maxSeenSeq = 0;
+    this.#maxEvictedSeq = 0;
+    for (const listener of this.#clearSensitiveListeners) {
+      listener();
+    }
   }
 
   snapshot(): readonly BufferedFrame[] {
@@ -746,7 +1167,11 @@ export class FrameRing {
 
   #push(frame: BufferedFrame): void {
     if (this.#frames.length >= this.#capacity) {
-      this.#frames.shift();
+      const evicted = this.#frames.shift();
+      if (evicted) {
+        this.#maxEvictedSeq = Math.max(this.#maxEvictedSeq, evicted.seq);
+      }
+      this.#drops.evicted += 1;
     }
     this.#frames.push(frame);
   }

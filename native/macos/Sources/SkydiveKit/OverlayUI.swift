@@ -525,19 +525,17 @@ public enum OverlayGlassHelper {
 
 final class GlassBackdrop: NSView {
     private let effect: NSView
+    private let showBorder: Bool
     private var reduced = false
 
     init(frame: CGRect, cornerRadius: CGFloat, showBorder: Bool, effectOpacity: CGFloat = 1) {
         effect = Self.makeEffect(cornerRadius: cornerRadius)
+        self.showBorder = showBorder
         super.init(frame: frame)
         autoresizingMask = [.width, .height]
         wantsLayer = true
         layer?.cornerRadius = cornerRadius
         layer?.masksToBounds = true
-        if showBorder {
-            layer?.borderWidth = 1
-            layer?.borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
-        }
         effect.frame = bounds
         effect.alphaValue = effectOpacity
         effect.autoresizingMask = [.width, .height]
@@ -545,6 +543,7 @@ final class GlassBackdrop: NSView {
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(displayChanged),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil)
         displayChanged()
+        applySurfaceContrast()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -556,17 +555,48 @@ final class GlassBackdrop: NSView {
     func setReducedTransparency(_ enabled: Bool) {
         reduced = enabled
         effect.isHidden = enabled
+        applySurfaceContrast()
         needsDisplay = true
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applySurfaceContrast()
     }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        applySurfaceContrast()
         needsDisplay = true
+    }
+
+    private func applySurfaceContrast() {
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let surface = dark
+            ? NSColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: reduced ? 0.96 : 0.78)
+            : NSColor(srgbRed: 0.985, green: 0.985, blue: 0.992, alpha: reduced ? 0.98 : 0.84)
+        layer?.backgroundColor = surface.cgColor
+        if showBorder {
+            layer?.borderWidth = 1
+            layer?.borderColor = (dark
+                ? NSColor.white.withAlphaComponent(0.18)
+                : NSColor.black.withAlphaComponent(0.10)).cgColor
+        }
+        #if canImport(AppKit, _version: 2600)
+        if #available(macOS 26.0, *), let glass = effect as? NSGlassEffectView {
+            glass.tintColor = dark
+                ? NSColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: 0.72)
+                : NSColor(srgbRed: 0.985, green: 0.985, blue: 0.992, alpha: 0.76)
+        }
+        #endif
     }
 
     override func draw(_ dirtyRect: NSRect) {
         guard reduced, let radius = layer?.cornerRadius else { return }
-        NSColor.windowBackgroundColor.withAlphaComponent(1).setFill()
+        let dark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        (dark
+            ? NSColor(srgbRed: 0.11, green: 0.12, blue: 0.15, alpha: 1)
+            : NSColor(srgbRed: 0.985, green: 0.985, blue: 0.992, alpha: 1)).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
     }
 
@@ -601,6 +631,7 @@ public final class InkLayerView: NSView {
         didSet { annotations.onReplyFramesChanged = onReplyFramesChanged }
     }
     var replyFrames: [CGRect] { annotations.replyFrames }
+    public var activeAnnotationCount: Int { annotations.activeAnnotationCount + streaming.count }
 
     /// A completed short answer belongs to its underlying window, just as a
     /// circle does. Keep it vector-backed, non-interactive and out of capture.
@@ -654,7 +685,7 @@ public final class InkLayerView: NSView {
         let shape = payload.shape.lowercased()
         let ttl = Double(payload.ttlMs) / 1000
         var anchor = CGPoint(x: payload.rect[0] + payload.rect[2] / 2, y: payload.rect[1] + payload.rect[3] / 2)
-        if let end = payload.end, end.count == 2, shape == "arrow" {
+        if let end = payload.end, end.count == 2, (shape == "arrow" || shape == "line") {
             anchor = CGPoint(x: end[0], y: end[1])
         } else if let first = payload.points?.first, first.count == 2 {
             anchor = CGPoint(x: first[0], y: first[1])
@@ -787,7 +818,13 @@ public final class InkLayerView: NSView {
         }
         if !caption.isEmpty {
             let pill = CALayer()
-            let frame = InkCaption.frame(text: caption, target: viewRect, display: clipRect ?? bounds)
+            let captionTarget: CGRect
+            if (shape == "arrow" || shape == "line"), let endPoint {
+                captionTarget = CGRect(x: endPoint.x, y: endPoint.y, width: 1, height: 1)
+            } else {
+                captionTarget = viewRect
+            }
+            let frame = InkCaption.frame(text: caption, target: captionTarget, display: clipRect ?? bounds)
             pill.frame = frame
             pill.backgroundColor = strokeColor.withAlphaComponent(0.94).cgColor
             pill.cornerRadius = min(12, frame.height / 2)
@@ -1207,7 +1244,34 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     private var visibilityGeneration: UInt64 = 0
     private var isCapsuleHovered = false
     private var isSpeaking = false
+    private var deferredReplyAutoHideCharCount: Int?
     private var smoothedAudioLevel: CGFloat = 0.0
+
+    /// Port C rollback flag (defaults to `true`): prevents non-terminal `.working` / `.thinking` / `.waiting`
+    /// captions (>26 chars or multiline) from being duplicated into the top `ReplyBubble`.
+    public var suppressNonTerminalReplyBubble: Bool = true
+    /// Port C rollback flag (defaults to `true`): pauses/defers `ReplyBubble` auto-hide while TTS `isSpeaking == true`,
+    /// rescheduling the hide timer once `isSpeaking` transitions back to `false`.
+    public var deferReplyAutoHideWhileSpeaking: Bool = true
+    /// Optional deterministic auto-hide duration override for XCTest timing verification (`nil` uses length-scaled 6.5–14s).
+    public var replyAutoHideOverrideSeconds: TimeInterval? = nil
+
+    /// Port D rollback flag (defaults to `true`): enables `FocusCoordinator` focus-lease tracking,
+    /// transient context-menu/popover preservation on summon, external app-switch lease invalidation,
+    /// and prior-app focus restoration on dismiss within this unified `OverlayWindowController`.
+    public var enableFocusLeaseRestore: Bool = true
+    public private(set) lazy var focusCoordinator: FocusCoordinator = FocusCoordinator(
+        canExclusivelySwallowKeys: { [weak self] in
+            guard let self else { return false }
+            return self.isVisible && self.menuPauses.isEmpty && self.canUseVirtualComposerInput?() == true
+        }
+    )
+    public var frontmostAppProvider: (() -> (pid: pid_t?, bundleID: String?))?
+    public var transientPopupDetector: ((pid_t?) -> (windowID: UInt32?, hasTransientPopup: Bool))?
+    public var onRestorePriorAppFocus: ((pid_t) -> Void)?
+    public var lastSummonTarget: TargetFocusSnapshot? {
+        enableFocusLeaseRestore ? focusCoordinator.snapshot : nil
+    }
 
     // Shared control status banner
     private var bannerView: NSVisualEffectView?
@@ -1416,11 +1480,13 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     /// Extracts an external model reply sentence when a terminal status carries
-    /// conversational text (`done`/`error`), keeping user speech/input out of the HUD.
+    /// conversational text (`done`/`error`), keeping user speech/input and active
+    /// working captions out of the top Reply Bubble.
     public static func externalReplyText(
         for state: BuddyState,
         label: String,
-        detail: String?
+        detail: String?,
+        suppressNonTerminalReplyBubble: Bool = true
     ) -> String? {
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -1445,7 +1511,18 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         case .listening, .idle:
             // Never display user speech transcripts or idle placeholders in the reply bubble.
             return nil
-        case .working, .thinking, .waiting, .paused:
+        case .working, .thinking, .waiting:
+            if suppressNonTerminalReplyBubble {
+                return nil
+            }
+            if !labelIsGeneric && (cleanLabel.count > 26 || cleanLabel.contains("\n")) {
+                return cleanLabel
+            }
+            return nil
+        case .paused:
+            if suppressNonTerminalReplyBubble {
+                return (!labelIsGeneric && state.isTerminalPause(detail: detail)) ? cleanLabel : nil
+            }
             if !labelIsGeneric && (state.isTerminalPause(detail: detail) || cleanLabel.count > 26 || cleanLabel.contains("\n")) {
                 return cleanLabel
             }
@@ -1456,14 +1533,20 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     public static func compactStatusDisplay(
         for state: BuddyState,
         label: String,
-        detail: String?
+        detail: String?,
+        suppressNonTerminalReplyBubble: Bool = true
     ) -> (text: String, isPlaceholder: Bool) {
         if state == .idle {
             return ("Talk or type", true)
         }
         let cleanLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanDetail = detail?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let hasExternal = externalReplyText(for: state, label: label, detail: detail) != nil
+        let hasExternal = externalReplyText(
+            for: state,
+            label: label,
+            detail: detail,
+            suppressNonTerminalReplyBubble: suppressNonTerminalReplyBubble
+        ) != nil
         let genericActive: Set<String> = [
             "", "ready", "working", "working…", "working...",
             "thinking", "thinking…", "thinking...",
@@ -1483,6 +1566,17 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
                 return ("Talk or type", true)
             }
             return (cleanLabel, false)
+        }
+        if suppressNonTerminalReplyBubble && (state == .working || state == .thinking || state == .waiting) && !hasExternal && !cleanLabel.isEmpty {
+            let firstLine = cleanLabel
+                .components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .first(where: { !$0.isEmpty }) ?? ""
+            let lowerFirst = firstLine.lowercased()
+            if !firstLine.isEmpty && !genericActive.contains(lowerFirst) && !lowerFirst.hasPrefix("planning (") {
+                let compact = firstLine.count <= 28 ? firstLine : "\(firstLine.prefix(27))…"
+                return (compact, false)
+            }
         }
         if (state == .working || state == .thinking) && !hasExternal && !cleanDetail.isEmpty && cleanDetail.count <= 28 && !cleanDetail.contains("\n") {
             return (cleanDetail, false)
@@ -1851,7 +1945,12 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         self.layoutCapsuleContents(animated: self.isVisible)
         // Append the reason before endTurn so a preceding answer survives.
         if state != snap.state,
-           let reason = Self.externalReplyText(for: snap.state, label: label, detail: snap.detail) {
+           let reason = Self.externalReplyText(
+               for: snap.state,
+               label: label,
+               detail: snap.detail,
+               suppressNonTerminalReplyBubble: self.suppressNonTerminalReplyBubble
+           ) {
             presentReplyBubble(reason, isError: false, segment: true)
         }
         if SkydiveCoordinator.isTerminalTurnState(state), replyRevealState.turnActive {
@@ -1859,7 +1958,12 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             if let text = currentReplyText { scheduleReplyAutoHide(forLength: text.count) }
         }
         if (state == .error || !replyRevealState.hasExplicitReply),
-           let replyText = Self.externalReplyText(for: state, label: label, detail: detail) {
+           let replyText = Self.externalReplyText(
+               for: state,
+               label: label,
+               detail: detail,
+               suppressNonTerminalReplyBubble: self.suppressNonTerminalReplyBubble
+           ) {
             self.presentReplyBubble(replyText, isError: state == .error)
         }
         if state == .done, replyIsPresented, let text = currentReplyText, Self.compactReply(text),
@@ -1875,6 +1979,23 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             guard let self else { return }
             guard self.isSpeaking != speaking else { return }
             self.isSpeaking = speaking
+            if self.deferReplyAutoHideWhileSpeaking {
+                if speaking {
+                    if self.replyHideWorkItem != nil || self.replyIsPresented {
+                        self.replyHideWorkItem?.cancel()
+                        self.replyHideWorkItem = nil
+                        if let text = self.currentReplyText, self.replyIsPresented {
+                            self.deferredReplyAutoHideCharCount = text.count
+                        }
+                    }
+                } else if self.replyIsPresented {
+                    let count = self.deferredReplyAutoHideCharCount ?? self.currentReplyText?.count
+                    self.deferredReplyAutoHideCharCount = nil
+                    if let count, !self.replyRevealState.turnActive {
+                        self.scheduleReplyAutoHide(forLength: count)
+                    }
+                }
+            }
             self.refreshStatusAppearance()
             self.layoutCapsuleContents(animated: self.isVisible)
         }
@@ -1978,7 +2099,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             } else {
                 button.image = Self.restingMicrophone
             }
-            button.contentTintColor = isMicActive ? .systemRed : .labelColor
+            button.contentTintColor = isMicActive
+                ? .systemRed
+                : NSColor(srgbRed: 0.14, green: 0.15, blue: 0.18, alpha: 0.92)
             button.layer?.backgroundColor = isMicActive ? NSColor.systemRed.withAlphaComponent(0.16).cgColor : NSColor.clear.cgColor
         }
         stopButton?.toolTip = stopShortcutAvailable ? "Command Shift Period to stop" : "Press Escape twice to stop"
@@ -2573,13 +2696,14 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             self.layoutCapsuleContents(animated: true)
         }
         capsule.menu = composerMenu.menu
+        capsule.appearance = NSAppearance(named: .aqua)
         capsule.autoresizingMask = [.width, .height]
         capsule.wantsLayer = true
         capsule.layer?.cornerRadius = height / 2.0
         capsule.layer?.masksToBounds = true
-        capsule.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.18).cgColor
+        capsule.layer?.backgroundColor = NSColor(srgbRed: 0.985, green: 0.985, blue: 0.992, alpha: 0.92).cgColor
         capsule.layer?.borderWidth = 1.0
-        capsule.layer?.borderColor = NSColor.black.withAlphaComponent(0.08).cgColor
+        capsule.layer?.borderColor = NSColor.black.withAlphaComponent(0.12).cgColor
         let backdrop = OverlayGlassHelper.makeLiquidGlassBackdrop(
             frame: capsule.bounds,
             cornerRadius: height / 2.0,
@@ -2664,7 +2788,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         // Minimal icon-only mic button
         let micBtn = NSButton(image: Self.restingMicrophone, target: self, action: #selector(onMicClicked))
         micBtn.isBordered = false
-        micBtn.contentTintColor = .labelColor
+        micBtn.contentTintColor = NSColor(srgbRed: 0.14, green: 0.15, blue: 0.18, alpha: 0.92)
         micBtn.setAccessibilityLabel("Speak to Skydive")
         micBtn.wantsLayer = true
         micBtn.layer?.cornerRadius = 14
@@ -3042,10 +3166,24 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     private func scheduleReplyAutoHide(forLength charCount: Int) {
         replyHideWorkItem?.cancel()
-        guard replyReader?.expanded != true, replyRevealState.canAutoHide else { return }
-        let duration = max(6.5, min(14.0, Double(charCount) * 0.08 + 5.0))
+        replyHideWorkItem = nil
+        guard replyReader?.expanded != true, replyRevealState.canAutoHide else {
+            deferredReplyAutoHideCharCount = nil
+            return
+        }
+        if deferReplyAutoHideWhileSpeaking && isSpeaking {
+            deferredReplyAutoHideCharCount = charCount
+            return
+        }
+        deferredReplyAutoHideCharCount = nil
+        let duration = replyAutoHideOverrideSeconds ?? (replyRevealState.isError ? 5.0 : max(6.5, min(14.0, Double(charCount) * 0.08 + 5.0)))
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.replyReader?.expanded != true, self.replyRevealState.canAutoHide else { return }
+            if self.deferReplyAutoHideWhileSpeaking && self.isSpeaking {
+                self.deferredReplyAutoHideCharCount = charCount
+                self.replyHideWorkItem = nil
+                return
+            }
             self.finishPreviousReply()
         }
         replyHideWorkItem = item
@@ -3065,6 +3203,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     private func hideReplyBubbleImmediate() {
         completedReplyOwner = nil
+        deferredReplyAutoHideCharCount = nil
         replyHideWorkItem?.cancel()
         replyHideWorkItem = nil
         replyRevealTimer?.invalidate()
@@ -3292,6 +3431,9 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     private func acquireNativeFocus() {
+        if enableFocusLeaseRestore {
+            _ = focusCoordinator.upgradeToNativeFocus()
+        }
         focusGeneration &+= 1
         isComposerVirtualMode = false
         panel?.virtualFocus = false
@@ -3299,6 +3441,11 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         panel?.allowsKeyWindow = true
         panel?.makeKeyAndOrderFront(nil)
         if let field = composerField { panel?.makeFirstResponder(field) }
+    }
+
+    public func handleExternalApplicationActivated(pid: pid_t?) {
+        guard enableFocusLeaseRestore else { return }
+        focusCoordinator.handleExternalApplicationActivated(activatedPID: pid)
     }
 
     func setComposerOpen(_ open: Bool, focus: Bool = true) {
@@ -3310,16 +3457,52 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             reopenLauncherOnFinish = false
             invalidateReview()
         }
+        let wasOpen = isComposerOpen
         isComposerOpen = open
-        setEditorFocused(open && focus)
+        let canRouteVirtual = open && focus && isVisible && menuPauses.isEmpty && canUseVirtualComposerInput?() == true
+        let usingIME = open && focus && needsInputMethod()
+
+        let route: ComposerFocus
+        if enableFocusLeaseRestore {
+            if open && focus {
+                let front: (pid: pid_t?, bundleID: String?) = frontmostAppProvider?() ?? (
+                    pid: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                    bundleID: NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+                )
+                let popup = transientPopupDetector?(front.pid)
+                    ?? FocusCoordinator.detectTransientMenuOrPopover(forPID: front.pid)
+                let leaseDecision = focusCoordinator.beginSummonSession(
+                    frontmostPID: front.pid,
+                    frontmostBundleID: front.bundleID,
+                    frontmostWindowID: popup.windowID,
+                    hasTransientMenuOrPopover: popup.hasTransientPopup,
+                    preferNativeForIMEOrClick: usingIME
+                )
+                switch leaseDecision.mode {
+                case .virtual:
+                    route = canRouteVirtual && !usingIME ? .virtual : (popup.hasTransientPopup ? .none : .native)
+                case .native:
+                    route = .native
+                case .none:
+                    route = .none
+                }
+            } else {
+                route = .none
+            }
+        } else {
+            route = ComposerFocus.resolve(
+                requested: open && focus,
+                canRoute: canRouteVirtual,
+                usingInputMethod: usingIME
+            )
+        }
+
+        setEditorFocused(open && focus && route != .none)
         composerViewport?.isHidden = !open
         stateLabel?.isHidden = open
 
         let confirmVisible = (confirmShadowView?.isHidden == false)
         focusGeneration &+= 1
-        let route = ComposerFocus.resolve(requested: open && focus,
-            canRoute: open && focus && isVisible && menuPauses.isEmpty && canUseVirtualComposerInput?() == true,
-            usingInputMethod: open && focus && needsInputMethod())
         isComposerVirtualMode = route == .virtual
         panel?.virtualFocus = isComposerVirtualMode
         updateCapsuleElevation()
@@ -3339,9 +3522,15 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             acquireNativeFocus()
         case .none:
             onComposerCaptureStateChanged?(false)
-            panel?.allowsKeyWindow = open || confirmVisible
+            panel?.allowsKeyWindow = (open && !enableFocusLeaseRestore) || confirmVisible
             panel?.makeFirstResponder(nil)
             if !confirmVisible { panel?.resignKey() }
+            if !open && wasOpen && enableFocusLeaseRestore {
+                let released = focusCoordinator.releaseFocus()
+                if released.wasNative, let returnPID = released.returnTargetPID {
+                    onRestorePriorAppFocus?(returnPID)
+                }
+            }
         }
         updateSendButtonVisibility()
         updateWorkingPill()
@@ -3359,7 +3548,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         default: stateLabel?.stringValue = status
         }
         stateLabel?.font = NSFont.systemFont(ofSize: 13, weight: .regular)
-        stateLabel?.textColor = .labelColor
+        stateLabel?.textColor = NSColor(srgbRed: 0.12, green: 0.13, blue: 0.16, alpha: 0.95)
         updateWorkingPill()
 
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
@@ -3578,7 +3767,12 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     }
 
     private func updateWorkingPill() {
-        let status = Self.compactStatusDisplay(for: currentState, label: lastRawLabel, detail: lastRawDetail)
+        let status = Self.compactStatusDisplay(
+            for: currentState,
+            label: lastRawLabel,
+            detail: lastRawDetail,
+            suppressNonTerminalReplyBubble: self.suppressNonTerminalReplyBubble
+        )
         let caption: String
         switch currentState {
         case .listening: caption = "Listening"
@@ -3722,8 +3916,11 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             forName: NSWorkspace.didActivateApplicationNotification,
             object: nil,
             queue: .main
-        ) { [weak self] _ in
-            guard let self, self.isComposerOpen else { return }
+        ) { [weak self] note in
+            guard let self else { return }
+            let activatedPID = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+            self.handleExternalApplicationActivated(pid: activatedPID)
+            guard self.isComposerOpen else { return }
             self.setComposerOpen(false)
         }
         if let panel = self.panel {
@@ -3873,5 +4070,100 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             submittedInk = ink.superlayer
         }
         onSubmitText?(text)
+    }
+
+    // MARK: - Port C HUD State Inspection & Snapshot Helpers
+
+    public var isHudVisible: Bool {
+        isVisible
+    }
+
+    public var isComposerExpanded: Bool {
+        isComposerOpen
+    }
+
+    public var isReplyBubbleVisible: Bool {
+        replyIsPresented && replyShadowView?.isHidden == false
+    }
+
+    public var displayedReplyBubbleText: String? {
+        guard isReplyBubbleVisible else { return nil }
+        return currentReplyText
+    }
+
+    public var isWorkingPillVisible: Bool {
+        guard let pill = workingPill else { return false }
+        return !pill.isHidden && !pill.captionText.isEmpty
+    }
+
+    public var displayedWorkingPillCaption: String? {
+        guard let pill = workingPill, !pill.isHidden else { return nil }
+        return pill.captionText
+    }
+
+    public var isConfirmCardVisible: Bool {
+        confirmShadowView?.isHidden == false
+    }
+
+    public var isReplyAutoHideDeferredForSpeech: Bool {
+        deferredReplyAutoHideCharCount != nil && replyHideWorkItem == nil
+    }
+
+    public var totalActiveAnnotationCount: Int {
+        let primary = inkView?.activeAnnotationCount ?? 0
+        let secondary = secondaryCanvases.values.reduce(0) { $0 + $1.inkView.activeAnnotationCount }
+        return primary + secondary
+    }
+
+    public var secondaryCanvasIgnoreMouseEventsFlags: [Bool] {
+        secondaryCanvases.values.map(\.panel.ignoresMouseEvents)
+    }
+
+    /// Captures a cropped AppKit PNG of the active HUD region (capsule, working pill,
+    /// reply bubble, confirm card, and active canvas annotations) for §02A-C screenshot retention.
+    @MainActor
+    public func captureHUDRegionSnapshotPNG(padding: CGFloat = 28) -> Data? {
+        guard let root = rootView, root.bounds.width > 0, root.bounds.height > 0 else { return nil }
+        root.layoutSubtreeIfNeeded()
+        panel?.canvas.contentView?.layoutSubtreeIfNeeded()
+        var union = CGRect.null
+        for candidate in [capsuleShadowView, workingPill, replyShadowView, confirmShadowView] {
+            if let view = candidate, !view.isHidden, view.frame.width > 0, view.frame.height > 0 {
+                union = union.isNull ? view.frame : union.union(view.frame)
+            }
+        }
+        if let ink = inkView, ink.activeAnnotationCount > 0 {
+            for layer in ink.layer?.sublayers ?? [] where layer.frame.width > 1 && layer.frame.height > 1 {
+                let f = layer.frame.intersection(root.bounds)
+                if !f.isNull, !f.isEmpty {
+                    union = union.isNull ? f : union.union(f)
+                }
+            }
+        }
+        let targetRect: CGRect
+        if union.isNull {
+            targetRect = CGRect(x: max(0, root.bounds.midX - 240), y: max(0, root.bounds.maxY - 180),
+                                width: min(480, root.bounds.width), height: min(180, root.bounds.height))
+        } else {
+            targetRect = union.insetBy(dx: -padding, dy: -padding).intersection(root.bounds)
+        }
+        guard !targetRect.isEmpty,
+              let rootRep = root.bitmapImageRepForCachingDisplay(in: targetRect) else { return nil }
+        root.cacheDisplay(in: targetRect, to: rootRep)
+        guard let canvasView = panel?.canvas.contentView,
+              let canvasRep = canvasView.bitmapImageRepForCachingDisplay(in: targetRect) else {
+            return rootRep.representation(using: .png, properties: [:])
+        }
+        canvasView.cacheDisplay(in: targetRect, to: canvasRep)
+        let composite = NSImage(size: targetRect.size)
+        composite.lockFocus()
+        canvasRep.draw(in: CGRect(origin: .zero, size: targetRect.size))
+        rootRep.draw(in: CGRect(origin: .zero, size: targetRect.size))
+        composite.unlockFocus()
+        guard let tiff = composite.tiffRepresentation,
+              let outRep = NSBitmapImageRep(data: tiff) else {
+            return rootRep.representation(using: .png, properties: [:])
+        }
+        return outRep.representation(using: .png, properties: [:])
     }
 }
