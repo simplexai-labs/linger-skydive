@@ -58,7 +58,7 @@ public struct HotKeySpec: Equatable, Sendable {
             switch mod {
             case "ctrl", "control":
                 mods |= UInt32(controlKey)
-            case "cmd", "command", "meta":
+            case "cmd", "command", "meta", "commandorcontrol", "cmdorctrl":
                 mods |= UInt32(cmdKey)
             case "opt", "option", "alt":
                 mods |= UInt32(optionKey)
