@@ -169,6 +169,9 @@ export interface LiveEvalPage {
     button?: "left" | "right" | "middle",
   ): Promise<void>;
   mouseDrag(x1: number, y1: number, x2: number, y2: number): Promise<void>;
+  mouseDragPath?(
+    points: ReadonlyArray<readonly [number, number]>,
+  ): Promise<void>;
   mouseWheel(x: number, y: number, dx: number, dy: number): Promise<void>;
   keyboardType(text: string): Promise<void>;
   keyboardPress(key: string): Promise<void>;
@@ -2045,6 +2048,28 @@ async function executeCompanionBatchOnPage(
         }
 
         case "drag": {
+          if (Array.isArray(item.waypoints) && item.waypoints.length >= 2) {
+            const pts: Array<readonly [number, number]> = item.waypoints.map(
+              (wp) => [Math.round(Number(wp.x)), Math.round(Number(wp.y))] as const,
+            );
+            const firstPt = pts[0]!;
+            const lastPt = pts[pts.length - 1]!;
+            if (page.mouseDragPath) {
+              await page.mouseDragPath(pts);
+            } else {
+              await page.mouseDown(firstPt[0], firstPt[1], "left");
+              for (let k = 1; k < pts.length; k += 1) {
+                const p = pts[k]!;
+                await page.mouseMove(p[0], p[1]);
+              }
+              await page.mouseUp(lastPt[0], lastPt[1], "left");
+            }
+            heldState.cursorX = lastPt[0];
+            heldState.cursorY = lastPt[1];
+            heldState.hasMovedCursor = true;
+            executed += 1;
+            break;
+          }
           const x1 = Math.round(Number(item.target?.x ?? item.args[0] ?? 640));
           const y1 = Math.round(Number(item.target?.y ?? item.args[1] ?? 400));
           const x2 = Math.round(
@@ -3983,6 +4008,17 @@ export async function createPlaywrightLiveEvalBrowser(
           await page.mouse.move(x1, y1);
           await page.mouse.down({ button: "left" });
           await page.mouse.move(x2, y2, { steps: 10 });
+          await page.mouse.up({ button: "left" });
+        },
+        async mouseDragPath(points): Promise<void> {
+          if (points.length < 2) return;
+          const first = points[0]!;
+          await page.mouse.move(first[0], first[1]);
+          await page.mouse.down({ button: "left" });
+          for (let i = 1; i < points.length; i += 1) {
+            const pt = points[i]!;
+            await page.mouse.move(pt[0], pt[1]);
+          }
           await page.mouse.up({ button: "left" });
         },
         async mouseWheel(x, y, dx, dy): Promise<void> {

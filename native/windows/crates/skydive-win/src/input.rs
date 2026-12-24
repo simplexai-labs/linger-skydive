@@ -383,6 +383,24 @@ fn point(value: &Value) -> Result<POINT> {
     })
 }
 
+fn parse_waypoints(item: &Value) -> Result<Option<Vec<POINT>>> {
+    let Some(raw) = item.get("waypoints") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let arr = raw.as_array().ok_or("invalid_waypoints")?;
+    if arr.len() < 2 || arr.len() > 512 {
+        return Err("invalid_waypoints");
+    }
+    let mut pts = Vec::with_capacity(arr.len());
+    for entry in arr {
+        pts.push(point(entry)?);
+    }
+    Ok(Some(pts))
+}
+
 fn center(element: &Value) -> Result<POINT> {
     let [x, y, w, h] = serde_json::from_value::<[i32; 4]>(element["bounds"].clone())
         .map_err(|_| "stale_context")?;
@@ -528,6 +546,31 @@ impl Guard<'_> {
         held.up(Button::Left)
     }
 
+    fn drag_waypoints(&self, held: &Held, waypoints: &[POINT]) -> Result<()> {
+        if waypoints.len() < 2 {
+            return Err("invalid_waypoints");
+        }
+        let start = waypoints[0];
+        let end = *waypoints.last().ok_or("invalid_waypoints")?;
+        if start != end {
+            self.verify(Some(end), None)?;
+        }
+        self.move_to(start)?;
+        self.wait(10)?;
+        self.verify(Some(start), None)?;
+        self.on_target(start)?;
+        held.down(Button::Left, self, Some(start))?;
+        self.wait(8)?;
+        for &pt in &waypoints[1..] {
+            self.check(Some(pt))?;
+            self.move_to(pt)?;
+            thread::sleep(Duration::from_millis(3));
+            self.hooks.check()?;
+        }
+        self.on_target(end)?;
+        held.up(Button::Left)
+    }
+
     fn text(&self, text: &str) -> Result<()> {
         if text.is_empty() || text.len() > 64 * 1024 || text.contains('\0') {
             return Err("invalid_text");
@@ -663,7 +706,13 @@ pub fn execute(
             )
         }
         "move" => guard.move_to(p()?),
-        "drag" => guard.drag(held, p()?, point(&item["end_target"])?),
+        "drag" => {
+            if let Some(waypoints) = parse_waypoints(item)? {
+                guard.drag_waypoints(held, &waypoints)
+            } else {
+                guard.drag(held, p()?, point(&item["end_target"])?)
+            }
+        }
         "scroll" => {
             let p = p()?;
             guard.move_to(p)?;
@@ -834,5 +883,30 @@ mod tests {
             assert_eq!(k.dwExtraInfo, TAG);
             assert_eq!(k.dwFlags, KEYEVENTF_UNICODE);
         }
+    }
+
+    #[test]
+    fn parse_waypoints_accepts_valid_paths_and_rejects_short_or_malformed() {
+        let none_item = serde_json::json!({ "verb": "drag" });
+        assert_eq!(parse_waypoints(&none_item), Ok(None));
+
+        let valid_item = serde_json::json!({
+            "verb": "drag",
+            "waypoints": [
+                { "x": 100.4, "y": 200.6, "space": "points" },
+                { "x": 110.0, "y": 215.2, "space": "points" },
+                { "x": 120.0, "y": 230.0, "space": "points" }
+            ]
+        });
+        let parsed = parse_waypoints(&valid_item).unwrap().unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], POINT { x: 100, y: 201 });
+        assert_eq!(parsed[2], POINT { x: 120, y: 230 });
+
+        let too_short = serde_json::json!({
+            "verb": "drag",
+            "waypoints": [{ "x": 10, "y": 20 }]
+        });
+        assert_eq!(parse_waypoints(&too_short), Err("invalid_waypoints"));
     }
 }
