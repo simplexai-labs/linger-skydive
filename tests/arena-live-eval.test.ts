@@ -542,7 +542,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         typeof lastMsg?.content === "string"
           ? lastMsg.content
           : JSON.stringify(lastMsg?.content ?? "");
-      const isSlow = lastText.includes("[MODE: SLOW_REFLECT]");
+      const isSlow = lastText.includes("[GEAR: ARBITER]");
 
       if (isSlow) {
         slowVerifiedA1 = true;
@@ -990,7 +990,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         typeof lastMsg?.content === "string"
           ? lastMsg.content
           : JSON.stringify(lastMsg?.content ?? "");
-      const isSlow = lastText.includes("[MODE: SLOW_REFLECT]");
+      const isSlow = lastText.includes("[GEAR: ARBITER]");
 
       if (isSlow) {
         slowCalls += 1;
@@ -1244,7 +1244,7 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
         typeof lastMsg?.content === "string"
           ? lastMsg.content
           : JSON.stringify(lastMsg?.content ?? "");
-      const isSlow = lastText.includes("[MODE: SLOW_REFLECT]");
+      const isSlow = lastText.includes("[GEAR: ARBITER]");
 
       if (isSlow) {
         slowCalls += 1;

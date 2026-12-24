@@ -171,7 +171,7 @@ export async function runDemo(
         scriptedLines(input) {
           return input.purpose === "answer_only"
             ? [
-                '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+                '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
               ]
             : lines;
         },

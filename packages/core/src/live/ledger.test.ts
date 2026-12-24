@@ -115,7 +115,7 @@ describe("LiveLedger", () => {
       { pinned: true, tag: "first_task" },
     );
     now += 200;
-    ledger.appendAssistant('open_app "Safari"', { tag: "fast_action" });
+    ledger.appendAssistant('open_app "Safari"', { tag: "reflex_step" });
 
     expect(ledger.turns[0]?.pinned).toBe(true);
     expect(ledger.turns[1]?.pinned).toBe(true);

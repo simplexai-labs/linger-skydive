@@ -2802,7 +2802,7 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#fastStepPreempted = true;
             this.#fastStepActionPreempted = true;
             this.#fastStepStreamAbort?.abort();
-            this.#logger.info("skydive.live.fast_action_preempted", {
+            this.#logger.info("skydive.live.reflex_preempted", {
               verb: cmd.verb,
               reason: preemptReason,
               executedInStep: this.#fastStepActionCount,
@@ -2869,9 +2869,10 @@ export class LiveSkydiveHost extends EventEmitter {
       completeSlow(): Promise<LiveSlowCompletion> {
         return Promise.resolve({
           content: JSON.stringify({
-            task_completed: true,
-            should_continue: false,
-            next_action_plan: "",
+            goal_met: true,
+            keep_running: false,
+            next_plan: "",
+            user_reply: "",
           }),
           elapsedMs: 1,
         });

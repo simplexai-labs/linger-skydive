@@ -499,6 +499,13 @@ function extractDecisionJsonFromReasoning(reasoning: string): string | undefined
       }
       const rec = parsed as Record<string, unknown>;
       if (
+        "goal_met" in rec ||
+        "keep_running" in rec ||
+        "next_plan" in rec ||
+        "user_reply" in rec ||
+        "cleared_items" in rec ||
+        "active_watches" in rec ||
+        "continue_watch" in rec ||
         "task_completed" in rec ||
         "should_continue" in rec ||
         "need_continue" in rec ||
@@ -1165,8 +1172,8 @@ export class LiveModelClient implements LiveModel {
   ): Promise<string> {
     const excerpt = reasoning.trim().slice(-2000);
     const rescuePrompt = excerpt
-      ? `[Completed reasoning excerpt]\n${excerpt}\n\nOutput ONLY the final valid JSON object with exact keys: task_completed, should_continue, next_action_plan.`
-      : "Output ONLY the final valid JSON object with exact keys: task_completed, should_continue, next_action_plan (keep next_action_plan concise, max 1-2 sentences).";
+      ? `[Completed reasoning excerpt]\n${excerpt}\n\nOutput ONLY the final valid JSON object with exact keys: goal_met, keep_running, next_plan, user_reply.`
+      : "Output ONLY the final valid JSON object with exact keys: goal_met, keep_running, next_plan, user_reply (keep next_plan concise, max 1-2 sentences).";
     const rescueMessages: ChatMessage[] = [
       ...messages,
       { role: "user", content: rescuePrompt },
@@ -1357,9 +1364,10 @@ export class LiveModelClient implements LiveModel {
       ) {
         yield {
           contentDelta: JSON.stringify({
-            task_completed: true,
-            should_continue: false,
-            next_action_plan: "",
+            goal_met: true,
+            keep_running: false,
+            next_plan: "",
+            user_reply: "",
           }),
           reasoningDelta: "",
         };

@@ -197,6 +197,7 @@ export interface LiveSlowDecision {
   taskCompleted: boolean;
   shouldContinue: boolean;
   nextActionPlan: string;
+  userReply?: string;
 }
 
 export interface LiveTaskCompletedEvent {

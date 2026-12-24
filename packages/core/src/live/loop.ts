@@ -36,6 +36,7 @@ import {
   type LiveParams,
 } from "./params.js";
 import {
+  MODE_FAST,
   afterSlowTurn,
   buildLiveSystemPrompt,
   fastContinuationTurn,
@@ -701,7 +702,7 @@ export class LiveLoop {
     }
     this.#lastActionFinishedAt = actionRes.finishedAt;
     const userNote = [
-      "[MODE: FAST_ACTION]",
+      MODE_FAST,
       "Trigger: partial_speech (instant action)",
       `Partial user speech: ${cleaned || command.raw}`,
     ].join("\n");
@@ -2507,10 +2508,22 @@ export class LiveLoop {
 
       burstExecutedAccumulator.length = 0;
 
+      const buildReplyCommand = (
+        replyText: string | undefined,
+      ): LiveCommand | undefined => {
+        const cleaned = replyText?.trim();
+        if (!cleaned) return undefined;
+        const escaped = cleaned
+          .replace(/\\/g, "\\\\")
+          .replace(/"/g, '\\"')
+          .replace(/\r?\n/g, " ");
+        return parseLiveCommand(`say "${escaped}"`) ?? undefined;
+      };
+
       if (slowRes.decision.taskCompleted) {
-        const leadingSay = extractLeadingSayCommand(
-          slowRes.decision.nextActionPlan,
-        );
+        const leadingSay =
+          extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
+          buildReplyCommand(slowRes.decision.userReply);
         if (leadingSay && !signal.aborted) {
           onFirstAction(this.#clock());
           this.#emit({
@@ -2542,9 +2555,9 @@ export class LiveLoop {
       }
 
       if (!slowRes.decision.shouldContinue) {
-        const leadingSay = extractLeadingSayCommand(
-          slowRes.decision.nextActionPlan,
-        );
+        const leadingSay =
+          extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
+          buildReplyCommand(slowRes.decision.userReply);
         if (leadingSay && !signal.aborted) {
           onFirstAction(this.#clock());
           this.#emit({
@@ -3017,7 +3030,7 @@ export class LiveLoop {
       const assistantText = rawChunks.join("").trim() || "noop";
       this.#ledger.appendAssistant(assistantText, {
         ts: this.#clock(),
-        tag: "fast_action",
+        tag: "reflex_step",
       });
       this.#history.recordAssistantReply(assistantText, this.#clock());
     }
