@@ -8,6 +8,7 @@ function printUsage(): void {
       "",
       "Commands:",
       "  demo                 Run headless fake-brain UDS + safety verification",
+      "  logits [options]     Score text candidates with PolyStrata Decision Mode (experimental)",
       "  doctor               Verify Node runtime, 0700 UDS dir, and companion path",
       "  serve [options]      Start Skydive control socket server",
       "  standalone [options] Auto-detect ~/.simplexai or download local voice & run Skydive",
@@ -56,6 +57,12 @@ export async function main(
 
   if (!command || command === "--help" || command === "-h") {
     printUsage();
+    return 0;
+  }
+
+  if (command === "logits") {
+    const { runLogits } = await import("./logits.js");
+    process.stdout.write(await runLogits(rest));
     return 0;
   }
 

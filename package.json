@@ -16,6 +16,7 @@
     "format": "prettier . --write",
     "format:check": "prettier . --check",
     "open-skydive": "node packages/cli/bin/open-skydive.mjs",
+    "logits": "node packages/cli/bin/open-skydive.mjs logits",
     "standalone": "node packages/cli/bin/open-skydive.mjs standalone",
     "standalone:configure": "node packages/cli/bin/open-skydive.mjs standalone --configure",
     "check:brand": "node scripts/check-brand.mjs",
