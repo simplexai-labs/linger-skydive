@@ -41,6 +41,8 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test
+      - run: pnpm check:brand
+      - run: node scripts/benchmark/desktop.mjs --smoke
       - run: pnpm linger-skydive demo
       - run: pnpm linger-skydive doctor
 
