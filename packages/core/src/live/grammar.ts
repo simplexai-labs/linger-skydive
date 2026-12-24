@@ -143,6 +143,7 @@ export const LIVE_SPECULATIVE_SAFE_VERBS: ReadonlySet<string> = new Set([
   "open_app",
   "open_url",
   "switch_display",
+  "move",
   "scroll",
   "wait",
   "noop",

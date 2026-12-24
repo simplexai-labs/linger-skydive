@@ -28,7 +28,8 @@ export function isSpokenStop(text: string, busy: boolean): boolean {
         /^(?:stop\s+skydive|cancel\s+that)$/iu.test(part) ||
         /^(?:please |skydive )?(?:stop|cancel|abort|halt)(?: now| (?:this|the current) task)?$/iu.test(
           part,
-        )
+        ) ||
+        (busy && /^(?:never\s*mind|forget\s+it)$/iu.test(part))
       )
         return true;
       const phrase = part.replace(/\s+/gu, "");
@@ -37,9 +38,10 @@ export function isSpokenStop(text: string, busy: boolean): boolean {
           phrase,
         ) ||
         (busy &&
-          /^\u8bf7?\u505c\u6b62\u5f53\u524d\u4efb\p{Script=Han}?$/u.test(
+          (/^\u8bf7?\u505c\u6b62\u5f53\u524d\u4efb\p{Script=Han}?$/u.test(
             phrase,
-          ))
+          ) ||
+            /^(?:\u7b97\u4e86|\u4e0d\u7528\u4e86)$/u.test(phrase)))
       );
     })
   );
@@ -70,7 +72,7 @@ export function isAmbientBackchannelOrNonCommand(
 
   // English backchannel / filler / laughter / gratitude (exact phrase only).
   if (
-    /^(?:uh+|um+|er+|ah+|oh+|oo+h*|hm+|mm+|mhm|uh huh|ha(?:ha)+|he(?:he)+|lol|yeah|yep|yup|nope|ok|okay|sure|alright|right|cool|nice|great|got it|thanks|thank you|no worries|never ?mind)(?:\s+(?:yeah|ok|okay|sure|right|thanks|cool|nice))?$/iu.test(
+    /^(?:uh+|um+|er+|ah+|oh+|oo+h*|hm+|mm+|mhm|uh huh|ha(?:ha)+|he(?:he)+|lol|yeah|yep|yup|nope|ok|okay|sure|alright|right|cool|nice|great|got it|thanks|thank you|no worries)(?:\s+(?:yeah|ok|okay|sure|right|thanks|cool|nice))?$/iu.test(
       cleaned,
     )
   ) {
@@ -80,7 +82,7 @@ export function isAmbientBackchannelOrNonCommand(
   const compact = cleaned.replaceAll(" ", "");
   // Chinese backchannel / filler / laughter / acknowledgements (exact phrase only).
   if (
-    /^(?:\u55ef+|\u54e6+|\u5594+|\u554a+|\u5443+|\u989d+|\u8bf6+|\u54ce+|\u54ce\u5440|\u54ce\u54df|\u54c8{2,}|\u5475{2,}|\u563b{2,}|\u55ef\u54fc|\u597d\u7684|\u597d\u5427|\u597d\u4e86|\u597d\u5440|\u597d\u554a|\u884c|\u884c\u5427|\u53ef\u4ee5|\u6ca1\u4e8b|\u6ca1\u5173\u7cfb|\u6ca1\u95ee\u9898|\u8c22\u8c22|\u8c22\u4e86|\u591a\u8c22|\u54c7|\u54c7\u585e|\u77e5\u9053\u4e86|\u660e\u767d|\u660e\u767d\u4e86|\u6536\u5230|\u5bf9|\u5bf9\u7684|\u662f\u7684|\u662f\u5440|\u7b97\u4e86|\u4e0d\u7528\u4e86)+$/u.test(
+    /^(?:\u55ef+|\u54e6+|\u5594+|\u554a+|\u5443+|\u989d+|\u8bf6+|\u54ce+|\u54ce\u5440|\u54ce\u54df|\u54c8{2,}|\u5475{2,}|\u563b{2,}|\u55ef\u54fc|\u597d\u7684|\u597d\u5427|\u597d\u4e86|\u597d\u5440|\u597d\u554a|\u884c|\u884c\u5427|\u53ef\u4ee5|\u6ca1\u4e8b|\u6ca1\u5173\u7cfb|\u6ca1\u95ee\u9898|\u8c22\u8c22|\u8c22\u4e86|\u591a\u8c22|\u54c7|\u54c7\u585e|\u77e5\u9053\u4e86|\u660e\u767d|\u660e\u767d\u4e86|\u6536\u5230|\u5bf9|\u5bf9\u7684|\u662f\u7684|\u662f\u5440)+$/u.test(
       compact,
     )
   ) {

@@ -123,6 +123,11 @@ export interface LiveLoopOptions {
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
   /** Active surface operating mode (`"drive"` | `"guide"` | `"dry-run"`). */
   readonly getMode?: () => SkydiveMode;
+  /** Synchronous `<0.1ms` safety check for speculative partial-speech left-clicks. */
+  readonly assessSpeculativeClick?: (
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+  ) => boolean;
 }
 
 interface ActiveRunHandle {
@@ -380,6 +385,7 @@ export class LiveLoop {
 
   #liveFrames: LiveFrame[] = [];
   #liveNotes: string[] = [];
+  #goalAmendments: Array<{ readonly text: string; readonly ts: number }> = [];
   #hasPendingLiveSpeech = false;
   #lastLiveFrameAt = Number.NEGATIVE_INFINITY;
   #waitWaker: ((signal: WaitWakeSignal) => void) | undefined;
@@ -395,6 +401,9 @@ export class LiveLoop {
   readonly #onSoftPauseAutoResume: (() => void) | undefined;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
   readonly #getMode: () => SkydiveMode;
+  readonly #assessSpeculativeClick:
+    | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
+    | undefined;
 
   #maxModelLenChecked = false;
   #lastCommittedFrame: LiveFrame | undefined;
@@ -416,6 +425,7 @@ export class LiveLoop {
     this.#onSoftPauseAutoResume = options.onSoftPauseAutoResume;
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#getMode = options.getMode ?? (() => "drive");
+    this.#assessSpeculativeClick = options.assessSpeculativeClick;
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
     this.#parserFactory =
       options.parserFactory ?? (() => createLiveGrammarParser());
@@ -495,6 +505,14 @@ export class LiveLoop {
 
   get isSoftPaused(): boolean {
     return this.#softPaused;
+  }
+
+  get hasActiveTask(): boolean {
+    return this.#activeRun?.kind === "task";
+  }
+
+  get activeGoalAmendments(): readonly string[] {
+    return this.#goalAmendments.map((item) => item.text);
   }
 
   get consecutiveWatchNoops(): number {
@@ -662,6 +680,28 @@ export class LiveLoop {
       this.#lastLiveFrameAt = this.#clock();
       this.#wakeWait("frame");
     }
+  }
+
+  /**
+   * Appends a mid-task spoken steering update to the active task's goal ledger
+   * without cancelling or superseding the running `taskId`, while leaving the
+   * session System Prompt byte-constant for 100% prefix-cache preservation.
+   */
+  amendActiveTask(text: string, ts = this.#clock()): boolean {
+    if (this.#closed || this.#activeRun?.kind !== "task") {
+      return false;
+    }
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    this.#goalAmendments.push({ text: trimmed, ts });
+    if (this.#goalAmendments.length > 6) {
+      this.#goalAmendments.splice(0, this.#goalAmendments.length - 6);
+    }
+    this.#history.recordUserInput(trimmed, "voice", ts);
+    this.pushLive({
+      speech: `[Live mic, speaker unverified] "${trimmed}" — honor this if it updates or answers the active desktop task; if it is unrelated side chatter, disregard it and proceed with the current goal.`,
+    });
+    return true;
   }
 
   /**
@@ -1812,12 +1852,21 @@ export class LiveLoop {
     let taskHadAnyNonWaitAction = false;
     let taskHadAnyError = false;
     const burstExecutedAccumulator: ExecutedLineInfo[] = [];
+    this.#goalAmendments = [];
+
+    const resolveEffectiveGoal = (): string =>
+      this.#goalAmendments.length === 0
+        ? goal
+        : `${goal} | Live user updates: ${this.#goalAmendments
+            .map((item) => item.text)
+            .join(" -> ")}`;
 
     while (step < maxSteps && !signal.aborted) {
       step += 1;
       burst += 1;
       const stepTs = this.#clock();
       const drainedNotes = this.#drainLiveNotes();
+      const effectiveGoal = resolveEffectiveGoal();
 
       const promptFrameDims =
         pendingFrames.length > 0
@@ -1875,7 +1924,7 @@ export class LiveLoop {
           .filter((d): d is FrameDims => d !== undefined);
         userText = afterSlowTurn({
           ts: stepTs,
-          goal,
+          goal: effectiveGoal,
           frame: promptFrameDims,
           step,
           maxSteps,
@@ -1897,7 +1946,7 @@ export class LiveLoop {
           .filter((d): d is FrameDims => d !== undefined);
         userText = fastContinuationTurn({
           ts: stepTs,
-          goal,
+          goal: effectiveGoal,
           frame: promptFrameDims,
           step,
           maxSteps,
@@ -2442,7 +2491,7 @@ export class LiveLoop {
       let slowRes;
       try {
         slowRes = await this.#slowGear.reflect({
-          goal,
+          goal: resolveEffectiveGoal(),
           step,
           maxSteps,
           executed: burstExecutedAccumulator,
@@ -2754,20 +2803,49 @@ export class LiveLoop {
         if (signal.aborted || stopStepCommands) break;
 
         if (input.speculative && !isLiveSpeculativeSafe(cmd)) {
-          deferredCount += 1;
-          executedInfos.push({
-            raw: cmd.raw,
-            ok: true,
-            at: this.#clock(),
-            skipped: "deferred_until_final_speech",
-          });
-          this.#emit({
-            type: "command.deferred",
-            taskId: handle.taskId,
-            command: cmd,
-            reason: "deferred_until_final_speech",
-          });
-          continue;
+          const isLeftClick =
+            cmd.kind === "gui" &&
+            cmd.verb === "click" &&
+            (cmd.args.button === undefined || cmd.args.button === "left");
+          const allowSpeculativeClick =
+            isLeftClick &&
+            this.#params.speculativeClickPolicy === "safe_click" &&
+            this.#assessSpeculativeClick !== undefined &&
+            this.#assessSpeculativeClick(cmd, input.executionFrame);
+          if (!allowSpeculativeClick) {
+            if (
+              isLeftClick &&
+              this.#assessSpeculativeClick !== undefined &&
+              typeof cmd.args.x === "number" &&
+              typeof cmd.args.y === "number"
+            ) {
+              const hoverCmd = parseLiveCommand(
+                `move ${String(Math.round(cmd.args.x))} ${String(Math.round(cmd.args.y))}`,
+              );
+              if (hoverCmd && !signal.aborted) {
+                const hoverRes = await this.#executor.execute(
+                  hoverCmd,
+                  input.executionFrame,
+                  signal,
+                );
+                this.#lastActionFinishedAt = hoverRes.finishedAt;
+              }
+            }
+            deferredCount += 1;
+            executedInfos.push({
+              raw: cmd.raw,
+              ok: true,
+              at: this.#clock(),
+              skipped: "deferred_until_final_speech",
+            });
+            this.#emit({
+              type: "command.deferred",
+              taskId: handle.taskId,
+              command: cmd,
+              reason: "deferred_until_final_speech",
+            });
+            continue;
+          }
         }
 
         if (cmd.kind === "control") {

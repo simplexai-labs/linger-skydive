@@ -134,6 +134,10 @@ export interface VoiceSessionControllerOptions {
   readonly onExecuteDelegatedTurn?: (
     request: XaiDelegatedTurnRequest,
   ) => Promise<TurnRunResult>;
+  readonly onExecuteDirectActionLine?: (
+    rawLine: string,
+    mode: SkydiveMode,
+  ) => Promise<void>;
   readonly onStopRequested: (reason: "user_stop", automatic?: boolean) => void;
   readonly onBargeIn?: () => void;
   readonly onVoiceError?: (code: string) => void;
@@ -235,6 +239,9 @@ export class VoiceSessionController {
   readonly #onExecuteDelegatedTurn:
     | ((request: XaiDelegatedTurnRequest) => Promise<TurnRunResult>)
     | undefined;
+  readonly #onExecuteDirectActionLine:
+    | ((rawLine: string, mode: SkydiveMode) => Promise<void>)
+    | undefined;
   readonly #onStopRequested: (reason: "user_stop", automatic?: boolean) => void;
   readonly #onBargeIn?: () => void;
   readonly #onVoiceError?: (code: string) => void;
@@ -327,6 +334,7 @@ export class VoiceSessionController {
     this.#onSpeculativeTranscript = options.onSpeculativeTranscript;
     this.#onSpeculativeCancelled = options.onSpeculativeCancelled;
     this.#onExecuteDelegatedTurn = options.onExecuteDelegatedTurn;
+    this.#onExecuteDirectActionLine = options.onExecuteDirectActionLine;
     this.#onStopRequested = options.onStopRequested;
     this.#onBargeIn = options.onBargeIn;
     this.#onVoiceError = options.onVoiceError;
@@ -1501,6 +1509,24 @@ export class VoiceSessionController {
     this.#realtimeProvider?.note(text);
   }
 
+  sendVideoFrame(
+    jpeg: Uint8Array,
+    options?: {
+      readonly lumaDiffRatio?: number;
+      readonly force?: boolean;
+    },
+  ): boolean {
+    if (
+      this.#disposed ||
+      this.#closed ||
+      this.#voiceMode !== "xai-live" ||
+      !this.#realtimeProvider?.sendVideoFrame
+    ) {
+      return false;
+    }
+    return this.#realtimeProvider.sendVideoFrame(jpeg, options);
+  }
+
   prewarmRealtimeSession(): void {
     if (this.#disposed || this.#closed || this.#voiceMode !== "xai-live") {
       return;
@@ -1709,6 +1735,25 @@ export class VoiceSessionController {
           }
           return this.#onExecuteDelegatedTurn(req);
         },
+        ...(this.#onExecuteDirectActionLine
+          ? {
+              onExecuteDirectActionLine: async (event) => {
+                if (
+                  this.#disposed ||
+                  this.#generation !== expectedGen ||
+                  this.#isMicSuppressed() ||
+                  !event.allowed ||
+                  !event.parsed.ok
+                ) {
+                  return;
+                }
+                await this.#onExecuteDirectActionLine!(
+                  event.rawLine,
+                  this.#getUserMode(),
+                );
+              },
+            }
+          : {}),
         onStopRequested: (reason) => {
           if (this.#disposed || this.#generation !== expectedGen) return;
           this.#onStopRequested(reason);

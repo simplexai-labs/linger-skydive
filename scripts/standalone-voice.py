@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 """
-Standalone local voice setup & OpenAI-compatible ASR server.
+Standalone local voice setup & OpenAI-compatible ASR + Silero VAD + TTS server.
 
 Mode 2 (no Linger installation required):
   1) One-command setup (zero 2GB PyTorch!):
        python3 scripts/standalone-voice.py --setup
      - Creates ~/.linger-skydive/venv (prefers `uv`, falls back to `python3 -m venv`)
      - Installs `sherpa-onnx`, `numpy`, `soundfile`, and `--no-deps silero-vad`
-     - Downloads SenseVoice-Small int8 (`model.int8.onnx` + `tokens.txt`) from
-       hf-mirror.com (primary) / huggingface.co (fallback) into
-       ~/.linger-skydive/models/sensevoice/
+     - Downloads SenseVoice-Small int8 (`model.int8.onnx` + `tokens.txt`) and
+       `silero_vad.onnx` into ~/.linger-skydive/models/
 
   2) Status check:
        python3 scripts/standalone-voice.py --status
 
-  3) Run local OpenAI-compatible STT server (`POST /v1/audio/transcriptions`):
+  3) Run local OpenAI-compatible Speech server:
+       - `POST /v1/audio/transcriptions` (SenseVoice-Small int8 STT)
+       - `POST /v1/audio/vad` (Silero ONNX VAD speech detection)
+       - `POST /v1/audio/speech` (`24 kHz mono PCM16` WAV/PCM local TTS)
        ~/.linger-skydive/venv/bin/python scripts/standalone-voice.py --serve --port 18791
 """
 import argparse
@@ -25,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 import wave
 from email.parser import BytesParser
@@ -38,6 +41,12 @@ SENSEVOICE_URLS = (
     "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
 )
 SENSEVOICE_FILES = ("model.int8.onnx", "tokens.txt")
+SILERO_VAD_URLS = (
+    "https://hf-mirror.com/csukuangfj/silero-vad/resolve/main/silero_vad.onnx",
+    "https://huggingface.co/csukuangfj/silero-vad/resolve/main/silero_vad.onnx",
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
+)
+TTS_SAMPLE_RATE = 24000
 
 
 def venv_python_path(root: Path) -> Path:
@@ -62,9 +71,33 @@ def model_dir_path(root: Path, explicit_model_dir: str = "") -> Path:
     return primary
 
 
+def silero_vad_model_path(root: Path) -> Path:
+    primary = root / "models" / "silero_vad" / "silero_vad.onnx"
+    if primary.is_file() and primary.stat().st_size > 0:
+        return primary
+    fallback_candidates = (
+        Path.home() / ".simplexai" / "models" / "silero_vad" / "silero_vad.onnx",
+        Path.home() / "whi1597" / "models" / "speech" / "silero_vad.onnx",
+        Path.home() / ".cache" / "sherpa-onnx" / "silero_vad.onnx",
+    )
+    for cand in fallback_candidates:
+        if cand.is_file() and cand.stat().st_size > 0:
+            return cand
+    return primary
+
+
+def has_os_local_tts() -> bool:
+    if sys.platform == "darwin":
+        return Path("/usr/bin/say").is_file() and Path("/usr/bin/afconvert").is_file()
+    if os.name == "nt":
+        return shutil.which("powershell") is not None
+    return shutil.which("espeak-ng") is not None or shutil.which("espeak") is not None
+
+
 def check_status(root: Path, explicit_model_dir: str = "") -> dict:
     py = venv_python_path(root)
     mdir = model_dir_path(root, explicit_model_dir)
+    vpath = silero_vad_model_path(root)
     venv_ready = py.is_file()
     sherpa_ready = False
     if venv_ready:
@@ -74,23 +107,29 @@ def check_status(root: Path, explicit_model_dir: str = "") -> dict:
             stderr=subprocess.DEVNULL,
         )
         sherpa_ready = res.returncode == 0
-    model_ready = all((mdir / f).is_file() and (mdir / f).stat().st_size > 0 for f in SENSEVOICE_FILES)
+    model_ready = all(
+        (mdir / f).is_file() and (mdir / f).stat().st_size > 0 for f in SENSEVOICE_FILES
+    )
+    vad_ready = vpath.is_file() and vpath.stat().st_size > 0
+    tts_ready = has_os_local_tts()
     return {
         "ready": bool(venv_ready and sherpa_ready and model_ready),
         "venvReady": bool(venv_ready and sherpa_ready),
         "modelReady": model_ready,
+        "sileroVadReady": vad_ready,
+        "sileroVadPath": str(vpath) if vad_ready else "",
+        "ttsReady": tts_ready,
         "venvPython": str(py),
         "modelDir": str(mdir),
     }
 
 
-def download_file(fname: str, dest: Path) -> None:
+def download_from_urls(label: str, urls: tuple[str, ...], dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
     last_err = None
-    for base in SENSEVOICE_URLS:
-        url = f"{base}/{fname}"
-        print(f"[setup-voice] Downloading {fname} from {base} ...", flush=True)
+    for url in urls:
+        print(f"[setup-voice] Downloading {label} from {url} ...", flush=True)
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "linger-skydive/0.3"})
             with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
@@ -104,7 +143,11 @@ def download_file(fname: str, dest: Path) -> None:
                     done += len(chunk)
                     if total > 0:
                         pct = int(done * 100 / total)
-                        print(f"\r[setup-voice] {fname}: {pct}% ({done // 1048576}/{total // 1048576} MB)", end="", flush=True)
+                        print(
+                            f"\r[setup-voice] {label}: {pct}% ({done // 1048576}/{total // 1048576} MB)",
+                            end="",
+                            flush=True,
+                        )
             print("", flush=True)
             tmp.replace(dest)
             return
@@ -113,7 +156,12 @@ def download_file(fname: str, dest: Path) -> None:
             if tmp.exists():
                 tmp.unlink(missing_ok=True)
             print(f"[setup-voice] Mirror failed ({exc}), trying next...", flush=True)
-    raise RuntimeError(f"Failed to download {fname}: {last_err}")
+    raise RuntimeError(f"Failed to download {label}: {last_err}")
+
+
+def download_file(fname: str, dest: Path) -> None:
+    urls = tuple(f"{base}/{fname}" for base in SENSEVOICE_URLS)
+    download_from_urls(fname, urls, dest)
 
 
 def run_setup(root: Path) -> dict:
@@ -129,7 +177,10 @@ def run_setup(root: Path) -> dict:
         else:
             subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], check=True)
 
-    print("[setup-voice] Installing sherpa-onnx, numpy, soundfile, silero-vad (no PyTorch)...", flush=True)
+    print(
+        "[setup-voice] Installing sherpa-onnx, numpy, soundfile, silero-vad (no PyTorch)...",
+        flush=True,
+    )
     if uv:
         subprocess.run(
             [uv, "pip", "install", "--python", str(py), "sherpa-onnx", "numpy", "soundfile"],
@@ -149,13 +200,19 @@ def run_setup(root: Path) -> dict:
             check=True,
         )
 
-    mdir = model_dir_path(root)
+    mdir = root / "models" / "sensevoice"
     for fname in SENSEVOICE_FILES:
         target = mdir / fname
         if target.is_file() and target.stat().st_size > 0:
             print(f"[setup-voice] Cached {target}", flush=True)
         else:
             download_file(fname, target)
+
+    vad_target = root / "models" / "silero_vad" / "silero_vad.onnx"
+    if vad_target.is_file() and vad_target.stat().st_size > 0:
+        print(f"[setup-voice] Cached {vad_target}", flush=True)
+    else:
+        download_from_urls("silero_vad.onnx", SILERO_VAD_URLS, vad_target)
 
     status = check_status(root)
     print(json.dumps(status), flush=True)
@@ -205,8 +262,134 @@ def decode_wav_float32_mono(wav_bytes: bytes):
         return samples, sr
 
 
-def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -> None:
+def resample_float32(samples, src_sr: int, dst_sr: int):
     import numpy as np
+
+    if src_sr == dst_sr or len(samples) == 0:
+        return samples.astype(np.float32, copy=False)
+    x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
+    new_len = max(1, int(round(len(samples) * dst_sr / src_sr)))
+    x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
+    return np.interp(x_new, x_old, samples).astype(np.float32)
+
+
+def encode_pcm16_wav_bytes(pcm16_le: bytes, sample_rate: int = TTS_SAMPLE_RATE) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm16_le)
+    return buf.getvalue()
+
+
+def synthesize_local_tts_pcm16_24k(text: str, voice: str = "") -> bytes:
+    cleaned = text.strip()
+    if not cleaned:
+        return b""
+
+    with tempfile.TemporaryDirectory(prefix="skydive-tts-") as tmpdir:
+        tmp = Path(tmpdir)
+        if sys.platform == "darwin" and Path("/usr/bin/say").is_file():
+            aiff_path = tmp / "out.aiff"
+            wav_path = tmp / "out.wav"
+            say_cmd = ["/usr/bin/say", "-o", str(aiff_path)]
+            if voice and re.match(r"^[A-Za-z0-9 _()-]{1,48}$", voice):
+                check = subprocess.run(
+                    ["/usr/bin/say", "-v", voice, ""],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                if check.returncode == 0:
+                    say_cmd.extend(["-v", voice])
+            say_cmd.extend(["--", cleaned])
+            subprocess.run(say_cmd, check=True, timeout=20)
+            subprocess.run(
+                [
+                    "/usr/bin/afconvert",
+                    "-f",
+                    "WAVE",
+                    "-d",
+                    f"LEI16@{TTS_SAMPLE_RATE}",
+                    "-c",
+                    "1",
+                    str(aiff_path),
+                    str(wav_path),
+                ],
+                check=True,
+                timeout=15,
+            )
+            with wave.open(str(wav_path), "rb") as wf:
+                return wf.readframes(wf.getnframes())
+
+        if os.name == "nt":
+            wav_path = tmp / "out.wav"
+            txt_path = tmp / "in.txt"
+            txt_path.write_text(cleaned, encoding="utf-8")
+            ps_script = (
+                "Add-Type -AssemblyName System.Speech; "
+                "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                f"$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo({TTS_SAMPLE_RATE}, "
+                "[System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, "
+                "[System.Speech.AudioFormat.AudioChannel]::Mono); "
+                f"$s.SetOutputToWaveFile('{str(wav_path).replace(chr(39), chr(39)*2)}', $fmt); "
+                f"$t = Get-Content -LiteralPath '{str(txt_path).replace(chr(39), chr(39)*2)}' -Raw -Encoding UTF8; "
+                "$s.Speak($t); $s.Dispose();"
+            )
+            subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                check=True,
+                timeout=25,
+            )
+            with wave.open(str(wav_path), "rb") as wf:
+                return wf.readframes(wf.getnframes())
+
+        espeak = shutil.which("espeak-ng") or shutil.which("espeak")
+        if espeak:
+            import numpy as np
+
+            wav_path = tmp / "out.wav"
+            subprocess.run([espeak, "-w", str(wav_path), cleaned], check=True, timeout=20)
+            samples, sr = decode_wav_float32_mono(wav_path.read_bytes())
+            samples_24k = resample_float32(samples, sr, TTS_SAMPLE_RATE)
+            clipped = np.clip(np.round(samples_24k * 32767.0), -32768, 32767).astype("<i2")
+            return clipped.tobytes()
+
+    raise RuntimeError("No local offline TTS synthesizer available on this host")
+
+
+def run_silero_vad_segments(sherpa_onnx, vad_model_file: Path, samples_16k) -> list[dict]:
+    import numpy as np
+
+    vad_cfg = sherpa_onnx.VadModelConfig()
+    vad_cfg.silero_vad.model = str(vad_model_file)
+    vad_cfg.silero_vad.threshold = 0.5
+    vad_cfg.silero_vad.min_silence_duration = 0.25
+    vad_cfg.silero_vad.min_speech_duration = 0.15
+    vad_cfg.sample_rate = 16000
+    vad_cfg.num_threads = 1
+    vad_cfg.provider = "cpu"
+
+    vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=30)
+    win = 512
+    padded = samples_16k
+    if len(padded) % win != 0:
+        pad_len = win - (len(padded) % win)
+        padded = np.concatenate([padded, np.zeros(pad_len, dtype=np.float32)])
+    for offset in range(0, len(padded), win):
+        vad.accept_waveform(padded[offset : offset + win])
+    vad.flush()
+    segments: list[dict] = []
+    while not vad.empty():
+        seg = vad.front
+        start_ms = round(seg.start * 1000.0 / 16000.0, 1)
+        dur_ms = round(len(seg.samples) * 1000.0 / 16000.0, 1)
+        segments.append({"startMs": start_ms, "durationMs": dur_ms})
+        vad.pop()
+    return segments
+
+
+def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -> None:
     import sherpa_onnx
 
     mdir = model_dir_path(root, explicit_model_dir)
@@ -216,6 +399,10 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
         raise SystemExit(
             f"SenseVoice model not found in {mdir}. Run `python3 scripts/standalone-voice.py --setup` first."
         )
+
+    vad_path = silero_vad_model_path(root)
+    has_vad = vad_path.is_file() and vad_path.stat().st_size > 0
+    has_tts = has_os_local_tts()
 
     recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
         model=str(model_path),
@@ -237,14 +424,43 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
             self.end_headers()
             self.wfile.write(raw)
 
+        def _send_bytes(
+            self,
+            code: int,
+            payload: bytes,
+            content_type: str,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(payload)))
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(payload)
+
         def do_GET(self):
             if self.path.rstrip("/") in ("", "/health", "/v1/models"):
-                self._send_json(200, {"ok": True, "model": "sensevoice-small-int8"})
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "model": "sensevoice-small-int8",
+                        "sileroVad": has_vad,
+                        "tts": has_tts,
+                    },
+                )
                 return
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self):
-            if self.path.split("?")[0].rstrip("/") != "/v1/audio/transcriptions":
+            route = self.path.split("?")[0].rstrip("/")
+            if route not in (
+                "/v1/audio/transcriptions",
+                "/v1/audio/vad",
+                "/v1/audio/speech",
+            ):
                 self._send_json(404, {"error": "not_found"})
                 return
             try:
@@ -254,19 +470,54 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
                     return
                 body = self.rfile.read(length)
                 ctype = self.headers.get("Content-Type", "")
+
+                if route == "/v1/audio/speech":
+                    req = json.loads(body.decode("utf-8"))
+                    text = str(req.get("input") or req.get("text") or "").strip()
+                    if not text:
+                        self._send_json(400, {"error": "missing_input"})
+                        return
+                    voice = str(req.get("voice") or "").strip()
+                    fmt = str(req.get("response_format") or "wav").strip().lower()
+                    pcm24k = synthesize_local_tts_pcm16_24k(text, voice)
+                    if fmt == "pcm":
+                        self._send_bytes(
+                            200,
+                            pcm24k,
+                            f"audio/pcm; rate={TTS_SAMPLE_RATE}",
+                            {"X-Audio-Sample-Rate": str(TTS_SAMPLE_RATE)},
+                        )
+                    else:
+                        wav_out = encode_pcm16_wav_bytes(pcm24k, TTS_SAMPLE_RATE)
+                        self._send_bytes(
+                            200,
+                            wav_out,
+                            "audio/wav",
+                            {"X-Audio-Sample-Rate": str(TTS_SAMPLE_RATE)},
+                        )
+                    return
+
                 wav_bytes = (
                     extract_multipart_file(ctype, body)
                     if "multipart/form-data" in ctype.lower()
                     else body
                 )
                 samples, sr = decode_wav_float32_mono(wav_bytes)
-                if sr != 16000 and len(samples) > 0:
-                    x_old = np.linspace(0.0, 1.0, len(samples), endpoint=False)
-                    new_len = max(1, int(round(len(samples) * 16000 / sr)))
-                    x_new = np.linspace(0.0, 1.0, new_len, endpoint=False)
-                    samples = np.interp(x_new, x_old, samples).astype(np.float32)
+                samples_16k = resample_float32(samples, sr, 16000)
+
+                if route == "/v1/audio/vad":
+                    if not has_vad:
+                        self._send_json(503, {"error": "silero_vad_model_missing"})
+                        return
+                    segments = run_silero_vad_segments(sherpa_onnx, vad_path, samples_16k)
+                    self._send_json(
+                        200,
+                        {"hasSpeech": len(segments) > 0, "segments": segments},
+                    )
+                    return
+
                 stream = recognizer.create_stream()
-                stream.accept_waveform(16000, samples)
+                stream.accept_waveform(16000, samples_16k)
                 recognizer.decode_stream(stream)
                 text = re.sub(r"<\|[^|]+\|>", "", stream.result.text).strip()
                 self._send_json(200, {"text": text})
@@ -276,7 +527,15 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
     server = ThreadingHTTPServer((host, port), Handler)
     actual_port = server.server_address[1]
     print(
-        json.dumps({"event": "ready", "baseUrl": f"http://{host}:{actual_port}/v1", "model": "sensevoice-small-int8"}),
+        json.dumps(
+            {
+                "event": "ready",
+                "baseUrl": f"http://{host}:{actual_port}/v1",
+                "model": "sensevoice-small-int8",
+                "sileroVad": has_vad,
+                "tts": has_tts,
+            }
+        ),
         flush=True,
     )
     try:
@@ -299,10 +558,10 @@ def main() -> None:
     args = parser.parse_args()
     root = Path(args.root).expanduser().resolve()
 
-    if args.status:
-        print(json.dumps(check_status(root, args.model_dir)), flush=True)
-    elif args.setup:
+    if args.setup:
         run_setup(root)
+    elif args.status:
+        print(json.dumps(check_status(root, args.model_dir)))
     elif args.serve:
         run_server(root, args.host, args.port, args.model_dir)
     else:

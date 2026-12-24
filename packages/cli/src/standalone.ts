@@ -493,14 +493,21 @@ export function buildStandaloneProvision(options: {
     if (
       speechEnabled &&
       config.voice.backend === "local-live" &&
-      !payload.speech.stt &&
+      (!payload.speech.stt || !payload.speech.tts) &&
       managedAsr
     ) {
       return {
         ...payload,
         speech: {
           ...payload.speech,
-          stt: { baseUrl: managedAsr.baseUrl, model: managedAsr.model },
+          stt: payload.speech.stt ?? {
+            baseUrl: managedAsr.baseUrl,
+            model: managedAsr.model,
+          },
+          tts: payload.speech.tts ?? {
+            baseUrl: managedAsr.baseUrl,
+            model: "local-tts",
+          },
         },
       };
     }
@@ -542,6 +549,10 @@ export function buildStandaloneProvision(options: {
             stt: {
               baseUrl: managedAsr.baseUrl,
               model: managedAsr.model,
+            },
+            tts: {
+              baseUrl: managedAsr.baseUrl,
+              model: "local-tts",
             },
           }
         : {}),

@@ -847,6 +847,10 @@ export class CompanionExecutor implements LiveExecutor {
     return this.#pendingReceipts.size;
   }
 
+  get hasPendingConfirmation(): boolean {
+    return this.#pendingConfirm !== undefined;
+  }
+
   hasUnsettledInput(sessionId?: string): boolean {
     if (sessionId !== undefined) {
       return (this.#unsettledInputsBySession.get(sessionId)?.size ?? 0) > 0;
