@@ -1309,19 +1309,19 @@ public final class ScreenCaptureManager: NSObject, @unchecked Sendable, SCStream
             let center = CGPoint(x: rect.midX, y: rect.midY)
             guard let winDisplayID = displayIDForPoint(center) else { return nil }
             let gen = stateLock.withLock { frameFence.currentSnapshot().frameGen }
-            _ = peek(displayID: winDisplayID, generation: gen, requestID: "align-window-\(pid)")
+            _ = peek(displayID: winDisplayID, generation: gen, requestID: "align-window-\(pid)", allowSingleDisplay: true)
             return winDisplayID
         }
         return nil
     }
 
-    func peek(displayID: CGDirectDisplayID, generation: UInt64, requestID: String) -> Bool {
+    func peek(displayID: CGDirectDisplayID, generation: UInt64, requestID: String, allowSingleDisplay: Bool = false) -> Bool {
         let cursorDisplay = CGEvent(source: nil).flatMap { displayIDForPoint($0.location) }
         let allowed = stateLock.withLock { () -> Bool in
             if let cursorDisplay {
                 lastCursorDisplayID = cursorDisplay
             }
-            guard !singleDisplay, isRunning, !isSwitchingStream, !pendingStreamSwitch,
+            guard (allowSingleDisplay || !singleDisplay), isRunning, !isSwitchingStream, !pendingStreamSwitch,
                   lastSuppressedReason == nil, snapshotSource != nil, backgroundTarget == nil,
                   captureMode == .drive || captureMode == .guide,
                   generation > 0, generation == frameFence.currentSnapshot().frameGen,

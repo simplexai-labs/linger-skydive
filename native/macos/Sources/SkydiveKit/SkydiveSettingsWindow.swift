@@ -29,7 +29,7 @@ struct StandaloneSettingsSnapshot {
     var opensWithVoice: Bool = true
     var proactiveWatch: Bool = true
     var spokenReplies: Bool = false
-    var singleDisplay: Bool = false
+    var singleDisplay: Bool = true
 
     static var configURL: URL {
         URL(fileURLWithPath: NSHomeDirectory())
@@ -836,8 +836,8 @@ private struct SkydiveSettingsRootView: View {
                     )
                     hairline
                     toggleRow(
-                        title: "多显示器画面感知",
-                        subtitle: "同时感知主屏与副屏缩略图，并自动切换到目标应用所在的显示器。",
+                        title: "副屏缩略图拼接（同屏多显）",
+                        subtitle: "默认自动跟随鼠标与前台应用切屏以保证最高定位精度；开启后会在右侧拼接副屏缩略图。",
                         isOn: Binding(
                             get: { !vm.snapshot.singleDisplay },
                             set: { vm.snapshot.singleDisplay = !$0 }

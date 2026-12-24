@@ -453,12 +453,33 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
   });
 
   it("includes strict overlay visual grounding and macOS window resize rules in the system prompt", async () => {
-    const { buildLiveSystemPrompt } = await import("./prompts.js");
+    const { buildLiveSystemPrompt, resolutionNote } = await import(
+      "./prompts.js"
+    );
     const prompt = buildLiveSystemPrompt({ os: "macos" });
     expect(prompt).toContain("NEVER extrapolate a row/grid");
     expect(prompt).toContain("re-read every coordinate fresh");
     expect(prompt).toContain("osascript");
     expect(prompt).toContain("WITHOUT emitting `done`");
+
+    // In norm1000 mode, omit raw pixel dimensions and tile sub-ranges so non-thinking
+    // vision models never confuse WxH or 0..910 with 0..1000 normalized coordinates.
+    const normNote = resolutionNote(
+      {
+        seq: 24,
+        width: 1216,
+        height: 622,
+        activeDisplayId: 2,
+        tiles: [
+          { display_id: 2, pixel_rect: [0, 0, 1106, 622] },
+          { display_id: 1, pixel_rect: [1106, 0, 110, 622] },
+        ],
+      },
+      "norm1000",
+    );
+    expect(normNote).toContain("normalized 0..1000");
+    expect(normNote).not.toContain("1216×622");
+    expect(normNote).not.toContain("0..910");
   });
 
   it("auto-selects norm1000 coordinate space for Qwen4-VL and projects 0..1000 clicks & ellipses accurately to global display points", async () => {

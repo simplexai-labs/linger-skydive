@@ -4485,6 +4485,7 @@ export class LiveSkydiveHost extends EventEmitter {
     } else if (!this.#injectedModel || this.#explicitAdapter !== undefined) {
       this.#loop.setModel(this.#wrapModelForFastStepGuard(this.#modelClient));
     }
+    this.#loop.syncTargetPrompt();
   }
 
   #resolveEffectiveCoordinateSpace(): ResolvedCoordinateSpace {

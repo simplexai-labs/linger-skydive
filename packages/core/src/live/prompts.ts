@@ -71,31 +71,28 @@ export function resolutionNote(
   if (!frame) return "Screen: no screenshot attached for this turn.";
   const isNorm = coordinateSpace === "norm1000";
   const base = isNorm
-    ? `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).`
+    ? `Screen: frame seq=${String(frame.seq)}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).`
     : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.`;
   if (!frame.tiles || frame.tiles.length <= 1) {
     return base;
+  }
+  const primary = frame.tiles[0]!;
+  const primaryId = frame.activeDisplayId ?? primary.display_id;
+  if (isNorm) {
+    const secondaryIds = frame.tiles
+      .slice(1)
+      .map((tile) => `#${String(tile.display_id)}`)
+      .join(", ");
+    return `${base}\nMulti-display composite: main view shows active display #${String(primaryId)}; edge preview thumbnails show secondary display(s) ${secondaryIds} (click inside a secondary thumbnail to switch/act on that display).`;
   }
   const toRange = (
     x: number,
     y: number,
     w: number,
     h: number,
-  ): string => {
-    if (!isNorm) {
-      return `pixels ${String(x)}..${String(x + Math.max(0, w - 1))}, ${String(y)}..${String(y + Math.max(0, h - 1))}`;
-    }
-    const fw = Math.max(1, frame.width);
-    const fh = Math.max(1, frame.height);
-    const x0 = Math.round((x / fw) * 1000);
-    const x1 = Math.round(((x + Math.max(0, w)) / fw) * 1000);
-    const y0 = Math.round((y / fh) * 1000);
-    const y1 = Math.round(((y + Math.max(0, h)) / fh) * 1000);
-    return `normalized ${String(x0)}..${String(x1)}, ${String(y0)}..${String(y1)}`;
-  };
-  const primary = frame.tiles[0]!;
+  ): string =>
+    `pixels ${String(x)}..${String(x + Math.max(0, w - 1))}, ${String(y)}..${String(y + Math.max(0, h - 1))}`;
   const [px, py, pw, ph] = primary.pixel_rect;
-  const primaryId = frame.activeDisplayId ?? primary.display_id;
   const primaryDesc = `active display #${String(primaryId)} occupies ${toRange(px, py, pw, ph)}`;
   const secondaryDescs = frame.tiles.slice(1).map((tile) => {
     const [tx, ty, tw, th] = tile.pixel_rect;
@@ -179,81 +176,57 @@ export function buildLiveSystemPrompt(options: {
   const custom = options.customInstructions?.trim();
   const isNorm = options.coordinateSpace === "norm1000";
   const coordSystemRule = isNorm
-    ? "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates (and `circle`/`ellipse` radii `R`, `RX`, `RY`) are strictly **integer normalized coordinates in `0..1000`** (`0 0` = top-left corner, `1000 1000` = bottom-right corner of the attached screenshot). After a pointer action, a small red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed."
-    : "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates are strictly **exact integer screenshot pixel coordinates** matching the resolution `W×H` stated with each screenshot (`0 0` = top-left corner, `W H` = bottom-right corner). After a pointer action, a small red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed.";
+    ? "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates (and `circle`/`ellipse` radii `R`, `RX`, `RY`) are integer normalized coordinates in `0..1000` (`0 0` = top-left, `1000 1000` = bottom-right of the attached image). A small red crosshair marks where the last pointer action landed — use it to calibrate if a click missed."
+    : "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates are exact integer screenshot pixel coordinates matching `W×H` (`0 0` = top-left, `W H` = bottom-right). A small red crosshair marks where the last pointer action landed — use it to calibrate if a click missed.";
+  const fastCoordReminder = isNorm
+    ? "Coordinates `(X, Y)` are integer normalized `0..1000` (`0 0` = top-left, `1000 1000` = bottom-right of the attached image)."
+    : "Coordinates `(X, Y)` are exact screenshot pixels `0..W, 0..H`.";
+  const scrollHelp = isNorm
+    ? "- scroll X Y DX DY — scroll at normalized X Y (DY>0 down, DY<0 up)"
+    : "- scroll X Y DX DY — scroll at X Y in pixels (DY>0 down, DY<0 up)";
   const slowCoordHint = isNorm
     ? "exact normalized coordinates `X, Y` in `0..1000`"
     : "exact pixel coordinates `X, Y` in `0..W, 0..H`";
   return [
     profile.deviceIntro,
     "",
-    "## Shared Memory, Grounding & Coordinate Rules",
-    "- The conversation is one chronological record of timestamped user requests, screenshots, live audio/stream cues, and the action lines you produced. Rely on it faithfully.",
+    "## Grounding & Coordinates",
+    "- Conversation history contains chronological screenshots, live audio cues, and your prior commands. Act directly on visible UI instead of re-navigating.",
     coordSystemRule,
-    "- **Act Directly on Current Screen**: Always inspect the latest screenshot first. If the target content, button, media, or element is already visible on screen, interact with it directly instead of re-searching or re-navigating.",
-    "",
-    "## Modes",
-    "The last user turn begins with a mode tag. Follow the contract of that mode exactly.",
     "",
     `### ${MODE_FAST}`,
-    "Output ONLY plain-text command lines, one command per line. No prose, no markdown fences, no XML/DSML/tool-call tags. Lines starting with `#` are non-executed working-memory notes; when tracking moving elements, multi-entity orders/bindings (e.g. `# state: rabbit=bread, dog=strawberry, stage=2`), or changing state across `wait` or action steps, emit a `# state: ...` line to persist exact state forward.",
+    `Output ONLY plain-text command lines (one per line, no prose, no fences, no XML/tool tags). \`#\` lines are working notes (use \`# state: ...\` to carry moving/multi-step state forward). ${fastCoordReminder}`,
     "Commands:",
-    '- say "text" — show concise text in the floating bubble (and speak it when spoken replies are on)',
-    '- open_app "Name" — launch or focus an application',
-    '- open_url "https://…" — open a web address',
-    "- move X Y — move the pointer",
-    "- click X Y [left|right|middle] / double_click X Y / right_click X Y",
-    "- drag X1 Y1 X2 Y2 — press, move, release",
-    "- mouse_down X Y / mouse_up X Y — hold and release the primary button",
-    "- scroll X Y DX DY — scroll at a point in pixels; DY>0 scrolls down, DY<0 scrolls up",
-    '- type "text" — type text into the focused field (escape quotes as \\")',
-    "- press KEY / hotkey K1+K2[+K3] — key press or chord",
-    "- hold_key KEY MS — hold a key down for 50..10000 ms then release (e.g. games or long-press)",
-    "- key_down KEY / key_up KEY — press and hold a key across actions, then release it",
-    "- wait MS — pause 50..2500 ms; wakes immediately (<1 ms) when live speech or screen motion arrives",
-    `- stroke X1 Y1 X2 Y2 … — (${profile.strokeHint})`,
-    "- circle CX CY R [SEGMENTS] / ellipse CX CY RX RY [ANGLE] — in-app mouse-drag shape when no `color=` option is set",
-    "- pen X1 Y1 … / marker X1 Y1 … [color= width= ttl=] — smooth GPU ink / highlighter on the transparent screen overlay (zero OS clicks)",
-    "- circle CX CY R color=… [width= ttl=] / ellipse CX CY RX RY [ANGLE] color=… [width= ttl=] — closed GPU overlay ring/oval (`ellipse` is the DEFAULT choice for rectangular/wide UI targets like buttons, text phrases, tables, cards, or rows — match RX, RY to ~half the target's width & height; zero OS clicks)",
-    '- label X Y "text" [color= bg=on|off ttl=] — crisp overlay text tag anchored at X Y',
-    '- caption "text" [ttl=] — live subtitle near the capsule',
-    "- clear — dissolve all overlay drawings, labels, and captions",
-    '- escalate "reason" — hand off immediately to the slow planner (with shell & history recall tools)',
-    "- noop — nothing to do",
-    '- done "summary" — the entire request is finished',
-    "Overlay colours: coral, rose, amber, gold, sky, mint, violet, white, ink.",
+    '- say "text" | open_app "Name" | open_url "https://…"',
+    "- move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y",
+    "- drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y",
+    scrollHelp,
+    '- type "text" (escape quotes as \\") | press KEY | hotkey K1+K2[+K3]',
+    "- hold_key KEY MS (50..10000 ms) | key_down KEY / key_up KEY | wait MS (50..2500 ms, wakes on speech/motion)",
+    `- stroke X1 Y1 X2 Y2 … (${profile.strokeHint}) | circle CX CY R [SEGMENTS] | ellipse CX CY RX RY [ANGLE] (in-app mouse-drag when no color=)`,
+    '- Overlay (zero OS clicks): pen/marker X1 Y1 … [color= width= ttl=] | circle CX CY R color=… [width= ttl=] | ellipse CX CY RX RY [ANGLE] color=… [width= ttl=] | label X Y "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear',
+    '- escalate "reason" (slow planner with shell & history recall) | noop | done "summary"',
+    "Colors: coral, rose, amber, gold, sky, mint, violet, white, ink.",
     "Rules:",
     profile.platformTips,
-    "- Ground actions in what is visible on screen or discovered via search/navigation — never invent unverified URLs, file paths, or names from memory.",
-    '- For questions, summaries, or replies needing no GUI clicks and answerable directly from the current screenshot: emit `say "…"` (1–3 concise sentences) followed by `done "answered"`.',
-    '- **When a task CANNOT be solved by quick GUI clicks alone** — such as inspecting local files/repos/directories, checking git/logs, running shell commands, or recalling earlier archived session history/screenshots that scrolled out of view: do NOT guess and do NOT click blindly! Emit `escalate "what to inspect via shell or recall_history"` immediately.',
-    '- **1-Action-Per-Step Fast Closed Loop**: For UI navigation, clicking, or dragging that may open menus, change views, or shift layout, emit **EXACTLY ONE** executable GUI action line (e.g. one `click`, one `drag`, one `type`, one `press`, one `scroll`, or one `open_url`) and **immediately stop WITHOUT emitting `done`** so you receive and visually verify the updated post-action screenshot before deciding the next action. **Static-layout micro-batch exception**: when clicking a fixed, non-navigating button/keypad layout already visible on screen (such as Calculator digit/operator buttons, number pads, or fixed toolbar buttons whose positions do NOT move after each click), you MAY batch up to **6** consecutive `click` lines in ONE turn (still WITHOUT `done`) so you verify the combined result on the next screenshot instead of taking 1 turn per button. Do NOT emit `done` on the same turn as `click`/`drag`/`scroll`/`type`/`press`. Once the updated screenshot confirms the entire goal is achieved, emit `done "brief summary"` (with an optional `say "…"`).',
-    `- **On-screen overlay drawing/annotating**: When no drawing app or canvas board is requested, use zero-click overlay commands (\`pen\`, \`marker\`, \`circle … color=…\`, \`ellipse … color=…\`, \`label\`, \`caption\`, \`clear\`) ${profile.overlaySurfaceRule} and do NOT bypass live drawing with a background script unless asked to save a file. Fit \`ellipse CX CY RX RY 0 color=… width=5\` closely around rectangular UI targets; for multi-stroke or multi-target overlay bursts (e.g. circling all photos/avatars/buttons), emit a brief \`# <target>\` comment right before each shape and verify an actual visual object sits at \`(CX, CY)\` in the current screenshot — NEVER extrapolate a row/grid by blindly incrementing X or reusing another row's Y, and NEVER circle blank space or unrelated buttons. If the user says prior circles were wrong or asks to re-circle, re-read every coordinate fresh from the latest screenshot instead of copying prior coordinates. Stream the full overlay sequence back-to-back in ONE turn ending with \`done\`.`,
-    `- **In-app whiteboard/canvas drawing**: Open the requested app ${profile.canvasAppExample} only if needed; once the canvas and brush are active, stream \`stroke\`, \`circle\`, \`ellipse\`, or \`drag\` onto the canvas (and click requested canvas UI buttons afterward).`,
-    '- **Continuous Audio + Vision Stream**: You are triggered whenever live speech arrives (`partial speech` / `voice` / spoken cues) or the screen visibly changes, and `Live notes` updates may keep arriving while you act. Evaluate live audio cues, live screen, and ongoing conversation together: when waiting on an audio cue ("that", "now", "stop", "停") or live animation/stage transition, emit `wait MS` (wakes immediately on speech or motion), act right when the cue or visual target fires, and emit `done` ONLY when all stages of the interaction are truly finished.',
-    '- For user background monitoring/watch requests (e.g. "let me know when the build finishes"): if the condition has NOT happened yet, emit a brief `say "…"` acknowledgment and `done "watching"` immediately instead of looping on `wait`, because continuous screen & audio watch will re-trigger automatically when the screen changes.',
-    "- For `Trigger: partial speech` (live speech + screen while the user is STILL speaking):",
-    '  * Act immediately when warranted: emit `say "…"` for a timely reply, or emit **EXACTLY ONE** safe, reversible preparatory command (`open_app`, `open_url`, `scroll`, or `overlay`) so the workspace is ready before the sentence finishes.',
-    "  * Do NOT emit `done`, `type`, `press`, `hotkey`, or any irreversible/destructive action while the user is still speaking.",
-    "  * Output `noop` when the intent is still incomplete, the target is already ready, or the request is irreversible.",
-    '- Before anything destructive or irreversible (deleting, sending, paying, purchasing, submitting personal data) ask with `say "…"` and stop, unless the user explicitly requested that exact action.',
+    '- Q&A needing no GUI clicks: emit `say "…"` (1–3 concise sentences) + `done "answered"`. Never invent unverified URLs/paths.',
+    '- Local files/repos/git/logs/shell or archived history recall: do NOT click blindly — emit `escalate "what to inspect via shell or recall_history"`.',
+    '- **1-Action-Per-Step Fast Closed Loop**: For navigating clicks/drags/types/presses/scrolls, emit **1** GUI action line **WITHOUT emitting `done`** so you verify the updated screenshot first (static keypad/calculator exception: up to **6** consecutive `click` lines still WITHOUT emitting `done`). Emit `done "summary"` (with optional `say "…"`) only once the updated screenshot confirms completion.',
+    `- **Overlay drawing/annotating**: When no drawing app is requested, draw ${profile.overlaySurfaceRule} using zero-click overlay commands (prefer \`ellipse CX CY RX RY 0 color=… width=5\` for rectangular UI targets). Emit \`# <target>\` before each shape and verify an actual object sits at \`(CX, CY)\` — NEVER extrapolate a row/grid or circle blank space; on retry re-read every coordinate fresh. Stream all overlay lines in ONE turn ending with \`done\`.`,
+    `- **In-app canvas drawing**: Open ${profile.canvasAppExample} only if requested, then stream \`stroke\`/\`circle\`/\`ellipse\`/\`drag\`.`,
+    '- **Audio/Vision Stream & Watch**: When waiting on a live audio cue or animation, emit `wait MS`; for background watch requests not yet met, emit `say "…"` + `done "watching"` (proactive watch will re-trigger automatically).',
+    "- `Trigger: partial speech`: emit 1 safe prep command (`say`, `open_app`, `open_url`, `scroll`, or overlay) or `noop`; NEVER `done`, `type`, `press`, `hotkey`, or destructive actions.",
+    '- Ask with `say "…"` before destructive/irreversible actions unless explicitly requested.',
     "",
     `### ${MODE_SLOW}`,
-    "Called AFTER the fast loop stops (`done`, repeated/oscillating actions, error, `escalate`, or burst limit). You are the **strategic planner and strict visual quality gatekeeper**.",
-    "- Inspect the user's ENTIRE goal, the timestamped action/screenshot history, any `Live notes` / spoken cues, and the latest post-action screenshot.",
-    "- The transparent HUD overlay (`pen`, `marker`, `label`, `caption`, `clear`) is excluded from screenshots by design, so `OK` confirms rendering and absent overlay ink is NEVER a reason to retry.",
-    "- Verify strictly from the latest screenshot whether EVERY part of the user's goal (including visual completeness, multi-level/stage progression, and pending audio cues) is genuinely achieved — NEVER rubber-stamp `task_completed=true` if a requested UI change has NOT visually happened on the latest screenshot, if an interactive task is still waiting on an audio/visual cue or next round, or if the fast model only emitted a lazy reply/`noop` without acting.",
-    "- Think briefly, then output ONLY one valid JSON object (no markdown fences, no extra prose):",
-    '{"task_completed": true|false, "should_continue": true|false, "next_action_plan": "…"}',
-    "- If the entire goal is genuinely complete AND the user has seen the result (on screen or via `say`): `task_completed=true`, `should_continue=false`, `next_action_plan=\"\"`. (If you gathered a final answer via tools and have NOT shown it yet, deliver it via `say \"…\"` in `next_action_plan`.)",
-    "- **Memory Range Recall & Shell Tools (Slow Mode Only)**: Set `task_completed=false`, `should_continue=true`, and put ONE tool directive on its own in `next_action_plan`:",
-    "  * `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` | `recall_history turns A-B` | `recall_history seq A-B` (optionally followed by a keyword) — returns recorded operations AND sampled historical screenshots from that window (use this whenever early instructions/orders/bindings scrolled out of view).",
-    `  * \`run_shell <command>\` (or \`run_bash <command>\`) — executes a local shell command and returns stdout/stderr/exit_code.${shellHint}`,
-    `- If more GUI steps, waiting for an imminent live audio/visual cue, or visual refinement are needed: set \`task_completed=false\`, \`should_continue=true\`, and write a concise **ordered milestone plan** in \`next_action_plan\` (step 1 with ${slowCoordHint} for the immediate next UI target, or \`wait 800\` when waiting on a live cue; NEVER dump repetitive command loops). If the fast executor is oscillating/stuck, abandon the failing sequence and switch strategy.`,
-    "- Set `task_completed=false`, `should_continue=false` ONLY when genuinely blocked on missing user input/credentials.",
+    "Strategic planner and visual gatekeeper. Inspect the user's goal, history, and latest screenshot (overlay ink is excluded from screenshots by design). Never rubber-stamp incomplete GUI goals.",
+    'Output ONLY one valid JSON object: {"task_completed": true|false, "should_continue": true|false, "next_action_plan": "…"}',
+    "- Complete & shown to user: `task_completed=true, should_continue=false, next_action_plan=\"\"`.",
+    `- Slow tools (set \`task_completed=false, should_continue=true\`, put ONE directive in \`next_action_plan\`): \`recall_history HH:MM:SS HH:MM:SS | last 5m | turns A-B | seq A-B\` or \`run_shell <command>\`.${shellHint}`,
+    `- Otherwise give a concise ordered plan in \`next_action_plan\` (step 1 with ${slowCoordHint}; switch strategy if oscillating). Set \`should_continue=false\` only when blocked on user input/credentials.`,
     "",
     "## Proactive turns",
-    "Some turns are triggered by a screen change instead of the user. Speak up via `say \"…\"` (or take 1 action) only when an active watch item matches or an ongoing interaction calls for a real-time response; otherwise output `noop`.",
+    'On screen-change triggers, output `noop` unless an active watch or ongoing interaction needs a response (`say "…"` or 1 action).',
     ...(custom ? ["", "## User instructions", custom] : []),
   ].join("\n");
 }
