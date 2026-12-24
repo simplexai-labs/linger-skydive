@@ -13,7 +13,7 @@ import {
 } from "../packages/core/src/index.js";
 
 it.each(["right", "bottom"] as const)(
-  "projects clicks inside the %s secondary display thumbnail to the secondary display over UDS",
+  "intercepts clicks inside the %s secondary display thumbnail as official peek (computer.inspect.request) over UDS",
   async (side) => {
     const right = side === "right";
     const clickLine = right ? "click 1520 168" : "click 800 950";
@@ -31,6 +31,7 @@ it.each(["right", "bottom"] as const)(
         },
       }),
     });
+    engine.setProactiveWatchEnabled(false);
     const socketPath = await engine.start();
     const client = new SkydiveControlClient({
       socketPath,
@@ -47,6 +48,43 @@ it.each(["right", "bottom"] as const)(
           status: "succeeded",
           code: "ok",
         });
+      } else if (
+        msg.type === "computer.inspect.request" &&
+        msg.data.peek_display_id === 2
+      ) {
+        client.sendJson("media.frame.meta", {
+          seq: 2,
+          frame_gen: 2,
+          display_id: 2,
+          width: 1600,
+          height: 1000,
+          scale: 2,
+          active_display_rect: [-800, -100, 800, 450],
+          displays: [
+            {
+              display_id: 1,
+              scale: 1,
+              rect: [0, 0, 1440, 900],
+              is_active: false,
+            },
+            {
+              display_id: 2,
+              scale: 2,
+              rect: [-800, -100, 800, 450],
+              is_active: true,
+            },
+          ],
+          cursor: { x: 200, y: 400 },
+          tile_budget_tier: "standard",
+          capture_monotonic_ms: 200,
+          request_id: msg.data.request_id,
+        });
+        client.sendBinary(
+          BINARY_KIND_JPEG,
+          Date.now(),
+          2,
+          new Uint8Array([0xff, 0xd8, 2]),
+        );
       }
     });
 
@@ -120,11 +158,19 @@ it.each(["right", "bottom"] as const)(
       const result = await engine.runTurn("Click secondary display");
       expect(result.ok, result.error).toBe(true);
 
-      const cmdBatch = messages.find((msg) => msg.type === "computer.commands");
-      expect(cmdBatch?.type).toBe("computer.commands");
-      if (cmdBatch?.type === "computer.commands") {
-        expect(cmdBatch.data.cmds[0]?.target?.display).toBe(2);
-        expect(cmdBatch.data.cmds[0]?.target?.x).toBeLessThan(0);
+      expect(messages.some((msg) => msg.type === "computer.commands")).toBe(
+        false,
+      );
+      const inspectReq = messages.find(
+        (msg) => msg.type === "computer.inspect.request",
+      );
+      expect(inspectReq?.type).toBe("computer.inspect.request");
+      if (inspectReq?.type === "computer.inspect.request") {
+        expect(inspectReq.data).toMatchObject({
+          tier: "standard",
+          peek_display_id: 2,
+          source_frame_gen: 1,
+        });
       }
     } finally {
       await client.close();

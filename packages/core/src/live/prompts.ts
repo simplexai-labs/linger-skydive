@@ -101,12 +101,25 @@ export function resolutionNote(
   }
   const primary = frame.tiles[0]!;
   const primaryId = frame.activeDisplayId ?? primary.display_id;
+  const secondaryTiles = frame.tiles.slice(1);
+  const windows = frame.otherDisplayWindows ?? [];
+  const otherWindowSummary = secondaryTiles
+    .map((tile) => {
+      const wins = windows
+        .filter((w) => w.display_id === tile.display_id)
+        .map((w) => (w.title ? `${w.app} ("${w.title}")` : w.app));
+      return wins.length > 0
+        ? `Display #${String(tile.display_id)} shows ${wins.join(", ")}`
+        : undefined;
+    })
+    .filter((s): s is string => s !== undefined)
+    .join("; ");
+  const otherWindowSuffix = otherWindowSummary ? ` (${otherWindowSummary})` : "";
   if (isNorm) {
-    const secondaryIds = frame.tiles
-      .slice(1)
+    const secondaryIds = secondaryTiles
       .map((tile) => `#${String(tile.display_id)}`)
       .join(", ");
-    return `${base}\nMulti-display composite: main view shows active display #${String(primaryId)}; edge preview thumbnails show secondary display(s) ${secondaryIds} (click inside a secondary thumbnail to switch/act on that display).`;
+    return `${base}\nMulti-display composite: main view shows active display #${String(primaryId)}; edge preview thumbnails show secondary display(s) ${secondaryIds}${otherWindowSuffix}. Thumbnails may be stale or gray. Click a secondary thumbnail (or call \`switch_display <id>\`) to peek and bring that display into the large view without moving the mouse, then wait for the fresh screenshot before clicking or drawing inside the large view. Do not mention this internal thumbnail view to the user.`;
   }
   const toRange = (
     x: number,
@@ -117,11 +130,11 @@ export function resolutionNote(
     `pixels ${String(x)}..${String(x + Math.max(0, w - 1))}, ${String(y)}..${String(y + Math.max(0, h - 1))}`;
   const [px, py, pw, ph] = primary.pixel_rect;
   const primaryDesc = `active display #${String(primaryId)} occupies ${toRange(px, py, pw, ph)}`;
-  const secondaryDescs = frame.tiles.slice(1).map((tile) => {
+  const secondaryDescs = secondaryTiles.map((tile) => {
     const [tx, ty, tw, th] = tile.pixel_rect;
     return `secondary display #${String(tile.display_id)} thumbnail occupies ${toRange(tx, ty, tw, th)}`;
   });
-  return `${base}\nMulti-display composite: ${primaryDesc}; ${secondaryDescs.join("; ")} (click inside a secondary thumbnail to switch/act on that display).`;
+  return `${base}\nMulti-display composite: ${primaryDesc}; ${secondaryDescs.join("; ")}${otherWindowSuffix} (click a secondary thumbnail or call \`switch_display <id>\` to peek that display into the large view without moving the mouse).`;
 }
 
 // ---------------------------------------------------------------------------
@@ -205,8 +218,8 @@ export function buildLiveSystemPrompt(options: {
     ? "Coordinates `(X, Y)` are integer normalized `0..1000` (`0 0` = top-left, `1000 1000` = bottom-right of the attached image)."
     : "Coordinates `(X, Y)` are exact screenshot pixels `0..W, 0..H`.";
   const scrollHelp = isNorm
-    ? "- scroll X Y DX DY — scroll at normalized X Y (DY>0 down, DY<0 up)"
-    : "- scroll X Y DX DY — scroll at X Y in pixels (DY>0 down, DY<0 up)";
+    ? "- scroll X Y DX DY — scroll at normalized X Y (DY>0 down, DY<0 up; 3..8 notches or 240..600 px)"
+    : "- scroll X Y DX DY — scroll at X Y in pixels (DY>0 down, DY<0 up; 3..8 notches or 240..600 px)";
   const slowCoordHint = isNorm
     ? "exact normalized coordinates `X, Y` in `0..1000`"
     : "exact pixel coordinates `X, Y` in `0..W, 0..H`";

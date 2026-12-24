@@ -1707,6 +1707,7 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     // Execute clicks on both primary tile and secondary thumbnail via CompanionExecutor.
     const sent: ComputerCommandsData[] = [];
+    const inspects: Array<Record<string, unknown>> = [];
     const execRef: { current?: CompanionExecutor } = {};
     const executor = new CompanionExecutor({
       transport: {
@@ -1721,6 +1722,18 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
                 ok: true,
                 status: "succeeded",
                 code: "ok",
+              });
+            });
+          } else if (type === "computer.inspect.request") {
+            inspects.push(data as unknown as Record<string, unknown>);
+            queueMicrotask(() => {
+              execRef.current!.onFrameMeta({
+                ...dualMeta,
+                seq: 22,
+                frame_gen: (dualMeta.frame_gen ?? 1) + 1,
+                display_id: 2,
+                active_display_rect: [1920, 0, 1920, 1080],
+                capture_monotonic_ms: (dualMeta.capture_monotonic_ms ?? 0) + 100,
               });
             });
           }
@@ -1750,20 +1763,18 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     });
 
     // 2. Center of secondary display #2 thumbnail in 1280x576 ([1024..1280, 0..144]) -> (1152, 72)
-    //    -> global (1920 + 960 = 2880, 540) on display 2 (NOT clamped to display 1!).
+    //    intercepts as official Skydive peek (computer.inspect { peek_display_id: 2 }) WITHOUT dispatching an OS click.
     const secondaryClick = await executor.execute(
       parseLiveCommand("click 1152 72")!,
       frame,
       ac.signal,
     );
     expect(secondaryClick.ok).toBe(true);
-    expect(sent[1]?.cmds[0]?.target?.display).toBe(2);
-    expect(sent[1]?.cmds[0]?.target?.x).toBeGreaterThanOrEqual(1920);
-    expect(sent[1]?.cmds[0]?.target).toEqual({
-      x: 2880,
-      y: 540,
-      display: 2,
-      space: "points",
+    expect(sent).toHaveLength(1);
+    expect(inspects).toHaveLength(1);
+    expect(inspects[0]).toMatchObject({
+      tier: "standard",
+      peek_display_id: 2,
     });
 
     await executor.endTask();
