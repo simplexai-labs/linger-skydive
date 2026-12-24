@@ -1028,8 +1028,15 @@ export class CompanionExecutor implements LiveExecutor {
         const cy = Number(cmd.args.cy ?? 0);
         const r = Math.max(1, Number(cmd.args.r ?? 16));
         const center = this.#projectPoint(cx, cy, frame);
-        const edge = this.#projectPoint(cx + r, cy, frame);
-        const gr = Math.max(2, round2(Math.abs(edge.gx - center.gx)));
+        let gr: number;
+        if (this.#getCoordinateSpace() === "norm1000" && !center.isSecondaryTile) {
+          const { activeRect } = this.#resolveFrameMosaicGeometry(frame);
+          const minAxis = Math.max(1, Math.min(activeRect[2], activeRect[3]));
+          gr = Math.max(2, round2((r / 1000) * minAxis));
+        } else {
+          const edge = this.#projectPoint(cx + r, cy, frame);
+          gr = Math.max(2, round2(Math.abs(edge.gx - center.gx)));
+        }
         const draw: InkDrawData = {
           shape: "circle",
           rect: [
@@ -1115,6 +1122,54 @@ export class CompanionExecutor implements LiveExecutor {
       return this.#finishResult(cmd, startedAt, false, "secure_input_blocked");
     }
 
+    if (cmd.verb === "switch_display") {
+      return await this.#executeSwitchDisplay(cmd, frame, signal, startedAt);
+    }
+
+    // Official Skydive MultiDisplayComposition semantics: clicking or pointing at
+    // a secondary thumbnail in the edge strip peeks that display into the large
+    // main view WITHOUT moving the physical mouse or clicking the secondary desktop.
+    const thumbPeek = this.#detectThumbnailPeekTarget(cmd, frame);
+    if (thumbPeek) {
+      if ("gap" in thumbPeek) {
+        return this.#finishResult(
+          cmd,
+          startedAt,
+          false,
+          "clicked_thumbnail_strip_gap",
+        );
+      }
+      if (!this.#transport.isClientConnected) {
+        return this.#finishResult(
+          cmd,
+          startedAt,
+          false,
+          "companion_disconnected",
+        );
+      }
+      this.#logger.info("skydive.live.thumbnail_peek", {
+        verb: cmd.verb,
+        targetDisplayId: thumbPeek.displayId,
+      });
+      this.#onStatusLabel?.(
+        "working",
+        `Switching to Display #${String(thumbPeek.displayId)}...`,
+        this.#latestMeta?.seq,
+        this.#latestAx?.table_id,
+      );
+      const switched = await this.#switchCaptureToDisplay(
+        thumbPeek.displayId,
+        frame,
+        signal,
+      );
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        switched,
+        switched ? undefined : "display_switch_timeout",
+      );
+    }
+
     const mode = this.#getMode();
     if (mode === "guide") {
       return this.#finishResult(cmd, startedAt, false, "guide_mode_readonly");
@@ -1122,10 +1177,6 @@ export class CompanionExecutor implements LiveExecutor {
 
     if (cmd.verb === "hold_key") {
       return await this.#executeHoldKey(cmd, frame, signal, startedAt);
-    }
-
-    if (cmd.verb === "switch_display") {
-      return await this.#executeSwitchDisplay(cmd, frame, signal, startedAt);
     }
 
     if (
@@ -1597,7 +1648,7 @@ export class CompanionExecutor implements LiveExecutor {
     const captureMonotonicMs =
       meta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
     if (frameGen <= 0) return false;
-    const sent = this.#transport.sendJson("computer.inspect", {
+    const sent = this.#transport.sendJson("computer.inspect.request", {
       request_id: `switch-display-${this.#randomId()}`,
       tier: "standard",
       peek_display_id: targetDisplayId,
@@ -2168,8 +2219,15 @@ export class CompanionExecutor implements LiveExecutor {
           Number(cmd.args.y ?? 0),
           frame,
         );
-        const dx = Math.round(Number(cmd.args.dx ?? 0));
-        const dy = Math.round(Number(cmd.args.dy ?? 0));
+        const normalizeScrollDelta = (raw: unknown): number => {
+          const v = Math.round(Number(raw ?? 0));
+          if (v === 0) return 0;
+          // Small values (1..20) represent wheel notches from the VLM; macOS
+          // Quartz scroll uses pixel units, so scale notches to ~60 px each.
+          return Math.abs(v) <= 20 ? v * 60 : v;
+        };
+        const dx = normalizeScrollDelta(cmd.args.dx);
+        const dy = normalizeScrollDelta(cmd.args.dy);
         return {
           cmds: [
             {
@@ -2420,6 +2478,97 @@ export class CompanionExecutor implements LiveExecutor {
       multiDisplay:
         displays.length > 1 || (rawTiles !== undefined && rawTiles.length > 1),
     };
+  }
+
+  #detectThumbnailPeekTarget(
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+  ): { readonly displayId: number } | { readonly gap: true } | undefined {
+    let fx: number;
+    let fy: number;
+    if (
+      cmd.verb === "click" ||
+      cmd.verb === "double_click" ||
+      cmd.verb === "right_click" ||
+      cmd.verb === "move" ||
+      cmd.verb === "scroll" ||
+      cmd.verb === "mouse_down"
+    ) {
+      fx = Number(cmd.args.x ?? Number.NaN);
+      fy = Number(cmd.args.y ?? Number.NaN);
+    } else if (cmd.verb === "drag") {
+      fx = Number(cmd.args.x1 ?? Number.NaN);
+      fy = Number(cmd.args.y1 ?? Number.NaN);
+    } else {
+      return undefined;
+    }
+    if (!Number.isFinite(fx) || !Number.isFinite(fy)) return undefined;
+
+    const {
+      frameW,
+      frameH,
+      rawW,
+      rawH,
+      scale,
+      activeDisplayId,
+      activeRect,
+      rawTiles,
+      displays,
+    } = this.#resolveFrameMosaicGeometry(frame);
+
+    if (!rawTiles || rawTiles.length <= 1) return undefined;
+
+    const isNorm = this.#getCoordinateSpace() === "norm1000";
+    const clampedFrameX = isNorm
+      ? (Math.max(0, Math.min(1000, fx)) / 1000) * frameW
+      : Math.max(0, Math.min(frameW, fx));
+    const clampedFrameY = isNorm
+      ? (Math.max(0, Math.min(1000, fy)) / 1000) * frameH
+      : Math.max(0, Math.min(frameH, fy));
+    const rawX = (clampedFrameX / frameW) * rawW;
+    const rawY = (clampedFrameY / frameH) * rawH;
+    const probeX = Math.max(0, Math.min(rawW - 0.001, rawX));
+    const probeY = Math.max(0, Math.min(rawH - 0.001, rawY));
+
+    const metaForHit: MediaFrameMetaData = {
+      seq: this.#latestMeta?.seq ?? frame?.companionSeq ?? 0,
+      frame_gen: this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0,
+      display_id: activeDisplayId ?? rawTiles[0]!.display_id,
+      width: rawW,
+      height: rawH,
+      scale,
+      active_display_rect: activeRect,
+      displays,
+      cursor: this.#latestMeta?.cursor ?? { x: 0, y: 0 },
+      tiles: rawTiles,
+    };
+    const hitDisplayId = thumbnailAt(metaForHit, probeX, probeY, "pixels");
+    if (hitDisplayId === undefined) return undefined;
+    if (hitDisplayId > 0) {
+      return { displayId: hitDisplayId };
+    }
+
+    // Clicked in the edge thumbnail strip outside the main view (e.g. near the
+    // black border around a ~100px secondary thumbnail). Snap to a nearby
+    // secondary tile within tolerance rather than clamping onto Display #1.
+    const tolerancePx = Math.max(28, rawW * 0.025);
+    let nearestId: number | undefined;
+    let nearestDist = Number.POSITIVE_INFINITY;
+    for (const tile of rawTiles.slice(1)) {
+      if (tile.display_id === metaForHit.display_id) continue;
+      const [tx, ty, tw, th] = tile.pixel_rect;
+      const dx = Math.max(tx - probeX, 0, probeX - (tx + tw));
+      const dy = Math.max(ty - probeY, 0, probeY - (ty + th));
+      const dist = Math.hypot(dx, dy);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearestId = tile.display_id;
+      }
+    }
+    if (nearestId !== undefined && nearestDist <= tolerancePx) {
+      return { displayId: nearestId };
+    }
+    return { gap: true };
   }
 
   #projectPoint(

@@ -847,20 +847,49 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     };
 
     // Normalized (200, 875) -> pixel (200, 700), exact center of Display 2 thumbnail [0..400, 600..800]
-    // -> maps to center of Display 2: (1470 + 1280, 720) = (2750, 720) on display 2!
-    const res = await exec.execute(
+    // -> intercepts as official Skydive peek (computer.inspect { peek_display_id: 2 }) WITHOUT sending an OS click!
+    const execPromise = exec.execute(
       parseLiveCommand("click 200 875")!,
       frame,
       new AbortController().signal,
     );
+    await new Promise((r) => setTimeout(r, 10));
+    exec.onFrameMeta({
+      seq: 31,
+      frame_gen: 2,
+      display_id: 2,
+      width: 1000,
+      height: 800,
+      scale: 1,
+      active_display_rect: [1470, 0, 2560, 1440],
+      displays: [
+        {
+          display_id: 1,
+          rect: [0, 0, 1470, 956],
+          scale: 2,
+          is_active: false,
+          is_primary: true,
+        },
+        {
+          display_id: 2,
+          rect: [1470, 0, 2560, 1440],
+          scale: 1,
+          is_active: true,
+          is_primary: false,
+        },
+      ],
+      cursor: { x: 500, y: 400 },
+      capture_monotonic_ms: 9_150,
+    });
+    const res = await execPromise;
     expect(res.ok).toBe(true);
-    const cmdPayload = sent.find((m) => m.type === "computer.commands")
-      ?.data as {
-      cmds: Array<{ target?: { x: number; y: number; display: number } }>;
-    };
-    expect(cmdPayload.cmds[0]?.target?.display).toBe(2);
-    expect(cmdPayload.cmds[0]?.target?.x).toBeCloseTo(2750, 0);
-    expect(cmdPayload.cmds[0]?.target?.y).toBeCloseTo(720, 0);
+    expect(sent.find((m) => m.type === "computer.commands")).toBeUndefined();
+    const inspectPayload = sent.find((m) => m.type === "computer.inspect.request")
+      ?.data as { peek_display_id?: number; tier?: string };
+    expect(inspectPayload).toMatchObject({
+      tier: "standard",
+      peek_display_id: 2,
+    });
 
     exec.dispose();
   });
@@ -916,7 +945,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       transport: {
         isClientConnected: true,
         sendJson(type, data) {
-          if (type === "computer.inspect") {
+          if (type === "computer.inspect.request") {
             inspectSent.push(data as Record<string, unknown>);
             queueMicrotask(() => {
               exec.onFrameMeta({
@@ -974,6 +1003,161 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       peek_display_id: 2,
       source_frame_gen: 1,
     });
+    exec.dispose();
+  });
+
+  it("scales small wheel-notch scroll deltas to pixels and projects norm1000 overlay circle radius by min display axis", async () => {
+    const sent: Array<{ type: string; data: unknown }> = [];
+    const exec = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          sent.push({ type, data });
+          if (type === "computer.commands") {
+            const payload = data as { cmd_id?: string };
+            if (payload.cmd_id) {
+              queueMicrotask(() => {
+                exec.onCommandResult({
+                  cmd_id: payload.cmd_id!,
+                  ok: true,
+                  status: "succeeded",
+                  code: "ok",
+                });
+              });
+            }
+          }
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+      shouldSendSessionLease: () => false,
+    });
+
+    exec.onFrameMeta({
+      seq: 20,
+      frame_gen: 1,
+      display_id: 2,
+      width: 1152,
+      height: 648,
+      scale: 1,
+      active_display_rect: [1470, 0, 1920, 1080],
+      displays: [
+        { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: false },
+        { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: true },
+      ],
+      cursor: { x: 2430, y: 540 },
+      capture_monotonic_ms: 10_000,
+    });
+
+    const frame = {
+      seq: 20,
+      width: 1152,
+      height: 648,
+      sourceWidth: 1152,
+      sourceHeight: 648,
+      jpeg: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+      ts: 10_000,
+      activeDisplayId: 2,
+      activeDisplayRect: [1470, 0, 1920, 1080] as const,
+    };
+
+    // 1. Small wheel-notch scroll `0 3` should scale to `180` px on macOS,
+    //    while explicit pixel scroll `0 360` stays `360` px.
+    const notchScroll = { kind: "gui", verb: "scroll", args: { x: 500, y: 500, dx: 0, dy: 3 }, raw: "scroll 500 500 0 3" };
+    const pxScroll = { kind: "gui", verb: "scroll", args: { x: 500, y: 500, dx: 0, dy: 360 }, raw: "scroll 500 500 0 360" };
+    await exec.execute(notchScroll as never, frame as never, new AbortController().signal);
+    await exec.execute(pxScroll as never, frame as never, new AbortController().signal);
+
+    const execPayloads = sent
+      .filter((m) => m.type === "computer.commands")
+      .map((m) => (m.data as { cmds: Array<{ args: unknown[] }> }).cmds[0]!.args);
+    expect(execPayloads[0]).toEqual([2430, 540, 0, 180]);
+    expect(execPayloads[1]).toEqual([2430, 540, 0, 360]);
+
+    // 2. norm1000 overlay `circle` should scale radius by min(1920, 1080) = 1080
+    //    (r=100 -> gr=108, diameter 216, not 384) and never shrink near x=1000 edge.
+    const circleNearEdge = { kind: "overlay", verb: "circle", args: { cx: 960, cy: 500, r: 100, color: "coral", width: 5, ttl: 5000 }, raw: "circle 960 500 100 color=coral width=5 ttl=5000" };
+    await exec.execute(circleNearEdge as never, frame as never, new AbortController().signal);
+
+    const ink = sent.find((m) => m.type === "ink.draw")?.data as {
+      shape: string;
+      rect: number[];
+    };
+    expect(ink?.shape).toBe("circle");
+    expect(ink?.rect[2]).toBe(216);
+    expect(ink?.rect[3]).toBe(216);
+    exec.dispose();
+  });
+
+  it("includes otherDisplayWindows in composite norm1000 resolutionNote and rejects far thumbnail-strip gaps without mis-clicking Display #1", async () => {
+    const { resolutionNote } = await import("./prompts.js");
+    const { parseLiveCommand } = await import("./grammar.js");
+    const { CompanionExecutor } = await import("./companion-executor.js");
+
+    const note = resolutionNote(
+      {
+        seq: 50,
+        width: 1216,
+        height: 718,
+        activeDisplayId: 1,
+        tiles: [
+          { display_id: 1, pixel_rect: [0, 0, 1104, 718] },
+          { display_id: 2, pixel_rect: [1110, 510, 100, 56] },
+        ],
+        otherDisplayWindows: [
+          { display_id: 2, app: "Google Chrome", title: "Jensen Huang - Google Search" },
+        ],
+      },
+      "norm1000",
+    );
+    expect(note).toContain('Display #2 shows Google Chrome ("Jensen Huang - Google Search")');
+    expect(note).toContain("peek");
+    expect(note).not.toContain("1216");
+    expect(note).not.toContain("0..910");
+
+    const sent: Array<{ type: string; data: unknown }> = [];
+    const exec = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          sent.push({ type, data });
+          return true;
+        },
+      },
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+      shouldSendSessionLease: () => false,
+    });
+    exec.onFrameMeta({
+      seq: 50,
+      frame_gen: 1,
+      display_id: 1,
+      width: 1216,
+      height: 718,
+      scale: 2,
+      active_display_rect: [0, 0, 1470, 956],
+      displays: [
+        { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: true },
+        { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: false },
+      ],
+      tiles: [
+        { display_id: 1, pixel_rect: [0, 0, 1104, 718] },
+        { display_id: 2, pixel_rect: [1110, 510, 100, 56] },
+      ],
+      cursor: { x: 500, y: 400 },
+      capture_monotonic_ms: 11_000,
+    });
+
+    // Click at top of right strip (x=955, y=240 -> px ~1161, 172), far from Display #2 thumbnail [1110,510,100,56]
+    const gapRes = await exec.execute(
+      parseLiveCommand("click 955 240")!,
+      undefined,
+      new AbortController().signal,
+    );
+    expect(gapRes.ok).toBe(false);
+    expect(gapRes.error).toBe("clicked_thumbnail_strip_gap");
+    expect(sent).toHaveLength(0);
     exec.dispose();
   });
 });

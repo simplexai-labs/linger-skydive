@@ -127,7 +127,7 @@ export function createDefaultStandaloneConfig(
       opensWithVoice: overrides.preferences?.opensWithVoice ?? true,
       proactiveWatch: overrides.preferences?.proactiveWatch ?? false,
       spokenReplies: overrides.preferences?.spokenReplies ?? false,
-      singleDisplay: overrides.preferences?.singleDisplay ?? true,
+      singleDisplay: overrides.preferences?.singleDisplay ?? false,
     },
   };
 }
@@ -906,7 +906,7 @@ export async function runStandalone(
         config.voice.backend !== "off" &&
         (config.preferences.opensWithVoice ?? true),
       spokenRepliesEnabled: config.preferences.spokenReplies ?? false,
-      singleDisplay: config.preferences.singleDisplay ?? true,
+      singleDisplay: config.preferences.singleDisplay ?? false,
       provider: provision.visionModel?.provider ?? "openai-compatible",
       modelName: provision.visionModel?.model ?? "unconfigured",
       baseUrl: provision.visionModel?.baseUrl ?? "",
@@ -919,7 +919,7 @@ export async function runStandalone(
         config.voice.backend !== "off" &&
         (config.preferences.opensWithVoice ?? true),
       spokenRepliesEnabled: config.preferences.spokenReplies ?? false,
-      singleDisplay: config.preferences.singleDisplay ?? true,
+      singleDisplay: config.preferences.singleDisplay ?? false,
       ...(provision.visionModel
         ? {
             provider: provision.visionModel.provider,
@@ -993,7 +993,7 @@ export async function runStandalone(
         );
         engine.updateSetting(
           "singleDisplay",
-          String(refreshedConfig.preferences.singleDisplay ?? true),
+          String(refreshedConfig.preferences.singleDisplay ?? false),
         );
         engine.setProactiveWatchEnabled(
           refreshedConfig.preferences.proactiveWatch ?? false,
