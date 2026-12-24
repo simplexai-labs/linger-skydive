@@ -244,7 +244,7 @@ final class SkydiveKitTests: XCTestCase {
     func testAXSecurityFilterStripsSecureTextFieldAndDescendants() {
         let root = AXRawNode(
             role: "AXWindow",
-            name: "OpenSkydive Fixture",
+            name: "LingerSkydive Fixture",
             children: [
                 AXRawNode(role: "AXButton", name: "Click Target", bounds: [24, 100, 160, 34], actions: ["AXPress"]),
                 AXRawNode(
@@ -262,7 +262,7 @@ final class SkydiveKitTests: XCTestCase {
 
         let (entries, truncated) = AXSecurityFilter.flatten(root: root)
         XCTAssertFalse(truncated)
-        XCTAssertEqual(entries.map(\.name), ["OpenSkydive Fixture", "Click Target", "Public Input"])
+        XCTAssertEqual(entries.map(\.name), ["LingerSkydive Fixture", "Click Target", "Public Input"])
         XCTAssertFalse(entries.contains(where: { $0.role == "AXSecureTextField" || $0.name == "LeakedChild" }))
         XCTAssertFalse(entries.contains(where: { $0.value?.contains("fixture-secret") == true }))
     }

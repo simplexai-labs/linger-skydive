@@ -15,7 +15,7 @@ while (( $# )); do
   esac
 done
 case "$profile" in
-  standalone) app=OpenSkydiveOverlay; executable=OpenSkydiveOverlay; identifier=com.heylinger.open-skydive;;
+  standalone) app=LingerSkydiveOverlay; executable=LingerSkydiveOverlay; identifier=com.heylinger.linger-skydive;;
   preview) app=LingerSkydive; executable=linger-skydive; identifier=com.heylinger.skydive.codexpreview;;
   linger) app=LingerSkydive; executable=linger-skydive; identifier=com.heylinger.skydive;;
   *) echo "Unknown profile: $profile" >&2; exit 2;;
@@ -101,7 +101,7 @@ PLIST
   plutil -lint "$path/Contents/Info.plist"
 }
 main="$stage/$app.app"
-bundle "$main" "$executable" OpenSkydiveOverlay "$identifier" true
+bundle "$main" "$executable" LingerSkydiveOverlay "$identifier" true
 install -m 644 "$aec/SkydiveAEC3-NOTICES.txt" "$main/Contents/Resources/"
 mkdir -p "$main/Contents/Resources/VoiceSounds"
 swift "$root/scripts/voice-cues.swift" "$main/Contents/Resources/VoiceSounds"

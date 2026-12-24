@@ -316,10 +316,10 @@ final class C0BNativeConvergenceTests: XCTestCase {
         wait(for: [pidReuseDetected], timeout: 0.5)
         reuseWatchdog.stop()
 
-        // 2. Real OS subprocess check on OpenSkydiveOverlay binary if present in build directory.
+        // 2. Real OS subprocess check on LingerSkydiveOverlay binary if present in build directory.
         let testBundleURL = Bundle(for: Self.self).bundleURL
         let buildBinDir = testBundleURL.deletingLastPathComponent()
-        let overlayBin = buildBinDir.appendingPathComponent("OpenSkydiveOverlay")
+        let overlayBin = buildBinDir.appendingPathComponent("LingerSkydiveOverlay")
         if FileManager.default.isExecutableFile(atPath: overlayBin.path) {
             let parentProc = Process()
             parentProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
@@ -385,7 +385,7 @@ final class C0BNativeConvergenceTests: XCTestCase {
             XCTAssertLessThan(
                 exitElapsedMs,
                 200.0,
-                "OpenSkydiveOverlay self-exit after parent SIGKILL took \(exitElapsedMs) ms (> 200 ms)"
+                "LingerSkydiveOverlay self-exit after parent SIGKILL took \(exitElapsedMs) ms (> 200 ms)"
             )
         }
     }

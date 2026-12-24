@@ -43,7 +43,7 @@ importers:
 
   packages/cli:
     dependencies:
-      '@open-skydive/core':
+      '@linger-skydive/core':
         specifier: workspace:*
         version: link:../core
     devDependencies:

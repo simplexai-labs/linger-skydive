@@ -127,12 +127,12 @@ final class FixtureAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegat
             backing: .buffered,
             defer: false
         )
-        win.title = "OpenSkydive Fixture"
+        win.title = "LingerSkydive Fixture"
         win.center()
 
         let content = NSView(frame: NSRect(origin: .zero, size: winRect.size))
 
-        let heading = NSTextField(labelWithString: "OpenSkydive Deterministic Fixture")
+        let heading = NSTextField(labelWithString: "LingerSkydive Deterministic Fixture")
         heading.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
         heading.frame = NSRect(x: 24, y: 248, width: 412, height: 24)
 

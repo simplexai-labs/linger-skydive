@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { main } from "./cli.js";
-import { LiveSkydiveHost } from "@open-skydive/core";
+import { LiveSkydiveHost } from "@linger-skydive/core";
 import {
   defaultStorageDirectory,
   parseServeOptions,
@@ -21,7 +21,7 @@ import {
   reviewPending,
 } from "./commands.js";
 
-describe("@open-skydive/cli", () => {
+describe("@linger-skydive/cli", () => {
   it("runs runDemo end-to-end against LiveSkydiveHost over UDS", async () => {
     const report = await runDemo();
     expect(report.ok).toBe(true);
@@ -48,9 +48,9 @@ describe("@open-skydive/cli", () => {
   it("only launches a companion from an explicit bundle path", async () => {
     expect(parseServeOptions([], {}).launchApp).toBeUndefined();
     expect(
-      parseServeOptions(["--launch", "/tmp/My App/OpenSkydiveOverlay.app"], {})
+      parseServeOptions(["--launch", "/tmp/My App/LingerSkydiveOverlay.app"], {})
         .launchApp,
-    ).toBe("/tmp/My App/OpenSkydiveOverlay.app");
+    ).toBe("/tmp/My App/LingerSkydiveOverlay.app");
     expect(() => parseServeOptions(["--launch", "--vision"], {})).toThrow(
       ".app",
     );
@@ -63,17 +63,17 @@ describe("@open-skydive/cli", () => {
 describe("serve account storage", () => {
   it("keeps default profiles under the current user's application data", () => {
     expect(defaultStorageDirectory({}, "darwin", "/user")).toBe(
-      "/user/Library/Application Support/OpenSkydive/skydive-account",
+      "/user/Library/Application Support/LingerSkydive/skydive-account",
     );
     expect(
       defaultStorageDirectory({ APPDATA: "D:\\Data" }, "win32", "C:\\home"),
-    ).toBe("D:\\Data\\OpenSkydive\\skydive-account");
+    ).toBe("D:\\Data\\LingerSkydive\\skydive-account");
     expect(
       defaultStorageDirectory({ XDG_DATA_HOME: "relative" }, "linux", "/user"),
-    ).toBe("/user/.local/share/OpenSkydive/skydive-account");
+    ).toBe("/user/.local/share/LingerSkydive/skydive-account");
     expect(
       defaultStorageDirectory({ XDG_DATA_HOME: "/data" }, "linux", "/user"),
-    ).toBe("/data/OpenSkydive/skydive-account");
+    ).toBe("/data/LingerSkydive/skydive-account");
   });
 
   it.skipIf(process.platform === "win32")(

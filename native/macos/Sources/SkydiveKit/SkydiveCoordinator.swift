@@ -3728,7 +3728,7 @@ public enum SkydiveAppMain {
         }
         if args.contains("--version") {
             let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
-            print("OpenSkydiveOverlay \(ver)")
+            print("LingerSkydiveOverlay \(ver)")
             return
         }
 

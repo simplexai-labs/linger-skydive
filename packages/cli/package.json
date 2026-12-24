@@ -1,10 +1,10 @@
 {
-  "name": "@open-skydive/cli",
+  "name": "@linger-skydive/cli",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "bin": {
-    "open-skydive": "./bin/open-skydive.mjs"
+    "linger-skydive": "./bin/linger-skydive.mjs"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
@@ -17,7 +17,7 @@
     "node": ">=22.0.0"
   },
   "dependencies": {
-    "@open-skydive/core": "workspace:*"
+    "@linger-skydive/core": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "26.0.1",
