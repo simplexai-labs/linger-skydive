@@ -166,6 +166,8 @@ struct Session {
     protected: Vec<String>,
     batch: u64,
     hold_epoch: u64,
+    mic_seq: u32,
+    mic_streaming: bool,
     pending_confirm: Option<PendingConfirm>,
     approved_guardian: Option<ApprovedGuardian>,
 }
@@ -260,6 +262,7 @@ impl Session {
             return Ok(());
         }
         b.set_confirm_pending(true);
+        b.hud_event("confirm.request", d);
         self.pending_confirm = Some(pending);
         Ok(())
     }
@@ -844,6 +847,60 @@ pub fn run(
                     "confirm.request" => {
                         s.handle_confirm_request(b, &mut w, d)?;
                     }
+                    "mic.control" => {
+                        let action = d["action"].as_str().unwrap_or("");
+                        if matches!(action, "reserve_for_host" | "release_from_host") {
+                            let _ = b.mic_control("stop");
+                            if s.mic_streaming {
+                                s.mic_streaming = false;
+                                w.send(
+                                    "input.audio.end",
+                                    json!({"sample_rate": 24000, "commit": false}),
+                                )?;
+                            }
+                            if let Some(res_id) = d["reservation_id"].as_str() {
+                                w.send(
+                                    "mic.state",
+                                    json!({
+                                        "state": "off",
+                                        "reservation_id": res_id,
+                                        "reserved_for_host": action == "reserve_for_host"
+                                    }),
+                                )?;
+                            }
+                        } else if let Ok(state) = b.mic_control(action) {
+                            if state == "listening" && !s.mic_streaming {
+                                s.mic_streaming = true;
+                                w.send(
+                                    "input.audio.start",
+                                    json!({"sample_rate": 24000, "commit": false}),
+                                )?;
+                            } else if state == "off" && s.mic_streaming {
+                                s.mic_streaming = false;
+                                w.send(
+                                    "input.audio.end",
+                                    json!({
+                                        "sample_rate": 24000,
+                                        "commit": d["commit"] == true
+                                    }),
+                                )?;
+                            }
+                            w.send("mic.state", json!({"state": state}))?;
+                        }
+                    }
+                    "audio.clear" => {
+                        b.clear_tts();
+                    }
+                    "__binary__" => {
+                        if d["kind"].as_u64() == Some(3) {
+                            if let Ok(pcm) = serde_json::from_value::<Vec<u8>>(d["bytes"].clone()) {
+                                b.push_tts_pcm(&pcm);
+                            }
+                        }
+                    }
+                    "say" | "ink.draw" | "ink.clear" | "ui.visibility" => {
+                        b.hud_event(msg["type"].as_str().unwrap_or(""), d);
+                    }
                     "activity.state" => {
                         let on = d["active"] == true;
                         s.epoch = d["epoch"].as_u64().unwrap_or(1);
@@ -928,6 +985,7 @@ pub fn run(
                         if let Some(seq) = d["frame_seq"].as_u64() {
                             s.pinned = Some(seq as u32)
                         }
+                        b.hud_event("computer.label.updated", d);
                     }
                     "computer.inspect.request" => {
                         request = d.clone();
@@ -1014,6 +1072,12 @@ pub fn run(
             }
         }
         s.poll_events(b, &mut w)?;
+        for chunk in b.poll_mic() {
+            if s.mic_streaming && !s.privacy_suppressed {
+                s.mic_seq = s.mic_seq.wrapping_add(1);
+                write_image(w.out, 2, now(), s.mic_seq, &chunk)?;
+            }
+        }
         s.check_pending_confirm_expiry(b, &mut w)?;
         let should_capture =
             s.active && !s.reviewing && (!s.hibernated || !request.is_null()) && Instant::now() >= next;
@@ -1417,5 +1481,102 @@ mod tests {
         b.begin_task();
         b.activate(true, c).unwrap();
         s.active = true;
+    }
+
+    struct MockAudioHudBackend {
+        mic_state: &'static str,
+        mic_chunks: VecDeque<Vec<u8>>,
+        tts_received: Vec<Vec<u8>>,
+        tts_cleared: usize,
+        hud_events: Vec<String>,
+    }
+
+    impl Backend for MockAudioHudBackend {
+        fn new() -> Result<Self> {
+            Ok(Self {
+                mic_state: "off",
+                mic_chunks: VecDeque::from([vec![1u8, 2, 3, 4]]),
+                tts_received: Vec::new(),
+                tts_cleared: 0,
+                hud_events: Vec::new(),
+            })
+        }
+        fn session_type(&self) -> &'static str {
+            "windows"
+        }
+        fn capabilities(&self) -> Vec<&'static str> {
+            vec!["capture", "ax", "input", "takeover", "mic", "mic_control", "playback_state"]
+        }
+        fn active(&mut self, _enabled: bool) -> Result<()> {
+            Ok(())
+        }
+        fn poll(&mut self) -> Vec<(&'static str, Value)> {
+            vec![]
+        }
+        fn capture(&mut self) -> Result<Frame> {
+            Err("privacy_suppressed")
+        }
+        fn execute(&mut self, _item: &Value, _expected: &Frame, _cancel: &Cancel) -> Result<()> {
+            Ok(())
+        }
+        fn release(&mut self) {}
+        fn mic_control(&mut self, action: &str) -> Result<&'static str> {
+            self.mic_state = match action {
+                "start" | "unmute" => "listening",
+                "mute" => "muted",
+                _ => "off",
+            };
+            Ok(self.mic_state)
+        }
+        fn poll_mic(&mut self) -> Vec<Vec<u8>> {
+            if self.mic_state == "listening" {
+                self.mic_chunks.drain(..).collect()
+            } else {
+                Vec::new()
+            }
+        }
+        fn push_tts_pcm(&mut self, pcm16_le_24k: &[u8]) {
+            self.tts_received.push(pcm16_le_24k.to_vec());
+        }
+        fn clear_tts(&mut self) {
+            self.tts_cleared += 1;
+        }
+        fn hud_event(&mut self, kind: &str, _data: &Value) {
+            self.hud_events.push(kind.to_owned());
+        }
+    }
+
+    #[test]
+    fn wasapi_mic_tts_and_hud_events_flow_through_runtime() {
+        let mut backend = MockAudioHudBackend::new().unwrap();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cancel = || Cancel(epoch.clone(), 1);
+        let (tx, rx) = mpsc::channel();
+        let mut wire_buf = Vec::new();
+
+        for msg in [
+            json!({"type": "session.created", "data": {"session_id": "s-audio", "mode": "drive", "frame_rate": 1}}),
+            json!({"type": "mic.control", "data": {"action": "start"}}),
+            json!({"type": "__binary__", "data": {"kind": 3, "bytes": [10, 20, 30, 40]}}),
+            json!({"type": "audio.clear", "data": {"reason": "user_barge_in"}}),
+            json!({"type": "ink.draw", "data": {"shape": "circle", "rect": [100, 100, 80, 80], "ttl_ms": 3000}}),
+            json!({"type": "say", "data": {"text": "Drawing indicator", "speak": true}}),
+            json!({"type": "mic.control", "data": {"action": "stop", "commit": true}}),
+            json!({"type": "session.stop", "data": {"reason": "shutdown"}}),
+        ] {
+            tx.send((msg, cancel(), 1.0)).unwrap();
+        }
+        drop(tx);
+
+        run(&mut backend, &"a".repeat(64), rx, &mut wire_buf).unwrap();
+
+        assert_eq!(backend.tts_received, vec![vec![10u8, 20, 30, 40]]);
+        assert_eq!(backend.tts_cleared, 1);
+        assert_eq!(backend.hud_events, vec!["ink.draw", "say"]);
+
+        let msgs = parse_wire_messages(&wire_buf);
+        assert!(msgs.iter().any(|m| m["type"] == "input.audio.start" && m["data"]["sample_rate"] == 24000));
+        assert!(msgs.iter().any(|m| m["type"] == "mic.state" && m["data"]["state"] == "listening"));
+        assert!(msgs.iter().any(|m| m["type"] == "input.audio.end" && m["data"]["commit"] == true));
     }
 }

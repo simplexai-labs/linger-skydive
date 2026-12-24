@@ -37,16 +37,52 @@ impl Backend for Headless {
     fn release(&mut self) {}
 }
 
-fn line(reader: &mut impl BufRead) -> Result<Value> {
-    let mut bytes = Vec::new();
-    reader
-        .take(1024 * 1024)
-        .read_until(b'\n', &mut bytes)
-        .map_err(|_| "read_failed")?;
-    if bytes.last() != Some(&b'\n') {
-        return Err("closed");
+enum WirePacket {
+    Json(Value),
+    Binary { kind: u8, payload: Vec<u8> },
+}
+
+fn read_packet(reader: &mut impl BufRead) -> Result<WirePacket> {
+    let mut first = [0u8; 1];
+    loop {
+        reader.read_exact(&mut first).map_err(|_| "closed")?;
+        if first[0] != b'\r' && first[0] != b'\n' {
+            break;
+        }
     }
-    serde_json::from_slice(&bytes).map_err(|_| "invalid_json")
+    if first[0] == b'{' {
+        let mut bytes = vec![b'{'];
+        reader
+            .take(1024 * 1024)
+            .read_until(b'\n', &mut bytes)
+            .map_err(|_| "read_failed")?;
+        if bytes.last() != Some(&b'\n') {
+            return Err("closed");
+        }
+        let val = serde_json::from_slice(&bytes).map_err(|_| "invalid_json")?;
+        return Ok(WirePacket::Json(val));
+    }
+    let mut rem_len = [0u8; 3];
+    reader.read_exact(&mut rem_len).map_err(|_| "closed")?;
+    let frame_len = u32::from_be_bytes([first[0], rem_len[0], rem_len[1], rem_len[2]]) as usize;
+    if !(13..=(13 + 8 * 1024 * 1024)).contains(&frame_len) {
+        return Err("invalid_binary_frame");
+    }
+    let mut header = [0u8; 13];
+    reader.read_exact(&mut header).map_err(|_| "closed")?;
+    let kind = header[0];
+    let mut payload = vec![0u8; frame_len - 13];
+    if !payload.is_empty() {
+        reader.read_exact(&mut payload).map_err(|_| "closed")?;
+    }
+    Ok(WirePacket::Binary { kind, payload })
+}
+
+fn line(reader: &mut impl BufRead) -> Result<Value> {
+    match read_packet(reader)? {
+        WirePacket::Json(v) => Ok(v),
+        WirePacket::Binary { .. } => Err("invalid_json"),
+    }
 }
 
 // Never let a stalled host block polling, release or shutdown. The single
@@ -78,15 +114,23 @@ fn start<B: Backend>() -> Result<()> {
     let epoch = Arc::new(AtomicU64::new(1));
     let (tx, rx) = mpsc::sync_channel(64);
     std::thread::spawn(move || {
-        while let Ok(msg) = line(&mut reader) {
-            let kind = msg["type"].as_str().unwrap_or("");
-            if matches!(
-                kind,
-                "review.pause" | "turn.cancel" | "session.stop" | "computer.hold"
-            ) || (kind == "activity.state" && msg["data"]["active"] != true)
-            {
-                epoch.fetch_add(1, Ordering::SeqCst);
-            }
+        while let Ok(pkt) = read_packet(&mut reader) {
+            let msg = match pkt {
+                WirePacket::Json(m) => {
+                    let kind = m["type"].as_str().unwrap_or("");
+                    if matches!(
+                        kind,
+                        "review.pause" | "turn.cancel" | "session.stop" | "computer.hold"
+                    ) || (kind == "activity.state" && m["data"]["active"] != true)
+                    {
+                        epoch.fetch_add(1, Ordering::SeqCst);
+                    }
+                    m
+                }
+                WirePacket::Binary { kind, payload } => {
+                    json!({"type": "__binary__", "data": {"kind": kind, "bytes": payload}})
+                }
+            };
             let cancel = Cancel(epoch.clone(), epoch.load(Ordering::SeqCst));
             if tx.try_send((msg, cancel, runtime::monotonic_ms())).is_err() {
                 break;

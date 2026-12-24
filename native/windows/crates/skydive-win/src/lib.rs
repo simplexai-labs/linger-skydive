@@ -4,6 +4,7 @@ mod capture;
 mod hooks;
 mod input;
 mod open;
+mod overlay;
 mod startup;
 mod table;
 mod uia;
@@ -20,6 +21,8 @@ pub struct Platform {
     held: input::Held,
     capture: capture::Capture,
     automation: uia::Automation,
+    audio: audio::AudioEngine,
+    hud: overlay::HudOverlay,
     routes: Receiver<&'static str>,
     last_route: Option<&'static str>,
     active: bool,
@@ -42,6 +45,8 @@ impl Backend for Platform {
             held,
             capture: capture::Capture::new(),
             automation: uia::Automation::new()?,
+            audio: audio::AudioEngine::new(),
+            hud: overlay::HudOverlay::new(),
             routes: audio::watch(),
             last_route: None,
             active: false,
@@ -63,7 +68,15 @@ impl Backend for Platform {
     }
 
     fn capabilities(&self) -> Vec<&'static str> {
-        let mut caps = vec!["capture", "ax", "audio_route"];
+        let mut caps = vec!["capture", "ax", "audio_route", "playback_state", "audio.playback_gen"];
+        if self.audio.has_microphone() {
+            caps.extend(["mic", "mic_control"]);
+        } else {
+            caps.push("mic_control");
+        }
+        if self.hud.is_excluded_from_capture() {
+            caps.push("hud.capture_excluded");
+        }
         if self.hotkey {
             caps.push("hotkey");
         }
@@ -75,6 +88,29 @@ impl Backend for Platform {
 
     fn set_confirm_pending(&mut self, pending: bool) {
         self.hooks.set_confirm_pending(pending);
+        if !pending {
+            self.hud.event("confirm.resolved", &json!({}));
+        }
+    }
+
+    fn mic_control(&mut self, action: &str) -> Result<&'static str> {
+        self.audio.mic_control(action)
+    }
+
+    fn poll_mic(&mut self) -> Vec<Vec<u8>> {
+        self.audio.poll_mic()
+    }
+
+    fn push_tts_pcm(&mut self, pcm16_le_24k: &[u8]) {
+        self.audio.push_tts_pcm(pcm16_le_24k);
+    }
+
+    fn clear_tts(&mut self) {
+        self.audio.clear_tts();
+    }
+
+    fn hud_event(&mut self, kind: &str, data: &Value) {
+        self.hud.event(kind, data);
     }
 
     fn begin_task(&mut self) {
@@ -128,6 +164,7 @@ impl Backend for Platform {
                 events.push(("audio.route", json!({"route":route})));
             }
         }
+        events.extend(self.audio.poll_events());
         events
     }
 
@@ -233,6 +270,15 @@ impl Backend for Platform {
         self.check_input()?;
         if self.restricted.is_some() && !input::allowed_in_window(item) {
             return Err("window_restricted");
+        }
+        if let Some(end_pt) = item.get("end_target").filter(|v| !v.is_null()) {
+            if let (Some(x), Some(y)) = (end_pt["x"].as_f64(), end_pt["y"].as_f64()) {
+                self.hud.move_ai_cursor(x.round() as i32, y.round() as i32);
+            }
+        } else if let Some(pt) = item.get("target").filter(|v| !v.is_null()) {
+            if let (Some(x), Some(y)) = (pt["x"].as_f64(), pt["y"].as_f64()) {
+                self.hud.move_ai_cursor(x.round() as i32, y.round() as i32);
+            }
         }
         let result = input::execute(
             item,

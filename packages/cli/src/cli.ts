@@ -1,5 +1,6 @@
 import { runDemo, runDoctor, runServe } from "./commands.js";
 import { runDedupGateway } from "./dedup-gateway.js";
+import { runMcpServer } from "./mcp.js";
 import { runSetupStandaloneVoice, runStandalone } from "./standalone.js";
 
 function printUsage(): void {
@@ -14,6 +15,7 @@ function printUsage(): void {
       "  standalone [options] Auto-detect ~/.simplexai or download local voice & run Skydive",
       "  setup-voice          Download standalone SenseVoice + Silero VAD models",
       "  dedup-gateway        Start session-isolated linger-blob:// frame deduplication gateway",
+      "  mcp [options]        Start Stdio JSON-RPC 2.0 MCP server (5 desktop/memory tools)",
       "",
       "Standalone options:",
       "  --configure               Interactive CLI setup for BYOK & optional cloud voice",
@@ -92,6 +94,11 @@ export async function main(
 
   if (command === "dedup-gateway") {
     await runDedupGateway(rest, env);
+    return 0;
+  }
+
+  if (command === "mcp") {
+    await runMcpServer(rest, env);
     return 0;
   }
 

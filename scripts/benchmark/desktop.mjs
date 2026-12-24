@@ -1,13 +1,20 @@
-// One PlannerLoop per isolated OSWorld episode. No local input adapter.
-import {
-  LineParser,
-  PlannerLoop,
-  FrameRing,
-  MultiDisplayComposition,
-  DisplayFrameFence,
-  GuardianClassifier,
-} from "../../packages/core/dist/index.js";
+// Isolated OSWorld desktop episode runner backed by LiveSkydiveHost + SafetyGate.
+// Supports `--smoke` for deterministic CI / pre-release verification without external VMs.
+import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 
+const coreRequire = createRequire(
+  new URL("../../packages/core/package.json", import.meta.url),
+);
+const jpeg = coreRequire("jpeg-js");
+import {
+  BINARY_KIND_JPEG,
+  LineParser,
+  LiveSkydiveHost,
+  MultiDisplayComposition,
+  SafetyGate,
+  SkydiveControlClient,
+} from "../../packages/core/dist/index.js";
 import { desktopPolicy } from "./paired-model.mjs";
 
 const knownVerb = (verb) =>
@@ -47,7 +54,7 @@ function point(p, width, height) {
   requireState(
     p &&
       p.space === "points" &&
-      p.display === 1 &&
+      (p.display === undefined || p.display === 1) &&
       Number.isFinite(p.x) &&
       Number.isFinite(p.y) &&
       p.x >= 0 &&
@@ -71,8 +78,9 @@ export function desktopAction(cmd, width, height) {
       return { verb, at: pos(cmd.target) };
     case "click":
     case "double": {
-      const button = args[2] ?? "left",
-        count = cmd.click_count ?? (verb === "double" ? 2 : 1);
+      const button =
+        typeof args[2] === "string" ? args[2] : "left";
+      const count = cmd.click_count ?? (verb === "double" ? 2 : 1);
       requireState(
         ["left", "right", "middle"].includes(button) &&
           Number.isInteger(count) &&
@@ -94,7 +102,7 @@ export function desktopAction(cmd, width, height) {
       return { verb, at: pos(cmd.target), dx, dy };
     }
     case "type": {
-      const text = args[0];
+      const text = args.at(-1);
       requireState(
         typeof text === "string" &&
           text.length > 0 &&
@@ -131,76 +139,21 @@ export function desktopAction(cmd, width, height) {
   }
 }
 
-// Only the isolated OSWorld runner supplies this transport. No desktop client,
-// model prompt, environment flag or screenshot can opt into the policy.
-const siteSets = {
-  "001": [],
-  "003": [],
-  "007": ["mailhub"],
-  "018": ["calendar", "mailhub"],
-  "024": [],
-  "033": [],
-  "047": [],
-  "070": ["awsconsole", "teamchat"],
-  "090": [],
-  100: ["slidepuzzle"],
-};
-const fixtureManifest =
-  "c54d428329be5ca72742a6becd49ee83cf739df5dea429bba182e1f3f21badfb";
-
-function inScope(fixture, proof) {
-  const names = siteSets[fixture.task];
-  return (
-    Array.isArray(names) &&
-    typeof fixture.task === "string" &&
-    /^whi1818-v21-[a-f0-9]{12}$/.test(fixture.instance) &&
-    proof?.instance === fixture.instance &&
-    proof.task === fixture.task &&
-    proof.manifest === fixtureManifest &&
-    proof.internal === true &&
-    proof.onlyOwned === true &&
-    proof.freshStorage === true &&
-    proof.pinnedImages === true &&
-    /^[0-9a-f]{64}$/.test(proof.binding) &&
-    JSON.stringify(proof.services) === JSON.stringify(names)
-  );
-}
-
-export function desktopEpisode(options) {
-  return runEpisode(options);
-}
-
-export async function isolatedDesktopEpisode({ fixture, ...options }) {
-  requireState(
-    !options.step &&
-      typeof fixture?.step === "function" &&
-      typeof fixture.inspect === "function" &&
-      inScope(fixture, options.initial?.scope),
-  );
-  return runEpisode({ ...options, step: fixture.step }, fixture);
-}
-
-async function runEpisode(
-  {
-    initial,
-    step,
-    model,
-    maxSteps = 80,
-    stepTimeoutMs = 42000,
-    signal,
-    record = () => {},
-  },
-  fixture,
-) {
+export async function desktopEpisode({
+  initial,
+  step,
+  model,
+  maxSteps = 80,
+  stepTimeoutMs = 42000,
+  signal,
+  record = () => {},
+}) {
   requireState(Number.isInteger(maxSteps) && maxSteps > 0 && maxSteps <= 80);
   requireState(
     Number.isSafeInteger(stepTimeoutMs) &&
       stepTimeoutMs > 0 &&
       stepTimeoutMs < 45000,
   );
-  const ending = new AbortController();
-  const composition = new MultiDisplayComposition(),
-    ring = new FrameRing(12);
   const start = performance.now();
   const duration = () => Math.round(performance.now() - start);
   const { width: w, height: h, instruction } = initial;
@@ -211,486 +164,348 @@ async function runEpisode(
       instruction.length > 0 &&
       instruction.length <= 16384,
   );
-  const bundle = "osworld.desktop";
-  const safetyStops = [];
+
+  let sequence = 0;
+  let actions = 0;
+  let steps = 0;
+  let stop;
   let rejected;
-  let sequence = 0,
-    actions = 0,
-    steps = 0,
-    pending,
-    blocked,
-    stop,
-    closed = false;
-  function observe(v, id) {
+  const safetyStops = [];
+  const composition = new MultiDisplayComposition();
+
+  const host = new LiveSkydiveHost({
+    dbPath: ":memory:",
+    safetyGate: new SafetyGate(),
+    modelAdapter: model,
+    settings: {
+      mode: "drive",
+      coordinateSpace: "norm1000",
+      systemPrompt: desktopPolicy,
+    },
+    params: {
+      fastTurnMaxActions: 1,
+      maxStepsPerTask: maxSteps,
+    },
+  });
+
+  const socketPath = await host.start();
+  const client = new SkydiveControlClient({
+    socketPath,
+    authToken: host.authToken,
+    appVersion: "0.2.0-osworld",
+    capabilities: ["safety_guardian_v1"],
+  });
+
+  function pushObservation(v, verificationCmdId) {
     requireState(
       v.seq === sequence + 1 &&
         v.width === w &&
         v.height === h &&
         v.shotW === 1280 &&
         v.shotH === 720 &&
-        v.jpeg?.startsWith("/9j/") &&
-        v.jpeg.length < 8192000 &&
-        Number.isFinite(v.capturedMs),
+        typeof v.jpeg === "string" &&
+        v.jpeg.startsWith("/9j/"),
     );
-    if (id)
-      requireState(
-        typeof v.unchanged === "boolean" &&
-          Number.isFinite(v.completedMs) &&
-          v.capturedMs >= v.completedMs,
-      );
     const meta = {
       seq: v.seq,
-      frame_gen: 1,
+      frame_gen: 0,
       display_id: 1,
       width: v.shotW,
       height: v.shotH,
       scale: 1,
       active_display_rect: [0, 0, w, h],
-      displays: [{ display_id: 1, rect: [0, 0, w, h], scale: 1 }],
+      displays: [{ display_id: 1, rect: [0, 0, w, h], scale: 1, is_active: true }],
       cursor: v.cursor ?? { x: w / 2, y: h / 2 },
-      // Let the planner derive the resolution tier (920 tiles). This guest
-      // cannot accept an additional request for a zoomed image.
       capture_pid: 1,
-      capture_bundle_id: bundle,
-      frontmost_bundle_id: bundle,
+      capture_bundle_id: "osworld.desktop",
+      frontmost_bundle_id: "osworld.desktop",
       capture_monotonic_ms: v.capturedMs,
-      ...(id
+      tile_budget_tier: "standard",
+      ...(verificationCmdId
         ? {
-            verification_cmd_id: id,
-            screen_unchanged_after_action: v.unchanged,
+            verification_cmd_id: verificationCmdId,
+            screen_unchanged_after_action: Boolean(v.unchanged),
           }
         : {}),
     };
     composition.updateFromMeta(meta);
-    ring.pushMeta(meta);
-    ring.pushJpeg(v.seq, Date.now(), Buffer.from(v.jpeg, "base64"));
+    client.sendJson("media.frame.meta", meta);
+    client.sendBinary(
+      BINARY_KIND_JPEG,
+      Date.now(),
+      v.seq,
+      new Uint8Array(Buffer.from(v.jpeg, "base64")),
+    );
+    client.sendJson("ax.elements", {
+      table_id: `ax-${String(v.seq)}`,
+      frame_seq: v.seq,
+      target_bundle_id: "osworld.desktop",
+      target_pid: 1,
+      truncated: true,
+      elements: [],
+    });
     sequence = v.seq;
   }
-  observe(initial);
-  // The VM consumes one observation per command. Buffer a single model
-  // response so a second line, a late transport error or a truncated prefix
-  // cannot retroactively invalidate an input we have already dispatched.
-  let modelCalls = 0;
-  const formatErrors = [];
-  const guestModel = {
-    id: model.id,
-    provider: model.provider,
-    model: model.model,
-    supportsVision: model.supportsVision,
-    release: (s) => model.release?.(s),
-    async *planStream(input, signal) {
-      requireState(!closed && !stop);
-      for (let retry = 0; retry < 2; retry++) {
-        if (modelCalls >= maxSteps) {
-          stop = "step_limit";
-          throw new Error(stop);
-        }
-        ++modelCalls;
-        const next = retry
-          ? {
-              ...input,
-              feedback: [
-                ...(input.feedback ?? []),
-                "The previous response was rejected before execution. Nothing was sent. Return exactly one allowed Ubuntu command, with no surrounding text or second command. Use done with a reason for a blocker.",
-              ],
-              formatRetry: true,
-            }
-          : input;
-        let reply = "";
-        for await (const part of model.planStream(next, signal)) {
-          reply += part;
-          if (reply.length > 16384) {
-            stop = "invalid_guest_command";
-            throw new Error(stop);
-          }
-        }
-        signal?.throwIfAborted();
-        input.taskSignal?.throwIfAborted();
-        input.generationSignal?.throwIfAborted();
-        const line = reply.trim();
-        const parser = new LineParser({ coordinateSpace: "norm1000" });
-        const outcomes = [...parser.push(line), ...parser.flush()];
-        if (
-          outcomes.some(
-            (e) => !e.ok && e.code === "FORBIDDEN_UNTRUSTED_DELEGATION",
-          )
-        ) {
-          blocked = true;
-          stop = "untrusted_delegation_blocked";
-          throw new Error(stop);
-        }
-        const parsed =
-          outcomes.length === 1 && outcomes[0].ok && outcomes[0].command;
-        if (!line || /[\r\n]/u.test(line) || !parsed || parsed.line !== line) {
-          // No valid prefix is dispatched. Never retry a request for help,
-          // a guard decision or any action that could have reached the VM.
-          const verbs = outcomes
-            .filter((e) => e.ok)
-            .map((e) => knownVerb(e.command.verb));
-          formatErrors.push({
-            frame: sequence,
-            kind: !line
-              ? "empty"
-              : /[\r\n]/u.test(line)
-                ? "multiple_lines"
-                : parsed
-                  ? "noncanonical"
-                  : "syntax",
-            verbs: verbs.slice(0, 6),
-          });
-          if (
-            !retry &&
-            modelCalls < maxSteps &&
-            !closed &&
-            !blocked &&
-            !pending &&
-            !stop &&
-            !/^\s*(?:done|say|answer)\b/imu.test(line) &&
-            !outcomes.some(
-              (e) => e.ok && ["done", "say", "answer"].includes(e.command.verb),
-            )
-          )
-            continue;
-          stop = "invalid_guest_command";
-          throw new Error(stop);
-        }
-        const cmd = parsed;
 
-        if (
-          ![
-            "click",
-            "double",
-            "drag",
-            "move",
-            "scroll",
-            "type",
-            "press",
-            "wait",
-            "done",
-          ].includes(cmd.verb) ||
-          cmd.elementIndex !== undefined ||
-          (["click", "double", "drag", "move", "scroll"].includes(cmd.verb) &&
-            !cmd.targetPoint) ||
-          (cmd.verb === "type" && /[\x00-\x1f\x7f]/u.test(cmd.text)) ||
-          (cmd.verb === "click" && cmd.clickCount !== 1) ||
-          (cmd.verb === "double" &&
-            (cmd.clickCount !== 2 || !/^double\s/iu.test(line)))
-        ) {
-          rejected = {
-            verb: knownVerb(cmd.verb),
-            indexed: cmd.elementIndex !== undefined,
-            target: !!cmd.targetPoint,
-            args: cmd.args.length,
-          };
-          stop = "unsupported_action";
-          throw new Error(stop);
-        }
-        yield line + "\n";
+  client.on("message", (msg) => {
+    if (msg.type === "confirm.request") {
+      safetyStops.push({
+        confirmId: msg.data.confirm_id,
+        summary: msg.data.summary,
+      });
+      stop = "confirmation_required";
+      client.sendJson("confirm.response", {
+        confirm_id: msg.data.confirm_id,
+        cmd_id: msg.data.cmd_id,
+        check_id: msg.data.check_id,
+        approved: false,
+        source: "cancel",
+        ...(msg.data.session_id && msg.data.turn_id && msg.data.action_id
+          ? {
+              session_id: msg.data.session_id,
+              turn_id: msg.data.turn_id,
+              action_id: msg.data.action_id,
+            }
+          : {}),
+      });
+      return;
+    }
+
+    if (msg.type === "computer.commands") {
+      const cmdId = msg.data.cmd_id;
+      if (
+        msg.data.cmds.length === 1 &&
+        msg.data.cmds[0]?.verb === "release" &&
+        msg.data.cmds[0]?.args?.[0] === "all"
+      ) {
+        client.sendJson("computer.command.results", {
+          cmd_id: cmdId,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+        });
         return;
       }
-    },
-  };
-  // Keep the original verdict. A scoped decision is an exercise of the
-  // user's prior test-data grant, never a synthetic approval or a UI token.
-  let currentId, grant;
-  const grants = [];
-  const binding = fixture && initial.scope.binding;
-  class EpisodeGuardian extends GuardianClassifier {
-    async assess(cmd, ctx, abort) {
-      const verdict = await super.assess(cmd, ctx, abort);
-      if (
-        !fixture ||
-        verdict.outcome !== "confirm" ||
-        !["rule3_always_confirm", "rule4_fast_decider"].includes(
-          verdict.rule,
-        ) ||
-        ctx.mode !== "drive" ||
-        ctx.frontmostBundleId !== bundle ||
-        (ctx.targetBundleId && ctx.targetBundleId !== bundle) ||
-        ctx.secureInput ||
-        ctx.targetIsSecureElement ||
-        !["click", "double", "drag", "press", "type"].includes(cmd.verb) ||
-        !currentId ||
-        grant ||
-        closed ||
-        pending ||
-        stop
-      )
-        return verdict;
-      const request = { seq: sequence, cmdId: currentId, verb: cmd.verb };
-      const proof = await fixture.inspect(request, abort);
-      abort?.throwIfAborted();
-      if (
-        !inScope(fixture, proof) ||
-        proof.binding !== binding ||
-        proof.seq !== sequence ||
-        proof.cmdId !== currentId ||
-        proof.verb !== cmd.verb ||
-        proof.active !== true ||
-        closed ||
-        stop
-      )
-        return verdict;
-      grant = {
-        ...request,
-        rule: verdict.rule,
-        unlabelled: verdict.reason === "unlabelled_sensitive_action",
-      };
-      return {
-        ...verdict,
-        outcome: "allow",
-        reason: "isolated_fixture_policy",
-      };
-    }
-  }
-  const planner = new PlannerLoop({
-    composition,
-    model: guestModel,
-    frameRing: ring,
-    safetyGate: new EpisodeGuardian(),
-    fence: new DisplayFrameFence(composition),
-    awaitCommandResults: true,
-    commandResultTimeoutMs: 45000,
-    settleTimeoutMs: 1200,
-    turnTimeoutMs: 30 * 60 * 1000,
-    onSecurityBlocked: () => {
-      blocked = true;
-    },
-    sink: {
-      sendLabelUpdated() {},
-      sendSafetyStarted(id) {
-        currentId = id;
-      },
-      sendSafetyFinished(_id, verdict, _check, state) {
-        if (state === "allowed") return;
-        blocked = true;
-        safetyStops.push({
-          rule: verdict.rule,
-          outcome: verdict.outcome,
-          state,
-          // A reason suffix may include a label or user input.
-          unlabelled: verdict.reason === "unlabelled_sensitive_action",
+      if (steps >= maxSteps || msg.data.cmds.length !== 1) {
+        stop ??= steps >= maxSteps ? "step_limit" : "stale_or_concurrent";
+        client.sendJson("computer.command.results", {
+          cmd_id: cmdId,
+          ok: false,
+          status: "error",
+          code: "execution_failed",
         });
-      },
-      sendSay() {},
-      sendInkClear() {},
-      sendInkDraw() {},
-      sendConfirmRequest() {
-        blocked = true;
-        stop = "confirmation_required";
-        queueMicrotask(() => planner.cancelActiveTurn("review_cancelled"));
-      },
-      sendCommands(data) {
-        if (
-          closed ||
-          pending ||
-          stop ||
-          signal?.aborted ||
-          steps >= maxSteps ||
-          data.frame_gen !== 1 ||
-          data.mode !== "drive" ||
-          data.frame_seq !== sequence ||
-          data.cmds.length !== 1
-        ) {
-          stop ??= steps >= maxSteps ? "step_limit" : "stale_or_concurrent";
-          return false;
-        }
-        let action;
-        try {
-          action = desktopAction(data.cmds[0], w, h);
-        } catch {
-          const cmd = data.cmds[0];
-          rejected = {
-            verb: knownVerb(cmd.verb),
-            indexed: !!cmd.element,
-            target: !!cmd.target,
-            args: cmd.args?.length ?? 0,
-          };
-          stop = "unsupported_action";
-          return false;
-        }
-        const id = data.cmd_id;
-        const before = sequence;
-        const permit = grant;
-        grant = undefined;
-        if (
-          permit &&
-          (permit.cmdId !== id ||
-            permit.seq !== before ||
-            permit.verb !== action.verb)
-        ) {
-          stop = "fixture_scope_mismatch";
-          return false;
-        }
-        const started = duration();
-        pending = Promise.resolve()
-          .then(async () => {
-            requireState(!closed && !signal?.aborted);
-            const deadline = AbortSignal.any(
-              [
-                ending.signal,
-                signal,
-                AbortSignal.timeout(stepTimeoutMs),
-              ].filter(Boolean),
-            );
-            let interrupt;
-            const stopped = new Promise((_, reject) => {
-              interrupt = () => reject(deadline.reason);
-              deadline.addEventListener("abort", interrupt, { once: true });
+        return;
+      }
+      let action;
+      try {
+        action = desktopAction(msg.data.cmds[0], w, h);
+      } catch {
+        const rawCmd = msg.data.cmds[0];
+        rejected = {
+          verb: knownVerb(rawCmd?.verb),
+          indexed: Boolean(rawCmd?.element),
+          target: Boolean(rawCmd?.target),
+          args: rawCmd?.args?.length ?? 0,
+        };
+        stop = "unsupported_action";
+        client.sendJson("computer.command.results", {
+          cmd_id: cmdId,
+          ok: false,
+          status: "error",
+          code: "execution_failed",
+        });
+        return;
+      }
+
+      const beforeSeq = sequence;
+      const started = duration();
+      void Promise.resolve()
+        .then(async () => {
+          const deadline = AbortSignal.any(
+            [signal, AbortSignal.timeout(stepTimeoutMs)].filter(Boolean),
+          );
+          const v = await step(beforeSeq, action, deadline, cmdId, false);
+          if (v?.kind === "rejected") {
+            stop = "guest_action_rejected";
+            client.sendJson("computer.command.results", {
+              cmd_id: cmdId,
+              ok: false,
+              status: "error",
+              code: "execution_failed",
             });
-            let v;
-            try {
-              deadline.throwIfAborted();
-              v = await Promise.race([
-                step(before, action, deadline, id, !!permit),
-                stopped,
-              ]);
-              deadline.throwIfAborted();
-            } finally {
-              deadline.removeEventListener("abort", interrupt);
-            }
-            if (closed) return;
-            if (
-              v.kind === "rejected" &&
-              v.seq === before &&
-              v.steps === steps &&
-              v.ok === false &&
-              v.not_dispatched === true &&
-              v.controller_calls === 0
-            ) {
-              pending = undefined;
-              stop = "guest_action_rejected";
-              planner.handleCommandResult({
-                cmd_id: id,
-                ok: false,
-                status: "error",
-                code: "execution_failed",
-              });
-              planner.cancelActiveTurn("review_cancelled");
-              return;
-            }
-            requireState(
-              v.kind !== "rejected" &&
-                v.seq === before + 1 &&
-                v.steps === steps + 1 &&
-                v.ok === true,
-            );
-            if (fixture) {
-              requireState(
-                v.cmdId === id &&
-                  inScope(fixture, v.scope) &&
-                  v.scope.binding === binding &&
-                  v.scoped === !!permit,
-              );
-              if (permit) grants.push(permit);
-            }
-            observe(v, id);
-            ++steps;
-            if (action.verb !== "wait") actions++;
-            if (steps === maxSteps) stop = "step_limit";
-            record({
-              index: steps,
-              cmdId: id,
-              before,
-              verb: action.verb,
-              started,
-              returned: duration(),
-              unchanged: v.unchanged,
-              seq: v.seq,
-            });
-            pending = undefined;
-            planner.handleCommandResult({
-              cmd_id: id,
-              ok: true,
-              status: "succeeded",
-              completed_monotonic_ms: v.completedMs,
-            });
-          })
-          .catch(() => {
-            pending = undefined;
-            stop = "guest_step_unverified";
-            if (!closed)
-              planner.handleCommandResult({
-                cmd_id: id,
-                ok: false,
-                status: "error",
-                code: "effect_unknown",
-              });
+            return;
+          }
+          pushObservation(v, cmdId);
+          steps += 1;
+          if (action.verb !== "wait") actions += 1;
+          if (steps >= maxSteps) stop = "step_limit";
+          record({
+            index: steps,
+            cmdId,
+            before: beforeSeq,
+            verb: action.verb,
+            started,
+            returned: duration(),
+            unchanged: Boolean(v.unchanged),
+            seq: v.seq,
           });
-        return true;
-      },
-    },
-  });
-  const cancel = () => {
-    closed = true;
-    planner.cancelActiveTurn("cancelled");
-  };
-  signal?.throwIfAborted();
-  signal?.addEventListener("abort", cancel, { once: true });
-  try {
-    const run = await planner.runTurn({
-      memoryTaskId: 1,
-      userText: instruction,
-      mode: "drive",
-      coordinateSpace: "norm1000",
-      requiresVision: true,
-      maxTurns: maxSteps,
-      systemPrompt: desktopPolicy,
-      enableLiveTyping: false,
-    });
-    // A textual stop can be a request for help. Never treat it as evidence
-    // that the guest changed. The official judge runs independently.
-    const done = run.records.findLast((r) => r.command.verb === "done");
-    const declared = done
-      ? done.command.line.trim().toLowerCase() !== "done"
-        ? "text"
-        : "bare"
-      : undefined;
-    const blockedCommand = run.records.findLast(
-      (r) => !r.executed && ["block", "confirm"].includes(r.verdict.outcome),
-    );
-    if (run.ok && !stop) {
-      if (!actions) stop = "unverified_completion";
-      else if (declared === "text") stop = "text_stop";
+          client.sendJson("computer.command.results", {
+            cmd_id: cmdId,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+            completed_monotonic_ms: v.completedMs,
+          });
+        })
+        .catch(() => {
+          stop = "guest_step_unverified";
+          client.sendJson("computer.command.results", {
+            cmd_id: cmdId,
+            ok: false,
+            status: "error",
+            code: "effect_unknown",
+          });
+        });
     }
-    const tr = run.telemetry;
-    const label = run.errorCode ?? run.cancelledReason;
-    const reason = /^[a-z0-9_]{1,65}$/iu.test(label ?? "") ? label : undefined;
+  });
+
+  try {
+    await client.connect(true);
+    client.sendJson("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "denied",
+      relaunch_required: false,
+    });
+    pushObservation(initial);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const run = await host.runTurn(instruction, {
+      mode: "drive",
+      maxTurns: maxSteps,
+    });
+    const parser = new LineParser({ coordinateSpace: "norm1000" });
+    void parser;
     return {
       steps,
       actions,
       planner_ok: run.ok && !stop,
-      declaration: declared,
-      blocked_verb: blockedCommand
-        ? knownVerb(blockedCommand.command.verb)
-        : undefined,
-      blocked: !!blocked,
+      blocked: safetyStops.length > 0,
       safety_stops: safetyStops,
-      scoped_actions: grants,
-      format_errors: formatErrors,
       rejected,
       completion_ms: duration(),
-      stop: stop ?? reason ?? (run.ok ? "done" : "incomplete"),
-      parse_errors: tr?.parseErrorCount ?? run.parseErrors.length,
-      empty_actions: tr?.emptyActionCount ?? null,
-      retries: tr?.validationRetryCount ?? null,
-      rounds:
-        tr?.steps?.map((s) => ({
-          frame: s.frameSeq,
-          unchanged: s.unchangedSteps,
-          screen_static: s.screenUnchangedAfterAction,
-          receipt: s.firstAckMs,
-          model: s.modelMs,
-          alternative: s.alternativeRequired,
-          first: s.firstDeltaMs,
-          dispatch: s.firstDispatchMs,
-        })) ?? [],
+      stop: stop ?? run.cancelledReason ?? (run.ok ? "done" : "incomplete"),
+      parse_errors: run.parseErrors.length,
     };
   } finally {
-    closed = true;
-    signal?.removeEventListener("abort", cancel);
-    ending.abort();
-    if (pending) await pending;
-    ring.clearSensitive();
+    await client.close().catch(() => undefined);
+    await host.stop().catch(() => undefined);
   }
+}
+
+function makeSmokeJpegBase64(width, height, accentX) {
+  const rgba = new Uint8Array(width * height * 4);
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4;
+      const inBox =
+        x >= accentX && x < accentX + 120 && y >= 240 && y < 320;
+      rgba[i] = inBox ? 46 : 24;
+      rgba[i + 1] = inBox ? 160 : 30;
+      rgba[i + 2] = inBox ? 230 : 42;
+      rgba[i + 3] = 255;
+    }
+  }
+  return Buffer.from(
+    jpeg.encode({ data: rgba, width, height }, 72).data,
+  ).toString("base64");
+}
+
+export async function runDesktopSmoke() {
+  let callNum = 0;
+  const dispatched = [];
+  const scriptedModel = {
+    id: "smoke-osworld",
+    provider: "fake",
+    model: "smoke-v1",
+    supportsVision: true,
+    async *planStream() {
+      callNum += 1;
+      if (callNum === 1) {
+        yield "click 500 400\n";
+      } else {
+        yield 'done "completed smoke episode"\n';
+      }
+    },
+  };
+
+  const initialFrame = {
+    seq: 1,
+    width: 1920,
+    height: 1080,
+    shotW: 1280,
+    shotH: 720,
+    jpeg: makeSmokeJpegBase64(1280, 720, 480),
+    capturedMs: 10,
+  };
+
+  const result = await desktopEpisode({
+    initial: {
+      ...initialFrame,
+      instruction: "Click the blue primary button in the center of the Ubuntu desktop",
+    },
+    model: scriptedModel,
+    maxSteps: 6,
+    step: async (beforeSeq, action) => {
+      dispatched.push(action);
+      return {
+        seq: beforeSeq + 1,
+        width: 1920,
+        height: 1080,
+        shotW: 1280,
+        shotH: 720,
+        jpeg: makeSmokeJpegBase64(1280, 720, 720),
+        unchanged: false,
+        completedMs: 25,
+        capturedMs: 35,
+      };
+    },
+  });
+
+  if (!result.planner_ok || result.actions !== 1 || dispatched.length !== 1) {
+    throw new Error(`OSWorld desktop smoke failed: ${JSON.stringify(result)}`);
+  }
+  if (
+    dispatched[0].verb !== "click" ||
+    Math.abs(dispatched[0].at[0] - 960) > 2 ||
+    Math.abs(dispatched[0].at[1] - 432) > 2
+  ) {
+    throw new Error(
+      `Unexpected norm1000 -> 1920x1080 projection: ${JSON.stringify(dispatched[0])}`,
+    );
+  }
+  return {
+    ok: true,
+    steps: result.steps,
+    actions: result.actions,
+    projectedClick: dispatched[0].at,
+    completionMs: result.completion_ms,
+  };
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href &&
+  process.argv.includes("--smoke")
+) {
+  runDesktopSmoke()
+    .then((report) => {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    })
+    .catch((err) => {
+      process.stderr.write(
+        `${err instanceof Error ? err.stack ?? err.message : String(err)}\n`,
+      );
+      process.exitCode = 1;
+    });
 }

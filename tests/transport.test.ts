@@ -13,13 +13,17 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   BINARY_KIND_JPEG,
   BINARY_KIND_MIC_PCM16,
+  BINARY_KIND_TTS_PCM16,
   SkydiveControlClient,
   SkydiveControlServer,
+  StdioCompanionTransport,
   WebSocketFrameDecoder,
   assertValidSocketPathLength,
   buildWindowsNamedPipePath,
   computeAcceptKey,
   createSecureSocketDir,
+  decodeBinaryFrame,
+  encodeBinaryFrame,
   encodeWebSocketFrame,
   generateAuthToken,
   isWindowsNamedPipePath,
@@ -397,6 +401,73 @@ describe("RFC6455 UDS transport & socket security", () => {
       expect(await rejectedReason).toBe("invalid_utf8");
     } finally {
       await server.close();
+    }
+  });
+
+  it("frames bidirectional binary audio (BINARY_KIND_TTS_PCM16 & BINARY_KIND_MIC_PCM16) over StdioCompanionTransport", async () => {
+    const childScript = [
+      'const chunks = [];',
+      'let authed = false;',
+      'let buf = Buffer.alloc(0);',
+      'process.stdin.on("data", (c) => {',
+      '  buf = Buffer.concat([buf, c]);',
+      '  while (buf.length > 0) {',
+      '    if (buf[0] === 0x0a || buf[0] === 0x0d) { buf = buf.subarray(1); continue; }',
+      '    if (buf[0] === 0x7b) {',
+      '      const nl = buf.indexOf(0x0a);',
+      '      if (nl < 0) return;',
+      '      const line = JSON.parse(buf.subarray(0, nl).toString("utf8"));',
+      '      buf = buf.subarray(nl + 1);',
+      '      if (!authed && line.token) {',
+      '        authed = true;',
+      '        process.stdout.write(JSON.stringify({id:"a1",seq:1,ts:Date.now(),type:"auth",data:{token:line.token,protocol_version:1,protocol_minor:1,app_version:"0.2.0",pid:process.pid}}) + "\\n");',
+      '      } else if (line.type === "session.stop") {',
+      '        process.exit(0);',
+      '      }',
+      '    } else {',
+      '      if (buf.length < 4) return;',
+      '      const len = buf.readUInt32BE(0);',
+      '      if (buf.length < 4 + len) return;',
+      '      const frame = buf.subarray(4, 4 + len);',
+      '      buf = buf.subarray(4 + len);',
+      '      // Echo back as BINARY_KIND_MIC_PCM16 (kind = 2)',
+      '      const out = Buffer.allocUnsafe(4 + len);',
+      '      out.writeUInt32BE(len, 0);',
+      '      frame.copy(out, 4);',
+      '      out[4] = 2;',
+      '      process.stdout.write(out);',
+      '    }',
+      '  }',
+      '});',
+    ].join("\n");
+
+    const transport = new StdioCompanionTransport({
+      executablePath: process.execPath,
+      args: ["-e", childScript],
+    });
+    try {
+      const authedP = new Promise<void>((resolve) => {
+        transport.once("authenticated", () => resolve());
+      });
+      const echoedP = new Promise<{ kind: number; payload: Uint8Array }>((resolve) => {
+        transport.once("binary", (frame: { kind: number; payload: Uint8Array }) =>
+          resolve(frame),
+        );
+      });
+      await transport.start();
+      await authedP;
+      const samplePcm = new Uint8Array([0x12, 0x34, 0x56, 0x78]);
+      expect(decodeBinaryFrame(encodeBinaryFrame(BINARY_KIND_TTS_PCM16, 42, 9, samplePcm)).kind).toBe(
+        BINARY_KIND_TTS_PCM16,
+      );
+      expect(
+        transport.sendBinary(BINARY_KIND_TTS_PCM16, 42, 9, samplePcm),
+      ).toBe(true);
+      const echoed = await echoedP;
+      expect(echoed.kind).toBe(BINARY_KIND_MIC_PCM16);
+      expect([...echoed.payload]).toEqual([0x12, 0x34, 0x56, 0x78]);
+    } finally {
+      await transport.close();
     }
   });
 });

@@ -61,5 +61,14 @@ pub trait Backend: Sized {
         Ok(())
     }
     fn set_confirm_pending(&mut self, _pending: bool) {}
+    fn mic_control(&mut self, _action: &str) -> Result<&'static str> {
+        Ok("unavailable")
+    }
+    fn poll_mic(&mut self) -> Vec<Vec<u8>> {
+        Vec::new()
+    }
+    fn push_tts_pcm(&mut self, _pcm16_le_24k: &[u8]) {}
+    fn clear_tts(&mut self) {}
+    fn hud_event(&mut self, _kind: &str, _data: &Value) {}
 }
 pub mod image;

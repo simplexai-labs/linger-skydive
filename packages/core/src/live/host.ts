@@ -2453,6 +2453,181 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   /**
+   * Captures a sanitized desktop snapshot (or 4K `roi` inspect crop) for MCP / Host-Bridge callers.
+   * Fail-closed when privacy hold or `secure_input` is active.
+   */
+  async captureSnapshot(
+    options: {
+      readonly roi?: readonly [number, number, number, number];
+      readonly coordinateSpace?: ResolvedCoordinateSpace;
+      readonly waitMs?: number;
+      readonly signal?: AbortSignal;
+    } = {},
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly seq: number;
+        readonly width: number;
+        readonly height: number;
+        readonly jpegBase64: string;
+        readonly source: "full_frame" | "companion_inspect" | "frame_crop";
+        readonly frontmostBundleId?: string;
+        readonly cursor?: { readonly x: number; readonly y: number };
+        readonly axElementCount: number;
+      }
+    | {
+        readonly ok: false;
+        readonly error: string;
+      }
+  > {
+    if (this.#privacyHoldActive || this.#screenSuspended) {
+      return { ok: false, error: "privacy_suppressed" };
+    }
+    if (this.#capturePowerState !== "active") {
+      this.wakeCapture("mcp_snapshot");
+    }
+    let frame = this.#frameStore.latest();
+    const waitMs = Math.max(0, Math.min(10_000, options.waitMs ?? 1_500));
+    if (!frame && waitMs > 0) {
+      const deadline = Date.now() + waitMs;
+      while (!frame && Date.now() < deadline && !options.signal?.aborted) {
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 25);
+          t.unref?.();
+        });
+        frame = this.#frameStore.latest();
+      }
+    }
+    if (this.#privacyHoldActive || this.#screenSuspended) {
+      return { ok: false, error: "privacy_suppressed" };
+    }
+    if (!frame) {
+      return { ok: false, error: "no_frame_available" };
+    }
+    if (frame.secureInput === true) {
+      return { ok: false, error: "secure_input" };
+    }
+
+    const meta = this.#executor.latestFrameMeta;
+    const axCount = this.#executor.latestAxElements?.elements.length ?? 0;
+
+    if (options.roi) {
+      const abortCtrl = new AbortController();
+      const sig = options.signal ?? abortCtrl.signal;
+      const roiRes = await this.#inspectRoiRegion({
+        rect: options.roi,
+        coordinateSpace:
+          options.coordinateSpace ?? this.#resolveEffectiveCoordinateSpace(),
+        frame,
+        signal: sig,
+      });
+      if (!roiRes) {
+        return { ok: false, error: "roi_inspect_unavailable" };
+      }
+      return {
+        ok: true,
+        seq: frame.seq,
+        width: roiRes.width,
+        height: roiRes.height,
+        jpegBase64: Buffer.from(
+          roiRes.jpeg.buffer,
+          roiRes.jpeg.byteOffset,
+          roiRes.jpeg.byteLength,
+        ).toString("base64"),
+        source: roiRes.source,
+        ...(meta?.frontmost_bundle_id
+          ? { frontmostBundleId: meta.frontmost_bundle_id }
+          : {}),
+        ...(meta?.cursor ? { cursor: meta.cursor } : {}),
+        axElementCount: axCount,
+      };
+    }
+
+    return {
+      ok: true,
+      seq: frame.seq,
+      width: frame.width,
+      height: frame.height,
+      jpegBase64: Buffer.from(
+        frame.jpeg.buffer,
+        frame.jpeg.byteOffset,
+        frame.jpeg.byteLength,
+      ).toString("base64"),
+      source: "full_frame",
+      ...(meta?.frontmost_bundle_id
+        ? { frontmostBundleId: meta.frontmost_bundle_id }
+        : {}),
+      ...(meta?.cursor ? { cursor: meta.cursor } : {}),
+      axElementCount: axCount,
+    };
+  }
+
+  /**
+   * Executes a single validated Skydive DSL command line directly through
+   * `CompanionExecutor` + `SafetyGate` + AX/UIA snapping without an extra VLM hop.
+   */
+  async executeDirectActionLine(
+    rawLine: string,
+    options: { readonly signal?: AbortSignal } = {},
+  ): Promise<{
+    readonly ok: boolean;
+    readonly verb?: string;
+    readonly error?: string;
+    readonly landing?: readonly [number, number];
+  }> {
+    if (this.#privacyHoldActive || this.#screenSuspended) {
+      return { ok: false, error: "privacy_suppressed" };
+    }
+    const trimmed = rawLine.trim();
+    const cmd = parseLiveCommand(trimmed);
+    if (!cmd) {
+      return { ok: false, error: "invalid_command_syntax" };
+    }
+    if (cmd.kind === "control") {
+      if (cmd.verb === "wait") {
+        const ms = Math.max(10, Math.min(10_000, Number(cmd.args.ms ?? 250)));
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, ms);
+          t.unref?.();
+        });
+        return { ok: true, verb: "wait" };
+      }
+      return { ok: true, verb: cmd.verb };
+    }
+    if (cmd.kind === "gui" && this.#settings.mode === "guide") {
+      return { ok: false, verb: cmd.verb, error: "guide_mode_readonly" };
+    }
+    const controller = new AbortController();
+    const onExternalAbort = (): void => controller.abort();
+    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+    this.#directActionAbort = controller;
+    const exec = this.#customExecutor ?? this.#executor;
+    exec.beginTask();
+    try {
+      const res = await exec.execute(
+        cmd,
+        this.#frameStore.latest(),
+        controller.signal,
+      );
+      if (res.ok) {
+        this.#loop.history.recordActionResult(0, res);
+      }
+      return {
+        ok: res.ok,
+        verb: cmd.verb,
+        ...(res.error !== undefined ? { error: res.error } : {}),
+        ...(res.landing !== undefined ? { landing: res.landing } : {}),
+      };
+    } finally {
+      options.signal?.removeEventListener("abort", onExternalAbort);
+      await exec.endTask().catch(() => undefined);
+      if (this.#directActionAbort === controller) {
+        this.#directActionAbort = undefined;
+      }
+    }
+  }
+
+  /**
    * Queries the AES-256-GCM `EpisodicTimelineVault` backing `LiveHistory`
    * (scanning lightweight summaries only and decrypting `<= 6` matched JPEG blobs).
    */
