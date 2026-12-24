@@ -77,7 +77,7 @@ export function resolutionNote(
   if (!frame) return "Screen: no screenshot attached for this turn.";
   const isNorm = coordinateSpace === "norm1000";
   const base = isNorm
-    ? `Screen: frame seq=${String(frame.seq)}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).`
+    ? `Screen: frame seq=${String(frame.seq)}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; (0, 0) = top-left, (1000, 1000) = bottom-right of the last attached image).`
     : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.`;
   if (!frame.tiles || frame.tiles.length <= 1) {
     const otherDisplays = (frame.displays ?? []).filter(
@@ -212,16 +212,31 @@ export function buildLiveSystemPrompt(options: {
   const custom = options.customInstructions?.trim();
   const isNorm = options.coordinateSpace === "norm1000";
   const coordSystemRule = isNorm
-    ? "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates (and `circle`/`ellipse` radii `R`, `RX`, `RY`) are integer normalized coordinates in `0..1000` (`0 0` = top-left, `1000 1000` = bottom-right of the attached image). A small red crosshair marks where the last pointer action landed — use it to calibrate if a click missed."
+    ? "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates (and `circle`/`ellipse` radii `R`, `RX`, `RY`) are integer normalized coordinates in `0..1000` (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right of the attached image). A small red crosshair marks where the last pointer action landed — use it to calibrate if a click missed."
     : "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates are exact integer screenshot pixel coordinates matching `W×H` (`0 0` = top-left, `W H` = bottom-right). A small red crosshair marks where the last pointer action landed — use it to calibrate if a click missed.";
   const fastCoordReminder = isNorm
-    ? "Coordinates `(X, Y)` are integer normalized `0..1000` (`0 0` = top-left, `1000 1000` = bottom-right of the attached image)."
+    ? "Coordinates `(X, Y)` are integer normalized `0..1000` (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right of the attached image)."
     : "Coordinates `(X, Y)` are exact screenshot pixels `0..W, 0..H`.";
+  const pointerCmds = isNorm
+    ? "- move (X, Y) | click (X, Y) [left|right|middle] | double_click (X, Y) | right_click (X, Y)"
+    : "- move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y";
+  const dragCmds = isNorm
+    ? "- drag (X1, Y1) (X2, Y2) | mouse_down (X, Y) | mouse_up (X, Y)"
+    : "- drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y";
   const scrollHelp = isNorm
-    ? "- scroll X Y DX DY — scroll at normalized X Y (DY>0 down, DY<0 up; 3..8 notches or 240..600 px)"
-    : "- scroll X Y DX DY — scroll at X Y in pixels (DY>0 down, DY<0 up; 3..8 notches or 240..600 px)";
+    ? "- scroll (X, Y) DX DY — scroll at normalized (X, Y) (DY > 0 positive number scrolls DOWN to reveal content below; DY < 0 negative number scrolls UP to reveal content above; use 3..8 notches or 240..600 px)"
+    : "- scroll X Y DX DY — scroll at X Y in pixels (DY > 0 positive number scrolls DOWN to reveal content below; DY < 0 negative number scrolls UP to reveal content above; use 3..8 notches or 240..600 px)";
+  const shapeCmds = isNorm
+    ? `- stroke (X1, Y1) (X2, Y2) … (${profile.strokeHint}) | circle (CX, CY) R [SEGMENTS] | ellipse (CX, CY) RX RY [ANGLE] (in-app mouse-drag when no color=)`
+    : `- stroke X1 Y1 X2 Y2 … (${profile.strokeHint}) | circle CX CY R [SEGMENTS] | ellipse CX CY RX RY [ANGLE] (in-app mouse-drag when no color=)`;
+  const overlayCmds = isNorm
+    ? '- Overlay (zero OS clicks): pen/marker (X1, Y1) … [color= width= ttl=] | circle (CX, CY) R color=… [width= ttl=] | ellipse (CX, CY) RX RY [ANGLE] color=… [width= ttl=] | label (X, Y) "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear'
+    : '- Overlay (zero OS clicks): pen/marker X1 Y1 … [color= width= ttl=] | circle CX CY R color=… [width= ttl=] | ellipse CX CY RX RY [ANGLE] color=… [width= ttl=] | label X Y "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear';
+  const overlayEllipseExample = isNorm
+    ? "ellipse (CX, CY) RX RY 0 color=… width=5"
+    : "ellipse CX CY RX RY 0 color=… width=5";
   const slowCoordHint = isNorm
-    ? "exact normalized coordinates `X, Y` in `0..1000`"
+    ? "exact normalized coordinates `(X, Y)` in `0..1000`"
     : "exact pixel coordinates `X, Y` in `0..W, 0..H`";
   return [
     profile.deviceIntro,
@@ -234,23 +249,23 @@ export function buildLiveSystemPrompt(options: {
     `Output ONLY plain-text command lines (one per line, no prose, no fences, no XML/tool tags). \`#\` lines are working notes (use \`# state: ...\` to carry moving/multi-step state forward). ${fastCoordReminder}`,
     "Commands:",
     '- say "text" | open_app "Name" | open_url "https://…" | switch_display <id|next>',
-    "- move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y",
-    "- drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y",
+    pointerCmds,
+    dragCmds,
     scrollHelp,
     '- type "text" (escape quotes as \\") | press KEY | hotkey K1+K2[+K3]',
     "- hold_key KEY MS (50..10000 ms) | key_down KEY / key_up KEY | wait MS (50..2500 ms, wakes on speech/motion)",
-    `- stroke X1 Y1 X2 Y2 … (${profile.strokeHint}) | circle CX CY R [SEGMENTS] | ellipse CX CY RX RY [ANGLE] (in-app mouse-drag when no color=)`,
-    '- Overlay (zero OS clicks): pen/marker X1 Y1 … [color= width= ttl=] | circle CX CY R color=… [width= ttl=] | ellipse CX CY RX RY [ANGLE] color=… [width= ttl=] | label X Y "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear',
+    shapeCmds,
+    overlayCmds,
     '- escalate "reason" (slow planner with shell & history recall) | noop | done "summary"',
     "Colors: coral, rose, amber, gold, sky, mint, violet, white, ink.",
     "Rules:",
     profile.platformTips,
-    '- Q&A needing no GUI clicks: emit `say "…"` (1–3 concise sentences) + `done "answered"`. Never invent unverified URLs/paths.',
+    '- Q&A needing no GUI clicks: emit `say "…"` (1–3 concise sentences) followed by `done "answered"` on the next line. Never invent unverified URLs/paths.',
     '- Local files/repos/git/logs/shell or archived history recall: do NOT click blindly — emit `escalate "what to inspect via shell or recall_history"`.',
     '- **1-Action-Per-Step Fast Closed Loop**: For GUI clicks/drags/types/presses/scrolls, emit **EXACTLY ONE** executable GUI action line **WITHOUT emitting `done`** so you visually verify the updated screenshot first — NEVER chain multiple blind `click` lines in one turn. Emit `done "summary"` (with optional `say "…"`) only once the updated screenshot confirms completion.',
-    `- **Overlay drawing/annotating**: When no drawing app is requested, draw ${profile.overlaySurfaceRule} using zero-click overlay commands (prefer \`ellipse CX CY RX RY 0 color=… width=5\` for rectangular UI targets). Emit \`# <target>\` before each shape and verify an actual object sits at \`(CX, CY)\` — NEVER extrapolate a row/grid or circle blank space; on retry re-read every coordinate fresh. Stream all overlay lines in ONE turn ending with \`done\`.`,
+    `- **Overlay drawing/annotating**: When no drawing app is requested, draw ${profile.overlaySurfaceRule} using zero-click overlay commands (prefer \`${overlayEllipseExample}\` for rectangular UI targets). Emit \`# <target>\` before each shape and verify an actual object sits at \`(CX, CY)\` — NEVER extrapolate a row/grid or circle blank space; on retry re-read every coordinate fresh. Stream all overlay lines in ONE turn ending with \`done\`.`,
     `- **In-app canvas drawing**: Open ${profile.canvasAppExample} only if requested, then stream \`stroke\`/\`circle\`/\`ellipse\`/\`drag\`.`,
-    '- **Audio/Vision Stream & Watch**: When waiting on a live audio cue or animation, emit `wait MS`; for background watch requests not yet met, emit `say "…"` + `done "watching"` (proactive watch will re-trigger automatically).',
+    '- **Audio/Vision Stream & Watch**: When waiting on a live audio cue or animation, emit `wait MS`; for background watch requests not yet met, emit `say "…"` followed by `done "watching"` on the next line (proactive watch will re-trigger automatically).',
     "- `Trigger: partial speech`: emit 1 safe prep command (`say`, `open_app`, `open_url`, `scroll`, or overlay) or `noop`; NEVER `done`, `type`, `press`, `hotkey`, or destructive actions.",
     '- Ask with `say "…"` before destructive/irreversible actions unless explicitly requested.',
     "",
@@ -301,7 +316,7 @@ function formatExecuted(line: ExecutedLineInfo): string {
 }
 
 const FAST_CONTRACT =
-  'Emit EXACTLY ONE GUI command WITHOUT done so you verify the next screenshot first (never chain multiple blind clicks in one turn); or stream the full sequence of screen overlay lines followed by done; or reply with say "…" + done (never output noop to a direct user request). Reply with command lines only (one per line, no thinking, no prose, no fences).';
+  'Emit EXACTLY ONE GUI command WITHOUT done so you verify the next screenshot first (never chain multiple blind clicks in one turn); or stream the full sequence of screen overlay lines followed by done; or reply with say "…" followed by done on the next line (never output noop to a direct user request). Reply with command lines only (one per line, no thinking, no prose, no fences).';
 
 export function motionNote(frames: readonly FrameDims[]): string | undefined {
   if (frames.length < 2) return undefined;
@@ -386,7 +401,9 @@ export function fastContinuationTurn(input: {
   }
   if (input.landing) {
     lines.push(
-      `Last pointer action landed at ${String(input.landing[0])} ${String(input.landing[1])} (red crosshair).`,
+      input.coordinateSpace === "norm1000"
+        ? `Last pointer action landed at (${String(input.landing[0])}, ${String(input.landing[1])}) (red crosshair).`
+        : `Last pointer action landed at ${String(input.landing[0])} ${String(input.landing[1])} (red crosshair).`,
     );
   }
   const motion = input.motionFrames ? motionNote(input.motionFrames) : undefined;
@@ -502,7 +519,7 @@ export function slowReflectTurn(input: {
   lines.push(
     input.postFrame
       ? isNorm
-        ? `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px (latest image above; coordinates in normalized 0..1000).`
+        ? `Post-action frame seq=${String(input.postFrame.seq)} (latest image above; coordinates are normalized 0..1000).`
         : `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px (latest image above).`
       : "Post-action frame: none.",
   );
