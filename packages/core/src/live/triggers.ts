@@ -825,9 +825,11 @@ export class LiveTriggerRouter {
       return { action: "stale_partial" };
     this.#lastApp = route.app;
     this.#receipt = undefined;
-    const ok = await this.#runInstantTracked(command, text);
+    const ok = await this.#runInstantTracked(command, text, () => {
+      if (generation === this.#utteranceId && this.#lastApp === route.app)
+        this.#receipt = { app: route.app, command };
+    });
     if (ok && generation === this.#utteranceId && this.#lastApp === route.app) {
-      this.#receipt = { app: route.app, command };
       return { action: "executed_instant", command };
     }
     return { action: "blocked_partial" };
@@ -836,6 +838,7 @@ export class LiveTriggerRouter {
   async #runInstantTracked(
     command: LiveCommand,
     cleanedPartial: string,
+    onConfirmed?: () => void,
   ): Promise<boolean> {
     const executor = this.#instantExecutor;
     if (!executor) return false;
@@ -851,6 +854,9 @@ export class LiveTriggerRouter {
       ok =
         (await executor(command, cleanedPartial, abort.signal)) !== false &&
         !abort.signal.aborted;
+      // Publish the receipt before resolving the same promise awaited by the
+      // final transcript, even when the executor is still busy at endpoint.
+      if (ok) onConfirmed?.();
     })().catch(() => {
       this.#logger?.warn?.("skydive.live.instant_failed", {});
     });

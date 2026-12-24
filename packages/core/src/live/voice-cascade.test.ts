@@ -70,6 +70,61 @@ describe("Streaming voice ownership", () => {
       "打开日历查看周四的会议",
     );
   });
+  it.each([true, false])(
+    "waits for a pending receipt before cutting the final prefix (ok=%s)",
+    async (ok) => {
+      const finals: string[] = [];
+      let release!: (ok: boolean) => void;
+      const receipt = new Promise<boolean>((resolve) => {
+        release = resolve;
+      });
+      const router = new LiveTriggerRouter({
+        platform: "macos",
+        loop: {
+          state: "idle",
+          lastActionFinishedAt: 0,
+          async submitTask(text) {
+            finals.push(text);
+            return {
+              type: "task.completed",
+              taskId: "final",
+              kind: "task",
+              status: "completed",
+              steps: 0,
+              totalMs: 0,
+              cacheHitRatio: 0,
+            };
+          },
+          async submitPartial() {
+            throw new Error("unexpected speculative action");
+          },
+          async submitScreenWatch() {
+            throw new Error("unexpected watch");
+          },
+          pushLive() {},
+        },
+        instantExecutor: () => receipt,
+      });
+      const text = "打开日历，然后查周四的会议";
+      await router.onPartialTranscript(text, {
+        utterance_id: 1,
+        revision: 1,
+        audio_end_ms: 200,
+        text,
+      });
+      const partial = router.onPartialTranscript(text, {
+        utterance_id: 1,
+        revision: 2,
+        audio_end_ms: 400,
+        text,
+      });
+      const final = router.onFinalTranscript(text);
+      expect(finals).toEqual([]);
+      release(ok);
+      await Promise.all([partial, final]);
+      expect(finals).toEqual([ok ? "查周四的会议" : text]);
+    },
+  );
   it("retains the complete final request on a failed receipt", async () => {
     const s = setup(undefined, false);
     await s.part("打开日历", 1);
