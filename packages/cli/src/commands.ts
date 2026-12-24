@@ -722,7 +722,9 @@ export async function runServe(
       env.SKYDIVE_SETTINGS_ENABLED === "1" ||
       (companion && env.SKYDIVE_SETTINGS_ENABLED !== "0")
     )
-      bridge = await startSettingsSocket(engine, { onReady: showGuide });
+      bridge = await startSettingsSocket(engine, {
+        onReady: opts.hostIpc ? undefined : showGuide,
+      });
     if (opts.hostIpc) {
       const initialProvision: SkydiveHostProvisionPayload =
         provision ??
@@ -760,8 +762,10 @@ export async function runServe(
         provider: engine.getSettingsState().provider,
       };
       if (companion) {
-        engine.open();
-        showGuide();
+        if (!opts.hostIpc) {
+          engine.open();
+          showGuide();
+        }
         readyLine.companion_pid = child?.pid;
       } else if (stdioTransport) {
         readyLine.companion_pid = stdioTransport.pid;
