@@ -489,9 +489,10 @@ impl Guard<'_> {
             0,
         )])?;
         let posted = Instant::now();
-        while prior != p && cursor()? == prior && posted.elapsed() < Duration::from_millis(30) {
+        while prior != p && cursor()? == prior && posted.elapsed() < Duration::from_millis(25) {
             self.check(Some(p))?;
-            thread::sleep(Duration::from_millis(1));
+            std::hint::spin_loop();
+            thread::yield_now();
         }
         self.on_target(p)
     }
@@ -564,15 +565,22 @@ impl Guard<'_> {
             self.verify(Some(end), None)?;
         }
         self.move_to(start)?;
-        self.wait(10)?;
+        self.wait(6)?;
         self.verify(Some(start), None)?;
         self.on_target(start)?;
         held.down(Button::Left, self, Some(start))?;
-        self.wait(8)?;
-        for &pt in &waypoints[1..] {
+        let tail = &waypoints[1..];
+        let count = tail.len().max(1);
+        let pause_a = count / 3;
+        let pause_b = (2 * count) / 3;
+        for (idx, &pt) in tail.iter().enumerate() {
             self.check(Some(pt))?;
             self.move_to(pt)?;
-            thread::sleep(Duration::from_millis(3));
+            if count >= 6 && (idx == pause_a || idx == pause_b) {
+                thread::sleep(Duration::from_millis(1));
+            } else {
+                thread::yield_now();
+            }
             self.hooks.check()?;
         }
         self.on_target(end)?;

@@ -332,4 +332,134 @@ describe("linger-skydive mcp server", () => {
     const parsed = JSON.parse(jsonPart) as JsonRpcResponse;
     expect(parsed.id).toBe("cl-1");
   });
+
+  it("serializes computer_action against active proactive watch turns without lease_preempted races", async () => {
+    const host = new LiveSkydiveHost({
+      dbPath: ":memory:",
+      enableHostDirectOpen: false,
+      settings: {
+        mode: "drive",
+        coordinateSpace: "norm1000",
+        provider: "fake",
+        modelName: "fake-v1",
+      },
+      liveModel: {
+        async *streamFast(
+          _messages: readonly unknown[],
+          signal?: AbortSignal,
+        ) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(resolve, 160);
+            signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                resolve();
+              },
+              { once: true },
+            );
+          });
+          yield "noop\n";
+        },
+        async completeSlow() {
+          return {
+            content:
+              '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}',
+            elapsedMs: 1,
+          };
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 65536;
+        },
+      },
+    });
+    host.addProactiveWatch("notify when upload dialog finishes");
+    const socketPath = await host.start();
+    onTestFinished(() => host.stop());
+
+    const client = new SkydiveControlClient({
+      socketPath,
+      authToken: host.authToken,
+      appVersion: "0.2.0-test",
+      capabilities: ["safety_guardian_v1"],
+    });
+    let seq = 1;
+    const pushFrame = (): void => {
+      client.sendJson("media.frame.meta", {
+        seq,
+        frame_gen: 0,
+        display_id: 1,
+        width: 32,
+        height: 32,
+        scale: 1,
+        active_display_rect: [0, 0, 1280, 720],
+        displays: [
+          { display_id: 1, rect: [0, 0, 1280, 720], scale: 1, is_active: true },
+        ],
+        frontmost_bundle_id: "com.example.notepad",
+        frontmost_app: "Notepad",
+        cursor: { x: 100, y: 100 },
+      });
+      client.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, makeTestJpeg());
+    };
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        seq += 1;
+        client.sendJson("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+          post_state: { settled_frame_seq: seq },
+        });
+        pushFrame();
+      }
+    });
+    await client.connect(true);
+    onTestFinished(() => client.close());
+    client.sendJson("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    pushFrame();
+
+    // Kick off an active background loop turn (`wait 400`) and immediately call MCP computer_action
+    const bgTurn = host.runTurn("wait briefly");
+    await new Promise((r) => setTimeout(r, 25));
+
+    const session = new SkydiveMcpSession({ host });
+    const [r1, r2] = await Promise.all([
+      session.handleRequest({
+        jsonrpc: "2.0",
+        id: "race-1",
+        method: "tools/call",
+        params: {
+          name: "computer_action",
+          arguments: { command: "click 500 470" },
+        },
+      }),
+      session.handleRequest({
+        jsonrpc: "2.0",
+        id: "race-2",
+        method: "tools/call",
+        params: {
+          name: "computer_action",
+          arguments: { command: "move 300 300" },
+        },
+      }),
+    ]);
+    await bgTurn.catch(() => undefined);
+
+    const p1 = JSON.parse(
+      (r1?.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { ok: boolean; error?: string };
+    const p2 = JSON.parse(
+      (r2?.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { ok: boolean; error?: string };
+    expect(p1).toMatchObject({ ok: true });
+    expect(p2).toMatchObject({ ok: true });
+  });
 });

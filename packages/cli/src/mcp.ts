@@ -673,6 +673,7 @@ export async function runMcpServer(
       coordinateSpace,
     },
   });
+  host.setProactiveWatchEnabled(argv.includes("--proactive-watch"));
 
   const endpoint = await host.start();
   let macChild: ChildProcess | undefined;

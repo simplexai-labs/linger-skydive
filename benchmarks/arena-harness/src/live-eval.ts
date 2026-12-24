@@ -166,6 +166,7 @@ export interface LiveEvalPage {
   dismissAgentGuide(): Promise<string>;
   extractPageContext(): Promise<ArenaPageContext>;
   inspectCompletion(): Promise<ArenaCompletionSignal>;
+  settleInterruptedLadder?(): Promise<boolean>;
   screenshotJpeg(quality?: number): Promise<Uint8Array>;
   mouseClick(
     x: number,
@@ -269,6 +270,15 @@ export interface LiveEvalSummary {
   readonly coordinateSpace?: ResolvedCoordinateSpace;
   readonly audioMode?: ArenaEvalAudioMode;
   readonly arenaMode?: ArenaEvalGameMode;
+  readonly voiceTriage?: {
+    readonly stop: number;
+    readonly drop: number;
+    readonly steer: number;
+    readonly new_task: number;
+    readonly holdCount: number;
+    readonly holdBypassCount: number;
+    readonly holdDurationP95Ms: number;
+  };
   readonly model: string;
   readonly lang: ArenaLocale;
   readonly seed: string;
@@ -1958,6 +1968,11 @@ export function formatLiveEvalReportMarkdown(
     ...(summary.arenaMode || summary.audioMode
       ? [
           `- **Arena Mode**: \`${summary.arenaMode ?? "ladder"}\` | **Audio Mode**: \`${summary.audioMode ?? "acoustic-live"}\``,
+        ]
+      : []),
+    ...(summary.voiceTriage
+      ? [
+          `- **Voice Triage**: stop=${String(summary.voiceTriage.stop)}, drop=${String(summary.voiceTriage.drop)}, steer=${String(summary.voiceTriage.steer)}, new_task=${String(summary.voiceTriage.new_task)}, holds=${String(summary.voiceTriage.holdCount)}, bypasses=${String(summary.voiceTriage.holdBypassCount)}, hold_p95=${String(Math.round(summary.voiceTriage.holdDurationP95Ms))} ms`,
         ]
       : []),
     `- **Locale**: \`${summary.lang}\``,
@@ -3716,7 +3731,21 @@ export async function runArenaLiveEval(
               : fallbackCachedTokens;
           uncachedDailyTokensUsed = usageAcc.uncachedDailyTokensUsed;
 
-          const finalCompletion = await page.inspectCompletion();
+          let finalCompletion = await page.inspectCompletion();
+          if (
+            arenaMode === "ladder" &&
+            !finalCompletion.finished &&
+            finalCompletion.score === null &&
+            typeof page.settleInterruptedLadder === "function"
+          ) {
+            const settled = await page
+              .settleInterruptedLadder()
+              .catch(() => false);
+            if (settled) {
+              await page.waitForTimeout(120);
+              finalCompletion = await page.inspectCompletion();
+            }
+          }
           pageTextExcerpt = finalCompletion.pageTextExcerpt || pageTextExcerpt;
           if (finalCompletion.statusText) {
             arenaStatusText = finalCompletion.statusText;
@@ -3873,6 +3902,27 @@ export async function runArenaLiveEval(
   const ttftSamples = snapshots
     .map((s) => s.lastTtftMs)
     .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+  const voiceTriageAgg = {
+    stop: snapshots.reduce((acc, s) => acc + (s.voiceTriage?.stop ?? 0), 0),
+    drop: snapshots.reduce((acc, s) => acc + (s.voiceTriage?.drop ?? 0), 0),
+    steer: snapshots.reduce((acc, s) => acc + (s.voiceTriage?.steer ?? 0), 0),
+    new_task: snapshots.reduce(
+      (acc, s) => acc + (s.voiceTriage?.new_task ?? 0),
+      0,
+    ),
+    holdCount: snapshots.reduce(
+      (acc, s) => acc + (s.voiceTriage?.holdCount ?? 0),
+      0,
+    ),
+    holdBypassCount: snapshots.reduce(
+      (acc, s) => acc + (s.voiceTriage?.holdBypassCount ?? 0),
+      0,
+    ),
+    holdDurationP95Ms: snapshots.reduce(
+      (mx, s) => Math.max(mx, s.voiceTriage?.holdDurationP95Ms ?? 0),
+      0,
+    ),
+  };
 
   const summary: LiveEvalSummary = {
     totalTasks: taskResults.length,
@@ -3911,6 +3961,7 @@ export async function runArenaLiveEval(
     coordinateSpace: effectiveCoordinateSpace,
     audioMode,
     arenaMode,
+    voiceTriage: voiceTriageAgg,
     model: scrubSecrets(options.vlm.model, secrets),
     lang,
     seed,
@@ -4987,6 +5038,37 @@ export async function createPlaywrightLiveEvalBrowser(
           });
 
           return classifyCompletionFromSignals(raw);
+        },
+        async settleInterruptedLadder(): Promise<boolean> {
+          return page.evaluate(() => {
+            const g = globalThis as unknown as {
+              readonly document: {
+                querySelector(selector: string): {
+                  click?: () => void;
+                  getClientRects?: () => { readonly length: number };
+                } | null;
+              };
+            };
+            const stopBtn = g.document.querySelector(".result #stopRun");
+            if (
+              stopBtn &&
+              typeof stopBtn.click === "function" &&
+              (stopBtn.getClientRects?.().length ?? 1) > 0
+            ) {
+              stopBtn.click();
+              return true;
+            }
+            const exitBtn = g.document.querySelector("#exit");
+            if (
+              exitBtn &&
+              typeof exitBtn.click === "function" &&
+              (exitBtn.getClientRects?.().length ?? 1) > 0
+            ) {
+              exitBtn.click();
+              return Boolean(g.document.querySelector(".result > .big"));
+            }
+            return false;
+          });
         },
         async screenshotJpeg(quality = 80): Promise<Uint8Array> {
           return page.screenshot({ type: "jpeg", quality });

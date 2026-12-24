@@ -459,9 +459,13 @@ export class LiveTriggerRouter {
     readonly frame: LiveFrame;
     readonly deduplicated: boolean;
     readonly diffRatio: number;
+    readonly prevFrame?: LiveFrame;
   }): LiveFrameRouteOutcome {
     if (ingest.deduplicated) {
       return { action: "skipped_threshold" };
+    }
+    if (!ingest.prevFrame) {
+      return { action: "ignored" };
     }
     return this.onFrame(ingest.frame, ingest.diffRatio);
   }

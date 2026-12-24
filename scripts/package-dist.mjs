@@ -171,12 +171,15 @@ function stageNative(opts, nativeDir) {
         `staged-${opts.target}`,
       );
       if (!opts.skipNativeBuild) {
+        const macArch = opts.target === "darwin-x64" ? "x86_64" : "arm64";
         execFileSync(
           "bash",
           [
             path.join(ROOT, "scripts/package-macos-app.sh"),
             "--profile",
             "linger",
+            "--arch",
+            macArch,
             "--out",
             stagedOut,
             "--verify",

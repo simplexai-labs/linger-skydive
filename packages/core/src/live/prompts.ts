@@ -81,7 +81,7 @@ export function resolutionNote(
   if (!frame) return "Screen: no screenshot attached for this turn.";
   const isNorm = coordinateSpace === "norm1000";
   const base = isNorm
-    ? `Screen: frame seq=${String(frame.seq)}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; (0, 0) = top-left, (1000, 1000) = bottom-right of the last attached image).`
+    ? `Screen: frame seq=${String(frame.seq)}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).`
     : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.`;
   if (!frame.tiles || frame.tiles.length <= 1) {
     const otherDisplays = (frame.displays ?? []).filter(
@@ -216,31 +216,23 @@ export function buildLiveSystemPrompt(options: {
   const isNorm = options.coordinateSpace === "norm1000";
 
   const coordRule = isNorm
-    ? "- **Coordinate Frame (both gears)**: Every `(X, Y)` target (plus `circle`/`ellipse` radii `R`, `RX`, `RY`) uses integer normalized `0..1000` coordinates (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right of the latest frame). Post-action frames stamp a red crosshair at the actual pointer landing spot — inspect it to correct any offset."
-    : "- **Coordinate Frame (both gears)**: Every `(X, Y)` target uses exact integer screenshot pixels matching `W×H` (`0 0` = top-left, `W H` = bottom-right). Post-action frames stamp a red crosshair at the actual pointer landing spot — inspect it to correct any offset.";
+    ? "- **Coordinate Frame (both gears)**: Every `X Y` target (plus `circle`/`ellipse` radii `R`, `RX`, `RY`) uses integer normalized `0..1000` coordinates (`0 0` = top-left, `1000 1000` = bottom-right of the latest frame). Post-action frames stamp a red crosshair at the actual pointer landing spot — inspect it to correct any offset."
+    : "- **Coordinate Frame (both gears)**: Every `X Y` target uses exact integer screenshot pixels matching `W×H` (`0 0` = top-left, `W H` = bottom-right). Post-action frames stamp a red crosshair at the actual pointer landing spot — inspect it to correct any offset.";
   const reflexCoordSummary = isNorm
-    ? "All `(X, Y)` values are integer normalized `0..1000` (`(0, 0)` = top-left, `(1000, 1000)` = bottom-right)."
-    : "All `(X, Y)` values are integer screenshot pixels `0..W, 0..H`.";
-  const pointerDsl = isNorm
-    ? "- move (X, Y) | click (X, Y) [left|right|middle] | double_click (X, Y) | right_click (X, Y)"
-    : "- move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y";
-  const dragDsl = isNorm
-    ? "- drag (X1, Y1) (X2, Y2) | mouse_down (X, Y) | mouse_up (X, Y)"
-    : "- drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y";
+    ? "All `X Y` values are integer normalized `0..1000` (`0 0` = top-left, `1000 1000` = bottom-right)."
+    : "All `X Y` values are integer screenshot pixels `0..W, 0..H`.";
+  const pointerDsl =
+    "- move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y";
+  const dragDsl = "- drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y";
   const scrollDsl = isNorm
-    ? "- scroll (X, Y) DX DY — wheel scroll at normalized (X, Y) (DY > 0 positive number scrolls DOWN to reveal lower content; DY < 0 negative number scrolls UP to reveal upper content; typical step 3..8 notches or 240..600 px)"
+    ? "- scroll X Y DX DY — wheel scroll at normalized X Y (DY > 0 positive number scrolls DOWN to reveal lower content; DY < 0 negative number scrolls UP to reveal upper content; typical step 3..8 wheel notches)"
     : "- scroll X Y DX DY — wheel scroll at pixel X Y (DY > 0 positive number scrolls DOWN to reveal lower content; DY < 0 negative number scrolls UP to reveal upper content; typical step 3..8 notches or 240..600 px)";
-  const canvasShapeDsl = isNorm
-    ? `- stroke (X1, Y1) (X2, Y2) … (${profile.canvasDragNote}) | circle (CX, CY) R [SEGMENTS] | ellipse (CX, CY) RX RY [ANGLE] (canvas pointer-drag when \`color=\` is omitted)`
-    : `- stroke X1 Y1 X2 Y2 … (${profile.canvasDragNote}) | circle CX CY R [SEGMENTS] | ellipse CX CY RX RY [ANGLE] (canvas pointer-drag when \`color=\` is omitted)`;
-  const hudInkDsl = isNorm
-    ? '- HUD Ink (zero OS input): pen/marker (X1, Y1) … [color= width= ttl=] | circle (CX, CY) R color=… [width= ttl=] | ellipse (CX, CY) RX RY [ANGLE] color=… [width= ttl=] | label (X, Y) "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear'
-    : '- HUD Ink (zero OS input): pen/marker X1 Y1 … [color= width= ttl=] | circle CX CY R color=… [width= ttl=] | ellipse CX CY RX RY [ANGLE] color=… [width= ttl=] | label X Y "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear';
-  const hudEllipseCall = isNorm
-    ? "ellipse (CX, CY) RX RY 0 color=… width=5"
-    : "ellipse CX CY RX RY 0 color=… width=5";
+  const canvasShapeDsl = `- stroke X1 Y1 X2 Y2 … (${profile.canvasDragNote}) | circle CX CY R [SEGMENTS] | ellipse CX CY RX RY [ANGLE] (canvas pointer-drag when \`color=\` is omitted)`;
+  const hudInkDsl =
+    '- HUD Ink (zero OS input): pen/marker X1 Y1 … [color= width= ttl=] | circle CX CY R color=… [width= ttl=] | ellipse CX CY RX RY [ANGLE] color=… [width= ttl=] | label X Y "text" [color= bg=on|off ttl=] | caption "text" [ttl=] | clear';
+  const hudEllipseCall = "ellipse CX CY RX RY 0 color=… width=5";
   const arbiterCoordNote = isNorm
-    ? "normalized `(X, Y)` coordinates in `0..1000`"
+    ? "normalized `X Y` coordinates in `0..1000`"
     : "exact pixel coordinates `X, Y` in `0..W, 0..H`";
 
   return [
@@ -317,13 +309,10 @@ function header(
 function stepLine(
   step: number,
   maxSteps: number,
-  burst?: number,
-  maxBurst?: number,
+  _burst?: number,
+  _maxBurst?: number,
 ): string {
-  const base = `Step: ${String(step)}/${String(maxSteps)}`;
-  return burst !== undefined && maxBurst !== undefined
-    ? `${base} (reflex ${String(burst)}/${String(maxBurst)})`
-    : base;
+  return `Step: ${String(step)}/${String(maxSteps)}`;
 }
 
 function formatExecuted(line: ExecutedLineInfo): string {
@@ -428,9 +417,7 @@ export function fastContinuationTurn(input: {
   }
   if (input.landing) {
     lines.push(
-      input.coordinateSpace === "norm1000"
-        ? `Last pointer action landed at (${String(input.landing[0])}, ${String(input.landing[1])}) (red crosshair).`
-        : `Last pointer action landed at ${String(input.landing[0])} ${String(input.landing[1])} (red crosshair).`,
+      `Last pointer action landed at ${String(input.landing[0])} ${String(input.landing[1])} (red crosshair).`,
     );
   }
   const motion = input.motionFrames
@@ -442,7 +429,7 @@ export function fastContinuationTurn(input: {
   lines.push(...liveNotesBlock(input.liveNotes ?? []));
   if (input.activePlan) lines.push(`Active plan: ${input.activePlan}`);
   lines.push(
-    'Verify the newest frame and live notes. Once every part of the goal is visibly complete, emit done "brief summary".',
+    'Check the red crosshair on the newest frame first: if the target shifted or the red crosshair did not hit the target control, click/drag its current position. Emit done "brief summary" ONLY once the newest frame visually confirms the goal succeeded.',
     REFLEX_OUTPUT_CONTRACT,
   );
   return lines.join("\n");

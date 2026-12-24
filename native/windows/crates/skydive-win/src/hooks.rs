@@ -7,8 +7,8 @@ use std::{
     cell::{Cell, RefCell},
     mem::size_of,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
-        mpsc::{sync_channel, Receiver, SyncSender},
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering},
+        mpsc::{sync_channel, Receiver, SyncSender, TryRecvError},
         Arc,
     },
     thread::{self, JoinHandle},
@@ -176,6 +176,7 @@ pub struct Hooks {
     events: Receiver<Event>,
     signal: Arc<AtomicU8>,
     confirm_pending: Arc<AtomicBool>,
+    pump_hwnd: Arc<AtomicIsize>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -185,17 +186,20 @@ impl Hooks {
         let (tx, events) = sync_channel(16);
         let signal = Arc::new(AtomicU8::new(0));
         let confirm_pending = Arc::new(AtomicBool::new(false));
+        let pump_hwnd = Arc::new(AtomicIsize::new(0));
         let state = signal.clone();
         let pending = confirm_pending.clone();
+        let hwnd_slot = pump_hwnd.clone();
         let worker = thread::Builder::new()
             .name("input-guard".into())
-            .spawn(move || unsafe { pump(rx, tx, state, pending, held) })
+            .spawn(move || unsafe { pump(rx, tx, state, pending, hwnd_slot, held) })
             .map_err(|_| "takeover_unavailable")?;
         let hooks = Self {
             tasks,
             events,
             signal,
             confirm_pending,
+            pump_hwnd,
             worker: Some(worker),
         };
         hooks.active(false)?;
@@ -211,6 +215,17 @@ impl Hooks {
         self.tasks
             .try_send((task, send))
             .map_err(|_| "takeover_unavailable")?;
+        let raw_hwnd = self.pump_hwnd.load(Ordering::SeqCst);
+        if raw_hwnd != 0 {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
+                    WM_NULL,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
         recv.recv_timeout(Duration::from_millis(300))
             .map_err(|_| "takeover_unavailable")?
     }
@@ -268,6 +283,7 @@ unsafe fn pump(
     tx: SyncSender<Event>,
     signal: Arc<AtomicU8>,
     confirm_pending: Arc<AtomicBool>,
+    pump_hwnd: Arc<AtomicIsize>,
     held: Held,
 ) {
     let Ok(window) = CreateWindowExW(
@@ -286,6 +302,7 @@ unsafe fn pump(
     ) else {
         return;
     };
+    pump_hwnd.store(window.0 as isize, Ordering::SeqCst);
     SIGNAL.set(Some(signal.clone()));
     let mut shortcut = None;
     let mut pressed = None;
@@ -299,52 +316,62 @@ unsafe fn pump(
     };
     let mut msg = MSG::default();
     loop {
-        let delay = if hook.is_some() { 4 } else { 20 };
-        match rx.recv_timeout(Duration::from_millis(delay)) {
-            Ok((Task::Exit, reply)) => {
-                let _ = reply.send(Ok(()));
-                break;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Ok((Task::Active(enabled), reply)) => {
-                if let Some(h) = hook.take() {
-                    let _ = UnhookWindowsHookEx(h);
-                    let _ = register(window, false);
+        let mut exit_pump = false;
+        loop {
+            match rx.try_recv() {
+                Ok((Task::Exit, reply)) => {
+                    let _ = reply.send(Ok(()));
+                    exit_pump = true;
+                    break;
                 }
-                signal.store(0, Ordering::SeqCst);
-                let result = if enabled {
-                    let mut pt = POINT::default();
-                    PREVIOUS.set(None);
-                    ANCHOR.set(GetCursorPos(&mut pt).ok().map(|_| pt));
-                    register(window, true).and_then(|_| {
-                        let h =
-                            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0).map_err(|_| {
-                                let _ = register(window, false);
-                                "takeover_unavailable"
-                            })?;
-                        hook = Some(h);
+                Err(TryRecvError::Disconnected) => {
+                    exit_pump = true;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Ok((Task::Active(enabled), reply)) => {
+                    if let Some(h) = hook.take() {
+                        let _ = UnhookWindowsHookEx(h);
+                        let _ = register(window, false);
+                    }
+                    signal.store(0, Ordering::SeqCst);
+                    let result = if enabled {
+                        let mut pt = POINT::default();
+                        PREVIOUS.set(None);
+                        ANCHOR.set(GetCursorPos(&mut pt).ok().map(|_| pt));
+                        register(window, true).and_then(|_| {
+                            let h = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0).map_err(
+                                |_| {
+                                    let _ = register(window, false);
+                                    "takeover_unavailable"
+                                },
+                            )?;
+                            hook = Some(h);
+                            Ok(())
+                        })
+                    } else {
                         Ok(())
-                    })
-                } else {
-                    Ok(())
-                };
-                let _ = reply.send(result);
-            }
-            Ok((Task::Shortcut(text), reply)) => {
-                if shortcut.take().is_some() {
-                    let _ = UnregisterHotKey(None, 1);
+                    };
+                    let _ = reply.send(result);
                 }
-                pressed = None;
-                let result = accelerator(&text).and_then(|(mods, vk)| {
-                    RegisterHotKey(None, 1, mods, vk).map_err(|_| "shortcut_conflict")?;
-                    shortcut = Some(vk);
-                    Ok(())
-                });
-                let _ = reply.send(result);
+                Ok((Task::Shortcut(text), reply)) => {
+                    if shortcut.take().is_some() {
+                        let _ = UnregisterHotKey(None, 1);
+                    }
+                    pressed = None;
+                    let result = accelerator(&text).and_then(|(mods, vk)| {
+                        RegisterHotKey(None, 1, mods, vk).map_err(|_| "shortcut_conflict")?;
+                        shortcut = Some(vk);
+                        Ok(())
+                    });
+                    let _ = reply.send(result);
+                }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
-        for _ in 0..128 {
+        if exit_pump {
+            break;
+        }
+        for _ in 0..256 {
             if !PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 break;
             }
@@ -384,7 +411,13 @@ unsafe fn pump(
             }
             held.watchdog(&signal);
         }
+        // Wait on the Win32 thread message queue directly (`QS_ALLINPUT | QS_ALLPOSTMESSAGE`)
+        // instead of `mpsc::recv_timeout` so `WH_MOUSE_LL` callbacks, `WM_INPUT`, and `PostMessageW`
+        // wake the hook thread in microseconds rather than waiting a 15.6ms Windows timer quantum.
+        let delay: u32 = if hook.is_some() { 4 } else { 20 };
+        let _ = MsgWaitForMultipleObjects(None, false, delay, QS_ALLINPUT | QS_ALLPOSTMESSAGE);
     }
+    pump_hwnd.store(0, Ordering::SeqCst);
     if let Some(h) = hook {
         let _ = UnhookWindowsHookEx(h);
         let _ = register(window, false);

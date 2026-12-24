@@ -6,12 +6,14 @@ native="$root/native/macos"
 profile=standalone
 out="$native/.build/staged"
 verify=0
+target_arch=""
 while (( $# )); do
   case "$1" in
     --profile) profile="$2"; shift 2;;
     --out) out="$2"; shift 2;;
+    --arch) target_arch="$2"; shift 2;;
     --verify) verify=1; shift;;
-    *) echo "Usage: $0 [--profile standalone|linger|preview] [--out DIR] [--verify]" >&2; exit 2;;
+    *) echo "Usage: $0 [--profile standalone|linger|preview] [--out DIR] [--arch arm64|x86_64] [--verify]" >&2; exit 2;;
   esac
 done
 case "$profile" in
@@ -43,16 +45,21 @@ if [[ -n "${SKYDIVE_PREVIEW_SIGNER:-}" ]]; then
     { echo "Expected a private preview signer and keychain" >&2; exit 2; }
   (( (8#$(stat -f %Lp "$signer") & 8#022) == 0 )) || exit 2
 fi
-arch=$(uname -m)
+host_arch=$(uname -m)
+arch=${target_arch:-$host_arch}
+case "$arch" in
+  arm64|x86_64) ;;
+  *) echo "Unsupported --arch: $arch (expected arm64 or x86_64)" >&2; exit 2;;
+esac
 aec_root="$native/.build/aec3-2.1"
 aec="$aec_root/$arch"
 /usr/bin/python3 -I "$native/AEC3/build-aec3.py" --arch "$arch" --output "$aec" --cache "$aec_root/sources"
 lab_flags=()
 if [[ "$profile" == preview ]]; then lab_flags+=(-Xswiftc -DSKYDIVE_VOICE_LAB); fi
-swift build --package-path "$native" -c release ${lab_flags[@]+"${lab_flags[@]}"} --jobs "${SWIFT_JOBS:-2}" \
+swift build --package-path "$native" -c release --arch "$arch" ${lab_flags[@]+"${lab_flags[@]}"} --jobs "${SWIFT_JOBS:-2}" \
   -Xswiftc -DSKYDIVE_REQUIRE_AEC3 -Xswiftc -I -Xswiftc "$aec" \
   -Xlinker "$aec/libSkydiveAEC3.a" -Xlinker -lc++
-bin=$(swift build --package-path "$native" -c release --show-bin-path)
+bin=$(swift build --package-path "$native" -c release --arch "$arch" --show-bin-path)
 mkdir -p "$out"
 out=$(cd "$out" && pwd -P)
 case "$out/" in
@@ -133,5 +140,13 @@ for package in "$stage/FixtureApp.app" "$main"; do
   mv "$package" "$dest"
   touch "$out/.$(basename "$dest").staged"
 done
-if (( verify )); then "$out/$app.app/Contents/MacOS/$executable" --version; fi
+if (( verify )); then
+  /usr/bin/file "$out/$app.app/Contents/MacOS/$executable" | grep -q "$arch" || {
+    echo "Expected Mach-O architecture $arch in $out/$app.app/Contents/MacOS/$executable" >&2
+    exit 1
+  }
+  if [[ "$arch" == "$host_arch" ]]; then
+    "$out/$app.app/Contents/MacOS/$executable" --version
+  fi
+fi
 echo "Built $out/$app.app"
