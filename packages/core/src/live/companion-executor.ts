@@ -20,6 +20,7 @@ import {
   type ResolvedCoordinateSpace,
 } from "../display/composition.js";
 import { buildAxCandidateTable } from "../engine/ax-candidate-selector.js";
+import type { ParsedCommand } from "../parser/line-parser.js";
 import { sanitizeAxElements } from "../protocol/codec.js";
 import {
   DesktopActuatorLeaseManager,
@@ -37,6 +38,8 @@ import {
   type ComputerCommandTargetPoint,
   type ComputerCommandsData,
   type ComputerInputNackData,
+  type ConfirmRequestData,
+  type ConfirmResponseData,
   type DisplayInfo,
   type DisplayTile,
   type InkDrawData,
@@ -45,6 +48,11 @@ import {
   type SkydiveLogger,
   type SkydiveMode,
 } from "../protocol/types.js";
+import {
+  SafetyGate,
+  type SafetyContext,
+  type SafetyVerdict,
+} from "../safety/safety-gate.js";
 import type { SkydiveCompanionTransport } from "../transport/companion-transport.js";
 import type { LiveMetrics } from "./metrics.js";
 import { LIVE_PARAMS } from "./params.js";
@@ -176,6 +184,7 @@ function execFileAsync(
 }
 
 const DEFAULT_TASK_LEASE_TTL_MS = 60_000;
+const DEFAULT_CONFIRM_COUNTDOWN_S = 15;
 const DEFAULT_OVERLAY_TTL_MS = 4_000;
 const DEFAULT_STALE_CONTEXT_META_WAIT_MS = 650;
 const DEFAULT_POST_OPEN_META_WAIT_MS = 350;
@@ -258,8 +267,18 @@ export interface CompanionExecutorOptions {
     | CompanionExecutorTransport;
   readonly getMode?: () => SkydiveMode;
   readonly getSessionId?: () => string;
+  readonly getActiveTurnId?: () => string;
   /** Coordinate space emitted by the planner (`"pixels"` or `"norm1000"`). Defaults to `"pixels"`. */
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
+  readonly safetyGate?: SafetyGate;
+  readonly confirmCountdownSeconds?: number;
+  readonly supportsCompanionConfirm?: () => boolean;
+  readonly onConfirmRequested?: (request: ConfirmRequestData) => void;
+  readonly onConfirmResolved?: (response: ConfirmResponseData) => void;
+  readonly onExternalConfirmRequest?: (
+    request: ConfirmRequestData,
+    signal: AbortSignal,
+  ) => Promise<boolean> | undefined;
   readonly leaseManager?: DesktopActuatorLeaseManager;
   readonly leaseTtlMs?: number;
   readonly preemptLease?: boolean;
@@ -322,6 +341,34 @@ interface FreshAxWaiter {
   readonly resolve: (aligned: boolean) => void;
   readonly timer: ReturnType<typeof setTimeout>;
   readonly cleanupAbort: () => void;
+}
+
+interface PendingConfirmWaiter {
+  readonly confirmId: string;
+  readonly cmdId: string;
+  readonly checkId: string;
+  readonly sessionId: string;
+  readonly turnId: string;
+  readonly actionId: string;
+  readonly expectedFrameGen: number;
+  readonly expectedBundleId: string | undefined;
+  readonly expiresAtMs: number;
+  readonly resolve: (outcome: {
+    readonly approved: boolean;
+    readonly reason?: string;
+  }) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+  readonly cleanupAbort: () => void;
+}
+
+interface ApprovedGuardianGrant {
+  readonly cmdId: string;
+  readonly checkId: string;
+  readonly frameSeq: number;
+  readonly frameGen: number;
+  readonly inputCapturePid: number | undefined;
+  readonly targetBundleId: string | undefined;
+  readonly command: ComputerCommandItem;
 }
 
 interface ProjectedPoint {
@@ -517,7 +564,20 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #transport: CompanionExecutorTransport;
   readonly #getMode: () => SkydiveMode;
   readonly #getSessionId: () => string;
+  readonly #getActiveTurnId: () => string;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
+  readonly #safetyGate: SafetyGate;
+  readonly #confirmCountdownSeconds: number;
+  readonly #supportsCompanionConfirm: () => boolean;
+  readonly #onConfirmRequested:
+    | ((request: ConfirmRequestData) => void)
+    | undefined;
+  readonly #onConfirmResolved:
+    | ((response: ConfirmResponseData) => void)
+    | undefined;
+  readonly #onExternalConfirmRequest:
+    | ((request: ConfirmRequestData, signal: AbortSignal) => Promise<boolean> | undefined)
+    | undefined;
   readonly #leaseManager: DesktopActuatorLeaseManager;
   readonly #ownsLeaseManager: boolean;
   readonly #leaseTtlMs: number;
@@ -564,6 +624,8 @@ export class CompanionExecutor implements LiveExecutor {
   #batchSeq = 0;
   #mouseHeld = false;
   #anyHeldDuringTask = false;
+  readonly #heldModifiers = new Set<string>();
+  #pendingConfirm: PendingConfirmWaiter | undefined;
   readonly #pendingReceipts = new Map<string, PendingReceiptWaiter>();
   readonly #frameMetaWaiters = new Set<FreshMetaWaiter>();
   readonly #axAlignWaiters = new Set<FreshAxWaiter>();
@@ -577,7 +639,16 @@ export class CompanionExecutor implements LiveExecutor {
     this.#transport = options.transport;
     this.#getMode = options.getMode ?? (() => "drive");
     this.#getSessionId = options.getSessionId ?? (() => "live-session");
+    this.#getActiveTurnId = options.getActiveTurnId ?? (() => "live-turn");
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
+    this.#safetyGate = options.safetyGate ?? new SafetyGate();
+    const rawCountdown = options.confirmCountdownSeconds ?? DEFAULT_CONFIRM_COUNTDOWN_S;
+    this.#confirmCountdownSeconds = Math.min(30, Math.max(1, Math.round(rawCountdown)));
+    this.#supportsCompanionConfirm =
+      options.supportsCompanionConfirm ?? (() => false);
+    this.#onConfirmRequested = options.onConfirmRequested;
+    this.#onConfirmResolved = options.onConfirmResolved;
+    this.#onExternalConfirmRequest = options.onExternalConfirmRequest;
     this.#leaseTtlMs = options.leaseTtlMs ?? DEFAULT_TASK_LEASE_TTL_MS;
     this.#preemptLease = options.preemptLease ?? false;
     this.#ownsLeaseManager = options.leaseManager === undefined;
@@ -670,9 +741,11 @@ export class CompanionExecutor implements LiveExecutor {
 
   dispose(): void {
     this.#stopLeaseHeartbeatTimer();
+    this.#cancelPendingConfirm("shutdown");
     this.#flushAllReceipts("shutdown");
     this.#flushAllMetaAndAxWaiters();
     this.#settleAllInputs();
+    this.#heldModifiers.clear();
     this.#releaseTaskLease("shutdown");
     if (this.#ownsLeaseManager) {
       this.#leaseManager.dispose();
@@ -681,11 +754,28 @@ export class CompanionExecutor implements LiveExecutor {
 
   setSecureInput(active: boolean): void {
     this.#secureInputFlag = active;
+    if (active) {
+      this.#cancelPendingConfirm("secure_input");
+    }
   }
 
   onFrameMeta(meta: MediaFrameMetaData): void {
     this.#latestMeta = meta;
     this.#secureInputFlag = Boolean(meta.secure_input);
+    if (this.#pendingConfirm) {
+      const pending = this.#pendingConfirm;
+      const bundleChanged =
+        pending.expectedBundleId !== undefined &&
+        meta.frontmost_bundle_id !== undefined &&
+        meta.frontmost_bundle_id !== pending.expectedBundleId;
+      if (
+        meta.frame_gen !== pending.expectedFrameGen ||
+        bundleChanged ||
+        Boolean(meta.secure_input)
+      ) {
+        this.#cancelPendingConfirm("confirm_stale_context");
+      }
+    }
     if (
       this.#latestAx &&
       !this.#axByCompanionSeq.has(meta.seq) &&
@@ -762,9 +852,105 @@ export class CompanionExecutor implements LiveExecutor {
     return true;
   }
 
+  onConfirmResponse(response: ConfirmResponseData): boolean {
+    const pending = this.#pendingConfirm;
+    if (!pending || pending.confirmId !== response.confirm_id) {
+      return false;
+    }
+    this.#pendingConfirm = undefined;
+    clearTimeout(pending.timer);
+    pending.cleanupAbort();
+
+    const nowMs = this.#clock();
+    const hasStrictBoundTuple =
+      response.session_id === pending.sessionId &&
+      response.turn_id === pending.turnId &&
+      response.action_id === pending.actionId;
+    const bindingMatches =
+      response.cmd_id === pending.cmdId &&
+      response.check_id === pending.checkId &&
+      hasStrictBoundTuple;
+    const contextLive =
+      nowMs < pending.expiresAtMs &&
+      !this.#isSecureInputActive() &&
+      (this.#latestMeta === undefined ||
+        this.#latestMeta.frame_gen === pending.expectedFrameGen);
+    const approved =
+      response.approved === true &&
+      response.source === "tab" &&
+      bindingMatches &&
+      contextLive;
+
+    this.#onConfirmResolved?.({
+      ...response,
+      approved,
+      ...(approved ? {} : { source: "cancel" }),
+    });
+
+    if (approved) {
+      pending.resolve({ approved: true });
+    } else {
+      const reason =
+        response.code === "stale_context" || !contextLive
+          ? "confirm_stale_context"
+          : "user_declined_confirmation";
+      pending.resolve({ approved: false, reason });
+    }
+    return true;
+  }
+
+  respondPendingConfirmationFromHost(
+    confirmId: string,
+    approved: boolean,
+  ): boolean {
+    const pending = this.#pendingConfirm;
+    if (!pending || pending.confirmId !== confirmId) {
+      return false;
+    }
+    // When a native safety_guardian_v1 companion owns the Permit, only hardware Tab
+    // on the companion can mint an approval; host IPC may only cancel.
+    if (approved && this.#supportsCompanionConfirm()) {
+      return false;
+    }
+    this.#pendingConfirm = undefined;
+    clearTimeout(pending.timer);
+    pending.cleanupAbort();
+    const canApprove =
+      approved &&
+      this.#clock() < pending.expiresAtMs &&
+      !this.#isSecureInputActive();
+    this.#onConfirmResolved?.({
+      confirm_id: pending.confirmId,
+      cmd_id: pending.cmdId,
+      check_id: pending.checkId,
+      approved: canApprove,
+      source: canApprove ? "tab" : "cancel",
+      session_id: pending.sessionId,
+      turn_id: pending.turnId,
+      action_id: pending.actionId,
+    });
+    pending.resolve(
+      canApprove
+        ? { approved: true }
+        : { approved: false, reason: "user_declined_confirmation" },
+    );
+    return true;
+  }
+
   onInputNack(nack: ComputerInputNackData): void {
+    if (nack.held_released.length > 0) {
+      this.#heldModifiers.clear();
+    }
     if (nack.reason === "secure_input") {
       this.#secureInputFlag = true;
+      this.#cancelPendingConfirm("secure_input");
+    } else if (
+      nack.reason === "escape_killswitch" ||
+      nack.reason === "user_takeover" ||
+      nack.reason === "user_stop" ||
+      nack.reason === "protected_app"
+    ) {
+      this.#cancelPendingConfirm(`nack:${nack.reason}`);
     }
     if (nack.cmd_id) {
       const waiter = this.#pendingReceipts.get(nack.cmd_id);
@@ -813,6 +999,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   onDisconnected(): void {
     this.#stopLeaseHeartbeatTimer();
+    this.#cancelPendingConfirm("companion_disconnected");
     this.#flushAllReceipts("companion_disconnected");
     this.#flushAllMetaAndAxWaiters();
     this.#unsettledByCmdId.clear();
@@ -820,6 +1007,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#batchSeq = 0;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
+    this.#heldModifiers.clear();
     this.#latestMeta = undefined;
     this.#latestAx = undefined;
     this.#everReceivedAx = false;
@@ -827,16 +1015,19 @@ export class CompanionExecutor implements LiveExecutor {
   }
 
   beginTask(): void {
+    this.#safetyGate.beginTurn();
     if (this.#taskActive && this.#taskLease) {
       this.#releaseTaskLease("completed");
     }
     this.#taskActive = true;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
+    this.#heldModifiers.clear();
   }
 
   async endTask(): Promise<void> {
     try {
+      this.#cancelPendingConfirm("task_ended");
       const sessionId = this.#getSessionId();
       if (
         this.#mouseHeld ||
@@ -849,6 +1040,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#taskActive = false;
       this.#mouseHeld = false;
       this.#anyHeldDuringTask = false;
+      this.#heldModifiers.clear();
       this.#releaseTaskLease("completed");
     }
   }
@@ -857,9 +1049,13 @@ export class CompanionExecutor implements LiveExecutor {
     const sessionId = this.#getSessionId();
     const hadUnsettled = this.hasUnsettledInput(sessionId);
     const shouldSend =
-      this.#mouseHeld || this.#anyHeldDuringTask || hadUnsettled;
+      this.#mouseHeld ||
+      this.#anyHeldDuringTask ||
+      this.#heldModifiers.size > 0 ||
+      hadUnsettled;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
+    this.#heldModifiers.clear();
     if (!shouldSend) {
       return;
     }
@@ -1172,23 +1368,33 @@ export class CompanionExecutor implements LiveExecutor {
 
     const mode = this.#getMode();
     if (mode === "guide") {
-      return this.#finishResult(cmd, startedAt, false, "guide_mode_readonly");
+      const guideVerdict =
+        this.assessCommandSafetySync(cmd, frame) ??
+        (await this.assessCommandSafety(cmd, frame, signal));
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        false,
+        "guide_mode_readonly",
+        undefined,
+        guideVerdict,
+      );
     }
 
-    if (cmd.verb === "hold_key") {
-      return await this.#executeHoldKey(cmd, frame, signal, startedAt);
-    }
-
-    if (
-      this.#enableHostDirectOpen &&
-      process.platform === "darwin" &&
-      mode !== "dry-run" &&
-      (cmd.verb === "open_app" || cmd.verb === "open_url")
-    ) {
-      return await this.#executeMacHostOpen(cmd, frame, signal, startedAt);
-    }
-
-    const initialBuilt = this.#buildGuiCommands(cmd, frame);
+    const initialBuilt =
+      cmd.verb === "hold_key"
+        ? {
+            cmds: [
+              {
+                line: `hold ${String(cmd.args.key ?? "").trim().toLowerCase()}`,
+                verb: "hold",
+                args: [String(cmd.args.key ?? "").trim().toLowerCase()],
+              },
+            ],
+            holdsInput: true,
+            releasesMouse: false,
+          }
+        : this.#buildGuiCommands(cmd, frame);
     if (!initialBuilt) {
       return this.#finishResult(
         cmd,
@@ -1198,6 +1404,41 @@ export class CompanionExecutor implements LiveExecutor {
       );
     }
     let built = initialBuilt;
+
+    const actionId = this.#randomId();
+    const safetyVerdict =
+      this.assessCommandSafetySync(cmd, frame, built, actionId) ??
+      (await this.assessCommandSafety(
+        cmd,
+        frame,
+        signal,
+        built,
+        actionId,
+      ));
+    if (safetyVerdict.outcome === "block") {
+      if (this.#transport.isClientConnected) {
+        this.#transport.sendJson("computer.safety.finished", {
+          cmd_id: this.#randomId(),
+          outcome: "blocked",
+          risk: safetyVerdict.risk,
+          reason: safetyVerdict.reason,
+        });
+      }
+      const legacyError =
+        safetyVerdict.reason === "protected_app"
+          ? "protected_app"
+          : safetyVerdict.reason === "secure_input"
+            ? "secure_input_blocked"
+            : `safety_blocked:${safetyVerdict.reason}`;
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        false,
+        legacyError,
+        built.landing,
+        safetyVerdict,
+      );
+    }
 
     if (
       built.preDownTarget &&
@@ -1211,11 +1452,88 @@ export class CompanionExecutor implements LiveExecutor {
         verb: cmd.verb,
         frame_seq: frame?.companionSeq,
       });
-      return this.#finishResult(cmd, startedAt, false, "target_swap_detected");
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        false,
+        "target_swap_detected",
+        undefined,
+        safetyVerdict,
+      );
     }
 
     if (mode === "dry-run" && !this.#transport.isClientConnected) {
-      return this.#finishResult(cmd, startedAt, true, undefined, built.landing);
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        true,
+        undefined,
+        built.landing,
+        safetyVerdict,
+      );
+    }
+
+    let approvedGrant: ApprovedGuardianGrant | undefined;
+    const isHostDirectOpen =
+      this.#enableHostDirectOpen &&
+      process.platform === "darwin" &&
+      mode !== "dry-run" &&
+      (cmd.verb === "open_app" || cmd.verb === "open_url");
+    const isModifierOrPointerHoldOnly =
+      safetyVerdict.outcome === "confirm" &&
+      safetyVerdict.rule === "rule4_fast_decider" &&
+      ((safetyVerdict.reason === "persistent_key_hold" &&
+        (cmd.verb === "key_down" ||
+          cmd.verb === "hold_key" ||
+          cmd.verb === "mouse_down")) ||
+        (safetyVerdict.reason === "privileged_app_launch" && isHostDirectOpen));
+    if (safetyVerdict.outcome === "confirm" && !isModifierOrPointerHoldOnly) {
+      const confirmOutcome = await this.#requestHumanConfirmation({
+        cmd,
+        built,
+        frame,
+        mode,
+        verdict: safetyVerdict,
+        actionId,
+        signal,
+      });
+      if (!confirmOutcome.approved) {
+        return this.#finishResult(
+          cmd,
+          startedAt,
+          false,
+          confirmOutcome.error ?? "user_declined_confirmation",
+          built.landing,
+          safetyVerdict,
+        );
+      }
+      approvedGrant = confirmOutcome.grant;
+    }
+
+    if (cmd.verb === "hold_key") {
+      const holdRes = await this.#executeHoldKey(
+        cmd,
+        frame,
+        signal,
+        startedAt,
+        approvedGrant,
+      );
+      return { ...holdRes, verdict: safetyVerdict };
+    }
+
+    if (
+      this.#enableHostDirectOpen &&
+      process.platform === "darwin" &&
+      mode !== "dry-run" &&
+      (cmd.verb === "open_app" || cmd.verb === "open_url")
+    ) {
+      const openRes = await this.#executeMacHostOpen(
+        cmd,
+        frame,
+        signal,
+        startedAt,
+      );
+      return { ...openRes, verdict: safetyVerdict };
     }
 
     if (!this.#transport.isClientConnected) {
@@ -1224,12 +1542,21 @@ export class CompanionExecutor implements LiveExecutor {
         startedAt,
         false,
         "companion_disconnected",
+        undefined,
+        safetyVerdict,
       );
     }
 
     const needsLease = mode === "drive" || mode === "background";
     if (needsLease && !this.#ensureTaskLease()) {
-      return this.#finishResult(cmd, startedAt, false, "lease_preempted");
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        false,
+        "lease_preempted",
+        undefined,
+        safetyVerdict,
+      );
     }
 
     this.#onStatusLabel?.(
@@ -1253,10 +1580,28 @@ export class CompanionExecutor implements LiveExecutor {
     while (true) {
       if (signal.aborted) {
         this.#anyHeldDuringTask = true;
-        return this.#finishResult(cmd, startedAt, false, "aborted");
+        return this.#finishResult(
+          cmd,
+          startedAt,
+          false,
+          "aborted",
+          undefined,
+          safetyVerdict,
+        );
       }
 
       if (retriedContext) {
+        // A one-time NativeGuardian Permit cannot be replayed across a new frame_gen.
+        if (approvedGrant) {
+          return this.#finishResult(
+            cmd,
+            startedAt,
+            false,
+            "confirm_stale_context",
+            built.landing,
+            safetyVerdict,
+          );
+        }
         built =
           this.#buildGuiCommands(cmd, frame, {
             skipAxSnap: retriedAxFallback,
@@ -1264,20 +1609,40 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (needsLease && !this.#ensureTaskLease()) {
-        return this.#finishResult(cmd, startedAt, false, "lease_preempted");
+        return this.#finishResult(
+          cmd,
+          startedAt,
+          false,
+          "lease_preempted",
+          undefined,
+          safetyVerdict,
+        );
       }
 
-      const cmdId = this.#randomId();
+      const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
-      const summary = built.cmds.map((c) => c.line).join("; ") || cmd.raw;
-      const frameSeq = this.#latestMeta?.seq ?? frame?.companionSeq ?? 0;
-      const frameGen = this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0;
+      const cmdsToSend = approvedGrant ? [approvedGrant.command] : built.cmds;
+      const summary = cmdsToSend.map((c) => c.line).join("; ") || cmd.raw;
+      const frameSeq =
+        approvedGrant?.frameSeq ??
+        this.#latestMeta?.seq ??
+        frame?.companionSeq ??
+        0;
+      const frameGen =
+        approvedGrant?.frameGen ??
+        this.#latestMeta?.frame_gen ??
+        frame?.frameGen ??
+        0;
       const captureMonotonicMs =
         this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
       const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
       const preOpenBundleId = this.#latestMeta?.frontmost_bundle_id;
       const payload: ComputerCommandsData = {
         cmd_id: cmdId,
+        ...(approvedGrant ? { check_id: approvedGrant.checkId } : {}),
+        ...(approvedGrant?.inputCapturePid !== undefined
+          ? { input_capture_pid: approvedGrant.inputCapturePid }
+          : {}),
         mode,
         frame_seq: frameSeq,
         frame_gen: frameGen,
@@ -1292,10 +1657,12 @@ export class CompanionExecutor implements LiveExecutor {
         ...(needsLease && this.#taskLease
           ? { lease_epoch: this.#taskLease.epoch }
           : {}),
-        ...(mode === "background" && this.#latestMeta?.frontmost_bundle_id
-          ? { target_bundle_id: this.#latestMeta.frontmost_bundle_id }
-          : {}),
-        cmds: built.cmds,
+        ...(approvedGrant?.targetBundleId
+          ? { target_bundle_id: approvedGrant.targetBundleId }
+          : mode === "background" && this.#latestMeta?.frontmost_bundle_id
+            ? { target_bundle_id: this.#latestMeta.frontmost_bundle_id }
+            : {}),
+        cmds: cmdsToSend,
       };
 
       const releaseInput =
@@ -1343,6 +1710,7 @@ export class CompanionExecutor implements LiveExecutor {
       if (
         !receipt.ok &&
         !retriedAxFallback &&
+        !approvedGrant &&
         !signal.aborted &&
         built.cmds.some((c) => c.element !== undefined) &&
         isAxElementTargetFailure(code, receipt.error)
@@ -1388,8 +1756,11 @@ export class CompanionExecutor implements LiveExecutor {
         continue;
       }
 
-      if (receipt.ok && built.releasesMouse) {
-        this.#mouseHeld = false;
+      if (receipt.ok) {
+        this.#updateHeldModifiersAfterSuccess(cmd);
+        if (built.releasesMouse) {
+          this.#mouseHeld = false;
+        }
       }
 
       if (
@@ -1438,6 +1809,7 @@ export class CompanionExecutor implements LiveExecutor {
         receipt.ok,
         errorText,
         built.landing,
+        safetyVerdict,
       );
     }
   }
@@ -1713,6 +2085,7 @@ export class CompanionExecutor implements LiveExecutor {
     frame: LiveFrame | undefined,
     signal: AbortSignal,
     startedAt: number,
+    approvedGrant?: ApprovedGuardianGrant,
   ): Promise<LiveActionResult> {
     const key = String(cmd.args.key ?? "")
       .trim()
@@ -1751,9 +2124,9 @@ export class CompanionExecutor implements LiveExecutor {
     );
     this.#anyHeldDuringTask = true;
 
-    const downItems: readonly ComputerCommandItem[] = [
-      { line: `hold ${key}`, verb: "hold", args: [key] },
-    ];
+    const downItems: readonly ComputerCommandItem[] = approvedGrant
+      ? [approvedGrant.command]
+      : [{ line: `hold ${key}`, verb: "hold", args: [key] }];
     const downRes = await this.#sendSingleStepWithRetries(
       downItems,
       frame,
@@ -1761,6 +2134,7 @@ export class CompanionExecutor implements LiveExecutor {
       needsLease,
       signal,
       this.#receiptTimeoutMs,
+      approvedGrant,
     );
     if (!downRes.sent || (!downRes.ok && !signal.aborted)) {
       return this.#finishResult(
@@ -1822,6 +2196,7 @@ export class CompanionExecutor implements LiveExecutor {
     needsLease: boolean,
     signal: AbortSignal,
     receiptTimeoutMs: number,
+    approvedGrant?: ApprovedGuardianGrant,
   ): Promise<{
     readonly sent: boolean;
     readonly ok: boolean;
@@ -1842,15 +2217,27 @@ export class CompanionExecutor implements LiveExecutor {
         return { sent: false, ok: false, error: "lease_preempted" };
       }
 
-      const cmdId = this.#randomId();
+      const cmdId = approvedGrant?.cmdId ?? this.#randomId();
       const sessionId = this.#getSessionId();
-      const frameSeq = this.#latestMeta?.seq ?? frame?.companionSeq ?? 0;
-      const frameGen = this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0;
+      const frameSeq =
+        approvedGrant?.frameSeq ??
+        this.#latestMeta?.seq ??
+        frame?.companionSeq ??
+        0;
+      const frameGen =
+        approvedGrant?.frameGen ??
+        this.#latestMeta?.frame_gen ??
+        frame?.frameGen ??
+        0;
       const captureMonotonicMs =
         this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
       const captureNtpMs = this.#latestMeta?.capture_ntp_ms;
       const payload: ComputerCommandsData = {
         cmd_id: cmdId,
+        ...(approvedGrant ? { check_id: approvedGrant.checkId } : {}),
+        ...(approvedGrant?.inputCapturePid !== undefined
+          ? { input_capture_pid: approvedGrant.inputCapturePid }
+          : {}),
         mode,
         frame_seq: frameSeq,
         frame_gen: frameGen,
@@ -1865,9 +2252,11 @@ export class CompanionExecutor implements LiveExecutor {
         ...(needsLease && this.#taskLease
           ? { lease_epoch: this.#taskLease.epoch }
           : {}),
-        ...(mode === "background" && this.#latestMeta?.frontmost_bundle_id
-          ? { target_bundle_id: this.#latestMeta.frontmost_bundle_id }
-          : {}),
+        ...(approvedGrant?.targetBundleId
+          ? { target_bundle_id: approvedGrant.targetBundleId }
+          : mode === "background" && this.#latestMeta?.frontmost_bundle_id
+            ? { target_bundle_id: this.#latestMeta.frontmost_bundle_id }
+            : {}),
         cmds,
       };
 
@@ -3224,12 +3613,627 @@ export class CompanionExecutor implements LiveExecutor {
     }
   }
 
+  assessCommandSafetySync(
+    cmd: LiveCommand,
+    frame?: LiveFrame,
+    prebuilt?: BuiltGuiCommands,
+    actionId?: string,
+  ): SafetyVerdict | undefined {
+    const mode = this.#getMode();
+    const built = prebuilt ?? this.#buildGuiCommands(cmd, frame);
+    const { parsed, ctx } = this.#buildSafetyEvaluationInput(
+      cmd,
+      mode,
+      frame,
+      built,
+      actionId,
+    );
+    return this.#safetyGate.assessSync(parsed, ctx);
+  }
+
+  async assessCommandSafety(
+    cmd: LiveCommand,
+    frame?: LiveFrame,
+    signal?: AbortSignal,
+    prebuilt?: BuiltGuiCommands,
+    actionId?: string,
+  ): Promise<SafetyVerdict> {
+    const syncVerdict = this.assessCommandSafetySync(
+      cmd,
+      frame,
+      prebuilt,
+      actionId,
+    );
+    if (syncVerdict !== undefined) {
+      return syncVerdict;
+    }
+    const mode = this.#getMode();
+    const built = prebuilt ?? this.#buildGuiCommands(cmd, frame);
+    const { parsed, ctx } = this.#buildSafetyEvaluationInput(
+      cmd,
+      mode,
+      frame,
+      built,
+      actionId,
+    );
+    return await this.#safetyGate.assess(parsed, ctx, signal);
+  }
+
+  #buildSafetyEvaluationInput(
+    cmd: LiveCommand,
+    mode: SkydiveMode,
+    frame: LiveFrame | undefined,
+    built: BuiltGuiCommands | undefined,
+    actionId?: string,
+  ): { readonly parsed: ParsedCommand; readonly ctx: SafetyContext } {
+    const primary = built?.cmds[0];
+    const lastCmd = built?.cmds[built.cmds.length - 1];
+    const splitCombo = (raw: string): readonly string[] =>
+      raw
+        .trim()
+        .toLowerCase()
+        .split(/\s*\+\s*/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+
+    let parsed: ParsedCommand;
+    switch (cmd.verb) {
+      case "open_app": {
+        const rawApp = String(cmd.args.app ?? "").trim();
+        const text =
+          process.platform === "darwin" ? resolveMacAppName(rawApp) : rawApp;
+        parsed = {
+          line: cmd.raw,
+          verb: "open",
+          category: "acting",
+          args: [text],
+          text,
+        };
+        break;
+      }
+      case "open_url": {
+        const text = String(cmd.args.url ?? "").trim();
+        parsed = {
+          line: cmd.raw,
+          verb: "open",
+          category: "acting",
+          args: [text],
+          text,
+        };
+        break;
+      }
+      case "move": {
+        const tx = primary?.target?.x ?? Number(cmd.args.x ?? 0);
+        const ty = primary?.target?.y ?? Number(cmd.args.y ?? 0);
+        parsed = {
+          line: cmd.raw,
+          verb: "move",
+          category: "acting",
+          args: [tx, ty],
+          targetPoint: [tx, ty],
+        };
+        break;
+      }
+      case "click":
+      case "right_click":
+      case "double_click": {
+        const tx = primary?.target?.x ?? Number(cmd.args.x ?? 0);
+        const ty = primary?.target?.y ?? Number(cmd.args.y ?? 0);
+        const isDouble = cmd.verb === "double_click";
+        const button =
+          cmd.verb === "right_click"
+            ? "right"
+            : String(cmd.args.button ?? "left").toLowerCase();
+        parsed = {
+          line: cmd.raw,
+          verb: isDouble ? "double" : "click",
+          category: "acting",
+          args: isDouble ? [tx, ty] : [tx, ty, button],
+          targetPoint: [tx, ty],
+          clickCount: isDouble ? 2 : 1,
+          ...(primary?.element ? { elementIndex: primary.element.index } : {}),
+        };
+        break;
+      }
+      case "drag":
+      case "stroke":
+      case "circle":
+      case "ellipse": {
+        const sx = primary?.target?.x ?? Number(cmd.args.x1 ?? 0);
+        const sy = primary?.target?.y ?? Number(cmd.args.y1 ?? 0);
+        const ex =
+          lastCmd?.end_target?.x ??
+          primary?.end_target?.x ??
+          Number(cmd.args.x2 ?? sx);
+        const ey =
+          lastCmd?.end_target?.y ??
+          primary?.end_target?.y ??
+          Number(cmd.args.y2 ?? sy);
+        parsed = {
+          line: cmd.raw,
+          verb: "drag",
+          category: cmd.kind === "overlay" ? "guide" : "acting",
+          args: [sx, sy, ex, ey],
+          targetPoint: [sx, sy],
+          endPoint: [ex, ey],
+        };
+        break;
+      }
+      case "mouse_down": {
+        const tx = primary?.target?.x ?? Number(cmd.args.x ?? 0);
+        const ty = primary?.target?.y ?? Number(cmd.args.y ?? 0);
+        parsed = {
+          line: cmd.raw,
+          verb: "hold",
+          category: "acting",
+          args: ["mouse", "left"],
+          keys: ["mouse:left"],
+          targetPoint: [tx, ty],
+        };
+        break;
+      }
+      case "mouse_up": {
+        const tx = primary?.target?.x ?? Number(cmd.args.x ?? 0);
+        const ty = primary?.target?.y ?? Number(cmd.args.y ?? 0);
+        parsed = {
+          line: cmd.raw,
+          verb: "release",
+          category: "acting",
+          args: ["mouse", "left"],
+          keys: ["mouse:left"],
+          targetPoint: [tx, ty],
+        };
+        break;
+      }
+      case "scroll": {
+        const tx = primary?.target?.x ?? Number(cmd.args.x ?? 0);
+        const ty = primary?.target?.y ?? Number(cmd.args.y ?? 0);
+        const dx = Number(primary?.args[2] ?? cmd.args.dx ?? 0);
+        const dy = Number(primary?.args[3] ?? cmd.args.dy ?? 0);
+        parsed = {
+          line: cmd.raw,
+          verb: "scroll",
+          category: "acting",
+          args: [tx, ty, dx, dy],
+          targetPoint: [tx, ty],
+        };
+        break;
+      }
+      case "type": {
+        const text = String(cmd.args.text ?? "");
+        parsed = {
+          line: cmd.raw,
+          verb: "type",
+          category: "acting",
+          args: [text],
+          text,
+        };
+        break;
+      }
+      case "press":
+      case "hotkey": {
+        const combo = String(
+          cmd.verb === "hotkey" ? (cmd.args.keys ?? "") : (cmd.args.key ?? ""),
+        )
+          .trim()
+          .toLowerCase();
+        parsed = {
+          line: cmd.raw,
+          verb: "press",
+          category: "acting",
+          args: [combo],
+          keys: splitCombo(combo),
+        };
+        break;
+      }
+      case "hold_key":
+      case "key_down": {
+        const combo = String(cmd.args.key ?? "")
+          .trim()
+          .toLowerCase();
+        parsed = {
+          line: cmd.raw,
+          verb: "hold",
+          category: "acting",
+          args: [combo],
+          keys: splitCombo(combo),
+        };
+        break;
+      }
+      case "key_up": {
+        const combo = String(cmd.args.key ?? "")
+          .trim()
+          .toLowerCase();
+        parsed = {
+          line: cmd.raw,
+          verb: "release",
+          category: "acting",
+          args: [combo],
+          keys: splitCombo(combo),
+        };
+        break;
+      }
+      default: {
+        parsed = {
+          line: cmd.raw,
+          verb: cmd.kind === "overlay" ? "ink" : cmd.verb === "say" ? "say" : "note",
+          category:
+            cmd.kind === "overlay"
+              ? "guide"
+              : cmd.kind === "gui"
+                ? "acting"
+                : "meta",
+          args: [cmd.raw],
+          text: cmd.raw,
+        };
+        break;
+      }
+    }
+
+    const pt = parsed.targetPoint;
+    const hitClickable =
+      pt !== undefined ? this.#resolveAxHit(pt[0], pt[1])?.element : undefined;
+    const hitObserved =
+      pt !== undefined ? this.#resolveRawAxElementAt(pt[0], pt[1]) : undefined;
+    const focusedEditable =
+      pt === undefined
+        ? this.#latestAx?.elements.find((e) => e.is_focused_editable === true)
+        : undefined;
+    const targetElement = hitClickable ?? focusedEditable;
+    const observedTargetElement = hitObserved ?? targetElement;
+
+    const endPt = parsed.endPoint;
+    const dragDestination =
+      parsed.verb === "drag" && endPt !== undefined
+        ? {
+            targetElement: this.#resolveAxHit(endPt[0], endPt[1])?.element,
+            observedTargetElement: this.#resolveRawAxElementAt(
+              endPt[0],
+              endPt[1],
+            ),
+            targetPoint: { x: endPt[0], y: endPt[1] },
+          }
+        : undefined;
+
+    const ctx: SafetyContext = {
+      mode,
+      ...(actionId ? { actionId } : {}),
+      provenance: "model_turn",
+      frontmostBundleId: this.#latestMeta?.frontmost_bundle_id,
+      frontmostApp: this.#latestMeta?.frontmost_app ?? frame?.frontmostApp,
+      ...(mode === "background" && this.#latestMeta?.frontmost_bundle_id
+        ? { targetBundleId: this.#latestMeta.frontmost_bundle_id }
+        : {}),
+      secureInput: this.#isSecureInputActive(frame),
+      ...(targetElement ? { targetElement } : {}),
+      ...(observedTargetElement ? { observedTargetElement } : {}),
+      ...(pt ? { targetPoint: { x: pt[0], y: pt[1] } } : {}),
+      ...(dragDestination ? { dragDestination } : {}),
+      ...(this.#latestMeta?.visual_labels
+        ? { visualLabels: this.#latestMeta.visual_labels }
+        : {}),
+      ...(this.#heldModifiers.size > 0
+        ? { heldModifiers: [...this.#heldModifiers] }
+        : {}),
+    };
+    return { parsed, ctx };
+  }
+
+  #resolveRawAxElementAt(gx: number, gy: number): AxElementEntry | undefined {
+    const ax = this.#latestAx;
+    const meta = this.#latestMeta;
+    if (!ax || this.#isSecureInputActive()) return undefined;
+    if (meta && ax.frame_seq !== meta.seq) return undefined;
+    let best: { readonly el: AxElementEntry; readonly area: number } | undefined;
+    for (const el of ax.elements) {
+      if (CONTAINER_AX_ROLES.has(el.role)) continue;
+      const [bx, by, bw, bh] = el.bounds;
+      if (
+        bw > 0 &&
+        bh > 0 &&
+        gx >= bx &&
+        gx <= bx + bw &&
+        gy >= by &&
+        gy <= by + bh
+      ) {
+        const area = bw * bh;
+        if (!best || area < best.area) {
+          best = { el, area };
+        }
+      }
+    }
+    return best?.el;
+  }
+
+  #updateHeldModifiersAfterSuccess(cmd: LiveCommand): void {
+    const MODS = new Set([
+      "cmd",
+      "command",
+      "meta",
+      "super",
+      "ctrl",
+      "control",
+      "shift",
+      "option",
+      "opt",
+      "alt",
+      "fn",
+    ]);
+    if (cmd.verb === "key_down") {
+      const key = String(cmd.args.key ?? "")
+        .trim()
+        .toLowerCase();
+      if (MODS.has(key)) this.#heldModifiers.add(key);
+    } else if (cmd.verb === "key_up") {
+      const key = String(cmd.args.key ?? "")
+        .trim()
+        .toLowerCase();
+      this.#heldModifiers.delete(key);
+    }
+  }
+
+  #formatConfirmationSummary(
+    cmd: LiveCommand,
+    verdict: SafetyVerdict,
+  ): string {
+    const label = verdict.targetIdentity?.label?.trim();
+    if (label && (cmd.verb === "click" || cmd.verb === "double_click")) {
+      return `Confirm ${cmd.verb === "double_click" ? "double-clicking" : "clicking"} "${label.slice(0, 48)}"`;
+    }
+    if (cmd.verb === "press" || cmd.verb === "hotkey") {
+      return `Confirm shortcut ${String(cmd.args.keys ?? cmd.args.key ?? "")}`;
+    }
+    if (cmd.verb === "open_app" || cmd.verb === "open_url") {
+      return `Confirm opening ${String(cmd.args.app ?? cmd.args.url ?? "")}`;
+    }
+    if (cmd.verb === "type") {
+      return `Confirm typing (${verdict.reason})`;
+    }
+    return `Confirm ${cmd.verb} (${verdict.reason})`;
+  }
+
+  #cancelPendingConfirm(reason: string): void {
+    const pending = this.#pendingConfirm;
+    if (!pending) return;
+    this.#pendingConfirm = undefined;
+    clearTimeout(pending.timer);
+    pending.cleanupAbort();
+    this.#onConfirmResolved?.({
+      confirm_id: pending.confirmId,
+      cmd_id: pending.cmdId,
+      check_id: pending.checkId,
+      approved: false,
+      source: "cancel",
+      ...(reason === "confirm_stale_context" ? { code: "stale_context" } : {}),
+      session_id: pending.sessionId,
+      turn_id: pending.turnId,
+      action_id: pending.actionId,
+    });
+    pending.resolve({ approved: false, reason });
+  }
+
+  async #requestHumanConfirmation(params: {
+    readonly cmd: LiveCommand;
+    readonly built: BuiltGuiCommands;
+    readonly frame: LiveFrame | undefined;
+    readonly mode: SkydiveMode;
+    readonly verdict: SafetyVerdict;
+    readonly actionId: string;
+    readonly signal: AbortSignal;
+  }): Promise<{
+    readonly approved: boolean;
+    readonly grant?: ApprovedGuardianGrant;
+    readonly error?: string;
+  }> {
+    if (params.signal.aborted) {
+      return { approved: false, error: "aborted" };
+    }
+    this.#cancelPendingConfirm("superseded");
+
+    const primaryCmd = params.built.cmds[0];
+    if (!primaryCmd || params.built.cmds.length !== 1) {
+      return {
+        approved: false,
+        error: "confirm_multi_command_batch_denied",
+      };
+    }
+
+    const canAskCompanion =
+      this.#transport.isClientConnected && this.#supportsCompanionConfirm();
+    const hasExternalHandler = this.#onExternalConfirmRequest !== undefined;
+    if (!canAskCompanion && !hasExternalHandler) {
+      return {
+        approved: false,
+        error: `confirmation_unavailable:${params.verdict.reason}`,
+      };
+    }
+
+    const confirmId = this.#randomId();
+    const cmdId = this.#randomId();
+    const checkId = this.#randomId();
+    const sessionId = this.#getSessionId();
+    const turnId = this.#getActiveTurnId() || "live-turn";
+    const frameSeq =
+      this.#latestMeta?.seq ?? params.frame?.companionSeq ?? 0;
+    const frameGen =
+      this.#latestMeta?.frame_gen ?? params.frame?.frameGen ?? 0;
+    const rawPid =
+      primaryCmd.target !== undefined
+        ? (this.#latestAx?.target_pid ?? this.#latestMeta?.capture_pid)
+        : undefined;
+    const inputCapturePid =
+      typeof rawPid === "number" && Number.isInteger(rawPid) && rawPid > 0
+        ? rawPid
+        : undefined;
+    const targetBundleId =
+      params.mode === "background"
+        ? (this.#latestMeta?.frontmost_bundle_id ?? undefined)
+        : undefined;
+    const expectedFrontmostBundleId =
+      this.#latestMeta?.frontmost_bundle_id ?? undefined;
+    const countdownS = this.#confirmCountdownSeconds;
+    const nowMs = this.#clock();
+    const expiresAtMs = nowMs + countdownS * 1_000;
+    const summary = this.#formatConfirmationSummary(
+      params.cmd,
+      params.verdict,
+    );
+
+    const requestPayload: ConfirmRequestData = {
+      confirm_id: confirmId,
+      cmd_id: cmdId,
+      check_id: checkId,
+      summary,
+      countdown_s: countdownS,
+      frame_seq: frameSeq,
+      frame_gen: frameGen,
+      mode: params.mode,
+      command: primaryCmd,
+      ...(inputCapturePid !== undefined
+        ? { input_capture_pid: inputCapturePid }
+        : {}),
+      ...(targetBundleId ? { target_bundle_id: targetBundleId } : {}),
+      session_id: sessionId,
+      turn_id: turnId,
+      action_id: params.actionId,
+      expires_at_ms: expiresAtMs,
+    };
+
+    if (this.#transport.isClientConnected) {
+      this.#transport.sendJson("computer.safety.started", {
+        cmd_id: cmdId,
+        check_id: checkId,
+      });
+    }
+
+    this.#onStatusLabel?.(
+      "waiting",
+      `${summary} (Press Tab to confirm, Esc to cancel)`,
+      this.#latestMeta?.seq,
+      this.#latestAx?.table_id,
+    );
+    this.#onConfirmRequested?.(requestPayload);
+
+    if (canAskCompanion) {
+      const outcomePromise = new Promise<{
+        readonly approved: boolean;
+        readonly reason?: string;
+      }>((resolve) => {
+        const timeoutMs = countdownS * 1_000 + 1_500;
+        const onAbort = (): void => {
+          if (this.#pendingConfirm?.confirmId !== confirmId) return;
+          this.#pendingConfirm = undefined;
+          clearTimeout(timer);
+          resolve({ approved: false, reason: "aborted" });
+        };
+        const timer = setTimeout(() => {
+          if (this.#pendingConfirm?.confirmId !== confirmId) return;
+          this.#pendingConfirm = undefined;
+          params.signal.removeEventListener("abort", onAbort);
+          resolve({ approved: false, reason: "confirmation_timed_out" });
+        }, timeoutMs);
+        timer.unref?.();
+
+        this.#pendingConfirm = {
+          confirmId,
+          cmdId,
+          checkId,
+          sessionId,
+          turnId,
+          actionId: params.actionId,
+          expectedFrameGen: frameGen,
+          expectedBundleId: expectedFrontmostBundleId,
+          expiresAtMs,
+          resolve,
+          timer,
+          cleanupAbort: () =>
+            params.signal.removeEventListener("abort", onAbort),
+        };
+        params.signal.addEventListener("abort", onAbort, { once: true });
+      });
+
+      const sent = this.#transport.sendJson("confirm.request", requestPayload);
+      if (!sent) {
+        this.#cancelPendingConfirm("companion_send_failed");
+        return { approved: false, error: "companion_send_failed" };
+      }
+
+      const outcome = await outcomePromise;
+      if (this.#transport.isClientConnected) {
+        this.#transport.sendJson("computer.safety.finished", {
+          cmd_id: cmdId,
+          check_id: checkId,
+          outcome: outcome.approved ? "allowed" : "cancelled",
+          risk: params.verdict.risk,
+          reason: params.verdict.reason,
+        });
+      }
+      if (!outcome.approved) {
+        return {
+          approved: false,
+          error: outcome.reason ?? "user_declined_confirmation",
+        };
+      }
+      return {
+        approved: true,
+        grant: {
+          cmdId,
+          checkId,
+          frameSeq,
+          frameGen,
+          inputCapturePid,
+          targetBundleId,
+          command: primaryCmd,
+        },
+      };
+    }
+
+    // External Thin-Host confirmation fallback when no safety_guardian_v1 companion is attached.
+    const externalPromise = this.#onExternalConfirmRequest?.(
+      requestPayload,
+      params.signal,
+    );
+    if (!externalPromise) {
+      return {
+        approved: false,
+        error: `confirmation_unavailable:${params.verdict.reason}`,
+      };
+    }
+    const approved = await externalPromise;
+    this.#onConfirmResolved?.({
+      confirm_id: confirmId,
+      cmd_id: cmdId,
+      check_id: checkId,
+      approved,
+      source: approved ? "tab" : "cancel",
+      session_id: sessionId,
+      turn_id: turnId,
+      action_id: params.actionId,
+    });
+    if (!approved) {
+      return { approved: false, error: "user_declined_confirmation" };
+    }
+    return {
+      approved: true,
+      grant: {
+        cmdId,
+        checkId,
+        frameSeq,
+        frameGen,
+        inputCapturePid,
+        targetBundleId,
+        command: primaryCmd,
+      },
+    };
+  }
+
   #finishResult(
     command: LiveCommand,
     startedAt: number,
     ok: boolean,
     error?: string,
     landing?: [number, number],
+    verdict?: SafetyVerdict,
   ): LiveActionResult {
     const finishedAt = Math.max(startedAt, this.#clock());
     this.#metrics?.recordCommandDispatched(ok);
@@ -3240,6 +4244,7 @@ export class CompanionExecutor implements LiveExecutor {
       startedAt,
       finishedAt,
       ...(landing !== undefined ? { landing } : {}),
+      ...(verdict !== undefined ? { verdict } : {}),
     };
   }
 }

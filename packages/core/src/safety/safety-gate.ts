@@ -13,6 +13,7 @@ import {
   HeuristicFastDecider,
   buildTargetIdentity,
   type FastDecider,
+  type FastDeciderVerdict,
   type SkydiveActionProvenance,
   type SkydiveRiskClass,
   type SkydiveTargetIdentity,
@@ -302,10 +303,57 @@ function normalizeElementLabel(raw: string): string {
   return visibleText(raw).replace(/\s+/g, " ").trim();
 }
 
+const CALCULATOR_CLEAR_TOKENS = new Set([
+  "delete",
+  "clear",
+  "allclear",
+  "\u5220\u9664",
+  "\u6e05\u9664",
+  "\u5168\u90e8\u6e05\u9664",
+  "\u232b",
+  "ac",
+  "c",
+]);
+
+export function isCalculatorClearOrBackspaceElement(
+  element: AxElementEntry | undefined,
+  bundleId?: string,
+  frontmostApp?: string,
+): boolean {
+  if (!element) return false;
+  const role = element.role.trim().toLowerCase();
+  if (role !== "axbutton") return false;
+  const normBundle = bundleId?.trim().toLowerCase() ?? "";
+  const normApp = frontmostApp?.trim().toLowerCase().replace(/\.exe$|\.app$/i, "") ?? "";
+  const isCalculator =
+    normBundle === "com.apple.calculator" ||
+    normBundle.includes("windowscalculator") ||
+    normApp === "calculator" ||
+    normApp === "calculatorapp" ||
+    normApp === "\u8ba1\u7b97\u5668";
+  if (!isCalculator) return false;
+  const normalized = normalizeElementLabel(element.name)
+    .toLowerCase()
+    .replace(/\ball\s+clear\b/g, "allclear");
+  if (!normalized) return false;
+  const tokens = normalized
+    .split(/[\s/|,;\-_]+/)
+    .filter((t) => t.length > 0);
+  return (
+    tokens.length > 0 &&
+    tokens.every((token) => CALCULATOR_CLEAR_TOKENS.has(token))
+  );
+}
+
 export function isHighRiskActionElement(
   element: AxElementEntry | undefined,
+  bundleId?: string,
+  frontmostApp?: string,
 ): string | undefined {
   if (!element) return undefined;
+  if (isCalculatorClearOrBackspaceElement(element, bundleId, frontmostApp)) {
+    return undefined;
+  }
   const role = element.role.trim().toLowerCase();
   const isActionable =
     ACTIONABLE_CONFIRM_ROLES.has(role) ||
@@ -515,11 +563,83 @@ export class SafetyGate {
     return true;
   }
 
+  assessSync(
+    command: ParsedCommand,
+    ctx: SafetyContext,
+  ): SafetyVerdict | undefined {
+    const pre = this.#evaluateRules1To3(command, ctx);
+    if ("verdict" in pre) {
+      return pre.verdict;
+    }
+    if (!this.#fastDecider.decideSync) {
+      return undefined;
+    }
+    const decision = this.#fastDecider.decideSync({
+      command,
+      mode: ctx.mode,
+      actionId: ctx.actionId,
+      provenance: ctx.provenance,
+      frontmostBundleId: ctx.frontmostBundleId,
+      frontmostApp: ctx.frontmostApp,
+      targetBundleId: ctx.targetBundleId,
+      targetElement: ctx.targetElement,
+      targetIdentity: pre.targetIdentity,
+      heldModifiers: ctx.heldModifiers,
+    });
+    return this.#finalizeFastDecision(
+      decision,
+      ctx,
+      pre.bundleId,
+      pre.baseMeta,
+    );
+  }
+
   async assess(
     command: ParsedCommand,
     ctx: SafetyContext,
     signal?: AbortSignal,
   ): Promise<SafetyVerdict> {
+    const pre = this.#evaluateRules1To3(command, ctx);
+    if ("verdict" in pre) {
+      return pre.verdict;
+    }
+    const decision = await this.#fastDecider.decide(
+      {
+        command,
+        mode: ctx.mode,
+        actionId: ctx.actionId,
+        provenance: ctx.provenance,
+        frontmostBundleId: ctx.frontmostBundleId,
+        frontmostApp: ctx.frontmostApp,
+        targetBundleId: ctx.targetBundleId,
+        targetElement: ctx.targetElement,
+        targetIdentity: pre.targetIdentity,
+        heldModifiers: ctx.heldModifiers,
+      },
+      signal,
+    );
+    return this.#finalizeFastDecision(
+      decision,
+      ctx,
+      pre.bundleId,
+      pre.baseMeta,
+    );
+  }
+
+  #evaluateRules1To3(
+    command: ParsedCommand,
+    ctx: SafetyContext,
+  ):
+    | { readonly verdict: SafetyVerdict }
+    | {
+        readonly targetIdentity: SkydiveTargetIdentity;
+        readonly bundleId: string | undefined;
+        readonly baseMeta: {
+          readonly actionId?: string;
+          readonly provenance?: SkydiveActionProvenance;
+          readonly targetIdentity: SkydiveTargetIdentity;
+        };
+      } {
     const targetIdentity = buildTargetIdentity({
       frontmostBundleId: ctx.frontmostBundleId,
       frontmostApp: ctx.frontmostApp,
@@ -538,12 +658,14 @@ export class SafetyGate {
       command.verb !== "inspect"
     ) {
       return {
-        outcome: "block",
-        risk: 1,
-        reason: "guide_mode_acting_denied",
-        rule: "guide_mode",
-        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-        ...baseMeta,
+        verdict: {
+          outcome: "block",
+          risk: 1,
+          reason: "guide_mode_acting_denied",
+          rule: "guide_mode",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
+        },
       };
     }
 
@@ -557,12 +679,14 @@ export class SafetyGate {
         isProtectedBundleId(ctx.targetBundleId))
     ) {
       return {
-        outcome: "block",
-        risk: 1,
-        reason: "protected_app",
-        rule: "rule2_protected_app",
-        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-        ...baseMeta,
+        verdict: {
+          outcome: "block",
+          risk: 1,
+          reason: "protected_app",
+          rule: "rule2_protected_app",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
+        },
       };
     }
 
@@ -570,22 +694,26 @@ export class SafetyGate {
       const schemeDeny = isDisallowedOpenUriScheme(command.text);
       if (schemeDeny) {
         return {
-          outcome: "block",
-          risk: 1,
-          reason: schemeDeny,
-          rule: "rule1_hard_deny",
-          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-          ...baseMeta,
+          verdict: {
+            outcome: "block",
+            risk: 1,
+            reason: schemeDeny,
+            rule: "rule1_hard_deny",
+            riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+            ...baseMeta,
+          },
         };
       }
       if (isProtectedOpenTarget(command.text)) {
         return {
-          outcome: "block",
-          risk: 1,
-          reason: "protected_app",
-          rule: "rule2_protected_app",
-          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-          ...baseMeta,
+          verdict: {
+            outcome: "block",
+            risk: 1,
+            reason: "protected_app",
+            rule: "rule2_protected_app",
+            riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+            ...baseMeta,
+          },
         };
       }
     }
@@ -603,12 +731,14 @@ export class SafetyGate {
             ))))
     ) {
       return {
-        outcome: "block",
-        risk: 1,
-        reason: "secure_input",
-        rule: "rule2_secure_input",
-        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-        ...baseMeta,
+        verdict: {
+          outcome: "block",
+          risk: 1,
+          reason: "secure_input",
+          rule: "rule2_secure_input",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
+        },
       };
     }
 
@@ -622,12 +752,14 @@ export class SafetyGate {
       for (const pattern of HARD_DENY_PATTERNS) {
         if (pattern.test(normalized)) {
           return {
-            outcome: "block",
-            risk: 1,
-            reason: "hard_deny_shell_pattern",
-            rule: "rule1_hard_deny",
-            riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-            ...baseMeta,
+            verdict: {
+              outcome: "block",
+              risk: 1,
+              reason: "hard_deny_shell_pattern",
+              rule: "rule1_hard_deny",
+              riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+              ...baseMeta,
+            },
           };
         }
       }
@@ -643,10 +775,12 @@ export class SafetyGate {
         command.verb === "steer")
     ) {
       return {
-        outcome: "block",
-        risk: 1,
-        reason: "entry_not_requested",
-        rule: "text_focus",
+        verdict: {
+          outcome: "block",
+          risk: 1,
+          reason: "entry_not_requested",
+          rule: "text_focus",
+        },
       };
     }
     if (
@@ -659,10 +793,12 @@ export class SafetyGate {
       )
     ) {
       return {
-        outcome: "block",
-        risk: 1,
-        rule: "text_focus",
-        reason: "entry_not_requested",
+        verdict: {
+          outcome: "block",
+          risk: 1,
+          rule: "text_focus",
+          reason: "entry_not_requested",
+        },
       };
     }
     if (
@@ -675,21 +811,25 @@ export class SafetyGate {
         command.followCount !== undefined)
     ) {
       return {
-        outcome: "block",
-        risk: 1,
-        rule: "text_focus",
-        reason:
-          ctx.singleClick === "completed"
-            ? "single_click_complete"
-            : "single_click_required",
+        verdict: {
+          outcome: "block",
+          risk: 1,
+          rule: "text_focus",
+          reason:
+            ctx.singleClick === "completed"
+              ? "single_click_complete"
+              : "single_click_required",
+        },
       };
     }
     if (ctx.fieldIssue && ctx.mode !== "dry-run") {
       return {
-        outcome: "block",
-        risk: 1,
-        reason: ctx.fieldIssue,
-        rule: "text_focus",
+        verdict: {
+          outcome: "block",
+          risk: 1,
+          reason: ctx.fieldIssue,
+          rule: "text_focus",
+        },
       };
     }
     if (
@@ -699,10 +839,12 @@ export class SafetyGate {
       ctx.hoverWithoutFocus
     ) {
       return {
-        outcome: "block",
-        risk: 1,
-        reason: "move_does_not_focus",
-        rule: "text_focus",
+        verdict: {
+          outcome: "block",
+          risk: 1,
+          reason: "move_does_not_focus",
+          rule: "text_focus",
+        },
       };
     }
 
@@ -710,12 +852,14 @@ export class SafetyGate {
     // keystroke still receives an independent decision in the same queue.
     if (command.category !== "acting" || command.verb === "confirm") {
       return {
-        outcome: "allow",
-        risk: 0,
-        reason: "non_acting_command",
-        rule: "non_acting",
-        riskClass: "PROVABLY_SAFE_READONLY",
-        ...baseMeta,
+        verdict: {
+          outcome: "allow",
+          risk: 0,
+          reason: "non_acting_command",
+          rule: "non_acting",
+          riskClass: "PROVABLY_SAFE_READONLY",
+          ...baseMeta,
+        },
       };
     }
 
@@ -737,12 +881,14 @@ export class SafetyGate {
           !isMailPreparation(command, ctx))
       ) {
         return {
-          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
-          risk: 0.9,
-          reason: `always_confirm_shortcut:${normalizedCombo}`,
-          rule: "rule3_always_confirm",
-          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-          ...baseMeta,
+          verdict: {
+            outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+            risk: 0.9,
+            reason: `always_confirm_shortcut:${normalizedCombo}`,
+            rule: "rule3_always_confirm",
+            riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+            ...baseMeta,
+          },
         };
       }
     }
@@ -758,12 +904,14 @@ export class SafetyGate {
         !Number.isFinite(ctx.targetPoint?.y))
     ) {
       return {
-        outcome: "block",
-        risk: 1,
-        reason: "mouse_position_required",
-        rule: "rule1_hard_deny",
-        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-        ...baseMeta,
+        verdict: {
+          outcome: "block",
+          risk: 1,
+          reason: "mouse_position_required",
+          rule: "rule1_hard_deny",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
+        },
       };
     }
 
@@ -773,9 +921,23 @@ export class SafetyGate {
       let riskReason: string | undefined;
       for (const target of targets) {
         const word =
-          isHighRiskActionElement(target.targetElement) ??
-          isHighRiskActionElement(target.observedTargetElement) ??
-          highRiskVisualLabel(target, ctx.visualLabels);
+          isHighRiskActionElement(
+            target.targetElement,
+            bundleId,
+            ctx.frontmostApp,
+          ) ??
+          isHighRiskActionElement(
+            target.observedTargetElement,
+            bundleId,
+            ctx.frontmostApp,
+          ) ??
+          (isCalculatorClearOrBackspaceElement(
+            target.targetElement ?? target.observedTargetElement,
+            bundleId,
+            ctx.frontmostApp,
+          )
+            ? undefined
+            : highRiskVisualLabel(target, ctx.visualLabels));
         if (!word) continue;
         const reason = "high_risk_ui_element:" + word;
         riskReason ??= reason;
@@ -791,12 +953,14 @@ export class SafetyGate {
       }
       if (riskReason) {
         return {
-          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
-          risk: 0.85,
-          reason: riskReason,
-          rule: "rule3_always_confirm",
-          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-          ...baseMeta,
+          verdict: {
+            outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+            risk: 0.85,
+            reason: riskReason,
+            rule: "rule3_always_confirm",
+            riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+            ...baseMeta,
+          },
         };
       }
       if (
@@ -807,12 +971,14 @@ export class SafetyGate {
         )
       ) {
         return {
-          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
-          risk: 0.85,
-          reason: "high_risk_element_memory",
-          rule: "rule3_always_confirm",
-          riskClass: "ELEVATED_MUTATION",
-          ...baseMeta,
+          verdict: {
+            outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+            risk: 0.85,
+            reason: "high_risk_element_memory",
+            rule: "rule3_always_confirm",
+            riskClass: "ELEVATED_MUTATION",
+            ...baseMeta,
+          },
         };
       }
       if (
@@ -824,15 +990,15 @@ export class SafetyGate {
         ) &&
         !hasVerifiedTarget(command, ctx)
       ) {
-        // An old label can raise risk. Only a current control can establish
-        // what this input will activate.
         return {
-          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
-          risk: 0.9,
-          reason: "unlabelled_sensitive_action",
-          rule: "rule3_always_confirm",
-          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-          ...baseMeta,
+          verdict: {
+            outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+            risk: 0.9,
+            reason: "unlabelled_sensitive_action",
+            rule: "rule3_always_confirm",
+            riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+            ...baseMeta,
+          },
         };
       }
     }
@@ -841,12 +1007,14 @@ export class SafetyGate {
       const riskMatch = highRiskLabel(command.text);
       if (riskMatch) {
         return {
-          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
-          risk: 0.85,
-          reason: `high_risk_menu_item:${riskMatch}`,
-          rule: "rule3_always_confirm",
-          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-          ...baseMeta,
+          verdict: {
+            outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+            risk: 0.85,
+            reason: `high_risk_menu_item:${riskMatch}`,
+            rule: "rule3_always_confirm",
+            riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+            ...baseMeta,
+          },
         };
       }
     }
@@ -857,12 +1025,14 @@ export class SafetyGate {
       (command.text.includes("\n") || command.text.includes("\r"))
     ) {
       return {
-        outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
-        risk: 0.9,
-        reason: "always_confirm_multiline_type",
-        rule: "rule3_always_confirm",
-        riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
-        ...baseMeta,
+        verdict: {
+          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+          risk: 0.9,
+          reason: "always_confirm_multiline_type",
+          rule: "rule3_always_confirm",
+          riskClass: "PRIVILEGED_OR_DESTRUCTIVE",
+          ...baseMeta,
+        },
       };
     }
 
@@ -871,29 +1041,28 @@ export class SafetyGate {
       isSensitiveOperation(command.text ?? "", "editing")
     ) {
       return {
-        outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
-        risk: 0.9,
-        reason: "sensitive_operation",
-        rule: "rule3_always_confirm",
+        verdict: {
+          outcome: ctx.mode === "dry-run" ? "would_confirm" : "confirm",
+          risk: 0.9,
+          reason: "sensitive_operation",
+          rule: "rule3_always_confirm",
+        },
       };
     }
 
-    const decision = await this.#fastDecider.decide(
-      {
-        command,
-        mode: ctx.mode,
-        actionId: ctx.actionId,
-        provenance: ctx.provenance,
-        frontmostBundleId: ctx.frontmostBundleId,
-        frontmostApp: ctx.frontmostApp,
-        targetBundleId: ctx.targetBundleId,
-        targetElement: ctx.targetElement,
-        targetIdentity,
-        heldModifiers: ctx.heldModifiers,
-      },
-      signal,
-    );
+    return { targetIdentity, bundleId, baseMeta };
+  }
 
+  #finalizeFastDecision(
+    decision: FastDeciderVerdict,
+    ctx: SafetyContext,
+    bundleId: string | undefined,
+    baseMeta: {
+      readonly actionId?: string;
+      readonly provenance?: SkydiveActionProvenance;
+      readonly targetIdentity: SkydiveTargetIdentity;
+    },
+  ): SafetyVerdict {
     const resolvedClass: SkydiveRiskClass =
       decision.riskClass ??
       (decision.risk >= this.#riskConfirmThreshold

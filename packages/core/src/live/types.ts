@@ -11,6 +11,7 @@ import type {
   DisplayTile,
   OtherDisplayWindowInfo,
 } from "../protocol/types.js";
+import type { SafetyVerdict } from "../safety/safety-gate.js";
 
 // ---------------------------------------------------------------------------
 // Frames
@@ -109,6 +110,8 @@ export interface LiveActionResult {
   finishedAt: number;
   /** Pointer landing point in the attached frame's pixel space. */
   landing?: [number, number];
+  /** Pre-dispatch SafetyGate verdict for acting/GUI commands. */
+  verdict?: SafetyVerdict;
 }
 
 export interface LiveExecutor {
