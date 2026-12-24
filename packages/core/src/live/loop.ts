@@ -38,6 +38,7 @@ import {
 import {
   afterSlowTurn,
   buildLiveSystemPrompt,
+  commandFirstHistory,
   fastContinuationTurn,
   firstTaskTurn,
   interruptedCommit,
@@ -2660,6 +2661,8 @@ export class LiveLoop {
     }
 
     const parser = this.#parserFactory();
+    const requestStartedAt = this.#clock();
+    let firstCommandMs: number | undefined;
     const queue: LiveCommand[] = [];
     let streamFinished = false;
     let wakeWorker: (() => void) | undefined;
@@ -2696,6 +2699,7 @@ export class LiveLoop {
     const enqueue = (cmds: readonly LiveCommand[]): void => {
       drainParserErrors();
       if (cmds.length === 0) return;
+      firstCommandMs ??= Math.max(0, this.#clock() - requestStartedAt);
       queue.push(...cmds);
       if (wakeWorker) {
         const w = wakeWorker;
@@ -3008,7 +3012,7 @@ export class LiveLoop {
         }
       }
       const assistantText = rawChunks.join("").trim() || "noop";
-      this.#ledger.appendAssistant(assistantText, {
+      this.#ledger.appendAssistant(commandFirstHistory(assistantText), {
         ts: this.#clock(),
         tag: "fast_action",
       });
@@ -3024,7 +3028,13 @@ export class LiveLoop {
       actions: actionCount,
       ...(usage !== undefined ? { usage } : {}),
     });
+    // Measure time to the first executable line separately from TTFT.
+    // Only count comments here, without logging the model's text.
+    const leadingCommentChars =
+      rawChunks.join("").match(/^(?:[ \t]*#[^\n]*\n)*/u)?.[0].trim().length ?? 0;
     this.#logger?.info("skydive.live.fast_step", {
+      firstCommandMs,
+      leadingCommentChars,
       taskId: handle.taskId,
       step,
       ...(ttftMs !== undefined ? { ttftMs } : {}),

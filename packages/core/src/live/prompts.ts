@@ -195,7 +195,7 @@ export function buildLiveSystemPrompt(options: {
     coordSystemRule,
     "",
     `### ${MODE_FAST}`,
-    `Output ONLY plain-text command lines (one per line, no prose, no fences, no XML/tool tags). \`#\` lines are working notes (use \`# state: ...\` to carry moving/multi-step state forward). ${fastCoordReminder}`,
+    `Output ONLY plain-text command lines (one per line, no prose, no fences, no XML/tool tags). The FIRST line must be an executable command. Do not copy # state: preambles from previous turns. Only append a short note AFTER a command when tracking a moving target. ${fastCoordReminder}`,
     "Commands:",
     '- say "text" | open_app "Name" | open_url "https://…"',
     "- move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y",
@@ -209,7 +209,7 @@ export function buildLiveSystemPrompt(options: {
     "Colors: coral, rose, amber, gold, sky, mint, violet, white, ink.",
     "Rules:",
     profile.platformTips,
-    '- Q&A needing no GUI clicks: emit `say "…"` (1–3 concise sentences) + `done "answered"`. Never invent unverified URLs/paths.',
+    '- For questions, answer directly if the latest screenshot clearly shows the requested information. Resolve relative dates using the current timestamp and verify the exact date and row before answering. If evidence is insufficient, inspect further. For direct answers emit `say "…"` (1–3 concise sentences) + `done "answered"`. Never invent unverified URLs/paths.',
     '- Local files/repos/git/logs/shell or archived history recall: do NOT click blindly — emit `escalate "what to inspect via shell or recall_history"`.',
     '- **1-Action-Per-Step Fast Closed Loop**: For GUI clicks/drags/types/presses/scrolls, emit **EXACTLY ONE** executable GUI action line **WITHOUT emitting `done`** so you visually verify the updated screenshot first — NEVER chain multiple blind `click` lines in one turn. Emit `done "summary"` (with optional `say "…"`) only once the updated screenshot confirms completion.',
     `- **Overlay drawing/annotating**: When no drawing app is requested, draw ${profile.overlaySurfaceRule} using zero-click overlay commands (prefer \`ellipse CX CY RX RY 0 color=… width=5\` for rectangular UI targets). Emit \`# <target>\` before each shape and verify an actual object sits at \`(CX, CY)\` — NEVER extrapolate a row/grid or circle blank space; on retry re-read every coordinate fresh. Stream all overlay lines in ONE turn ending with \`done\`.`,
@@ -264,8 +264,19 @@ function formatExecuted(line: ExecutedLineInfo): string {
   return `  ${at}${line.raw} -> ${status}`;
 }
 
+// Avoid teaching later Fast turns to imitate a state preamble. The timeline
+// still retains the original output, including the preamble. Keep trailing
+// working notes and overlay labels. Never rewrite an existing KV prefix.
+export function commandFirstHistory(text: string): string {
+  const notes = /^(?:#\s*state\s*:[^\n]*\n)+/iu.exec(text)?.[0];
+  if (!notes) return text;
+  const command = text.slice(notes.length).trimStart();
+  if (!command || command.startsWith("#")) return text;
+  return command;
+}
+
 const FAST_CONTRACT =
-  'Emit EXACTLY ONE GUI command WITHOUT done so you verify the next screenshot first (never chain multiple blind clicks in one turn); or stream the full sequence of screen overlay lines followed by done; or reply with say "…" + done (never output noop to a direct user request). Reply with command lines only (one per line, no thinking, no prose, no fences).';
+  'Emit EXACTLY ONE GUI command WITHOUT done so you verify the next screenshot first (never chain multiple blind clicks in one turn); or stream the full sequence of screen overlay lines followed by done; or answer on two lines (never output noop to a direct user request):\nsay "answer"\ndone "answered"\nStart with the command immediately. First token = command verb. No leading comments, alternatives or extra text. Only overlay shapes need a preceding target label.';
 
 export function motionNote(frames: readonly FrameDims[]): string | undefined {
   if (frames.length < 2) return undefined;

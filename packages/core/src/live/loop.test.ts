@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
-import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
+import { buildLiveSystemPrompt, commandFirstHistory, STALE_FRAME_WARNING } from "./prompts.js";
 import {
   parseShellDirective,
   parseSlowDecisionJson,
@@ -342,6 +342,64 @@ function countMessageImages(msg: ChatMessage | undefined): number {
 // ---------------------------------------------------------------------------
 
 describe("LiveLoop & SlowGear", () => {
+  it("retains trailing notes, standalone state and overlay target labels", () => {
+    const withNote = "click 10 20\n# state: moving right";
+    const overlay = "# icon\ncircle 5 8 3 color=rose";
+    expect(commandFirstHistory("# state: old\n" + withNote)).toBe(withNote);
+    expect(commandFirstHistory(overlay)).toBe(overlay);
+    expect(commandFirstHistory("# state: alone")).toBe("# state: alone");
+  });
+
+  it("measures the first parsed command separately from leading notes, without logging their text", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const log: Record<string, unknown>[] = [];
+    const loop = new LiveLoop({
+      model,
+      frames: new FakeFrameSource(clock),
+      executor: new FakeExecutor(clock),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      logger: {
+        info(name, data) {
+          if (name === "skydive.live.fast_step" && data) log.push(data);
+        },
+      },
+    });
+    model.enqueueFast(
+      async function* () {
+        clock.advance(50);
+        yield "# state: private\n";
+        clock.advance(100);
+        yield 'say "hi"\ndone "ok"\n';
+      },
+      ['say "hi"\ndone "ok"\n'],
+    );
+    try {
+      await loop.submitTask("hello");
+      await loop.submitTask("again");
+      expect(log[0]).toMatchObject({
+        firstCommandMs: 150,
+        leadingCommentChars: 16,
+      });
+      expect(log[1]).toMatchObject({
+        firstCommandMs: 0,
+        leadingCommentChars: 0,
+      });
+      expect(JSON.stringify(log)).not.toContain("private");
+      expect(extractMessageText(model.fastRequests[1]?.at(-2))).toBe(
+        'say "hi"\ndone "ok"',
+      );
+      for (const request of model.fastRequests) {
+        expect(extractMessageText(request.at(-1))).toContain(
+          "Start with the command immediately",
+        );
+      }
+    } finally {
+      await loop.close();
+    }
+  });
+
   it("dispatches the first streamed command BEFORE the Fast stream finishes (spec §16.1 case 1)", async () => {
     const clock = new FakeClock();
     const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
