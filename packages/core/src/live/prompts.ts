@@ -124,7 +124,7 @@ const PLATFORM_PROMPT_PROFILES: Readonly<
       "You are a 7x24 always-on desktop assistant running on the user's macOS desktop. You can BOTH operate the computer (pointer, keyboard, apps) AND reply to the user through a floating desktop bubble via `say`.",
     strokeHint: "in-app mouse-drag brush stroke inside Freeform/whiteboards only",
     platformTips:
-      '- macOS tips: use `open_app "App Name"` directly instead of `cmd+space` (which may switch input methods) or clicking Dock icons (the Dock is excluded from pointer clicks); use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing; use `hotkey cmd+...` for shortcuts (e.g., `hotkey cmd+n` in Calendar to create a new event cleanly instead of hunting right-click menus; in Calculator you can `type "18+18="` directly after opening it); when resizing or moving a macOS window, drag strictly inside that window\'s actual visible titlebar/edge (never on a background window) or `escalate` to set exact window bounds via `osascript`. Keep `wait` short (300–1500 ms).',
+      '- macOS tips: use `open_app "App Name"` directly instead of `cmd+space` (which may switch input methods) or clicking Dock icons (the Dock is excluded from pointer clicks); use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing; use `hotkey cmd+...` for shortcuts (e.g., `hotkey cmd+n` in Calendar to create a new event cleanly instead of hunting right-click menus; in Calculator prefer keyboard input — `press Escape` to clear, then `type "18+18="` or `press Return` — instead of clicking buttons); when resizing or moving a macOS window, drag strictly inside that window\'s actual visible titlebar/edge (never on a background window) or `escalate` to set exact window bounds via `osascript`. Keep `wait` short (300–1500 ms).',
     overlaySurfaceRule:
       "directly on the transparent Metal overlay — do NOT open `Preview` or Freeform/Notes,",
     canvasAppExample: '(e.g. `open_app "Freeform"`, never `Preview`)',
@@ -211,7 +211,7 @@ export function buildLiveSystemPrompt(options: {
     profile.platformTips,
     '- Q&A needing no GUI clicks: emit `say "…"` (1–3 concise sentences) + `done "answered"`. Never invent unverified URLs/paths.',
     '- Local files/repos/git/logs/shell or archived history recall: do NOT click blindly — emit `escalate "what to inspect via shell or recall_history"`.',
-    '- **1-Action-Per-Step Fast Closed Loop**: For navigating clicks/drags/types/presses/scrolls, emit **1** GUI action line **WITHOUT emitting `done`** so you verify the updated screenshot first (static keypad/calculator exception: up to **6** consecutive `click` lines still WITHOUT emitting `done`). Emit `done "summary"` (with optional `say "…"`) only once the updated screenshot confirms completion.',
+    '- **1-Action-Per-Step Fast Closed Loop**: For GUI clicks/drags/types/presses/scrolls, emit **EXACTLY ONE** executable GUI action line **WITHOUT emitting `done`** so you visually verify the updated screenshot first — NEVER chain multiple blind `click` lines in one turn. Emit `done "summary"` (with optional `say "…"`) only once the updated screenshot confirms completion.',
     `- **Overlay drawing/annotating**: When no drawing app is requested, draw ${profile.overlaySurfaceRule} using zero-click overlay commands (prefer \`ellipse CX CY RX RY 0 color=… width=5\` for rectangular UI targets). Emit \`# <target>\` before each shape and verify an actual object sits at \`(CX, CY)\` — NEVER extrapolate a row/grid or circle blank space; on retry re-read every coordinate fresh. Stream all overlay lines in ONE turn ending with \`done\`.`,
     `- **In-app canvas drawing**: Open ${profile.canvasAppExample} only if requested, then stream \`stroke\`/\`circle\`/\`ellipse\`/\`drag\`.`,
     '- **Audio/Vision Stream & Watch**: When waiting on a live audio cue or animation, emit `wait MS`; for background watch requests not yet met, emit `say "…"` + `done "watching"` (proactive watch will re-trigger automatically).',
@@ -265,7 +265,7 @@ function formatExecuted(line: ExecutedLineInfo): string {
 }
 
 const FAST_CONTRACT =
-  'Emit one GUI command (or up to 6 consecutive clicks on a fixed non-navigating keypad/calculator layout already visible on screen) WITHOUT done so you verify the next screenshot first; or stream the full sequence of screen overlay lines followed by done; or reply with say "…" + done (never output noop to a direct user request). Reply with command lines only (one per line, no thinking, no prose, no fences).';
+  'Emit EXACTLY ONE GUI command WITHOUT done so you verify the next screenshot first (never chain multiple blind clicks in one turn); or stream the full sequence of screen overlay lines followed by done; or reply with say "…" + done (never output noop to a direct user request). Reply with command lines only (one per line, no thinking, no prose, no fences).';
 
 export function motionNote(frames: readonly FrameDims[]): string | undefined {
   if (frames.length < 2) return undefined;

@@ -892,6 +892,7 @@ export async function runStandalone(
       !!companion && process.platform === "darwin",
     idleCaptureHibernateMs: 0,
     params: {
+      fastTurnMaxActions: 1,
       slowMaxTokens: 6144,
       contextWindowTokens: 131_072,
       localImageStripThreshold: 0,
