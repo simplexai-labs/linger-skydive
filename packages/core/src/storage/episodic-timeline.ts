@@ -574,7 +574,7 @@ export class EpisodicTimelineVault {
   constructor(options: EpisodicTimelineVaultOptions = {}) {
     this.path =
       options.dbPath ??
-      (options.storagePath
+      (options.storagePath && options.storagePath !== ":memory:"
         ? path.join(options.storagePath, "episodic-timeline.sqlite3")
         : ":memory:");
     if (!this.path) {

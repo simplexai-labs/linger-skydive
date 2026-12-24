@@ -174,7 +174,7 @@ export class AccountDatabase {
   constructor(options: AccountStorageOptions = {}) {
     this.path =
       options.dbPath ??
-      (options.storagePath
+      (options.storagePath && options.storagePath !== ":memory:"
         ? path.join(options.storagePath, "skydive.sqlite3")
         : ":memory:");
     if (!this.path) throw new Error("MISSING_DATABASE_PATH");

@@ -835,7 +835,7 @@ export class LiveSkydiveHost extends EventEmitter {
 
     const historyDbPath =
       options.episodicVaultPath ??
-      (options.storagePath
+      (options.storagePath && options.storagePath !== ":memory:"
         ? path.join(options.storagePath, "episodic-timeline.sqlite")
         : ":memory:");
 

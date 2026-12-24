@@ -219,7 +219,10 @@ final class WorkingPill: NSView {
         let now = CACurrentMediaTime()
         state.advance(current, visible: active, now: now)
         if previous != state.phase { layer?.removeAnimation(forKey: "bloom") }
-        let showCaption = state.phase == .visible && !rawText.isEmpty && current != .listening
+        let showCaption =
+            (state.phase == .visible || state.phase == .delaying || state.phase == .blossom) &&
+            !rawText.isEmpty &&
+            current != .listening
         isHidden = !showCaption
         glass.isHidden = !showCaption
         label.isHidden = !showCaption
