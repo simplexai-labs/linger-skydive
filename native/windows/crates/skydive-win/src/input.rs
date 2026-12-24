@@ -1,0 +1,838 @@
+use crate::{
+    hooks::{Hooks, TAG},
+    startup::{interactive, Target},
+    uia::Automation,
+};
+use serde_json::Value;
+use skydive_proto::{Cancel, Frame, Result};
+use std::{
+    mem::size_of,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Foundation::POINT,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+pub fn key(name: &str) -> Result<VIRTUAL_KEY> {
+    Ok(match name.to_ascii_lowercase().as_str() {
+        "cmd" | "command" | "super" | "meta" | "control" | "ctrl" => VK_CONTROL,
+        "shift" => VK_SHIFT,
+        "option" | "alt" => VK_MENU,
+        "esc" | "escape" => VK_ESCAPE,
+        "return" | "enter" => VK_RETURN,
+        "tab" => VK_TAB,
+        "space" => VK_SPACE,
+        "backspace" => VK_BACK,
+        "del" | "delete" => VK_DELETE,
+        "insert" => VK_INSERT,
+        "home" => VK_HOME,
+        "end" => VK_END,
+        "pageup" | "pgup" => VK_PRIOR,
+        "pagedown" | "pgdn" => VK_NEXT,
+        "left" | "arrowleft" => VK_LEFT,
+        "right" | "arrowright" => VK_RIGHT,
+        "up" | "arrowup" => VK_UP,
+        "down" | "arrowdown" => VK_DOWN,
+        "minus" | "-" => VK_OEM_MINUS,
+        "equals" | "=" | "plus" => VK_OEM_PLUS,
+        "," | "comma" => VK_OEM_COMMA,
+        "." | "period" => VK_OEM_PERIOD,
+        "/" | "slash" => VK_OEM_2,
+        ";" | "semicolon" => VK_OEM_1,
+        "[" => VK_OEM_4,
+        "]" => VK_OEM_6,
+        "\\" => VK_OEM_5,
+        "'" => VK_OEM_7,
+        "`" => VK_OEM_3,
+        s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
+            VIRTUAL_KEY(s.as_bytes()[0].to_ascii_uppercase() as u16)
+        }
+        s if s.starts_with('f') => {
+            let n = s[1..].parse::<u16>().map_err(|_| "invalid_key")?;
+            if !(1..=24).contains(&n) {
+                return Err("invalid_key");
+            }
+            VIRTUAL_KEY(VK_F1.0 + n - 1)
+        }
+        _ => return Err("invalid_key"),
+    })
+}
+
+// A restricted session may operate controls, but may not launch another
+// application, switch desktops or use the shared clipboard through hotkeys.
+pub fn allowed_in_window(item: &Value) -> bool {
+    match item["verb"].as_str() {
+        Some("open" | "hold" | "steer") => false,
+        Some("press") if item["element"].is_null() => {
+            let Some(chord) = item["args"][0].as_str() else {
+                return false;
+            };
+            let Ok(keys) = chord.split('+').map(key).collect::<Result<Vec<_>>>() else {
+                return false;
+            };
+            match keys.as_slice() {
+                [k] => !matches!(*k, VK_MENU | VK_CONTROL | VK_SHIFT | VK_INSERT),
+                [VK_SHIFT, VK_TAB] | [VK_CONTROL, VK_A] => true,
+                _ => false,
+            }
+        }
+        _ => true,
+    }
+}
+
+#[test]
+fn restricted_session_rejects_external_actions() {
+    for chord in [
+        "alt+tab",
+        "ctrl+v",
+        "cmd+c",
+        "ctrl+shift+esc",
+        "shift+insert",
+    ] {
+        assert!(!allowed_in_window(
+            &serde_json::json!({"verb":"press","args":[chord]})
+        ));
+    }
+    assert!(!allowed_in_window(&serde_json::json!({"verb":"open"})));
+    assert!(allowed_in_window(
+        &serde_json::json!({"verb":"press","args":["tab"]})
+    ));
+}
+
+fn modifier(key: VIRTUAL_KEY) -> bool {
+    matches!(key, VK_SHIFT | VK_MENU | VK_CONTROL)
+}
+fn physical(key: VIRTUAL_KEY) -> bool {
+    unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
+}
+
+fn keyboard(vk: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: TAG,
+            },
+        },
+    }
+}
+
+fn mouse(flags: MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: data as u32,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: TAG,
+            },
+        },
+    }
+}
+
+fn inject(events: &[INPUT]) -> Result<()> {
+    if unsafe { SendInput(events, size_of::<INPUT>() as i32) } as usize != events.len() {
+        return Err("effect_unknown");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Button {
+    Left,
+    Right,
+    Middle,
+    Key(VIRTUAL_KEY),
+}
+
+impl Button {
+    fn parse(args: &[Value]) -> Result<Self> {
+        match args.first().and_then(Value::as_str).ok_or("invalid_key")? {
+            "mouse" => match args.get(1).and_then(Value::as_str) {
+                Some("left") => Ok(Self::Left),
+                Some("right") => Ok(Self::Right),
+                Some("middle") => Ok(Self::Middle),
+                _ => Err("invalid_button"),
+            },
+            name => Ok(Self::Key(key(name)?)),
+        }
+    }
+
+    fn vk(self) -> VIRTUAL_KEY {
+        match self {
+            Self::Left => VK_LBUTTON,
+            Self::Right => VK_RBUTTON,
+            Self::Middle => VK_MBUTTON,
+            Self::Key(v) => v,
+        }
+    }
+
+    fn event(self, down: bool) -> INPUT {
+        let flags = match self {
+            Self::Left => {
+                if down {
+                    MOUSEEVENTF_LEFTDOWN
+                } else {
+                    MOUSEEVENTF_LEFTUP
+                }
+            }
+            Self::Right => {
+                if down {
+                    MOUSEEVENTF_RIGHTDOWN
+                } else {
+                    MOUSEEVENTF_RIGHTUP
+                }
+            }
+            Self::Middle => {
+                if down {
+                    MOUSEEVENTF_MIDDLEDOWN
+                } else {
+                    MOUSEEVENTF_MIDDLEUP
+                }
+            }
+            Self::Key(vk) => {
+                let mut flags = if down {
+                    KEYBD_EVENT_FLAGS(0)
+                } else {
+                    KEYEVENTF_KEYUP
+                };
+                if matches!(
+                    vk,
+                    VK_LEFT
+                        | VK_RIGHT
+                        | VK_UP
+                        | VK_DOWN
+                        | VK_INSERT
+                        | VK_DELETE
+                        | VK_HOME
+                        | VK_END
+                        | VK_PRIOR
+                        | VK_NEXT
+                ) {
+                    flags |= KEYEVENTF_EXTENDEDKEY;
+                }
+                return keyboard(vk, 0, flags);
+            }
+        };
+        mouse(flags, 0, 0, 0)
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            Self::Key(vk) if modifier(vk) => 2,
+            Self::Key(_) => 1,
+            _ => 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    down: Vec<Button>,
+    owner: usize,
+    cancel: Option<Cancel>,
+    since: Option<Instant>,
+    unverified: bool,
+}
+impl State {
+    fn up(&mut self, b: Button) -> Result<()> {
+        if let Some(i) = self.down.iter().position(|&x| x == b) {
+            inject(&[b.event(false)])?;
+            self.down.remove(i);
+        }
+        Ok(())
+    }
+    fn clear(&mut self) {
+        if self.unverified || self.down.is_empty() {
+            return;
+        }
+        // Never retry stale releases in a different interactive context.
+        if interactive().is_err() {
+            self.unverified = true;
+            return;
+        }
+        self.down.sort_by_key(|b| b.rank());
+        self.down.retain(|b| inject(&[b.event(false)]).is_err());
+        self.unverified = !self.down.is_empty();
+        if !self.unverified {
+            self.since = None;
+            self.cancel = None;
+        }
+    }
+}
+
+// Only remember successful downs. A concurrent monitor releases them on
+// disconnect, physical takeover or timeout even when the main loop is busy.
+#[derive(Clone, Default)]
+pub struct Held(Arc<Mutex<State>>);
+
+impl Held {
+    pub fn watchdog(&self, signal: &AtomicU8) {
+        // Never block the pump on an in-flight SendInput that needs this hook.
+        if let Ok(mut state) = self.0.try_lock() {
+            if state.down.is_empty() {
+                return;
+            }
+            // A host cancellation must not look like fresh physical input.
+            if state.cancel.as_ref().is_none_or(|c| c.check().is_err()) {
+                state.clear();
+                return;
+            }
+            if state
+                .since
+                .is_none_or(|since| since.elapsed() > Duration::from_secs(10))
+                || unsafe { GetForegroundWindow().0 as usize } != state.owner
+            {
+                signal.fetch_max(1, Ordering::SeqCst);
+            }
+            if signal.load(Ordering::SeqCst) != 0 {
+                state.clear();
+            }
+        }
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if self.0.lock().map_err(|_| "release_unverified")?.unverified {
+            return Err("release_unverified");
+        }
+        Ok(())
+    }
+
+    pub fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear()
+    }
+
+    fn down(&self, b: Button, guard: &Guard<'_>, point: Option<POINT>) -> Result<()> {
+        guard.check(point)?;
+        if let Some(pt) = point {
+            guard.on_target(pt)?;
+        }
+        let mut state = self.0.lock().map_err(|_| "effect_unknown")?;
+        if state.unverified {
+            return Err("release_unverified");
+        }
+        if state.down.contains(&b) {
+            return Err("overlapping_input");
+        }
+        if physical(b.vk()) {
+            return Err("user_takeover");
+        }
+        inject(&[b.event(true)])?;
+        state.down.push(b);
+        state.owner = guard.target.hwnd.0 as usize;
+        state.cancel = Some(guard.cancel.clone());
+        state.since.get_or_insert_with(Instant::now);
+        Ok(())
+    }
+
+    fn up(&self, b: Button) -> Result<()> {
+        let mut state = self.0.lock().map_err(|_| "effect_unknown")?;
+        if state.unverified {
+            return Err("release_unverified");
+        }
+        state.up(b)?;
+        if state.down.is_empty() {
+            state.since = None;
+        }
+        Ok(())
+    }
+
+    fn prior(&self) -> Result<Vec<Button>> {
+        let state = self.0.lock().map_err(|_| "effect_unknown")?;
+        Ok(state.down.clone())
+    }
+}
+
+fn absolute(value: i32, start: i32, size: i32) -> Result<i32> {
+    let relative = i64::from(value) - i64::from(start);
+    if size <= 0 || relative < 0 || relative >= size as i64 {
+        return Err("stale_display_frame");
+    }
+    Ok((((relative * 2 + 1) * 32768) / i64::from(size)).clamp(0, 65535) as i32)
+}
+
+pub fn cursor() -> Result<POINT> {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p) }.map_err(|_| "user_takeover")?;
+    Ok(p)
+}
+
+fn point(value: &Value) -> Result<POINT> {
+    let coord = |v: &Value| {
+        v.as_f64()
+            .filter(|n| *n >= i32::MIN as f64 && *n <= i32::MAX as f64)
+            .map(|n| n.round() as i32)
+            .ok_or("invalid_point")
+    };
+    Ok(POINT {
+        x: coord(&value["x"])?,
+        y: coord(&value["y"])?,
+    })
+}
+
+fn center(element: &Value) -> Result<POINT> {
+    let [x, y, w, h] = serde_json::from_value::<[i32; 4]>(element["bounds"].clone())
+        .map_err(|_| "stale_context")?;
+    if w <= 0 || h <= 0 {
+        return Err("stale_context");
+    }
+    Ok(POINT {
+        x: x.checked_add(w / 2).ok_or("stale_context")?,
+        y: y.checked_add(h / 2).ok_or("stale_context")?,
+    })
+}
+
+struct Guard<'a> {
+    target: &'a Target,
+    focus: &'a str,
+    cancel: &'a Cancel,
+    hooks: &'a Hooks,
+    automation: &'a Automation,
+}
+
+impl Guard<'_> {
+    fn check(&self, p: Option<POINT>) -> Result<()> {
+        self.cancel.check()?;
+        self.hooks.check()?;
+        self.target.check(p)
+    }
+
+    fn verify(&self, p: Option<POINT>, element: Option<&Value>) -> Result<()> {
+        self.check(p)?;
+        interactive()?;
+        let scan = self.automation.inspect(self.target, p, false)?;
+        if scan.focus != self.focus {
+            return Err("stale_context");
+        }
+        if let Some(old) = element {
+            let fresh = scan.hit.ok_or("stale_context")?;
+            if fresh["enabled"] != true
+                || ["role", "name", "bounds", "actions", "ax_identifier"]
+                    .iter()
+                    .any(|&key| old[key] != fresh[key])
+            {
+                return Err("stale_context");
+            }
+        }
+        self.check(p)
+    }
+
+    fn wait(&self, millis: u64) -> Result<()> {
+        let end = Instant::now() + Duration::from_millis(millis);
+        while Instant::now() < end {
+            self.check(None)?;
+            thread::sleep(Duration::from_millis(4));
+        }
+        self.check(None)
+    }
+
+    fn move_to(&self, p: POINT) -> Result<()> {
+        self.check(Some(p))?;
+        let (x, y) = unsafe {
+            (
+                absolute(
+                    p.x,
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                )?,
+                absolute(
+                    p.y,
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )?,
+            )
+        };
+        let prior = cursor()?;
+        inject(&[mouse(
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            x,
+            y,
+            0,
+        )])?;
+        let posted = Instant::now();
+        while prior != p && cursor()? == prior && posted.elapsed() < Duration::from_millis(30) {
+            self.check(Some(p))?;
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.on_target(p)
+    }
+
+    fn on_target(&self, p: POINT) -> Result<()> {
+        let actual = cursor()?;
+        let error = actual.x.abs_diff(p.x).max(actual.y.abs_diff(p.y));
+        if error > 12 {
+            return Err("user_takeover");
+        }
+        if error > 1 {
+            return Err("stale_display_frame");
+        }
+        self.check(Some(actual))
+    }
+
+    fn click(
+        &self,
+        held: &Held,
+        p: POINT,
+        element: Option<&Value>,
+        button: Button,
+        count: u64,
+    ) -> Result<()> {
+        if !(1..=3).contains(&count) {
+            return Err("invalid_click_count");
+        }
+        self.move_to(p)?;
+        for _ in 0..count {
+            self.verify(Some(p), element)?;
+            self.on_target(p)?;
+            held.down(button, self, Some(p))?;
+            held.up(button)?;
+            self.hooks.check()?;
+        }
+        Ok(())
+    }
+
+    fn drag(&self, held: &Held, start: POINT, end: POINT) -> Result<()> {
+        self.verify(Some(end), None)?;
+        self.move_to(start)?;
+        self.wait(35)?;
+        self.verify(Some(start), None)?;
+        self.on_target(start)?;
+        held.down(Button::Left, self, Some(start))?;
+        self.wait(50)?;
+        for step in 1..=24 {
+            let t = step as f64 / 24.;
+            let blend = t * t * (3. - 2. * t);
+            let interpolate =
+                |a: i32, b: i32| (a as f64 + (b as f64 - a as f64) * blend).round() as i32;
+            self.move_to(POINT {
+                x: interpolate(start.x, end.x),
+                y: interpolate(start.y, end.y),
+            })?;
+            self.wait(5)?;
+        }
+        self.wait(30)?;
+        self.on_target(end)?;
+        held.up(Button::Left)
+    }
+
+    fn text(&self, text: &str) -> Result<()> {
+        if text.is_empty() || text.len() > 64 * 1024 || text.contains('\0') {
+            return Err("invalid_text");
+        }
+        let mut events = Vec::with_capacity(68);
+        for ch in text.chars() {
+            for &unit in ch.encode_utf16(&mut [0; 2]).iter() {
+                events.push(keyboard(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
+                events.push(keyboard(
+                    VIRTUAL_KEY(0),
+                    unit,
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                ));
+            }
+            if events.len() >= 64 {
+                self.verify(None, None)?;
+                inject(&events)?;
+                events.clear();
+            }
+        }
+        if !events.is_empty() {
+            self.verify(None, None)?;
+            inject(&events)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn execute(
+    item: &Value,
+    expected: &Frame,
+    cancel: &Cancel,
+    hooks: &Hooks,
+    automation: &Automation,
+    held: &Held,
+) -> Result<()> {
+    let verb = item["verb"].as_str().ok_or("invalid_command")?;
+    let args = item["args"].as_array().ok_or("invalid_command")?;
+    if verb == "release" {
+        return held.up(Button::parse(args)?);
+    }
+    let target = Target::current()?;
+    if target.pid != expected.pid
+        || target.app != expected.app_id
+        || target.scale != expected.scale
+        || target.rect() != expected.rect
+        || target.display() != expected.display_id
+    {
+        return Err("stale_display_frame");
+    }
+    let mut guard = Guard {
+        target: &target,
+        focus: &expected.focus,
+        cancel,
+        hooks,
+        automation,
+    };
+    let original = held.prior()?;
+    for vk in [
+        VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    ] {
+        if physical(vk) && !original.iter().any(|b| b.vk() == vk) {
+            return Err("user_takeover");
+        }
+    }
+    let element = if item["element"].is_null() {
+        None
+    } else {
+        Some(
+            expected
+                .elements
+                .iter()
+                .find(|v| v["n"] == item["element"]["index"])
+                .ok_or("stale_context")?,
+        )
+    };
+    // A read-only label cannot authorize even a hover on its bounds.
+    if element.is_some_and(|el| el["role"] == "AXStaticText") {
+        return Err("invalid_target");
+    }
+    let p = || match element {
+        Some(el) => center(el),
+        None => point(&item["target"]),
+    };
+    let arg = |i: usize| args.get(i).and_then(Value::as_str).ok_or("invalid_command");
+    // A separately held modifier must not turn an ordinary key or text
+    // into an unreviewed destructive shortcut.
+    if original.iter().any(|b| b.rank() == 2) && !matches!(verb, "move" | "release") {
+        return Err("overlapping_input");
+    }
+    match verb {
+        "open" => {
+            if !original.is_empty() || args.len() != 1 {
+                return Err("invalid_target");
+            }
+            let destination = crate::open::Destination::resolve(arg(0)?)?;
+            guard.verify(None, None)?;
+            destination.launch()
+        }
+        "click" | "double" | "right_click" | "press" | "focus" | "select"
+            if verb != "press" || element.is_some() =>
+        {
+            if let Some(el) = element {
+                let supports = |action: &str| {
+                    el["actions"]
+                        .as_array()
+                        .is_some_and(|v| v.iter().any(|a| a == action))
+                };
+                if (verb == "press" && !supports("AXPress"))
+                    || (verb == "select" && !supports("AXSelect"))
+                    || (verb == "focus"
+                        && !matches!(el["role"].as_str(), Some("AXTextField" | "AXTextArea")))
+                {
+                    return Err("invalid_target");
+                }
+            } else if matches!(verb, "focus" | "select") {
+                return Err("invalid_target");
+            }
+            let count =
+                item["click_count"]
+                    .as_u64()
+                    .unwrap_or(if verb == "double" { 2 } else { 1 });
+            guard.click(
+                held,
+                p()?,
+                element,
+                if verb == "right_click" {
+                    Button::Right
+                } else {
+                    Button::Left
+                },
+                count,
+            )
+        }
+        "move" => guard.move_to(p()?),
+        "drag" => guard.drag(held, p()?, point(&item["end_target"])?),
+        "scroll" => {
+            let p = p()?;
+            guard.move_to(p)?;
+            guard.verify(Some(p), element)?;
+            for (i, flags) in [(2, MOUSEEVENTF_HWHEEL), (3, MOUSEEVENTF_WHEEL)] {
+                let delta = args
+                    .get(i)
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.abs() <= 5000.)
+                    .ok_or("invalid_scroll")?
+                    .round() as i32;
+                if delta != 0 {
+                    guard.on_target(p)?;
+                    inject(&[mouse(flags, 0, 0, delta)])?;
+                }
+            }
+            Ok(())
+        }
+        "type" => {
+            if let Some(el) = element {
+                if !matches!(el["role"].as_str(), Some("AXTextField" | "AXTextArea")) {
+                    return Err("invalid_target");
+                }
+                guard.click(held, p()?, element, Button::Left, 1)?;
+                // This one intentional focus change may only select the exact
+                // element that survived both the frame and hit-test guards.
+                guard.focus = el["ax_identifier"].as_str().ok_or("stale_context")?;
+                guard.wait(20)?;
+                guard.verify(Some(p()?), element)?;
+            }
+            guard.text(args.last().and_then(Value::as_str).ok_or("invalid_text")?)
+        }
+        "press" => {
+            let keys = arg(0)?.split('+').map(key).collect::<Result<Vec<_>>>()?;
+            if keys.len() > 4
+                || keys.is_empty()
+                || !keys[..keys.len() - 1].iter().all(|v| modifier(*v))
+            {
+                return Err("invalid_key");
+            }
+            guard.verify(None, None)?;
+            for &v in &keys {
+                held.down(Button::Key(v), &guard, None)?;
+            }
+            for &v in keys.iter().rev() {
+                held.up(Button::Key(v))?;
+            }
+            Ok(())
+        }
+        "hold" => {
+            let button = Button::parse(args)?;
+            let p = if button.rank() == 0 {
+                Some(cursor()?)
+            } else {
+                None
+            };
+            guard.verify(p, None)?;
+            held.down(button, &guard, p)
+        }
+        "steer" => {
+            let mut wanted = vec![];
+            for arg in args {
+                let name = arg.as_str().ok_or("invalid_key")?;
+                if name == "none" {
+                    continue;
+                }
+                if !matches!(
+                    name,
+                    "w" | "a" | "s" | "d" | "up" | "down" | "left" | "right"
+                ) {
+                    return Err("invalid_key");
+                }
+                wanted.push(Button::Key(key(name)?));
+            }
+            if wanted.len() > 2 {
+                return Err("invalid_key");
+            }
+            for &b in &original {
+                if matches!(
+                    b,
+                    Button::Key(
+                        VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VIRTUAL_KEY(65 | 68 | 83 | 87)
+                    )
+                ) && !wanted.contains(&b)
+                {
+                    held.up(b)?;
+                }
+            }
+            guard.verify(None, None)?;
+            for b in wanted {
+                if !original.contains(&b) {
+                    held.down(b, &guard, None)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Err("unsupported_command"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unverified_release_prevents_new_input_and_blind_cleanup() {
+        let held = Held::default();
+        {
+            let mut state = held.0.lock().unwrap();
+            state.unverified = true;
+            state.down.push(Button::Key(VK_F20));
+        }
+        held.clear();
+        assert_eq!(held.check(), Err("release_unverified"));
+        assert_eq!(held.prior(), Ok(vec![Button::Key(VK_F20)]));
+    }
+
+    #[test]
+    fn mixed_dpi_negative_origin_roundtrips() {
+        // These physical pixels are already converted from the desktop API.
+        // Virtual origin at -3840, 150% display on the left, 125% on the right.
+        for (start, width) in [(-3840, 3840), (0, 2560)] {
+            for i in 0..5 {
+                for j in 0..5 {
+                    let x = start + (width - 1) * i / 4;
+                    let y = 2159 * j / 4;
+                    let dx = absolute(x, -3840, 6400).unwrap();
+                    let dy = absolute(y, 0, 2160).unwrap();
+                    assert_eq!(-3840 + dx * 6400 / 65536, x);
+                    assert_eq!(dy * 2160 / 65536, y);
+                }
+            }
+        }
+        assert!(absolute(-3841, -3840, 6400).is_err());
+        assert!(absolute(2560, -3840, 6400).is_err());
+        assert!(absolute(0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn shortcuts_use_pc_modifiers_without_windows_key() {
+        for name in ["command", "cmd", "super", "meta", "Ctrl"] {
+            assert_eq!(key(name), Ok(VK_CONTROL));
+        }
+        for name in ["Win", "lwin", "rwin", "0x5b", "F25", "win+l"] {
+            assert!(key(name).is_err());
+        }
+        assert_eq!(key("f24"), Ok(VK_F24));
+    }
+
+    #[test]
+    fn release_buttons_first_and_modifiers_last() {
+        let mut held = [Button::Key(VK_CONTROL), Button::Key(VK_UP), Button::Right];
+        held.sort_by_key(|b| b.rank());
+        assert_eq!(
+            held,
+            [Button::Right, Button::Key(VK_UP), Button::Key(VK_CONTROL)]
+        );
+    }
+
+    #[test]
+    fn unicode_pairs_and_input_markers_survive_construction() {
+        let units: Vec<_> = "\u{1f600}".encode_utf16().collect();
+        assert_eq!(units.len(), 2);
+        for unit in units {
+            let event = keyboard(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE);
+            let k = unsafe { event.Anonymous.ki };
+            assert_eq!(k.wScan, unit);
+            assert_eq!(k.dwExtraInfo, TAG);
+            assert_eq!(k.dwFlags, KEYEVENTF_UNICODE);
+        }
+    }
+}

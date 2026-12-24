@@ -470,4 +470,110 @@ final class C2BAudioGenerationAndAECTests: XCTestCase {
         XCTAssertTrue(manager.isEchoGated(route: .speaker))
         XCTAssertEqual(manager.aec3TelemetrySnapshot().gate.autoFallbackTripCount, 1)
     }
+
+    func testMicHotSwapRecoversAcrossTransientHeadphoneSwitchAndStopCancelsRetries() {
+        final class AttemptBox: @unchecked Sendable {
+            let lock = NSLock()
+            var outcomes: [Bool] = []
+            var calls = 0
+            var states: [MicAudioState] = []
+            var sawStartingDuringSwap = false
+
+            func next() -> Bool {
+                lock.withLock {
+                    calls += 1
+                    guard !outcomes.isEmpty else { return false }
+                    return outcomes.removeFirst()
+                }
+            }
+        }
+
+        // 1. Start succeeds on fresh-engine fallback when attempt 1 fails (stale AUHAL after headphone attach while idle)
+        let startBox = AttemptBox()
+        startBox.outcomes = [false, true]
+        let startMic = MicAudioCapture(
+            authorizationProvider: { true },
+            tapStarterOverride: { startBox.next() },
+            hotSwapRetryDelays: [0.02, 0.04],
+            startRetryDelaySeconds: 0.0
+        )
+        XCTAssertTrue(startMic.start())
+        XCTAssertEqual(startMic.state, .listening)
+        XCTAssertEqual(startBox.lock.withLock { startBox.calls }, 2)
+        startMic.stop()
+        XCTAssertEqual(startMic.state, .off)
+
+        // 2. Active mic survives transient Bluetooth SCO/HFP handshake failures without dropping to .unavailable
+        let swapBox = AttemptBox()
+        swapBox.outcomes = [
+            true,  // initial start
+            false, // immediate hot-swap attempt fails (AirPods negotiating)
+            false, // retry 1 fails
+            true,  // retry 2 succeeds!
+        ]
+        let recoveredExp = expectation(description: "mic recovered to .listening after transient hot-swap failures")
+        let swapMic = MicAudioCapture(
+            authorizationProvider: { true },
+            tapStarterOverride: { swapBox.next() },
+            hotSwapRetryDelays: [0.02, 0.04, 0.08],
+            startRetryDelaySeconds: 0.0
+        )
+        swapMic.onStateChanged = { st in
+            let shouldFulfill = swapBox.lock.withLock { () -> Bool in
+                swapBox.states.append(st)
+                if swapBox.calls >= 2 && st == .starting {
+                    swapBox.sawStartingDuringSwap = true
+                }
+                return swapBox.calls >= 4 && st == .listening
+            }
+            if shouldFulfill {
+                recoveredExp.fulfill()
+            }
+        }
+        XCTAssertTrue(swapMic.start())
+        swapMic.simulateEngineConfigurationChangeForTesting(engineStopped: true, allowAsyncRetry: true)
+        wait(for: [recoveredExp], timeout: 2.0)
+        XCTAssertEqual(swapMic.state, .listening)
+        XCTAssertTrue(swapBox.lock.withLock { swapBox.sawStartingDuringSwap })
+        let recordedSwapStates = swapBox.lock.withLock { swapBox.states }
+        XCTAssertFalse(recordedSwapStates.contains(.unavailable), "Transient Bluetooth switch must not drop mic to .unavailable: \(recordedSwapStates)")
+        swapMic.stop()
+
+        // 3. Calling stop() while hot-swap retries are pending MUST cancel retries and NEVER resurrect mic
+        let cancelBox = AttemptBox()
+        cancelBox.outcomes = [true, false, true, true]
+        let cancelMic = MicAudioCapture(
+            authorizationProvider: { true },
+            tapStarterOverride: { cancelBox.next() },
+            hotSwapRetryDelays: [0.04, 0.08],
+            startRetryDelaySeconds: 0.0
+        )
+        XCTAssertTrue(cancelMic.start())
+        cancelMic.simulateEngineConfigurationChangeForTesting(engineStopped: true, allowAsyncRetry: true)
+        XCTAssertEqual(cancelMic.state, .starting)
+        cancelMic.stop()
+        XCTAssertEqual(cancelMic.state, .off)
+        Thread.sleep(forTimeInterval: 0.16)
+        XCTAssertEqual(cancelMic.state, .off)
+
+        // 4. Exhausting all hot-swap retries transitions cleanly to .unavailable
+        let failBox = AttemptBox()
+        failBox.outcomes = [true, false, false, false]
+        let unavailableExp = expectation(description: "mic transitions to .unavailable when all hot-swap retries fail")
+        let failMic = MicAudioCapture(
+            authorizationProvider: { true },
+            tapStarterOverride: { failBox.next() },
+            hotSwapRetryDelays: [0.02, 0.03],
+            startRetryDelaySeconds: 0.0
+        )
+        failMic.onStateChanged = { st in
+            if st == .unavailable {
+                unavailableExp.fulfill()
+            }
+        }
+        XCTAssertTrue(failMic.start())
+        failMic.simulateEngineConfigurationChangeForTesting(engineStopped: true, allowAsyncRetry: true)
+        wait(for: [unavailableExp], timeout: 2.0)
+        XCTAssertEqual(failMic.state, .unavailable)
+    }
 }

@@ -15,6 +15,9 @@ import {
   downscaleJpeg,
   drawPointerCrosshair,
   LiveFrameStore,
+  LUMA_GRID_64X36_BYTES,
+  parseLumaGrid64x36Base64,
+  readJpegDimensions,
 } from "./frames.js";
 import {
   createLiveGrammarParser,
@@ -1063,6 +1066,75 @@ describe("LiveFrameStore, masked diffRatio, waitFresh & persistent motion (spec 
 
     expect(store.persistentMaskedCellCount).toBeGreaterThan(0);
     expect(lastDiff).toBe(0);
+  });
+
+  it("takes the zero-decode fast path when companion provides luma_grid_64x36_b64 and caches grids for diffRatio", () => {
+    const store = new LiveFrameStore({ clock: () => 5_000 });
+    const makeGridB64 = (
+      fill: number,
+      patch?: { rowStart: number; rowEnd: number; colStart: number; colEnd: number; val: number },
+    ): string => {
+      const bytes = new Uint8Array(LUMA_GRID_64X36_BYTES).fill(fill);
+      if (patch) {
+        for (let r = patch.rowStart; r < patch.rowEnd; r += 1) {
+          for (let c = patch.colStart; c < patch.colEnd; c += 1) {
+            bytes[r * 64 + c] = patch.val;
+          }
+        }
+      }
+      return Buffer.from(bytes).toString("base64");
+    };
+
+    // Valid JPEG bytes (1280x800 fits within frameMaxEdge=1280)
+    const jpegA = makeSolidJpeg(640, 360, [30, 30, 30], [], 65);
+    const jpegB = makeSolidJpeg(640, 360, [30, 30, 30], [{ x: 100, y: 100, w: 64, h: 64, r: 240, g: 240, b: 240 }], 65);
+    expect(readJpegDimensions(jpegA)).toEqual({ width: 640, height: 360 });
+    expect(readJpegDimensions(new Uint8Array([1, 2, 3]))).toBeUndefined();
+
+    // 1. First frame ingested purely via luma_grid_64x36_b64 (0 JPEG decodes)
+    const gridBase = makeGridB64(30);
+    const res1 = store.ingestCompanionFrame(
+      makeFrameMeta({ seq: 1, width: 640, height: 360, luma_grid_64x36_b64: gridBase }),
+      jpegA,
+    );
+    expect(res1.deduplicated).toBe(false);
+    expect(res1.diffRatio).toBe(1);
+    expect(store.zeroDecodeIngests).toBe(1);
+    expect(store.jpegDecodeIngests).toBe(0);
+
+    // 2. Menu-bar-only change (row 0) is masked to diffRatio === 0 without JPEG decode
+    const gridMenuOnly = makeGridB64(30, { rowStart: 0, rowEnd: 1, colStart: 0, colEnd: 64, val: 240 });
+    const opaqueJpegMenu = new Uint8Array([0xff, 0xd8, 0x01, 0x02]);
+    const resMenu = store.ingestCompanionFrame(
+      makeFrameMeta({ seq: 2, width: 640, height: 360, luma_grid_64x36_b64: gridMenuOnly }),
+      opaqueJpegMenu,
+    );
+    expect(resMenu.diffRatio).toBe(0);
+    expect(store.zeroDecodeIngests).toBe(2);
+    expect(store.jpegDecodeIngests).toBe(0);
+
+    // 3. Content-region change yields exact expected tile fraction (10x10 = 100 / (35*64))
+    const gridChanged = makeGridB64(30, { rowStart: 5, rowEnd: 15, colStart: 10, colEnd: 20, val: 240 });
+    const resChanged = store.ingestCompanionFrame(
+      makeFrameMeta({ seq: 3, width: 640, height: 360, luma_grid_64x36_b64: gridChanged }),
+      jpegB,
+    );
+    expect(resChanged.diffRatio).toBeCloseTo(100 / (35 * 64), 5);
+    expect(store.zeroDecodeIngests).toBe(3);
+    expect(store.jpegDecodeIngests).toBe(0);
+
+    // 4. Subsequent computeVisualDiffRatio reuses WeakMap-cached grids with 0 JPEG decodes
+    expect(computeVisualDiffRatio(jpegA, jpegB)).toBeCloseTo(100 / (35 * 64), 5);
+
+    // 5. Malformed base64 / wrong byte length safely falls back to JPEG decode
+    expect(parseLumaGrid64x36Base64("not-valid!!!")).toBeUndefined();
+    expect(parseLumaGrid64x36Base64(Buffer.alloc(100).toString("base64"))).toBeUndefined();
+    const jpegC = makeSolidJpeg(640, 360, [90, 90, 90], [], 65);
+    store.ingestCompanionFrame(
+      makeFrameMeta({ seq: 4, width: 640, height: 360, luma_grid_64x36_b64: "short" }),
+      jpegC,
+    );
+    expect(store.jpegDecodeIngests).toBe(1);
   });
 });
 

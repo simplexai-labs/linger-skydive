@@ -8,11 +8,17 @@ import {
   FakeModelAdapter,
   LiveSkydiveHost,
   SkydiveControlClient,
+  StdioCompanionTransport,
+  buildProvisionModelConfig,
+  buildProvisionVoiceConfig,
+  parseHostProvisionPayload,
+  startHostIpcServer,
   startSettingsSocket,
   closeAllCodexAppServers,
   createSecureSocketDir,
   isWindowsNamedPipePath,
   type HostToCompanionMessage,
+  type SkydiveHostProvisionPayload,
   type SkydiveLogger,
   type SkydiveMode,
   type SkydiveModelProvider,
@@ -335,6 +341,7 @@ export interface ServeCliOptions {
   readonly socketPath?: string;
   readonly launcherShortcut?: string;
   readonly launchApp?: string;
+  readonly launchWinHelper?: string;
   readonly authToken?: string;
   readonly provider: SkydiveModelProvider;
   readonly model?: string;
@@ -343,6 +350,8 @@ export interface ServeCliOptions {
   readonly mode: SkydiveMode;
   readonly supportsVision?: boolean;
   readonly printToken: boolean;
+  readonly provisionStdin: boolean;
+  readonly hostIpc: boolean;
 }
 
 const VALID_PROVIDERS = new Set<SkydiveModelProvider>([
@@ -373,8 +382,11 @@ export function parseServeOptions(
   let rawMode = env.SKYDIVE_MODE ?? "dry-run";
   let launcherShortcut = env.SKYDIVE_LAUNCHER_SHORTCUT;
   let launchApp: string | undefined;
+  let launchWinHelper: string | undefined;
   let supportsVision: boolean | undefined;
   let printToken = false;
+  let provisionStdin = false;
+  let hostIpc = false;
 
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
@@ -407,12 +419,21 @@ export function parseServeOptions(
         throw new Error("--launch requires a macOS companion .app path");
       launchApp = next;
       i += 1;
+    } else if (arg === "--launch-win") {
+      if (!next || next.startsWith("--"))
+        throw new Error("--launch-win requires a Windows helper executable path");
+      launchWinHelper = next;
+      i += 1;
     } else if (arg === "--vision") {
       supportsVision = true;
     } else if (arg === "--no-vision") {
       supportsVision = false;
     } else if (arg === "--print-token") {
       printToken = true;
+    } else if (arg === "--provision-stdin") {
+      provisionStdin = true;
+    } else if (arg === "--host-ipc") {
+      hostIpc = true;
     }
   }
 
@@ -440,6 +461,7 @@ export function parseServeOptions(
     socketPath,
     launcherShortcut,
     launchApp,
+    launchWinHelper,
     authToken,
     provider,
     model,
@@ -448,6 +470,8 @@ export function parseServeOptions(
     mode,
     supportsVision,
     printToken,
+    provisionStdin,
+    hostIpc,
   };
 }
 
@@ -549,11 +573,28 @@ export function serveStorage(
   return { storagePath };
 }
 
+async function readProvisionFromStdin(): Promise<SkydiveHostProvisionPayload> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) {
+    throw new Error("--provision-stdin expected a JSON payload on stdin");
+  }
+  return parseHostProvisionPayload(JSON.parse(raw));
+}
+
 export async function runServe(
   args: readonly string[],
   env: NodeJS.ProcessEnv,
 ): Promise<void> {
   const opts = parseServeOptions(args, env);
+  let provision: SkydiveHostProvisionPayload | undefined;
+  if (opts.provisionStdin) {
+    provision = await readProvisionFromStdin();
+  }
+
   const companion = opts.launchApp
     ? resolve(
         opts.launchApp,
@@ -566,23 +607,84 @@ export async function runServe(
     : undefined;
   if (companion && !existsSync(companion))
     throw new Error("Missing macOS companion executable: " + companion);
+  const winHelper = opts.launchWinHelper
+    ? resolve(opts.launchWinHelper)
+    : undefined;
+  if (winHelper && !existsSync(winHelper))
+    throw new Error("Missing Windows helper executable: " + winHelper);
+  if (companion && winHelper)
+    throw new Error("Cannot pass both --launch and --launch-win");
+
   const logger = createStructuredLogger(true);
 
+  const storageConfig = provision
+    ? serveStorage({ ...env, SKYDIVE_STORAGE_PATH: provision.storageDir })
+    : serveStorage(env);
+
+  const stdioTransport = winHelper
+    ? new StdioCompanionTransport({
+        executablePath: winHelper,
+        args: ["--stdio"],
+        authToken: opts.authToken,
+        logger,
+      })
+    : undefined;
+
+  let hostIpcHandle: Awaited<ReturnType<typeof startHostIpcServer>> | undefined;
+
   const engine = new LiveSkydiveHost({
-    ...serveStorage(env),
+    ...storageConfig,
+    ...(stdioTransport ? { transport: stdioTransport } : {}),
     allowHardwareVerifiedSpeakerFullDuplex:
       !!companion && process.platform === "darwin",
+    idleCaptureHibernateMs: provision?.preferences.idleCaptureHibernateMs ?? 0,
+    onPermissionBlocked: (info) => {
+      hostIpcHandle?.pushEvent("event.permission_blocked", info);
+    },
     socketPath: opts.socketPath,
     authToken: opts.authToken,
     logger,
-    ...serveSettings(args, env, opts),
-    modelConfigResolver: (settings) => ({
-      provider: settings.provider,
-      model: settings.modelName,
-      apiKey: settings.provider === opts.provider ? opts.apiKey : undefined,
-      baseUrl: settings.baseUrl || undefined,
-      supportsVision: settings.supportsVision,
-    }),
+    ...(provision
+      ? {
+          settingsDefaults: {
+            mode: provision.preferences.mode,
+            launcherShortcut: provision.preferences.launcherShortcut,
+            provider: provision.visionModel?.provider ?? "openai-compatible",
+            modelName: provision.visionModel?.model ?? "unconfigured",
+            baseUrl: provision.visionModel?.baseUrl ?? "",
+            supportsVision: provision.visionModel?.supportsVision ?? true,
+          },
+          settings: {
+            mode: provision.preferences.mode,
+            launcherShortcut: provision.preferences.launcherShortcut,
+            ...(provision.visionModel
+              ? {
+                  provider: provision.visionModel.provider,
+                  modelName: provision.visionModel.model,
+                  baseUrl: provision.visionModel.baseUrl,
+                  supportsVision: provision.visionModel.supportsVision,
+                }
+              : {}),
+          },
+        }
+      : serveSettings(args, env, opts)),
+    modelConfigResolver: (settings) => {
+      if (provision) {
+        return buildProvisionModelConfig(provision);
+      }
+      return {
+        provider: settings.provider,
+        model: settings.modelName,
+        apiKey: settings.provider === opts.provider ? opts.apiKey : undefined,
+        baseUrl: settings.baseUrl || undefined,
+        supportsVision: settings.supportsVision,
+      };
+    },
+    ...(provision
+      ? {
+          voiceConfigResolver: () => buildProvisionVoiceConfig(provision!),
+        }
+      : {}),
   });
 
   if (args.includes("--review-pending")) {
@@ -620,7 +722,44 @@ export async function runServe(
       env.SKYDIVE_SETTINGS_ENABLED === "1" ||
       (companion && env.SKYDIVE_SETTINGS_ENABLED !== "0")
     )
-      bridge = await startSettingsSocket(engine, { onReady: showGuide });
+      bridge = await startSettingsSocket(engine, {
+        onReady: opts.hostIpc ? undefined : showGuide,
+        relaunchAfterPermissions: opts.hostIpc
+          ? () => {
+              hostIpcHandle?.pushEvent("event.relaunch_requested", {
+                reason: "permissions",
+              });
+            }
+          : undefined,
+      });
+    if (opts.hostIpc) {
+      const initialProvision: SkydiveHostProvisionPayload =
+        provision ??
+        parseHostProvisionPayload({
+          schemaVersion: 1,
+          storageDir:
+            "storagePath" in storageConfig
+              ? storageConfig.storagePath
+              : ":memory:",
+          speech: { enabled: false },
+          preferences: {
+            mode: opts.mode === "background" ? "drive" : opts.mode,
+            launcherShortcut:
+              opts.launcherShortcut ?? "CommandOrControl+Shift+Space",
+            idleCaptureHibernateMs: 0,
+          },
+        });
+      hostIpcHandle = await startHostIpcServer(engine, {
+        initialProvision,
+        onProvisionUpdated: (next) => {
+          provision = next;
+        },
+        onOpenLauncher: () => {
+          bridge?.open();
+        },
+      });
+    }
+    const hasManagedCompanion = Boolean(companion || winHelper);
     const announce = () => {
       ready = true;
       const readyLine: Record<string, unknown> = {
@@ -630,9 +769,17 @@ export async function runServe(
         provider: engine.getSettingsState().provider,
       };
       if (companion) {
-        engine.open();
-        showGuide();
+        if (!opts.hostIpc) {
+          engine.open();
+          showGuide();
+        }
         readyLine.companion_pid = child?.pid;
+      } else if (stdioTransport) {
+        readyLine.companion_pid = stdioTransport.pid;
+      }
+      if (hostIpcHandle) {
+        readyLine.host_ipc_socket = hostIpcHandle.socketPath;
+        readyLine.host_ipc_token = hostIpcHandle.authToken;
       }
       if (opts.printToken) {
         readyLine.token = engine.authToken;
@@ -650,9 +797,9 @@ export async function runServe(
         else done();
       };
       const shutdown = () => stop();
-      const timer = companion
+      const timer = hasManagedCompanion
         ? setTimeout(
-            () => stop(new Error("macOS companion did not connect")),
+            () => stop(new Error("Native companion did not connect")),
             15000,
           )
         : undefined;
@@ -662,10 +809,18 @@ export async function runServe(
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
-      if (!companion) return announce();
+      if (!hasManagedCompanion) return announce();
+      if (stdioTransport) {
+        if (stdioTransport.isClientConnected) {
+          connected();
+        } else {
+          engine.once("companionAuthenticated", connected);
+        }
+        return;
+      }
       // The control token is read to EOF from stdin. Keep the host model
       // credentials out of the native process, arguments and ready event.
-      child = spawn(companion, [], {
+      child = spawn(companion!, [], {
         stdio: ["pipe", "ignore", "inherit"],
         env: {
           HOME: env.HOME,
@@ -676,6 +831,7 @@ export async function runServe(
           SKYDIVE_CONTROL_SOCKET: socketPath,
           SKYDIVE_CONTROL_TOKEN_FD: "0",
           SKYDIVE_PARENT_PID: String(process.pid),
+          SKYDIVE_HOST_APP_PATH: env.SKYDIVE_HOST_APP_PATH,
           SKYDIVE_HIDE_FROM_SCREEN_SHARING:
             env.SKYDIVE_HIDE_FROM_SCREEN_SHARING,
           ...bridge?.environment,
@@ -695,6 +851,7 @@ export async function runServe(
     });
   } finally {
     try {
+      await hostIpcHandle?.close();
       await bridge?.close();
       await engine.stop("shutdown");
     } finally {

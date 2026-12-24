@@ -11,6 +11,8 @@ final class HostSettingsSocket: @unchecked Sendable {
     private var stopped = false
     private var ready = false
     private var hasSettingsWindow = true
+    private let initialStandaloneSettings: Bool
+    private var standaloneSettings: Bool
     private var canRelaunch = true
     private var delay = 0.25
     private var lastState: String?
@@ -25,6 +27,10 @@ final class HostSettingsSocket: @unchecked Sendable {
               token.allSatisfy({ $0.isHexDigit }) else { return nil }
         self.path = path
         self.token = token
+        let standaloneFlag = environment["SKYDIVE_STANDALONE_SETTINGS"] == "1"
+        self.initialStandaloneSettings = standaloneFlag
+        self.standaloneSettings = standaloneFlag
+        self.hasSettingsWindow = !standaloneFlag
     }
 
     func start() { queue.async { self.connect() } }
@@ -60,6 +66,24 @@ final class HostSettingsSocket: @unchecked Sendable {
             }
         }
     }
+    /// Routes a settings request strictly by host capability:
+    /// 1) Linger Desktop host (`hasSettingsWindow == true`) -> opens host settings over socket.
+    /// 2) Standalone CLI (`standaloneSettings == true && !hasSettingsWindow`) -> opens native standalone settings window.
+    /// 3) All other hosts / embedded / disconnected Linger host -> falls back to lightweight menu only.
+    func openSettings(
+        openStandalone: @escaping @Sendable () -> Void,
+        fallbackMenu: @escaping @Sendable () -> Void
+    ) {
+        queue.async {
+            if self.ready, self.hasSettingsWindow {
+                self.write("open-settings")
+            } else if !self.hasSettingsWindow && self.standaloneSettings {
+                openStandalone()
+            } else {
+                fallbackMenu()
+            }
+        }
+    }
     private func write(_ line: String) {
         connection?.send(content: Data((line + "\n").utf8), completion: .contentProcessed { _ in })
     }
@@ -67,7 +91,8 @@ final class HostSettingsSocket: @unchecked Sendable {
         guard !stopped, connection == nil else { return }
         let conn = NWConnection(to: .unix(path: path), using: .tcp)
         connection = conn
-        hasSettingsWindow = true
+        hasSettingsWindow = !initialStandaloneSettings
+        standaloneSettings = initialStandaloneSettings
         canRelaunch = true
         conn.stateUpdateHandler = { [weak self, weak conn] state in
             guard let self, let conn, conn === self.connection else { return }
@@ -107,6 +132,7 @@ final class HostSettingsSocket: @unchecked Sendable {
                       object["sequence"]?.intValue != nil else { self.retry(conn); return }
                 if object["refresh"]?.boolValue == true {
                     self.hasSettingsWindow = object["hasSettingsWindow"]?.boolValue ?? true
+                    self.standaloneSettings = object["standaloneSettings"]?.boolValue ?? false
                     self.canRelaunch = object["canRelaunch"]?.boolValue ?? true
                 }
                 if !self.ready {

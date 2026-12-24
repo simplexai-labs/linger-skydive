@@ -5,6 +5,7 @@ export * from "./prompts.js";
 export * from "./ledger.js";
 export * from "./history.js";
 export * from "./slow-gear.js";
+export * from "./safe-bash.js";
 export * from "./loop.js";
 export * from "./grammar.js";
 export * from "./frames.js";

@@ -210,54 +210,34 @@ final class WorkingPill: NSView {
 
     func soundLevel(_ level: Double) {
         self.level = level
-        guard !isHidden, current == .listening || standalone else { return }
-        blossom.update(visible: true, listening: true, level: level)
+        // Blue petal listening orb removed; keep WorkingPill strictly as compact status caption.
     }
 
     private func tick() {
         scheduled?.cancel()
         let previous = state.phase
         let now = CACurrentMediaTime()
-        state.advance(standalone ? .listening : current, visible: active, now: now)
+        state.advance(current, visible: active, now: now)
         if previous != state.phase { layer?.removeAnimation(forKey: "bloom") }
-        isHidden = state.phase == .hidden
-        let showOrb = standalone || state.phase == .blossom || state.phase == .delaying
-            || state.phase == .returningToStandby || state.phase == .visible && current == .listening
-        let showCaption = state.phase == .visible
-        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let showCaption =
+            (state.phase == .visible || state.phase == .delaying || state.phase == .blossom) &&
+            !rawText.isEmpty &&
+            current != .listening
+        isHidden = !showCaption
         glass.isHidden = !showCaption
         label.isHidden = !showCaption
         label.stringValue = rawText
-        // NSTextField includes its own side bearings. Reserve the trailing
-        // stop symbol only in voice mode and leave its hit area at 24 points.
-        let extra: CGFloat = standalone ? 18 : 0
-        let inset: CGFloat = standalone ? 8 : 9.5
-        let pillWidth = min(max(68, bounds.width), max(68, ceil(label.intrinsicContentSize.width) + 2 * inset + extra))
+        let inset: CGFloat = 9.5
+        let pillWidth = min(max(68, bounds.width), max(68, ceil(label.intrinsicContentSize.width) + 2 * inset))
         glass.frame = CGRect(x: bounds.midX - pillWidth / 2, y: 0, width: pillWidth, height: Self.captionHeight)
-        // TextKit reserves an additional two points at each edge when tail
-        // truncation is enabled, even at the intrinsic width.
         let textInset = inset - 2
-        label.frame = CGRect(x: glass.frame.minX + textInset + (standalone ? 0.5 : 0), y: 5,
-                             width: pillWidth - 2 * textInset - extra, height: 16)
-        let size: CGFloat = standalone || current == .listening ? 56 : Self.captionHeight
-        blossom.frame = CGRect(x: bounds.midX - size / 2, y: showCaption ? 21 : 0, width: size, height: size)
-        blossom.update(visible: showOrb, listening: current == .listening || standalone, level: level)
-        stop.isHidden = !standalone
-        editor.isHidden = !standalone
-        // During an action the pointer leaves the orb for the target. The hit
-        // region still leads back to the editor while the task is running.
-        editor.imagePosition = current == .working || current == .thinking ? .noImage : .imageOnly
-        stop.frame = NSRect(x: glass.frame.maxX - 26, y: 2, width: 24, height: 24)
-        editor.frame = blossom.frame
+        label.frame = CGRect(x: glass.frame.minX + textInset, y: 5,
+                             width: pillWidth - 2 * textInset, height: 16)
+        blossom.frame = .zero
+        blossom.update(visible: false, listening: false, level: 0)
+        stop.isHidden = true
+        editor.isHidden = true
         guard let until = state.deadline else { return }
-        if !reduced && showOrb && previous != state.phase {
-            let fade = CABasicAnimation(keyPath: "opacity")
-            let returning = state.phase == .returningToStandby
-            fade.fromValue = returning ? 1 : 0.25
-            fade.toValue = returning ? 0 : 1
-            fade.duration = returning ? max(0, until - now) : 0.12
-            layer?.add(fade, forKey: "bloom")
-        }
         let work = DispatchWorkItem { [weak self] in self?.tick() }
         scheduled = work
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0, until - now), execute: work)

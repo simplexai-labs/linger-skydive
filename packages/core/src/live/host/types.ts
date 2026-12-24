@@ -37,6 +37,7 @@ import type {
 } from "../../voice/index.js";
 import type { LiveMetricsTargetOs } from "../metrics.js";
 import type { LiveParams } from "../params.js";
+import type { LiveShellRunner } from "../slow-gear.js";
 import type {
   LiveClock,
   LiveExecutor,
@@ -257,6 +258,12 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly hostEventBus?: SkydiveHostEventBus;
   readonly hostEventExtraSecrets?: () => readonly string[];
   readonly allowHardwareVerifiedSpeakerFullDuplex?: boolean;
+  /** Optional controlled shell runner for Slow Gear (e.g. `createSafeBashRunner()` in standalone mode). */
+  readonly shellRunner?: LiveShellRunner;
+  /** Execute `open_app` / `open_url` directly on macOS Host (defaults true for real UDS companion on darwin). */
+  readonly enableHostDirectOpen?: boolean;
+  /** Fall back to macOS `screencapture` if companion hasn't delivered a frame yet (defaults true for real UDS companion on darwin). */
+  readonly enableLocalScreenCaptureFallback?: boolean;
   readonly targetOs?: LiveMetricsTargetOs;
   readonly episodicVaultPath?: string;
   readonly episodicVaultKey?: Uint8Array;

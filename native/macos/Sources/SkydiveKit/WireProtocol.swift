@@ -60,6 +60,7 @@ public enum SkydiveProtocolConstants {
         "speech_focus_v1",
         "click_pacing_v1",
         "launcher_history_v1",
+        "luma_grid_64x36_v1",
     ] + (WebRTCEchoCanceller.isAvailable ? ["audio.aec3_verified_v1"] : [])
 
     /// Monotonic uptime in milliseconds for cross-component freshness checks.

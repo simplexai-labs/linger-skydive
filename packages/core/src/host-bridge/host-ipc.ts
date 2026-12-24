@@ -1,0 +1,695 @@
+import { createServer, type Socket } from "node:net";
+import { chmodSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import path from "node:path";
+import type { LiveSkydiveHost } from "../live/host.js";
+import type { ModelAdapterConfig } from "../models/adapters.js";
+import type {
+  SkydiveMode,
+  SkydivePermissionName,
+  SkydivePermissionsStatus,
+} from "../protocol/types.js";
+import {
+  createSecureSocketDir,
+  generateAuthToken,
+  isWindowsNamedPipePath,
+  verifyAuthToken,
+} from "../transport/socket-dir.js";
+import { tryLoadSileroVadBinding } from "../voice/silero-vad.js";
+import { OpenAiCompatibleSttAdapter } from "../voice/stt-adapter.js";
+import { OpenAiCompatibleTtsAdapter } from "../voice/tts-adapter.js";
+import type { SkydiveVoiceRuntimeConfig } from "../voice/voice-session.js";
+
+export type HostVisionModelSource = "byok" | "local-downloaded";
+
+export interface SkydiveHostProvisionVisionModel {
+  readonly source: HostVisionModelSource;
+  readonly provider: "openai-compatible" | "anthropic";
+  readonly baseUrl: string;
+  readonly model: string;
+  readonly apiKey?: string;
+  readonly supportsVision: boolean;
+}
+
+export interface SkydiveHostProvisionSpeech {
+  readonly enabled: boolean;
+  readonly sileroVadOnnxPath?: string;
+  readonly stt?: {
+    readonly baseUrl: string;
+    readonly model?: string;
+    readonly apiKey?: string;
+  };
+  readonly tts?: {
+    readonly baseUrl: string;
+    readonly model?: string;
+    readonly voice?: string;
+    readonly apiKey?: string;
+  };
+  readonly realtime?: {
+    readonly provider: "xai" | "openai" | "gemini";
+    readonly apiKey: string;
+    readonly model?: string;
+    readonly voice?: string;
+    readonly webSocketUrl?: string;
+  };
+}
+
+export interface SkydiveHostProvisionPreferences {
+  readonly mode: "drive" | "guide" | "dry-run";
+  readonly launcherShortcut: string;
+  readonly sendSystemAudio?: boolean;
+  /**
+   * Optional idle capture hibernation timeout in ms.
+   * Defaults to `0` (disabled) so live hot frames remain resident without cold wake-up delay.
+   */
+  readonly idleCaptureHibernateMs?: number;
+}
+
+export interface SkydiveHostProvisionPayload {
+  readonly schemaVersion: 1;
+  readonly storageDir: string;
+  readonly visionModel?: SkydiveHostProvisionVisionModel;
+  readonly speech: SkydiveHostProvisionSpeech;
+  readonly preferences: SkydiveHostProvisionPreferences;
+}
+
+export interface HostIpcStatusSnapshot {
+  readonly state: string;
+  readonly buddyState: string;
+  readonly enabled: boolean;
+  readonly companionConnected: boolean;
+  readonly mode: SkydiveMode;
+  readonly launcherShortcut: string;
+  readonly activeModel?: {
+    readonly source: HostVisionModelSource;
+    readonly provider: "openai-compatible" | "anthropic";
+    readonly baseUrl: string;
+    readonly model: string;
+  };
+  readonly speechEnabled: boolean;
+  readonly speechReady: boolean;
+  readonly permissions: SkydivePermissionsStatus;
+  readonly activeTaskSummary?: string;
+  readonly lastError?: string;
+}
+
+export interface HostIpcServerHandle {
+  readonly socketPath: string;
+  readonly authToken: string;
+  readonly getProvision: () => SkydiveHostProvisionPayload;
+  readonly pushEvent: (event: string, data: unknown) => boolean;
+  readonly close: () => Promise<void>;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    return host === "127.0.0.1" || host === "localhost" || host === "::1";
+  } catch {
+    return false;
+  }
+}
+
+export function parseHostProvisionPayload(
+  raw: unknown,
+): SkydiveHostProvisionPayload {
+  if (!isRecord(raw)) {
+    throw new Error("Host provision payload must be a JSON object");
+  }
+  if (raw.schemaVersion !== 1) {
+    throw new Error(
+      `Unsupported host provision schemaVersion: ${String(raw.schemaVersion)}`,
+    );
+  }
+  if (typeof raw.storageDir !== "string" || !raw.storageDir.trim()) {
+    throw new Error("Host provision payload requires a non-empty storageDir");
+  }
+
+  let visionModel: SkydiveHostProvisionVisionModel | undefined;
+  if (raw.visionModel !== undefined && raw.visionModel !== null) {
+    if (!isRecord(raw.visionModel)) {
+      throw new Error("visionModel must be an object");
+    }
+    const source = raw.visionModel.source;
+    if (source !== "byok" && source !== "local-downloaded") {
+      throw new Error(`Unsupported visionModel.source: ${String(source)}`);
+    }
+    const provider = raw.visionModel.provider;
+    if (provider !== "openai-compatible" && provider !== "anthropic") {
+      throw new Error(`Unsupported visionModel.provider: ${String(provider)}`);
+    }
+    const baseUrl =
+      typeof raw.visionModel.baseUrl === "string"
+        ? raw.visionModel.baseUrl.trim()
+        : "";
+    const model =
+      typeof raw.visionModel.model === "string"
+        ? raw.visionModel.model.trim()
+        : "";
+    if (!baseUrl || !model) {
+      throw new Error("visionModel requires non-empty baseUrl and model");
+    }
+    visionModel = {
+      source,
+      provider,
+      baseUrl,
+      model,
+      ...(typeof raw.visionModel.apiKey === "string" &&
+      raw.visionModel.apiKey.trim()
+        ? { apiKey: raw.visionModel.apiKey.trim() }
+        : {}),
+      supportsVision: raw.visionModel.supportsVision !== false,
+    };
+  }
+
+  const rawSpeech = isRecord(raw.speech) ? raw.speech : {};
+  const parseEndpoint = (
+    entry: unknown,
+  ):
+    | { baseUrl: string; model?: string; voice?: string; apiKey?: string }
+    | undefined => {
+    if (!isRecord(entry)) return undefined;
+    const baseUrl =
+      typeof entry.baseUrl === "string" ? entry.baseUrl.trim() : "";
+    if (!baseUrl) return undefined;
+    return {
+      baseUrl,
+      ...(typeof entry.model === "string" && entry.model.trim()
+        ? { model: entry.model.trim() }
+        : {}),
+      ...(typeof entry.voice === "string" && entry.voice.trim()
+        ? { voice: entry.voice.trim() }
+        : {}),
+      ...(typeof entry.apiKey === "string" && entry.apiKey.trim()
+        ? { apiKey: entry.apiKey.trim() }
+        : {}),
+    };
+  };
+
+  const stt = parseEndpoint(rawSpeech.stt);
+  const tts = parseEndpoint(rawSpeech.tts);
+  let realtime: SkydiveHostProvisionSpeech["realtime"];
+  if (isRecord(rawSpeech.realtime)) {
+    const provider = rawSpeech.realtime.provider;
+    const apiKey =
+      typeof rawSpeech.realtime.apiKey === "string"
+        ? rawSpeech.realtime.apiKey.trim()
+        : "";
+    if (
+      (provider === "xai" || provider === "openai" || provider === "gemini") &&
+      apiKey
+    ) {
+      realtime = {
+        provider,
+        apiKey,
+        ...(typeof rawSpeech.realtime.model === "string" &&
+        rawSpeech.realtime.model.trim()
+          ? { model: rawSpeech.realtime.model.trim() }
+          : {}),
+        ...(typeof rawSpeech.realtime.voice === "string" &&
+        rawSpeech.realtime.voice.trim()
+          ? { voice: rawSpeech.realtime.voice.trim() }
+          : {}),
+        ...(typeof rawSpeech.realtime.webSocketUrl === "string" &&
+        rawSpeech.realtime.webSocketUrl.trim()
+          ? { webSocketUrl: rawSpeech.realtime.webSocketUrl.trim() }
+          : {}),
+      };
+    }
+  }
+  const speech: SkydiveHostProvisionSpeech = {
+    enabled: rawSpeech.enabled === true,
+    ...(typeof rawSpeech.sileroVadOnnxPath === "string" &&
+    rawSpeech.sileroVadOnnxPath.trim()
+      ? { sileroVadOnnxPath: rawSpeech.sileroVadOnnxPath.trim() }
+      : {}),
+    ...(stt ? { stt } : {}),
+    ...(tts ? { tts } : {}),
+    ...(realtime ? { realtime } : {}),
+  };
+
+  const rawPrefs = isRecord(raw.preferences) ? raw.preferences : {};
+  const mode =
+    rawPrefs.mode === "drive" ||
+    rawPrefs.mode === "guide" ||
+    rawPrefs.mode === "dry-run"
+      ? rawPrefs.mode
+      : "drive";
+  const launcherShortcut =
+    typeof rawPrefs.launcherShortcut === "string" &&
+    rawPrefs.launcherShortcut.trim()
+      ? rawPrefs.launcherShortcut.trim()
+      : "CommandOrControl+Shift+Space";
+  const idleCaptureHibernateMs =
+    typeof rawPrefs.idleCaptureHibernateMs === "number" &&
+    Number.isFinite(rawPrefs.idleCaptureHibernateMs) &&
+    rawPrefs.idleCaptureHibernateMs >= 0
+      ? Math.floor(rawPrefs.idleCaptureHibernateMs)
+      : 0;
+
+  return {
+    schemaVersion: 1,
+    storageDir: raw.storageDir.trim(),
+    ...(visionModel ? { visionModel } : {}),
+    speech,
+    preferences: {
+      mode,
+      launcherShortcut,
+      ...(typeof rawPrefs.sendSystemAudio === "boolean"
+        ? { sendSystemAudio: rawPrefs.sendSystemAudio }
+        : {}),
+      idleCaptureHibernateMs,
+    },
+  };
+}
+
+export function buildProvisionModelConfig(
+  payload: SkydiveHostProvisionPayload,
+): ModelAdapterConfig {
+  if (!payload.visionModel) {
+    return {
+      provider: "openai-compatible",
+      model: "unconfigured",
+      baseUrl: "",
+      supportsVision: true,
+    };
+  }
+  return {
+    provider: payload.visionModel.provider,
+    model: payload.visionModel.model,
+    baseUrl: payload.visionModel.baseUrl,
+    ...(payload.visionModel.apiKey
+      ? { apiKey: payload.visionModel.apiKey }
+      : {}),
+    supportsVision: payload.visionModel.supportsVision,
+  };
+}
+
+export function buildProvisionVoiceConfig(
+  payload: SkydiveHostProvisionPayload,
+): SkydiveVoiceRuntimeConfig {
+  if (!payload.speech.enabled) {
+    return {
+      voiceMode: "off",
+      handsFree: false,
+    };
+  }
+  const stt = payload.speech.stt
+    ? new OpenAiCompatibleSttAdapter({
+        baseUrl: payload.speech.stt.baseUrl,
+        model: payload.speech.stt.model ?? "sensevoice-small",
+        ...(payload.speech.stt.apiKey
+          ? { apiKey: payload.speech.stt.apiKey }
+          : {}),
+        loopbackOnly: isLoopbackUrl(payload.speech.stt.baseUrl),
+      })
+    : undefined;
+  const tts = payload.speech.tts
+    ? new OpenAiCompatibleTtsAdapter({
+        baseUrl: payload.speech.tts.baseUrl,
+        ...(payload.speech.tts.model ? { model: payload.speech.tts.model } : {}),
+        ...(payload.speech.tts.voice ? { voice: payload.speech.tts.voice } : {}),
+        ...(payload.speech.tts.apiKey
+          ? { apiKey: payload.speech.tts.apiKey }
+          : {}),
+        loopbackOnly: isLoopbackUrl(payload.speech.tts.baseUrl),
+      })
+    : undefined;
+
+  const extraPaths = payload.speech.sileroVadOnnxPath
+    ? [
+        payload.speech.sileroVadOnnxPath,
+        path.dirname(payload.speech.sileroVadOnnxPath),
+      ]
+    : undefined;
+
+  const neuralVadFactory = () =>
+    tryLoadSileroVadBinding({
+      ...(extraPaths ? { extraPaths } : {}),
+    });
+
+  const rt = payload.speech.realtime;
+  if (rt) {
+    return {
+      voiceMode: "xai-live",
+      handsFree: true,
+      ...(rt.provider === "xai"
+        ? {
+            xaiConfig: {
+              apiKey: rt.apiKey,
+              ...(rt.model ? { model: rt.model } : {}),
+              ...(rt.voice ? { voice: rt.voice } : {}),
+              ...(rt.webSocketUrl ? { webSocketUrl: rt.webSocketUrl } : {}),
+            },
+          }
+        : {}),
+      realtimeConfig: {
+        provider: rt.provider,
+        apiKey: rt.apiKey,
+        ...(rt.model ? { model: rt.model } : {}),
+        ...(rt.voice ? { voice: rt.voice } : {}),
+        ...(rt.webSocketUrl ? { webSocketUrl: rt.webSocketUrl } : {}),
+      },
+      ...(stt ? { sttAdapter: stt } : {}),
+      ...(tts ? { ttsAdapter: tts } : {}),
+      neuralVadFactory,
+    };
+  }
+
+  return {
+    voiceMode: stt ? "local-live" : "off",
+    handsFree: Boolean(stt),
+    ...(stt ? { sttAdapter: stt } : {}),
+    ...(tts ? { ttsAdapter: tts } : {}),
+    ...(!stt ? { configError: "Local SenseVoice STT sidecar is not running." } : {}),
+    neuralVadFactory,
+  };
+}
+
+export async function applyHostProvisionPayload(
+  engine: LiveSkydiveHost,
+  payload: SkydiveHostProvisionPayload,
+): Promise<void> {
+  engine.updateSetting("mode", payload.preferences.mode);
+  engine.updateSetting(
+    "launcherShortcut",
+    payload.preferences.launcherShortcut,
+  );
+  if (payload.visionModel) {
+    engine.updateSetting("provider", payload.visionModel.provider);
+    engine.updateSetting("modelName", payload.visionModel.model);
+    engine.updateSetting("baseUrl", payload.visionModel.baseUrl);
+    engine.updateSetting(
+      "supportsVision",
+      String(payload.visionModel.supportsVision),
+    );
+  }
+  await engine.reconfigureModelAdapter();
+  await engine.reconfigureVoice(buildProvisionVoiceConfig(payload));
+}
+
+export function buildHostIpcStatusSnapshot(
+  engine: LiveSkydiveHost,
+  provision: SkydiveHostProvisionPayload,
+): HostIpcStatusSnapshot {
+  const status = engine.getStatus();
+  const settings = engine.getSettingsState();
+  return {
+    state: status.state,
+    buddyState: engine.getBuddyState(),
+    enabled: status.enabled,
+    companionConnected: status.companionConnected,
+    mode: settings.mode,
+    launcherShortcut: settings.launcherShortcut,
+    ...(provision.visionModel
+      ? {
+          activeModel: {
+            source: provision.visionModel.source,
+            provider: provision.visionModel.provider,
+            baseUrl: provision.visionModel.baseUrl,
+            model: provision.visionModel.model,
+          },
+        }
+      : {}),
+    speechEnabled: provision.speech.enabled,
+    speechReady:
+      provision.speech.enabled &&
+      Boolean(provision.speech.stt || provision.speech.realtime),
+    permissions: engine.getPermissions(),
+    ...(status.error ? { lastError: status.error } : {}),
+  };
+}
+
+export interface StartHostIpcOptions {
+  readonly initialProvision: SkydiveHostProvisionPayload;
+  readonly onProvisionUpdated?: (next: SkydiveHostProvisionPayload) => void;
+  readonly onOpenLauncher?: () => void;
+  readonly authToken?: string;
+}
+
+/**
+ * Starts the thin-host control plane over UDS (macOS/Linux `0700` dir) or
+ * Windows Named Pipe (`\\.\pipe\linger-skydive-host-...`).
+ *
+ * Authentication: client's first NDJSON line must be the 64-hex token.
+ * Subsequent lines are JSON-RPC requests `{ id, method, params }` answered by
+ * `{ id, ok, result | error }`, plus server-pushed `{ event: "event.status_changed", data }`.
+ */
+export async function startHostIpcServer(
+  engine: LiveSkydiveHost,
+  options: StartHostIpcOptions,
+): Promise<HostIpcServerHandle> {
+  const location = createSecureSocketDir({ socketName: "host-ipc.sock" });
+  const token = options.authToken ?? generateAuthToken();
+  let currentProvision = options.initialProvision;
+
+  const clients = new Set<Socket>();
+  let active: Socket | undefined;
+
+  const sendLine = (sock: Socket | undefined, payload: object): boolean => {
+    if (!sock || sock.destroyed || sock.writableLength > 1_048_576) {
+      return false;
+    }
+    sock.write(`${JSON.stringify(payload)}\n`);
+    return true;
+  };
+
+  const pushStatus = (): void => {
+    if (!active || active.destroyed) return;
+    sendLine(active, {
+      event: "event.status_changed",
+      data: buildHostIpcStatusSnapshot(engine, currentProvision),
+    });
+  };
+
+  const unsubscribeStatus = engine.onStatus(() => {
+    pushStatus();
+  });
+
+  const handleRequest = async (
+    sock: Socket,
+    rawLine: string,
+  ): Promise<void> => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawLine);
+    } catch {
+      sendLine(sock, { id: null, ok: false, error: "invalid_json" });
+      return;
+    }
+    if (!isRecord(parsed) || typeof parsed.method !== "string") {
+      sendLine(sock, { id: null, ok: false, error: "invalid_request" });
+      return;
+    }
+    const id =
+      typeof parsed.id === "string" || typeof parsed.id === "number"
+        ? parsed.id
+        : null;
+    const params = isRecord(parsed.params) ? parsed.params : {};
+
+    try {
+      switch (parsed.method) {
+        case "host.get_status": {
+          sendLine(sock, {
+            id,
+            ok: true,
+            result: buildHostIpcStatusSnapshot(engine, currentProvision),
+          });
+          return;
+        }
+        case "host.update_provision": {
+          const next = parseHostProvisionPayload(params.provision ?? params);
+          currentProvision = next;
+          options.onProvisionUpdated?.(next);
+          await applyHostProvisionPayload(engine, next);
+          const snap = buildHostIpcStatusSnapshot(engine, currentProvision);
+          sendLine(sock, { id, ok: true, result: snap });
+          pushStatus();
+          return;
+        }
+        case "host.set_enabled": {
+          const enabled = params.enabled === true;
+          engine.setEnabled(enabled);
+          sendLine(sock, {
+            id,
+            ok: true,
+            result: buildHostIpcStatusSnapshot(engine, currentProvision),
+          });
+          return;
+        }
+        case "session.open_launcher": {
+          engine.open(undefined, true);
+          options.onOpenLauncher?.();
+          sendLine(sock, {
+            id,
+            ok: true,
+            result: buildHostIpcStatusSnapshot(engine, currentProvision),
+          });
+          return;
+        }
+        case "session.hide": {
+          engine.hide();
+          sendLine(sock, {
+            id,
+            ok: true,
+            result: buildHostIpcStatusSnapshot(engine, currentProvision),
+          });
+          return;
+        }
+        case "session.stop": {
+          engine.stopSession("user_stop");
+          sendLine(sock, {
+            id,
+            ok: true,
+            result: buildHostIpcStatusSnapshot(engine, currentProvision),
+          });
+          return;
+        }
+        case "session.run_turn": {
+          const prompt =
+            typeof params.prompt === "string" ? params.prompt.trim() : "";
+          if (!prompt) {
+            sendLine(sock, { id, ok: false, error: "prompt_required" });
+            return;
+          }
+          const result = await engine.runTurn(prompt);
+          sendLine(sock, {
+            id,
+            ok: true,
+            result: {
+              ok: result.ok,
+              status: result.status,
+              doneSummary: result.doneSummary,
+              cancelledReason: result.cancelledReason,
+              errorCode: result.errorCode,
+              error: result.error,
+              recordCount: result.records.length,
+              telemetry: result.telemetry,
+            },
+          });
+          return;
+        }
+        case "permissions.query": {
+          sendLine(sock, { id, ok: true, result: engine.getPermissions() });
+          return;
+        }
+        case "permissions.request": {
+          const permission = params.permission as SkydivePermissionName;
+          if (
+            permission !== "screen_recording" &&
+            permission !== "accessibility" &&
+            permission !== "microphone"
+          ) {
+            sendLine(sock, { id, ok: false, error: "invalid_permission" });
+            return;
+          }
+          const action =
+            params.action === "open_settings" ? "open_settings" : "prompt";
+          const result = await engine.requestPermission(permission, action);
+          sendLine(sock, { id, ok: true, result });
+          return;
+        }
+        default: {
+          sendLine(sock, {
+            id,
+            ok: false,
+            error: `unknown_method:${parsed.method}`,
+          });
+        }
+      }
+    } catch (error) {
+      sendLine(sock, {
+        id,
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  const server = createServer((socket) => {
+    clients.add(socket);
+    socket.on("error", () => socket.destroy());
+    const authTimer = setTimeout(() => socket.destroy(), 5_000);
+    socket.on("close", () => {
+      clearTimeout(authTimer);
+      clients.delete(socket);
+      if (active === socket) {
+        active = undefined;
+      }
+    });
+
+    let pending = "";
+    let requestChain: Promise<void> = Promise.resolve();
+    socket.setEncoding("utf8");
+    socket.on("data", (chunk: string) => {
+      pending += chunk;
+      while (!socket.destroyed) {
+        const end = pending.indexOf("\n");
+        const limit = socket === active ? 524_288 : 128;
+        if ((end < 0 ? pending.length : end) > limit) {
+          socket.destroy();
+          return;
+        }
+        if (end < 0) return;
+        const line = pending.slice(0, end);
+        pending = pending.slice(end + 1);
+        if (active !== socket) {
+          if (!verifyAuthToken(token, line.trim())) {
+            socket.destroy();
+            return;
+          }
+          clearTimeout(authTimer);
+          active?.destroy();
+          active = socket;
+          pushStatus();
+        } else {
+          const capturedLine = line;
+          requestChain = requestChain.then(() =>
+            handleRequest(socket, capturedLine),
+          );
+        }
+      }
+    });
+  });
+
+  server.maxConnections = 4;
+  try {
+    server.listen(location.socketPath);
+    await once(server, "listening");
+    if (
+      process.platform !== "win32" &&
+      !isWindowsNamedPipePath(location.socketPath)
+    ) {
+      chmodSync(location.socketPath, 0o600);
+    }
+  } catch (error) {
+    unsubscribeStatus();
+    server.close();
+    rmSync(location.dirPath, { recursive: true, force: true });
+    throw error;
+  }
+
+  let closed = false;
+  return {
+    socketPath: location.socketPath,
+    authToken: token,
+    getProvision: () => currentProvision,
+    pushEvent(event: string, data: unknown): boolean {
+      if (!active || active.destroyed) return false;
+      return sendLine(active, { event, data });
+    },
+    async close() {
+      if (closed) return;
+      closed = true;
+      unsubscribeStatus();
+      for (const client of clients) client.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      rmSync(location.dirPath, { recursive: true, force: true });
+    },
+  };
+}

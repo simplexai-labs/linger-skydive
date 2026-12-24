@@ -1,0 +1,64 @@
+use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+
+pub type Result<T> = std::result::Result<T, &'static str>;
+
+#[derive(Clone)]
+pub struct Cancel(pub Arc<AtomicU64>, pub u64);
+impl Cancel {
+    pub fn check(&self) -> Result<()> {
+        if self.0.load(Ordering::SeqCst) == self.1 {
+            Ok(())
+        } else {
+            Err("user_stop")
+        }
+    }
+}
+
+pub struct Frame {
+    pub rgb: Vec<u8>, // packed RGB8, top-down
+    pub width: u32,
+    pub height: u32,
+    pub rect: [i32; 4], // desktop x,y,width,height
+    pub display_id: u32,
+    pub scale: f64,
+    pub cursor: [i32; 2],
+    pub pid: u32,
+    pub app_id: String,
+    pub focus: String,        // opaque window/focus key; never transmitted
+    pub elements: Vec<Value>, // AxElementEntry
+    pub truncated: bool,      // True if the AX table is incomplete or unavailable.
+}
+
+pub trait Backend: Sized {
+    fn new() -> Result<Self>;
+    fn session_type(&self) -> &'static str; // windows, x11, wayland
+    fn capabilities(&self) -> Vec<&'static str>; // capture, input, ax, hotkey, takeover
+    fn active(&mut self, enabled: bool) -> Result<()>;
+    fn activate(&mut self, on: bool, _cancel: &Cancel) -> Result<()> {
+        self.active(on)
+    }
+    fn poll(&mut self) -> Vec<(&'static str, Value)>; // launcher.event {action,press_id}, computer.input.nack, session.revoked, audio.route
+    fn capture(&mut self) -> Result<Frame>;
+    fn target_rect(&self) -> Option<[i32; 4]> {
+        None
+    }
+    fn execute(&mut self, item: &Value, expected: &Frame, cancel: &Cancel) -> Result<()>;
+    fn release(&mut self);
+    fn release_checked(&mut self) -> Result<()> {
+        self.release();
+        Ok(())
+    }
+    fn check_input(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn begin_task(&mut self) {}
+    fn host_pid(&mut self, _pid: u32) {}
+    fn shortcut(&mut self, _accelerator: &str) -> Result<()> {
+        Ok(())
+    }
+}
+pub mod image;

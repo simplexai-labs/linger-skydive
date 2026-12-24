@@ -6,6 +6,7 @@
  * a local timestamp.
  */
 
+import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import type { DisplayTile } from "../protocol/types.js";
 
 export const MODE_FAST = "[MODE: FAST_ACTION]";
@@ -63,19 +64,42 @@ export interface FrameDims {
   readonly tiles?: readonly DisplayTile[];
 }
 
-export function resolutionNote(frame: FrameDims | undefined): string {
+export function resolutionNote(
+  frame: FrameDims | undefined,
+  coordinateSpace: ResolvedCoordinateSpace = "pixels",
+): string {
   if (!frame) return "Screen: no screenshot attached for this turn.";
-  const base = `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.`;
+  const isNorm = coordinateSpace === "norm1000";
+  const base = isNorm
+    ? `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)}. Coordinates are normalized 0..1000 (X in 0..1000, Y in 0..1000; 0 0 = top-left, 1000 1000 = bottom-right of the last attached image).`
+    : `Screen: ${String(frame.width)}×${String(frame.height)} px, frame seq=${String(frame.seq)} (X in 0..${String(frame.width)}, Y in 0..${String(frame.height)}). Coordinates are exact pixels of the last attached image.`;
   if (!frame.tiles || frame.tiles.length <= 1) {
     return base;
   }
+  const toRange = (
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+  ): string => {
+    if (!isNorm) {
+      return `pixels ${String(x)}..${String(x + Math.max(0, w - 1))}, ${String(y)}..${String(y + Math.max(0, h - 1))}`;
+    }
+    const fw = Math.max(1, frame.width);
+    const fh = Math.max(1, frame.height);
+    const x0 = Math.round((x / fw) * 1000);
+    const x1 = Math.round(((x + Math.max(0, w)) / fw) * 1000);
+    const y0 = Math.round((y / fh) * 1000);
+    const y1 = Math.round(((y + Math.max(0, h)) / fh) * 1000);
+    return `normalized ${String(x0)}..${String(x1)}, ${String(y0)}..${String(y1)}`;
+  };
   const primary = frame.tiles[0]!;
   const [px, py, pw, ph] = primary.pixel_rect;
   const primaryId = frame.activeDisplayId ?? primary.display_id;
-  const primaryDesc = `active display #${String(primaryId)} occupies pixels ${String(px)}..${String(px + Math.max(0, pw - 1))}, ${String(py)}..${String(py + Math.max(0, ph - 1))}`;
+  const primaryDesc = `active display #${String(primaryId)} occupies ${toRange(px, py, pw, ph)}`;
   const secondaryDescs = frame.tiles.slice(1).map((tile) => {
     const [tx, ty, tw, th] = tile.pixel_rect;
-    return `secondary display #${String(tile.display_id)} thumbnail occupies pixels ${String(tx)}..${String(tx + Math.max(0, tw - 1))}, ${String(ty)}..${String(ty + Math.max(0, th - 1))}`;
+    return `secondary display #${String(tile.display_id)} thumbnail occupies ${toRange(tx, ty, tw, th)}`;
   });
   return `${base}\nMulti-display composite: ${primaryDesc}; ${secondaryDescs.join("; ")} (click inside a secondary thumbnail to switch/act on that display).`;
 }
@@ -103,7 +127,7 @@ const PLATFORM_PROMPT_PROFILES: Readonly<
       "You are a 7x24 always-on desktop assistant running on the user's macOS desktop. You can BOTH operate the computer (pointer, keyboard, apps) AND reply to the user through a floating desktop bubble via `say`.",
     strokeHint: "in-app mouse-drag brush stroke inside Freeform/whiteboards only",
     platformTips:
-      '- macOS tips: use `open_app "App Name"` directly instead of `cmd+space` (which may switch input methods); use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing; use `hotkey cmd+...` for shortcuts. Keep `wait` short (300–1500 ms).',
+      '- macOS tips: use `open_app "App Name"` directly instead of `cmd+space` (which may switch input methods) or clicking Dock icons (the Dock is excluded from pointer clicks); use `open_url "https://..."` directly to navigate to a URL instead of clicking the address bar and typing; use `hotkey cmd+...` for shortcuts (e.g., `hotkey cmd+n` in Calendar to create a new event cleanly instead of hunting right-click menus; in Calculator you can `type "18+18="` directly after opening it); when resizing or moving a macOS window, drag strictly inside that window\'s actual visible titlebar/edge (never on a background window) or `escalate` to set exact window bounds via `osascript`. Keep `wait` short (300–1500 ms).',
     overlaySurfaceRule:
       "directly on the transparent Metal overlay — do NOT open `Preview` or Freeform/Notes,",
     canvasAppExample: '(e.g. `open_app "Freeform"`, never `Preview`)',
@@ -146,18 +170,26 @@ export function buildLiveSystemPrompt(options: {
   readonly os: LiveTargetOs | (string & {});
   readonly hostPlatform?: string;
   readonly customInstructions?: string;
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
 }): string {
   const resolvedOs = normalizeLiveTargetOs(options.os);
   const profile = PLATFORM_PROMPT_PROFILES[resolvedOs];
   const hostPlat = options.hostPlatform ?? process.platform;
   const shellHint = hostPlat === "win32" ? WINDOWS_RUN_SHELL_HINT : "";
   const custom = options.customInstructions?.trim();
+  const isNorm = options.coordinateSpace === "norm1000";
+  const coordSystemRule = isNorm
+    ? "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates (and `circle`/`ellipse` radii `R`, `RX`, `RY`) are strictly **integer normalized coordinates in `0..1000`** (`0 0` = top-left corner, `1000 1000` = bottom-right corner of the attached screenshot). After a pointer action, a small red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed."
+    : "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates are strictly **exact integer screenshot pixel coordinates** matching the resolution `W×H` stated with each screenshot (`0 0` = top-left corner, `W H` = bottom-right corner). After a pointer action, a small red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed.";
+  const slowCoordHint = isNorm
+    ? "exact normalized coordinates `X, Y` in `0..1000`"
+    : "exact pixel coordinates `X, Y` in `0..W, 0..H`";
   return [
     profile.deviceIntro,
     "",
     "## Shared Memory, Grounding & Coordinate Rules",
     "- The conversation is one chronological record of timestamped user requests, screenshots, live audio/stream cues, and the action lines you produced. Rely on it faithfully.",
-    "- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates are strictly **exact integer screenshot pixel coordinates** matching the resolution `W×H` stated with each screenshot (`0 0` = top-left corner, `W H` = bottom-right corner). After a pointer action, a small red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed.",
+    coordSystemRule,
     "- **Act Directly on Current Screen**: Always inspect the latest screenshot first. If the target content, button, media, or element is already visible on screen, interact with it directly instead of re-searching or re-navigating.",
     "",
     "## Modes",
@@ -195,8 +227,8 @@ export function buildLiveSystemPrompt(options: {
     "- Ground actions in what is visible on screen or discovered via search/navigation — never invent unverified URLs, file paths, or names from memory.",
     '- For questions, summaries, or replies needing no GUI clicks and answerable directly from the current screenshot: emit `say "…"` (1–3 concise sentences) followed by `done "answered"`.',
     '- **When a task CANNOT be solved by quick GUI clicks alone** — such as inspecting local files/repos/directories, checking git/logs, running shell commands, or recalling earlier archived session history/screenshots that scrolled out of view: do NOT guess and do NOT click blindly! Emit `escalate "what to inspect via shell or recall_history"` immediately.',
-    '- **1-Action-Per-Step Fast Closed Loop**: For UI navigation and clicking, emit **EXACTLY ONE** executable GUI action line (e.g. one `click`, one `type`, one `press`, one `scroll`, or one `open_url`), then immediately stop so you receive the updated post-action screenshot before deciding the next action. Do NOT chain blind UI clicks. Once the updated screenshot confirms the entire goal is achieved, emit `done "brief summary"` (with an optional `say "…"`).',
-    `- **On-screen overlay drawing/annotating**: When no drawing app or canvas board is requested, use zero-click overlay commands (\`pen\`, \`marker\`, \`circle … color=…\`, \`ellipse … color=…\`, \`label\`, \`caption\`, \`clear\`) ${profile.overlaySurfaceRule} and do NOT bypass live drawing with a background script unless asked to save a file. Fit \`ellipse CX CY RX RY 0 color=… width=5\` closely around rectangular UI targets; for multi-stroke overlay sketches, stream strokes back-to-back in ONE turn ending with \`done\`.`,
+    '- **1-Action-Per-Step Fast Closed Loop**: For UI navigation, clicking, or dragging, emit **EXACTLY ONE** executable GUI action line (e.g. one `click`, one `drag`, one `type`, one `press`, one `scroll`, or one `open_url`) and **immediately stop WITHOUT emitting `done`** so you receive and visually verify the updated post-action screenshot before deciding the next action. Do NOT chain blind UI clicks and do NOT emit `done` on the same turn as `click`/`drag`/`scroll`/`type`/`press`. Once the updated screenshot confirms the entire goal is achieved, emit `done "brief summary"` (with an optional `say "…"`).',
+    `- **On-screen overlay drawing/annotating**: When no drawing app or canvas board is requested, use zero-click overlay commands (\`pen\`, \`marker\`, \`circle … color=…\`, \`ellipse … color=…\`, \`label\`, \`caption\`, \`clear\`) ${profile.overlaySurfaceRule} and do NOT bypass live drawing with a background script unless asked to save a file. Fit \`ellipse CX CY RX RY 0 color=… width=5\` closely around rectangular UI targets; for multi-stroke or multi-target overlay bursts (e.g. circling all photos/avatars/buttons), emit a brief \`# <target>\` comment right before each shape and verify an actual visual object sits at \`(CX, CY)\` in the current screenshot — NEVER extrapolate a row/grid by blindly incrementing X or reusing another row's Y, and NEVER circle blank space or unrelated buttons. If the user says prior circles were wrong or asks to re-circle, re-read every coordinate fresh from the latest screenshot instead of copying prior coordinates. Stream the full overlay sequence back-to-back in ONE turn ending with \`done\`.`,
     `- **In-app whiteboard/canvas drawing**: Open the requested app ${profile.canvasAppExample} only if needed; once the canvas and brush are active, stream \`stroke\`, \`circle\`, \`ellipse\`, or \`drag\` onto the canvas (and click requested canvas UI buttons afterward).`,
     '- **Continuous Audio + Vision Stream**: You are triggered whenever live speech arrives (`partial speech` / `voice` / spoken cues) or the screen visibly changes, and `Live notes` updates may keep arriving while you act. Evaluate live audio cues, live screen, and ongoing conversation together: when waiting on an audio cue ("that", "now", "stop", "停") or live animation/stage transition, emit `wait MS` (wakes immediately on speech or motion), act right when the cue or visual target fires, and emit `done` ONLY when all stages of the interaction are truly finished.',
     '- For user background monitoring/watch requests (e.g. "let me know when the build finishes"): if the condition has NOT happened yet, emit a brief `say "…"` acknowledgment and `done "watching"` immediately instead of looping on `wait`, because continuous screen & audio watch will re-trigger automatically when the screen changes.',
@@ -217,7 +249,7 @@ export function buildLiveSystemPrompt(options: {
     "- **Memory Range Recall & Shell Tools (Slow Mode Only)**: Set `task_completed=false`, `should_continue=true`, and put ONE tool directive on its own in `next_action_plan`:",
     "  * `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` | `recall_history turns A-B` | `recall_history seq A-B` (optionally followed by a keyword) — returns recorded operations AND sampled historical screenshots from that window (use this whenever early instructions/orders/bindings scrolled out of view).",
     `  * \`run_shell <command>\` (or \`run_bash <command>\`) — executes a local shell command and returns stdout/stderr/exit_code.${shellHint}`,
-    "- If more GUI steps, waiting for an imminent live audio/visual cue, or visual refinement are needed: set `task_completed=false`, `should_continue=true`, and write a concise **ordered milestone plan** in `next_action_plan` (step 1 with exact pixel coordinates `X, Y` in `0..W, 0..H` for the immediate next UI target, or `wait 800` when waiting on a live cue; NEVER dump repetitive command loops). If the fast executor is oscillating/stuck, abandon the failing sequence and switch strategy.",
+    `- If more GUI steps, waiting for an imminent live audio/visual cue, or visual refinement are needed: set \`task_completed=false\`, \`should_continue=true\`, and write a concise **ordered milestone plan** in \`next_action_plan\` (step 1 with ${slowCoordHint} for the immediate next UI target, or \`wait 800\` when waiting on a live cue; NEVER dump repetitive command loops). If the fast executor is oscillating/stuck, abandon the failing sequence and switch strategy.`,
     "- Set `task_completed=false`, `should_continue=false` ONLY when genuinely blocked on missing user input/credentials.",
     "",
     "## Proactive turns",
@@ -260,7 +292,7 @@ function formatExecuted(line: ExecutedLineInfo): string {
 }
 
 const FAST_CONTRACT =
-  'Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, or reply with say "…" + done (never output noop to a direct user request). Reply with command lines only (one per line, no thinking, no prose, no fences).';
+  'Emit exactly one GUI command (WITHOUT done so you verify the next screenshot first), or stream the full sequence of screen overlay lines followed by done, or reply with say "…" + done (never output noop to a direct user request). Reply with command lines only (one per line, no thinking, no prose, no fences).';
 
 export function motionNote(frames: readonly FrameDims[]): string | undefined {
   if (frames.length < 2) return undefined;
@@ -285,12 +317,13 @@ export function firstTaskTurn(input: {
   readonly frame: FrameDims | undefined;
   readonly step: number;
   readonly maxSteps: number;
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
 }): string {
   return [
     ...header(MODE_FAST, input.ts),
     `User request (${input.source}): ${input.request}`,
     `Initial frame seq: ${input.frame ? String(input.frame.seq) : "none"}`,
-    resolutionNote(input.frame),
+    resolutionNote(input.frame, input.coordinateSpace),
     stepLine(input.step, input.maxSteps),
     FAST_CONTRACT,
   ].join("\n");
@@ -304,11 +337,12 @@ export function newTaskTurn(input: {
   readonly step: number;
   readonly maxSteps: number;
   readonly notes?: readonly string[];
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
 }): string {
   return [
     ...header(MODE_FAST, input.ts),
     `New user request (${input.source}): ${input.request}`,
-    resolutionNote(input.frame),
+    resolutionNote(input.frame, input.coordinateSpace),
     stepLine(input.step, input.maxSteps),
     ...(input.notes ?? []),
     FAST_CONTRACT,
@@ -330,11 +364,12 @@ export function fastContinuationTurn(input: {
   readonly liveNotes?: readonly string[];
   readonly activePlan?: string;
   readonly warnings?: readonly string[];
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
 }): string {
   const lines = [
     ...header(MODE_FAST, input.ts),
     `Goal: ${input.goal}`,
-    resolutionNote(input.frame),
+    resolutionNote(input.frame, input.coordinateSpace),
     stepLine(input.step, input.maxSteps, input.burst, input.maxBurst),
   ];
   if (input.previous.length > 0) {
@@ -368,11 +403,12 @@ export function afterSlowTurn(input: {
   readonly thinkFrames?: readonly FrameDims[];
   readonly liveNotes?: readonly string[];
   readonly recalled?: string;
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
 }): string {
   const lines = [
     ...header(MODE_FAST, input.ts),
     `Goal: ${input.goal}`,
-    resolutionNote(input.frame),
+    resolutionNote(input.frame, input.coordinateSpace),
     stepLine(input.step, input.maxSteps),
   ];
   const frames = input.thinkFrames ?? [];
@@ -396,12 +432,13 @@ export function speculativeTurn(input: {
   readonly ts: number;
   readonly partial: string;
   readonly frame: FrameDims | undefined;
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
 }): string {
   return [
     ...header(MODE_FAST, input.ts),
     "Trigger: partial speech (the user is still talking).",
     `Partial text so far: ${input.partial}`,
-    resolutionNote(input.frame),
+    resolutionNote(input.frame, input.coordinateSpace),
     "Output at most ONE safe preparatory action (open_app, open_url, scroll, say, overlay) or noop if the intent is not clear yet.",
   ].join("\n");
 }
@@ -411,6 +448,7 @@ export function watchTurn(input: {
   readonly ratio: number;
   readonly watches: readonly string[];
   readonly frame: FrameDims | undefined;
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
 }): string {
   const pct = (input.ratio * 100).toFixed(1);
   return [
@@ -419,7 +457,7 @@ export function watchTurn(input: {
     input.watches.length > 0
       ? `Active watch list:\n${input.watches.map((w) => `  - ${w}`).join("\n")}`
       : "Active watch list: (empty)",
-    resolutionNote(input.frame),
+    resolutionNote(input.frame, input.coordinateSpace),
     "Compare with the previous screenshots. If a watch item is satisfied or the user clearly needs help, say so briefly; otherwise output noop.",
   ].join("\n");
 }
@@ -439,7 +477,9 @@ export function slowReflectTurn(input: {
   readonly postFrame: FrameDims | undefined;
   readonly warnings: readonly string[];
   readonly historyRange?: { readonly from: number; readonly to: number };
+  readonly coordinateSpace?: ResolvedCoordinateSpace;
 }): string {
+  const isNorm = input.coordinateSpace === "norm1000";
   const lines = [
     ...header(MODE_SLOW, input.ts),
     `Goal: ${input.goal}`,
@@ -452,7 +492,9 @@ export function slowReflectTurn(input: {
   }
   lines.push(
     input.postFrame
-      ? `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px (latest image above).`
+      ? isNorm
+        ? `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px (latest image above; coordinates in normalized 0..1000).`
+        : `Post-action frame seq=${String(input.postFrame.seq)}, ${String(input.postFrame.width)}×${String(input.postFrame.height)} px (latest image above).`
       : "Post-action frame: none.",
   );
   for (const w of input.warnings) lines.push(`Warning: ${w}`);
@@ -462,7 +504,9 @@ export function slowReflectTurn(input: {
     );
   }
   lines.push(
-    "Critically verify from the latest screenshot whether the ENTIRE goal (including visual completeness and any pending stages/cues) is truly achieved. If earlier frames scrolled out, invoke recall_history; otherwise write a concise ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step).",
+    isNorm
+      ? "Critically verify from the latest screenshot whether the ENTIRE goal (including visual completeness and any pending stages/cues) is truly achieved. If earlier frames scrolled out, invoke recall_history; otherwise write a concise ordered milestone plan in next_action_plan (with exact normalized 0..1000 coordinates for the immediate next step)."
+      : "Critically verify from the latest screenshot whether the ENTIRE goal (including visual completeness and any pending stages/cues) is truly achieved. If earlier frames scrolled out, invoke recall_history; otherwise write a concise ordered milestone plan in next_action_plan (with exact pixel coordinates for the immediate next step).",
     SLOW_TOOLS_DESCRIPTION,
     SLOW_CONTRACT,
   );

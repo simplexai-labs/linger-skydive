@@ -344,34 +344,35 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
     const finalTranscripts: string[] = [];
     host.on("voiceTranscript", (t: string) => finalTranscripts.push(t));
 
-    // Begin streaming 2.2s (2,200 ms = 55 x 40 ms chunks) of uninterrupted voiced speech!
+    // Begin streaming 1.2s (1,200 ms = 30 x 40 ms chunks) of uninterrupted voiced speech
+    // at the 300 ms sliding-window partial STT cadence.
     companion.sendEnvelope("input.audio.start", {
       sample_rate: sampleRate,
       commit: false,
       until_release: false,
     });
 
-    const continuous2200ms = slicePcmChunks(
-      makeSinePcm16(2_200, { sampleRate, amplitude: 9_000, freqHz: 240 }),
+    const continuous1200ms = slicePcmChunks(
+      makeSinePcm16(1_200, { sampleRate, amplitude: 9_000, freqHz: 240 }),
       40,
       sampleRate,
     );
-    expect(continuous2200ms).toHaveLength(55);
+    expect(continuous1200ms).toHaveLength(30);
 
     let seq = 1;
-    // Phase A: stream first 760 ms (19 x 40 ms chunks) -> crosses ~650 ms window #1.
-    for (let i = 0; i < 19; i += 1) {
+    // Phase A: stream first 360 ms (9 x 40 ms chunks) -> crosses ~300 ms window #1.
+    for (let i = 0; i < 9; i += 1) {
       companion.sendBinary(
         BINARY_KIND_MIC_PCM16,
         Date.now(),
         seq++,
-        continuous2200ms[i]!,
+        continuous1200ms[i]!,
       );
     }
     await host.voice.waitForVadIdle();
     await waitFor(() => sttCalls.length === 1);
-    expect(sttCalls[0]!.approxAudioMs).toBeGreaterThanOrEqual(640);
-    expect(sttCalls[0]!.approxAudioMs).toBeLessThanOrEqual(760);
+    expect(sttCalls[0]!.approxAudioMs).toBeGreaterThanOrEqual(300);
+    expect(sttCalls[0]!.approxAudioMs).toBeLessThanOrEqual(400);
 
     // Wait for speculative action #1 to run mid-speech in LiveTriggerRouter + LiveLoop!
     await waitFor(
@@ -398,33 +399,33 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
     expect(throttled2.action).toBe("throttled_delta");
     expect(host.getFullDuplexRuntimeSnapshot().speculativePrefetches).toBe(1);
 
-    // Phase B: stream up to 1,440 ms (chunks 19..35) -> crosses ~1300 ms window #2 (stalls pending).
-    for (let i = 19; i < 36; i += 1) {
+    // Phase B: stream up to 680 ms (chunks 9..16) -> crosses ~600 ms window #2 (stalls pending).
+    for (let i = 9; i < 17; i += 1) {
       companion.sendBinary(
         BINARY_KIND_MIC_PCM16,
         Date.now(),
         seq++,
-        continuous2200ms[i]!,
+        continuous1200ms[i]!,
       );
     }
     await host.voice.waitForVadIdle();
     await waitFor(() => sttCalls.length === 2);
-    expect(sttCalls[1]!.approxAudioMs).toBeGreaterThanOrEqual(1280);
-    expect(sttCalls[1]!.approxAudioMs).toBeLessThanOrEqual(1440);
+    expect(sttCalls[1]!.approxAudioMs).toBeGreaterThanOrEqual(600);
+    expect(sttCalls[1]!.approxAudioMs).toBeLessThanOrEqual(720);
     expect(sttCalls[1]!.aborted).toBe(false);
 
     // Ensure speech_resumed does NOT abort an in-flight sliding-window partial STT (§18.1).
     host.voice.handleSpeechResumed();
     expect(sttCalls[1]!.aborted).toBe(false);
 
-    // Phase C: stream remaining chunks up to 2,200 ms (chunks 36..54) -> crosses ~1950 ms window #3,
+    // Phase C: stream up to 1,000 ms (chunks 17..24) -> crosses ~900 ms window #3,
     // immediately aborting slow window #2 via AbortSignal!
-    for (let i = 36; i < continuous2200ms.length; i += 1) {
+    for (let i = 17; i < 25; i += 1) {
       companion.sendBinary(
         BINARY_KIND_MIC_PCM16,
         Date.now(),
         seq++,
-        continuous2200ms[i]!,
+        continuous1200ms[i]!,
       );
     }
     await host.voice.waitForVadIdle();
@@ -433,16 +434,26 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
     expect(sttCalls[1]!.signal?.aborted).toBe(true);
     releaseSlowSecondCall?.();
 
-    expect(sttCalls[2]!.approxAudioMs).toBeGreaterThanOrEqual(1920);
-    expect(sttCalls[2]!.approxAudioMs).toBeLessThanOrEqual(2080);
+    expect(sttCalls[2]!.approxAudioMs).toBeGreaterThanOrEqual(900);
+    expect(sttCalls[2]!.approxAudioMs).toBeLessThanOrEqual(1040);
 
     // Window #3 ("scroll down the settings page", +14 chars >= 4) triggers speculative run #2 mid-speech!
     await waitFor(
       () => host.getFullDuplexRuntimeSnapshot().speculativePrefetches === 2,
     );
 
-    // Phase D: end the utterance at 2.2s -> full-utterance finalization guard MUST see
-    // finalPcm.byteLength > window3.pcmByteLength and transcribe the FULL 2.2s buffer!
+    // Phase D: stream final 200 ms (chunks 25..29 -> 1.2s total) and end utterance ->
+    // full-utterance finalization guard MUST see finalPcm.byteLength > window3.pcmByteLength
+    // and transcribe the FULL 1.2s buffer!
+    for (let i = 25; i < continuous1200ms.length; i += 1) {
+      companion.sendBinary(
+        BINARY_KIND_MIC_PCM16,
+        Date.now(),
+        seq++,
+        continuous1200ms[i]!,
+      );
+    }
+    await host.voice.waitForVadIdle();
     companion.sendEnvelope("input.audio.end", {
       sample_rate: sampleRate,
       commit: true,
@@ -451,7 +462,7 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
     await waitFor(() => finalTranscripts.length === 1);
     expect(sttCalls).toHaveLength(4);
     expect(sttCalls[3]!.wavBytes).toBeGreaterThan(sttCalls[2]!.wavBytes);
-    expect(sttCalls[3]!.approxAudioMs).toBeGreaterThanOrEqual(2180);
+    expect(sttCalls[3]!.approxAudioMs).toBeGreaterThanOrEqual(1180);
     expect(finalTranscripts).toEqual([
       "scroll down the settings page and click Save",
     ]);
@@ -614,7 +625,8 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
     await waitFor(() => transcripts.length === 1);
 
     expect(transcripts).toEqual(["open Notes now"]);
-    expect(sttInvocations).toBe(1);
+    // 400 ms voiced utterance crosses the 300 ms sliding partial window (1 partial + 1 final = 2).
+    expect(sttInvocations).toBe(2);
     controller.dispose();
   });
 

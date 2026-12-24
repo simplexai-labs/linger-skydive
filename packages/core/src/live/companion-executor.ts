@@ -11,11 +11,13 @@
  * - Privacy -> blocks `type` while `secure_input` is active without pausing other operations.
  */
 
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   activeImageHeight,
   activeImageWidth,
   thumbnailAt,
+  type ResolvedCoordinateSpace,
 } from "../display/composition.js";
 import { buildAxCandidateTable } from "../engine/ax-candidate-selector.js";
 import { sanitizeAxElements } from "../protocol/codec.js";
@@ -53,6 +55,125 @@ import type {
   LiveExecutor,
   LiveFrame,
 } from "./types.js";
+
+/**
+ * Common Chinese/English macOS application aliases -> macOS `.app` bundle names.
+ */
+export const MAC_APP_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  微信: "WeChat",
+  wechat: "WeChat",
+  浏览器: "Google Chrome",
+  谷歌浏览器: "Google Chrome",
+  chrome: "Google Chrome",
+  "google chrome": "Google Chrome",
+  safari: "Safari",
+  "safari浏览器": "Safari",
+  访达: "Finder",
+  finder: "Finder",
+  终端: "Terminal",
+  terminal: "Terminal",
+  备忘录: "Notes",
+  notes: "Notes",
+  系统设置: "System Settings",
+  设置: "System Settings",
+  settings: "System Settings",
+  "system settings": "System Settings",
+  "system preferences": "System Settings",
+  计算器: "Calculator",
+  calculator: "Calculator",
+  日历: "Calendar",
+  calendar: "Calendar",
+  邮件: "Mail",
+  mail: "Mail",
+  音乐: "Music",
+  网易云音乐: "NeteaseMusic",
+  飞书: "Lark",
+  lark: "Lark",
+  feishu: "Lark",
+  钉钉: "DingTalk",
+  vscode: "Visual Studio Code",
+  "vs code": "Visual Studio Code",
+  code: "Visual Studio Code",
+  预览: "Preview",
+  preview: "Preview",
+  活动监视器: "Activity Monitor",
+  信息: "Messages",
+  messages: "Messages",
+  wps: "wpsoffice",
+  "wps office": "wpsoffice",
+  wpsoffice: "wpsoffice",
+  powerpoint: "wpsoffice",
+  ppt: "wpsoffice",
+  无边记: "Freeform",
+  freeform: "Freeform",
+  画板: "Freeform",
+  白板: "Freeform",
+});
+
+const PROTECTED_MAC_OPEN_NAMES = new Set([
+  "keychain access",
+  "钥匙串访问",
+  "passwords",
+  "密码",
+  "1password",
+  "1password 7",
+  "bitwarden",
+  "keepassxc",
+  "lastpass",
+  "dashlane",
+]);
+
+export function resolveMacAppName(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) return trimmed;
+  const direct = MAC_APP_ALIASES[trimmed] ?? MAC_APP_ALIASES[trimmed.toLowerCase()];
+  if (direct) return direct;
+  const noSuffix = trimmed.replace(/\.app$/i, "").trim();
+  const mapped = MAC_APP_ALIASES[noSuffix] ?? MAC_APP_ALIASES[noSuffix.toLowerCase()];
+  return mapped ?? trimmed;
+}
+
+function isProtectedMacOpenTarget(rawName: string): boolean {
+  const lower = rawName.trim().toLowerCase().replace(/\.app$/i, "");
+  if (PROTECTED_MAC_OPEN_NAMES.has(lower)) return true;
+  if (isProtectedBundleId(rawName.trim())) return true;
+  return false;
+}
+
+function execFileAsync(
+  file: string,
+  args: readonly string[],
+  timeoutMs: number,
+  signal: AbortSignal,
+): Promise<{ readonly ok: boolean; readonly stderr: string }> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve({ ok: false, stderr: "aborted" });
+      return;
+    }
+    const child = execFile(
+      file,
+      [...args],
+      { timeout: timeoutMs },
+      (err, _stdout, stderr) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve({
+          ok: err === null,
+          stderr: typeof stderr === "string" ? stderr.trim() : "",
+        });
+      },
+    );
+    const onAbort = (): void => {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // ignore
+      }
+      resolve({ ok: false, stderr: "aborted" });
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 const DEFAULT_TASK_LEASE_TTL_MS = 60_000;
 const DEFAULT_OVERLAY_TTL_MS = 4_000;
@@ -137,6 +258,8 @@ export interface CompanionExecutorOptions {
     | CompanionExecutorTransport;
   readonly getMode?: () => SkydiveMode;
   readonly getSessionId?: () => string;
+  /** Coordinate space emitted by the planner (`"pixels"` or `"norm1000"`). Defaults to `"pixels"`. */
+  readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
   readonly leaseManager?: DesktopActuatorLeaseManager;
   readonly leaseTtlMs?: number;
   readonly preemptLease?: boolean;
@@ -146,6 +269,13 @@ export interface CompanionExecutorOptions {
   readonly postOpenFreshMetaTimeoutMs?: number;
   readonly isSecureInputActive?: () => boolean;
   readonly isScreenCaptureAvailable?: () => boolean;
+  /**
+   * When true on macOS, executes `open_app` / `open_url` directly on the Host
+   * via `open -a` + AppleScript activation, bypassing companion speech-hold /
+   * ownsKeyboard / Accessibility gates while still enforcing protected-app
+   * checks, updating the status label, and waiting for a fresh post-open frame.
+   */
+  readonly enableHostDirectOpen?: boolean;
   readonly onRequestWakeCapture?: (reason: string) => void;
   readonly onBeforeDispatch?: (cmdId: string, summary: string) => void;
   readonly onAbortDispatch?: (cmdId: string) => void;
@@ -276,6 +406,29 @@ function isClickableAxControl(el: AxElementEntry): boolean {
   return CLICKABLE_AX_ROLES.has(el.role) || hasPressAction;
 }
 
+function isAxElementTargetFailure(
+  code: string | undefined,
+  error: string | undefined,
+): boolean {
+  const candidates = [code, error].filter(
+    (s): s is string => typeof s === "string" && s.length > 0,
+  );
+  for (const raw of candidates) {
+    const normalized = raw.trim().toLowerCase();
+    if (
+      normalized === "stale_target" ||
+      normalized.startsWith("stale_target:") ||
+      normalized === "outside_window" ||
+      normalized === "unknown_element_ref" ||
+      normalized === "element_not_found" ||
+      normalized === "ax_action_failed"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function axElementSignature(el: AxElementEntry): string {
   return `${el.role}|${el.ax_identifier ?? ""}|${el.name.trim()}`;
 }
@@ -363,6 +516,7 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #transport: CompanionExecutorTransport;
   readonly #getMode: () => SkydiveMode;
   readonly #getSessionId: () => string;
+  readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
   readonly #leaseManager: DesktopActuatorLeaseManager;
   readonly #ownsLeaseManager: boolean;
   readonly #leaseTtlMs: number;
@@ -373,6 +527,7 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #postOpenFreshMetaTimeoutMs: number;
   readonly #isExternalSecureInput: (() => boolean) | undefined;
   readonly #isScreenCaptureAvailable: (() => boolean) | undefined;
+  readonly #enableHostDirectOpen: boolean;
   readonly #onRequestWakeCapture: ((reason: string) => void) | undefined;
   readonly #onBeforeDispatch:
     | ((cmdId: string, summary: string) => void)
@@ -421,6 +576,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#transport = options.transport;
     this.#getMode = options.getMode ?? (() => "drive");
     this.#getSessionId = options.getSessionId ?? (() => "live-session");
+    this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#leaseTtlMs = options.leaseTtlMs ?? DEFAULT_TASK_LEASE_TTL_MS;
     this.#preemptLease = options.preemptLease ?? false;
     this.#ownsLeaseManager = options.leaseManager === undefined;
@@ -446,6 +602,7 @@ export class CompanionExecutor implements LiveExecutor {
       options.postOpenFreshMetaTimeoutMs ?? DEFAULT_POST_OPEN_META_WAIT_MS;
     this.#isExternalSecureInput = options.isSecureInputActive;
     this.#isScreenCaptureAvailable = options.isScreenCaptureAvailable;
+    this.#enableHostDirectOpen = options.enableHostDirectOpen ?? false;
     this.#onRequestWakeCapture = options.onRequestWakeCapture;
     this.#onBeforeDispatch = options.onBeforeDispatch;
     this.#onAbortDispatch = options.onAbortDispatch;
@@ -964,6 +1121,15 @@ export class CompanionExecutor implements LiveExecutor {
       return await this.#executeHoldKey(cmd, frame, signal, startedAt);
     }
 
+    if (
+      this.#enableHostDirectOpen &&
+      process.platform === "darwin" &&
+      mode !== "dry-run" &&
+      (cmd.verb === "open_app" || cmd.verb === "open_url")
+    ) {
+      return await this.#executeMacHostOpen(cmd, frame, signal, startedAt);
+    }
+
     const initialBuilt = this.#buildGuiCommands(cmd, frame);
     if (!initialBuilt) {
       return this.#finishResult(
@@ -1024,6 +1190,7 @@ export class CompanionExecutor implements LiveExecutor {
 
     let retriedLease = false;
     let retriedContext = false;
+    let retriedAxFallback = false;
 
     while (true) {
       if (signal.aborted) {
@@ -1032,7 +1199,10 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       if (retriedContext) {
-        built = this.#buildGuiCommands(cmd, frame) ?? built;
+        built =
+          this.#buildGuiCommands(cmd, frame, {
+            skipAxSnap: retriedAxFallback,
+          }) ?? built;
       }
 
       if (needsLease && !this.#ensureTaskLease()) {
@@ -1110,6 +1280,23 @@ export class CompanionExecutor implements LiveExecutor {
           return this.#finishResult(cmd, startedAt, false, "stale_lease_epoch");
         }
         continue;
+      }
+
+      if (
+        !receipt.ok &&
+        !retriedAxFallback &&
+        !signal.aborted &&
+        built.cmds.some((c) => c.element !== undefined) &&
+        isAxElementTargetFailure(code, receipt.error)
+      ) {
+        retriedAxFallback = true;
+        const directBuilt = this.#buildGuiCommands(cmd, frame, {
+          skipAxSnap: true,
+        });
+        if (directBuilt) {
+          built = directBuilt;
+          continue;
+        }
       }
 
       if (
@@ -1195,6 +1382,140 @@ export class CompanionExecutor implements LiveExecutor {
         built.landing,
       );
     }
+  }
+
+  async #executeMacHostOpen(
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+    signal: AbortSignal,
+    startedAt: number,
+  ): Promise<LiveActionResult> {
+    if (signal.aborted) {
+      return this.#finishResult(cmd, startedAt, false, "aborted");
+    }
+
+    const frameSeq = this.#latestMeta?.seq ?? frame?.companionSeq ?? 0;
+    const frameGen = this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0;
+    const captureMonotonicMs =
+      this.#latestMeta?.capture_monotonic_ms ?? frame?.captureMonotonicMs;
+
+    if (cmd.verb === "open_url") {
+      const rawUrl = String(cmd.args.url ?? "").trim();
+      if (!rawUrl) {
+        return this.#finishResult(cmd, startedAt, false, "missing_url");
+      }
+      const normalizedUrl = /^[a-z][a-z0-9+.-]*:/i.test(rawUrl)
+        ? rawUrl
+        : `https://${rawUrl}`;
+      let parsedScheme: string;
+      try {
+        parsedScheme = new URL(normalizedUrl).protocol.toLowerCase();
+      } catch {
+        return this.#finishResult(cmd, startedAt, false, "invalid_url");
+      }
+      if (
+        parsedScheme !== "http:" &&
+        parsedScheme !== "https:" &&
+        parsedScheme !== "mailto:"
+      ) {
+        return this.#finishResult(cmd, startedAt, false, "unsupported_url_scheme");
+      }
+      this.#onStatusLabel?.(
+        "working",
+        "Opening link...",
+        this.#latestMeta?.seq,
+        this.#latestAx?.table_id,
+      );
+      const res = await execFileAsync("open", [normalizedUrl], 5_000, signal);
+      if (!res.ok) {
+        return this.#finishResult(
+          cmd,
+          startedAt,
+          false,
+          res.stderr || "open_url_failed",
+        );
+      }
+      if (this.#transport.isClientConnected && !signal.aborted) {
+        await this.#waitForFreshFrameMeta(
+          frameSeq,
+          frameGen,
+          captureMonotonicMs,
+          this.#postOpenFreshMetaTimeoutMs,
+          signal,
+          "post_open_activation",
+        );
+      }
+      return this.#finishResult(cmd, startedAt, true);
+    }
+
+    const rawApp = String(cmd.args.app ?? "").trim();
+    if (!rawApp) {
+      return this.#finishResult(cmd, startedAt, false, "missing_app");
+    }
+    const resolved = resolveMacAppName(rawApp);
+    if (isProtectedMacOpenTarget(rawApp) || isProtectedMacOpenTarget(resolved)) {
+      return this.#finishResult(cmd, startedAt, false, "protected_app");
+    }
+
+    this.#onStatusLabel?.(
+      "working",
+      `Opening ${resolved}...`,
+      this.#latestMeta?.seq,
+      this.#latestAx?.table_id,
+    );
+
+    const openRes = await execFileAsync("open", ["-a", resolved], 5_000, signal);
+    let launched = openRes.ok;
+    if (!launched && !signal.aborted) {
+      // Fallback: if `rawApp` was a bundle ID or path, try `open -b` / `open`
+      const altArgs = resolved.includes(".") && !resolved.includes(" ")
+        ? ["-b", resolved]
+        : [resolved];
+      const altRes = await execFileAsync("open", altArgs, 5_000, signal);
+      launched = altRes.ok;
+    }
+    if (!launched && !signal.aborted) {
+      const escaped = resolved.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      const osaRes = await execFileAsync(
+        "osascript",
+        ["-e", `tell application "${escaped}" to activate`],
+        5_000,
+        signal,
+      );
+      launched = osaRes.ok;
+    }
+    if (!launched) {
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        false,
+        openRes.stderr || "open_app_failed",
+      );
+    }
+
+    // Also bring window to foreground cleanly via AppleScript activation.
+    if (!signal.aborted) {
+      const escaped = resolved.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      await execFileAsync(
+        "osascript",
+        ["-e", `tell application "${escaped}" to activate`],
+        1_500,
+        signal,
+      ).catch(() => undefined);
+    }
+
+    if (this.#transport.isClientConnected && !signal.aborted) {
+      await this.#waitForFreshFrameMeta(
+        frameSeq,
+        frameGen,
+        captureMonotonicMs,
+        this.#postOpenFreshMetaTimeoutMs,
+        signal,
+        "post_open_activation",
+      );
+    }
+
+    return this.#finishResult(cmd, startedAt, true);
   }
 
   async #executeHoldKey(
@@ -1421,7 +1742,7 @@ export class CompanionExecutor implements LiveExecutor {
           signal,
           code === "stale_display_frame"
             ? "stale_display_frame_retry"
-            : "stale_display_frame_retry",
+            : "stale_context_retry",
         );
         continue;
       }
@@ -1456,6 +1777,7 @@ export class CompanionExecutor implements LiveExecutor {
   #buildGuiCommands(
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
+    options?: { readonly skipAxSnap?: boolean },
   ): BuiltGuiCommands | undefined {
     const defaultDisplayId =
       this.#latestMeta?.display_id ?? frame?.activeDisplayId;
@@ -1475,7 +1797,9 @@ export class CompanionExecutor implements LiveExecutor {
 
     switch (cmd.verb) {
       case "open_app": {
-        const app = String(cmd.args.app ?? "").trim();
+        const rawApp = String(cmd.args.app ?? "").trim();
+        const app =
+          process.platform === "darwin" ? resolveMacAppName(rawApp) : rawApp;
         return {
           cmds: [
             {
@@ -1539,9 +1863,13 @@ export class CompanionExecutor implements LiveExecutor {
               ? cmd.args.button.toLowerCase()
               : "left";
 
-        const axMatch = pt.isSecondaryTile
-          ? undefined
-          : this.#resolveAxHit(pt.gx, pt.gy);
+        const axMatch =
+          pt.isSecondaryTile ||
+          options?.skipAxSnap ||
+          cmd.verb === "right_click" ||
+          button !== "left"
+            ? undefined
+            : this.#resolveAxHit(pt.gx, pt.gy);
         if (axMatch) {
           const [bx, by, bw, bh] = axMatch.element.bounds;
           const cx = round2(bx + bw / 2);
@@ -1813,12 +2141,27 @@ export class CompanionExecutor implements LiveExecutor {
       }
 
       case "circle": {
-        const pairs = sampleCircleFramePoints(
-          Number(cmd.args.cx ?? 0),
-          Number(cmd.args.cy ?? 0),
-          Number(cmd.args.r ?? 16),
-          cmd.args.segments,
-        );
+        const cx = Number(cmd.args.cx ?? 0);
+        const cy = Number(cmd.args.cy ?? 0);
+        const r = Number(cmd.args.r ?? 16);
+        let pairs: Array<[number, number]>;
+        if (this.#getCoordinateSpace() === "norm1000") {
+          const { frameW, frameH } = this.#resolveFrameMosaicGeometry(frame);
+          const ry = r * (frameW / Math.max(1, frameH));
+          pairs = sampleEllipseFramePoints(
+            cx,
+            cy,
+            r,
+            ry,
+            0,
+            typeof cmd.args.segments === "number" &&
+              Number.isFinite(cmd.args.segments)
+              ? Math.min(64, Math.max(8, Math.round(cmd.args.segments)))
+              : DEFAULT_SHAPE_SEGMENTS,
+          );
+        } else {
+          pairs = sampleCircleFramePoints(cx, cy, r, cmd.args.segments);
+        }
         return this.#buildPolylineDragCommands(pairs, frame, makeTarget);
       }
 
@@ -1958,8 +2301,13 @@ export class CompanionExecutor implements LiveExecutor {
       multiDisplay,
     } = this.#resolveFrameMosaicGeometry(frame);
 
-    const clampedFrameX = Math.max(0, Math.min(frameW, fx));
-    const clampedFrameY = Math.max(0, Math.min(frameH, fy));
+    const isNorm = this.#getCoordinateSpace() === "norm1000";
+    const clampedFrameX = isNorm
+      ? (Math.max(0, Math.min(1000, fx)) / 1000) * frameW
+      : Math.max(0, Math.min(frameW, fx));
+    const clampedFrameY = isNorm
+      ? (Math.max(0, Math.min(1000, fy)) / 1000) * frameH
+      : Math.max(0, Math.min(frameH, fy));
     const rawX = (clampedFrameX / frameW) * rawW;
     const rawY = (clampedFrameY / frameH) * rawH;
 
@@ -2135,6 +2483,9 @@ export class CompanionExecutor implements LiveExecutor {
     const expectedBundle =
       meta?.capture_bundle_id ?? meta?.frontmost_bundle_id;
     if (expectedBundle && ax.target_bundle_id !== expectedBundle) {
+      return undefined;
+    }
+    if (meta && ax.frame_seq !== meta.seq) {
       return undefined;
     }
     const element = hitTestAxSnapshot(ax, gx, gy, meta);

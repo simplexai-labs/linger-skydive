@@ -248,6 +248,7 @@ it("authenticates settings peers, refreshes controls and accepts a new peer afte
       expect(await read()).toMatchObject({
         sections: expect.any(Array),
         hasSettingsWindow: true,
+        standaloneSettings: false,
         hostUI: i === 2,
       });
       expect(channel.open()).toBe(false);
@@ -286,6 +287,7 @@ it("authenticates settings peers, refreshes controls and accepts a new peer afte
           refresh: true,
           hostUI: open,
           hasSettingsWindow: true,
+          standaloneSettings: false,
         });
         expect(snapshot.sequence).toBeGreaterThan(Number(after));
         expect(snapshot).not.toHaveProperty("sections");
@@ -345,6 +347,31 @@ it("runs diagnostics without releasing or replacing the in-flight visual model",
     expect((await turn).doneSummary).toBe("original response");
   } finally {
     allow();
+    await engine.stop("shutdown");
+  }
+});
+
+it("advertises standaloneSettings only when explicitly enabled on settings socket", async () => {
+  const engine = new LiveSkydiveHost();
+  const channel = await startSettingsSocket(engine, {
+    standaloneSettings: true,
+    reloadStandaloneConfig: vi.fn(),
+  });
+  try {
+    const peer = createConnection(channel.environment.SKYDIVE_SETTINGS_SOCKET);
+    const lines = createInterface({ input: peer })[Symbol.asyncIterator]();
+    peer.write(`${channel.environment.SKYDIVE_SETTINGS_TOKEN}\n`);
+    const snapshot = JSON.parse(
+      (await lines.next()).value as string,
+    ) as Record<string, unknown>;
+    expect(snapshot).toMatchObject({
+      refresh: true,
+      hasSettingsWindow: false,
+      standaloneSettings: true,
+    });
+    peer.destroy();
+  } finally {
+    await channel.close();
     await engine.stop("shutdown");
   }
 });

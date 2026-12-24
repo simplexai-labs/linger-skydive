@@ -94,6 +94,64 @@ final class SkydiveKitTests: XCTestCase {
                                         parentPID: 123))
     }
 
+    func testStandaloneSettingsPanelOnlyOpensInStandaloneMode() {
+        let baseEnv = ["SKYDIVE_SETTINGS_SOCKET": "/tmp/example/settings.sock",
+                       "SKYDIVE_SETTINGS_TOKEN": String(repeating: "a", count: 64)]
+
+        // Non-standalone (Linger Desktop / embedded host): must NEVER open standalone settings window.
+        let hostSocket = HostSettingsSocket(environment: baseEnv, parentPID: 123)!
+        let hostExp = expectation(description: "host falls back to menu, never standalone")
+        hostSocket.openSettings(
+            openStandalone: { XCTFail("Standalone settings window must not open for host sessions") },
+            fallbackMenu: { hostExp.fulfill() }
+        )
+        wait(for: [hostExp], timeout: 2.0)
+
+        // Standalone CLI (`SKYDIVE_STANDALONE_SETTINGS=1`): opens standalone settings window.
+        var standaloneEnv = baseEnv
+        standaloneEnv["SKYDIVE_STANDALONE_SETTINGS"] = "1"
+        let standaloneSocket = HostSettingsSocket(environment: standaloneEnv, parentPID: 123)!
+        let standaloneExp = expectation(description: "standalone opens standalone settings window")
+        standaloneSocket.openSettings(
+            openStandalone: { standaloneExp.fulfill() },
+            fallbackMenu: { XCTFail("Standalone session should open standalone settings window") }
+        )
+        wait(for: [standaloneExp], timeout: 2.0)
+    }
+
+    func testLumaGrid64x36ExtractsTopDownGrayscaleGrid() {
+        var rgba = [UInt8](repeating: 0, count: 128 * 72 * 4)
+        for y in 0..<36 {
+            for x in 0..<128 {
+                let idx = (y * 128 + x) * 4
+                rgba[idx] = 255
+                rgba[idx + 1] = 255
+                rgba[idx + 2] = 255
+                rgba[idx + 3] = 255
+            }
+        }
+        for y in 36..<72 {
+            for x in 0..<128 {
+                rgba[(y * 128 + x) * 4 + 3] = 255
+            }
+        }
+        guard let ctx = CGContext(
+            data: &rgba,
+            width: 128,
+            height: 72,
+            bitsPerComponent: 8,
+            bytesPerRow: 128 * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ), let img = ctx.makeImage(),
+              let grid = LumaGrid64x36.extract(from: img) else {
+            return XCTFail("Failed to extract 64x36 luma grid")
+        }
+        XCTAssertEqual(grid.count, LumaGrid64x36.byteCount)
+        XCTAssertGreaterThan(grid[0], 240)
+        XCTAssertLessThan(grid[35 * 64 + 32], 15)
+    }
+
     func testLockedSessionBlocksOrdinaryAndBackgroundSurfacesEvenWithoutSecureInput() {
         XCTAssertTrue(PrivacyPolicy.unavailable(nil))
         XCTAssertTrue(PrivacyPolicy.unavailable([kCGSessionOnConsoleKey: false]))

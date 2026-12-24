@@ -32,14 +32,36 @@ enum ShortcutIdentity {
     }
 
     static func host(of companion: URL) -> URL? {
-        let root = companion.deletingLastPathComponent().deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-        guard root.pathExtension == "app",
-              root.appendingPathComponent("Contents/Resources/skydive/LingerSkydive.app")
-                .standardizedFileURL == companion.standardizedFileURL,
-              let id = Bundle(url: root)?.bundleIdentifier,
-              id.hasPrefix("com.simplexai.linger.") || id.hasPrefix("com.heylinger.") else { return nil }
-        return root
+        if let rawHost = ProcessInfo.processInfo.environment["SKYDIVE_HOST_APP_PATH"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawHost.isEmpty {
+            let explicit = URL(fileURLWithPath: rawHost).standardizedFileURL
+            if explicit.pathExtension == "app",
+               let id = Bundle(url: explicit)?.bundleIdentifier,
+               id.hasPrefix("com.simplexai.linger.") || id.hasPrefix("com.heylinger.") {
+                return explicit
+            }
+        }
+        let normalized = companion.standardizedFileURL
+        let candidates = [
+            "Contents/Resources/skydive/native/LingerSkydive.app",
+            "Contents/Resources/skydive/LingerSkydive.app",
+        ]
+        var cursor = normalized.deletingLastPathComponent()
+        for _ in 0..<6 {
+            if cursor.pathExtension == "app",
+               candidates.contains(where: {
+                   cursor.appendingPathComponent($0).standardizedFileURL == normalized
+               }),
+               let id = Bundle(url: cursor)?.bundleIdentifier,
+               id.hasPrefix("com.simplexai.linger.") || id.hasPrefix("com.heylinger.") {
+                return cursor
+            }
+            let parent = cursor.deletingLastPathComponent()
+            if parent == cursor { break }
+            cursor = parent
+        }
+        return nil
     }
 }
 
