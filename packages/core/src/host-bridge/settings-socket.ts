@@ -4,6 +4,7 @@ import { once } from "node:events";
 import {
   createSecureSocketDir,
   generateAuthToken,
+  isWindowsNamedPipePath,
   verifyAuthToken,
 } from "../transport/socket-dir.js";
 import type { LiveSkydiveHost } from "../live/host.js";
@@ -164,7 +165,12 @@ export async function startSettingsSocket(
   try {
     server.listen(location.socketPath);
     await once(server, "listening");
-    chmodSync(location.socketPath, 0o600);
+    if (
+      process.platform !== "win32" &&
+      !isWindowsNamedPipePath(location.socketPath)
+    ) {
+      chmodSync(location.socketPath, 0o600);
+    }
   } catch (error) {
     server.close();
     rmSync(location.dirPath, { recursive: true, force: true });

@@ -11,6 +11,10 @@ export interface LiveParams {
   readonly slowReasoningEffort: "low";
   readonly maxStepsPerTask: number;
   readonly fastBurstMaxSteps: number;
+  /** Max executable action lines dispatched within a single Fast turn. */
+  readonly fastTurnMaxActions: number;
+  /** Visual diff ratio that preempts remaining queued GUI actions mid-burst (0 disables). */
+  readonly fastBurstVisualPreemptRatio: number;
 
   readonly contextWindowTokens: number;
   readonly evictHighRatio: number;
@@ -18,6 +22,10 @@ export interface LiveParams {
   readonly evictTargetRatio: number;
   readonly prefillOnRollover: boolean;
   readonly imageTokenEstimate: number;
+  /** Local endpoints: prune old images once more than this many are attached. */
+  readonly localImageStripThreshold: number;
+  /** Local endpoints: recent unpinned image-bearing turns kept after pruning. */
+  readonly localImageKeepTurns: number;
   /** Remote endpoints: strip images once more than this many are attached. */
   readonly remoteImageStripThreshold: number;
   /** Remote endpoints: image-bearing turns kept after stripping. */
@@ -79,13 +87,17 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   slowReasoningEffort: "low",
   maxStepsPerTask: T.maxStepsPerTask,
   fastBurstMaxSteps: T.fastBurstMaxSteps,
+  fastTurnMaxActions: 8,
+  fastBurstVisualPreemptRatio: 0.08,
 
-  contextWindowTokens: 131_072,
+  contextWindowTokens: 48_000,
   evictHighRatio: T.evictHighRatio,
   rolloverIdleRatio: T.rolloverIdleRatio,
   evictTargetRatio: T.evictTargetRatio,
   prefillOnRollover: T.prefillOnRollover,
   imageTokenEstimate: T.imageTokenEstimate,
+  localImageStripThreshold: 12,
+  localImageKeepTurns: 4,
   remoteImageStripThreshold: 6,
   remoteImageKeepTurns: 3,
 

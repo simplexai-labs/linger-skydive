@@ -612,7 +612,9 @@ describe("LiveLoop & SlowGear", () => {
     await loop.close();
   });
 
-  it("executes Slow gear recall_history and run_shell tool rounds, JSON rescue, and enforces 12-round cap (spec §16.1 case 8)", async () => {
+  it(
+    "executes Slow gear recall_history and run_shell tool rounds, JSON rescue, and enforces 12-round cap (spec §16.1 case 8)",
+    async () => {
     const clock = new FakeClock();
     const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
     const executor = new FakeExecutor(clock);
@@ -698,7 +700,9 @@ describe("LiveLoop & SlowGear", () => {
     expect(metrics.counters.toolRounds).toBe(14);
 
     await loop.close();
-  });
+  },
+  process.platform === "win32" ? 45_000 : 10_000,
+  );
 
   it("commits executed lines + '# interrupted by user', sends releaseAll, clears watches, and records cancel notice on mid-stream cancel (spec §16.1 case 9)", async () => {
     const clock = new FakeClock();

@@ -2502,7 +2502,12 @@ export async function runArenaLiveEval(
       let runtimeSnapshot: FullDuplexRuntimeSnapshot | undefined;
 
       const page = await options.browserFactory.createPage(staticServer.baseUrl);
-      const socketDir = mkdtempSync(path.join("/tmp", "sk-arena-"));
+      const socketDir = mkdtempSync(
+        path.join(
+          process.platform === "win32" ? os.tmpdir() : "/tmp",
+          "sk-arena-",
+        ),
+      );
       let host: LiveSkydiveHost | undefined;
       let companion: SkydiveControlClient | undefined;
       let motionPollTimer: ReturnType<typeof setInterval> | undefined;
@@ -2698,14 +2703,9 @@ export async function runArenaLiveEval(
                 x: heldState.cursorX,
                 y: heldState.cursorY,
               },
-              ...(heldState.hasMovedCursor
-                ? {
-                    last_pointer_marker: [
-                      heldState.cursorX,
-                      heldState.cursorY,
-                    ] as const,
-                  }
-                : {}),
+              // Do not set `last_pointer_marker` here because the harness JPEG
+              // does not draw a crosshair; omitting it lets LiveSkydiveHost
+              // stamp the real red crosshair on post-action frames.
               capture_monotonic_ms: captureMonotonicMs,
               frontmost_app: "Chromium",
               frontmost_bundle_id: "org.chromium.Chromium",

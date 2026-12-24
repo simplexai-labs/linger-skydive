@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { rmSync } from "node:fs";
 import net from "node:net";
+import path from "node:path";
 import {
   AUTH_TIMEOUT_MS,
   SKYDIVE_PROTOCOL_VERSION,
@@ -36,6 +37,7 @@ import {
 import {
   createSecureSocketDir,
   generateAuthToken,
+  isWindowsNamedPipePath,
   prepareExistingSocketPath,
   verifyAuthToken,
   type SecureSocketLocation,
@@ -134,10 +136,9 @@ export class SkydiveControlServer
     if (this.#customSocketPath) {
       prepareExistingSocketPath(this.#customSocketPath);
       this.#location = {
-        dirPath: this.#customSocketPath.slice(
-          0,
-          this.#customSocketPath.lastIndexOf("/"),
-        ),
+        dirPath: isWindowsNamedPipePath(this.#customSocketPath)
+          ? ""
+          : path.dirname(this.#customSocketPath),
         socketPath: this.#customSocketPath,
         ownedByServer: false,
       };
@@ -279,8 +280,10 @@ export class SkydiveControlServer
 
     if (this.#location) {
       try {
-        rmSync(this.#location.socketPath, { force: true });
-        if (this.#location.ownedByServer) {
+        if (!isWindowsNamedPipePath(this.#location.socketPath)) {
+          rmSync(this.#location.socketPath, { force: true });
+        }
+        if (this.#location.ownedByServer && this.#location.dirPath) {
           rmSync(this.#location.dirPath, { recursive: true, force: true });
         }
       } catch {

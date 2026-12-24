@@ -681,6 +681,7 @@ export class LiveModelClient implements LiveModel {
   #maxModelLenDetected = false;
   #detectedMaxModelLen: number | undefined;
   readonly #unsupportedReasoningEffortEndpoints = new Set<string>();
+  readonly #unsupportedResponseFormatEndpoints = new Set<string>();
 
   constructor(options: LiveModelClientOptions = {}) {
     this.#params = resolveLiveParams(options.params);
@@ -738,6 +739,7 @@ export class LiveModelClient implements LiveModel {
       this.#maxModelLenDetected = false;
       this.#detectedMaxModelLen = undefined;
       this.#unsupportedReasoningEffortEndpoints.clear();
+      this.#unsupportedResponseFormatEndpoints.clear();
     }
     return nextPrimary;
   }
@@ -993,6 +995,7 @@ export class LiveModelClient implements LiveModel {
     gear: "fast" | "slow" | "prefill",
     omitReasoningEffort = false,
     omitStreamOptions = false,
+    omitResponseFormat = false,
   ): Record<string, unknown> {
     const maxTokens =
       gear === "prefill"
@@ -1013,17 +1016,27 @@ export class LiveModelClient implements LiveModel {
       body.stream_options = { include_usage: true };
     }
 
+    const endpointKey = this.#endpointKey(cfg);
     const skipReasoningEffort =
       omitReasoningEffort ||
-      this.#unsupportedReasoningEffortEndpoints.has(this.#endpointKey(cfg));
+      this.#unsupportedReasoningEffortEndpoints.has(endpointKey);
+    const skipResponseFormat =
+      omitResponseFormat ||
+      this.#unsupportedResponseFormatEndpoints.has(endpointKey);
+
+    if (gear === "slow" && !skipResponseFormat) {
+      body.response_format = { type: "json_object" };
+    }
 
     if (usesChatTemplateThinkingKwargs(cfg)) {
-      body.chat_template_kwargs = {
+      const templateKwargs: Record<string, unknown> = {
         enable_thinking: gear === "slow",
       };
       if (gear === "slow" && !skipReasoningEffort) {
+        templateKwargs.reasoning_effort = this.#params.slowReasoningEffort;
         body.reasoning_effort = this.#params.slowReasoningEffort;
       }
+      body.chat_template_kwargs = templateKwargs;
     } else if (gear === "slow" && !skipReasoningEffort) {
       body.reasoning_effort = this.#params.slowReasoningEffort;
     }
@@ -1122,49 +1135,94 @@ export class LiveModelClient implements LiveModel {
 
     signal.throwIfAborted();
 
-    const initialBody = this.#buildRequestBody(cfg, messages, gear);
-    const sentReasoningEffort = "reasoning_effort" in initialBody;
+    let omitReasoningEffort = false;
+    let omitStreamOptions = false;
+    let omitResponseFormat = false;
+    const endpointKey = this.#endpointKey(cfg);
+
+    let currentBody = this.#buildRequestBody(
+      cfg,
+      messages,
+      gear,
+      omitReasoningEffort,
+      omitStreamOptions,
+      omitResponseFormat,
+    );
 
     let response = await fetchFn(url, {
       method: "POST",
       headers,
-      body: JSON.stringify(initialBody),
+      body: JSON.stringify(currentBody),
       signal,
     });
 
     // Graceful retry if an older vLLM/SGLang or strict cloud endpoint rejects
-    // `reasoning_effort` or `stream_options` with HTTP 400.
-    if (!response.ok && response.status === 400) {
+    // `response_format`, `reasoning_effort`, or `stream_options` with HTTP 400.
+    for (let attempt = 0; attempt < 2 && !response.ok && response.status === 400; attempt += 1) {
       const errText = await response.text().catch(() => "");
-      const rejectStreamOpts = /stream_options/i.test(errText);
+      const sentStreamOpts = "stream_options" in currentBody;
+      const sentResponseFormat = "response_format" in currentBody;
+      const sentReasoningEffort = "reasoning_effort" in currentBody;
+
+      const rejectStreamOpts = sentStreamOpts && /stream_options/i.test(errText);
+      const rejectResponseFormat =
+        gear === "slow" &&
+        sentResponseFormat &&
+        /response_format|json_object/i.test(errText);
       const rejectEffort =
         gear === "slow" &&
         sentReasoningEffort &&
-        (/reasoning_effort/i.test(errText) || !rejectStreamOpts);
-      if (rejectEffort || rejectStreamOpts) {
-        response = await fetchFn(url, {
-          method: "POST",
-          headers,
-          body: JSON.stringify(
-            this.#buildRequestBody(
-              cfg,
-              messages,
-              gear,
-              rejectEffort,
-              rejectStreamOpts,
-            ),
-          ),
-          signal,
-        });
-        if (response.ok && rejectEffort) {
-          this.#unsupportedReasoningEffortEndpoints.add(this.#endpointKey(cfg));
-        }
-      } else {
+        (/reasoning_effort/i.test(errText) ||
+          (!rejectStreamOpts && !rejectResponseFormat));
+      const rejectGenericResponseFormat =
+        gear === "slow" &&
+        sentResponseFormat &&
+        !rejectStreamOpts &&
+        !rejectResponseFormat &&
+        !rejectEffort;
+
+      const nextOmitStreamOpts: boolean = omitStreamOptions || rejectStreamOpts;
+      const nextOmitResponseFormat: boolean =
+        omitResponseFormat || rejectResponseFormat || rejectGenericResponseFormat;
+      const nextOmitEffort: boolean = omitReasoningEffort || rejectEffort;
+
+      if (
+        nextOmitStreamOpts === omitStreamOptions &&
+        nextOmitResponseFormat === omitResponseFormat &&
+        nextOmitEffort === omitReasoningEffort
+      ) {
         throw new LiveHttpStatusError(
           response.status,
           `Chat completion failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
           errText,
         );
+      }
+
+      omitStreamOptions = nextOmitStreamOpts;
+      omitResponseFormat = nextOmitResponseFormat;
+      omitReasoningEffort = nextOmitEffort;
+
+      currentBody = this.#buildRequestBody(
+        cfg,
+        messages,
+        gear,
+        omitReasoningEffort,
+        omitStreamOptions,
+        omitResponseFormat,
+      );
+      response = await fetchFn(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(currentBody),
+        signal,
+      });
+      if (response.ok) {
+        if (omitReasoningEffort) {
+          this.#unsupportedReasoningEffortEndpoints.add(endpointKey);
+        }
+        if (omitResponseFormat) {
+          this.#unsupportedResponseFormatEndpoints.add(endpointKey);
+        }
       }
     }
 

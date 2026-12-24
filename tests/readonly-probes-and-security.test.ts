@@ -279,10 +279,11 @@ describe("ReadOnlyProbeExecutor security invariants", () => {
     expect(disabledShell.blocked).toBe(true);
     expect(disabledShell.reason).toBe("shell_probe_disabled");
 
+    const isWin = process.platform === "win32";
     const enabled = new ReadOnlyProbeExecutor({
       workspaceRoot: workspaceDir,
       allowShellProbe: true,
-      shellTimeoutMs: 5_000,
+      shellTimeoutMs: isWin ? 10_000 : 5_000,
       maxShellOutputChars: 64,
     });
 
@@ -296,7 +297,9 @@ describe("ReadOnlyProbeExecutor security invariants", () => {
 
     const okRes = await enabled.execute({
       kind: "shell",
-      command: "printf 'hello_shell_probe'",
+      command: isWin
+        ? "[Console]::Write('hello_shell_probe')"
+        : "printf 'hello_shell_probe'",
     });
     expect(okRes.ok).toBe(true);
     expect(okRes.data?.exitCode).toBe(0);
@@ -305,7 +308,9 @@ describe("ReadOnlyProbeExecutor security invariants", () => {
 
     const truncRes = await enabled.execute({
       kind: "shell",
-      command: "printf '%0200d' 0",
+      command: isWin
+        ? "[Console]::Write('0' * 200)"
+        : "printf '%0200d' 0",
     });
     expect(truncRes.ok).toBe(true);
     expect(truncRes.data?.truncated).toBe(true);
@@ -318,7 +323,7 @@ describe("ReadOnlyProbeExecutor security invariants", () => {
     });
     const timedOut = await timeoutExec.execute({
       kind: "shell",
-      command: "sleep 2",
+      command: isWin ? "Start-Sleep -Seconds 2" : "sleep 2",
       timeoutMs: 10_000,
     });
     expect(timedOut.ok).toBe(false);

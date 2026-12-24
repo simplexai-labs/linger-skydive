@@ -7,6 +7,7 @@ import {
   symlinkSync,
 } from "node:fs";
 import net from "node:net";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -16,10 +17,13 @@ import {
   SkydiveControlServer,
   WebSocketFrameDecoder,
   assertValidSocketPathLength,
+  buildWindowsNamedPipePath,
   computeAcceptKey,
   createSecureSocketDir,
   encodeWebSocketFrame,
   generateAuthToken,
+  isWindowsNamedPipePath,
+  prepareExistingSocketPath,
   verifySecureSocketDir,
   OPCODE_TEXT,
 } from "../packages/core/src/index.js";
@@ -43,25 +47,110 @@ describe("RFC6455 UDS transport & socket security", () => {
     const stat = lstatSync(loc.dirPath);
     expect(stat.isDirectory()).toBe(true);
     expect(stat.isSymbolicLink()).toBe(false);
-    expect(stat.mode & 0o777).toBe(0o700);
-    expect(Buffer.byteLength(loc.socketPath, "utf8")).toBeLessThan(104);
+    if (process.platform === "win32") {
+      expect(isWindowsNamedPipePath(loc.socketPath)).toBe(true);
+    } else {
+      expect(stat.mode & 0o777).toBe(0o700);
+      expect(Buffer.byteLength(loc.socketPath, "utf8")).toBeLessThan(104);
+    }
     expect(() => verifySecureSocketDir(loc.dirPath)).not.toThrow();
 
-    const parent = mkdtempSync("/tmp/skydive-test-");
+    const parent = mkdtempSync(path.join(tmpdir(), "skydive-test-"));
     tempDirs.push(parent);
     const realDir = path.join(parent, "real");
     const linkDir = path.join(parent, "link");
-    chmodSync(parent, 0o700);
-    symlinkSync(parent, linkDir);
+    symlinkSync(
+      parent,
+      linkDir,
+      process.platform === "win32" ? "junction" : "dir",
+    );
     expect(() => verifySecureSocketDir(linkDir)).toThrow(/symlink/);
 
-    chmodSync(parent, 0o755);
-    expect(() => verifySecureSocketDir(parent)).toThrow(/insecure mode/);
+    if (process.platform !== "win32") {
+      chmodSync(parent, 0o700);
+      chmodSync(parent, 0o755);
+      expect(() => verifySecureSocketDir(parent)).toThrow(/insecure mode/);
+    }
     expect(realDir.length).toBeGreaterThan(0);
 
     expect(() =>
-      assertValidSocketPathLength("/tmp/" + "a".repeat(100)),
+      assertValidSocketPathLength("/tmp/" + "a".repeat(100), "darwin"),
     ).toThrow(/103 bytes/);
+  });
+
+  it("uses Windows Named Pipes and skips POSIX-only mode/length checks on win32", () => {
+    const controlPipe = buildWindowsNamedPipePath(
+      "session-1234",
+      "control.sock",
+      "deadbeef",
+    );
+    expect(controlPipe).toBe("\\\\.\\pipe\\linger-skydive-session-1234-deadbeef");
+    expect(isWindowsNamedPipePath(controlPipe)).toBe(true);
+
+    const settingsPipe = buildWindowsNamedPipePath(
+      "session-1234",
+      "settings.sock",
+      "cafebabe",
+    );
+    expect(settingsPipe).toBe(
+      "\\\\.\\pipe\\linger-skydive-settings-session-1234-cafebabe",
+    );
+    expect(isWindowsNamedPipePath(settingsPipe)).toBe(true);
+    expect(isWindowsNamedPipePath("/tmp/control.sock")).toBe(false);
+
+    // win32 createSecureSocketDir creates a dir in os.tmpdir() and returns a named pipe
+    const winLoc = createSecureSocketDir({
+      platform: "win32",
+      sessionId: "win-session-abc",
+      cleanupStale: false,
+    });
+    tempDirs.push(winLoc.dirPath);
+    expect(lstatSync(winLoc.dirPath).isDirectory()).toBe(true);
+    expect(winLoc.socketPath).toMatch(
+      /^\\\\\.\\pipe\\linger-skydive-win-session-abc-[0-9a-f]{8}$/,
+    );
+
+    const winSettingsLoc = createSecureSocketDir({
+      platform: "win32",
+      sessionId: "win-session-abc",
+      socketName: "settings.sock",
+      cleanupStale: false,
+    });
+    tempDirs.push(winSettingsLoc.dirPath);
+    expect(winSettingsLoc.socketPath).toMatch(
+      /^\\\\\.\\pipe\\linger-skydive-settings-win-session-abc-[0-9a-f]{8}$/,
+    );
+
+    // On win32, POSIX 0o700 mode check is skipped (Windows reports 0o666),
+    // but symlinks are still rejected.
+    const relaxedDir = mkdtempSync(path.join(tmpdir(), "skydive-win-mode-"));
+    tempDirs.push(relaxedDir);
+    if (process.platform !== "win32") {
+      chmodSync(relaxedDir, 0o755);
+      expect(() => verifySecureSocketDir(relaxedDir, "darwin")).toThrow(
+        /insecure mode/,
+      );
+    }
+    expect(() => verifySecureSocketDir(relaxedDir, "win32")).not.toThrow();
+
+    const winLink = path.join(relaxedDir, "link");
+    symlinkSync(
+      relaxedDir,
+      winLink,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    expect(() => verifySecureSocketDir(winLink, "win32")).toThrow(/symlink/);
+
+    // Long named pipes (>104 bytes, <=256 chars) are accepted on win32, while invalid/overlong pipes throw.
+    const longPipe = "\\\\.\\pipe\\" + "a".repeat(120);
+    expect(() => assertValidSocketPathLength(longPipe, "win32")).not.toThrow();
+    expect(() => prepareExistingSocketPath(longPipe, "win32")).not.toThrow();
+    expect(() =>
+      assertValidSocketPathLength("\\\\.\\pipe\\", "win32"),
+    ).toThrow(/Invalid Windows named pipe/);
+    expect(() =>
+      assertValidSocketPathLength("\\\\.\\pipe\\" + "a".repeat(260), "win32"),
+    ).toThrow(/256 characters/);
   });
 
   it("authenticates 32-byte hex token, transfers JSON + >BdI binary, and rejects 2nd concurrent client", async () => {
@@ -192,10 +281,14 @@ describe("RFC6455 UDS transport & socket security", () => {
   });
 
   it("rejects pipelined invalid+valid auth frames, oversized upgrade headers, invalid UTF-8, and symlink baseDir", async () => {
-    const parent = mkdtempSync("/tmp/skydive-base-");
+    const parent = mkdtempSync(path.join(tmpdir(), "skydive-base-"));
     tempDirs.push(parent);
     const linkBase = path.join(parent, "link");
-    symlinkSync(parent, linkBase);
+    symlinkSync(
+      parent,
+      linkBase,
+      process.platform === "win32" ? "junction" : "dir",
+    );
     expect(() => createSecureSocketDir({ baseDir: linkBase })).toThrow(
       /symlink/,
     );

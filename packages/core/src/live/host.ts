@@ -109,6 +109,7 @@ import {
 } from "../voice/index.js";
 import { CompanionExecutor } from "./companion-executor.js";
 import { drawPointerCrosshair, LiveFrameStore } from "./frames.js";
+import { parseLiveLine } from "./grammar.js";
 import {
   applyLiveHostSettingUpdate,
   settingTriggersCompanionSync,
@@ -144,11 +145,13 @@ import type {
   LiveClock,
   LiveCommand,
   LiveExecutor,
+  LiveFrame,
   LiveLogger,
   LiveLoopEvent,
   LiveModel,
   LiveSlowCompletion,
   LiveTaskSource,
+  Usage,
 } from "./types.js";
 
 export type {
@@ -455,6 +458,16 @@ export class LiveSkydiveHost extends EventEmitter {
   #lastIngestedCompanionSeq = -1;
   #lastPointerLanding: [number, number] | undefined;
 
+  #liveSpeechEpoch = 0;
+  #fastStepSpeechEpoch = 0;
+  #fastStepActionCount = 0;
+  #fastStepPreempted = false;
+  #fastStepActionPreempted = false;
+  #fastStepBaselineFrame: LiveFrame | undefined;
+  #fastStepStreamAbort: AbortController | undefined;
+  #fastStepInFlightActions = 0;
+  readonly #fastStepIdleWaiters = new Set<() => void>();
+
   #capturePowerState: SkydiveCaptureLifecycleState = "active";
   #captureFramesClosed = false;
   #needsPostWakeInspect = false;
@@ -751,14 +764,15 @@ export class LiveSkydiveHost extends EventEmitter {
       },
     });
 
-    const activeModel: LiveModel =
+    const activeModel: LiveModel = this.#wrapModelForFastStepGuard(
       this.#injectedModel ??
-      (this.#liveModelFactory
-        ? this.#liveModelFactory({
-            config: this.#toAdapterConfig(initialResolved),
-            settings: this.#settings,
-          })
-        : this.#modelClient);
+        (this.#liveModelFactory
+          ? this.#liveModelFactory({
+              config: this.#toAdapterConfig(initialResolved),
+              settings: this.#settings,
+            })
+          : this.#modelClient),
+    );
 
     const historyDbPath =
       options.episodicVaultPath ??
@@ -768,7 +782,9 @@ export class LiveSkydiveHost extends EventEmitter {
 
     this.#loop = new LiveLoop({
       model: activeModel,
-      executor: this.#customExecutor ?? this.#executor,
+      executor: this.#wrapExecutorForFastStepGuard(
+        this.#customExecutor ?? this.#executor,
+      ),
       frames: this.#frameStore,
       os: toPromptTargetOs(this.#targetOs),
       ...(this.#settings.systemPrompt.trim()
@@ -2328,12 +2344,251 @@ export class LiveSkydiveHost extends EventEmitter {
 
   /**
    * Injects a live speech / system-audio cue note into `LiveLoop` without
-   * triggering user killswitch matching, waking any active `wait` immediately.
+   * triggering user killswitch matching, waking any active `wait` immediately
+   * and preempting any remaining queued actions in the current Fast turn.
    */
   pushLiveSpeech(text: string): void {
     const trimmed = text.trim();
     if (!trimmed) return;
+    this.#liveSpeechEpoch += 1;
     this.#loop.pushLive({ speech: trimmed });
+  }
+
+  #flushFastStepIdleWaiters(): void {
+    if (this.#fastStepIdleWaiters.size === 0) return;
+    const waiters = [...this.#fastStepIdleWaiters];
+    this.#fastStepIdleWaiters.clear();
+    for (const resolve of waiters) resolve();
+  }
+
+  async #waitForFastStepIdle(signal: AbortSignal): Promise<void> {
+    // Allow LiveLoop's concurrent worker microtask to enter execute().
+    await Promise.resolve();
+    await Promise.resolve();
+    while (this.#fastStepInFlightActions > 0 && !signal.aborted) {
+      await new Promise<void>((resolve) => {
+        const done = (): void => {
+          this.#fastStepIdleWaiters.delete(done);
+          signal.removeEventListener("abort", done);
+          resolve();
+        };
+        this.#fastStepIdleWaiters.add(done);
+        signal.addEventListener("abort", done, { once: true });
+      });
+    }
+  }
+
+  async *#guardedStreamFast(
+    baseModel: LiveModel,
+    messages: ChatMessage[],
+    signal: AbortSignal,
+  ): AsyncIterable<string> {
+    this.#fastStepSpeechEpoch = this.#liveSpeechEpoch;
+    this.#fastStepActionCount = 0;
+    this.#fastStepPreempted = false;
+    this.#fastStepActionPreempted = false;
+    this.#fastStepBaselineFrame = this.#frameStore.latest();
+
+    const stepAbort = new AbortController();
+    this.#fastStepStreamAbort = stepAbort;
+    const onOuterAbort = (): void => {
+      stepAbort.abort();
+    };
+    if (signal.aborted) {
+      stepAbort.abort();
+    } else {
+      signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+
+    const maxActions = Math.max(1, this.#params.fastTurnMaxActions);
+    let streamedExecutable = 0;
+    let streamedGuiOrOverlay = 0;
+    let buffer = "";
+
+    const handleLine = async (
+      rawLine: string,
+    ): Promise<{ emit?: string; stop?: boolean }> => {
+      if (this.#fastStepPreempted) {
+        stepAbort.abort();
+        return { stop: true };
+      }
+      const outcome = parseLiveLine(rawLine);
+      if (outcome.type === "command") {
+        const cmd = outcome.command;
+        if (
+          cmd.kind === "gui" ||
+          cmd.kind === "overlay" ||
+          cmd.verb === "wait"
+        ) {
+          if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
+            this.#fastStepPreempted = true;
+            this.#fastStepActionPreempted = true;
+            stepAbort.abort();
+            return { stop: true };
+          }
+          if (streamedExecutable >= maxActions) {
+            this.#fastStepPreempted = true;
+            this.#fastStepActionPreempted = true;
+            stepAbort.abort();
+            this.#logger.warn("skydive.live.fast_burst_capped", {
+              maxActions,
+              skipped: cmd.raw,
+            });
+            return { stop: true };
+          }
+          streamedExecutable += 1;
+          if (cmd.kind === "gui" || cmd.kind === "overlay") {
+            streamedGuiOrOverlay += 1;
+          }
+          return { emit: `${rawLine}\n` };
+        }
+        if (cmd.verb === "done" && streamedGuiOrOverlay > 0) {
+          await this.#waitForFastStepIdle(signal);
+          if (this.#fastStepActionPreempted) {
+            this.#fastStepPreempted = true;
+            stepAbort.abort();
+            return { stop: true };
+          }
+        }
+      }
+      return { emit: `${rawLine}\n` };
+    };
+
+    try {
+      for await (const delta of baseModel.streamFast(
+        messages,
+        stepAbort.signal,
+      )) {
+        if (this.#fastStepPreempted) {
+          stepAbort.abort();
+          return;
+        }
+        buffer += delta;
+        let nl = buffer.indexOf("\n");
+        while (nl !== -1) {
+          const line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          const res = await handleLine(line);
+          if (res.emit !== undefined) {
+            yield res.emit;
+          }
+          if (res.stop) return;
+          nl = buffer.indexOf("\n");
+        }
+      }
+      if (buffer.trim().length > 0) {
+        const res = await handleLine(buffer);
+        if (res.emit !== undefined) {
+          yield res.emit;
+        }
+      }
+    } catch (err) {
+      if (
+        stepAbort.signal.aborted &&
+        !signal.aborted &&
+        this.#fastStepPreempted
+      ) {
+        return;
+      }
+      throw err;
+    } finally {
+      signal.removeEventListener("abort", onOuterAbort);
+      if (this.#fastStepStreamAbort === stepAbort) {
+        this.#fastStepStreamAbort = undefined;
+      }
+    }
+  }
+
+  #wrapModelForFastStepGuard(baseModel: LiveModel): LiveModel {
+    return {
+      get lastTtftMs(): number | undefined {
+        return baseModel.lastTtftMs;
+      },
+      get lastUsage(): Usage | undefined {
+        return baseModel.lastUsage;
+      },
+      streamFast: (messages, signal) =>
+        this.#guardedStreamFast(baseModel, messages, signal),
+      completeSlow: (messages, signal) =>
+        baseModel.completeSlow(messages, signal),
+      prefill: (messages, signal) => baseModel.prefill(messages, signal),
+      detectMaxModelLen: () => baseModel.detectMaxModelLen(),
+    };
+  }
+
+  #wrapExecutorForFastStepGuard(baseExecutor: LiveExecutor): LiveExecutor {
+    return {
+      beginTask: () => {
+        baseExecutor.beginTask();
+      },
+      endTask: () => baseExecutor.endTask(),
+      releaseAll: () => baseExecutor.releaseAll(),
+      execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
+        if (cmd.kind === "gui" || cmd.kind === "overlay") {
+          let preemptReason: string | undefined;
+          if (this.#fastStepPreempted) {
+            preemptReason = "step_preempted";
+          } else if (
+            this.#fastStepActionCount >=
+            Math.max(1, this.#params.fastTurnMaxActions)
+          ) {
+            preemptReason = "burst_cap";
+          } else if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
+            preemptReason = "live_speech_interrupt";
+          } else if (
+            this.#fastStepActionCount > 0 &&
+            cmd.kind === "gui" &&
+            this.#params.fastBurstVisualPreemptRatio > 0
+          ) {
+            const latest = this.#frameStore.latest();
+            const baseline = this.#fastStepBaselineFrame;
+            if (latest && baseline && latest.seq !== baseline.seq) {
+              const diff = this.#frameStore.diffRatio(
+                baseline.jpeg,
+                latest.jpeg,
+              );
+              if (diff >= this.#params.fastBurstVisualPreemptRatio) {
+                preemptReason = "visual_change";
+              }
+            }
+          }
+
+          if (preemptReason !== undefined) {
+            this.#fastStepPreempted = true;
+            this.#fastStepActionPreempted = true;
+            this.#fastStepStreamAbort?.abort();
+            this.#logger.info("skydive.live.fast_action_preempted", {
+              verb: cmd.verb,
+              reason: preemptReason,
+              executedInStep: this.#fastStepActionCount,
+            });
+            const now = this.#clock();
+            return {
+              command: cmd,
+              ok: true,
+              startedAt: now,
+              finishedAt: now,
+              error: `preempted:${preemptReason}`,
+            };
+          }
+
+          this.#fastStepActionCount += 1;
+          this.#fastStepInFlightActions += 1;
+          try {
+            return await baseExecutor.execute(cmd, frame, signal);
+          } finally {
+            this.#fastStepInFlightActions = Math.max(
+              0,
+              this.#fastStepInFlightActions - 1,
+            );
+            if (this.#fastStepInFlightActions === 0) {
+              this.#flushFastStepIdleWaiters();
+            }
+          }
+        }
+        return await baseExecutor.execute(cmd, frame, signal);
+      },
+    };
   }
 
   async runDryRunCheck(
@@ -2739,6 +2994,9 @@ export class LiveSkydiveHost extends EventEmitter {
               String(cmd.args.keys ?? cmd.args.key ?? "")
                 .toLowerCase()
                 .includes("delete");
+            const isPreempted =
+              typeof event.result.error === "string" &&
+              event.result.error.startsWith("preempted:");
             col.records.push({
               cmdId: randomUUID(),
               command: mapLiveCommandToParsed(cmd),
@@ -2750,11 +3008,13 @@ export class LiveSkydiveHost extends EventEmitter {
                     : "allow",
                 risk: 0,
                 rule: cmd.kind === "gui" ? "rule4_fast_decider" : "non_acting",
-                reason: event.result.ok
-                  ? "executed"
-                  : (event.result.error ?? "failed"),
+                reason: isPreempted
+                  ? event.result.error!
+                  : event.result.ok
+                    ? "executed"
+                    : (event.result.error ?? "failed"),
               },
-              executed: event.result.ok,
+              executed: event.result.ok && !isPreempted,
             });
           }
           break;
@@ -3646,13 +3906,15 @@ export class LiveSkydiveHost extends EventEmitter {
 
     if (this.#liveModelFactory) {
       this.#loop.setModel(
-        this.#liveModelFactory({
-          config: this.#toAdapterConfig(updated),
-          settings: this.#settings,
-        }),
+        this.#wrapModelForFastStepGuard(
+          this.#liveModelFactory({
+            config: this.#toAdapterConfig(updated),
+            settings: this.#settings,
+          }),
+        ),
       );
     } else if (!this.#injectedModel || this.#explicitAdapter !== undefined) {
-      this.#loop.setModel(this.#modelClient);
+      this.#loop.setModel(this.#wrapModelForFastStepGuard(this.#modelClient));
     }
   }
 

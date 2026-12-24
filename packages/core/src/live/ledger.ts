@@ -283,15 +283,39 @@ export class LiveLedger {
     return this.#compact(true, Math.max(0, extraTokens));
   }
 
-  /** After a task: compact once usage reaches the idle watermark. */
+  /** After a task: compact once usage reaches the idle watermark or prune excess local images. */
   rolloverIfIdle(): boolean {
     if (
-      this.estimateTokens() <
+      this.estimateTokens() >=
       this.#params.rolloverIdleRatio * this.inputBudget
     ) {
-      return false;
+      return this.#compact(false, 0);
     }
-    return this.#compact(false, 0);
+    if (
+      this.#params.localImageStripThreshold > 0 &&
+      this.#attachedImages() > this.#params.localImageStripThreshold
+    ) {
+      return (
+        this.pruneOldImages(
+          this.#params.localImageStripThreshold,
+          this.#params.localImageKeepTurns,
+        ) > 0
+      );
+    }
+    return false;
+  }
+
+  /**
+   * Local/multimodal endpoints: when more than `threshold` images are attached,
+   * archive images from older unpinned turns while keeping `keepTurns` most
+   * recent unpinned image-bearing turns intact (preserving pinned prefix + KV cache
+   * between batch prunes).
+   */
+  pruneOldImages(
+    threshold = this.#params.localImageStripThreshold,
+    keepTurns = this.#params.localImageKeepTurns,
+  ): number {
+    return this.#pruneImages(threshold, keepTurns, true);
   }
 
   /**
@@ -302,12 +326,21 @@ export class LiveLedger {
     threshold = this.#params.remoteImageStripThreshold,
     keepTurns = this.#params.remoteImageKeepTurns,
   ): number {
-    if (this.#attachedImages() <= threshold) return 0;
+    return this.#pruneImages(threshold, keepTurns, false);
+  }
+
+  #pruneImages(
+    threshold: number,
+    keepTurns: number,
+    preservePinned: boolean,
+  ): number {
+    if (threshold <= 0 || this.#attachedImages() <= threshold) return 0;
     let kept = 0;
     let stripped = 0;
     for (let i = this.#turns.length - 1; i >= 0; i -= 1) {
       const turn = this.#turns[i];
       if (!turn || turn.images.length === 0) continue;
+      if (preservePinned && turn.pinned) continue;
       if (kept < keepTurns) {
         kept += 1;
         continue;

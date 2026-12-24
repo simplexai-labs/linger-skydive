@@ -157,6 +157,12 @@ const VERB_ALIASES: Readonly<Record<string, LiveGrammarVerb>> = {
   doubleclick: "double_click",
   dblclick: "double_click",
   rightclick: "right_click",
+  leftclick: "click",
+  tap: "click",
+  hover: "move",
+  mousemove: "move",
+  moveto: "move",
+  swipe: "drag",
   openapp: "open_app",
   openurl: "open_url",
   mousedown: "mouse_down",
@@ -168,7 +174,35 @@ const VERB_ALIASES: Readonly<Record<string, LiveGrammarVerb>> = {
   release: "key_up",
   key: "press",
   keypress: "press",
+  presskey: "press",
+  shortcut: "hotkey",
+  combo: "hotkey",
+  write: "type",
+  input: "type",
+  typetext: "type",
   sleep: "wait",
+  reply: "say",
+  answer: "say",
+  popup: "say",
+  speak: "say",
+  plan: "escalate",
+  finish: "done",
+  complete: "done",
+  pass: "noop",
+  path: "stroke",
+  drawpath: "stroke",
+  draw: "pen",
+  inkpen: "pen",
+  line: "pen",
+  polyline: "pen",
+  curve: "pen",
+  highlight: "marker",
+  inkmarker: "marker",
+  annotate: "label",
+  subtitle: "caption",
+  clearink: "clear",
+  clearoverlay: "clear",
+  cleardraw: "clear",
 };
 
 // ---------------------------------------------------------------------------
@@ -246,13 +280,55 @@ export type LiveLineOutcome =
   | { readonly type: "ignored" };
 
 const FENCE_RE = /^(?:```|~~~)/;
-const WHOLE_TAG_RE = /^<\/?[a-zA-Z_|][\w:|.-]*(?:\s[^<>]*)?\/?>$/;
-const LEADING_TAGS_RE = /^(?:<\/?[a-zA-Z_|][\w:|.-]*(?:\s[^<>]*)?\/?>\s*)+/;
-const TRAILING_TAGS_RE = /(?:\s*<\/?[a-zA-Z_|][\w:|.-]*(?:\s[^<>]*)?\/?>)+$/;
+const HR_RE = /^(?:---+|\*\*\*+|___+)$/;
+const WHOLE_TAG_RE = /^<\/?[a-zA-Z_|\uFF5C][\w:|.\uFF5C-]*(?:\s[^<>]*)?\/?>$/;
+const LEADING_TAGS_RE =
+  /^(?:<\/?[a-zA-Z_|\uFF5C][\w:|.\uFF5C-]*(?:\s[^<>]*)?\/?>\s*)+/;
+const TRAILING_TAGS_RE =
+  /(?:\s*<\/?[a-zA-Z_|\uFF5C][\w:|.\uFF5C-]*(?:\s[^<>]*)?\/?>)+$/;
+const DSML_INVOKE_INLINE_RE =
+  /^<[|\uFF5C]DSML[|\uFF5C]\s*invoke\s+name=["']([A-Za-z_]+)["']\s*>?\s*/i;
+const DSML_TAG_RE = /<\/?[|\uFF5C]DSML[|\uFF5C][^>]*>/gi;
 const THINK_OPEN_RE = /<(think|thinking|reasoning)>/i;
-const BULLET_RE = /^(?:[-*•+]\s+)+/;
+const BULLET_RE = /^(?:[-*•+>]+\s+)+/;
 const NUMBERING_RE = /^\(?\d{1,3}[.)]\s+/;
+const ACTION_LABEL_RE = /^(?:action|command|cmd|step\s*\d*)\s*[:：]\s*/i;
+const PROSE_COMMENT_PREFIX_RE =
+  /^(?:thought|thinking|reasoning|observation|note|analysis|explanation|status)\s*[:：]/i;
+const LEADING_CJK_RE =
+  /^[\u3000-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7AF\uF900-\uFAFF]/u;
+const FUNC_CALL_VERB_RE = /^([A-Za-z_][A-Za-z0-9_-]*)\((.*)\)$/;
 const TOOL_CALL_JSON_RE = /^\{.*\}$/;
+
+/**
+ * Strips trailing `# ...` inline comments outside quoted strings while
+ * preserving `#RRGGBB` hex color literals.
+ */
+function stripInlineComment(src: string): string {
+  let inQuote: string | undefined;
+  for (let i = 0; i < src.length; i += 1) {
+    const ch = src[i]!;
+    if (inQuote) {
+      if (ch === "\\" && i + 1 < src.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === inQuote) inQuote = undefined;
+      continue;
+    }
+    if (ch === '"' || ch === "\u201c" || ch === "\u201d") {
+      inQuote = ch === "\u201c" ? "\u201d" : ch;
+      continue;
+    }
+    if (ch === "#" && i > 0 && /\s/.test(src[i - 1]!)) {
+      if (/^#[0-9a-f]{6}(?:\s|$)/i.test(src.slice(i))) {
+        continue;
+      }
+      return src.slice(0, i).trimEnd();
+    }
+  }
+  return src;
+}
 
 /**
  * Strips presentation noise from one raw line. Returns `undefined` when the
@@ -261,8 +337,12 @@ const TOOL_CALL_JSON_RE = /^\{.*\}$/;
 export function normalizeLiveLine(rawLine: string): string | undefined {
   let line = rawLine.replace(/\r/g, "").replace(/\u00a0/g, " ").trim();
   if (!line) return undefined;
-  if (FENCE_RE.test(line)) return undefined;
-  if (WHOLE_TAG_RE.test(line)) return undefined;
+  if (FENCE_RE.test(line) || HR_RE.test(line)) return undefined;
+  if (line.includes("DSML")) {
+    line = line.replace(DSML_INVOKE_INLINE_RE, "$1 ");
+    line = line.replace(DSML_TAG_RE, "").trim();
+  }
+  if (!line || WHOLE_TAG_RE.test(line)) return undefined;
   for (let i = 0; i < 4; i += 1) {
     const before = line;
     line = line
@@ -270,13 +350,23 @@ export function normalizeLiveLine(rawLine: string): string | undefined {
       .replace(TRAILING_TAGS_RE, "")
       .trim();
     line = line.replace(BULLET_RE, "").replace(NUMBERING_RE, "").trim();
+    if (line.startsWith("**") && line.endsWith("**") && line.length > 4) {
+      line = line.slice(2, -2).trim();
+    }
     if (line.startsWith("`") && line.endsWith("`") && line.length >= 2) {
       line = line.replace(/^`+/, "").replace(/`+$/, "").trim();
     }
-    if (!line || FENCE_RE.test(line) || WHOLE_TAG_RE.test(line)) {
+    line = line.replace(ACTION_LABEL_RE, "").trim();
+    if (!line || FENCE_RE.test(line) || HR_RE.test(line) || WHOLE_TAG_RE.test(line)) {
       return undefined;
     }
     if (line === before) break;
+  }
+  if (!line) return undefined;
+  // Normalize function-call style like `click(500, 300)` when the callee is a known verb.
+  const fnMatch = FUNC_CALL_VERB_RE.exec(line);
+  if (fnMatch && resolveVerb(fnMatch[1]!) !== undefined) {
+    line = `${fnMatch[1]} ${fnMatch[2]}`.trim();
   }
   return line || undefined;
 }
@@ -327,7 +417,9 @@ function readQuoted(
 const QUOTE_CHARS = new Set(['"', "\u201c", "\u201d"]);
 
 function normalizeQuotes(src: string): string {
-  return src.replace(/[\u201c\u201d]/g, '"');
+  return src
+    .replace(/[\u201c\u201d\u201e]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'");
 }
 
 function tokenize(input: string): TokenizeResult {
@@ -428,12 +520,64 @@ function intAt(tokens: readonly Token[], index: number, name: string): number {
   return Math.round(value);
 }
 
-function numberList(tokens: readonly Token[], from: number): number[] {
-  const values: number[] = [];
+/**
+ * Parses an `(x, y)` coordinate pair, scaling fractional `0..1` decimals
+ * (e.g. `0.52 0.38`) onto the `0..1000` normalized grid.
+ */
+function coordPairAt(
+  tokens: readonly Token[],
+  xIndex: number,
+  yIndex: number,
+  xName: string,
+  yName: string,
+): [number, number] {
+  const xTok = tokens[xIndex];
+  if (!xTok) throw new ArgError(`missing_${xName}`);
+  const yTok = tokens[yIndex];
+  if (!yTok) throw new ArgError(`missing_${yName}`);
+  const fx = parseNumberToken(xTok.text);
+  if (fx === undefined) throw new ArgError(`invalid_${xName}`);
+  const fy = parseNumberToken(yTok.text);
+  if (fy === undefined) throw new ArgError(`invalid_${yName}`);
+  if (
+    xTok.text.includes(".") &&
+    yTok.text.includes(".") &&
+    fx >= 0 &&
+    fx <= 1 &&
+    fy >= 0 &&
+    fy <= 1
+  ) {
+    return [Math.round(fx * 1000), Math.round(fy * 1000)];
+  }
+  return [Math.round(fx), Math.round(fy)];
+}
+
+function pointNumberList(tokens: readonly Token[], from: number): number[] {
+  const cleanedTokens: Token[] = [];
   for (let i = from; i < tokens.length; i += 1) {
-    const value = parseNumberToken(tokens[i]!.text);
-    if (value === undefined) throw new ArgError("invalid_point");
-    values.push(Math.round(value));
+    const raw = tokens[i]!.text.replace(/->|→/g, "").trim();
+    if (!raw || /^[MLQCSZHV]$/i.test(raw)) continue;
+    const stripped = /^[MLQCS][+-]?\d+(?:\.\d+)?$/i.test(raw)
+      ? raw.slice(1)
+      : raw;
+    cleanedTokens.push({ text: stripped, quoted: false });
+  }
+  const values: number[] = [];
+  for (let i = 0; i < cleanedTokens.length; i += 2) {
+    if (i + 1 >= cleanedTokens.length) {
+      const single = parseNumberToken(cleanedTokens[i]!.text);
+      if (single === undefined) throw new ArgError("invalid_point");
+      values.push(Math.round(single));
+      break;
+    }
+    const [px, py] = coordPairAt(
+      cleanedTokens,
+      i,
+      i + 1,
+      "point",
+      "point",
+    );
+    values.push(px, py);
   }
   return values;
 }
@@ -601,14 +745,17 @@ function parseVerbArgs(
     case "double_click":
     case "right_click":
     case "mouse_down":
-    case "mouse_up":
-      args.x = intAt(numeric, 0, "x");
-      args.y = intAt(numeric, 1, "y");
+    case "mouse_up": {
+      const [x, y] = coordPairAt(numeric, 0, 1, "x", "y");
+      args.x = x;
+      args.y = y;
       if (verb === "right_click") args.button = "right";
       return { kind: "gui", args };
+    }
     case "click": {
-      args.x = intAt(numeric, 0, "x");
-      args.y = intAt(numeric, 1, "y");
+      const [x, y] = coordPairAt(numeric, 0, 1, "x", "y");
+      args.x = x;
+      args.y = y;
       const button = numeric[2]?.text.toLowerCase();
       if (button !== undefined && !["left", "right", "middle"].includes(button)) {
         throw new ArgError("invalid_button");
@@ -616,15 +763,19 @@ function parseVerbArgs(
       args.button = button ?? "left";
       return { kind: "gui", args };
     }
-    case "drag":
-      args.x1 = intAt(numeric, 0, "x1");
-      args.y1 = intAt(numeric, 1, "y1");
-      args.x2 = intAt(numeric, 2, "x2");
-      args.y2 = intAt(numeric, 3, "y2");
+    case "drag": {
+      const [x1, y1] = coordPairAt(numeric, 0, 1, "x1", "y1");
+      const [x2, y2] = coordPairAt(numeric, 2, 3, "x2", "y2");
+      args.x1 = x1;
+      args.y1 = y1;
+      args.x2 = x2;
+      args.y2 = y2;
       return { kind: "gui", args };
+    }
     case "scroll": {
-      args.x = intAt(numeric, 0, "x");
-      args.y = intAt(numeric, 1, "y");
+      const [x, y] = coordPairAt(numeric, 0, 1, "x", "y");
+      args.x = x;
+      args.y = y;
       if (numeric.length >= 4) {
         args.dx = intAt(numeric, 2, "dx");
         args.dy = intAt(numeric, 3, "dy");
@@ -736,7 +887,7 @@ function parseVerbArgs(
       return { kind: "control", args };
     }
     case "stroke": {
-      const points = numberList(numeric, 0);
+      const points = pointNumberList(numeric, 0);
       requirePointCount(points, 4);
       args.points = points;
       applyOptions(args, options);
@@ -744,7 +895,7 @@ function parseVerbArgs(
     }
     case "pen":
     case "marker": {
-      const points = numberList(numeric, 0);
+      const points = pointNumberList(numeric, 0);
       requirePointCount(points, 4);
       args.points = points;
       applyOptions(args, options);
@@ -763,8 +914,9 @@ function parseVerbArgs(
           }
         }
       }
-      args.cx = intAt(circleNumeric, 0, "cx");
-      args.cy = intAt(circleNumeric, 1, "cy");
+      const [cx, cy] = coordPairAt(circleNumeric, 0, 1, "cx", "cy");
+      args.cx = cx;
+      args.cy = cy;
       args.r = intAt(circleNumeric, 2, "r");
       if (circleNumeric.length > 3) {
         args.segments = intAt(circleNumeric, 3, "segments");
@@ -788,8 +940,9 @@ function parseVerbArgs(
           }
         }
       }
-      args.cx = intAt(ellipseNumeric, 0, "cx");
-      args.cy = intAt(ellipseNumeric, 1, "cy");
+      const [cx, cy] = coordPairAt(ellipseNumeric, 0, 1, "cx", "cy");
+      args.cx = cx;
+      args.cy = cy;
       args.rx = intAt(ellipseNumeric, 2, "rx");
       args.ry = intAt(ellipseNumeric, 3, "ry");
       if (ellipseNumeric.length > 4) {
@@ -803,7 +956,7 @@ function parseVerbArgs(
       return { kind: args.color !== undefined ? "overlay" : "gui", args };
     }
     case "label": {
-      // label X Y "text" (supports `100 200` and `100,200`)
+      // label X Y "text" (supports `100 200`, `100,200`, and `0.5 0.3`)
       const coords: Token[] = [];
       let textStart = 0;
       while (textStart < positionalRaw.length && coords.length < 2) {
@@ -812,8 +965,9 @@ function parseVerbArgs(
         coords.push(...expandNumericTokens([candidate]));
         textStart += 1;
       }
-      args.x = intAt(coords, 0, "x");
-      args.y = intAt(coords, 1, "y");
+      const [lx, ly] = coordPairAt(coords, 0, 1, "x", "y");
+      args.x = lx;
+      args.y = ly;
       args.text = requiredTextArg(positionalRaw, textStart, "text");
       applyOptions(args, options);
       args.color ??= LIVE_DEFAULT_COLOR;
@@ -849,19 +1003,124 @@ function resolveVerb(word: string): LiveGrammarVerb | undefined {
   return VERB_ALIASES[lower.replace(/_/g, "")];
 }
 
+function toScalarString(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  return undefined;
+}
+
+function tryParseJsonActionLine(line: string): LiveLineOutcome | undefined {
+  if (!TOOL_CALL_JSON_RE.test(line)) return undefined;
+  if (/"(?:name|arguments)"/.test(line)) {
+    return { type: "ignored" };
+  }
+  try {
+    const obj: unknown = JSON.parse(line);
+    if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
+      return undefined;
+    }
+    const rec = obj as Record<string, unknown>;
+    if (typeof rec.verb !== "string") return undefined;
+    const verb = resolveVerb(rec.verb);
+    if (!verb) return undefined;
+    const parts: string[] = [verb];
+    if (
+      verb === "click" ||
+      verb === "move" ||
+      verb === "double_click" ||
+      verb === "right_click" ||
+      verb === "mouse_down" ||
+      verb === "mouse_up"
+    ) {
+      const x = toScalarString(rec.x);
+      const y = toScalarString(rec.y);
+      if (x !== undefined && y !== undefined) {
+        parts.push(x, y);
+        if (verb === "click" && typeof rec.button === "string") {
+          parts.push(rec.button);
+        }
+      }
+    } else if (verb === "drag") {
+      const x1 = toScalarString(rec.x1);
+      const y1 = toScalarString(rec.y1);
+      const x2 = toScalarString(rec.x2);
+      const y2 = toScalarString(rec.y2);
+      if (
+        x1 !== undefined &&
+        y1 !== undefined &&
+        x2 !== undefined &&
+        y2 !== undefined
+      ) {
+        parts.push(x1, y1, x2, y2);
+      }
+    } else if (verb === "scroll") {
+      const x = toScalarString(rec.x);
+      const y = toScalarString(rec.y);
+      if (x !== undefined && y !== undefined) {
+        parts.push(
+          x,
+          y,
+          toScalarString(rec.dx) ?? "0",
+          toScalarString(rec.dy) ?? "0",
+        );
+      }
+    } else if (
+      verb === "say" ||
+      verb === "type" ||
+      verb === "open_app" ||
+      verb === "open_url" ||
+      verb === "done" ||
+      verb === "escalate"
+    ) {
+      const val = rec.text ?? rec.summary ?? rec.reason ?? rec.app ?? rec.url;
+      if (typeof val === "string") parts.push(quoteLiveArg(val));
+    } else if (verb === "press" || verb === "hotkey") {
+      const val = rec.keys ?? rec.key;
+      if (Array.isArray(val)) {
+        const keys = val
+          .map((item) => toScalarString(item))
+          .filter((s): s is string => s !== undefined);
+        if (keys.length > 0) parts.push(keys.join("+"));
+      } else if (typeof val === "string") {
+        parts.push(val);
+      }
+    } else if (verb === "wait") {
+      const ms = toScalarString(rec.ms);
+      if (ms !== undefined) parts.push(ms);
+    }
+    const synthesized = parts.join(" ");
+    if (synthesized === line) return undefined;
+    return parseLiveLine(synthesized);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Parses one already-split line. Stateless (fences / think blocks are tracked
  * by `LiveLineParser`).
  */
 export function parseLiveLine(rawLine: string): LiveLineOutcome {
-  const line = normalizeLiveLine(rawLine);
-  if (line === undefined) return { type: "ignored" };
+  const normalized = normalizeLiveLine(rawLine);
+  if (normalized === undefined) return { type: "ignored" };
+  if (normalized.startsWith("#")) {
+    return { type: "comment", text: normalized };
+  }
+  if (
+    PROSE_COMMENT_PREFIX_RE.test(normalized) ||
+    LEADING_CJK_RE.test(normalized)
+  ) {
+    return { type: "comment", text: `# ${normalized}` };
+  }
+  const jsonOutcome = tryParseJsonActionLine(normalized);
+  if (jsonOutcome !== undefined) return jsonOutcome;
+
+  const line = stripInlineComment(normalized);
+  if (!line) return { type: "ignored" };
   if (line.startsWith("#")) {
     return { type: "comment", text: line };
   }
-  if (TOOL_CALL_JSON_RE.test(line) && /"(?:name|arguments)"/.test(line)) {
-    return { type: "ignored" };
-  }
+
   const { tokens, unterminatedQuote } = tokenize(line);
   const head = tokens[0];
   if (!head || head.quoted || head.key !== undefined) {
@@ -913,11 +1172,87 @@ export interface LiveLineParserOptions {
   readonly maxLineChars?: number;
 }
 
+const DSML_BLOCK_INVOKE_RE =
+  /<[|\uFF5C]DSML[|\uFF5C]\s*invoke\s+name=["']([A-Za-z_]+)["']\s*>([\s\S]*?)<\/[|\uFF5C]DSML[|\uFF5C]\s*invoke\s*>/i;
+const DSML_PARAM_RE =
+  /<[|\uFF5C]DSML[|\uFF5C]\s*parameter\s+name=["']([A-Za-z0-9_]+)["'][^>]*>([\s\S]*?)<\/[|\uFF5C]DSML[|\uFF5C]\s*parameter\s*>/gi;
+
+function dsmlBlockToLine(verbRaw: string, inner: string): string | undefined {
+  const params = new Map<string, string>();
+  DSML_PARAM_RE.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = DSML_PARAM_RE.exec(inner)) !== null) {
+    params.set(match[1]!.trim().toLowerCase(), match[2]!.trim());
+  }
+  const v = resolveVerb(verbRaw);
+  if (!v) return undefined;
+  if (
+    (v === "click" ||
+      v === "double_click" ||
+      v === "right_click" ||
+      v === "move" ||
+      v === "mouse_down" ||
+      v === "mouse_up") &&
+    params.has("x") &&
+    params.has("y")
+  ) {
+    return `${v} ${params.get("x")} ${params.get("y")}`;
+  }
+  if (
+    v === "drag" &&
+    params.has("x1") &&
+    params.has("y1") &&
+    params.has("x2") &&
+    params.has("y2")
+  ) {
+    return `drag ${params.get("x1")} ${params.get("y1")} ${params.get("x2")} ${params.get("y2")}`;
+  }
+  if (v === "scroll" && params.has("x") && params.has("y")) {
+    return `scroll ${params.get("x")} ${params.get("y")} ${params.get("dx") ?? "0"} ${params.get("dy") ?? "0"}`;
+  }
+  if (
+    v === "type" ||
+    v === "say" ||
+    v === "open_app" ||
+    v === "open_url" ||
+    v === "done" ||
+    v === "escalate"
+  ) {
+    const val =
+      params.get("text") ??
+      params.get("url") ??
+      params.get("app") ??
+      params.get("message") ??
+      params.values().next().value;
+    if (val) return `${v} ${quoteLiveArg(val)}`;
+  }
+  if (v === "press" || v === "hotkey") {
+    const val =
+      params.get("keys") ??
+      params.get("key") ??
+      params.values().next().value;
+    if (val) return `${v} ${val}`;
+  }
+  if (v === "wait") {
+    const val =
+      params.get("ms") ??
+      params.get("duration") ??
+      params.values().next().value ??
+      "300";
+    return `wait ${val}`;
+  }
+  if (v === "clear" || v === "noop") {
+    return v;
+  }
+  return undefined;
+}
+
 export class LiveLineParser implements LiveGrammarParser {
   readonly #onError?: (error: LiveParseError) => void;
   readonly #onComment?: (text: string) => void;
   readonly #maxLineChars: number;
   #buffer = "";
+  #dsmlBuffer = "";
   #inThink = false;
   #errors: LiveParseError[] = [];
   #comments: string[] = [];
@@ -960,6 +1295,10 @@ export class LiveLineParser implements LiveGrammarParser {
     this.#buffer = "";
     const out: LiveCommand[] = [];
     if (tail.trim()) this.#consume(tail, out);
+    if (this.#dsmlBuffer.trim()) {
+      this.#drainDsmlBuffer(out);
+      this.#dsmlBuffer = "";
+    }
     this.#inThink = false;
     return out;
   }
@@ -974,6 +1313,22 @@ export class LiveLineParser implements LiveGrammarParser {
     const comments = this.#comments;
     this.#comments = [];
     return comments;
+  }
+
+  #drainDsmlBuffer(out: LiveCommand[]): void {
+    while (true) {
+      const m = DSML_BLOCK_INVOKE_RE.exec(this.#dsmlBuffer);
+      if (!m) break;
+      const synthesized = dsmlBlockToLine(m[1]!, m[2]!);
+      if (synthesized) {
+        const outcome = parseLiveLine(synthesized);
+        if (outcome.type === "command") {
+          this.#commandCount += 1;
+          out.push(outcome.command);
+        }
+      }
+      this.#dsmlBuffer = this.#dsmlBuffer.slice(m.index + m[0].length);
+    }
   }
 
   #consume(rawLine: string, out: LiveCommand[]): void {
@@ -996,6 +1351,21 @@ export class LiveLineParser implements LiveGrammarParser {
         this.#inThink = true;
         line = before;
       }
+    }
+    const trimmed = line.trim();
+    if (
+      this.#dsmlBuffer.length > 0 ||
+      (trimmed.includes("DSML") &&
+        trimmed.includes("<") &&
+        /invoke/i.test(trimmed) &&
+        parseLiveLine(trimmed).type !== "command")
+    ) {
+      this.#dsmlBuffer += `${line}\n`;
+      this.#drainDsmlBuffer(out);
+      if (/calls>\s*$/i.test(trimmed) && trimmed.includes("</")) {
+        this.#dsmlBuffer = "";
+      }
+      return;
     }
     const outcome = parseLiveLine(line);
     switch (outcome.type) {

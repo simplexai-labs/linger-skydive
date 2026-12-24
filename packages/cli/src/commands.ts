@@ -11,6 +11,7 @@ import {
   startSettingsSocket,
   closeAllCodexAppServers,
   createSecureSocketDir,
+  isWindowsNamedPipePath,
   type HostToCompanionMessage,
   type SkydiveLogger,
   type SkydiveMode,
@@ -292,10 +293,13 @@ export function runDoctor(env: NodeJS.ProcessEnv): DoctorReport {
     const loc = createSecureSocketDir();
     const byteLen = Buffer.byteLength(loc.socketPath, "utf8");
     rmSync(loc.dirPath, { recursive: true, force: true });
+    const isWinPipe = isWindowsNamedPipePath(loc.socketPath);
     checks.push({
       name: "uds_0700_socket_dir",
-      ok: byteLen <= 103,
-      detail: `verified 0700 dir, socket_path_bytes=${byteLen}`,
+      ok: isWinPipe ? byteLen <= 256 : byteLen <= 103,
+      detail: isWinPipe
+        ? `verified windows named pipe, pipe_path_bytes=${byteLen}`
+        : `verified 0700 dir, socket_path_bytes=${byteLen}`,
     });
   } catch (error) {
     checks.push({

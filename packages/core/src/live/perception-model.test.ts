@@ -1288,19 +1288,28 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
       next_action_plan: "done",
     });
 
-    // Attempt 1 sent both chat_template_kwargs.enable_thinking=true and reasoning_effort="low" at temperature=0.2.
+    // Attempt 1 sent response_format=json_object, chat_template_kwargs.{enable_thinking,reasoning_effort}, and top-level reasoning_effort="low".
     expect(slowBodies).toHaveLength(2);
     expect(slowBodies[0]).toMatchObject({
       temperature: 0.2,
-      chat_template_kwargs: { enable_thinking: true },
+      response_format: { type: "json_object" },
+      chat_template_kwargs: {
+        enable_thinking: true,
+        reasoning_effort: "low",
+      },
       reasoning_effort: "low",
     });
-    // Automatic HTTP 400 retry stripped reasoning_effort while preserving temperature=0.2 and enable_thinking=true.
+    // Automatic HTTP 400 retry stripped reasoning_effort (both top-level and inside chat_template_kwargs) while preserving response_format and enable_thinking=true.
     expect(slowBodies[1]).toMatchObject({
       temperature: 0.2,
+      response_format: { type: "json_object" },
       chat_template_kwargs: { enable_thinking: true },
     });
     expect(slowBodies[1]).not.toHaveProperty("reasoning_effort");
+    expect(
+      (slowBodies[1]?.chat_template_kwargs as Record<string, unknown>)
+        ?.reasoning_effort,
+    ).toBeUndefined();
 
     // Subsequent slow calls on the same endpoint remember that reasoning_effort is unsupported.
     const slowSecond = await client.completeSlow(
@@ -1362,5 +1371,77 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     expect(seenTurnInput?.systemPrompt).toBe("Shared live prompt");
     expect(seenTurnInput?.frameJpeg).toBeDefined();
     expect(Buffer.compare(seenTurnInput!.frameJpeg!, sampleJpeg)).toBe(0);
+  });
+
+  it("retries completeSlow without response_format when an endpoint rejects json_object with HTTP 400 and caches the fallback", async () => {
+    const slowBodies: Array<Record<string, unknown>> = [];
+    const { baseUrl } = await startLocalServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk: Buffer) => {
+        raw += chunk.toString("utf8");
+      });
+      req.on("end", () => {
+        const body = JSON.parse(raw) as Record<string, unknown>;
+        slowBodies.push(body);
+        if ("response_format" in body) {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: { message: "Unsupported parameter: response_format json_object" },
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(
+          `data: ${JSON.stringify({
+            choices: [
+              {
+                delta: {
+                  content: JSON.stringify({
+                    task_completed: true,
+                    should_continue: false,
+                    next_action_plan: "",
+                  }),
+                },
+              },
+            ],
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+      });
+    });
+
+    const client = new LiveModelClient({
+      provider: "openai-compatible",
+      baseUrl,
+      model: "qwen4-35b-a3b-ud-q4_k_xl",
+    });
+
+    const first = await client.completeSlow(
+      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      new AbortController().signal,
+    );
+    expect(JSON.parse(first.content).task_completed).toBe(true);
+    expect(slowBodies).toHaveLength(2);
+    expect(slowBodies[0]).toMatchObject({
+      response_format: { type: "json_object" },
+      chat_template_kwargs: { enable_thinking: true, reasoning_effort: "low" },
+      reasoning_effort: "low",
+    });
+    expect(slowBodies[1]).not.toHaveProperty("response_format");
+    expect(slowBodies[1]).toMatchObject({
+      chat_template_kwargs: { enable_thinking: true, reasoning_effort: "low" },
+      reasoning_effort: "low",
+    });
+
+    const second = await client.completeSlow(
+      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      new AbortController().signal,
+    );
+    expect(JSON.parse(second.content).task_completed).toBe(true);
+    expect(slowBodies).toHaveLength(3);
+    expect(slowBodies[2]).not.toHaveProperty("response_format");
   });
 });

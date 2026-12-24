@@ -39,7 +39,11 @@ describe("LiveLedger", () => {
       systemPrompt: "Shared system prompt",
       reserveOutputTokens: 1000,
     });
-    expect(ledger.contextWindow).toBe(131_072);
+    expect(ledger.contextWindow).toBe(48_000);
+    // Larger advertised max_model_len (e.g. 131K vLLM) stays bounded to 48K active window.
+    ledger.setMaxModelLen(131_072);
+    expect(ledger.contextWindow).toBe(48_000);
+    // Smaller advertised max_model_len clamps below 48K.
     ledger.setMaxModelLen(32_768);
     expect(ledger.contextWindow).toBe(32_768);
     expect(ledger.inputBudget).toBe(31_768);
@@ -247,5 +251,51 @@ describe("LiveLedger", () => {
       completionTokens: 50,
     });
     expect(ledger.cacheHitRatio).toBeCloseTo(0.75, 5);
+  });
+
+  it("preserves mid-task KV-cache prefix during evictIfNeeded and prunes excess local images only at rolloverIfIdle", () => {
+    const ledger = new LiveLedger({
+      systemPrompt: "Shared local vLLM system prompt",
+      params: resolveLiveParams({
+        contextWindowTokens: 48_000,
+        localImageStripThreshold: 6,
+        localImageKeepTurns: 3,
+      }),
+    });
+
+    // Pinned opening turn with initial screenshot.
+    ledger.appendUser("Initial task", [makeImage(1)], { pinned: true });
+    ledger.appendAssistant("click 100 100");
+    const pinnedSnap = ledger.messages();
+
+    // Even when attached images exceed localImageStripThreshold mid-task (below 48K token watermark),
+    // evictIfNeeded() does NOT strip images so vLLM's active-burst KV-cache prefix stays 100% intact.
+    for (let i = 2; i <= 7; i += 1) {
+      ledger.appendUser(`Step ${String(i)}`, [makeImage(i)]);
+      ledger.appendAssistant(`click ${String(i * 10)} 100`);
+      expect(ledger.evictIfNeeded()).toBe(false);
+    }
+    expect(ledger.prefixEpoch).toBe(0);
+    expect(ledger.stats().attachedImages).toBe(7);
+
+    // At end-of-task idle rollover, rolloverIfIdle() prunes older unpinned images down to keepTurns (3) + pinned (1) = 4.
+    expect(ledger.rolloverIfIdle()).toBe(true);
+    expect(ledger.prefixEpoch).toBe(1);
+    expect(ledger.needsPrefill).toBe(true);
+    expect(ledger.stats().attachedImages).toBe(4);
+
+    // Pinned opening turn wire object remains byte-identical across idle image pruning.
+    const afterPruneSnap = ledger.messages();
+    expect(afterPruneSnap[0]).toBe(pinnedSnap[0]);
+    expect(afterPruneSnap[1]).toBe(pinnedSnap[1]);
+    expect(ledger.turns[0]?.images).toHaveLength(1);
+    expect(ledger.turns[0]?.images[0]?.seq).toBe(1);
+
+    // Next turns below threshold do NOT trigger idle pruning.
+    ledger.appendUser("Step 8", [makeImage(8)]);
+    ledger.appendAssistant("click 80 100");
+    expect(ledger.rolloverIfIdle()).toBe(false);
+    expect(ledger.prefixEpoch).toBe(1);
+    expect(ledger.stats().attachedImages).toBe(5);
   });
 });

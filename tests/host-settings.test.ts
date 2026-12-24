@@ -9,6 +9,7 @@ import {
   type SkydiveSettingsSection,
   LiveSkydiveHost,
   SkydiveControlClient,
+  isWindowsNamedPipePath,
   startSettingsSocket,
 } from "../packages/core/src/index.js";
 
@@ -224,7 +225,11 @@ it("authenticates settings peers, refreshes controls and accepts a new peer afte
   const { SKYDIVE_SETTINGS_SOCKET: path, SKYDIVE_SETTINGS_TOKEN: key } =
     channel.environment;
   try {
-    expect(statSync(path).mode & 0o777).toBe(0o600);
+    if (process.platform === "win32") {
+      expect(isWindowsNamedPipePath(path)).toBe(true);
+    } else {
+      expect(statSync(path).mode & 0o777).toBe(0o600);
+    }
     const bad = createConnection(path);
     bad.on("error", () => {});
     bad.write("invalid\nopen-settings\n");

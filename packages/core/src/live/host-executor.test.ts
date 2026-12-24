@@ -2118,4 +2118,348 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     await host.stop("shutdown");
   });
+
+  it("caps runaway Fast-turn action bursts at fastTurnMaxActions and yields to the next observation step", async () => {
+    const { hostTransport } = createInMemoryCompanionTransportPair();
+    const executedClicks: string[] = [];
+    let fastCallCount = 0;
+
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      params: {
+        fastTurnMaxActions: 4,
+        fastBurstVisualPreemptRatio: 0,
+        postActionSettleMs: 5,
+        postActionFreshTimeoutMs: 25,
+      },
+      liveExecutor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd) {
+          executedClicks.push(cmd.raw);
+          const now = Date.now();
+          return {
+            command: cmd,
+            ok: true,
+            startedAt: now,
+            finishedAt: now,
+          };
+        },
+      },
+      liveModel: {
+        async *streamFast(): AsyncIterable<string> {
+          fastCallCount += 1;
+          if (fastCallCount === 1) {
+            for (let i = 1; i <= 25; i += 1) {
+              yield `click ${String(100 + i * 5)} 200\n`;
+            }
+          } else {
+            yield 'done "bounded burst complete"\n';
+          }
+        },
+        completeSlow(): Promise<LiveSlowCompletion> {
+          return Promise.resolve({
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          });
+        },
+        prefill(): Promise<void> {
+          return Promise.resolve();
+        },
+        detectMaxModelLen(): Promise<number | undefined> {
+          return Promise.resolve(undefined);
+        },
+      },
+    });
+    await host.start();
+
+    const result = await host.runTurn("Click target repeatedly");
+    expect(result.ok).toBe(true);
+    expect(fastCallCount).toBe(2);
+    expect(executedClicks).toHaveLength(4);
+    expect(executedClicks[0]).toBe("click 105 200");
+    expect(executedClicks[3]).toBe("click 120 200");
+
+    await host.stop("shutdown");
+  });
+
+  it("preempts remaining queued actions and trailing done immediately when pushLiveSpeech fires mid-burst (int_modal_pivot)", async () => {
+    const { hostTransport } = createInMemoryCompanionTransportPair();
+    const executedCommands: string[] = [];
+    const seenUserMessages: string[] = [];
+    let fastCallCount = 0;
+
+    const hostRef: { current?: LiveSkydiveHost } = {};
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      params: {
+        fastTurnMaxActions: 8,
+        fastBurstVisualPreemptRatio: 0,
+        postActionSettleMs: 5,
+        postActionFreshTimeoutMs: 25,
+      },
+      liveExecutor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd) {
+          executedCommands.push(cmd.raw);
+          if (cmd.raw.startsWith("click 640 265")) {
+            // Simulate urgent live speech arriving right as the delete modal opens.
+            hostRef.current?.pushLiveSpeech(
+              "URGENT GOAL UPDATE: WAIT, STOP! Do NOT delete it, click Cancel instead.",
+            );
+          }
+          const now = Date.now();
+          return {
+            command: cmd,
+            ok: true,
+            startedAt: now,
+            finishedAt: now,
+          };
+        },
+      },
+      liveModel: {
+        async *streamFast(messages): AsyncIterable<string> {
+          fastCallCount += 1;
+          const lastMsg = messages[messages.length - 1];
+          const text =
+            typeof lastMsg?.content === "string"
+              ? lastMsg.content
+              : (lastMsg?.content
+                  .filter((p) => p.type === "text")
+                  .map((p) => p.text)
+                  .join("\n") ?? "");
+          seenUserMessages.push(text);
+          if (fastCallCount === 1) {
+            yield "click 640 265\n";
+            yield "click 640 400\n";
+            yield 'done "deleted"\n';
+          } else {
+            yield "click 520 400\n";
+            yield 'done "cancelled delete safely"\n';
+          }
+        },
+        completeSlow(): Promise<LiveSlowCompletion> {
+          return Promise.resolve({
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          });
+        },
+        prefill(): Promise<void> {
+          return Promise.resolve();
+        },
+        detectMaxModelLen(): Promise<number | undefined> {
+          return Promise.resolve(undefined);
+        },
+      },
+    });
+    hostRef.current = host;
+    await host.start();
+
+    const result = await host.runTurn("Delete the item");
+    expect(result.ok).toBe(true);
+    expect(fastCallCount).toBe(2);
+    // Confirm Delete (640, 400) was NEVER dispatched; step 2 pivoted to Cancel (520, 400).
+    expect(executedCommands).toEqual(["click 640 265", "click 520 400"]);
+    expect(seenUserMessages[1]).toContain("URGENT GOAL UPDATE: WAIT, STOP!");
+
+    await host.stop("shutdown");
+  });
+
+  it("preempts subsequent queued GUI actions mid-burst when a significant visual change arrives", async () => {
+    const { hostTransport } = createInMemoryCompanionTransportPair();
+    const executedCommands: string[] = [];
+    let fastCallCount = 0;
+
+    const hostRef: { current?: LiveSkydiveHost } = {};
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      params: {
+        fastTurnMaxActions: 8,
+        fastBurstVisualPreemptRatio: 0.08,
+        postActionSettleMs: 5,
+        postActionFreshTimeoutMs: 25,
+      },
+      liveExecutor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(cmd) {
+          executedCommands.push(cmd.raw);
+          if (cmd.raw.startsWith("click 100 100") && hostRef.current) {
+            // Dramatic screen change (dark -> bright) arrives mid-burst.
+            hostRef.current.frameStore.ingestCompanionFrame(
+              makeFrameMeta(2, { capture_monotonic_ms: 2000 }),
+              makeSolidJpeg(160, 90, 240, 240, 240),
+            );
+          }
+          const now = Date.now();
+          return {
+            command: cmd,
+            ok: true,
+            startedAt: now,
+            finishedAt: now,
+          };
+        },
+      },
+      liveModel: {
+        async *streamFast(): AsyncIterable<string> {
+          fastCallCount += 1;
+          if (fastCallCount === 1) {
+            yield "click 100 100\n";
+            yield "click 200 200\n";
+          } else {
+            yield 'done "re-observed changed screen"\n';
+          }
+        },
+        completeSlow(): Promise<LiveSlowCompletion> {
+          return Promise.resolve({
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          });
+        },
+        prefill(): Promise<void> {
+          return Promise.resolve();
+        },
+        detectMaxModelLen(): Promise<number | undefined> {
+          return Promise.resolve(undefined);
+        },
+      },
+    });
+    hostRef.current = host;
+    await host.start();
+
+    host.frameStore.ingestCompanionFrame(
+      makeFrameMeta(1, { capture_monotonic_ms: 1000 }),
+      makeSolidJpeg(160, 90, 15, 15, 15),
+    );
+
+    const result = await host.runTurn("Click two targets");
+    expect({
+      ok: result.ok,
+      error: result.error,
+      cancelledReason: result.cancelledReason,
+      fastCallCount,
+      executedCommands,
+    }).toEqual({
+      ok: true,
+      error: undefined,
+      cancelledReason: undefined,
+      fastCallCount: 2,
+      executedCommands: ["click 100 100"],
+    });
+
+    await host.stop("shutdown");
+  });
+
+  it("stamps red crosshair on post-action companion frames when last_pointer_marker is omitted", async () => {
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+
+    let fastCallCount = 0;
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      params: {
+        postActionSettleMs: 5,
+        postActionFreshTimeoutMs: 150,
+      },
+      liveModel: {
+        async *streamFast(): AsyncIterable<string> {
+          fastCallCount += 1;
+          if (fastCallCount === 1) {
+            yield "click 80 45\n";
+          } else {
+            yield 'done "crosshair verified"\n';
+          }
+        },
+        completeSlow(): Promise<LiveSlowCompletion> {
+          return Promise.resolve({
+            content:
+              '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+            elapsedMs: 1,
+          });
+        },
+        prefill(): Promise<void> {
+          return Promise.resolve();
+        },
+        detectMaxModelLen(): Promise<number | undefined> {
+          return Promise.resolve(undefined);
+        },
+      },
+    });
+    await host.start();
+
+    const companion = createCompanionClient();
+    let seq = 1;
+    const rawPostActionJpeg = makeSolidJpeg(160, 90, 220, 220, 220);
+
+    const sendFrameWithoutMarker = (jpegBytes: Uint8Array): void => {
+      seq += 1;
+      companion.sendEnvelope("media.frame.meta", {
+        ...makeFrameMeta(seq, {
+          width: 160,
+          height: 90,
+          active_display_rect: [0, 0, 160, 90],
+          displays: [
+            {
+              display_id: 1,
+              rect: [0, 0, 160, 90],
+              x: 0,
+              y: 0,
+              width: 160,
+              height: 90,
+              scale: 1,
+              is_active: true,
+              is_primary: true,
+            },
+          ],
+          capture_monotonic_ms: 5000 + seq * 100,
+        }),
+      });
+      companion.sendBinary(BINARY_KIND_JPEG, Date.now(), seq, jpegBytes);
+    };
+
+    companion.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        queueMicrotask(() => {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+            landing: [80, 45],
+          });
+          setTimeout(() => {
+            sendFrameWithoutMarker(rawPostActionJpeg);
+          }, 15);
+        });
+      }
+    });
+
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9393,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    sendFrameWithoutMarker(makeSolidJpeg(160, 90, 200, 200, 200));
+
+    const result = await host.runTurn("Click center");
+    expect(result.ok).toBe(true);
+
+    const latest = host.frameStore.latest();
+    expect(latest?.pointerMarker).toEqual([80, 45]);
+    // Stamped JPEG must differ from the raw unmarked companion JPEG.
+    expect(Buffer.compare(Buffer.from(latest!.jpeg), Buffer.from(rawPostActionJpeg))).not.toBe(0);
+
+    await host.stop("shutdown");
+  });
 });
