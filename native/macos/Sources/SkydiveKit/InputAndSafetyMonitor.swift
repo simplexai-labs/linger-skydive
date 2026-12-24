@@ -2069,6 +2069,34 @@ public final class CommandExecutor: @unchecked Sendable {
         return result
     }
 
+    public static func buildWaypointDragTrajectory(
+        from start: CGPoint,
+        waypoints: [CGPoint]
+    ) -> [DragTrajectoryStep] {
+        guard !waypoints.isEmpty else { return [] }
+        let startIndex: Int
+        if let first = waypoints.first, hypot(first.x - start.x, first.y - start.y) < 0.5, waypoints.count > 1 {
+            startIndex = 1
+        } else {
+            startIndex = 0
+        }
+        var result: [DragTrajectoryStep] = []
+        result.reserveCapacity(waypoints.count - startIndex)
+        var prevX = start.x.rounded()
+        var prevY = start.y.rounded()
+        for idx in startIndex..<waypoints.count {
+            let p = waypoints[idx]
+            let curX = p.x.rounded()
+            let curY = p.y.rounded()
+            let dx = Int64(curX - prevX)
+            let dy = Int64(curY - prevY)
+            prevX = curX
+            prevY = curY
+            result.append(DragTrajectoryStep(point: p, deltaX: dx, deltaY: dy))
+        }
+        return result
+    }
+
     public static func computeRemainingSleepMs(
         requestedMs: Int,
         sleepMode: String?,
@@ -3345,22 +3373,59 @@ public final class CommandExecutor: @unchecked Sendable {
             return checkedClickOutcome(outcome, superseded: review != .valid, generation: generation, review: review)
 
         case "drag":
-            guard let start = resolvePoint(cmd: cmd, snapshot: snapshot, argOffset: 0),
-                  let end = resolveEndPoint(cmd: cmd, snapshot: snapshot) else {
+            let resolvedWaypoints: [CGPoint]?
+            if let rawWaypoints = cmd.waypoints, rawWaypoints.count >= 2 {
+                if rawWaypoints.count > 512 {
+                    return CommandExecutionOutcome(ok: false, error: "too_many_waypoints")
+                }
+                var mapped: [CGPoint] = []
+                mapped.reserveCapacity(rawWaypoints.count)
+                for wp in rawWaypoints {
+                    guard wp.x.isFinite, wp.y.isFinite else {
+                        return CommandExecutionOutcome(ok: false, error: "invalid_drag_waypoint")
+                    }
+                    let space = (wp.space ?? "points").lowercased()
+                    if space == "norm1000" {
+                        let rect = snapshot.displayRect
+                        mapped.append(CGPoint(
+                            x: rect.minX + max(0, min(1, wp.x / 1000.0)) * rect.width,
+                            y: rect.minY + max(0, min(1, wp.y / 1000.0)) * rect.height
+                        ))
+                    } else {
+                        mapped.append(CGPoint(x: wp.x, y: wp.y))
+                    }
+                }
+                resolvedWaypoints = mapped
+            } else {
+                resolvedWaypoints = nil
+            }
+            guard let start = resolvedWaypoints?.first ?? resolvePoint(cmd: cmd, snapshot: snapshot, argOffset: 0),
+                  let end = resolvedWaypoints?.last ?? resolveEndPoint(cmd: cmd, snapshot: snapshot) else {
                 return CommandExecutionOutcome(ok: false, error: "missing_drag_points")
             }
-            if mode == .drive && (resolvePointerBoundary(start) == nil || resolvePointerBoundary(end) == nil) {
-                return blockedScreenEdge()
+            if mode == .drive {
+                if let wps = resolvedWaypoints {
+                    if !wps.allSatisfy({ resolvePointerBoundary($0) != nil }) {
+                        return blockedScreenEdge()
+                    }
+                } else if resolvePointerBoundary(start) == nil || resolvePointerBoundary(end) == nil {
+                    return blockedScreenEdge()
+                }
             }
             let speedMode = currentPointerSpeedMode()
             let approachDur = PointerKinematics.durationSeconds(
                 distancePt: PointerKinematics.distance(currentCursor, start),
                 mode: speedMode
             )
-            let dragDur = PointerKinematics.durationSeconds(
-                distancePt: PointerKinematics.distance(start, end),
-                mode: speedMode, dragging: true
-            )
+            let dragDur: TimeInterval
+            if let wps = resolvedWaypoints {
+                dragDur = max(0.035, 0.0035 * Double(max(1, wps.count - 1)))
+            } else {
+                dragDur = PointerKinematics.durationSeconds(
+                    distancePt: PointerKinematics.distance(start, end),
+                    mode: speedMode, dragging: true
+                )
+            }
             visuals?.animateCursorMove(to: start, duration: approachDur)
             visuals?.animateCursorMove(to: end, duration: max(0.08, dragDur))
             if mode == .dryRun {
@@ -3457,7 +3522,8 @@ public final class CommandExecutor: @unchecked Sendable {
             // The two endpoints may belong to distinct windows of the same
             // app, for instance when moving an item between Finder windows.
             func pinned(_ point: CGPoint) -> Bool {
-                guard canAct(), !secureInputChecker() else { return false }
+                guard canAct(), !secureInputChecker(),
+                      !self.axBuilder.currentWindowAccess.containsExcludedPoint(point) else { return false }
                 if let destination { return self.destinationIsCurrent(destination, at: point, mode: mode) }
                 if allowWindowMoveDrag && (point != start || resizeHaloWindow != nil) {
                     guard (inputPID == nil || self.frontmostPIDProvider() == startWindow.pid),
@@ -3477,7 +3543,7 @@ public final class CommandExecutor: @unchecked Sendable {
             let drag = SharedPointer.Hold(button: .left, origin: start, mode: mode, owner: startWindow.pid,
                                           destination: startWindow, displayID: snapshot.displayID,
                                           frameGen: snapshot.frameGen, generation: generation)
-            let delivery = postMouseDrag(drag, to: end, duration: dragDur, review: permit,
+            let delivery = postMouseDrag(drag, to: end, waypoints: resolvedWaypoints, duration: dragDur, review: permit,
                                          validate: {
                                              // A permit re-reads and compares both endpoints together.
                                              pinned(start) && pinned(end) && mayDeliver(at: start) &&
@@ -5107,7 +5173,7 @@ public final class CommandExecutor: @unchecked Sendable {
     }
 
     func postMouseDrag(
-        _ hold: SharedPointer.Hold, to end: CGPoint, duration: TimeInterval = 0.22,
+        _ hold: SharedPointer.Hold, to end: CGPoint, waypoints: [CGPoint]? = nil, duration: TimeInterval = 0.22,
         review: NativeGuardian.Permit? = nil, validate: () -> Bool,
         validatePoint: (CGPoint) -> Bool, permitLive: () -> Bool = { true },
         validateDrop: () -> Bool = { true },
@@ -5161,11 +5227,22 @@ public final class CommandExecutor: @unchecked Sendable {
         // Absolute deadlines include AppKit hit-testing in each interval.
         // The pinned validator checks ownership and protection on every move.
         let pressed = ProcessInfo.processInfo.systemUptime
-        let effectiveDuration = max(0.15, duration)
-        let steps = max(16, min(28, Int((effectiveDuration / 0.010).rounded())))
-        let trajectory = Self.buildDragTrajectory(from: start, to: end, steps: steps)
+        let trajectory: [DragTrajectoryStep]
+        let effectiveDuration: TimeInterval
+        let initialLeadSeconds: TimeInterval
+        if let wps = waypoints, wps.count >= 2 {
+            trajectory = Self.buildWaypointDragTrajectory(from: start, waypoints: wps)
+            effectiveDuration = max(0.0035, 0.0035 * Double(max(1, trajectory.count)))
+            initialLeadSeconds = 0.006
+        } else {
+            effectiveDuration = max(0.15, duration)
+            let steps = max(16, min(28, Int((effectiveDuration / 0.010).rounded())))
+            trajectory = Self.buildDragTrajectory(from: start, to: end, steps: steps)
+            initialLeadSeconds = 0.026
+        }
+        let trajDenom = Double(max(1, trajectory.count - 1))
         for (index, step) in trajectory.enumerated() {
-            let deadline = pressed + 0.026 + effectiveDuration * Double(index) / Double(steps - 1)
+            let deadline = pressed + initialLeadSeconds + effectiveDuration * Double(index) / trajDenom
             guard sleepInterruptible(deadline - ProcessInfo.processInfo.systemUptime, generation: generation) else { return .partial }
             let p = step.point
             guard !isCancelled(generation), permitLive(), validatePoint(p),

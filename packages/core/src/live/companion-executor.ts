@@ -194,7 +194,8 @@ const HOLD_KEY_MAX_MS = 10_000;
 const HOLD_KEY_RELEASE_RECEIPT_TIMEOUT_MS = 400;
 const MAX_AX_HISTORY_FRAMES = 32;
 const MAX_INK_POINTS = 256;
-const DEFAULT_SHAPE_SEGMENTS = 24;
+const MAX_DRAG_WAYPOINTS = 256;
+const DEFAULT_SHAPE_SEGMENTS = 40;
 
 const PALETTE_HEX: Readonly<Record<string, string>> = Object.freeze({
   coral: "#ff6b6b",
@@ -513,6 +514,145 @@ function hitTestAxSnapshot(
     }
   }
   return best?.el;
+}
+
+/**
+ * Interpolates a 2D polyline using chord-length centripetal Catmull-Rom splines
+ * (`alpha = 0.5`, Barry-Goldman pyramidal evaluation) so hand-drawn brush strokes
+ * and multi-point paths are cusp-free and self-intersection-free.
+ */
+export function interpolateCentripetalCatmullRom(
+  points: ReadonlyArray<readonly [number, number]>,
+  options?: {
+    readonly stepPx?: number;
+    readonly alpha?: number;
+    readonly maxPoints?: number;
+  },
+): Array<[number, number]> {
+  if (points.length === 0) return [];
+  if (points.length === 1) {
+    const p = points[0]!;
+    return [[round2(p[0]), round2(p[1])]];
+  }
+
+  const stepPx = Math.max(4, Math.min(32, options?.stepPx ?? 10));
+  const alpha = options?.alpha ?? 0.5;
+  const maxPoints = Math.max(8, Math.min(512, options?.maxPoints ?? MAX_DRAG_WAYPOINTS));
+
+  // Deduplicate adjacent nearly-coincident points (< 0.25px) to prevent singular knot intervals.
+  const cleaned: Array<[number, number]> = [[points[0]![0], points[0]![1]]];
+  for (let i = 1; i < points.length; i += 1) {
+    const prev = cleaned[cleaned.length - 1]!;
+    const curr = points[i]!;
+    if (
+      Math.hypot(curr[0] - prev[0], curr[1] - prev[1]) >= 0.25 ||
+      i === points.length - 1
+    ) {
+      cleaned.push([curr[0], curr[1]]);
+    }
+  }
+
+  if (cleaned.length < 2) {
+    const p = cleaned[0]!;
+    return [[round2(p[0]), round2(p[1])]];
+  }
+
+  if (cleaned.length === 2) {
+    const [a, b] = [cleaned[0]!, cleaned[1]!];
+    const dist = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    const steps = Math.max(2, Math.min(32, Math.round(dist / stepPx)));
+    const out: Array<[number, number]> = [];
+    for (let s = 0; s <= steps; s += 1) {
+      const t = s / steps;
+      out.push([
+        round2(a[0] + (b[0] - a[0]) * t),
+        round2(a[1] + (b[1] - a[1]) * t),
+      ]);
+    }
+    return out;
+  }
+
+  const first = cleaned[0]!;
+  const last = cleaned[cleaned.length - 1]!;
+  const isClosed =
+    cleaned.length >= 4 &&
+    Math.hypot(first[0] - last[0], first[1] - last[1]) < 4.0;
+  const m = cleaned.length;
+  const rawOut: Array<[number, number]> = [[round2(first[0]), round2(first[1])]];
+
+  const knotInterval = (
+    pa: readonly [number, number],
+    pb: readonly [number, number],
+  ): number => {
+    const d = Math.hypot(pb[0] - pa[0], pb[1] - pa[1]);
+    return Math.max(1e-3, Math.pow(d, alpha));
+  };
+
+  const lerpPt = (
+    pa: readonly [number, number],
+    pb: readonly [number, number],
+    ta: number,
+    tb: number,
+    t: number,
+  ): [number, number] => {
+    const denom = tb - ta;
+    if (Math.abs(denom) < 1e-6) return [pa[0], pa[1]];
+    const wA = (tb - t) / denom;
+    const wB = (t - ta) / denom;
+    return [pa[0] * wA + pb[0] * wB, pa[1] * wA + pb[1] * wB];
+  };
+
+  for (let i = 0; i < m - 1; i += 1) {
+    const p1 = cleaned[i]!;
+    const p2 = cleaned[i + 1]!;
+    const p0: readonly [number, number] =
+      i === 0
+        ? isClosed
+          ? cleaned[m - 2]!
+          : [2 * p1[0] - p2[0], 2 * p1[1] - p2[1]]
+        : cleaned[i - 1]!;
+    const p3: readonly [number, number] =
+      i === m - 2
+        ? isClosed
+          ? cleaned[1]!
+          : [2 * p2[0] - p1[0], 2 * p2[1] - p1[1]]
+        : cleaned[i + 2]!;
+
+    const t0 = 0;
+    const t1 = t0 + knotInterval(p0, p1);
+    const t2 = t1 + knotInterval(p1, p2);
+    const t3 = t2 + knotInterval(p2, p3);
+
+    const segDist = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+    const steps = Math.max(3, Math.min(24, Math.round(segDist / stepPx)));
+
+    for (let s = 1; s <= steps; s += 1) {
+      if (s === steps) {
+        rawOut.push([round2(p2[0]), round2(p2[1])]);
+        continue;
+      }
+      const t = t1 + ((t2 - t1) * s) / steps;
+      const a1 = lerpPt(p0, p1, t0, t1, t);
+      const a2 = lerpPt(p1, p2, t1, t2, t);
+      const a3 = lerpPt(p2, p3, t2, t3, t);
+      const b1 = lerpPt(a1, a2, t0, t2, t);
+      const b2 = lerpPt(a2, a3, t1, t3, t);
+      const c = lerpPt(b1, b2, t1, t2, t);
+      rawOut.push([round2(c[0]), round2(c[1])]);
+    }
+  }
+
+  if (rawOut.length <= maxPoints) {
+    return rawOut;
+  }
+
+  // Uniformly subsample while preserving exact start and end endpoints.
+  const sampled: Array<[number, number]> = [];
+  for (let k = 0; k < maxPoints; k += 1) {
+    const idx = Math.round((k * (rawOut.length - 1)) / (maxPoints - 1));
+    sampled.push(rawOut[idx]!);
+  }
+  return sampled;
 }
 
 function sampleCircleFramePoints(
@@ -2723,7 +2863,9 @@ export class CompanionExecutor implements LiveExecutor {
         for (let i = 0; i + 1 < rawPts.length; i += 2) {
           pairs.push([Number(rawPts[i]!), Number(rawPts[i + 1]!)]);
         }
-        return this.#buildPolylineDragCommands(pairs, frame, makeTarget);
+        return this.#buildPolylineDragCommands(pairs, frame, makeTarget, {
+          smoothCatmullRom: true,
+        });
       }
 
       case "circle": {
@@ -2748,7 +2890,9 @@ export class CompanionExecutor implements LiveExecutor {
         } else {
           pairs = sampleCircleFramePoints(cx, cy, r, cmd.args.segments);
         }
-        return this.#buildPolylineDragCommands(pairs, frame, makeTarget);
+        return this.#buildPolylineDragCommands(pairs, frame, makeTarget, {
+          smoothCatmullRom: false,
+        });
       }
 
       case "ellipse": {
@@ -2760,7 +2904,9 @@ export class CompanionExecutor implements LiveExecutor {
           cmd.args.angle,
           DEFAULT_SHAPE_SEGMENTS,
         );
-        return this.#buildPolylineDragCommands(pairs, frame, makeTarget);
+        return this.#buildPolylineDragCommands(pairs, frame, makeTarget, {
+          smoothCatmullRom: false,
+        });
       }
 
       default:
@@ -2776,29 +2922,46 @@ export class CompanionExecutor implements LiveExecutor {
       gy: number,
       overrideDisplayId?: number,
     ) => ComputerCommandTargetPoint,
+    options?: { readonly smoothCatmullRom?: boolean },
   ): BuiltGuiCommands | undefined {
     if (framePairs.length < 2) return undefined;
     const projected = framePairs.map(([fx, fy]) =>
       this.#projectPoint(fx, fy, frame),
     );
-    const cmds: ComputerCommandItem[] = [];
-    for (let i = 0; i + 1 < projected.length; i += 1) {
-      const a = projected[i]!;
-      const b = projected[i + 1]!;
-      cmds.push({
-        line: `drag ${String(a.gx)} ${String(a.gy)} ${String(b.gx)} ${String(b.gy)}`,
-        verb: "drag",
-        args: [a.gx, a.gy, b.gx, b.gy],
-        target: makeTarget(a.gx, a.gy, a.displayId),
-        end_target: makeTarget(b.gx, b.gy, b.displayId),
-      });
-    }
     const first = projected[0]!;
     const last = projected[projected.length - 1]!;
+    const displayId = first.displayId;
+
+    const globalPairs: Array<[number, number]> = projected.map((p) => [
+      p.gx,
+      p.gy,
+    ]);
+    const pathPoints =
+      options?.smoothCatmullRom !== false
+        ? interpolateCentripetalCatmullRom(globalPairs, {
+            stepPx: 10,
+            alpha: 0.5,
+            maxPoints: MAX_DRAG_WAYPOINTS,
+          })
+        : globalPairs.slice(0, MAX_DRAG_WAYPOINTS);
+
+    const waypoints: ComputerCommandTargetPoint[] = pathPoints.map(
+      ([gx, gy]) => makeTarget(gx, gy, displayId),
+    );
+
+    const singleDrag: ComputerCommandItem = {
+      line: `drag ${String(first.gx)} ${String(first.gy)} ${String(last.gx)} ${String(last.gy)}`,
+      verb: "drag",
+      args: [first.gx, first.gy, last.gx, last.gy],
+      target: makeTarget(first.gx, first.gy, first.displayId),
+      end_target: makeTarget(last.gx, last.gy, last.displayId),
+      ...(waypoints.length >= 2 ? { waypoints } : {}),
+    };
+
     return {
-      cmds,
+      cmds: [singleDrag],
       landing: [last.frameX, last.frameY],
-      holdsInput: true,
+      holdsInput: false,
       releasesMouse: false,
       preDownTarget: { gx: first.gx, gy: first.gy },
     };

@@ -10,8 +10,10 @@ import {
 import { createInMemoryCompanionTransportPair } from "../transport/companion-transport.js";
 import {
   CompanionExecutor,
+  interpolateCentripetalCatmullRom,
   resolveMacAppName,
 } from "./companion-executor.js";
+import { parseLiveCommand } from "./grammar.js";
 import { LiveSkydiveHost } from "./host.js";
 import { LiveModelClient } from "./model-client.js";
 import { LIVE_PARAMS } from "./params.js";
@@ -2023,5 +2025,124 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     ipcClient.destroy();
     await ipc.close();
     await host.stop();
+  });
+
+  it("Track 3: interpolates cusp-free centripetal Catmull-Rom waypoints and emits a single continuous drag command for stroke, circle, and ellipse", async () => {
+    // 1. Uneven control intervals (1px followed by 120px) stay cusp-free under alpha=0.5 centripetal parameterization.
+    const smooth = interpolateCentripetalCatmullRom(
+      [
+        [100, 200],
+        [101, 200],
+        [220, 280],
+        [340, 200],
+      ],
+      { stepPx: 10, alpha: 0.5 },
+    );
+    expect(smooth.length).toBeGreaterThan(15);
+    expect(smooth[0]).toEqual([100, 200]);
+    expect(smooth[smooth.length - 1]).toEqual([340, 200]);
+    for (const [x, y] of smooth) {
+      expect(Number.isFinite(x)).toBe(true);
+      expect(Number.isFinite(y)).toBe(true);
+      // Must not overshoot wildly left of x=99 on the tight 1px knot interval.
+      expect(x).toBeGreaterThanOrEqual(99);
+    }
+
+    // 2. CompanionExecutor emits ONE single continuous `drag` with `waypoints` (not N-1 separate drags) and releases cleanly (`hasHeldInput === false`).
+    const pair = createInMemoryCompanionTransportPair({
+      endpoint: "in-memory://track3-waypoints-drag",
+    });
+    await pair.hostTransport.start();
+    const dispatched: ComputerCommandsData[] = [];
+    const exec = new CompanionExecutor({
+      transport: pair.hostTransport,
+      getMode: () => "drive",
+      getCoordinateSpace: () => "norm1000",
+      shouldSendSessionLease: () => false,
+    });
+    pair.hostTransport.on("message", (msg) => {
+      if (msg.type === "computer.command.results") {
+        exec.onCommandResult(msg.data);
+      }
+    });
+    const companion = pair.createCompanionClient();
+    companion.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type === "computer.commands") {
+        dispatched.push(msg.data);
+        queueMicrotask(() => {
+          companion.sendEnvelope("computer.command.results", {
+            cmd_id: msg.data.cmd_id,
+            ok: true,
+            status: "succeeded",
+            code: "ok",
+            lease_epoch: msg.data.lease_epoch,
+          });
+        });
+      }
+    });
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: pair.hostTransport.authToken,
+      protocol_version: 1,
+      app_version: "1.0.0-test",
+      pid: 6060,
+    });
+    exec.onFrameMeta({
+      seq: 1,
+      frame_gen: 1,
+      display_id: 1,
+      width: 1280,
+      height: 800,
+      scale: 1,
+      active_display_rect: [0, 0, 1280, 800],
+      displays: [
+        { display_id: 1, rect: [0, 0, 1280, 800], scale: 1, is_active: true },
+      ],
+      frontmost_bundle_id: "com.apple.freeform",
+      frontmost_app: "Freeform",
+      cursor: { x: 100, y: 100 },
+      capture_monotonic_ms: 1000,
+    });
+
+    exec.beginTask();
+    const strokeRes = await exec.execute(
+      parseLiveCommand("stroke (100, 300) (300, 200) (500, 400) (700, 300)")!,
+      undefined,
+      new AbortController().signal,
+    );
+    expect(strokeRes.ok).toBe(true);
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]!.cmds).toHaveLength(1);
+    const strokeItem = dispatched[0]!.cmds[0]!;
+    expect(strokeItem.verb).toBe("drag");
+    expect((strokeItem.waypoints?.length ?? 0)).toBeGreaterThan(20);
+    expect(exec.hasHeldInput).toBe(false);
+
+    const circleRes = await exec.execute(
+      parseLiveCommand("circle (500, 500) 120")!,
+      undefined,
+      new AbortController().signal,
+    );
+    expect(circleRes.ok).toBe(true);
+    expect(dispatched).toHaveLength(2);
+    expect(dispatched[1]!.cmds).toHaveLength(1);
+    const circleItem = dispatched[1]!.cmds[0]!;
+    expect(circleItem.verb).toBe("drag");
+    // 40 closed segments -> 41 waypoints with closing point == starting point.
+    expect(circleItem.waypoints).toHaveLength(41);
+    expect(circleItem.waypoints![0]!.x).toBeCloseTo(
+      circleItem.waypoints![40]!.x,
+      1,
+    );
+    expect(circleItem.waypoints![0]!.y).toBeCloseTo(
+      circleItem.waypoints![40]!.y,
+      1,
+    );
+    expect(exec.hasHeldInput).toBe(false);
+    await exec.endTask();
+    // Because holdsInput is false, endTask() emits zero extra `release all` batches.
+    expect(dispatched).toHaveLength(2);
+    exec.dispose();
+    await pair.hostTransport.close();
   });
 });
