@@ -1,0 +1,457 @@
+import { describe, expect, it, vi } from "vitest";
+import * as jpeg from "jpeg-js";
+import {
+  ControlSession,
+  controlIntent,
+  physicalDirection,
+  type ControlIO,
+} from "./control.js";
+import { DecisionCascade } from "./decision-cascade.js";
+import { LiveLoop } from "./loop.js";
+import { CompanionExecutor } from "./companion-executor.js";
+import type {
+  ComputerCommandsData,
+  MediaFrameMetaData,
+  AxElementsData,
+} from "../protocol/types.js";
+import type { LiveFrame } from "./types.js";
+import { estimateTranslation } from "./frames.js";
+
+function scene(seq: number, shift = 0): LiveFrame {
+  const width = 256,
+    height = 144,
+    data = Buffer.alloc(width * height * 4, 255);
+  for (let y = 0; y < height; y++)
+    for (let x = 0; x < width; x++) {
+      const i = (y * width + x) * 4;
+      const v =
+        (Math.imul((x + shift) >> 2, 71) +
+          Math.imul(y >> 2, 113) +
+          ((x + shift) >> 2) * (y >> 2) * 3) %
+        256;
+      data[i] = data[i + 1] = data[i + 2] = v;
+    }
+  return {
+    width,
+    height,
+    seq,
+    frameGen: 2,
+    capturePid: 42,
+    activeDisplayId: 2,
+    ts: Date.now(),
+    companionSeq: seq,
+    jpeg: jpeg.encode({ width, height, data }, 90).data,
+  };
+}
+function rig() {
+  const session = new ControlSession(),
+    events: string[] = [];
+  let f = scene(1);
+  let owner = "surface1";
+  const io: ControlIO = {
+    allowed: () => true,
+    now: Date.now,
+    scope: async () => owner,
+    note: () => {},
+    frames: {
+      latest: () => f,
+      capture: async () => f,
+      waitFresh: async () => ({ frame: f, fresh: true }),
+    },
+    model: {
+      async *streamFast() {
+        events.push("fast");
+        yield events.filter((v) => v === "fast").length === 1
+          ? '{"key":"left","axis":"left","ms":350}'
+          : '{"status":"stop"}';
+      },
+      async completeSlow() {
+        events.push("slow");
+        return { content: '{"status":"stop"}', elapsedMs: 3 };
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return 8192;
+      },
+    },
+    execute: async (command) => {
+      events.push(command.raw);
+      const startedAt = Date.now();
+      f = scene(f.seq + 1, (f.seq % 5) * 8);
+      return { command, startedAt, finishedAt: f.ts, ok: true };
+    },
+  };
+  return {
+    session,
+    io,
+    events,
+    change: () => {
+      owner = "surface2";
+    },
+    run: (text: string) =>
+      session.run(text, f, io, new AbortController().signal),
+  };
+}
+describe("bounded control through ordinary desktop inputs", () => {
+  it("keeps a physical user-provided layout and changing directions bypasses both visual models", async () => {
+    const { run, events, session } = rig();
+    expect(await run("听我指挥听我指挥。听我指挥。")).toMatchObject({
+      status: "completed",
+    });
+    expect(session.mode).toBe("directed");
+    await run("按WASD往左走。");
+    await run("往右走");
+    await run("往下走往下走。");
+    expect(events).toEqual([
+      "hold_key a 550",
+      "hold_key d 550",
+      "hold_key s 550",
+    ]);
+    expect(physicalDirection("esdf", "left")).toBe("s");
+    expect(physicalDirection("ijkl", "down")).toBe("k");
+    expect(physicalDirection("zxpo", "right")).toBeUndefined();
+    expect(await run("停")).toMatchObject({ status: "cancelled" });
+    expect(session.active).toBe(false);
+  });
+  it("performs one local instruction at a time with no typing, shortcut or negation inference", () => {
+    for (const input of [
+      "不要往左走",
+      "帮我搜索往下走",
+      "如果往左走",
+      "往上滚一下",
+      "按住cmd+q",
+      "他已经可以自己玩游戏了。",
+      "往下走然后删除",
+    ])
+      expect(controlIntent(input, true)).toBeUndefined();
+    expect(controlIntent("往上走，再往右")).toMatchObject({
+      directions: ["up", "right"],
+    });
+    expect(controlIntent("一直往下走")).toMatchObject({ sustained: true });
+    expect(controlIntent("按住A两分钟")).toBeUndefined();
+    expect(controlIntent("按住A三秒然后关掉窗口")).toBeUndefined();
+  });
+  it("replans on fresh images and switches to directed mode on uncertainty", async () => {
+    const { run, events, session } = rig();
+    await run("你自己玩吧");
+    expect(events).toEqual(["fast", "hold_key left 350", "fast"]);
+    expect(session.mode).toBe("directed");
+    expect(await run("哦")).toMatchObject({ status: "completed" });
+    expect(session.active).toBe(true);
+    expect(events).toHaveLength(3);
+    await run("往左走");
+    expect(events.at(-1)).toBe("hold_key left 550");
+    await run("你继续自己玩");
+    expect(events.at(-1)).toBe("fast");
+  });
+  it("preserves manual authority while updating preferences, stops at a changed surface", async () => {
+    const { run, events, change, session } = rig();
+    await run("听我指挥");
+    await run("优先往左边");
+    expect(events).toEqual([]);
+    change();
+    expect(await run("往下走")).toMatchObject({
+      status: "paused",
+      reason: "control_target_changed",
+    });
+    expect(events).toEqual([]);
+    expect(session.active).toBe(false);
+  });
+  it("discards stale choices after speech interrupts and never falls back to unguarded typing", async () => {
+    const { session, run, io, events } = rig();
+    io.score = vi.fn(async () => {
+      session.interrupt();
+      return {
+        choice: "z",
+        probabilities: { z: 1, x: 0, p: 0, o: 0, plan: 0 },
+      };
+    });
+    expect(await run("用ZXPO往左走")).toMatchObject({ status: "superseded" });
+    expect(events).toEqual([]);
+    io.model.streamFast = async function* () {
+      yield '{"axis":"left","key":"cmd+q"}';
+    };
+    await run("你自己玩吧");
+    expect(events).toEqual(["slow"]);
+  });
+  it("steers an active run without waiting on a stale planner and keeps the goal on resume", async () => {
+    const { session, run, io, events } = rig();
+    const plans: string[] = [];
+    io.model.streamFast = async function* (messages) {
+      plans.push(JSON.stringify(messages));
+      events.push("fast");
+      if (plans.length === 1) {
+        session.interrupt();
+        yield '{"axis":"left","key":"left","ms":250}';
+      } else yield '{"status":"stop"}';
+    };
+    await run("听我指挥");
+    await run("优先往右边");
+    expect(await run("你自己玩吧")).toMatchObject({ status: "superseded" });
+    expect(session.mode).toBe("autonomous");
+    await run("往右走");
+    expect(events).toEqual(["fast", "hold_key right 550", "fast"]);
+    expect(plans[1]).toContain("优先往右边");
+    expect(plans[1]).toContain("自主控制可移动主体");
+    await run("听我指挥");
+    await run("左");
+    expect(events.at(-1)).toBe("hold_key left 550");
+    expect(session.mode).toBe("directed");
+  });
+  it("can continue once on fresh motion without calling Fast per hold", async () => {
+    const { run, io, events } = rig();
+    io.model.streamFast = async function* () {
+      const first = !events.length;
+      events.push("fast");
+      yield first
+        ? '{"axis":"right","key":"right","ms":260,"repeat":2}'
+        : '{"status":"stop"}';
+    };
+    await run("自己玩");
+    expect(events).toEqual([
+      "fast",
+      "hold_key right 260",
+      "hold_key right 260",
+      "fast",
+    ]);
+  });
+  it("does not extend a hold into a different window or repeat a stale plan", async () => {
+    const { run, io, events, change } = rig();
+    const act = io.execute;
+    io.execute = async (...args) => {
+      const result = await act(...args);
+      change();
+      return result;
+    };
+    io.model.streamFast = async function* () {
+      yield '{"axis":"right","key":"right","ms":260,"repeat":2}';
+    };
+    expect(await run("自己玩")).toMatchObject({
+      reason: "control_target_changed",
+    });
+    expect(events).toEqual(["hold_key right 260"]);
+    const stale = rig();
+    stale.io.model.streamFast = async function* () {
+      stale.io.now = () => Date.now() + 2500;
+      yield '{"axis":"left","key":"left","ms":200}';
+    };
+    expect(await stale.run("自己玩")).toMatchObject({
+      reason: "control_plan_expired",
+    });
+    expect(stale.events).toEqual([]);
+  });
+  it("uses the newest observation after a wait and rejects invalid input focus", async () => {
+    const { run, io, events, change } = rig();
+    io.model.streamFast = async function* () {
+      events.push("fast");
+      yield '{"status":"wait"}';
+    };
+    const wait = io.frames.waitFresh;
+    io.frames.waitFresh = async (...args) => {
+      change();
+      return wait(...args);
+    };
+    expect(await run("自己玩")).toMatchObject({
+      reason: "control_target_changed",
+    });
+    expect(events).toEqual(["fast"]);
+  });
+  it("maps a visual direction locally and carries a user layout across a handoff", async () => {
+    const { run, io, session, events } = rig();
+    io.model.streamFast = async function* () {
+      const first = !events.length;
+      events.push("fast");
+      yield first ? '{"axis":"left","ms":300}' : '{"status":"stop"}';
+    };
+    await run("用ESDF自己玩");
+    expect(events).toEqual(["fast", "hold_key s 300", "fast"]);
+    expect(session.mode).toBe("directed");
+    await run("往右走");
+    expect(events.at(-1)).toBe("hold_key f 550");
+    await run("用WASD控制");
+    await run("往右走");
+    expect(events.at(-1)).toBe("hold_key d 550");
+  });
+  it("distinguishes broad translation from a static frame", () => {
+    const a = scene(1),
+      b = scene(2, 12);
+    expect(estimateTranslation(a, b, "left")).toBe("progress");
+    expect(
+      estimateTranslation(a, { ...b, frameGen: 77 }, "left"),
+    ).toBeUndefined();
+    expect(
+      estimateTranslation(a, { ...b, capturePid: 17 }, "left"),
+    ).toBeUndefined();
+    expect(estimateTranslation(a, { ...a, companionSeq: 3 }, "right")).toBe(
+      "unconfirmed",
+    );
+    expect(
+      estimateTranslation(a, { ...b, secureInput: true }, "left"),
+    ).toBeUndefined();
+  });
+  it("checks owner, focused field and window identity for ongoing control", async () => {
+    const meta = {
+      seq: 2,
+      frame_gen: 2,
+      display_id: 2,
+      capture_pid: 42,
+      frontmost_bundle_id: "app",
+    } as MediaFrameMetaData;
+    let ax = {
+      target_pid: 42,
+      target_bundle_id: "app",
+      truncated: false,
+      frame_seq: 2,
+      table_id: "test",
+      elements: [
+        {
+          n: 1,
+          name: "A",
+          role: "AXWindow",
+          actions: [],
+          bounds: [0, 0, 256, 144] as const,
+        },
+      ],
+    } as AxElementsData;
+    const c = new DecisionCascade(() => ({ meta, ax })),
+      s = new AbortController().signal;
+    expect(await c.controlScope(scene(2), s)).toBeTruthy();
+    ax = {
+      ...ax,
+      elements: [
+        ...ax.elements,
+        { ...ax.elements[0]!, role: "AXTextField", is_focused_editable: true },
+      ],
+    };
+    expect(await c.controlScope(scene(2), s)).toBeUndefined();
+    expect(await c.controlScope(scene(3), s)).toBeUndefined();
+  });
+  it("emits one PID-bound native timed hold and rejects a switched capture", async () => {
+    const payloads: ComputerCommandsData[] = [];
+    const executor: CompanionExecutor = new CompanionExecutor({
+      getMode: () => "drive",
+      supportsTimedHold: () => true,
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "computer.commands") {
+            const p = data as unknown as ComputerCommandsData;
+            payloads.push(p);
+            queueMicrotask(() =>
+              executor.onCommandResult({ cmd_id: p.cmd_id, ok: true }),
+            );
+          }
+          return true;
+        },
+      },
+    });
+    const f = scene(1),
+      signal = new AbortController().signal;
+    const cmd = {
+      kind: "gui" as const,
+      raw: "hold_key a 550",
+      verb: "hold_key",
+      ownerPid: 42,
+      args: { key: "a", ms: 550 },
+    };
+    const meta = {
+      seq: 1,
+      capture_pid: 42,
+      display_id: 2,
+      frame_gen: 2,
+    } as MediaFrameMetaData;
+    try {
+      executor.beginTask();
+      executor.onFrameMeta(meta);
+      expect((await executor.execute(cmd, f, signal)).ok).toBe(true);
+      expect(payloads[0]).toMatchObject({
+        input_capture_pid: 42,
+        cmds: [{ verb: "hold", args: ["a", 550] }],
+      });
+      executor.onFrameMeta({ ...meta, capture_pid: 43 });
+      expect((await executor.execute(cmd, f, signal)).ok).toBe(false);
+      expect(payloads).toHaveLength(1);
+    } finally {
+      await executor.endTask();
+      executor.dispose();
+    }
+  });
+});
+
+it("preempts an in-flight autonomous plan on a voice correction through LiveLoop", async () => {
+  const { io, events } = rig();
+  let armed!: () => void;
+  const started = new Promise<void>((resolve) => {
+    armed = resolve;
+  });
+  let prompts = 0;
+  io.model.streamFast = async function* (_messages, signal) {
+    if (++prompts === 1) {
+      armed();
+      await new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      yield '{"axis":"left","ms":250}';
+    } else yield '{"status":"stop"}';
+  };
+  const cascade = new DecisionCascade(() => {
+    const f = io.frames.latest()!;
+    return {
+      meta: {
+        seq: f.seq,
+        frame_gen: f.frameGen,
+        display_id: 2,
+        capture_pid: 42,
+        frontmost_bundle_id: "app",
+      } as MediaFrameMetaData,
+      ax: {
+        target_pid: 42,
+        target_bundle_id: "app",
+        frame_seq: f.companionSeq,
+        table_id: "t" + f.seq,
+        truncated: false,
+        elements: [
+          {
+            n: 1,
+            role: "AXWindow",
+            name: "private",
+            actions: [],
+            bounds: [0, 0, 256, 144],
+          },
+        ],
+      },
+    };
+  });
+  const loop = new LiveLoop({
+    os: "macos",
+    model: io.model,
+    cascade,
+    frames: io.frames,
+    executor: {
+      beginTask() {},
+      async endTask() {},
+      async releaseAll() {},
+      async execute(command, f, s) {
+        expect(command.ownerPid).toBe(42);
+        return io.execute(command, f!, 1, s);
+      },
+    },
+  });
+  try {
+    const old = loop.submitTask("用WASD自己玩", "voice");
+    await started;
+    const latest = loop.submitTask("往右走", "voice");
+    expect((await old).status).toBe("superseded");
+    expect((await latest).status).toBe("paused");
+    expect(events).toEqual(["hold_key d 550"]);
+    expect(prompts).toBe(2);
+    await loop.submitTask("听我指挥", "voice");
+    await loop.submitTask("左", "voice");
+    expect(events).toEqual(["hold_key d 550", "hold_key a 550"]);
+    expect(prompts).toBe(2);
+    await loop.stop();
+    expect(loop.controlActive).toBe(false);
+  } finally {
+    await loop.close();
+  }
+});

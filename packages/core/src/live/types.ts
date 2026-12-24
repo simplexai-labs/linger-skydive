@@ -73,6 +73,8 @@ export type LiveCommandKind = "gui" | "overlay" | "reply" | "control";
 export type LiveCommandArgValue = string | number | boolean | number[];
 
 export interface LiveCommand {
+  /** A scoped local decision may never target the owner behind a window. */
+  ownerPid?: number;
   /** Internal AX binding. Never parsed from model-generated commands. */
   observation?: {
     tableId: string;

@@ -253,6 +253,7 @@ export interface CompanionExecutorTransport {
 }
 
 export interface CompanionExecutorOptions {
+  readonly supportsTimedHold?: () => boolean;
   readonly transport:
     | SkydiveCompanionTransport
     | CompanionExecutorTransport;
@@ -319,6 +320,7 @@ interface FreshMetaWaiter {
 
 interface FreshAxWaiter {
   readonly frameSeq?: number;
+  readonly previousTable?: string;
   readonly expectedBundleId: string;
   readonly resolve: (aligned: boolean) => void;
   readonly timer: ReturnType<typeof setTimeout>;
@@ -525,6 +527,7 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #preemptLease: boolean;
   readonly #shouldSendSessionLease: () => boolean;
   readonly #receiptTimeoutMs: number;
+  readonly #supportsTimedHold: () => boolean;
   readonly #staleContextFreshMetaTimeoutMs: number;
   readonly #postOpenFreshMetaTimeoutMs: number;
   readonly #isExternalSecureInput: (() => boolean) | undefined;
@@ -568,6 +571,7 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #pendingReceipts = new Map<string, PendingReceiptWaiter>();
   readonly #frameMetaWaiters = new Set<FreshMetaWaiter>();
   readonly #axAlignWaiters = new Set<FreshAxWaiter>();
+  #expandedMeta?: MediaFrameMetaData;
   readonly #unsettledInputsBySession = new Map<string, Set<() => void>>();
   readonly #unsettledByCmdId = new Map<
     string,
@@ -576,6 +580,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   constructor(options: CompanionExecutorOptions) {
     this.#transport = options.transport;
+    this.#supportsTimedHold = options.supportsTimedHold ?? (() => false);
     this.#getMode = options.getMode ?? (() => "drive");
     this.#getSessionId = options.getSessionId ?? (() => "live-session");
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
@@ -731,6 +736,7 @@ export class CompanionExecutor implements LiveExecutor {
       for (const waiter of [...this.#axAlignWaiters]) {
         if (
           sanitized.target_bundle_id === waiter.expectedBundleId &&
+          sanitized.table_id !== waiter.previousTable &&
           (waiter.frameSeq === undefined ||
             sanitized.frame_seq === waiter.frameSeq)
         ) {
@@ -1342,6 +1348,12 @@ export class CompanionExecutor implements LiveExecutor {
           return this.#finishResult(cmd, startedAt, false, "stale_context");
         }
       }
+      const expectedOwner = bound?.pid ?? cmd.ownerPid;
+      if (
+        expectedOwner &&
+        (mode !== "drive" || this.#latestMeta?.capture_pid !== expectedOwner)
+      )
+        return this.#finishResult(cmd, startedAt, false, "stale_context");
       const summary = built.cmds.map((c) => c.line).join("; ") || cmd.raw;
       const frameSeq = this.#latestMeta?.seq ?? frame?.companionSeq ?? 0;
       const frameGen = this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0;
@@ -1368,6 +1380,7 @@ export class CompanionExecutor implements LiveExecutor {
         ...(mode === "background" && this.#latestMeta?.frontmost_bundle_id
           ? { target_bundle_id: this.#latestMeta.frontmost_bundle_id }
           : {}),
+        ...(expectedOwner ? { input_capture_pid: expectedOwner } : {}),
         cmds: built.cmds,
       };
 
@@ -1417,6 +1430,7 @@ export class CompanionExecutor implements LiveExecutor {
         !receipt.ok &&
         !retriedAxFallback &&
         !cmd.observation &&
+        !cmd.ownerPid &&
         !signal.aborted &&
         built.cmds.some((c) => c.element !== undefined) &&
         isAxElementTargetFailure(code, receipt.error)
@@ -1435,6 +1449,7 @@ export class CompanionExecutor implements LiveExecutor {
         !receipt.ok &&
         !retriedContext &&
         !cmd.observation &&
+        !cmd.ownerPid &&
         !signal.aborted &&
         (code === "stale_context" ||
           receipt.error === "stale_context" ||
@@ -1830,6 +1845,44 @@ export class CompanionExecutor implements LiveExecutor {
     );
     this.#anyHeldDuringTask = true;
 
+    // The companion pairs down/up and checks focus, local speech and takeover
+    // throughout the hold, even if the host or the network disappears.
+    if (cmd.ownerPid !== undefined) {
+      if (
+        !this.#supportsTimedHold() ||
+        mode !== "drive" ||
+        !frame ||
+        frame.capturePid !== cmd.ownerPid ||
+        this.#latestMeta?.capture_pid !== cmd.ownerPid ||
+        this.#latestMeta.display_id !== frame.activeDisplayId ||
+        this.#isSecureInputActive(frame)
+      )
+        return this.#finishResult(cmd, startedAt, false, "unsafe_hold_context");
+      const stroke = key.replace(/^arrow(?=up$|down$|left$|right$)/u, "");
+      if (!/^(?:[a-z0-9]|left|right|up|down|space)$/u.test(stroke))
+        return this.#finishResult(
+          cmd,
+          startedAt,
+          false,
+          "unsupported_hold_key",
+        );
+      const timed = await this.#sendSingleStepWithRetries(
+        [
+          {
+            line: "hold " + stroke + " " + holdMs,
+            verb: "hold",
+            args: [stroke, holdMs],
+          },
+        ],
+        frame,
+        mode,
+        needsLease,
+        signal,
+        this.#receiptTimeoutMs + holdMs,
+        cmd.ownerPid,
+      );
+      return this.#finishResult(cmd, startedAt, timed.ok, timed.error);
+    }
     const downItems: readonly ComputerCommandItem[] = [
       { line: `hold ${key}`, verb: "hold", args: [key] },
     ];
@@ -1901,6 +1954,7 @@ export class CompanionExecutor implements LiveExecutor {
     needsLease: boolean,
     signal: AbortSignal,
     receiptTimeoutMs: number,
+    ownerPid?: number,
   ): Promise<{
     readonly sent: boolean;
     readonly ok: boolean;
@@ -1947,6 +2001,7 @@ export class CompanionExecutor implements LiveExecutor {
         ...(mode === "background" && this.#latestMeta?.frontmost_bundle_id
           ? { target_bundle_id: this.#latestMeta.frontmost_bundle_id }
           : {}),
+        ...(ownerPid ? { input_capture_pid: ownerPid } : {}),
         cmds,
       };
 
@@ -1975,6 +2030,12 @@ export class CompanionExecutor implements LiveExecutor {
         this.#settleSessionInput(sessionId, releaseInput, cmdId);
       }
       const code = receipt.code ?? receipt.error;
+      if (ownerPid)
+        return {
+          sent: true,
+          ok: receipt.ok,
+          error: receipt.ok ? undefined : (code ?? "execution_failed"),
+        };
 
       if (
         !receipt.ok &&
@@ -3246,18 +3307,47 @@ export class CompanionExecutor implements LiveExecutor {
       return;
     // Native AX publishing suppresses identical trees across frames. Ask
     // for a scan of this exact observation instead of reusing old handles.
-    if (this.#latestAx?.frame_seq !== meta.seq) {
+    const deadline = this.#clock() + Math.min(240, budgetMs);
+    const inspect = () =>
       this.#transport.sendJson("computer.inspect.request", {
         request_id: `grounding-${this.#randomId()}`,
         tier: "standard",
         ax_frame_seq: meta.seq,
       });
+    if (this.#latestAx?.frame_seq !== meta.seq) {
+      inspect();
+      await this.#waitForAxBundleAlign(
+        meta.frontmost_bundle_id,
+        deadline - this.#clock(),
+        signal,
+        meta.seq,
+      );
     }
+    // Only a grounded request can ask for one wider pass on this capture.
+    // The truncated table must not resolve the wait for its own replacement.
+    const ax = this.#latestAx;
+    if (
+      budgetMs < 100 ||
+      signal.aborted ||
+      this.#latestMeta !== meta ||
+      this.#expandedMeta === meta ||
+      this.#clock() >= deadline ||
+      !ax?.truncated ||
+      ax.frame_seq !== meta.seq ||
+      ax.target_pid !== meta.capture_pid ||
+      ax.target_bundle_id !== meta.frontmost_bundle_id ||
+      this.#isSecureInputActive(frame) ||
+      this.#getMode() !== "drive"
+    )
+      return;
+    this.#expandedMeta = meta;
+    inspect();
     await this.#waitForAxBundleAlign(
       meta.frontmost_bundle_id,
-      Math.min(240, budgetMs),
+      deadline - this.#clock(),
       signal,
       meta.seq,
+      ax.table_id,
     );
   }
 
@@ -3266,12 +3356,14 @@ export class CompanionExecutor implements LiveExecutor {
     timeoutMs: number,
     signal: AbortSignal,
     frameSeq?: number,
+    previousTable?: string,
   ): Promise<boolean> {
     if (signal.aborted || !this.#transport.isClientConnected) {
       return Promise.resolve(false);
     }
     if (
       this.#latestAx?.target_bundle_id === expectedBundleId &&
+      this.#latestAx.table_id !== previousTable &&
       (frameSeq === undefined || frameSeq === this.#latestAx.frame_seq)
     ) {
       return Promise.resolve(true);
@@ -3292,6 +3384,7 @@ export class CompanionExecutor implements LiveExecutor {
 
       const waiter: FreshAxWaiter = {
         frameSeq,
+        previousTable,
         expectedBundleId,
         resolve,
         timer,

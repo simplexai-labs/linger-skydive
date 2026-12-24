@@ -2394,15 +2394,18 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         scanAX(request, force: force)
     }
 
-    private func scanAX(_ request: AXObservationQueue.Request, force: Bool) {
+    private func scanAX(_ request: AXObservationQueue.Request, force: Bool, onDemand: Bool = false) {
         let target = request.target
         axQueue.async { [weak self] in
             guard let self, self.stateLock.withLock({ self.axObservations.shouldScan(request) }) else { return }
             // Foreground scans follow the actual active process, never an app
             // remembered from the input that triggered this observation.
+            let expand = onDemand && ProcessInfo.processInfo.environment["SKYDIVE_AX_NAVIGATION"] == "1" &&
+                self.stateLock.withLock { self.axObservations.needsExpansion(request) }
             let snapshot = self.axBuilder.captureFrontmostSnapshot(
                 frameSeq: request.frameSeq,
                 preferredPID: target.background ? target.pid : nil,
+                maxElements: expand ? AXTraversal.expandedLimit : 150,
                 windowGeneration: target.windowAccess.generation,
                 shouldPublish: { observation in
                     self.stateLock.withLock { self.axObservations.accept(observation, for: request, force: force) }
@@ -2496,7 +2499,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let seq = payload.axFrameSeq, payload.tier == .standard, payload.readLabels != true,
            let request = stateLock.withLock({ currentMode == .drive ? axObservations.rescan(frameSeq: seq) : nil }),
            let id = UInt32(exactly: seq), captureManager.observationTarget(for: id) == request.target {
-            scanAX(request, force: true)
+            scanAX(request, force: true, onDemand: true)
             return
         }
         let rect: CGRect?

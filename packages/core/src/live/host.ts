@@ -708,6 +708,8 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#metrics.setProviderProfile(initialResolved.providerProfile.key);
 
     this.#executor = new CompanionExecutor({
+      supportsTimedHold: () =>
+        this.#companionCapabilities.has("timed_key_hold"),
       transport: this.#server,
       getMode: () => this.#settings.mode,
       getSessionId: () => this.#sessionId,
@@ -895,6 +897,9 @@ export class LiveSkydiveHost extends EventEmitter {
                 this.#executor.alignNavigationFrame(frame, signal, budget),
               options.navigation.lookup,
             ),
+            controlEnabled: () =>
+              this.#settings.mode === "drive" &&
+              !this.#settings.systemPrompt.trim(),
             beginCascadeStep: () => this.#resetFastStepGuard(),
           }
         : {}),
@@ -1043,6 +1048,7 @@ export class LiveSkydiveHost extends EventEmitter {
       onTranscript: (text) => {
         const trimmed = text.trim();
         this.#logger.info("skydive.voice.final", { text: trimmed });
+        if (trimmed) this.#loop.interruptControl();
         this.#releaseSpeechHold();
         if (!trimmed) return;
         this.#sendUserCaption(trimmed, true, "voice");
@@ -1085,6 +1091,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#sendUserCaption(trimmed, isFinal, "voice");
         if (!isFinal) {
           if (
+            !this.#loop.controlActive &&
             this.#settings.speculativeVoicePrefetch &&
             !this.#hasKnownPermissionBlockForMode(this.#settings.mode)
           ) {
@@ -1135,6 +1142,7 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#sendUserCaption(trimmed, false, "voice");
         }
         if (
+          this.#loop.controlActive ||
           !this.#settings.speculativeVoicePrefetch ||
           this.#hasKnownPermissionBlockForMode(this.#settings.mode)
         ) {
@@ -3371,6 +3379,23 @@ export class LiveSkydiveHost extends EventEmitter {
         }
 
         case "task.completed": {
+          if (
+            event.kind === "task" &&
+            event.status === "paused" &&
+            event.reason &&
+            (event.reason.startsWith("control_") ||
+              event.reason === "motion_unconfirmed")
+          ) {
+            this.#server.sendJson("computer.label.updated", {
+              state: "listening",
+              label:
+                event.reason === "control_target_changed"
+                  ? "窗口已变化，控制已暂停"
+                  : event.reason === "motion_unconfirmed"
+                    ? "未确认移动，控制已暂停"
+                    : "控制已暂停，等待指令",
+            });
+          }
           if (this.#currentCollectorTaskId === event.taskId) {
             this.#currentCollectorTaskId = undefined;
           }
@@ -3885,6 +3910,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
         if (this.#voice.handleStopPartial(msg.data.partial_text)) break;
         if (
+          !this.#loop.controlActive &&
           this.#settings.speculativeVoicePrefetch &&
           !this.#hasKnownPermissionBlockForMode(this.#settings.mode)
         ) {
@@ -4249,6 +4275,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #holdForSpeech(speechSeq?: number): void {
+    this.#loop.interruptControl();
     this.#triggerRouter.onUtteranceStart();
     this.#triggerRouter.setUserSpeaking(true);
     if (this.isRunning) {

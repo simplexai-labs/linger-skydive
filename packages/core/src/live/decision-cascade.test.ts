@@ -371,7 +371,12 @@ describe("navigation in LiveLoop", () => {
         expect(event.status).toBe("paused");
         return;
       }
-      expect(event.status).toBe("completed");
+      if (scenario === "unverified") {
+        expect(event).toMatchObject({
+          status: "paused",
+          reason: "selection_unconfirmed",
+        });
+      } else expect(event.status).toBe("completed");
       expect(calls).toEqual(
         scenario === "verified"
           ? ["click"]
@@ -1044,6 +1049,344 @@ it.each(["off-target", "lease_preempted"])(
       expect(ev.status).toBe(kind === "off-target" ? "failed" : "paused");
     } finally {
       await loop.close();
+    }
+  },
+);
+
+describe("navigation across application handoffs", () => {
+  const win: AxElementEntry = {
+    n: 80,
+    role: "AXWindow",
+    name: "private window",
+    actions: [],
+    bounds: [262, 130, 402, 260],
+  };
+  const month = (picked = false): AxElementEntry => ({
+    ...control(3, "月", picked),
+    bounds: [465, 135, 24, 14],
+  });
+  const week: AxElementEntry = {
+    ...control(2, "周", true),
+    bounds: [438, 135, 24, 14],
+  };
+  function surface(seq: number, selected = false) {
+    const s = snapshot(seq, [win, week, month(selected)]);
+    const rect = [0, 0, 1216, 622] as const;
+    Object.assign(s.meta, {
+      display_id: 2,
+      active_display_rect: rect,
+      width: 1216,
+      height: 622,
+    });
+    Object.assign(s.frame, {
+      frontmostApp: "日历",
+      capturePid: 7,
+      activeDisplayId: 2,
+      activeDisplayRect: rect,
+      width: 1216,
+      height: 622,
+    });
+    return s;
+  }
+  it.each(["呃，帮我切回那个月日历。", "我说切回月日历。", "点击月日历。"])(
+    "resolves a spoken presentation request on the new display: %s",
+    async (goal) => {
+      const state = snapshot(1, []);
+      Object.assign(state.frame, {
+        frontmostApp: "Google Chrome",
+        capturePid: 18,
+      });
+      Object.assign(state.meta, {
+        frontmost_bundle_id: "com.google.Chrome",
+        capture_pid: 18,
+      });
+      Object.assign(state.ax, {
+        target_bundle_id: "com.google.Chrome",
+        target_pid: 18,
+      });
+      const score = vi.fn(async (t: JevQuestion) => vote(t, "月视图"));
+      const cascade = new DecisionCascade(() => state, score);
+      const calls: LiveCommand[] = [];
+      let fast = 0;
+      const loop = new LiveLoop({
+        os: "macos",
+        cascade,
+        getCoordinateSpace: () => "norm1000",
+        frames: {
+          latest: () => state.frame,
+          capture: async () => state.frame,
+          waitFresh: async () => ({ frame: state.frame, fresh: true }),
+        },
+        executor: {
+          beginTask() {},
+          async endTask() {},
+          async releaseAll() {},
+          async execute(command) {
+            calls.push(command);
+            const startedAt = Date.now();
+            Object.assign(
+              state,
+              surface(state.frame.seq + 1, command.verb === "click"),
+            );
+            return { command, ok: true, startedAt, finishedAt: Date.now() };
+          },
+        },
+        model: {
+          async *streamFast() {
+            fast++;
+            yield fast === 1 ? 'open_app "日历"\n' : "click 400 188\n";
+          },
+          async completeSlow() {
+            throw Error("unexpected Slow");
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 8192;
+          },
+        },
+      });
+      try {
+        const result = await loop.submitTask(goal, "voice");
+        expect(result.status).toBe("completed");
+        expect(fast).toBe(1);
+        expect(calls.map((c) => c.verb)).toEqual(["open_app", "click"]);
+        expect(calls[1]).toMatchObject({
+          observation: { pid: 7, index: 3, tableId: "t2" },
+          args: { x: 392, y: 228 },
+        });
+        expect(JSON.stringify(score.mock.calls)).not.toContain(
+          "private window",
+        );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it("rejects both recorded misses above the window and rejects a stale screen", () => {
+    const s = surface(2);
+    const cascade = new DecisionCascade(() => s);
+    const guard = cascade.windowGuard(s.frame, "norm1000");
+    expect(guard(417, 188)).toBe(false);
+    expect(guard(400, 188)).toBe(false);
+    expect(guard(392, 228)).toBe(true);
+    s.ax = {
+      ...s.ax,
+      elements: [{ ...win, name: "different window" }, week, month()],
+    };
+    expect(guard(392, 228)).toBe(false);
+  });
+  it("requires positive selection state and refuses to substitute a missing date or ungrounded object", async () => {
+    const s = surface(2, true);
+    const score = vi.fn(async (t: JevQuestion) => vote(t, "月视图"));
+    const c = new DecisionCascade(() => s, score);
+    const plan = (goal: string) =>
+      c.plan(goal, s.frame, "norm1000", new AbortController().signal);
+    expect((await plan("切回月日历"))?.satisfied).toBe(true);
+    score.mockClear();
+    for (const g of [
+      "点击12月25日",
+      "点击月报",
+      "别切回月日历",
+      "查看月日历里的会议",
+      "如果没事切回月日历",
+    ])
+      expect(await plan(g)).toBeUndefined();
+    s.ax = { ...s.ax, truncated: true };
+    expect(await plan("切回月日历")).toBeUndefined();
+    expect(score).not.toHaveBeenCalled();
+  });
+});
+
+describe("local retrieval before provider limits", () => {
+  function crowded(labels: string[]) {
+    return snapshot(
+      1,
+      labels.map((name, i) => ({
+        ...control(i + 1, name),
+        bounds: [(i % 20) * 48, Math.floor(i / 20) * 40, 42, 24] as const,
+      })),
+    );
+  }
+  const other = [
+    "日",
+    "年",
+    "月",
+    "今天",
+    "网格",
+    "列表",
+    "放大",
+    "缩小",
+    "前进",
+    "返回",
+    "首页",
+    "上一页",
+    "下一页",
+    "显示边栏",
+  ];
+  it.each([7, 8, 14, 15])(
+    "keeps a last-position target and both abstentions with %i controls",
+    async (count) => {
+      const s = crowded([...other.slice(0, count - 1), "周"]);
+      const score = vi.fn(async (t: JevQuestion) => vote(t, "周视图"));
+      const c = new DecisionCascade(() => s, score);
+      const p = await c.plan(
+        "换成默认视图",
+        s.frame,
+        "norm1000",
+        new AbortController().signal,
+      );
+      expect(p?.command.observation?.index).toBe(count);
+      expect(score).toHaveBeenCalledTimes(2);
+      for (const [task] of score.mock.calls) {
+        expect(task.criteria).toHaveProperty("wait");
+        expect(task.criteria).toHaveProperty("plan");
+        expect(Object.keys(task.criteria)).toHaveLength(
+          (count === 15 ? 6 : count) + 2,
+        );
+      }
+    },
+  );
+  it("keeps a late exact control, rejects duplicate aliases and never transmits private labels", async () => {
+    const labels = Array.from({ length: 300 }, (_, i) => "private" + i);
+    const s = crowded([...labels, "周"]);
+    const score = vi.fn(async (t: JevQuestion) => vote(t, "周视图"));
+    const c = new DecisionCascade(() => s, score);
+    const plan = (text: string) =>
+      c.plan(text, s.frame, "norm1000", new AbortController().signal);
+    expect((await plan("点击周视图"))?.command.observation?.index).toBe(301);
+    expect(score).not.toHaveBeenCalled();
+    Object.assign(s, crowded(["Week", ...labels, "周"]));
+    expect(await plan("点击周视图")).toBeUndefined();
+    Object.assign(s, crowded([...labels, "日", "月", "周"]));
+    expect((await plan(semantic))?.command.observation?.index).toBe(303);
+    expect(JSON.stringify(score.mock.calls)).not.toContain("private");
+    Object.assign(s, crowded([...labels, "月"]));
+    expect(await plan(semantic)).toBeUndefined();
+    expect(await plan("点击周视图")).toBeUndefined();
+    expect(score).toHaveBeenCalledTimes(2);
+  });
+  it("uses the full tree to verify an exact tab and declines when the snapshot was truncated", async () => {
+    const labels = Array.from({ length: 260 }, (_, i) => "other" + i);
+    const s = crowded([...labels, "Lumen"]);
+    s.ax = {
+      ...s.ax,
+      elements: s.ax.elements.map((e) => ({ ...e, role: "AXTab" })),
+    };
+    const c = new DecisionCascade(() => s);
+    const plan = () =>
+      c.plan("点击Lumen", s.frame, "norm1000", new AbortController().signal);
+    const p = await plan();
+    expect(p?.command.observation?.index).toBe(261);
+    Object.assign(
+      s,
+      snapshot(
+        2,
+        s.ax.elements.map((e) => ({ ...e, value: e.n === 261 ? "1" : "0" })),
+      ),
+    );
+    expect(await p?.verified(s.frame)).toBe(true);
+    s.ax = { ...s.ax, truncated: true };
+    expect(await plan()).toBeUndefined();
+  });
+});
+
+it("honors an explicit region across duplicate tabs without leaking context", async () => {
+  const entry = (
+    n: number,
+    role: string,
+    name: string,
+    bounds: AxElementEntry["bounds"],
+  ): AxElementEntry => ({
+    ...control(n, name),
+    role,
+    bounds,
+    actions: role === "AXTab" ? ["AXPress"] : [],
+  });
+  const s = snapshot(1, [
+    entry(1, "AXWindow", "confidential", [0, 0, 960, 780]),
+    entry(2, "AXToolbar", "", [0, 0, 900, 80]),
+    entry(3, "AXTab", "Journal", [10, 20, 100, 30]),
+    entry(4, "AXRow", "私人", [0, 100, 900, 100]),
+    entry(5, "AXTab", "Journal", [10, 120, 100, 30]),
+  ]);
+  const score = vi.fn<JevScorer>();
+  const cascade = new DecisionCascade(() => s, score);
+  const plan = (goal: string) =>
+    cascade.plan(goal, s.frame, "pixels", new AbortController().signal);
+  expect((await plan("点击Journal"))?.stage).toBe("clarify");
+  expect(
+    (await plan("点击工具栏里的Journal"))?.command.observation?.index,
+  ).toBe(3);
+  expect(
+    (await plan("点击私人行里的Journal"))?.command.observation?.index,
+  ).toBe(5);
+  expect((await plan("点击另一行里的Journal"))?.stage).toBe("clarify");
+  s.ax = {
+    ...s.ax,
+    elements: [...s.ax.elements, entry(6, "AXRow", "私人", [0, 220, 900, 100])],
+  };
+  expect((await plan("点击私人行里的Journal"))?.stage).toBe("clarify");
+  expect(score).not.toHaveBeenCalled();
+});
+
+it.each(["complete", "still-partial", "abort"])(
+  "waits for a replacement of a truncated table once per frame: %s",
+  async (scenario) => {
+    const state = snapshot();
+    const ac = new AbortController();
+    const partial = { ...state.ax, truncated: true };
+    let scans = 0;
+    const executor: CompanionExecutor = new CompanionExecutor({
+      transport: {
+        isClientConnected: true,
+        sendJson(type) {
+          if (type === "computer.inspect.request") {
+            scans++;
+            queueMicrotask(() => {
+              executor.onAxElements(partial);
+              if (scenario === "abort") ac.abort();
+              else
+                setTimeout(
+                  () =>
+                    executor.onAxElements({
+                      ...state.ax,
+                      table_id: "t1-expanded",
+                      truncated: scenario === "still-partial",
+                    }),
+                  5,
+                );
+            });
+          }
+          return true;
+        },
+      },
+    });
+    try {
+      executor.onFrameMeta(state.meta);
+      executor.onAxElements(partial);
+      await executor.alignNavigationFrame(state.frame, ac.signal, 80);
+      expect(scans).toBe(0);
+      await executor.alignNavigationFrame(state.frame, ac.signal, 240);
+      expect(executor.latestAxElements?.table_id).toBe(
+        scenario === "abort" ? "t1" : "t1-expanded",
+      );
+      await executor.alignNavigationFrame(state.frame, ac.signal, 240);
+      expect(scans).toBe(1);
+      const c = new DecisionCascade(() => ({
+        meta: state.meta,
+        ax: executor.latestAxElements!,
+      }));
+      const result = await c.plan(
+        "点击周视图",
+        state.frame,
+        "pixels",
+        ac.signal,
+      );
+      expect(result?.command.observation?.index).toBe(
+        scenario === "complete" ? 2 : undefined,
+      );
+    } finally {
+      executor.dispose();
     }
   },
 );

@@ -68,7 +68,6 @@ export function screenObjects(
   const windows = table.sanitizedAx.elements.filter(
     (e) => e.role === "AXWindow",
   );
-  const allowed = new Set(table.candidates.map((c) => c.element.n));
   const add = (label: string, bounds: Box, element?: AxElementEntry) => {
     // The native AX compactor formats links as [label](origin).
     if (element?.role === "AXLink")
@@ -90,7 +89,7 @@ export function screenObjects(
       !!element &&
       // A local exact match can inspect the full sanitized tree even when
       // the model's 51 candidate slots overflow.
-      ((element.role === "AXTab" && allowed.has(element.n)) ||
+      (element.role === "AXTab" ||
         element.role === "AXLink" ||
         searchField(element) ||
         element.role === "AXImage") &&
@@ -224,6 +223,46 @@ export function directRequest(text: string) {
   );
   if (!ref.name) return;
   return { ...ref, effect };
+}
+
+// The wire representation is flat. Only an explicit, uniquely bounded region
+// can narrow a request. Never infer a parent from traversal order or proximity.
+export function objectsInScope(
+  list: ScreenObject[],
+  nodes: readonly AxElementEntry[],
+  scope: string | undefined,
+  app: string,
+) {
+  if (!scope) return list;
+  if (normal(app) === scope) return list.filter((o) => o.window !== undefined);
+  const toolbar = /^(?:工具栏|toolbar)$/u.test(scope);
+  const named = /^(.+?)(?:这|那)?(行|列|分组|区域)$/u.exec(scope);
+  if (!toolbar && !named) return [];
+  const roles = toolbar
+    ? ["AXToolbar"]
+    : named?.[2] === "行"
+      ? ["AXRow"]
+      : named?.[2] === "列"
+        ? ["AXColumn"]
+        : ["AXGroup", "AXScrollArea", "AXTable", "AXList", "AXOutline"];
+  const areas = nodes.filter(
+    (e) =>
+      roles.includes(e.role) &&
+      !e.in_dialog &&
+      (toolbar || normal(e.name) === named?.[1]?.trim()),
+  );
+  if (areas.length !== 1) return [];
+  const area = areas[0]!;
+  const owners = nodes.filter(
+    (e) => e.role === "AXWindow" && inside(area.bounds, e.bounds),
+  );
+  if (owners.length !== 1 || area.enabled === false) return [];
+  return list.filter(
+    (o) =>
+      o.window === owners[0]!.n &&
+      o.element?.n !== area.n &&
+      inside(o.bounds, area.bounds),
+  );
 }
 
 export function resolveObject(

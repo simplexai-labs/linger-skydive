@@ -8,7 +8,13 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
-import type { CascadeProposal, DecisionCascade } from "./decision-cascade.js";
+import { ControlSession } from "./control.js";
+import { resolveMacAppName } from "./companion-executor.js";
+import {
+  viewRequest,
+  type CascadeProposal,
+  type DecisionCascade,
+} from "./decision-cascade.js";
 import type { VoiceLaunch } from "../voice/launch-guard.js";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
 import {
@@ -94,6 +100,7 @@ export type LiveSampleMotionFn = (
 
 export interface LiveLoopOptions {
   readonly cascade?: DecisionCascade;
+  readonly controlEnabled?: () => boolean;
   readonly beginCascadeStep?: () => void;
   readonly model: LiveModel;
   readonly executor: LiveExecutor;
@@ -352,8 +359,17 @@ async function nextChunkOrAbort(
 }
 
 export class LiveLoop {
+  readonly #control = new ControlSession();
+  get controlActive() {
+    return this.#control.active;
+  }
+  interruptControl() {
+    this.#control.interrupt();
+  }
+
   #model: LiveModel;
   readonly #cascade?: DecisionCascade;
+  readonly #controlEnabled: () => boolean;
   readonly #beginCascadeStep?: () => void;
   readonly #executor: LiveExecutor;
   readonly #frames: LiveFrameSource;
@@ -412,6 +428,7 @@ export class LiveLoop {
     this.#executor = options.executor;
     this.#frames = options.frames;
     this.#cascade = options.cascade;
+    this.#controlEnabled = options.controlEnabled ?? (() => true);
     this.#beginCascadeStep = options.beginCascadeStep;
     this.#params = resolveLiveParams(options.params);
     this.#clock = options.clock ?? Date.now;
@@ -927,6 +944,8 @@ export class LiveLoop {
   }
 
   async stop(reason = "user_stop"): Promise<void> {
+    ++this.#submissionTicket;
+    this.#control.reset();
     this.#cancelPrefill();
     this.#dropQueuedPartial("cancelled", reason);
     this.softPause(false);
@@ -950,6 +969,7 @@ export class LiveLoop {
   }
 
   clearMemory(): void {
+    this.#control.reset();
     this.#cancelPrefill();
     this.#ledger.reset();
     this.#history.clear();
@@ -965,6 +985,7 @@ export class LiveLoop {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#control.reset();
     this.#cancelPrefill();
     this.#dropQueuedPartial("cancelled", "closed");
     this.softPause(false);
@@ -1831,6 +1852,66 @@ export class LiveLoop {
     reason?: string;
   }> {
     const signal = handle.abortController.signal;
+    const cascade = this.#cascade;
+    if (!this.#controlEnabled()) this.#control.reset();
+    else if (cascade && this.#os === "macos") {
+      const outcome = await this.#control.run(
+        goal,
+        initialFrame,
+        {
+          model: this.#model,
+          frames: this.#frames,
+          now: this.#clock,
+          score: cascade.score,
+          scope: (f, s) => cascade.controlScope(f, s),
+          allowed: () =>
+            this.#controlEnabled() &&
+            !this.#closed &&
+            !this.#softPaused &&
+            !this.#hasPendingLiveSpeech &&
+            !signal.aborted,
+          note: (event, fields) =>
+            this.#logger?.info("skydive.live.control_" + event, {
+              taskId: handle.taskId,
+              ...fields,
+            }),
+          execute: async (command, frame, step, controlSignal) => {
+            this.#beginCascadeStep?.();
+            controlSignal.throwIfAborted();
+            onFirstAction(this.#clock());
+            this.#emit({
+              type: "command.dispatched",
+              taskId: handle.taskId,
+              command,
+              step,
+            });
+            const result = await this.#executor.execute(
+              command,
+              frame,
+              controlSignal,
+            );
+            this.#lastActionFinishedAt = result.finishedAt;
+            this.#history.recordActionResult(step, result);
+            this.#emit({
+              type: "command.result",
+              taskId: handle.taskId,
+              result,
+            });
+            onStepProgress?.(step);
+            return result;
+          },
+        },
+        signal,
+      );
+      if (outcome)
+        return handle.interruptStatus
+          ? {
+              ...outcome,
+              status: handle.interruptStatus,
+              reason: handle.interruptReason,
+            }
+          : outcome;
+    }
     const maxSteps = this.#params.maxStepsPerTask;
     const maxBurst = this.#params.fastBurstMaxSteps;
     const explicitRepeat = isExplicitRepeatRequest(goal);
@@ -1839,6 +1920,13 @@ export class LiveLoop {
     const attempts: PriorClick[] = [];
     let reflected = false;
     let afterHandoff = false;
+    let appRebound = false;
+    let pendingSelection = false;
+    const view =
+      !!this.#cascade &&
+      this.#os === "macos" &&
+      this.#controlEnabled() &&
+      !!viewRequest(goal);
     let pendingNavigation: LiveFrame | undefined;
     let refreshedClick = false;
     const cycleWindow = new SignatureWindow(this.#params.cycleWindow);
@@ -1983,8 +2071,8 @@ export class LiveLoop {
       const preStepLatestSeq =
         currentFrame?.seq ?? this.#frames.latest()?.seq ?? 0;
 
-      // Only final requests and a single browser handoff can enter
-      // navigation. New speech cancels the handoff, unlike frame-change notes.
+      // Only final requests and a verified handoff can enter navigation.
+      // New speech cancels the handoff, unlike frame-change notes.
       let proposal: CascadeProposal | undefined;
       let clickGuard: ((x: number, y: number) => boolean) | undefined;
       if (
@@ -2042,12 +2130,30 @@ export class LiveLoop {
       }
 
       afterHandoff = false;
+      if (
+        proposal?.satisfied &&
+        proposal.current() &&
+        !this.#hasPendingLiveSpeech &&
+        !this.#softPaused
+      ) {
+        this.#logger?.info("skydive.live.already_selected", {
+          taskId: handle.taskId,
+          step,
+        });
+        return { steps: step, status: "completed" };
+      }
+      if (view && !proposal && currentFrame && this.#cascade) {
+        const inside = this.#cascade.windowGuard(currentFrame, coordSpace);
+        const prior = clickGuard;
+        clickGuard = (x, y) => inside(x, y) && (!prior || prior(x, y));
+      }
       if (annotationOnly && !proposal)
         userText +=
           "\nOnly annotate the visible target using a colored overlay. No mouse, keyboard, app or navigation actions. If uncertain, ask for clarification.";
       const executionFrame = currentFrame;
       const stepRes = await this.#runFastStep({
         annotationOnly,
+        preventReopen: appRebound && view,
         clickGuard,
         proposal,
         handle,
@@ -2525,6 +2631,53 @@ export class LiveLoop {
       ) {
         return { steps: step, status: "completed" };
       }
+      const acted = guiResults.length === 1 ? guiResults[0] : undefined;
+      if (
+        this.#cascade &&
+        !proposal &&
+        acted?.ok &&
+        !acted.error &&
+        !taskHadAnyError &&
+        !this.#softPaused &&
+        !this.#hasPendingLiveSpeech &&
+        !signal.aborted &&
+        !explicitRepeat &&
+        acted.command.verb === "open_app" &&
+        !appRebound &&
+        beforeAction &&
+        currentFrame &&
+        currentFrame.seq > preStepLatestSeq &&
+        currentFrame.ts >= acted.startedAt &&
+        !currentFrame.secureInput &&
+        currentFrame.capturePid &&
+        currentFrame.frontmostApp &&
+        resolveMacAppName(currentFrame.frontmostApp).toLowerCase() ===
+          resolveMacAppName(String(acted.command.args.app)).toLowerCase() &&
+        (beforeAction.capturePid !== currentFrame.capturePid ||
+          beforeAction.activeDisplayId !== currentFrame.activeDisplayId ||
+          beforeAction.frontmostApp !== currentFrame.frontmostApp)
+      ) {
+        afterHandoff = true;
+        appRebound = true;
+        pendingFrames = [currentFrame];
+        this.#logger?.info("skydive.live.rebound", {
+          taskId: handle.taskId,
+          step,
+          display: currentFrame.activeDisplayId,
+        });
+        continue;
+      }
+      if (
+        view &&
+        acted?.ok &&
+        acted.command.verb === "click" &&
+        beforeAction &&
+        currentFrame &&
+        (beforeAction.capturePid !== currentFrame.capturePid ||
+          beforeAction.activeDisplayId !== currentFrame.activeDisplayId)
+      ) {
+        return { steps: step, status: "paused", reason: "target_focus_lost" };
+      }
       // A receipt alone only proves dispatch. Require positive evidence
       // on a fresh, matching surface before skipping the visual reflection.
       if (proposal && proposal.command.kind === "gui") {
@@ -2562,6 +2715,8 @@ export class LiveLoop {
           pendingFrames = [postFrame];
           continue;
         }
+        if (proposal.selection)
+          pendingSelection = !verified && !this.#hasPendingLiveSpeech;
         if (verified && !handoff && this.#params.reflectMode === "smart") {
           return { steps: step, status: "completed" };
         }
@@ -2805,6 +2960,12 @@ export class LiveLoop {
       burstExecutedAccumulator.length = 0;
 
       if (slowRes.decision.taskCompleted) {
+        if (pendingSelection)
+          return {
+            steps: step,
+            status: "paused",
+            reason: "selection_unconfirmed",
+          };
         // The model cannot turn an unchanged page into a successful link
         // activation. A delayed navigation is still visible on the latest frame.
         if (pendingNavigation) {
@@ -3000,6 +3161,7 @@ export class LiveLoop {
 
   async #runFastStep(input: {
     readonly annotationOnly?: boolean;
+    readonly preventReopen?: boolean;
     readonly clickGuard?: (x: number, y: number) => boolean;
     readonly proposal?: CascadeProposal;
     readonly lastClick?: PriorClick;
@@ -3212,6 +3374,17 @@ export class LiveLoop {
           continue;
         }
 
+        if (input.preventReopen && cmd.verb === "open_app") {
+          fatalErrorReason = "target_reopen_blocked";
+          stopStepCommands = true;
+          break;
+        }
+        if (
+          input.clickGuard &&
+          ["click", "double_click", "right_click"].includes(cmd.verb) &&
+          input.executionFrame?.capturePid
+        )
+          cmd.ownerPid = input.executionFrame.capturePid;
         if (
           input.clickGuard &&
           ["click", "double_click", "right_click"].includes(cmd.verb) &&

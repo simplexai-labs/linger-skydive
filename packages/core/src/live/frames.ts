@@ -1434,3 +1434,99 @@ export class LiveFrameStore implements LiveFrameSource {
     }
   }
 }
+
+// Compare textured regions along the requested axis. The subject may move
+// directly or the camera may track it, so either sign is possible. Requiring
+// agreement across separated regions excludes a blinking label or cursor.
+export function estimateTranslation(
+  before: LiveFrame,
+  after: LiveFrame,
+  axis: "up" | "down" | "left" | "right",
+) {
+  if (
+    before.width !== after.width ||
+    before.height !== after.height ||
+    before.activeDisplayId !== after.activeDisplayId ||
+    before.capturePid !== after.capturePid ||
+    before.frameGen !== after.frameGen ||
+    before.secureInput ||
+    after.secureInput ||
+    after.companionSeq <= before.companionSeq
+  )
+    return;
+  const grid = (f: LiveFrame) => {
+    const cached = lumaGridCache.get(f.jpeg);
+    if (cached) return cached;
+    const img = decodeJpegSafe(f.jpeg);
+    if (!img) return;
+    const g = buildLumaGrid(img);
+    lumaGridCache.set(f.jpeg, g);
+    return g;
+  };
+  const a = grid(before),
+    b = grid(after);
+  if (!a || !b) return;
+  const horizontal = axis === "left" || axis === "right";
+  const votes = new Map<number, number>();
+  // Cropping or moving the primary tile is not evidence of motion. Ignore
+  // pixels in secondary previews, even when the primary has a nonzero origin.
+  const primary = after.tiles?.[0]?.pixel_rect;
+  const previous = before.tiles?.[0]?.pixel_rect;
+  if (
+    !!primary !== !!previous ||
+    primary?.some((value, i) => value !== previous?.[i]) ||
+    (before.tiles?.[0]?.display_id !== before.activeDisplayId && previous) ||
+    (after.tiles?.[0]?.display_id !== after.activeDisplayId && primary)
+  )
+    return;
+  const left = primary
+    ? Math.ceil((primary[0] * DIFF_GRID_COLS) / after.width)
+    : 0;
+  const top = primary
+    ? Math.ceil((primary[1] * DIFF_GRID_ROWS) / after.height)
+    : 0;
+  const right = primary
+    ? Math.min(63, Math.floor(((primary[0] + primary[2]) * 64) / after.width))
+    : 63;
+  const bottom = primary
+    ? Math.min(35, Math.floor(((primary[1] + primary[3]) * 36) / after.height))
+    : 35;
+  for (let y = top + 4; y + 6 < bottom; y += 6)
+    for (let x = left + 4; x + 8 < right; x += 8) {
+      let base = 0,
+        best = Infinity,
+        shift = 0;
+      for (let delta = -10; delta <= 10; delta++) {
+        const dx = horizontal ? delta : 0,
+          dy = horizontal ? 0 : delta;
+        if (
+          x + dx < left ||
+          y + dy < top + 2 ||
+          x + dx + 8 > right ||
+          y + dy + 6 > bottom
+        )
+          continue;
+        let err = 0;
+        for (let j = y; j < y + 6; j++)
+          for (let i = x; i < x + 8; i++)
+            err += Math.min(
+              55,
+              Math.abs(a[j * 64 + i]! - b[(j + dy) * 64 + i + dx]!),
+            );
+        if (!delta) base = err;
+        if (err < best) {
+          best = err;
+          shift = delta;
+        }
+      }
+      if (base > 48 * 5 && shift && best < base * 0.65)
+        votes.set(shift, (votes.get(shift) ?? 0) + 1);
+    }
+  for (const [delta, n] of votes)
+    if (
+      n >= 2 &&
+      n + (votes.get(delta + 1) ?? 0) + (votes.get(delta - 1) ?? 0) >= 3
+    )
+      return "progress";
+  return "unconfirmed";
+}

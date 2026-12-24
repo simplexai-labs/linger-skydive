@@ -24,6 +24,7 @@ import {
   markObject,
   maskedReference,
   normal,
+  objectsInScope,
   resolveObject,
   screenObjects,
   type ScreenObject,
@@ -66,6 +67,8 @@ export interface CascadeProposal {
     | "clarify";
   command: LiveCommand;
   requiresVisibleChange?: boolean;
+  satisfied?: boolean;
+  selection?: boolean;
   current(): boolean;
   verified(frame: LiveFrame): Promise<boolean>;
 }
@@ -83,8 +86,9 @@ const navigation = [
   ["返回", "后退", "back"],
   ["前进", "forward"],
   ["首页", "home"],
-  ["列表视图", "list view"],
-  ["网格视图", "grid view"],
+  ["列表视图", "列表", "list view"],
+  ["网格视图", "网格", "grid view"],
+  ["图标视图", "图标", "icon view"],
   ["显示边栏", "show sidebar"],
   ["隐藏边栏", "hide sidebar"],
   ["搜索", "search"],
@@ -107,9 +111,12 @@ function canonical(text: string, calendar: boolean) {
 }
 function buttons(table: AxCandidateTable, calendar: boolean): Button[] {
   const out: Button[] = [];
-  for (const { element } of table.candidates) {
+  // This is the complete, display-filtered AX tree. The model token table
+  // is intentionally capped at 51 and cannot prove uniqueness.
+  for (const element of table.sanitizedAx.elements) {
     if (
       !["AXButton", "AXTab", "AXRadioButton"].includes(element.role) ||
+      element.enabled === false ||
       element.in_dialog ||
       element.is_default ||
       element.is_cancel ||
@@ -121,6 +128,60 @@ function buttons(table: AxCandidateTable, calendar: boolean): Button[] {
   }
   return out;
 }
+// Decision mode accepts 16 alternatives including WAIT and PLAN. Let the
+// provider select single-token vs. trie scoring. Never slice a positional prefix.
+const MAX_ACTIONS = 14;
+function navigationChoices(
+  controls: Button[],
+  text: string,
+  calendar: boolean,
+  style?: string,
+): Choice[] {
+  let pool = controls;
+  if (
+    calendar &&
+    /日历|一天|七天|一周|整周|一个月|整个月|\b(?:week|day|month|year|calendar)\b/iu.test(
+      style ?? text,
+    )
+  ) {
+    pool = controls.filter((c) =>
+      navigation.slice(0, 4).some((row) => row[0] === c.name),
+    );
+  } else if (style) {
+    pool = controls.filter(
+      (c) =>
+        /视图$/u.test(c.name) &&
+        (!/日历|calendar/iu.test(style) ||
+          (calendar &&
+            navigation.slice(0, 4).some((row) => row[0] === c.name))),
+    );
+  }
+  if (pool.length > MAX_ACTIONS) {
+    // Only narrow by a single unambiguous family. A mixed request or a missing
+    // family gives up rather than letting a nearby button stand in for it.
+    const families = [
+      {
+        matches:
+          /视图|模式|一天|七天|一周|整周|一个月|整个月|网格|列表|图标|\b(?:view|week|day|month)\b/iu,
+        names: /视图$/u,
+      },
+      { matches: /上页|下页|首页|\b(?:home|page)\b/iu, names: /页$/u },
+      { matches: /侧栏|边栏|\bsidebar\b/iu, names: /边栏$/u },
+      { matches: /放大|缩小|\bzoom\b/iu, names: /^(放大|缩小)$/u },
+    ];
+    const family = single(families.filter((f) => f.matches.test(text)));
+    if (!family) return [];
+    pool = pool.filter((c) => family.names.test(c.name));
+  }
+  if (
+    pool.length < 2 ||
+    pool.length > MAX_ACTIONS ||
+    new Set(pool.map((c) => c.name)).size !== pool.length
+  )
+    return [];
+  return pool.map((button) => ({ button }));
+}
+
 function single<T>(items: readonly T[]) {
   return items.length === 1 ? items[0] : undefined;
 }
@@ -180,6 +241,20 @@ function navigationText(goal: string) {
   return normal(withoutFillers(goal)).replace(/\.$/u, "");
 }
 // This path has authority for one reversible navigation action only.
+// A closed vocabulary for presentation requests. Only these public words
+// can relax the missing-literal guard. Document names, numbers, questions,
+// application data and arbitrary AX labels never enter this path.
+export function viewRequest(goal: string) {
+  const text = navigationText(goal).replace(/^我说(?:的是)?[，, ]*/u, "");
+  if (excluded.test(text)) return;
+  const style =
+    /^(?:点击|点一下|点|切换?[回到]|换[回成到]|回到|改回|显示|选择|看一下|show |switch (?:back )?to )\s*(?:那个|这个|原来的)?((?:[日周月年]|天|一天|一周|整周|一个月|整个月|列表|网格|图标|大图标|缩略图|day|week|month|year|grid|list)\s*(?:视图|日历|模式|形式|排列|显示|view|calendar)?)$/iu.exec(
+      text,
+    );
+  if (style) return style[1]!.trim();
+  return;
+}
+
 function isNavigationRequest(text: string) {
   if (!text || text.length > 64) return false;
   if (/^(?:点|切换?到|选择|click |select |switch to )/iu.test(text))
@@ -209,6 +284,7 @@ function aligned(
   obs: Observation | undefined,
   frame: LiveFrame,
   annotation = false,
+  userText = "",
 ) {
   if (!obs || frame.secureInput || !viewport(obs.meta, frame)) return;
   const { meta, ax } = obs;
@@ -232,7 +308,7 @@ function aligned(
   )
     return;
   const table = buildAxCandidateTable({
-    userText: "",
+    userText,
     frameMeta: meta,
     axElements: ax,
   });
@@ -457,7 +533,7 @@ function searchSurface(table: AxCandidateTable) {
 export class DecisionCascade {
   constructor(
     private readonly read: () => Observation | undefined,
-    private readonly score?: JevScorer,
+    readonly score?: JevScorer,
     private readonly align?: (
       frame: LiveFrame,
       signal: AbortSignal,
@@ -465,6 +541,105 @@ export class DecisionCascade {
     ) => Promise<void>,
     private readonly lookup?: ScreenTextLookup,
   ) {}
+
+  // Keep only an in-memory identity, never share titles or AX values with
+  // the text scorer. A previously focused editable field is not a motion surface.
+  async controlScope(frame: LiveFrame, signal: AbortSignal) {
+    if (!frame.capturePid || frame.secureInput || !frame.activeDisplayId)
+      return;
+    await this.align?.(frame, signal, 115);
+    const obs = this.read();
+    if (
+      signal.aborted ||
+      !obs ||
+      obs.meta.secure_input ||
+      obs.meta.capture_pid !== frame.capturePid ||
+      obs.ax.target_pid !== frame.capturePid ||
+      obs.meta.frontmost_bundle_id !== obs.ax.target_bundle_id ||
+      obs.meta.display_id !== frame.activeDisplayId ||
+      obs.ax.frame_seq !== frame.companionSeq ||
+      obs.meta.frame_gen !== frame.frameGen ||
+      (obs.meta.capture_bundle_id &&
+        obs.meta.capture_bundle_id !== obs.ax.target_bundle_id) ||
+      obs.ax.truncated ||
+      (frame.activeDisplayRect &&
+        frame.activeDisplayRect.some(
+          (v, i) => v !== obs.meta.active_display_rect[i],
+        )) ||
+      obs.ax.elements.some(
+        (e) =>
+          e.in_dialog ||
+          e.is_focused_editable ||
+          /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
+      )
+    )
+      return;
+    const windows = obs.ax.elements.filter((e) => e.role === "AXWindow");
+    if (windows.length !== 1) return;
+    return JSON.stringify([
+      frame.activeDisplayId,
+      frame.capturePid,
+      obs.ax.target_bundle_id,
+      ...obs.ax.elements
+        .filter((e) => e.role === "AXWindow" || e.role === "AXWebArea")
+        .map((e) => [e.ax_identifier, e.name, e.bounds]),
+    ]);
+  }
+
+  // A point predicted on a view toolbar must belong to that window, even
+  // when the planner emitted it after an app switch, or AX is incomplete.
+  windowGuard(frame: LiveFrame, space: ResolvedCoordinateSpace) {
+    const initial = this.read();
+    const owner = initial?.ax.elements.filter((e) => e.role === "AXWindow");
+    const window = owner && single(owner);
+    return (x: number, y: number) => {
+      const now = this.read();
+      if (
+        !window ||
+        !initial ||
+        !now ||
+        frame.secureInput ||
+        now.meta.secure_input ||
+        initial.meta.seq !== frame.companionSeq ||
+        initial.meta.frame_gen !== frame.frameGen ||
+        now.meta.frame_gen !== frame.frameGen ||
+        initial.ax.frame_seq !== frame.companionSeq ||
+        initial.ax.truncated ||
+        initial.ax.elements.some((e) => e.in_dialog) ||
+        initial.ax.target_bundle_id !== initial.meta.frontmost_bundle_id ||
+        now.ax.target_bundle_id !== initial.ax.target_bundle_id ||
+        now.meta.frontmost_bundle_id !== initial.ax.target_bundle_id ||
+        initial.meta.display_id !== frame.activeDisplayId ||
+        initial.ax.target_pid !== frame.capturePid ||
+        (frame.activeDisplayRect &&
+          frame.activeDisplayRect.some(
+            (v, i) => v !== now.meta.active_display_rect[i],
+          )) ||
+        initial.meta.capture_pid !== frame.capturePid ||
+        now.meta.capture_pid !== frame.capturePid ||
+        now.meta.display_id !== frame.activeDisplayId ||
+        now.ax.target_pid !== frame.capturePid ||
+        now.ax.frame_seq !== now.meta.seq ||
+        now.ax.truncated ||
+        now.ax.elements.some((e) => e.in_dialog)
+      )
+        return false;
+      const current = single(
+        now.ax.elements.filter((e) => e.role === "AXWindow"),
+      );
+      if (
+        !current ||
+        current.name !== window.name ||
+        current.ax_identifier !== window.ax_identifier ||
+        current.bounds.some((v, i) => v !== window.bounds[i])
+      )
+        return false;
+      const w = space === "norm1000" ? 1000 : frame.width,
+        h = space === "norm1000" ? 1000 : frame.height;
+      const hit = fromImage([x / w, y / h, 1 / w, 1 / h], initial.meta, frame);
+      return !!hit && inside(hit, current.bounds);
+    };
+  }
 
   // Diagnostics for fallbacks. Never log window titles, labels, queries or coordinates.
   observationStatus(frame: LiveFrame | undefined) {
@@ -597,13 +772,18 @@ export class DecisionCascade {
     )
       return true;
     const obs = this.read();
-    const table = aligned(obs, frame);
+    const table = aligned(obs, frame, false, text);
     if (!table || !obs) return true;
     const calendar = obs.ax.target_bundle_id === "com.apple.iCal";
     const choices: Choice[] = /(滚|翻|滑|scroll|page)/iu.test(text)
       ? directions.map((direction) => ({ direction }))
-      : buttons(table, calendar).map((button) => ({ button }));
-    if (choices.length && choices.length <= 7) {
+      : navigationChoices(
+          buttons(table, calendar),
+          text,
+          calendar,
+          viewRequest(partial),
+        );
+    if (choices.length && choices.length <= MAX_ACTIONS) {
       try {
         await this.score(
           question("", choices, calendar),
@@ -682,8 +862,9 @@ export class DecisionCascade {
         text,
       );
     const request = directRequest(indirect ? "点击" + indirect[2]! : text);
+    const style = viewRequest(goal);
     const navigationEligible =
-      isNavigationRequest(text) && !excluded.test(text);
+      (isNavigationRequest(text) || !!style) && !excluded.test(text);
     if (
       instant?.verb !== "open_app" &&
       /[;；。]|不要|取消|算了|先别|别再|改成|然后|接着|同时|如果|直到|两次|双击|右键|\b(?:and|then|until|if|stop|cancel|don't|not|never|twice|double)\b/iu.test(
@@ -701,7 +882,12 @@ export class DecisionCascade {
     if (signal.aborted) return;
     const obs = this.read();
     if (!obs) return;
-    const table = aligned(obs, frame, request?.effect === "mark");
+    const table = aligned(
+      obs,
+      frame,
+      request?.effect === "mark",
+      request?.name ?? style ?? text,
+    );
     if (!table) return;
     const current = () => {
       const live = this.read();
@@ -771,7 +957,7 @@ export class DecisionCascade {
         after.frameGen !== frame.frameGen
       )
         return;
-      await this.align?.(after, signal);
+      await this.align?.(after, signal, 240);
       const live = this.read();
       if (
         signal.aborted ||
@@ -781,7 +967,7 @@ export class DecisionCascade {
         live.ax.target_bundle_id !== obs.ax.target_bundle_id
       )
         return;
-      return aligned(live, after);
+      return aligned(live, after, false, request?.name ?? style ?? text);
     };
     const query = searchTerm(withoutFillers(goal));
     if (query) {
@@ -849,14 +1035,12 @@ export class DecisionCascade {
     // Scope narrows the object set before uniqueness is tested. Never
     // reinterpret a system bar hit as belonging to a named application.
     const candidates = () =>
-      request?.scope
-        ? scene.list.filter(
-            (o) =>
-              o.window !== undefined &&
-              normal(obs.meta.frontmost_app ?? frame.frontmostApp ?? "") ===
-                request.scope,
-          )
-        : scene.list;
+      objectsInScope(
+        scene.list,
+        table.sanitizedAx.elements,
+        request?.scope,
+        obs.meta.frontmost_app ?? frame.frontmostApp ?? "",
+      );
     const grid =
       request?.effect === "activate" && !request.side && !request.scope
         ? gridIndex(request.name)
@@ -957,7 +1141,17 @@ export class DecisionCascade {
       return;
     if (!selected && (request?.side || request?.scope)) return;
     const target = request?.effect === "activate" ? request.name : undefined;
-    const requested = target && canonical(target, calendar);
+    const requested = canonical(target ?? style ?? "", calendar);
+    if (
+      selected &&
+      requested &&
+      !request?.side &&
+      !request?.scope &&
+      controls.some(
+        (c) => c.name === requested && c.element.n !== selected?.element?.n,
+      )
+    )
+      return clarify("存在多个匹配项，请指明目标位置。");
     let pick: Choice | undefined;
     if (selected?.element)
       pick = { button: { name: selected.label, element: selected.element } };
@@ -972,12 +1166,23 @@ export class DecisionCascade {
       if (
         !this.score ||
         shift ||
-        target ||
+        (target && !style) ||
         /[0-9]|滚到|滑到|翻到|第|到底|顶部|底部|到头|\b(?:top|bottom|to the end)\b/iu.test(
           text,
         )
       )
         return;
+      // A clear unit can veto a mismatch even when the full expression is
+      // a paraphrase. A classifier may abstain but cannot invent a missing unit.
+      const unit =
+        style &&
+        canonical(
+          style
+            .replace(/(?:日历|视图|模式|形式|排列|显示|view|calendar)$/iu, "")
+            .trim(),
+          calendar,
+        );
+      if (unit && !single(controls.filter((c) => c.name === unit))) return;
       const choices: Choice[] = [];
       if (pane && /(滚|翻|滑|scroll|page)/iu.test(text)) {
         if (
@@ -986,21 +1191,23 @@ export class DecisionCascade {
           return;
         choices.push(...directions.map((direction) => ({ direction })));
       } else if (!/(滚|翻|滑|scroll)/iu.test(text)) {
-        if (new Set(controls.map((c) => c.name)).size !== controls.length)
-          return;
-        choices.push(...controls.map((button) => ({ button })));
+        choices.push(...navigationChoices(controls, text, calendar, style));
       }
-      if (!choices.length || choices.length > 7) return;
-      const budget = AbortSignal.any([signal, AbortSignal.timeout(500)]);
+      if (!choices.length || choices.length > MAX_ACTIONS) return;
+      const budget = AbortSignal.any([
+        signal,
+        AbortSignal.timeout(style || choices.length > 7 ? 820 : 500),
+      ]);
       try {
         pick = await choose(
           this.score,
-          question(text, choices, calendar),
+          question(style ? "切换到" + style : text, choices, calendar),
           choices,
           budget,
         );
-        if (!pick) return;
+        if (!pick || !current()) return;
         if ("button" in pick) {
+          if (unit && unit !== pick.button.name) return;
           const reordered = deterministicCandidatePermutation(
             choices.length,
             table.binding.tableId,
@@ -1009,7 +1216,7 @@ export class DecisionCascade {
             choices.length < 2 ||
             (await choose(
               this.score,
-              question(text, reordered, calendar),
+              question(style ? "切换到" + style : text, reordered, calendar),
               reordered,
               budget,
             )) !== pick
@@ -1035,8 +1242,6 @@ export class DecisionCascade {
       windows.filter((w) => inside(el.bounds, w.bounds)).length !== 1
     )
       return;
-    // Never choose among only the first model slots on a crowded screen.
-    if (table.overflowCount && !selected) return;
     const coords = point(el, obs.meta, frame, space);
     if (!coords) return;
     let line = "click " + coords;
@@ -1073,15 +1278,13 @@ export class DecisionCascade {
       check = (after) => {
         const next = selected
           ? single(
-              after.candidates.filter(
+              after.sanitizedAx.elements.filter(
                 (c) =>
-                  c.element.role === el.role &&
-                  normal(c.element.name) === name &&
-                  c.element.bounds.every(
-                    (v, i) => Math.abs(v - el.bounds[i]!) <= 2,
-                  ),
+                  c.role === el.role &&
+                  normal(c.name) === name &&
+                  c.bounds.every((v, i) => Math.abs(v - el.bounds[i]!) <= 2),
               ),
-            )?.element
+            )
           : single(buttons(after, calendar).filter((c) => c.name === name))
               ?.element;
         return (
@@ -1105,6 +1308,14 @@ export class DecisionCascade {
       index: button?.element.n,
     };
     return {
+      selection:
+        !!button &&
+        ["AXTab", "AXRadioButton"].includes(el.role) &&
+        el.value !== undefined,
+      satisfied:
+        !!button &&
+        ["AXTab", "AXRadioButton"].includes(el.role) &&
+        (el.value === "1" || el.value === "true"),
       requiresVisibleChange: el.role === "AXLink" || el.role === "AXImage",
       stage: button
         ? scored

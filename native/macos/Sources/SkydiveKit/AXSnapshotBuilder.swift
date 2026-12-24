@@ -442,14 +442,19 @@ public struct AXStableIDMapper: Sendable {
 enum AXTraversal {
     static let maxDepth = 18
     static let width = 96
+    static let expandedLimit = 512
     static let maxHits = 24
 
     static func children<Node: Hashable>(
-        of root: Node, nodes: [Node], depth: Int,
+        of root: Node, nodes: [Node], depth: Int, expanded: Bool = false,
         query: () -> [Node]?, checkedParent: (Node) -> Node?
     ) -> (nodes: [Node], truncated: Bool) {
         guard depth < maxDepth else { return ([], !nodes.isEmpty) }
         guard nodes.count > width else { return (nodes, false) }
+        // Still visit the actual children through the normal privacy checks.
+        if expanded && nodes.count <= expandedLimit && Set(nodes).count == nodes.count {
+            return (nodes, false)
+        }
         let fallback = (Array(nodes.prefix(width)), true)
         guard nodes.count <= 512, let hits = query(), !hits.isEmpty, hits.count <= maxHits,
               Set(hits).count == hits.count, Set(nodes).count == nodes.count else { return fallback }
@@ -639,6 +644,12 @@ struct AXObservationQueue {
     func rescan(frameSeq: UInt64) -> Request? {
         guard let latest, latest.frameSeq == frameSeq, !latest.target.background else { return nil }
         return latest
+    }
+
+    func needsExpansion(_ request: Request) -> Bool {
+        guard request == latest, !request.target.background, let published else { return false }
+        return published.truncated && published.targetPID == request.target.pid &&
+            published.targetBundleID == request.target.bundleID
     }
 
     func shouldScan(_ request: Request) -> Bool {
@@ -911,11 +922,14 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         var visited = 0
         let maxVisited = 3000
         let maxDepth = AXTraversal.maxDepth
+        let expanded = Self.navigationEnabled && maxElements == AXTraversal.expandedLimit
+        let scanStart = DispatchTime.now().uptimeNanoseconds
         let maxCandidates = maxElements * 3
         var queriedWideWebTree = false
 
         while let (el, depth, inheritedWindowBounds, inheritedInDialog, inheritedDefault, inheritedCancel, inheritedSensitiveRow) = stack.popLast() {
-            if visited >= maxVisited || candidates.count >= maxCandidates {
+            if visited >= maxVisited || candidates.count >= maxCandidates ||
+                (expanded && DispatchTime.now().uptimeNanoseconds - scanStart >= 210_000_000) {
                 truncated = true
                 break
             }
@@ -1088,7 +1102,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 role == "AXCell" || role == "AXRow" ||
                 (actions.contains(kAXPressAction as String) && role != "AXWindow")
 
-            let navigationGeometry = Self.navigationEnabled && (role == "AXScrollArea" || role == "AXImage") && !rowContainsSecure
+            let navigationGeometry = Self.navigationEnabled && (role == "AXScrollArea" || role == "AXImage" || role == "AXToolbar") && !rowContainsSecure
             let isEmptyContainer = !navigationGeometry && Self.containerRoles.contains(role) &&
                 !isActionable && name.isEmpty && (rawValue == nil)
 
@@ -1139,7 +1153,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             if !childElements.isEmpty {
                 var searchWindow: CGWindowID?
                 var viewport = CGRect.null
-                let branch = AXTraversal.children(of: el, nodes: childElements, depth: depth, query: {
+                let branch = AXTraversal.children(of: el, nodes: childElements, depth: depth, expanded: expanded, query: {
                     guard !queriedWideWebTree, !restricted, !rowContainsSecure,
                           DynamicSPI.shared.isEnabled(), currentWindowAccess == access,
                           let window = effectiveWindowBounds, let web = containingWebArea(of: el),
