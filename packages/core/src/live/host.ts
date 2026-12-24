@@ -483,6 +483,8 @@ export class LiveSkydiveHost extends EventEmitter {
   #lastAgentSayText: string | undefined;
   #lastAgentSayAtMs: number | undefined;
   #directActionAbort: AbortController | undefined;
+  #activeDirectActionCount = 0;
+  #directActionChain: Promise<void> = Promise.resolve();
 
   #liveSpeechEpoch = 0;
   #fastStepSpeechEpoch = 0;
@@ -1159,36 +1161,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
       },
       onExecuteDirectActionLine: async (rawLine, mode) => {
-        const cmd = parseLiveCommand(rawLine);
-        if (!cmd) return;
-        if (cmd.kind === "control") {
-          if (cmd.verb === "wait") {
-            const ms = Math.max(
-              50,
-              Math.min(2_500, Number(cmd.args.ms ?? 250)),
-            );
-            await new Promise<void>((resolve) => {
-              const t = setTimeout(resolve, ms);
-              t.unref?.();
-            });
-          }
-          return;
-        }
-        if (cmd.kind === "gui" && mode === "guide") {
-          return;
-        }
-        const controller = new AbortController();
-        this.#directActionAbort = controller;
-        const exec = this.#customExecutor ?? this.#executor;
-        exec.beginTask();
-        try {
-          await exec.execute(cmd, this.#frameStore.latest(), controller.signal);
-        } finally {
-          await exec.endTask().catch(() => undefined);
-          if (this.#directActionAbort === controller) {
-            this.#directActionAbort = undefined;
-          }
-        }
+        await this.executeDirectActionLine(rawLine, { modeOverride: mode });
       },
       onStopRequested: (reason, automatic) => {
         if (!automatic) {
@@ -2568,7 +2541,10 @@ export class LiveSkydiveHost extends EventEmitter {
    */
   async executeDirectActionLine(
     rawLine: string,
-    options: { readonly signal?: AbortSignal } = {},
+    options: {
+      readonly signal?: AbortSignal;
+      readonly modeOverride?: SkydiveMode;
+    } = {},
   ): Promise<{
     readonly ok: boolean;
     readonly verb?: string;
@@ -2594,36 +2570,60 @@ export class LiveSkydiveHost extends EventEmitter {
       }
       return { ok: true, verb: cmd.verb };
     }
-    if (cmd.kind === "gui" && this.#settings.mode === "guide") {
+    const effectiveMode = options.modeOverride ?? this.#settings.mode;
+    if (cmd.kind === "gui" && effectiveMode === "guide") {
       return { ok: false, verb: cmd.verb, error: "guide_mode_readonly" };
     }
-    const controller = new AbortController();
-    const onExternalAbort = (): void => controller.abort();
-    options.signal?.addEventListener("abort", onExternalAbort, { once: true });
-    this.#directActionAbort = controller;
-    const exec = this.#customExecutor ?? this.#executor;
-    exec.beginTask();
+
+    this.#activeDirectActionCount += 1;
+    let releaseTurn!: () => void;
+    const prevChain = this.#directActionChain;
+    this.#directActionChain = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+
     try {
-      const res = await exec.execute(
-        cmd,
-        this.#frameStore.latest(),
-        controller.signal,
-      );
-      if (res.ok) {
-        this.#loop.history.recordActionResult(0, res);
+      await prevChain.catch(() => undefined);
+      if (options.signal?.aborted) {
+        return { ok: false, verb: cmd.verb, error: "aborted" };
       }
-      return {
-        ok: res.ok,
-        verb: cmd.verb,
-        ...(res.error !== undefined ? { error: res.error } : {}),
-        ...(res.landing !== undefined ? { landing: res.landing } : {}),
-      };
+      if (this.#loop.state !== "idle") {
+        await this.#loop.stop("direct_action");
+      }
+      const controller = new AbortController();
+      const onExternalAbort = (): void => controller.abort();
+      options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+      this.#directActionAbort = controller;
+      const exec = this.#customExecutor ?? this.#executor;
+      exec.beginTask();
+      try {
+        const res = await exec.execute(
+          cmd,
+          this.#frameStore.latest(),
+          controller.signal,
+        );
+        if (res.ok) {
+          this.#loop.history.recordActionResult(0, res);
+        }
+        return {
+          ok: res.ok,
+          verb: cmd.verb,
+          ...(res.error !== undefined ? { error: res.error } : {}),
+          ...(res.landing !== undefined ? { landing: res.landing } : {}),
+        };
+      } finally {
+        options.signal?.removeEventListener("abort", onExternalAbort);
+        await exec.endTask().catch(() => undefined);
+        if (this.#directActionAbort === controller) {
+          this.#directActionAbort = undefined;
+        }
+      }
     } finally {
-      options.signal?.removeEventListener("abort", onExternalAbort);
-      await exec.endTask().catch(() => undefined);
-      if (this.#directActionAbort === controller) {
-        this.#directActionAbort = undefined;
-      }
+      this.#activeDirectActionCount = Math.max(
+        0,
+        this.#activeDirectActionCount - 1,
+      );
+      releaseTurn();
     }
   }
 
@@ -4701,7 +4701,10 @@ export class LiveSkydiveHost extends EventEmitter {
       return;
     }
 
-    if (!this.#proactiveWatchEnabled && this.#loop.state === "idle") {
+    if (
+      this.#loop.state === "idle" &&
+      (!this.#proactiveWatchEnabled || this.#activeDirectActionCount > 0)
+    ) {
       return;
     }
     this.#triggerRouter.onIngestedFrame(ingested);

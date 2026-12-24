@@ -90,7 +90,7 @@ impl Automation {
                 reply,
             })
             .map_err(|_| "accessibility_unavailable")?;
-        match recv.recv_timeout(Duration::from_millis(150)) {
+        match recv.recv_timeout(Duration::from_millis(200)) {
             Ok(res) => res,
             Err(_) if target.unrestricted => Ok(Scan {
                 focus: format!("monitor-{:x}", target.monitor.0 as usize),
@@ -201,10 +201,23 @@ impl Client {
                 .automation
                 .ElementFromHandle(HWND(query.window as _))
                 .ok();
-            let password_rects = window_opt
+            let mut password_rects = window_opt
                 .as_ref()
                 .map(|w| self.collect_password_rects(w))
                 .unwrap_or_default();
+            let extra_start = Instant::now();
+            for hwnd in crate::startup::visible_uncloaked_top_windows(query.window, 16) {
+                if extra_start.elapsed() >= Duration::from_millis(45) {
+                    break;
+                }
+                if let Ok(other_win) = self.automation.ElementFromHandle(hwnd) {
+                    for rect in self.collect_password_rects(&other_win) {
+                        if !password_rects.contains(&rect) {
+                            password_rects.push(rect);
+                        }
+                    }
+                }
+            }
 
             let mut hit = None;
             if let Some(point) = query.point {

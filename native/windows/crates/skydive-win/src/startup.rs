@@ -234,6 +234,44 @@ unsafe fn frame_host_contains_protected_child(parent: HWND) -> bool {
     false
 }
 
+/// Enumerates up to `max_windows` visible, uncloaked top-level interactive windows
+/// (excluding transparent click-through HUD layers and `exclude_hwnd`) so unfocused
+/// side-by-side windows containing `UIA_IsPassword` fields are redacted before JPEG encode.
+pub(crate) unsafe fn visible_uncloaked_top_windows(
+    exclude_hwnd: usize,
+    max_windows: usize,
+) -> Vec<HWND> {
+    let mut out = Vec::new();
+    let own_pid = GetCurrentProcessId();
+    let mut prev: Option<HWND> = None;
+    for _ in 0..512 {
+        if out.len() >= max_windows {
+            break;
+        }
+        let Ok(curr) = FindWindowExW(None, prev, PCWSTR::null(), PCWSTR::null()) else {
+            break;
+        };
+        if curr.0.is_null() {
+            break;
+        }
+        prev = Some(curr);
+        if curr.0 as usize == exclude_hwnd || !window_is_visible_uncloaked(curr) {
+            continue;
+        }
+        let ex_style = GetWindowLongW(curr, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+            continue;
+        }
+        if let Ok(pid) = owner(curr) {
+            if pid == own_pid {
+                continue;
+            }
+        }
+        out.push(curr);
+    }
+    out
+}
+
 /// Pre-encode `< 1 frame` scan checking whether ANY visible, uncloaked top-level
 /// window on the desktop belongs to a protected credential, security, or password-manager process.
 pub fn has_visible_protected_window() -> bool {

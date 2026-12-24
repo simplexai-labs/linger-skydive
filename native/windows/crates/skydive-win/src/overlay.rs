@@ -55,12 +55,16 @@ pub struct HudOverlay {
 impl HudOverlay {
     pub fn new() -> Self {
         let (tx, rx) = sync_channel::<HudCmd>(64);
+        let (ready_tx, ready_rx) = sync_channel::<()>(1);
         let excluded = Arc::new(AtomicBool::new(false));
         let excluded_flag = excluded.clone();
         let worker = thread::Builder::new()
             .name("hud-overlay".into())
-            .spawn(move || unsafe { run_hud_loop(rx, excluded_flag) })
+            .spawn(move || unsafe { run_hud_loop(rx, excluded_flag, ready_tx) })
             .ok();
+        if worker.is_some() {
+            let _ = ready_rx.recv_timeout(Duration::from_millis(400));
+        }
         Self {
             tx,
             excluded,
@@ -436,7 +440,11 @@ unsafe fn primary_monitor_rect() -> [i32; 4] {
     }
 }
 
-unsafe fn run_hud_loop(rx: Receiver<HudCmd>, excluded_flag: Arc<AtomicBool>) {
+unsafe fn run_hud_loop(
+    rx: Receiver<HudCmd>,
+    excluded_flag: Arc<AtomicBool>,
+    ready_tx: SyncSender<()>,
+) {
     let [mx, my, mw, mh] = primary_monitor_rect();
     let Ok(hwnd) = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
@@ -452,6 +460,7 @@ unsafe fn run_hud_loop(rx: Receiver<HudCmd>, excluded_flag: Arc<AtomicBool>) {
         None,
         None,
     ) else {
+        let _ = ready_tx.try_send(());
         return;
     };
 
@@ -464,6 +473,7 @@ unsafe fn run_hud_loop(rx: Receiver<HudCmd>, excluded_flag: Arc<AtomicBool>) {
         }
     }
     let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    let _ = ready_tx.try_send(());
 
     let screen_dc = GetDC(None);
     if screen_dc.is_invalid() {
