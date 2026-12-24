@@ -1970,7 +1970,7 @@ export class CompanionExecutor implements LiveExecutor {
     options?: { readonly skipAxSnap?: boolean },
   ): BuiltGuiCommands | undefined {
     const defaultDisplayId =
-      this.#latestMeta?.display_id ?? frame?.activeDisplayId;
+      frame?.activeDisplayId ?? this.#latestMeta?.display_id;
     const makeTarget = (
       gx: number,
       gy: number,
@@ -2450,9 +2450,9 @@ export class CompanionExecutor implements LiveExecutor {
       meta?.displays ??
       [];
     const activeDisplayId =
-      meta?.display_id ?? frame?.activeDisplayId ?? rawTiles?.[0]?.display_id;
+      frame?.activeDisplayId ?? meta?.display_id ?? rawTiles?.[0]?.display_id;
 
-    const rawActiveRect = meta?.active_display_rect ?? frame?.activeDisplayRect;
+    const rawActiveRect = frame?.activeDisplayRect ?? meta?.active_display_rect;
     let activeRect: readonly [number, number, number, number];
     if (rawActiveRect) {
       const [rx, ry, rawRectW, rawRectH] = rawActiveRect;
