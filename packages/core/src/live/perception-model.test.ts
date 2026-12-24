@@ -665,11 +665,15 @@ describe("Spec §16.1 Case 5: Live frame push wakes wait & samples <=5 motion fr
       base,
     );
 
-    const taskStart = performance.now();
     const taskPromise = router.onTypedText("watch the moving box");
 
-    // Push 6 motion frames soon after step 1 enters `wait 2000`.
-    await sleep(30);
+    // Wait for step 1 (`wait 2000`) to stream before pushing 6 motion frames.
+    const waitDeadline = performance.now() + 2_000;
+    while (callCount < 1 && performance.now() < waitDeadline) {
+      await sleep(5);
+    }
+    await sleep(20);
+    const motionPushStart = performance.now();
     for (let i = 0; i < motion.length; i += 1) {
       await sleep(6);
       const ing = frameStore.ingestCompanionFrame(
@@ -680,10 +684,10 @@ describe("Spec §16.1 Case 5: Live frame push wakes wait & samples <=5 motion fr
     }
 
     const completed = await taskPromise;
-    const totalElapsed = performance.now() - taskStart;
+    const wakeElapsed = performance.now() - motionPushStart;
     expect(completed?.status).toBe("completed");
-    // Woke well before the 2000ms wait timeout!
-    expect(totalElapsed).toBeLessThan(700);
+    // Woke well before the 2000ms wait timeout (allows pure-JS JPEG downscale headroom on CI VMs).
+    expect(wakeElapsed).toBeLessThan(1_500);
     expect(callCount).toBe(2);
 
     // Inspect turn 2 request messages: final user turn carries <= 5 motion images, intermediates 640px!
