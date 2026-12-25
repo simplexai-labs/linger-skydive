@@ -146,6 +146,9 @@ fn build_confirm_response(
 struct Session {
     ready: bool,
     active: bool,
+    driving: bool,
+    turn_active: bool,
+    standalone_drive_deadline: Option<Instant>,
     hibernated: bool,
     capture_gen: u64,
     privacy_suppressed: bool,
@@ -174,6 +177,10 @@ struct Session {
 
 impl Session {
     fn reset(&mut self, b: &mut impl Backend) -> Result<()> {
+        let _ = b.set_driving(false);
+        self.driving = false;
+        self.turn_active = false;
+        self.standalone_drive_deadline = None;
         b.release_checked()?;
         b.set_confirm_pending(false);
         self.pending_confirm = None;
@@ -349,6 +356,10 @@ impl Session {
                     }
                 }
                 "computer.input.nack" => {
+                    let _ = b.set_driving(false);
+                    self.driving = false;
+                    self.turn_active = false;
+                    self.standalone_drive_deadline = None;
                     b.release_checked()?;
                     self.cancel_pending_confirm(b, w, true)?;
                     if !self.history.is_empty() {
@@ -360,7 +371,12 @@ impl Session {
                         self.active = false;
                         let _ = b.active(false);
                     }
+                    let is_killswitch = data["reason"] == "escape_killswitch";
                     w.send(kind, data)?;
+                    if is_killswitch {
+                        b.clear_tts();
+                        w.send("ui.action", json!({"action": "stop"}))?;
+                    }
                 }
                 "audio.route" => {
                     if let Some(route) = data["route"].as_str() {
@@ -372,7 +388,16 @@ impl Session {
                 }
                 "launcher.event" => {
                     let action = data["action"].as_str().unwrap_or("");
-                    if action == "stop" {
+                    if action == "escape" {
+                        b.clear_tts();
+                        if self.launcher_visible {
+                            self.launcher_visible = false;
+                            w.send(
+                                "launcher.state",
+                                json!({"visible":false,"working":self.turn_active,"state":"idle","settings_ready":true}),
+                            )?;
+                        }
+                    } else if action == "stop" {
                         self.reset(b)?;
                         self.launcher_visible = false;
                         w.send(
@@ -630,6 +655,13 @@ impl Session {
         if self.window_only && cmds.iter().any(|item| item["verb"] == "open") {
             return Err("window_restricted");
         }
+        if !self.driving {
+            b.set_driving(true)?;
+            self.driving = true;
+        }
+        if !self.turn_active {
+            self.standalone_drive_deadline = Some(Instant::now() + Duration::from_millis(1200));
+        }
         for item in cmds {
             c.check()?;
             if item["verb"] == "wait" {
@@ -822,6 +854,11 @@ pub fn run(
                         if let Some(new_mode) = d["mode"].as_str() {
                             if new_mode != s.mode {
                                 s.mode = new_mode.to_owned();
+                                if s.mode != "drive" && s.driving {
+                                    let _ = b.set_driving(false);
+                                    s.driving = false;
+                                    s.standalone_drive_deadline = None;
+                                }
                                 if s.mode == "guide" {
                                     b.release_checked()?;
                                     s.cancel_pending_confirm(b, &mut w, true)?;
@@ -959,6 +996,13 @@ pub fn run(
                         w.permissions(&b.capabilities())?
                     }
                     "turn.cancel" => {
+                        if s.driving {
+                            b.finish_driving_pointer();
+                            let _ = b.set_driving(false);
+                            s.driving = false;
+                        }
+                        s.turn_active = false;
+                        s.standalone_drive_deadline = None;
                         b.release_checked()?;
                         s.cancel_pending_confirm(b, &mut w, false)?;
                         s.held = false;
@@ -1001,6 +1045,22 @@ pub fn run(
                         if let Some(seq) = d["frame_seq"].as_u64() {
                             s.pinned = Some(seq as u32)
                         }
+                        if let Some(st) = d["state"].as_str() {
+                            if matches!(st, "thinking" | "working") {
+                                s.turn_active = true;
+                                s.standalone_drive_deadline = None;
+                            } else {
+                                s.turn_active = false;
+                                s.standalone_drive_deadline = None;
+                                if s.driving {
+                                    if st != "paused" {
+                                        b.finish_driving_pointer();
+                                    }
+                                    let _ = b.set_driving(false);
+                                    s.driving = false;
+                                }
+                            }
+                        }
                         b.hud_event("computer.label.updated", d);
                     }
                     "computer.inspect.request" => {
@@ -1016,6 +1076,11 @@ pub fn run(
                             result = Err("release_unverified");
                         }
                         if let Err(reason) = result {
+                            if matches!(reason, "user_takeover" | "escape_killswitch") && s.driving {
+                                let _ = b.set_driving(false);
+                                s.driving = false;
+                                s.standalone_drive_deadline = None;
+                            }
                             if reason == "privacy_suppressed" && !s.window_only {
                                 s.cancel_pending_confirm(b, &mut w, true)?;
                                 if !s.history.is_empty() {
@@ -1088,6 +1153,16 @@ pub fn run(
             }
         }
         s.poll_events(b, &mut w)?;
+        if s.driving
+            && !s.turn_active
+            && s.standalone_drive_deadline
+                .is_some_and(|dl| Instant::now() >= dl)
+        {
+            s.standalone_drive_deadline = None;
+            b.finish_driving_pointer();
+            let _ = b.set_driving(false);
+            s.driving = false;
+        }
         for chunk in b.poll_mic() {
             if s.mic_streaming && !s.privacy_suppressed {
                 s.mic_seq = s.mic_seq.wrapping_add(1);
@@ -1164,6 +1239,9 @@ mod tests {
 
     struct MockDesktopBackend {
         active: bool,
+        driving: bool,
+        pointer_finishes: usize,
+        tts_clears: usize,
         confirm_pending: bool,
         suppress_capture: bool,
         app_id: String,
@@ -1176,6 +1254,9 @@ mod tests {
         fn new_ready() -> Self {
             Self {
                 active: false,
+                driving: false,
+                pointer_finishes: 0,
+                tts_clears: 0,
                 confirm_pending: false,
                 suppress_capture: false,
                 app_id: "chrome.exe".to_owned(),
@@ -1198,7 +1279,20 @@ mod tests {
         }
         fn active(&mut self, enabled: bool) -> Result<()> {
             self.active = enabled;
+            if !enabled {
+                self.driving = false;
+            }
             Ok(())
+        }
+        fn set_driving(&mut self, driving: bool) -> Result<()> {
+            self.driving = driving;
+            Ok(())
+        }
+        fn finish_driving_pointer(&mut self) {
+            self.pointer_finishes += 1;
+        }
+        fn clear_tts(&mut self) {
+            self.tts_clears += 1;
         }
         fn set_confirm_pending(&mut self, pending: bool) {
             self.confirm_pending = pending;
@@ -1594,5 +1688,100 @@ mod tests {
         assert!(msgs.iter().any(|m| m["type"] == "input.audio.start" && m["data"]["sample_rate"] == 24000));
         assert!(msgs.iter().any(|m| m["type"] == "mic.state" && m["data"]["state"] == "listening"));
         assert!(msgs.iter().any(|m| m["type"] == "input.audio.end" && m["data"]["commit"] == true));
+    }
+
+    #[test]
+    fn takeover_arms_only_during_drive_actuation_and_restores_pointer_on_clean_finish() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cancel = || Cancel(epoch.clone(), 1);
+        let (tx, rx) = mpsc::channel();
+        let mut wire_buf = Vec::new();
+
+        for msg in [
+            json!({"type": "session.created", "data": {"session_id": "s-drv", "mode": "drive", "frame_rate": 10}}),
+            // Pre-actuation thinking must NOT arm mouse/key takeover yet
+            json!({"type": "computer.label.updated", "data": {"state": "thinking", "label": "Thinking"}}),
+            json!({"type": "computer.inspect.request", "data": {"request_id": "r1"}}),
+            json!({"type": "session.stop", "data": {"reason": "shutdown"}}),
+        ] {
+            tx.send((msg, cancel(), 1.0)).unwrap();
+        }
+        drop(tx);
+        run(&mut backend, &"a".repeat(64), rx, &mut wire_buf).unwrap();
+        assert!(backend.active);
+        assert!(!backend.driving);
+        assert_eq!(backend.pointer_finishes, 0);
+
+        // Now verify full Drive turn -> finish_driving_pointer on terminal "done" label,
+        // single Esc -> clears TTS without nack, double Esc killswitch -> emits ui.action stop.
+        let mut backend2 = MockDesktopBackend::new_ready();
+        let mut s = Session {
+            ready: true,
+            active: true,
+            mode: "drive".to_owned(),
+            ..Session::default()
+        };
+        let mut out2 = Vec::new();
+        {
+            let mut w = Wire {
+                out: &mut out2,
+                seq: 0,
+            };
+            s.observe(&mut backend2, &mut w, &Value::Null).unwrap();
+            assert!(!backend2.driving);
+
+            s.turn_active = true;
+            s.apply(
+                &mut backend2,
+                &json!({
+                    "cmd_id": "c-1",
+                    "mode": "drive",
+                    "frame_seq": 1,
+                    "frame_gen": 0,
+                    "batch_seq": 1,
+                    "cmds": [{
+                        "verb": "click",
+                        "args": [100, 92],
+                        "target": {"x": 100, "y": 92, "display": 1, "space": "points"}
+                    }]
+                }),
+                &cancel(),
+            )
+            .unwrap();
+            assert!(backend2.driving);
+
+            // Simulate clean turn completion via terminal label ("done"):
+            s.turn_active = false;
+            backend2.finish_driving_pointer();
+            backend2.set_driving(false).unwrap();
+            s.driving = false;
+            assert!(!backend2.driving);
+            assert_eq!(backend2.pointer_finishes, 1);
+
+            // Single Esc clears TTS and hides launcher without nack:
+            s.launcher_visible = true;
+            backend2
+                .queued_events
+                .push_back(("launcher.event", json!({"action": "escape"})));
+            s.poll_events(&mut backend2, &mut w).unwrap();
+            assert_eq!(backend2.tts_clears, 1);
+            assert!(!s.launcher_visible);
+
+            // Double Esc killswitch emits both computer.input.nack and ui.action stop:
+            backend2.queued_events.push_back((
+                "computer.input.nack",
+                json!({"reason": "escape_killswitch", "scope": "all", "held_released": []}),
+            ));
+            s.poll_events(&mut backend2, &mut w).unwrap();
+            assert_eq!(backend2.tts_clears, 2);
+        }
+        let msgs2 = parse_wire_messages(&out2);
+        assert!(msgs2
+            .iter()
+            .any(|m| m["type"] == "launcher.state" && m["data"]["visible"] == false));
+        assert!(msgs2
+            .iter()
+            .any(|m| m["type"] == "ui.action" && m["data"]["action"] == "stop"));
     }
 }

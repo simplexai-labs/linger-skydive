@@ -1,15 +1,21 @@
-//! Hotkey handling and active-only takeover detection on a dedicated message
-//! pump. Do not install a global keyboard hook or collect raw keystrokes.
-use crate::input::{key, Held};
+//! Hotkey handling, passive `Tab`/`Esc` guardian & `Esc×2` killswitch listener,
+//! and Drive-turn-scoped human takeover detection on a dedicated Win32 message pump.
+use crate::{
+    input::{key, Held},
+    takeover::{
+        classify_mouse_message, EscKillswitchDetector, EscapeOutcome, MouseHookAction,
+        PointerMoveFilter, ReturnPosition,
+    },
+};
 use serde_json::{json, Value};
 use skydive_proto::Result;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     mem::size_of,
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender, TryRecvError},
-        Arc,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -31,50 +37,106 @@ const POINTER: u8 = 2;
 const CLICK: u8 = 3;
 const ESCAPE: u8 = 4;
 
-thread_local! {
-    static SIGNAL:RefCell<Option<Arc<AtomicU8>>> = const { RefCell::new(None) };
-    static PREVIOUS:Cell<Option<(POINT,Instant)>> = const {Cell::new(None)};
-    static ANCHOR:Cell<Option<POINT>> = const {Cell::new(None)};
+struct HookThreadContext {
+    signal: Arc<AtomicU8>,
+    driving: Arc<AtomicBool>,
+    exempt_hwnd: Arc<AtomicIsize>,
+    return_pos: Arc<Mutex<ReturnPosition>>,
+    pointer_filter: PointerMoveFilter,
 }
 
-fn moved(a: POINT, b: POINT) -> bool {
-    a.x.abs_diff(b.x) > 6 || a.y.abs_diff(b.y) > 6
+thread_local! {
+    static HOOK_CTX: RefCell<Option<HookThreadContext>> = const { RefCell::new(None) };
+}
+
+unsafe fn is_hwnd_exempt(hwnd: HWND, exempt_raw: isize) -> bool {
+    if exempt_raw == 0 || hwnd.0.is_null() {
+        return false;
+    }
+    let exempt = HWND(exempt_raw as *mut core::ffi::c_void);
+    if hwnd == exempt {
+        return true;
+    }
+    let root = GetAncestor(hwnd, GA_ROOT);
+    let root_owner = GetAncestor(hwnd, GA_ROOTOWNER);
+    root == exempt || root_owner == exempt
+}
+
+unsafe fn is_point_exempt(pt: POINT, exempt_raw: isize) -> bool {
+    if exempt_raw == 0 {
+        return false;
+    }
+    let hit = WindowFromPoint(pt);
+    is_hwnd_exempt(hit, exempt_raw)
+}
+
+unsafe fn any_mouse_button_down() -> bool {
+    GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0
+        || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+        || GetAsyncKeyState(VK_MBUTTON.0 as i32) < 0
 }
 
 unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code >= 0 && l.0 != 0 {
         let event = &*(l.0 as *const MSLLHOOKSTRUCT);
+        let msg = w.0 as u32;
         if event.flags & LLMHF_INJECTED != 0 && event.dwExtraInfo == TAG {
             // If physical input won the race with a queued synthetic down,
             // discard our own down only. Releases always pass through.
-            if matches!(w.0 as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN)
-                && SIGNAL.with_borrow(|s| s.as_ref().is_some_and(|v| v.load(Ordering::SeqCst) != 0))
-            {
+            let aborted = HOOK_CTX.with_borrow(|ctx| {
+                ctx.as_ref()
+                    .is_some_and(|c| c.signal.load(Ordering::SeqCst) != 0)
+            });
+            if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) && aborted {
                 return LRESULT(1);
             }
-            // The callback runs before Windows publishes the new cursor position.
-            // Accept only the previous exact point during this transition.
-            if w.0 as u32 == WM_MOUSEMOVE {
-                PREVIOUS.set(ANCHOR.get().map(|p| (p, Instant::now())));
-                ANCHOR.set(Some(event.pt));
-            }
-        } else {
-            let kind = if w.0 as u32 != WM_MOUSEMOVE {
-                CLICK
-            } else if ANCHOR.get().is_none_or(|p| moved(p, event.pt)) {
-                POINTER
-            } else {
-                0
-            };
-            if kind != 0 {
-                PREVIOUS.set(None);
-                ANCHOR.set(Some(event.pt));
-                SIGNAL.with_borrow(|signal| {
-                    if let Some(signal) = signal {
-                        signal.fetch_max(kind, Ordering::SeqCst);
+            if msg == WM_MOUSEMOVE {
+                HOOK_CTX.with_borrow_mut(|ctx| {
+                    if let Some(c) = ctx.as_mut() {
+                        c.pointer_filter.note_synthetic((event.pt.x, event.pt.y));
+                        if let Ok(mut ret) = c.return_pos.try_lock() {
+                            ret.sent((event.pt.x, event.pt.y));
+                        }
                     }
                 });
             }
+        } else {
+            HOOK_CTX.with_borrow_mut(|ctx| {
+                let Some(c) = ctx.as_mut() else {
+                    return;
+                };
+                if !c.driving.load(Ordering::SeqCst) {
+                    return;
+                }
+                let exempt_raw = c.exempt_hwnd.load(Ordering::SeqCst);
+                let kind = match classify_mouse_message(msg) {
+                    MouseHookAction::Ignore => 0,
+                    MouseHookAction::PhysicalClick => {
+                        if is_point_exempt(event.pt, exempt_raw) {
+                            0
+                        } else {
+                            CLICK
+                        }
+                    }
+                    MouseHookAction::PointerMove => {
+                        if c.pointer_filter.evaluate_move(
+                            (event.pt.x, event.pt.y),
+                            any_mouse_button_down(),
+                            Instant::now(),
+                        ) {
+                            POINTER
+                        } else {
+                            0
+                        }
+                    }
+                };
+                if kind != 0 {
+                    if let Ok(mut ret) = c.return_pos.try_lock() {
+                        ret.cancel();
+                    }
+                    c.signal.fetch_max(kind, Ordering::SeqCst);
+                }
+            });
         }
     }
     CallNextHookEx(None, code, w, l)
@@ -83,7 +145,11 @@ unsafe extern "system" fn mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 unsafe fn keyboard(
     l: LPARAM,
     signal: &AtomicU8,
+    driving: &AtomicBool,
     confirm_pending: &AtomicBool,
+    exempt_hwnd: &AtomicIsize,
+    return_pos: &Mutex<ReturnPosition>,
+    esc_detector: &mut EscKillswitchDetector,
     tx: &SyncSender<Event>,
 ) {
     let mut data = RAWINPUT::default();
@@ -99,33 +165,57 @@ unsafe fn keyboard(
         || received < (size_of::<RAWINPUTHEADER>() + size_of::<RAWKEYBOARD>()) as u32
         || data.header.dwType != RIM_TYPEKEYBOARD.0
     {
-        signal.fetch_max(KEYBOARD, Ordering::SeqCst);
         return;
     }
     let info = data.data.keyboard;
-    if info.Flags & RI_KEY_BREAK as u16 != 0 {
-        return;
-    }
     if info.ExtraInformation == TAG as u32 && data.header.hDevice.is_invalid() {
         return;
     }
-    if matches!(info.VKey, k if k == VK_TAB.0 || k == VK_ESCAPE.0)
-        && confirm_pending.swap(false, Ordering::SeqCst)
-    {
-        if info.VKey == VK_TAB.0 {
-            let _ = tx.try_send(("guardian.key", json!({"key":"tab"})));
+    let is_break = info.Flags & RI_KEY_BREAK as u16 != 0;
+
+    if info.VKey == VK_ESCAPE.0 {
+        if !is_break && confirm_pending.swap(false, Ordering::SeqCst) {
+            esc_detector.reset();
+            let _ = tx.try_send(("guardian.key", json!({"key":"escape"})));
             return;
         }
-        let _ = tx.try_send(("guardian.key", json!({"key":"escape"})));
-        signal.fetch_max(ESCAPE, Ordering::SeqCst);
+        match esc_detector.on_escape_key(is_break, Instant::now()) {
+            EscapeOutcome::Ignored => {}
+            EscapeOutcome::SingleEscape => {
+                let _ = tx.try_send(("launcher.event", json!({"action":"escape"})));
+            }
+            EscapeOutcome::DoubleEscapeKillswitch => {
+                if let Ok(mut ret) = return_pos.lock() {
+                    ret.cancel();
+                }
+                signal.fetch_max(ESCAPE, Ordering::SeqCst);
+            }
+        }
         return;
     }
-    let kind = if info.VKey == VK_ESCAPE.0 {
-        ESCAPE
-    } else {
-        KEYBOARD
-    };
-    signal.fetch_max(kind, Ordering::SeqCst);
+
+    if is_break {
+        return;
+    }
+
+    if info.VKey == VK_TAB.0 && confirm_pending.swap(false, Ordering::SeqCst) {
+        let _ = tx.try_send(("guardian.key", json!({"key":"tab"})));
+        return;
+    }
+
+    if !driving.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let fg = GetForegroundWindow();
+    if is_hwnd_exempt(fg, exempt_hwnd.load(Ordering::SeqCst)) {
+        return;
+    }
+
+    if let Ok(mut ret) = return_pos.lock() {
+        ret.cancel();
+    }
+    signal.fetch_max(KEYBOARD, Ordering::SeqCst);
 }
 
 fn register(window: HWND, enable: bool) -> Result<()> {
@@ -143,7 +233,7 @@ fn register(window: HWND, enable: bool) -> Result<()> {
         .map_err(|_| "takeover_unavailable")
 }
 
-fn accelerator(text: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
+pub fn accelerator(text: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
     let mut modifiers = MOD_NOREPEAT;
     let mut vk = None;
     for component in text.split('+') {
@@ -165,6 +255,7 @@ fn accelerator(text: &str) -> Result<(HOT_KEY_MODIFIERS, u32)> {
 
 enum Task {
     Active(bool),
+    Driving(bool),
     Shortcut(String),
     Exit,
 }
@@ -176,29 +267,41 @@ pub struct Hooks {
     events: Receiver<Event>,
     signal: Arc<AtomicU8>,
     confirm_pending: Arc<AtomicBool>,
+    exempt_hwnd: Arc<AtomicIsize>,
+    return_pos: Arc<Mutex<ReturnPosition>>,
     pump_hwnd: Arc<AtomicIsize>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl Hooks {
     pub fn new(held: Held) -> Result<Self> {
-        let (tasks, rx) = sync_channel(4);
-        let (tx, events) = sync_channel(16);
+        let (tasks, rx) = sync_channel(8);
+        let (tx, events) = sync_channel(32);
         let signal = Arc::new(AtomicU8::new(0));
+        let driving = Arc::new(AtomicBool::new(false));
         let confirm_pending = Arc::new(AtomicBool::new(false));
+        let exempt_hwnd = Arc::new(AtomicIsize::new(0));
+        let return_pos = Arc::new(Mutex::new(ReturnPosition::default()));
         let pump_hwnd = Arc::new(AtomicIsize::new(0));
         let state = signal.clone();
+        let drv = driving;
         let pending = confirm_pending.clone();
+        let exempt = exempt_hwnd.clone();
+        let ret = return_pos.clone();
         let hwnd_slot = pump_hwnd.clone();
         let worker = thread::Builder::new()
             .name("input-guard".into())
-            .spawn(move || unsafe { pump(rx, tx, state, pending, hwnd_slot, held) })
+            .spawn(move || unsafe {
+                pump(rx, tx, state, drv, pending, exempt, ret, hwnd_slot, held)
+            })
             .map_err(|_| "takeover_unavailable")?;
         let hooks = Self {
             tasks,
             events,
             signal,
             confirm_pending,
+            exempt_hwnd,
+            return_pos,
             pump_hwnd,
             worker: Some(worker),
         };
@@ -208,6 +311,10 @@ impl Hooks {
 
     pub fn set_confirm_pending(&self, pending: bool) {
         self.confirm_pending.store(pending, Ordering::SeqCst);
+    }
+
+    pub fn set_exempt_hwnd(&self, hwnd: isize) {
+        self.exempt_hwnd.store(hwnd, Ordering::SeqCst);
     }
 
     fn task(&self, task: Task) -> Result<()> {
@@ -233,9 +340,40 @@ impl Hooks {
     pub fn shortcut(&self, text: &str) -> Result<()> {
         self.task(Task::Shortcut(text.to_owned()))
     }
+
+    /// Enables or disables passive session keyboard monitoring (`Tab`/`Esc` guardian
+    /// and `Esc×2` killswitch). Does NOT install `WH_MOUSE_LL` or arm mouse/key takeover.
     pub fn active(&self, on: bool) -> Result<()> {
         self.task(Task::Active(on))
     }
+
+    /// Arms or disarms physical mouse/click/keyboard human takeover for an active Drive turn.
+    pub fn set_driving(&self, on: bool) -> Result<()> {
+        self.task(Task::Driving(on))
+    }
+
+    pub fn record_synthetic_delivery(&self, pt: POINT) {
+        if let Ok(mut ret) = self.return_pos.lock() {
+            ret.sent((pt.x, pt.y));
+        }
+    }
+
+    pub fn cancel_return_position(&self) {
+        if let Ok(mut ret) = self.return_pos.lock() {
+            ret.cancel();
+        }
+    }
+
+    /// Disarms Drive takeover hook first (so the warp cannot self-trigger takeover),
+    /// then pops the saved pre-drive user cursor position if eligible for restoration.
+    pub fn take_return_position(&self, current: Option<(i32, i32)>) -> Option<(i32, i32)> {
+        let _ = self.set_driving(false);
+        self.return_pos
+            .lock()
+            .ok()
+            .and_then(|mut ret| ret.take(current, None))
+    }
+
     pub fn check(&self) -> Result<()> {
         if self.worker.as_ref().is_none_or(|t| t.is_finished()) {
             return Err("takeover_unavailable");
@@ -251,6 +389,10 @@ impl Hooks {
         let mut events: Vec<_> = self.events.try_iter().collect();
         let signal = self.signal.swap(0, Ordering::SeqCst);
         if signal != 0 {
+            if let Ok(mut ret) = self.return_pos.lock() {
+                ret.cancel();
+            }
+            let _ = self.set_driving(false);
             let scope = match signal {
                 KEYBOARD => "keyboard",
                 POINTER => "pointer",
@@ -259,8 +401,11 @@ impl Hooks {
             };
             events.push((
                 "computer.input.nack",
-                json!({"reason":if signal==ESCAPE {"escape_killswitch"} else {"user_takeover"},
-                "scope":scope,"held_released":[]}),
+                json!({
+                    "reason": if signal == ESCAPE { "escape_killswitch" } else { "user_takeover" },
+                    "scope": scope,
+                    "held_released": []
+                }),
             ));
         } else if self.worker.as_ref().is_none_or(|t| t.is_finished()) {
             events.push(("session.revoked", json!({"reason":"takeover_unavailable"})));
@@ -278,11 +423,15 @@ impl Drop for Hooks {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn pump(
     rx: Receiver<(Task, Reply)>,
     tx: SyncSender<Event>,
     signal: Arc<AtomicU8>,
+    driving: Arc<AtomicBool>,
     confirm_pending: Arc<AtomicBool>,
+    exempt_hwnd: Arc<AtomicIsize>,
+    return_pos: Arc<Mutex<ReturnPosition>>,
     pump_hwnd: Arc<AtomicIsize>,
     held: Held,
 ) {
@@ -303,11 +452,19 @@ unsafe fn pump(
         return;
     };
     pump_hwnd.store(window.0 as isize, Ordering::SeqCst);
-    SIGNAL.set(Some(signal.clone()));
+    HOOK_CTX.set(Some(HookThreadContext {
+        signal: signal.clone(),
+        driving: driving.clone(),
+        exempt_hwnd: exempt_hwnd.clone(),
+        return_pos: return_pos.clone(),
+        pointer_filter: PointerMoveFilter::default(),
+    }));
     let mut shortcut = None;
     let mut pressed = None;
     let mut id = 0u64;
-    let mut hook = None;
+    let mut raw_kb_registered = false;
+    let mut mouse_hook: Option<HHOOK> = None;
+    let mut esc_detector = EscKillswitchDetector::default();
     let launch = |action: &str, id: u64| {
         let _ = tx.try_send((
             "launcher.event",
@@ -330,29 +487,84 @@ unsafe fn pump(
                 }
                 Err(TryRecvError::Empty) => break,
                 Ok((Task::Active(enabled), reply)) => {
-                    if let Some(h) = hook.take() {
-                        let _ = UnhookWindowsHookEx(h);
-                        let _ = register(window, false);
-                    }
-                    signal.store(0, Ordering::SeqCst);
-                    let result = if enabled {
-                        let mut pt = POINT::default();
-                        PREVIOUS.set(None);
-                        ANCHOR.set(GetCursorPos(&mut pt).ok().map(|_| pt));
-                        register(window, true).and_then(|_| {
-                            let h = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0).map_err(
-                                |_| {
-                                    let _ = register(window, false);
-                                    "takeover_unavailable"
-                                },
-                            )?;
-                            hook = Some(h);
-                            Ok(())
-                        })
+                    if !enabled {
+                        driving.store(false, Ordering::SeqCst);
+                        if let Some(h) = mouse_hook.take() {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
+                        if raw_kb_registered {
+                            let _ = register(window, false);
+                            raw_kb_registered = false;
+                        }
+                        if let Ok(mut ret) = return_pos.lock() {
+                            ret.cancel();
+                        }
+                        HOOK_CTX.with_borrow_mut(|ctx| {
+                            if let Some(c) = ctx.as_mut() {
+                                c.pointer_filter.reset(None);
+                            }
+                        });
+                        esc_detector.reset();
+                        signal.store(0, Ordering::SeqCst);
+                        let _ = reply.send(Ok(()));
                     } else {
-                        Ok(())
-                    };
-                    let _ = reply.send(result);
+                        signal.store(0, Ordering::SeqCst);
+                        esc_detector.reset();
+                        let res = if !raw_kb_registered {
+                            register(window, true).map(|_| {
+                                raw_kb_registered = true;
+                            })
+                        } else {
+                            Ok(())
+                        };
+                        let _ = reply.send(res);
+                    }
+                }
+                Ok((Task::Driving(on), reply)) => {
+                    if on {
+                        if mouse_hook.is_some() && driving.load(Ordering::SeqCst) {
+                            // Idempotent within an active Drive turn: preserve anchor & ReturnPosition.
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
+                        signal.store(0, Ordering::SeqCst);
+                        let mut pt = POINT::default();
+                        let cur = GetCursorPos(&mut pt).ok().map(|_| (pt.x, pt.y));
+                        if let Ok(mut ret) = return_pos.lock() {
+                            ret.begin_if_unset(cur);
+                        }
+                        HOOK_CTX.with_borrow_mut(|ctx| {
+                            if let Some(c) = ctx.as_mut() {
+                                c.pointer_filter.reset(cur);
+                            }
+                        });
+                        let kb_res = if !raw_kb_registered {
+                            register(window, true).map(|_| {
+                                raw_kb_registered = true;
+                            })
+                        } else {
+                            Ok(())
+                        };
+                        let res = kb_res.and_then(|_| {
+                            let h = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), None, 0)
+                                .map_err(|_| "takeover_unavailable")?;
+                            mouse_hook = Some(h);
+                            driving.store(true, Ordering::SeqCst);
+                            Ok(())
+                        });
+                        let _ = reply.send(res);
+                    } else {
+                        driving.store(false, Ordering::SeqCst);
+                        if let Some(h) = mouse_hook.take() {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
+                        HOOK_CTX.with_borrow_mut(|ctx| {
+                            if let Some(c) = ctx.as_mut() {
+                                c.pointer_filter.reset(None);
+                            }
+                        });
+                        let _ = reply.send(Ok(()));
+                    }
                 }
                 Ok((Task::Shortcut(text), reply)) => {
                     if shortcut.take().is_some() {
@@ -378,8 +590,17 @@ unsafe fn pump(
             if msg.message == WM_HOTKEY && msg.wParam.0 == 1 && pressed.is_none() {
                 id = id.wrapping_add(1);
                 pressed = Some((Instant::now(), false));
-            } else if msg.message == WM_INPUT && hook.is_some() {
-                keyboard(msg.lParam, &signal, &confirm_pending, &tx);
+            } else if msg.message == WM_INPUT && raw_kb_registered {
+                keyboard(
+                    msg.lParam,
+                    &signal,
+                    &driving,
+                    &confirm_pending,
+                    &exempt_hwnd,
+                    &return_pos,
+                    &mut esc_detector,
+                    &tx,
+                );
             }
             DispatchMessageW(&msg);
         }
@@ -392,39 +613,24 @@ unsafe fn pump(
                 pressed = Some((down, true));
             }
         }
-        if hook.is_some() {
-            let mut pt = POINT::default();
-            let accessible = GetCursorPos(&mut pt).is_ok();
-            let arrived = ANCHOR.get().is_some_and(|p| !moved(p, pt));
-            if arrived {
-                PREVIOUS.set(None);
-            }
-            let transitioning = PREVIOUS
-                .get()
-                .is_some_and(|(old, at)| old == pt && at.elapsed() < Duration::from_millis(30));
-            if !accessible || (!arrived && !transitioning) {
-                signal.fetch_max(POINTER, Ordering::SeqCst);
-                if accessible {
-                    PREVIOUS.set(None);
-                    ANCHOR.set(Some(pt));
-                }
-            }
+        if driving.load(Ordering::SeqCst) {
             held.watchdog(&signal);
         }
-        // Wait on the Win32 thread message queue directly (`QS_ALLINPUT | QS_ALLPOSTMESSAGE`)
-        // instead of `mpsc::recv_timeout` so `WH_MOUSE_LL` callbacks, `WM_INPUT`, and `PostMessageW`
-        // wake the hook thread in microseconds rather than waiting a 15.6ms Windows timer quantum.
-        let delay: u32 = if hook.is_some() { 4 } else { 20 };
+        let delay: u32 = if mouse_hook.is_some() { 4 } else { 16 };
         let _ = MsgWaitForMultipleObjects(None, false, delay, QS_ALLINPUT | QS_ALLPOSTMESSAGE);
     }
     pump_hwnd.store(0, Ordering::SeqCst);
-    if let Some(h) = hook {
+    driving.store(false, Ordering::SeqCst);
+    if let Some(h) = mouse_hook {
         let _ = UnhookWindowsHookEx(h);
+    }
+    if raw_kb_registered {
         let _ = register(window, false);
     }
     if shortcut.is_some() {
         let _ = UnregisterHotKey(None, 1);
     }
+    HOOK_CTX.set(None);
     let _ = DestroyWindow(window);
 }
 
@@ -442,13 +648,5 @@ mod tests {
         for text in ["Space", "Ctrl", "Ctrl+K+L", "Win+L", "Alt+Shift+"] {
             assert!(accelerator(text).is_err());
         }
-    }
-
-    #[test]
-    fn quiet_zone_is_relative_to_last_known_position() {
-        let anchor = POINT { x: -50, y: 0 };
-        assert!(!moved(anchor, POINT { x: -44, y: 6 }));
-        assert!(moved(anchor, POINT { x: -43, y: 6 }));
-        assert!(moved(anchor, POINT { x: -49, y: -13 }));
     }
 }

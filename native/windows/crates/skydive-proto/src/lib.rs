@@ -41,6 +41,11 @@ pub trait Backend: Sized {
     fn activate(&mut self, on: bool, _cancel: &Cancel) -> Result<()> {
         self.active(on)
     }
+    fn set_driving(&mut self, _driving: bool) -> Result<()> {
+        Ok(())
+    }
+    fn finish_driving_pointer(&mut self) {}
+    fn set_exempt_hwnd(&mut self, _hwnd: isize) {}
     fn poll(&mut self) -> Vec<(&'static str, Value)>; // launcher.event {action,press_id}, computer.input.nack, session.revoked, audio.route, guardian.key
     fn capture(&mut self) -> Result<Frame>;
     fn target_rect(&self) -> Option<[i32; 4]> {
