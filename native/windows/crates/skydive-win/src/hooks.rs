@@ -323,6 +323,7 @@ impl Hooks {
     pub fn new(held: Held) -> Result<Self> {
         let (tasks, rx) = sync_channel(8);
         let (tx, events) = sync_channel(32);
+        let (ready_tx, ready_rx) = sync_channel::<bool>(1);
         let signal = Arc::new(AtomicU8::new(0));
         let driving = Arc::new(AtomicBool::new(false));
         let confirm_pending = Arc::new(AtomicBool::new(false));
@@ -345,6 +346,7 @@ impl Hooks {
                 pump(
                     rx,
                     tx,
+                    ready_tx,
                     state,
                     drv,
                     pending,
@@ -369,6 +371,12 @@ impl Hooks {
             pump_hwnd,
             worker: Some(worker),
         };
+        // Wait for the message-only pump window to initialize (cold Defender binary scans
+        // can delay initial thread/user32 startup past 300ms on first launch).
+        match ready_rx.recv_timeout(Duration::from_millis(3000)) {
+            Ok(true) => {}
+            _ => return Err("takeover_unavailable"),
+        }
         hooks.active(false)?;
         Ok(hooks)
     }
@@ -401,7 +409,7 @@ impl Hooks {
             .try_send((task, send))
             .map_err(|_| "takeover_unavailable")?;
         self.wake_pump();
-        recv.recv_timeout(Duration::from_millis(300))
+        recv.recv_timeout(Duration::from_millis(1000))
             .map_err(|_| "takeover_unavailable")?
     }
 
@@ -506,6 +514,7 @@ impl Drop for Hooks {
 unsafe fn pump(
     rx: Receiver<(Task, Reply)>,
     tx: SyncSender<Event>,
+    ready_tx: SyncSender<bool>,
     signal: Arc<AtomicU8>,
     driving: Arc<AtomicBool>,
     confirm_pending: Arc<AtomicBool>,
@@ -530,6 +539,7 @@ unsafe fn pump(
         None,
         None,
     ) else {
+        let _ = ready_tx.try_send(false);
         return;
     };
     pump_hwnd.store(window.0 as isize, Ordering::SeqCst);
@@ -542,6 +552,7 @@ unsafe fn pump(
         held: held.clone(),
         pointer_filter: PointerMoveFilter::default(),
     }));
+    let _ = ready_tx.try_send(true);
     let mut shortcut = None;
     let mut pressed = None;
     let mut id = 0u64;
@@ -743,5 +754,19 @@ mod tests {
         for text in ["Space", "Ctrl", "Ctrl+K+L", "Win+L", "Alt+Shift+"] {
             assert!(accelerator(text).is_err());
         }
+    }
+
+    #[test]
+    fn hooks_new_waits_for_pump_ready_and_drops_cleanly_without_deadlock() {
+        let held = Held::default();
+        let hooks = Hooks::new(held).expect("Hooks::new waits for input-guard window ready");
+        assert!(hooks.check().is_ok());
+        assert_ne!(hooks.pump_hwnd.load(Ordering::SeqCst), 0);
+        let started = Instant::now();
+        drop(hooks);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "Hooks::drop must exit promptly without deadlocking"
+        );
     }
 }
