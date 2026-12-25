@@ -1,3 +1,4 @@
+pub mod app_match;
 pub mod takeover;
 use skydive_proto as _;
 
@@ -47,6 +48,7 @@ mod win_platform {
         launcher_target: Option<(usize, u32)>,
         interrupted_at: Option<Instant>,
         bounds: Option<[i32; 4]>,
+        peek_display_id: Option<u32>,
         hotkey: bool,
         host: Option<u32>,
         recent: table::Recent,
@@ -74,6 +76,7 @@ mod win_platform {
                 launcher_target: None,
                 interrupted_at: None,
                 bounds: None,
+                peek_display_id: None,
                 hotkey: false,
                 host: None,
                 recent: table::Recent::default(),
@@ -142,6 +145,7 @@ mod win_platform {
 
         fn begin_task(&mut self) {
             self.recent = table::Recent::default();
+            self.peek_display_id = None;
             self.owner = if self.restricted.is_some() {
                 self.restricted.or(self.launcher_target.take())
             } else {
@@ -229,12 +233,55 @@ mod win_platform {
             self.bounds
         }
 
+        fn set_peek_display(&mut self, display_id: Option<u32>) {
+            self.peek_display_id = display_id;
+        }
+
+        fn display_topology(
+            &self,
+            active_display_id: u32,
+            active_rect: [i32; 4],
+            active_scale: f64,
+        ) -> (Vec<Value>, Vec<Value>) {
+            let monitors = startup::enumerate_monitors();
+            if monitors.is_empty() {
+                return (
+                    vec![json!({
+                        "display_id": active_display_id,
+                        "rect": active_rect,
+                        "scale": active_scale,
+                        "is_active": true,
+                        "is_primary": true
+                    })],
+                    Vec::new(),
+                );
+            }
+            let displays = monitors
+                .iter()
+                .map(|m| {
+                    json!({
+                        "display_id": m.display_id,
+                        "rect": m.rect,
+                        "scale": m.scale,
+                        "is_active": m.display_id == active_display_id,
+                        "is_primary": m.is_primary,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let other_wins = if self.restricted.is_none() {
+                startup::enumerate_other_display_windows(active_display_id)
+            } else {
+                Vec::new()
+            };
+            (displays, other_wins)
+        }
+
         fn capture(&mut self) -> Result<Frame> {
             if !self.active {
                 return Err("tcc_denied");
             }
             if self.restricted.is_none() {
-                let target = startup::Target::current_with_mode(true)?;
+                let target = startup::Target::current_with_peek(true, self.peek_display_id)?;
                 self.interrupted_at = None;
                 let before = self.automation.inspect(&target, None, true)?;
                 let mut rgb = self.capture.image(&target)?;

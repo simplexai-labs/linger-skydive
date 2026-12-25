@@ -1,4 +1,5 @@
 //! Session and process checks. Never request elevated access or change the input desktop.
+use serde_json::{json, Value};
 use skydive_proto::Result;
 use std::{
     mem::{size_of, size_of_val},
@@ -8,13 +9,148 @@ use std::{
 use windows::{
     core::{PCWSTR, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT},
+        Foundation::{BOOL, CloseHandle, HANDLE, HWND, LPARAM, POINT, RECT},
         Graphics::{Dwm::*, Gdi::*},
         Security::*,
         System::{RemoteDesktop::*, StationsAndDesktops::*, Threading::*},
         UI::{HiDpi::*, WindowsAndMessaging::*},
     },
 };
+
+#[derive(Clone, Copy, Debug)]
+pub struct MonitorEntry {
+    pub monitor: HMONITOR,
+    pub display_id: u32,
+    pub screen: RECT,
+    pub rect: [i32; 4],
+    pub scale: f64,
+    pub is_primary: bool,
+}
+
+unsafe extern "system" fn collect_monitor_cb(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    if hmon.is_invalid() || data.0 == 0 {
+        return BOOL(1);
+    }
+    let list = &mut *(data.0 as *mut Vec<MonitorEntry>);
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+        return BOOL(1);
+    }
+    let r = info.rcMonitor;
+    let w = r.right - r.left;
+    let h = r.bottom - r.top;
+    if w <= 0 || h <= 0 {
+        return BOOL(1);
+    }
+    let mut dpi_x = 96u32;
+    let mut dpi_y = 96u32;
+    let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+    if dpi_x == 0 {
+        dpi_x = 96;
+    }
+    let raw_id = (hmon.0 as usize as u32).max(1);
+    list.push(MonitorEntry {
+        monitor: hmon,
+        display_id: raw_id,
+        screen: r,
+        rect: [r.left, r.top, w, h],
+        scale: dpi_x as f64 / 96.0,
+        is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+    });
+    BOOL(1)
+}
+
+pub fn enumerate_monitors() -> Vec<MonitorEntry> {
+    let mut list: Vec<MonitorEntry> = Vec::with_capacity(4);
+    unsafe {
+        let ptr = (&mut list as *mut Vec<MonitorEntry>) as isize;
+        let _ = EnumDisplayMonitors(None, None, Some(collect_monitor_cb), LPARAM(ptr));
+    }
+    list.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.rect[0].cmp(&b.rect[0]))
+            .then_with(|| a.rect[1].cmp(&b.rect[1]))
+    });
+    list
+}
+
+pub fn resolve_monitor_by_display_id(
+    monitors: &[MonitorEntry],
+    requested_id: u32,
+) -> Option<MonitorEntry> {
+    if requested_id == 0 {
+        return None;
+    }
+    if let Some(&exact) = monitors.iter().find(|m| m.display_id == requested_id) {
+        return Some(exact);
+    }
+    let idx = (requested_id as usize).checked_sub(1)?;
+    monitors.get(idx).copied()
+}
+
+pub fn enumerate_other_display_windows(active_display_id: u32) -> Vec<Value> {
+    let monitors = enumerate_monitors();
+    if monitors.len() <= 1 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    unsafe {
+        for hwnd in visible_uncloaked_top_windows(0, 32) {
+            if out.len() >= 12 {
+                break;
+            }
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if mon.is_invalid() {
+                continue;
+            }
+            let mon_id = (mon.0 as usize as u32).max(1);
+            if mon_id == active_display_id {
+                continue;
+            }
+            let Ok(pid) = owner(hwnd) else {
+                continue;
+            };
+            let Some(exe) = query_process_exe_lowercase(pid) else {
+                continue;
+            };
+            if protected(&exe)
+                || (exe == "applicationframehost.exe" && frame_host_contains_protected_child(hwnd))
+            {
+                continue;
+            }
+            let mut title_buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut title_buf);
+            if len <= 0 {
+                continue;
+            }
+            let title = String::from_utf16_lossy(&title_buf[..len as usize])
+                .trim()
+                .to_owned();
+            if title.is_empty() || title == "Program Manager" {
+                continue;
+            }
+            let app_stem = exe.trim_end_matches(".exe").to_owned();
+            if app_stem.is_empty() {
+                continue;
+            }
+            out.push(json!({
+                "display_id": mon_id,
+                "app": app_stem,
+                "title": title,
+            }));
+        }
+    }
+    out
+}
 
 pub fn init() -> Result<()> {
     unsafe {
@@ -410,6 +546,10 @@ impl Target {
     }
 
     pub fn current_with_mode(unrestricted: bool) -> Result<Self> {
+        Self::current_with_peek(unrestricted, None)
+    }
+
+    pub fn current_with_peek(unrestricted: bool, peek_display_id: Option<u32>) -> Result<Self> {
         if let Err(err) = interactive() {
             if unrestricted && err == "secure_input" {
                 return Err("privacy_suppressed");
@@ -462,6 +602,29 @@ impl Target {
             };
             let pid = owner(hwnd).unwrap_or_else(|_| GetCurrentProcessId());
             let app = process_name_for_monitor(pid, hwnd)?;
+
+            if let Some(req_id) = peek_display_id {
+                let monitors = enumerate_monitors();
+                if let Some(entry) = resolve_monitor_by_display_id(&monitors, req_id) {
+                    let mut window = entry.screen;
+                    if !raw_fg.is_invalid()
+                        && MonitorFromWindow(raw_fg, MONITOR_DEFAULTTONEAREST) == entry.monitor
+                    {
+                        let _ = GetWindowRect(raw_fg, &mut window);
+                    }
+                    return Ok(Self {
+                        hwnd,
+                        pid,
+                        app,
+                        monitor: entry.monitor,
+                        screen: entry.screen,
+                        window,
+                        scale: entry.scale,
+                        unrestricted: true,
+                    });
+                }
+            }
+
             let mut monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             if monitor.is_invalid() {
                 monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -554,7 +717,7 @@ impl Target {
         ]
     }
     pub fn display(&self) -> u32 {
-        self.monitor.0 as usize as u32
+        (self.monitor.0 as usize as u32).max(1)
     }
 }
 

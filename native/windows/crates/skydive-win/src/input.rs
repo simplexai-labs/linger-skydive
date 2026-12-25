@@ -660,7 +660,14 @@ pub fn execute(
     if verb == "release" {
         return held.up(Button::parse(args)?);
     }
-    let target = Target::current_with_mode(unrestricted)?;
+    let target = Target::current_with_peek(
+        unrestricted,
+        if unrestricted {
+            Some(expected.display_id)
+        } else {
+            None
+        },
+    )?;
     let stale_target = if unrestricted {
         target.scale != expected.scale
             || target.rect() != expected.rect
