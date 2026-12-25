@@ -138,6 +138,149 @@ describe("hands-free search continuation", () => {
     },
   );
 
+  it.each([
+    "before",
+    "after",
+    "correction",
+    "stop",
+    "scope",
+    "expiry",
+    "cosmetic",
+    "replaced",
+  ])("keeps a final isolated through a tentative onset (%s)", async (kind) => {
+    vi.useFakeTimers();
+    try {
+      const { router, start, advance } = fixture();
+      const out: unknown[] = [];
+      let window = "window",
+        binding = "owner";
+      const score = vi.fn(async () => ({
+        choice: "ACT",
+        probabilities: { ACT: 1, WAIT: 0, STOP: 0 },
+      }));
+      const run = (text: string) =>
+        router.routeFinal(
+          text,
+          () => window,
+          score,
+          (d) => out.push(d),
+          undefined,
+          () => binding,
+        );
+      run("搜索一下");
+      start(100);
+      run("下一页");
+      router.onSpeechHold();
+      router.onUtteranceStart();
+      if (kind === "before") router.resolveNoise();
+      await vi.advanceTimersByTimeAsync(100);
+      if (kind !== "before") expect(out).toHaveLength(1);
+      if (kind === "scope" || kind === "cosmetic") window = "renamed";
+      if (kind === "scope") binding = "another owner";
+      if (kind === "correction") run("往左走");
+      if (kind === "stop") run("停");
+      if (kind === "expiry") {
+        advance(3000);
+        await vi.advanceTimersByTimeAsync(2600);
+      }
+      if (kind === "replaced") await router.onTypedText("打开日历");
+      router.resolveNoise();
+      router.resolveNoise();
+      await vi.advanceTimersByTimeAsync(3000);
+      const next =
+        kind === "correction"
+          ? { kind: "ACT", text: "往左走" }
+          : kind === "stop"
+            ? { kind: "STOP", takeover: false }
+            : kind === "scope"
+              ? { kind: "WAIT", pending: "clarify" }
+              : { kind: "ACT", text: "下一页" };
+      expect(out.slice(1)).toEqual(
+        ["expiry", "replaced"].includes(kind) ? [] : [next],
+      );
+      expect(score).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("keeps the original deadline while a short sound precedes the query", () => {
+    const { router, start, finish } = fixture();
+    expect(finish("搜索一下")).toBeUndefined();
+    start(120);
+    router.resolveNoise();
+    start(680);
+    expect(finish("新闻")).toBe("搜索新闻");
+    expect(finish("搜索一下")).toBeUndefined();
+    start(800);
+    router.resolveNoise();
+    start(3000);
+    expect(finish("新闻")).toBe("新闻");
+  });
+  it.each(["jev", "fast", "slow", "refuse", "timeout"])(
+    "limits all L0 fallbacks to three labels (%s)",
+    async (kind) => {
+      vi.useFakeTimers();
+      try {
+        const calls: string[] = [];
+        const model = {
+          async *streamFast() {
+            calls.push("fast");
+            yield kind === "fast" ? "ACT" : "press enter";
+          },
+          async completeSlow() {
+            calls.push("slow");
+            return {
+              content: kind === "slow" ? "ACT" : "click 1 2",
+              elapsedMs: 1,
+            };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 8192;
+          },
+        };
+        const router = new LiveTriggerRouter({ fallbackModel: () => model });
+        const choices: unknown[] = [];
+        const run = (text: string) =>
+          router.routeFinal(
+            text,
+            () => "private",
+            async (q) => {
+              calls.push("jev");
+              expect(Object.keys(q.criteria)).toEqual(["WAIT", "ACT", "STOP"]);
+              if (kind === "timeout")
+                await new Promise((resolve) => setTimeout(resolve, 400));
+              if (kind === "jev" || kind === "timeout")
+                return {
+                  choice: "ACT",
+                  probabilities: { ACT: 1, WAIT: 0, STOP: 0 },
+                };
+              throw Error("offline");
+            },
+            (d) => choices.push(d),
+          );
+        run("搜索一下");
+        router.onUtteranceStart();
+        run("下一页");
+        await vi.advanceTimersByTimeAsync(2500);
+        expect(calls).toEqual(
+          kind === "jev"
+            ? ["jev"]
+            : kind === "fast"
+              ? ["jev", "fast"]
+              : ["jev", "fast", "slow"],
+        );
+        expect(choices.slice(1)).toEqual(
+          ["refuse", "timeout"].includes(kind)
+            ? [{ kind: "WAIT", pending: "clarify" }]
+            : [{ kind: "ACT", text: "下一页" }],
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("does not dispatch a stray query on a different window", () => {
     const { router, start } = fixture();
     const commit = vi.fn(),
@@ -448,3 +591,101 @@ it("does not let a late RMS pause freeze the next task after a hands-free final"
     await host.stop();
   }
 });
+
+it("filters idle backchannels locally but lets a confirmation answer and takeover reach L0", async () => {
+  const decisions: unknown[] = [];
+  const host = new LiveSkydiveHost({
+    logger: {
+      info(event, data) {
+        if (event === "skydive.live.submission") decisions.push(data?.kind);
+      },
+      warn() {},
+      error() {},
+    },
+    dbPath: ":memory:",
+    transport: createInMemoryCompanionTransportPair().hostTransport,
+    navigation: {},
+    targetOs: "macos",
+    enableHostDirectOpen: false,
+    enableLocalScreenCaptureFallback: false,
+    settings: { mode: "drive", voiceMode: "local-live" },
+  });
+  const submit = vi
+    .spyOn(host.loop, "submitTask")
+    .mockImplementation(async () => host.loop.supersededVoice());
+  const confirmation = vi
+    .spyOn(host.executor, "hasPendingConfirmation", "get")
+    .mockReturnValue(false);
+  try {
+    for (const word of ["好", "好的。", "Yeah.", "谢谢", "嗯。"])
+      voice.onTranscript(word);
+    expect(decisions).toEqual([]);
+    confirmation.mockReturnValue(true);
+    voice.onTranscript("好的。");
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    voice.onTranscript("我接管");
+    expect(decisions).toEqual(["ACT", "STOP"]);
+    expect(host.loop.manualOverride).toBe(true);
+  } finally {
+    submit.mockRestore();
+    confirmation.mockRestore();
+    await host.stop();
+  }
+});
+
+it.each([true, false])(
+  "filters an idle echo only for audible replies (spoken=%s)",
+  async (spoken) => {
+    const pair = createInMemoryCompanionTransportPair();
+    const decisions: unknown[] = [];
+    const host = new LiveSkydiveHost({
+      logger: {
+        info(k, data) {
+          if (k === "skydive.live.submission") decisions.push(data?.kind);
+        },
+        warn() {},
+        error() {},
+      },
+      dbPath: ":memory:",
+      transport: pair.hostTransport,
+      navigation: {},
+      targetOs: "macos",
+      enableHostDirectOpen: false,
+      enableLocalScreenCaptureFallback: false,
+      settings: {
+        mode: "drive",
+        voiceMode: "local-live",
+        spokenRepliesEnabled: spoken,
+      },
+      liveModel: {
+        async *streamFast() {
+          yield 'say "已经完成操作"\ndone "ok"\n';
+        },
+        async completeSlow() {
+          throw Error("unexpected");
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 8192;
+        },
+      },
+    });
+    const submit = vi.spyOn(host.loop, "submitTask");
+    const send = vi.spyOn(pair.hostTransport, "sendJson").mockReturnValue(true);
+    try {
+      voice.onTranscript("检查当前进度");
+      await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+      await submit.mock.results[0]!.value;
+      expect(send).toHaveBeenCalledWith("say", {
+        text: "已经完成操作",
+        speak: spoken,
+      });
+      voice.onTranscript("已经完成操作。");
+      expect(decisions).toEqual(spoken ? ["ACT"] : ["ACT", "ACT"]);
+    } finally {
+      submit.mockRestore();
+      send.mockRestore();
+      await host.stop();
+    }
+  },
+);

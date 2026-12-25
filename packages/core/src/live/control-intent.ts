@@ -214,7 +214,7 @@ function scopedRequest(text: string): Intent | undefined {
   // name only as a noun, never a second instruction or a negated delegation.
   const compact = clause.replace(/[ \t呃嗯哦]/gu, "");
   const match =
-    /^((?:我就(?=你)|请|麻烦|现在|你|帮我|直接|开始|自己|自主|自动|来){0,10})(操作|操控|控制|驾驶|移动|走动|接管|接手|玩)(一把|一轮|一局|一段|一会儿?)?(?:这个|那个|当前的?)?(?:([\p{L}\d]{0,24}?)(活动|场景|练习|模拟|游戏))?(?:吧|啊)?$/u.exec(
+    /^((?:我就(?=你)|请|麻烦|现在|你|帮我|直接|开始|继续|接着|自己|自主|自动|来){0,10})(操作|操控|控制|驾驶|移动|走动|接管|接手|玩)(一把|一轮|一局|一段|一会儿?)?(?:这个|那个|当前的?)?(?:([\p{L}\d]{0,24}?)(活动|场景|练习|模拟|游戏))?(?:吧|啊)?$/u.exec(
       compact,
     );
   if (!match) return;
@@ -261,7 +261,13 @@ export function controlRequest(
     .normalize("NFKC")
     .trim()
     .replace(/[。!！]+$/u, "");
-  const scoped = scopedRequest(text);
+  // A choice followed by an independently explicit delegation retains
+  // the continuing goal. A choice alone can never grant that authority.
+  const split =
+    /^(?:请)?(?:你)?(?:自己|随意|随便)(?:选择|决定|挑选|选)[,，] *(?:然后)?(.+)$/u.exec(
+      text,
+    );
+  const scoped = scopedRequest(split?.[1] ?? text);
   if (scoped) return scoped;
   const question =
     text.startsWith("你能不能") ||
@@ -432,7 +438,7 @@ export async function confirmHandoff(
   return result?.choice === "auto" ? result.route : undefined;
 }
 
-async function classify(
+export async function classify(
   cue: string,
   criteria: Record<string, string>,
   instructions: string,
@@ -466,6 +472,7 @@ async function classify(
     { role: "user", content: cue },
   ];
   for (const route of ["fast", "slow"] as const) {
+    signal.throwIfAborted();
     const budget = AbortSignal.any([
       signal,
       AbortSignal.timeout(route === "fast" ? 1200 : 2000),

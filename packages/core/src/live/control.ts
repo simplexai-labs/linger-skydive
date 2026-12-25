@@ -366,6 +366,39 @@ async function chooseKey(
 export class ControlSession {
   #context?: Context;
   #phase?: AbortController;
+  #speechRevision = 0;
+  #hold?: { released: Promise<void>; release: () => void };
+  get pending() {
+    return !!this.#phase && !this.#phase.signal.aborted;
+  }
+  // RMS and VAD can both report the same sound. Freeze this one task
+  // without granting new authority or ever re-submitting its original text.
+  suspendForSpeech() {
+    const phase = this.#phase;
+    if (!phase || phase.signal.aborted || this.#hold) return;
+    this.#speechRevision++;
+    let wake!: () => void;
+    const released = new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+    const expire = setTimeout(() => {
+      if (this.#phase === phase) this.yieldControl();
+    }, 2500);
+    expire.unref?.();
+    const release = () => {
+      clearTimeout(expire);
+      phase.signal.removeEventListener("abort", release);
+      if (this.#hold?.release === release) this.#hold = undefined;
+      wake();
+    };
+    this.#hold = { released, release };
+    phase.signal.addEventListener("abort", release, { once: true });
+  }
+  resolveSpeech(noise: boolean) {
+    if (!this.#hold) return;
+    if (noise) this.#hold.release();
+    else this.yieldControl();
+  }
   get active() {
     return !!this.#context;
   }
@@ -433,7 +466,10 @@ export class ControlSession {
     const phase = new AbortController();
     this.#phase = phase;
     const signal = AbortSignal.any([outer, phase.signal]);
-    const check = () => {
+    const cancel = () => phase.abort();
+    outer.addEventListener("abort", cancel, { once: true });
+    const check = async () => {
+      while (this.#hold && !signal.aborted) await this.#hold.released;
       signal.throwIfAborted();
       if (!io.allowed()) throw new Error("control_unavailable");
     };
@@ -456,7 +492,7 @@ export class ControlSession {
         request: Extract<NonNullable<typeof intent>, { kind: "semantic" }>,
       ) => {
         const op = await resolveOperator(request, io.score, io.model, signal);
-        check();
+        await check();
         io.note("operator", {
           kind: op?.kind ?? "uncertain",
           route: op?.route,
@@ -467,7 +503,7 @@ export class ControlSession {
         const op = await decide(intent);
         if (op?.kind !== "auto") return pause("control_ambiguous");
         const next = await io.activate?.(destination, frame, signal);
-        check();
+        await check();
         if (!next || next.secureInput || !next.capturePid)
           return pause("control_target_changed");
         // A requested switch is a new binding, never a transfer of the
@@ -491,20 +527,20 @@ export class ControlSession {
         // veto a change of owner, but can never authorize input by itself.
         const anchor = expected ?? io.anchor?.(candidate);
         let bound = await io.scope(candidate, signal, expected);
-        check();
+        await check();
         if (anchor && bound && anchor !== bound) return;
         if (!bound && !expected) expected = anchor ?? io.anchor?.(candidate);
         // Only an unbound session may select another capture display.
         // The window seen on the original AX scan must still be present.
         if (!bound && !expected && io.locate) {
           const target = await io.locate(candidate, signal);
-          check();
+          await check();
           if (target) {
             origin = candidate = target.frame;
             if (!compatible(candidate)) return;
             expected = target.scope;
             bound = await io.scope(candidate, signal, expected);
-            check();
+            await check();
           }
         }
         if (!bound && expected && io.canRefresh?.(candidate, expected)) {
@@ -512,7 +548,7 @@ export class ControlSession {
           let next = io.frames.latest();
           if (!next || next.companionSeq <= candidate.companionSeq) {
             await io.frames.waitFresh(candidate.ts, 100);
-            check();
+            await check();
             next = io.frames.latest();
           }
           if (
@@ -524,7 +560,7 @@ export class ControlSession {
           ) {
             candidate = next;
             bound = await io.scope(candidate, signal, expected);
-            check();
+            await check();
             io.note("rebind", { matched: bound === expected });
           }
         }
@@ -586,7 +622,7 @@ export class ControlSession {
           io.model,
           signal,
         );
-        check();
+        await check();
         io.note("handoff", { route: route ?? "uncertain" });
         if (!route) return pause("control_ambiguous");
       }
@@ -672,7 +708,7 @@ export class ControlSession {
         // observation of the same target, never extend the lifetime of a plan.
         if (io.now() - next.ts > 1800) {
           await io.frames.waitFresh(next.ts, 330);
-          check();
+          await check();
           const fresh = io.frames.latest();
           if (
             !fresh ||
@@ -693,12 +729,29 @@ export class ControlSession {
         this.reset();
         return pause("control_target_changed");
       }
+      let plannedRevision = this.#speechRevision;
       while (
         io.now() < deadline &&
         steps < 100 &&
         (!run || run.remaining > 0)
       ) {
-        check();
+        await check();
+        // Do not replay a previously dispatched hold, menu choice, or app
+        // launch. Drop any unused visual continuation across a speech gap.
+        if (plannedRevision !== this.#speechRevision) {
+          continuation = undefined;
+          const interrupted = current;
+          if (
+            (io.frames.latest()?.companionSeq ?? 0) <= interrupted.companionSeq
+          ) {
+            await io.frames.waitFresh(interrupted.ts, 330);
+            await check();
+          }
+          if (!(await refresh())) return pause("control_target_changed");
+          if (current.companionSeq <= interrupted.companionSeq)
+            return pause("control_no_feedback");
+          plannedRevision = this.#speechRevision;
+        }
         const requested =
           directions[0] ??
           (moving?.sustained ? moving.directions.at(-1) : undefined);
@@ -731,7 +784,7 @@ export class ControlSession {
         }
         if (!key && requested && ctx.keys) {
           key = await chooseKey(io.score, ctx.keys, requested, signal);
-          check();
+          await check();
           route = "jev";
         }
         if (!key && requested && !ctx.keys) {
@@ -763,7 +816,8 @@ export class ControlSession {
             false,
             allowEntry,
           );
-          check();
+          await check();
+          if (plannedRevision !== this.#speechRevision) continue;
           if (!plan || repeatsFailedMove(plan)) {
             route = "slow";
             if (!(await refresh())) {
@@ -781,14 +835,14 @@ export class ControlSession {
               allowEntry,
             );
           }
-          check();
+          await check();
           if (!plan) return pause("control_ambiguous");
           if (repeatsFailedMove(plan)) return pause("motion_blocked");
           if ("status" in plan) {
             if (plan.status === "wait" && ++waits <= 3) {
               const seq = current.companionSeq;
               await io.frames.waitFresh(current.ts, 400);
-              check();
+              await check();
               if (!(await refresh())) {
                 this.reset();
                 return pause("control_target_changed");
@@ -820,7 +874,7 @@ export class ControlSession {
           if ("entry" in plan) {
             const observed = current;
             await io.frames.waitFresh(observed.ts, 400);
-            check();
+            await check();
             if (
               !(await refresh()) ||
               current.companionSeq <= observed.companionSeq
@@ -838,7 +892,7 @@ export class ControlSession {
               true,
               true,
             );
-            check();
+            await check();
             if (
               !verify ||
               !("entry" in verify) ||
@@ -872,13 +926,13 @@ export class ControlSession {
             )
               return pause("control_no_feedback");
             let verified = await visual(io, current, ctx, signal, last);
-            check();
+            await check();
             // Silence or malformed JSON is not a veto. Slow may inspect one
             // newer frame, never override a contrary scene or add an action.
             if (!verified) {
               const missed = current.companionSeq;
               await io.frames.waitFresh(current.ts, 400);
-              check();
+              await check();
               if (!(await refresh()) || current.companionSeq <= missed)
                 return pause("control_no_feedback");
               io.note("replan", { reason: "missing_verification" });
@@ -891,7 +945,7 @@ export class ControlSession {
                 undefined,
                 true,
               );
-              check();
+              await check();
             }
             if (
               !verified ||
@@ -938,7 +992,13 @@ export class ControlSession {
           this.reset();
           return pause("control_target_changed");
         }
-        check();
+        await check();
+        if (plannedRevision !== this.#speechRevision) {
+          // An onset while vision was busy invalidates its proposal even
+          // when the very same window is still frontmost after the noise.
+          io.note("replan", { reason: "speech_gap" });
+          continue;
+        }
         if (
           route === "continuation" &&
           (current.companionSeq !== plannedOn.companionSeq ||
@@ -977,7 +1037,7 @@ export class ControlSession {
           signal,
           scope,
         );
-        check();
+        await check();
         if (!result.ok || result.error)
           return pause(result.error ?? "control_rejected");
         ctx.at = io.now();
@@ -990,7 +1050,7 @@ export class ControlSession {
           latest.companionSeq <= before.companionSeq
         ) {
           await io.frames.waitFresh(result.finishedAt, 330);
-          check();
+          await check();
         }
         if (!(await refresh())) {
           this.reset();
@@ -1024,7 +1084,7 @@ export class ControlSession {
             if (evidence !== "changed")
               return pause("control_choice_unverified");
             const next = await visual(io, current, ctx, signal, last);
-            check();
+            await check();
             if (
               !next ||
               !(
@@ -1086,7 +1146,11 @@ export class ControlSession {
           : "control_error",
       );
     } finally {
-      if (this.#phase === phase) this.#phase = undefined;
+      outer.removeEventListener("abort", cancel);
+      if (this.#phase === phase) {
+        this.#hold?.release();
+        this.#phase = undefined;
+      }
     }
   }
 }

@@ -17,6 +17,8 @@ import {
 import { isSpokenStop } from "../voice/voice-intent-router.js";
 import type { JevScorer } from "./decision-cascade.js";
 import { controlRequest } from "./control.js";
+import { classify } from "./control-intent.js";
+import { validDistribution } from "./decision-cascade.js";
 import { searchRequest } from "./search-request.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
@@ -27,6 +29,7 @@ import type {
   LiveLogger,
   LiveLoopState,
   LiveMetricsSink,
+  LiveModel,
   LiveTaskCompletedEvent,
   LiveTaskSource,
 } from "./types.js";
@@ -75,6 +78,7 @@ export interface LiveTriggerRouterOptions {
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
   readonly canDispatchVoice?: () => boolean;
+  readonly fallbackModel?: () => LiveModel;
   /** Return true only for a confirmed instant action. Void executors cannot trim a goal. */
   readonly instantExecutor?: (
     command: LiveCommand,
@@ -390,6 +394,7 @@ export class LiveTriggerRouter {
   readonly #clock: LiveClock;
   readonly #instantExecutor: LiveTriggerRouterOptions["instantExecutor"];
   readonly #canDispatchVoice?: () => boolean;
+  readonly #fallbackModel?: () => LiveModel;
   readonly #launchGuard = new VoiceLaunchGuard();
   #instantAbort?: AbortController;
   #cutover?: Promise<void>;
@@ -413,7 +418,13 @@ export class LiveTriggerRouter {
 
   // A final that lacks its search term is not executable. Remember only
   // the scope and timing, never a query, audio, or partial transcript.
-  #classifying?: AbortController;
+  // The final owns the decision, not the next VAD segment. An onset
+  // freezes delivery until confirmed speech supersedes it or noise clears.
+  #classifying?: {
+    controller: AbortController;
+    held: boolean;
+    flush: () => void;
+  };
   #pendingSearch?: {
     scope: string;
     at: number;
@@ -439,6 +450,7 @@ export class LiveTriggerRouter {
     this.#clock = options.clock ?? Date.now;
     this.#instantExecutor = options.instantExecutor;
     this.#canDispatchVoice = options.canDispatchVoice;
+    this.#fallbackModel = options.fallbackModel;
     this.#onArchiveOnlyFrame = options.onArchiveOnlyFrame;
     this.#queryUserSpeaking = options.isUserSpeaking;
     this.#queryAsrInFlight = options.isAsrInFlight;
@@ -480,7 +492,7 @@ export class LiveTriggerRouter {
   }
 
   #cancelClassification(reason = "cleared") {
-    const ac = this.#classifying;
+    const ac = this.#classifying?.controller;
     if (!ac) return;
     this.#classifying = undefined;
     ac.abort();
@@ -495,6 +507,7 @@ export class LiveTriggerRouter {
     score: JevScorer | undefined,
     commit: (choice: Submission) => void,
     spokenStop?: boolean,
+    stableTarget?: () => string,
   ) {
     this.#cancelClassification("new_final");
     const raw = text.trim().replace(/[。！!.]+$/u, "");
@@ -536,75 +549,135 @@ export class LiveTriggerRouter {
     ) {
       this.clearPendingSearch();
       const ac = new AbortController();
-      this.#classifying = ac;
-      const id = this.#utteranceId;
-      const finish = (decision: Submission) => {
+      const stable = stableTarget?.();
+      const wait: Submission = { kind: "WAIT", pending: "clarify" };
+      const startedAt = this.#clock();
+      let result: Submission | undefined;
+      const flush = () => {
+        const pending = this.#classifying;
         if (
-          ac.signal.aborted ||
-          id !== this.#utteranceId ||
-          this.#classifying !== ac
+          pending?.controller !== ac ||
+          pending.held ||
+          !result ||
+          ac.signal.aborted
         )
           return;
+        // Consume before callbacks. A callback can synchronously stop the
+        // session, enqueue a newer final, or change the active window.
         this.#classifying = undefined;
-        if (scope() !== bound) {
+        ac.abort();
+        const current = scope();
+        const age = this.#clock() - startedAt;
+        if (
+          !current ||
+          age < 0 ||
+          age > 2400 ||
+          (current !== bound &&
+            !(result.kind === "ACT" && stable && stableTarget?.() === stable))
+        ) {
           this.#logger?.info("skydive.live.submission_cancelled", {
-            reason: "scope_changed",
+            reason: current !== bound ? "scope_changed" : "expired",
           });
-          // A still-current utterance lost its target. Report uncertainty
-          // exactly once without executing or splicing into a new window.
-          commit({ kind: "WAIT", pending: "clarify" });
+          commit(wait);
           return;
         }
-        commit(decision);
+        commit(result);
       };
-      const wait: Submission = { kind: "WAIT", pending: "clarify" };
-      if (!score) {
-        finish(wait);
-        return;
-      }
-      const deadline = setTimeout(() => {
-        finish(wait);
-        ac.abort();
-      }, 240);
-      deadline.unref?.();
-      void Promise.resolve()
-        .then(() => {
-          ac.signal.throwIfAborted();
-          return score(
-            {
-              state: { app: "待补全搜索", goal: raw },
-              instructions:
-                "只看本句能否独立操作。方向、翻页、页面导航等有明确动作或目的地的请求是独立指令。只说继续、重来、等待或语义不明时等待。明确取消则停止。",
-              criteria: {
-                WAIT: "缺少动作或仅要求等待",
-                ACT: "有明确独立目标的动作，包括移动或页面导航",
-                STOP: "明确终止任务",
+      this.#classifying = { controller: ac, held: false, flush };
+      const finish = (decision: Submission) => {
+        if (result || ac.signal.aborted) return;
+        result = decision;
+        flush();
+      };
+      // Retain at most one result until a short sound has been resolved.
+      // No final can run on a timer while the user is still speaking.
+      const expiry = setTimeout(() => {
+        if (this.#classifying?.controller !== ac) return;
+        if (this.#classifying.held)
+          this.#cancelClassification("speech_timeout");
+        else finish(wait);
+      }, 2400);
+      expiry.unref?.();
+      ac.signal.addEventListener("abort", () => clearTimeout(expiry), {
+        once: true,
+      });
+      const criteria = {
+        WAIT: "缺少动作或仅要求等待",
+        ACT: "有明确独立目标的动作，包括移动或页面导航",
+        STOP: "明确终止任务",
+      };
+      const instructions =
+        "只看本句能否独立操作。方向、翻页、页面导航等有明确动作或目的地的请求是独立指令。只说继续、重来、等待或语义不明时等待。明确取消则停止。";
+      const accept = (choice?: string) => {
+        if (choice === "STOP" && /停|算了/u.test(raw))
+          finish({ kind: "STOP", takeover: false });
+        else if (choice === "ACT" && independentNavigation.test(raw))
+          finish({ kind: "ACT", text });
+        else finish(wait);
+      };
+      // A scorer that ignores abort must not win against a later fallback.
+      // Both model tiers receive only this public, closed vocabulary.
+      const scoring = new AbortController();
+      let settled = false;
+      const fallback = () => {
+        if (settled || ac.signal.aborted) return;
+        settled = true;
+        scoring.abort();
+        if (
+          !this.#fallbackModel ||
+          !independentNavigation.test(raw) ||
+          !scope()
+        )
+          return finish(wait);
+        void classify(
+          raw,
+          criteria,
+          instructions,
+          undefined,
+          this.#fallbackModel(),
+          ac.signal,
+        )
+          .then((r) => accept(r?.choice))
+          .catch(() => finish(wait));
+      };
+      if (!score) fallback();
+      else {
+        const deadline = setTimeout(fallback, 240);
+        deadline.unref?.();
+        ac.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(deadline);
+            scoring.abort();
+          },
+          { once: true },
+        );
+        void Promise.resolve()
+          .then(() => {
+            scoring.signal.throwIfAborted();
+            return score(
+              {
+                state: { app: "待补全搜索", goal: raw },
+                instructions,
+                criteria,
               },
-            },
-            ac.signal,
-          );
-        })
-        .then(({ choice, probabilities: p }) => {
-          const keys = ["WAIT", "ACT", "STOP"];
-          if (
-            !keys.includes(choice) ||
-            Object.keys(p).length !== 3 ||
-            !keys.every(
-              (k) => Number.isFinite(p[k]) && p[k]! >= 0 && p[k]! <= 1,
-            ) ||
-            Math.abs(keys.reduce((s, k) => s + p[k]!, 0) - 1) > 0.001 ||
-            p[choice]! < 0.9
-          )
-            return finish(wait);
-          // The scorer cannot authorize a resumption, repeat, or splice.
-          if (choice === "STOP" && /停|算了/u.test(raw))
-            finish({ kind: "STOP", takeover: false });
-          else if (choice === "ACT" && independentNavigation.test(raw))
-            finish({ kind: "ACT", text });
-          else finish(wait);
-        })
-        .catch(() => finish(wait))
-        .finally(() => clearTimeout(deadline));
+              scoring.signal,
+            );
+          })
+          .then(({ choice, probabilities }) => {
+            if (settled || ac.signal.aborted) return;
+            if (
+              !Object.hasOwn(criteria, choice) ||
+              !validDistribution(criteria, probabilities) ||
+              probabilities[choice]! < 0.9
+            )
+              return fallback();
+            settled = true;
+            accept(choice);
+          })
+          .catch(fallback)
+          .finally(() => clearTimeout(deadline));
+      }
       return;
     }
     const request = this.resolveSpokenSearch(text, bound);
@@ -679,16 +752,31 @@ export class LiveTriggerRouter {
     return (pending.web ? "在浏览器里搜索" : "搜索") + text;
   }
 
-  // Companion RMS and host VAD can report the same onset. Interrupt
-  // pending work on either signal, but count only a VAD start as a segment.
+  // Only a confirmed non-speech event can release a parked result. It
+  // cannot recreate a cancelled result or extend a pending search window.
+  resolveNoise() {
+    // A dismissed partial must not launch anything after the hold ends.
+    this.#launchGuard.finish();
+    this.#instantAbort?.abort();
+    this.#queuedPartial = undefined;
+    if (this.#pendingSearch) this.#pendingSearch.started = undefined;
+    const decision = this.#classifying;
+    if (decision?.held) {
+      decision.held = false;
+      decision.flush();
+    }
+  }
+
+  // Companion RMS and host VAD can report the same onset. Count only a
+  // VAD start as a new segment, keep pending finals across either signal.
   onSpeechHold(): void {
-    this.#cancelClassification("speech_onset");
+    if (this.#classifying) this.#classifying.held = true;
     this.#instantAbort?.abort();
     this.#launchGuard.finish();
   }
 
   onUtteranceStart(): void {
-    this.#cancelClassification("new_utterance");
+    if (this.#classifying) this.#classifying.held = true;
     const pending = this.#pendingSearch;
     if (pending) {
       const now = this.#clock();

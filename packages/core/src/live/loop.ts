@@ -399,16 +399,43 @@ export class LiveLoop {
   get controlActive() {
     return this.#control.active;
   }
+  suspendControlForSpeech() {
+    this.#control.suspendForSpeech();
+  }
+  resolveControlSpeech(noise: boolean) {
+    this.#control.resolveSpeech(noise);
+  }
+  get voiceDecisionModel() {
+    return this.#model;
+  }
+  // A task may finish naturally while a final is being scored. A new
+  // task, cancellation, manual takeover or close must invalidate it.
+  #completedTaskId?: string;
+  voiceSubmissionGuard() {
+    const taskId = this.activeTaskId;
+    const ticket = this.#submissionTicket;
+    return () =>
+      !this.#closed &&
+      ticket === this.#submissionTicket &&
+      (this.activeTaskId === taskId ||
+        (!!taskId &&
+          !this.activeTaskId &&
+          this.#completedTaskId === taskId &&
+          !this.#authority.manual));
+  }
   handlesControlPartial(text: string) {
     return (
       this.controlActive ||
+      this.#control.pending ||
       (this.#os === "macos" &&
         !!this.#cascade &&
         this.#controlEnabled() &&
         (!!controlRequest(text) ||
           // A bare direction can still become steering. A longer phrase
           // must match a whole control request, not just its first syllables.
-          /^(?:往|向|朝)[上下左右](?:边|面|方)?(?:走|移|移动|跑)?[。.!！]?$/u.test(text.trim())))
+          /^(?:往|向|朝)[上下左右](?:边|面|方)?(?:走|移|移动|跑)?[。.!！]?$/u.test(
+            text.trim(),
+          )))
     );
   }
   interruptControl() {
@@ -1609,6 +1636,8 @@ export class LiveLoop {
     const totalMs = Math.max(0, this.#clock() - startedAt);
     this.#metrics?.recordTaskTotal?.(totalMs);
 
+    if (kind === "task")
+      this.#completedTaskId = status === "completed" ? taskId : undefined;
     if (this.#activeRun === handle) {
       this.#activeRun = undefined;
     }

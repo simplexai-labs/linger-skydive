@@ -1667,3 +1667,32 @@ it("remembers an ineffective click through Slow and a switch away and back", asy
     await loop.close();
   }
 });
+
+it("allows an outstanding final after ordinary completion only until the next task or stop", async () => {
+  const clock = new FakeClock(),
+    model = new FakeModel(),
+    executor = new FakeExecutor(clock);
+  const loop = new LiveLoop({
+    model,
+    executor,
+    frames: new FakeFrameSource(clock),
+    clock: clock.fn,
+    sleep: fastSleep(clock),
+  });
+  const guards: (() => boolean)[] = [];
+  loop.on((e) => {
+    if (e.type === "task.started") guards.push(loop.voiceSubmissionGuard());
+  });
+  try {
+    model.enqueueFast(['say "ok"\ndone\n'], ['say "ok"\ndone\n']);
+    await loop.submitTask("first");
+    expect(guards[0]!()).toBe(true);
+    await loop.submitTask("second");
+    expect(guards[0]!()).toBe(false);
+    expect(guards[1]!()).toBe(true);
+    await loop.stop("user_takeover");
+    expect(guards[1]!()).toBe(false);
+  } finally {
+    await loop.close();
+  }
+});

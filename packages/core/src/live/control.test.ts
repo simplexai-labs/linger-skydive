@@ -1396,3 +1396,63 @@ it.each(["switch", "front", "wrong", "prepared", "lost"])(
     }
   },
 );
+
+it.each(["noise", "takeover", "focus", "cancel", "lost", "stale"])(
+  "revalidates a pending autonomous plan on %s",
+  async (kind) => {
+    const { session, io, run, events, change } = rig();
+    let frame = io.frames.latest()!;
+    io.frames.latest = () => frame;
+    io.frames.waitFresh = async () => ({ frame, fresh: false });
+    const score = vi.fn(async () => ({
+      choice: "auto",
+      probabilities: { auto: 1, plan: 0 },
+    }));
+    io.score = score;
+    let paused!: () => void;
+    const ready = new Promise<void>((r) => (paused = r));
+    let calls = 0;
+    io.model.streamFast = async function* () {
+      if (++calls === 1) {
+        session.suspendForSpeech();
+        session.suspendForSpeech();
+        paused();
+        yield '{"surface":"interactive","scene":"active","axis":"left","ms":300}';
+      } else if (calls === 2)
+        yield '{"surface":"interactive","scene":"active","axis":"right","ms":300}';
+      else yield '{"scene":"ended"}';
+    };
+    const task = run("你自己操控这个模拟");
+    await ready;
+    expect(events).toEqual([]);
+    if (kind === "takeover") session.yieldControl();
+    if (kind === "cancel") session.interrupt();
+    if (kind === "focus") change();
+    if (kind !== "stale") frame = scene(frame.seq + 1);
+    session.resolveSpeech(kind !== "lost");
+    session.resolveSpeech(true);
+    await task;
+    if (kind === "lost") expect(session.mode).toBe("directed");
+    expect(events).toEqual(kind === "noise" ? ["hold_key right 300"] : []);
+    expect(score).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("revokes autonomy if a speech hold never resolves", async () => {
+  vi.useFakeTimers();
+  try {
+    const { session, run, io, events } = rig();
+    io.model.streamFast = async function* () {
+      session.suspendForSpeech();
+      yield '{"surface":"interactive","scene":"active","axis":"left","ms":300}';
+    };
+    const task = run("自己玩");
+    await vi.advanceTimersByTimeAsync(2501);
+    session.resolveSpeech(true);
+    expect((await task)?.reason).toBe("control_interrupted");
+    expect(session.mode).toBe("directed");
+    expect(events).toEqual([]);
+  } finally {
+    vi.useRealTimers();
+  }
+});
