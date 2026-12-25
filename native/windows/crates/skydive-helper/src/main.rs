@@ -85,6 +85,13 @@ fn line(reader: &mut impl BufRead) -> Result<Value> {
     }
 }
 
+/// Sized for 50 Hz `20 ms` WASAPI mic streaming (`poll_mic` drains up to 32 chunks per tick
+/// plus JPEG/JSON frame records during a 200-400 ms WGC + UIA capture) while still bounding
+/// memory if a host genuinely stalls.
+const STDOUT_QUEUE_CAP: usize = 256;
+/// Sized for multi-second `20 ms` TTS PCM16 bursts streamed from the host over stdin.
+const STDIN_QUEUE_CAP: usize = 512;
+
 // Never let a stalled host block polling, release or shutdown. The single
 // writer serializes complete records. Saturation closes the session instead
 // of dropping a receipt or leaving a modifier held.
@@ -112,7 +119,7 @@ fn start<B: Backend>() -> Result<()> {
     }
     let mut backend = B::new()?;
     let epoch = Arc::new(AtomicU64::new(1));
-    let (tx, rx) = mpsc::sync_channel(64);
+    let (tx, rx) = mpsc::sync_channel(STDIN_QUEUE_CAP);
     std::thread::spawn(move || {
         while let Ok(pkt) = read_packet(&mut reader) {
             let msg = match pkt {
@@ -138,7 +145,7 @@ fn start<B: Backend>() -> Result<()> {
         }
         epoch.fetch_add(1, Ordering::SeqCst);
     });
-    let (queue, records) = mpsc::sync_channel::<Vec<u8>>(8);
+    let (queue, records) = mpsc::sync_channel::<Vec<u8>>(STDOUT_QUEUE_CAP);
     let (complete, done) = mpsc::channel();
     std::thread::spawn(move || {
         let mut out = io::stdout().lock();
@@ -185,5 +192,32 @@ fn main() {
     if let Err(reason) = result {
         eprintln!("skydive: {reason}");
         std::process::exit(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_queue_absorbs_50hz_mic_and_frame_burst_without_false_closed() {
+        let (queue, records) = mpsc::sync_channel::<Vec<u8>>(STDOUT_QUEUE_CAP);
+        let mut out = Output {
+            queue,
+            record: Vec::new(),
+        };
+        let mic_chunk = [0u8; 960];
+        // Simulate a 32-chunk `poll_mic()` drain + frame.meta + JPEG + ax.table in one tick
+        // before the stdout consumer thread gets scheduled.
+        for seq in 1..=32u32 {
+            runtime::write_image(&mut out, 2, 1000.0, seq, &mic_chunk)
+                .expect("50Hz mic burst must not overflow STDOUT_QUEUE_CAP");
+        }
+        for seq in 1..=4u32 {
+            writeln!(&mut out, "{{\"seq\":{seq}}}").unwrap();
+            out.flush().expect("JSON metadata burst must not overflow");
+        }
+        let drained: Vec<Vec<u8>> = records.try_iter().collect();
+        assert_eq!(drained.len(), 36);
     }
 }
