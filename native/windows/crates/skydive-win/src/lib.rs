@@ -43,6 +43,7 @@ mod win_platform {
         audio: audio::AudioEngine,
         hud: overlay::HudOverlay,
         capsule: Option<capsule::CapsuleUi>,
+        capsule_exempt_bound: bool,
         routes: Receiver<&'static str>,
         last_route: Option<&'static str>,
         active: bool,
@@ -66,6 +67,7 @@ mod win_platform {
             let restricted = std::env::var_os("SKYDIVE_RESTRICT_WINDOW")
                 .map(|v| parse_window(v.to_str().ok_or("invalid_window")?))
                 .transpose()?;
+            let mut capsule_exempt_bound = false;
             let capsule = if restricted.is_none()
                 && std::env::var_os("SKYDIVE_DISABLE_CAPSULE").is_none()
             {
@@ -73,6 +75,7 @@ mod win_platform {
                 let hwnd = ui.hwnd();
                 if hwnd != 0 {
                     hooks.set_exempt_hwnd(hwnd);
+                    capsule_exempt_bound = true;
                 }
                 Some(ui)
             } else {
@@ -86,6 +89,7 @@ mod win_platform {
                 audio: audio::AudioEngine::new(),
                 hud: overlay::HudOverlay::new(),
                 capsule,
+                capsule_exempt_bound,
                 routes: audio::watch(),
                 last_route: None,
                 active: false,
@@ -231,6 +235,15 @@ mod win_platform {
         }
 
         fn poll(&mut self) -> Vec<(&'static str, Value)> {
+            if !self.capsule_exempt_bound {
+                if let Some(ref cap) = self.capsule {
+                    let hwnd = cap.hwnd();
+                    if hwnd != 0 {
+                        self.hooks.set_exempt_hwnd(hwnd);
+                        self.capsule_exempt_bound = true;
+                    }
+                }
+            }
             let mut events = self.hooks.poll();
             if events.iter().any(|(k, _)| *k == "computer.input.nack") {
                 self.driving = false;
@@ -256,7 +269,13 @@ mod win_platform {
                 if self.last_route != Some(route) {
                     self.last_route = Some(route);
                     self.audio.set_route(route);
-                    events.push(("audio.route", json!({"route":route})));
+                    events.push((
+                        "audio.route",
+                        json!({
+                            "route": route,
+                            "aec_full_duplex": route == "speaker" && self.audio.has_aec3(),
+                        }),
+                    ));
                 }
             }
             events.extend(self.audio.poll_events());
@@ -306,7 +325,7 @@ mod win_platform {
                 })
                 .collect::<Vec<_>>();
             let other_wins = if self.restricted.is_none() {
-                startup::enumerate_other_display_windows(active_display_id)
+                startup::enumerate_other_display_windows(&monitors, active_display_id)
             } else {
                 Vec::new()
             };

@@ -7,6 +7,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// Typed inbound packet delivered from stdin reader thread into `runtime::run`,
+/// avoiding per-byte `serde_json::Value` array allocations for binary TTS PCM16 payloads.
+pub enum Inbound {
+    Json(Value),
+    Binary { kind: u8, payload: Vec<u8> },
+}
+
 // Captures and command receipts must share a clock. Wall time is only
 // for wire timestamps and can jump during a session.
 pub fn monotonic_ms() -> f64 {
@@ -202,6 +209,7 @@ impl Session {
         self.standalone_drive_deadline = None;
         b.release_checked()?;
         b.set_confirm_pending(false);
+        b.set_peek_display(None);
         self.pending_confirm = None;
         self.approved_guardian = None;
         self.history.clear();
@@ -496,14 +504,15 @@ impl Session {
                 "audio.route" => {
                     if let Some(route) = data["route"].as_str() {
                         self.audio_route = Some(route.to_owned());
-                        w.send(
-                            "audio.playback_state",
-                            json!({
-                                "playing": self.tts_speaking,
-                                "route": route,
-                                "playback_gen": self.playback_gen,
-                            }),
-                        )?;
+                        let mut payload = json!({
+                            "playing": self.tts_speaking,
+                            "route": route,
+                            "playback_gen": self.playback_gen,
+                        });
+                        if let Some(aec) = data["aec_full_duplex"].as_bool() {
+                            payload["aec_full_duplex"] = json!(aec);
+                        }
+                        w.send("audio.playback_state", payload)?;
                     }
                 }
                 "launcher.event" => {
@@ -660,6 +669,7 @@ impl Session {
             .is_some_and(|prev| !prev.frame.same_display(&f))
         {
             let keep_turn = self.turn_active;
+            self.cancel_pending_confirm(b, w, true)?;
             self.reset(b)?;
             self.turn_active = keep_turn;
         } else if self.window_only
@@ -931,7 +941,7 @@ impl Session {
 pub fn run(
     b: &mut impl Backend,
     token: &str,
-    rx: Receiver<(Value, Cancel, f64)>,
+    rx: Receiver<(Inbound, Cancel, f64)>,
     out: &mut impl Write,
 ) -> Result<()> {
     let mut w = Wire { out, seq: 0 };
@@ -977,7 +987,16 @@ pub fn run(
         match rx.recv_timeout(Duration::from_millis(12)) {
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
             Err(RecvTimeoutError::Timeout) => {}
-            Ok((msg, c, received)) => {
+            Ok((inbound, c, received)) => {
+                let msg = match inbound {
+                    Inbound::Binary { kind, payload } => {
+                        if s.ready && kind == 3 {
+                            b.push_tts_pcm(&payload);
+                        }
+                        continue;
+                    }
+                    Inbound::Json(v) => v,
+                };
                 let d = &msg["data"];
                 match msg["type"].as_str().unwrap_or("") {
                     "session.stop" => {
@@ -1153,13 +1172,6 @@ pub fn run(
                             next = Instant::now();
                         }
                     }
-                    "__binary__" => {
-                        if d["kind"].as_u64() == Some(3) {
-                            if let Ok(pcm) = serde_json::from_value::<Vec<u8>>(d["bytes"].clone()) {
-                                b.push_tts_pcm(&pcm);
-                            }
-                        }
-                    }
                     "say" | "user.caption" | "ink.draw" | "ink.clear" => {
                         b.hud_event(msg["type"].as_str().unwrap_or(""), d);
                     }
@@ -1224,6 +1236,7 @@ pub fn run(
                             let _ = b.set_driving(false);
                             s.driving = false;
                         }
+                        b.set_peek_display(None);
                         s.turn_active = false;
                         s.standalone_drive_deadline = None;
                         b.release_checked()?;
@@ -1750,10 +1763,10 @@ mod tests {
 
         // 1. session.created auto-activates and emits frame 1 with luma_grid_64x36_b64
         tx.send((
-            json!({
+            Inbound::Json(json!({
                 "type": "session.created",
                 "data": { "session_id": "s-1", "mode": "drive", "frame_rate": 10 }
-            }),
+            })),
             cancel(),
             1.0,
         ))
@@ -1921,6 +1934,7 @@ mod tests {
         tts_received: Vec<Vec<u8>>,
         tts_cleared: usize,
         hud_events: Vec<String>,
+        queued_events: VecDeque<(&'static str, Value)>,
     }
 
     impl Backend for MockAudioHudBackend {
@@ -1931,6 +1945,7 @@ mod tests {
                 tts_received: Vec::new(),
                 tts_cleared: 0,
                 hud_events: Vec::new(),
+                queued_events: VecDeque::new(),
             })
         }
         fn session_type(&self) -> &'static str {
@@ -1943,7 +1958,7 @@ mod tests {
             Ok(())
         }
         fn poll(&mut self) -> Vec<(&'static str, Value)> {
-            vec![]
+            self.queued_events.drain(..).collect()
         }
         fn capture(&mut self) -> Result<Frame> {
             Err("privacy_suppressed")
@@ -1987,14 +2002,14 @@ mod tests {
         let mut wire_buf = Vec::new();
 
         for msg in [
-            json!({"type": "session.created", "data": {"session_id": "s-audio", "mode": "drive", "frame_rate": 1}}),
-            json!({"type": "mic.control", "data": {"action": "start"}}),
-            json!({"type": "__binary__", "data": {"kind": 3, "bytes": [10, 20, 30, 40]}}),
-            json!({"type": "audio.clear", "data": {"reason": "user_barge_in"}}),
-            json!({"type": "ink.draw", "data": {"shape": "circle", "rect": [100, 100, 80, 80], "ttl_ms": 3000}}),
-            json!({"type": "say", "data": {"text": "Drawing indicator", "speak": true}}),
-            json!({"type": "mic.control", "data": {"action": "stop", "commit": true}}),
-            json!({"type": "session.stop", "data": {"reason": "shutdown"}}),
+            Inbound::Json(json!({"type": "session.created", "data": {"session_id": "s-audio", "mode": "drive", "frame_rate": 1}})),
+            Inbound::Json(json!({"type": "mic.control", "data": {"action": "start"}})),
+            Inbound::Binary { kind: 3, payload: vec![10, 20, 30, 40] },
+            Inbound::Json(json!({"type": "audio.clear", "data": {"reason": "user_barge_in"}})),
+            Inbound::Json(json!({"type": "ink.draw", "data": {"shape": "circle", "rect": [100, 100, 80, 80], "ttl_ms": 3000}})),
+            Inbound::Json(json!({"type": "say", "data": {"text": "Drawing indicator", "speak": true}})),
+            Inbound::Json(json!({"type": "mic.control", "data": {"action": "stop", "commit": true}})),
+            Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
         ] {
             tx.send((msg, cancel(), 1.0)).unwrap();
         }
@@ -2031,37 +2046,53 @@ mod tests {
                 out: &mut out,
                 seq: 0,
             };
-            // Hotkey tap summons capsule and emits launcher.state(visible: true)
-            let mut hotkey_events = vec![("launcher.event", json!({"action": "tap"}))];
-            for (k, d) in hotkey_events.drain(..) {
-                if k == "launcher.event" && d["action"] == "tap" {
-                    s.launcher_visible = !s.launcher_visible;
-                    backend.hud_event("capsule.visibility", &json!({"visible": s.launcher_visible}));
-                    w.send(
-                        "launcher.state",
-                        json!({"visible": s.launcher_visible, "working": false, "state": "idle", "settings_ready": true}),
-                    )
-                    .unwrap();
-                }
-            }
+            // Route real backend events through `s.poll_events` (exercising production code).
+            backend
+                .queued_events
+                .push_back(("launcher.event", json!({"action": "tap"})));
+            backend
+                .queued_events
+                .push_back(("capsule.toggle_mic", json!({})));
+            backend.queued_events.push_back((
+                "input.text",
+                json!({"text": "打开记事本", "source": "typed", "mode": "drive"}),
+            ));
+            s.poll_events(&mut backend, &mut w).unwrap();
             assert!(s.launcher_visible);
+            assert!(s.mic_streaming);
 
-            // Capsule mic toggle starts WASAPI 24kHz mic and emits input.audio.start + mic.state
-            let state = backend.mic_control("start").unwrap();
-            assert_eq!(state, "listening");
-            s.mic_streaming = true;
-            backend.hud_event("mic.state", &json!({"state": state}));
-            w.send("input.audio.start", json!({"sample_rate": 24000, "commit": false}))
-                .unwrap();
-            w.send("mic.state", json!({"state": state})).unwrap();
+            // Second toggle stops mic, capsule.hidden updates launcher_visible to false.
+            backend
+                .queued_events
+                .push_back(("capsule.toggle_mic", json!({})));
+            backend
+                .queued_events
+                .push_back(("capsule.hidden", json!({})));
+            s.poll_events(&mut backend, &mut w).unwrap();
+            assert!(!s.mic_streaming);
+            assert!(!s.launcher_visible);
         }
+        assert!(backend.hud_events.contains(&"capsule.visibility".to_owned()));
+        assert!(backend.hud_events.contains(&"mic.state".to_owned()));
         let msgs = parse_wire_messages(&out);
         assert!(msgs
             .iter()
             .any(|m| m["type"] == "launcher.state" && m["data"]["visible"] == true));
         assert!(msgs
             .iter()
+            .any(|m| m["type"] == "launcher.state" && m["data"]["visible"] == false));
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "input.audio.start" && m["data"]["sample_rate"] == 24000));
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "input.audio.end" && m["data"]["commit"] == true));
+        assert!(msgs
+            .iter()
             .any(|m| m["type"] == "mic.state" && m["data"]["state"] == "listening"));
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "input.text" && m["data"]["text"] == "打开记事本"));
     }
 
     #[test]
@@ -2073,11 +2104,11 @@ mod tests {
         let mut wire_buf = Vec::new();
 
         for msg in [
-            json!({"type": "session.created", "data": {"session_id": "s-drv", "mode": "drive", "frame_rate": 10}}),
+            Inbound::Json(json!({"type": "session.created", "data": {"session_id": "s-drv", "mode": "drive", "frame_rate": 10}})),
             // Pre-actuation thinking must NOT arm mouse/key takeover yet
-            json!({"type": "computer.label.updated", "data": {"state": "thinking", "label": "Thinking"}}),
-            json!({"type": "computer.inspect.request", "data": {"request_id": "r1"}}),
-            json!({"type": "session.stop", "data": {"reason": "shutdown"}}),
+            Inbound::Json(json!({"type": "computer.label.updated", "data": {"state": "thinking", "label": "Thinking"}})),
+            Inbound::Json(json!({"type": "computer.inspect.request", "data": {"request_id": "r1"}})),
+            Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
         ] {
             tx.send((msg, cancel(), 1.0)).unwrap();
         }
@@ -2168,9 +2199,9 @@ mod tests {
         let mut wire_buf = Vec::new();
 
         for msg in [
-            json!({"type": "session.created", "data": {"session_id": "s-disp", "mode": "drive", "frame_rate": 1}}),
-            json!({"type": "computer.inspect.request", "data": {"request_id": "peek-2", "tier": "standard", "peek_display_id": 2}}),
-            json!({"type": "session.stop", "data": {"reason": "shutdown"}}),
+            Inbound::Json(json!({"type": "session.created", "data": {"session_id": "s-disp", "mode": "drive", "frame_rate": 1}})),
+            Inbound::Json(json!({"type": "computer.inspect.request", "data": {"request_id": "peek-2", "tier": "standard", "peek_display_id": 2}})),
+            Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
         ] {
             tx.send((msg, cancel(), 1.0)).unwrap();
         }
@@ -2289,19 +2320,21 @@ mod tests {
             s.poll_events(&mut backend, &mut w).unwrap();
             assert!(!s.label_turn_active);
 
-            // 6. Audio playback_gen & active speaking preserved across audio.route change
+            // 6. Audio playback_gen, speaking, and aec_full_duplex preserved across audio.route change
             backend.queued_events.push_back((
                 "audio.playback.state",
                 json!({
                     "speaking": true,
                     "played_ms": 0,
                     "playback_gen": 3,
-                    "route": "speaker"
+                    "route": "speaker",
+                    "aec_full_duplex": true
                 }),
             ));
-            backend
-                .queued_events
-                .push_back(("audio.route", json!({"route": "headphones"})));
+            backend.queued_events.push_back((
+                "audio.route",
+                json!({"route": "headphones", "aec_full_duplex": false}),
+            ));
             s.poll_events(&mut backend, &mut w).unwrap();
             assert_eq!(s.playback_gen, 3);
             assert!(s.tts_speaking);
@@ -2309,6 +2342,28 @@ mod tests {
             // 7. exclusion_epoch reflected in media.frame.meta
             s.exclusion_epoch = Some(4);
             s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+
+            // 8. Display switch during pending confirmation sends confirm.response(stale_context)
+            let cf_cmd = json!({"verb": "click", "args": [100, 92], "target": {"x": 100, "y": 92, "display": 1, "space": "points"}});
+            s.handle_confirm_request(
+                &mut backend,
+                &mut w,
+                &json!({
+                    "confirm_id": "cf-disp",
+                    "cmd_id": "cmd-disp",
+                    "check_id": "chk-disp",
+                    "frame_seq": s.seq,
+                    "frame_gen": s.generation,
+                    "mode": "drive",
+                    "countdown_s": 30,
+                    "command": cf_cmd
+                }),
+            )
+            .unwrap();
+            assert!(backend.confirm_pending);
+            backend.set_peek_display(Some(2));
+            s.observe(&mut backend, &mut w, &Value::Null).unwrap();
+            assert!(!backend.confirm_pending);
         }
 
         let msgs = parse_wire_messages(&wire_buf);
@@ -2329,10 +2384,17 @@ mod tests {
                 && m["data"]["approved"] == false
         }));
         assert!(msgs.iter().any(|m| {
+            m["type"] == "confirm.response"
+                && m["data"]["confirm_id"] == "cf-disp"
+                && m["data"]["approved"] == false
+                && m["data"]["code"] == "stale_context"
+        }));
+        assert!(msgs.iter().any(|m| {
             m["type"] == "audio.playback_state"
                 && m["data"]["playing"] == true
                 && m["data"]["route"] == "headphones"
                 && m["data"]["playback_gen"] == 3
+                && m["data"]["aec_full_duplex"] == false
         }));
         let frame_metas: Vec<&Value> = msgs
             .iter()

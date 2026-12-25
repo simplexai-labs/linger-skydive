@@ -155,41 +155,31 @@ pub fn classify_mouse_message(msg: u32) -> MouseHookAction {
 pub struct ReturnPosition {
     origin: Option<(i32, i32)>,
     delivered: Option<(i32, i32)>,
-    revision: u64,
 }
 
 impl ReturnPosition {
-    pub fn begin_if_unset(&mut self, origin: Option<(i32, i32)>) {
-        self.revision = self.revision.wrapping_add(1);
-        if self.origin.is_none() {
+    pub fn begin_if_unset(&mut self, origin: Option<(i32, i32)>) -> bool {
+        if self.origin.is_none() && origin.is_some() {
             self.origin = origin;
             self.delivered = None;
+            true
+        } else {
+            false
         }
     }
 
     pub fn sent(&mut self, delivered: (i32, i32)) {
-        self.revision = self.revision.wrapping_add(1);
         if self.origin.is_some() {
             self.delivered = Some(delivered);
         }
     }
 
     pub fn cancel(&mut self) {
-        self.revision = self.revision.wrapping_add(1);
         self.origin = None;
         self.delivered = None;
     }
 
-    pub fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub fn take(&mut self, current: Option<(i32, i32)>, expected_rev: Option<u64>) -> Option<(i32, i32)> {
-        if let Some(exp) = expected_rev {
-            if exp != self.revision {
-                return None;
-            }
-        }
+    pub fn take(&mut self, current: Option<(i32, i32)>) -> Option<(i32, i32)> {
         let origin = self.origin;
         let delivered = self.delivered;
         self.cancel();
@@ -287,14 +277,14 @@ mod tests {
         ret.sent((340, 260));
 
         // Cursor still at AI's last delivered point -> restores (900, 700)
-        assert_eq!(ret.take(Some((341, 260)), None), Some((900, 700)));
+        assert_eq!(ret.take(Some((341, 260))), Some((900, 700)));
         // Consumed once
-        assert_eq!(ret.take(Some((341, 260)), None), None);
+        assert_eq!(ret.take(Some((341, 260))), None);
 
         // Cancelled on user takeover -> never restores
         ret.begin_if_unset(Some((900, 700)));
         ret.sent((340, 260));
         ret.cancel();
-        assert_eq!(ret.take(Some((340, 260)), None), None);
+        assert_eq!(ret.take(Some((340, 260))), None);
     }
 }
