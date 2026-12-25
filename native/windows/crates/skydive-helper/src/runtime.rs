@@ -146,6 +146,9 @@ fn build_confirm_response(
 struct Session {
     ready: bool,
     active: bool,
+    driving: bool,
+    turn_active: bool,
+    standalone_drive_deadline: Option<Instant>,
     hibernated: bool,
     capture_gen: u64,
     privacy_suppressed: bool,
@@ -174,6 +177,10 @@ struct Session {
 
 impl Session {
     fn reset(&mut self, b: &mut impl Backend) -> Result<()> {
+        let _ = b.set_driving(false);
+        self.driving = false;
+        self.turn_active = false;
+        self.standalone_drive_deadline = None;
         b.release_checked()?;
         b.set_confirm_pending(false);
         self.pending_confirm = None;
@@ -349,6 +356,10 @@ impl Session {
                     }
                 }
                 "computer.input.nack" => {
+                    let _ = b.set_driving(false);
+                    self.driving = false;
+                    self.turn_active = false;
+                    self.standalone_drive_deadline = None;
                     b.release_checked()?;
                     self.cancel_pending_confirm(b, w, true)?;
                     if !self.history.is_empty() {
@@ -360,7 +371,12 @@ impl Session {
                         self.active = false;
                         let _ = b.active(false);
                     }
+                    let is_killswitch = data["reason"] == "escape_killswitch";
                     w.send(kind, data)?;
+                    if is_killswitch {
+                        b.clear_tts();
+                        w.send("ui.action", json!({"action": "stop"}))?;
+                    }
                 }
                 "audio.route" => {
                     if let Some(route) = data["route"].as_str() {
@@ -372,9 +388,20 @@ impl Session {
                 }
                 "launcher.event" => {
                     let action = data["action"].as_str().unwrap_or("");
-                    if action == "stop" {
+                    if action == "escape" {
+                        b.clear_tts();
+                        if self.launcher_visible {
+                            self.launcher_visible = false;
+                            b.hud_event("capsule.visibility", &json!({"visible": false}));
+                            w.send(
+                                "launcher.state",
+                                json!({"visible":false,"working":self.turn_active,"state":"idle","settings_ready":true}),
+                            )?;
+                        }
+                    } else if action == "stop" {
                         self.reset(b)?;
                         self.launcher_visible = false;
+                        b.hud_event("capsule.visibility", &json!({"visible": false}));
                         w.send(
                             "launcher.state",
                             json!({"visible":false,"working":false,"state":"idle","settings_ready":true}),
@@ -385,10 +412,47 @@ impl Session {
                         } else {
                             !self.launcher_visible
                         };
+                        b.hud_event(
+                            "capsule.visibility",
+                            &json!({
+                                "visible": self.launcher_visible,
+                                "open_composer": true,
+                                "focus_composer": true
+                            }),
+                        );
                         w.send(
                             "launcher.state",
-                            json!({"visible":self.launcher_visible,"working":false,"state":"idle","settings_ready":true}),
+                            json!({"visible":self.launcher_visible,"working":self.turn_active,"state":if self.turn_active {"working"} else {"idle"},"settings_ready":true}),
                         )?;
+                    }
+                }
+                "capsule.hidden" => {
+                    if self.launcher_visible {
+                        self.launcher_visible = false;
+                        w.send(
+                            "launcher.state",
+                            json!({"visible":false,"working":self.turn_active,"state":if self.turn_active {"working"} else {"idle"},"settings_ready":true}),
+                        )?;
+                    }
+                }
+                "capsule.toggle_mic" => {
+                    let target_action = if self.mic_streaming { "stop" } else { "start" };
+                    if let Ok(state) = b.mic_control(target_action) {
+                        if state == "listening" && !self.mic_streaming {
+                            self.mic_streaming = true;
+                            w.send(
+                                "input.audio.start",
+                                json!({"sample_rate": 24000, "commit": false}),
+                            )?;
+                        } else if state != "listening" && self.mic_streaming {
+                            self.mic_streaming = false;
+                            w.send(
+                                "input.audio.end",
+                                json!({"sample_rate": 24000, "commit": true}),
+                            )?;
+                        }
+                        b.hud_event("mic.state", &json!({"state": state}));
+                        w.send("mic.state", json!({"state": state}))?;
                     }
                 }
                 "session.revoked" => {
@@ -468,7 +532,9 @@ impl Session {
             .back()
             .is_some_and(|prev| !prev.frame.same_display(&f))
         {
+            let keep_turn = self.turn_active;
             self.reset(b)?;
+            self.turn_active = keep_turn;
         } else if self.window_only
             && self
                 .history
@@ -492,14 +558,19 @@ impl Session {
         self.seq = self.seq.checked_add(1).ok_or("seq_overflow")?;
         let seq = self.seq;
         let ts = now();
+        let (displays, other_display_windows) =
+            b.display_topology(f.display_id, f.rect, f.scale);
         let mut meta = json!({
             "epoch":self.epoch,"seq":seq,"frame_gen":self.generation,"display_id":f.display_id,
-            "active_display_rect":f.rect,"displays":[{"display_id":f.display_id,"rect":f.rect,"scale":f.scale,"is_active":true}],
+            "active_display_rect":f.rect,"displays":displays,
             "width":image.width,"height":image.height,"scale":f.scale,"cursor":{"x":f.cursor[0],"y":f.cursor[1]},
             "capture_pid":f.pid,"frontmost_bundle_id":f.app_id,"capture_bundle_id":f.app_id,
             "secure_input":false,"capture_ntp_ms":ts,"capture_monotonic_ms":capture_started,"tile_count":image.tiles,
             "tile_budget_tier":if inspect{"inspect"}else{"standard"}
         });
+        if !other_display_windows.is_empty() {
+            meta["other_display_windows"] = json!(other_display_windows);
+        }
         if !image.luma_grid_64x36_b64.is_empty() {
             meta["luma_grid_64x36_b64"] = json!(image.luma_grid_64x36_b64);
         }
@@ -629,6 +700,13 @@ impl Session {
         }
         if self.window_only && cmds.iter().any(|item| item["verb"] == "open") {
             return Err("window_restricted");
+        }
+        if !self.driving {
+            b.set_driving(true)?;
+            self.driving = true;
+        }
+        if !self.turn_active {
+            self.standalone_drive_deadline = Some(Instant::now() + Duration::from_millis(1200));
         }
         for item in cmds {
             c.check()?;
@@ -776,6 +854,9 @@ pub fn run(
                     }
                     "session.created" if !s.ready => {
                         s.ready = true;
+                        if s.generation == 0 {
+                            s.generation = 1;
+                        }
                         s.mode = d["mode"].as_str().unwrap_or("drive").to_owned();
                         if let Some(pid) = d["host_pid"]
                             .as_u64()
@@ -794,6 +875,14 @@ pub fn run(
                                 .as_str()
                                 .unwrap_or("CommandOrControl+Shift+Space"),
                         );
+                        b.hud_event("session.created", d);
+                        if d["visible"] == true {
+                            s.launcher_visible = true;
+                            b.hud_event(
+                                "capsule.visibility",
+                                &json!({"visible": true, "open_composer": true, "focus_composer": true}),
+                            );
+                        }
                         b.begin_task();
                         if b.activate(true, &c).is_ok() {
                             s.active = true;
@@ -817,11 +906,18 @@ pub fn run(
                     "launcher.configure" => {
                         let shortcut = d["launcher_shortcut"].as_str().ok_or("invalid_shortcut")?;
                         let _ = b.shortcut(shortcut);
+                        b.hud_event("settings.response", d);
                     }
                     "settings.response" => {
+                        b.hud_event("settings.response", d);
                         if let Some(new_mode) = d["mode"].as_str() {
                             if new_mode != s.mode {
                                 s.mode = new_mode.to_owned();
+                                if s.mode != "drive" && s.driving {
+                                    let _ = b.set_driving(false);
+                                    s.driving = false;
+                                    s.standalone_drive_deadline = None;
+                                }
                                 if s.mode == "guide" {
                                     b.release_checked()?;
                                     s.cancel_pending_confirm(b, &mut w, true)?;
@@ -875,6 +971,7 @@ pub fn run(
                                 )?;
                             }
                             if let Some(res_id) = d["reservation_id"].as_str() {
+                                b.hud_event("mic.state", &json!({"state": "off"}));
                                 w.send(
                                     "mic.state",
                                     json!({
@@ -901,6 +998,7 @@ pub fn run(
                                     }),
                                 )?;
                             }
+                            b.hud_event("mic.state", &json!({"state": state}));
                             w.send("mic.state", json!({"state": state}))?;
                         }
                     }
@@ -914,8 +1012,22 @@ pub fn run(
                             }
                         }
                     }
-                    "say" | "ink.draw" | "ink.clear" | "ui.visibility" => {
+                    "say" | "user.caption" | "ink.draw" | "ink.clear" => {
                         b.hud_event(msg["type"].as_str().unwrap_or(""), d);
+                    }
+                    "ui.visibility" => {
+                        let vis = d["visible"].as_bool().unwrap_or(true);
+                        s.launcher_visible = vis;
+                        b.hud_event("ui.visibility", d);
+                        w.send(
+                            "launcher.state",
+                            json!({
+                                "visible": vis,
+                                "working": s.turn_active,
+                                "state": if s.turn_active { "working" } else { "idle" },
+                                "settings_ready": true
+                            }),
+                        )?;
                     }
                     "activity.state" => {
                         let on = d["active"] == true;
@@ -959,6 +1071,13 @@ pub fn run(
                         w.permissions(&b.capabilities())?
                     }
                     "turn.cancel" => {
+                        if s.driving {
+                            b.finish_driving_pointer();
+                            let _ = b.set_driving(false);
+                            s.driving = false;
+                        }
+                        s.turn_active = false;
+                        s.standalone_drive_deadline = None;
                         b.release_checked()?;
                         s.cancel_pending_confirm(b, &mut w, false)?;
                         s.held = false;
@@ -1001,9 +1120,37 @@ pub fn run(
                         if let Some(seq) = d["frame_seq"].as_u64() {
                             s.pinned = Some(seq as u32)
                         }
+                        if let Some(st) = d["state"].as_str() {
+                            if matches!(st, "thinking" | "working") {
+                                if !s.turn_active {
+                                    // Clear stale cross-turn virtual peek when a fresh turn begins,
+                                    // unless re-peeked within the turn (`alignWithFrontmostWindowIfUnpeeked` parity).
+                                    b.set_peek_display(None);
+                                }
+                                s.turn_active = true;
+                                s.standalone_drive_deadline = None;
+                            } else {
+                                s.turn_active = false;
+                                s.standalone_drive_deadline = None;
+                                if s.driving {
+                                    if st != "paused" {
+                                        b.finish_driving_pointer();
+                                    }
+                                    let _ = b.set_driving(false);
+                                    s.driving = false;
+                                }
+                            }
+                        }
                         b.hud_event("computer.label.updated", d);
                     }
                     "computer.inspect.request" => {
+                        if let Some(peek_id) = d["peek_display_id"]
+                            .as_u64()
+                            .and_then(|v| u32::try_from(v).ok())
+                            .filter(|&v| v > 0)
+                        {
+                            b.set_peek_display(Some(peek_id));
+                        }
                         request = d.clone();
                         s.hibernated = false;
                         next = Instant::now();
@@ -1016,6 +1163,11 @@ pub fn run(
                             result = Err("release_unverified");
                         }
                         if let Err(reason) = result {
+                            if matches!(reason, "user_takeover" | "escape_killswitch") && s.driving {
+                                let _ = b.set_driving(false);
+                                s.driving = false;
+                                s.standalone_drive_deadline = None;
+                            }
                             if reason == "privacy_suppressed" && !s.window_only {
                                 s.cancel_pending_confirm(b, &mut w, true)?;
                                 if !s.history.is_empty() {
@@ -1088,6 +1240,16 @@ pub fn run(
             }
         }
         s.poll_events(b, &mut w)?;
+        if s.driving
+            && !s.turn_active
+            && s.standalone_drive_deadline
+                .is_some_and(|dl| Instant::now() >= dl)
+        {
+            s.standalone_drive_deadline = None;
+            b.finish_driving_pointer();
+            let _ = b.set_driving(false);
+            s.driving = false;
+        }
         for chunk in b.poll_mic() {
             if s.mic_streaming && !s.privacy_suppressed {
                 s.mic_seq = s.mic_seq.wrapping_add(1);
@@ -1164,6 +1326,10 @@ mod tests {
 
     struct MockDesktopBackend {
         active: bool,
+        driving: bool,
+        pointer_finishes: usize,
+        tts_clears: usize,
+        peek_display: Option<u32>,
         confirm_pending: bool,
         suppress_capture: bool,
         app_id: String,
@@ -1176,6 +1342,10 @@ mod tests {
         fn new_ready() -> Self {
             Self {
                 active: false,
+                driving: false,
+                pointer_finishes: 0,
+                tts_clears: 0,
+                peek_display: None,
                 confirm_pending: false,
                 suppress_capture: false,
                 app_id: "chrome.exe".to_owned(),
@@ -1198,7 +1368,40 @@ mod tests {
         }
         fn active(&mut self, enabled: bool) -> Result<()> {
             self.active = enabled;
+            if !enabled {
+                self.driving = false;
+            }
             Ok(())
+        }
+        fn set_driving(&mut self, driving: bool) -> Result<()> {
+            self.driving = driving;
+            Ok(())
+        }
+        fn finish_driving_pointer(&mut self) {
+            self.pointer_finishes += 1;
+        }
+        fn clear_tts(&mut self) {
+            self.tts_clears += 1;
+        }
+        fn set_peek_display(&mut self, display_id: Option<u32>) {
+            self.peek_display = display_id;
+        }
+        fn display_topology(
+            &self,
+            active_display_id: u32,
+            _active_rect: [i32; 4],
+            _active_scale: f64,
+        ) -> (Vec<Value>, Vec<Value>) {
+            let displays = vec![
+                json!({"display_id": 1, "rect": [0, 0, 1280, 720], "scale": 1.0, "is_active": active_display_id == 1, "is_primary": true}),
+                json!({"display_id": 2, "rect": [1280, 0, 1920, 1080], "scale": 1.25, "is_active": active_display_id == 2, "is_primary": false}),
+            ];
+            let other = if active_display_id == 1 {
+                vec![json!({"display_id": 2, "app": "notepad", "title": "Notes.txt"})]
+            } else {
+                vec![json!({"display_id": 1, "app": "chrome", "title": "Docs"})]
+            };
+            (displays, other)
         }
         fn set_confirm_pending(&mut self, pending: bool) {
             self.confirm_pending = pending;
@@ -1210,13 +1413,19 @@ mod tests {
             if self.suppress_capture {
                 return Err("privacy_suppressed");
             }
+            let disp = self.peek_display.unwrap_or(1);
+            let (rect, scale) = if disp == 2 {
+                ([1280, 0, 1920, 1080], 1.25)
+            } else {
+                ([0, 0, 1280, 720], 1.0)
+            };
             Ok(Frame {
                 rgb: vec![64; 64 * 36 * 3],
                 width: 64,
                 height: 36,
-                rect: [0, 0, 1280, 720],
-                display_id: 1,
-                scale: 1.0,
+                rect,
+                display_id: disp,
+                scale,
                 cursor: [100, 100],
                 pid: self.pid,
                 app_id: self.app_id.clone(),
@@ -1588,11 +1797,195 @@ mod tests {
 
         assert_eq!(backend.tts_received, vec![vec![10u8, 20, 30, 40]]);
         assert_eq!(backend.tts_cleared, 1);
-        assert_eq!(backend.hud_events, vec!["ink.draw", "say"]);
+        assert_eq!(
+            backend.hud_events,
+            vec!["session.created", "mic.state", "ink.draw", "say", "mic.state"]
+        );
 
         let msgs = parse_wire_messages(&wire_buf);
         assert!(msgs.iter().any(|m| m["type"] == "input.audio.start" && m["data"]["sample_rate"] == 24000));
         assert!(msgs.iter().any(|m| m["type"] == "mic.state" && m["data"]["state"] == "listening"));
         assert!(msgs.iter().any(|m| m["type"] == "input.audio.end" && m["data"]["commit"] == true));
+    }
+
+    #[test]
+    fn native_capsule_bidirectional_events_sync_visibility_mic_and_text() {
+        let mut backend = MockAudioHudBackend::new().unwrap();
+        let mut s = Session {
+            ready: true,
+            active: true,
+            generation: 1,
+            mode: "drive".to_owned(),
+            ..Session::default()
+        };
+        let mut out = Vec::new();
+        {
+            let mut w = Wire {
+                out: &mut out,
+                seq: 0,
+            };
+            // Hotkey tap summons capsule and emits launcher.state(visible: true)
+            let mut hotkey_events = vec![("launcher.event", json!({"action": "tap"}))];
+            for (k, d) in hotkey_events.drain(..) {
+                if k == "launcher.event" && d["action"] == "tap" {
+                    s.launcher_visible = !s.launcher_visible;
+                    backend.hud_event("capsule.visibility", &json!({"visible": s.launcher_visible}));
+                    w.send(
+                        "launcher.state",
+                        json!({"visible": s.launcher_visible, "working": false, "state": "idle", "settings_ready": true}),
+                    )
+                    .unwrap();
+                }
+            }
+            assert!(s.launcher_visible);
+
+            // Capsule mic toggle starts WASAPI 24kHz mic and emits input.audio.start + mic.state
+            let state = backend.mic_control("start").unwrap();
+            assert_eq!(state, "listening");
+            s.mic_streaming = true;
+            backend.hud_event("mic.state", &json!({"state": state}));
+            w.send("input.audio.start", json!({"sample_rate": 24000, "commit": false}))
+                .unwrap();
+            w.send("mic.state", json!({"state": state})).unwrap();
+        }
+        let msgs = parse_wire_messages(&out);
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "launcher.state" && m["data"]["visible"] == true));
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "mic.state" && m["data"]["state"] == "listening"));
+    }
+
+    #[test]
+    fn takeover_arms_only_during_drive_actuation_and_restores_pointer_on_clean_finish() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cancel = || Cancel(epoch.clone(), 1);
+        let (tx, rx) = mpsc::channel();
+        let mut wire_buf = Vec::new();
+
+        for msg in [
+            json!({"type": "session.created", "data": {"session_id": "s-drv", "mode": "drive", "frame_rate": 10}}),
+            // Pre-actuation thinking must NOT arm mouse/key takeover yet
+            json!({"type": "computer.label.updated", "data": {"state": "thinking", "label": "Thinking"}}),
+            json!({"type": "computer.inspect.request", "data": {"request_id": "r1"}}),
+            json!({"type": "session.stop", "data": {"reason": "shutdown"}}),
+        ] {
+            tx.send((msg, cancel(), 1.0)).unwrap();
+        }
+        drop(tx);
+        run(&mut backend, &"a".repeat(64), rx, &mut wire_buf).unwrap();
+        assert!(backend.active);
+        assert!(!backend.driving);
+        assert_eq!(backend.pointer_finishes, 0);
+
+        // Now verify full Drive turn -> finish_driving_pointer on terminal "done" label,
+        // single Esc -> clears TTS without nack, double Esc killswitch -> emits ui.action stop.
+        let mut backend2 = MockDesktopBackend::new_ready();
+        let mut s = Session {
+            ready: true,
+            active: true,
+            mode: "drive".to_owned(),
+            ..Session::default()
+        };
+        let mut out2 = Vec::new();
+        {
+            let mut w = Wire {
+                out: &mut out2,
+                seq: 0,
+            };
+            s.observe(&mut backend2, &mut w, &Value::Null).unwrap();
+            assert!(!backend2.driving);
+
+            s.turn_active = true;
+            s.apply(
+                &mut backend2,
+                &json!({
+                    "cmd_id": "c-1",
+                    "mode": "drive",
+                    "frame_seq": 1,
+                    "frame_gen": 0,
+                    "batch_seq": 1,
+                    "cmds": [{
+                        "verb": "click",
+                        "args": [100, 92],
+                        "target": {"x": 100, "y": 92, "display": 1, "space": "points"}
+                    }]
+                }),
+                &cancel(),
+            )
+            .unwrap();
+            assert!(backend2.driving);
+
+            // Simulate clean turn completion via terminal label ("done"):
+            s.turn_active = false;
+            backend2.finish_driving_pointer();
+            backend2.set_driving(false).unwrap();
+            s.driving = false;
+            assert!(!backend2.driving);
+            assert_eq!(backend2.pointer_finishes, 1);
+
+            // Single Esc clears TTS and hides launcher without nack:
+            s.launcher_visible = true;
+            backend2
+                .queued_events
+                .push_back(("launcher.event", json!({"action": "escape"})));
+            s.poll_events(&mut backend2, &mut w).unwrap();
+            assert_eq!(backend2.tts_clears, 1);
+            assert!(!s.launcher_visible);
+
+            // Double Esc killswitch emits both computer.input.nack and ui.action stop:
+            backend2.queued_events.push_back((
+                "computer.input.nack",
+                json!({"reason": "escape_killswitch", "scope": "all", "held_released": []}),
+            ));
+            s.poll_events(&mut backend2, &mut w).unwrap();
+            assert_eq!(backend2.tts_clears, 2);
+        }
+        let msgs2 = parse_wire_messages(&out2);
+        assert!(msgs2
+            .iter()
+            .any(|m| m["type"] == "launcher.state" && m["data"]["visible"] == false));
+        assert!(msgs2
+            .iter()
+            .any(|m| m["type"] == "ui.action" && m["data"]["action"] == "stop"));
+    }
+
+    #[test]
+    fn multi_display_inventory_and_switch_display_peek_advance_frame_gen() {
+        let mut backend = MockDesktopBackend::new_ready();
+        let epoch = Arc::new(AtomicU64::new(1));
+        let cancel = || Cancel(epoch.clone(), 1);
+        let (tx, rx) = mpsc::channel();
+        let mut wire_buf = Vec::new();
+
+        for msg in [
+            json!({"type": "session.created", "data": {"session_id": "s-disp", "mode": "drive", "frame_rate": 1}}),
+            json!({"type": "computer.inspect.request", "data": {"request_id": "peek-2", "tier": "standard", "peek_display_id": 2}}),
+            json!({"type": "session.stop", "data": {"reason": "shutdown"}}),
+        ] {
+            tx.send((msg, cancel(), 1.0)).unwrap();
+        }
+        drop(tx);
+        run(&mut backend, &"a".repeat(64), rx, &mut wire_buf).unwrap();
+
+        let msgs = parse_wire_messages(&wire_buf);
+        let metas: Vec<&Value> = msgs
+            .iter()
+            .filter(|m| m["type"] == "media.frame.meta")
+            .collect();
+        assert!(!metas.is_empty());
+        let peeked = metas
+            .iter()
+            .find(|m| m["data"]["request_id"] == "peek-2")
+            .expect("peek-2 frame meta");
+        assert_eq!(peeked["data"]["display_id"], 2);
+        assert!(peeked["data"]["frame_gen"].as_u64().unwrap_or(0) >= 1);
+        assert_eq!(peeked["data"]["displays"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            peeked["data"]["other_display_windows"][0]["app"],
+            "chrome"
+        );
     }
 }

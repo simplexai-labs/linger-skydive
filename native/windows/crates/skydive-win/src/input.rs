@@ -316,6 +316,13 @@ impl Held {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).clear()
     }
 
+    pub fn has_active_holds(&self) -> bool {
+        self.0
+            .lock()
+            .map(|state| !state.down.is_empty())
+            .unwrap_or(true)
+    }
+
     fn down(&self, b: Button, guard: &Guard<'_>, point: Option<POINT>) -> Result<()> {
         guard.check(point)?;
         if let Some(pt) = point {
@@ -373,6 +380,29 @@ pub fn cursor() -> Result<POINT> {
     let mut p = POINT::default();
     unsafe { GetCursorPos(&mut p) }.map_err(|_| "user_takeover")?;
     Ok(p)
+}
+
+pub fn silent_warp_cursor(p: POINT) -> Result<()> {
+    let (x, y) = unsafe {
+        (
+            absolute(
+                p.x,
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            )?,
+            absolute(
+                p.y,
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            )?,
+        )
+    };
+    inject(&[mouse(
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        x,
+        y,
+        0,
+    )])
 }
 
 fn point(value: &Value) -> Result<POINT> {
@@ -488,6 +518,7 @@ impl Guard<'_> {
             y,
             0,
         )])?;
+        self.hooks.record_synthetic_delivery(p);
         let posted = Instant::now();
         while prior != p && cursor()? == prior && posted.elapsed() < Duration::from_millis(25) {
             self.check(Some(p))?;
@@ -629,7 +660,14 @@ pub fn execute(
     if verb == "release" {
         return held.up(Button::parse(args)?);
     }
-    let target = Target::current_with_mode(unrestricted)?;
+    let target = Target::current_with_peek(
+        unrestricted,
+        if unrestricted {
+            Some(expected.display_id)
+        } else {
+            None
+        },
+    )?;
     let stale_target = if unrestricted {
         target.scale != expected.scale
             || target.rect() != expected.rect

@@ -30,6 +30,7 @@ function printUsage(): void {
       "  --api-key <key>           BYOK API key",
       "  --voice-mode <mode>       local-live (default) | xai-live | gpt-live | gemini-live | off",
       "  --launch <path.app>       Explicit macOS companion .app path",
+      "  --launch-win <exe>        Explicit Windows companion skydive-helper.exe path",
       "",
       "Serve options:",
       "  --socket <path>      Custom UDS socket path (<104 bytes)",
