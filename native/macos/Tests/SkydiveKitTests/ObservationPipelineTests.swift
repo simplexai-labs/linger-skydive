@@ -121,29 +121,22 @@ final class ObservationPipelineTests: XCTestCase {
         return Int(bytes[y * image.bytesPerRow + x * 4])
     }
 
-    func testLandscapePrimaryReservesRightStripWithGrayFallbackAndTileBudget() throws {
-        let displays = [
-            DisplayDescriptor(displayId: 7, rect: [-800, -100, 800, 450], scale: 1, isActive: false),
-            DisplayDescriptor(displayId: 5, rect: [0, 0, 1024, 768], scale: 2, isActive: true),
-            DisplayDescriptor(displayId: 6, rect: [1024, 200, 450, 800], scale: 1, isActive: false),
+    func testActiveDisplaySingleFrameFitsTileBudgetAcrossOrientations() throws {
+        let sources = [
+            CGSize(width: 2048, height: 1536),
+            CGSize(width: 1920, height: 1080),
+            CGSize(width: 1080, height: 1920),
         ]
-        let source = try image(width: 2048, height: 1536, shade: 1)
-        for budget in [TileBudgetScaler.cruiseCap, TileBudgetScaler.inspectCap] {
-            let result = try XCTUnwrap(DisplayMosaic.compose(
-                activeID: 5, primary: source, displays: displays,
-                thumbnails: [7: try image(width: 160, height: 90, shade: 0)], budget: budget))
-            XCTAssertEqual(result.layout.slots.map(\.id), [7, 5, 6])
-            XCTAssertEqual(result.tiles.map(\.id), [5, 7, 6])
-            XCTAssertLessThanOrEqual(TileBudgetScaler.tileCount(width: result.image.width, height: result.image.height), budget)
-            XCTAssertEqual(result.tiles.first?.rect.minY, 0)
-            XCTAssertEqual(result.tiles[0].rect.height, CGFloat(result.image.height))
-            XCTAssertEqual(result.tiles[0].rect.width + 112, CGFloat(result.image.width))
-            XCTAssertGreaterThanOrEqual(result.tiles[1].rect.minX, result.tiles[0].rect.maxX)
-            XCTAssertLessThan(result.tiles[1].rect.maxY, result.tiles[2].rect.minY)
-            let values = try result.tiles.map { try intensity(result.image, x: Int($0.rect.midX), y: Int($0.rect.midY)) }
-            XCTAssertEqual(values[0], 255)
-            XCTAssertEqual(values[1], 0)
-            XCTAssertEqual(values[2], 115, accuracy: 1)
+        for source in sources {
+            for (tier, budget) in [(TileBudgetTier.standard, TileBudgetScaler.cruiseCap),
+                                   (TileBudgetTier.inspect, TileBudgetScaler.inspectCap)] {
+                let size = TileBudgetScaler.captureSize(source: source, tier: tier)
+                XCTAssertLessThanOrEqual(
+                    TileBudgetScaler.tileCount(width: Int(size.width), height: Int(size.height)),
+                    budget
+                )
+                XCTAssertEqual(size.width / size.height, source.width / source.height, accuracy: 0.015)
+            }
         }
     }
 

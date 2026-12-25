@@ -355,7 +355,9 @@ export function isLiveFailoverError(err: unknown): boolean {
           ? rec.statusCode
           : undefined;
     if (status !== undefined) {
-      return status === 408 || status === 429 || (status >= 500 && status <= 599);
+      return (
+        status === 408 || status === 429 || (status >= 500 && status <= 599)
+      );
     }
   }
   return isDefaultFailoverError(err);
@@ -477,7 +479,11 @@ function hasJsonObject(text: string): boolean {
   for (const candidate of extractBalancedJsonObjects(text)) {
     try {
       const parsed: unknown = JSON.parse(candidate);
-      if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      if (
+        typeof parsed === "object" &&
+        parsed !== null &&
+        !Array.isArray(parsed)
+      ) {
         return true;
       }
     } catch {
@@ -487,14 +493,20 @@ function hasJsonObject(text: string): boolean {
   return false;
 }
 
-function extractDecisionJsonFromReasoning(reasoning: string): string | undefined {
+function extractDecisionJsonFromReasoning(
+  reasoning: string,
+): string | undefined {
   const candidates = extractBalancedJsonObjects(reasoning);
   for (let i = candidates.length - 1; i >= 0; i -= 1) {
     const candidate = candidates[i];
     if (!candidate) continue;
     try {
       const parsed: unknown = JSON.parse(candidate);
-      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      if (
+        typeof parsed !== "object" ||
+        parsed === null ||
+        Array.isArray(parsed)
+      ) {
         continue;
       }
       const rec = parsed as Record<string, unknown>;
@@ -676,7 +688,9 @@ async function* iterateSseEvents(
             currentEvent = rawLine.slice(6).trim();
           } else if (rawLine.startsWith("data:")) {
             const payload = rawLine.slice(5);
-            dataLines.push(payload.startsWith(" ") ? payload.slice(1) : payload);
+            dataLines.push(
+              payload.startsWith(" ") ? payload.slice(1) : payload,
+            );
           }
         }
 
@@ -724,6 +738,7 @@ export class LiveModelClient implements LiveModel {
   #activeIndex = 0;
   #lastTtftMs: number | undefined;
   #lastUsage: Usage | undefined;
+  #lastFinishReason: string | undefined;
   #maxModelLenDetected = false;
   #detectedMaxModelLen: number | undefined;
   readonly #unsupportedReasoningEffortEndpoints = new Set<string>();
@@ -762,6 +777,10 @@ export class LiveModelClient implements LiveModel {
 
   get lastUsage(): Usage | undefined {
     return this.#lastUsage;
+  }
+
+  get lastFinishReason(): string | undefined {
+    return this.#lastFinishReason;
   }
 
   get isUsingFallback(): boolean {
@@ -916,7 +935,10 @@ export class LiveModelClient implements LiveModel {
             signal,
           );
           if (rescued502.length > 0) {
-            const elapsedMs = Math.max(0, Math.round(this.#clock() - startedAt));
+            const elapsedMs = Math.max(
+              0,
+              Math.round(this.#clock() - startedAt),
+            );
             return {
               content: rescued502,
               ...(this.#lastUsage ? { usage: this.#lastUsage } : {}),
@@ -1184,7 +1206,9 @@ export class LiveModelClient implements LiveModel {
     const rescueBody: Record<string, unknown> = {
       ...this.#buildRequestBody(cfg, rescueMessages, "fast", true, false, true),
       max_tokens: 512,
-      ...(skipResponseFormat ? {} : { response_format: { type: "json_object" } }),
+      ...(skipResponseFormat
+        ? {}
+        : { response_format: { type: "json_object" } }),
     };
 
     try {
@@ -1322,6 +1346,7 @@ export class LiveModelClient implements LiveModel {
     const startedAt = this.#clock();
     let recordedTtft = false;
     this.#lastUsage = undefined;
+    this.#lastFinishReason = undefined;
 
     const turnInput = messagesToPlannerTurnInput(
       messages,
@@ -1413,6 +1438,7 @@ export class LiveModelClient implements LiveModel {
     const startedAt = this.#clock();
     let recordedTtft = false;
     this.#lastUsage = undefined;
+    this.#lastFinishReason = undefined;
 
     signal.throwIfAborted();
 
@@ -1486,7 +1512,11 @@ export class LiveModelClient implements LiveModel {
 
     // Graceful retry if an older vLLM/SGLang or strict cloud endpoint rejects
     // `chat_template_kwargs`, `response_format`, `reasoning_effort`, or `stream_options` with HTTP 400.
-    for (let attempt = 0; attempt < 3 && !response.ok && response.status === 400; attempt += 1) {
+    for (
+      let attempt = 0;
+      attempt < 3 && !response.ok && response.status === 400;
+      attempt += 1
+    ) {
       const errText = await response.text().catch(() => "");
       const sentStreamOpts = "stream_options" in currentBody;
       const sentResponseFormat = "response_format" in currentBody;
@@ -1498,7 +1528,8 @@ export class LiveModelClient implements LiveModel {
         (/chat_template_kwargs|enable_thinking/i.test(errText) ||
           (!/reasoning_effort|response_format|stream_options/i.test(errText) &&
             /extra_forbidden|unrecognized|unknown field/i.test(errText)));
-      const rejectStreamOpts = sentStreamOpts && /stream_options/i.test(errText);
+      const rejectStreamOpts =
+        sentStreamOpts && /stream_options/i.test(errText);
       const rejectResponseFormat =
         gear === "slow" &&
         sentResponseFormat &&
@@ -1507,7 +1538,9 @@ export class LiveModelClient implements LiveModel {
         gear === "slow" &&
         sentReasoningEffort &&
         (/reasoning_effort/i.test(errText) ||
-          (!rejectChatTemplateKwargs && !rejectStreamOpts && !rejectResponseFormat));
+          (!rejectChatTemplateKwargs &&
+            !rejectStreamOpts &&
+            !rejectResponseFormat));
       const rejectGenericResponseFormat =
         gear === "slow" &&
         sentResponseFormat &&
@@ -1520,7 +1553,9 @@ export class LiveModelClient implements LiveModel {
         omitChatTemplateKwargs || rejectChatTemplateKwargs;
       const nextOmitStreamOpts: boolean = omitStreamOptions || rejectStreamOpts;
       const nextOmitResponseFormat: boolean =
-        omitResponseFormat || rejectResponseFormat || rejectGenericResponseFormat;
+        omitResponseFormat ||
+        rejectResponseFormat ||
+        rejectGenericResponseFormat;
       const nextOmitEffort: boolean = omitReasoningEffort || rejectEffort;
 
       if (
@@ -1617,6 +1652,12 @@ export class LiveModelClient implements LiveModel {
       }
 
       const choice = parsed.choices?.[0];
+      if (
+        typeof choice?.finish_reason === "string" &&
+        choice.finish_reason.length > 0
+      ) {
+        this.#lastFinishReason = choice.finish_reason;
+      }
       const deltaObj = choice?.delta ?? choice?.message;
       const contentDelta =
         typeof deltaObj?.content === "string" ? deltaObj.content : "";

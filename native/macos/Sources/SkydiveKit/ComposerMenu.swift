@@ -177,7 +177,7 @@ final class ComposerMenu: NSObject, NSMenuDelegate {
                     item.submenu = submenu
                     item.isEnabled = enabled
                 }
-            case "singleDisplay", "compositeVideoCursor":
+            case "compositeVideoCursor":
                 option(result, title: label, next: value == "true" ? "false" : "true", checked: value == "true")
             case "runDryRunCheck":
                 guard control["kind"]?.stringValue == "action" else { continue }

@@ -115,7 +115,8 @@ export interface SlowGearReflectOutput {
   readonly recalledSummary?: string;
 }
 
-const THINK_BLOCK_RE = /<(?:think|thinking|reasoning)>[\s\S]*?<\/(?:think|thinking|reasoning)>/gi;
+const THINK_BLOCK_RE =
+  /<(?:think|thinking|reasoning)>[\s\S]*?<\/(?:think|thinking|reasoning)>/gi;
 const CODE_FENCE_RE = /```(?:json|jsonc)?\s*([\s\S]*?)```/gi;
 const SHELL_FENCE_UNWRAP_RE =
   /^```(?:bash|sh|zsh|shell|cmd|bat|powershell|ps1)?\s*\r?\n([\s\S]*?)\r?\n```$/;
@@ -319,8 +320,7 @@ export function parseSlowDecisionJson(
     const taskCompleted = coerceBoolean(rawCompleted) ?? false;
     const shouldContinue =
       coerceBoolean(rawContinue) ?? (taskCompleted ? false : Boolean(rawPlan));
-    const nextActionPlan =
-      typeof rawPlan === "string" ? rawPlan.trim() : "";
+    const nextActionPlan = typeof rawPlan === "string" ? rawPlan.trim() : "";
     const userReply =
       typeof rawReply === "string" && rawReply.trim().length > 0
         ? rawReply.trim()
@@ -644,9 +644,6 @@ export class SlowGear {
           ...(attachableFrame.activeDisplayId !== undefined
             ? { activeDisplayId: attachableFrame.activeDisplayId }
             : {}),
-          ...(attachableFrame.tiles && attachableFrame.tiles.length > 0
-            ? { tiles: attachableFrame.tiles }
-            : {}),
         }
       : undefined;
     const images: LedgerImage[] =
@@ -882,8 +879,7 @@ export class SlowGear {
       tag: "slow_json_rescue",
     });
     const rescue = await this.#callSlowModel(signal);
-    decision =
-      parseSlowDecisionJson(rescue.content) ??
+    decision = parseSlowDecisionJson(rescue.content) ??
       parseSlowDecisionJson(rescue.reasoning) ?? {
         taskCompleted: false,
         shouldContinue: false,

@@ -192,9 +192,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     expect(LIVE_PARAMS.fastTurnMaxActions).toBe(1);
     expect(LIVE_PARAMS.contextWindowTokens).toBe(131_072);
 
-    const { parseShellDirective, sanitizeSlowPlanForFastGear } = await import(
-      "./slow-gear.js"
-    );
+    const { parseShellDirective, sanitizeSlowPlanForFastGear } =
+      await import("./slow-gear.js");
     const heredocPlan = [
       "run_shell python3 - <<'PY'",
       "import platform",
@@ -202,11 +201,16 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       "PY",
     ].join("\n");
     expect(parseShellDirective(heredocPlan)).toBe(
-      ["python3 - <<'PY'", "import platform", "print(platform.system())", "PY"].join(
-        "\n",
-      ),
+      [
+        "python3 - <<'PY'",
+        "import platform",
+        "print(platform.system())",
+        "PY",
+      ].join("\n"),
     );
-    expect(parseShellDirective("bash ls -la ~/Desktop")).toBe("ls -la ~/Desktop");
+    expect(parseShellDirective("bash ls -la ~/Desktop")).toBe(
+      "ls -la ~/Desktop",
+    );
     expect(parseShellDirective("bash button is on top left")).toBeUndefined();
     // Unexecuted multi-line Heredoc directive must be completely stripped before Fast gear.
     expect(sanitizeSlowPlanForFastGear(heredocPlan)).not.toContain("python3");
@@ -214,8 +218,9 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
 
     const { hostTransport, createCompanionClient } =
       createInMemoryCompanionTransportPair();
-    const seenFastMessages: Array<readonly { role: string; content: unknown }[]> =
-      [];
+    const seenFastMessages: Array<
+      readonly { role: string; content: unknown }[]
+    > = [];
 
     const host = new LiveSkydiveHost({
       transport: hostTransport,
@@ -398,8 +403,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     }
 
     const openCmd = sentToCompanion.find(
-      (m) =>
-        m.type === "computer.commands" && m.data.cmds[0]?.verb === "open",
+      (m) => m.type === "computer.commands" && m.data.cmds[0]?.verb === "open",
     );
     expect(openCmd).toBeDefined();
 
@@ -469,9 +473,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
   });
 
   it("keeps hands-free recording active after user_barge_in audio.clear", async () => {
-    const { VoiceSessionController } = await import(
-      "../voice/voice-session.js"
-    );
+    const { VoiceSessionController } =
+      await import("../voice/voice-session.js");
     const ctrl = new VoiceSessionController({
       voiceMode: "local-live",
       handsFree: true,
@@ -497,9 +500,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
   });
 
   it("normalizes quiet laptop microphone PCM16 utterances before STT without amplifying silence", async () => {
-    const { normalizeUtterancePcm16ForStt } = await import(
-      "../voice/voice-session.js"
-    );
+    const { normalizeUtterancePcm16ForStt } =
+      await import("../voice/voice-session.js");
     // Quiet speech (~260 peak, -42 dBFS) gets boosted cleanly into SenseVoice's sweet spot.
     const quiet = new Uint8Array(64);
     const qv = new DataView(quiet.buffer);
@@ -553,12 +555,20 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     });
     await host.start();
 
-    const holds: Array<{ hold_epoch: number; held: boolean; speech_seq?: number }> = [];
+    const holds: Array<{
+      hold_epoch: number;
+      held: boolean;
+      speech_seq?: number;
+    }> = [];
     const companion = pair.createCompanionClient();
     companion.on("message", (msg) => {
       if (msg.type === "computer.hold") {
         holds.push(
-          msg.data as { hold_epoch: number; held: boolean; speech_seq?: number },
+          msg.data as {
+            hold_epoch: number;
+            held: boolean;
+            speech_seq?: number;
+          },
         );
       }
     });
@@ -658,39 +668,32 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
   });
 
   it("includes strict overlay visual grounding and macOS window resize rules in the system prompt", async () => {
-    const { buildLiveSystemPrompt, resolutionNote } = await import(
-      "./prompts.js"
-    );
+    const { buildLiveSystemPrompt, resolutionNote } =
+      await import("./prompts.js");
     const prompt = buildLiveSystemPrompt({ os: "macos" });
     expect(prompt).toContain("NEVER extrapolate a row/grid");
     expect(prompt).toContain("re-read every coordinate fresh");
     expect(prompt).toContain("osascript");
     expect(prompt).toContain("WITHOUT emitting `done`");
 
-    // In norm1000 mode, omit raw pixel dimensions and tile sub-ranges so non-thinking
-    // vision models never confuse WxH or 0..910 with 0..1000 normalized coordinates.
+    // In norm1000 mode, omit raw pixel dimensions so non-thinking vision models
+    // never confuse WxH with 0..1000 normalized coordinates.
     const normNote = resolutionNote(
       {
         seq: 24,
         width: 1216,
         height: 622,
         activeDisplayId: 2,
-        tiles: [
-          { display_id: 2, pixel_rect: [0, 0, 1106, 622] },
-          { display_id: 1, pixel_rect: [1106, 0, 110, 622] },
-        ],
       },
       "norm1000",
     );
     expect(normNote).toContain("normalized 0..1000");
     expect(normNote).not.toContain("1216×622");
-    expect(normNote).not.toContain("0..910");
   });
 
   it("auto-selects norm1000 coordinate space for Qwen4-VL and projects 0..1000 clicks & ellipses accurately to global display points", async () => {
-    const { resolveEffectiveCoordinateSpace } = await import(
-      "../display/composition.js"
-    );
+    const { resolveEffectiveCoordinateSpace } =
+      await import("../display/composition.js");
     expect(
       resolveEffectiveCoordinateSpace(
         "auto",
@@ -826,7 +829,9 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
               }>;
             };
             dispatched.push({ cmds: payload.cmds });
-            const hasAxElement = payload.cmds.some((c) => c.element !== undefined);
+            const hasAxElement = payload.cmds.some(
+              (c) => c.element !== undefined,
+            );
             queueMicrotask(() => {
               if (hasAxElement) {
                 exec.onCommandResult({
@@ -1026,16 +1031,6 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           is_primary: false,
         },
       ],
-      tiles: [
-        {
-          display_id: 1,
-          pixel_rect: [0, 0, 1000, 600],
-        },
-        {
-          display_id: 2,
-          pixel_rect: [0, 600, 400, 200],
-        },
-      ],
       cursor: { x: 500, y: 400 },
       capture_monotonic_ms: 9_000,
     });
@@ -1051,10 +1046,9 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       captureMonotonicMs: 9_000,
     };
 
-    // Normalized (200, 875) -> pixel (200, 700), exact center of Display 2 thumbnail [0..400, 600..800]
-    // -> intercepts as official Skydive peek (computer.inspect { peek_display_id: 2 }) WITHOUT sending an OS click!
+    // switch_display 2 peeks Display #2 via computer.inspect.request WITHOUT sending an OS click!
     const execPromise = exec.execute(
-      parseLiveCommand("click 200 875")!,
+      parseLiveCommand("switch_display 2")!,
       frame,
       new AbortController().signal,
     );
@@ -1089,8 +1083,9 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     const res = await execPromise;
     expect(res.ok).toBe(true);
     expect(sent.find((m) => m.type === "computer.commands")).toBeUndefined();
-    const inspectPayload = sent.find((m) => m.type === "computer.inspect.request")
-      ?.data as { peek_display_id?: number; tier?: string };
+    const inspectPayload = sent.find(
+      (m) => m.type === "computer.inspect.request",
+    )?.data as { peek_display_id?: number; tier?: string };
     expect(inspectPayload).toMatchObject({
       tier: "standard",
       peek_display_id: 2,
@@ -1101,9 +1096,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
 
   it("surfaces other-display windows in resolutionNote and switches displays cleanly via switch_display", async () => {
     const { resolutionNote } = await import("./prompts.js");
-    const { parseLiveCommand, isLiveSpeculativeSafe } = await import(
-      "./grammar.js"
-    );
+    const { parseLiveCommand, isLiveSpeculativeSafe } =
+      await import("./grammar.js");
     const { CompanionExecutor } = await import("./companion-executor.js");
 
     const note = resolutionNote(
@@ -1162,8 +1156,18 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
                 scale: 1,
                 active_display_rect: [1470, 0, 1920, 1080],
                 displays: [
-                  { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: false },
-                  { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: true },
+                  {
+                    display_id: 1,
+                    rect: [0, 0, 1470, 956],
+                    scale: 2,
+                    is_active: false,
+                  },
+                  {
+                    display_id: 2,
+                    rect: [1470, 0, 1920, 1080],
+                    scale: 1,
+                    is_active: true,
+                  },
                 ],
                 cursor: { x: 500, y: 400 },
                 capture_monotonic_ms: 9_500,
@@ -1187,10 +1191,19 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       active_display_rect: [0, 0, 1470, 956],
       displays: [
         { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: true },
-        { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: false },
+        {
+          display_id: 2,
+          rect: [1470, 0, 1920, 1080],
+          scale: 1,
+          is_active: false,
+        },
       ],
       other_display_windows: [
-        { display_id: 2, app: "Google Chrome", title: "Jensen Huang - Google Search" },
+        {
+          display_id: 2,
+          app: "Google Chrome",
+          title: "Jensen Huang - Google Search",
+        },
       ],
       cursor: { x: 500, y: 400 },
       capture_monotonic_ms: 9_000,
@@ -1249,7 +1262,12 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       active_display_rect: [1470, 0, 1920, 1080],
       displays: [
         { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: false },
-        { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: true },
+        {
+          display_id: 2,
+          rect: [1470, 0, 1920, 1080],
+          scale: 1,
+          is_active: true,
+        },
       ],
       cursor: { x: 2430, y: 540 },
       capture_monotonic_ms: 10_000,
@@ -1269,21 +1287,50 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
 
     // 1. Small wheel-notch scroll `0 3` should scale to `180` px on macOS,
     //    while explicit pixel scroll `0 360` stays `360` px.
-    const notchScroll = { kind: "gui", verb: "scroll", args: { x: 500, y: 500, dx: 0, dy: 3 }, raw: "scroll 500 500 0 3" };
-    const pxScroll = { kind: "gui", verb: "scroll", args: { x: 500, y: 500, dx: 0, dy: 360 }, raw: "scroll 500 500 0 360" };
-    await exec.execute(notchScroll as never, frame as never, new AbortController().signal);
-    await exec.execute(pxScroll as never, frame as never, new AbortController().signal);
+    const notchScroll = {
+      kind: "gui",
+      verb: "scroll",
+      args: { x: 500, y: 500, dx: 0, dy: 3 },
+      raw: "scroll 500 500 0 3",
+    };
+    const pxScroll = {
+      kind: "gui",
+      verb: "scroll",
+      args: { x: 500, y: 500, dx: 0, dy: 360 },
+      raw: "scroll 500 500 0 360",
+    };
+    await exec.execute(
+      notchScroll as never,
+      frame as never,
+      new AbortController().signal,
+    );
+    await exec.execute(
+      pxScroll as never,
+      frame as never,
+      new AbortController().signal,
+    );
 
     const execPayloads = sent
       .filter((m) => m.type === "computer.commands")
-      .map((m) => (m.data as { cmds: Array<{ args: unknown[] }> }).cmds[0]!.args);
+      .map(
+        (m) => (m.data as { cmds: Array<{ args: unknown[] }> }).cmds[0]!.args,
+      );
     expect(execPayloads[0]).toEqual([2430, 540, 0, 180]);
     expect(execPayloads[1]).toEqual([2430, 540, 0, 360]);
 
     // 2. norm1000 overlay `circle` should scale radius by min(1920, 1080) = 1080
     //    (r=100 -> gr=108, diameter 216, not 384) and never shrink near x=1000 edge.
-    const circleNearEdge = { kind: "overlay", verb: "circle", args: { cx: 960, cy: 500, r: 100, color: "coral", width: 5, ttl: 5000 }, raw: "circle 960 500 100 color=coral width=5 ttl=5000" };
-    await exec.execute(circleNearEdge as never, frame as never, new AbortController().signal);
+    const circleNearEdge = {
+      kind: "overlay",
+      verb: "circle",
+      args: { cx: 960, cy: 500, r: 100, color: "coral", width: 5, ttl: 5000 },
+      raw: "circle 960 500 100 color=coral width=5 ttl=5000",
+    };
+    await exec.execute(
+      circleNearEdge as never,
+      frame as never,
+      new AbortController().signal,
+    );
 
     const ink = sent.find((m) => m.type === "ink.draw")?.data as {
       shape: string;
@@ -1295,7 +1342,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     exec.dispose();
   });
 
-  it("includes otherDisplayWindows in composite norm1000 resolutionNote and rejects far thumbnail-strip gaps without mis-clicking Display #1", async () => {
+  it("includes otherDisplayWindows in norm1000 resolutionNote and maps right-edge clicks 1:1 onto the active display without mosaic drift", async () => {
     const { resolutionNote } = await import("./prompts.js");
     const { parseLiveCommand } = await import("./grammar.js");
     const { CompanionExecutor } = await import("./companion-executor.js");
@@ -1304,29 +1351,51 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       {
         seq: 50,
         width: 1216,
-        height: 718,
+        height: 768,
         activeDisplayId: 1,
-        tiles: [
-          { display_id: 1, pixel_rect: [0, 0, 1104, 718] },
-          { display_id: 2, pixel_rect: [1110, 510, 100, 56] },
+        displays: [
+          { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: true },
+          {
+            display_id: 2,
+            rect: [1470, 0, 1920, 1080],
+            scale: 1,
+            is_active: false,
+          },
         ],
         otherDisplayWindows: [
-          { display_id: 2, app: "Google Chrome", title: "Jensen Huang - Google Search" },
+          {
+            display_id: 2,
+            app: "Google Chrome",
+            title: "Jensen Huang - Google Search",
+          },
         ],
       },
       "norm1000",
     );
-    expect(note).toContain('Display #2 shows Google Chrome ("Jensen Huang - Google Search")');
-    expect(note).toContain("peek");
+    expect(note).toContain(
+      'Display #2 shows Google Chrome ("Jensen Huang - Google Search")',
+    );
+    expect(note).toContain("switch_display");
     expect(note).not.toContain("1216");
-    expect(note).not.toContain("0..910");
 
     const sent: Array<{ type: string; data: unknown }> = [];
+    const execRef: { current?: InstanceType<typeof CompanionExecutor> } = {};
     const exec = new CompanionExecutor({
       transport: {
         isClientConnected: true,
         sendJson(type, data) {
           sent.push({ type, data });
+          if (type === "computer.commands") {
+            const payload = data as { cmd_id: string };
+            queueMicrotask(() => {
+              execRef.current?.onCommandResult({
+                cmd_id: payload.cmd_id,
+                ok: true,
+                status: "succeeded",
+                code: "ok",
+              });
+            });
+          }
           return true;
         },
       },
@@ -1334,40 +1403,48 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       getCoordinateSpace: () => "norm1000",
       shouldSendSessionLease: () => false,
     });
+    execRef.current = exec;
     exec.onFrameMeta({
       seq: 50,
       frame_gen: 1,
       display_id: 1,
       width: 1216,
-      height: 718,
+      height: 768,
       scale: 2,
       active_display_rect: [0, 0, 1470, 956],
       displays: [
         { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: true },
-        { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: false },
-      ],
-      tiles: [
-        { display_id: 1, pixel_rect: [0, 0, 1104, 718] },
-        { display_id: 2, pixel_rect: [1110, 510, 100, 56] },
+        {
+          display_id: 2,
+          rect: [1470, 0, 1920, 1080],
+          scale: 1,
+          is_active: false,
+        },
       ],
       cursor: { x: 500, y: 400 },
       capture_monotonic_ms: 11_000,
     });
 
-    // Click at top of right strip (x=955, y=240 -> px ~1161, 172), far from Display #2 thumbnail [1110,510,100,56]
-    const gapRes = await exec.execute(
+    // Right-side click (x=955, y=240 in norm1000) maps 1:1 onto Display #1 (0.955*1470 = 1403.85) with zero +66px drift
+    const clickRes = await exec.execute(
       parseLiveCommand("click 955 240")!,
       undefined,
       new AbortController().signal,
     );
-    expect(gapRes.ok).toBe(false);
-    expect(gapRes.error).toBe("clicked_thumbnail_strip_gap");
-    expect(sent).toHaveLength(0);
+    expect(clickRes.ok).toBe(true);
+    const cmdPayload = sent.find((m) => m.type === "computer.commands")
+      ?.data as {
+      cmds: Array<{ target?: { x: number; y: number; display?: number } }>;
+    };
+    expect(cmdPayload.cmds[0]?.target?.display).toBe(1);
+    expect(cmdPayload.cmds[0]?.target?.x).toBeCloseTo(1403.85, 1);
+    expect(cmdPayload.cmds[0]?.target?.y).toBeCloseTo(229.44, 1);
     exec.dispose();
   });
 
   it("uses space-separated X Y norm1000 prompt templates, parses both bare and parenthesized (X, Y) command forms, strengthens scroll sign, and omits pixel dims in slowReflectTurn", async () => {
-    const { buildLiveSystemPrompt, slowReflectTurn } = await import("./prompts.js");
+    const { buildLiveSystemPrompt, slowReflectTurn } =
+      await import("./prompts.js");
     const { parseLiveLine } = await import("./grammar.js");
 
     const normPrompt = buildLiveSystemPrompt({
@@ -1437,7 +1514,15 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       {
         line: "ellipse (420, 310) 90 60 0 color=sky width=5",
         verb: "ellipse",
-        expected: { cx: 420, cy: 310, rx: 90, ry: 60, angle: 0, color: "sky", width: 5 },
+        expected: {
+          cx: 420,
+          cy: 310,
+          rx: 90,
+          ry: 60,
+          angle: 0,
+          color: "sky",
+          width: 5,
+        },
       },
       {
         line: 'label (420, 200) "Jensen Huang" color=coral',
@@ -1556,7 +1641,12 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       active_display_rect: [0, 0, 1470, 956],
       displays: [
         { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: true },
-        { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: false },
+        {
+          display_id: 2,
+          rect: [1470, 0, 1920, 1080],
+          scale: 1,
+          is_active: false,
+        },
       ],
       cursor: { x: 500, y: 400 },
       capture_monotonic_ms: 12_000,
@@ -1574,7 +1664,12 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       activeDisplayRect: [1470, 0, 1920, 1080] as const,
       displays: [
         { display_id: 1, rect: [0, 0, 1470, 956], scale: 2, is_active: false },
-        { display_id: 2, rect: [1470, 0, 1920, 1080], scale: 1, is_active: true },
+        {
+          display_id: 2,
+          rect: [1470, 0, 1920, 1080],
+          scale: 1,
+          is_active: true,
+        },
       ],
     };
 
@@ -1618,11 +1713,11 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     let callCount = 0;
 
     const model = {
-      async *streamFast(messages: readonly { role: string; content: unknown }[]) {
+      async *streamFast(
+        messages: readonly { role: string; content: unknown }[],
+      ) {
         callCount += 1;
-        const lastUser = [...messages]
-          .reverse()
-          .find((m) => m.role === "user");
+        const lastUser = [...messages].reverse().find((m) => m.role === "user");
         const text =
           typeof lastUser?.content === "string"
             ? lastUser.content
@@ -1788,8 +1883,11 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     const companion = pair.createCompanionClient();
     const confirmRequests: ConfirmRequestData[] = [];
     const dispatchedBatches: ComputerCommandsData[] = [];
-    let confirmBehavior: "approve_tab" | "decline" | "swap_frame_gen" | "hold_for_ipc" =
-      "approve_tab";
+    let confirmBehavior:
+      | "approve_tab"
+      | "decline"
+      | "swap_frame_gen"
+      | "hold_for_ipc" = "approve_tab";
 
     companion.on("message", (msg: HostToCompanionMessage) => {
       if (msg.type === "confirm.request") {
@@ -1996,15 +2094,21 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     expect(dispatchedBatches).toHaveLength(2);
 
     // 5. host-ipc.sock receives event.confirm_requested, rejects forged IPC approval when native safety_guardian_v1 owns Tab, and honors IPC cancel.
-    pushDesktopContext(101, 21, "com.example.chat", "ChatApp", "Delete Account");
+    pushDesktopContext(
+      101,
+      21,
+      "com.example.chat",
+      "ChatApp",
+      "Delete Account",
+    );
     confirmBehavior = "hold_for_ipc";
     scriptedLine = "click 500 400\n";
     const pendingTurnPromise = host.runTurn("click delete account");
     await vi.waitFor(() => {
       expect(confirmRequests.length).toBe(prevConfirmCount + 1);
-      expect(
-        ipcEvents.some((e) => e.event === "event.confirm_requested"),
-      ).toBe(true);
+      expect(ipcEvents.some((e) => e.event === "event.confirm_requested")).toBe(
+        true,
+      );
     });
     const heldConfirm = confirmRequests[confirmRequests.length - 1]!;
     // Forged host IPC approval cannot bypass native hardware Tab permit.
@@ -2115,7 +2219,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     expect(dispatched[0]!.cmds).toHaveLength(1);
     const strokeItem = dispatched[0]!.cmds[0]!;
     expect(strokeItem.verb).toBe("drag");
-    expect((strokeItem.waypoints?.length ?? 0)).toBeGreaterThan(20);
+    expect(strokeItem.waypoints?.length ?? 0).toBeGreaterThan(20);
     expect(exec.hasHeldInput).toBe(false);
 
     const circleRes = await exec.execute(
@@ -2154,9 +2258,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       slowReflectTurn,
       watchCleanupTurn,
     } = await import("./prompts.js");
-    const { parseSlowDecisionJson, parseWatchCleanupJson } = await import(
-      "./slow-gear.js"
-    );
+    const { parseSlowDecisionJson, parseWatchCleanupJson } =
+      await import("./slow-gear.js");
     const { LiveLoop } = await import("./loop.js");
 
     expect(MODE_FAST).toBe("[GEAR: REFLEX]");
@@ -2284,4 +2387,412 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     ]);
     await loop.close();
   });
+
+  it("P0 G1: never marks overlay-only turns completed when any action or stream step was preempted", async () => {
+    const { LiveLoop } = await import("./loop.js");
+    const stubFrame = {
+      seq: 1,
+      ts: 1_000,
+      width: 1280,
+      height: 800,
+      companionSeq: 1,
+      frameGen: 1,
+      jpeg: new Uint8Array([0xff, 0xd8, 1, 2, 3, 0xff, 0xd9]),
+    };
+
+    let fastStep = 0;
+    let slowCalls = 0;
+    let stepPreemptedFlag = false;
+    const executedCircles: number[] = [];
+
+    const loop = new LiveLoop({
+      os: "macos",
+      getCoordinateSpace: () => "norm1000",
+      frames: {
+        latest: () => stubFrame,
+        waitFresh: () => Promise.resolve({ frame: stubFrame, fresh: true }),
+        capture: () => Promise.resolve(stubFrame),
+      },
+      executor: {
+        beginTask() {},
+        endTask: () => Promise.resolve(),
+        releaseAll: () => Promise.resolve(),
+        execute(cmd) {
+          const cx = Number(cmd.args.cx ?? 0);
+          if (fastStep === 1 && cx === 300) {
+            return Promise.resolve({
+              command: cmd,
+              ok: true,
+              preempted: true,
+              error: "preempted:step_preempted",
+              startedAt: 1_010,
+              finishedAt: 1_010,
+            });
+          }
+          executedCircles.push(cx);
+          return Promise.resolve({
+            command: cmd,
+            ok: true,
+            startedAt: 1_010,
+            finishedAt: 1_015,
+          });
+        },
+      },
+      model: {
+        get lastStepPreempted() {
+          return stepPreemptedFlag;
+        },
+        async *streamFast() {
+          fastStep += 1;
+          await Promise.resolve();
+          if (fastStep === 1) {
+            stepPreemptedFlag = false;
+            yield "circle 100 100 20 color=coral\n";
+            yield "circle 200 100 20 color=coral\n";
+            yield "circle 300 100 20 color=coral\n";
+            return;
+          }
+          if (fastStep === 2) {
+            // Stream-level preemption (e.g. wait burst cap or finish_reason=length drop)
+            stepPreemptedFlag = true;
+            yield "circle 300 100 20 color=coral\n";
+            return;
+          }
+          stepPreemptedFlag = false;
+          yield "circle 400 100 20 color=coral\n";
+          yield "circle 500 100 20 color=coral\n";
+          yield 'done "Circled all 5 dates"\n';
+        },
+        completeSlow() {
+          slowCalls += 1;
+          if (slowCalls < 3) {
+            return Promise.resolve({
+              content:
+                '{"goal_met": false, "keep_running": true, "next_plan": "Continue circling remaining dates", "user_reply": ""}',
+              elapsedMs: 10,
+            });
+          }
+          return Promise.resolve({
+            content:
+              '{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}',
+            elapsedMs: 10,
+          });
+        },
+        prefill: () => Promise.resolve(),
+        detectMaxModelLen: () => Promise.resolve(131_072),
+      },
+    });
+
+    const completed = await loop.submitTask("Circle 5 dates every 2 seconds");
+    expect(completed.status).toBe("completed");
+    expect(slowCalls).toBe(2);
+    expect(executedCircles).toEqual([100, 200, 300, 400, 500]);
+    await loop.close();
+  });
+
+  it("P0 overlay burst: allows >2 waits up to 48 in overlay-only turns, drops unterminated finish_reason=length tails, and skips speech_hold during overlay annotation", async () => {
+    const jpegJs = await import("jpeg-js");
+    const validJpeg = new Uint8Array(
+      jpegJs.encode(
+        { data: Buffer.alloc(16 * 16 * 4, 210), width: 16, height: 16 },
+        70,
+      ).data,
+    );
+    let chatTurn = 0;
+    const fetchMock: typeof fetch = vi.fn(
+      async (input: string | URL | Request, init?: RequestInit) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.href
+              : input.url;
+        if (url.endsWith("/models")) {
+          return await Promise.resolve(
+            Response.json({
+              data: [{ id: "qwen4-35b-a3b", max_model_len: 131_072 }],
+            }),
+          );
+        }
+        const parsedBody =
+          typeof init?.body === "string"
+            ? (JSON.parse(init.body) as { max_tokens?: number })
+            : {};
+        if (parsedBody.max_tokens === 1) {
+          return await Promise.resolve(
+            new Response("data: [DONE]\n\n", {
+              status: 200,
+              headers: { "content-type": "text/event-stream" },
+            }),
+          );
+        }
+        chatTurn += 1;
+        let sseBody: string;
+        if (chatTurn === 1) {
+          // 5 HUD circles + 4 waits (>2 waits!) + truncated unterminated tail line without color= (would be canvas drag if executed!)
+          const content = [
+            "circle 150 200 20 color=coral ttl=4000",
+            "wait 5",
+            "circle 250 200 20 color=coral ttl=4000",
+            "wait 5",
+            "circle 350 200 20 color=coral ttl=4000",
+            "wait 5",
+            "circle 450 200 20 color=coral ttl=4000",
+            "wait 5",
+            "circle 550 200 20 color=coral ttl=4000",
+            "circle 580 565 20 3",
+          ].join("\n");
+          sseBody = [
+            `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: "length" }] })}\n\n`,
+            "data: [DONE]\n\n",
+          ].join("");
+        } else if (chatTurn === 2) {
+          // Slow reflection sees preemption warning and confirms all 5 requested circles were drawn
+          sseBody = [
+            `data: ${JSON.stringify({ choices: [{ delta: { content: '{"goal_met":true,"keep_running":false,"next_plan":"","user_reply":""}' }, finish_reason: "stop" }] })}\n\n`,
+            "data: [DONE]\n\n",
+          ].join("");
+        } else {
+          sseBody = "data: [DONE]\n\n";
+        }
+        return await Promise.resolve(
+          new Response(sseBody, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+        );
+      },
+    );
+
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      enableLocalScreenCaptureFallback: false,
+      settings: {
+        mode: "drive",
+        provider: "openai-compatible",
+        modelName: "qwen4-35b-a3b",
+        baseUrl: "http://127.0.0.1:19999/v1",
+      },
+      modelConfigResolver: () => ({
+        provider: "openai-compatible",
+        model: "qwen4-35b-a3b",
+        baseUrl: "http://127.0.0.1:19999/v1",
+        apiKey: "test",
+        fetchFn: fetchMock,
+      }),
+    });
+    host.setProactiveWatchEnabled(false);
+    await host.start();
+    const companion = createCompanionClient();
+
+    const inkDraws: unknown[] = [];
+    const guiCommands: unknown[] = [];
+    const holdsSent: Array<{ held: boolean; speech_seq?: number }> = [];
+    companion.on("message", (env: HostToCompanionMessage) => {
+      if (env.type === "ink.draw") {
+        inkDraws.push(env.data);
+        if (inkDraws.length === 2) {
+          // Mid-overlay speech onset MUST NOT lock computer.hold(true)!
+          companion.sendEnvelope("voice.speech_onset", {
+            seq: 77,
+            monotonic_ms: 5000,
+          });
+        }
+      } else if (env.type === "computer.commands") {
+        guiCommands.push(env.data);
+      } else if (env.type === "computer.hold") {
+        holdsSent.push(env.data);
+      }
+    });
+
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9401,
+      capabilities: [
+        "protocol.v1.1",
+        "vision",
+        "ink",
+        "speech_hold_v2",
+        "mic_control",
+      ],
+    });
+    companion.sendEnvelope("permissions.status", {
+      screen_recording: "granted",
+      accessibility: "granted",
+      microphone: "granted",
+      relaunch_required: false,
+    });
+    companion.sendEnvelope("mic.state", { state: "listening" });
+    companion.sendEnvelope("media.frame.meta", {
+      seq: 1,
+      frame_gen: 1,
+      display_id: 1,
+      width: 1280,
+      height: 800,
+      scale: 2,
+      active_display_rect: [0, 0, 1280, 800],
+      displays: [
+        { display_id: 1, rect: [0, 0, 1280, 800], scale: 2, is_active: true },
+      ],
+      cursor: { x: 400, y: 300 },
+      capture_monotonic_ms: 1000,
+    });
+    companion.sendBinary(BINARY_KIND_JPEG, 1000, 1, validJpeg);
+    await vi.waitFor(() =>
+      expect(host.frameRing.latestComplete()?.seq).toBe(1),
+    );
+
+    try {
+      const res = await host.runTurn("Circle 5 dates every 2 seconds");
+      expect(res.ok).toBe(true);
+      expect(inkDraws).toHaveLength(5);
+      // Truncated tail "circle 580 565 20 3" was dropped, NOT executed as an in-app canvas drag!
+      expect(guiCommands).toHaveLength(0);
+      // No computer.hold(true) was sent during overlay annotation!
+      expect(holdsSent.some((h) => h.held === true)).toBe(false);
+      // Slow reflection WAS consulted because finish_reason="length" preempted the truncated tail!
+      expect(chatTurn).toBe(2);
+    } finally {
+      companion.close();
+      await host.stop("shutdown");
+    }
+  });
+
+  it.each(["off", "muted"] as const)(
+    "P0 mic-close flush: commits buffered trailing speech via handleAudioEnd(true) when mic.state transitions from listening to %s",
+    async (closeState) => {
+      const { BINARY_KIND_MIC_PCM16 } = await import("../protocol/types.js");
+      const { hostTransport, createCompanionClient } =
+        createInMemoryCompanionTransportPair();
+      const transcribedCalls: number[] = [];
+      const host = new LiveSkydiveHost({
+        transport: hostTransport,
+        enableLocalScreenCaptureFallback: false,
+        settings: {
+          mode: "drive",
+          provider: "fake",
+          voiceMode: "local-live",
+          voiceSttEnabled: true,
+        },
+        useNeuralVad: false,
+        neuralVadFactory: false,
+        voiceConfigResolver: () => ({
+          voiceMode: "local-live",
+          handsFree: true,
+          useNeuralVad: false,
+          neuralVadFactory: false,
+          minVoicedMs: 80,
+          vadOptions: { startMs: 40, hangoverMs: 600, minDb: -45 },
+          sttAdapter: {
+            id: "mock-sensevoice",
+            transcribe: async (wav) => {
+              transcribedCalls.push(wav.byteLength);
+              return { text: "打开计算器", durationMs: 400 };
+            },
+          },
+        }),
+        modelAdapter: {
+          id: "fake",
+          provider: "fake",
+          model: "fake-v1",
+          supportsVision: true,
+          async *planStream(input) {
+            await Promise.resolve();
+            if (input.purpose === "answer_only") {
+              yield '{"goal_met":true,"keep_running":false,"next_plan":""}\n';
+            } else {
+              yield 'say "Opening Calculator"\n';
+              yield 'done "Opened"\n';
+            }
+          },
+        },
+      });
+      host.setProactiveWatchEnabled(false);
+      await host.start();
+      const companion = createCompanionClient();
+      companion.connect();
+
+      const transcripts: string[] = [];
+      host.on("voiceTranscript", (t) => transcripts.push(String(t)));
+
+      companion.sendEnvelope("auth", {
+        token: host.authToken,
+        protocol_version: 1,
+        protocol_minor: 1,
+        app_version: "1.0.0-test",
+        pid: 9402,
+        capabilities: [
+          "protocol.v1.1",
+          "vision",
+          "mic_control",
+          "audio_pcm16_24k",
+        ],
+      });
+      companion.sendEnvelope("permissions.status", {
+        screen_recording: "granted",
+        accessibility: "granted",
+        microphone: "granted",
+        relaunch_required: false,
+      });
+      companion.sendEnvelope("media.frame.meta", {
+        seq: 1,
+        frame_gen: 1,
+        display_id: 1,
+        width: 800,
+        height: 600,
+        scale: 1,
+        active_display_rect: [0, 0, 800, 600],
+        displays: [
+          { display_id: 1, rect: [0, 0, 800, 600], scale: 1, is_active: true },
+        ],
+        cursor: { x: 100, y: 100 },
+        capture_monotonic_ms: 1000,
+      });
+      companion.sendBinary(
+        BINARY_KIND_JPEG,
+        1000,
+        1,
+        new Uint8Array([0xff, 0xd8, 1, 0xff, 0xd9]),
+      );
+      companion.sendEnvelope("mic.state", { state: "listening" });
+      await vi.waitFor(() =>
+        expect(host.frameRing.latestComplete()?.seq).toBe(1),
+      );
+
+      try {
+        // Send 480ms (12 x 40ms @ 24kHz >= 300ms minVoicedMs) of loud voiced tone without trailing silence
+        const samplesPerChunk = 960;
+        for (let c = 0; c < 12; c += 1) {
+          const buf = new Int16Array(samplesPerChunk);
+          for (let i = 0; i < samplesPerChunk; i += 1) {
+            buf[i] = Math.round(
+              12_000 * Math.sin((2 * Math.PI * 440 * i) / 24_000),
+            );
+          }
+          companion.sendBinary(
+            BINARY_KIND_MIC_PCM16,
+            1000 + c * 40,
+            c + 1,
+            new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength),
+          );
+        }
+        // User immediately clicks mic button -> transitions to "off" or "muted" before VAD hangover expires!
+        companion.sendEnvelope("mic.state", { state: closeState });
+
+        await vi.waitFor(() => {
+          expect(transcribedCalls.length).toBeGreaterThanOrEqual(1);
+          expect(transcripts).toContain("打开计算器");
+        });
+      } finally {
+        companion.close();
+        await host.stop("shutdown");
+      }
+    },
+  );
 });

@@ -65,7 +65,7 @@ function makeSolidJpeg(
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const offset = (y * width + x) * 4;
-      const stripe = ((x + y + stripeSeed * 17) % 31 === 0 ? 45 : 0);
+      const stripe = (x + y + stripeSeed * 17) % 31 === 0 ? 45 : 0;
       rgba[offset] = Math.min(255, Math.max(0, r + stripe));
       rgba[offset + 1] = Math.min(255, Math.max(0, g - stripe));
       rgba[offset + 2] = Math.min(255, Math.max(0, b + stripe));
@@ -184,7 +184,11 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
               });
               return;
             }
-            if (attemptForSecondClick === 1 && attemptForThirdClick === 0 && sentCommands().length === 3) {
+            if (
+              attemptForSecondClick === 1 &&
+              attemptForThirdClick === 0 &&
+              sentCommands().length === 3
+            ) {
               activeExec.onCommandResult({
                 cmd_id: cmdPayload.cmd_id,
                 ok: true,
@@ -437,9 +441,8 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
       attachedFrame,
       ac.signal,
     );
-    const hotkeyWire = sent
-      .filter((e) => e.type === "computer.commands")
-      .at(-1)?.data as ComputerCommandsData;
+    const hotkeyWire = sent.filter((e) => e.type === "computer.commands").at(-1)
+      ?.data as ComputerCommandsData;
     expect(hotkeyWire.cmds[0]).toMatchObject({
       verb: "press",
       args: ["cmd+c"],
@@ -678,7 +681,10 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
           yield "click 300 240\n";
           yield 'escalate "verify"\n';
         },
-        completeSlow(_m: ChatMessage[], signal: AbortSignal): Promise<LiveSlowCompletion> {
+        completeSlow(
+          _m: ChatMessage[],
+          signal: AbortSignal,
+        ): Promise<LiveSlowCompletion> {
           return new Promise<LiveSlowCompletion>((_resolve, reject) => {
             signal.addEventListener(
               "abort",
@@ -730,7 +736,11 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
       makeSolidJpeg(64, 36, 50, 90, 140),
     );
 
-    const completedEvents: Array<{ status: string; steps: number; reason?: string }> = [];
+    const completedEvents: Array<{
+      status: string;
+      steps: number;
+      reason?: string;
+    }> = [];
     host.loop.on((ev) => {
       if (ev.type === "task.completed") {
         completedEvents.push({
@@ -764,8 +774,11 @@ describe("CompanionExecutor (spec §12 & §15, acceptance case 12)", () => {
 
 describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, acceptance cases 13 & 14)", () => {
   it("case 13: every Linger settings field update returns ok:true, including during secure_input privacy hold and when voiceConfigResolver warns or throws", async () => {
-    let voiceResolverBehavior: "ok" | "config_error" | "throw_sync" | "reject_async" =
-      "ok";
+    let voiceResolverBehavior:
+      | "ok"
+      | "config_error"
+      | "throw_sync"
+      | "reject_async" = "ok";
     const { hostTransport, createCompanionClient } =
       createInMemoryCompanionTransportPair();
 
@@ -806,7 +819,12 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
       "media.frame.meta",
       makeFrameMeta(1, { secure_input: true }),
     );
-    client.sendBinary(BINARY_KIND_JPEG, Date.now(), 1, makeSolidJpeg(32, 32, 10, 10, 10));
+    client.sendBinary(
+      BINARY_KIND_JPEG,
+      Date.now(),
+      1,
+      makeSolidJpeg(32, 32, 10, 10, 10),
+    );
 
     const settingsUpdates: ReadonlyArray<readonly [string, string]> = [
       ["mode", "drive"],
@@ -838,7 +856,6 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
       ["coordinateSpace", "pixels"],
       ["speculativeVoicePrefetch", "true"],
       ["displayFrameRate", "6"],
-      ["singleDisplay", "true"],
       ["compositeVideoCursor", "true"],
       ["supportsVision", "true"],
       ["voiceSttEnabled", "true"],
@@ -1166,7 +1183,10 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
   });
 
   it("verifies full §13 LiveSkydiveHost API surface and UDS input.text roundtrip with task_finished snapshot logs", async () => {
-    const loggedEvents: Array<{ event: string; fields?: Record<string, unknown> }> = [];
+    const loggedEvents: Array<{
+      event: string;
+      fields?: Record<string, unknown>;
+    }> = [];
     const host = new LiveSkydiveHost({
       dbPath: ":memory:",
       logger: {
@@ -1298,7 +1318,9 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
       (e) => e.event === "skydive.live.task_finished",
     );
     expect(finishedLog?.fields?.snapshot).toBeDefined();
-    const turnLog = loggedEvents.find((e) => e.event === "skydive.turn_finished");
+    const turnLog = loggedEvents.find(
+      (e) => e.event === "skydive.turn_finished",
+    );
     expect(turnLog?.fields?.full_duplex).toBeDefined();
 
     await udsClient.close();
@@ -1515,9 +1537,9 @@ describe("LiveSkydiveHost settings & end-to-end runtime (spec §13 & §14, accep
         until_release: false,
       });
       await vi.waitFor(() => {
-        expect(
-          xaiReceivedJson.some((m) => m.type === "session.update"),
-        ).toBe(true);
+        expect(xaiReceivedJson.some((m) => m.type === "session.update")).toBe(
+          true,
+        );
       });
 
       const pcmChunkB64 = Buffer.alloc(3_840, 7).toString("base64");
@@ -1654,58 +1676,49 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
           },
         ],
       }),
-      tiles: [
-        { display_id: 1, pixel_rect: [0, 0, 1920, 1080] },
-        { display_id: 2, pixel_rect: [1920, 0, 480, 270] },
+      width: 1920,
+      height: 1080,
+      other_display_windows: [
+        { display_id: 2, app: "Notes", title: "Project Notes" },
       ],
     };
 
     const firstIngest = store.ingestCompanionFrame(
       dualMeta,
-      makeSolidJpeg(2400, 1080, 45, 70, 110, 1),
+      makeSolidJpeg(1920, 1080, 45, 70, 110, 1),
     );
     const secondIngest = store.ingestCompanionFrame(
       { ...dualMeta, seq: 21 },
-      makeSolidJpeg(2400, 1080, 95, 130, 60, 2),
+      makeSolidJpeg(1920, 1080, 95, 130, 60, 2),
     );
     const frame = secondIngest.frame;
 
-    // 2400x1080 downscaled to <= 1280px longest edge -> 1280x576 (scale = 1280/2400 = 8/15).
+    // 1920x1080 downscaled 1:1 to <= 1280px longest edge -> 1280x720.
     expect(frame.width).toBe(1280);
-    expect(frame.height).toBe(576);
-    expect(frame.sourceWidth).toBe(2400);
+    expect(frame.height).toBe(720);
+    expect(frame.sourceWidth).toBe(1920);
     expect(frame.sourceHeight).toBe(1080);
     expect(frame.activeDisplayId).toBe(1);
-    expect(frame.tiles).toEqual([
-      { display_id: 1, pixel_rect: [0, 0, 1024, 576] },
-      { display_id: 2, pixel_rect: [1024, 0, 256, 144] },
-    ]);
 
-    // Motion sampling downscales intermediate frames to 640x288 and scales tiles proportionally while keeping final frame exact.
+    // Motion sampling downscales intermediate frames to 640x360 while keeping final frame exact.
     const sampled = store.sampleMotion([firstIngest.frame, frame], 2);
     expect(sampled).toHaveLength(2);
     expect(sampled[0]?.width).toBe(640);
-    expect(sampled[0]?.height).toBe(288);
-    expect(sampled[0]?.tiles).toEqual([
-      { display_id: 1, pixel_rect: [0, 0, 512, 288] },
-      { display_id: 2, pixel_rect: [512, 0, 128, 72] },
-    ]);
-    expect(sampled[1]?.tiles).toEqual(frame.tiles);
+    expect(sampled[0]?.height).toBe(360);
 
-    // Prompt resolutionNote includes both active display #1 and secondary display #2 thumbnail bounds.
+    // Prompt resolutionNote lists other connected displays and visible window inventory.
     const note = resolutionNote({
       seq: frame.seq,
       width: frame.width,
       height: frame.height,
       activeDisplayId: frame.activeDisplayId,
-      tiles: frame.tiles,
+      displays: frame.displays,
+      otherDisplayWindows: frame.otherDisplayWindows,
     });
-    expect(note).toContain("active display #1 occupies pixels 0..1023, 0..575");
-    expect(note).toContain(
-      "secondary display #2 thumbnail occupies pixels 1024..1279, 0..143",
-    );
+    expect(note).toContain('Display #2 shows Notes ("Project Notes")');
+    expect(note).toContain("switch_display");
 
-    // Execute clicks on both primary tile and secondary thumbnail via CompanionExecutor.
+    // Execute 1:1 click on active display #1 and switch_display 2 via CompanionExecutor.
     const sent: ComputerCommandsData[] = [];
     const inspects: Array<Record<string, unknown>> = [];
     const execRef: { current?: CompanionExecutor } = {};
@@ -1733,7 +1746,8 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
                 frame_gen: (dualMeta.frame_gen ?? 1) + 1,
                 display_id: 2,
                 active_display_rect: [1920, 0, 1920, 1080],
-                capture_monotonic_ms: (dualMeta.capture_monotonic_ms ?? 0) + 100,
+                capture_monotonic_ms:
+                  (dualMeta.capture_monotonic_ms ?? 0) + 100,
               });
             });
           }
@@ -1748,9 +1762,9 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     const ac = new AbortController();
     executor.beginTask();
 
-    // 1. Center of primary display #1 in 1280x576 ([0..1024, 0..576]) -> (512, 288) -> global (960, 540) on display 1.
+    // 1. Center of active display #1 in 1280x720 -> (640, 360) -> global (960, 540) on display 1.
     const primaryClick = await executor.execute(
-      parseLiveCommand("click 512 288")!,
+      parseLiveCommand("click 640 360")!,
       frame,
       ac.signal,
     );
@@ -1762,14 +1776,13 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       space: "points",
     });
 
-    // 2. Center of secondary display #2 thumbnail in 1280x576 ([1024..1280, 0..144]) -> (1152, 72)
-    //    intercepts as official Skydive peek (computer.inspect { peek_display_id: 2 }) WITHOUT dispatching an OS click.
-    const secondaryClick = await executor.execute(
-      parseLiveCommand("click 1152 72")!,
+    // 2. Explicit switch_display 2 peeks Display #2 via computer.inspect.request.
+    const switchRes = await executor.execute(
+      parseLiveCommand("switch_display 2")!,
       frame,
       ac.signal,
     );
-    expect(secondaryClick.ok).toBe(true);
+    expect(switchRes.ok).toBe(true);
     expect(sent).toHaveLength(1);
     expect(inspects).toHaveLength(1);
     expect(inspects[0]).toMatchObject({
@@ -1863,7 +1876,8 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     });
     await host.start();
     const companion = createCompanionClient();
-    const wireEvents: Array<{ readonly line: string; readonly at: number }> = [];
+    const wireEvents: Array<{ readonly line: string; readonly at: number }> =
+      [];
     companion.on("message", (msg: HostToCompanionMessage) => {
       if (msg.type === "computer.commands") {
         const now = performance.now();
@@ -2474,7 +2488,9 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     const latest = host.frameStore.latest();
     expect(latest?.pointerMarker).toEqual([80, 45]);
     // Stamped JPEG must differ from the raw unmarked companion JPEG.
-    expect(Buffer.compare(Buffer.from(latest!.jpeg), Buffer.from(rawPostActionJpeg))).not.toBe(0);
+    expect(
+      Buffer.compare(Buffer.from(latest!.jpeg), Buffer.from(rawPostActionJpeg)),
+    ).not.toBe(0);
 
     await host.stop("shutdown");
   });
@@ -2618,7 +2634,9 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
           if (partialPrompts.length === 1) {
             await new Promise<void>((resolve) => {
               releaseFirstSpeculative = resolve;
-              signal?.addEventListener("abort", () => resolve(), { once: true });
+              signal?.addEventListener("abort", () => resolve(), {
+                once: true,
+              });
             });
           }
           yield "noop\n";
@@ -2824,7 +2842,10 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
         rgba[idx + 3] = 255;
       }
     }
-    const highQSource = jpegJs.encode({ width: srcW, height: srcH, data: rgba }, 100);
+    const highQSource = jpegJs.encode(
+      { width: srcW, height: srcH, data: rgba },
+      100,
+    );
     const srcBytes = new Uint8Array(
       highQSource.data.buffer,
       highQSource.data.byteOffset,
@@ -2968,9 +2989,9 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       partial_text: "打开计算器",
     });
     await new Promise((r) => setTimeout(r, 20));
-    expect(
-      receivedMessages.some((m) => m.type === "computer.commands"),
-    ).toBe(false);
+    expect(receivedMessages.some((m) => m.type === "computer.commands")).toBe(
+      false,
+    );
 
     // Submitting a drive task fails fast with 0 VLM calls and triggers permissionBlocked + capsule error label/reply.
     const t0 = performance.now();
@@ -3108,12 +3129,20 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     });
     await host.start();
 
-    const holds: Array<{ hold_epoch: number; held: boolean; speech_seq?: number }> = [];
+    const holds: Array<{
+      hold_epoch: number;
+      held: boolean;
+      speech_seq?: number;
+    }> = [];
     const companion = pair.createCompanionClient();
     companion.on("message", (msg) => {
       if (msg.type === "computer.hold") {
         holds.push(
-          msg.data as { hold_epoch: number; held: boolean; speech_seq?: number },
+          msg.data as {
+            hold_epoch: number;
+            held: boolean;
+            speech_seq?: number;
+          },
         );
       }
     });
@@ -3253,8 +3282,12 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     expect(res.error).toBeUndefined();
     expect(errorLabels).toHaveLength(0);
     // Intermediate failure is still preserved in records for auditability.
-    expect(res.records.some((r) => !r.executed && r.verdict.outcome === "block")).toBe(true);
-    expect(res.records.some((r) => r.executed && r.verdict.rule !== "non_acting")).toBe(true);
+    expect(
+      res.records.some((r) => !r.executed && r.verdict.outcome === "block"),
+    ).toBe(true);
+    expect(
+      res.records.some((r) => r.executed && r.verdict.rule !== "non_acting"),
+    ).toBe(true);
 
     // An unrecovered command failure must still report command_failed.
     fastStep = 0;

@@ -16,7 +16,6 @@ import { randomUUID } from "node:crypto";
 import {
   activeImageHeight,
   activeImageWidth,
-  thumbnailAt,
   type ResolvedCoordinateSpace,
 } from "../display/composition.js";
 import { buildAxCandidateTable } from "../engine/ax-candidate-selector.js";
@@ -41,7 +40,6 @@ import {
   type ConfirmRequestData,
   type ConfirmResponseData,
   type DisplayInfo,
-  type DisplayTile,
   type InkDrawData,
   type MediaFrameMetaData,
   type SkydiveBuddyState,
@@ -75,7 +73,7 @@ export const MAC_APP_ALIASES: Readonly<Record<string, string>> = Object.freeze({
   chrome: "Google Chrome",
   "google chrome": "Google Chrome",
   safari: "Safari",
-  "safari浏览器": "Safari",
+  safari浏览器: "Safari",
   访达: "Finder",
   finder: "Finder",
   终端: "Terminal",
@@ -134,15 +132,20 @@ const PROTECTED_MAC_OPEN_NAMES = new Set([
 export function resolveMacAppName(rawName: string): string {
   const trimmed = rawName.trim();
   if (!trimmed) return trimmed;
-  const direct = MAC_APP_ALIASES[trimmed] ?? MAC_APP_ALIASES[trimmed.toLowerCase()];
+  const direct =
+    MAC_APP_ALIASES[trimmed] ?? MAC_APP_ALIASES[trimmed.toLowerCase()];
   if (direct) return direct;
   const noSuffix = trimmed.replace(/\.app$/i, "").trim();
-  const mapped = MAC_APP_ALIASES[noSuffix] ?? MAC_APP_ALIASES[noSuffix.toLowerCase()];
+  const mapped =
+    MAC_APP_ALIASES[noSuffix] ?? MAC_APP_ALIASES[noSuffix.toLowerCase()];
   return mapped ?? trimmed;
 }
 
 function isProtectedMacOpenTarget(rawName: string): boolean {
-  const lower = rawName.trim().toLowerCase().replace(/\.app$/i, "");
+  const lower = rawName
+    .trim()
+    .toLowerCase()
+    .replace(/\.app$/i, "");
   if (PROTECTED_MAC_OPEN_NAMES.has(lower)) return true;
   if (isProtectedBundleId(rawName.trim())) return true;
   return false;
@@ -263,9 +266,7 @@ export interface CompanionExecutorTransport {
 }
 
 export interface CompanionExecutorOptions {
-  readonly transport:
-    | SkydiveCompanionTransport
-    | CompanionExecutorTransport;
+  readonly transport: SkydiveCompanionTransport | CompanionExecutorTransport;
   readonly getMode?: () => SkydiveMode;
   readonly getSessionId?: () => string;
   readonly getActiveTurnId?: () => string;
@@ -378,7 +379,6 @@ interface ProjectedPoint {
   readonly frameX: number;
   readonly frameY: number;
   readonly displayId?: number;
-  readonly isSecondaryTile?: boolean;
 }
 
 interface BuiltGuiCommands {
@@ -391,25 +391,6 @@ interface BuiltGuiCommands {
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
-}
-
-function resolveDisplayGlobalRect(
-  display: DisplayInfo,
-): readonly [number, number, number, number] | undefined {
-  if (display.rect && display.rect[2] > 0 && display.rect[3] > 0) {
-    return display.rect;
-  }
-  if (
-    typeof display.x === "number" &&
-    typeof display.y === "number" &&
-    typeof display.width === "number" &&
-    typeof display.height === "number" &&
-    display.width > 0 &&
-    display.height > 0
-  ) {
-    return [display.x, display.y, display.width, display.height];
-  }
-  return undefined;
 }
 
 function resolveHexColor(raw: unknown): string {
@@ -537,7 +518,10 @@ export function interpolateCentripetalCatmullRom(
 
   const stepPx = Math.max(4, Math.min(32, options?.stepPx ?? 10));
   const alpha = options?.alpha ?? 0.5;
-  const maxPoints = Math.max(8, Math.min(512, options?.maxPoints ?? MAX_DRAG_WAYPOINTS));
+  const maxPoints = Math.max(
+    8,
+    Math.min(512, options?.maxPoints ?? MAX_DRAG_WAYPOINTS),
+  );
 
   // Deduplicate adjacent nearly-coincident points (< 0.25px) to prevent singular knot intervals.
   const cleaned: Array<[number, number]> = [[points[0]![0], points[0]![1]]];
@@ -578,7 +562,9 @@ export function interpolateCentripetalCatmullRom(
     cleaned.length >= 4 &&
     Math.hypot(first[0] - last[0], first[1] - last[1]) < 4.0;
   const m = cleaned.length;
-  const rawOut: Array<[number, number]> = [[round2(first[0]), round2(first[1])]];
+  const rawOut: Array<[number, number]> = [
+    [round2(first[0]), round2(first[1])],
+  ];
 
   const knotInterval = (
     pa: readonly [number, number],
@@ -716,7 +702,10 @@ export class CompanionExecutor implements LiveExecutor {
     | ((response: ConfirmResponseData) => void)
     | undefined;
   readonly #onExternalConfirmRequest:
-    | ((request: ConfirmRequestData, signal: AbortSignal) => Promise<boolean> | undefined)
+    | ((
+        request: ConfirmRequestData,
+        signal: AbortSignal,
+      ) => Promise<boolean> | undefined)
     | undefined;
   readonly #leaseManager: DesktopActuatorLeaseManager;
   readonly #ownsLeaseManager: boolean;
@@ -782,8 +771,12 @@ export class CompanionExecutor implements LiveExecutor {
     this.#getActiveTurnId = options.getActiveTurnId ?? (() => "live-turn");
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
     this.#safetyGate = options.safetyGate ?? new SafetyGate();
-    const rawCountdown = options.confirmCountdownSeconds ?? DEFAULT_CONFIRM_COUNTDOWN_S;
-    this.#confirmCountdownSeconds = Math.min(30, Math.max(1, Math.round(rawCountdown)));
+    const rawCountdown =
+      options.confirmCountdownSeconds ?? DEFAULT_CONFIRM_COUNTDOWN_S;
+    this.#confirmCountdownSeconds = Math.min(
+      30,
+      Math.max(1, Math.round(rawCountdown)),
+    );
     this.#supportsCompanionConfirm =
       options.supportsCompanionConfirm ?? (() => false);
     this.#onConfirmRequested = options.onConfirmRequested;
@@ -804,7 +797,8 @@ export class CompanionExecutor implements LiveExecutor {
             }
           : {}),
       });
-    this.#shouldSendSessionLease = options.shouldSendSessionLease ?? (() => true);
+    this.#shouldSendSessionLease =
+      options.shouldSendSessionLease ?? (() => true);
     this.#receiptTimeoutMs =
       options.receiptTimeoutMs ?? LIVE_PARAMS.receiptTimeoutMs;
     this.#staleContextFreshMetaTimeoutMs =
@@ -1373,7 +1367,7 @@ export class CompanionExecutor implements LiveExecutor {
         const r = Math.max(1, Number(cmd.args.r ?? 16));
         const center = this.#projectPoint(cx, cy, frame);
         let gr: number;
-        if (this.#getCoordinateSpace() === "norm1000" && !center.isSecondaryTile) {
+        if (this.#getCoordinateSpace() === "norm1000") {
           const { activeRect } = this.#resolveFrameMosaicGeometry(frame);
           const minAxis = Math.max(1, Math.min(activeRect[2], activeRect[3]));
           gr = Math.max(2, round2((r / 1000) * minAxis));
@@ -1470,50 +1464,6 @@ export class CompanionExecutor implements LiveExecutor {
       return await this.#executeSwitchDisplay(cmd, frame, signal, startedAt);
     }
 
-    // Official Skydive MultiDisplayComposition semantics: clicking or pointing at
-    // a secondary thumbnail in the edge strip peeks that display into the large
-    // main view WITHOUT moving the physical mouse or clicking the secondary desktop.
-    const thumbPeek = this.#detectThumbnailPeekTarget(cmd, frame);
-    if (thumbPeek) {
-      if ("gap" in thumbPeek) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          "clicked_thumbnail_strip_gap",
-        );
-      }
-      if (!this.#transport.isClientConnected) {
-        return this.#finishResult(
-          cmd,
-          startedAt,
-          false,
-          "companion_disconnected",
-        );
-      }
-      this.#logger.info("skydive.live.thumbnail_peek", {
-        verb: cmd.verb,
-        targetDisplayId: thumbPeek.displayId,
-      });
-      this.#onStatusLabel?.(
-        "working",
-        `Switching to Display #${String(thumbPeek.displayId)}...`,
-        this.#latestMeta?.seq,
-        this.#latestAx?.table_id,
-      );
-      const switched = await this.#switchCaptureToDisplay(
-        thumbPeek.displayId,
-        frame,
-        signal,
-      );
-      return this.#finishResult(
-        cmd,
-        startedAt,
-        switched,
-        switched ? undefined : "display_switch_timeout",
-      );
-    }
-
     const mode = this.#getMode();
     if (mode === "guide") {
       const guideVerdict =
@@ -1534,9 +1484,15 @@ export class CompanionExecutor implements LiveExecutor {
         ? {
             cmds: [
               {
-                line: `hold ${String(cmd.args.key ?? "").trim().toLowerCase()}`,
+                line: `hold ${String(cmd.args.key ?? "")
+                  .trim()
+                  .toLowerCase()}`,
                 verb: "hold",
-                args: [String(cmd.args.key ?? "").trim().toLowerCase()],
+                args: [
+                  String(cmd.args.key ?? "")
+                    .trim()
+                    .toLowerCase(),
+                ],
               },
             ],
             holdsInput: true,
@@ -1556,13 +1512,7 @@ export class CompanionExecutor implements LiveExecutor {
     const actionId = this.#randomId();
     const safetyVerdict =
       this.assessCommandSafetySync(cmd, frame, built, actionId) ??
-      (await this.assessCommandSafety(
-        cmd,
-        frame,
-        signal,
-        built,
-        actionId,
-      ));
+      (await this.assessCommandSafety(cmd, frame, signal, built, actionId));
     if (safetyVerdict.outcome === "block") {
       if (this.#transport.isClientConnected) {
         this.#transport.sendJson("computer.safety.finished", {
@@ -1996,7 +1946,12 @@ export class CompanionExecutor implements LiveExecutor {
         parsedScheme !== "https:" &&
         parsedScheme !== "mailto:"
       ) {
-        return this.#finishResult(cmd, startedAt, false, "unsupported_url_scheme");
+        return this.#finishResult(
+          cmd,
+          startedAt,
+          false,
+          "unsupported_url_scheme",
+        );
       }
       this.#onStatusLabel?.(
         "working",
@@ -2036,7 +1991,10 @@ export class CompanionExecutor implements LiveExecutor {
       return this.#finishResult(cmd, startedAt, false, "missing_app");
     }
     const resolved = resolveMacAppName(rawApp);
-    if (isProtectedMacOpenTarget(rawApp) || isProtectedMacOpenTarget(resolved)) {
+    if (
+      isProtectedMacOpenTarget(rawApp) ||
+      isProtectedMacOpenTarget(resolved)
+    ) {
       return this.#finishResult(cmd, startedAt, false, "protected_app");
     }
 
@@ -2047,13 +2005,19 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestAx?.table_id,
     );
 
-    const openRes = await execFileAsync("open", ["-a", resolved], 5_000, signal);
+    const openRes = await execFileAsync(
+      "open",
+      ["-a", resolved],
+      5_000,
+      signal,
+    );
     let launched = openRes.ok;
     if (!launched && !signal.aborted) {
       // Fallback: if `rawApp` was a bundle ID or path, try `open -b` / `open`
-      const altArgs = resolved.includes(".") && !resolved.includes(" ")
-        ? ["-b", resolved]
-        : [resolved];
+      const altArgs =
+        resolved.includes(".") && !resolved.includes(" ")
+          ? ["-b", resolved]
+          : [resolved];
       const altRes = await execFileAsync("open", altArgs, 5_000, signal);
       launched = altRes.ok;
     }
@@ -2106,7 +2070,10 @@ export class CompanionExecutor implements LiveExecutor {
     return this.#finishResult(cmd, startedAt, true);
   }
 
-  #findOtherDisplayForApp(resolved: string, rawApp: string): number | undefined {
+  #findOtherDisplayForApp(
+    resolved: string,
+    rawApp: string,
+  ): number | undefined {
     const meta = this.#latestMeta;
     const windows = meta?.other_display_windows;
     if (!meta || !windows || windows.length === 0) return undefined;
@@ -2200,7 +2167,11 @@ export class CompanionExecutor implements LiveExecutor {
     const currentId = meta?.display_id ?? frame?.activeDisplayId;
     const rawTarget = cmd.args.display;
     let targetId: number | undefined;
-    if (typeof rawTarget === "number" && Number.isInteger(rawTarget) && rawTarget > 0) {
+    if (
+      typeof rawTarget === "number" &&
+      Number.isInteger(rawTarget) &&
+      rawTarget > 0
+    ) {
       targetId = displays.some((d) => d.display_id === rawTarget)
         ? rawTarget
         : displays.find((d) => d.display_id !== currentId)?.display_id;
@@ -2219,7 +2190,11 @@ export class CompanionExecutor implements LiveExecutor {
       this.#latestMeta?.seq,
       this.#latestAx?.table_id,
     );
-    const switched = await this.#switchCaptureToDisplay(targetId, frame, signal);
+    const switched = await this.#switchCaptureToDisplay(
+      targetId,
+      frame,
+      signal,
+    );
     return this.#finishResult(
       cmd,
       startedAt,
@@ -2307,7 +2282,10 @@ export class CompanionExecutor implements LiveExecutor {
       if (this.#transport.isClientConnected) {
         const releaseSignal = new AbortController().signal;
         const releaseTimeout = signal.aborted
-          ? Math.min(this.#receiptTimeoutMs, HOLD_KEY_RELEASE_RECEIPT_TIMEOUT_MS)
+          ? Math.min(
+              this.#receiptTimeoutMs,
+              HOLD_KEY_RELEASE_RECEIPT_TIMEOUT_MS,
+            )
           : this.#receiptTimeoutMs;
         const upItems: readonly ComputerCommandItem[] = [
           { line: `release ${key}`, verb: "release", args: [key] },
@@ -2591,10 +2569,7 @@ export class CompanionExecutor implements LiveExecutor {
               : "left";
 
         const axMatch =
-          pt.isSecondaryTile ||
-          options?.skipAxSnap ||
-          cmd.verb === "right_click" ||
-          button !== "left"
+          options?.skipAxSnap || cmd.verb === "right_click" || button !== "left"
             ? undefined
             : this.#resolveAxHit(pt.gx, pt.gy);
         if (axMatch) {
@@ -2953,8 +2928,8 @@ export class CompanionExecutor implements LiveExecutor {
           })
         : globalPairs.slice(0, MAX_DRAG_WAYPOINTS);
 
-    const waypoints: ComputerCommandTargetPoint[] = pathPoints.map(
-      ([gx, gy]) => makeTarget(gx, gy, displayId),
+    const waypoints: ComputerCommandTargetPoint[] = pathPoints.map(([gx, gy]) =>
+      makeTarget(gx, gy, displayId),
     );
 
     const singleDrag: ComputerCommandItem = {
@@ -2987,7 +2962,6 @@ export class CompanionExecutor implements LiveExecutor {
     readonly scale: number;
     readonly activeDisplayId: number | undefined;
     readonly activeRect: readonly [number, number, number, number];
-    readonly rawTiles: readonly DisplayTile[] | undefined;
     readonly displays: readonly DisplayInfo[];
     readonly multiDisplay: boolean;
   } {
@@ -2997,27 +2971,20 @@ export class CompanionExecutor implements LiveExecutor {
     const rawW = Math.max(1, frame?.sourceWidth ?? meta?.width ?? frameW);
     const rawH = Math.max(1, frame?.sourceHeight ?? meta?.height ?? frameH);
     const scale = meta && meta.scale > 0 ? meta.scale : 1;
-    const rawTiles =
-      frame?.rawTiles ??
-      meta?.tiles ??
-      (frame?.tiles && frame.sourceWidth === undefined
-        ? frame.tiles
-        : undefined);
     const displays =
       (frame?.displays && frame.displays.length > 0
         ? frame.displays
         : undefined) ??
       meta?.displays ??
       [];
-    const activeDisplayId =
-      frame?.activeDisplayId ?? meta?.display_id ?? rawTiles?.[0]?.display_id;
+    const activeDisplayId = frame?.activeDisplayId ?? meta?.display_id;
 
     const rawActiveRect = frame?.activeDisplayRect ?? meta?.active_display_rect;
     let activeRect: readonly [number, number, number, number];
     if (rawActiveRect) {
       const [rx, ry, rawRectW, rawRectH] = rawActiveRect;
-      const p0w = rawTiles?.[0]?.pixel_rect[2] ?? (meta ? activeImageWidth(meta) : rawW);
-      const p0h = rawTiles?.[0]?.pixel_rect[3] ?? (meta ? activeImageHeight(meta) : rawH);
+      const p0w = meta ? activeImageWidth(meta) : rawW;
+      const p0h = meta ? activeImageHeight(meta) : rawH;
       const rw = rawRectW > 0 ? rawRectW : Math.max(1, p0w / scale);
       const rh = rawRectH > 0 ? rawRectH : Math.max(1, p0h / scale);
       activeRect = [rx, ry, rw, rh];
@@ -3033,102 +3000,28 @@ export class CompanionExecutor implements LiveExecutor {
       scale,
       activeDisplayId,
       activeRect,
-      rawTiles,
       displays,
-      multiDisplay:
-        displays.length > 1 || (rawTiles !== undefined && rawTiles.length > 1),
+      multiDisplay: displays.length > 1,
     };
   }
 
-  #detectThumbnailPeekTarget(
-    cmd: LiveCommand,
+  /**
+   * Aligns active display capture at turn start if the frontmost application's
+   * visible window is reported exclusively on another connected display.
+   */
+  async alignToFrontmostAppDisplayIfNeeded(
     frame: LiveFrame | undefined,
-  ): { readonly displayId: number } | { readonly gap: true } | undefined {
-    let fx: number;
-    let fy: number;
-    if (
-      cmd.verb === "click" ||
-      cmd.verb === "double_click" ||
-      cmd.verb === "right_click" ||
-      cmd.verb === "move" ||
-      cmd.verb === "scroll" ||
-      cmd.verb === "mouse_down"
-    ) {
-      fx = Number(cmd.args.x ?? Number.NaN);
-      fy = Number(cmd.args.y ?? Number.NaN);
-    } else if (cmd.verb === "drag") {
-      fx = Number(cmd.args.x1 ?? Number.NaN);
-      fy = Number(cmd.args.y1 ?? Number.NaN);
-    } else {
-      return undefined;
+    signal: AbortSignal,
+  ): Promise<boolean> {
+    if (!this.#transport.isClientConnected || signal.aborted) return false;
+    const meta = this.#latestMeta;
+    const frontApp = meta?.frontmost_app?.trim();
+    if (!meta || !frontApp || (meta.displays?.length ?? 0) <= 1) return false;
+    const targetDisplay = this.#findOtherDisplayForApp(frontApp, frontApp);
+    if (targetDisplay === undefined || targetDisplay === meta.display_id) {
+      return false;
     }
-    if (!Number.isFinite(fx) || !Number.isFinite(fy)) return undefined;
-
-    const {
-      frameW,
-      frameH,
-      rawW,
-      rawH,
-      scale,
-      activeDisplayId,
-      activeRect,
-      rawTiles,
-      displays,
-    } = this.#resolveFrameMosaicGeometry(frame);
-
-    if (!rawTiles || rawTiles.length <= 1) return undefined;
-
-    const isNorm = this.#getCoordinateSpace() === "norm1000";
-    const clampedFrameX = isNorm
-      ? (Math.max(0, Math.min(1000, fx)) / 1000) * frameW
-      : Math.max(0, Math.min(frameW, fx));
-    const clampedFrameY = isNorm
-      ? (Math.max(0, Math.min(1000, fy)) / 1000) * frameH
-      : Math.max(0, Math.min(frameH, fy));
-    const rawX = (clampedFrameX / frameW) * rawW;
-    const rawY = (clampedFrameY / frameH) * rawH;
-    const probeX = Math.max(0, Math.min(rawW - 0.001, rawX));
-    const probeY = Math.max(0, Math.min(rawH - 0.001, rawY));
-
-    const metaForHit: MediaFrameMetaData = {
-      seq: this.#latestMeta?.seq ?? frame?.companionSeq ?? 0,
-      frame_gen: this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0,
-      display_id: activeDisplayId ?? rawTiles[0]!.display_id,
-      width: rawW,
-      height: rawH,
-      scale,
-      active_display_rect: activeRect,
-      displays,
-      cursor: this.#latestMeta?.cursor ?? { x: 0, y: 0 },
-      tiles: rawTiles,
-    };
-    const hitDisplayId = thumbnailAt(metaForHit, probeX, probeY, "pixels");
-    if (hitDisplayId === undefined) return undefined;
-    if (hitDisplayId > 0) {
-      return { displayId: hitDisplayId };
-    }
-
-    // Clicked in the edge thumbnail strip outside the main view (e.g. near the
-    // black border around a ~100px secondary thumbnail). Snap to a nearby
-    // secondary tile within tolerance rather than clamping onto Display #1.
-    const tolerancePx = Math.max(28, rawW * 0.025);
-    let nearestId: number | undefined;
-    let nearestDist = Number.POSITIVE_INFINITY;
-    for (const tile of rawTiles.slice(1)) {
-      if (tile.display_id === metaForHit.display_id) continue;
-      const [tx, ty, tw, th] = tile.pixel_rect;
-      const dx = Math.max(tx - probeX, 0, probeX - (tx + tw));
-      const dy = Math.max(ty - probeY, 0, probeY - (ty + th));
-      const dist = Math.hypot(dx, dy);
-      if (dist < nearestDist) {
-        nearestDist = dist;
-        nearestId = tile.display_id;
-      }
-    }
-    if (nearestId !== undefined && nearestDist <= tolerancePx) {
-      return { displayId: nearestId };
-    }
-    return { gap: true };
+    return await this.#switchCaptureToDisplay(targetDisplay, frame, signal);
   }
 
   #projectPoint(
@@ -3141,11 +3034,8 @@ export class CompanionExecutor implements LiveExecutor {
       frameH,
       rawW,
       rawH,
-      scale,
       activeDisplayId,
       activeRect,
-      rawTiles,
-      displays,
       multiDisplay,
     } = this.#resolveFrameMosaicGeometry(frame);
 
@@ -3156,95 +3046,26 @@ export class CompanionExecutor implements LiveExecutor {
     const clampedFrameY = isNorm
       ? (Math.max(0, Math.min(1000, fy)) / 1000) * frameH
       : Math.max(0, Math.min(frameH, fy));
-    const rawX = (clampedFrameX / frameW) * rawW;
-    const rawY = (clampedFrameY / frameH) * rawH;
+    const rawX = Math.max(0, Math.min(rawW, (clampedFrameX / frameW) * rawW));
+    const rawY = Math.max(0, Math.min(rawH, (clampedFrameY / frameH) * rawH));
 
-    // Multi-display composite mosaic (§20.1): inspect secondary thumbnails first.
-    if (rawTiles && rawTiles.length > 1) {
-      const probeX = Math.max(0, Math.min(rawW - 0.001, rawX));
-      const probeY = Math.max(0, Math.min(rawH - 0.001, rawY));
-      const metaForHit: MediaFrameMetaData = {
-        seq: this.#latestMeta?.seq ?? frame?.companionSeq ?? 0,
-        frame_gen: this.#latestMeta?.frame_gen ?? frame?.frameGen ?? 0,
-        display_id: activeDisplayId ?? rawTiles[0]!.display_id,
-        width: rawW,
-        height: rawH,
-        scale,
-        active_display_rect: activeRect,
-        displays,
-        cursor: this.#latestMeta?.cursor ?? { x: 0, y: 0 },
-        tiles: rawTiles,
-      };
-      const hitDisplayId = thumbnailAt(metaForHit, probeX, probeY, "pixels");
-      if (hitDisplayId !== undefined && hitDisplayId > 0) {
-        const hitTile =
-          rawTiles
-            .slice(1)
-            .find(
-              (t) =>
-                t.display_id === hitDisplayId &&
-                probeX >= t.pixel_rect[0] &&
-                probeX < t.pixel_rect[0] + t.pixel_rect[2] &&
-                probeY >= t.pixel_rect[1] &&
-                probeY < t.pixel_rect[1] + t.pixel_rect[3],
-            ) ?? rawTiles.slice(1).find((t) => t.display_id === hitDisplayId);
-
-        if (hitTile) {
-          const [tx, ty, tw, th] = hitTile.pixel_rect;
-          const displayInfo = displays.find(
-            (d) => d.display_id === hitTile.display_id,
-          );
-          const resolvedSecondaryRect = displayInfo
-            ? resolveDisplayGlobalRect(displayInfo)
-            : undefined;
-          const [dx, dy, dw, dh] = resolvedSecondaryRect ?? [
-            tx / scale,
-            ty / scale,
-            Math.max(1, tw / scale),
-            Math.max(1, th / scale),
-          ];
-          const nx = Math.max(0, Math.min(1, (probeX - tx) / Math.max(1, tw)));
-          const ny = Math.max(0, Math.min(1, (probeY - ty) / Math.max(1, th)));
-          const gx = Math.min(dx + dw - 1, dx + nx * dw);
-          const gy = Math.min(dy + dh - 1, dy + ny * dh);
-          return {
-            gx: round2(gx),
-            gy: round2(gy),
-            frameX: Math.round(clampedFrameX),
-            frameY: Math.round(clampedFrameY),
-            displayId: hitTile.display_id,
-            isSecondaryTile: true,
-          };
-        }
-      }
-    }
-
-    const [p0x, p0y, p0w, p0h] = rawTiles?.[0]?.pixel_rect ?? [
-      0,
-      0,
-      rawW,
-      rawH,
-    ];
     const [rx, ry, rw, rh] = activeRect;
-    const clampedPrimaryX = Math.max(p0x, Math.min(p0x + p0w, rawX));
-    const clampedPrimaryY = Math.max(p0y, Math.min(p0y + p0h, rawY));
-    const nx = (clampedPrimaryX - p0x) / Math.max(1, p0w);
-    const ny = (clampedPrimaryY - p0y) / Math.max(1, p0h);
+    const nx = rawX / Math.max(1, rawW);
+    const ny = rawY / Math.max(1, rawH);
     let gx = rx + nx * rw;
     let gy = ry + ny * rh;
     if (multiDisplay) {
       gx = Math.min(gx, rx + rw - 1);
       gy = Math.min(gy, ry + rh - 1);
     }
-    const primaryFrameX = Math.round((clampedPrimaryX / rawW) * frameW);
-    const primaryFrameY = Math.round((clampedPrimaryY / rawH) * frameH);
+    const primaryFrameX = Math.round((rawX / rawW) * frameW);
+    const primaryFrameY = Math.round((rawY / rawH) * frameH);
     return {
       gx: round2(gx),
       gy: round2(gy),
       frameX: primaryFrameX,
       frameY: primaryFrameY,
       ...(activeDisplayId !== undefined ? { displayId: activeDisplayId } : {}),
-      isSecondaryTile: false,
     };
   }
 
@@ -3253,23 +3074,12 @@ export class CompanionExecutor implements LiveExecutor {
     gy: number,
     frame: LiveFrame | undefined,
   ): [number, number] {
-    const { frameW, frameH, rawW, rawH, activeRect, rawTiles } =
+    const { frameW, frameH, activeRect } =
       this.#resolveFrameMosaicGeometry(frame);
     const [rx, ry, rw, rh] = activeRect;
     const nx = Math.max(0, Math.min(1, (gx - rx) / Math.max(1, rw)));
     const ny = Math.max(0, Math.min(1, (gy - ry) / Math.max(1, rh)));
-    const [p0x, p0y, p0w, p0h] = rawTiles?.[0]?.pixel_rect ?? [
-      0,
-      0,
-      rawW,
-      rawH,
-    ];
-    const rawPx = p0x + nx * p0w;
-    const rawPy = p0y + ny * p0h;
-    return [
-      Math.round((rawPx / rawW) * frameW),
-      Math.round((rawPy / rawH) * frameH),
-    ];
+    return [Math.round(nx * frameW), Math.round(ny * frameH)];
   }
 
   #projectPointPairs(
@@ -3277,7 +3087,11 @@ export class CompanionExecutor implements LiveExecutor {
     frame: LiveFrame | undefined,
   ): Array<readonly [number, number]> {
     const out: Array<readonly [number, number]> = [];
-    for (let i = 0; i + 1 < rawNumbers.length && out.length < MAX_INK_POINTS; i += 2) {
+    for (
+      let i = 0;
+      i + 1 < rawNumbers.length && out.length < MAX_INK_POINTS;
+      i += 2
+    ) {
       const p = this.#projectPoint(rawNumbers[i]!, rawNumbers[i + 1]!, frame);
       out.push([p.gx, p.gy] as const);
     }
@@ -3311,7 +3125,9 @@ export class CompanionExecutor implements LiveExecutor {
   #resolveAxHit(
     gx: number,
     gy: number,
-  ): { readonly tableId: string; readonly element: AxElementEntry } | undefined {
+  ):
+    | { readonly tableId: string; readonly element: AxElementEntry }
+    | undefined {
     const ax = this.#latestAx;
     const meta = this.#latestMeta;
     if (!ax || this.#isSecureInputActive()) return undefined;
@@ -3322,14 +3138,10 @@ export class CompanionExecutor implements LiveExecutor {
     ) {
       return undefined;
     }
-    if (
-      meta?.capture_pid !== undefined &&
-      ax.target_pid !== meta.capture_pid
-    ) {
+    if (meta?.capture_pid !== undefined && ax.target_pid !== meta.capture_pid) {
       return undefined;
     }
-    const expectedBundle =
-      meta?.capture_bundle_id ?? meta?.frontmost_bundle_id;
+    const expectedBundle = meta?.capture_bundle_id ?? meta?.frontmost_bundle_id;
     if (expectedBundle && ax.target_bundle_id !== expectedBundle) {
       return undefined;
     }
@@ -3382,9 +3194,9 @@ export class CompanionExecutor implements LiveExecutor {
   #isSecureInputActive(frame?: LiveFrame): boolean {
     return Boolean(
       this.#secureInputFlag ||
-        this.#latestMeta?.secure_input ||
-        frame?.secureInput ||
-        this.#isExternalSecureInput?.(),
+      this.#latestMeta?.secure_input ||
+      frame?.secureInput ||
+      this.#isExternalSecureInput?.(),
     );
   }
 
@@ -3401,7 +3213,10 @@ export class CompanionExecutor implements LiveExecutor {
         nowMs - this.#lastLeaseRefreshClockMs,
       );
       const approxRemainingMs = existing.ttlMs - elapsedSinceRefreshMs;
-      if (!forceHeartbeat && approxRemainingMs > Math.floor(existing.ttlMs / 2)) {
+      if (
+        !forceHeartbeat &&
+        approxRemainingMs > Math.floor(existing.ttlMs / 2)
+      ) {
         this.#startLeaseHeartbeatTimer();
         return existing;
       }
@@ -4027,7 +3842,12 @@ export class CompanionExecutor implements LiveExecutor {
       default: {
         parsed = {
           line: cmd.raw,
-          verb: cmd.kind === "overlay" ? "ink" : cmd.verb === "say" ? "say" : "note",
+          verb:
+            cmd.kind === "overlay"
+              ? "ink"
+              : cmd.verb === "say"
+                ? "say"
+                : "note",
           category:
             cmd.kind === "overlay"
               ? "guide"
@@ -4095,7 +3915,9 @@ export class CompanionExecutor implements LiveExecutor {
     const meta = this.#latestMeta;
     if (!ax || this.#isSecureInputActive()) return undefined;
     if (meta && ax.frame_seq !== meta.seq) return undefined;
-    let best: { readonly el: AxElementEntry; readonly area: number } | undefined;
+    let best:
+      | { readonly el: AxElementEntry; readonly area: number }
+      | undefined;
     for (const el of ax.elements) {
       if (CONTAINER_AX_ROLES.has(el.role)) continue;
       const [bx, by, bw, bh] = el.bounds;
@@ -4143,10 +3965,7 @@ export class CompanionExecutor implements LiveExecutor {
     }
   }
 
-  #formatConfirmationSummary(
-    cmd: LiveCommand,
-    verdict: SafetyVerdict,
-  ): string {
+  #formatConfirmationSummary(cmd: LiveCommand, verdict: SafetyVerdict): string {
     const label = verdict.targetIdentity?.label?.trim();
     if (label && (cmd.verb === "click" || cmd.verb === "double_click")) {
       return `Confirm ${cmd.verb === "double_click" ? "double-clicking" : "clicking"} "${label.slice(0, 48)}"`;
@@ -4224,10 +4043,8 @@ export class CompanionExecutor implements LiveExecutor {
     const checkId = this.#randomId();
     const sessionId = this.#getSessionId();
     const turnId = this.#getActiveTurnId() || "live-turn";
-    const frameSeq =
-      this.#latestMeta?.seq ?? params.frame?.companionSeq ?? 0;
-    const frameGen =
-      this.#latestMeta?.frame_gen ?? params.frame?.frameGen ?? 0;
+    const frameSeq = this.#latestMeta?.seq ?? params.frame?.companionSeq ?? 0;
+    const frameGen = this.#latestMeta?.frame_gen ?? params.frame?.frameGen ?? 0;
     const rawPid =
       primaryCmd.target !== undefined
         ? (this.#latestAx?.target_pid ?? this.#latestMeta?.capture_pid)
@@ -4245,10 +4062,7 @@ export class CompanionExecutor implements LiveExecutor {
     const countdownS = this.#confirmCountdownSeconds;
     const nowMs = this.#clock();
     const expiresAtMs = nowMs + countdownS * 1_000;
-    const summary = this.#formatConfirmationSummary(
-      params.cmd,
-      params.verdict,
-    );
+    const summary = this.#formatConfirmationSummary(params.cmd, params.verdict);
 
     const requestPayload: ConfirmRequestData = {
       confirm_id: confirmId,

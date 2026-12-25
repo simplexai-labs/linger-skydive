@@ -71,7 +71,6 @@ export interface StandaloneConfig {
     readonly opensWithVoice?: boolean;
     readonly proactiveWatch?: boolean;
     readonly spokenReplies?: boolean;
-    readonly singleDisplay?: boolean;
   };
 }
 
@@ -127,7 +126,6 @@ export function createDefaultStandaloneConfig(
       opensWithVoice: overrides.preferences?.opensWithVoice ?? true,
       proactiveWatch: overrides.preferences?.proactiveWatch ?? true,
       spokenReplies: overrides.preferences?.spokenReplies ?? false,
-      singleDisplay: overrides.preferences?.singleDisplay ?? false,
     },
   };
 }
@@ -172,9 +170,9 @@ export function saveStandaloneConfig(
 export function hasLingerHomeModels(inventory: LingerHomeInventory): boolean {
   return Boolean(
     inventory.byok ||
-      inventory.localVision ||
-      inventory.stt ||
-      inventory.speechInstalled,
+    inventory.localVision ||
+    inventory.stt ||
+    inventory.speechInstalled,
   );
 }
 
@@ -237,7 +235,9 @@ export function formatStartupSummary(options: {
       );
     }
   } else {
-    lines.push("[skydive] 独立本地模式 (未检测到 ~/.simplexai 或已指定 --no-linger)");
+    lines.push(
+      "[skydive] 独立本地模式 (未检测到 ~/.simplexai 或已指定 --no-linger)",
+    );
     lines.push(
       provision.visionModel
         ? `  BYOK 视觉模型:   ${provision.visionModel.model} (${provision.visionModel.baseUrl})`
@@ -622,10 +622,7 @@ async function promptInteractiveConfig(
       "  2) BYOK Base URL (如 http://127.0.0.1:8000/v1)",
       current.vision.baseUrl,
     );
-    const model = await ask(
-      "  3) BYOK Model ID",
-      current.vision.model,
-    );
+    const model = await ask("  3) BYOK Model ID", current.vision.model);
     const keyHint = current.vision.apiKey ? "已保存，回车保持" : "可留空";
     const apiKeyInput = (
       await rl.question(`  4) BYOK API Key (${keyHint}): `)
@@ -789,14 +786,14 @@ export async function runStandalone(
     sourceMode === "linger-home"
       ? Boolean(
           inventory.byok ||
-            inventory.localVision ||
-            (config.vision.baseUrl && config.vision.model),
+          inventory.localVision ||
+          (config.vision.baseUrl && config.vision.model),
         )
       : Boolean(
           (config.vision.baseUrl ||
             env.SKYDIVE_BASE_URL?.trim() ||
             env.OPENAI_BASE_URL?.trim()) &&
-            (config.vision.model || env.SKYDIVE_MODEL?.trim()),
+          (config.vision.model || env.SKYDIVE_MODEL?.trim()),
         );
 
   if ((configure || !hasVision) && process.stdin.isTTY) {
@@ -824,8 +821,7 @@ export async function runStandalone(
       inventory = discoverLingerHomeInventory(config.lingerHomeDir);
     }
 
-    const needStandaloneAsr =
-      sourceMode === "standalone" || !inventory.stt;
+    const needStandaloneAsr = sourceMode === "standalone" || !inventory.stt;
     if (needStandaloneAsr) {
       let voiceStatus = await queryStandaloneVoiceStatus(root);
       if (!voiceStatus.ready) {
@@ -885,7 +881,7 @@ export async function runStandalone(
 
   const resolvedApp = noCompanion
     ? undefined
-    : launchApp ?? autoDiscoverMacCompanionApp();
+    : (launchApp ?? autoDiscoverMacCompanionApp());
   const companion = resolvedApp
     ? path.resolve(
         resolvedApp,
@@ -917,7 +913,6 @@ export async function runStandalone(
         config.voice.backend !== "off" &&
         (config.preferences.opensWithVoice ?? true),
       spokenRepliesEnabled: config.preferences.spokenReplies ?? false,
-      singleDisplay: config.preferences.singleDisplay ?? false,
       provider: provision.visionModel?.provider ?? "openai-compatible",
       modelName: provision.visionModel?.model ?? "unconfigured",
       baseUrl: provision.visionModel?.baseUrl ?? "",
@@ -930,7 +925,6 @@ export async function runStandalone(
         config.voice.backend !== "off" &&
         (config.preferences.opensWithVoice ?? true),
       spokenRepliesEnabled: config.preferences.spokenReplies ?? false,
-      singleDisplay: config.preferences.singleDisplay ?? false,
       ...(provision.visionModel
         ? {
             provider: provision.visionModel.provider,
@@ -973,7 +967,9 @@ export async function runStandalone(
       reloadStandaloneConfig: async () => {
         const refreshedConfig = loadStandaloneConfig(configPath);
         config = refreshedConfig;
-        const nextInv = discoverLingerHomeInventory(refreshedConfig.lingerHomeDir);
+        const nextInv = discoverLingerHomeInventory(
+          refreshedConfig.lingerHomeDir,
+        );
         const nextSource = resolveStandaloneSourceMode({
           explicitMode,
           inventory: nextInv,
@@ -1001,10 +997,6 @@ export async function runStandalone(
         engine.updateSetting(
           "spokenRepliesEnabled",
           String(refreshedConfig.preferences.spokenReplies ?? false),
-        );
-        engine.updateSetting(
-          "singleDisplay",
-          String(refreshedConfig.preferences.singleDisplay ?? false),
         );
         engine.setProactiveWatchEnabled(
           refreshedConfig.preferences.proactiveWatch ?? false,
@@ -1047,7 +1039,7 @@ export async function runStandalone(
           voice_backend: config.voice.backend,
           speech_ready: Boolean(
             provision.speech.enabled &&
-              (provision.speech.stt || provision.speech.realtime),
+            (provision.speech.stt || provision.speech.realtime),
           ),
           companion_app: resolvedApp ?? null,
           companion_pid: child?.pid ?? null,
