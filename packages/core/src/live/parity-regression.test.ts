@@ -36,8 +36,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
 
   it("enforces P2 K2/K3 golden defaults for 16-click AX/UIA coalescing and batch-windowed Fast visual context slimming", () => {
     expect(LIVE_PARAMS.fastMaxCoalescedClicks).toBe(16);
-    expect(LIVE_PARAMS.fastImageStripThreshold).toBe(14);
-    expect(LIVE_PARAMS.fastImageKeepTurns).toBe(5);
+    expect(LIVE_PARAMS.fastImageStripThreshold).toBe(32);
+    expect(LIVE_PARAMS.fastImageKeepTurns).toBe(6);
     expect(LIVE_PARAMS.localImageStripThreshold).toBe(8);
     expect(LIVE_PARAMS.localImageKeepTurns).toBe(4);
     expect(LIVE_PARAMS.contextWindowTokens).toBe(131_072);
@@ -3199,6 +3199,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       params: {
         postActionSettleMs: 0,
         postActionFreshTimeoutMs: 20,
+        fastImageStripThreshold: 14,
+        fastImageKeepTurns: 5,
       },
       sleep: () => Promise.resolve(),
     });
@@ -3216,5 +3218,52 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     expect(seenImageCounts[15]).toBe(7);
     expect(seenImageCounts[16]).toBe(8);
     await loop.close();
+
+    // Multi-frame motion turns (5 frames/turn): pruning at threshold=32 must cap kept unpinned images <= 16
+    // so the very next 5-frame turn (1 + 15 + 5 = 21 <= 32) does NOT thrash prefixEpoch!
+    const { LiveLedger } = await import("./ledger.js");
+    const motionLedger = new LiveLedger({ systemPrompt: "sys" });
+    motionLedger.appendUser(
+      "goal",
+      [
+        {
+          seq: 1,
+          ts: 1,
+          width: 100,
+          height: 100,
+          dataUrl: "data:image/jpeg;base64,AA==",
+        },
+      ],
+      { pinned: true },
+    );
+    motionLedger.appendAssistant("wait 1000");
+    for (let t = 2; t <= 8; t += 1) {
+      const fiveImgs = Array.from({ length: 5 }, (_, k) => ({
+        seq: t * 10 + k,
+        ts: t * 100,
+        width: 100,
+        height: 100,
+        dataUrl: "data:image/jpeg;base64,AA==",
+      }));
+      motionLedger.appendUser(`motion ${String(t)}`, fiveImgs);
+      motionLedger.appendAssistant("wait 1000");
+    }
+    expect(motionLedger.stats().attachedImages).toBe(36); // 1 + 7*5 = 36 > 32
+    expect(motionLedger.pruneOldImages(32, 6)).toBeGreaterThan(0);
+    const epochAfterBatchPrune = motionLedger.prefixEpoch;
+    expect(motionLedger.stats().attachedImages).toBeLessThanOrEqual(17);
+    // Next 5-frame turn stays <= 32 -> 0 images pruned, prefixEpoch unchanged!
+    motionLedger.appendUser(
+      "motion 9",
+      Array.from({ length: 5 }, (_, k) => ({
+        seq: 90 + k,
+        ts: 900,
+        width: 100,
+        height: 100,
+        dataUrl: "data:image/jpeg;base64,AA==",
+      })),
+    );
+    expect(motionLedger.pruneOldImages(32, 6)).toBe(0);
+    expect(motionLedger.prefixEpoch).toBe(epochAfterBatchPrune);
   });
 });

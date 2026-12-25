@@ -370,14 +370,26 @@ export class LiveLedger {
     preservePinned: boolean,
   ): number {
     if (threshold <= 0 || this.#attachedImages() <= threshold) return 0;
+    // Cap both kept turns AND kept unpinned image count (<= half of threshold)
+    // so multi-frame motion turns (up to 5 frames/turn) always drop well below
+    // `threshold` in one batch prune and never thrash prefix cache every step.
+    const maxKeptUnpinnedImages = Math.max(
+      1,
+      Math.min(threshold - 1, Math.max(keepTurns, Math.floor(threshold / 2))),
+    );
     let kept = 0;
+    let keptImages = 0;
     let stripped = 0;
     for (let i = this.#turns.length - 1; i >= 0; i -= 1) {
       const turn = this.#turns[i];
       if (!turn || turn.images.length === 0) continue;
       if (preservePinned && turn.pinned) continue;
-      if (kept < keepTurns) {
+      if (
+        kept < keepTurns &&
+        (kept === 0 || keptImages + turn.images.length <= maxKeptUnpinnedImages)
+      ) {
         kept += 1;
+        keptImages += turn.images.length;
         continue;
       }
       const seqs = turn.images.map((img) => String(img.seq)).join(",");
