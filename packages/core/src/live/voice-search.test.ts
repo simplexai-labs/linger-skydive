@@ -671,26 +671,34 @@ it("does not let a late RMS pause freeze the next task after a hands-free final"
         monotonic_ms: 1500 + seq,
         pause_ms: 400,
       });
+    // Server hands-free mode takes holds from Silero. Legacy companion
+    // RMS events must neither acquire a second hold nor pause the next task.
     onset(3);
+    voice.onSpeechOnset?.();
     silence(4);
-    await vi.waitFor(() => expect(processed).toHaveBeenCalledTimes(1));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(processed).not.toHaveBeenCalled();
     // With the TS speech gate, RMS cannot freeze the whole live loop.
     expect(host.loop.isSoftPaused).toBe(false);
     voice.onNoSpeech?.("too_short");
     expect(released).toHaveBeenCalledTimes(1);
     expect(host.loop.isSoftPaused).toBe(false);
     onset(5);
+    voice.onSpeechOnset?.();
     await new Promise<void>((resolve) => setImmediate(resolve));
     voice.onSpeculativeTranscript?.("往上走往上走。", 1);
     expect(submit).not.toHaveBeenCalled();
     voice.onTranscript("往上走往上走。");
     pause.mockClear();
     silence(6);
-    await vi.waitFor(() => expect(processed).toHaveBeenCalledTimes(2));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(processed).not.toHaveBeenCalled();
     expect(pause).not.toHaveBeenCalledWith(true);
     onset(7);
+    voice.onSpeechOnset?.();
     silence(8);
-    await vi.waitFor(() => expect(processed).toHaveBeenCalledTimes(3));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(processed).not.toHaveBeenCalled();
     expect(host.loop.isSoftPaused).toBe(false);
     expect(released).toHaveBeenCalledTimes(2);
     voice.onNoSpeech?.("too_short");

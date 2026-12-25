@@ -60,6 +60,12 @@ export interface VisualDiffOptions {
   readonly cellDeltaThreshold?: number;
   /** Optional cell mask (`length === 64 * 36`, non-zero = masked) for idle persistent motion. */
   readonly persistentMask?: Uint8Array;
+  /**
+   * When true, the capture source already excludes Skydive's own HUD windows
+   * natively (`SCContentFilter` / `WDA_EXCLUDEFROMCAPTURE`), skipping the
+   * bottom-center 13.4% HUD mask so Dock / taskbar / bottom-bar deltas fire.
+   */
+  readonly nativeSelfExcluded?: boolean;
 }
 
 export interface LiveIngestFrameResult {
@@ -94,6 +100,11 @@ export interface LiveFrameStoreOptions {
   readonly persistentMotionMinMs?: number;
   /** Whether idle persistent-motion masking is enabled; defaults to `true`. */
   readonly enablePersistentMotionFilter?: boolean;
+  /**
+   * When true, companion frames already exclude Skydive's own HUD overlay
+   * windows natively, disabling the hardcoded bottom-center HUD diff mask.
+   */
+  readonly nativeSelfExcluded?: boolean;
 }
 
 interface FreshFrameWaiter {
@@ -705,9 +716,14 @@ function buildLumaGrid(image: DecodedRgbaImage): Float32Array {
   return grid;
 }
 
-function isStaticMaskedCell(row: number, col: number): boolean {
+function isStaticMaskedCell(
+  row: number,
+  col: number,
+  nativeSelfExcluded = false,
+): boolean {
   if (row === 0) return true;
   if (
+    !nativeSelfExcluded &&
     row >= BOTTOM_HUD_START_ROW &&
     col >= BOTTOM_HUD_START_COL &&
     col < BOTTOM_HUD_END_COL
@@ -717,18 +733,19 @@ function isStaticMaskedCell(row: number, col: number): boolean {
   return false;
 }
 
-function computeGridDiffRatio(
-  prevGrid: Float32Array,
-  currGrid: Float32Array,
+export function computeGridDiffRatio(
+  prevGrid: Float32Array | Uint8Array,
+  currGrid: Float32Array | Uint8Array,
   options?: VisualDiffOptions,
 ): number {
   const threshold = options?.cellDeltaThreshold ?? DIFF_CELL_DELTA_THRESHOLD;
   const persistentMask = options?.persistentMask;
+  const nativeSelfExcluded = options?.nativeSelfExcluded === true;
   let changed = 0;
 
   for (let row = 0; row < DIFF_GRID_ROWS; row += 1) {
     for (let col = 0; col < DIFF_GRID_COLS; col += 1) {
-      if (isStaticMaskedCell(row, col)) continue;
+      if (isStaticMaskedCell(row, col, nativeSelfExcluded)) continue;
       const idx = row * DIFF_GRID_COLS + col;
       if (persistentMask && persistentMask[idx] !== 0) continue;
       const delta = Math.abs((currGrid[idx] ?? 0) - (prevGrid[idx] ?? 0));
@@ -967,6 +984,8 @@ export class LiveFrameStore implements LiveFrameSource {
   readonly #captureTimeoutMs: number;
   readonly #persistentMotionMinMs: number;
   readonly #enablePersistentMotionFilter: boolean;
+  #nativeSelfExcludedExplicit: boolean | undefined;
+  #nativeSelfExcluded: boolean;
 
   #nextSeq = 1;
   #latestFrame: LiveFrame | undefined;
@@ -1004,6 +1023,17 @@ export class LiveFrameStore implements LiveFrameSource {
     );
     this.#enablePersistentMotionFilter =
       options.enablePersistentMotionFilter ?? true;
+    this.#nativeSelfExcludedExplicit = options.nativeSelfExcluded;
+    this.#nativeSelfExcluded = options.nativeSelfExcluded === true;
+  }
+
+  get nativeSelfExcluded(): boolean {
+    return this.#nativeSelfExcluded;
+  }
+
+  setNativeSelfExcluded(excluded: boolean): void {
+    this.#nativeSelfExcludedExplicit = excluded;
+    this.#nativeSelfExcluded = Boolean(excluded);
   }
 
   latest(): LiveFrame | undefined {
@@ -1167,8 +1197,14 @@ export class LiveFrameStore implements LiveFrameSource {
   ingestCompanionFrame(
     meta: MediaFrameMetaData,
     jpeg: Uint8Array,
+    options?: { readonly nativeSelfExcluded?: boolean },
   ): LiveIngestFrameResult {
     const ts = this.#clock();
+    const effectiveSelfExcluded =
+      options?.nativeSelfExcluded ??
+      this.#nativeSelfExcludedExplicit ??
+      (typeof meta.exclusion_epoch === "number" && meta.exclusion_epoch > 0);
+    this.#nativeSelfExcluded = effectiveSelfExcluded;
     const prevFrame = this.#latestFrame;
     const pointerMarker: [number, number] | undefined = meta.last_pointer_marker
       ? [meta.last_pointer_marker[0], meta.last_pointer_marker[1]]
@@ -1309,15 +1345,19 @@ export class LiveFrameStore implements LiveFrameSource {
           currGrid,
           this.#lastGridTs ?? frameTs,
           frameTs,
+          effectiveSelfExcluded,
         );
       }
       diffRatio = computeGridDiffRatio(this.#lastLumaGrid, currGrid, {
         ...(this.#enablePersistentMotionFilter && this.#idleMode
           ? { persistentMask: this.#persistentMask }
           : {}),
+        nativeSelfExcluded: effectiveSelfExcluded,
       });
     } else {
-      diffRatio = computeVisualDiffRatio(prevFrame.jpeg, scaledJpeg);
+      diffRatio = computeVisualDiffRatio(prevFrame.jpeg, scaledJpeg, {
+        nativeSelfExcluded: effectiveSelfExcluded,
+      });
     }
 
     if (currGrid) {
@@ -1373,14 +1413,22 @@ export class LiveFrameStore implements LiveFrameSource {
     options?: VisualDiffOptions,
   ): number {
     if (options) {
-      return computeVisualDiffRatio(prevJpeg, currJpeg, options);
+      return computeVisualDiffRatio(prevJpeg, currJpeg, {
+        ...(options.nativeSelfExcluded === undefined && this.#nativeSelfExcluded
+          ? { nativeSelfExcluded: true }
+          : {}),
+        ...options,
+      });
     }
     if (this.#enablePersistentMotionFilter && this.#idleMode) {
       return computeVisualDiffRatio(prevJpeg, currJpeg, {
         persistentMask: this.#persistentMask,
+        nativeSelfExcluded: this.#nativeSelfExcluded,
       });
     }
-    return computeVisualDiffRatio(prevJpeg, currJpeg);
+    return computeVisualDiffRatio(prevJpeg, currJpeg, {
+      nativeSelfExcluded: this.#nativeSelfExcluded,
+    });
   }
 
   /**
@@ -1423,7 +1471,10 @@ export class LiveFrameStore implements LiveFrameSource {
     );
     const picked = selectSettledMotionKeyframes(
       attachable,
-      (prev, curr) => computeVisualDiffRatio(prev.jpeg, curr.jpeg),
+      (prev, curr) =>
+        computeVisualDiffRatio(prev.jpeg, curr.jpeg, {
+          nativeSelfExcluded: this.#nativeSelfExcluded,
+        }),
       { maxFrames: cap },
     );
 
@@ -1520,13 +1571,14 @@ export class LiveFrameStore implements LiveFrameSource {
     currGrid: Float32Array,
     prevTs: number,
     currTs: number,
+    nativeSelfExcluded = false,
   ): void {
     // Count unmasked changed cells first: full-window switches (> 25% of screen)
     // are genuine scene changes rather than localized blinking cursors/clocks.
     let changedTotal = 0;
     for (let row = 1; row < DIFF_GRID_ROWS; row += 1) {
       for (let col = 0; col < DIFF_GRID_COLS; col += 1) {
-        if (isStaticMaskedCell(row, col)) continue;
+        if (isStaticMaskedCell(row, col, nativeSelfExcluded)) continue;
         const idx = row * DIFF_GRID_COLS + col;
         if (
           Math.abs((currGrid[idx] ?? 0) - (prevGrid[idx] ?? 0)) >=

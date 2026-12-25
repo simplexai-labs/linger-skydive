@@ -638,6 +638,7 @@ export async function runServe(
     : undefined;
 
   let hostIpcHandle: Awaited<ReturnType<typeof startHostIpcServer>> | undefined;
+  let requestGracefulShutdown: (() => void) | undefined;
 
   const engine = new LiveSkydiveHost({
     ...storageConfig,
@@ -765,6 +766,9 @@ export async function runServe(
         onOpenLauncher: () => {
           bridge?.open();
         },
+        onShutdownRequested: () => {
+          requestGracefulShutdown?.();
+        },
       });
     }
     const hasManagedCompanion = Boolean(companion || winHelper);
@@ -796,7 +800,10 @@ export async function runServe(
       process.stdout.write(JSON.stringify(readyLine) + "\n");
     };
     await new Promise<void>((done, fail) => {
+      let shuttingDown = false;
       const stop = (error?: Error) => {
+        if (shuttingDown && !error) return;
+        shuttingDown = true;
         clearTimeout(timer);
         process.off("SIGINT", shutdown);
         process.off("SIGTERM", shutdown);
@@ -805,6 +812,7 @@ export async function runServe(
         else done();
       };
       const shutdown = () => stop();
+      requestGracefulShutdown = shutdown;
       const timer = hasManagedCompanion
         ? setTimeout(
             () => stop(new Error("Native companion did not connect")),
@@ -819,6 +827,13 @@ export async function runServe(
       process.once("SIGTERM", shutdown);
       if (!hasManagedCompanion) return announce();
       if (stdioTransport) {
+        stdioTransport.once("clientDisconnected", () =>
+          stop(
+            shuttingDown
+              ? undefined
+              : new Error("Windows companion exited unexpectedly"),
+          ),
+        );
         if (stdioTransport.isClientConnected) {
           connected();
         } else {

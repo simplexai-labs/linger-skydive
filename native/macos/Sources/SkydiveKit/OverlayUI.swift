@@ -632,6 +632,20 @@ public final class InkLayerView: NSView {
     }
     var replyFrames: [CGRect] { annotations.replyFrames }
     public var activeAnnotationCount: Int { annotations.activeAnnotationCount + streaming.count }
+    var suppressesCloseButton: Bool {
+        get { annotations.suppressesCloseButton }
+        set { annotations.suppressesCloseButton = newValue }
+    }
+    var isCloseButtonVisibleForTesting: Bool { annotations.isCloseButtonVisibleForTesting }
+    var closeButtonIgnoresMouseEventsForTesting: Bool { annotations.closeButtonIgnoresMouseEventsForTesting }
+
+    func hideCloseButtonForActuation() {
+        annotations.hideCloseButtonForActuation()
+    }
+
+    func refreshCloseButtonForTesting(cursorOverride: CGPoint? = nil) {
+        annotations.refreshCloseButtonForTesting(cursorOverride: cursorOverride)
+    }
 
     /// A completed short answer belongs to its underlying window, just as a
     /// circle does. Keep it vector-backed, non-interactive and out of capture.
@@ -1094,8 +1108,10 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     public var onSpeakText: ((String) -> Void)?
     public var onComposerCaptureStateChanged: ((Bool) -> Void)?
     public var onRequestDismissCapsule: (() -> Void)?
+    var onAutoRevealedForConfirmation: (() -> Void)?
     var onFinishedHiding: (() -> Void)?
     public var canUseVirtualComposerInput: (() -> Bool)?
+    private var isDrivingActuationActive = false
 
     private var panel: OverlayPanel?
     private var rootView: NSView?
@@ -1835,6 +1851,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
                     frame: screen.frame,
                     sharingType: sharing
                 )
+                secondaryCanvases[id]?.inkView.suppressesCloseButton = shouldSuppressInkClosePanel
             }
         }
         for staleID in secondaryCanvases.keys where !activeSecondaryIDs.contains(staleID) {
@@ -1919,6 +1936,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         let detail = state == snap.state ? snap.detail : nil
         self.currentState = state
         if SkydiveCoordinator.isTerminalTurnState(state) { awaitingFirstAction = false }
+        syncInkCloseButtonSuppressionOnMain()
         if micStatus != .listening && (state == .idle || state == .error || state == .done) {
             self.smoothedAudioLevel = 0.0
         }
@@ -2044,7 +2062,51 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             guard let self else { return }
             self.buildPanelIfNeeded()
             self.currentMode = mode
+            self.syncInkCloseButtonSuppressionOnMain()
         }
+    }
+
+    public func setDrivingActuationActive(_ active: Bool) {
+        let apply = {
+            self.isDrivingActuationActive = active
+            self.syncInkCloseButtonSuppressionOnMain()
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
+    private var shouldSuppressInkClosePanel: Bool {
+        isDrivingActuationActive ||
+            (currentMode == .drive && (currentState == .thinking || currentState == .working))
+    }
+
+    private func syncInkCloseButtonSuppressionOnMain() {
+        let suppress = shouldSuppressInkClosePanel
+        inkView?.suppressesCloseButton = suppress
+        if suppress { inkView?.hideCloseButtonForActuation() }
+        for canvas in secondaryCanvases.values {
+            canvas.inkView.suppressesCloseButton = suppress
+            if suppress { canvas.inkView.hideCloseButtonForActuation() }
+        }
+    }
+
+    private func revealHUDForConfirmationOnMain() {
+        guard !isVisible else { return }
+        buildPanelIfNeeded()
+        visibilityGeneration &+= 1
+        isVisible = true
+        syncPanelFrameToScreens()
+        capsuleAvoidanceY = nil
+        panel?.alphaValue = 1.0
+        NSApp?.unhideWithoutActivation()
+        capsuleShadowView?.isHidden = false
+        capsuleShadowView?.alphaValue = 1.0
+        layoutCapsuleContents(animated: false)
+        panel?.orderFrontRegardless()
+        onAutoRevealedForConfirmation?()
     }
 
     func updateMicrophone(_ state: MicAudioState) {
@@ -2143,26 +2205,43 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         clickReviewPill?.review.finish(tab: false)
         clickReviewPill?.removeFromSuperview()
         clickReviewPill = nil
+        refreshCachedOverlayRectsOnMain()
     }
 
     func showReview(_ review: ClickReview) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isVisible, let panel = self.panel, panel.isVisible,
+            guard let self else {
+                review.finish(tab: false)
+                return
+            }
+            self.buildPanelIfNeeded()
+            if !self.isVisible {
+                self.revealHUDForConfirmationOnMain()
+            }
+            self.syncPanelFrameToScreens()
+            guard let panel = self.panel, panel.isVisible,
                   self.activeConfirmId == nil, !self.editorFocused, self.clickReviewPill == nil,
-                  let root = panel.canvas.contentView, let point = self.cgPointToOverlayView(review.anchor) else {
+                  let primaryH = NSScreen.screens.first?.frame.height else {
                 review.finish(tab: false)
                 return
             }
-            let screenPoint = panel.canvas.convertPoint(toScreen: point)
-            guard let screen = NSScreen.screens.first(where: { $0.frame.contains(screenPoint) }) else {
+            let appPt = OverlayCoordinateHelper.cgPointToAppKitScreen(review.anchor, primaryScreenHeight: primaryH)
+            guard let screen = NSScreen.screens.first(where: { $0.frame.contains(appPt) })
+                    ?? NSScreen.screens.first(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(appPt) }),
+                  let target = self.canvasTarget(forAppKitPoint: appPt),
+                  let root = target.panel.contentView else {
                 review.finish(tab: false)
                 return
             }
-            let pill = ClickPausePill(review: review, at: point, visible: panel.canvas.convertFromScreen(screen.visibleFrame))
+            let localPoint = target.panel.convertPoint(fromScreen: appPt)
+            let localVisible = target.panel.convertFromScreen(screen.visibleFrame)
+            let pill = ClickPausePill(review: review, at: localPoint, visible: localVisible)
+            target.panel.orderFrontRegardless()
             root.addSubview(pill)
             guard review.presented() else { pill.removeFromSuperview(); return }
             self.clickReviewPill = pill
             pill.start()
+            self.refreshCachedOverlayRectsOnMain()
         }
     }
 
@@ -2220,7 +2299,12 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     public func showConfirmRequest(_ payload: ConfirmRequestPayload, onShown: @escaping @Sendable (Bool) -> Void) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.isVisible, self.menuPauses.isEmpty else { onShown(false); return }
+            guard let self, self.menuPauses.isEmpty else { onShown(false); return }
+            self.buildPanelIfNeeded()
+            if !self.isVisible {
+                self.revealHUDForConfirmationOnMain()
+            }
+            guard self.isVisible else { onShown(false); return }
             self.invalidateReview()
             self.buildPanelIfNeeded()
             self.confirmTimer?.invalidate()
@@ -2291,6 +2375,10 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         if !Thread.isMainThread {
             return DispatchQueue.main.sync { self.prepareForPointerInput(at: point) }
         }
+        inkView?.hideCloseButtonForActuation()
+        for canvas in secondaryCanvases.values {
+            canvas.inkView.hideCloseButtonForActuation()
+        }
         guard !isDraggingCapsule, !editorFocused, activeConfirmId == nil else { return false }
         guard let panel, panel.isVisible else { return true }
         guard let height = NSScreen.screens.first?.frame.height else { return false }
@@ -2359,7 +2447,8 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             for view in candidates {
                 guard let view, !view.isHidden, view.alphaValue > 0.01,
                       view.frame.width > 1, view.frame.height > 1 else { continue }
-                let appRect = panel.canvas.convertToScreen(view.frame)
+                let hostWindow = (view === self.clickReviewPill) ? (view.window ?? panel.canvas) : panel.canvas
+                let appRect = hostWindow.convertToScreen(view.frame)
                 let cgY = primaryH - appRect.origin.y - appRect.height
                 let cgRect = CGRect(x: appRect.origin.x, y: cgY, width: appRect.width, height: appRect.height)
                 rects.append(cgRect)
@@ -3932,11 +4021,19 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     private func repositionConfirmPill() {
         guard let panel, let capsule = capsuleShadowView, let confirm = confirmShadowView else { return }
-        let anchor = confirmAnchor.flatMap { cgPointToOverlayView($0) }
-            .map { CGRect(x: $0.x - 8, y: $0.y - 8, width: 16, height: 16) } ?? capsule.frame
+        let localAnchor: CGRect = {
+            guard let rawAnchor = confirmAnchor, let localPt = cgPointToOverlayView(rawAnchor) else {
+                return capsule.frame
+            }
+            let canvasBounds = CGRect(origin: .zero, size: panel.canvas.frame.size)
+            guard canvasBounds.contains(localPt) else {
+                return capsule.frame
+            }
+            return CGRect(x: localPt.x - 8, y: localPt.y - 8, width: 16, height: 16)
+        }()
         let capsuleMidScreen = CGPoint(
-            x: panel.canvas.frame.origin.x + anchor.midX,
-            y: panel.canvas.frame.origin.y + anchor.midY
+            x: panel.canvas.frame.origin.x + localAnchor.midX,
+            y: panel.canvas.frame.origin.y + localAnchor.midY
         )
         let screenVisible = screenVisibleFrame(for: capsuleMidScreen)
         let localVisible = CGRect(
@@ -3946,7 +4043,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             height: screenVisible.height
         )
         let origin = Self.clampedConfirmOrigin(
-            capsuleFrame: anchor,
+            capsuleFrame: localAnchor,
             confirmSize: confirm.frame.size,
             visibleBounds: localVisible
         )
@@ -4199,6 +4296,23 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
 
     public var isConfirmCardVisible: Bool {
         confirmShadowView?.isHidden == false
+    }
+
+    public var isClickReviewPillVisible: Bool {
+        clickReviewPill != nil && clickReviewPill?.window?.isVisible == true
+    }
+
+    public var isInkCloseButtonVisibleForTesting: Bool {
+        if inkView?.isCloseButtonVisibleForTesting == true { return true }
+        return secondaryCanvases.values.contains { $0.inkView.isCloseButtonVisibleForTesting }
+    }
+
+    @MainActor
+    func refreshInkCloseButtonsForTesting(cursorOverride: CGPoint? = nil) {
+        inkView?.refreshCloseButtonForTesting(cursorOverride: cursorOverride)
+        for canvas in secondaryCanvases.values {
+            canvas.inkView.refreshCloseButtonForTesting(cursorOverride: cursorOverride)
+        }
     }
 
     public var isReplyAutoHideDeferredForSpeech: Bool {

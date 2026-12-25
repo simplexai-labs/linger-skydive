@@ -1627,8 +1627,9 @@ export class LiveLoop {
       }
     }
 
-    // Post-task remote image pruning (§4 & §9.9).
-    if (this.#isRemote()) {
+    // Post-task remote image pruning (§4 & §9.9) — run only on real completed tasks,
+    // never on speculative partial probes or proactive screen watches.
+    if (kind === "task" && this.#isRemote()) {
       this.#ledger.stripImagesForRemote(
         this.#params.remoteImageStripThreshold,
         this.#params.remoteImageKeepTurns,
@@ -4187,6 +4188,17 @@ export class LiveLoop {
       this.#ledger.appendUser(input.userText, images, input.appendOptions);
       if (safeFrames.length > 0) {
         this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
+      }
+      if (
+        !this.#isRemote() &&
+        this.#params.fastImageStripThreshold > 0 &&
+        this.#ledger.stats().attachedImages >
+          this.#params.fastImageStripThreshold
+      ) {
+        this.#ledger.pruneOldImages(
+          this.#params.fastImageStripThreshold,
+          this.#params.fastImageKeepTurns,
+        );
       }
       if (this.#ledger.evictIfNeeded()) {
         this.#metrics?.increment("evictions");

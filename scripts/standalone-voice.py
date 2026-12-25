@@ -28,6 +28,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import urllib.parse
 import urllib.request
 import wave
 from email.parser import BytesParser
@@ -48,6 +50,118 @@ SILERO_VAD_URLS = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx",
 )
 TTS_SAMPLE_RATE = 24000
+SENSEVOICE_SUPPORTED_LANGUAGES = frozenset({"", "auto", "zh", "en", "ja", "ko", "yue"})
+
+
+def _header_values(headers, name: str) -> list[str]:
+    if hasattr(headers, "get_all"):
+        vals = headers.get_all(name)
+        return list(vals) if vals else []
+    target = name.lower()
+    out: list[str] = []
+    for k, v in headers.items():
+        if str(k).lower() == target and v is not None:
+            if isinstance(v, (list, tuple)):
+                out.extend(str(item) for item in v)
+            else:
+                out.append(str(v))
+    return out
+
+
+class LocalOriginGuard:
+    """Enforces strict loopback Host, Origin, and Sec-Fetch-Site validation."""
+
+    @staticmethod
+    def is_valid_loopback_authority(raw_authority: str) -> bool:
+        trimmed = raw_authority.strip()
+        if not trimmed or any(ch.isspace() for ch in trimmed):
+            return False
+        if "@" in trimmed or "/" in trimmed or "\\" in trimmed:
+            return False
+        if trimmed.startswith("["):
+            close_idx = trimmed.find("]")
+            if close_idx <= 1:
+                return False
+            host_only = trimmed[: close_idx + 1].lower()
+            if host_only != "[::1]":
+                return False
+            suffix = trimmed[close_idx + 1 :]
+            if suffix == "":
+                return True
+            if not re.fullmatch(r":\d{1,5}", suffix):
+                return False
+            port = int(suffix[1:])
+            return 1 <= port <= 65535
+
+        parts = trimmed.split(":")
+        if len(parts) > 2:
+            return False
+        host_only = parts[0].lower()
+        if host_only not in ("127.0.0.1", "localhost"):
+            return False
+        if len(parts) == 2:
+            if not re.fullmatch(r"\d{1,5}", parts[1]):
+                return False
+            port = int(parts[1])
+            if not (1 <= port <= 65535):
+                return False
+        return True
+
+    @classmethod
+    def validate_headers(cls, headers) -> tuple[bool, str]:
+        hosts = _header_values(headers, "Host")
+        if len(hosts) != 1 or not cls.is_valid_loopback_authority(hosts[0]):
+            return False, "forbidden_host"
+
+        origins = _header_values(headers, "Origin")
+        if len(origins) > 1:
+            return False, "forbidden_origin"
+        if len(origins) == 1:
+            raw_origin = origins[0].strip()
+            if not raw_origin or raw_origin.lower() == "null":
+                return False, "forbidden_origin"
+            try:
+                parsed = urllib.parse.urlsplit(raw_origin)
+            except ValueError:
+                return False, "forbidden_origin"
+            if (
+                parsed.scheme.lower() not in ("http", "https")
+                or parsed.path != ""
+                or parsed.query != ""
+                or parsed.fragment != ""
+                or parsed.username is not None
+                or parsed.password is not None
+                or not cls.is_valid_loopback_authority(parsed.netloc)
+            ):
+                return False, "forbidden_origin"
+
+        sec_sites = _header_values(headers, "Sec-Fetch-Site")
+        if len(sec_sites) > 1:
+            return False, "forbidden_sec_fetch_site"
+        if len(sec_sites) == 1:
+            if sec_sites[0].strip().lower() not in ("same-origin", "none"):
+                return False, "forbidden_sec_fetch_site"
+
+        return True, ""
+
+
+def normalize_sensevoice_language(raw_language: str) -> str:
+    cleaned = (raw_language or "").strip().lower().replace("_", "-")
+    if not cleaned or cleaned == "auto":
+        return ""
+    if cleaned in SENSEVOICE_SUPPORTED_LANGUAGES:
+        return cleaned
+    if cleaned.startswith("yue") or cleaned == "zh-hk":
+        return "yue"
+    if cleaned.startswith("zh") or cleaned.startswith("cmn"):
+        return "zh"
+    if cleaned.startswith("en"):
+        return "en"
+    if cleaned.startswith("ja"):
+        return "ja"
+    if cleaned.startswith("ko"):
+        return "ko"
+    return ""
 
 
 def venv_python_path(root: Path) -> Path:
@@ -220,17 +334,33 @@ def run_setup(root: Path) -> dict:
     return status
 
 
-def extract_multipart_file(content_type: str, body: bytes) -> bytes:
+def extract_multipart_form(content_type: str, body: bytes) -> tuple[bytes, dict[str, str]]:
     header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
     msg = BytesParser(policy=email_default).parsebytes(header + body)
+    file_bytes: bytes | None = None
+    fields: dict[str, str] = {}
     if msg.is_multipart():
         for part in msg.iter_parts():
             disp = part.get("Content-Disposition", "")
-            if 'name="file"' in disp or part.get_filename():
+            name_match = re.search(r'name="([^"]+)"', disp)
+            field_name = name_match.group(1) if name_match else ""
+            if field_name == "file" or part.get_filename():
                 payload = part.get_payload(decode=True)
-                if payload:
-                    return payload
+                if payload and file_bytes is None:
+                    file_bytes = payload
+            elif field_name:
+                raw_val = part.get_payload(decode=True)
+                if raw_val is not None:
+                    charset = part.get_content_charset() or "utf-8"
+                    fields[field_name] = raw_val.decode(charset, errors="replace").strip()
+    if file_bytes is not None:
+        return file_bytes, fields
     raise ValueError("Missing multipart file field")
+
+
+def extract_multipart_file(content_type: str, body: bytes) -> bytes:
+    payload, _ = extract_multipart_form(content_type, body)
+    return payload
 
 
 def decode_wav_float32_mono(wav_bytes: bytes):
@@ -377,9 +507,7 @@ def synthesize_local_tts_pcm16_24k(text: str, voice: str = "") -> bytes:
     raise RuntimeError("No local offline TTS synthesizer available on this host")
 
 
-def run_silero_vad_segments(sherpa_onnx, vad_model_file: Path, samples_16k) -> list[dict]:
-    import numpy as np
-
+def create_silero_vad_detector(sherpa_onnx, vad_model_file: Path):
     vad_cfg = sherpa_onnx.VadModelConfig()
     vad_cfg.silero_vad.model = str(vad_model_file)
     vad_cfg.silero_vad.threshold = 0.5
@@ -388,24 +516,71 @@ def run_silero_vad_segments(sherpa_onnx, vad_model_file: Path, samples_16k) -> l
     vad_cfg.sample_rate = 16000
     vad_cfg.num_threads = 1
     vad_cfg.provider = "cpu"
+    return sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=30)
 
-    vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=30)
+
+def run_silero_vad_segments(
+    vad_detector,
+    vad_lock: threading.Lock,
+    samples_16k,
+) -> list[dict]:
+    import numpy as np
+
     win = 512
     padded = samples_16k
     if len(padded) % win != 0:
         pad_len = win - (len(padded) % win)
         padded = np.concatenate([padded, np.zeros(pad_len, dtype=np.float32)])
-    for offset in range(0, len(padded), win):
-        vad.accept_waveform(padded[offset : offset + win])
-    vad.flush()
+
     segments: list[dict] = []
-    while not vad.empty():
-        seg = vad.front
-        start_ms = round(seg.start * 1000.0 / 16000.0, 1)
-        dur_ms = round(len(seg.samples) * 1000.0 / 16000.0, 1)
-        segments.append({"startMs": start_ms, "durationMs": dur_ms})
-        vad.pop()
+    with vad_lock:
+        vad_detector.reset()
+        try:
+            for offset in range(0, len(padded), win):
+                vad_detector.accept_waveform(padded[offset : offset + win])
+                while not vad_detector.empty():
+                    seg = vad_detector.front
+                    start_ms = round(seg.start * 1000.0 / 16000.0, 1)
+                    dur_ms = round(len(seg.samples) * 1000.0 / 16000.0, 1)
+                    segments.append({"startMs": start_ms, "durationMs": dur_ms})
+                    vad_detector.pop()
+            vad_detector.flush()
+            while not vad_detector.empty():
+                seg = vad_detector.front
+                start_ms = round(seg.start * 1000.0 / 16000.0, 1)
+                dur_ms = round(len(seg.samples) * 1000.0 / 16000.0, 1)
+                segments.append({"startMs": start_ms, "durationMs": dur_ms})
+                vad_detector.pop()
+        finally:
+            while not vad_detector.empty():
+                vad_detector.pop()
+            vad_detector.reset()
     return segments
+
+
+def load_recognizer(
+    sherpa_onnx,
+    model_path: Path,
+    tokens_path: Path,
+    language: str = "",
+):
+    import numpy as np
+
+    norm_lang = normalize_sensevoice_language(language)
+    recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+        model=str(model_path),
+        tokens=str(tokens_path),
+        language=norm_lang,
+        use_itn=True,
+        num_threads=min(4, os.cpu_count() or 2),
+        provider="cpu",
+    )
+    # Run a 0.25s zero-PCM warmup decode before serving requests.
+    warmup_samples = np.zeros(16000 // 4, dtype=np.float32)
+    warmup_stream = recognizer.create_stream()
+    warmup_stream.accept_waveform(16000, warmup_samples)
+    recognizer.decode_stream(warmup_stream)
+    return recognizer
 
 
 def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -> None:
@@ -423,14 +598,12 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
     has_vad = vad_path.is_file() and vad_path.stat().st_size > 0
     has_tts = has_os_local_tts()
 
-    recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
-        model=str(model_path),
-        tokens=str(tokens_path),
-        use_itn=True,
-        num_threads=min(4, os.cpu_count() or 2),
-        provider="cpu",
-    )
-    decode_lock = threading.Lock()
+    recognizer_lock = threading.Lock()
+    recognizers = {
+        "": load_recognizer(sherpa_onnx, model_path, tokens_path, language=""),
+    }
+    vad_lock = threading.Lock()
+    vad_detector = create_silero_vad_detector(sherpa_onnx, vad_path) if has_vad else None
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -466,7 +639,16 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
             except (BrokenPipeError, ConnectionResetError):
                 return
 
+        def _enforce_local_origin_guard(self) -> bool:
+            ok, err_code = LocalOriginGuard.validate_headers(self.headers)
+            if not ok:
+                self._send_json(403, {"error": err_code})
+                return False
+            return True
+
         def do_GET(self):
+            if not self._enforce_local_origin_guard():
+                return
             if self.path.rstrip("/") in ("", "/health", "/v1/models"):
                 self._send_json(
                     200,
@@ -481,6 +663,8 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
             self._send_json(404, {"error": "not_found"})
 
         def do_POST(self):
+            if not self._enforce_local_origin_guard():
+                return
             route = self.path.split("?")[0].rstrip("/")
             if route not in (
                 "/v1/audio/transcriptions",
@@ -523,19 +707,19 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
                         )
                     return
 
-                wav_bytes = (
-                    extract_multipart_file(ctype, body)
-                    if "multipart/form-data" in ctype.lower()
-                    else body
-                )
+                form_fields: dict[str, str] = {}
+                if "multipart/form-data" in ctype.lower():
+                    wav_bytes, form_fields = extract_multipart_form(ctype, body)
+                else:
+                    wav_bytes = body
                 samples, sr = decode_wav_float32_mono(wav_bytes)
 
                 if route == "/v1/audio/vad":
-                    if not has_vad:
+                    if not has_vad or vad_detector is None:
                         self._send_json(503, {"error": "silero_vad_model_missing"})
                         return
                     samples_16k = resample_float32(samples, sr, 16000)
-                    segments = run_silero_vad_segments(sherpa_onnx, vad_path, samples_16k)
+                    segments = run_silero_vad_segments(vad_detector, vad_lock, samples_16k)
                     self._send_json(
                         200,
                         {"hasSpeech": len(segments) > 0, "segments": segments},
@@ -543,10 +727,21 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
                     return
 
                 trimmed_samples = trim_edge_silence_float32(samples, sr)
-                with decode_lock:
-                    stream = recognizer.create_stream()
-                    stream.accept_waveform(sr, trimmed_samples)
-                    recognizer.decode_stream(stream)
+                samples_16k = resample_float32(trimmed_samples, sr, 16000)
+                req_lang = normalize_sensevoice_language(form_fields.get("language", ""))
+                with recognizer_lock:
+                    active_recognizer = recognizers.get(req_lang)
+                    if active_recognizer is None:
+                        active_recognizer = load_recognizer(
+                            sherpa_onnx,
+                            model_path,
+                            tokens_path,
+                            language=req_lang,
+                        )
+                        recognizers[req_lang] = active_recognizer
+                    stream = active_recognizer.create_stream()
+                    stream.accept_waveform(16000, samples_16k)
+                    active_recognizer.decode_stream(stream)
                     raw_text = stream.result.text
                 text = re.sub(r"<\|[^|]+\|>", "", raw_text).strip()
                 self._send_json(200, {"text": text})

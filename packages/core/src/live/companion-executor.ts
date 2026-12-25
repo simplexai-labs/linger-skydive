@@ -299,6 +299,7 @@ export interface CompanionExecutorTransport {
 export interface CompanionExecutorOptions {
   readonly supportsTimedHold?: () => boolean;
   readonly transport: SkydiveCompanionTransport | CompanionExecutorTransport;
+  readonly targetOs?: "macos" | "windows";
   readonly getMode?: () => SkydiveMode;
   readonly getSessionId?: () => string;
   readonly getActiveTurnId?: () => string;
@@ -495,6 +496,41 @@ function isAxElementTargetFailure(
 
 function axElementSignature(el: AxElementEntry): string {
   return `${el.role}|${el.ax_identifier ?? ""}|${el.name.trim()}`;
+}
+
+export interface CoalescedClickBaseline {
+  readonly ax: AxElementsData;
+  readonly targetBundleId: string;
+  readonly targetPid: number;
+  readonly frontmostBundleId?: string;
+  readonly capturePid?: number;
+  readonly displayId?: number;
+}
+
+export interface CoalescedButtonTarget {
+  readonly gx: number;
+  readonly gy: number;
+  readonly upfrontBounds: readonly [number, number, number, number];
+  readonly windowId?: number;
+}
+
+function hitTestAxControlsDirect(
+  ax: AxElementsData,
+  gx: number,
+  gy: number,
+): AxElementEntry | undefined {
+  let best: { readonly el: AxElementEntry; readonly area: number } | undefined;
+  for (const el of ax.elements) {
+    if (!isClickableAxControl(el)) continue;
+    const [bx, by, bw, bh] = el.bounds;
+    if (gx >= bx && gx <= bx + bw && gy >= by && gy <= by + bh) {
+      const area = bw * bh;
+      if (!best || area < best.area) {
+        best = { el, area };
+      }
+    }
+  }
+  return best?.el;
 }
 
 function hitTestAxSnapshot(
@@ -722,6 +758,7 @@ function sampleEllipseFramePoints(
 
 export class CompanionExecutor implements LiveExecutor {
   readonly #transport: CompanionExecutorTransport;
+  readonly #targetOs: "macos" | "windows";
   readonly #getMode: () => SkydiveMode;
   readonly #getSessionId: () => string;
   readonly #getActiveTurnId: () => string;
@@ -795,6 +832,7 @@ export class CompanionExecutor implements LiveExecutor {
   readonly #frameMetaWaiters = new Set<FreshMetaWaiter>();
   readonly #axAlignWaiters = new Set<FreshAxWaiter>();
   #expandedMeta?: MediaFrameMetaData;
+  readonly #axUpdateWaiters = new Set<() => void>();
   readonly #unsettledInputsBySession = new Map<string, Set<() => void>>();
   readonly #unsettledByCmdId = new Map<
     string,
@@ -804,6 +842,8 @@ export class CompanionExecutor implements LiveExecutor {
   constructor(options: CompanionExecutorOptions) {
     this.#transport = options.transport;
     this.#supportsTimedHold = options.supportsTimedHold ?? (() => false);
+    this.#targetOs =
+      options.targetOs ?? (process.platform === "win32" ? "windows" : "macos");
     this.#getMode = options.getMode ?? (() => "drive");
     this.#getSessionId = options.getSessionId ?? (() => "live-session");
     this.#getActiveTurnId = options.getActiveTurnId ?? (() => "live-turn");
@@ -877,6 +917,13 @@ export class CompanionExecutor implements LiveExecutor {
 
   get inFlightReceiptCount(): number {
     return this.#pendingReceipts.size;
+  }
+
+  hasPendingReceipt(cmdId?: string): boolean {
+    if (cmdId === undefined) {
+      return this.#pendingReceipts.size > 0;
+    }
+    return this.#pendingReceipts.has(cmdId);
   }
 
   get hasPendingConfirmation(): boolean {
@@ -1011,6 +1058,229 @@ export class CompanionExecutor implements LiveExecutor {
         }
       }
     }
+    if (this.#axUpdateWaiters.size > 0) {
+      for (const notify of [...this.#axUpdateWaiters]) {
+        this.#axUpdateWaiters.delete(notify);
+        notify();
+      }
+    }
+  }
+
+  /**
+   * Captures an upfront AX/UIA geometry baseline at the start of a Fast turn
+   * for `K2` static button-grid click coalescing (up to 16 clicks). Returns
+   * `undefined` (forcing fallback to 1 action/turn) when AX/UIA is unavailable,
+   * secure/protected, unaligned with the latest frame, or inside a modal dialog.
+   */
+  captureCoalescedClickBaseline(
+    frame?: LiveFrame,
+  ): CoalescedClickBaseline | undefined {
+    const ax = this.#latestAx;
+    const meta = this.#latestMeta;
+    if (!ax || ax.elements.length === 0 || this.#isSecureInputActive(frame)) {
+      return undefined;
+    }
+    if (
+      isProtectedBundleId(ax.target_bundle_id) ||
+      isProtectedBundleId(meta?.frontmost_bundle_id) ||
+      isProtectedBundleId(meta?.capture_bundle_id)
+    ) {
+      return undefined;
+    }
+    if (meta?.capture_pid !== undefined && ax.target_pid !== meta.capture_pid) {
+      return undefined;
+    }
+    const expectedBundle = meta?.capture_bundle_id ?? meta?.frontmost_bundle_id;
+    if (expectedBundle && ax.target_bundle_id !== expectedBundle) {
+      return undefined;
+    }
+    if (meta && ax.frame_seq !== meta.seq) {
+      return undefined;
+    }
+    if (ax.elements.some((e) => e.in_dialog === true)) {
+      return undefined;
+    }
+    return {
+      ax,
+      targetBundleId: ax.target_bundle_id,
+      targetPid: ax.target_pid,
+      ...(meta?.frontmost_bundle_id !== undefined
+        ? { frontmostBundleId: meta.frontmost_bundle_id }
+        : {}),
+      ...(meta?.capture_pid !== undefined
+        ? { capturePid: meta.capture_pid }
+        : {}),
+      ...(meta?.display_id !== undefined ? { displayId: meta.display_id } : {}),
+    };
+  }
+
+  /**
+   * Hit-tests a candidate `click` command against the upfront Fast-turn AX/UIA
+   * baseline. Only returns a target when `(x, y)` hits an enabled non-dialog
+   * `AXButton` matching `expectedWindowId` (if already anchored by Click #1).
+   */
+  resolveCoalescedButtonInBaseline(
+    baseline: CoalescedClickBaseline,
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+    expectedWindowId?: { readonly anchored: boolean; readonly id?: number },
+  ): CoalescedButtonTarget | undefined {
+    if (
+      cmd.kind !== "gui" ||
+      cmd.verb !== "click" ||
+      (cmd.args.button !== undefined &&
+        String(cmd.args.button).toLowerCase() !== "left")
+    ) {
+      return undefined;
+    }
+    const pt = this.#projectPoint(
+      Number(cmd.args.x ?? 0),
+      Number(cmd.args.y ?? 0),
+      frame,
+    );
+    const hit = hitTestAxControlsDirect(baseline.ax, pt.gx, pt.gy);
+    if (
+      !hit ||
+      hit.role !== "AXButton" ||
+      hit.enabled === false ||
+      hit.in_dialog === true
+    ) {
+      return undefined;
+    }
+    if (expectedWindowId?.anchored && hit.window_id !== expectedWindowId.id) {
+      return undefined;
+    }
+    return {
+      gx: pt.gx,
+      gy: pt.gy,
+      upfrontBounds: hit.bounds,
+      ...(hit.window_id !== undefined ? { windowId: hit.window_id } : {}),
+    };
+  }
+
+  /**
+   * Verifies all 4 `K2` AX/UIA geometry invariants after the previous click
+   * (`<= 250 ms` observation budget) before dispatching Click #2..#16:
+   *   1. Live hit role is still `AXButton` (never comparing `name`/`title`/`value` so `AC->C` continues);
+   *   2. Same `window_id` as Click #1 and zero active modal/sheet dialogs;
+   *   3. Button `bounds` delta `<= 2pt` vs upfront snapshot;
+   *   4. Frontmost app, PID, and display unchanged (and secure input inactive).
+   */
+  async verifyLiveCoalescedClickInvariants(params: {
+    readonly baseline: CoalescedClickBaseline;
+    readonly firstWindowId: number | undefined;
+    readonly target: CoalescedButtonTarget;
+    readonly prevAxRef: AxElementsData | undefined;
+    readonly prevMetaSeq: number;
+    readonly frame: LiveFrame | undefined;
+    readonly maxWaitMs?: number;
+    readonly signal: AbortSignal;
+  }): Promise<
+    { readonly ok: true } | { readonly ok: false; readonly reason: string }
+  > {
+    const budgetMs = Math.max(10, Math.min(250, params.maxWaitMs ?? 250));
+    await Promise.resolve();
+    if (
+      !params.signal.aborted &&
+      this.#latestAx === params.prevAxRef &&
+      (this.#latestMeta?.seq ?? -1) > params.prevMetaSeq
+    ) {
+      const waitMs = Math.min(45, budgetMs);
+      await new Promise<void>((resolve) => {
+        const done = (): void => {
+          clearTimeout(timer);
+          this.#axUpdateWaiters.delete(done);
+          params.signal.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, waitMs);
+        timer.unref?.();
+        this.#axUpdateWaiters.add(done);
+        params.signal.addEventListener("abort", done, { once: true });
+      });
+    }
+
+    if (params.signal.aborted) {
+      return { ok: false, reason: "aborted" };
+    }
+    if (this.#isSecureInputActive(params.frame)) {
+      return { ok: false, reason: "secure_input_activated" };
+    }
+
+    const liveAx = this.#latestAx;
+    const liveMeta = this.#latestMeta;
+    if (!liveAx || liveAx.elements.length === 0) {
+      return { ok: false, reason: "ax_unavailable" };
+    }
+    if (
+      isProtectedBundleId(liveAx.target_bundle_id) ||
+      isProtectedBundleId(liveMeta?.frontmost_bundle_id) ||
+      isProtectedBundleId(liveMeta?.capture_bundle_id)
+    ) {
+      return { ok: false, reason: "protected_app" };
+    }
+
+    // Invariant 4: Frontmost app, PID, and display unchanged.
+    if (
+      liveAx.target_bundle_id !== params.baseline.targetBundleId ||
+      liveAx.target_pid !== params.baseline.targetPid
+    ) {
+      return { ok: false, reason: "frontmost_target_changed" };
+    }
+    if (
+      params.baseline.frontmostBundleId !== undefined &&
+      liveMeta?.frontmost_bundle_id !== undefined &&
+      liveMeta.frontmost_bundle_id !== params.baseline.frontmostBundleId
+    ) {
+      return { ok: false, reason: "frontmost_bundle_changed" };
+    }
+    if (
+      params.baseline.capturePid !== undefined &&
+      liveMeta?.capture_pid !== undefined &&
+      liveMeta.capture_pid !== params.baseline.capturePid
+    ) {
+      return { ok: false, reason: "capture_pid_changed" };
+    }
+    if (
+      params.baseline.displayId !== undefined &&
+      liveMeta?.display_id !== undefined &&
+      liveMeta.display_id !== params.baseline.displayId
+    ) {
+      return { ok: false, reason: "display_changed" };
+    }
+
+    // Invariant 2a: No modal/sheet dialog appeared anywhere in the live tree.
+    if (liveAx.elements.some((e) => e.in_dialog === true)) {
+      return { ok: false, reason: "modal_dialog_opened" };
+    }
+
+    const liveHit = hitTestAxControlsDirect(
+      liveAx,
+      params.target.gx,
+      params.target.gy,
+    );
+    // Invariant 1: Hit element is still an enabled AXButton (title/value ignored).
+    if (!liveHit || liveHit.role !== "AXButton" || liveHit.enabled === false) {
+      return { ok: false, reason: "target_not_button" };
+    }
+    // Invariant 2b: Owning window_id unchanged.
+    if (
+      liveHit.window_id !== params.firstWindowId ||
+      liveHit.in_dialog === true
+    ) {
+      return { ok: false, reason: "window_id_changed" };
+    }
+    // Invariant 3: Button bounds shifted by <= 2pt across [x, y, width, height].
+    for (let k = 0; k < 4; k += 1) {
+      if (
+        Math.abs(
+          (liveHit.bounds[k] ?? 0) - (params.target.upfrontBounds[k] ?? 0),
+        ) > 2
+      ) {
+        return { ok: false, reason: "button_bounds_shifted" };
+      }
+    }
+    return { ok: true };
   }
 
   onCommandResult(result: ComputerCommandResultsData): boolean {
@@ -1533,6 +1803,65 @@ export class CompanionExecutor implements LiveExecutor {
         return this.#finishResult(cmd, startedAt, true);
       }
 
+      case "box": {
+        const x = Number(cmd.args.x ?? 0);
+        const y = Number(cmd.args.y ?? 0);
+        const w = Math.max(1, Number(cmd.args.w ?? 20));
+        const h = Math.max(1, Number(cmd.args.h ?? 20));
+        const p1 = this.#projectPoint(x, y, frame);
+        const p2 = this.#projectPoint(x + w, y + h, frame);
+        const rx = round2(Math.min(p1.gx, p2.gx));
+        const ry = round2(Math.min(p1.gy, p2.gy));
+        const rw = Math.max(2, round2(Math.abs(p2.gx - p1.gx)));
+        const rh = Math.max(2, round2(Math.abs(p2.gy - p1.gy)));
+        const text =
+          typeof cmd.args.text === "string" && cmd.args.text.trim().length > 0
+            ? cmd.args.text.trim()
+            : undefined;
+        const draw: InkDrawData = {
+          shape: "rect",
+          rect: [rx, ry, rw, rh],
+          ...(text !== undefined ? { text } : {}),
+          color,
+          ttl_ms: ttlMs,
+        };
+        if (this.#transport.isClientConnected) {
+          this.#transport.sendJson("ink.draw", draw);
+        }
+        return this.#finishResult(cmd, startedAt, true);
+      }
+
+      case "arrow": {
+        const x1 = Number(cmd.args.x1 ?? 0);
+        const y1 = Number(cmd.args.y1 ?? 0);
+        const x2 = Number(cmd.args.x2 ?? 0);
+        const y2 = Number(cmd.args.y2 ?? 0);
+        const p1 = this.#projectPoint(x1, y1, frame);
+        const p2 = this.#projectPoint(x2, y2, frame);
+        const points: Array<readonly [number, number]> = [
+          [p1.gx, p1.gy],
+          [p2.gx, p2.gy],
+        ];
+        const text =
+          typeof cmd.args.text === "string" && cmd.args.text.trim().length > 0
+            ? cmd.args.text.trim()
+            : undefined;
+        const draw: InkDrawData = {
+          shape: "arrow",
+          points,
+          end: [p2.gx, p2.gy],
+          // Native macOS OverlayUI and Windows overlay.rs anchor arrow start at (rect[0], rect[1]).
+          rect: [p1.gx, p1.gy, 0, 0],
+          ...(text !== undefined ? { text } : {}),
+          color,
+          ttl_ms: ttlMs,
+        };
+        if (this.#transport.isClientConnected) {
+          this.#transport.sendJson("ink.draw", draw);
+        }
+        return this.#finishResult(cmd, startedAt, true);
+      }
+
       case "label": {
         const x = Number(cmd.args.x ?? 0);
         const y = Number(cmd.args.y ?? 0);
@@ -1542,6 +1871,7 @@ export class CompanionExecutor implements LiveExecutor {
           shape: "label",
           rect: [pt.gx, pt.gy, 1, 1],
           text,
+          ...(cmd.args.bg === false ? { tool: "no_bg" } : {}),
           color,
           ttl_ms: ttlMs,
         };
@@ -1574,14 +1904,19 @@ export class CompanionExecutor implements LiveExecutor {
         (typeof cmd.args.x !== "number" && typeof cmd.args.x1 !== "number")
       )
         return false;
-      if (frame.capturePid !== undefined && frame.capturePid !== meta.capture_pid)
+      if (
+        frame.capturePid !== undefined &&
+        frame.capturePid !== meta.capture_pid
+      )
         return true;
       // A change of capture display alone need not invalidate the model's
       // frame. Never project onto the new display or adopt its tile layout.
-      const switched = frame.activeDisplayId !== undefined &&
+      const switched =
+        frame.activeDisplayId !== undefined &&
         frame.activeDisplayId !== meta.display_id;
       const rect = switched
-        ? meta.displays.find((d) => d.display_id === frame.activeDisplayId)?.rect
+        ? meta.displays.find((d) => d.display_id === frame.activeDisplayId)
+            ?.rect
         : meta.active_display_rect;
       if (switched && (cmd.observation || !frame.activeDisplayRect || !rect))
         return true;
@@ -1958,7 +2293,15 @@ export class CompanionExecutor implements LiveExecutor {
       this.#pinSessionInput(sessionId, releaseInput, cmdId);
       this.#onBeforeDispatch?.(cmdId, summary);
 
-      const receiptPromise = this.#waitForReceipt(cmdId, signal);
+      const receiptTimeoutOverride =
+        cmd.verb === "open_app" || cmd.verb === "open_url"
+          ? Math.max(this.#receiptTimeoutMs, 7_500)
+          : undefined;
+      const receiptPromise = this.#waitForReceipt(
+        cmdId,
+        signal,
+        receiptTimeoutOverride,
+      );
       const sent = this.#transport.sendJson("computer.commands", payload);
       if (!sent) {
         this.#cancelReceiptWaiter(cmdId);
@@ -2263,7 +2606,8 @@ export class CompanionExecutor implements LiveExecutor {
     }
 
     if (this.#transport.isClientConnected && !signal.aborted) {
-      const appTargetDisplay = cmd.observation?.destinationDisplay ??
+      const appTargetDisplay =
+        cmd.observation?.destinationDisplay ??
         this.#findOtherDisplayForApp(resolved, rawApp);
       if (appTargetDisplay !== undefined) {
         await this.#switchCaptureToDisplay(appTargetDisplay, frame, signal);
@@ -2988,12 +3332,13 @@ export class CompanionExecutor implements LiveExecutor {
           Number(cmd.args.y ?? 0),
           frame,
         );
+        const notchUnit = this.#targetOs === "windows" ? 120 : 60;
         const normalizeScrollDelta = (raw: unknown): number => {
           const v = Math.round(Number(raw ?? 0));
           if (v === 0) return 0;
-          // Small values (1..20) represent wheel notches from the VLM; macOS
-          // Quartz scroll uses pixel units, so scale notches to ~60 px each.
-          return Math.abs(v) <= 20 ? v * 60 : v;
+          // Small values (1..20) represent wheel notches from the VLM; scale to
+          // Win32 WHEEL_DELTA (120) on Windows and ~60 px per notch on macOS.
+          return Math.abs(v) <= 20 ? v * notchUnit : v;
         };
         const dx = normalizeScrollDelta(cmd.args.dx);
         const dy = normalizeScrollDelta(cmd.args.dy);
@@ -3800,7 +4145,8 @@ export class CompanionExecutor implements LiveExecutor {
       isProtectedBundleId(meta.capture_bundle_id) ||
       meta.frame_gen !== frame.frameGen ||
       meta.capture_pid === undefined ||
-      (meta.capture_bundle_id && meta.capture_bundle_id !== meta.frontmost_bundle_id) ||
+      (meta.capture_bundle_id &&
+        meta.capture_bundle_id !== meta.frontmost_bundle_id) ||
       meta.seq !== frame.companionSeq ||
       this.#isSecureInputActive(frame) ||
       this.#getMode() !== "drive"

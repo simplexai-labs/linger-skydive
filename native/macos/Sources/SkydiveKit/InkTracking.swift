@@ -143,6 +143,7 @@ final class InkPresentation: NSObject {
         var display: CGRect?
     }
 
+    static let closePanelAccessibilityIdentifier = "skydive.ink-close-panel"
     private var active: [Annotation] = []
     private var timer: Timer?
     private var link: CADisplayLink?
@@ -150,6 +151,34 @@ final class InkPresentation: NSObject {
     private var closePanel: InkClosePanel?
     private var clipboard: RasterInkSurface.Fragment?
     private var heldPens: [String: (display: CGRect, last: CGPoint, time: CFTimeInterval)] = [:]
+    var suppressesCloseButton = false {
+        didSet {
+            guard suppressesCloseButton != oldValue else { return }
+            if suppressesCloseButton {
+                hideCloseButtonForActuation()
+            } else {
+                closePanel?.ignoresMouseEvents = false
+                refreshCloseButton()
+            }
+        }
+    }
+    var isCloseButtonVisibleForTesting: Bool {
+        closePanel?.isVisible == true
+    }
+    var closeButtonIgnoresMouseEventsForTesting: Bool {
+        closePanel?.ignoresMouseEvents ?? true
+    }
+
+    func hideCloseButtonForActuation() {
+        closePanel?.ignoresMouseEvents = true
+        if closePanel?.isVisible == true {
+            closePanel?.orderOut(nil)
+        }
+    }
+
+    func refreshCloseButtonForTesting(cursorOverride: CGPoint? = nil) {
+        refreshCloseButton(cursorOverride: cursorOverride)
+    }
     var onReplyFramesChanged: (() -> Void)?
     var activeAnnotationCount: Int {
         active.filter { $0.container.name != "compactReply" && !$0.container.isHidden }.count
@@ -340,12 +369,16 @@ final class InkPresentation: NSObject {
         refreshCloseButton()
     }
 
-    private func refreshCloseButton() {
+    private func refreshCloseButton(cursorOverride: CGPoint? = nil) {
+        if suppressesCloseButton {
+            hideCloseButtonForActuation()
+            return
+        }
         guard let overlay, let window = overlay.window, window.isVisible else {
             closePanel?.orderOut(nil)
             return
         }
-        let cursor = NSEvent.mouseLocation
+        let cursor = cursorOverride ?? NSEvent.mouseLocation
         if let closePanel, closePanel.isVisible, closePanel.frame.insetBy(dx: -5, dy: -5).contains(cursor) { return }
         for mark in active.reversed() {
             guard let display = mark.display, !mark.container.isHidden, mark.platter == nil else { continue }
@@ -359,6 +392,7 @@ final class InkPresentation: NSObject {
             guard isBackground || rect.insetBy(dx: -36, dy: -36).contains(cursor) else { continue }
             let screen = window.convertToScreen(overlay.convert(display, to: nil))
             if closePanel == nil { closePanel = InkClosePanel(owner: window) }
+            closePanel?.ignoresMouseEvents = false
             closePanel?.show(near: rect, within: screen) { [weak self] in
                 guard let self else { return }
                 for item in self.active where item.display == display { self.remove(item.id) }
@@ -460,6 +494,7 @@ private final class InkClosePanel: NSPanel {
         sharingType = owner.sharingType
         hidesOnDeactivate = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        setAccessibilityIdentifier(InkPresentation.closePanelAccessibilityIdentifier)
         let content = NSView(frame: CGRect(origin: .zero, size: frame.size))
         content.addSubview(OverlayGlassHelper.makeLiquidGlassBackdrop(frame: content.bounds, cornerRadius: 13))
         let button = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Clear annotations")!,

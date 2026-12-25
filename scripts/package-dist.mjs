@@ -303,9 +303,20 @@ async function main() {
 
   if (opts.target === "win32-x64") {
     const vbs = [
+      "On Error Resume Next",
       'Set fso = CreateObject("Scripting.FileSystemObject")',
       'Set sh = CreateObject("WScript.Shell")',
       "root = fso.GetParentFolderName(WScript.ScriptFullName)",
+      'Set wmi = GetObject("winmgmts:\\\\.\\root\\cimv2")',
+      "Set procs = wmi.ExecQuery(\"SELECT ProcessId, CommandLine FROM Win32_Process WHERE Name='skydive-helper.exe' OR Name='node.exe' OR Name='python.exe' OR Name='cmd.exe'\")",
+      "For Each p In procs",
+      '  cl = "" & p.CommandLine',
+      '  If InStr(1, cl, "linger-skydive.mjs", 1) > 0 Or InStr(1, cl, "standalone-voice.py", 1) > 0 Or InStr(1, cl, "skydive-helper.exe", 1) > 0 Then',
+      '    sh.Run "taskkill.exe /T /F /PID " & p.ProcessId, 0, True',
+      "  End If",
+      "Next",
+      "On Error GoTo 0",
+      "WScript.Sleep 400",
       'nodeExe = "node.exe"',
       'pfNode = sh.ExpandEnvironmentStrings("%ProgramFiles%\\nodejs\\node.exe")',
       'lingerNode = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\\Programs\\Linger\\resources\\runtime\\bin\\node.exe")',

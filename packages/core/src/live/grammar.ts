@@ -110,6 +110,8 @@ export const LIVE_GRAMMAR_VERBS = [
   "stroke",
   "circle",
   "ellipse",
+  "box",
+  "arrow",
   "pen",
   "marker",
   "label",
@@ -154,6 +156,8 @@ export const LIVE_SPECULATIVE_SAFE_VERBS: ReadonlySet<string> = new Set([
   "marker",
   "circle",
   "ellipse",
+  "box",
+  "arrow",
 ]);
 
 const VERB_ALIASES: Readonly<Record<string, LiveGrammarVerb>> = {
@@ -203,6 +207,8 @@ const VERB_ALIASES: Readonly<Record<string, LiveGrammarVerb>> = {
   line: "pen",
   polyline: "pen",
   curve: "pen",
+  rect: "box",
+  rectangle: "box",
   highlight: "marker",
   inkmarker: "marker",
   annotate: "label",
@@ -307,32 +313,119 @@ const LEADING_CJK_RE =
 const FUNC_CALL_VERB_RE = /^([A-Za-z_][A-Za-z0-9_-]*)\((.*)\)$/;
 const TOOL_CALL_JSON_RE = /^\{.*\}$/;
 
-/**
- * Strips trailing `# ...` inline comments outside quoted strings while
- * preserving `#RRGGBB` hex color literals.
- */
-function stripInlineComment(src: string): string {
-  let inQuote: string | undefined;
-  for (let i = 0; i < src.length; i += 1) {
+const STRING_ARG_VERBS: ReadonlySet<LiveGrammarVerb> = new Set<LiveGrammarVerb>([
+  "type",
+  "say",
+  "open_app",
+  "open_url",
+  "done",
+  "escalate",
+  "caption",
+]);
+
+function isContractionWordChar(ch: string | undefined): boolean {
+  return ch !== undefined && /[\p{L}\p{N}]/u.test(ch);
+}
+
+function isSingleQuoteOpenBoundary(src: string, index: number): boolean {
+  if (index === 0) return true;
+  const prev = src[index - 1]!;
+  return /[\s=+([{,;]/.test(prev);
+}
+
+function findClosingSingleQuote(src: string, start: number): number {
+  let i = start + 1;
+  while (i < src.length) {
     const ch = src[i]!;
-    if (inQuote) {
-      if (ch === "\\" && i + 1 < src.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === inQuote) inQuote = undefined;
+    if (ch === "\\" && i + 1 < src.length) {
+      i += 2;
       continue;
     }
-    if (ch === '"' || ch === "\u201c" || ch === "\u201d") {
-      inQuote = ch === "\u201c" ? "\u201d" : ch;
+    if (
+      ch === "'" &&
+      !(
+        isContractionWordChar(src[i - 1]) && isContractionWordChar(src[i + 1])
+      )
+    ) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function startsWithQuotedOrKeyedArg(rawRest: string): boolean {
+  const rest = normalizeQuotes(rawRest.trimStart());
+  if (!rest) return false;
+  if (rest.startsWith('"')) return true;
+  if (rest.startsWith("'") && findClosingSingleQuote(rest, 0) !== -1) {
+    return true;
+  }
+  const keyEq = /^[a-zA-Z_][\w-]*=(.*)$/.exec(rest);
+  if (keyEq?.[1]) {
+    const val = keyEq[1];
+    if (val.startsWith('"')) return true;
+    if (val.startsWith("'") && findClosingSingleQuote(val, 0) !== -1) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Strips trailing `# ...` inline comments outside single/double-quoted strings
+ * while preserving `#RRGGBB` hex color literals and `#` inside unquoted
+ * string-argument verbs (`type C# item #2`, `say Step #1 done`).
+ */
+function stripInlineComment(src: string): string {
+  const headMatch = /^([A-Za-z_][A-Za-z0-9_-]*)(?:\s+(.*))?$/.exec(src);
+  if (headMatch?.[1]) {
+    const verb = resolveVerb(headMatch[1]);
+    const rest = headMatch[2] ?? "";
+    if (
+      verb &&
+      STRING_ARG_VERBS.has(verb) &&
+      rest.length > 0 &&
+      !startsWithQuotedOrKeyedArg(rest)
+    ) {
+      return src;
+    }
+  }
+
+  const normQuotes = normalizeQuotes(src);
+  let i = 0;
+  while (i < src.length) {
+    const ch = normQuotes[i]!;
+    if (ch === '"') {
+      i += 1;
+      while (i < src.length) {
+        if (normQuotes[i] === "\\" && i + 1 < src.length) {
+          i += 2;
+          continue;
+        }
+        if (normQuotes[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
       continue;
+    }
+    if (ch === "'" && isSingleQuoteOpenBoundary(normQuotes, i)) {
+      const closeIdx = findClosingSingleQuote(normQuotes, i);
+      if (closeIdx !== -1) {
+        i = closeIdx + 1;
+        continue;
+      }
     }
     if (ch === "#" && i > 0 && /\s/.test(src[i - 1]!)) {
       if (/^#[0-9a-f]{6}(?:\s|$)/i.test(src.slice(i))) {
+        i += 1;
         continue;
       }
       return src.slice(0, i).trimEnd();
     }
+    i += 1;
   }
   return src;
 }
@@ -420,7 +513,13 @@ function readQuoted(
       i += 2;
       continue;
     }
-    if (ch === quote) {
+    if (
+      ch === quote &&
+      (quote !== "'" ||
+        !(
+          isContractionWordChar(src[i - 1]) && isContractionWordChar(src[i + 1])
+        ))
+    ) {
       return { value, end: i + 1, terminated: true };
     }
     value += ch;
@@ -438,17 +537,8 @@ function normalizeQuotes(src: string): string {
 }
 
 function hasMatchingSingleQuote(src: string, start: number): boolean {
-  let i = start + 1;
-  while (i < src.length) {
-    const ch = src[i]!;
-    if (ch === "\\" && i + 1 < src.length) {
-      i += 2;
-      continue;
-    }
-    if (ch === "'") return true;
-    i += 1;
-  }
-  return false;
+  if (!isSingleQuoteOpenBoundary(src, start)) return false;
+  return findClosingSingleQuote(src, start) !== -1;
 }
 
 function tokenize(input: string): TokenizeResult {
@@ -654,8 +744,14 @@ function parseTtlMs(text: string): number | undefined {
   const value = Number(match[1]);
   if (!Number.isFinite(value)) return undefined;
   const unit = match[2]?.toLowerCase();
-  // Bare numbers are seconds (e.g. `ttl=5`); an explicit `ms` suffix is ms.
-  const ms = unit === "ms" ? value : value * 1000;
+  const ms =
+    unit === "ms"
+      ? value
+      : unit === "s"
+        ? value * 1000
+        : value >= 100
+          ? value
+          : value * 1000;
   return Math.max(0, Math.round(ms));
 }
 
@@ -1174,6 +1270,87 @@ function parseVerbArgs(
       if (isOverlay) args.color ??= LIVE_DEFAULT_COLOR;
       return { kind: isOverlay ? "overlay" : "gui", args };
     }
+    case "box": {
+      // box X Y W H [label] [color] [color= width= ttl=]
+      let boxTokens =
+        numeric.length >= 4
+          ? numeric
+          : positionalOrNamedCoords(numeric, optMap, ["x", "y", "w", "h"]);
+      let trailingColor: string | undefined;
+      let labelText: string | undefined;
+      if (boxTokens.length >= 5) {
+        const last = boxTokens[boxTokens.length - 1]!;
+        if (!last.quoted && parseNumberToken(last.text) === undefined) {
+          trailingColor = resolveColorToken(last.text);
+          if (trailingColor !== undefined) {
+            boxTokens = boxTokens.slice(0, -1);
+          }
+        }
+      }
+      if (boxTokens.length === 5 && boxTokens[4]!.quoted) {
+        labelText = boxTokens[4]!.text;
+        boxTokens = boxTokens.slice(0, 4);
+      }
+      if (boxTokens.length > 4) throw new ArgError("too_many_args");
+      const [x, y] = coordPairAt(boxTokens, 0, 1, "x", "y");
+      const [w, h] = coordPairAt(boxTokens, 2, 3, "w", "h");
+      if (w <= 0) throw new ArgError("invalid_w");
+      if (h <= 0) throw new ArgError("invalid_h");
+      args.x = x;
+      args.y = y;
+      args.w = w;
+      args.h = h;
+      if (labelText !== undefined) args.text = labelText;
+      if (trailingColor !== undefined) args.color = trailingColor;
+      const boxOpts = options.filter(
+        (o) => !["x", "y", "w", "h"].includes(o.key ?? ""),
+      );
+      applyOptions(args, boxOpts);
+      args.color ??= LIVE_DEFAULT_COLOR;
+      return { kind: "overlay", args };
+    }
+    case "arrow": {
+      // arrow X1 Y1 X2 Y2 [label] [color] [color= width= ttl=]
+      let arrowTokens =
+        numeric.length >= 4
+          ? numeric
+          : positionalOrNamedCoords(numeric, optMap, [
+              "x1",
+              "y1",
+              "x2",
+              "y2",
+            ]);
+      let trailingColor: string | undefined;
+      let labelText: string | undefined;
+      if (arrowTokens.length >= 5) {
+        const last = arrowTokens[arrowTokens.length - 1]!;
+        if (!last.quoted && parseNumberToken(last.text) === undefined) {
+          trailingColor = resolveColorToken(last.text);
+          if (trailingColor !== undefined) {
+            arrowTokens = arrowTokens.slice(0, -1);
+          }
+        }
+      }
+      if (arrowTokens.length === 5 && arrowTokens[4]!.quoted) {
+        labelText = arrowTokens[4]!.text;
+        arrowTokens = arrowTokens.slice(0, 4);
+      }
+      if (arrowTokens.length > 4) throw new ArgError("too_many_args");
+      const [x1, y1] = coordPairAt(arrowTokens, 0, 1, "x1", "y1");
+      const [x2, y2] = coordPairAt(arrowTokens, 2, 3, "x2", "y2");
+      args.x1 = x1;
+      args.y1 = y1;
+      args.x2 = x2;
+      args.y2 = y2;
+      if (labelText !== undefined) args.text = labelText;
+      if (trailingColor !== undefined) args.color = trailingColor;
+      const arrowOpts = options.filter(
+        (o) => !["x1", "y1", "x2", "y2"].includes(o.key ?? ""),
+      );
+      applyOptions(args, arrowOpts);
+      args.color ??= LIVE_DEFAULT_COLOR;
+      return { kind: "overlay", args };
+    }
     case "label": {
       // label X Y "text" (supports `100 200`, `100,200`, `(100, 200)`, `( 100 , 200 )`, and `0.5 0.3`)
       const coords: Token[] = [];
@@ -1266,7 +1443,7 @@ function tryParseJsonActionLine(line: string): LiveLineOutcome | undefined {
           parts.push(rec.button);
         }
       }
-    } else if (verb === "drag") {
+    } else if (verb === "drag" || verb === "arrow") {
       const x1 = toScalarString(rec.x1);
       const y1 = toScalarString(rec.y1);
       const x2 = toScalarString(rec.x2);
@@ -1278,6 +1455,19 @@ function tryParseJsonActionLine(line: string): LiveLineOutcome | undefined {
         y2 !== undefined
       ) {
         parts.push(x1, y1, x2, y2);
+      }
+    } else if (verb === "box") {
+      const x = toScalarString(rec.x);
+      const y = toScalarString(rec.y);
+      const w = toScalarString(rec.w ?? rec.width);
+      const h = toScalarString(rec.h ?? rec.height);
+      if (
+        x !== undefined &&
+        y !== undefined &&
+        w !== undefined &&
+        h !== undefined
+      ) {
+        parts.push(x, y, w, h);
       }
     } else if (verb === "scroll") {
       const x = toScalarString(rec.x);
@@ -1449,13 +1639,22 @@ function dsmlBlockToLine(verbRaw: string, inner: string): string | undefined {
     return `${v} ${params.get("x")} ${params.get("y")}`;
   }
   if (
-    v === "drag" &&
+    (v === "drag" || v === "arrow") &&
     params.has("x1") &&
     params.has("y1") &&
     params.has("x2") &&
     params.has("y2")
   ) {
-    return `drag ${params.get("x1")} ${params.get("y1")} ${params.get("x2")} ${params.get("y2")}`;
+    return `${v} ${params.get("x1")} ${params.get("y1")} ${params.get("x2")} ${params.get("y2")}`;
+  }
+  if (
+    v === "box" &&
+    params.has("x") &&
+    params.has("y") &&
+    (params.has("w") || params.has("width")) &&
+    (params.has("h") || params.has("height"))
+  ) {
+    return `box ${params.get("x")} ${params.get("y")} ${params.get("w") ?? params.get("width")} ${params.get("h") ?? params.get("height")}`;
   }
   if (v === "scroll" && params.has("x") && params.has("y")) {
     return `scroll ${params.get("x")} ${params.get("y")} ${params.get("dx") ?? "0"} ${params.get("dy") ?? "0"}`;

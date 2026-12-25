@@ -11,11 +11,12 @@ public enum EscapeAction: Equatable, Sendable {
 }
 
 public final class EscKillswitchDetector: @unchecked Sendable {
+    public static let defaultWindowSeconds: TimeInterval = 0.45
     private let windowSeconds: TimeInterval
     private let lock = NSLock()
     private var lastEscapeAt: TimeInterval?
 
-    public init(windowSeconds: TimeInterval = 1.0) {
+    public init(windowSeconds: TimeInterval = EscKillswitchDetector.defaultWindowSeconds) {
         self.windowSeconds = windowSeconds
     }
 
@@ -25,17 +26,27 @@ public final class EscKillswitchDetector: @unchecked Sendable {
         lock.unlock()
     }
 
-    public func recordEscape(at timestamp: TimeInterval, ttsSpeaking: Bool) -> EscapeAction {
+    public func recordEscape(
+        at timestamp: TimeInterval,
+        ttsSpeaking: Bool,
+        taskActive: Bool = false,
+        engaged: Bool = true
+    ) -> EscapeAction {
         lock.lock()
         defer { lock.unlock() }
         guard timestamp.isFinite else { return .none }
+        let isEngaged = engaged || ttsSpeaking || taskActive
+        guard isEngaged else {
+            lastEscapeAt = nil
+            return .none
+        }
         if let prev = lastEscapeAt, timestamp <= prev { return .none }
         if let prev = lastEscapeAt, (timestamp - prev) <= windowSeconds {
             lastEscapeAt = nil
             return .doubleEscapeKillswitch
         }
         lastEscapeAt = timestamp
-        return ttsSpeaking ? .singleEscapeInterrupt : .none
+        return (ttsSpeaking || taskActive) ? .singleEscapeInterrupt : .none
     }
 }
 
@@ -862,6 +873,7 @@ public final class UserInputTap: @unchecked Sendable {
 
     public var onEscapeKillswitch: (@Sendable () -> Void)?
     public var onSingleEscape: (@Sendable () -> Void)?
+    public var escapeContextProvider: (@Sendable () -> (engaged: Bool, taskActive: Bool))?
     public var onUserTakeover: (@Sendable () -> Void)?
     public var onGuardianInput: (@Sendable (_ allow: Bool) -> Bool)?
     private var swallowedGuardianTab = false
@@ -1385,6 +1397,14 @@ public final class UserInputTap: @unchecked Sendable {
             }
         }
 
+        let isPlainEscapeDown = type == .keyDown &&
+            keyCode == CGKeyCode(kVK_Escape) &&
+            event.getIntegerValueField(.keyboardEventAutorepeat) == 0 &&
+            !Self.isSystemLevelShortcut(keyCode: keyCode, flags: event.flags)
+        let preGuardianEscapeContext: (engaged: Bool, taskActive: Bool)? = isPlainEscapeDown
+            ? (escapeContextProvider?() ?? (engaged: true, taskActive: lock.withLock { isDrivingTurn }))
+            : nil
+
         // Run before quiet-period tracking. A physical Tab is either consumed
         // by a visible confirmation or delivered normally, never both.
         if keyCode == CGKeyCode(kVK_Tab), swallowedGuardianTab, type == .keyUp || type == .keyDown {
@@ -1424,24 +1444,33 @@ public final class UserInputTap: @unchecked Sendable {
             // An outside click is still a physical takeover.
         }
 
-        if type == .keyDown && keyCode == CGKeyCode(kVK_Escape) &&
-            event.getIntegerValueField(.keyboardEventAutorepeat) == 0 &&
-            !Self.isSystemLevelShortcut(keyCode: keyCode, flags: event.flags) {
+        if isPlainEscapeDown {
             let speaking = !inMenu && lock.withLock { isTTSSpeaking }
+            let context = preGuardianEscapeContext ?? (engaged: true, taskActive: lock.withLock { isDrivingTurn })
+            let taskActive = !inMenu && context.taskActive
+            let engaged = context.engaged || speaking || taskActive || capturing || nativeFocus
             if capturing && activeTap { lock.withLock { routedKeys.capture(keyCode) } }
-            let action = killswitch.recordEscape(at: TimeInterval(event.timestamp) / 1_000_000_000, ttsSpeaking: speaking)
+            let action = killswitch.recordEscape(
+                at: TimeInterval(event.timestamp) / 1_000_000_000,
+                ttsSpeaking: speaking,
+                taskActive: taskActive,
+                engaged: engaged
+            )
             switch action {
             case .doubleEscapeKillswitch:
                 onEscapeKillswitch?()
                 return (capturing && activeTap) ? nil : Unmanaged.passUnretained(event)
             case .singleEscapeInterrupt:
+                onSingleEscape?()
                 if capturing && activeTap && !secureInputChecker() {
                     onComposerEscape?()
                     return nil
                 }
-                onSingleEscape?()
                 return Unmanaged.passUnretained(event)
             case .none:
+                guard engaged else {
+                    return Unmanaged.passUnretained(event)
+                }
                 if capturing && activeTap && !secureInputChecker() {
                     onComposerEscape?()
                     return nil
@@ -1449,6 +1478,7 @@ public final class UserInputTap: @unchecked Sendable {
                 // NSTextView handles its own Escape. In particular, an input
                 // method can consume it to dismiss just the candidate list.
                 if !nativeFocus && !inMenu { onIdleEscape?() }
+                return Unmanaged.passUnretained(event)
             }
         }
 
@@ -5351,14 +5381,24 @@ public final class CommandExecutor: @unchecked Sendable {
         case utf16Chunk([UniChar])
     }
 
+    /// Coalesces CRLF (`\r\n`) and standalone `\r` into a single `\n` before iterating
+    /// characters/scalars so CRLF text presses `kVK_Return` once instead of twice or falling through to `0xFF`.
+    public static func coalesceLineEndings(_ text: String) -> String {
+        guard text.utf8.contains(0x0D) else { return text }
+        return text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+    }
+
     /// Splits `text` into control keys (`\n`, `\r`, `\t`) and UTF-16 chunks capped at `maxUnits`
     /// (`<= 16` UTF-16 code units, never splitting UTF-16 surrogate pairs). Multi-unit chunks
     /// bypass macOS `IMK` single-key Pinyin composition while respecting `CGEvent` buffer limits.
     public static func chunkUnicodeForCGEvent(_ text: String, maxUnits: Int = 16) -> [UnicodeInjectionPiece] {
+        let normalized = coalesceLineEndings(text)
         let cap = max(1, min(20, maxUnits))
         var pieces: [UnicodeInjectionPiece] = []
         var buffer: [UniChar] = []
-        for ch in text {
+        for ch in normalized {
             if ch == "\n" || ch == "\r" || ch == "\t" {
                 if !buffer.isEmpty {
                     pieces.append(.utf16Chunk(buffer))
@@ -5474,6 +5514,7 @@ public final class CommandExecutor: @unchecked Sendable {
         groupForIME: Bool,
         maxUnits: Int = 16
     ) -> [KeyDeliveryPiece] {
+        let normalized = coalesceLineEndings(text)
         let cap = max(1, min(20, maxUnits))
         var pieces: [KeyDeliveryPiece] = []
         var buffer: [UniChar] = []
@@ -5483,7 +5524,7 @@ public final class CommandExecutor: @unchecked Sendable {
                 buffer.removeAll(keepingCapacity: true)
             }
         }
-        for ch in text {
+        for ch in normalized {
             if ch == "\n" || ch == "\r" || ch == "\t" {
                 flushBuffer()
                 pieces.append(.controlKey(ch))
@@ -5534,9 +5575,24 @@ public final class CommandExecutor: @unchecked Sendable {
         return out
     }
 
+    public static func shouldTemporarilySwitchToASCIIInputSource(
+        allowTemporaryInputSourceSwitch: Bool,
+        isVirtualSend: Bool,
+        targetPID: pid_t?,
+        piecesEmpty: Bool,
+        hasASCII: Bool,
+        imeActive: Bool
+    ) -> Bool {
+        guard allowTemporaryInputSourceSwitch, !isVirtualSend, targetPID == nil, !piecesEmpty else {
+            return false
+        }
+        return hasASCII || imeActive
+    }
+
     func postUnicodeText(
         _ text: String, targetPID: pid_t?, inputPID: pid_t?, generation: UInt64, expectedRev: UInt64? = nil,
-        groupForIME: Bool = false, validate: () -> Bool = { true }, send: ((CGEvent, pid_t?) -> Void)? = nil
+        groupForIME: Bool = false, allowTemporaryInputSourceSwitch: Bool = true,
+        validate: () -> Bool = { true }, send: ((CGEvent, pid_t?) -> Void)? = nil
     ) -> InputDelivery {
         let effectiveBundle = targetPID == nil ? frontmostBundleIDProvider() : nil
         let normalizedText = Self.normalizeCalculatorOperators(text, bundleID: effectiveBundle)
@@ -5549,8 +5605,16 @@ public final class CommandExecutor: @unchecked Sendable {
             if case .asciiKey = $0 { return true }
             return false
         }
+        let shouldSwitchInputSource = Self.shouldTemporarilySwitchToASCIIInputSource(
+            allowTemporaryInputSourceSwitch: allowTemporaryInputSourceSwitch,
+            isVirtualSend: send != nil,
+            targetPID: targetPID,
+            piecesEmpty: pieces.isEmpty,
+            hasASCII: hasASCII,
+            imeActive: send == nil && targetPID == nil ? Self.isIMEInputModeActive() : false
+        )
         return Self.withTemporaryASCIICapableInputSourceIfNeeded(
-            enabled: send == nil && targetPID == nil && hasASCII &&
+            enabled: shouldSwitchInputSource &&
                 canType(targetPID: targetPID, inputPID: inputPID, generation: generation, expectedRev: expectedRev) &&
                 validate() && !isCancelled(generation)
         ) {

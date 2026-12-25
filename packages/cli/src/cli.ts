@@ -127,12 +127,14 @@ if (isMain) {
   main().then(
     (code) => {
       process.exitCode = code;
+      setImmediate(() => process.exit(code));
     },
     (error) => {
       process.stderr.write(
         `${error instanceof Error ? error.message : String(error)}\n`,
       );
       process.exitCode = 1;
+      setImmediate(() => process.exit(1));
     },
   );
 }

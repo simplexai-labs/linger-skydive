@@ -6,7 +6,6 @@
 
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import path from "node:path";
 import {
   FrameRing,
   MultiDisplayComposition,
@@ -46,6 +45,7 @@ import {
   SKYDIVE_PROTOCOL_MINOR_VERSION,
   SKYDIVE_PROTOCOL_VERSION,
   type AuthData,
+  type AxElementsData,
   type CaptureStateData,
   type CompanionToHostMessage,
   type MediaFrameMetaData,
@@ -117,7 +117,11 @@ import {
   type VoiceSessionOwnerSnapshot,
   type VoiceTrackId,
 } from "../voice/index.js";
-import { CompanionExecutor } from "./companion-executor.js";
+import {
+  CompanionExecutor,
+  type CoalescedButtonTarget,
+  type CoalescedClickBaseline,
+} from "./companion-executor.js";
 import {
   captureMacLocalScreenFrame,
   drawPointerCrosshair,
@@ -142,7 +146,12 @@ import type {
   LiveTurnParseError,
   SkydivePermissionBlockInfo,
 } from "./host/types.js";
-import { isStaleContextError, LiveLoop, formatUnverifiedLiveMicNote, MAX_CAPTURE_AGE_MS } from "./loop.js";
+import {
+  isStaleContextError,
+  LiveLoop,
+  formatUnverifiedLiveMicNote,
+  MAX_CAPTURE_AGE_MS,
+} from "./loop.js";
 import {
   LiveMetrics,
   type FullDuplexRuntimeSnapshot,
@@ -352,6 +361,26 @@ function mapLiveCommandToParsed(cmd: LiveCommand): ParsedCommand {
         360,
       ];
       break;
+    case "box":
+      verb = "highlight";
+      category = "guide";
+      args = [
+        Number(cmd.args.x ?? 0),
+        Number(cmd.args.y ?? 0),
+        Number(cmd.args.w ?? 20),
+        Number(cmd.args.h ?? 20),
+      ];
+      break;
+    case "arrow":
+      verb = "arrow";
+      category = "guide";
+      args = [
+        Number(cmd.args.x1 ?? 0),
+        Number(cmd.args.y1 ?? 0),
+        Number(cmd.args.x2 ?? 0),
+        Number(cmd.args.y2 ?? 0),
+      ];
+      break;
     case "label":
     case "caption":
       verb = "label";
@@ -500,6 +529,7 @@ export class LiveSkydiveHost extends EventEmitter {
   #lastAgentSayAtMs: number | undefined;
   #spokenReply?: { lastSayText: string; lastSayAtMs: number };
   #directActionAbort: AbortController | undefined;
+  #directActionCoordinateSpaceOverride: ResolvedCoordinateSpace | undefined;
   #activeDirectActionCount = 0;
   #directActionChain: Promise<void> = Promise.resolve();
 
@@ -513,6 +543,11 @@ export class LiveSkydiveHost extends EventEmitter {
   #fastStepActionPreempted = false;
   #fastStepStreamPreempted = false;
   #fastStepBaselineFrame: LiveFrame | undefined;
+  #fastStepCoalesceBaseline: CoalescedClickBaseline | undefined;
+  #fastStepCoalesceArmed = false;
+  #fastStepCoalesceWindowId: number | undefined;
+  #fastStepPrevClickAx: AxElementsData | undefined;
+  #fastStepPrevClickMetaSeq = -1;
   #fastStepStreamAbort: AbortController | undefined;
   #fastStepInFlightActions = 0;
   readonly #fastStepIdleWaiters = new Set<() => void>();
@@ -743,6 +778,7 @@ export class LiveSkydiveHost extends EventEmitter {
       supportsTimedHold: () =>
         this.#companionCapabilities.has("timed_key_hold"),
       transport: this.#server,
+      targetOs: this.#targetOs === "windows" ? "windows" : "macos",
       getMode: () => this.#settings.mode,
       getSessionId: () => this.#sessionId,
       getActiveTurnId: () => this.#currentCollectorTaskId ?? "live-turn",
@@ -900,14 +936,12 @@ export class LiveSkydiveHost extends EventEmitter {
           : this.#modelClient),
     );
 
-    const historyDbPath =
-      options.episodicVaultPath ??
-      (options.storagePath && options.storagePath !== ":memory:"
-        ? path.join(options.storagePath, "episodic-timeline.sqlite")
-        : ":memory:");
-
     const liveHistory = new LiveHistory({
-      dbPath: historyDbPath,
+      ...(options.episodicVaultPath
+        ? { dbPath: options.episodicVaultPath }
+        : options.storagePath && options.storagePath !== ":memory:"
+          ? { storagePath: options.storagePath }
+          : { dbPath: ":memory:" }),
       ...(options.episodicVaultKey ? { key: options.episodicVaultKey } : {}),
       clock: this.#clock,
     });
@@ -1132,7 +1166,10 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#companionCapabilities.has("playback_state")
           ? this.#companionPlayedMs
           : undefined,
-      isAgentBusy: () => this.isRunning || this.#loop.isSoftPaused,
+      isAgentBusy: () =>
+        this.isRunning ||
+        this.#loop.state === "watching" ||
+        this.#loop.isSoftPaused,
       isMicSuppressed: () => this.#micSuppressed(),
       isAgentSpeaking: () => this.#companionSpeaking || this.#ttsStreaming,
       isSpeakerEchoGated: () => this.#isSpeakerEchoGated(),
@@ -1181,6 +1218,7 @@ export class LiveSkydiveHost extends EventEmitter {
           return;
         }
         this.#resetPartialStopTracker();
+        this.#triggerRouter.onUtteranceStart();
         this.emit("voiceTranscript", trimmed);
         if (this.#server.isClientConnected && !this.isRunning) {
           this.#server.sendJson("computer.label.updated", {
@@ -1207,6 +1245,9 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#resetPartialStopTracker();
         this.#triggerRouter.onUtteranceStart();
         this.#triggerRouter.setUserSpeaking(true);
+        if (this.#loop.state === "watching") {
+          this.#loop.softPause(true);
+        }
       },
       onSpeechOnset: () => {
         this.#holdForSpeech();
@@ -1261,7 +1302,10 @@ export class LiveSkydiveHost extends EventEmitter {
         }
       },
       onExecuteDirectActionLine: async (rawLine, mode) => {
-        await this.executeDirectActionLine(rawLine, { modeOverride: mode });
+        await this.executeDirectActionLine(rawLine, {
+          modeOverride: mode,
+          coordinateSpaceOverride: "norm1000",
+        });
       },
       onStopRequested: (reason, automatic) => {
         if (!automatic) {
@@ -2312,6 +2356,10 @@ export class LiveSkydiveHost extends EventEmitter {
     return this.#permissions;
   }
 
+  getCompanionCapabilities(): readonly string[] {
+    return [...this.#companionCapabilities];
+  }
+
   async requestPermission(
     permission: SkydivePermissionName,
     action: SkydivePermissionAction,
@@ -2716,6 +2764,7 @@ export class LiveSkydiveHost extends EventEmitter {
     options: {
       readonly signal?: AbortSignal;
       readonly modeOverride?: SkydiveMode;
+      readonly coordinateSpaceOverride?: ResolvedCoordinateSpace;
     } = {},
   ): Promise<{
     readonly ok: boolean;
@@ -2769,6 +2818,11 @@ export class LiveSkydiveHost extends EventEmitter {
       });
       this.#directActionAbort = controller;
       const exec = this.#customExecutor ?? this.#executor;
+      const prevCoordOverride = this.#directActionCoordinateSpaceOverride;
+      if (options.coordinateSpaceOverride !== undefined) {
+        this.#directActionCoordinateSpaceOverride =
+          options.coordinateSpaceOverride;
+      }
       exec.beginTask();
       try {
         const res = await exec.execute(
@@ -2786,6 +2840,7 @@ export class LiveSkydiveHost extends EventEmitter {
           ...(res.landing !== undefined ? { landing: res.landing } : {}),
         };
       } finally {
+        this.#directActionCoordinateSpaceOverride = prevCoordOverride;
         options.signal?.removeEventListener("abort", onExternalAbort);
         await exec.endTask().catch(() => undefined);
         if (this.#directActionAbort === controller) {
@@ -3220,6 +3275,16 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#fastStepActionPreempted = false;
     this.#fastStepStreamPreempted = false;
     this.#fastStepBaselineFrame = this.#frameStore.latest();
+    this.#fastStepCoalesceBaseline =
+      this.#customExecutor === undefined && this.#settings.mode === "drive"
+        ? this.#executor.captureCoalescedClickBaseline(
+            this.#fastStepBaselineFrame,
+          )
+        : undefined;
+    this.#fastStepCoalesceArmed = false;
+    this.#fastStepCoalesceWindowId = undefined;
+    this.#fastStepPrevClickAx = undefined;
+    this.#fastStepPrevClickMetaSeq = -1;
   }
 
   async *#guardedStreamFast(
@@ -3241,11 +3306,20 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const maxActions = Math.max(1, this.#params.fastTurnMaxActions);
+    const maxCoalescedClicks = Math.max(
+      maxActions,
+      this.#params.fastMaxCoalescedClicks,
+    );
     const maxWaitActions = Math.max(maxActions, 2);
     const maxMoveActions = Math.max(maxActions, 2);
     const maxCanvasActions = Math.max(maxActions, 24);
     const maxOverlayActions = Math.max(maxActions, 48);
     let streamedGui = 0;
+    let streamedCoalescedClicks = 0;
+    let streamCoalesceEligible = this.#fastStepCoalesceBaseline !== undefined;
+    let streamCoalesceWindowAnchor:
+      | { readonly anchored: boolean; readonly id?: number }
+      | undefined;
     let streamedWait = 0;
     let streamedMove = 0;
     let streamedCanvas = 0;
@@ -3286,6 +3360,40 @@ export class LiveSkydiveHost extends EventEmitter {
             streamedGui === 0 && streamedCanvas === 0
               ? maxOverlayActions
               : maxWaitActions;
+          let allowAsCoalescedClick = false;
+          if (
+            !isOverlay &&
+            !isWait &&
+            !isMove &&
+            !isCanvas &&
+            streamedCanvas === 0 &&
+            streamCoalesceEligible &&
+            this.#fastStepCoalesceBaseline !== undefined
+          ) {
+            const hitTarget = this.#executor.resolveCoalescedButtonInBaseline(
+              this.#fastStepCoalesceBaseline,
+              cmd,
+              this.#fastStepBaselineFrame,
+              streamCoalesceWindowAnchor,
+            );
+            if (hitTarget) {
+              allowAsCoalescedClick = true;
+              if (!streamCoalesceWindowAnchor) {
+                streamCoalesceWindowAnchor = {
+                  anchored: true,
+                  id: hitTarget.windowId,
+                };
+              }
+            } else {
+              streamCoalesceEligible = false;
+            }
+          } else if (!isOverlay && !isWait && !isMove) {
+            streamCoalesceEligible = false;
+          }
+          const effectiveGuiCap =
+            allowAsCoalescedClick && streamedGui === streamedCoalescedClicks
+              ? maxCoalescedClicks
+              : maxActions;
           const limitReached = isOverlay
             ? streamedOverlay >= maxOverlayActions
             : isWait
@@ -3294,7 +3402,7 @@ export class LiveSkydiveHost extends EventEmitter {
                 ? streamedMove >= maxMoveActions
                 : isCanvas
                   ? streamedGui > 0 || streamedCanvas >= maxCanvasActions
-                  : streamedCanvas > 0 || streamedGui >= maxActions;
+                  : streamedCanvas > 0 || streamedGui >= effectiveGuiCap;
           if (limitReached) {
             this.#fastStepStreamPreempted = true;
             stepAbort.abort();
@@ -3305,7 +3413,7 @@ export class LiveSkydiveHost extends EventEmitter {
                   ? effectiveWaitCap
                   : isCanvas
                     ? maxCanvasActions
-                    : maxActions,
+                    : effectiveGuiCap,
               skipped: cmd.raw,
             });
             return { stop: true };
@@ -3320,6 +3428,9 @@ export class LiveSkydiveHost extends EventEmitter {
             streamedCanvas += 1;
           } else {
             streamedGui += 1;
+            if (allowAsCoalescedClick) {
+              streamedCoalescedClicks += 1;
+            }
           }
           if (cmd.kind === "gui" || cmd.kind === "overlay") {
             streamedGuiOrOverlay += 1;
@@ -3600,9 +3711,39 @@ export class LiveSkydiveHost extends EventEmitter {
               cmd.verb === "circle" ||
               cmd.verb === "ellipse");
           const maxCap = Math.max(1, this.#params.fastTurnMaxActions);
+          const maxCoalescedCap = Math.max(
+            maxCap,
+            this.#params.fastMaxCoalescedClicks,
+          );
           const maxMoveCap = Math.max(maxCap, 2);
           const maxCanvasCap = Math.max(maxCap, 24);
           const maxOverlayCap = Math.max(maxCap, 48);
+          let coalescedTarget: CoalescedButtonTarget | undefined;
+          if (
+            !isOverlay &&
+            !isMove &&
+            !isCanvas &&
+            this.#fastStepCanvasCount === 0 &&
+            this.#fastStepCoalesceBaseline !== undefined &&
+            (this.#fastStepActionCount === 0 || this.#fastStepCoalesceArmed)
+          ) {
+            coalescedTarget = this.#executor.resolveCoalescedButtonInBaseline(
+              this.#fastStepCoalesceBaseline,
+              cmd,
+              frame ?? this.#fastStepBaselineFrame,
+              this.#fastStepCoalesceArmed
+                ? { anchored: true, id: this.#fastStepCoalesceWindowId }
+                : undefined,
+            );
+            if (!coalescedTarget && this.#fastStepActionCount > 0) {
+              this.#fastStepCoalesceArmed = false;
+            }
+          }
+          const effectiveActionCap =
+            coalescedTarget !== undefined &&
+            (this.#fastStepActionCount === 0 || this.#fastStepCoalesceArmed)
+              ? maxCoalescedCap
+              : maxCap;
           let preemptReason: string | undefined;
           if (this.#fastStepPreempted) {
             preemptReason = "step_preempted";
@@ -3615,11 +3756,44 @@ export class LiveSkydiveHost extends EventEmitter {
                   ? this.#fastStepActionCount > 0 ||
                     this.#fastStepCanvasCount >= maxCanvasCap
                   : this.#fastStepCanvasCount > 0 ||
-                    this.#fastStepActionCount >= maxCap
+                    this.#fastStepActionCount >= effectiveActionCap
           ) {
-            preemptReason = "burst_cap";
+            preemptReason =
+              !isOverlay &&
+              !isMove &&
+              !isCanvas &&
+              this.#fastStepActionCount > 0 &&
+              this.#fastStepCoalesceBaseline !== undefined &&
+              coalescedTarget === undefined
+                ? "ax_geometry_changed"
+                : "burst_cap";
           } else if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
             preemptReason = "live_speech_interrupt";
+          } else if (
+            this.#fastStepActionCount > 0 &&
+            this.#fastStepCoalesceArmed &&
+            coalescedTarget !== undefined &&
+            this.#fastStepCoalesceBaseline !== undefined
+          ) {
+            const check =
+              await this.#executor.verifyLiveCoalescedClickInvariants({
+                baseline: this.#fastStepCoalesceBaseline,
+                firstWindowId: this.#fastStepCoalesceWindowId,
+                target: coalescedTarget,
+                prevAxRef: this.#fastStepPrevClickAx,
+                prevMetaSeq: this.#fastStepPrevClickMetaSeq,
+                frame: frame ?? this.#fastStepBaselineFrame,
+                maxWaitMs: 250,
+                signal,
+              });
+            if (!check.ok) {
+              this.#logger.warn("skydive.live.coalesced_clicks_aborted", {
+                executedInStep: this.#fastStepActionCount,
+                failedInvariant: check.reason,
+                droppedCommand: cmd.raw,
+              });
+              preemptReason = "ax_geometry_changed";
+            }
           } else if (
             this.#fastStepActionCount > 0 &&
             cmd.kind === "gui" &&
@@ -3690,6 +3864,18 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (isCanvas) {
             this.#fastStepCanvasCount += 1;
           } else {
+            if (
+              this.#fastStepActionCount === 0 &&
+              coalescedTarget !== undefined
+            ) {
+              this.#fastStepCoalesceArmed = true;
+              this.#fastStepCoalesceWindowId = coalescedTarget.windowId;
+            } else if (coalescedTarget === undefined) {
+              this.#fastStepCoalesceArmed = false;
+            }
+            this.#fastStepPrevClickAx = this.#executor.latestAxElements;
+            this.#fastStepPrevClickMetaSeq =
+              this.#executor.latestFrameMeta?.seq ?? -1;
             this.#fastStepActionCount += 1;
           }
           this.#fastStepInFlightActions += 1;
@@ -3839,6 +4025,10 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#triggerRouter.clearPendingPhrase();
     const taskStartedAt = this.#clock();
     this.#triggerRouter.setEscPaused(false);
+    this.#triggerRouter.resetWatchBackoff();
+    if (source === "text" && text.trim().length > 0) {
+      this.#voice.noteContext(text.trim());
+    }
     if (
       this.#speechHeld ||
       this.#pendingSpeechSeq !== undefined ||
@@ -3928,7 +4118,9 @@ export class LiveSkydiveHost extends EventEmitter {
             alignAc.signal,
           );
         if (switched && !alignAc.signal.aborted) {
-          await this.#frameStore.waitFresh(prevFrame?.seq ?? 0, 450);
+          const afterFrameTs =
+            prevFrame?.captureMonotonicMs ?? prevFrame?.ts ?? this.#clock();
+          await this.#frameStore.waitFresh(afterFrameTs, 450);
         }
       } catch {
         // Non-fatal pre-turn display alignment.
@@ -4458,6 +4650,10 @@ export class LiveSkydiveHost extends EventEmitter {
       this.#speechHeld = false;
       this.#nativeComputerHeld = false;
       this.#pendingSpeechSeq = undefined;
+      this.#frameStore.setNativeSelfExcluded(
+        this.#targetOs === "macos" ||
+          this.#companionCapabilities.has("hud.capture_excluded"),
+      );
 
       this.#server.sendJson("session.created", {
         session_id: this.#sessionId,
@@ -4724,11 +4920,13 @@ export class LiveSkydiveHost extends EventEmitter {
         const hadPendingWaiter =
           msg.data.reason === "stale_lease_epoch" &&
           msg.data.cmd_id !== undefined &&
-          this.#executor.inFlightReceiptCount > 0;
+          this.#executor.hasPendingReceipt(msg.data.cmd_id);
         this.#executor.onInputNack(msg.data);
 
-        if (hadPendingWaiter) {
-          // CompanionExecutor handles single lease re-acquire + resend (§12).
+        if (msg.data.reason === "stale_lease_epoch") {
+          // CompanionExecutor handles single lease re-acquire + resend when in flight (§12);
+          // late NACKs arriving after receipt timeout must not kill the active task.
+          void hadPendingWaiter;
           this.emit("inputNack", msg.data);
           break;
         }
@@ -4744,6 +4942,26 @@ export class LiveSkydiveHost extends EventEmitter {
         } else if (msg.data.reason === "protected_app") {
           this.#updatePrivacyState(true, false);
           void this.#loop.stop("nack:protected_app");
+        } else if (msg.data.reason === "tcc_denied") {
+          this.#notifyPermissionBlocked(
+            {
+              missing: ["accessibility"],
+              relaunchRequired: false,
+              mode: this.#settings.mode,
+              source: "voice",
+              permissions: this.#permissions,
+            },
+            { showReplyBubble: true },
+          );
+          void this.#loop.stop("nack:tcc_denied");
+        } else if (msg.data.reason === "user_stop") {
+          // Single-Escape task-level interrupt: stops active turn & TTS while
+          // preserving hands-free voice listening (`escPaused` stays false).
+          this.#directActionAbort?.abort();
+          this.#releaseSpeechHold();
+          this.#clearPlaybackEchoState();
+          this.#abortStreamingTts();
+          void this.#loop.stop("user_esc");
         } else if (msg.data.reason === "escape_killswitch") {
           this.stopSession("escape_killswitch");
         } else {
@@ -4871,7 +5089,9 @@ export class LiveSkydiveHost extends EventEmitter {
 
       case "input.audio.start": {
         if (this.#micSuppressed()) break;
-        this.#triggerRouter.setUserSpeaking(true);
+        if (msg.data.until_release === true) {
+          this.#triggerRouter.setUserSpeaking(true);
+        }
         this.#voice.handleAudioStart(
           msg.data.sample_rate,
           msg.data.until_release,
@@ -4899,9 +5119,14 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "voice.speech_onset": {
-        if (this.#micSuppressed() || this.#isSpeakerEchoGated()) {
-          // Even when ignored on the host, acknowledge & release any legacy
-          // companion speech_hold_v2 lock so subsequent commands never deadlock.
+        if (
+          this.#micSuppressed() ||
+          this.#isSpeakerEchoGated() ||
+          (this.#resolvedVoiceSttMode() === "server" && this.#voice.isHandsFree)
+        ) {
+          // In server hands-free mode, host-side Silero VAD is the sole speech
+          // authority; acknowledge & release any legacy companion speech_hold_v2
+          // lock so commands never deadlock on stale_context.
           this.#acknowledgeCompanionHoldRelease(msg.data.seq);
           break;
         }
@@ -4921,11 +5146,19 @@ export class LiveSkydiveHost extends EventEmitter {
 
       case "voice.speculative_pause": {
         if (this.#micSuppressed() || this.#isSpeakerEchoGated()) break;
+        if (
+          this.#resolvedVoiceSttMode() === "server" &&
+          this.#voice.isHandsFree &&
+          !msg.data.partial_text?.trim()
+        ) {
+          break;
+        }
         if (msg.data.partial_text?.trim()) {
           if (this.#handleIncomingPartialTranscript(msg.data.partial_text)) {
             break;
           }
         }
+        this.#loop.softPause(true);
         this.#voice.handleSpeculativePause(
           msg.data.seq,
           msg.data.pause_ms,
@@ -4936,6 +5169,13 @@ export class LiveSkydiveHost extends EventEmitter {
 
       case "voice.speech_resumed": {
         if (this.#micSuppressed()) break;
+        if (
+          this.#resolvedVoiceSttMode() === "server" &&
+          this.#voice.isHandsFree
+        ) {
+          break;
+        }
+        this.#loop.softPause(false);
         this.#voice.handleSpeechResumed(msg.data.seq);
         break;
       }
@@ -4943,16 +5183,31 @@ export class LiveSkydiveHost extends EventEmitter {
       case "audio.clear": {
         this.#clearPlaybackEchoState();
         this.#abortStreamingTts();
-        if (msg.data.reason === "escape" || msg.data.reason === "stop") {
+        if (msg.data.reason === "escape") {
+          this.#releaseSpeechHold();
+          if (
+            !(
+              this.#resolvedVoiceSttMode() === "server" &&
+              this.#voice.isHandsFree
+            )
+          ) {
+            this.#voice.resetSession();
+            this.#triggerRouter.onStop();
+            this.#triggerRouter.setEscPaused(true);
+          }
+          void this.#loop.stop("user_esc");
+          if (
+            this.#resolvedVoiceSttMode() === "server" &&
+            this.#voice.isHandsFree
+          ) {
+            this.emit("audioClear", msg.data);
+            break;
+          }
+        } else if (msg.data.reason === "stop") {
           this.#releaseSpeechHold();
           this.#voice.resetSession();
           this.#triggerRouter.onStop();
-          if (msg.data.reason === "escape") {
-            this.#triggerRouter.setEscPaused(true);
-          }
-          void this.#loop.stop(
-            msg.data.reason === "escape" ? "user_esc" : "user_stop",
-          );
+          void this.#loop.stop("user_stop");
         }
         this.#voice.handleAudioClear(msg.data.reason);
         this.emit("audioClear", msg.data);
@@ -4960,6 +5215,10 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "audio.playback_state": {
+        const route = msg.data.route;
+        if (route === "speaker" || route === "headphones") {
+          this.#audioOutputRoute = route;
+        }
         if (typeof msg.data.playback_gen === "number") {
           if (msg.data.playback_gen < this.#companionPlaybackGen) break;
           this.#companionPlaybackGen = msg.data.playback_gen;
@@ -4967,11 +5226,10 @@ export class LiveSkydiveHost extends EventEmitter {
           this.#negotiatedCapabilities.supportsPlaybackGeneration ||
           this.#companionPlaybackGen > 0
         ) {
+          // Route-only notification without `playback_gen`: update audio route
+          // above without clobbering active `companionSpeaking` state.
+          this.emit("playbackState", msg.data);
           break;
-        }
-        const route = msg.data.route;
-        if (route === "speaker" || route === "headphones") {
-          this.#audioOutputRoute = route;
         }
         this.#companionAecFullDuplex =
           this.#allowHardwareVerifiedSpeakerFullDuplex &&
@@ -5065,7 +5323,11 @@ export class LiveSkydiveHost extends EventEmitter {
         } else if (!wasSuppressed && this.#micSuppressed()) {
           this.#releaseSpeechHold();
           this.#triggerRouter.onStop();
-          this.#voice.handleAudioClear("voice_reconfigure");
+          if (this.#privacyHoldActive) {
+            this.#voice.handleAudioClear("voice_reconfigure");
+          } else {
+            void this.#voice.flushActiveUtteranceOnPause();
+          }
         } else if (
           msg.data.state === "listening" &&
           !this.#privacyHoldActive &&
@@ -5245,8 +5507,13 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#executor.setSecureInput(isSecureInput || isPrivacyProtected);
     if (isPrivacyProtected) {
       this.#triggerRouter.clearPendingPhrase();
+      const enteringHold = !this.#privacyHoldActive;
       this.#privacyHoldActive = true;
       this.#memory?.setPrivacyHold(true);
+      if (enteringHold) {
+        this.#releaseSpeechHold();
+        this.#voice.handleAudioClear("voice_reconfigure");
+      }
       if (!isSecureInput) {
         this.#frameRing.clearSensitive();
       }
@@ -5615,22 +5882,32 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#pendingSpeechSeq = undefined;
     this.#clearSpeechHoldWatchdog();
 
-    // Hard 2.5 s per-utterance hold cap (F6) so continuous room/TV audio can
-    // never starve an active Drive task indefinitely.
+    // Per-utterance hold cap (F6) so continuous room/TV audio can never starve
+    // an active Drive task indefinitely, while extending up to 8s when Silero
+    // neural VAD confirms the user is actively speaking a multi-second sentence.
     const capEpoch = this.#speechHoldEpoch;
-    const capTimer = setTimeout(() => {
-      this.#speechHoldMaxCapTimer = undefined;
-      if (this.#speechHoldEpoch !== capEpoch || !this.#speechHeld) {
-        return;
-      }
-      this.#logger.info("skydive.voice.speech_hold_cap_released", {
-        speechSeq,
-        holdEpoch: capEpoch,
-      });
-      this.#releaseSpeechHold("allow");
-    }, 2_500);
-    capTimer.unref?.();
-    this.#speechHoldMaxCapTimer = capTimer;
+    const armHoldCap = (delayMs: number): void => {
+      const capTimer = setTimeout(() => {
+        this.#speechHoldMaxCapTimer = undefined;
+        if (this.#speechHoldEpoch !== capEpoch || !this.#speechHeld) {
+          return;
+        }
+        const heldSoFarMs =
+          this.#clock() - (this.#speechHoldStartedAtMs ?? now);
+        if (this.#voice.isVadActive && heldSoFarMs < 8_000) {
+          armHoldCap(Math.min(1_000, Math.max(200, 8_000 - heldSoFarMs)));
+          return;
+        }
+        this.#logger.info("skydive.voice.speech_hold_cap_released", {
+          speechSeq,
+          holdEpoch: capEpoch,
+        });
+        this.#releaseSpeechHold("allow");
+      }, delayMs);
+      capTimer.unref?.();
+      this.#speechHoldMaxCapTimer = capTimer;
+    };
+    armHoldCap(2_500);
 
     // In server-STT mode (Silero neural VAD on host + RMS VAD on companion),
     // a brief non-speech sound (mouse click, breath, desk noise) can trip the
@@ -5957,6 +6234,9 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   #resolveEffectiveCoordinateSpace(): ResolvedCoordinateSpace {
+    if (this.#directActionCoordinateSpaceOverride !== undefined) {
+      return this.#directActionCoordinateSpaceOverride;
+    }
     if (
       this.#settings.coordinateSpace === "pixels" ||
       this.#settings.coordinateSpace === "norm1000"

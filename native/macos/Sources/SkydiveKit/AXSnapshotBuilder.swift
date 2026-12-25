@@ -552,6 +552,9 @@ public struct AXSnapshotResult: Sendable {
             if let axIdentifier = item.axIdentifier, !axIdentifier.isEmpty {
                 obj["ax_identifier"] = .string(axIdentifier)
             }
+            if let windowId = item.windowId {
+                obj["window_id"] = .int(Int64(windowId))
+            }
             if let isDefault = item.isDefault, isDefault {
                 obj["is_default"] = .bool(true)
             }
@@ -783,6 +786,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
     private struct CandidateNode {
         let element: AXUIElement
         let identifier: String?
+        let windowId: UInt32?
         let role: String
         let name: String
         var value: String?
@@ -888,8 +892,8 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         var tree: [(depth: Int, node: AXRawNode)] = []
         var identities: [AXUIElement: (String, String?)] = [:]
         var truncated = false
-        var stack: [(element: AXUIElement, depth: Int, windowBounds: CGRect?, inDialog: Bool, defaultBtn: AXUIElement?, cancelBtn: AXUIElement?, inSensitiveRow: Bool)] = rootElements.reversed().map {
-            ($0, 0, nil, false, nil, nil, false)
+        var stack: [(element: AXUIElement, depth: Int, windowBounds: CGRect?, windowID: CGWindowID?, inDialog: Bool, defaultBtn: AXUIElement?, cancelBtn: AXUIElement?, inSensitiveRow: Bool)] = rootElements.reversed().map {
+            ($0, 0, nil, access.ownedWindowID(of: $0, pid: pid) ?? DynamicSPI.shared.windowID(for: $0), false, nil, nil, false)
         }
         // Optional 1-IPC batch hierarchy cache (strictly WITHOUT AXValue/AXSelectedText per P0.5).
         var batchCache: [AXUIElement: [String: Any]] = [:]
@@ -927,7 +931,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         let maxCandidates = maxElements * 3
         var queriedWideWebTree = false
 
-        while let (el, depth, inheritedWindowBounds, inheritedInDialog, inheritedDefault, inheritedCancel, inheritedSensitiveRow) = stack.popLast() {
+        while let (el, depth, inheritedWindowBounds, inheritedWindowID, inheritedInDialog, inheritedDefault, inheritedCancel, inheritedSensitiveRow) = stack.popLast() {
             if visited >= maxVisited || candidates.count >= maxCandidates ||
                 (expanded && DispatchTime.now().uptimeNanoseconds - scanStart >= 210_000_000) {
                 truncated = true
@@ -1080,10 +1084,17 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             let bounds = Self.bounds(position: props[0], size: props[1])
             let hasValidBounds = bounds.count == 4 && bounds[2] > 0 && bounds[3] > 0
             let effectiveWindowBounds: CGRect?
-            if role == "AXWindow" && hasValidBounds {
-                effectiveWindowBounds = CGRect(x: bounds[0], y: bounds[1], width: bounds[2], height: bounds[3])
+            let effectiveWindowID: CGWindowID?
+            if role == "AXWindow" {
+                effectiveWindowBounds = hasValidBounds
+                    ? CGRect(x: bounds[0], y: bounds[1], width: bounds[2], height: bounds[3])
+                    : inheritedWindowBounds
+                effectiveWindowID = access.ownedWindowID(of: el, pid: pid)
+                    ?? DynamicSPI.shared.windowID(for: el)
+                    ?? inheritedWindowID
             } else {
                 effectiveWindowBounds = inheritedWindowBounds
+                effectiveWindowID = inheritedWindowID
             }
             // The bulk hierarchy may omit AXModal. Only query actual windows.
             let modal = role == "AXWindow" ? attributes(of: el, [kAXModalAttribute])[0] as? Bool : nil
@@ -1135,6 +1146,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                     CandidateNode(
                         element: el,
                         identifier: rowContainsSecure ? nil : props[5] as? String,
+                        windowId: effectiveWindowID,
                         role: role,
                         name: name,
                         value: rawValue,
@@ -1180,7 +1192,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 if branch.truncated { truncated = true }
                 for child in branch.nodes.reversed() {
                     if stack.count + visited < maxVisited * 2 {
-                        stack.append((child, depth + 1, effectiveWindowBounds, effectiveInDialog, defaultBtn, cancelBtn, rowContainsSecure))
+                        stack.append((child, depth + 1, effectiveWindowBounds, effectiveWindowID, effectiveInDialog, defaultBtn, cancelBtn, rowContainsSecure))
                     } else {
                         truncated = true
                         break
@@ -1391,6 +1403,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                     bounds: item.bounds,
                     actions: item.actions,
                     axIdentifier: item.identifier,
+                    windowId: item.windowId,
                     isDefault: item.isDefault ? true : nil,
                     isCancel: item.isCancel ? true : nil,
                     inDialog: item.inDialog ? true : nil,

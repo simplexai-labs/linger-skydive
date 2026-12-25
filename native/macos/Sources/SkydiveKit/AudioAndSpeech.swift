@@ -2192,6 +2192,96 @@ public struct PlaybackGenerationStateMachine: Sendable {
     }
 }
 
+/// Deduplicates `kAudioHardwarePropertyDefaultInputDevice` + `.AVAudioEngineConfigurationChange`
+/// hot-swap notifications with a `0.75 s` post-start self-trigger guard, a `0.30 s` debounce
+/// coalescing window (`0.25–0.40 s`), and a `2.0 s` storm backoff when `>= 4` route changes
+/// occur within `8.0 s`.
+public struct MicHotSwapDeduplicator: Sendable {
+    public enum Decision: Equatable, Sendable {
+        case ignoreSelfTrigger
+        case coalescedIntoPending
+        case scheduleAfter(delaySeconds: TimeInterval)
+    }
+
+    public static let defaultSelfTriggerGuardSeconds: TimeInterval = 0.75
+    public static let defaultCoalesceDelaySeconds: TimeInterval = 0.30
+    public static let defaultStormWindowSeconds: TimeInterval = 8.0
+    public static let defaultStormThresholdCount: Int = 4
+    public static let defaultStormBackoffSeconds: TimeInterval = 2.0
+
+    public let selfTriggerGuardSeconds: TimeInterval
+    public let coalesceDelaySeconds: TimeInterval
+    public let stormWindowSeconds: TimeInterval
+    public let stormThresholdCount: Int
+    public let stormBackoffSeconds: TimeInterval
+
+    public private(set) var lastEngineStartedAt: TimeInterval?
+    public private(set) var activeDeviceID: AudioDeviceID = 0
+    public private(set) var isPendingScheduled: Bool = false
+    public private(set) var recentRouteChangeTimes: [TimeInterval] = []
+
+    public init(
+        selfTriggerGuardSeconds: TimeInterval = MicHotSwapDeduplicator.defaultSelfTriggerGuardSeconds,
+        coalesceDelaySeconds: TimeInterval = MicHotSwapDeduplicator.defaultCoalesceDelaySeconds,
+        stormWindowSeconds: TimeInterval = MicHotSwapDeduplicator.defaultStormWindowSeconds,
+        stormThresholdCount: Int = MicHotSwapDeduplicator.defaultStormThresholdCount,
+        stormBackoffSeconds: TimeInterval = MicHotSwapDeduplicator.defaultStormBackoffSeconds
+    ) {
+        self.selfTriggerGuardSeconds = max(0.0, selfTriggerGuardSeconds)
+        self.coalesceDelaySeconds = max(0.0, coalesceDelaySeconds)
+        self.stormWindowSeconds = max(0.1, stormWindowSeconds)
+        self.stormThresholdCount = max(1, stormThresholdCount)
+        self.stormBackoffSeconds = max(self.coalesceDelaySeconds, stormBackoffSeconds)
+    }
+
+    public mutating func noteEngineStarted(at now: TimeInterval, deviceID: AudioDeviceID) {
+        lastEngineStartedAt = now
+        activeDeviceID = deviceID
+    }
+
+    public mutating func evaluateNotification(
+        at now: TimeInterval,
+        currentDeviceID: AudioDeviceID,
+        engineIsRunning: Bool
+    ) -> Decision {
+        guard now.isFinite else { return .ignoreSelfTrigger }
+        if isPendingScheduled {
+            return .coalescedIntoPending
+        }
+        if let startedAt = lastEngineStartedAt,
+           now >= startedAt,
+           (now - startedAt) < selfTriggerGuardSeconds {
+            let deviceChanged = currentDeviceID != 0 && activeDeviceID != 0 && currentDeviceID != activeDeviceID
+            if !deviceChanged && engineIsRunning {
+                return .ignoreSelfTrigger
+            }
+        }
+        let cutoff = now - stormWindowSeconds
+        recentRouteChangeTimes.removeAll { $0 < cutoff }
+        recentRouteChangeTimes.append(now)
+        isPendingScheduled = true
+        let delay = recentRouteChangeTimes.count >= stormThresholdCount
+            ? stormBackoffSeconds
+            : coalesceDelaySeconds
+        return .scheduleAfter(delaySeconds: delay)
+    }
+
+    public mutating func markPendingFired() {
+        isPendingScheduled = false
+    }
+
+    public mutating func cancelPending() {
+        isPendingScheduled = false
+    }
+
+    public mutating func reset() {
+        lastEngineStartedAt = nil
+        activeDeviceID = 0
+        isPendingScheduled = false
+        recentRouteChangeTimes.removeAll()
+    }
+}
+
 /// Pure-uplink microphone capture that intentionally avoids `VoiceProcessingIO`
 /// playout attachment so macOS Bluetooth headphones stay on A2DP instead of
 /// downgrading to low-bitrate HFP/SCO, with automatic `.AVAudioEngineConfigurationChange`
@@ -2227,12 +2317,19 @@ public final class MicAudioCapture: @unchecked Sendable {
     private var monoSourceFormat: AVAudioFormat?
     private var converterSourceSampleRate: Double = 0.0
     private var converterSourceChannels: AVAudioChannelCount = 0
+    public static let zeroSilenceWarningThresholdBuffers: Int = 75
+
     private var configObserver: NSObjectProtocol?
     private var coreAudioInputListenerBlock: AudioObjectPropertyListenerBlock?
     private var reconfigurationCount: Int = 0
     private var hotSwapRetryGeneration: UInt64 = 0
     private var pendingHotSwapRetry: DispatchWorkItem?
     private var pendingHotSwapState: MicAudioState?
+    private var hotSwapDeduplicator = MicHotSwapDeduplicator()
+    private var hotSwapDebounceGeneration: UInt64 = 0
+    private var pendingHotSwapDebounce: DispatchWorkItem?
+    private var consecutiveZeroBufferCount: Int = 0
+    private var deliveringZeroSilence: Bool = false
     private let targetFormat = AVAudioFormat(
         commonFormat: .pcmFormatInt16,
         sampleRate: 24_000,
@@ -2241,9 +2338,72 @@ public final class MicAudioCapture: @unchecked Sendable {
     )!
 
     public var onAudioChunk: ChunkHandler?
+    public var onZeroSilenceChanged: (@Sendable (Bool) -> Void)?
     var onCapturedChunk: (@Sendable (Data, Double?, UInt64) -> Void)?
     var onAudioGap: (@Sendable () -> Void)?
     var onInputDeviceReset: (@Sendable () -> Void)?
+
+    public var isDeliveringZeroSilence: Bool {
+        lock.withLock { deliveringZeroSilence }
+    }
+
+    public var consecutiveZeroBuffersForTesting: Int {
+        lock.withLock { consecutiveZeroBufferCount }
+    }
+
+    public static func isAllZeroPCM16(_ pcm16: Data) -> Bool {
+        let sampleCount = pcm16.count / MemoryLayout<Int16>.size
+        guard sampleCount > 0 else { return false }
+        return pcm16.withUnsafeBytes { raw in
+            guard let ptr = raw.baseAddress?.assumingMemoryBound(to: Int16.self) else { return false }
+            for i in 0..<sampleCount where ptr[i] != 0 {
+                return false
+            }
+            return true
+        }
+    }
+
+    private func resetZeroSilenceTrackingLocked() {
+        consecutiveZeroBufferCount = 0
+        deliveringZeroSilence = false
+    }
+
+    func recordPCMChunkZeroSilence(_ pcm16: Data) {
+        guard pcm16.count >= MemoryLayout<Int16>.size else { return }
+        if Self.isAllZeroPCM16(pcm16) {
+            let becameZeroSilent = lock.withLock { () -> Bool in
+                consecutiveZeroBufferCount += 1
+                guard consecutiveZeroBufferCount >= Self.zeroSilenceWarningThresholdBuffers,
+                      !deliveringZeroSilence else {
+                    return false
+                }
+                deliveringZeroSilence = true
+                return true
+            }
+            if becameZeroSilent {
+                fputs(
+                    "skydive.mic: warning: \(Self.zeroSilenceWarningThresholdBuffers) consecutive all-zero PCM buffers (~3.0s digital silence); input device may be muted or dead\n",
+                    stderr
+                )
+                onZeroSilenceChanged?(true)
+            }
+        } else {
+            let clearedZeroSilence = lock.withLock { () -> Bool in
+                let wasZeroSilent = deliveringZeroSilence
+                consecutiveZeroBufferCount = 0
+                deliveringZeroSilence = false
+                return wasZeroSilent
+            }
+            if clearedZeroSilence {
+                fputs("skydive.mic: non-zero audio resumed after digital zero-silence episode\n", stderr)
+                onZeroSilenceChanged?(false)
+            }
+        }
+    }
+
+    public func ingestPCMChunkForZeroSilenceTesting(_ pcm16: Data) {
+        recordPCMChunkZeroSilence(pcm16)
+    }
 
     func sealInput() -> Bool {
         lock.withLock { sampleWindow.seal() }
@@ -2337,6 +2497,7 @@ public final class MicAudioCapture: @unchecked Sendable {
     }
 
     deinit {
+        pendingHotSwapDebounce?.cancel()
         pendingHotSwapRetry?.cancel()
         let observer = lock.withLock { () -> NSObjectProtocol? in
             let current = configObserver
@@ -2445,6 +2606,7 @@ public final class MicAudioCapture: @unchecked Sendable {
                 return true
             }
             cancelPendingHotSwapRetryOnQueue()
+            lock.withLock { resetZeroSilenceTrackingLocked() }
             if setMicStateLocked(.starting) {
                 onStateChanged?(.starting)
             }
@@ -2482,13 +2644,44 @@ public final class MicAudioCapture: @unchecked Sendable {
                 let matchesCurrent = self.lock.withLock { self.engine === observedEngine }
                 guard matchesCurrent else { return }
             }
-            if let st = self.recoverFromHotSwapOnQueue(allowAsyncRetry: true) {
-                self.onStateChanged?(st)
+            let nowSeconds = SkydiveProtocolConstants.monotonicNowMs() / 1_000.0
+            let currentDevID = CoreAudioLatencyEstimator.currentDefaultDeviceID(isInput: true)
+            let engineRunning: Bool
+            if let observedEngine {
+                engineRunning = observedEngine.isRunning
+            } else {
+                engineRunning = self.lock.withLock { self.engine.isRunning || self.tapStarterOverride != nil }
+            }
+            let decision = self.hotSwapDeduplicator.evaluateNotification(
+                at: nowSeconds,
+                currentDeviceID: currentDevID,
+                engineIsRunning: engineRunning
+            )
+            switch decision {
+            case .ignoreSelfTrigger, .coalescedIntoPending:
+                return
+            case .scheduleAfter(let delaySeconds):
+                self.hotSwapDebounceGeneration &+= 1
+                let gen = self.hotSwapDebounceGeneration
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self, self.hotSwapDebounceGeneration == gen else { return }
+                    self.pendingHotSwapDebounce = nil
+                    self.hotSwapDeduplicator.markPendingFired()
+                    if let st = self.recoverFromHotSwapOnQueue(allowAsyncRetry: true) {
+                        self.onStateChanged?(st)
+                    }
+                }
+                self.pendingHotSwapDebounce = item
+                self.recoveryQueue.asyncAfter(deadline: .now() + delaySeconds, execute: item)
             }
         }
     }
 
     private func cancelPendingHotSwapRetryOnQueue() {
+        hotSwapDebounceGeneration &+= 1
+        pendingHotSwapDebounce?.cancel()
+        pendingHotSwapDebounce = nil
+        hotSwapDeduplicator.cancelPending()
         hotSwapRetryGeneration &+= 1
         pendingHotSwapRetry?.cancel()
         pendingHotSwapRetry = nil
@@ -2500,6 +2693,7 @@ public final class MicAudioCapture: @unchecked Sendable {
     private func recoverFromHotSwapOnQueue(allowAsyncRetry: Bool = true) -> MicAudioState? {
         let preservedState = lock.withLock { () -> MicAudioState? in
             reconfigurationCount += 1
+            resetZeroSilenceTrackingLocked()
             if let pending = pendingHotSwapState {
                 sampleWindow.transition(to: .off)
                 converter = nil
@@ -2635,7 +2829,14 @@ public final class MicAudioCapture: @unchecked Sendable {
 
     private func configureAndStartInputTapOnQueue() -> Bool {
         if let tapStarterOverride {
-            return tapStarterOverride()
+            let ok = tapStarterOverride()
+            if ok {
+                hotSwapDeduplicator.noteEngineStarted(
+                    at: SkydiveProtocolConstants.monotonicNowMs() / 1_000.0,
+                    deviceID: CoreAudioLatencyEstimator.currentDefaultDeviceID(isInput: true)
+                )
+            }
+            return ok
         }
         guard CoreAudioLatencyEstimator.isAudioDeviceAlive(isInput: true) else {
             fputs("skydive.mic: configure skipped (default input device not alive)\n", stderr)
@@ -2685,6 +2886,10 @@ public final class MicAudioCapture: @unchecked Sendable {
 
         do {
             try currentEngine.start()
+            hotSwapDeduplicator.noteEngineStarted(
+                at: SkydiveProtocolConstants.monotonicNowMs() / 1_000.0,
+                deviceID: CoreAudioLatencyEstimator.currentDefaultDeviceID(isInput: true)
+            )
             return true
         } catch {
             fputs("skydive.mic: AVAudioEngine.start() failed: \(error)\n", stderr)
@@ -2766,6 +2971,7 @@ public final class MicAudioCapture: @unchecked Sendable {
                 micState = .off
                 sampleWindow.transition(to: .off)
                 gate.stopped()
+                resetZeroSilenceTrackingLocked()
                 converter = nil
                 monoSourceFormat = nil
                 converterSourceSampleRate = 0.0
@@ -2975,6 +3181,7 @@ public final class MicAudioCapture: @unchecked Sendable {
         // callback time would assign all of them to the same speaker samples.
         for (index, chunk) in chunks.enumerated() {
             guard lock.withLock({ sampleWindow.epoch == epoch && micState == .listening }) else { return }
+            recordPCMChunkZeroSilence(chunk)
             let remainingSamples = (chunks.count - 1 - index) * chunk.count / 2
             let chunkEndMs = endMs.map { $0 - Double(remainingSamples) / 24 }
             guard deliverySlots.wait(timeout: .now()) == .success else {

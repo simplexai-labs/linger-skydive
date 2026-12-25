@@ -3,6 +3,7 @@
  * transcripts to the live loop (spec §11).
  */
 import {
+  isDestructiveOrIrreversibleUtterance,
   matchSpeculativeTier0,
   type SpeculativePlatform,
 } from "../voice/speculative-preact.js";
@@ -21,6 +22,19 @@ import { classify } from "./control-intent.js";
 import { validDistribution } from "./decision-cascade.js";
 import { spokenRequest, unfinishedPrefix } from "./spoken-request.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
+
+const PROTECTED_INSTANT_APP_TARGETS = new Set([
+  "keychain",
+  "keychain access",
+  "passwords",
+  "system settings",
+  "system preferences",
+  "regedit",
+  "registry editor",
+  "powershell",
+  "cmd",
+  "cmd.exe",
+]);
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
   LiveClock,
@@ -361,15 +375,23 @@ export function matchInstantLiveCommand(
     }
   }
 
-  // Fallback to mid-sentence target-aware instant prep matcher (`grammar.ts`).
+  // Fallback to mid-sentence target-aware instant prep matcher (`grammar.ts`),
+  // preserving the destructive-utterance and protected-app guards from Tier-0.
+  if (isDestructiveOrIrreversibleUtterance(text)) {
+    return undefined;
+  }
   const prep = matchInstantPartialPrep(text, platform);
   if (!prep) return undefined;
   if (prep.verb === "clear") {
     return { key: "clear:overlay", command: prep };
   }
   if (prep.verb === "open_app" && typeof prep.args.app === "string") {
+    const normalizedApp = prep.args.app.trim().toLowerCase();
+    if (PROTECTED_INSTANT_APP_TARGETS.has(normalizedApp)) {
+      return undefined;
+    }
     return {
-      key: `open_app:${platform}:${prep.args.app.toLowerCase()}`,
+      key: `open_app:${platform}:${normalizedApp}`,
       command: prep,
     };
   }
@@ -1017,7 +1039,10 @@ export class LiveTriggerRouter {
     }
 
     // §11.2 While a real task is running, partials push live speech notes.
-    if (loop?.state === "running" && !(interrupt && this.#cutover)) {
+    if (
+      (loop?.state === "running" || loop?.state === "watching") &&
+      !(interrupt && this.#cutover)
+    ) {
       this.#launchGuard.finish();
       if (this.#lastLiveNoteSpeech !== cleaned) {
         this.#lastLiveNoteSpeech = cleaned;

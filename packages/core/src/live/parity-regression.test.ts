@@ -34,8 +34,13 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     expect(resolveMacAppName("CustomApp")).toBe("CustomApp");
   });
 
-  it("preserves KV-cache prefix by disabling local image stripping by default", () => {
-    expect(LIVE_PARAMS.localImageStripThreshold).toBe(0);
+  it("enforces P2 K2/K3 golden defaults for 16-click AX/UIA coalescing and batch-windowed Fast visual context slimming", () => {
+    expect(LIVE_PARAMS.fastMaxCoalescedClicks).toBe(16);
+    expect(LIVE_PARAMS.fastImageStripThreshold).toBe(32);
+    expect(LIVE_PARAMS.fastImageKeepTurns).toBe(6);
+    expect(LIVE_PARAMS.localImageStripThreshold).toBe(8);
+    expect(LIVE_PARAMS.localImageKeepTurns).toBe(4);
+    expect(LIVE_PARAMS.contextWindowTokens).toBe(131_072);
   });
 
   it("enables chat_template_kwargs on custom BYOK models, compresses frames via linger-blob:// with 409 missingKeys recovery, and warms dual DeepSeek prefill prefixes", async () => {
@@ -592,8 +597,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       monotonic_ms: 2000,
     });
 
-    // Track U3: Companion `speech_hold_v2` lock is acknowledged immediately with `held: false`
-    // (never `held: true`), while the TS-side speech gate auto-releases after the 1.2s server-VAD watchdog.
+    // In server hands-free mode, host Silero VAD is the sole speech authority:
+    // residual companion RMS speech_onset must NEVER lock held=true and immediately releases speech_hold_v2.
     await vi.waitFor(
       () => {
         expect(holds.some((h) => h.held === false && h.speech_seq === 42)).toBe(
@@ -603,15 +608,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       { timeout: 1_000 },
     );
     expect(holds.some((h) => h.held === true)).toBe(false);
-
-    // Watchdog auto-releases the TS speech gate (~1.2s) because host VAD never saw speech.
-    await vi.waitFor(
-      () => {
-        expect(host.getFullDuplexRuntimeSnapshot().voiceTriage.holdCount).toBe(
-          1,
-        );
-      },
-      { timeout: 3_000 },
+    expect(holds.some((h) => h.held === true && h.speech_seq === 42)).toBe(
+      false,
     );
 
     await host.stop();
@@ -2803,4 +2801,467 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       }
     },
   );
+
+  it("P2 K2: coalesces up to 16 AXButton clicks across AC->C / display digit updates / null titles, aborts on modal popup / bounds >2pt / window_id or focus change, and falls back to 1 action without AX", async () => {
+    const jpegJs = await import("jpeg-js");
+    const makeJpeg = (fill: number): Uint8Array =>
+      new Uint8Array(
+        jpegJs.encode(
+          { data: Buffer.alloc(16 * 16 * 4, fill), width: 16, height: 16 },
+          70,
+        ).data,
+      );
+
+    const makeKeypadElements = (opts?: {
+      readonly acLabel?: string;
+      readonly displayVal?: string;
+      readonly shiftX?: number;
+      readonly windowId?: number;
+      readonly inDialog?: boolean;
+      readonly nullTitles?: boolean;
+    }) => {
+      const dx = opts?.shiftX ?? 0;
+      const wid = opts?.windowId ?? 4100;
+      return [
+        {
+          n: 1,
+          role: "AXStaticText",
+          name: "Display",
+          value: opts?.displayVal ?? "0",
+          bounds: [100, 100, 300, 40] as const,
+          actions: [],
+          window_id: wid,
+        },
+        {
+          n: 2,
+          role: "AXButton",
+          name: opts?.nullTitles ? "" : (opts?.acLabel ?? "All Clear"),
+          bounds: [100 + dx, 160, 60, 50] as const,
+          actions: ["AXPress"],
+          window_id: wid,
+          ...(opts?.inDialog ? { in_dialog: true } : {}),
+        },
+        {
+          n: 3,
+          role: "AXButton",
+          name: opts?.nullTitles ? "" : "1",
+          bounds: [180 + dx, 160, 60, 50] as const,
+          actions: ["AXPress"],
+          window_id: wid,
+        },
+        {
+          n: 4,
+          role: "AXButton",
+          name: opts?.nullTitles ? "" : "8",
+          bounds: [260 + dx, 160, 60, 50] as const,
+          actions: ["AXPress"],
+          window_id: wid,
+        },
+        {
+          n: 5,
+          role: "AXButton",
+          name: opts?.nullTitles ? "" : "Multiply",
+          bounds: [340 + dx, 160, 60, 50] as const,
+          actions: ["AXPress"],
+          window_id: wid,
+        },
+        {
+          n: 6,
+          role: "AXButton",
+          name: opts?.nullTitles ? "" : "Equals",
+          bounds: [420 + dx, 160, 60, 50] as const,
+          actions: ["AXPress"],
+          window_id: wid,
+        },
+      ];
+    };
+
+    let scenario:
+      | "coalesce16"
+      | "modal_abort"
+      | "resize_abort"
+      | "focus_abort"
+      | "no_ax" = "coalesce16";
+    let fastCall = 0;
+
+    const { hostTransport, createCompanionClient } =
+      createInMemoryCompanionTransportPair();
+    const host = new LiveSkydiveHost({
+      transport: hostTransport,
+      enableLocalScreenCaptureFallback: false,
+      settings: {
+        mode: "drive",
+        coordinateSpace: "norm1000",
+        provider: "openai-compatible",
+        modelName: "custom-desktop-vlm",
+        baseUrl: "http://127.0.0.1:19999/v1",
+      },
+      liveModelFactory: () => ({
+        lastTtftMs: 12,
+        lastUsage: {
+          promptTokens: 200,
+          completionTokens: 20,
+          cachedTokens: 160,
+        },
+        lastFinishReason: "stop",
+        async *streamFast() {
+          await Promise.resolve();
+          fastCall += 1;
+          if (fastCall === 1) {
+            if (scenario === "coalesce16") {
+              // 17 clicks streamed -> 16 execute across AC->C & display digit updates, 17th capped at 16!
+              const pts = [
+                "130 185",
+                "210 185",
+                "290 185",
+                "370 185",
+                "210 185",
+                "290 185",
+                "450 185",
+                "370 185",
+                "210 185",
+                "290 185",
+                "450 185",
+                "210 185",
+                "290 185",
+                "370 185",
+                "210 185",
+                "450 185",
+                "210 185",
+              ];
+              for (const pt of pts) yield `click ${pt}\n`;
+              return;
+            }
+            yield "click 210 185\nclick 290 185\nclick 370 185\nclick 450 185\n";
+            return;
+          }
+          yield 'done "verified"\n';
+        },
+        completeSlow() {
+          return Promise.resolve({
+            content:
+              '{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}',
+            elapsedMs: 5,
+          });
+        },
+        prefill: () => Promise.resolve(),
+        detectMaxModelLen: () => Promise.resolve(131_072),
+      }),
+    });
+    host.setProactiveWatchEnabled(false);
+    await host.start();
+    const companion = createCompanionClient();
+
+    let seq = 1;
+    let dispatchedClicks: string[] = [];
+    const publishSnapshot = (
+      bundleId: string,
+      pid: number,
+      elements: ReturnType<typeof makeKeypadElements> | [],
+    ) => {
+      seq += 1;
+      companion.sendEnvelope("media.frame.meta", {
+        seq,
+        frame_gen: 1,
+        display_id: 1,
+        width: 1000,
+        height: 1000,
+        scale: 1,
+        active_display_rect: [0, 0, 1000, 1000],
+        displays: [
+          {
+            display_id: 1,
+            rect: [0, 0, 1000, 1000],
+            scale: 1,
+            is_active: true,
+          },
+        ],
+        frontmost_bundle_id: bundleId,
+        capture_bundle_id: bundleId,
+        capture_pid: pid,
+        cursor: { x: 200, y: 185 },
+        capture_monotonic_ms: seq * 100,
+      });
+      companion.sendBinary(
+        BINARY_KIND_JPEG,
+        seq * 100,
+        seq,
+        makeJpeg(seq % 250),
+      );
+      if (elements.length > 0) {
+        companion.sendEnvelope("ax.elements", {
+          table_id: `ax-${String(seq)}`,
+          frame_seq: seq,
+          target_bundle_id: bundleId,
+          target_pid: pid,
+          truncated: false,
+          elements,
+        });
+      }
+    };
+
+    companion.on("message", (env: HostToCompanionMessage) => {
+      if (env.type === "computer.commands") {
+        const d = env.data;
+        dispatchedClicks.push(d.cmds.map((c) => c.line).join(";"));
+        // Mutate AX state after Click #1 according to active test scenario!
+        if (scenario === "coalesce16") {
+          publishSnapshot(
+            "com.apple.calculator",
+            551,
+            makeKeypadElements({
+              acLabel: "Clear", // AC -> C title change MUST NOT abort!
+              displayVal: String(dispatchedClicks.length * 18), // Display value change MUST NOT abort!
+              nullTitles: dispatchedClicks.length % 2 === 0, // Empty button title MUST NOT abort!
+              shiftX: 1, // <= 2pt subpixel jitter MUST NOT abort!
+            }),
+          );
+        } else if (
+          scenario === "modal_abort" &&
+          dispatchedClicks.length === 2
+        ) {
+          publishSnapshot(
+            "com.apple.calculator",
+            551,
+            makeKeypadElements({ inDialog: true }),
+          );
+        } else if (
+          scenario === "resize_abort" &&
+          dispatchedClicks.length === 1
+        ) {
+          // Scientific mode resize shifts keypad > 2pt (shiftX = 28pt) -> abort before Click #2!
+          publishSnapshot(
+            "com.apple.calculator",
+            551,
+            makeKeypadElements({ shiftX: 28 }),
+          );
+        } else if (
+          scenario === "focus_abort" &&
+          dispatchedClicks.length === 1
+        ) {
+          publishSnapshot(
+            "com.google.Chrome",
+            882,
+            makeKeypadElements({ windowId: 9900 }),
+          );
+        } else if (scenario === "no_ax") {
+          publishSnapshot("com.apple.calculator", 551, []);
+        }
+        companion.sendEnvelope("computer.command.results", {
+          cmd_id: d.cmd_id,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+          completed_monotonic_ms: seq * 100,
+          post_state: { settled_frame_seq: seq },
+        });
+      }
+    });
+
+    companion.connect();
+    companion.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 9402,
+      capabilities: ["speech_hold_v2", "speech_gate_ts_v1"],
+    });
+
+    // 1) Coalesces 16 clicks cleanly (capping 17th) despite AC->C, display digit updates, null titles, and 1pt jitter.
+    publishSnapshot("com.apple.calculator", 551, makeKeypadElements());
+    await vi.waitFor(() =>
+      expect(host.frameRing.latestComplete()?.seq).toBe(seq),
+    );
+    const res16 = await host.runTurn("Click calculator sequence", {
+      mode: "drive",
+    });
+    expect(res16.ok).toBe(true);
+    expect(dispatchedClicks).toHaveLength(16);
+
+    // 2) Modal popup after Click #2 aborts Clicks #3 & #4 immediately.
+    scenario = "modal_abort";
+    fastCall = 0;
+    dispatchedClicks = [];
+    publishSnapshot("com.apple.calculator", 551, makeKeypadElements());
+    await vi.waitFor(() =>
+      expect(host.frameRing.latestComplete()?.seq).toBe(seq),
+    );
+    await host.runTurn("Click 4 buttons with modal", { mode: "drive" });
+    expect(dispatchedClicks).toHaveLength(2);
+
+    // 3) Scientific mode resize (>2pt shift) after Click #1 aborts Clicks #2..#4 immediately.
+    scenario = "resize_abort";
+    fastCall = 0;
+    dispatchedClicks = [];
+    publishSnapshot("com.apple.calculator", 551, makeKeypadElements());
+    await vi.waitFor(() =>
+      expect(host.frameRing.latestComplete()?.seq).toBe(seq),
+    );
+    await host.runTurn("Click 4 buttons with resize", { mode: "drive" });
+    expect(dispatchedClicks).toHaveLength(1);
+
+    // 4) Window/app focus loss after Click #1 aborts Clicks #2..#4 immediately.
+    scenario = "focus_abort";
+    fastCall = 0;
+    dispatchedClicks = [];
+    publishSnapshot("com.apple.calculator", 551, makeKeypadElements());
+    await vi.waitFor(() =>
+      expect(host.frameRing.latestComplete()?.seq).toBe(seq),
+    );
+    await host.runTurn("Click 4 buttons with focus change", { mode: "drive" });
+    expect(dispatchedClicks).toHaveLength(1);
+
+    // 5) Without a live aligned AX/UIA snapshot for the current frame, falls back to 1 action/step.
+    scenario = "no_ax";
+    fastCall = 0;
+    dispatchedClicks = [];
+    publishSnapshot("com.apple.calculator", 551, []);
+    await vi.waitFor(() =>
+      expect(host.frameRing.latestComplete()?.seq).toBe(seq),
+    );
+    await host.runTurn("Click 4 buttons without AX", { mode: "drive" });
+    expect(dispatchedClicks).toHaveLength(1);
+
+    companion.close();
+    await host.stop("shutdown");
+  });
+
+  it("P2 K3: batch-prunes Fast-gear screenshots above fastImageStripThreshold while keeping 9 consecutive tail-append turns prefix-identical and preserving 131k contextWindowTokens", async () => {
+    const { LiveLoop } = await import("./loop.js");
+    const jpeg = new Uint8Array([0xff, 0xd8, 1, 0xff, 0xd9]);
+    let seq = 1;
+    const makeLiveFrame = () => ({
+      seq: seq++,
+      ts: seq * 100,
+      jpeg: new Uint8Array([0xff, 0xd8, seq & 0xff, 0xff, 0xd9]),
+      width: 1000,
+      height: 800,
+      companionSeq: seq,
+      frameGen: 1,
+      captureMonotonicMs: seq * 100,
+    });
+    let current = makeLiveFrame();
+    const seenImageCounts: number[] = [];
+    let step = 0;
+
+    const loop = new LiveLoop({
+      model: {
+        async *streamFast(messages) {
+          step += 1;
+          let imgs = 0;
+          for (const m of messages) {
+            if (Array.isArray(m.content)) {
+              imgs += m.content.filter((p) => p.type === "image_url").length;
+            }
+          }
+          seenImageCounts.push(imgs);
+          if (step < 17) {
+            yield "click 100 100\n";
+            return;
+          }
+          yield 'done "finished 17 steps"\n';
+        },
+        completeSlow() {
+          return Promise.resolve({
+            content:
+              step >= 17
+                ? '{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}'
+                : '{"goal_met": false, "keep_running": true, "next_plan": "continue", "user_reply": ""}',
+            elapsedMs: 5,
+          });
+        },
+        prefill: () => Promise.resolve(),
+        detectMaxModelLen: () => Promise.resolve(131_072),
+      },
+      executor: {
+        beginTask: () => {},
+        endTask: () => Promise.resolve(),
+        releaseAll: () => Promise.resolve(),
+        execute: (cmd) =>
+          Promise.resolve({
+            command: cmd,
+            ok: true,
+            startedAt: step * 100,
+            finishedAt: step * 100 + 10,
+          }),
+      },
+      frames: {
+        latest: () => current,
+        capture: () => Promise.resolve(current),
+        waitFresh: () => {
+          current = makeLiveFrame();
+          return Promise.resolve({ frame: current, fresh: true });
+        },
+      },
+      params: {
+        postActionSettleMs: 0,
+        postActionFreshTimeoutMs: 20,
+        fastImageStripThreshold: 14,
+        fastImageKeepTurns: 5,
+      },
+      sleep: () => Promise.resolve(),
+    });
+
+    expect(jpeg.length).toBeGreaterThan(0);
+    const completed = await loop.submitTask("Run 17-step visual sequence");
+    expect(completed.status).toBe("completed");
+    expect(loop.ledger.contextWindow).toBe(131_072);
+    // Steps 1..14 grow linearly 1..14 (zero prefix mutation across 14 steps);
+    // Step 15 exceeds threshold 14 -> batch-prunes down to pinned (1) + keepTurns (5) = 6, then Steps 16..17 tail-append 7, 8!
+    expect(seenImageCounts.slice(0, 14)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    ]);
+    expect(seenImageCounts[14]).toBe(6);
+    expect(seenImageCounts[15]).toBe(7);
+    expect(seenImageCounts[16]).toBe(8);
+    await loop.close();
+
+    // Multi-frame motion turns (5 frames/turn): pruning at threshold=32 must cap kept unpinned images <= 16
+    // so the very next 5-frame turn (1 + 15 + 5 = 21 <= 32) does NOT thrash prefixEpoch!
+    const { LiveLedger } = await import("./ledger.js");
+    const motionLedger = new LiveLedger({ systemPrompt: "sys" });
+    motionLedger.appendUser(
+      "goal",
+      [
+        {
+          seq: 1,
+          ts: 1,
+          width: 100,
+          height: 100,
+          dataUrl: "data:image/jpeg;base64,AA==",
+        },
+      ],
+      { pinned: true },
+    );
+    motionLedger.appendAssistant("wait 1000");
+    for (let t = 2; t <= 8; t += 1) {
+      const fiveImgs = Array.from({ length: 5 }, (_, k) => ({
+        seq: t * 10 + k,
+        ts: t * 100,
+        width: 100,
+        height: 100,
+        dataUrl: "data:image/jpeg;base64,AA==",
+      }));
+      motionLedger.appendUser(`motion ${String(t)}`, fiveImgs);
+      motionLedger.appendAssistant("wait 1000");
+    }
+    expect(motionLedger.stats().attachedImages).toBe(36); // 1 + 7*5 = 36 > 32
+    expect(motionLedger.pruneOldImages(32, 6)).toBeGreaterThan(0);
+    const epochAfterBatchPrune = motionLedger.prefixEpoch;
+    expect(motionLedger.stats().attachedImages).toBeLessThanOrEqual(17);
+    // Next 5-frame turn stays <= 32 -> 0 images pruned, prefixEpoch unchanged!
+    motionLedger.appendUser(
+      "motion 9",
+      Array.from({ length: 5 }, (_, k) => ({
+        seq: 90 + k,
+        ts: 900,
+        width: 100,
+        height: 100,
+        dataUrl: "data:image/jpeg;base64,AA==",
+      })),
+    );
+    expect(motionLedger.pruneOldImages(32, 6)).toBe(0);
+    expect(motionLedger.prefixEpoch).toBe(epochAfterBatchPrune);
+  });
 });

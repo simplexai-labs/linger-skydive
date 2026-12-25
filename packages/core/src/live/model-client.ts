@@ -42,6 +42,10 @@ import type {
 } from "./types.js";
 
 export type SkydiveSettings = Partial<SkydiveSettingsState>;
+export type LiveWireProtocol =
+  | "openai-chat"
+  | "openai-responses"
+  | "anthropic";
 
 export interface ResolveLiveModelConfigInput {
   readonly adapterConfig?: ModelAdapterConfig;
@@ -51,6 +55,8 @@ export interface ResolveLiveModelConfigInput {
   readonly adapter?: ModelAdapter;
   readonly settings?: SkydiveSettings;
   readonly provider?: SkydiveModelProvider | (string & {});
+  readonly wireProtocol?: LiveWireProtocol;
+  readonly endpointPath?: string;
   readonly baseUrl?: string;
   readonly apiKey?: string;
   readonly model?: string;
@@ -61,6 +67,8 @@ export interface ResolveLiveModelConfigInput {
 export interface ResolvedLiveModelConfig {
   readonly transport: "http" | "adapter";
   readonly provider: string;
+  readonly wireProtocol: LiveWireProtocol;
+  readonly endpointPath: string;
   readonly model: string;
   readonly baseUrl: string;
   readonly apiKey: string;
@@ -79,6 +87,9 @@ export interface LiveModelFailoverInfo {
   readonly toIndex: number;
 }
 
+export const DEFAULT_LIVE_MODEL_REQUEST_TIMEOUT_MS = 60_000;
+const FRAME_DEDUP_AUTO_PROBE_TIMEOUT_MS = 800;
+
 export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
   readonly params?: Partial<LiveParams>;
   readonly sessionId?: string;
@@ -89,7 +100,17 @@ export interface LiveModelClientOptions extends ResolveLiveModelConfigInput {
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
   readonly detectTimeoutMs?: number;
-  /** When true, compresses already-confirmed session frames into `linger-blob://<sha24>` with HTTP 409 incremental resend. */
+  /**
+   * Per-request HTTP fetch & SSE idle-chunk timeout in milliseconds
+   * (defaults to `60_000` ms so stalled TCP/SSH tunnels fail over cleanly;
+   * note: set `NO_PROXY=127.0.0.1,localhost` when routing local SSH tunnels).
+   */
+  readonly requestTimeoutMs?: number;
+  /**
+   * When `true`, compresses already-confirmed session frames into `linger-blob://<sha24>`
+   * with HTTP 409 incremental resend. When `undefined` (default), auto-probes loopback
+   * gateway `GET /health` non-blockingly (`linger_frame_dedup === true` or `dedup-gateway`).
+   */
   readonly frameDedup?: boolean;
 }
 
@@ -172,6 +193,137 @@ function normalizeBaseUrl(raw: string | undefined): string {
   return raw.trim().replace(/\/+$/, "");
 }
 
+function isLoopbackBaseUrl(url: string): boolean {
+  if (!url) return false;
+  try {
+    const host = new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    return (
+      host === "127.0.0.1" ||
+      host === "localhost" ||
+      host === "::1" ||
+      host.endsWith(".localhost") ||
+      /^127(?:\.\d{1,3}){3}$/.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function messagesContainImageDataUrl(messages: readonly ChatMessage[]): boolean {
+  for (const msg of messages) {
+    if (typeof msg.content === "string") continue;
+    for (const part of msg.content) {
+      if (
+        part.type === "image_url" &&
+        part.image_url.url.startsWith("data:image/")
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function supportsFastReasoningEffortNone(
+  cfg: ResolvedLiveModelConfig,
+): boolean {
+  const model = cfg.model.trim();
+  if (!model) return false;
+  if (/^(?:gpt-3\.5|gpt-4(?:\.1|o|-turbo|-vision)?)(?:$|-)/i.test(model)) {
+    return false;
+  }
+  return true;
+}
+
+const THINK_OPEN_TAGS = ["<think>", "<thinking>", "<reasoning>"] as const;
+const THINK_CLOSE_TAGS = ["</think>", "</thinking>", "</reasoning>"] as const;
+
+function isPossibleTagPrefix(
+  candidateLower: string,
+  tags: readonly string[],
+): boolean {
+  for (const tag of tags) {
+    if (tag.startsWith(candidateLower)) return true;
+  }
+  return false;
+}
+
+function matchesExactTag(
+  candidateLower: string,
+  tags: readonly string[],
+): boolean {
+  for (const tag of tags) {
+    if (tag === candidateLower) return true;
+  }
+  return false;
+}
+
+/**
+ * Streaming state machine that strips `<think>...</think>` (and `<thinking>` /
+ * `<reasoning>`) blocks across arbitrary SSE chunk boundaries while immediately
+ * passing through normal `<...>` text (such as `<action>` or `<div>`).
+ */
+class StreamingThinkStripper {
+  #inThink = false;
+  #pendingTag = "";
+
+  push(chunk: string): string {
+    if (chunk.length === 0) return "";
+    let out = "";
+    for (let i = 0; i < chunk.length; i += 1) {
+      const ch = chunk[i]!;
+      if (this.#pendingTag.length > 0) {
+        this.#pendingTag += ch;
+        const lower = this.#pendingTag.toLowerCase();
+        const targetTags = this.#inThink ? THINK_CLOSE_TAGS : THINK_OPEN_TAGS;
+        if (matchesExactTag(lower, targetTags)) {
+          this.#inThink = !this.#inThink;
+          this.#pendingTag = "";
+          continue;
+        }
+        if (isPossibleTagPrefix(lower, targetTags)) {
+          continue;
+        }
+        const flushed = this.#pendingTag;
+        this.#pendingTag = "";
+        if (!this.#inThink) {
+          // Re-check if the final character itself starts a new `<` tag candidate.
+          if (ch === "<" && flushed.length > 1) {
+            out += flushed.slice(0, -1);
+            this.#pendingTag = "<";
+          } else {
+            out += flushed;
+          }
+        } else if (ch === "<") {
+          this.#pendingTag = "<";
+        }
+        continue;
+      }
+
+      if (ch === "<") {
+        this.#pendingTag = "<";
+        continue;
+      }
+
+      if (!this.#inThink) {
+        out += ch;
+      }
+    }
+    return out;
+  }
+
+  flush(): string {
+    if (this.#inThink) {
+      this.#inThink = false;
+      this.#pendingTag = "";
+      return "";
+    }
+    const tail = this.#pendingTag;
+    this.#pendingTag = "";
+    return tail;
+  }
+}
+
 function isDefaultAnthropicUrl(url: string): boolean {
   if (!url) return true;
   try {
@@ -211,6 +363,42 @@ function defaultModelForProvider(provider: string): string {
   }
 }
 
+function defaultEndpointForWireProtocol(
+  wireProtocol: LiveWireProtocol,
+): string {
+  switch (wireProtocol) {
+    case "anthropic":
+      return "/messages";
+    case "openai-responses":
+      return "/responses";
+    default:
+      return "/chat/completions";
+  }
+}
+
+function splitKnownEndpointSuffix(rawBaseUrl: string): {
+  readonly baseUrl: string;
+  readonly inferredProtocol?: LiveWireProtocol;
+  readonly inferredEndpointPath?: string;
+} {
+  const clean = normalizeBaseUrl(rawBaseUrl);
+  if (!clean) return { baseUrl: "" };
+  for (const [suffix, proto] of [
+    ["/chat/completions", "openai-chat"],
+    ["/responses", "openai-responses"],
+    ["/messages", "anthropic"],
+  ] as const) {
+    if (clean.endsWith(suffix) && clean.length > suffix.length) {
+      return {
+        baseUrl: clean.slice(0, -suffix.length),
+        inferredProtocol: proto,
+        inferredEndpointPath: suffix,
+      };
+    }
+  }
+  return { baseUrl: clean };
+}
+
 /**
  * Resolves the effective live model endpoint configuration across direct
  * options, `modelConfigResolver(settings)` (critical for BYOK endpoints where
@@ -244,11 +432,46 @@ export function resolveLiveModelConfig(
       ? (input.adapter as { readonly baseUrl: string }).baseUrl
       : undefined;
 
-  const explicitBaseUrl =
+  const rawExplicitBaseUrl =
     normalizeBaseUrl(input.baseUrl) ||
     normalizeBaseUrl(adapterCfg?.baseUrl) ||
     normalizeBaseUrl(adapterBaseUrl) ||
     normalizeBaseUrl(input.settings?.baseUrl);
+
+  const splitUrl = splitKnownEndpointSuffix(rawExplicitBaseUrl);
+  const explicitBaseUrl = splitUrl.baseUrl;
+
+  const rawEndpointOverride = (
+    input.endpointPath ??
+    adapterCfg?.endpointPath ??
+    ""
+  )
+    .trim()
+    .replace(/\/+$/, "");
+  const inferredFromOverride: LiveWireProtocol | undefined =
+    rawEndpointOverride.endsWith("/messages")
+      ? "anthropic"
+      : rawEndpointOverride.endsWith("/responses")
+        ? "openai-responses"
+        : rawEndpointOverride.endsWith("/chat/completions")
+          ? "openai-chat"
+          : undefined;
+
+  const wireProtocol: LiveWireProtocol =
+    input.wireProtocol ??
+    adapterCfg?.wireProtocol ??
+    inferredFromOverride ??
+    splitUrl.inferredProtocol ??
+    (provider === "anthropic"
+      ? "anthropic"
+      : provider === "openai-responses"
+        ? "openai-responses"
+        : "openai-chat");
+
+  const endpointPath =
+    (rawEndpointOverride.startsWith("/") ? rawEndpointOverride : "") ||
+    splitUrl.inferredEndpointPath ||
+    defaultEndpointForWireProtocol(wireProtocol);
 
   const apiKey = sanitizeLiveAsciiHeaderField(
     input.apiKey ?? adapterCfg?.apiKey ?? "",
@@ -267,20 +490,13 @@ export function resolveLiveModelConfig(
   };
   const fetchFn = input.fetchFn ?? adapterCfg?.fetchFn;
 
-  // Non-HTTP providers or pre-constructed in-memory adapters without an HTTP URL
-  // bridge cleanly onto `adapter.planStream(...)`.
-  const nonHttpProvider =
-    provider === "codex-cli" ||
-    provider === "fake" ||
-    (provider === "anthropic" && isDefaultAnthropicUrl(explicitBaseUrl));
+  // Non-HTTP providers (`codex-cli`, `fake`) or explicitly injected `ModelAdapter`
+  // instances bridge onto `adapter.planStream(...)`. HTTP providers (including
+  // `anthropic` on both default `api.anthropic.com` and any custom BYOK `baseUrl`,
+  // as well as `openai-responses` `/responses`) stream natively via HTTP.
+  const nonHttpProvider = provider === "codex-cli" || provider === "fake";
 
-  if (
-    nonHttpProvider ||
-    (input.adapter !== undefined &&
-      explicitBaseUrl.length === 0 &&
-      input.apiKey === undefined &&
-      adapterCfg === undefined)
-  ) {
+  if (nonHttpProvider || input.adapter !== undefined) {
     const adapter =
       input.adapter ??
       (adapterCfg
@@ -295,6 +511,8 @@ export function resolveLiveModelConfig(
     return {
       transport: adapter ? "adapter" : "http",
       provider,
+      wireProtocol,
+      endpointPath,
       model,
       baseUrl: explicitBaseUrl,
       apiKey,
@@ -307,7 +525,13 @@ export function resolveLiveModelConfig(
 
   let effectiveBaseUrl = explicitBaseUrl;
   if (!effectiveBaseUrl) {
-    if (provider === "openai") {
+    if (wireProtocol === "anthropic" || provider === "anthropic") {
+      effectiveBaseUrl = "https://api.anthropic.com/v1";
+    } else if (
+      wireProtocol === "openai-responses" ||
+      provider === "openai" ||
+      provider === "openai-responses"
+    ) {
       effectiveBaseUrl = "https://api.openai.com/v1";
     } else if (provider === "xai") {
       effectiveBaseUrl = "https://api.x.ai/v1";
@@ -315,7 +539,7 @@ export function resolveLiveModelConfig(
       effectiveBaseUrl =
         "https://generativelanguage.googleapis.com/v1beta/openai";
     }
-  } else if (provider === "gemini") {
+  } else if (provider === "gemini" && wireProtocol === "openai-chat") {
     effectiveBaseUrl = normalizeGeminiOpenAiBaseUrl(effectiveBaseUrl);
   }
 
@@ -324,12 +548,13 @@ export function resolveLiveModelConfig(
   return {
     transport: "http",
     provider,
+    wireProtocol,
+    endpointPath,
     model,
     baseUrl: effectiveBaseUrl,
     apiKey,
     headers,
     providerProfile,
-    ...(input.adapter ? { adapter: input.adapter } : {}),
     ...(fetchFn ? { fetchFn } : {}),
   };
 }
@@ -623,7 +848,9 @@ function messagesToPlannerTurnInput(
     ...(gear === "slow"
       ? {
           reasoningEffort: params.slowReasoningEffort,
-          purpose: "answer_only" as const,
+          purpose: frameJpeg
+            ? ("read_screen" as const)
+            : ("answer_only" as const),
         }
       : {}),
     onUsage,
@@ -731,7 +958,8 @@ export class LiveModelClient implements LiveModel {
   readonly #logger?: LiveLogger;
   readonly #clock: LiveClock;
   readonly #detectTimeoutMs: number;
-  readonly #frameDedupEnabled: boolean;
+  readonly #requestTimeoutMs: number;
+  readonly #frameDedupOption: boolean | undefined;
   readonly #frameDedupClient = new FrameDedupClient();
 
   #endpoints: ResolvedLiveModelConfig[];
@@ -741,9 +969,12 @@ export class LiveModelClient implements LiveModel {
   #lastFinishReason: string | undefined;
   #maxModelLenDetected = false;
   #detectedMaxModelLen: number | undefined;
+  readonly #probedDedupOrigins = new Set<string>();
+  readonly #autoDetectedDedupOrigins = new Set<string>();
   readonly #unsupportedReasoningEffortEndpoints = new Set<string>();
   readonly #unsupportedResponseFormatEndpoints = new Set<string>();
   readonly #unsupportedChatTemplateKwargsEndpoints = new Set<string>();
+  readonly #unitTemperatureThinkingEndpoints = new Set<string>();
 
   constructor(options: LiveModelClientOptions = {}) {
     this.#params = resolveLiveParams(options.params);
@@ -755,7 +986,13 @@ export class LiveModelClient implements LiveModel {
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
     this.#detectTimeoutMs = Math.max(250, options.detectTimeoutMs ?? 4000);
-    this.#frameDedupEnabled = options.frameDedup ?? false;
+    const rawReqTimeout =
+      options.requestTimeoutMs ?? DEFAULT_LIVE_MODEL_REQUEST_TIMEOUT_MS;
+    this.#requestTimeoutMs =
+      Number.isFinite(rawReqTimeout) && rawReqTimeout > 0
+        ? Math.round(rawReqTimeout)
+        : 0;
+    this.#frameDedupOption = options.frameDedup;
     this.#endpoints = this.#buildEndpoints(options);
   }
 
@@ -808,13 +1045,18 @@ export class LiveModelClient implements LiveModel {
     this.#activeIndex = 0;
     if (
       prevPrimary?.baseUrl !== nextPrimary.baseUrl ||
-      prevPrimary.model !== nextPrimary.model
+      prevPrimary.model !== nextPrimary.model ||
+      prevPrimary.wireProtocol !== nextPrimary.wireProtocol ||
+      prevPrimary.endpointPath !== nextPrimary.endpointPath
     ) {
       this.#maxModelLenDetected = false;
       this.#detectedMaxModelLen = undefined;
       this.#unsupportedReasoningEffortEndpoints.clear();
       this.#unsupportedResponseFormatEndpoints.clear();
       this.#unsupportedChatTemplateKwargsEndpoints.clear();
+      this.#unitTemperatureThinkingEndpoints.clear();
+      this.#probedDedupOrigins.clear();
+      this.#autoDetectedDedupOrigins.clear();
       this.#frameDedupClient.reset();
     }
     return nextPrimary;
@@ -827,6 +1069,10 @@ export class LiveModelClient implements LiveModel {
     let index = this.#activeIndex;
     while (index < this.#endpoints.length) {
       const cfg = this.#endpoints[index]!;
+      const startedAt = this.#clock();
+      let recordedVisibleTtft = false;
+      this.#lastTtftMs = undefined;
+      const thinkStripper = new StreamingThinkStripper();
       let yieldedAny = false;
       try {
         for await (const chunk of this.#streamEndpoint(
@@ -836,9 +1082,31 @@ export class LiveModelClient implements LiveModel {
           signal,
         )) {
           if (chunk.contentDelta.length > 0) {
-            yieldedAny = true;
-            yield chunk.contentDelta;
+            const visible = thinkStripper.push(chunk.contentDelta);
+            if (visible.length > 0) {
+              if (!recordedVisibleTtft && visible.trim().length > 0) {
+                this.#lastTtftMs = Math.max(
+                  0,
+                  Math.round(this.#clock() - startedAt),
+                );
+                recordedVisibleTtft = true;
+              }
+              yieldedAny = true;
+              yield visible;
+            }
           }
+        }
+        const tail = thinkStripper.flush();
+        if (tail.length > 0) {
+          if (!recordedVisibleTtft && tail.trim().length > 0) {
+            this.#lastTtftMs = Math.max(
+              0,
+              Math.round(this.#clock() - startedAt),
+            );
+            recordedVisibleTtft = true;
+          }
+          yieldedAny = true;
+          yield tail;
         }
         return;
       } catch (err: unknown) {
@@ -979,7 +1247,15 @@ export class LiveModelClient implements LiveModel {
             // Consume 1-token fast prefill response and discard output.
           }
         };
-        if (cfg.transport === "http" && /deepseek/i.test(cfg.model)) {
+        const supportsDualTemplate =
+          cfg.transport === "http" &&
+          cfg.wireProtocol === "openai-chat" &&
+          !this.#unsupportedChatTemplateKwargsEndpoints.has(
+            this.#endpointKey(cfg),
+          ) &&
+          (cfg.providerProfile?.supportsDualTemplatePrefill === true ||
+            /deepseek/i.test(cfg.model));
+        if (supportsDualTemplate) {
           const drainSlow = async (): Promise<void> => {
             for await (const _chunk of this.#streamEndpoint(
               cfg,
@@ -1020,6 +1296,8 @@ export class LiveModelClient implements LiveModel {
       this.#detectedMaxModelLen = undefined;
       return undefined;
     }
+
+    this.#maybeProbeLoopbackFrameDedup(cfg);
 
     const fetchFn = cfg.fetchFn ?? fetch;
     const timeoutController = new AbortController();
@@ -1122,9 +1400,80 @@ export class LiveModelClient implements LiveModel {
     this.#onFailover?.(reason, { reason, error: err, fromIndex, toIndex });
   }
 
+  #resolveOriginKey(baseUrl: string): string | undefined {
+    try {
+      return new URL(baseUrl).origin.toLowerCase();
+    } catch {
+      return undefined;
+    }
+  }
+
+  #maybeProbeLoopbackFrameDedup(cfg: ResolvedLiveModelConfig): void {
+    if (
+      this.#frameDedupOption !== undefined ||
+      cfg.transport !== "http" ||
+      cfg.fetchFn !== undefined ||
+      !isLoopbackBaseUrl(cfg.baseUrl)
+    ) {
+      return;
+    }
+    const origin = this.#resolveOriginKey(cfg.baseUrl);
+    if (!origin || this.#probedDedupOrigins.has(origin)) {
+      return;
+    }
+    this.#probedDedupOrigins.add(origin);
+
+    const ac = new AbortController();
+    const timer = setTimeout(
+      () => ac.abort(),
+      FRAME_DEDUP_AUTO_PROBE_TIMEOUT_MS,
+    );
+    timer.unref?.();
+
+    void (async (): Promise<void> => {
+      try {
+        const res = await fetch(`${origin}/health`, {
+          method: "GET",
+          headers: this.#buildHeaders(cfg),
+          signal: ac.signal,
+        });
+        if (!res.ok) return;
+        const headerFlag = res.headers.get("x-linger-frame-dedup");
+        if (headerFlag === "1" || headerFlag?.toLowerCase() === "true") {
+          this.#autoDetectedDedupOrigins.add(origin);
+          return;
+        }
+        const json = (await res.json().catch(() => null)) as {
+          readonly linger_frame_dedup?: unknown;
+          readonly service?: unknown;
+        } | null;
+        if (
+          json?.linger_frame_dedup === true ||
+          json?.service === "linger-skydive-dedup-gateway"
+        ) {
+          this.#autoDetectedDedupOrigins.add(origin);
+        }
+      } catch {
+        // Non-blocking best-effort probe: silently ignore non-gateway servers.
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+  }
+
   #canUseFrameDedup(cfg: ResolvedLiveModelConfig): boolean {
-    if (!this.#frameDedupEnabled || !cfg.baseUrl) {
+    if (
+      this.#frameDedupOption === false ||
+      !cfg.baseUrl ||
+      cfg.wireProtocol !== "openai-chat"
+    ) {
       return false;
+    }
+    if (this.#frameDedupOption !== true) {
+      const origin = this.#resolveOriginKey(cfg.baseUrl);
+      if (!origin || !this.#autoDetectedDedupOrigins.has(origin)) {
+        return false;
+      }
     }
     const lower = cfg.baseUrl.toLowerCase();
     if (
@@ -1161,12 +1510,37 @@ export class LiveModelClient implements LiveModel {
     };
   }
 
+  #resolveRequestUrl(cfg: ResolvedLiveModelConfig): string {
+    const suffix =
+      cfg.endpointPath || defaultEndpointForWireProtocol(cfg.wireProtocol);
+    const normalizedSuffix = suffix.startsWith("/") ? suffix : `/${suffix}`;
+    if (cfg.baseUrl.endsWith(normalizedSuffix)) {
+      return cfg.baseUrl;
+    }
+    return `${cfg.baseUrl}${normalizedSuffix}`;
+  }
+
   #buildHeaders(cfg: ResolvedLiveModelConfig): Record<string, string> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       "x-linger-skydive-session-id": this.#sessionId,
       ...cfg.headers,
     };
+    if (cfg.wireProtocol === "anthropic") {
+      if (
+        headers["anthropic-version"] === undefined &&
+        headers["Anthropic-Version"] === undefined
+      ) {
+        headers["anthropic-version"] = "2023-06-01";
+      }
+      if (
+        cfg.apiKey.length > 0 &&
+        headers["x-api-key"] === undefined &&
+        headers["X-Api-Key"] === undefined
+      ) {
+        headers["x-api-key"] = cfg.apiKey;
+      }
+    }
     if (
       cfg.apiKey.length > 0 &&
       headers.authorization === undefined &&
@@ -1200,42 +1574,16 @@ export class LiveModelClient implements LiveModel {
       ...messages,
       { role: "user", content: rescuePrompt },
     ];
-    const skipResponseFormat = this.#unsupportedResponseFormatEndpoints.has(
-      this.#endpointKey(cfg),
-    );
-    const rescueBody: Record<string, unknown> = {
-      ...this.#buildRequestBody(cfg, rescueMessages, "fast", true, false, true),
-      max_tokens: 512,
-      ...(skipResponseFormat
-        ? {}
-        : { response_format: { type: "json_object" } }),
-    };
-
     try {
-      const fetchFn = cfg.fetchFn ?? fetch;
-      const response = await fetchFn(`${cfg.baseUrl}/chat/completions`, {
-        method: "POST",
-        headers: this.#buildHeaders(cfg),
-        body: JSON.stringify(rescueBody),
-        signal,
-      });
-      if (!response.ok) return "";
       let content = "";
-      for await (const evt of iterateSseEvents(response, signal)) {
-        const rawData = evt.data.trim();
-        if (!rawData || rawData === "[DONE]") continue;
-        try {
-          const parsed = JSON.parse(rawData) as SseChatChunk;
-          const usage = parseUsagePayload(parsed.usage);
-          if (usage) this.#lastUsage = usage;
-          const deltaObj =
-            parsed.choices?.[0]?.delta ?? parsed.choices?.[0]?.message;
-          if (typeof deltaObj?.content === "string") {
-            content += deltaObj.content;
-          }
-        } catch {
-          continue;
-        }
+      for await (const chunk of this.#streamEndpoint(
+        cfg,
+        rescueMessages,
+        "slow_rescue",
+        signal,
+        512,
+      )) {
+        content += chunk.contentDelta;
       }
       return extractThinkTags(content).visibleContent;
     } catch {
@@ -1244,40 +1592,34 @@ export class LiveModelClient implements LiveModel {
   }
 
   #endpointKey(cfg: ResolvedLiveModelConfig): string {
-    return `${cfg.baseUrl}\0${cfg.model}`;
+    return `${cfg.wireProtocol}\0${cfg.baseUrl}\0${cfg.endpointPath}\0${cfg.model}`;
   }
 
   #buildRequestBody(
     cfg: ResolvedLiveModelConfig,
     messages: readonly ChatMessage[],
-    gear: "fast" | "slow" | "prefill" | "prefill_slow",
+    gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     omitReasoningEffort = false,
     omitStreamOptions = false,
     omitResponseFormat = false,
     omitChatTemplateKwargs = false,
+    forceUnitTemperature = false,
+    maxTokensOverride?: number,
   ): Record<string, unknown> {
     const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
     const maxTokens =
-      gear === "prefill" || gear === "prefill_slow"
+      maxTokensOverride ??
+      (gear === "prefill" || gear === "prefill_slow"
         ? 1
-        : gear === "slow"
-          ? this.#params.slowMaxTokens
-          : this.#params.fastMaxTokens;
-
-    const body: Record<string, unknown> = {
-      model: cfg.model,
-      messages,
-      stream: true,
-      max_tokens: maxTokens,
-      temperature: isSlowTemplate ? 0.2 : 0.1,
-    };
-
-    if (!omitStreamOptions) {
-      body.stream_options = { include_usage: true };
-    }
+        : gear === "slow_rescue"
+          ? 512
+          : gear === "slow"
+            ? this.#params.slowMaxTokens
+            : this.#params.fastMaxTokens);
 
     const endpointKey = this.#endpointKey(cfg);
     const skipReasoningEffort =
+      gear === "slow_rescue" ||
       omitReasoningEffort ||
       this.#unsupportedReasoningEffortEndpoints.has(endpointKey);
     const skipResponseFormat =
@@ -1286,12 +1628,39 @@ export class LiveModelClient implements LiveModel {
     const skipChatTemplateKwargs =
       omitChatTemplateKwargs ||
       this.#unsupportedChatTemplateKwargsEndpoints.has(endpointKey);
+    const useChatTemplate =
+      !skipChatTemplateKwargs && usesChatTemplateThinkingKwargs(cfg);
 
-    if (gear === "slow" && !skipResponseFormat) {
+    const requiresUnitTemp =
+      isSlowTemplate &&
+      !useChatTemplate &&
+      (forceUnitTemperature ||
+        this.#unitTemperatureThinkingEndpoints.has(endpointKey) ||
+        cfg.provider === "anthropic" ||
+        (cfg.baseUrl.length > 0 && isDefaultAnthropicUrl(cfg.baseUrl)));
+    const temperature = isSlowTemplate
+      ? requiresUnitTemp
+        ? 1.0
+        : this.#params.slowTemperature
+      : this.#params.fastTemperature;
+
+    const body: Record<string, unknown> = {
+      model: cfg.model,
+      messages,
+      stream: true,
+      max_tokens: maxTokens,
+      temperature,
+    };
+
+    if (!omitStreamOptions) {
+      body.stream_options = { include_usage: true };
+    }
+
+    if ((gear === "slow" || gear === "slow_rescue") && !skipResponseFormat) {
       body.response_format = { type: "json_object" };
     }
 
-    if (!skipChatTemplateKwargs && usesChatTemplateThinkingKwargs(cfg)) {
+    if (useChatTemplate) {
       const isDeepSeek = /deepseek/i.test(cfg.model);
       const templateKwargs: Record<string, unknown> = {
         enable_thinking: isSlowTemplate,
@@ -1308,6 +1677,12 @@ export class LiveModelClient implements LiveModel {
       body.chat_template_kwargs = templateKwargs;
     } else if (isSlowTemplate && !skipReasoningEffort) {
       body.reasoning_effort = this.#params.slowReasoningEffort;
+    } else if (
+      !isSlowTemplate &&
+      !skipReasoningEffort &&
+      supportsFastReasoningEffortNone(cfg)
+    ) {
+      body.reasoning_effort = "none";
     }
 
     return body;
@@ -1316,8 +1691,9 @@ export class LiveModelClient implements LiveModel {
   async *#streamEndpoint(
     cfg: ResolvedLiveModelConfig,
     messages: readonly ChatMessage[],
-    gear: "fast" | "slow" | "prefill" | "prefill_slow",
+    gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     signal: AbortSignal,
+    maxTokensOverride?: number,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -1326,12 +1702,36 @@ export class LiveModelClient implements LiveModel {
       yield* this.#streamViaAdapter(
         cfg.adapter,
         messages,
-        gear === "prefill_slow" ? "prefill" : gear,
+        gear === "prefill_slow"
+          ? "prefill"
+          : gear === "slow_rescue"
+            ? "fast"
+            : gear,
         signal,
       );
       return;
     }
-    yield* this.#streamViaHttp(cfg, messages, gear, signal);
+    if (cfg.wireProtocol === "anthropic") {
+      yield* this.#streamViaAnthropicMessages(
+        cfg,
+        messages,
+        gear,
+        signal,
+        maxTokensOverride,
+      );
+      return;
+    }
+    if (cfg.wireProtocol === "openai-responses") {
+      yield* this.#streamViaOpenAiResponses(
+        cfg,
+        messages,
+        gear,
+        signal,
+        maxTokensOverride,
+      );
+      return;
+    }
+    yield* this.#streamViaHttp(cfg, messages, gear, signal, maxTokensOverride);
   }
 
   async *#streamViaAdapter(
@@ -1416,11 +1816,868 @@ export class LiveModelClient implements LiveModel {
     }
   }
 
+  #buildAnthropicMessagesBody(
+    cfg: ResolvedLiveModelConfig,
+    messages: readonly ChatMessage[],
+    gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
+    omitTemperature: boolean,
+    maxTokensOverride?: number,
+  ): Record<string, unknown> {
+    const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
+    const maxTokens =
+      maxTokensOverride ??
+      (gear === "prefill" || gear === "prefill_slow"
+        ? 1
+        : gear === "slow"
+          ? this.#params.slowMaxTokens
+          : this.#params.fastMaxTokens);
+    const temperature = isSlowTemplate
+      ? this.#params.slowTemperature
+      : this.#params.fastTemperature;
+
+    const systemBlocks: string[] = [];
+    const converted: Array<{
+      role: "user" | "assistant";
+      content: Array<Record<string, unknown>>;
+    }> = [];
+
+    const toAnthropicBlocks = (
+      content: string | ChatContentPart[],
+    ): Array<Record<string, unknown>> => {
+      if (typeof content === "string") {
+        return content.length > 0 ? [{ type: "text", text: content }] : [];
+      }
+      const blocks: Array<Record<string, unknown>> = [];
+      for (const part of content) {
+        if (part.type === "text") {
+          if (part.text.length > 0) {
+            blocks.push({ type: "text", text: part.text });
+          }
+        } else if (part.type === "image_url") {
+          const rawUrl = part.image_url.url;
+          const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/s.exec(rawUrl);
+          if (m?.[1] && m[2]) {
+            blocks.push({
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: m[1],
+                data: m[2],
+              },
+            });
+          } else if (/^https?:\/\//i.test(rawUrl)) {
+            blocks.push({
+              type: "image",
+              source: {
+                type: "url",
+                url: rawUrl,
+              },
+            });
+          }
+        }
+      }
+      return blocks;
+    };
+
+    for (const msg of messages) {
+      if (msg.role === "system") {
+        const text = extractTextFromContent(msg.content).trim();
+        if (text) systemBlocks.push(text);
+        continue;
+      }
+      const role: "user" | "assistant" =
+        msg.role === "assistant" ? "assistant" : "user";
+      const blocks = toAnthropicBlocks(msg.content);
+      if (blocks.length === 0) continue;
+      const prev = converted[converted.length - 1];
+      if (prev && prev.role === role) {
+        prev.content.push(...blocks);
+      } else {
+        converted.push({ role, content: blocks });
+      }
+    }
+
+    if (converted.length === 0 || converted[0]?.role !== "user") {
+      converted.unshift({
+        role: "user",
+        content: [{ type: "text", text: "[START]" }],
+      });
+    }
+
+    const system = systemBlocks.join("\n\n");
+    return {
+      model: cfg.model,
+      max_tokens: maxTokens,
+      stream: true,
+      ...(!omitTemperature ? { temperature } : {}),
+      ...(system ? { system } : {}),
+      messages: converted,
+    };
+  }
+
+  async *#streamViaAnthropicMessages(
+    cfg: ResolvedLiveModelConfig,
+    messages: readonly ChatMessage[],
+    gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
+    signal: AbortSignal,
+    maxTokensOverride?: number,
+  ): AsyncIterable<{
+    readonly contentDelta: string;
+    readonly reasoningDelta: string;
+  }> {
+    if (!cfg.baseUrl) {
+      throw new SkydiveModelError(
+        "MODEL_CONFIG_ERROR",
+        `No baseUrl configured for live Anthropic provider "${cfg.provider}"`,
+      );
+    }
+    const fetchFn = cfg.fetchFn ?? fetch;
+    const url = this.#resolveRequestUrl(cfg);
+    const headers = this.#buildHeaders(cfg);
+    const startedAt = this.#clock();
+    let recordedTtft = false;
+    this.#lastUsage = undefined;
+    this.#lastFinishReason = undefined;
+    signal.throwIfAborted();
+
+    const timeoutController = new AbortController();
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+    const resetIdleTimer = (): void => {
+      clearIdleTimer();
+      if (this.#requestTimeoutMs <= 0) return;
+      idleTimer = setTimeout(() => {
+        timeoutController.abort(
+          new SkydiveModelError(
+            "MODEL_REQUEST_FAILED",
+            `Live Anthropic request timed out after ${String(this.#requestTimeoutMs)}ms`,
+          ),
+        );
+      }, this.#requestTimeoutMs);
+      idleTimer.unref?.();
+    };
+    const requestSignal =
+      this.#requestTimeoutMs > 0
+        ? AbortSignal.any([signal, timeoutController.signal])
+        : signal;
+
+    try {
+      let body = this.#buildAnthropicMessagesBody(
+        cfg,
+        messages,
+        gear,
+        false,
+        maxTokensOverride,
+      );
+      resetIdleTimer();
+      let response = await fetchFn(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: requestSignal,
+      });
+      resetIdleTimer();
+
+      if (!response.ok && response.status === 400 && "temperature" in body) {
+        const errText = await response.text().catch(() => "");
+        if (/temperature/i.test(errText)) {
+          body = this.#buildAnthropicMessagesBody(
+            cfg,
+            messages,
+            gear,
+            true,
+            maxTokensOverride,
+          );
+          resetIdleTimer();
+          response = await fetchFn(url, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+            signal: requestSignal,
+          });
+          resetIdleTimer();
+        } else {
+          throw new LiveHttpStatusError(
+            response.status,
+            `Anthropic messages failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+            errText,
+          );
+        }
+      }
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        throw new LiveHttpStatusError(
+          response.status,
+          `Anthropic messages failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+          errText,
+        );
+      }
+
+      let promptTokens = 0;
+      let completionTokens = 0;
+      let cachedTokens: number | undefined;
+
+      for await (const evt of iterateSseEvents(response, requestSignal)) {
+        resetIdleTimer();
+        requestSignal.throwIfAborted();
+        const rawData = evt.data.trim();
+        if (!rawData || rawData === "[DONE]") {
+          if (rawData === "[DONE]") break;
+          continue;
+        }
+        if (evt.event === "error") {
+          throw new SkydiveModelError(
+            "MODEL_REQUEST_FAILED",
+            `Anthropic SSE error: ${rawData.slice(0, 240)}`,
+          );
+        }
+
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawData) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+
+        if (parsed.type === "error" || parsed.error != null) {
+          const errRec =
+            typeof parsed.error === "object" && parsed.error !== null
+              ? (parsed.error as Record<string, unknown>)
+              : undefined;
+          const msg =
+            typeof errRec?.message === "string"
+              ? errRec.message
+              : "Anthropic stream returned error event";
+          throw new SkydiveModelError("MODEL_REQUEST_FAILED", msg);
+        }
+
+        if (parsed.type === "message_start") {
+          const msgObj =
+            typeof parsed.message === "object" && parsed.message !== null
+              ? (parsed.message as Record<string, unknown>)
+              : undefined;
+          const usage =
+            typeof msgObj?.usage === "object" && msgObj.usage !== null
+              ? (msgObj.usage as Record<string, unknown>)
+              : undefined;
+          if (usage) {
+            const fresh = finiteTokenInt(usage.input_tokens) ?? 0;
+            const created =
+              finiteTokenInt(usage.cache_creation_input_tokens) ?? 0;
+            const read = finiteTokenInt(usage.cache_read_input_tokens);
+            promptTokens = fresh + created + (read ?? 0);
+            if (read !== undefined) cachedTokens = read;
+            this.#lastUsage = {
+              promptTokens,
+              completionTokens,
+              ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+            };
+          }
+          continue;
+        }
+
+        if (parsed.type === "message_delta") {
+          const deltaObj =
+            typeof parsed.delta === "object" && parsed.delta !== null
+              ? (parsed.delta as Record<string, unknown>)
+              : undefined;
+          if (
+            typeof deltaObj?.stop_reason === "string" &&
+            deltaObj.stop_reason.length > 0
+          ) {
+            this.#lastFinishReason = deltaObj.stop_reason;
+          }
+          const usage =
+            typeof parsed.usage === "object" && parsed.usage !== null
+              ? (parsed.usage as Record<string, unknown>)
+              : undefined;
+          const out = finiteTokenInt(usage?.output_tokens);
+          if (out !== undefined) {
+            completionTokens = out;
+            this.#lastUsage = {
+              promptTokens,
+              completionTokens,
+              ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+            };
+          }
+          continue;
+        }
+
+        if (parsed.type === "message_stop") {
+          break;
+        }
+
+        // Buffered non-SSE JSON fallback (`{ type: "message", content: [...] }`):
+        if (parsed.type === "message" && Array.isArray(parsed.content)) {
+          const usage =
+            typeof parsed.usage === "object" && parsed.usage !== null
+              ? (parsed.usage as Record<string, unknown>)
+              : undefined;
+          if (usage) {
+            const fresh = finiteTokenInt(usage.input_tokens) ?? 0;
+            const created =
+              finiteTokenInt(usage.cache_creation_input_tokens) ?? 0;
+            const read = finiteTokenInt(usage.cache_read_input_tokens);
+            const out = finiteTokenInt(usage.output_tokens) ?? 0;
+            this.#lastUsage = {
+              promptTokens: fresh + created + (read ?? 0),
+              completionTokens: out,
+              ...(read !== undefined ? { cachedTokens: read } : {}),
+            };
+          }
+          let fullText = "";
+          let fullThinking = "";
+          for (const item of parsed.content) {
+            if (typeof item !== "object" || item === null) continue;
+            const block = item as Record<string, unknown>;
+            if (block.type === "text" && typeof block.text === "string") {
+              fullText += block.text;
+            } else if (
+              block.type === "thinking" &&
+              typeof block.thinking === "string"
+            ) {
+              fullThinking += block.thinking;
+            }
+          }
+          if (!recordedTtft && fullText.length > 0) {
+            this.#lastTtftMs = Math.max(
+              0,
+              Math.round(this.#clock() - startedAt),
+            );
+            recordedTtft = true;
+          }
+          if (fullText.length > 0 || fullThinking.length > 0) {
+            yield { contentDelta: fullText, reasoningDelta: fullThinking };
+          }
+          continue;
+        }
+
+        let contentDelta = "";
+        let reasoningDelta = "";
+        if (parsed.type === "content_block_start") {
+          const cb =
+            typeof parsed.content_block === "object" &&
+            parsed.content_block !== null
+              ? (parsed.content_block as Record<string, unknown>)
+              : undefined;
+          if (cb?.type === "text" && typeof cb.text === "string") {
+            contentDelta = cb.text;
+          } else if (
+            cb?.type === "thinking" &&
+            typeof cb.thinking === "string"
+          ) {
+            reasoningDelta = cb.thinking;
+          }
+        } else if (parsed.type === "content_block_delta") {
+          const deltaObj =
+            typeof parsed.delta === "object" && parsed.delta !== null
+              ? (parsed.delta as Record<string, unknown>)
+              : undefined;
+          if (
+            deltaObj?.type === "text_delta" &&
+            typeof deltaObj.text === "string"
+          ) {
+            contentDelta = deltaObj.text;
+          } else if (
+            deltaObj?.type === "thinking_delta" &&
+            typeof deltaObj.thinking === "string"
+          ) {
+            reasoningDelta = deltaObj.thinking;
+          }
+        }
+
+        if (!recordedTtft && contentDelta.length > 0) {
+          this.#lastTtftMs = Math.max(
+            0,
+            Math.round(this.#clock() - startedAt),
+          );
+          recordedTtft = true;
+        }
+        if (contentDelta.length > 0 || reasoningDelta.length > 0) {
+          yield { contentDelta, reasoningDelta };
+        }
+      }
+    } finally {
+      clearIdleTimer();
+    }
+  }
+
+  #buildOpenAiResponsesBody(
+    cfg: ResolvedLiveModelConfig,
+    messages: readonly ChatMessage[],
+    gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
+    omitReasoning: boolean,
+    omitTextFormat: boolean,
+    omitTemperature: boolean,
+    omitStore: boolean,
+    maxTokensOverride?: number,
+  ): Record<string, unknown> {
+    const isSlowTemplate = gear === "slow" || gear === "prefill_slow";
+    const rawMaxTokens =
+      maxTokensOverride ??
+      (gear === "prefill" || gear === "prefill_slow"
+        ? 16
+        : gear === "slow"
+          ? this.#params.slowMaxTokens
+          : this.#params.fastMaxTokens);
+    // OpenAI `/responses` enforces `max_output_tokens >= 16`.
+    const maxOutputTokens = Math.max(16, rawMaxTokens);
+    const temperature = isSlowTemplate
+      ? this.#params.slowTemperature
+      : this.#params.fastTemperature;
+    const endpointKey = this.#endpointKey(cfg);
+    const skipReasoning =
+      omitReasoning ||
+      this.#unsupportedReasoningEffortEndpoints.has(endpointKey);
+    const skipTextFormat =
+      omitTextFormat ||
+      this.#unsupportedResponseFormatEndpoints.has(endpointKey);
+
+    const instructionsParts: string[] = [];
+    const inputItems: Array<Record<string, unknown>> = [];
+
+    for (const msg of messages) {
+      if (msg.role === "system") {
+        const text = extractTextFromContent(msg.content).trim();
+        if (text) instructionsParts.push(text);
+        continue;
+      }
+      if (msg.role === "assistant") {
+        const text = extractTextFromContent(msg.content);
+        if (text.length > 0) {
+          inputItems.push({
+            role: "assistant",
+            content: [{ type: "output_text", text }],
+          });
+        }
+        continue;
+      }
+      if (typeof msg.content === "string") {
+        inputItems.push({
+          role: "user",
+          content: [{ type: "input_text", text: msg.content }],
+        });
+      } else {
+        const parts: Array<Record<string, unknown>> = [];
+        for (const part of msg.content) {
+          if (part.type === "text") {
+            parts.push({ type: "input_text", text: part.text });
+          } else if (part.type === "image_url") {
+            parts.push({
+              type: "input_image",
+              image_url: part.image_url.url,
+            });
+          }
+        }
+        if (parts.length > 0) {
+          inputItems.push({ role: "user", content: parts });
+        }
+      }
+    }
+
+    if (inputItems.length === 0) {
+      inputItems.push({
+        role: "user",
+        content: [{ type: "input_text", text: "[START]" }],
+      });
+    }
+
+    const instructions = instructionsParts.join("\n\n");
+    const body: Record<string, unknown> = {
+      model: cfg.model,
+      stream: true,
+      ...(!omitStore ? { store: false } : {}),
+      ...(instructions ? { instructions } : {}),
+      input: inputItems,
+      max_output_tokens: maxOutputTokens,
+      ...(!omitTemperature ? { temperature } : {}),
+    };
+
+    if (!skipReasoning && gear !== "slow_rescue") {
+      if (isSlowTemplate) {
+        body.reasoning = { effort: this.#params.slowReasoningEffort };
+      } else if (supportsFastReasoningEffortNone(cfg)) {
+        body.reasoning = { effort: "none" };
+      }
+    }
+    if ((gear === "slow" || gear === "slow_rescue") && !skipTextFormat) {
+      body.text = { format: { type: "json_object" } };
+    }
+    return body;
+  }
+
+  async *#streamViaOpenAiResponses(
+    cfg: ResolvedLiveModelConfig,
+    messages: readonly ChatMessage[],
+    gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
+    signal: AbortSignal,
+    maxTokensOverride?: number,
+  ): AsyncIterable<{
+    readonly contentDelta: string;
+    readonly reasoningDelta: string;
+  }> {
+    if (!cfg.baseUrl) {
+      throw new SkydiveModelError(
+        "MODEL_CONFIG_ERROR",
+        `No baseUrl configured for live OpenAI Responses provider "${cfg.provider}"`,
+      );
+    }
+    const fetchFn = cfg.fetchFn ?? fetch;
+    const url = this.#resolveRequestUrl(cfg);
+    const headers = this.#buildHeaders(cfg);
+    const startedAt = this.#clock();
+    let recordedTtft = false;
+    this.#lastUsage = undefined;
+    this.#lastFinishReason = undefined;
+    signal.throwIfAborted();
+
+    const timeoutController = new AbortController();
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
+      }
+    };
+    const resetIdleTimer = (): void => {
+      clearIdleTimer();
+      if (this.#requestTimeoutMs <= 0) return;
+      idleTimer = setTimeout(() => {
+        timeoutController.abort(
+          new SkydiveModelError(
+            "MODEL_REQUEST_FAILED",
+            `Live OpenAI Responses request timed out after ${String(this.#requestTimeoutMs)}ms`,
+          ),
+        );
+      }, this.#requestTimeoutMs);
+      idleTimer.unref?.();
+    };
+    const requestSignal =
+      this.#requestTimeoutMs > 0
+        ? AbortSignal.any([signal, timeoutController.signal])
+        : signal;
+
+    const extractOutputFromResponseObj = (
+      respObj: Record<string, unknown>,
+    ): { readonly text: string; readonly reasoning: string } => {
+      let text =
+        typeof respObj.output_text === "string" ? respObj.output_text : "";
+      let reasoning = "";
+      if (Array.isArray(respObj.output)) {
+        for (const item of respObj.output) {
+          if (typeof item !== "object" || item === null) continue;
+          const outItem = item as Record<string, unknown>;
+          if (
+            outItem.type === "reasoning" &&
+            Array.isArray(outItem.summary)
+          ) {
+            for (const s of outItem.summary) {
+              if (
+                typeof s === "object" &&
+                s !== null &&
+                typeof (s as Record<string, unknown>).text === "string"
+              ) {
+                reasoning += (s as { text: string }).text;
+              }
+            }
+          }
+          if (text.length === 0 && Array.isArray(outItem.content)) {
+            for (const c of outItem.content) {
+              if (typeof c !== "object" || c === null) continue;
+              const part = c as Record<string, unknown>;
+              if (
+                (part.type === "output_text" || part.type === "text") &&
+                typeof part.text === "string"
+              ) {
+                text += part.text;
+              }
+            }
+          }
+        }
+      }
+      return { text, reasoning };
+    };
+
+    const recordResponsesUsage = (rawUsage: unknown): void => {
+      if (typeof rawUsage !== "object" || rawUsage === null) return;
+      const u = rawUsage as Record<string, unknown>;
+      const prompt =
+        finiteTokenInt(u.input_tokens) ?? finiteTokenInt(u.prompt_tokens);
+      const completion =
+        finiteTokenInt(u.output_tokens) ?? finiteTokenInt(u.completion_tokens);
+      const details =
+        typeof u.input_tokens_details === "object" &&
+        u.input_tokens_details !== null
+          ? (u.input_tokens_details as Record<string, unknown>)
+          : undefined;
+      const cached =
+        finiteTokenInt(details?.cached_tokens) ??
+        finiteTokenInt(u.cached_tokens);
+      if (prompt !== undefined || completion !== undefined) {
+        this.#lastUsage = {
+          promptTokens: prompt ?? 0,
+          completionTokens: completion ?? 0,
+          ...(cached !== undefined ? { cachedTokens: cached } : {}),
+        };
+      }
+    };
+
+    try {
+      let omitReasoning = false;
+      let omitTextFormat = false;
+      let omitTemperature = false;
+      let omitStore = false;
+      const endpointKey = this.#endpointKey(cfg);
+
+      let currentBody = this.#buildOpenAiResponsesBody(
+        cfg,
+        messages,
+        gear,
+        omitReasoning,
+        omitTextFormat,
+        omitTemperature,
+        omitStore,
+        maxTokensOverride,
+      );
+
+      resetIdleTimer();
+      let response = await fetchFn(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(currentBody),
+        signal: requestSignal,
+      });
+      resetIdleTimer();
+
+      for (
+        let attempt = 0;
+        attempt < 3 && !response.ok && response.status === 400;
+        attempt += 1
+      ) {
+        const errText = await response.text().catch(() => "");
+        const rejectTemperature =
+          "temperature" in currentBody && /temperature/i.test(errText);
+        const rejectStore = "store" in currentBody && /\bstore\b/i.test(errText);
+        const rejectTextFormat =
+          "text" in currentBody &&
+          (/\btext\b|json_object|format/i.test(errText) &&
+            !/reasoning/i.test(errText));
+        const rejectReasoning =
+          "reasoning" in currentBody &&
+          (/reasoning|effort|unsupported_value|unsupported_parameter/i.test(
+            errText,
+          ) ||
+            (!rejectTemperature && !rejectStore && !rejectTextFormat));
+
+        const nextOmitReasoning: boolean = omitReasoning || rejectReasoning;
+        const nextOmitTextFormat: boolean = omitTextFormat || rejectTextFormat;
+        const nextOmitTemperature: boolean =
+          omitTemperature || rejectTemperature;
+        const nextOmitStore: boolean = omitStore || rejectStore;
+
+        if (
+          nextOmitReasoning === omitReasoning &&
+          nextOmitTextFormat === omitTextFormat &&
+          nextOmitTemperature === omitTemperature &&
+          nextOmitStore === omitStore
+        ) {
+          throw new LiveHttpStatusError(
+            response.status,
+            `OpenAI Responses failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+            errText,
+          );
+        }
+
+        if (rejectReasoning) {
+          this.#unsupportedReasoningEffortEndpoints.add(endpointKey);
+        }
+        if (rejectTextFormat) {
+          this.#unsupportedResponseFormatEndpoints.add(endpointKey);
+        }
+
+        omitReasoning = nextOmitReasoning;
+        omitTextFormat = nextOmitTextFormat;
+        omitTemperature = nextOmitTemperature;
+        omitStore = nextOmitStore;
+
+        currentBody = this.#buildOpenAiResponsesBody(
+          cfg,
+          messages,
+          gear,
+          omitReasoning,
+          omitTextFormat,
+          omitTemperature,
+          omitStore,
+          maxTokensOverride,
+        );
+        resetIdleTimer();
+        response = await fetchFn(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(currentBody),
+          signal: requestSignal,
+        });
+        resetIdleTimer();
+      }
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        throw new LiveHttpStatusError(
+          response.status,
+          `OpenAI Responses failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+          errText,
+        );
+      }
+
+      let emittedText = false;
+      let emittedReasoning = false;
+
+      for await (const evt of iterateSseEvents(response, requestSignal)) {
+        resetIdleTimer();
+        requestSignal.throwIfAborted();
+        const rawData = evt.data.trim();
+        if (!rawData || rawData === "[DONE]") {
+          if (rawData === "[DONE]") break;
+          continue;
+        }
+        if (evt.event === "error") {
+          throw new SkydiveModelError(
+            "MODEL_REQUEST_FAILED",
+            `Responses SSE error: ${rawData.slice(0, 240)}`,
+          );
+        }
+
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = JSON.parse(rawData) as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+
+        const evtType =
+          typeof parsed.type === "string" ? parsed.type : evt.event ?? "";
+
+        if (
+          evtType === "error" ||
+          evtType === "response.failed" ||
+          parsed.error != null
+        ) {
+          const errRec =
+            typeof parsed.error === "object" && parsed.error !== null
+              ? (parsed.error as Record<string, unknown>)
+              : typeof parsed.response === "object" && parsed.response !== null
+                ? ((parsed.response as Record<string, unknown>).error as
+                    | Record<string, unknown>
+                    | undefined)
+                : undefined;
+          const msg =
+            typeof errRec?.message === "string"
+              ? errRec.message
+              : "OpenAI Responses stream returned error";
+          throw new SkydiveModelError("MODEL_REQUEST_FAILED", msg);
+        }
+
+        if (
+          evtType === "response.output_text.delta" &&
+          typeof parsed.delta === "string"
+        ) {
+          const contentDelta = parsed.delta;
+          if (!recordedTtft && contentDelta.length > 0) {
+            this.#lastTtftMs = Math.max(
+              0,
+              Math.round(this.#clock() - startedAt),
+            );
+            recordedTtft = true;
+          }
+          if (contentDelta.length > 0) {
+            emittedText = true;
+            yield { contentDelta, reasoningDelta: "" };
+          }
+          continue;
+        }
+
+        if (
+          (evtType === "response.reasoning_summary_text.delta" ||
+            evtType === "response.reasoning_text.delta") &&
+          typeof parsed.delta === "string"
+        ) {
+          if (parsed.delta.length > 0) {
+            emittedReasoning = true;
+            yield { contentDelta: "", reasoningDelta: parsed.delta };
+          }
+          continue;
+        }
+
+        if (evtType === "response.completed" || evtType === "response.done") {
+          const respObj =
+            typeof parsed.response === "object" && parsed.response !== null
+              ? (parsed.response as Record<string, unknown>)
+              : undefined;
+          if (respObj) {
+            recordResponsesUsage(respObj.usage);
+            if (typeof respObj.status === "string") {
+              this.#lastFinishReason = respObj.status;
+            }
+            if (!emittedText || !emittedReasoning) {
+              const extracted = extractOutputFromResponseObj(respObj);
+              const contentDelta = !emittedText ? extracted.text : "";
+              const reasoningDelta = !emittedReasoning
+                ? extracted.reasoning
+                : "";
+              if (!recordedTtft && contentDelta.length > 0) {
+                this.#lastTtftMs = Math.max(
+                  0,
+                  Math.round(this.#clock() - startedAt),
+                );
+                recordedTtft = true;
+              }
+              if (contentDelta.length > 0 || reasoningDelta.length > 0) {
+                yield { contentDelta, reasoningDelta };
+              }
+            }
+          }
+          continue;
+        }
+
+        // Non-SSE buffered JSON response fallback (`{ id: "resp_...", output: [...] }`):
+        if (Array.isArray(parsed.output) || typeof parsed.output_text === "string") {
+          recordResponsesUsage(parsed.usage);
+          if (typeof parsed.status === "string") {
+            this.#lastFinishReason = parsed.status;
+          }
+          const extracted = extractOutputFromResponseObj(parsed);
+          if (!recordedTtft && extracted.text.length > 0) {
+            this.#lastTtftMs = Math.max(
+              0,
+              Math.round(this.#clock() - startedAt),
+            );
+            recordedTtft = true;
+          }
+          if (extracted.text.length > 0 || extracted.reasoning.length > 0) {
+            yield {
+              contentDelta: extracted.text,
+              reasoningDelta: extracted.reasoning,
+            };
+          }
+        }
+      }
+    } finally {
+      clearIdleTimer();
+    }
+  }
+
   async *#streamViaHttp(
     cfg: ResolvedLiveModelConfig,
     messages: readonly ChatMessage[],
-    gear: "fast" | "slow" | "prefill" | "prefill_slow",
+    gear: "fast" | "slow" | "slow_rescue" | "prefill" | "prefill_slow",
     signal: AbortSignal,
+    maxTokensOverride?: number,
   ): AsyncIterable<{
     readonly contentDelta: string;
     readonly reasoningDelta: string;
@@ -1433,7 +2690,7 @@ export class LiveModelClient implements LiveModel {
     }
 
     const fetchFn = cfg.fetchFn ?? fetch;
-    const url = `${cfg.baseUrl}/chat/completions`;
+    const url = this.#resolveRequestUrl(cfg);
     const headers = this.#buildHeaders(cfg);
     const startedAt = this.#clock();
     let recordedTtft = false;
@@ -1442,58 +2699,50 @@ export class LiveModelClient implements LiveModel {
 
     signal.throwIfAborted();
 
-    let omitReasoningEffort = false;
-    let omitStreamOptions = false;
-    let omitResponseFormat = false;
-    let omitChatTemplateKwargs = false;
-    const endpointKey = this.#endpointKey(cfg);
+    if (messagesContainImageDataUrl(messages)) {
+      this.#maybeProbeLoopbackFrameDedup(cfg);
+    }
 
-    const initialDedup = this.#compressImagesForDedup(cfg, messages);
-    let wireMessages = initialDedup.messages;
-    let uploadedKeys = initialDedup.uploadedKeys;
-    const dedupActive = initialDedup.enabled;
-
-    let currentBody = this.#buildRequestBody(
-      cfg,
-      wireMessages,
-      gear,
-      omitReasoningEffort,
-      omitStreamOptions,
-      omitResponseFormat,
-      omitChatTemplateKwargs,
-    );
-
-    let response = await fetchFn(url, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(currentBody),
-      signal,
-    });
-
-    // Self-hosted `linger-blob://` dedup gateway cache miss (HTTP 409):
-    // invalidate ONLY the missing keys and re-hydrate those specific frames once.
-    if (!response.ok && response.status === 409 && dedupActive) {
-      const bodyJson = (await response.json().catch(() => null)) as {
-        readonly missingKeys?: readonly unknown[];
-        readonly missing_keys?: readonly unknown[];
-      } | null;
-      const rawMissing = bodyJson?.missingKeys ?? bodyJson?.missing_keys;
-      const parsedMissing = Array.isArray(rawMissing)
-        ? rawMissing.filter(
-            (k): k is string => typeof k === "string" && k.length > 0,
-          )
-        : [];
-      if (parsedMissing.length > 0) {
-        this.#frameDedupClient.invalidateKeys(parsedMissing);
-      } else {
-        this.#frameDedupClient.reset();
+    const timeoutController = new AbortController();
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearIdleTimer = (): void => {
+      if (idleTimer !== undefined) {
+        clearTimeout(idleTimer);
+        idleTimer = undefined;
       }
-      const forceSet =
-        parsedMissing.length > 0 ? new Set(parsedMissing) : undefined;
-      const retried = this.#compressImagesForDedup(cfg, messages, forceSet);
-      wireMessages = retried.messages;
-      uploadedKeys = retried.uploadedKeys;
-      currentBody = this.#buildRequestBody(
+    };
+    const resetIdleTimer = (): void => {
+      clearIdleTimer();
+      if (this.#requestTimeoutMs <= 0) return;
+      idleTimer = setTimeout(() => {
+        timeoutController.abort(
+          new SkydiveModelError(
+            "MODEL_REQUEST_FAILED",
+            `Live model HTTP request timed out after ${String(this.#requestTimeoutMs)}ms`,
+          ),
+        );
+      }, this.#requestTimeoutMs);
+      idleTimer.unref?.();
+    };
+    const requestSignal =
+      this.#requestTimeoutMs > 0
+        ? AbortSignal.any([signal, timeoutController.signal])
+        : signal;
+
+    try {
+      let omitReasoningEffort = false;
+      let omitStreamOptions = false;
+      let omitResponseFormat = false;
+      let omitChatTemplateKwargs = false;
+      let forceUnitTemperature = false;
+      const endpointKey = this.#endpointKey(cfg);
+
+      const initialDedup = this.#compressImagesForDedup(cfg, messages);
+      let wireMessages = initialDedup.messages;
+      let uploadedKeys = initialDedup.uploadedKeys;
+      const dedupActive = initialDedup.enabled;
+
+      let currentBody = this.#buildRequestBody(
         cfg,
         wireMessages,
         gear,
@@ -1501,69 +2750,196 @@ export class LiveModelClient implements LiveModel {
         omitStreamOptions,
         omitResponseFormat,
         omitChatTemplateKwargs,
+        forceUnitTemperature,
+        maxTokensOverride,
       );
-      response = await fetchFn(url, {
+
+      resetIdleTimer();
+      let response = await fetchFn(url, {
         method: "POST",
         headers,
         body: JSON.stringify(currentBody),
-        signal,
+        signal: requestSignal,
       });
-    }
+      resetIdleTimer();
 
-    // Graceful retry if an older vLLM/SGLang or strict cloud endpoint rejects
-    // `chat_template_kwargs`, `response_format`, `reasoning_effort`, or `stream_options` with HTTP 400.
-    for (
-      let attempt = 0;
-      attempt < 3 && !response.ok && response.status === 400;
-      attempt += 1
-    ) {
-      const errText = await response.text().catch(() => "");
-      const sentStreamOpts = "stream_options" in currentBody;
-      const sentResponseFormat = "response_format" in currentBody;
-      const sentReasoningEffort = "reasoning_effort" in currentBody;
-      const sentChatTemplateKwargs = "chat_template_kwargs" in currentBody;
+      // Self-hosted `linger-blob://` dedup gateway cache miss (HTTP 409):
+      // invalidate ONLY the missing keys and re-hydrate those specific frames once.
+      if (!response.ok && response.status === 409 && dedupActive) {
+        const bodyJson = (await response.json().catch(() => null)) as {
+          readonly missingKeys?: readonly unknown[];
+          readonly missing_keys?: readonly unknown[];
+        } | null;
+        const rawMissing = bodyJson?.missingKeys ?? bodyJson?.missing_keys;
+        const parsedMissing = Array.isArray(rawMissing)
+          ? rawMissing.filter(
+              (k): k is string => typeof k === "string" && k.length > 0,
+            )
+          : [];
+        if (parsedMissing.length > 0) {
+          this.#frameDedupClient.invalidateKeys(parsedMissing);
+        } else {
+          this.#frameDedupClient.reset();
+        }
+        const forceSet =
+          parsedMissing.length > 0 ? new Set(parsedMissing) : undefined;
+        const retried = this.#compressImagesForDedup(cfg, messages, forceSet);
+        wireMessages = retried.messages;
+        uploadedKeys = retried.uploadedKeys;
+        currentBody = this.#buildRequestBody(
+          cfg,
+          wireMessages,
+          gear,
+          omitReasoningEffort,
+          omitStreamOptions,
+          omitResponseFormat,
+          omitChatTemplateKwargs,
+          forceUnitTemperature,
+          maxTokensOverride,
+        );
+        resetIdleTimer();
+        response = await fetchFn(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(currentBody),
+          signal: requestSignal,
+        });
+        resetIdleTimer();
+      }
 
-      const rejectChatTemplateKwargs =
-        sentChatTemplateKwargs &&
-        (/chat_template_kwargs|enable_thinking/i.test(errText) ||
-          (!/reasoning_effort|response_format|stream_options/i.test(errText) &&
-            /extra_forbidden|unrecognized|unknown field/i.test(errText)));
-      const rejectStreamOpts =
-        sentStreamOpts && /stream_options/i.test(errText);
-      const rejectResponseFormat =
-        gear === "slow" &&
-        sentResponseFormat &&
-        /response_format|json_object/i.test(errText);
-      const rejectEffort =
-        gear === "slow" &&
-        sentReasoningEffort &&
-        (/reasoning_effort/i.test(errText) ||
-          (!rejectChatTemplateKwargs &&
-            !rejectStreamOpts &&
-            !rejectResponseFormat));
-      const rejectGenericResponseFormat =
-        gear === "slow" &&
-        sentResponseFormat &&
-        !rejectChatTemplateKwargs &&
-        !rejectStreamOpts &&
-        !rejectResponseFormat &&
-        !rejectEffort;
-
-      const nextOmitChatTemplateKwargs: boolean =
-        omitChatTemplateKwargs || rejectChatTemplateKwargs;
-      const nextOmitStreamOpts: boolean = omitStreamOptions || rejectStreamOpts;
-      const nextOmitResponseFormat: boolean =
-        omitResponseFormat ||
-        rejectResponseFormat ||
-        rejectGenericResponseFormat;
-      const nextOmitEffort: boolean = omitReasoningEffort || rejectEffort;
-
-      if (
-        nextOmitChatTemplateKwargs === omitChatTemplateKwargs &&
-        nextOmitStreamOpts === omitStreamOptions &&
-        nextOmitResponseFormat === omitResponseFormat &&
-        nextOmitEffort === omitReasoningEffort
+      // Graceful retry if an older vLLM/SGLang or strict cloud endpoint rejects
+      // `chat_template_kwargs`, `response_format`, `reasoning_effort`, `temperature`, or `stream_options` with HTTP 400.
+      for (
+        let attempt = 0;
+        attempt < 3 && !response.ok && response.status === 400;
+        attempt += 1
       ) {
+        const errText = await response.text().catch(() => "");
+        const sentStreamOpts = "stream_options" in currentBody;
+        const sentResponseFormat = "response_format" in currentBody;
+        const sentReasoningEffort = "reasoning_effort" in currentBody;
+        const sentChatTemplateKwargs = "chat_template_kwargs" in currentBody;
+        const sentSubUnitTemp =
+          typeof currentBody.temperature === "number" &&
+          currentBody.temperature < 1;
+
+        const rejectChatTemplateKwargs =
+          sentChatTemplateKwargs &&
+          (/chat_template_kwargs|enable_thinking/i.test(errText) ||
+            (!/reasoning_effort|response_format|stream_options|temperature/i.test(
+              errText,
+            ) &&
+              /extra_forbidden|unrecognized|unknown field/i.test(errText)));
+        const rejectStreamOpts =
+          sentStreamOpts && /stream_options/i.test(errText);
+        const rejectResponseFormat =
+          gear === "slow" &&
+          sentResponseFormat &&
+          /response_format|json_object/i.test(errText);
+        const rejectUnitTemp =
+          (gear === "slow" || gear === "prefill_slow") &&
+          sentSubUnitTemp &&
+          /temperature/i.test(errText) &&
+          /(?:must|only|1(?:\.0)?|thinking)/i.test(errText);
+        const rejectEffort =
+          sentReasoningEffort &&
+          (/reasoning_effort|unsupported_value|unsupported_parameter/i.test(
+            errText,
+          ) ||
+            (!rejectChatTemplateKwargs &&
+              !rejectStreamOpts &&
+              !rejectResponseFormat &&
+              !rejectUnitTemp));
+        const rejectGenericResponseFormat =
+          gear === "slow" &&
+          sentResponseFormat &&
+          !rejectChatTemplateKwargs &&
+          !rejectStreamOpts &&
+          !rejectResponseFormat &&
+          !rejectUnitTemp &&
+          !rejectEffort;
+
+        const nextOmitChatTemplateKwargs: boolean =
+          omitChatTemplateKwargs || rejectChatTemplateKwargs;
+        const nextOmitStreamOpts: boolean =
+          omitStreamOptions || rejectStreamOpts;
+        const nextOmitResponseFormat: boolean =
+          omitResponseFormat ||
+          rejectResponseFormat ||
+          rejectGenericResponseFormat;
+        const nextOmitEffort: boolean = omitReasoningEffort || rejectEffort;
+        const nextForceUnitTemp: boolean =
+          forceUnitTemperature || rejectUnitTemp;
+
+        if (
+          nextOmitChatTemplateKwargs === omitChatTemplateKwargs &&
+          nextOmitStreamOpts === omitStreamOptions &&
+          nextOmitResponseFormat === omitResponseFormat &&
+          nextOmitEffort === omitReasoningEffort &&
+          nextForceUnitTemp === forceUnitTemperature
+        ) {
+          throw new LiveHttpStatusError(
+            response.status,
+            `Chat completion failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
+            errText,
+          );
+        }
+
+        if (rejectChatTemplateKwargs) {
+          this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
+        }
+        if (rejectEffort) {
+          this.#unsupportedReasoningEffortEndpoints.add(endpointKey);
+        }
+        if (rejectResponseFormat) {
+          this.#unsupportedResponseFormatEndpoints.add(endpointKey);
+        }
+        if (rejectUnitTemp) {
+          this.#unitTemperatureThinkingEndpoints.add(endpointKey);
+        }
+
+        omitChatTemplateKwargs = nextOmitChatTemplateKwargs;
+        omitStreamOptions = nextOmitStreamOpts;
+        omitResponseFormat = nextOmitResponseFormat;
+        omitReasoningEffort = nextOmitEffort;
+        forceUnitTemperature = nextForceUnitTemp;
+
+        currentBody = this.#buildRequestBody(
+          cfg,
+          wireMessages,
+          gear,
+          omitReasoningEffort,
+          omitStreamOptions,
+          omitResponseFormat,
+          omitChatTemplateKwargs,
+          forceUnitTemperature,
+        );
+        resetIdleTimer();
+        response = await fetchFn(url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(currentBody),
+          signal: requestSignal,
+        });
+        resetIdleTimer();
+        if (response.ok) {
+          if (omitChatTemplateKwargs) {
+            this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
+          }
+          if (omitReasoningEffort) {
+            this.#unsupportedReasoningEffortEndpoints.add(endpointKey);
+          }
+          if (omitResponseFormat) {
+            this.#unsupportedResponseFormatEndpoints.add(endpointKey);
+          }
+          if (forceUnitTemperature) {
+            this.#unitTemperatureThinkingEndpoints.add(endpointKey);
+          }
+        }
+      }
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => "");
         throw new LiveHttpStatusError(
           response.status,
           `Chat completion failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
@@ -1571,114 +2947,76 @@ export class LiveModelClient implements LiveModel {
         );
       }
 
-      omitChatTemplateKwargs = nextOmitChatTemplateKwargs;
-      omitStreamOptions = nextOmitStreamOpts;
-      omitResponseFormat = nextOmitResponseFormat;
-      omitReasoningEffort = nextOmitEffort;
+      if (dedupActive && uploadedKeys.length > 0) {
+        this.#frameDedupClient.confirmUploaded(uploadedKeys);
+      }
 
-      currentBody = this.#buildRequestBody(
-        cfg,
-        wireMessages,
-        gear,
-        omitReasoningEffort,
-        omitStreamOptions,
-        omitResponseFormat,
-        omitChatTemplateKwargs,
-      );
-      response = await fetchFn(url, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(currentBody),
-        signal,
-      });
-      if (response.ok) {
-        if (omitChatTemplateKwargs) {
-          this.#unsupportedChatTemplateKwargsEndpoints.add(endpointKey);
+      for await (const evt of iterateSseEvents(response, requestSignal)) {
+        resetIdleTimer();
+        requestSignal.throwIfAborted();
+        const rawData = evt.data.trim();
+        if (!rawData) continue;
+        if (evt.event === "error") {
+          throw new SkydiveModelError(
+            "MODEL_REQUEST_FAILED",
+            `Model SSE error: ${rawData.slice(0, 240)}`,
+          );
         }
-        if (omitReasoningEffort) {
-          this.#unsupportedReasoningEffortEndpoints.add(endpointKey);
+        if (rawData === "[DONE]") {
+          break;
         }
-        if (omitResponseFormat) {
-          this.#unsupportedResponseFormatEndpoints.add(endpointKey);
+
+        let parsed: SseChatChunk;
+        try {
+          parsed = JSON.parse(rawData) as SseChatChunk;
+        } catch {
+          continue;
+        }
+
+        if (parsed.error) {
+          const msg =
+            typeof parsed.error.message === "string"
+              ? parsed.error.message
+              : "Model stream returned error object";
+          throw new SkydiveModelError("MODEL_REQUEST_FAILED", msg);
+        }
+
+        const usage = parseUsagePayload(parsed.usage);
+        if (usage) {
+          this.#lastUsage = usage;
+        }
+
+        const choice = parsed.choices?.[0];
+        if (
+          typeof choice?.finish_reason === "string" &&
+          choice.finish_reason.length > 0
+        ) {
+          this.#lastFinishReason = choice.finish_reason;
+        }
+        const deltaObj = choice?.delta ?? choice?.message;
+        const contentDelta =
+          typeof deltaObj?.content === "string" ? deltaObj.content : "";
+        const reasoningDelta =
+          typeof deltaObj?.reasoning_content === "string"
+            ? deltaObj.reasoning_content
+            : typeof deltaObj?.reasoning === "string"
+              ? deltaObj.reasoning
+              : "";
+
+        if (!recordedTtft && contentDelta.length > 0) {
+          this.#lastTtftMs = Math.max(
+            0,
+            Math.round(this.#clock() - startedAt),
+          );
+          recordedTtft = true;
+        }
+
+        if (contentDelta.length > 0 || reasoningDelta.length > 0) {
+          yield { contentDelta, reasoningDelta };
         }
       }
-    }
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => "");
-      throw new LiveHttpStatusError(
-        response.status,
-        `Chat completion failed with HTTP ${String(response.status)}${errText ? `: ${errText.slice(0, 240)}` : ""}`,
-        errText,
-      );
-    }
-
-    if (dedupActive && uploadedKeys.length > 0) {
-      this.#frameDedupClient.confirmUploaded(uploadedKeys);
-    }
-
-    for await (const evt of iterateSseEvents(response, signal)) {
-      signal.throwIfAborted();
-      const rawData = evt.data.trim();
-      if (!rawData) continue;
-      if (evt.event === "error") {
-        throw new SkydiveModelError(
-          "MODEL_REQUEST_FAILED",
-          `Model SSE error: ${rawData.slice(0, 240)}`,
-        );
-      }
-      if (rawData === "[DONE]") {
-        break;
-      }
-
-      let parsed: SseChatChunk;
-      try {
-        parsed = JSON.parse(rawData) as SseChatChunk;
-      } catch {
-        continue;
-      }
-
-      if (parsed.error) {
-        const msg =
-          typeof parsed.error.message === "string"
-            ? parsed.error.message
-            : "Model stream returned error object";
-        throw new SkydiveModelError("MODEL_REQUEST_FAILED", msg);
-      }
-
-      const usage = parseUsagePayload(parsed.usage);
-      if (usage) {
-        this.#lastUsage = usage;
-      }
-
-      const choice = parsed.choices?.[0];
-      if (
-        typeof choice?.finish_reason === "string" &&
-        choice.finish_reason.length > 0
-      ) {
-        this.#lastFinishReason = choice.finish_reason;
-      }
-      const deltaObj = choice?.delta ?? choice?.message;
-      const contentDelta =
-        typeof deltaObj?.content === "string" ? deltaObj.content : "";
-      const reasoningDelta =
-        typeof deltaObj?.reasoning_content === "string"
-          ? deltaObj.reasoning_content
-          : typeof deltaObj?.reasoning === "string"
-            ? deltaObj.reasoning
-            : "";
-
-      if (
-        !recordedTtft &&
-        (contentDelta.length > 0 || reasoningDelta.length > 0)
-      ) {
-        this.#lastTtftMs = Math.max(0, Math.round(this.#clock() - startedAt));
-        recordedTtft = true;
-      }
-
-      if (contentDelta.length > 0 || reasoningDelta.length > 0) {
-        yield { contentDelta, reasoningDelta };
-      }
+    } finally {
+      clearIdleTimer();
     }
   }
 }

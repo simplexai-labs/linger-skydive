@@ -11,6 +11,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -25,9 +26,10 @@ export const DEFAULT_TIMELINE_RETENTION_MS = 72 * 60 * 60 * 1000;
 export const DEFAULT_MAX_TOTAL_BLOB_BYTES = 256 * 1024 * 1024;
 export const DEFAULT_RECALL_MAX_IMAGES = 4;
 export const HARD_CAP_RECALL_IMAGES = 6;
-export const DEFAULT_RECALL_SCAN_LIMIT = 500;
+export const DEFAULT_RECALL_SCAN_LIMIT = 5_000;
 export const DEFAULT_STARTUP_DIGEST_MAX_TURNS = 12;
 export const DEFAULT_STARTUP_DIGEST_MAX_CHARS = 2400;
+const AUTO_PRUNE_INSERT_INTERVAL = 200;
 
 const VAULT_APPLICATION_ID = 1280525652; // "LSET"
 const VAULT_SCHEMA_VERSION = 1;
@@ -179,13 +181,15 @@ export interface StartupDigestOptions {
 export interface RecallWindowOptions {
   readonly start?: number | string | Date;
   readonly end?: number | string | Date;
+  readonly sinceMs?: number;
+  readonly untilMs?: number;
   readonly lastSeconds?: number;
   readonly entryRange?: readonly [number, number];
   readonly seqRange?: readonly [number, number];
   readonly keyword?: string;
   readonly maxImages?: number;
   readonly maxEntries?: number;
-  /** Maximum lightweight metadata rows scanned when no explicit entryRange/seqRange is set (default 500, keeping synchronous recall < 10ms). */
+  /** Maximum lightweight metadata rows scanned when no explicit entryRange/seqRange is set (default 5000). */
   readonly scanLimit?: number;
   readonly nowMs?: number;
 }
@@ -238,7 +242,7 @@ export interface RecallWindowResult {
 export interface EpisodicTimelineVaultOptions {
   /** Full path to the SQLite database file, or `:memory:`. Takes precedence over `storagePath`. */
   readonly dbPath?: string;
-  /** Persistent private directory where `episodic-timeline.sqlite3` and its `.key` file are stored. */
+  /** Persistent private directory where `episodic-timeline.sqlite` (or legacy `.sqlite3`) and its `.key` file are stored. */
   readonly storagePath?: string;
   /** Optional explicit 32-byte AES-256-GCM encryption key (avoids creating a sibling `.key` file). */
   readonly key?: Uint8Array;
@@ -576,6 +580,30 @@ interface DecryptedRow {
  * `node:sqlite` (`DatabaseSync`) in WAL mode. Zero plaintext user text or raw
  * image bytes are ever written to disk.
  */
+function resolveStorageVaultDbPath(storagePath: string): string {
+  const primary = path.join(storagePath, "episodic-timeline.sqlite3");
+  if (existsSync(primary)) {
+    return primary;
+  }
+  const legacy = path.join(storagePath, "episodic-timeline.sqlite");
+  if (existsSync(legacy)) {
+    return legacy;
+  }
+  return primary;
+}
+
+function resolveExplicitVaultDbPath(dbPath: string): string {
+  if (dbPath === ":memory:") return dbPath;
+  try {
+    if (existsSync(dbPath) && statSync(dbPath).isDirectory()) {
+      return resolveStorageVaultDbPath(dbPath);
+    }
+  } catch {
+    // Non-existent file path; DatabaseSync will create it after parent check.
+  }
+  return dbPath;
+}
+
 export class EpisodicTimelineVault {
   readonly path: string;
   readonly sessionId = randomUUID();
@@ -585,13 +613,16 @@ export class EpisodicTimelineVault {
   readonly #maxTotalBlobBytes: number;
   readonly #now: () => number;
   readonly #payloadCache = new Map<number, TimelineEntryPayload>();
+  #insertsSincePrune = 0;
   #closed = false;
 
   constructor(options: EpisodicTimelineVaultOptions = {}) {
     this.path =
-      options.dbPath ??
+      (options.dbPath !== undefined
+        ? resolveExplicitVaultDbPath(options.dbPath)
+        : undefined) ??
       (options.storagePath && options.storagePath !== ":memory:"
-        ? path.join(options.storagePath, "episodic-timeline.sqlite3")
+        ? resolveStorageVaultDbPath(options.storagePath)
         : ":memory:");
     if (!this.path) {
       throw new Error("MISSING_TIMELINE_DATABASE_PATH");
@@ -824,6 +855,8 @@ export class EpisodicTimelineVault {
       return id;
     });
 
+    this.#maybeAutoPrune(ts);
+
     return {
       entryId,
       timestampMs: ts,
@@ -835,6 +868,7 @@ export class EpisodicTimelineVault {
 
   pruneExpired(nowMs?: number): TimelinePruneResult {
     this.#assertOpen();
+    this.#insertsSincePrune = 0;
     const effectiveNow = nowMs ?? this.#now();
     const cutoffTs = effectiveNow - this.#retentionMs;
 
@@ -961,26 +995,29 @@ export class EpisodicTimelineVault {
       Number.isFinite(options.lastSeconds) &&
       options.lastSeconds > 0
     ) {
+      const endInput = options.untilMs ?? options.end;
       explicitEndTs =
-        options.end !== undefined
-          ? parseTimeBound(options.end, "end", referenceNowMs)
+        endInput !== undefined
+          ? parseTimeBound(endInput, "end", referenceNowMs)
           : referenceNowMs;
       explicitStartTs = explicitEndTs - Math.round(options.lastSeconds * 1000);
       whereClauses.push("timestamp_ms >= ? AND timestamp_ms <= ?");
       bindings.push(explicitStartTs, explicitEndTs);
       rangeParts.push(`last ${options.lastSeconds}s`);
     } else {
-      if (options.start !== undefined) {
+      const startInput = options.sinceMs ?? options.start;
+      const endInput = options.untilMs ?? options.end;
+      if (startInput !== undefined) {
         explicitStartTs = parseTimeBound(
-          options.start,
+          startInput,
           "start",
           referenceNowMs,
         );
         whereClauses.push("timestamp_ms >= ?");
         bindings.push(explicitStartTs);
       }
-      if (options.end !== undefined) {
-        explicitEndTs = parseTimeBound(options.end, "end", referenceNowMs);
+      if (endInput !== undefined) {
+        explicitEndTs = parseTimeBound(endInput, "end", referenceNowMs);
         whereClauses.push("timestamp_ms <= ?");
         bindings.push(explicitEndTs);
       }
@@ -1023,7 +1060,9 @@ export class EpisodicTimelineVault {
       1,
       Math.floor(
         options.scanLimit ??
-          (hasExplicitIdWindow ? 2048 : DEFAULT_RECALL_SCAN_LIMIT),
+          (hasExplicitIdWindow
+            ? Math.max(2048, DEFAULT_RECALL_SCAN_LIMIT)
+            : DEFAULT_RECALL_SCAN_LIMIT),
       ),
     );
     const newestFirstRows = this.#sql
@@ -1329,6 +1368,7 @@ export class EpisodicTimelineVault {
 
   clearAll(): void {
     this.#assertOpen();
+    this.#insertsSincePrune = 0;
     this.#payloadCache.clear();
     this.#inTransaction(() => {
       this.#sql.exec("DELETE FROM frame_blobs; DELETE FROM entries;");
@@ -1397,7 +1437,15 @@ export class EpisodicTimelineVault {
       return Number(res.lastInsertRowid);
     });
     this.#rememberCachedPayload(id, payload);
+    this.#maybeAutoPrune(timestampMs);
     return id;
+  }
+
+  #maybeAutoPrune(referenceTs: number): void {
+    this.#insertsSincePrune += 1;
+    if (this.#insertsSincePrune >= AUTO_PRUNE_INSERT_INTERVAL) {
+      this.pruneExpired(referenceTs);
+    }
   }
 
   #rememberCachedPayload(id: number, payload: TimelineEntryPayload): void {

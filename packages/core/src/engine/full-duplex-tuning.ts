@@ -5,9 +5,11 @@ export type ReflectMode = "always" | "on_error" | "never";
 export interface FullDuplexRuntimeTuning {
   // Dual-gear
   readonly actionMaxTokens: number;
+  readonly fastTemperature: number;
   readonly reflexReasoningEffort: DualGearReasoningEffort;
   readonly reflexEnableThinking: boolean;
   readonly reflectMaxTokens: number;
+  readonly slowTemperature: number;
   readonly arbiterReasoningEffort: DualGearReasoningEffort;
   readonly arbiterEnableThinking: boolean;
   readonly reflectMode: ReflectMode;
@@ -39,19 +41,22 @@ export interface FullDuplexRuntimeTuning {
   readonly earlyActionMinChars: number;
   readonly earlyActionMaxPerUtterance: number;
 
-  // Arbiter shell probe
+  // Arbiter shell probe & companion receipts
   readonly allowSlowShell: boolean;
   readonly slowShellTimeoutMs: number;
   readonly slowMaxToolRounds: number;
+  readonly receiptTimeoutMs: number;
 }
 
 export const DEFAULT_FULL_DUPLEX_TUNING: Readonly<FullDuplexRuntimeTuning> =
   Object.freeze({
     // Dual-gear
     actionMaxTokens: 768,
+    fastTemperature: 0.1,
     reflexReasoningEffort: "none",
     reflexEnableThinking: false,
     reflectMaxTokens: 6144,
+    slowTemperature: 0.4,
     arbiterReasoningEffort: "low",
     arbiterEnableThinking: true,
     reflectMode: "always",
@@ -83,10 +88,11 @@ export const DEFAULT_FULL_DUPLEX_TUNING: Readonly<FullDuplexRuntimeTuning> =
     earlyActionMinChars: 3,
     earlyActionMaxPerUtterance: 5,
 
-    // Arbiter shell probe
+    // Arbiter shell probe & companion receipts
     allowSlowShell: true,
     slowShellTimeoutMs: 30_000,
     slowMaxToolRounds: 12,
+    receiptTimeoutMs: 5_000,
   });
 
 export function createFullDuplexTuning(

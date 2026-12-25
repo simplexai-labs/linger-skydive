@@ -545,7 +545,7 @@ final class SkydiveKitTests: XCTestCase {
             XCTAssertEqual(res.nackReason, "protected_app")
         }
 
-        XCTAssertFalse(SkydiveProtocolConstants.validNackReasons.contains("user_stop"))
+        XCTAssertTrue(SkydiveProtocolConstants.validNackReasons.contains("user_stop"))
         XCTAssertTrue(SkydiveProtocolConstants.validNackReasons.contains("escape_killswitch"))
         XCTAssertTrue(SkydiveProtocolConstants.validNackReasons.contains("user_takeover"))
     }

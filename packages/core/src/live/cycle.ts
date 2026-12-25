@@ -28,14 +28,22 @@ export function commandSignature(raw: string): string {
   return raw.trim().replace(/\s+/g, " ").toLowerCase();
 }
 
-// "查看一下" is a polite request. A single count ("点一次", "1 time")
-// must keep cycle detection enabled. Preserve explicit repetitions.
-const REPEAT_REQUEST_RE =
-  /\b(?:[2-9]|[1-9]\d+|two|three|four|five|six|seven|eight|nine|ten|several|multiple)\s+times\b|\btwice\b|\bthrice\b|\brepeat(?:edly)?\b|\bagain and again\b|\bkeep (?:pressing|clicking|scrolling|tapping)\b|(?:[2-9]|[1-9]\d+|[二两三四五六七八九十百千几多]|[十百千]一)\s*(?:次|遍|下(?!午|周|月|班))|重复|连续|一直/iu;
+const EN_REPEAT_REQUEST_RE =
+  /(?<!\b(?:last|past|previous|recent)\s+)\b(?:[2-9]|[1-9]\d+|two|three|four|five|six|seven|eight|nine|ten|several|multiple)\s+times\b|\btwice\b|\bthrice\b|\brepeat(?:edly)?\b|\bagain and again\b|\bkeep\s+(?:pressing|clicking|scrolling|tapping|typing|hitting|trying)\b|\b(?:click|press|tap)\s+again\b/iu;
+
+const ZH_REPEAT_ADVERB_RE =
+  /(?:\u91cd\u590d|\u8fde\u7eed|\u53cd\u590d|\u591a\u6b21|\u597d\u51e0\u6b21|\u4e00\u76f4\s*(?:\u70b9|\u6309|\u6572|\u51fb|\u6ed1|\u6eda|\u5237|\u62d6|\u62c9|\u8f93|\u6253|\u53d1|\u8bd5|\u9009|\u5f00|\u5173|\u5207|\u5f80|\u5411|\u91cd)|\u518d\s*(?:\u591a\s*)?(?:\u70b9|\u70b9\u51fb|\u6309|\u6572|\u6ed1|\u6eda|\u5237|\u8bd5|\u6765|\u8f93|\u6267\u884c|\u64cd\u4f5c|\u8fd0\u884c|\u91cd\u590d)\s*(?:[0-9\u4e00\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u51e0]+\s*)?(?:\u6b21|\u904d|\u4e0b))/u;
+
+const ZH_ACTION_MULTI_COUNT_RE =
+  /(?:\u70b9\u51fb|\u53cc\u51fb|\u70b9|\u6309\u4f4f|\u6309|\u6572|\u51fb|\u6ed1\u52a8|\u6ed1|\u6eda\u52a8|\u6eda|\u5237\u65b0|\u5237|\u62d6|\u62c9|\u8bd5|\u8f93\u5165|\u53d1\u9001|\u6267\u884c|\u64cd\u4f5c|\u5207\u6362|\u7ffb)\s*(?:[2-9]|[1-9]\d+|[\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u767e\u51e0\u591a]+|[二两三四五六七八九]?[十百][一二三四五六七八九])\s*(?:\u6b21|\u904d|\u4e0b)|(?<![\u7b2c\u524d\u4e0a])(?<!\u6700\u8fd1|\u8fc7\u53bb)(?:[2-9]|[1-9]\d+|[\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d\u5341\u51e0\u591a]+)\s*\u904d/u;
 
 /** True when the user explicitly asked for a repeated action. */
 export function isExplicitRepeatRequest(text: string): boolean {
-  return REPEAT_REQUEST_RE.test(text);
+  return (
+    EN_REPEAT_REQUEST_RE.test(text) ||
+    ZH_REPEAT_ADVERB_RE.test(text) ||
+    ZH_ACTION_MULTI_COUNT_RE.test(text)
+  );
 }
 
 /** Fixed-size window of the most recent step signatures. */

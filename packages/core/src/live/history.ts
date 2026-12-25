@@ -8,6 +8,7 @@
  */
 import {
   DEFAULT_RECALL_MAX_IMAGES,
+  DEFAULT_RECALL_SCAN_LIMIT,
   EpisodicTimelineVault,
   type EpisodicTimelineVaultOptions,
   type RecalledEntry,
@@ -26,7 +27,7 @@ import type {
 export interface LiveHistoryOptions {
   /** Full SQLite file path, or `:memory:` (default when `storagePath` is omitted). */
   readonly dbPath?: string;
-  /** Directory containing `episodic-timeline.sqlite3` and its key file. */
+  /** Directory containing `episodic-timeline.sqlite` (or legacy `.sqlite3`) and its key file. */
   readonly storagePath?: string;
   /** Optional explicit 32-byte AES-256-GCM key. */
   readonly key?: Uint8Array;
@@ -43,6 +44,7 @@ export type LiveRecallMode =
   | "time_range"
   | "last_duration"
   | "turns"
+  | "entries"
   | "seq"
   | "keyword";
 
@@ -53,6 +55,7 @@ export interface LiveRecallDirective {
   readonly endClock?: string;
   readonly lastSeconds?: number;
   readonly turns?: readonly [number, number];
+  readonly entries?: readonly [number, number];
   readonly seq?: readonly [number, number];
   readonly keyword?: string;
 }
@@ -94,25 +97,36 @@ interface FrameMetaRecord {
 }
 
 const RECALL_CMD_PREFIX = String.raw`(?:recall_history|search_history)`;
+const BARE_RECALL_RE = new RegExp(String.raw`^${RECALL_CMD_PREFIX}$`, "i");
+const DATE_TOKEN_SOURCE = String.raw`\d{4}-\d{2}-\d{2}`;
 const CLOCK_TOKEN_SOURCE = String.raw`\d{1,2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?`;
-const TIME_RANGE_RE = new RegExp(
-  String.raw`^${RECALL_CMD_PREFIX}\s+(${CLOCK_TOKEN_SOURCE})(?:\s*(?:\s+|-|\.\.|to)\s*)(${CLOCK_TOKEN_SOURCE})(?:\s+(.+))?$`,
+const DATETIME_TOKEN_SOURCE = String.raw`(?:${DATE_TOKEN_SOURCE}[ T]${CLOCK_TOKEN_SOURCE}|${DATE_TOKEN_SOURCE}|${CLOCK_TOKEN_SOURCE})`;
+const DATETIME_RANGE_RE = new RegExp(
+  String.raw`^${RECALL_CMD_PREFIX}\s+(${DATETIME_TOKEN_SOURCE})(?:\s*(?:-|\.\.|to)\s*|\s+)(${DATETIME_TOKEN_SOURCE})(?:\s+(.+))?$`,
+  "i",
+);
+const SINGLE_DATETIME_RE = new RegExp(
+  String.raw`^${RECALL_CMD_PREFIX}\s+(${DATETIME_TOKEN_SOURCE})(?:\s+(.+))?$`,
   "i",
 );
 const RELATIVE_DAY_RE = new RegExp(
   String.raw`^${RECALL_CMD_PREFIX}\s+(today|yesterday|今天|昨天)(?:\s+(.+))?$`,
   "i",
 );
-const LAST_DURATION_RE = new RegExp(
-  String.raw`^${RECALL_CMD_PREFIX}\s+last\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|m|min|mins|h|hr|hrs)(?:\s+(.+))?$`,
+const DURATION_RE = new RegExp(
+  String.raw`^${RECALL_CMD_PREFIX}\s+(?:last\s+)?(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)(?:\s+(.+))?$`,
   "i",
 );
 const TURNS_RANGE_RE = new RegExp(
-  String.raw`^${RECALL_CMD_PREFIX}\s+turns?\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$`,
+  String.raw`^${RECALL_CMD_PREFIX}\s+(?:turns?|steps?)\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$`,
+  "i",
+);
+const ENTRIES_RANGE_RE = new RegExp(
+  String.raw`^${RECALL_CMD_PREFIX}\s+(?:entries|entry)\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$`,
   "i",
 );
 const SEQ_RANGE_RE = new RegExp(
-  String.raw`^${RECALL_CMD_PREFIX}\s+seqs?\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$`,
+  String.raw`^${RECALL_CMD_PREFIX}\s+(?:seqs?|frames?)\s+#?(\d+)(?:\s*(?:-|\.\.|to)\s*#?(\d+))?(?:\s+(.+))?$`,
   "i",
 );
 const KEYWORD_ONLY_RE = new RegExp(
@@ -124,11 +138,23 @@ function stripWrappingQuotesOrTicks(text: string): string {
   let out = text.trim();
   if (
     (out.startsWith("`") && out.endsWith("`")) ||
-    (out.startsWith('"') && out.endsWith('"'))
+    (out.startsWith('"') && out.endsWith('"')) ||
+    (out.startsWith("'") && out.endsWith("'"))
   ) {
     out = out.slice(1, -1).trim();
   }
   return out;
+}
+
+function extractFirstDirectiveLine(raw: string): string {
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      continue;
+    }
+    return stripWrappingQuotesOrTicks(trimmed);
+  }
+  return "";
 }
 
 function cleanKeyword(raw: string | undefined): string | undefined {
@@ -139,6 +165,7 @@ function cleanKeyword(raw: string | undefined): string | undefined {
 
 function isValidClockToken(clock: string): boolean {
   const parts = clock.split(":");
+  if (parts.length < 2 || parts.length > 3) return false;
   const hours = Number(parts[0]);
   const minutes = Number(parts[1]);
   const secPart = parts[2]?.split(".")[0];
@@ -156,32 +183,74 @@ function isValidClockToken(clock: string): boolean {
   );
 }
 
+function isValidDateToken(dateStr: string): boolean {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!match) return false;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(year, month - 1, day);
+  return (
+    dt.getFullYear() === year &&
+    dt.getMonth() === month - 1 &&
+    dt.getDate() === day
+  );
+}
+
+function isValidDateTimeOrClockToken(token: string): boolean {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(token)) {
+    return isValidDateToken(token);
+  }
+  const dtMatch = /^(\d{4}-\d{2}-\d{2})[ T](.+)$/.exec(token);
+  if (dtMatch) {
+    return (
+      isValidDateToken(dtMatch[1] ?? "") &&
+      isValidClockToken(dtMatch[2] ?? "")
+    );
+  }
+  return isValidClockToken(token);
+}
+
 /**
- * Parses a `recall_history` directive emitted in `next_action_plan` (spec §6 / §10.2).
+ * Parses a `recall_history` / `search_history` directive emitted in `next_action_plan` (spec §6 / §10.2).
  *
  * Supported forms:
- * - `recall_history HH:MM:SS HH:MM:SS [keyword]`
- * - `recall_history last <N>m|<N>s [keyword]`
- * - `recall_history turns <A>-<B> [keyword]`
- * - `recall_history seq <A>-<B> [keyword]`
+ * - `recall_history` (bare -> last 300s)
+ * - `recall_history [last] <N>ms|s|m|h|d [keyword]`
+ * - `recall_history HH:MM[:SS] [HH:MM[:SS]] [keyword]`
+ * - `recall_history YYYY-MM-DD[ HH:MM[:SS]] [YYYY-MM-DD[ HH:MM[:SS]]] [keyword]`
+ * - `recall_history turns|steps <A>[-<B>] [keyword]`
+ * - `recall_history entries <A>[-<B>] [keyword]`
+ * - `recall_history seq|frames <A>[-<B>] [keyword]`
+ * - `recall_history "keyword"`
  */
 export function parseRecallDirective(
   plan: string,
 ): LiveRecallDirective | undefined {
-  const normalized = stripWrappingQuotesOrTicks(plan);
-  if (!normalized || normalized.includes("\n")) return undefined;
+  const normalized = extractFirstDirectiveLine(plan);
+  if (!normalized) return undefined;
 
-  const lastMatch = LAST_DURATION_RE.exec(normalized);
-  if (lastMatch) {
-    const amount = Number(lastMatch[1]);
-    const unit = (lastMatch[2] ?? "s").toLowerCase();
+  if (BARE_RECALL_RE.test(normalized)) {
+    return {
+      mode: "last_duration",
+      raw: normalized,
+      lastSeconds: 300,
+    };
+  }
+
+  const durationMatch = DURATION_RE.exec(normalized);
+  if (durationMatch) {
+    const amount = Number(durationMatch[1]);
+    const unit = (durationMatch[2] ?? "s").toLowerCase();
     if (!Number.isFinite(amount) || amount <= 0) return undefined;
     let factor = 1;
     if (unit === "ms") factor = 0.001;
     else if (unit.startsWith("m")) factor = 60;
     else if (unit.startsWith("h")) factor = 3600;
+    else if (unit.startsWith("d")) factor = 86_400;
     const lastSeconds = Math.max(1, Math.round(amount * factor));
-    const keyword = cleanKeyword(lastMatch[3]);
+    const keyword = cleanKeyword(durationMatch[3]);
     return {
       mode: "last_duration",
       raw: normalized,
@@ -204,6 +273,24 @@ export function parseRecallDirective(
       mode: "turns",
       raw: normalized,
       turns: [lo, hi],
+      ...(keyword !== undefined ? { keyword } : {}),
+    };
+  }
+
+  const entriesMatch = ENTRIES_RANGE_RE.exec(normalized);
+  if (entriesMatch) {
+    const a = Number(entriesMatch[1]);
+    const b = entriesMatch[2] !== undefined ? Number(entriesMatch[2]) : a;
+    if (!Number.isInteger(a) || !Number.isInteger(b) || a < 0 || b < 0) {
+      return undefined;
+    }
+    const lo = Math.max(1, Math.min(a, b));
+    const hi = Math.max(1, Math.max(a, b));
+    const keyword = cleanKeyword(entriesMatch[3]);
+    return {
+      mode: "entries",
+      raw: normalized,
+      entries: [lo, hi],
       ...(keyword !== undefined ? { keyword } : {}),
     };
   }
@@ -239,19 +326,42 @@ export function parseRecallDirective(
     };
   }
 
-  const timeMatch = TIME_RANGE_RE.exec(normalized);
-  if (timeMatch) {
-    const startClock = timeMatch[1] ?? "";
-    const endClock = timeMatch[2] ?? "";
-    if (!isValidClockToken(startClock) || !isValidClockToken(endClock)) {
+  const rangeMatch = DATETIME_RANGE_RE.exec(normalized);
+  if (rangeMatch) {
+    const startToken = rangeMatch[1] ?? "";
+    let endToken = rangeMatch[2] ?? "";
+    if (
+      isValidDateTimeOrClockToken(startToken) &&
+      isValidDateTimeOrClockToken(endToken)
+    ) {
+      const startDatePrefix = /^(\d{4}-\d{2}-\d{2})[ T]/.exec(startToken)?.[1];
+      if (startDatePrefix && isValidClockToken(endToken)) {
+        endToken = `${startDatePrefix} ${endToken}`;
+      }
+      const keyword = cleanKeyword(rangeMatch[3]);
+      return {
+        mode: "time_range",
+        raw: normalized,
+        startClock: startToken,
+        endClock: endToken,
+        ...(keyword !== undefined ? { keyword } : {}),
+      };
+    }
+  }
+
+  const singleDtMatch = SINGLE_DATETIME_RE.exec(normalized);
+  if (singleDtMatch?.[1]) {
+    const singleToken = singleDtMatch[1];
+    if (!isValidDateTimeOrClockToken(singleToken)) {
       return undefined;
     }
-    const keyword = cleanKeyword(timeMatch[3]);
+    const keyword = cleanKeyword(singleDtMatch[2]);
+    const isDateOnly = /^\d{4}-\d{2}-\d{2}$/.test(singleToken);
     return {
       mode: "time_range",
       raw: normalized,
-      startClock,
-      endClock,
+      startClock: singleToken,
+      ...(isDateOnly ? { endClock: singleToken } : {}),
       ...(keyword !== undefined ? { keyword } : {}),
     };
   }
@@ -259,12 +369,16 @@ export function parseRecallDirective(
   const keywordMatch = KEYWORD_ONLY_RE.exec(normalized);
   if (keywordMatch?.[1]) {
     const rawArg = keywordMatch[1].trim();
-    // Reject malformed bare numeric clock ranges or empty arguments so invalid
-    // clock syntax like `recall_history 25:99 26:00` still fails cleanly.
-    if (/^\d{1,2}:\d{2}/.test(rawArg)) {
+    // Reject malformed bare numeric clock/date ranges so invalid syntax like
+    // `recall_history 25:99 26:00` or `recall_history 2026-99-99` fails cleanly.
+    if (/^\d{1,2}:\d{2}/.test(rawArg) || /^\d{4}-\d{2}-\d{2}/.test(rawArg)) {
       return undefined;
     }
-    if (/^(?:turns?|seqs?|last)(?:\s|$)/i.test(rawArg)) {
+    if (
+      /^(?:turns?|steps?|entries|entry|seqs?|frames?|last)(?:\s|$)/i.test(
+        rawArg,
+      )
+    ) {
       return undefined;
     }
     const keyword = cleanKeyword(rawArg);
@@ -651,6 +765,21 @@ export class LiveHistory {
         });
         break;
       }
+      case "entries": {
+        const [entryLo, entryHi] = directive.entries ?? [1, 1];
+        result = this.#vault.recallWindow({
+          entryRange: [entryLo, entryHi],
+          ...(directive.keyword !== undefined
+            ? { keyword: directive.keyword }
+            : {}),
+          maxImages,
+          ...(options.maxEntries !== undefined
+            ? { maxEntries: options.maxEntries }
+            : {}),
+          nowMs,
+        });
+        break;
+      }
       case "seq": {
         const [seqLo, seqHi] = directive.seq ?? [0, 0];
         const entrySpan = this.#resolveSeqEntrySpan(seqLo, seqHi);
@@ -692,7 +821,7 @@ export class LiveHistory {
           ...(options.maxEntries !== undefined
             ? { maxEntries: options.maxEntries }
             : {}),
-          scanLimit: 500,
+          scanLimit: DEFAULT_RECALL_SCAN_LIMIT,
           nowMs,
         });
         break;
