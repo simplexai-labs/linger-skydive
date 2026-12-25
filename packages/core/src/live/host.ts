@@ -4109,11 +4109,15 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#server.sendJson("computer.label.updated", {
               state: "listening",
               label:
-                event.reason === "control_target_changed"
-                  ? "窗口已变化，控制已暂停"
-                  : event.reason === "motion_unconfirmed"
-                    ? "未确认移动，控制已暂停"
-                    : "控制已暂停，等待指令",
+                event.reason === "control_rebind_failed"
+                  ? "画面更新中，暂时无法确认控制窗口"
+                  : event.reason === "control_ambiguous"
+                    ? "未确认控制方式，请再说一次"
+                    : event.reason === "control_target_changed"
+                      ? "无法确认当前窗口，控制已暂停"
+                      : event.reason === "motion_unconfirmed"
+                        ? "未确认移动，控制已暂停"
+                        : "控制已暂停，等待指令",
             });
           }
           if (this.#currentCollectorTaskId === event.taskId) {

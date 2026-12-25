@@ -138,6 +138,50 @@ function decodeJpegSafe(jpeg: Uint8Array): DecodedRgbaImage | undefined {
   }
 }
 
+// Require a stable local target even when animation elsewhere changes the
+// frame. Normalized points always refer to the full active-display image.
+export function stablePoint(
+  before: LiveFrame,
+  after: LiveFrame,
+  x: number,
+  y: number,
+): boolean {
+  if (
+    !(x > 0 && y > 0 && x < 1 && y < 1) ||
+    before.width !== after.width ||
+    before.height !== after.height
+  )
+    return false;
+  if (before === after) return true;
+  const a = decodeJpegSafe(before.jpeg),
+    b = decodeJpegSafe(after.jpeg);
+  if (
+    !a ||
+    !b ||
+    a.width !== before.width ||
+    b.width !== a.width ||
+    a.height !== before.height ||
+    b.height !== a.height
+  )
+    return false;
+  const cx = Math.floor(x * a.width),
+    cy = Math.floor(y * a.height);
+  if (cx < 12 || cy < 12 || cx + 12 >= a.width || cy + 12 >= a.height)
+    return false;
+  let changed = 0;
+  for (let j = cy - 12; j <= cy + 12; j++)
+    for (let i = cx - 12; i <= cx + 12; i++) {
+      const k = (j * a.width + i) * 4;
+      for (let channel = 0; channel < 3; channel++) {
+        if (Math.abs(a.data[k + channel]! - b.data[k + channel]!) > 25) {
+          changed++;
+          break;
+        }
+      }
+    }
+  return changed <= 25;
+}
+
 function encodeRgbaToJpeg(
   image: DecodedRgbaImage,
   quality: number,

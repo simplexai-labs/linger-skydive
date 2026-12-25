@@ -372,7 +372,7 @@ function question(
 
 // The provider already calibrates its probabilities. Never softmax its raw
 // logits a second time. Reordering tests for slot bias, not label ambiguity.
-function validDistribution(
+export function validDistribution(
   criteria: Record<string, string>,
   p: Record<string, number>,
 ) {
@@ -589,9 +589,43 @@ export class DecisionCascade {
     return obs;
   }
 
-  canRefreshControl(frame: LiveFrame): boolean {
+  // An AX snapshot of the *original* image remains useful for identity
+  // comparison when capture overtakes the scan. It cannot authorize a key.
+  private originalControlWindow(frame: LiveFrame) {
     const obs = this.controlObservation(frame);
-    return !!obs && obs.meta.seq > frame.companionSeq;
+    if (
+      !obs ||
+      !frame.capturePid ||
+      obs.ax.frame_seq !== frame.companionSeq ||
+      obs.meta.seq < frame.companionSeq ||
+      obs.meta.seq - frame.companionSeq > 3
+    )
+      return;
+    return this.controlWindow(frame, obs);
+  }
+
+  controlAnchor(frame: LiveFrame) {
+    const target = this.originalControlWindow(frame);
+    return target && target.display === frame.activeDisplayId
+      ? target.scope
+      : undefined;
+  }
+
+  canRefreshControl(frame: LiveFrame, expected: string): boolean {
+    const obs = this.controlObservation(frame);
+    if (
+      !obs ||
+      obs.meta.seq <= frame.companionSeq ||
+      obs.meta.seq - frame.companionSeq > 3 ||
+      obs.ax.frame_seq > obs.meta.seq
+    )
+      return false;
+    const target = this.controlWindow(frame, obs);
+    return (
+      !!target &&
+      target.display === frame.activeDisplayId &&
+      target.scope === expected
+    );
   }
 
   // Keep only an in-memory identity, never share titles or AX values with
@@ -600,8 +634,14 @@ export class DecisionCascade {
     if (!frame.capturePid || frame.secureInput || !frame.activeDisplayId)
       return;
     await this.align?.(frame, signal, 170);
+    if (!signal.aborted) return this.currentControlScope(frame, expected);
+  }
+
+  // Repeat all focus and privacy checks after synchronous command listeners.
+  // An editable field can gain focus without changing the window identity.
+  currentControlScope(frame: LiveFrame, expected?: string) {
     const obs = this.controlObservation(frame);
-    if (!obs || signal.aborted) return;
+    if (!obs || !frame.capturePid || !frame.activeDisplayId) return;
     // Animated surfaces keep capturing while AX scans the requested image.
     // Only an already bound keyboard session may follow newer frames, and
     // only with an observation at least as new as the one requested.
@@ -624,16 +664,7 @@ export class DecisionCascade {
   // The pointer can be on a different monitor from the focused window.
   // An AX PID alone is not evidence that the image contains the owner.
   controlDestination(frame: LiveFrame) {
-    const obs = this.controlObservation(frame);
-    if (
-      !obs ||
-      !frame.capturePid ||
-      obs.ax.frame_seq !== frame.companionSeq ||
-      obs.meta.seq < frame.companionSeq ||
-      obs.meta.seq - frame.companionSeq > 3
-    )
-      return;
-    const target = this.controlWindow(frame, obs);
+    const target = this.originalControlWindow(frame);
     if (target && target.display !== frame.activeDisplayId) return target;
   }
 

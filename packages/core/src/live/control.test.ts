@@ -15,7 +15,8 @@ import type {
   AxElementsData,
 } from "../protocol/types.js";
 import type { LiveFrame } from "./types.js";
-import { estimateTranslation } from "./frames.js";
+import { LiveTriggerRouter } from "./triggers.js";
+import { estimateTranslation, stablePoint } from "./frames.js";
 
 function scene(seq: number, shift = 0, vertical = 0): LiveFrame {
   const width = 256,
@@ -661,6 +662,10 @@ describe("bounded control through ordinary desktop inputs", () => {
       meta: { ...meta, seq: 3 },
       ax,
     }));
+    expect(ahead.controlAnchor(scene(2))).toBe(bound);
+    expect(ahead.canRefreshControl(scene(2), bound!)).toBe(true);
+    expect(ahead.canRefreshControl(scene(2), "different")).toBe(false);
+    expect(ahead.controlAnchor(scene(3))).toBeUndefined();
     expect(await ahead.controlScope(scene(2), s)).toBeUndefined();
     expect(await ahead.controlScope(scene(2), s, bound)).toBe(bound);
     expect(await ahead.controlScope(scene(2), s, "new window")).toBeUndefined();
@@ -693,6 +698,9 @@ describe("bounded control through ordinary desktop inputs", () => {
         { ...ax.elements[0]!, role: "AXTextField", is_focused_editable: true },
       ],
     };
+    expect(c.currentControlScope(scene(2), bound)).toBeUndefined();
+    expect(c.controlAnchor(scene(2))).toBeUndefined();
+    expect(ahead.canRefreshControl(scene(2), bound!)).toBe(false);
     expect(await c.controlScope(scene(2), s)).toBeUndefined();
     expect(await c.controlScope(scene(3), s)).toBeUndefined();
   });
@@ -803,7 +811,7 @@ it("preempts an in-flight autonomous plan on a voice correction through LiveLoop
       async releaseAll() {},
       async execute(command, f, s) {
         expect(command.ownerPid).toBe(42);
-        return io.execute(command, f!, 1, s);
+        return io.execute(command, f!, 1, s, "surface1");
       },
     },
   });
@@ -838,4 +846,247 @@ it("preempts an in-flight autonomous plan on a voice correction through LiveLoop
   } finally {
     await loop.close();
   }
+});
+
+describe("control authority across final speech and fresh frames", () => {
+  it("keeps delegation below WAIT/ACT/STOP and out of a pending query", () => {
+    const router = new LiveTriggerRouter({});
+    const commit = vi.fn(),
+      score = vi.fn();
+    router.routeFinal("搜索一下", () => "one", score, commit);
+    router.onSpeechHold();
+    router.onUtteranceStart();
+    router.routeFinal("请你自己自由地移动", () => "one", score, commit);
+    router.routeFinal("我接管", () => "one", score, commit);
+    expect(commit.mock.calls.map(([s]) => s.kind)).toEqual([
+      "WAIT",
+      "ACT",
+      "STOP",
+    ]);
+    expect(commit.mock.calls[1]?.[0].text).toBe("请你自己自由地移动");
+    expect(score).not.toHaveBeenCalled();
+  });
+  it("parses repeated short gestures and complete handoff clauses only", () => {
+    expect(controlIntent("向右移动一点向右移动一点")).toMatchObject({
+      directions: ["right"],
+      ms: 220,
+    });
+    expect(controlIntent("你自己开始移动，自己走动吧")).toEqual({
+      kind: "auto",
+    });
+    for (const s of [
+      "自己选择一个",
+      "自己慢慢移动窗口",
+      "输入自己自由移动",
+      "别自己慢慢走动",
+      "自己随意走位吗",
+      "如果你自己随意移动",
+      "你自己来回走动，发消息",
+      "向右走一点再删除",
+    ])
+      expect(controlIntent(s, true)).toBeUndefined();
+  });
+  it("only sends a closed cue to JEV and keeps planning after a confirmed segment", async () => {
+    const { run, io, events } = rig();
+    io.score = vi.fn(async (q) => {
+      expect(q.state).toEqual({ app: "连续控制", goal: "你自己自由移动" });
+      return { choice: "auto", probabilities: { auto: 0.95, plan: 0.05 } };
+    });
+    await run("请你自己开始自由地移动吧");
+    expect(io.score).toHaveBeenCalledTimes(1);
+    expect(events).toEqual(["fast", "hold_key left 350", "fast"]);
+    await run("向右走");
+    expect(io.score).toHaveBeenCalledTimes(1);
+  });
+  it("falls back through constrained Fast and Slow without allowing text to execute", async () => {
+    const { run, io, events } = rig();
+    io.score = async () => ({
+      choice: "auto",
+      probabilities: { auto: 1, plan: 1 },
+    });
+    io.model.streamFast = async function* (messages) {
+      if (typeof messages[1]?.content === "string") {
+        events.push("fast cue");
+        yield "hold_key a 900";
+      } else {
+        events.push("vision");
+        yield '{"scene":"inactive"}';
+      }
+    };
+    io.model.completeSlow = async () => {
+      events.push("slow cue");
+      return { content: "auto", elapsedMs: 1 };
+    };
+    await run("你自己随意移动");
+    expect(events).toEqual(["fast cue", "slow cue", "vision"]);
+  });
+  it.each(["reject", "interrupt", "window"])(
+    "denies a %s during an ambiguous handoff",
+    async (kind) => {
+      const { run, io, events, change, session } = rig();
+      io.score = async () => {
+        if (kind === "interrupt") session.yieldControl();
+        if (kind === "window") change();
+        return kind === "reject"
+          ? { choice: "plan", probabilities: { auto: 0, plan: 1 } }
+          : { choice: "auto", probabilities: { auto: 1, plan: 0 } };
+      };
+      const result = await run("自己灵活走动");
+      expect(result?.status).toBe(
+        kind === "interrupt" ? "superseded" : "paused",
+      );
+      expect(events).toEqual([]);
+      expect(session.mode).not.toBe("autonomous");
+    },
+  );
+  it("preserves the autonomous deadline across a spoken correction", async () => {
+    const { run, io, session, events } = rig();
+    let now = io.frames.latest()!.ts;
+    io.now = () => now;
+    io.model.streamFast = async function* () {
+      session.interrupt();
+      yield '{"status":"wait"}';
+    };
+    await run("自己移动");
+    now += 89970;
+    const latest = io.frames.latest;
+    io.frames.latest = () => ({ ...latest()!, ts: now });
+    const result = await session.run(
+      "向左走",
+      io.frames.latest(),
+      io,
+      new AbortController().signal,
+    );
+    expect(result?.reason).toBe("control_budget");
+    expect(events).toEqual([]);
+  });
+  it.each([
+    "same",
+    "window",
+    "generation",
+    "screen",
+    "pid",
+    "secure",
+    "age",
+    "geometry",
+    "lost",
+    "unanchored",
+  ])(
+    "requires the original identity and a fresh pair after a %s capture race",
+    async (kind) => {
+      const { run, io, events } = rig();
+      const next = scene(2);
+      if (kind === "generation") next.frameGen++;
+      if (kind === "screen") next.activeDisplayId = 4;
+      if (kind === "pid") next.capturePid = 333;
+      if (kind === "secure") next.secureInput = true;
+      if (kind === "age") next.ts -= 2500;
+      if (kind === "geometry") next.width++;
+      io.anchor = () => (kind === "unanchored" ? undefined : "A");
+      io.canRefresh = () => true;
+      io.frames.latest = () => next;
+      io.scope = async (f) =>
+        f.seq === 1 || kind === "lost"
+          ? undefined
+          : kind === "window"
+            ? "B"
+            : "A";
+      const result = await run("向左移动");
+      if (kind === "same") expect(events).toEqual(["hold_key left 550"]);
+      else {
+        expect(events).toEqual([]);
+        expect(result?.status).toBe("paused");
+      }
+    },
+  );
+  it("does not let an old control session follow a new frame generation", async () => {
+    const { run, io, events } = rig();
+    await run("听我指挥");
+    io.frames.latest()!.frameGen++;
+    expect((await run("向上走"))?.reason).toBe("control_target_changed");
+    expect(events).toEqual([]);
+  });
+  it("gates an explicit entry on two fresh observations and rechecks the scene after the click", async () => {
+    const { run, io, events } = rig();
+    const first = io.frames.latest()!;
+    let current = first;
+    const start =
+      '{"surface":"interactive","scene":"entry","free":true,"label":"Start","x":500,"y":450}';
+    io.entryPoint = (_f, x, y) => [x * 1000, y * 1000];
+    io.frames.latest = () => current;
+    io.frames.waitFresh = async () => {
+      current = {
+        ...current,
+        companionSeq: current.companionSeq + 1,
+        ts: Date.now(),
+      };
+      return { frame: current, fresh: true };
+    };
+    io.model.streamFast = async function* () {
+      events.push("visual");
+      yield !events.includes("click")
+        ? start
+        : events.includes("hold_key")
+          ? '{"scene":"ended"}'
+          : '{"surface":"interactive","scene":"active","axis":"left"}';
+    };
+    io.execute = async (command) => {
+      events.push(command.verb);
+      if (command.verb === "click")
+        expect(command.args).toMatchObject({ x: 500, y: 450 });
+      current = scene(current.companionSeq + 1, events.length * 8);
+      return {
+        ok: true,
+        command,
+        startedAt: current.ts,
+        finishedAt: current.ts,
+      };
+    };
+    await run("请直接开始玩吧");
+    expect(events).toEqual([
+      "visual",
+      "visual",
+      "click",
+      "visual",
+      "hold_key",
+      "visual",
+    ]);
+  });
+  it.each([
+    "implicit",
+    "paid",
+    "shifted",
+    "label",
+    "bounds",
+    "stale",
+    "changed",
+  ])("refuses an %s entry proposal", async (kind) => {
+    const { run, io, events } = rig();
+    let current = io.frames.latest()!;
+    io.entryPoint = () => (kind === "bounds" ? undefined : [130, 80]);
+    io.frames.latest = () => current;
+    io.frames.waitFresh = async () => {
+      if (kind !== "stale")
+        current =
+          kind === "changed" ? scene(2, 40) : { ...current, companionSeq: 2 };
+      return { frame: current, fresh: true };
+    };
+    let n = 0;
+    io.model.streamFast = async function* () {
+      n++;
+      yield JSON.stringify({
+        surface: "interactive",
+        scene: "entry",
+        free: kind !== "paid",
+        label: kind === "label" ? "Buy" : "Start",
+        x: 500,
+        y: kind === "shifted" && n === 2 ? 600 : 450,
+      });
+    };
+    expect(
+      (await run(kind === "implicit" ? "自己移动" : "开始玩"))?.status,
+    ).toBe("paused");
+    expect(events).toEqual([]);
+    expect(stablePoint(scene(1), scene(2, 40), 0.5, 0.45)).toBe(false);
+  });
 });

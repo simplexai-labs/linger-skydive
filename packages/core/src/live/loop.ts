@@ -17,7 +17,10 @@ import {
   type DecisionCascade,
 } from "./decision-cascade.js";
 import type { VoiceLaunch } from "../voice/launch-guard.js";
-import type { ResolvedCoordinateSpace } from "../display/composition.js";
+import {
+  projectActivePoint,
+  type ResolvedCoordinateSpace,
+} from "../display/composition.js";
 import type { SkydiveMode } from "../protocol/types.js";
 import {
   SignatureWindow,
@@ -2072,7 +2075,16 @@ export class LiveLoop {
             });
             return { frame: next, scope: target.scope };
           },
-          canRefresh: (f) => cascade.canRefreshControl(f),
+          entryPoint: (f, x, y) => {
+            const space = this.#getCoordinateSpace();
+            const point = projectActivePoint(f, x, y, space);
+            return f.activeDisplayRect &&
+              cascade.windowGuard(f, space)(...point)
+              ? point
+              : undefined;
+          },
+          anchor: (f) => cascade.controlAnchor(f),
+          canRefresh: (f, expected) => cascade.canRefreshControl(f, expected),
           allowed: () => {
             const allowed =
               this.#controlEnabled() &&
@@ -2095,10 +2107,13 @@ export class LiveLoop {
               taskId: handle.taskId,
               ...fields,
             }),
-          execute: async (command, frame, step, controlSignal) => {
+          execute: async (command, frame, step, controlSignal, scope) => {
             this.#beginCascadeStep?.();
             controlSignal.throwIfAborted();
-            const target = this.#cascade?.windowIdentity();
+            const guard =
+              command.verb === "click"
+                ? cascade.windowGuard(frame, this.#getCoordinateSpace())
+                : undefined;
             onFirstAction(this.#clock());
             this.#emit({
               type: "command.dispatched",
@@ -2111,7 +2126,12 @@ export class LiveLoop {
               command,
               frame,
               controlSignal,
-              () => !!target && target === this.#cascade?.windowIdentity(),
+              () =>
+                !!scope &&
+                scope === cascade.currentControlScope(frame, scope) &&
+                (!guard ||
+                  (this.#frames.latest()?.companionSeq === frame.companionSeq &&
+                    guard(Number(command.args.x), Number(command.args.y)))),
             );
             this.#lastActionFinishedAt = result.finishedAt;
             this.#history.recordActionResult(step, result);
