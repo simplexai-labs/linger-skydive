@@ -8,10 +8,12 @@ import {
   discoverLingerHomeInventory,
 } from "./linger-home.js";
 import {
+  autoDiscoverWinCompanionExe,
   buildStandaloneProvision,
   createDefaultStandaloneConfig,
   formatStartupSummary,
   loadStandaloneConfig,
+  resolveStandalonePythonBin,
   resolveStandaloneSourceMode,
   saveStandaloneConfig,
 } from "./standalone.js";
@@ -160,5 +162,27 @@ describe("standalone CLI auto-detection (.simplexai vs standalone local voice)",
     expect(gptVoice.voiceMode).toBe("xai-live");
     expect(gptVoice.realtimeConfig?.provider).toBe("openai");
     expect(gptVoice.realtimeConfig?.apiKey).toBe("sk-gpt-live");
+  });
+
+  it("discovers Windows skydive-helper.exe and Windows embedded python.exe cleanly", () => {
+    const dir = makeTempDir("skydive-win-standalone-");
+    const fakeHelper = path.join(dir, "skydive-helper.exe");
+    writeFileSync(fakeHelper, "MZ", "utf8");
+    expect(autoDiscoverWinCompanionExe({}, "darwin", [fakeHelper])).toBeUndefined();
+    expect(
+      autoDiscoverWinCompanionExe({ SKYDIVE_WIN_HELPER: fakeHelper }, "win32"),
+    ).toBe(fakeHelper);
+    expect(autoDiscoverWinCompanionExe({}, "win32", [fakeHelper])).toBe(
+      fakeHelper,
+    );
+
+    const pyDir = path.join(dir, "tools", "python", "3.12", "python");
+    mkdirSync(pyDir, { recursive: true });
+    const winPy = path.join(pyDir, "python.exe");
+    writeFileSync(winPy, "MZ", "utf8");
+    expect(resolveStandalonePythonBin(dir, "win32")).toBe(winPy);
+    expect(
+      resolveStandalonePythonBin(makeTempDir("skydive-nopy-"), "win32"),
+    ).toBe("python");
   });
 });

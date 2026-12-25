@@ -294,6 +294,36 @@ async function main() {
   const bundleFile = await bundleRuntime(runtimeDir);
   const nativeMeta = stageNative(opts, nativeDir);
 
+  const voiceScriptSrc = path.join(ROOT, "scripts", "standalone-voice.py");
+  if (existsSync(voiceScriptSrc)) {
+    const scriptsOutDir = path.join(opts.outDir, "scripts");
+    mkdirSync(scriptsOutDir, { recursive: true });
+    cpSync(voiceScriptSrc, path.join(scriptsOutDir, "standalone-voice.py"));
+  }
+
+  if (opts.target === "win32-x64") {
+    const vbs = [
+      'Set fso = CreateObject("Scripting.FileSystemObject")',
+      'Set sh = CreateObject("WScript.Shell")',
+      "root = fso.GetParentFolderName(WScript.ScriptFullName)",
+      'nodeExe = "node.exe"',
+      'pfNode = sh.ExpandEnvironmentStrings("%ProgramFiles%\\nodejs\\node.exe")',
+      'lingerNode = sh.ExpandEnvironmentStrings("%LOCALAPPDATA%\\Programs\\Linger\\resources\\runtime\\bin\\node.exe")',
+      "If fso.FileExists(pfNode) Then",
+      "  nodeExe = pfNode",
+      "ElseIf fso.FileExists(lingerNode) Then",
+      "  nodeExe = lingerNode",
+      "End If",
+      'logDir = sh.ExpandEnvironmentStrings("%USERPROFILE%\\.linger-skydive")',
+      "If Not fso.FolderExists(logDir) Then fso.CreateFolder(logDir)",
+      'cmd = "cmd.exe /c """"" & nodeExe & """ """ & root & "\\runtime\\linger-skydive.mjs"" standalone >>""" & logDir & "\\standalone.log"" 2>&1"""',
+      "sh.CurrentDirectory = root",
+      "sh.Run cmd, 0, False",
+      "",
+    ].join("\r\n");
+    writeFileSync(path.join(opts.outDir, "LingerSkydive.vbs"), vbs, "utf8");
+  }
+
   const manifest = {
     schemaVersion: 1,
     name: "linger-skydive",

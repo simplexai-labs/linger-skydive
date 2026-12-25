@@ -182,7 +182,13 @@ unsafe fn keyboard(
         match esc_detector.on_escape_key(is_break, Instant::now()) {
             EscapeOutcome::Ignored => {}
             EscapeOutcome::SingleEscape => {
-                let _ = tx.try_send(("launcher.event", json!({"action":"escape"})));
+                // When our own capsule editor is foregrounded, let its Win32 `WM_KEYDOWN`
+                // handle single-Esc so active Chinese/IME composition can cancel pre-edit
+                // without prematurely closing the capsule.
+                let fg = GetForegroundWindow();
+                if !is_hwnd_exempt(fg, exempt_hwnd.load(Ordering::SeqCst)) {
+                    let _ = tx.try_send(("launcher.event", json!({"action":"escape"})));
+                }
             }
             EscapeOutcome::DoubleEscapeKillswitch => {
                 if let Ok(mut ret) = return_pos.lock() {

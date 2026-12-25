@@ -3,6 +3,7 @@ import {
   chmodSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   writeFileSync,
 } from "node:fs";
@@ -12,6 +13,7 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import {
   LiveSkydiveHost,
+  StdioCompanionTransport,
   buildProvisionModelConfig,
   buildProvisionVoiceConfig,
   closeAllCodexAppServers,
@@ -31,12 +33,48 @@ import {
 } from "./linger-home.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
+const BUNDLE_ROOT = path.resolve(HERE, "..");
 const REPO_ROOT = path.resolve(HERE, "../../..");
-const STANDALONE_VOICE_SCRIPT = path.join(
-  REPO_ROOT,
-  "scripts",
-  "standalone-voice.py",
-);
+
+export function resolveStandaloneVoiceScript(): string {
+  const candidates = [
+    path.join(BUNDLE_ROOT, "scripts", "standalone-voice.py"),
+    path.join(REPO_ROOT, "scripts", "standalone-voice.py"),
+  ];
+  return candidates.find((p) => existsSync(p)) ?? candidates[1]!;
+}
+
+export function resolveStandalonePythonBin(
+  lingerHomeDir = defaultLingerHomeDir(),
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const toolsPyRoot = path.join(lingerHomeDir, "tools", "python");
+  if (existsSync(toolsPyRoot)) {
+    try {
+      for (const entry of readdirSync(toolsPyRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const candidates =
+          platform === "win32"
+            ? [path.join(toolsPyRoot, entry.name, "python", "python.exe")]
+            : [
+                path.join(
+                  toolsPyRoot,
+                  entry.name,
+                  "python",
+                  "bin",
+                  "python3.12",
+                ),
+                path.join(toolsPyRoot, entry.name, "python", "bin", "python3"),
+              ];
+        const found = candidates.find((p) => existsSync(p));
+        if (found) return found;
+      }
+    } catch {
+      // ignore and fall back to system python
+    }
+  }
+  return platform === "win32" ? "python" : "python3";
+}
 
 export type StandaloneSourceMode = "linger-home" | "standalone";
 export type StandaloneVoiceBackend =
@@ -271,8 +309,10 @@ export function formatStartupSummary(options: {
 
 export function queryStandaloneVoiceStatus(
   root = defaultStandaloneRoot(),
+  lingerHomeDir = defaultLingerHomeDir(),
 ): Promise<StandaloneVoiceStatus> {
-  if (!existsSync(STANDALONE_VOICE_SCRIPT)) {
+  const scriptPath = resolveStandaloneVoiceScript();
+  if (!existsSync(scriptPath)) {
     return Promise.resolve({
       ready: false,
       venvReady: false,
@@ -281,11 +321,12 @@ export function queryStandaloneVoiceStatus(
       modelDir: path.join(root, "models", "sensevoice"),
     });
   }
+  const pyBin = resolveStandalonePythonBin(lingerHomeDir);
   return new Promise((resolve) => {
     execFile(
-      "python3",
-      [STANDALONE_VOICE_SCRIPT, "--root", root, "--status"],
-      { timeout: 10_000 },
+      pyBin,
+      [scriptPath, "--root", root, "--status"],
+      { timeout: 10_000, windowsHide: true },
       (err, stdout) => {
         if (err) {
           resolve({
@@ -315,19 +356,21 @@ export function queryStandaloneVoiceStatus(
 
 export function runSetupStandaloneVoice(
   root = defaultStandaloneRoot(),
+  lingerHomeDir = defaultLingerHomeDir(),
 ): Promise<{ readonly ok: boolean; readonly detail: string }> {
-  if (!existsSync(STANDALONE_VOICE_SCRIPT)) {
+  const scriptPath = resolveStandaloneVoiceScript();
+  if (!existsSync(scriptPath)) {
     return Promise.resolve({
       ok: false,
-      detail: `Missing script: ${STANDALONE_VOICE_SCRIPT}`,
+      detail: `Missing script: ${scriptPath}`,
     });
   }
+  const pyBin = resolveStandalonePythonBin(lingerHomeDir);
   return new Promise((resolve) => {
-    const child = spawn(
-      "python3",
-      [STANDALONE_VOICE_SCRIPT, "--root", root, "--setup"],
-      { stdio: ["ignore", "pipe", "pipe"] },
-    );
+    const child = spawn(pyBin, [scriptPath, "--root", root, "--setup"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
     let out = "";
     let err = "";
     child.stdout?.on("data", (d: Buffer) => {
@@ -369,11 +412,18 @@ async function startManagedStandaloneAsr(
   root: string,
   status: StandaloneVoiceStatus,
 ): Promise<ManagedLocalAsr | undefined> {
-  if (!status.ready || !existsSync(status.venvPython)) return undefined;
+  const scriptPath = resolveStandaloneVoiceScript();
+  if (
+    !status.ready ||
+    !existsSync(status.venvPython) ||
+    !existsSync(scriptPath)
+  ) {
+    return undefined;
+  }
   const child = spawn(
     status.venvPython,
-    [STANDALONE_VOICE_SCRIPT, "--root", root, "--serve", "--port", "0"],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    [scriptPath, "--root", root, "--serve", "--port", "0"],
+    { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
   );
   return await new Promise<ManagedLocalAsr | undefined>((resolve) => {
     let buf = "";
@@ -569,6 +619,7 @@ export function buildStandaloneProvision(options: {
 function autoDiscoverMacCompanionApp(): string | undefined {
   if (process.platform !== "darwin") return undefined;
   const candidates = [
+    path.join(BUNDLE_ROOT, "native", "LingerSkydive.app"),
     path.join(
       REPO_ROOT,
       "native",
@@ -586,6 +637,52 @@ function autoDiscoverMacCompanionApp(): string | undefined {
       "LingerSkydiveOverlay.app",
     ),
     "/Applications/Linger.app/Contents/Resources/skydive/native/LingerSkydive.app",
+  ];
+  return candidates.find((p) => existsSync(p));
+}
+
+export function autoDiscoverWinCompanionExe(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  extraCandidates: readonly string[] = [],
+): string | undefined {
+  if (platform !== "win32") return undefined;
+  const fromEnv = env.SKYDIVE_WIN_HELPER?.trim();
+  const localAppData = env.LOCALAPPDATA?.trim();
+  const candidates = [
+    ...(fromEnv ? [path.resolve(fromEnv)] : []),
+    ...extraCandidates,
+    path.join(BUNDLE_ROOT, "native", "skydive-helper.exe"),
+    path.join(
+      REPO_ROOT,
+      "native",
+      "windows",
+      "target",
+      "x86_64-pc-windows-msvc",
+      "release",
+      "skydive-helper.exe",
+    ),
+    path.join(
+      REPO_ROOT,
+      "native",
+      "windows",
+      "target",
+      "release",
+      "skydive-helper.exe",
+    ),
+    ...(localAppData
+      ? [
+          path.join(
+            localAppData,
+            "Programs",
+            "Linger",
+            "resources",
+            "skydive",
+            "native",
+            "skydive-helper.exe",
+          ),
+        ]
+      : []),
   ];
   return candidates.find((p) => existsSync(p));
 }
@@ -696,6 +793,7 @@ export async function runStandalone(
   let configure = false;
   let watchEnabled: boolean = config.preferences.proactiveWatch ?? true;
   let launchApp: string | undefined;
+  let launchWinHelper: string | undefined;
   let noCompanion = false;
   let configMutated = false;
 
@@ -773,6 +871,9 @@ export async function runStandalone(
     } else if (arg === "--launch" && next) {
       launchApp = next;
       i += 1;
+    } else if (arg === "--launch-win" && next) {
+      launchWinHelper = next;
+      i += 1;
     } else if (arg === "--no-companion") {
       noCompanion = true;
     }
@@ -823,17 +924,23 @@ export async function runStandalone(
 
     const needStandaloneAsr = sourceMode === "standalone" || !inventory.stt;
     if (needStandaloneAsr) {
-      let voiceStatus = await queryStandaloneVoiceStatus(root);
+      let voiceStatus = await queryStandaloneVoiceStatus(
+        root,
+        config.lingerHomeDir,
+      );
       if (!voiceStatus.ready) {
         process.stderr.write(
           "[skydive] 未检测到本地语音模型，开始自动下载 SenseVoice + Silero VAD...\n",
         );
-        const setup = await runSetupStandaloneVoice(root);
+        const setup = await runSetupStandaloneVoice(root, config.lingerHomeDir);
         process.stderr.write(
           `[skydive] 语音模型下载${setup.ok ? "完成" : "失败"}: ${setup.detail}\n`,
         );
         if (setup.ok) {
-          voiceStatus = await queryStandaloneVoiceStatus(root);
+          voiceStatus = await queryStandaloneVoiceStatus(
+            root,
+            config.lingerHomeDir,
+          );
         }
       }
       if (voiceStatus.ready) {
@@ -893,10 +1000,30 @@ export async function runStandalone(
       )
     : undefined;
 
+  const resolvedWinHelper = noCompanion
+    ? undefined
+    : launchWinHelper
+      ? path.resolve(launchWinHelper)
+      : autoDiscoverWinCompanionExe(env);
+  if (resolvedWinHelper && !existsSync(resolvedWinHelper)) {
+    throw new Error(
+      `Missing Windows companion executable: ${resolvedWinHelper}`,
+    );
+  }
+  const stdioTransport = resolvedWinHelper
+    ? new StdioCompanionTransport({
+        executablePath: resolvedWinHelper,
+        args: ["--stdio"],
+        logger,
+      })
+    : undefined;
+
   const engine = new LiveSkydiveHost({
     storagePath: storageDir,
-    allowHardwareVerifiedSpeakerFullDuplex:
-      !!companion && process.platform === "darwin",
+    ...(stdioTransport ? { transport: stdioTransport } : {}),
+    allowHardwareVerifiedSpeakerFullDuplex: Boolean(
+      (companion && process.platform === "darwin") || stdioTransport,
+    ),
     idleCaptureHibernateMs: 0,
     params: {
       fastTurnMaxActions: 1,
@@ -1026,8 +1153,9 @@ export async function runStandalone(
       },
     });
 
+    const hasManagedCompanion = Boolean(companion || stdioTransport);
     const announce = () => {
-      if (companion) {
+      if (hasManagedCompanion) {
         engine.open();
       }
       process.stdout.write(
@@ -1041,8 +1169,8 @@ export async function runStandalone(
             provision.speech.enabled &&
             (provision.speech.stt || provision.speech.realtime),
           ),
-          companion_app: resolvedApp ?? null,
-          companion_pid: child?.pid ?? null,
+          companion_app: resolvedApp ?? resolvedWinHelper ?? null,
+          companion_pid: child?.pid ?? stdioTransport?.pid ?? null,
           host_ipc_socket: hostIpc?.socketPath,
         })}\n`,
       );
@@ -1058,9 +1186,9 @@ export async function runStandalone(
         else done();
       };
       const shutdown = () => stop();
-      const timer = companion
+      const timer = hasManagedCompanion
         ? setTimeout(
-            () => stop(new Error("macOS companion did not connect")),
+            () => stop(new Error("Native companion did not connect")),
             15_000,
           )
         : undefined;
@@ -1070,11 +1198,20 @@ export async function runStandalone(
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
-      if (!companion) {
+      if (!hasManagedCompanion) {
         announce();
         return;
       }
-      child = spawn(companion, [], {
+      if (stdioTransport) {
+        stdioTransport.once("clientDisconnected", () => stop());
+        if (stdioTransport.isClientConnected) {
+          connected();
+        } else {
+          engine.once("companionAuthenticated", connected);
+        }
+        return;
+      }
+      child = spawn(companion!, [], {
         stdio: ["pipe", "ignore", "inherit"],
         env: {
           HOME: env.HOME,
