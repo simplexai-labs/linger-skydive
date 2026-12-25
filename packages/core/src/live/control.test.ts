@@ -1045,6 +1045,38 @@ describe("bounded control through ordinary desktop inputs", () => {
     expect(events).toEqual([]);
     expect(reads).toBe(3);
   });
+  it.each(["unchanged", "replaced", "veto", "other owner"])(
+    "observes an obstruction without input until an independently confirmed replacement: %s",
+    async (kind) => {
+      const { run, io, events, change } = menuRig([
+        activeScene,
+        { scene: "dialog" },
+        activeScene,
+        kind === "veto" ? { scene: "dialog" } : activeScene,
+        { scene: "ended" },
+      ]);
+      let reads = 0;
+      const next = io.frames.waitFresh;
+      const latest = io.frames.latest;
+      let replacement: LiveFrame | undefined;
+      io.frames.latest = () => replacement ?? latest();
+      io.frames.waitFresh = async (...args) => {
+        const r = await next(...args);
+        if (++reads === 1 && kind === "other owner") change();
+        if (kind === "unchanged") return r;
+        const old = replacement ?? r.frame!;
+        replacement = { ...scene(old.companionSeq + 1), ts: old.ts + 1 };
+        if (reads === 1) expect(events).toEqual(["hold_key left 230"]);
+        return { frame: replacement, fresh: true };
+      };
+      const outcome = await run("自己玩");
+      if (kind === "other owner")
+        expect(outcome?.reason).toBe("control_target_changed");
+      expect(events).toEqual(
+        Array(kind === "replaced" ? 2 : 1).fill("hold_key left 230"),
+      );
+    },
+  );
   it("keeps authority through successive distinct temporary choices", async () => {
     const options = Array.from({ length: 5 }, (_, i) => ({
       ...menu,
@@ -1154,6 +1186,79 @@ describe("bounded control through ordinary desktop inputs", () => {
     expect(
       estimateTranslation(a, { ...b, secureInput: true }, "left"),
     ).toBeUndefined();
+  });
+  it("lets a slow identity scan finish without reusing it for geometry or rolling back focus", async () => {
+    const meta = (seq: number) =>
+      ({
+        seq,
+        frame_gen: 2,
+        display_id: 2,
+        capture_pid: 42,
+        frontmost_bundle_id: "app",
+      }) as MediaFrameMetaData;
+    const ax = (seq: number) =>
+      ({
+        frame_seq: seq,
+        table_id: "t" + seq,
+        target_pid: 42,
+        target_bundle_id: "app",
+        truncated: false,
+        elements: [
+          {
+            n: 1,
+            name: "A",
+            role: "AXWindow",
+            window_id: 42,
+            actions: [],
+            bounds: [0, 0, 256, 144],
+          },
+        ],
+      }) as AxElementsData;
+    const executor = new CompanionExecutor({
+      getMode: () => "drive",
+      transport: {
+        isClientConnected: true,
+        sendJson() {
+          return true;
+        },
+      },
+    });
+    const signal = new AbortController().signal;
+    try {
+      executor.onFrameMeta(meta(1));
+      const binding = new DecisionCascade(
+        () =>
+          executor.latestAxElements
+            ? { meta: executor.latestFrameMeta!, ax: executor.latestAxElements }
+            : undefined,
+        undefined,
+        (...p) => executor.alignNavigationFrame(...p),
+      );
+      const bindingWait = binding.controlScope(scene(1), signal);
+      for (let seq = 2; seq <= 8; seq++) executor.onFrameMeta(meta(seq));
+      executor.onAxElements(ax(1));
+      const scope = await bindingWait;
+      expect(scope).toBeTruthy();
+      expect(binding.currentControlScope(scene(8), scope)).toBeUndefined();
+      const editing = ax(8);
+      executor.onAxElements({
+        ...editing,
+        elements: [
+          ...editing.elements,
+          {
+            ...editing.elements[0]!,
+            role: "AXTextField",
+            n: 2,
+            is_focused_editable: true,
+          },
+        ],
+      });
+      executor.onAxElements(ax(7));
+      expect(executor.latestAxElements?.frame_seq).toBe(8);
+      expect(binding.currentControlScope(scene(1), scope)).toBeUndefined();
+    } finally {
+      executor.dispose();
+    }
   });
   it("checks owner, focused field and window identity for ongoing control", async () => {
     const meta = {

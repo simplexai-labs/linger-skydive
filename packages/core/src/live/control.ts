@@ -922,6 +922,9 @@ export class ControlSession {
         this.reset();
         return pause("control_target_changed");
       }
+      // A transient visual obstruction is a veto on this view. Only observe
+      // while it persists. Native dialogs never pass the window binding.
+      let obstruction: LiveFrame | undefined;
       let plannedRevision = this.#speechRevision;
       while (
         io.now() < deadline &&
@@ -945,6 +948,38 @@ export class ControlSession {
           if (current.companionSeq <= interrupted.companionSeq)
             return pause("control_no_feedback");
           plannedRevision = this.#speechRevision;
+        }
+        if (obstruction) {
+          const until = Math.min(deadline, io.now() + 2500);
+          let seen = obstruction;
+          // Bound both elapsed time and observations for synthetic clocks.
+          for (let n = 0; n < 60 && io.now() < until; n++) {
+            const { frame: next } = await io.frames.waitFresh(
+              seen.ts,
+              Math.min(400, until - io.now()),
+              signal,
+            );
+            await check();
+            if (!next || next.companionSeq <= seen.companionSeq) break;
+            if (
+              next.secureInput ||
+              !sameSurface(obstruction, next) ||
+              plannedRevision !== this.#speechRevision ||
+              !(await bind(next, scope))
+            )
+              return pause("control_target_changed");
+            seen = next;
+            if (replacedView(obstruction, next)) break;
+          }
+          if (
+            !replacedView(obstruction, seen) ||
+            !(await refresh()) ||
+            !replacedView(obstruction, current)
+          )
+            return pause("control_dialog");
+          if (plannedRevision !== this.#speechRevision)
+            return pause("control_interrupted");
+          io.note("replan", { reason: "view_replaced" });
         }
         const requested =
           directions[0] ??
@@ -1061,6 +1096,20 @@ export class ControlSession {
           if (!plan) return pause("control_ambiguous");
           if (repeatsFailedMove(plan)) return pause("motion_blocked");
           if ("status" in plan) {
+            if (
+              plan.reason === "dialog" &&
+              auto &&
+              steps > 0 &&
+              !requested &&
+              !obstruction &&
+              !waits
+            ) {
+              obstruction = current;
+              prepared = undefined;
+              continuation = undefined;
+              continue;
+            }
+            if (obstruction) return pause("control_dialog");
             // After a confirmed change, one transitional image can be blank.
             // Observe once without sending input. Never reinterpret a dialog,
             // explicit stop or end screen as permission to keep acting.
@@ -1109,6 +1158,31 @@ export class ControlSession {
             !("selection" in plan)
           )
             return pause("control_no_choice");
+          // Pixel changes only permit another read. A move needs two
+          // independent active-surface observations after an obstruction.
+          // A bounded selection already has its own two-frame verification.
+          if (obstruction && "axis" in plan) {
+            const seen = current;
+            await io.frames.waitFresh(seen.ts, 400, signal);
+            await check();
+            if (
+              !(await refresh()) ||
+              current.companionSeq <= seen.companionSeq ||
+              !replacedView(obstruction, current)
+            )
+              return pause("control_dialog");
+            const verified = await visual(io, current, ctx, signal, last);
+            await check();
+            if (
+              !verified ||
+              !("axis" in verified) ||
+              replacedView(current, io.frames.latest()) ||
+              io.now() - current.ts > 1800
+            )
+              return pause("control_dialog");
+            plan = verified;
+          }
+          obstruction = undefined;
           if ("entry" in plan) {
             const observed = current;
             await io.frames.waitFresh(observed.ts, 400, signal);
@@ -1447,9 +1521,8 @@ export class ControlSession {
           effect: effect === "progress" ? effect : "unconfirmed: " + evidence,
         };
         if (run) run.last = last;
-        // A newly opened menu can obscure the actual displacement. Only
-        // reset the consecutive-menu count after seeing a playable surface
-        // and delivering a move, never on a receipt for a menu choice.
+        // A new panel can obscure displacement. Only observed motion
+        // retires the previous choice, never the delivery receipt.
         if (
           effect === "progress" ||
           (choices.awaiting && evidence === "changed")

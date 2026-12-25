@@ -37,8 +37,8 @@ export function spokenRequest(goal: string) {
     web: !!web,
     local: !!local,
     search,
-    text: operator! + rest!,
-    object: rest!.trim(),
+    text: operator! + rest,
+    object: rest.trim(),
     original: web || local ? text : operator! + rest,
   };
 }

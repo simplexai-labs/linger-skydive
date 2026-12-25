@@ -1300,6 +1300,16 @@ describe("browser navigation across displays", () => {
     };
     expect(await p?.verified(s.frame)).toBe(true);
   });
+  it("preserves spoken scope and literal data through a vocative and an operator", () => {
+    const { s } = browser();
+    const cascade = new DecisionCascade(() => s);
+    expect(cascade.requestedValue("你搜索呀宝可梦拯救者。")?.value).toBe(
+      "宝可梦拯救者",
+    );
+    expect(cascade.requestedValue("你搜索呀微风。")?.value).toBe("微风");
+    expect(cascade.requestedValue("输入呀微风。")?.value).toBe("呀微风");
+    expect(cascade.requestedValue("在里面搜索微风。")?.local).toBe(true);
+  });
   it.each(["single", "remaining", "premature done"])(
     "keeps the entire goal across deduplicated native observations: %s",
     async (scenario) => {
