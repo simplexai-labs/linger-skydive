@@ -388,8 +388,13 @@ public final class ModifierTracker: @unchecked Sendable {
     private var held: [Press] = []
     private var actuator: DesktopActuatorFileLock?
     private var executing = false
+    private var allowHeadlessTestingRelease = false
     private let releaseSink: (CGEvent, pid_t?) -> Void
     private let releasePermission: () -> Bool
+
+    func enableHeadlessTestingRelease() {
+        lock.withLock { allowHeadlessTestingRelease = true }
+    }
 
     public convenience init() {
         self.init { event, pid in
@@ -682,9 +687,11 @@ public final class ModifierTracker: @unchecked Sendable {
             // Post under the same short lock as down, after all permission checks.
             guard isCurrent() else { return .failure(.cancelled) }
             held.removeAll()
-            for (event, pid) in releases {
-                event.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
-                releaseSink(event, pid)
+            if !allowHeadlessTestingRelease {
+                for (event, pid) in releases {
+                    event.setIntegerValueField(.eventSourceUserData, value: SkydiveProtocolConstants.syntheticEventMagic)
+                    releaseSink(event, pid)
+                }
             }
             if let eventObserver {
                 for press in presses {
@@ -725,7 +732,8 @@ public final class ModifierTracker: @unchecked Sendable {
 
     @discardableResult
     func releaseIfPermitted(at cursor: CGPoint? = nil) -> [String] {
-        guard releasePermission() else { return [] }
+        let permitted = lock.withLock({ allowHeadlessTestingRelease }) || releasePermission()
+        guard permitted else { return [] }
         let live = cursor ?? CGEvent(source: nil)?.location
         return (try? drainHeld(cursorPoint: live ?? currentMousePressedAt() ?? .zero,
                                permitted: true, preserveCursor: true).get()) ?? []

@@ -4035,6 +4035,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     }
 
     public func markKeyDownForTesting(_ key: String, code: CGKeyCode) {
+        modifierTracker.enableHeadlessTestingRelease()
         modifierTracker.markKeyDown(key, code: code)
     }
 
