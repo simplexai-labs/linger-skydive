@@ -14,6 +14,8 @@ import {
   VoiceLaunchGuard,
   type VoiceLaunch,
 } from "../voice/launch-guard.js";
+import { isSpokenStop } from "../voice/voice-intent-router.js";
+import type { JevScorer } from "./decision-cascade.js";
 import { controlIntent } from "./control.js";
 import { searchRequest } from "./search-request.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
@@ -28,6 +30,18 @@ import type {
   LiveTaskCompletedEvent,
   LiveTaskSource,
 } from "./types.js";
+
+export type Submission =
+  | { kind: "WAIT"; pending: "query" | "clarify" }
+  | { kind: "ACT"; text: string }
+  | { kind: "STOP"; takeover: boolean };
+
+// Only this closed vocabulary may leave the device. Never send query
+// fragments, arbitrary transcripts, window titles or AX values to JEV.
+const independentNavigation =
+  /^(?:回到上一页|返回上页|翻到下一页|往后翻|回到顶部|向下滚动|下一页|上一页)$/u;
+const uncertain =
+  /^(?:再|还是|先|就|要不)?(?:继续|接着|等等|等会儿?|重来|再来|别急|停一停|算了|下一步)(?:来|一下|试试|看看|一次|吧|呢)?$/u;
 
 export interface LiveTriggerTarget {
   readonly state: LiveLoopState;
@@ -399,6 +413,7 @@ export class LiveTriggerRouter {
 
   // A final that lacks its search term is not executable. Remember only
   // the scope and timing, never a query, audio, or partial transcript.
+  #classifying?: AbortController;
   #pendingSearch?: {
     scope: string;
     at: number;
@@ -464,7 +479,131 @@ export class LiveTriggerRouter {
     this.#inputGeneration += 1;
   }
 
+  #cancelClassification() {
+    this.#classifying?.abort();
+    this.#classifying = undefined;
+  }
+
+  /** Synchronous for explicit commands. A late scorer cannot submit a task. */
+  routeFinal(
+    text: string,
+    scope: () => string,
+    score: JevScorer | undefined,
+    commit: (choice: Submission) => void,
+  ) {
+    this.#cancelClassification();
+    const raw = text.trim().replace(/[。！!.]+$/u, "");
+    const control = controlIntent(raw, true);
+    if (
+      isSpokenStop(text, this.#loop?.state === "running") ||
+      control?.kind === "stop"
+    ) {
+      this.onStop();
+      commit({ kind: "STOP", takeover: /我来|我接管|我自己来/u.test(raw) });
+      return;
+    }
+    const bound = scope();
+    const pending = this.#pendingSearch;
+    // A fragment with a lost owner may belong to a private query. It cannot
+    // be lifted into a new task merely because the user changed windows.
+    if (
+      pending &&
+      pending.scope !== bound &&
+      !control &&
+      !searchRequest(raw) &&
+      !isVoiceInterruption(raw) &&
+      !readVoiceLaunch(raw, this.#platform) &&
+      !/^(?:点击|打开|按下|切换|切到|click |open |press )/iu.test(raw)
+    ) {
+      this.onStop();
+      commit({ kind: "WAIT", pending: "clarify" });
+      return;
+    }
+    if (
+      !control &&
+      bound &&
+      pending &&
+      pending.scope === bound &&
+      pending.started !== undefined &&
+      this.#clock() >= pending.started &&
+      this.#clock() - pending.started <= 4000 &&
+      (uncertain.test(raw) || independentNavigation.test(raw))
+    ) {
+      this.clearPendingSearch();
+      const ac = new AbortController();
+      this.#classifying = ac;
+      const id = this.#utteranceId;
+      const finish = (decision: Submission) => {
+        if (
+          ac.signal.aborted ||
+          id !== this.#utteranceId ||
+          this.#classifying !== ac
+        )
+          return;
+        this.#classifying = undefined;
+        if (scope() !== bound) return;
+        commit(decision);
+      };
+      const wait: Submission = { kind: "WAIT", pending: "clarify" };
+      if (!score) {
+        finish(wait);
+        return;
+      }
+      const deadline = setTimeout(() => {
+        finish(wait);
+        ac.abort();
+      }, 240);
+      deadline.unref?.();
+      void Promise.resolve()
+        .then(() => {
+          ac.signal.throwIfAborted();
+          return score(
+            {
+              state: { app: "待补全搜索", goal: raw },
+              instructions:
+                "只看本句能否独立操作。方向、翻页、页面导航等有明确动作或目的地的请求是独立指令。只说继续、重来、等待或语义不明时等待。明确取消则停止。",
+              criteria: {
+                WAIT: "缺少动作或仅要求等待",
+                ACT: "有明确独立目标的动作，包括移动或页面导航",
+                STOP: "明确终止任务",
+              },
+            },
+            ac.signal,
+          );
+        })
+        .then(({ choice, probabilities: p }) => {
+          const keys = ["WAIT", "ACT", "STOP"];
+          if (
+            !keys.includes(choice) ||
+            Object.keys(p).length !== 3 ||
+            !keys.every(
+              (k) => Number.isFinite(p[k]) && p[k]! >= 0 && p[k]! <= 1,
+            ) ||
+            Math.abs(keys.reduce((s, k) => s + p[k]!, 0) - 1) > 0.001 ||
+            p[choice]! < 0.9
+          )
+            return finish(wait);
+          // The scorer cannot authorize a resumption, repeat, or splice.
+          if (choice === "STOP" && /停|算了/u.test(raw))
+            finish({ kind: "STOP", takeover: false });
+          else if (choice === "ACT" && independentNavigation.test(raw))
+            finish({ kind: "ACT", text });
+          else finish(wait);
+        })
+        .catch(() => finish(wait))
+        .finally(() => clearTimeout(deadline));
+      return;
+    }
+    const request = this.resolveSpokenSearch(text, bound);
+    commit(
+      request === undefined
+        ? { kind: "WAIT", pending: "query" }
+        : { kind: "ACT", text: request },
+    );
+  }
+
   clearPendingSearch(): void {
+    this.#cancelClassification();
     this.#pendingSearch = undefined;
   }
 
@@ -507,6 +646,8 @@ export class LiveTriggerRouter {
       (!topic && /^open\b/iu.test(raw)) ||
       !!searchRequest(raw) ||
       !!controlIntent(raw, true) ||
+      uncertain.test(raw) ||
+      independentNavigation.test(raw) ||
       isIncompletePartialLeadIn(raw) ||
       isVoiceInterruption(raw) ||
       blockVoicePartial(text, raw) ||
@@ -525,7 +666,16 @@ export class LiveTriggerRouter {
     return (pending.web ? "在浏览器里搜索" : "搜索") + text;
   }
 
+  // Companion RMS and host VAD can report the same onset. Interrupt
+  // pending work on either signal, but count only a VAD start as a segment.
+  onSpeechHold(): void {
+    this.#cancelClassification();
+    this.#instantAbort?.abort();
+    this.#launchGuard.finish();
+  }
+
   onUtteranceStart(): void {
+    this.#cancelClassification();
     const pending = this.#pendingSearch;
     if (pending) {
       const now = this.#clock();
@@ -608,6 +758,11 @@ export class LiveTriggerRouter {
       if (this.#escPaused || this.#queryEscPaused?.() === true) {
         return { action: "skipped_esc_paused" };
       }
+      if (
+        this.#classifying ||
+        (this.#pendingSearch && this.#clock() - this.#pendingSearch.at <= 5200)
+      )
+        return { action: "skipped_busy" };
       if (this.#watchInFlight) {
         return { action: "skipped_busy" };
       }
@@ -687,7 +842,7 @@ export class LiveTriggerRouter {
       this.resetWatchBackoff();
     }
 
-    if (this.#pendingSearch) {
+    if (this.#pendingSearch || this.#classifying || this.#escPaused) {
       if (isVoiceInterruption(stripVoiceFillers(text))) this.onStop();
       return { action: "blocked_partial" };
     }

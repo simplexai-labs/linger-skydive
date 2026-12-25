@@ -24,6 +24,128 @@ function fixture() {
 }
 
 describe("hands-free search continuation", () => {
+  it.each([
+    "继续玩",
+    "恢复自动",
+    "继续自己玩",
+    "上上下下",
+    "往上走",
+    "点击新闻",
+    "搜索新内容",
+    "让我来",
+    "我接管",
+    "停",
+  ])("never splices control %s or requests scores for it", (text) => {
+    const { router, start } = fixture();
+    const score = vi.fn(),
+      commit = vi.fn(),
+      scope = () => "a";
+    router.routeFinal("帮我搜索一下", scope, score, commit);
+    expect(commit).toHaveBeenCalledWith({ kind: "WAIT", pending: "query" });
+    start(160);
+    router.routeFinal(text, scope, score, commit);
+    expect(commit).toHaveBeenCalledTimes(2);
+    expect(commit.mock.calls[1]?.[0]).toEqual(
+      /让我来|我接管|停/u.test(text)
+        ? { kind: "STOP", takeover: text !== "停" }
+        : { kind: "ACT", text },
+    );
+    expect(score).not.toHaveBeenCalled();
+  });
+
+  it("counts RMS and VAD only once and keeps the private query on device", () => {
+    const { router, start, advance } = fixture();
+    const score = vi.fn(),
+      commit = vi.fn(),
+      scope = () => "private window";
+    router.routeFinal("帮我搜索一下", scope, score, commit);
+    router.onSpeechHold();
+    start(160);
+    router.onSpeechHold();
+    advance(730);
+    router.routeFinal("皮卡丘的新闻", scope, score, commit);
+    expect(score).not.toHaveBeenCalled();
+    expect(commit.mock.calls.map((c) => c[0])).toEqual([
+      { kind: "WAIT", pending: "query" },
+      { kind: "ACT", text: "搜索皮卡丘的新闻" },
+    ]);
+  });
+
+  it.each([
+    "onset",
+    "stop",
+    "scope",
+    "typed",
+    "timeout",
+    "score",
+    "weak",
+    "resume",
+  ])(
+    "handles %s during an ambiguous continuation exactly once",
+    async (kind) => {
+      vi.useFakeTimers();
+      try {
+        const { router, start } = fixture();
+        let scope = "private window";
+        const commit = vi.fn();
+        interface Scores {
+          choice: string;
+          probabilities: Record<string, number>;
+        }
+        let resolve!: (value: Scores) => void;
+        const late = new Promise<Scores>((done) => {
+          resolve = done;
+        });
+        const score = vi.fn(() => late);
+        router.routeFinal("帮我搜索一下", () => scope, score, commit);
+        start(160);
+        router.routeFinal(
+          kind === "resume" ? "继续" : "下一页",
+          () => scope,
+          score,
+          commit,
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(score).toHaveBeenCalledTimes(1);
+        expect(JSON.stringify(score.mock.calls)).not.toContain(
+          "private window",
+        );
+        if (kind === "onset") start(700);
+        if (kind === "stop") router.onStop();
+        if (kind === "scope") scope = "other";
+        if (kind === "typed") await router.onTypedText("打开日历");
+        if (kind === "timeout") await vi.advanceTimersByTimeAsync(241);
+        resolve({
+          choice: "ACT",
+          probabilities:
+            kind === "weak"
+              ? { WAIT: 0.45, ACT: 0.55, STOP: 0 }
+              : { WAIT: 0, ACT: 1, STOP: 0 },
+        });
+        await vi.advanceTimersByTimeAsync(500);
+        expect(commit.mock.calls.slice(1).map((c) => c[0])).toEqual(
+          kind === "score"
+            ? [{ kind: "ACT", text: "下一页" }]
+            : ["weak", "resume", "timeout"].includes(kind)
+              ? [{ kind: "WAIT", pending: "clarify" }]
+              : [],
+        );
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("does not dispatch a stray query on a different window", () => {
+    const { router, start } = fixture();
+    const commit = vi.fn(),
+      score = vi.fn();
+    router.routeFinal("帮我搜索一下", () => "window-1", score, commit);
+    start(160);
+    router.routeFinal("寂寞克", () => "window-2", score, commit);
+    expect(commit.mock.calls.map((c) => c[0].kind)).toEqual(["WAIT", "WAIT"]);
+    expect(score).not.toHaveBeenCalled();
+  });
   it("joins the two actual finals, even when the second STT result arrives late", async () => {
     const { router, finish, start, advance } = fixture();
     expect(finish("然后你帮我搜索一下。")).toBeUndefined();

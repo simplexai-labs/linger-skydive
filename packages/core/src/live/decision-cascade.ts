@@ -551,6 +551,31 @@ export class DecisionCascade {
     return request?.web ? searchTerm(request.text) : undefined;
   }
 
+  // In-memory comparison only. Never append titles or values to model input.
+  windowIdentity(): string | undefined {
+    const obs = this.read();
+    if (!obs || obs.ax.target_pid !== obs.meta.capture_pid) return;
+    const win = single(obs.ax.elements.filter((e) => e.role === "AXWindow"));
+    if (!win) return;
+    return JSON.stringify([
+      obs.ax.target_pid,
+      obs.meta.display_id,
+      obs.meta.frame_gen,
+      obs.meta.frontmost_bundle_id,
+      obs.meta.secure_input,
+      win.ax_identifier,
+      win.name,
+      win.bounds,
+      obs.ax.elements
+        .filter((e) => e.role === "AXWebArea")
+        .map((e) => [e.ax_identifier, e.name, e.bounds]),
+      obs.ax.elements.some(
+        (e) =>
+          e.in_dialog || /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
+      ),
+    ]);
+  }
+
   private controlObservation(frame: LiveFrame) {
     const obs = this.read();
     if (

@@ -8,6 +8,7 @@
  * lossless mid-stream interruption, remote image pruning and idle rollover
  * prefill.
  */
+import { ActionSession, observeEffect, sameSurface } from "./action-session.js";
 import { ControlSession, controlIntent } from "./control.js";
 import { resolveMacAppName } from "./companion-executor.js";
 import {
@@ -130,6 +131,7 @@ export interface LiveLoopOptions {
 }
 
 interface ActiveRunHandle {
+  readonly epoch: number;
   readonly expectedControlPid?: number;
   readonly taskId: string;
   readonly kind: LiveTaskKind;
@@ -361,6 +363,10 @@ async function nextChunkOrAbort(
 
 export class LiveLoop {
   readonly #control = new ControlSession();
+  readonly #authority = new ActionSession();
+  get manualOverride() {
+    return this.#authority.manual;
+  }
   get controlActive() {
     return this.#control.active;
   }
@@ -760,6 +766,7 @@ export class LiveLoop {
   }
 
   async interruptForVoice(): Promise<void> {
+    this.#authority.revoke();
     ++this.#submissionTicket;
     this.#cancelPrefill();
     this.#dropQueuedPartial("superseded", "voice_correction");
@@ -780,12 +787,23 @@ export class LiveLoop {
       return this.#syntheticCompletion("task", "cancelled", "closed");
     }
     const trimmed = text.trim();
+    if (
+      this.#cascade &&
+      this.#controlEnabled() &&
+      controlIntent(trimmed, true)?.kind === "stop"
+    ) {
+      await this.stop(
+        /我来|我接管|我自己来/u.test(trimmed) ? "user_takeover" : "user_stop",
+      );
+      return this.#syntheticCompletion("task", "cancelled", "user_stop");
+    }
     this.#cancelPrefill();
     this.#consecutiveWatchNoops = 0;
     this.#dropQueuedPartial("superseded", "superseded_by_task");
     this.softPause(false);
 
     const ticket = ++this.#submissionTicket;
+    this.#authority.revoke();
     if (this.#activeRun) {
       await this.#interruptActive("superseded", "superseded_by_task");
     }
@@ -801,6 +819,7 @@ export class LiveLoop {
       return this.#syntheticCompletion("task", "noop", "empty_task");
     }
 
+    this.#authority.begin();
     this.#hasUserRequests = true;
 
     // Instant overlay `clear` fast-path (§9.2): no frame capture, no model call.
@@ -859,6 +878,8 @@ export class LiveLoop {
   }
 
   async submitPartial(text: string): Promise<LiveTaskCompletedEvent> {
+    if (this.#authority.manual)
+      return this.#syntheticCompletion("speculative", "noop", "user_takeover");
     if (this.#closed) {
       return this.#syntheticCompletion("speculative", "cancelled", "closed");
     }
@@ -920,6 +941,7 @@ export class LiveLoop {
     if (
       this.#closed ||
       this.#state !== "idle" ||
+      this.#authority.manual ||
       this.#activeRun !== undefined ||
       this.#softPaused ||
       this.#queuedPartial !== undefined
@@ -958,7 +980,13 @@ export class LiveLoop {
 
   async stop(reason = "user_stop"): Promise<void> {
     ++this.#submissionTicket;
-    this.#control.reset();
+    const manual =
+      reason === "user_takeover" || reason === "nack:user_takeover";
+    this.#authority.revoke(
+      manual || reason === "user_stop" || reason === "user_esc",
+    );
+    if (manual) this.#control.yieldControl();
+    else this.#control.reset();
     this.#cancelPrefill();
     this.#dropQueuedPartial("cancelled", reason);
     this.softPause(false);
@@ -1281,6 +1309,7 @@ export class LiveLoop {
     const taskId = this.#nextTaskId();
     const ac = new AbortController();
     const handle: ActiveRunHandle = {
+      epoch: this.#authority.epoch,
       expectedControlPid: input.expectedControlPid,
       taskId,
       kind: input.kind,
@@ -1851,6 +1880,41 @@ export class LiveLoop {
     this.#emit({ type: "watch_list", items: [...this.#watches] });
   }
 
+  // Last possible check before dispatch, including synchronous listeners
+  // that may have cancelled the turn. Neither planner may bypass this gate.
+  async #dispatch(
+    handle: ActiveRunHandle,
+    command: LiveCommand,
+    frame: LiveFrame | undefined,
+    signal: AbortSignal,
+    stillBound?: () => boolean,
+  ): Promise<LiveActionResult> {
+    const latest = this.#frames.latest();
+    const inactive =
+      this.#closed ||
+      handle !== this.#activeRun ||
+      !this.#authority.accepts(handle.epoch, signal) ||
+      (!!this.#cascade && (this.#softPaused || this.#hasPendingLiveSpeech));
+    const changed =
+      !!this.#cascade &&
+      isLiveGuiCommand(command) &&
+      (frame?.secureInput ||
+        latest?.secureInput ||
+        (frame && latest && !sameSurface(frame, latest)) ||
+        (stillBound && !stillBound()));
+    if (inactive || changed) {
+      const now = this.#clock();
+      return {
+        command,
+        ok: false,
+        error: inactive ? "control_interrupted" : "control_target_changed",
+        startedAt: now,
+        finishedAt: now,
+      };
+    }
+    return await this.#executor.execute(command, frame, signal);
+  }
+
   async #runTaskLoop(
     handle: ActiveRunHandle,
     goal: string,
@@ -1906,7 +1970,7 @@ export class LiveLoop {
               "switch_display " + String(target.display),
             );
             if (!cmd || cmd.verb !== "switch_display") return;
-            const result = await this.#executor.execute(cmd, f, s);
+            const result = await this.#dispatch(handle, cmd, f, s);
             if (!result.ok || s.aborted) return;
             let next = this.#frames.latest();
             if (!next || next.activeDisplayId !== target.display)
@@ -1930,6 +1994,7 @@ export class LiveLoop {
           allowed: () => {
             const allowed =
               this.#controlEnabled() &&
+              this.#authority.accepts(handle.epoch, signal) &&
               !this.#closed &&
               !this.#softPaused &&
               !this.#hasPendingLiveSpeech &&
@@ -1951,6 +2016,7 @@ export class LiveLoop {
           execute: async (command, frame, step, controlSignal) => {
             this.#beginCascadeStep?.();
             controlSignal.throwIfAborted();
+            const target = this.#cascade?.windowIdentity();
             onFirstAction(this.#clock());
             this.#emit({
               type: "command.dispatched",
@@ -1958,10 +2024,12 @@ export class LiveLoop {
               command,
               step,
             });
-            const result = await this.#executor.execute(
+            const result = await this.#dispatch(
+              handle,
               command,
               frame,
               controlSignal,
+              () => !!target && target === this.#cascade?.windowIdentity(),
             );
             this.#lastActionFinishedAt = result.finishedAt;
             this.#history.recordActionResult(step, result);
@@ -2295,7 +2363,10 @@ export class LiveLoop {
       const blocked = stepRes.results.find(
         (r) =>
           !r.ok &&
-          (r.error === "lease_preempted" || r.error === "stale_lease_epoch"),
+          (r.error === "lease_preempted" ||
+            r.error === "stale_lease_epoch" ||
+            r.error === "control_interrupted" ||
+            r.error === "control_target_changed"),
       );
       if (blocked) {
         this.#logger?.warn?.("skydive.live.actuation_blocked", {
@@ -2788,6 +2859,30 @@ export class LiveLoop {
       }
       // A receipt alone only proves dispatch. Require positive evidence
       // on a fresh, matching surface before skipping the visual reflection.
+      if (this.#cascade && acted && !proposal) {
+        const effect = observeEffect(beforeAction, postFrame, acted);
+        this.#logger?.info("skydive.live.action_effect", {
+          taskId: handle.taskId,
+          step,
+          effect,
+        });
+        if (effect === "protected")
+          return { steps: step, status: "paused", reason: "secure_input" };
+        if (effect === "focus_changed" && acted.command.verb === "click")
+          return {
+            steps: step,
+            status: "paused",
+            reason: "unexpected_focus_change",
+          };
+        if (
+          effect === "unchanged" &&
+          acted.command.verb === "click" &&
+          !explicitRepeat
+        )
+          slowWarnings.push(
+            "The click was delivered but the surface did not change. Locate the target again without repeating that point.",
+          );
+      }
       if (proposal && proposal.command.kind === "gui") {
         // A live frame difference is expected here. Only new speech changes
         // the goal. The AX check below must still match the most recent frame.
@@ -2804,6 +2899,31 @@ export class LiveLoop {
           (await proposal.verified(postFrame)) &&
           !this.#hasPendingLiveSpeech &&
           !signal.aborted;
+        if (acted) {
+          const effect = observeEffect(
+            beforeAction,
+            postFrame,
+            acted,
+            undefined,
+            !!verified,
+          );
+          this.#logger?.info("skydive.live.action_effect", {
+            taskId: handle.taskId,
+            step,
+            effect,
+          });
+          if (
+            effect === "protected" ||
+            (effect === "focus_changed" &&
+              !verified &&
+              !["peek", "activate-browser", "instant"].includes(proposal.stage))
+          )
+            return {
+              steps: step,
+              status: "paused",
+              reason: "unexpected_focus_change",
+            };
+        }
         this.#logger?.info("skydive.live.cascade_check", {
           taskId: handle.taskId,
           stage: verified ? "verified" : "reflect",
@@ -3236,10 +3356,7 @@ export class LiveLoop {
       !before ||
       cmd.verb !== "click" ||
       cmd.args.button !== args.button ||
-      before.activeDisplayId !== frame.activeDisplayId ||
-      before.frontmostApp !== frame.frontmostApp ||
-      before.width !== frame.width ||
-      before.height !== frame.height
+      !sameSurface(before, frame)
     )
       return false;
     // Allow a different control or a materially changed page. Cursor motion,
@@ -3279,7 +3396,7 @@ export class LiveLoop {
     return (
       !!before &&
       !before.secureInput &&
-      before.activeDisplayId === frame.activeDisplayId &&
+      sameSurface(before, frame) &&
       this.#diffRatio(before.jpeg, frame.jpeg) === 0
     );
   }
@@ -3303,6 +3420,7 @@ export class LiveLoop {
     readonly onFirstAction: (atMs: number) => void;
   }): Promise<FastStepOutcome> {
     const { handle, step } = input;
+    const windowIdentity = this.#cascade?.windowIdentity();
     const signal = handle.abortController.signal;
 
     const safeFrames = input.attachFrames.filter(
@@ -3574,11 +3692,24 @@ export class LiveLoop {
           step,
         });
 
-        const res = await this.#executor.execute(
+        const res = await this.#dispatch(
+          handle,
           cmd,
           input.executionFrame,
           signal,
+          () => {
+            if (input.proposal && !input.proposal.current()) return false;
+            return (
+              !windowIdentity ||
+              windowIdentity === this.#cascade?.windowIdentity()
+            );
+          },
         );
+        if (
+          res.error === "control_interrupted" ||
+          res.error === "control_target_changed"
+        )
+          stopStepCommands = true;
         this.#lastActionFinishedAt = res.finishedAt;
 
         const rawInferred = res.landing ? undefined : inferCommandTargetPoint(cmd);

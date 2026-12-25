@@ -62,7 +62,7 @@ function rig() {
       async *streamFast() {
         events.push("fast");
         yield events.filter((v) => v === "fast").length === 1
-          ? '{"scene":"active","key":"left","axis":"left","ms":350}'
+          ? '{"surface":"interactive","scene":"active","key":"left","axis":"left","ms":350}'
           : '{"status":"stop"}';
       },
       async completeSlow() {
@@ -93,6 +93,91 @@ function rig() {
   };
 }
 describe("bounded control through ordinary desktop inputs", () => {
+  it("requires an existing, matching session to return control", async () => {
+    const { run, session, change, events } = rig();
+    expect(await run("继续玩")).toMatchObject({ reason: "control_no_session" });
+    await run("听我指挥");
+    session.yieldControl();
+    await run("嗯");
+    expect(session.mode).toBe("directed");
+    change();
+    expect(await run("恢复自动")).toMatchObject({
+      reason: "control_target_changed",
+    });
+    expect(events).toEqual([]);
+    expect(session.active).toBe(false);
+  });
+
+  it.each(["ended", "dialog", "inactive", "transition", "blocked"])(
+    "stops at %s even with an axis and conflicting fields",
+    async (scene) => {
+      const { run, io, events, session } = rig();
+      io.model.streamFast = async function* () {
+        yield JSON.stringify({ scene, axis: "up", repeat: 2 });
+      };
+      const r = await run("自己玩");
+      expect(events).toEqual([]);
+      expect(r?.reason).toBe(
+        scene === "transition" ? "control_no_feedback" : "control_" + scene,
+      );
+      if (scene === "ended") expect(session.active).toBe(false);
+    },
+  );
+
+  it.each(["left", "down"])(
+    "reobserves a static surface and limits a Slow %s replan",
+    async (axis) => {
+      const { run, io, events } = rig();
+      const latest = io.frames.latest,
+        bytes = latest()!.jpeg;
+      io.frames.latest = () => ({ ...latest()!, jpeg: bytes });
+      const left =
+        '{"surface":"interactive","scene":"active","axis":"left","ms":300,"repeat":2}';
+      io.model.streamFast = async function* () {
+        events.push("fast");
+        yield left;
+      };
+      io.model.completeSlow = async () => {
+        events.push("slow");
+        return {
+          content: JSON.stringify({
+            surface: "interactive",
+            scene: "active",
+            axis,
+            ms: 300,
+          }),
+          elapsedMs: 5,
+        };
+      };
+      const result = await run("自己玩");
+      expect(events).toEqual([
+        "fast",
+        "hold_key left 300",
+        "fast",
+        "slow",
+        ...(axis === "down" ? ["hold_key down 300"] : []),
+      ]);
+      expect(result?.reason).toBe(
+        axis === "down" ? "motion_unconfirmed" : "motion_blocked",
+      );
+    },
+  );
+
+  it("distinguishes a terminal scene from a motion failure before asking Slow to reroute", async () => {
+    const { run, io, events, session } = rig();
+    const latest = io.frames.latest,
+      bytes = latest()!.jpeg;
+    io.frames.latest = () => ({ ...latest()!, jpeg: bytes });
+    io.model.streamFast = async function* () {
+      yield events.length
+        ? '{"scene":"ended"}'
+        : '{"surface":"interactive","scene":"active","axis":"right","ms":210,"repeat":2}';
+    };
+    expect(await run("自己玩")).toMatchObject({ reason: "control_ended" });
+    expect(events).toEqual(["hold_key right 210"]);
+    expect(session.active).toBe(false);
+  });
+
   it("keeps a physical user-provided layout and changing directions bypasses both visual models", async () => {
     const { run, events, session } = rig();
     expect(await run("听我指挥听我指挥。听我指挥。")).toMatchObject({
@@ -136,7 +221,7 @@ describe("bounded control through ordinary desktop inputs", () => {
     io.model.streamFast = async function* () {
       events.push("fast");
       yield events.length === 2
-        ? '{"scene":"active","axis":"left","ms":260,"repeat":2}'
+        ? '{"surface":"interactive","scene":"active","axis":"left","ms":260,"repeat":2}'
         : '{"status":"stop"}';
     };
     const raw = "往上走往上走往上走，自己开始玩吧，你自己玩。";
@@ -242,7 +327,7 @@ describe("bounded control through ordinary desktop inputs", () => {
     expect(await run("用ZXPO往左走")).toMatchObject({ status: "superseded" });
     expect(events).toEqual([]);
     io.model.streamFast = async function* () {
-      yield '{"scene":"active","axis":"left","key":"cmd+q"}';
+      yield '{"surface":"interactive","scene":"active","axis":"left","key":"cmd+q"}';
     };
     await run("你自己玩吧");
     expect(events).toEqual(["slow"]);
@@ -251,7 +336,9 @@ describe("bounded control through ordinary desktop inputs", () => {
     for (const output of [
       '{"scene":"inactive","axis":"up"}',
       '{"axis":"up"}',
-      '{"scene":"active","status":"stop","axis":"up"}',
+      '{"scene":"active","axis":"down"}',
+      '{"surface":"interface","scene":"active","axis":"down"}',
+      '{"surface":"interactive","scene":"active","status":"stop","axis":"up"}',
     ]) {
       const { run, io, events } = rig();
       io.model.streamFast = async function* () {
@@ -269,7 +356,7 @@ describe("bounded control through ordinary desktop inputs", () => {
       events.push("fast");
       if (plans.length === 1) {
         session.interrupt();
-        yield '{"scene":"active","axis":"left","key":"left","ms":250}';
+        yield '{"surface":"interactive","scene":"active","axis":"left","key":"left","ms":250}';
       } else yield '{"status":"stop"}';
     };
     await run("听我指挥");
@@ -291,7 +378,7 @@ describe("bounded control through ordinary desktop inputs", () => {
       const first = !events.length;
       events.push("fast");
       yield first
-        ? '{"scene":"active","axis":"right","key":"right","ms":260,"repeat":2}'
+        ? '{"surface":"interactive","scene":"active","axis":"right","key":"right","ms":260,"repeat":2}'
         : '{"status":"stop"}';
     };
     await run("自己玩");
@@ -311,7 +398,7 @@ describe("bounded control through ordinary desktop inputs", () => {
       return result;
     };
     io.model.streamFast = async function* () {
-      yield '{"scene":"active","axis":"right","key":"right","ms":260,"repeat":2}';
+      yield '{"surface":"interactive","scene":"active","axis":"right","key":"right","ms":260,"repeat":2}';
     };
     expect(await run("自己玩")).toMatchObject({
       reason: "control_target_changed",
@@ -320,7 +407,7 @@ describe("bounded control through ordinary desktop inputs", () => {
     const stale = rig();
     stale.io.model.streamFast = async function* () {
       stale.io.now = () => Date.now() + 2500;
-      yield '{"scene":"active","axis":"left","key":"left","ms":200}';
+      yield '{"surface":"interactive","scene":"active","axis":"left","key":"left","ms":200}';
     };
     expect(await stale.run("自己玩")).toMatchObject({
       reason: "control_plan_expired",
@@ -349,7 +436,7 @@ describe("bounded control through ordinary desktop inputs", () => {
       const first = !events.length;
       events.push("fast");
       yield first
-        ? '{"scene":"active","axis":"left","ms":300}'
+        ? '{"surface":"interactive","scene":"active","axis":"left","ms":300}'
         : '{"status":"stop"}';
     };
     await run("用ESDF自己玩");
@@ -386,14 +473,35 @@ describe("bounded control through ordinary desktop inputs", () => {
           latest() === first
             ? second
             : { ...latest()!, companionSeq: latest()!.companionSeq + 1 };
-        yield '{"scene":"active","axis":"right","ms":180}';
-      } else if (calls === 2) yield '{"scene":"active","axis":"left","ms":260}';
+        yield '{"surface":"interactive","scene":"active","axis":"right","ms":180}';
+      } else if (calls === 2)
+        yield '{"surface":"interactive","scene":"active","axis":"left","ms":260}';
       else yield '{"status":"stop"}';
     };
     await run("自己玩");
     expect(events).toEqual(["hold_key left 260"]);
   });
+  it("waits once for a missing capture after slow inference without extending the expired choice", async () => {
+    const { io, run, events } = rig();
+    const old = io.frames.latest()!;
+    let calls = 0;
+    io.frames.waitFresh = vi.fn(async () => {
+      const newer = scene(2);
+      io.frames.latest = () => newer;
+      return { frame: newer, fresh: true };
+    });
+    io.model.streamFast = async function* () {
+      if (++calls === 1) {
+        old.ts -= 2200;
+        yield '{"surface":"interactive","scene":"active","axis":"up"}';
+      } else yield '{"scene":"ended"}';
+    };
+    expect(await run("自己玩")).toMatchObject({ reason: "control_ended" });
+    expect(io.frames.waitFresh).toHaveBeenCalledTimes(1);
+    expect(events).toEqual([]);
+  });
   const menu = {
+    surface: "interactive",
     scene: "reward",
     free: true,
     options: "1234",
@@ -422,7 +530,7 @@ describe("bounded control through ordinary desktop inputs", () => {
     const { events, run } = menuRig([
       menu,
       menu,
-      { scene: "active", axis: "left", ms: 230 },
+      { surface: "interactive", scene: "active", axis: "left", ms: 230 },
     ]);
     await run("开始玩");
     expect(events).toEqual(["hold_key 2 90", "hold_key left 230"]);
@@ -653,7 +761,7 @@ it("preempts an in-flight autonomous plan on a voice correction through LiveLoop
       await new Promise<void>((resolve) =>
         signal.addEventListener("abort", () => resolve(), { once: true }),
       );
-      yield '{"scene":"active","axis":"left","ms":250}';
+      yield '{"surface":"interactive","scene":"active","axis":"left","ms":250}';
     } else yield '{"status":"stop"}';
   };
   const cascade = new DecisionCascade(() => {
@@ -715,6 +823,16 @@ it("preempts an in-flight autonomous plan on a voice correction through LiveLoop
     await loop.submitTask("左", "voice");
     expect(events).toEqual(["hold_key d 550", "hold_key a 550"]);
     expect(prompts).toBe(2);
+    const off = loop.on((e) => {
+      if (e.type === "command.dispatched") void loop.stop("user_takeover");
+    });
+    await loop.submitTask("往右走", "voice");
+    off();
+    expect(loop.manualOverride).toBe(true);
+    expect((await loop.submitPartial("打开日历")).status).toBe("noop");
+    expect(events).toEqual(["hold_key d 550", "hold_key a 550"]);
+    await loop.submitTask("听我指挥", "voice");
+    expect(loop.manualOverride).toBe(false);
     await loop.stop();
     expect(loop.controlActive).toBe(false);
   } finally {

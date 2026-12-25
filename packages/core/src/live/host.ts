@@ -959,6 +959,7 @@ export class LiveSkydiveHost extends EventEmitter {
       logger: liveLogger,
       clock: this.#clock,
       canDispatchVoice: () =>
+        !this.#loop.manualOverride &&
         this.#settings.speculativeVoicePrefetch &&
         !this.#privacyHoldActive &&
         !this.#micSuppressed() &&
@@ -1064,42 +1065,93 @@ export class LiveSkydiveHost extends EventEmitter {
       onTranscript: (text) => {
         const trimmed = text.trim();
         this.#logger.info("skydive.voice.final", { text: trimmed });
-        if (trimmed) this.#loop.interruptControl();
-        this.#releaseSpeechHold();
-        if (!trimmed) return;
+        if (!trimmed) {
+          this.#releaseSpeechHold();
+          return;
+        }
         this.#sendUserCaption(trimmed, true, "voice");
         this.emit("voiceTranscript", trimmed);
-        if (isSpokenStop(trimmed, this.isRunning || this.#loop.isSoftPaused)) {
+        const busy = this.isRunning || this.#loop.isSoftPaused;
+        if (isSpokenStop(trimmed, busy)) {
           this.stopSession("user_stop");
           return;
         }
-        const meta = this.#executor.latestFrameMeta;
-        const scope =
-          options.navigation &&
-          this.#voice.isHandsFree &&
-          this.#settings.mode === "drive" &&
-          !this.#settings.systemPrompt.trim() &&
-          !this.#privacyHoldActive &&
-          !this.#micSuppressed() &&
-          !meta?.secure_input &&
-          meta?.capture_pid &&
-          !this.isRunning
-            ? [this.#sessionId, meta.capture_pid, meta.display_id].join("/")
-            : "";
-        const request = this.#triggerRouter.resolveSpokenSearch(trimmed, scope);
-        if (request === undefined) {
-          this.#server.sendJson("computer.label.updated", {
-            state: "listening",
-            label: "请继续说搜索词",
-          });
-          return;
-        }
-        void this.#runLiveTask(request, "voice", {
-          fromSpeech: true,
-          allowSpokenReply: true,
-        }).then((res) => {
-          this.emit("turnCompleted", res);
-        });
+        // Revoke before releasing the speech hold. An old stream must never
+        // send a buffered action while the final is being classified.
+        this.#loop.interruptControl();
+        if (busy) void this.#loop.interruptForVoice();
+        this.#releaseSpeechHold();
+        const scope = () => {
+          const meta = this.#executor.latestFrameMeta;
+          if (
+            !options.navigation ||
+            !this.#voice.isHandsFree ||
+            this.#settings.mode !== "drive" ||
+            this.#settings.systemPrompt.trim() ||
+            this.#privacyHoldActive ||
+            this.#screenSuspended ||
+            this.#micSuppressed() ||
+            meta?.secure_input ||
+            !meta?.capture_pid ||
+            busy ||
+            this.isRunning
+          )
+            return "";
+          const ax = this.#executor.latestAxElements;
+          // Local equality only. Do not log this key or include it in a JEV request.
+          if (
+            ax &&
+            (ax.target_pid !== meta.capture_pid ||
+              ax.truncated ||
+              ax.elements.some(
+                (e) =>
+                  e.in_dialog ||
+                  /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
+              ))
+          )
+            return "";
+          const windows = ax?.elements
+            .filter((e) => e.role === "AXWindow" || e.role === "AXWebArea")
+            .map((e) => [e.ax_identifier, e.name, e.bounds]);
+          return JSON.stringify([
+            this.#sessionId,
+            meta.frame_gen,
+            meta.capture_pid,
+            meta.display_id,
+            windows,
+          ]);
+        };
+        this.#triggerRouter.routeFinal(
+          trimmed,
+          scope,
+          options.navigation?.score,
+          (decision) => {
+            this.#logger.info("skydive.live.submission", {
+              kind: decision.kind,
+            });
+            if (decision.kind === "STOP") {
+              if (decision.takeover) void this.#loop.stop("user_takeover");
+              else this.stopSession("user_stop");
+              return;
+            }
+            if (decision.kind === "WAIT") {
+              this.#server.sendJson("computer.label.updated", {
+                state: "listening",
+                label:
+                  decision.pending === "query"
+                    ? "请继续说搜索词"
+                    : "请再说一次完整指令",
+              });
+              return;
+            }
+            void this.#runLiveTask(decision.text, "voice", {
+              fromSpeech: true,
+              allowSpokenReply: true,
+            }).then((res) => {
+              this.emit("turnCompleted", res);
+            });
+          },
+        );
       },
       onRealtimeTranscript: (text, isFinal) => {
         const trimmed = text.trim();
@@ -1137,6 +1189,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#logger.info("skydive.voice.vad_start", {
           vadBackend: this.#voice.vadBackend,
         });
+        this.#loop.interruptControl();
         this.#triggerRouter.onUtteranceStart();
         this.#triggerRouter.setUserSpeaking(true);
       },
@@ -4331,7 +4384,9 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #holdForSpeech(speechSeq?: number): void {
     this.#loop.interruptControl();
-    this.#triggerRouter.onUtteranceStart();
+    if (this.#resolvedVoiceSttMode() === "server")
+      this.#triggerRouter.onSpeechHold();
+    else this.#triggerRouter.onUtteranceStart();
     this.#triggerRouter.setUserSpeaking(true);
     if (this.isRunning) {
       this.#loop.softPause(true);
