@@ -1785,6 +1785,158 @@ describe("bind each input primitive to current AX evidence", () => {
       }
     },
   );
+  it.each([
+    "suggestions",
+    "amendment",
+    "tab",
+    "window",
+    "field",
+    "secure",
+    "process",
+    "dialog",
+  ])("rechecks a deferred write across a %s update", async (change) => {
+    let current = page(1);
+    const observe = (seq: number) => {
+      const focus = {
+        is_focused_editable: true,
+        value:
+          seq === 4
+            ? "sunrise"
+            : seq === 5
+              ? "https://example.test/?q=sunrise"
+              : "",
+      };
+      const v = page(
+        seq,
+        seq === 1 ? {} : focus,
+        seq === 5 ? { name: "sunrise results" } : {},
+      );
+      v.frame = { ...v.frame, capturePid: 7 };
+      const primary: AxElementEntry = {
+        n: 3,
+        role: "AXWebArea",
+        name: "document",
+        bounds: [0, 95, 860, 500],
+        actions: [],
+      };
+      v.ax = {
+        ...v.ax,
+        frame_seq: seq === 1 ? 0 : seq,
+        elements: [...v.ax.elements, primary],
+      };
+      if (seq === 3) {
+        if (change === "secure") v.frame = { ...v.frame, secureInput: true };
+        if (change === "process") v.frame = { ...v.frame, capturePid: 10 };
+        const extra: AxElementEntry = {
+          ...primary,
+          n: 4,
+          name: "suggestions",
+          bounds: [50, 65, 610, 100],
+          in_dialog: change === "dialog",
+        };
+        const elements = v.ax.elements.map((e) =>
+          change === "tab" && e.n === 3
+            ? { ...e, name: "another document" }
+            : (change === "field" && e.n === 2) ||
+                (change === "window" && e.n === 1)
+              ? { ...e, ax_identifier: "replacement" }
+              : e,
+        );
+        v.ax = { ...v.ax, elements: [...elements, extra] };
+      }
+      current = v;
+    };
+    observe(1);
+    let amended = false;
+    const sent: LiveCommand[] = [];
+    const loop = new LiveLoop({
+      os: "macos",
+      cascade: new DecisionCascade(() => current),
+      frames: {
+        latest: () => current.frame,
+        capture: async () => current.frame,
+        waitFresh: async () => ({ frame: current.frame, fresh: true }),
+      },
+      model: {
+        async *streamFast() {
+          if (change === "amendment" && !amended) {
+            amended = loop.amendActiveTask("然后去搜索一下里面呃sunrise。");
+            yield "noop\n";
+            return;
+          }
+          if (current.frame.seq === 1) yield "click 360 45\n";
+          else {
+            observe(3);
+            yield 'type "model paraphrase"\n';
+          }
+        },
+        async completeSlow() {
+          throw new Error("unexpected review");
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 8192;
+        },
+      },
+      executor: {
+        beginTask() {},
+        async endTask() {},
+        async releaseAll() {},
+        async execute(command) {
+          sent.push(command);
+          const startedAt = Date.now();
+          observe(
+            command.verb === "click" ? 2 : command.verb === "type" ? 4 : 5,
+          );
+          return { ok: true, command, startedAt, finishedAt: current.frame.ts };
+        },
+      },
+    });
+    try {
+      const event = await loop.submitTask(
+        change === "amendment" ? "打开浏览器" : "打开浏览器，去搜索sunrise",
+        "voice",
+      );
+      if (change === "suggestions" || change === "amendment") {
+        expect(event.status).toBe("completed");
+        expect(sent.map((c) => c.verb)).toEqual(["click", "type", "press"]);
+        expect(sent[1]).toMatchObject({
+          args: { text: "sunrise" },
+          observation: { seq: 3, inputIndex: 2 },
+        });
+      } else {
+        expect(event).toMatchObject({
+          status: "paused",
+          reason: "control_target_changed",
+        });
+        expect(sent.map((c) => c.verb)).toEqual(["click"]);
+      }
+    } finally {
+      await loop.close();
+    }
+  });
+  it("restricts fallback typing to a known browser focus even on an incomplete tree", () => {
+    const v = page(8, {
+      is_focused_editable: true,
+      value: "https://example.test/articles",
+    });
+    v.ax = { ...v.ax, truncated: true };
+    const c = new DecisionCascade(() => v);
+    const cmd: LiveCommand = {
+      kind: "gui",
+      verb: "type",
+      args: { text: "hello" },
+      raw: "type hello",
+    };
+    c.restrictInput(cmd);
+    expect(cmd.observation).toMatchObject({
+      tableId: "t8",
+      seq: 8,
+      pid: 7,
+      inputIndex: 2,
+    });
+    expect(c.editorAnchor("填写hello", v.frame)).toBeUndefined();
+  });
   it("does not retry ineffective input after a planner switch and never blocks releases", () => {
     const guard = new InputFeedback();
     const cmd: LiveCommand = {

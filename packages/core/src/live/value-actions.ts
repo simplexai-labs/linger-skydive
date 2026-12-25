@@ -8,6 +8,7 @@ export function spokenOperation(text: string) {
   if (/[\r\n]/u.test(text) || text.length > 120) return text;
   return (
     text
+      .replace(/^去(?=输入|填写|搜索|筛选|过滤|点击)/u, "")
       // A spoken connector following an explicit app lead-in belongs to
       // the operator, never to the payload. Keep the original scope.
       .replace(
@@ -19,7 +20,7 @@ export function spokenOperation(text: string) {
         "",
       )
       .replace(
-        /^((?:输入|填写|搜索|筛选|过滤)(?:一下)?)那个(?:呃|嗯)+(?=\S)/u,
+        /^((?:输入|填写|搜索|筛选|过滤)(?:一下)?)(?:那个|里面)(?:呃|嗯)+(?=\S)/u,
         "$1",
       )
   );
@@ -65,6 +66,10 @@ const editors = new Set([
   "com.apple.iCal",
 ]);
 const browsers = new Set(["com.google.Chrome", "com.apple.Safari"]);
+export function nativeAddress(bundle: string, e: AxElementEntry) {
+  return browsers.has(bundle) && e.is_focused_editable === true && address(e);
+}
+
 function address(e: AxElementEntry) {
   return (
     (e.role === "AXTextField" || e.role === "AXSearchField") &&
@@ -117,6 +122,38 @@ function sameField(a: AxElementEntry, b: AxElementEntry | undefined) {
     a.bounds.every((v, i) => Math.abs(v - b.bounds[i]!) <= 2)
   );
 }
+// Local comparison only. A secondary web area (for example suggestions)
+// can appear without changing the owner or the focused editor. Keep the
+// primary document identity and the exact field evidence on both sides.
+export function editorIdentity(table: AxCandidateTable) {
+  const s = surface(table);
+  if (!s?.field) return;
+  const { field, win, local, bar } = s;
+  if (browsers.has(table.binding.targetBundleId) && field !== bar) return;
+  const area = (e: AxElementEntry) => e.bounds[2] * e.bounds[3];
+  const pages = local
+    .filter((e) => e.role === "AXWebArea")
+    .sort((a, b) => area(b) - area(a));
+  const primary = pages[0];
+  if (primary && pages[1] && area(primary) === area(pages[1])) return;
+  const identity = (e: AxElementEntry) => [
+    e.role,
+    e.name,
+    e.ax_identifier,
+    e.bounds,
+  ];
+  return JSON.stringify([
+    table.binding.capturePid,
+    table.binding.targetBundleId,
+    table.binding.displayId,
+    table.binding.frameGen,
+    identity(win),
+    primary && identity(primary),
+    identity(field),
+    field.value,
+  ]);
+}
+
 export interface ValueStep {
   action: "focus" | "insert" | "commit";
   line: string;
@@ -159,7 +196,7 @@ export function valueStep(
     field === bar &&
     field.value &&
     field.value !== goal.value &&
-    goal.web &&
+    goal.commit &&
     /^https?:\/\//iu.test(field.value);
   if (!field || occupied) {
     // Only a browser can expose a fresh native editor. Never move a local

@@ -10,7 +10,13 @@ import type {
   AxElementsData,
   MediaFrameMetaData,
 } from "../protocol/types.js";
-import { spokenOperation, valueGoal, valueStep } from "./value-actions.js";
+import {
+  editorIdentity,
+  nativeAddress,
+  spokenOperation,
+  valueGoal,
+  valueStep,
+} from "./value-actions.js";
 import { searchRequest } from "./search-request.js";
 import { matchStandaloneInstantCommand, parseLiveCommand } from "./grammar.js";
 import type { LiveCommand, LiveFrame } from "./types.js";
@@ -542,6 +548,51 @@ export class DecisionCascade {
     goal = spokenOperation(withoutFillers(goal));
     const request = searchRequest(goal);
     return request?.web ? searchTerm(request.text) : undefined;
+  }
+
+  // Even when a tree is incomplete, a native focus reference can impose
+  // additional constraints on a proposed write. It never grants authority.
+  restrictInput(command: LiveCommand) {
+    if (command.observation || command.verb !== "type") return;
+    const obs = this.read();
+    if (!obs) return;
+    const { ax, meta } = obs;
+    const focused = single(ax.elements.filter((e) => e.is_focused_editable));
+    if (focused && nativeAddress(ax.target_bundle_id, focused)) {
+      command.observation = {
+        tableId: ax.table_id,
+        seq: ax.frame_seq,
+        pid: ax.target_pid,
+        frameGen: meta.frame_gen,
+        inputIndex: focused.n,
+      };
+    }
+  }
+
+  // A planner can nominate a field. Only a new decision bound to the
+  // current native editor may replace a deferred input proposal.
+  editorAnchor(goal: string, frame: LiveFrame) {
+    if (/[\r\n]/u.test(goal)) return;
+    const operation = spokenOperation(withoutFillers(goal));
+    const lookup = searchRequest(operation);
+    const value = valueGoal(
+      operation,
+      searchTerm(lookup?.text ?? operation),
+      lookup?.web,
+    );
+    if (!value) return;
+    const obs = this.read();
+    const table = aligned(obs, frame);
+    if (
+      !obs ||
+      !table ||
+      !frame.capturePid ||
+      frame.capturePid !== table.binding.capturePid
+    )
+      return;
+    const step = valueStep(value, table, obs.meta.active_display_rect);
+    if (!step || step.action === "commit") return;
+    return editorIdentity(table);
   }
 
   // In-memory comparison only. Never append titles or values to model input.

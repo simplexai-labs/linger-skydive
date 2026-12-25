@@ -183,6 +183,7 @@ interface PriorClick {
 
 interface FastStepOutcome {
   readonly clickDeferred?: boolean;
+  readonly editorDeferred?: boolean;
   readonly interrupted: boolean;
   readonly error?: unknown;
   readonly fatalErrorReason?: string;
@@ -2179,6 +2180,8 @@ export class LiveLoop {
     let reflected = false;
     let afterHandoff = false;
     let continuationWindow: string | undefined;
+    let deferredEditor: string | undefined;
+    let editorRevision: number | undefined;
     const primitives = new Set<CascadeProposal["stage"]>();
     const feedback =
       this.#cascade && !explicitRepeat ? new InputFeedback() : undefined;
@@ -2366,11 +2369,15 @@ export class LiveLoop {
 
       // Only final requests and a verified handoff can enter navigation.
       // New speech cancels the handoff, unlike frame-change notes.
+      // Only a planner-nominated editor can take a self-contained amended
+      // value. A subsequent revision revokes this binding immediately.
+      const valueRequest = this.#goalAmendments.at(-1)?.text ?? goal;
+      const routeGoal = editorRevision === revision ? valueRequest : goal;
       let proposal: CascadeProposal | undefined;
       let clickGuard: ((x: number, y: number) => boolean) | undefined;
       if (
         (step === 1 || afterHandoff) &&
-        !this.#goalAmendments.length &&
+        (!this.#goalAmendments.length || editorRevision === revision) &&
         this.#cascade &&
         this.#os === "macos" &&
         (!drainedNotes.length || (afterHandoff && !pendingSpeech)) &&
@@ -2379,7 +2386,7 @@ export class LiveLoop {
         this.#beginCascadeStep?.();
         const owner = this.#cascade.windowIdentity();
         proposal = await this.#cascade.plan(
-          goal,
+          routeGoal,
           currentFrame,
           coordSpace,
           signal,
@@ -2401,7 +2408,7 @@ export class LiveLoop {
           ) {
             currentFrame = latest;
             proposal = await this.#cascade.plan(
-              goal,
+              routeGoal,
               latest,
               coordSpace,
               signal,
@@ -2422,6 +2429,10 @@ export class LiveLoop {
         if (
           continuationWindow !== undefined &&
           (this.#cascade.windowIdentity() !== continuationWindow ||
+            (deferredEditor !== undefined &&
+              (!currentFrame ||
+                deferredEditor !==
+                  this.#cascade.editorAnchor(routeGoal, currentFrame))) ||
             !proposal ||
             proposal.continues === undefined ||
             primitives.has(proposal.stage))
@@ -2435,7 +2446,7 @@ export class LiveLoop {
           !signal.aborted
         ) {
           const hint = await this.#cascade.fastHint(
-            goal,
+            routeGoal,
             currentFrame,
             coordSpace,
             signal,
@@ -2459,6 +2470,7 @@ export class LiveLoop {
 
       afterHandoff = false;
       continuationWindow = undefined;
+      deferredEditor = undefined;
       if (revision !== this.#goalRevision) continue;
       if (
         proposal?.satisfied &&
@@ -2481,7 +2493,18 @@ export class LiveLoop {
         userText +=
           "\nOnly annotate the visible target using a colored overlay. No mouse, keyboard, app or navigation actions. If uncertain, ask for clarification.";
       const executionFrame = currentFrame;
+      const editor =
+        !proposal &&
+        executionFrame &&
+        !explicitRepeat &&
+        this.#os === "macos" &&
+        this.#controlEnabled() &&
+        this.#goalAmendments.length <= 1 &&
+        !primitives.size
+          ? this.#cascade?.editorAnchor(valueRequest, executionFrame)
+          : undefined;
       const stepRes = await this.#runFastStep({
+        deferEditor: !!editor,
         annotationOnly,
         feedback,
         preventReopen: appRebound && view,
@@ -2550,6 +2573,41 @@ export class LiveLoop {
               : "failed",
           reason: stepRes.fatalErrorReason,
         };
+      }
+
+      if (stepRes.editorDeferred) {
+        // No input was sent. Discard Fast's text and re-derive a single
+        // capability from the original goal on a matching, current owner.
+        const latest = this.#frames.latest();
+        continuationWindow = this.#cascade?.windowIdentity();
+        if (
+          !latest ||
+          !executionFrame ||
+          !editor ||
+          !continuationWindow ||
+          this.#softPaused ||
+          this.#hasPendingLiveSpeech ||
+          signal.aborted ||
+          !sameSurface(executionFrame, latest) ||
+          latest.companionSeq < executionFrame.companionSeq ||
+          this.#clock() - latest.ts > MAX_CAPTURE_AGE_MS ||
+          this.#cascade?.editorAnchor(valueRequest, latest) !== editor
+        )
+          return {
+            steps: step,
+            status: "paused",
+            reason: "control_target_changed",
+          };
+        deferredEditor = editor;
+        editorRevision = revision;
+        currentFrame = latest;
+        pendingFrames = [latest];
+        afterHandoff = true;
+        this.#logger?.info("skydive.live.editor_rebound", {
+          taskId: handle.taskId,
+          step,
+        });
+        continue;
       }
 
       // A planner retry cannot repair a lost actuator lease. End the task
@@ -3711,6 +3769,7 @@ export class LiveLoop {
   async #runFastStep(input: {
     readonly annotationOnly?: boolean;
     readonly feedback?: InputFeedback;
+    readonly deferEditor?: boolean;
     readonly preventReopen?: boolean;
     readonly clickGuard?: (x: number, y: number) => boolean;
     readonly proposal?: CascadeProposal;
@@ -3780,6 +3839,7 @@ export class LiveLoop {
     let lastPointerLanding: readonly [number, number] | undefined;
     let stopStepCommands = false;
     let clickDeferred = false;
+    let editorDeferred = false;
 
     const drainParserErrors = (): void => {
       const errors = parser.drainErrors?.() ?? [];
@@ -3953,6 +4013,12 @@ export class LiveLoop {
           continue;
         }
 
+        if (input.deferEditor && cmd.verb === "type" && !results.length) {
+          editorDeferred = true;
+          stopStepCommands = true;
+          break;
+        }
+        this.#cascade?.restrictInput(cmd);
         if (input.feedback && !input.feedback.allows(cmd)) {
           fatalErrorReason = "action_unconfirmed";
           stopStepCommands = true;
@@ -4279,6 +4345,7 @@ export class LiveLoop {
     return {
       interrupted: false,
       clickDeferred,
+      editorDeferred,
       ...(fatalErrorReason !== undefined ? { fatalErrorReason } : {}),
       results,
       executedInfos,
