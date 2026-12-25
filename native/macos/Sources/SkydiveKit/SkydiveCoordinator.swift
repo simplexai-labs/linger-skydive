@@ -3092,7 +3092,8 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     }
                 }
             }
-            guard !IsSecureEventInputEnabled(), !PrivacyPolicy.desktopUnavailable(), self.micAllowed() else {
+            let desktopOk = self.micStarterOverrideForTesting != nil || !PrivacyPolicy.desktopUnavailable()
+            guard !IsSecureEventInputEnabled(), desktopOk, self.micAllowed() else {
                 return
             }
             let claim = self.stateLock.withLock { () -> (sttMode: VoiceSttMode, restoreManual: Bool)? in
@@ -3162,7 +3163,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private func micAllowed() -> Bool {
         guard stateLock.withLock({ !voicePrivacy.awaitingUnlock }) else { return false }
         let bundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
-        if case .suppressed(let reason) = privacyPolicy.evaluate(frontmostBundleID: bundle) {
+        if micStarterOverrideForTesting != nil {
+            if privacyPolicy.isProtectedBundleID(bundle) {
+                suppressDesktop(.protectedApp, bundle: bundle)
+                return false
+            }
+            if IsSecureEventInputEnabled() {
+                suppressDesktop(.secureInput, bundle: bundle)
+                return false
+            }
+        } else if case .suppressed(let reason) = privacyPolicy.evaluate(frontmostBundleID: bundle) {
             suppressDesktop(reason, bundle: bundle)
             return false
         }

@@ -247,6 +247,7 @@ final class ParityConvergenceFixesTests: XCTestCase {
         coordinator.connectSocketOnlyForTesting()
         try await Task.sleep(nanoseconds: 120_000_000)
 
+        coordinator.micStarterOverrideForTesting = { true }
         coordinator.setSessionAndMicActiveForTesting(
             sessionId: "sess-privacy",
             visible: true,

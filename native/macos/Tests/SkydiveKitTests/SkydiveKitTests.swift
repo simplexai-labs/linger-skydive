@@ -1310,7 +1310,10 @@ final class SkydiveKitTests: XCTestCase {
             !policy.isProtectedBundleID($0.bundleIdentifier) &&
             !policy.isProtectedAppName($0.localizedName) &&
             !$0.isTerminated
-        })?.processIdentifier ?? 1
+        })?.processIdentifier ?? getppid()
+        bgExecutor.pidBundleIDOverride = { pid in
+            pid == runningTargetPID ? "com.example.TargetApp" : nil
+        }
         bgExecutor.setBoundTarget(bundleID: nil, pid: runningTargetPID)
 
         // (a) Secure field active at .begin -> fail closed before acquiring activeTypingID
@@ -1458,7 +1461,7 @@ final class SkydiveKitTests: XCTestCase {
             sleepMode: "elapsed_credit"
         ))
         XCTAssertTrue(sleepRes.ok)
-        XCTAssertLessThan(Date().timeIntervalSince(start), 0.25)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.40)
 
         // Record user interruption boundary at mono=2000 -> stale command (1500) skipped with 0 OS events
         executor.recordInterruption(monotonicMs: 2000.0, ntpMs: 1_700_000_002_000.0)

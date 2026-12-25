@@ -190,8 +190,8 @@ final class TakeoverTests: XCTestCase {
         tap.setDrivingTurn(true, initialCursor: .zero)
         tap.onScopedUserTakeover = { scope, _, _ in recorder.scopes.append(scope) }
         func movement(_ tag: Int64) throws -> CGEvent {
-            let source = try XCTUnwrap(CGEventSource(stateID: .privateState))
-            source.userData = tag
+            let source = CGEventSource(stateID: .privateState)
+            source?.userData = tag
             let event = try XCTUnwrap(CGEvent(mouseEventSource: source, mouseType: .mouseMoved,
                                               mouseCursorPosition: CGPoint(x: 150, y: 100), mouseButton: .left))
             event.setIntegerValueField(.eventSourceUserData, value: tag)

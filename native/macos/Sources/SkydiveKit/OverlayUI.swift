@@ -2243,20 +2243,22 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             self.syncPanelFrameToScreens()
             guard let panel = self.panel, panel.isVisible,
                   self.activeConfirmId == nil, !self.editorFocused, self.clickReviewPill == nil,
-                  let primaryH = NSScreen.screens.first?.frame.height else {
+                  let primaryH = NSScreen.screens.first?.frame.height ?? (panel.canvas.frame.height > 0 ? panel.canvas.frame.height : nil) else {
                 review.finish(tab: false)
                 return
             }
             let appPt = OverlayCoordinateHelper.cgPointToAppKitScreen(review.anchor, primaryScreenHeight: primaryH)
-            guard let screen = NSScreen.screens.first(where: { $0.frame.contains(appPt) })
-                    ?? NSScreen.screens.first(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(appPt) }),
+            let matchedScreen = NSScreen.screens.first(where: { $0.frame.contains(appPt) })
+                ?? NSScreen.screens.first(where: { $0.frame.insetBy(dx: -2, dy: -2).contains(appPt) })
+            guard (matchedScreen != nil || NSScreen.screens.isEmpty),
                   let target = self.canvasTarget(forAppKitPoint: appPt),
                   let root = target.panel.contentView else {
                 review.finish(tab: false)
                 return
             }
             let localPoint = target.panel.convertPoint(fromScreen: appPt)
-            let localVisible = target.panel.convertFromScreen(screen.visibleFrame)
+            let visibleFrame = matchedScreen?.visibleFrame ?? target.panel.frame
+            let localVisible = target.panel.convertFromScreen(visibleFrame)
             let pill = ClickPausePill(review: review, at: localPoint, visible: localVisible)
             target.panel.orderFrontRegardless()
             root.addSubview(pill)
@@ -2543,7 +2545,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             }
             self.syncPanelFrameToScreens()
             guard payload.rect.count >= 4,
-                  let primaryH = NSScreen.screens.first?.frame.height else { return }
+                  let primaryH = NSScreen.screens.first?.frame.height ?? (self.panel.map { $0.canvas.frame.height > 0 ? $0.canvas.frame.height : 900.0 }) else { return }
 
             let cgRect = CGRect(x: payload.rect[0], y: payload.rect[1], width: payload.rect[2], height: payload.rect[3])
             let appRect = OverlayCoordinateHelper.cgRectToAppKitScreen(cgRect, primaryScreenHeight: primaryH)

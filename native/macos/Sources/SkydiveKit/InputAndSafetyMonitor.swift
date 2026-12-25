@@ -651,8 +651,8 @@ public final class ModifierTracker: @unchecked Sendable {
             let presses = held.sorted { ($0.releaseOrder, $0.kind.label) < ($1.releaseOrder, $1.kind.label) }
             var releases: [(CGEvent, pid_t?)] = []
             if postEvents {
-                guard let source = CGEventSource(stateID: .privateState) else { return .failure(.unavailable) }
-                source.localEventsSuppressionInterval = 0
+                let source = CGEventSource(stateID: .privateState)
+                source?.localEventsSuppressionInterval = 0
                 for press in presses {
                     let event: CGEvent?
                     switch press.kind {
@@ -4386,8 +4386,12 @@ public final class CommandExecutor: @unchecked Sendable {
         let bundle = preferredBundleID ?? boundBundle
         if let pid = capturePID ?? boundPID {
             // Never substitute a different instance or the owner of an overlapping window.
-            guard pid != ownPID, boundPID == nil || boundPID == pid,
-                  let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+            guard pid != ownPID, boundPID == nil || boundPID == pid else { return nil }
+            if let overrideBundle = pidBundleIDOverride?(pid) {
+                guard bundle == nil || overrideBundle == bundle else { return nil }
+                return pid
+            }
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
                   bundle == nil || app.bundleIdentifier == bundle else { return nil }
             return pid
         }
