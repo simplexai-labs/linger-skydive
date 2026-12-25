@@ -1003,6 +1003,16 @@ export class CompanionExecutor implements LiveExecutor {
       return;
     }
     this.#latestMeta = meta;
+    // An exact-frame scan can no longer authorize an action after capture
+    // advances. Leave bundle-only waits for an app switch untouched.
+    for (const waiter of this.#axAlignWaiters) {
+      if (waiter.frameSeq === undefined || waiter.frameSeq === meta.seq)
+        continue;
+      this.#axAlignWaiters.delete(waiter);
+      clearTimeout(waiter.timer);
+      waiter.cleanupAbort();
+      waiter.resolve(false);
+    }
     if (
       this.#latestAx &&
       !this.#axByCompanionSeq.has(meta.seq) &&

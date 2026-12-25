@@ -45,6 +45,33 @@ function scene(seq: number, shift = 0, vertical = 0): LiveFrame {
     jpeg: jpeg.encode({ width, height, data }, 90).data,
   };
 }
+async function drive(
+  session: ControlSession,
+  raw: string,
+  frame: LiveFrame | undefined,
+  io: ControlIO,
+  signal: AbortSignal,
+) {
+  const steps = session.steps(raw, frame, io, signal);
+  let next = await steps.next();
+  while (!next.done) {
+    const action = next.value;
+    try {
+      next = await steps.next(
+        await io.execute(
+          action.command,
+          action.frame,
+          action.step,
+          action.signal,
+          action.scope,
+        ),
+      );
+    } catch (err) {
+      next = await steps.throw(err);
+    }
+  }
+  return next.value;
+}
 function rig() {
   const session = new ControlSession(),
     events: string[] = [];
@@ -91,7 +118,7 @@ function rig() {
       owner = "surface2";
     },
     run: (text: string) =>
-      session.run(text, f, io, new AbortController().signal),
+      drive(session, text, f, io, new AbortController().signal),
   };
 }
 describe("bounded control through ordinary desktop inputs", () => {
@@ -1394,7 +1421,8 @@ describe("control authority across final speech and fresh frames", () => {
     now += 89970;
     const latest = io.frames.latest;
     io.frames.latest = () => ({ ...latest()!, ts: now });
-    const result = await session.run(
+    const result = await drive(
+      session,
       "向左走",
       io.frames.latest(),
       io,
@@ -1706,3 +1734,53 @@ it("revokes autonomy if a speech hold never resolves", async () => {
     vi.useRealTimers();
   }
 });
+
+it.each(["progress", "stop", "speech", "private", "transition", "owner"])(
+  "pipelines only a bound observation, never a second outstanding input: %s",
+  async (scenario) => {
+    vi.useFakeTimers();
+    try {
+      const { session, io, events, run } = rig();
+      let latest = io.frames.latest()!;
+      io.frames.latest = () => latest;
+      io.anchor = (frame) =>
+        scenario === "owner" && frame.seq === 2 ? "foreign" : "surface1";
+      io.model.streamPreview = async function* () {
+        events.push("preview");
+        yield '{"surface":"interactive","scene":"active","axis":"up","ms":200}';
+      };
+      let inFlight = 0,
+        peak = 0;
+      io.execute = async (command) => {
+        const startedAt = Date.now();
+        inFlight++;
+        peak = Math.max(peak, inFlight);
+        events.push(command.raw);
+        if (command.args.key === "left") {
+          await new Promise((r) => setTimeout(r, 100));
+          latest = { ...scene(2, 8), secureInput: scenario === "private" };
+          await new Promise((r) => setTimeout(r, 140));
+          if (scenario === "stop") session.interrupt();
+          if (scenario === "speech") session.suspendForSpeech();
+          await new Promise((r) => setTimeout(r, 110));
+          latest = scene(3, 8);
+          if (scenario === "transition") latest = scene(3, 20);
+          if (scenario === "speech") session.resolveSpeech(true);
+        } else latest = scene(4, 8, 8);
+        inFlight--;
+        return { ok: true, startedAt, finishedAt: latest.ts, command };
+      };
+      const done = run("自己玩");
+      await vi.advanceTimersByTimeAsync(1200);
+      await done;
+      expect(peak).toBe(1);
+      expect(events.includes("preview")).toBe(
+        !["owner", "private"].includes(scenario),
+      );
+      expect(events.includes("hold_key up 200")).toBe(scenario === "progress");
+      expect(session.pending).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);

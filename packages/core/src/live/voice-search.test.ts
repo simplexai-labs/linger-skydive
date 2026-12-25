@@ -674,7 +674,7 @@ it("does not let a late RMS pause freeze the next task after a hands-free final"
     // Server hands-free mode takes holds from Silero. Legacy companion
     // RMS events must neither acquire a second hold nor pause the next task.
     onset(3);
-    voice.onSpeechOnset?.();
+    voice.onSpeechOnset?.(3);
     silence(4);
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(processed).not.toHaveBeenCalled();
@@ -684,7 +684,7 @@ it("does not let a late RMS pause freeze the next task after a hands-free final"
     expect(released).toHaveBeenCalledTimes(1);
     expect(host.loop.isSoftPaused).toBe(false);
     onset(5);
-    voice.onSpeechOnset?.();
+    voice.onSpeechOnset?.(5);
     await new Promise<void>((resolve) => setImmediate(resolve));
     voice.onSpeculativeTranscript?.("往上走往上走。", 1);
     expect(submit).not.toHaveBeenCalled();
@@ -695,7 +695,7 @@ it("does not let a late RMS pause freeze the next task after a hands-free final"
     expect(processed).not.toHaveBeenCalled();
     expect(pause).not.toHaveBeenCalledWith(true);
     onset(7);
-    voice.onSpeechOnset?.();
+    voice.onSpeechOnset?.(7);
     silence(8);
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(processed).not.toHaveBeenCalled();

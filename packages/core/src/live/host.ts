@@ -3520,6 +3520,8 @@ export class LiveSkydiveHost extends EventEmitter {
       get lastStepPreempted(): boolean {
         return isStepPreempted();
       },
+      streamPreview: (messages, signal) =>
+        baseModel.streamFast(messages, signal),
       streamFast: (messages, signal) =>
         this.#guardedStreamFast(baseModel, messages, signal),
       completeSlow: (messages, signal) =>

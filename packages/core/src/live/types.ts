@@ -53,7 +53,11 @@ export interface LiveFreshFrameResult {
 
 export interface LiveFrameSource {
   latest(): LiveFrame | undefined;
-  waitFresh(afterTs: number, timeoutMs: number): Promise<LiveFreshFrameResult>;
+  waitFresh(
+    afterTs: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<LiveFreshFrameResult>;
   capture(): Promise<LiveFrame | undefined>;
 }
 
@@ -173,6 +177,8 @@ export interface LiveSlowCompletion {
 }
 
 export interface LiveModel {
+  /** Read-only proposal. Never change the foreground stream guard. */
+  streamPreview?(m: ChatMessage[], s: AbortSignal): AsyncIterable<string>;
   streamFast(m: ChatMessage[], s: AbortSignal): AsyncIterable<string>;
   completeSlow(m: ChatMessage[], s: AbortSignal): Promise<LiveSlowCompletion>;
   prefill(m: ChatMessage[], s: AbortSignal): Promise<void>;

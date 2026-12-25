@@ -657,6 +657,11 @@ describe("navigation in LiveLoop", () => {
           status: "paused",
           reason: "selection_unconfirmed",
         });
+      } else if (scenario === "new speech") {
+        expect(event).toMatchObject({
+          status: "paused",
+          reason: "live_speech_interrupt",
+        });
       } else expect(event.status).toBe("completed");
       expect(calls).toEqual(
         scenario === "verified"
@@ -1295,66 +1300,105 @@ describe("browser navigation across displays", () => {
     };
     expect(await p?.verified(s.frame)).toBe(true);
   });
-  it("verifies a new native search observation even when the JPEG is deduplicated", async () => {
-    const { s } = browser();
-    s.ax = {
-      ...s.ax,
-      elements: s.ax.elements.map((e) =>
-        e.role === "AXWindow" ? { ...e, name: "Google Search" } : e,
-      ),
-    };
-    const calls: string[] = [];
-    const loop = new LiveLoop({
-      os: "macos",
-      cascade: new DecisionCascade(() => s),
-      frames: {
-        latest: () => s.frame,
-        capture: async () => s.frame,
-        waitFresh: async () => ({ frame: s.frame, fresh: true }),
-      },
-      model: {
-        async *streamFast() {
-          calls.push("fast");
-          yield 'done "ok"\n';
+  it.each(["single", "remaining", "premature done"])(
+    "keeps the entire goal across deduplicated native observations: %s",
+    async (scenario) => {
+      const { s } = browser();
+      s.ax = {
+        ...s.ax,
+        elements: s.ax.elements.map((e) =>
+          e.role === "AXWindow" ? { ...e, name: "Google Search" } : e,
+        ),
+      };
+      const calls: string[] = [];
+      const loop = new LiveLoop({
+        os: "macos",
+        cascade: new DecisionCascade(() => s),
+        frames: {
+          latest: () => s.frame,
+          capture: async () => s.frame,
+          waitFresh: async () => ({ frame: s.frame, fresh: true }),
         },
-        async completeSlow() {
-          throw new Error("unexpected repeat");
+        model: {
+          async *streamFast(messages) {
+            calls.push("fast");
+            expect(JSON.stringify(messages)).toContain("点开第一个结果");
+            if (scenario === "remaining" && !calls.includes("click"))
+              yield "click 250 200\n";
+            else yield 'done "ok"\n';
+          },
+          async completeSlow() {
+            calls.push("slow");
+            return {
+              content:
+                '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+              elapsedMs: 1,
+            };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 8192;
+          },
         },
-        async prefill() {},
-        async detectMaxModelLen() {
-          return 8192;
+        executor: {
+          beginTask() {},
+          async endTask() {},
+          async releaseAll() {},
+          async execute(command) {
+            calls.push(command.verb);
+            const ts = Date.now();
+            if (command.verb === "open_url")
+              expect(
+                new URL(String(command.args.url)).searchParams.get("q"),
+              ).toBe("寂寞克");
+            if (command.verb === "click") {
+              s.frame = {
+                ...s.frame,
+                ts,
+                seq: 3,
+                companionSeq: 3,
+                jpeg: Uint8Array.of(91, 4, 61, 3),
+              };
+              s.meta = { ...s.meta, seq: 3 };
+              s.ax = { ...s.ax, frame_seq: 3, table_id: "t3" };
+              return { command, ok: true, startedAt: ts, finishedAt: ts };
+            }
+            s.frame = { ...s.frame, ts, companionSeq: 2 };
+            s.meta = { ...s.meta, seq: 2 };
+            s.ax = {
+              ...s.ax,
+              frame_seq: 2,
+              table_id: "t2",
+              elements: s.ax.elements.map((e) =>
+                e.role === "AXSearchField" ? { ...e, value: "寂寞克" } : e,
+              ),
+            };
+            return { command, ok: true, startedAt: ts, finishedAt: ts };
+          },
         },
-      },
-      executor: {
-        beginTask() {},
-        async endTask() {},
-        async releaseAll() {},
-        async execute(command) {
-          calls.push(command.verb);
-          const ts = Date.now();
-          s.frame = { ...s.frame, ts, companionSeq: 2 };
-          s.meta = { ...s.meta, seq: 2 };
-          s.ax = {
-            ...s.ax,
-            frame_seq: 2,
-            table_id: "t2",
-            elements: s.ax.elements.map((e) =>
-              e.role === "AXSearchField" ? { ...e, value: "寂寞克" } : e,
-            ),
-          };
-          return { command, ok: true, startedAt: ts, finishedAt: ts };
-        },
-      },
-    });
-    try {
-      expect(
-        (await loop.submitTask("打开网页搜一下寂寞克。", "voice")).status,
-      ).toBe("completed");
-      expect(calls).toEqual(["open_url"]);
-    } finally {
-      await loop.close();
-    }
-  });
+      });
+      try {
+        const result = await loop.submitTask(
+          "打开网页搜一下寂寞克" +
+            (scenario === "single" ? "。" : "点开第一个结果。"),
+          "voice",
+        );
+        if (scenario === "single") {
+          expect(result.status).toBe("completed");
+          expect(calls).toEqual(["open_url"]);
+        } else if (scenario === "premature done") {
+          expect(result.reason).toBe("remaining_action_unconfirmed");
+          expect(calls.filter((v) => v === "open_url")).toHaveLength(1);
+          expect(calls.filter((v) => v === "fast")).toHaveLength(3);
+        } else {
+          expect(calls.filter((v) => v === "click")).toHaveLength(1);
+          expect(result.status).toBe("completed");
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
   it("requires fresh, matching destination evidence, not just a click receipt", async () => {
     const { s, plan } = browser();
     const p = await plan("点击 Journal");
@@ -1785,7 +1829,7 @@ it("honors an explicit region across duplicate tabs without leaking context", as
   expect(score).not.toHaveBeenCalled();
 });
 
-it.each(["complete", "still-partial", "abort"])(
+it.each(["complete", "still-partial", "abort", "overtaken"])(
   "waits for a replacement of a truncated table once per frame: %s",
   async (scenario) => {
     const state = snapshot();
@@ -1801,6 +1845,8 @@ it.each(["complete", "still-partial", "abort"])(
             queueMicrotask(() => {
               executor.onAxElements(partial);
               if (scenario === "abort") ac.abort();
+              else if (scenario === "overtaken")
+                executor.onFrameMeta({ ...state.meta, seq: 2 });
               else
                 setTimeout(
                   () =>
@@ -1824,7 +1870,7 @@ it.each(["complete", "still-partial", "abort"])(
       expect(scans).toBe(0);
       await executor.alignNavigationFrame(state.frame, ac.signal, 240);
       expect(executor.latestAxElements?.table_id).toBe(
-        scenario === "abort" ? "t1" : "t1-expanded",
+        scenario === "abort" || scenario === "overtaken" ? "t1" : "t1-expanded",
       );
       await executor.alignNavigationFrame(state.frame, ac.signal, 240);
       expect(scans).toBe(1);

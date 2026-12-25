@@ -98,12 +98,38 @@ function inputSignature(command: LiveCommand) {
 
 export class InputFeedback {
   #blocked = new Set<string>();
+  #issued = new Set<string>();
+  #submitted = false;
+  sealSubmission() {
+    this.#submitted = true;
+  }
+  // An unrelated animation may clear soft evidence, never delivery history.
+  // Scope this lock to a single known operand, not free-form editing tasks.
+  recordDelivery(command: LiveCommand) {
+    const signature = inputSignature(command);
+    if (signature) this.#issued.add(signature);
+  }
   get pending() {
     return this.#blocked.size > 0;
   }
   allows(command: LiveCommand) {
+    // Do not let a different planner submit the same operand via a
+    // different spelling or an alternate navigation primitive.
+    if (
+      this.#submitted &&
+      (command.verb === "open_url" ||
+        command.verb === "type" ||
+        (["press", "hotkey", "key_down", "hold_key"].includes(command.verb) &&
+          /^(enter|return)$/iu.test(
+            String(command.args.key ?? command.args.keys),
+          )))
+    )
+      return false;
     const signature = inputSignature(command);
-    return !signature || !this.#blocked.has(signature);
+    return (
+      !signature ||
+      (!this.#issued.has(signature) && !this.#blocked.has(signature))
+    );
   }
   record(command: LiveCommand, evidence: Evidence) {
     const signature = inputSignature(command);

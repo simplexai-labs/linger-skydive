@@ -9,7 +9,7 @@ import type {
 } from "./types.js";
 import { validDistribution, type JevScorer } from "./decision-cascade.js";
 import { parseLiveCommand } from "./grammar.js";
-import { stablePoint } from "./frames.js";
+import { stablePoint, computeVisualDiffRatio } from "./frames.js";
 import { observeEffect, sameSurface } from "./action-session.js";
 import {
   axes,
@@ -77,6 +77,13 @@ export interface ControlIO {
   ) => Promise<LiveActionResult>;
   note: (event: string, fields: Record<string, unknown>) => void;
   now: () => number;
+}
+export interface ControlStep {
+  command: LiveCommand;
+  frame: LiveFrame;
+  step: number;
+  signal: AbortSignal;
+  scope: string;
 }
 interface Outcome {
   steps: number;
@@ -252,11 +259,12 @@ async function visual(
   allowEntry: boolean | "restart" = false,
   verifyEntry = false,
   toward?: Direction[],
+  preview = false,
 ): Promise<Plan | undefined> {
   // Distinguish the visual reader from the operator vote and the input.
   // Do not log labels, screenshots or the reply.
   io.note("vision", {
-    route: slow ? "slow" : "fast",
+    route: slow ? "slow" : preview ? "preview" : "fast",
     verifyEntry,
   });
   const allowed = ctx.keys?.split("") ?? [...axes];
@@ -331,7 +339,9 @@ async function visual(
   try {
     if (slow) text = (await io.model.completeSlow(messages, budget)).content;
     else
-      for await (const token of io.model.streamFast(messages, budget)) {
+      for await (const token of preview
+        ? io.model.streamPreview!(messages, budget)
+        : io.model.streamFast(messages, budget)) {
         text += token;
         if (text.length > 512) return;
       }
@@ -393,7 +403,82 @@ async function chooseKey(
   return;
 }
 
+// Only the observation and inference can run ahead. At most one read is
+// scheduled. A speculative result is never a command or a completion vote.
+interface Preview {
+  abort: AbortController;
+  frame?: LiveFrame;
+  result?: Promise<Plan | undefined>;
+}
 export class ControlSession {
+  #preview?: Preview;
+  #discardPreview() {
+    this.#preview?.abort.abort();
+    this.#preview = undefined;
+  }
+  #prepare(
+    io: ControlIO,
+    ctx: Context,
+    before: LiveFrame,
+    signal: AbortSignal,
+    ms: number,
+  ) {
+    if (!io.model.streamPreview || !io.anchor || ms < 190) return;
+    this.#discardPreview();
+    const preview: Preview = { abort: new AbortController() };
+    this.#preview = preview;
+    const lease = AbortSignal.any([signal, preview.abort.signal]);
+    const timer = setTimeout(
+      () => {
+        const next = io.frames.latest();
+        if (
+          !next ||
+          this.#hold ||
+          lease.aborted ||
+          !io.allowed() ||
+          next.secureInput ||
+          !sameSurface(before, next) ||
+          next.companionSeq <= before.companionSeq ||
+          next.ts <= before.ts ||
+          io.now() - next.ts > 250 ||
+          io.anchor?.(next) !== ctx.scope
+        )
+          return;
+        preview.frame = next;
+        // A blocked decoder must not determine the next control deadline.
+        // Settle on cancellation even for an adapter ignoring AbortSignal.
+        const timeout = setTimeout(
+          () => preview.abort.abort(),
+          Math.max(1, 650 - (io.now() - next.ts)),
+        );
+        timeout.unref?.();
+        const cancelled = new Promise<undefined>((resolve) =>
+          lease.addEventListener("abort", () => resolve(undefined), {
+            once: true,
+          }),
+        );
+        preview.result = Promise.race([
+          cancelled,
+          visual(
+            io,
+            next,
+            ctx,
+            lease,
+            undefined,
+            undefined,
+            false,
+            false,
+            false,
+            undefined,
+            true,
+          ).catch(() => undefined),
+        ]).finally(() => clearTimeout(timeout));
+      },
+      Math.floor(ms * 0.6),
+    );
+    timer.unref?.();
+    lease.addEventListener("abort", () => clearTimeout(timer), { once: true });
+  }
   #context?: Context;
   #phase?: AbortController;
   #speechRevision = 0;
@@ -407,6 +492,7 @@ export class ControlSession {
     const phase = this.#phase;
     if (!phase || phase.signal.aborted || this.#hold) return;
     this.#speechRevision++;
+    this.#discardPreview();
     let wake!: () => void;
     const released = new Promise<void>((resolve) => {
       wake = resolve;
@@ -436,6 +522,7 @@ export class ControlSession {
     return this.#context?.mode;
   }
   interrupt() {
+    this.#discardPreview();
     this.#phase?.abort();
   }
   yieldControl() {
@@ -447,12 +534,18 @@ export class ControlSession {
     this.#context = undefined;
   }
 
-  async run(
+  // A planner can propose one action at a time. Only the live task owns
+  // dispatch and supplies the receipt before advancing this session.
+  async *steps(
     raw: string,
     frame: LiveFrame | undefined,
     io: ControlIO,
     outer: AbortSignal,
-  ): Promise<Outcome | undefined> {
+  ): AsyncGenerator<
+    ControlStep,
+    Outcome | undefined,
+    LiveActionResult | undefined
+  > {
     if (this.#context && io.now() - this.#context.at > 90000) this.reset();
     let prior = this.#context;
     const continuing =
@@ -584,7 +677,7 @@ export class ControlSession {
           retried = true;
           let next = io.frames.latest();
           if (!next || next.companionSeq <= candidate.companionSeq) {
-            await io.frames.waitFresh(candidate.ts, 100);
+            await io.frames.waitFresh(candidate.ts, 100, signal);
             await check();
             next = io.frames.latest();
           }
@@ -733,6 +826,10 @@ export class ControlSession {
       if (run) run.choices = choices;
       const chooseOnce = intent.kind === "choose";
       let menuRetries = 0;
+      let settling = 0;
+      let stalePlans = 0,
+        previewMisses = 0;
+      let prepared: Extract<Plan, { axis: Direction }> | undefined;
       let expired = 0;
       let unconfirmed = 0,
         waits = 0;
@@ -746,7 +843,7 @@ export class ControlSession {
         // A slow model can outlive the last capture. Wait once for a newer
         // observation of the same target, never extend the lifetime of a plan.
         if (io.now() - next.ts > 1800) {
-          await io.frames.waitFresh(next.ts, 330);
+          await io.frames.waitFresh(next.ts, 330, signal);
           await check();
           const fresh = io.frames.latest();
           if (
@@ -779,11 +876,12 @@ export class ControlSession {
         // launch. Drop any unused visual continuation across a speech gap.
         if (plannedRevision !== this.#speechRevision) {
           continuation = undefined;
+          prepared = undefined;
           const interrupted = current;
           if (
             (io.frames.latest()?.companionSeq ?? 0) <= interrupted.companionSeq
           ) {
-            await io.frames.waitFresh(interrupted.ts, 330);
+            await io.frames.waitFresh(interrupted.ts, 330, signal);
             await check();
           }
           if (!(await refresh())) return pause("control_target_changed");
@@ -847,18 +945,22 @@ export class ControlSession {
             !last &&
             (intent.kind === "auto" || intent.kind === "handoff") &&
             startRequested;
-          let plan = await visual(
-            io,
-            current,
-            ctx,
-            signal,
-            last,
-            requested,
-            false,
-            allowEntry,
-            false,
-            toward,
-          );
+          if (prepared) route = "preview";
+          let plan: Plan | undefined =
+            prepared ??
+            (await visual(
+              io,
+              current,
+              ctx,
+              signal,
+              last,
+              requested,
+              false,
+              allowEntry,
+              false,
+              toward,
+            ));
+          prepared = undefined;
           await check();
           if (plannedRevision !== this.#speechRevision) continue;
           if (!plan || repeatsFailedMove(plan)) {
@@ -886,7 +988,7 @@ export class ControlSession {
           if ("status" in plan) {
             if (plan.status === "wait" && ++waits <= 3) {
               const seq = current.companionSeq;
-              await io.frames.waitFresh(current.ts, 400);
+              await io.frames.waitFresh(current.ts, 400, signal);
               await check();
               if (!(await refresh())) {
                 this.reset();
@@ -920,7 +1022,7 @@ export class ControlSession {
             return pause("control_no_choice");
           if ("entry" in plan) {
             const observed = current;
-            await io.frames.waitFresh(observed.ts, 400);
+            await io.frames.waitFresh(observed.ts, 400, signal);
             await check();
             if (
               !(await refresh()) ||
@@ -958,6 +1060,20 @@ export class ControlSession {
             const additions = new Set(
               plan.names.filter((name) => !choices.last.includes(name)),
             ).size;
+            // A transient panel can persist for a few frames after delivery.
+            // Observe its dismissal without sending the same choice again.
+            if (auto && choices.awaiting && additions === 0 && settling++ < 2) {
+              const observed = current;
+              await io.frames.waitFresh(observed.ts, 350, signal);
+              await check();
+              if (
+                !(await refresh()) ||
+                current.companionSeq <= observed.companionSeq
+              )
+                return pause("control_no_feedback");
+              io.note("replan", { reason: "awaiting_transition" });
+              continue;
+            }
             if (
               (!auto && !chooseOnce) ||
               requested ||
@@ -966,7 +1082,7 @@ export class ControlSession {
             )
               return pause("control_reward_repeated");
             const observed = current;
-            await io.frames.waitFresh(observed.ts, 400);
+            await io.frames.waitFresh(observed.ts, 400, signal);
             if (
               !(await refresh()) ||
               current.companionSeq <= observed.companionSeq
@@ -978,7 +1094,7 @@ export class ControlSession {
             // newer frame, never override a contrary scene or add an action.
             if (!verified) {
               const missed = current.companionSeq;
-              await io.frames.waitFresh(current.ts, 400);
+              await io.frames.waitFresh(current.ts, 400, signal);
               await check();
               if (!(await refresh()) || current.companionSeq <= missed)
                 return pause("control_no_feedback");
@@ -1035,6 +1151,21 @@ export class ControlSession {
         expired = 0;
         if (io.now() >= deadline) return pause("control_budget");
         const plannedOn = current;
+        // The model may have spent most of a capture period decoding.
+        // Briefly sample the next image before a visual decision, without
+        // delaying direct steering or the release path.
+        const latestBeforeDispatch = io.frames.latest();
+        if (
+          auto &&
+          !requested &&
+          !direct &&
+          route !== "continuation" &&
+          latestBeforeDispatch &&
+          io.now() - latestBeforeDispatch.ts > 100
+        ) {
+          await io.frames.waitFresh(latestBeforeDispatch.ts, 120, signal);
+          await check();
+        }
         if (!(await refresh()) || !sameSurface(plannedOn, current)) {
           this.reset();
           return pause("control_target_changed");
@@ -1052,6 +1183,21 @@ export class ControlSession {
             io.now() - current.ts > 200)
         )
           continue;
+        // A panel can replace the scene while a model is decoding. Even the
+        // same PID/AX window cannot authorize applying that stale motion.
+        if (
+          auto &&
+          !requested &&
+          !direct &&
+          !entry &&
+          current.companionSeq !== plannedOn.companionSeq &&
+          computeVisualDiffRatio(plannedOn.jpeg, current.jpeg) > 0.12
+        ) {
+          if (++stalePlans > 2) return pause("control_scene_changed");
+          io.note("replan", { reason: "scene_changed" });
+          continue;
+        }
+        stalePlans = 0;
         ms = Math.min(ms, deadline - io.now());
         if (ms < 80) return pause("control_budget");
         const point =
@@ -1077,13 +1223,25 @@ export class ControlSession {
           ms: entry ? 0 : ms,
         });
         if (run) run.remaining--;
-        const result = await io.execute(
+        if (
+          auto &&
+          axis &&
+          !direct &&
+          !entry &&
+          !reward &&
+          !requested &&
+          !repeat &&
+          previewMisses < 2
+        )
+          this.#prepare(io, ctx, current, signal, ms);
+        const result = yield {
           command,
-          current,
-          ++steps,
+          frame: current,
+          step: ++steps,
           signal,
           scope,
-        );
+        };
+        if (!result) return pause("control_rejected");
         await check();
         if (!result.ok || result.error)
           return pause(result.error ?? "control_rejected");
@@ -1096,7 +1254,7 @@ export class ControlSession {
           latest.ts < result.finishedAt ||
           latest.companionSeq <= before.companionSeq
         ) {
-          await io.frames.waitFresh(result.finishedAt, 330);
+          await io.frames.waitFresh(result.finishedAt, 330, signal);
           await check();
         }
         if (!(await refresh())) {
@@ -1104,6 +1262,36 @@ export class ControlSession {
           return pause("control_target_changed");
         }
         const evidence = observeEffect(before, current, result, axis);
+        const preview = this.#preview;
+        if (preview) {
+          const seen = preview.frame;
+          if (
+            seen &&
+            preview.result &&
+            evidence === "moved" &&
+            plannedRevision === this.#speechRevision &&
+            seen.ts >= result.startedAt &&
+            current.companionSeq >= seen.companionSeq &&
+            sameSurface(seen, current) &&
+            computeVisualDiffRatio(seen.jpeg, current.jpeg) < 0.12
+          ) {
+            const idea = await preview.result;
+            await check();
+            if (
+              idea &&
+              "axis" in idea &&
+              this.#preview === preview &&
+              io.now() - seen.ts < 650 &&
+              plannedRevision === this.#speechRevision
+            )
+              prepared = idea;
+          }
+          if (preview.result) {
+            previewMisses = prepared ? 0 : previewMisses + 1;
+            io.note("preview", { accepted: !!prepared, misses: previewMisses });
+          }
+          if (this.#preview === preview) this.#discardPreview();
+        }
         if (evidence === "stale") return pause("control_no_feedback");
         if (
           evidence === "protected" ||
@@ -1145,6 +1333,7 @@ export class ControlSession {
             return { steps, status: "completed" };
           }
           choices.awaiting = true;
+          settling = 0;
           choices.burst++;
           last = { key, ms, effect: "reward sent, verify play has resumed" };
           unconfirmed = 0;
@@ -1203,6 +1392,7 @@ export class ControlSession {
     } finally {
       outer.removeEventListener("abort", cancel);
       if (this.#phase === phase) {
+        this.#discardPreview();
         this.#hold?.release();
         this.#phase = undefined;
       }
