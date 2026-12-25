@@ -17,7 +17,7 @@ use windows::Win32::{
     },
     UI::{
         Accessibility::*,
-        WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow, WindowFromPoint},
+        WindowsAndMessaging::{GA_ROOT, GetAncestor, GetForegroundWindow},
     },
 };
 
@@ -141,6 +141,7 @@ impl Client {
             UIA_IsInvokePatternAvailablePropertyId,
             UIA_IsSelectionItemPatternAvailablePropertyId,
             UIA_IsTogglePatternAvailablePropertyId,
+            UIA_NativeWindowHandlePropertyId,
             UIA_WindowIsModalPropertyId,
         ] {
             cache.AddProperty(id)?;
@@ -204,7 +205,7 @@ impl Client {
 
             let window_opt = self
                 .automation
-                .ElementFromHandle(HWND(query.window as _))
+                .ElementFromHandleBuildCache(HWND(query.window as _), &self.cache)
                 .ok();
             let window_is_modal = window_opt
                 .as_ref()
@@ -296,7 +297,7 @@ impl Client {
         let identity = identity(query.window, &focus)?;
         let window = self
             .automation
-            .ElementFromHandle(HWND(query.window as _))
+            .ElementFromHandleBuildCache(HWND(query.window as _), &self.cache)
             .map_err(|_| "secure_input")?;
         let window_is_modal = is_modal_window_element(&window);
         let passwords = window
@@ -410,12 +411,12 @@ fn role(id: UIA_CONTROLTYPE_ID) -> Option<&'static str> {
 }
 
 unsafe fn is_modal_window_element(window: &IUIAutomationElement) -> bool {
-    if let Ok(val) = window.GetCurrentPropertyValue(UIA_WindowIsModalPropertyId) {
+    if let Ok(val) = window.GetCachedPropertyValue(UIA_WindowIsModalPropertyId) {
         if bool::try_from(&val).unwrap_or(false) {
             return true;
         }
     }
-    if let Ok(cls) = window.CurrentClassName() {
+    if let Ok(cls) = window.CachedClassName() {
         let s = cls.to_string();
         if is_dialog_class_name(&s) {
             return true;
@@ -430,17 +431,24 @@ fn is_dialog_class_name(class_name: &str) -> bool {
         || class_name.contains("CredentialDialog")
 }
 
-unsafe fn resolve_root_window_id(center: POINT, fallback_window: usize) -> u64 {
-    let hit = WindowFromPoint(center);
-    if hit.0.is_null() {
-        return fallback_window as u64;
+unsafe fn resolve_element_root_window_id(el: &IUIAutomationElement, fallback_window: usize) -> u64 {
+    if let Ok(native_hwnd) = el.CachedNativeWindowHandle() {
+        if !native_hwnd.0.is_null() {
+            let root = GetAncestor(native_hwnd, GA_ROOT);
+            return if root.0.is_null() {
+                native_hwnd.0 as usize as u64
+            } else {
+                root.0 as usize as u64
+            };
+        }
     }
-    let root = GetAncestor(hit, GA_ROOT);
-    if root.0.is_null() {
-        hit.0 as usize as u64
-    } else {
-        root.0 as usize as u64
+    if fallback_window != 0 {
+        let root = GetAncestor(HWND(fallback_window as _), GA_ROOT);
+        if !root.0.is_null() {
+            return root.0 as usize as u64;
+        }
     }
+    fallback_window as u64
 }
 
 unsafe fn entry(
@@ -508,11 +516,7 @@ unsafe fn entry(
     let width = right.checked_sub(left).ok_or(())?;
     let height = bottom.checked_sub(top).ok_or(())?;
     let id = identity(query.window, el).map_err(|_| ())?;
-    let center = POINT {
-        x: left + width / 2,
-        y: top + height / 2,
-    };
-    let window_id = resolve_root_window_id(center, query.window);
+    let window_id = resolve_element_root_window_id(el, query.window);
     let el_class = el
         .CachedClassName()
         .map(|s| s.to_string())

@@ -34,8 +34,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     expect(resolveMacAppName("CustomApp")).toBe("CustomApp");
   });
 
-  it("enforces P2 K2/K3 golden defaults for 16-click AX/UIA coalescing and batch-windowed Fast visual context slimming", () => {
-    expect(LIVE_PARAMS.fastMaxCoalescedClicks).toBe(16);
+  it("enforces P2 K2/K3 golden defaults for 6-click AX/UIA coalescing and batch-windowed Fast visual context slimming", () => {
+    expect(LIVE_PARAMS.fastMaxCoalescedClicks).toBe(6);
     expect(LIVE_PARAMS.fastImageStripThreshold).toBe(32);
     expect(LIVE_PARAMS.fastImageKeepTurns).toBe(6);
     expect(LIVE_PARAMS.localImageStripThreshold).toBe(8);
@@ -2797,7 +2797,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     },
   );
 
-  it("P2 K2: coalesces up to 16 AXButton clicks across AC->C / display digit updates / null titles, aborts on modal popup / bounds >2pt / window_id or focus change, and falls back to 1 action without AX", async () => {
+  it("P2 K2: coalesces up to 6 AXButton clicks across AC->C / display digit updates / null titles, waits fail-closed for delayed post-click AX, aborts on modal popup / bounds >2pt / window_id / stale timeout / focus change, and falls back to 1 action without AX or window_id", async () => {
     const jpegJs = await import("jpeg-js");
     const makeJpeg = (fill: number): Uint8Array =>
       new Uint8Array(
@@ -2811,12 +2811,15 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       readonly acLabel?: string;
       readonly displayVal?: string;
       readonly shiftX?: number;
-      readonly windowId?: number;
+      readonly windowId?: number | null;
       readonly inDialog?: boolean;
       readonly nullTitles?: boolean;
     }) => {
       const dx = opts?.shiftX ?? 0;
-      const wid = opts?.windowId ?? 4100;
+      const widProp =
+        opts?.windowId === null
+          ? {}
+          : { window_id: opts?.windowId ?? 4100 };
       return [
         {
           n: 1,
@@ -2825,7 +2828,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           value: opts?.displayVal ?? "0",
           bounds: [100, 100, 300, 40] as const,
           actions: [],
-          window_id: wid,
+          ...widProp,
         },
         {
           n: 2,
@@ -2833,7 +2836,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           name: opts?.nullTitles ? "" : (opts?.acLabel ?? "All Clear"),
           bounds: [100 + dx, 160, 60, 50] as const,
           actions: ["AXPress"],
-          window_id: wid,
+          ...widProp,
           ...(opts?.inDialog ? { in_dialog: true } : {}),
         },
         {
@@ -2842,7 +2845,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           name: opts?.nullTitles ? "" : "1",
           bounds: [180 + dx, 160, 60, 50] as const,
           actions: ["AXPress"],
-          window_id: wid,
+          ...widProp,
         },
         {
           n: 4,
@@ -2850,7 +2853,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           name: opts?.nullTitles ? "" : "8",
           bounds: [260 + dx, 160, 60, 50] as const,
           actions: ["AXPress"],
-          window_id: wid,
+          ...widProp,
         },
         {
           n: 5,
@@ -2858,7 +2861,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           name: opts?.nullTitles ? "" : "Multiply",
           bounds: [340 + dx, 160, 60, 50] as const,
           actions: ["AXPress"],
-          window_id: wid,
+          ...widProp,
         },
         {
           n: 6,
@@ -2866,17 +2869,20 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           name: opts?.nullTitles ? "" : "Equals",
           bounds: [420 + dx, 160, 60, 50] as const,
           actions: ["AXPress"],
-          window_id: wid,
+          ...widProp,
         },
       ];
     };
 
     let scenario:
-      | "coalesce16"
+      | "coalesce6"
       | "modal_abort"
+      | "delayed_modal_abort"
+      | "stale_ax_timeout"
+      | "missing_window_id"
       | "resize_abort"
       | "focus_abort"
-      | "no_ax" = "coalesce16";
+      | "no_ax" = "coalesce6";
     let fastCall = 0;
 
     const { hostTransport, createCompanionClient } =
@@ -2903,8 +2909,8 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           await Promise.resolve();
           fastCall += 1;
           if (fastCall === 1) {
-            if (scenario === "coalesce16") {
-              // 17 clicks streamed -> 16 execute across AC->C & display digit updates, 17th capped at 16!
+            if (scenario === "coalesce6") {
+              // 7 clicks streamed -> 6 execute across AC->C & display digit updates, 7th capped at 6!
               const pts = [
                 "130 185",
                 "210 185",
@@ -2913,16 +2919,6 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
                 "210 185",
                 "290 185",
                 "450 185",
-                "370 185",
-                "210 185",
-                "290 185",
-                "450 185",
-                "210 185",
-                "290 185",
-                "370 185",
-                "210 185",
-                "450 185",
-                "210 185",
               ];
               for (const pt of pts) yield `click ${pt}\n`;
               return;
@@ -3000,7 +2996,7 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
         const d = env.data;
         dispatchedClicks.push(d.cmds.map((c) => c.line).join(";"));
         // Mutate AX state after Click #1 according to active test scenario!
-        if (scenario === "coalesce16") {
+        if (scenario === "coalesce6") {
           publishSnapshot(
             "com.apple.calculator",
             551,
@@ -3011,15 +3007,27 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
               shiftX: 1, // <= 2pt subpixel jitter MUST NOT abort!
             }),
           );
-        } else if (
-          scenario === "modal_abort" &&
-          dispatchedClicks.length === 2
-        ) {
+        } else if (scenario === "modal_abort") {
           publishSnapshot(
             "com.apple.calculator",
             551,
-            makeKeypadElements({ inDialog: true }),
+            makeKeypadElements(
+              dispatchedClicks.length === 2 ? { inDialog: true } : undefined,
+            ),
           );
+        } else if (scenario === "delayed_modal_abort") {
+          // Mimics Windows `runtime.rs` `paint_delay`: receipt arrives immediately,
+          // while post-click frame + modal UIA arrive 50 ms later.
+          const clickNum = dispatchedClicks.length;
+          setTimeout(() => {
+            publishSnapshot(
+              "com.apple.calculator",
+              551,
+              makeKeypadElements(clickNum === 1 ? { inDialog: true } : undefined),
+            );
+          }, 50);
+        } else if (scenario === "stale_ax_timeout") {
+          // Intentionally emit NO post-click AX update -> Click #2 must fail closed!
         } else if (
           scenario === "resize_abort" &&
           dispatchedClicks.length === 1
@@ -3041,6 +3049,12 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
           );
         } else if (scenario === "no_ax") {
           publishSnapshot("com.apple.calculator", 551, []);
+        } else if (scenario === "missing_window_id") {
+          publishSnapshot(
+            "com.apple.calculator",
+            551,
+            makeKeypadElements({ windowId: null }),
+          );
         }
         companion.sendEnvelope("computer.command.results", {
           cmd_id: d.cmd_id,
@@ -3063,16 +3077,16 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
       capabilities: ["speech_hold_v2", "speech_gate_ts_v1"],
     });
 
-    // 1) Coalesces 16 clicks cleanly (capping 17th) despite AC->C, display digit updates, null titles, and 1pt jitter.
+    // 1) Coalesces 6 clicks cleanly (capping 7th) despite AC->C, display digit updates, null titles, and 1pt jitter.
     publishSnapshot("com.apple.calculator", 551, makeKeypadElements());
     await vi.waitFor(() =>
       expect(host.frameRing.latestComplete()?.seq).toBe(seq),
     );
-    const res16 = await host.runTurn("Click calculator sequence", {
+    const res6 = await host.runTurn("Click calculator sequence", {
       mode: "drive",
     });
-    expect(res16.ok).toBe(true);
-    expect(dispatchedClicks).toHaveLength(16);
+    expect(res6.ok).toBe(true);
+    expect(dispatchedClicks).toHaveLength(6);
 
     // 2) Modal popup after Click #2 aborts Clicks #3 & #4 immediately.
     scenario = "modal_abort";
@@ -3084,6 +3098,46 @@ describe("Skydive parity regression tests (WHI-1903)", () => {
     );
     await host.runTurn("Click 4 buttons with modal", { mode: "drive" });
     expect(dispatchedClicks).toHaveLength(2);
+
+    // 2b) Delayed post-click AX (50 ms AFTER command receipt, matching Windows paint_delay):
+    // must wait for fresh AX and catch the modal dialog before Click #2 fires!
+    scenario = "delayed_modal_abort";
+    fastCall = 0;
+    dispatchedClicks = [];
+    publishSnapshot("com.apple.calculator", 551, makeKeypadElements());
+    await vi.waitFor(() =>
+      expect(host.frameRing.latestComplete()?.seq).toBe(seq),
+    );
+    await host.runTurn("Click 4 buttons with delayed modal", { mode: "drive" });
+    expect(dispatchedClicks).toHaveLength(1);
+
+    // 2c) Missing post-click AX update within 250 ms budget MUST fail closed (never reuse pre-click AX!).
+    scenario = "stale_ax_timeout";
+    fastCall = 0;
+    dispatchedClicks = [];
+    publishSnapshot("com.apple.calculator", 551, makeKeypadElements());
+    await vi.waitFor(() =>
+      expect(host.frameRing.latestComplete()?.seq).toBe(seq),
+    );
+    await host.runTurn("Click 4 buttons with stale AX timeout", {
+      mode: "drive",
+    });
+    expect(dispatchedClicks).toHaveLength(1);
+
+    // 2d) Missing window_id on AX elements fails closed to 1 action/step (never matches undefined === undefined).
+    scenario = "missing_window_id";
+    fastCall = 0;
+    dispatchedClicks = [];
+    publishSnapshot(
+      "com.apple.calculator",
+      551,
+      makeKeypadElements({ windowId: null }),
+    );
+    await vi.waitFor(() =>
+      expect(host.frameRing.latestComplete()?.seq).toBe(seq),
+    );
+    await host.runTurn("Click 4 buttons without window_id", { mode: "drive" });
+    expect(dispatchedClicks).toHaveLength(1);
 
     // 3) Scientific mode resize (>2pt shift) after Click #1 aborts Clicks #2..#4 immediately.
     scenario = "resize_abort";

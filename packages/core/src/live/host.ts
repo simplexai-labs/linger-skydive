@@ -3518,10 +3518,12 @@ export class LiveSkydiveHost extends EventEmitter {
       hasCorrectionLexicon(trimmed)
     ) {
       // Mid-utterance pivot (e.g. "今天…不对，改成…"): re-engage the TS speech
-      // gate immediately as soon as a correction keyword appears in partials.
+      // gate immediately as soon as a correction keyword appears in partials,
+      // and ALWAYS arm the 2.5 s anti-starvation cap timer so it can never deadlock.
       this.#speechHoldEpoch += 1;
       this.#speechHeld = true;
       this.#speechHoldStartedAtMs = this.#clock();
+      this.#armSpeechHoldCapTimer(this.#speechHoldEpoch);
     } else if (
       this.#speechHeld &&
       !mayPartialBecomeStopOrHardSteer(trimmed, {
@@ -5428,6 +5430,39 @@ export class LiveSkydiveHost extends EventEmitter {
     });
   }
 
+  #armSpeechHoldCapTimer(capEpoch: number, speechSeq?: number): void {
+    if (this.#speechHoldMaxCapTimer !== undefined) {
+      clearTimeout(this.#speechHoldMaxCapTimer);
+      this.#speechHoldMaxCapTimer = undefined;
+    }
+    const startedAtMs = this.#speechHoldStartedAtMs ?? this.#clock();
+    // Per-utterance hold cap (F6) so continuous room/TV audio or mid-utterance
+    // re-holds can never starve an active Drive task indefinitely, while
+    // extending up to 8s when Silero neural VAD confirms active user speech.
+    const armHoldCap = (delayMs: number): void => {
+      const capTimer = setTimeout(() => {
+        this.#speechHoldMaxCapTimer = undefined;
+        if (this.#speechHoldEpoch !== capEpoch || !this.#speechHeld) {
+          return;
+        }
+        const heldSoFarMs =
+          this.#clock() - (this.#speechHoldStartedAtMs ?? startedAtMs);
+        if (this.#voice.isVadActive && heldSoFarMs < 8_000) {
+          armHoldCap(Math.min(1_000, Math.max(200, 8_000 - heldSoFarMs)));
+          return;
+        }
+        this.#logger.info("skydive.voice.speech_hold_cap_released", {
+          speechSeq,
+          holdEpoch: capEpoch,
+        });
+        this.#releaseSpeechHold("allow");
+      }, delayMs);
+      capTimer.unref?.();
+      this.#speechHoldMaxCapTimer = capTimer;
+    };
+    armHoldCap(2_500);
+  }
+
   #holdForSpeech(speechSeq?: number): void {
     this.#resetPartialStopTracker();
     this.#triggerRouter.onUtteranceStart();
@@ -5464,33 +5499,7 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#speechHoldStartedAtMs = now;
     this.#pendingSpeechSeq = undefined;
     this.#clearSpeechHoldWatchdog();
-
-    // Per-utterance hold cap (F6) so continuous room/TV audio can never starve
-    // an active Drive task indefinitely, while extending up to 8s when Silero
-    // neural VAD confirms the user is actively speaking a multi-second sentence.
-    const capEpoch = this.#speechHoldEpoch;
-    const armHoldCap = (delayMs: number): void => {
-      const capTimer = setTimeout(() => {
-        this.#speechHoldMaxCapTimer = undefined;
-        if (this.#speechHoldEpoch !== capEpoch || !this.#speechHeld) {
-          return;
-        }
-        const heldSoFarMs =
-          this.#clock() - (this.#speechHoldStartedAtMs ?? now);
-        if (this.#voice.isVadActive && heldSoFarMs < 8_000) {
-          armHoldCap(Math.min(1_000, Math.max(200, 8_000 - heldSoFarMs)));
-          return;
-        }
-        this.#logger.info("skydive.voice.speech_hold_cap_released", {
-          speechSeq,
-          holdEpoch: capEpoch,
-        });
-        this.#releaseSpeechHold("allow");
-      }, delayMs);
-      capTimer.unref?.();
-      this.#speechHoldMaxCapTimer = capTimer;
-    };
-    armHoldCap(2_500);
+    this.#armSpeechHoldCapTimer(this.#speechHoldEpoch, speechSeq);
 
     // In server-STT mode (Silero neural VAD on host + RMS VAD on companion),
     // a brief non-speech sound (mouse click, breath, desk noise) can trip the
