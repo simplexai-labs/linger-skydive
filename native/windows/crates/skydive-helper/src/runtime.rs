@@ -2346,33 +2346,33 @@ mod tests {
         let mut wire_buf = Vec::new();
 
         tx.send((
-            json!({"type": "session.created", "data": {"session_id": "s-esc-mic", "mode": "drive", "frame_rate": 1}}),
+            Inbound::Json(json!({"type": "session.created", "data": {"session_id": "s-esc-mic", "mode": "drive", "frame_rate": 1}})),
             cancel(),
             1.0,
         ))
         .unwrap();
         tx.send((
-            json!({"type": "mic.control", "data": {"action": "start"}}),
+            Inbound::Json(json!({"type": "mic.control", "data": {"action": "start"}})),
             cancel(),
             2.0,
         ))
         .unwrap();
         // 2. Restart mic, mute it (`live_listening == false, mic_streaming == true`), then let session.stop tear down the active WASAPI stream.
         tx.send((
-            json!({"type": "mic.control", "data": {"action": "start"}}),
+            Inbound::Json(json!({"type": "mic.control", "data": {"action": "start"}})),
             cancel(),
             3.0,
         ))
         .unwrap();
         tx.send((
-            json!({"type": "mic.control", "data": {"action": "mute"}}),
+            Inbound::Json(json!({"type": "mic.control", "data": {"action": "mute"}})),
             cancel(),
             4.0,
         ))
         .unwrap();
         // Start again and let session.stop tear down an active WASAPI stream.
         tx.send((
-            json!({"type": "session.stop", "data": {"reason": "shutdown"}}),
+            Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
             cancel(),
             5.0,
         ))
@@ -2497,17 +2497,17 @@ mod tests {
         let mut wire_buf = Vec::new();
 
         tx.send((
-            json!({
+            Inbound::Json(json!({
                 "type": "session.created",
                 "data": {"session_id": "s-takeover-cmd", "mode": "drive", "frame_rate": 10}
-            }),
+            })),
             cancel(),
             1.0,
         ))
         .unwrap();
         // Deliberately do NOT send `computer.label.updated` (`label_turn_active == false`)!
         tx.send((
-            json!({
+            Inbound::Json(json!({
                 "type": "computer.commands",
                 "data": {
                     "cmd_id": "cmd-takeover-1",
@@ -2521,13 +2521,13 @@ mod tests {
                         "target": {"x": 100, "y": 92, "display": 1, "space": "points"}
                     }]
                 }
-            }),
+            })),
             cancel(),
             2.0,
         ))
         .unwrap();
         tx.send((
-            json!({"type": "session.stop", "data": {"reason": "shutdown"}}),
+            Inbound::Json(json!({"type": "session.stop", "data": {"reason": "shutdown"}})),
             cancel(),
             3.0,
         ))
