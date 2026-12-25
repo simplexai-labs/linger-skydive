@@ -1,9 +1,10 @@
 mod runtime;
+use runtime::Inbound;
 use serde_json::{json, Value};
 use skydive_proto::{Backend, Cancel, Frame, Result};
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
     mpsc, Arc,
 };
 
@@ -89,6 +90,9 @@ fn line(reader: &mut impl BufRead) -> Result<Value> {
 /// plus JPEG/JSON frame records during a 200-400 ms WGC + UIA capture) while still bounding
 /// memory if a host genuinely stalls.
 const STDOUT_QUEUE_CAP: usize = 256;
+/// Hard byte ceiling (`16 MiB`) across queued stdout records so stalled high-resolution JPEG
+/// frames cannot multiply by `STDOUT_QUEUE_CAP` into multi-gigabyte memory growth.
+const STDOUT_MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 /// Sized for multi-second `20 ms` TTS PCM16 bursts streamed from the host over stdin.
 const STDIN_QUEUE_CAP: usize = 512;
 
@@ -97,7 +101,23 @@ const STDIN_QUEUE_CAP: usize = 512;
 // of dropping a receipt or leaving a modifier held.
 struct Output {
     queue: mpsc::SyncSender<Vec<u8>>,
+    queued_bytes: Arc<AtomicUsize>,
+    max_queued_bytes: usize,
     record: Vec<u8>,
+}
+impl Output {
+    fn new(
+        queue: mpsc::SyncSender<Vec<u8>>,
+        queued_bytes: Arc<AtomicUsize>,
+        max_queued_bytes: usize,
+    ) -> Self {
+        Self {
+            queue,
+            queued_bytes,
+            max_queued_bytes,
+            record: Vec::new(),
+        }
+    }
 }
 impl Write for Output {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
@@ -105,9 +125,21 @@ impl Write for Output {
         Ok(buf.len())
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.queue
-            .try_send(std::mem::take(&mut self.record))
-            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+        let payload = std::mem::take(&mut self.record);
+        let len = payload.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let prev = self.queued_bytes.fetch_add(len, Ordering::SeqCst);
+        if prev.saturating_add(len) > self.max_queued_bytes {
+            self.queued_bytes.fetch_sub(len, Ordering::SeqCst);
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        if self.queue.try_send(payload).is_err() {
+            self.queued_bytes.fetch_sub(len, Ordering::SeqCst);
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        Ok(())
     }
 }
 fn start<B: Backend>() -> Result<()> {
@@ -119,7 +151,7 @@ fn start<B: Backend>() -> Result<()> {
     }
     let mut backend = B::new()?;
     let epoch = Arc::new(AtomicU64::new(1));
-    let (tx, rx) = mpsc::sync_channel(STDIN_QUEUE_CAP);
+    let (tx, rx) = mpsc::sync_channel::<(Inbound, Cancel, f64)>(STDIN_QUEUE_CAP);
     std::thread::spawn(move || {
         while let Ok(pkt) = read_packet(&mut reader) {
             let msg = match pkt {
@@ -132,11 +164,9 @@ fn start<B: Backend>() -> Result<()> {
                     {
                         epoch.fetch_add(1, Ordering::SeqCst);
                     }
-                    m
+                    Inbound::Json(m)
                 }
-                WirePacket::Binary { kind, payload } => {
-                    json!({"type": "__binary__", "data": {"kind": kind, "bytes": payload}})
-                }
+                WirePacket::Binary { kind, payload } => Inbound::Binary { kind, payload },
             };
             let cancel = Cancel(epoch.clone(), epoch.load(Ordering::SeqCst));
             if tx.try_send((msg, cancel, runtime::monotonic_ms())).is_err() {
@@ -146,20 +176,22 @@ fn start<B: Backend>() -> Result<()> {
         epoch.fetch_add(1, Ordering::SeqCst);
     });
     let (queue, records) = mpsc::sync_channel::<Vec<u8>>(STDOUT_QUEUE_CAP);
+    let queued_bytes = Arc::new(AtomicUsize::new(0));
+    let writer_bytes = queued_bytes.clone();
     let (complete, done) = mpsc::channel();
     std::thread::spawn(move || {
         let mut out = io::stdout().lock();
         for record in records {
-            if out.write_all(&record).and_then(|_| out.flush()).is_err() {
+            let len = record.len();
+            let res = out.write_all(&record).and_then(|_| out.flush());
+            writer_bytes.fetch_sub(len, Ordering::SeqCst);
+            if res.is_err() {
                 break;
             }
         }
         let _ = complete.send(());
     });
-    let mut output = Output {
-        queue,
-        record: Vec::new(),
-    };
+    let mut output = Output::new(queue, queued_bytes, STDOUT_MAX_QUEUED_BYTES);
     let result = runtime::run(&mut backend, token, rx, &mut output);
     let released = backend.release_checked();
     let _ = backend.active(false);
@@ -202,10 +234,8 @@ mod tests {
     #[test]
     fn output_queue_absorbs_50hz_mic_and_frame_burst_without_false_closed() {
         let (queue, records) = mpsc::sync_channel::<Vec<u8>>(STDOUT_QUEUE_CAP);
-        let mut out = Output {
-            queue,
-            record: Vec::new(),
-        };
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let mut out = Output::new(queue, queued_bytes.clone(), STDOUT_MAX_QUEUED_BYTES);
         let mic_chunk = [0u8; 960];
         // Simulate a 32-chunk `poll_mic()` drain + frame.meta + JPEG + ax.table in one tick
         // before the stdout consumer thread gets scheduled.
@@ -219,5 +249,23 @@ mod tests {
         }
         let drained: Vec<Vec<u8>> = records.try_iter().collect();
         assert_eq!(drained.len(), 36);
+        assert!(queued_bytes.load(Ordering::SeqCst) > 32 * 960);
+    }
+
+    #[test]
+    fn output_queue_enforces_byte_ceiling_on_large_stalled_frames() {
+        let (queue, records) = mpsc::sync_channel::<Vec<u8>>(STDOUT_QUEUE_CAP);
+        let queued_bytes = Arc::new(AtomicUsize::new(0));
+        let mut out = Output::new(queue, queued_bytes.clone(), 4096);
+        let frame = vec![0xABu8; 2000];
+        runtime::write_image(&mut out, 1, 1000.0, 1, &frame).unwrap();
+        runtime::write_image(&mut out, 1, 1000.0, 2, &frame).unwrap();
+        // Third 2017-byte frame pushes past the 4096-byte cap and must fail closed immediately.
+        assert_eq!(
+            runtime::write_image(&mut out, 1, 1000.0, 3, &frame),
+            Err("closed")
+        );
+        let drained: Vec<Vec<u8>> = records.try_iter().collect();
+        assert_eq!(drained.len(), 2);
     }
 }

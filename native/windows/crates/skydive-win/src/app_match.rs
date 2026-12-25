@@ -57,7 +57,16 @@ const BLOCKED_SHELL_OR_ADMIN: &[&str] = &[
     "powershell",
     "windows powershell",
     "pwsh",
+    "windows terminal",
+    "terminal",
+    "终端",
+    "wt",
     "wsl",
+    "ubuntu",
+    "debian",
+    "kali",
+    "arch",
+    "opensuse",
     "bash",
     "regedit",
     "registry editor",
@@ -76,7 +85,13 @@ const BLOCKED_SHELL_OR_ADMIN: &[&str] = &[
 ];
 
 const BLOCKED_EXTENSIONS: &[&str] = &[
-    "exe", "cmd", "com", "msi", "bat", "ps1", "pif", "lnk", "url", "vbs", "js", "dll", "scr",
+    "exe", "cmd", "com", "msi", "bat", "ps1", "pif", "lnk", "url", "vbs", "hta", "js", "jse",
+    "wsf", "wsh", "dll", "scr",
+];
+
+const BLOCKED_SHORTCUT_TARGET_EXTS: &[&str] = &[
+    "cmd", "com", "msi", "bat", "ps1", "pif", "lnk", "url", "vbs", "hta", "js", "jse", "wsf",
+    "wsh", "dll", "scr",
 ];
 
 pub fn normalize_app_key(raw: &str) -> String {
@@ -106,11 +121,31 @@ pub fn is_protected_identifier(text: &str) -> bool {
         .any(|pat| norm.contains(pat) || compact.contains(pat))
 }
 
+fn strip_executable_suffixes(mut stem: &str) -> &str {
+    loop {
+        let mut stripped = false;
+        for ext in [
+            ".lnk", ".exe", ".cmd", ".bat", ".com", ".ps1", ".vbs", ".hta", ".js", ".jse", ".wsf",
+            ".wsh", ".msi", ".scr", ".pif",
+        ] {
+            if let Some(next) = stem.strip_suffix(ext) {
+                stem = next;
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            return stem;
+        }
+    }
+}
+
 pub fn is_blocked_shell_identifier(text: &str) -> bool {
     let norm = normalize_app_key(text);
     if [
         "command prompt",
         "powershell",
+        "windows terminal",
         "命令提示符",
         "注册表编辑器",
         "registry editor",
@@ -120,18 +155,78 @@ pub fn is_blocked_shell_identifier(text: &str) -> bool {
     {
         return true;
     }
-    let stem = norm
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(&norm)
-        .trim_end_matches(".exe")
-        .trim_end_matches(".lnk");
+    let file_part = norm.rsplit(['\\', '/']).next().unwrap_or(&norm);
+    let stem = strip_executable_suffixes(file_part);
     BLOCKED_SHELL_OR_ADMIN.iter().any(|&b| {
         stem == b
             || norm == b
             || stem.starts_with(&format!("{b} "))
             || stem.ends_with(&format!(" {b}"))
     })
+}
+
+/// Validates a resolved `.lnk` shortcut's underlying target path and argument string
+/// before `ShellExecuteW` launches it, preventing Start Menu shortcut smuggling to UNC paths,
+/// script hosts, shells, or encoded command payloads.
+pub fn validate_shortcut_target_and_args(target: &str, args: &str) -> Result<()> {
+    let trimmed_target = target.trim();
+    if trimmed_target.is_empty() {
+        return Err("invalid_application");
+    }
+    if trimmed_target.starts_with(r"\\") || trimmed_target.starts_with("//") {
+        return Err("invalid_application");
+    }
+    if is_protected_identifier(trimmed_target) {
+        return Err("protected_app");
+    }
+    if is_blocked_shell_identifier(trimmed_target) {
+        return Err("invalid_application");
+    }
+    let file_part = trimmed_target
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed_target);
+    if let Some((_, ext)) = file_part.rsplit_once('.') {
+        if BLOCKED_SHORTCUT_TARGET_EXTS
+            .iter()
+            .any(|b| ext.eq_ignore_ascii_case(b))
+        {
+            return Err("invalid_application");
+        }
+    }
+    let norm_args = normalize_app_key(args);
+    if !norm_args.is_empty() {
+        let tokens: Vec<&str> = norm_args.split_whitespace().collect();
+        for tok in &tokens {
+            let clean = tok.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+            if matches!(
+                clean,
+                "/c" | "/k" | "-c" | "-enc" | "-encodedcommand" | "-command" | "-file"
+            ) {
+                return Err("invalid_application");
+            }
+            if is_blocked_shell_identifier(clean) {
+                return Err("invalid_application");
+            }
+        }
+        for bad in [
+            "cmd.exe",
+            "powershell",
+            "pwsh",
+            "mshta",
+            "wscript",
+            "cscript",
+            "rundll32",
+            "certutil",
+            "bitsadmin",
+            "\\\\",
+        ] {
+            if norm_args.contains(bad) {
+                return Err("invalid_application");
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn is_uninstaller_name(text: &str) -> bool {
@@ -318,15 +413,66 @@ mod tests {
             "powershell",
             "Developer Command Prompt for VS 2022",
             "PowerShell 7 (x64)",
+            "Windows Terminal",
+            "Terminal",
+            "终端",
+            "wt",
+            "Ubuntu",
+            "Debian",
             "cmd",
+            "cmd.exe.lnk",
             "命令提示符",
             "regedit",
         ] {
             assert_eq!(validate_application_query(bad), Err("invalid_application"));
         }
+        assert!(is_blocked_shell_identifier("C:\\Start Menu\\cmd.exe.lnk"));
+        assert!(is_blocked_shell_identifier("C:\\Start Menu\\wt.exe.lnk"));
+        assert!(is_blocked_shell_identifier("Windows Terminal Preview"));
         for prot in ["1Password", "Bitwarden", "KeePassXC", "WindowsSecurity"] {
             assert_eq!(validate_application_query(prot), Err("protected_app"));
         }
+    }
+
+    #[test]
+    fn shortcut_target_and_args_validation_blocks_unc_scripts_shells_and_smuggled_args() {
+        assert_eq!(
+            validate_shortcut_target_and_args(
+                r"C:\Program Files\Tencent\WeChat\WeChat.exe",
+                ""
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            validate_shortcut_target_and_args(
+                r"C:\Users\lx\AppData\Local\Programs\Microsoft VS Code\Code.exe",
+                "--new-window"
+            ),
+            Ok(())
+        );
+        for (target, args) in [
+            (r"\\attacker\share\evil.exe", ""),
+            (r"C:\Windows\System32\cmd.exe", ""),
+            (r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", ""),
+            (r"C:\Users\lx\AppData\Local\Microsoft\WindowsApps\wt.exe", ""),
+            (r"C:\Users\lx\foo\run.bat", ""),
+            (r"C:\Users\lx\foo\run.ps1", ""),
+            (r"C:\Users\lx\foo\run.vbs", ""),
+            (r"C:\Program Files\App\app.exe", "/c whoami"),
+            (r"C:\Program Files\App\app.exe", "-EncodedCommand AAAA"),
+            (r"C:\Program Files\App\app.exe", "powershell -nop"),
+            (r"C:\Program Files\App\app.exe", r"\\evil\share\payload.dll"),
+        ] {
+            assert_eq!(
+                validate_shortcut_target_and_args(target, args),
+                Err("invalid_application"),
+                "expected blocked shortcut ({target}, {args})"
+            );
+        }
+        assert_eq!(
+            validate_shortcut_target_and_args(r"C:\Program Files\1Password\1Password.exe", ""),
+            Err("protected_app")
+        );
     }
 
     #[test]

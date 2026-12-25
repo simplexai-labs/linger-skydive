@@ -2,7 +2,7 @@
 //! - Default render endpoint route watcher (`"speaker"` vs `"headphones"`)
 //! - Microphone capture (`IAudioCaptureClient`, `BINARY_KIND_MIC_PCM16` 20ms chunks)
 //! - Low-latency TTS render queue (`IAudioRenderClient`, `BINARY_KIND_TTS_PCM16`, `< 5ms` `audio.clear`)
-use crate::aec::SpeakerAec3;
+use crate::aec::{SpeakerAec3, FRAME_24K_SAMPLES};
 use serde_json::{json, Value};
 use skydive_proto::Result;
 use std::{
@@ -109,17 +109,20 @@ struct TtsQueue {
 
 enum RenderRefCmd {
     Samples(Vec<i16>),
+    FlushEnd,
     Reset,
 }
 
 pub struct AudioEngine {
     mic_mode: Arc<AtomicU8>,
     mic_available: Arc<AtomicBool>,
-    aec_available: bool,
+    aec_initialized: Arc<AtomicBool>,
+    aec_healthy: Arc<AtomicBool>,
     mic_rx: Receiver<Vec<u8>>,
     tts_queue: Arc<Mutex<TtsQueue>>,
     aec_tx: SyncSender<RenderRefCmd>,
     speaker_route: Arc<AtomicBool>,
+    route_changed: Arc<AtomicBool>,
     events_rx: Receiver<(&'static str, Value)>,
     shutdown: Arc<AtomicBool>,
 }
@@ -131,45 +134,77 @@ impl AudioEngine {
         let (mic_tx, mic_rx) = sync_channel::<Vec<u8>>(64);
         let (aec_tx, aec_rx) = sync_channel::<RenderRefCmd>(128);
         let tts_queue = Arc::new(Mutex::new(TtsQueue::default()));
-        let aec_available = SpeakerAec3::new().is_some();
+        let aec_initialized = Arc::new(AtomicBool::new(false));
+        let aec_healthy = Arc::new(AtomicBool::new(false));
         let speaker_route = Arc::new(AtomicBool::new(
             unsafe { query_route_name().unwrap_or("speaker") } == "speaker",
         ));
+        let route_changed = Arc::new(AtomicBool::new(false));
         let (events_tx, events_rx) = sync_channel::<(&'static str, Value)>(32);
         let shutdown = Arc::new(AtomicBool::new(false));
+        let (aec_ready_tx, aec_ready_rx) = sync_channel::<bool>(1);
 
         {
             let mode = mic_mode.clone();
             let avail = mic_available.clone();
             let stop = shutdown.clone();
             let mic_spk = speaker_route.clone();
+            let init_flag = aec_initialized.clone();
+            let health_flag = aec_healthy.clone();
             let _ = thread::Builder::new()
                 .name("wasapi-mic".into())
                 .spawn(move || unsafe {
-                    mic_worker(mode, avail, mic_tx, aec_rx, mic_spk, stop)
+                    mic_worker(
+                        mode,
+                        avail,
+                        mic_tx,
+                        aec_rx,
+                        mic_spk,
+                        init_flag,
+                        health_flag,
+                        aec_ready_tx,
+                        stop,
+                    )
                 });
         }
+        // Wait briefly for `mic_worker` to construct the single real `SpeakerAec3` instance
+        // (avoids allocating a throwaway duplicate probe instance on the main thread).
+        let _ = aec_ready_rx.recv_timeout(Duration::from_millis(150));
 
         {
             let queue = tts_queue.clone();
             let stop = shutdown.clone();
             let tts_aec = aec_tx.clone();
             let tts_spk = speaker_route.clone();
+            let tts_route_changed = route_changed.clone();
+            let tts_aec_init = aec_initialized.clone();
+            let tts_aec_health = aec_healthy.clone();
             let _ = thread::Builder::new()
                 .name("wasapi-tts".into())
                 .spawn(move || unsafe {
-                    tts_worker(queue, events_tx, tts_aec, tts_spk, aec_available, stop)
+                    tts_worker(
+                        queue,
+                        events_tx,
+                        tts_aec,
+                        tts_spk,
+                        tts_route_changed,
+                        tts_aec_init,
+                        tts_aec_health,
+                        stop,
+                    )
                 });
         }
 
         Self {
             mic_mode,
             mic_available,
-            aec_available,
+            aec_initialized,
+            aec_healthy,
             mic_rx,
             tts_queue,
             aec_tx,
             speaker_route,
+            route_changed,
             events_rx,
             shutdown,
         }
@@ -180,7 +215,7 @@ impl AudioEngine {
     }
 
     pub fn has_aec3(&self) -> bool {
-        self.aec_available
+        self.aec_initialized.load(Ordering::SeqCst) && self.aec_healthy.load(Ordering::SeqCst)
     }
 
     pub fn mic_control(&mut self, action: &str) -> Result<&'static str> {
@@ -247,6 +282,7 @@ impl AudioEngine {
         let is_spk = route == "speaker";
         let prev = self.speaker_route.swap(is_spk, Ordering::SeqCst);
         if prev != is_spk {
+            self.route_changed.store(true, Ordering::SeqCst);
             let _ = self.aec_tx.try_send(RenderRefCmd::Reset);
         }
     }
@@ -275,19 +311,37 @@ unsafe fn probe_capture_endpoint() -> bool {
     ok
 }
 
+fn apply_aec_cmd(local_aec: &mut Option<SpeakerAec3>, cmd: RenderRefCmd) {
+    if let Some(ref mut proc) = local_aec {
+        match cmd {
+            RenderRefCmd::Samples(s) => proc.feed_render_pcm16(&s),
+            RenderRefCmd::FlushEnd => proc.flush_render_tail(),
+            RenderRefCmd::Reset => proc.reset(),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn mic_worker(
     mode: Arc<AtomicU8>,
     avail: Arc<AtomicBool>,
     tx: SyncSender<Vec<u8>>,
     aec_rx: Receiver<RenderRefCmd>,
     speaker_route: Arc<AtomicBool>,
+    aec_initialized: Arc<AtomicBool>,
+    aec_healthy: Arc<AtomicBool>,
+    aec_ready_tx: SyncSender<bool>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let mut local_aec = SpeakerAec3::new();
+    let ok = local_aec.is_some();
+    aec_initialized.store(ok, Ordering::SeqCst);
+    aec_healthy.store(ok, Ordering::SeqCst);
+    let _ = aec_ready_tx.try_send(ok);
+
     if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
         return;
     }
-
-    let mut local_aec = SpeakerAec3::new();
 
     while !shutdown.load(Ordering::SeqCst) {
         if mode.load(Ordering::SeqCst) == MIC_STATE_OFF {
@@ -304,12 +358,7 @@ unsafe fn mic_worker(
             continue;
         }
         while let Ok(cmd) = aec_rx.try_recv() {
-            if let Some(ref mut proc) = local_aec {
-                match cmd {
-                    RenderRefCmd::Samples(s) => proc.feed_render_pcm16(&s),
-                    RenderRefCmd::Reset => proc.reset(),
-                }
-            }
+            apply_aec_cmd(&mut local_aec, cmd);
         }
 
         let session_res = (|| -> windows::core::Result<(IAudioClient, IAudioCaptureClient)> {
@@ -393,12 +442,7 @@ unsafe fn mic_worker(
                     }
                     while staging.len() >= MIC_CHUNK_BYTES {
                         while let Ok(cmd) = aec_rx.try_recv() {
-                            if let Some(ref mut proc) = local_aec {
-                                match cmd {
-                                    RenderRefCmd::Samples(s) => proc.feed_render_pcm16(&s),
-                                    RenderRefCmd::Reset => proc.reset(),
-                                }
-                            }
+                            apply_aec_cmd(&mut local_aec, cmd);
                         }
                         let mut chunk: Vec<u8> = staging.drain(..MIC_CHUNK_BYTES).collect();
                         let on_speaker = speaker_route.load(Ordering::SeqCst);
@@ -420,12 +464,15 @@ unsafe fn mic_worker(
     CoUninitialize();
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn tts_worker(
     queue: Arc<Mutex<TtsQueue>>,
     events_tx: SyncSender<(&'static str, Value)>,
     aec_tx: SyncSender<RenderRefCmd>,
     speaker_route: Arc<AtomicBool>,
-    aec_available: bool,
+    route_changed: Arc<AtomicBool>,
+    aec_initialized: Arc<AtomicBool>,
+    aec_healthy: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) {
     if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
@@ -433,11 +480,27 @@ unsafe fn tts_worker(
     }
 
     let mut active_client: Option<(IAudioClient, IAudioRenderClient, u32)> = None;
+    let mut aec_stage: Vec<i16> = Vec::with_capacity(FRAME_24K_SAMPLES * 4);
 
     while !shutdown.load(Ordering::SeqCst) {
         let on_speaker = speaker_route.load(Ordering::SeqCst);
         let route_name = if on_speaker { "speaker" } else { "headphones" };
-        let aec_duplex = on_speaker && aec_available;
+
+        if route_changed.swap(false, Ordering::SeqCst) {
+            // Re-acquire the new default WASAPI render endpoint cleanly on hot-plug/unplug.
+            if let Some((client, _, _)) = active_client.take() {
+                let _ = client.Stop();
+                let _ = client.Reset();
+            }
+            aec_stage.clear();
+            let aec_ok = aec_initialized.load(Ordering::SeqCst);
+            aec_healthy.store(aec_ok, Ordering::SeqCst);
+            let _ = aec_tx.try_send(RenderRefCmd::Reset);
+        }
+
+        let aec_duplex = on_speaker
+            && aec_initialized.load(Ordering::SeqCst)
+            && aec_healthy.load(Ordering::SeqCst);
 
         let (has_samples, clear_now, was_speaking, cur_gen, played_ms) = {
             let Ok(mut q) = queue.lock() else {
@@ -460,6 +523,9 @@ unsafe fn tts_worker(
         };
 
         if clear_now {
+            aec_stage.clear();
+            aec_healthy.store(aec_initialized.load(Ordering::SeqCst), Ordering::SeqCst);
+            let _ = aec_tx.try_send(RenderRefCmd::Reset);
             if let Some((ref client, _, _)) = active_client {
                 let _ = client.Stop();
                 let _ = client.Reset();
@@ -494,6 +560,15 @@ unsafe fn tts_worker(
                     if let Some((ref client, _, _)) = active_client {
                         let _ = client.Stop();
                         let _ = client.Reset();
+                    }
+                    if on_speaker {
+                        if !aec_stage.is_empty() {
+                            let rem = std::mem::take(&mut aec_stage);
+                            let _ = aec_tx.try_send(RenderRefCmd::Samples(rem));
+                        }
+                        let _ = aec_tx.try_send(RenderRefCmd::FlushEnd);
+                    } else {
+                        aec_stage.clear();
                     }
                     if let Ok(mut q) = queue.lock() {
                         if q.samples.is_empty() && q.speaking {
@@ -583,6 +658,9 @@ unsafe fn tts_worker(
                     q.playback_gen = q.playback_gen.saturating_add(1);
                     q.played_samples = 0;
                     started_event = Some(q.playback_gen);
+                    // Fresh utterance restores AEC health if initialized.
+                    aec_stage.clear();
+                    aec_healthy.store(aec_initialized.load(Ordering::SeqCst), Ordering::SeqCst);
                 }
                 chunk_samples.reserve(take_n);
                 for _ in 0..take_n {
@@ -609,8 +687,19 @@ unsafe fn tts_worker(
                 );
             }
             let _ = render.ReleaseBuffer(write_frames, 0);
-            if route_name == "speaker" {
-                let _ = aec_tx.try_send(RenderRefCmd::Samples(chunk_samples));
+            if on_speaker {
+                // Frame TTS render reference into exact 10 ms (`240`-sample) chunks before
+                // handing to `aec_tx`, preventing mid-stream partial-frame fragmentation.
+                aec_stage.extend_from_slice(&chunk_samples);
+                while aec_stage.len() >= FRAME_24K_SAMPLES {
+                    let frame_10ms: Vec<i16> = aec_stage.drain(..FRAME_24K_SAMPLES).collect();
+                    if aec_tx.try_send(RenderRefCmd::Samples(frame_10ms)).is_err() {
+                        // Dropped far-end reference breaks AEC3 phase alignment; downgrade flag.
+                        aec_healthy.store(false, Ordering::SeqCst);
+                        aec_stage.clear();
+                        break;
+                    }
+                }
             }
             if started_event.is_some() {
                 let _ = client.Start();
@@ -621,6 +710,9 @@ unsafe fn tts_worker(
         }
 
         if let Some(gen_id) = started_event {
+            let live_aec_duplex = on_speaker
+                && aec_initialized.load(Ordering::SeqCst)
+                && aec_healthy.load(Ordering::SeqCst);
             let _ = events_tx.try_send((
                 "audio.playback.state",
                 json!({
@@ -628,7 +720,7 @@ unsafe fn tts_worker(
                     "played_ms": 0,
                     "playback_gen": gen_id,
                     "route": route_name,
-                    "aec_full_duplex": aec_duplex,
+                    "aec_full_duplex": live_aec_duplex,
                 }),
             ));
         }

@@ -31,6 +31,7 @@ function printUsage(): void {
       "  --voice-mode <mode>       local-live (default) | xai-live | gpt-live | gemini-live | off",
       "  --launch <path.app>       Explicit macOS companion .app path",
       "  --launch-win <exe>        Explicit Windows companion skydive-helper.exe path",
+      "  --log-file <path>         Append startup and structured logs to file",
       "",
       "Serve options:",
       "  --socket <path>      Custom UDS socket path (<104 bytes)",
@@ -127,14 +128,12 @@ if (isMain) {
   main().then(
     (code) => {
       process.exitCode = code;
-      setImmediate(() => process.exit(code));
     },
     (error) => {
       process.stderr.write(
         `${error instanceof Error ? error.message : String(error)}\n`,
       );
       process.exitCode = 1;
-      setImmediate(() => process.exit(1));
     },
   );
 }
