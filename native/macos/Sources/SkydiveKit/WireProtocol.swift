@@ -994,6 +994,7 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
     public let bounds: [Double]
     public let actions: [String]
     public let axIdentifier: String?
+    public let windowId: UInt32?
     public let isDefault: Bool?
     public let isCancel: Bool?
     public let inDialog: Bool?
@@ -1004,6 +1005,7 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case n, role, name, value, enabled, bounds, actions
         case axIdentifier = "ax_identifier"
+        case windowId = "window_id"
         case isDefault = "is_default"
         case isCancel = "is_cancel"
         case inDialog = "in_dialog"
@@ -1021,6 +1023,7 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         bounds: [Double],
         actions: [String],
         axIdentifier: String? = nil,
+        windowId: UInt32? = nil,
         isDefault: Bool? = nil,
         isCancel: Bool? = nil,
         inDialog: Bool? = nil,
@@ -1036,6 +1039,7 @@ public struct AXElementEntry: Codable, Equatable, Sendable {
         self.bounds = bounds
         self.actions = actions
         self.axIdentifier = axIdentifier
+        self.windowId = windowId
         self.isDefault = isDefault
         self.isCancel = isCancel
         self.inDialog = inDialog

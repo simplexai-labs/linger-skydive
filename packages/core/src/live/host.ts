@@ -45,6 +45,7 @@ import {
   SKYDIVE_PROTOCOL_MINOR_VERSION,
   SKYDIVE_PROTOCOL_VERSION,
   type AuthData,
+  type AxElementsData,
   type CaptureStateData,
   type CompanionToHostMessage,
   type MediaFrameMetaData,
@@ -114,7 +115,11 @@ import {
   type VoiceSessionOwnerSnapshot,
   type VoiceTrackId,
 } from "../voice/index.js";
-import { CompanionExecutor } from "./companion-executor.js";
+import {
+  CompanionExecutor,
+  type CoalescedButtonTarget,
+  type CoalescedClickBaseline,
+} from "./companion-executor.js";
 import {
   captureMacLocalScreenFrame,
   drawPointerCrosshair,
@@ -526,6 +531,11 @@ export class LiveSkydiveHost extends EventEmitter {
   #fastStepActionPreempted = false;
   #fastStepStreamPreempted = false;
   #fastStepBaselineFrame: LiveFrame | undefined;
+  #fastStepCoalesceBaseline: CoalescedClickBaseline | undefined;
+  #fastStepCoalesceArmed = false;
+  #fastStepCoalesceWindowId: number | undefined;
+  #fastStepPrevClickAx: AxElementsData | undefined;
+  #fastStepPrevClickMetaSeq = -1;
   #fastStepStreamAbort: AbortController | undefined;
   #fastStepInFlightActions = 0;
   readonly #fastStepIdleWaiters = new Set<() => void>();
@@ -3135,6 +3145,16 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#fastStepActionPreempted = false;
     this.#fastStepStreamPreempted = false;
     this.#fastStepBaselineFrame = this.#frameStore.latest();
+    this.#fastStepCoalesceBaseline =
+      this.#customExecutor === undefined && this.#settings.mode === "drive"
+        ? this.#executor.captureCoalescedClickBaseline(
+            this.#fastStepBaselineFrame,
+          )
+        : undefined;
+    this.#fastStepCoalesceArmed = false;
+    this.#fastStepCoalesceWindowId = undefined;
+    this.#fastStepPrevClickAx = undefined;
+    this.#fastStepPrevClickMetaSeq = -1;
 
     const stepAbort = new AbortController();
     this.#fastStepStreamAbort = stepAbort;
@@ -3148,11 +3168,20 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const maxActions = Math.max(1, this.#params.fastTurnMaxActions);
+    const maxCoalescedClicks = Math.max(
+      maxActions,
+      this.#params.fastMaxCoalescedClicks,
+    );
     const maxWaitActions = Math.max(maxActions, 2);
     const maxMoveActions = Math.max(maxActions, 2);
     const maxCanvasActions = Math.max(maxActions, 24);
     const maxOverlayActions = Math.max(maxActions, 48);
     let streamedGui = 0;
+    let streamedCoalescedClicks = 0;
+    let streamCoalesceEligible = this.#fastStepCoalesceBaseline !== undefined;
+    let streamCoalesceWindowAnchor:
+      | { readonly anchored: boolean; readonly id?: number }
+      | undefined;
     let streamedWait = 0;
     let streamedMove = 0;
     let streamedCanvas = 0;
@@ -3193,6 +3222,40 @@ export class LiveSkydiveHost extends EventEmitter {
             streamedGui === 0 && streamedCanvas === 0
               ? maxOverlayActions
               : maxWaitActions;
+          let allowAsCoalescedClick = false;
+          if (
+            !isOverlay &&
+            !isWait &&
+            !isMove &&
+            !isCanvas &&
+            streamedCanvas === 0 &&
+            streamCoalesceEligible &&
+            this.#fastStepCoalesceBaseline !== undefined
+          ) {
+            const hitTarget = this.#executor.resolveCoalescedButtonInBaseline(
+              this.#fastStepCoalesceBaseline,
+              cmd,
+              this.#fastStepBaselineFrame,
+              streamCoalesceWindowAnchor,
+            );
+            if (hitTarget) {
+              allowAsCoalescedClick = true;
+              if (!streamCoalesceWindowAnchor) {
+                streamCoalesceWindowAnchor = {
+                  anchored: true,
+                  id: hitTarget.windowId,
+                };
+              }
+            } else {
+              streamCoalesceEligible = false;
+            }
+          } else if (!isOverlay && !isWait && !isMove) {
+            streamCoalesceEligible = false;
+          }
+          const effectiveGuiCap =
+            allowAsCoalescedClick && streamedGui === streamedCoalescedClicks
+              ? maxCoalescedClicks
+              : maxActions;
           const limitReached = isOverlay
             ? streamedOverlay >= maxOverlayActions
             : isWait
@@ -3201,7 +3264,7 @@ export class LiveSkydiveHost extends EventEmitter {
                 ? streamedMove >= maxMoveActions
                 : isCanvas
                   ? streamedGui > 0 || streamedCanvas >= maxCanvasActions
-                  : streamedCanvas > 0 || streamedGui >= maxActions;
+                  : streamedCanvas > 0 || streamedGui >= effectiveGuiCap;
           if (limitReached) {
             this.#fastStepStreamPreempted = true;
             stepAbort.abort();
@@ -3212,7 +3275,7 @@ export class LiveSkydiveHost extends EventEmitter {
                   ? effectiveWaitCap
                   : isCanvas
                     ? maxCanvasActions
-                    : maxActions,
+                    : effectiveGuiCap,
               skipped: cmd.raw,
             });
             return { stop: true };
@@ -3227,6 +3290,9 @@ export class LiveSkydiveHost extends EventEmitter {
             streamedCanvas += 1;
           } else {
             streamedGui += 1;
+            if (allowAsCoalescedClick) {
+              streamedCoalescedClicks += 1;
+            }
           }
           if (cmd.kind === "gui" || cmd.kind === "overlay") {
             streamedGuiOrOverlay += 1;
@@ -3504,9 +3570,39 @@ export class LiveSkydiveHost extends EventEmitter {
               cmd.verb === "circle" ||
               cmd.verb === "ellipse");
           const maxCap = Math.max(1, this.#params.fastTurnMaxActions);
+          const maxCoalescedCap = Math.max(
+            maxCap,
+            this.#params.fastMaxCoalescedClicks,
+          );
           const maxMoveCap = Math.max(maxCap, 2);
           const maxCanvasCap = Math.max(maxCap, 24);
           const maxOverlayCap = Math.max(maxCap, 48);
+          let coalescedTarget: CoalescedButtonTarget | undefined;
+          if (
+            !isOverlay &&
+            !isMove &&
+            !isCanvas &&
+            this.#fastStepCanvasCount === 0 &&
+            this.#fastStepCoalesceBaseline !== undefined &&
+            (this.#fastStepActionCount === 0 || this.#fastStepCoalesceArmed)
+          ) {
+            coalescedTarget = this.#executor.resolveCoalescedButtonInBaseline(
+              this.#fastStepCoalesceBaseline,
+              cmd,
+              frame ?? this.#fastStepBaselineFrame,
+              this.#fastStepCoalesceArmed
+                ? { anchored: true, id: this.#fastStepCoalesceWindowId }
+                : undefined,
+            );
+            if (!coalescedTarget && this.#fastStepActionCount > 0) {
+              this.#fastStepCoalesceArmed = false;
+            }
+          }
+          const effectiveActionCap =
+            coalescedTarget !== undefined &&
+            (this.#fastStepActionCount === 0 || this.#fastStepCoalesceArmed)
+              ? maxCoalescedCap
+              : maxCap;
           let preemptReason: string | undefined;
           if (this.#fastStepPreempted) {
             preemptReason = "step_preempted";
@@ -3519,11 +3615,44 @@ export class LiveSkydiveHost extends EventEmitter {
                   ? this.#fastStepActionCount > 0 ||
                     this.#fastStepCanvasCount >= maxCanvasCap
                   : this.#fastStepCanvasCount > 0 ||
-                    this.#fastStepActionCount >= maxCap
+                    this.#fastStepActionCount >= effectiveActionCap
           ) {
-            preemptReason = "burst_cap";
+            preemptReason =
+              !isOverlay &&
+              !isMove &&
+              !isCanvas &&
+              this.#fastStepActionCount > 0 &&
+              this.#fastStepCoalesceBaseline !== undefined &&
+              coalescedTarget === undefined
+                ? "ax_geometry_changed"
+                : "burst_cap";
           } else if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
             preemptReason = "live_speech_interrupt";
+          } else if (
+            this.#fastStepActionCount > 0 &&
+            this.#fastStepCoalesceArmed &&
+            coalescedTarget !== undefined &&
+            this.#fastStepCoalesceBaseline !== undefined
+          ) {
+            const check =
+              await this.#executor.verifyLiveCoalescedClickInvariants({
+                baseline: this.#fastStepCoalesceBaseline,
+                firstWindowId: this.#fastStepCoalesceWindowId,
+                target: coalescedTarget,
+                prevAxRef: this.#fastStepPrevClickAx,
+                prevMetaSeq: this.#fastStepPrevClickMetaSeq,
+                frame: frame ?? this.#fastStepBaselineFrame,
+                maxWaitMs: 250,
+                signal,
+              });
+            if (!check.ok) {
+              this.#logger.warn("skydive.live.coalesced_clicks_aborted", {
+                executedInStep: this.#fastStepActionCount,
+                failedInvariant: check.reason,
+                droppedCommand: cmd.raw,
+              });
+              preemptReason = "ax_geometry_changed";
+            }
           } else if (
             this.#fastStepActionCount > 0 &&
             cmd.kind === "gui" &&
@@ -3594,6 +3723,18 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (isCanvas) {
             this.#fastStepCanvasCount += 1;
           } else {
+            if (
+              this.#fastStepActionCount === 0 &&
+              coalescedTarget !== undefined
+            ) {
+              this.#fastStepCoalesceArmed = true;
+              this.#fastStepCoalesceWindowId = coalescedTarget.windowId;
+            } else if (coalescedTarget === undefined) {
+              this.#fastStepCoalesceArmed = false;
+            }
+            this.#fastStepPrevClickAx = this.#executor.latestAxElements;
+            this.#fastStepPrevClickMetaSeq =
+              this.#executor.latestFrameMeta?.seq ?? -1;
             this.#fastStepActionCount += 1;
           }
           this.#fastStepInFlightActions += 1;

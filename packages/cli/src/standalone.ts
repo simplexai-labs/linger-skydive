@@ -1029,7 +1029,6 @@ export async function runStandalone(
       fastTurnMaxActions: 1,
       slowMaxTokens: 6144,
       contextWindowTokens: 131_072,
-      localImageStripThreshold: 0,
     },
     shellRunner: createSafeBashRunner({ defaultCwd: os.homedir() }),
     logger,
