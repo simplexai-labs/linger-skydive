@@ -24,6 +24,31 @@ function fixture() {
 }
 
 describe("hands-free search continuation", () => {
+  it("retains an incomplete possessive without pre-launching or correcting the destination", async () => {
+    const { router, start, advance } = fixture();
+    const commit = vi.fn();
+    const first = "帮我打开我的。";
+    expect(await router.onPartialTranscript(first)).toEqual({
+      action: "blocked_partial",
+    });
+    router.routeFinal(first, () => "window", undefined, commit);
+    start(1220);
+    advance(2683);
+    router.routeFinal("safri浏览器。", () => "window", undefined, commit);
+    expect(commit.mock.calls.flat()).toEqual([
+      { kind: "WAIT", pending: "query" },
+      { kind: "ACT", text: "打开safri浏览器。" },
+    ]);
+  });
+  it("does not splice a late, replaced or cross-window launch", () => {
+    for (const kind of ["late", "changed", "new"]) {
+      const { finish, start } = fixture();
+      expect(finish("帮我打开我的。")).toBeUndefined();
+      start(kind === "late" ? 1900 : 1220);
+      const next = kind === "new" ? "打开日历。" : "工具。";
+      expect(finish(next, kind === "changed" ? "other" : undefined)).toBe(next);
+    }
+  });
   it("joins an utterance already in progress when the preceding result arrived", async () => {
     const { router, start, advance } = fixture();
     const commit = vi.fn();

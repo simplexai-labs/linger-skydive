@@ -441,6 +441,7 @@ export class LiveTriggerRouter {
     expiry: ReturnType<typeof setTimeout>;
     scope: string;
     at: number;
+    onsetBudget: number;
     web: boolean;
     started?: number;
   };
@@ -753,6 +754,9 @@ export class LiveTriggerRouter {
       this.#pendingPhrase = {
         scope,
         at: now,
+        // A bare directive retains no private operand. Allow a brief
+        // hesitation before the destination, within the same hard expiry.
+        onsetBudget: request ? 1200 : 1800,
         // ASR may finalize segment N after the onset of N+1. Only live
         // VAD counts here, never the speech hold for the previous segment.
         started: nextSegmentActive ? now : undefined,
@@ -767,6 +771,7 @@ export class LiveTriggerRouter {
       pending.scope !== scope ||
       pending.started === undefined ||
       now < pending.started ||
+      now - pending.at > 5200 ||
       now - pending.started > 4000
     )
       return text;
@@ -836,7 +841,7 @@ export class LiveTriggerRouter {
       if (
         pending.started !== undefined ||
         now < pending.at ||
-        now - pending.at > 1200
+        now - pending.at > pending.onsetBudget
       )
         this.clearPendingPhrase();
       else pending.started = now;

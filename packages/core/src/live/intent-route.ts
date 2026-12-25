@@ -1,5 +1,5 @@
 import { controlIntent, voteIntent } from "./control-intent.js";
-import type { JevScorer } from "./decision-cascade.js";
+import { explicitScroll, type JevScorer } from "./decision-cascade.js";
 import { matchStandaloneInstantCommand } from "./grammar.js";
 import { directRequest } from "./screen-objects.js";
 import { addressedScope, withoutFillers } from "./spoken-request.js";
@@ -72,6 +72,7 @@ export function independentDirective(raw: string) {
   const text = withoutFillers(raw).replace(/^直接(?:帮我)?/u, "");
   if (/^(?:不要|不必|别|取消|如果|假如)/u.test(text)) return false;
   return (
+    !!explicitScroll(text) ||
     !!destinationRequest(text) ||
     !!directRequest(text) ||
     /^(?:回到|返回|退出|切回)(?:另一个|上一个|当前的?|现在的?|这个|那个)?(?:页面|窗口|应用|标签页)$/u.test(

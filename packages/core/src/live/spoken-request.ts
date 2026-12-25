@@ -72,7 +72,7 @@ export function unfinishedDirective(raw: string) {
   const location = addressedScope(raw);
   if (location && !location.rest) return location.prefix;
   if (raw.length > 80 || /[\r\n]/u.test(raw)) return;
-  return /^(?:(?:然后|那个|嗯|呃|哦|你现在|现在|你先|请|帮我|你帮我)[,， ]*)*(打开|启动|进入)(?:一下)?(?:那个|这个)?[。.!！]*$/u.exec(
+  return /^(?:(?:然后|那个|嗯|呃|哦|你现在|现在|你先|请|帮我|你帮我)[,， ]*)*(打开|启动|进入)(?:一下)?(?:那个|这个|我的)?[。.!！]*$/u.exec(
     raw.trim(),
   )?.[1];
 }

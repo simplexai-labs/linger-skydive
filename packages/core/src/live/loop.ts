@@ -26,6 +26,8 @@ import { resolveMacAppName } from "./companion-executor.js";
 import {
   isBrowser,
   exactDestination,
+  constrainScroll,
+  explicitScroll,
   viewRequest,
   type ActivationRoute,
   type CascadeProposal,
@@ -197,13 +199,15 @@ interface WaitWakeSignal {
 }
 
 interface PriorClick {
+  readonly owner?: string;
+  readonly revision: number;
   readonly result: LiveActionResult;
   readonly before?: LiveFrame;
   readonly stale: boolean;
 }
 
 interface FastStepOutcome {
-  readonly clickDeferred?: boolean;
+  readonly clickDeferred?: PriorClick;
   readonly reobserveOwner?: string;
   readonly editorDeferred?: boolean;
   readonly interrupted: boolean;
@@ -2343,6 +2347,7 @@ export class LiveLoop {
     // Per-task, deliberately survives Slow reflection and display peeks.
     const attempts: PriorClick[] = [];
     let reflected = false;
+    let reviewedClick: PriorClick | undefined;
     let afterHandoff = false;
     let activation: ActivationRoute | undefined;
     let activationWindow: string | undefined;
@@ -2978,6 +2983,7 @@ export class LiveLoop {
         userText +=
           "\nOnly annotate the visible target using a colored overlay. No mouse, keyboard, app or navigation actions. If uncertain, ask for clarification.";
       const executionFrame = currentFrame;
+      const clickOwner = this.#cascade?.windowIdentity("launch");
       const editor =
         !proposal &&
         executionFrame &&
@@ -3002,6 +3008,10 @@ export class LiveLoop {
           JSON.stringify(value.value);
       const stepRes = await this.#runFastStep({
         requestedValue: value,
+        scrollDirection:
+          !proposal && !progress.boundary && controlIO && !pendingSpeech
+            ? explicitScroll(valueRequest)
+            : undefined,
         explicitLaunch:
           progress.intent?.effect === "open" &&
           !progress.intent.delegate &&
@@ -3022,6 +3032,7 @@ export class LiveLoop {
         appendOptions,
         executionFrame,
         lastClick,
+        reviewedClick,
         attempts,
         ephemeral: false,
         speculative: false,
@@ -3219,6 +3230,49 @@ export class LiveLoop {
       burstExecutedAccumulator.push(...stepRes.executedInfos);
 
       if (stepRes.clickDeferred && attempts.length && reflected) {
+        // Slow and Fast may both have seen the loading screen. A newer
+        // image permits one inspection, never a replay or automatic success.
+        const prior = stepRes.clickDeferred;
+        const latest = this.#frames.latest();
+        if (
+          !reviewedClick &&
+          prior === attempts.at(-1) &&
+          prior.revision === revision &&
+          prior.owner === this.#cascade?.windowIdentity("launch") &&
+          prior.before &&
+          currentFrame &&
+          latest &&
+          !latest.secureInput &&
+          latest.companionSeq > currentFrame.companionSeq &&
+          latest.ts > currentFrame.ts &&
+          latest.ts >= prior.result.finishedAt &&
+          this.#clock() - latest.ts <= MAX_CAPTURE_AGE_MS &&
+          sameSurface(currentFrame, latest) &&
+          sameSurface(prior.before, latest) &&
+          !signal.aborted &&
+          !this.#hasPendingLiveSpeech &&
+          !this.#softPaused &&
+          revision === this.#goalRevision &&
+          step < maxSteps &&
+          this.#diffRatio(currentFrame.jpeg, latest.jpeg) >= 0.012 &&
+          (prior.before === currentFrame ||
+            this.#diffRatio(prior.before.jpeg, latest.jpeg) >= 0.012)
+        ) {
+          reviewedClick = prior;
+          this.#drainLiveFrames();
+          this.#history.recordFrame(latest, "post_action");
+          currentFrame = latest;
+          pendingFrames = [latest];
+          activePlan = undefined;
+          nextTurnWarnings.push(
+            "The screen changed after the last review. Inspect it for the requested outcome. Do not repeat the previous click.",
+          );
+          this.#logger?.info("skydive.live.late_navigation", {
+            taskId: handle.taskId,
+            step,
+          });
+          continue;
+        }
         this.#logger?.info("skydive.live.click_no_progress", {
           taskId: handle.taskId,
           step,
@@ -3604,6 +3658,8 @@ export class LiveLoop {
             lastGui.command.verb === "click"
           ) {
             lastClick = {
+              owner: clickOwner,
+              revision,
               result: lastGui,
               before: beforeAction,
               stale: prevStale,
@@ -4623,7 +4679,12 @@ export class LiveLoop {
     };
   }
 
-  #sameAttempt(previous: PriorClick, cmd: LiveCommand, frame: LiveFrame) {
+  #sameAttempt(
+    previous: PriorClick,
+    cmd: LiveCommand,
+    frame: LiveFrame,
+    reviewed: boolean,
+  ) {
     const before = previous.before;
     const args = previous.result.command.args;
     if (
@@ -4639,7 +4700,9 @@ export class LiveLoop {
     const dy = Number(cmd.args.y) - Number(args.y);
     if (Math.hypot(dx, dy) > 5) return false;
     return (
-      frame.secureInput || this.#diffRatio(before.jpeg, frame.jpeg) < 0.012
+      reviewed ||
+      frame.secureInput ||
+      this.#diffRatio(before.jpeg, frame.jpeg) < 0.012
     );
   }
 
@@ -4685,11 +4748,13 @@ export class LiveLoop {
       commit: boolean;
     };
     readonly explicitLaunch?: boolean;
+    readonly scrollDirection?: ReturnType<typeof explicitScroll>;
     readonly preventReopen?: boolean;
     readonly singleActivation?: boolean;
     readonly clickGuard?: (x: number, y: number) => boolean;
     readonly proposal?: CascadeProposal;
     readonly lastClick?: PriorClick;
+    readonly reviewedClick?: PriorClick;
     readonly attempts?: readonly PriorClick[];
     readonly handle: ActiveRunHandle;
     readonly step: number;
@@ -4788,7 +4853,7 @@ export class LiveLoop {
     let fatalErrorReason: string | undefined;
     let lastPointerLanding: readonly [number, number] | undefined;
     let stopStepCommands = false;
-    let clickDeferred = false;
+    let clickDeferred: PriorClick | undefined;
     let editorDeferred = false;
 
     const drainParserErrors = (): void => {
@@ -4809,7 +4874,18 @@ export class LiveLoop {
       drainParserErrors();
       if (cmds.length === 0) return;
       firstCommandMs ??= Math.max(0, this.#clock() - requestStartedAt);
-      queue.push(...cmds);
+      for (const cmd of cmds) {
+        const corrected = input.scrollDirection
+          ? constrainScroll(cmd, input.scrollDirection)
+          : cmd;
+        if (corrected !== cmd)
+          this.#logger?.info("skydive.live.scroll_direction", {
+            taskId: handle.taskId,
+            step,
+            direction: input.scrollDirection,
+          });
+        queue.push(corrected);
+      }
       if (wakeWorker) {
         const w = wakeWorker;
         wakeWorker = undefined;
@@ -5066,17 +5142,22 @@ export class LiveLoop {
         if (
           input.executionFrame &&
           results.length === 0 &&
-          ((input.lastClick &&
-            this.#shouldDeferClick(
-              input.lastClick,
-              cmd,
-              input.executionFrame,
-            )) ||
-            input.attempts?.some((attempt) =>
-              this.#sameAttempt(attempt, cmd, input.executionFrame!),
-            ))
+          cmd.verb === "click"
         ) {
-          clickDeferred = true;
+          const frame = input.executionFrame;
+          clickDeferred =
+            input.lastClick && this.#shouldDeferClick(input.lastClick, cmd, frame)
+              ? input.lastClick
+              : input.attempts?.find((attempt) =>
+                  this.#sameAttempt(
+                    attempt,
+                    cmd,
+                    frame,
+                    attempt === input.reviewedClick,
+                  ),
+                );
+        }
+        if (clickDeferred && input.executionFrame) {
           stopStepCommands = true;
           executedInfos.push({
             raw: cmd.raw,

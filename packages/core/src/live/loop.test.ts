@@ -1730,6 +1730,64 @@ describe("LiveLoop & SlowGear", () => {
   });
 });
 
+it.each(["loaded", "unchanged", "secure", "other-display", "repeat"])(
+  "checks a late frame once before rejecting a duplicate after Slow (%s)",
+  async (scenario) => {
+    const clock = new FakeClock();
+    const page = (seq: number, seed: number) => ({
+      ...makeFrame(seq, clock.advance(30), { byteSeed: seed }),
+      capturePid: 7,
+      activeDisplayId: 3,
+      frontmostApp: "Chrome",
+    });
+    const frames = new FakeFrameSource(clock, page(1, 1));
+    frames.capture = async () => frames.latest()!;
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    executor.onExecute = () => {
+      frames.setLatest(page(2, 1));
+      frames.nextFreshQueue.push({ frame: page(3, 1), fresh: true });
+    };
+    model.enqueueFast(
+      ['click 230 275\ndone "sent"\n'],
+      async function* () {
+        frames.setLatest({
+          ...page(4, scenario === "unchanged" ? 1 : 2),
+          secureInput: scenario === "secure",
+          activeDisplayId: scenario === "other-display" ? 4 : 3,
+        });
+        yield "click 231 274\n";
+      },
+      [scenario === "repeat" ? "click 230 275\n" : 'done "confirmed"\n'],
+    );
+    model.enqueueSlow({
+      content:
+        '{"task_completed":false,"should_continue":true,"next_action_plan":"try the same point again"}',
+      elapsedMs: 32,
+    });
+    const loop = new LiveLoop({
+      model,
+      frames,
+      executor,
+      cascade: new DecisionCascade(() => undefined),
+      clock: clock.fn,
+      diffRatio: (a, b) => (a[2] === b[2] ? 0 : 1),
+      sleep: fastSleep(clock),
+    });
+    try {
+      const result = await loop.submitTask("打开那个条目");
+      expect(executor.calls.map((c) => c.command.verb)).toEqual(["click"]);
+      const reviewed = scenario === "loaded" || scenario === "repeat";
+      expect(model.fastRequests.length).toBe(reviewed ? 3 : 2);
+      if (reviewed)
+        expect(extractMessageText(model.fastRequests[2]!.at(-1))).toContain("frame seq=4");
+      expect(result.status).toBe(scenario === "loaded" ? "completed" : "paused");
+    } finally {
+      await loop.close();
+    }
+  },
+);
+
 it("remembers an ineffective click through Slow and a switch away and back", async () => {
   const clock = new FakeClock();
   const page = (seq: number, display = 3) => ({

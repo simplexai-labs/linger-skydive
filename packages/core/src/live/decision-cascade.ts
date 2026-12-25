@@ -229,20 +229,43 @@ function scroll(
   text: string,
 ): { direction: Direction; amount: number } | undefined {
   const zh =
-    /^(?:往|向)?([上下左右])(?:滑动?|滚动?|翻)(一点点?|一下|半页)?$/u.exec(
+    /^((?:往|向)?([上下左右])(?:滑动?|滚动?|翻)(一点点?|一下|半页)?)(?:[,\s]*\1){0,3}$/u.exec(
       text,
     );
   const en =
     /^scroll (up|down|left|right)( a bit| a little| half a page)?$/i.exec(text);
   const dir = zh
-    ? directions["上下左右".indexOf(zh[1]!)]
+    ? directions["上下左右".indexOf(zh[2]!)]
     : (en?.[1] as Direction | undefined);
   if (!dir) return;
   return {
     direction: dir,
-    amount: zh?.[2] === "半页" || en?.[2] === " half a page" ? 0.5 : 0.25,
+    amount: zh?.[3] === "半页" || en?.[2] === " half a page" ? 0.5 : 0.25,
   };
 }
+export function explicitScroll(goal: string) {
+  if (/[\r\n]/u.test(goal) || goal.length > 96) return;
+  return scroll(normal(withoutFillers(goal)))?.direction;
+}
+
+// A visual model supplies a point and magnitude. The signed axis belongs
+// to the user's entire explicit request, even without a complete AX pane.
+export function constrainScroll(cmd: LiveCommand, axis: Direction) {
+  if (cmd.verb !== "scroll" || cmd.observation) return cmd;
+  const { x, y, dx, dy } = cmd.args;
+  const magnitude = Math.max(Math.abs(Number(dx)), Math.abs(Number(dy)));
+  if (!magnitude || !Number.isFinite(magnitude)) return cmd;
+  const delta = (axis === "up" || axis === "left" ? -1 : 1) * magnitude;
+  const horizontal = axis === "left" || axis === "right";
+  const args = {
+    ...cmd.args,
+    dx: horizontal ? delta : 0,
+    dy: horizontal ? 0 : delta,
+  };
+  if (args.dx === dx && args.dy === dy) return cmd;
+  return { ...cmd, args, raw: ["scroll", x, y, args.dx, args.dy].join(" ") };
+}
+
 function navigationText(goal: string) {
   return normal(searchRequest(goal)?.text ?? withoutFillers(goal)).replace(
     /\.$/u,
@@ -1137,7 +1160,7 @@ export class DecisionCascade {
       return !!hit && (!window || inside(hit, window.bounds));
     };
     const visual = {
-      text: "Locate the requested control visually. If it is obscured or ambiguous, inspect the page or ask for clarification.",
+      text: "Locate the requested control visually. For a list entry, target its clickable heading, thumbnail or button, avoiding plain descriptions and whitespace. If ambiguous, inspect the page or ask for clarification.",
       accepts: inWindow,
     };
     if (!this.lookup || !current()) return visual;

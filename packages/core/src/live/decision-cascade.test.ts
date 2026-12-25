@@ -7,6 +7,8 @@ import type {
 } from "../protocol/types.js";
 import {
   DecisionCascade,
+  explicitScroll,
+  constrainScroll,
   type JevQuestion,
   type JevScorer,
 } from "./decision-cascade.js";
@@ -202,6 +204,39 @@ describe("closed-set navigation", () => {
     }
     expect(score).not.toHaveBeenCalled();
   });
+  it.each([
+    ["然后往下滑往下滑。", "down", 0, 5],
+    ["往下滑一点。", "down", 0, 5],
+    ["往上滚半页", "up", 0, -5],
+    ["scroll left", "left", -5, 0],
+    ["向右滑动", "right", 5, 0],
+  ] as const)(
+    "retains an explicit direction through a visual proposal: %s",
+    (raw, axis, dx, dy) => {
+      expect(explicitScroll(raw)).toBe(axis);
+      const cmd: LiveCommand = {
+        kind: "gui",
+        verb: "scroll",
+        raw: "scroll 123 456 0 -5",
+        args: { x: 123, y: 456, dx: 0, dy: -5 },
+      };
+      const next = constrainScroll(cmd, axis);
+      expect(next.args).toEqual({ x: 123, y: 456, dx, dy });
+      expect(next.raw).toBe(["scroll", 123, 456, dx, dy].join(" "));
+      expect(constrainScroll({ ...cmd, verb: "click" }, axis).verb).toBe(
+        "click",
+      );
+    },
+  );
+  it.each([
+    "不要往下滑",
+    "往下滑然后点击",
+    "往下滑往上滑",
+    "搜索往下滑",
+    "往下移一点",
+  ])("does not infer a scroll from %s", (text) =>
+    expect(explicitScroll(text)).toBeUndefined(),
+  );
   it("requires a unique scroll area and matching scroll direction in the new observation", async () => {
     const pane: AxElementEntry = {
       n: 1,
