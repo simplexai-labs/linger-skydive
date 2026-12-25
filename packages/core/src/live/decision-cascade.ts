@@ -297,6 +297,54 @@ function isNavigationRequest(text: string) {
 const excluded =
   /[\n,，;；。?!？！]|不|别|停|取消|算了|改成|直到|找到|为止|然后|之后|接着|再|并|同时|如果|两次|双击|右键|拖|删除|提交|发送|付款|输入|打开|什么|多少|告诉|\b(?:and|then|until|if|when|before|after|stop|cancel|don't|not|never|delete|send|submit|pay|type|drag|twice|double|right.click|what|how|why)\b/iu;
 
+export interface ActivationRoute {
+  goal: string;
+  compound: boolean;
+  via: "local" | "jev" | "visual";
+}
+
+// Only an operator and optional structural words can leave this process.
+// The literal (including any scope or side) stays intact for local grounding.
+function activationCue(text: string) {
+  const operator =
+    /点击|点一下|点开|点到|切换到|选中|选择|按一下|点|轻触|单击|\b(?:click on|click|select|tap)\s/iu.exec(
+      text,
+    );
+  if (!operator) return;
+  const lead = text.slice(0, operator.index);
+  const fronted = /^(.*?)(?:把|将)(.+)$/u.exec(lead);
+  const before = fronted?.[1] ?? lead;
+  if (
+    !/^(?:我说|我想|我的意思|的是|是|麻烦|帮我|帮忙|请|你|能否|能|可以|现在|直接|去|先|一下|i mean |could you |please |\s)*$/u.test(
+      before,
+    )
+  )
+    return;
+  const tail = text.slice(operator.index + operator[0].length).trim();
+  if (fronted && tail) return;
+  const rest = fronted?.[2]?.trim() ?? tail;
+  const relation = /^(?:这个)?(?:页面|网页|屏幕)上的/u.exec(rest)?.[0] ?? "";
+  const literal = rest.slice(relation.length).trim();
+  if (
+    !literal ||
+    literal.length > 64 ||
+    /[?？]|吗$|哪[个里]|怎么|为什么|能否|能不能|要不要|是否|还是|或者|点击|点开|切换到|\b(?:or|click|select)\b/iu.test(
+      literal,
+    )
+  )
+    return;
+  const goal = "点击" + relation + literal;
+  const ref = directRequest(goal);
+  if (!ref || ref.effect !== "activate" || gridIndex(ref.name)) return;
+  const slot = relation + "【目标】";
+  return {
+    goal,
+    masked: fronted
+      ? before + "把" + slot + operator[0]
+      : before + operator[0] + slot,
+  };
+}
+
 function aligned(
   obs: Observation | undefined,
   frame: LiveFrame,
@@ -596,7 +644,9 @@ export class DecisionCascade {
   }
 
   // In-memory comparison only. Never append titles or values to model input.
-  windowIdentity(): string | undefined {
+  windowIdentity(
+    scope: "window" | "document" = "document",
+  ): string | undefined {
     const obs = this.read();
     if (!obs || obs.ax.target_pid !== obs.meta.capture_pid) return;
     const win = single(obs.ax.elements.filter((e) => e.role === "AXWindow"));
@@ -610,13 +660,18 @@ export class DecisionCascade {
       win.ax_identifier,
       win.name,
       win.bounds,
-      obs.ax.elements
-        .filter((e) => e.role === "AXWebArea")
-        .map((e) => [e.ax_identifier, e.name, e.bounds]),
-      obs.ax.elements.some(
-        (e) =>
-          e.in_dialog || /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
-      ),
+      ...(scope === "window"
+        ? []
+        : [
+            obs.ax.elements
+              .filter((e) => e.role === "AXWebArea")
+              .map((e) => [e.ax_identifier, e.name, e.bounds]),
+            obs.ax.elements.some(
+              (e) =>
+                e.in_dialog ||
+                /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
+            ),
+          ]),
     ]);
   }
 
@@ -827,6 +882,59 @@ export class DecisionCascade {
     return "present";
   }
 
+  // Resolve only the first navigation operation. This is never a new user
+  // task: Fast and Slow retain the entire instruction and the action history.
+  async routeActivation(
+    goal: string,
+    signal: AbortSignal,
+  ): Promise<ActivationRoute | undefined> {
+    if (signal.aborted || goal.length > 120 || /[\r\n]/u.test(goal)) return;
+    const text = navigationText(spokenOperation(withoutFillers(goal)));
+    const clauses = text.split(/\s*,?\s*(?:然后|接着|\bthen\b)\s*/iu);
+    const first = clauses[0]!;
+    const compound = clauses.length === 2;
+    if (
+      clauses.length > 2 ||
+      clauses.some(
+        (c) =>
+          !c ||
+          excluded.test(c) ||
+          /购买|转账|支付|退出|移除|清空|重置|改为|换成|算啦|要是|除非|或是|(?:吗|呢)$|\b(?:buy|purchase|reset|erase|remove|quit|instead|unless)\b/iu.test(
+            c,
+          ),
+      )
+    )
+      return;
+    if (
+      compound &&
+      (/["'「」“”‘’]/u.test(text) ||
+        directRequest(clauses[1]!)?.effect !== "activate")
+    )
+      return;
+    const direct = directRequest(first);
+    if (direct?.effect === "mark") return;
+    // A short verb can consume only the start of a longer operation ("点到").
+    // Such a parse must not turn the preposition into part of the label.
+    if (!compound && direct && !/^(?:点到|click on )/u.test(first))
+      return { goal, compound, via: "local" };
+    const cue = activationCue(first);
+    if (!cue) return;
+    const accepted = await this.#acceptEffect(
+      cue.masked,
+      signal,
+      "activate",
+      "判断最后要求的动作。用户可能在纠正助手，仍以用户最后说的动作为准。目标名称已替换。",
+      {
+        activate: "点击目标、选择标签或进入链接",
+        mark: "只标记位置",
+        wait: "否定、撤回或还没说完",
+        plan: "其他或不确定",
+      },
+    );
+    if (signal.aborted) return;
+    return { goal: cue.goal, compound, via: accepted ? "jev" : "visual" };
+  }
+
   // An OCR result can restrict Fast's own click proposal but never dispatch
   // one. Keep the point in the model's coordinate space, on the active display.
   async fastHint(
@@ -847,8 +955,30 @@ export class DecisionCascade {
         text: "Explicit web search. Preserve the user's query exactly. If a trusted provider is visible, open its verified HTTPS search URL with the encoded query. Otherwise bring the browser forward, open a new tab and verify address-bar focus before entering and submitting the query via the browser's default search. Never type in the current page or invent a host. Verify results before done.",
       };
     }
-    if (!snapshot) return;
+    const req = directRequest(text);
+    const label =
+      req?.effect === "activate" &&
+      !req.side &&
+      !req.scope &&
+      frame.frontmostApp &&
+      isBrowser(frame.frontmostApp) &&
+      this.lookup &&
+      !gridIndex(req.name) &&
+      req.name.length >= 2 &&
+      req.name.length <= 64
+        ? req.name
+        : undefined;
+    const blocked = {
+      text: "The exact requested label is not uniquely visible. Do not click. If a popup is covering it, dismiss the popup and inspect a fresh frame. Otherwise ask for clarification.",
+      accepts: () => false,
+    };
+    // A page label can be obscured by a suggestion popup. Do not silently
+    // downgrade an explicit text target to an unguarded click.
+    const missing =
+      label && /(?:页面|网页|屏幕)上的/u.test(text) ? blocked : undefined;
+    if (!snapshot) return missing;
     const { meta } = snapshot;
+    const owner = this.windowIdentity();
     const current = () => {
       const live = this.read()?.meta;
       return (
@@ -859,6 +989,8 @@ export class DecisionCascade {
         live.frame_gen === frame.frameGen &&
         live.capture_pid === meta.capture_pid &&
         live.frontmost_bundle_id === meta.frontmost_bundle_id &&
+        (!owner || this.windowIdentity() === owner) &&
+        matchesDisplay(live, frame) &&
         live.seq === frame.companionSeq
       );
     };
@@ -866,31 +998,20 @@ export class DecisionCascade {
       !current() ||
       (frame.capturePid !== undefined && frame.capturePid !== meta.capture_pid)
     )
-      return;
+      return missing;
     if (searchTerm(text))
       return {
         text: "For a web search, if you can identify the search provider on screen, use one open_url to its HTTPS search endpoint with the exact requested query URL-encoded. Do not navigate to an unverified host. Typing without submitting is not a completed search.",
       };
-    const req = directRequest(text);
-    if (
-      !req ||
-      req.effect !== "activate" ||
-      req.side ||
-      req.scope ||
-      !frame.frontmostApp ||
-      !isBrowser(frame.frontmostApp) ||
-      !this.lookup ||
-      gridIndex(req.name) ||
-      req.name.length > 64 ||
-      req.name.length < 2
-    )
-      return;
+    if (!label || !this.lookup) return;
     try {
       const budget = AbortSignal.any([signal, AbortSignal.timeout(1100)]);
-      const matches = await this.lookup(frame, req.name, budget);
-      if (budget.aborted || !current() || matches.length !== 1) return;
+      const matches = await this.lookup(frame, label, budget, "label");
+      if (signal.aborted) return;
+      if (budget.aborted || !current()) return blocked;
+      if (matches.length !== 1) return matches.length ? blocked : missing;
       const b = matches[0]!;
-      if (!fromImage(b, meta, frame)) return;
+      if (!fromImage(b, meta, frame)) return blocked;
       const w = space === "norm1000" ? 1000 : frame.width;
       const h = space === "norm1000" ? 1000 : frame.height;
       const x = (b[0] + b[2] / 2) * w,
@@ -908,7 +1029,7 @@ export class DecisionCascade {
           Math.abs(py - y) <= (b[3] * h) / 2 + 1,
       };
     } catch {
-      return;
+      return signal.aborted ? undefined : missing;
     }
   }
 
@@ -920,18 +1041,28 @@ export class DecisionCascade {
     signal: AbortSignal,
   ): Promise<boolean> {
     const text = navigationText(partial);
+    // A spoken correction may arrive as a partial first. Warm local AX,
+    // but wait for the final before classifying it or proposing a click.
+    const spokenTarget =
+      text.length <= 120 &&
+      !isNavigationRequest(text) &&
+      !!activationCue(text.split(/[,，]|然后|接着|\bthen\b/iu, 1)[0]!);
     // Start gathering evidence while the user is still speaking. No input,
     // request text, or screen data is sent to the scoring endpoint here.
     if (
       frame &&
       !frame.secureInput &&
       !signal.aborted &&
-      (directRequest(text) || searchTerm(text) || isNavigationRequest(text))
+      (spokenTarget ||
+        directRequest(text) ||
+        searchTerm(text) ||
+        isNavigationRequest(text))
     )
       void this.align?.(frame, signal, 80).catch(() => undefined);
     if (/^(?:重新)?(?:搜索|搜一下|搜一搜|search)(?:一下)?$/iu.test(text))
       return true;
     if (
+      spokenTarget ||
       directRequest(text)?.effect === "mark" ||
       searchTerm(text) ||
       (frame && browserDestination(text, frame))
@@ -986,7 +1117,6 @@ export class DecisionCascade {
     signal: AbortSignal,
     effect: "activate" | "mark" = "mark",
   ) {
-    if (!this.score) return false;
     const criteria: Record<string, string> =
       effect === "activate"
         ? {
@@ -999,20 +1129,29 @@ export class DecisionCascade {
             scroll: "滚动页面",
             defer: "否定、撤回、提问内容、多个步骤、其它或不确定",
           };
+    const instructions =
+      effect === "activate"
+        ? "判断最后的请求。已有唯一匹配的可操作控件。请选择用户的意图。"
+        : "选择用户要求的效果。只指示位置时不操作对象。";
+    return this.#acceptEffect(masked, signal, effect, instructions, criteria);
+  }
+
+  async #acceptEffect(
+    masked: string,
+    signal: AbortSignal,
+    effect: "activate" | "mark",
+    instructions: string,
+    criteria: Record<string, string>,
+  ) {
+    if (!this.score || signal.aborted) return false;
     try {
+      const budget = AbortSignal.any([signal, AbortSignal.timeout(450)]);
       const result = await this.score(
-        {
-          state: { app: "当前窗口", goal: masked },
-          instructions:
-            effect === "activate"
-              ? "判断最后的请求。已有唯一匹配的可操作控件。请选择用户的意图。"
-              : "选择用户要求的效果。只指示位置时不操作对象。",
-          criteria,
-        },
-        AbortSignal.any([signal, AbortSignal.timeout(450)]),
+        { state: { app: "当前窗口", goal: masked }, instructions, criteria },
+        budget,
       );
       return (
-        !signal.aborted &&
+        !budget.aborted &&
         result.choice === effect &&
         validDistribution(criteria, result.probabilities) &&
         result.probabilities[effect]! >= (effect === "mark" ? 0.8 : 0.9)

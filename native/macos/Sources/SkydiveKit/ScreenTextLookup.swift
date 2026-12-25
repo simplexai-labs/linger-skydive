@@ -4,12 +4,16 @@ import Vision
 
 /// A read-only lookup on an existing frame. No screen capture, AX session,
 /// network or on-disk image. Input is a UTF-8 literal, LF, then JPEG.
+/// A leading empty line requests whole labels only. Older helpers reject
+/// an empty literal, so they cannot silently return substring matches.
 enum ScreenTextLookup {
     static func run() throws {
         let input = try FileHandle.standardInput.readToEnd() ?? Data()
+        let wholeLabel = input.first == 10
+        let payload = input.dropFirst(wholeLabel ? 1 : 0)
         guard input.count <= 8 * 1024 * 1024,
-              let end = input.firstIndex(of: 10), (1...512).contains(end),
-              let literal = String(data: input.prefix(end), encoding: .utf8),
+              let end = payload.firstIndex(of: 10), (1...512).contains(end - payload.startIndex),
+              let literal = String(data: payload[..<end], encoding: .utf8),
               let source = CGImageSourceCreateWithData(input.dropFirst(end + 1) as CFData, nil),
               let info = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let w = info[kCGImagePropertyPixelWidth] as? Int, (1...8192).contains(w),
@@ -18,8 +22,12 @@ enum ScreenTextLookup {
         else { throw CocoaError(.fileReadCorruptFile) }
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.automaticallyDetectsLanguage = true
-        request.usesLanguageCorrection = true
+        // An exact ASCII label supplies its own alphabet. Avoid detecting
+        // every language in the screenshot or spell-correcting an identifier.
+        let asciiLabel = wholeLabel && literal.utf8.allSatisfy { (32...126).contains($0) }
+        request.automaticallyDetectsLanguage = !asciiLabel
+        if asciiLabel { request.recognitionLanguages = ["en-US"] }
+        request.usesLanguageCorrection = !asciiLabel
         request.minimumTextHeight = 0.009
         try VNImageRequestHandler(cgImage: image).perform([request])
         var hits: [[Double]] = []
@@ -30,6 +38,10 @@ enum ScreenTextLookup {
             guard let candidate = observation.topCandidates(1).first,
                   candidate.confidence >= (literal.count >= 2 ? 0.5 : 0.9) else { continue }
             let line = candidate.string
+            if wholeLabel {
+                guard line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .compare(literal, options: [.caseInsensitive, .widthInsensitive]) == .orderedSame else { continue }
+            }
             var start = line.startIndex
             while start < line.endIndex,
                   let range = line.range(of: literal, options: [.caseInsensitive, .widthInsensitive],

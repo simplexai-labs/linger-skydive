@@ -4,7 +4,7 @@ import type { ScreenTextLookup } from "@linger-skydive/core";
 // Same signed companion, no new capture. Input and output stay on local pipes.
 // Never include a screenshot, user text, or OCR result in process arguments.
 export function createScreenTextLookup(companion: string): ScreenTextLookup {
-  return async (frame, literal, signal) => {
+  return async (frame, literal, signal, match) => {
     if (
       frame.secureInput ||
       !literal.trim() ||
@@ -56,7 +56,10 @@ export function createScreenTextLookup(companion: string): ScreenTextLookup {
       );
       child.stdin?.on("error", fail);
       child.stdin?.end(
-        Buffer.concat([Buffer.from(literal + "\n"), frame.jpeg]),
+        Buffer.concat([
+          Buffer.from((match === "label" ? "\n" : "") + literal + "\n"),
+          frame.jpeg,
+        ]),
       );
     });
   };

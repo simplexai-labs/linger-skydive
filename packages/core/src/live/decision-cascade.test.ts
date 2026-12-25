@@ -291,6 +291,218 @@ describe("closed-set navigation", () => {
     }
   });
 });
+describe("spoken activation routing", () => {
+  it("keeps exact actions local and masks names and follow-up instructions", async () => {
+    const score = vi.fn(async (q: JevQuestion) => vote(q, "点击目标"));
+    const { cascade, ac } = setup(score);
+    const route = (text: string) => cascade.routeActivation(text, ac.signal);
+    expect((await route("点击页面上的Journal"))?.via).toBe("local");
+    for (const t of [
+      "不要点击Journal",
+      "如果点击Journal",
+      "我说是点击Journal，然后删除内容",
+      "我说是点击Journal，然后不要点击News",
+      "双击Journal",
+      "我没说点击Journal",
+      "输入点击Journal",
+      "我说是点击Journal吗",
+      "点击「Journal，然后点击News」",
+    ]) {
+      expect(await route(t), t).toBeUndefined();
+    }
+    expect(
+      await cascade.preparePartial(
+        "我说是点击页面上的Journal",
+        snapshot().frame,
+        ac.signal,
+      ),
+    ).toBe(true);
+    expect(score).not.toHaveBeenCalled();
+    expect(
+      await route(
+        "哦，然后帮我点到页面上的Journal，然后点开Journal里面的第一项。",
+      ),
+    ).toEqual({
+      via: "jev",
+      goal: "点击页面上的journal",
+      compound: true,
+    });
+    expect(await route("我说是点击页面上的Journal。")).toEqual({
+      via: "jev",
+      goal: "点击页面上的journal",
+      compound: false,
+    });
+    expect(score.mock.calls.map(([q]) => q.state.goal)).toEqual([
+      "点到页面上的【目标】",
+      "我说是点击页面上的【目标】",
+    ]);
+    expect((await route("麻烦你把页面上的Journal点开"))?.via).toBe("jev");
+    expect(JSON.stringify(score.mock.calls)).not.toMatch(/journal|第一项/i);
+    score.mockImplementationOnce(async (q) => vote(q, "点击目标", 0.55));
+    expect((await route("请你选中私人区域里的项目"))?.via).toBe("visual");
+    score.mockImplementationOnce(async (q) => {
+      ac.abort();
+      return vote(q, "点击目标");
+    });
+    expect(await route("我说是点击工具栏里的Journal")).toBeUndefined();
+  });
+
+  it.each([
+    "selected",
+    "verified",
+    "popup",
+    "replaced",
+    "speech",
+    "wrong",
+    "ambiguous",
+    "low",
+    "stale",
+  ])(
+    "binds one operation to one image and preserves the remaining goal: %s",
+    async (scenario) => {
+      const tab = { ...control(2, "Journal"), role: "AXTab" };
+      const compound = scenario === "selected" || scenario === "verified";
+      const calls: string[] = [];
+      let seq = 0;
+      let popup = scenario === "popup" || scenario === "replaced";
+      let selected = scenario === "selected";
+      let fast = 0;
+      function page() {
+        const s = snapshot(++seq, [
+          { ...tab, value: selected ? "1" : "0" },
+          {
+            ...control(1, "Window"),
+            role: "AXWindow",
+            actions: [],
+            bounds: [0, 0, 1000, 800],
+            ax_identifier:
+              scenario === "replaced" && !popup ? "another" : "original",
+          },
+        ]);
+        s.frame.frontmostApp = "Google Chrome";
+        s.frame.capturePid = 7;
+        if (!compound && scenario !== "low")
+          s.ax = { ...s.ax, frame_seq: seq - 1 };
+        return s;
+      }
+      let s = page();
+      const score = vi.fn(async (q: JevQuestion) =>
+        vote(q, "点击目标", scenario === "low" ? 0.6 : 0.98),
+      );
+      const cascade = new DecisionCascade(
+        () => s,
+        score,
+        undefined,
+        async (_frame, name, _signal, mode) => {
+          expect(name).toBe("journal");
+          expect(mode).toBe("label");
+          if (popup) return [];
+          if (scenario === "speech") loop.pushLive({ speech: "改成别的" });
+          if (scenario === "stale") s = page();
+          return scenario === "ambiguous"
+            ? [
+                [0.2, 0.2, 0.1, 0.1],
+                [0.6, 0.2, 0.1, 0.1],
+              ]
+            : [[0.2, 0.2, 0.1, 0.1]];
+        },
+      );
+      const loop = new LiveLoop({
+        os: "macos",
+        cascade,
+        getCoordinateSpace: () => "norm1000",
+        params: { maxStepsPerTask: 5 },
+        frames: {
+          latest: () => s.frame,
+          capture: async () => s.frame,
+          waitFresh: async () => {
+            s = page();
+            return { frame: s.frame, fresh: true };
+          },
+        },
+        model: {
+          async *streamFast(messages) {
+            fast++;
+            if (compound) {
+              expect(JSON.stringify(messages)).toContain("第二项");
+              yield 'done "ok"\n';
+            } else if (popup) yield "press escape\nclick 250 125\n";
+            else if (
+              scenario === "wrong" ||
+              (scenario === "popup" && fast === 2)
+            )
+              yield "click 250 125\n";
+            else yield "click 250 250\n";
+          },
+          async completeSlow() {
+            return {
+              content:
+                '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+              elapsedMs: 1,
+            };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return 8192;
+          },
+        },
+        executor: {
+          beginTask() {},
+          async endTask() {},
+          async releaseAll() {},
+          async execute(cmd) {
+            const startedAt = Date.now();
+            calls.push(cmd.observation ? "ax" : cmd.raw);
+            if (cmd.verb === "press") popup = false;
+            if (cmd.verb === "click") selected = true;
+            s = page();
+            return {
+              command: cmd,
+              ok: true,
+              startedAt,
+              finishedAt: s.frame.ts,
+            };
+          },
+        },
+      });
+      try {
+        const result = await loop.submitTask(
+          compound
+            ? "帮我点到页面上的Journal，然后点击第二项"
+            : "我说是点击页面上的Journal。",
+          "voice",
+        );
+        expect(score).toHaveBeenCalledTimes(1);
+        if (compound) {
+          expect(calls).toEqual(scenario === "verified" ? ["ax"] : []);
+          expect(fast).toBe(1);
+          expect(result.reason).toBe("remaining_action_unconfirmed");
+        } else if (scenario === "speech" || scenario === "replaced") {
+          expect(calls).toEqual(
+            scenario === "replaced" ? ["press escape"] : [],
+          );
+          expect(result.status).toBe("paused");
+          expect(result.reason).toBe(
+            scenario === "replaced"
+              ? "target_focus_lost"
+              : "live_speech_interrupt",
+          );
+        } else if (scenario === "popup") {
+          expect(calls).toEqual(["press escape", "click 250 250"]);
+          expect(fast).toBe(3);
+        } else if (scenario === "low") expect(calls).toEqual(["click 250 250"]);
+        else {
+          expect(calls).toEqual([]);
+          expect(fast).toBe(2);
+          expect(result.reason).toBe("target_position_unconfirmed");
+        }
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+});
+
 describe("navigation in LiveLoop", () => {
   it.each([
     "verified",

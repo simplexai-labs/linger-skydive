@@ -18,6 +18,7 @@ import { ControlSession, controlIntent, controlRequest } from "./control.js";
 import { resolveMacAppName } from "./companion-executor.js";
 import {
   viewRequest,
+  type ActivationRoute,
   type CascadeProposal,
   type DecisionCascade,
 } from "./decision-cascade.js";
@@ -2179,6 +2180,10 @@ export class LiveLoop {
     const attempts: PriorClick[] = [];
     let reflected = false;
     let afterHandoff = false;
+    let activation: ActivationRoute | undefined;
+    let activationWindow: string | undefined;
+    let retriedPoint = false;
+    let remainingActivation = false;
     let continuationWindow: string | undefined;
     let deferredEditor: string | undefined;
     let editorRevision: number | undefined;
@@ -2253,6 +2258,8 @@ export class LiveLoop {
       if (revision !== searchRevision) {
         // A receipt for an old query cannot establish a corrected search.
         // Slow reviews the combined goal for free-form amendments.
+        activation = undefined;
+        remainingActivation = false;
         searchRevision = revision;
         webSearch = webQuery(this.#goalAmendments.at(-1)?.text ?? goal);
         queryEntered = false;
@@ -2372,27 +2379,71 @@ export class LiveLoop {
       // Only a planner-nominated editor can take a self-contained amended
       // value. A subsequent revision revokes this binding immediately.
       const valueRequest = this.#goalAmendments.at(-1)?.text ?? goal;
-      const routeGoal = editorRevision === revision ? valueRequest : goal;
+      let routeGoal = editorRevision === revision ? valueRequest : goal;
+      if (activation && pendingSpeech)
+        return {
+          steps: step,
+          status: "paused",
+          reason: "live_speech_interrupt",
+        };
       let proposal: CascadeProposal | undefined;
       let clickGuard: ((x: number, y: number) => boolean) | undefined;
       if (
-        (step === 1 || afterHandoff) &&
+        (step === 1 || afterHandoff || !!activation) &&
         (!this.#goalAmendments.length || editorRevision === revision) &&
         this.#cascade &&
         this.#os === "macos" &&
-        (!drainedNotes.length || (afterHandoff && !pendingSpeech)) &&
+        !pendingSpeech &&
         !explicitRepeat
       ) {
         this.#beginCascadeStep?.();
+        if (
+          step === 1 &&
+          currentFrame &&
+          !currentFrame.secureInput &&
+          this.#controlEnabled()
+        ) {
+          activationWindow = this.#cascade.windowIdentity("window");
+          activation = await this.#cascade.routeActivation(routeGoal, signal);
+          if (revision !== this.#goalRevision) continue;
+          if (activation && (this.#hasPendingLiveSpeech || this.#softPaused))
+            return {
+              steps: step,
+              status: "paused",
+              reason: "live_speech_interrupt",
+            };
+        }
+        if (activation) {
+          // A dismissed popup may change the document tree, but cannot
+          // transfer a pending activation to another window.
+          const currentWindow = this.#cascade.windowIdentity("window");
+          if (
+            !afterHandoff &&
+            activationWindow &&
+            currentWindow !== activationWindow
+          )
+            return {
+              steps: step,
+              status: "paused",
+              reason: "target_focus_lost",
+            };
+          activationWindow = currentWindow;
+          routeGoal = activation.goal;
+        }
         const owner = this.#cascade.windowIdentity();
-        proposal = await this.#cascade.plan(
-          routeGoal,
-          currentFrame,
-          coordSpace,
-          signal,
-        );
+        // A weak or unavailable semantic vote may constrain a visual proposal,
+        // but must never grant the rewritten instruction AX authority.
+        const canPlan = activation?.via !== "visual";
+        if (canPlan)
+          proposal = await this.#cascade.plan(
+            routeGoal,
+            currentFrame,
+            coordSpace,
+            signal,
+          );
         if (
           !proposal &&
+          canPlan &&
           owner &&
           currentFrame &&
           !signal.aborted &&
@@ -2407,6 +2458,7 @@ export class LiveLoop {
             this.#cascade.windowIdentity() === owner
           ) {
             currentFrame = latest;
+            pendingFrames = [latest];
             proposal = await this.#cascade.plan(
               routeGoal,
               latest,
@@ -2418,7 +2470,7 @@ export class LiveLoop {
         if (signal.aborted)
           return { steps: 0, status: handle.interruptStatus ?? "cancelled" };
         if (
-          this.#liveNotes.length ||
+          this.#hasPendingLiveSpeech ||
           this.#softPaused ||
           !proposal?.current() ||
           (afterHandoff &&
@@ -2456,9 +2508,28 @@ export class LiveLoop {
             clickGuard = hint.accepts;
           }
         }
+        if (
+          activation &&
+          revision === this.#goalRevision &&
+          (this.#hasPendingLiveSpeech || this.#softPaused)
+        )
+          return {
+            steps: step,
+            status: "paused",
+            reason: "live_speech_interrupt",
+          };
+        if (
+          activation &&
+          activationWindow &&
+          this.#cascade.windowIdentity("window") !== activationWindow
+        )
+          return { steps: step, status: "paused", reason: "target_focus_lost" };
         this.#logger?.info("skydive.live.cascade", {
           taskId: handle.taskId,
           stage: proposal?.stage ?? "fallback",
+          ...(activation
+            ? { activation: activation.via, compound: activation.compound }
+            : {}),
           ...(clickGuard ? { guarded: true } : {}),
           ...(!proposal
             ? { observation: this.#cascade.observationStatus(currentFrame) }
@@ -2482,7 +2553,12 @@ export class LiveLoop {
           taskId: handle.taskId,
           step,
         });
-        return { steps: step, status: "completed" };
+        if (!activation?.compound) return { steps: step, status: "completed" };
+        userText +=
+          "\nThe first target is already selected. Continue with the remaining request on this screen.";
+        remainingActivation = true;
+        activation = undefined;
+        proposal = undefined;
       }
       if (view && !proposal && currentFrame && this.#cascade) {
         const inside = this.#cascade.windowGuard(currentFrame, coordSpace);
@@ -2508,6 +2584,7 @@ export class LiveLoop {
         annotationOnly,
         feedback,
         preventReopen: appRebound && view,
+        singleActivation: !!activation,
         clickGuard,
         proposal,
         handle,
@@ -2563,6 +2640,39 @@ export class LiveLoop {
         };
       }
 
+      // The model may use a stale coordinate even with a good label. Allow
+      // one new observation, never adjust or execute the rejected point.
+      if (
+        activation &&
+        clickGuard &&
+        !retriedPoint &&
+        currentFrame &&
+        stepRes.fatalErrorReason === "target_position_unconfirmed" &&
+        !stepRes.results.length &&
+        !this.#hasPendingLiveSpeech &&
+        !signal.aborted &&
+        step < maxSteps
+      ) {
+        const fresh = await this.#frames.waitFresh(currentFrame.ts, 350);
+        if (
+          fresh.fresh &&
+          fresh.frame &&
+          !fresh.frame.secureInput &&
+          fresh.frame.companionSeq > currentFrame.companionSeq &&
+          sameSurface(currentFrame, fresh.frame) &&
+          !signal.aborted &&
+          !this.#hasPendingLiveSpeech &&
+          revision === this.#goalRevision
+        ) {
+          retriedPoint = true;
+          currentFrame = fresh.frame;
+          pendingFrames = [currentFrame];
+          nextTurnWarnings.push(
+            "The proposed click was not executed. Locate the exact requested label in the new image. Follow the current image coordinates or ask for clarification.",
+          );
+          continue;
+        }
+      }
       if (stepRes.fatalErrorReason !== undefined) {
         return {
           steps: step,
@@ -2689,6 +2799,17 @@ export class LiveLoop {
       );
       const succeededGuiResults = guiResults.filter((r) => r.ok);
       const hasGuiAction = guiResults.length > 0;
+      // Dismissing a popup or waiting is not activation. Resolve the target
+      // again on the next observation instead of dropping the click guard.
+      const activated = succeededGuiResults.some(
+        (r) => r.command.verb === "click",
+      );
+      const firstOfSequence = activated && activation?.compound === true;
+      const guardedClick = activated && !!activation && !!clickGuard;
+      if (activated) {
+        remainingActivation = firstOfSequence;
+        activation = undefined;
+      }
       const stepHadError =
         stepRes.results.some((r) => !r.ok) ||
         (stepRes.parseErrorCount > 0 &&
@@ -3123,6 +3244,12 @@ export class LiveLoop {
       let needsEvidence = false;
       if (this.#cascade && acted && !proposal) {
         const effect = observeEffect(beforeAction, postFrame, acted);
+        if (
+          activation &&
+          effect === "focus_changed" &&
+          acted.command.verb !== "switch_display"
+        )
+          return { steps: step, status: "paused", reason: "target_focus_lost" };
         this.#logger?.info("skydive.live.action_effect", {
           taskId: handle.taskId,
           step,
@@ -3283,6 +3410,13 @@ export class LiveLoop {
         }
         if (proposal.selection)
           pendingSelection = !verified && !this.#hasPendingLiveSpeech;
+        if (firstOfSequence && verified && postFrame) {
+          pendingFrames = [postFrame];
+          nextTurnWarnings.push(
+            "The first operation is verified. Use the new screen to complete the remaining instruction.",
+          );
+          continue;
+        }
         if (verified && !handoff && this.#params.reflectMode === "smart") {
           return { steps: step, status: "completed" };
         }
@@ -3317,7 +3451,11 @@ export class LiveLoop {
       // Fast stop conditions (§9.6).
       const burstCapReached = burst >= maxBurst;
       const maxStepsReached = step >= maxSteps;
+      // A guarded activation consumes its point. Verify the resulting screen
+      // before asking Fast for another action without the original guard.
+      if (guardedClick && beforeAction) pendingNavigation = beforeAction;
       const stopFast =
+        guardedClick ||
         needsEvidence ||
         proposal !== undefined ||
         noCommands ||
@@ -3363,7 +3501,12 @@ export class LiveLoop {
         slowWarnings.push(
           "Browser search submission is missing. Do not mark the task complete based on a reply, opening a browser or typing alone. Check current focus and visible results before acting.",
         );
+      if (remainingActivation)
+        slowWarnings.push(
+          "Only the first target was addressed. Verify the new screen and plan the remaining requested activation.",
+        );
       const shouldCallSlow =
+        remainingActivation ||
         searchPending ||
         (this.#params.reflectMode === "always" && !overlayOnlySuccess) ||
         taskHadAnyGuiAction ||
@@ -3559,6 +3702,12 @@ export class LiveLoop {
       };
 
       if (slowRes.decision.taskCompleted) {
+        if (remainingActivation)
+          return {
+            steps: step,
+            status: "paused",
+            reason: "remaining_action_unconfirmed",
+          };
         if (searchPending)
           return {
             steps: step,
@@ -3771,6 +3920,7 @@ export class LiveLoop {
     readonly feedback?: InputFeedback;
     readonly deferEditor?: boolean;
     readonly preventReopen?: boolean;
+    readonly singleActivation?: boolean;
     readonly clickGuard?: (x: number, y: number) => boolean;
     readonly proposal?: CascadeProposal;
     readonly lastClick?: PriorClick;
@@ -4038,7 +4188,10 @@ export class LiveLoop {
         if (
           input.clickGuard &&
           ["click", "double_click", "right_click"].includes(cmd.verb) &&
-          !input.clickGuard(Number(cmd.args.x), Number(cmd.args.y))
+          ((input.singleActivation &&
+            (cmd.verb !== "click" ||
+              (cmd.args.button !== undefined && cmd.args.button !== "left"))) ||
+            !input.clickGuard(Number(cmd.args.x), Number(cmd.args.y)))
         ) {
           // A stale or contradictory point is not a reason to click elsewhere.
           fatalErrorReason = "target_position_unconfirmed";
@@ -4106,6 +4259,12 @@ export class LiveLoop {
           signal,
           () => {
             if (input.proposal && !input.proposal.current()) return false;
+            if (
+              input.clickGuard &&
+              ["click", "double_click", "right_click"].includes(cmd.verb) &&
+              !input.clickGuard(Number(cmd.args.x), Number(cmd.args.y))
+            )
+              return false;
             return (
               !windowIdentity ||
               windowIdentity === this.#cascade?.windowIdentity()
@@ -4150,6 +4309,8 @@ export class LiveLoop {
           at: res.finishedAt,
         });
         results.push(res);
+        if (input.singleActivation && isLiveGuiCommand(cmd))
+          stopStepCommands = true;
         this.#history.recordActionResult(step, res);
         this.#emit({
           type: "command.result",
@@ -4301,9 +4462,14 @@ export class LiveLoop {
           this.#lastCommittedFrame = safeFrames[safeFrames.length - 1];
         }
       }
-      const assistantText = clickDeferred
-        ? "# duplicate click skipped pending a fresh screenshot"
-        : rawChunks.join("").trim() || "noop";
+      const assistantText =
+        fatalErrorReason === "target_position_unconfirmed"
+          ? "# click rejected: target location unconfirmed"
+          : clickDeferred
+            ? "# duplicate click skipped pending a fresh screenshot"
+            : input.singleActivation && executedRealAction
+              ? executedLinesForInterrupt.join("\n")
+              : rawChunks.join("").trim() || "noop";
       this.#ledger.appendAssistant(commandFirstHistory(assistantText), {
         ts: this.#clock(),
         tag: "reflex_step",

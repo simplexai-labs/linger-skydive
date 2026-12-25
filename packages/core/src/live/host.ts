@@ -4088,6 +4088,23 @@ export class LiveSkydiveHost extends EventEmitter {
         case "task.completed": {
           if (
             event.kind === "task" &&
+            (event.status === "paused" || event.status === "failed") &&
+            (event.reason === "target_position_unconfirmed" ||
+              event.reason === "navigation_unconfirmed" ||
+              event.reason === "remaining_action_unconfirmed")
+          ) {
+            this.#server.sendJson("computer.label.updated", {
+              state: "listening",
+              label:
+                event.reason === "target_position_unconfirmed"
+                  ? "无法确认目标位置，未执行点击"
+                  : event.reason === "remaining_action_unconfirmed"
+                    ? "还有操作未确认，任务已暂停"
+                    : "未确认页面切换，任务已暂停",
+            });
+          }
+          if (
+            event.kind === "task" &&
             (event.reason === "nack:user_takeover" ||
               event.reason === "search_unconfirmed")
           ) {
@@ -4113,20 +4130,21 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#server.sendJson("computer.label.updated", {
               state: "listening",
               label:
-                event.reason === "input_unconfirmed" ||
                 event.reason === "target_focus_lost"
-                  ? "无法确认输入框或输入结果，已暂停"
-                  : event.reason === "action_unconfirmed"
-                    ? "未确认操作生效，已暂停"
-                    : event.reason === "control_rebind_failed"
-                      ? "画面更新中，暂时无法确认控制窗口"
-                      : event.reason === "control_ambiguous"
-                        ? "未确认控制方式，请再说一次"
-                        : event.reason === "control_target_changed"
-                          ? "无法确认当前窗口，控制已暂停"
-                          : event.reason === "motion_unconfirmed"
-                            ? "未确认移动，控制已暂停"
-                            : "控制已暂停，等待指令",
+                  ? "目标窗口或焦点已变化，已暂停"
+                  : event.reason === "input_unconfirmed"
+                    ? "无法确认输入框或输入结果，已暂停"
+                    : event.reason === "action_unconfirmed"
+                      ? "未确认操作生效，已暂停"
+                      : event.reason === "control_rebind_failed"
+                        ? "画面更新中，暂时无法确认控制窗口"
+                        : event.reason === "control_ambiguous"
+                          ? "未确认控制方式，请再说一次"
+                          : event.reason === "control_target_changed"
+                            ? "无法确认当前窗口，控制已暂停"
+                            : event.reason === "motion_unconfirmed"
+                              ? "未确认移动，控制已暂停"
+                              : "控制已暂停，等待指令",
             });
           }
           if (this.#currentCollectorTaskId === event.taskId) {

@@ -10,6 +10,7 @@ export type ScreenTextLookup = (
   frame: LiveFrame,
   literal: string,
   signal: AbortSignal,
+  match?: "label",
 ) => Promise<readonly Box[]>;
 type Side = "left" | "right" | "top" | "bottom";
 type Effect = "mark" | "activate";
