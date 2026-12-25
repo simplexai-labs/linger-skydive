@@ -636,8 +636,9 @@ export async function runServe(
   const engine = new LiveSkydiveHost({
     ...storageConfig,
     ...(stdioTransport ? { transport: stdioTransport } : {}),
-    allowHardwareVerifiedSpeakerFullDuplex:
-      !!companion && process.platform === "darwin",
+    allowHardwareVerifiedSpeakerFullDuplex: Boolean(
+      (companion && process.platform === "darwin") || stdioTransport,
+    ),
     idleCaptureHibernateMs: provision?.preferences.idleCaptureHibernateMs ?? 0,
     onPermissionBlocked: (info) => {
       hostIpcHandle?.pushEvent("event.permission_blocked", info);

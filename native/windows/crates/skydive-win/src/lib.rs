@@ -1,3 +1,4 @@
+pub mod aec;
 pub mod app_match;
 pub mod takeover;
 use skydive_proto as _;
@@ -117,6 +118,9 @@ mod win_platform {
                 caps.extend(["mic", "mic_control"]);
             } else {
                 caps.push("mic_control");
+            }
+            if self.audio.has_aec3() {
+                caps.push("audio.aec3_verified_v1");
             }
             if self.hud.is_excluded_from_capture()
                 && self
@@ -251,6 +255,7 @@ mod win_platform {
             if let Ok(route) = self.routes.try_recv() {
                 if self.last_route != Some(route) {
                     self.last_route = Some(route);
+                    self.audio.set_route(route);
                     events.push(("audio.route", json!({"route":route})));
                 }
             }
