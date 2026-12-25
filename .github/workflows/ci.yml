@@ -20,8 +20,6 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # NOTE: All macOS Swift companion builds, SkydiveAEC3 XCTests, and macOS bundle
-  # smoke checks run on the dedicated M5 macOS build host rather than GitHub-hosted macos-* runners.
   node:
     name: Node (ubuntu-latest)
     runs-on: ubuntu-latest
@@ -42,6 +40,31 @@ jobs:
       - run: node scripts/benchmark/desktop.mjs --smoke
       - run: pnpm linger-skydive demo
       - run: pnpm linger-skydive doctor
+
+  macos-m5:
+    name: macOS Swift & Node (m5-119)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: [self-hosted, macOS, ARM64, m5-119]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm typecheck
+      - run: pnpm lint
+      - run: pnpm test
+      - run: pnpm check:brand
+      - run: node scripts/benchmark/desktop.mjs --smoke
+      - run: pnpm linger-skydive demo
+      - run: pnpm linger-skydive doctor
+      - name: Build SkydiveAEC3, run Swift XCTests, verify signed bundle & flat swiftc
+        env:
+          SKYDIVE_AEC3_CACHE_DIR: /Users/junwen/.cache/skydive-aec3-2.1
+          SWIFT_JOBS: "8"
+        run: bash scripts/e2e-macos-smoke.sh --allow-no-tcc
 
   windows-rust:
     name: Windows Rust Helper (${{ matrix.os }})

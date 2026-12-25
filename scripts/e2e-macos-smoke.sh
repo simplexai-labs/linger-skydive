@@ -30,7 +30,7 @@ else
 fi
 
 echo "==> [1/5] Building/reusing SkydiveAEC3 and running Swift unit tests..."
-AEC_ROOT="$NATIVE_DIR/.build/aec3-2.1"
+AEC_ROOT="${SKYDIVE_AEC3_CACHE_DIR:-$NATIVE_DIR/.build/aec3-2.1}"
 AEC_DIR="$AEC_ROOT/$ARCH"
 /usr/bin/python3 -I "$NATIVE_DIR/AEC3/build-aec3.py" --arch "$ARCH" --output "$AEC_DIR" --cache "$AEC_ROOT/sources"
 swift test --package-path "$NATIVE_DIR" --jobs "${SWIFT_JOBS:-2}" \
@@ -62,6 +62,12 @@ test -s "$OVERLAY_APP/Contents/Resources/VoiceSounds/end.caf"
 /usr/libexec/PlistBuddy -c "Print :NSSpeechRecognitionUsageDescription" "$OVERLAY_APP/Contents/Info.plist" | grep -q '[^[:space:]]'
 
 echo "==> [5/5] Running real UDS WebSocket + Overlay + FixtureApp smoke..."
+CONSOLE_UID="$(stat -f '%u' /dev/console 2>/dev/null || echo -1)"
+CURRENT_UID="$(id -u)"
+if [[ "$ALLOW_NO_TCC" == "1" && "$EXPECT_LOCKED" == "0" && "$CONSOLE_UID" != "$CURRENT_UID" ]]; then
+  echo "  [warn] Background non-console UID ($CURRENT_UID != console $CONSOLE_UID); skipping live WindowServer NSApplication launch after verified Swift XCTests + signed bundle + flat swiftc checks (--allow-no-tcc)."
+  exit 0
+fi
 python3 - "$OVERLAY_EXE" "$FIXTURE_EXE" "$WORK_DIR" "$ALLOW_NO_TCC" "$EXPECT_LOCKED" <<'PY'
 import base64
 import hashlib
