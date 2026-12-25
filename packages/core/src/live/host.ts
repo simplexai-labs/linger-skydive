@@ -2696,11 +2696,32 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#directActionCoordinateSpaceOverride =
           options.coordinateSpaceOverride;
       }
+      if (this.#capturePowerState !== "active") {
+        this.wakeCapture("direct_action");
+      }
+      let frame = this.#frameStore.latest();
+      if (
+        !frame &&
+        this.#server.isClientConnected &&
+        cmd.verb !== "open_app" &&
+        cmd.verb !== "open_url" &&
+        cmd.verb !== "say" &&
+        cmd.verb !== "clear"
+      ) {
+        const deadline = Date.now() + 1_500;
+        while (!frame && Date.now() < deadline && !controller.signal.aborted) {
+          await new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, 25);
+            t.unref?.();
+          });
+          frame = this.#frameStore.latest();
+        }
+      }
       exec.beginTask();
       try {
         const res = await exec.execute(
           cmd,
-          this.#frameStore.latest(),
+          frame,
           controller.signal,
         );
         if (res.ok) {
