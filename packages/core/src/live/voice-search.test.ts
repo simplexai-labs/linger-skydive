@@ -546,6 +546,7 @@ it("does not let a late RMS pause freeze the next task after a hands-free final"
   const companion = pair.createCompanionClient();
   const submit = vi.spyOn(host.loop, "submitPartial");
   const pause = vi.spyOn(host.loop, "softPause");
+  const released = vi.spyOn(host.metrics, "recordSpeechHoldDuration");
   const processed = vi.spyOn(host.voice, "handleSpeculativePause");
   try {
     companion.connect();
@@ -571,8 +572,11 @@ it("does not let a late RMS pause freeze the next task after a hands-free final"
       });
     onset(3);
     silence(4);
-    await vi.waitFor(() => expect(host.loop.isSoftPaused).toBe(true));
+    await vi.waitFor(() => expect(processed).toHaveBeenCalledTimes(1));
+    // With the TS speech gate, RMS cannot freeze the whole live loop.
+    expect(host.loop.isSoftPaused).toBe(false);
     voice.onNoSpeech?.("too_short");
+    expect(released).toHaveBeenCalledTimes(1);
     expect(host.loop.isSoftPaused).toBe(false);
     onset(5);
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -585,8 +589,11 @@ it("does not let a late RMS pause freeze the next task after a hands-free final"
     expect(pause).not.toHaveBeenCalledWith(true);
     onset(7);
     silence(8);
-    await vi.waitFor(() => expect(host.loop.isSoftPaused).toBe(true));
-    expect(processed).toHaveBeenCalledTimes(3);
+    await vi.waitFor(() => expect(processed).toHaveBeenCalledTimes(3));
+    expect(host.loop.isSoftPaused).toBe(false);
+    expect(released).toHaveBeenCalledTimes(2);
+    voice.onNoSpeech?.("too_short");
+    expect(released).toHaveBeenCalledTimes(3);
   } finally {
     await host.stop();
   }

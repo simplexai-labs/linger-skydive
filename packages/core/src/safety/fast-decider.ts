@@ -353,6 +353,9 @@ export function isBenignSafeFieldFastPath(
   }
 
   const cmd = request.command;
+  if (cmd.verb === "click") {
+    return true;
+  }
   if (cmd.verb === "press" && cmd.elementIndex !== undefined) {
     return true;
   }
@@ -467,6 +470,11 @@ export class HeuristicFastDecider implements FastDecider {
     if (command.category === "meta" || command.category === "guide") {
       score = 0;
       reason = "non_acting_command";
+    } else if (riskClass === "PROVABLY_SAFE_READONLY") {
+      score = 1;
+      reason = isBenignSafeFieldFastPath(request)
+        ? "benign_safe_field_fast_path"
+        : "benign_navigation_or_timing_fast_path";
     } else if (
       riskClass === "PRIVILEGED_OR_DESTRUCTIVE" &&
       command.verb !== "open"
@@ -482,7 +490,32 @@ export class HeuristicFastDecider implements FastDecider {
           score = 1;
           reason = "low_impact_observation_or_navigation";
           break;
-        case "click":
+        case "click": {
+          const bundle = (
+            request.targetBundleId ??
+            request.frontmostBundleId ??
+            request.frontmostApp ??
+            ""
+          )
+            .trim()
+            .toLowerCase();
+          const el = request.targetElement;
+          const isBenignCalcButton =
+            (bundle === "com.apple.calculator" ||
+              bundle === "calculator" ||
+              bundle.includes("windowscalculator") ||
+              bundle === "calc.exe") &&
+            el !== undefined &&
+            el.in_dialog !== true &&
+            el.is_default !== true &&
+            el.is_cancel !== true &&
+            (!request.heldModifiers || request.heldModifiers.length === 0);
+          score = isBenignCalcButton ? 1 : 2;
+          reason = isBenignCalcButton
+            ? "benign_calculator_button"
+            : "standard_ui_interaction";
+          break;
+        }
         case "double":
         case "focus":
         case "select":

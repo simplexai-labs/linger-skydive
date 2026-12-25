@@ -282,10 +282,7 @@ export function computePartialNetCharChange(
     while (prefixMatch < minLen && a[prefixMatch] === b[prefixMatch]) {
       prefixMatch += 1;
     }
-    return Math.max(
-      lenDiff,
-      a.length - prefixMatch + (b.length - prefixMatch),
-    );
+    return Math.max(lenDiff, a.length - prefixMatch + (b.length - prefixMatch));
   }
 
   const m = a.length;

@@ -3292,14 +3292,11 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     await vi.waitFor(() => {
       expect(holds.length).toBeGreaterThanOrEqual(1);
     });
-    expect(holds[0]).toMatchObject({ held: true, speech_seq: 7 });
+    // Track U3: Host immediately releases companion `speech_hold_v2` (`held: false`)
+    // on speech onset and gates irreversible commands in TS instead of cancelling native work.
+    expect(holds[0]).toMatchObject({ held: false, speech_seq: 7 });
 
     companion.sendEnvelope("audio.clear", { reason: "stop" });
-    await vi.waitFor(() => {
-      expect(holds.length).toBeGreaterThanOrEqual(2);
-    });
-    expect(holds[1]).toMatchObject({ held: false, speech_seq: 7 });
-
     await host.stop();
   });
 

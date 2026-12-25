@@ -4,7 +4,10 @@
  */
 
 import type { SkydiveHostEventBus } from "../../engine/host-event-bus.js";
-import type { ModelAdapter, ModelAdapterConfig } from "../../models/adapters.js";
+import type {
+  ModelAdapter,
+  ModelAdapterConfig,
+} from "../../models/adapters.js";
 import type { ParsedCommand } from "../../parser/line-parser.js";
 import type { DesktopActuatorLeaseManager } from "../../protocol/contracts.js";
 import type {
@@ -156,7 +159,9 @@ export interface LiveLoopController {
     text: string,
     source?: LiveTaskSource,
   ): Promise<LiveTaskCompletedEvent>;
-  submitPartial(text: string): Promise<LiveTaskCompletedEvent | undefined> | void;
+  submitPartial(
+    text: string,
+  ): Promise<LiveTaskCompletedEvent | undefined> | void;
   submitScreenWatch(
     frame: LiveFrame,
     ratio: number,
@@ -188,14 +193,19 @@ export interface LiveFrameStoreController extends LiveFrameSource {
       readonly secureInput?: boolean;
       readonly frontmostApp?: string;
     },
-  ): Promise<LiveIngestedFrameOutcome | undefined> | LiveIngestedFrameOutcome | undefined;
+  ):
+    | Promise<LiveIngestedFrameOutcome | undefined>
+    | LiveIngestedFrameOutcome
+    | undefined;
   clear?(): void;
 }
 
 export interface LiveTriggerRouterController {
   onFrameIngested(frame: LiveFrame, diffRatio?: number): Promise<void> | void;
   onPartialTranscript(text: string): Promise<void> | void;
-  onFinalTranscript(text: string): Promise<LiveTaskCompletedEvent | void> | void;
+  onFinalTranscript(
+    text: string,
+  ): Promise<LiveTaskCompletedEvent | void> | void;
   onTypedText(text: string): Promise<LiveTaskCompletedEvent | void> | void;
   onStop?(): void;
   setSpeaking?(speaking: boolean): void;

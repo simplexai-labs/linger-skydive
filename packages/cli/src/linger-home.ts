@@ -251,7 +251,9 @@ function discoverSileroVadPath(homeDir: string): string | undefined {
 }
 
 export function defaultLingerHomeDir(): string {
-  return process.env.SIMPLEXAI_HOME?.trim() || path.join(os.homedir(), ".simplexai");
+  return (
+    process.env.SIMPLEXAI_HOME?.trim() || path.join(os.homedir(), ".simplexai")
+  );
 }
 
 export function discoverLingerHomeInventory(
@@ -267,7 +269,9 @@ export function discoverLingerHomeInventory(
     | { baseUrl: string; model?: string; voice?: string; apiKey?: string }
     | undefined;
 
-  const runtimeIndex = readJsonObject(path.join(stateDir, "runtime-index.json"));
+  const runtimeIndex = readJsonObject(
+    path.join(stateDir, "runtime-index.json"),
+  );
   if (runtimeIndex) {
     const rawModels = Array.isArray(runtimeIndex.models)
       ? runtimeIndex.models

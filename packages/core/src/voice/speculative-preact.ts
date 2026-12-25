@@ -256,10 +256,7 @@ export function isNoiseOrIncompletePartial(
   const cleaned = stripLeadingFillers(trimmed);
   if (!cleaned) return true;
   const codePoints = Array.from(cleaned);
-  if (
-    codePoints.length <= 18 &&
-    !/[A-Za-z0-9\u4e00-\u9fff]/u.test(cleaned)
-  ) {
+  if (codePoints.length <= 18 && !/[A-Za-z0-9\u4e00-\u9fff]/u.test(cleaned)) {
     return true;
   }
   if (INCOMPLETE_LEADIN_RE.test(cleaned)) return true;

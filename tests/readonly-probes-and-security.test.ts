@@ -311,9 +311,7 @@ describe("ReadOnlyProbeExecutor security invariants", () => {
 
     const truncRes = await enabled.execute({
       kind: "shell",
-      command: isWin
-        ? "[Console]::Write('0' * 200)"
-        : "printf '%0200d' 0",
+      command: isWin ? "[Console]::Write('0' * 200)" : "printf '%0200d' 0",
     });
     expect(truncRes.ok).toBe(true);
     expect(truncRes.data?.truncated).toBe(true);

@@ -788,6 +788,7 @@ export class CompanionExecutor implements LiveExecutor {
   #batchSeq = 0;
   #mouseHeld = false;
   #anyHeldDuringTask = false;
+  #calculatorEvaluatedByTypeAtMs: number | undefined;
   readonly #heldModifiers = new Set<string>();
   #pendingConfirm: PendingConfirmWaiter | undefined;
   readonly #pendingReceipts = new Map<string, PendingReceiptWaiter>();
@@ -1191,6 +1192,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#batchSeq = 0;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
+    this.#calculatorEvaluatedByTypeAtMs = undefined;
     this.#heldModifiers.clear();
     this.#latestMeta = undefined;
     this.#latestAx = undefined;
@@ -1206,6 +1208,7 @@ export class CompanionExecutor implements LiveExecutor {
     this.#taskActive = true;
     this.#mouseHeld = false;
     this.#anyHeldDuringTask = false;
+    this.#calculatorEvaluatedByTypeAtMs = undefined;
     this.#heldModifiers.clear();
   }
 
@@ -1224,6 +1227,7 @@ export class CompanionExecutor implements LiveExecutor {
       this.#taskActive = false;
       this.#mouseHeld = false;
       this.#anyHeldDuringTask = false;
+      this.#calculatorEvaluatedByTypeAtMs = undefined;
       this.#heldModifiers.clear();
       this.#releaseTaskLease("completed");
     }
@@ -1318,7 +1322,65 @@ export class CompanionExecutor implements LiveExecutor {
       return this.#executeOverlay(cmd, frame, startedAt);
     }
 
-    return await this.#executeGui(cmd, frame, signal, startedAt);
+    const bundleOrApp =
+      `${this.#latestMeta?.capture_bundle_id ?? ""} ${this.#latestMeta?.frontmost_bundle_id ?? ""} ${this.#latestMeta?.frontmost_app ?? ""}`.toLowerCase();
+    const isCalculatorTarget =
+      bundleOrApp.includes("calculator") || bundleOrApp.includes("计算器");
+    if (
+      isCalculatorTarget &&
+      this.#calculatorEvaluatedByTypeAtMs !== undefined &&
+      startedAt - this.#calculatorEvaluatedByTypeAtMs <= 8_000
+    ) {
+      const redundantPressEnter =
+        cmd.verb === "press" &&
+        /^(?:return|enter|=|equals|equal)(?:\s+key)?$/iu.test(
+          String(cmd.args.key ?? "").trim(),
+        );
+      const redundantTypeEquals =
+        cmd.verb === "type" &&
+        /^[=＝\r\n]+$/u.test(String(cmd.args.text ?? "").trim());
+      let redundantClickEquals = false;
+      if (
+        cmd.verb === "click" &&
+        (cmd.args.button === undefined ||
+          String(cmd.args.button).toLowerCase() === "left")
+      ) {
+        const pt = this.#projectPoint(
+          Number(cmd.args.x ?? 0),
+          Number(cmd.args.y ?? 0),
+          frame,
+        );
+        const axHit = this.#resolveAxHit(pt.gx, pt.gy);
+        const label =
+          `${axHit?.element.name ?? ""} ${axHit?.element.ax_identifier ?? ""}`.trim();
+        if (
+          axHit?.element.role === "AXButton" &&
+          /^(?:=|＝|equals|equal|等于)(?:\b|\s|$)/iu.test(label)
+        ) {
+          redundantClickEquals = true;
+        }
+      }
+      if (redundantPressEnter || redundantTypeEquals || redundantClickEquals) {
+        this.#calculatorEvaluatedByTypeAtMs = undefined;
+        return this.#finishResult(cmd, startedAt, true);
+      }
+    }
+
+    const guiRes = await this.#executeGui(cmd, frame, signal, startedAt);
+    if (cmd.verb !== "move") {
+      if (
+        guiRes.ok &&
+        isCalculatorTarget &&
+        cmd.verb === "type" &&
+        typeof cmd.args.text === "string" &&
+        /[=＝\r\n]\s*$/u.test(cmd.args.text)
+      ) {
+        this.#calculatorEvaluatedByTypeAtMs = this.#clock();
+      } else {
+        this.#calculatorEvaluatedByTypeAtMs = undefined;
+      }
+    }
+    return guiRes;
   }
 
   // ---------------------------------------------------------------------------
@@ -2041,6 +2103,8 @@ export class CompanionExecutor implements LiveExecutor {
         errorText,
         built.landing,
         safetyVerdict,
+        receipt.completed_monotonic_ms,
+        receipt.post_state?.settled_frame_seq,
       );
     }
   }
@@ -2119,7 +2183,18 @@ export class CompanionExecutor implements LiveExecutor {
           );
         }
       }
-      return this.#finishResult(cmd, startedAt, true);
+      return this.#finishResult(
+        cmd,
+        startedAt,
+        true,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        this.#latestMeta && this.#latestMeta.seq > frameSeq
+          ? this.#latestMeta.seq
+          : undefined,
+      );
     }
 
     const rawApp = String(cmd.args.app ?? "").trim();
@@ -2204,7 +2279,18 @@ export class CompanionExecutor implements LiveExecutor {
       }
     }
 
-    return this.#finishResult(cmd, startedAt, true);
+    return this.#finishResult(
+      cmd,
+      startedAt,
+      true,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      this.#latestMeta && this.#latestMeta.seq > frameSeq
+        ? this.#latestMeta.seq
+        : undefined,
+    );
   }
 
   #findOtherDisplayForApp(
@@ -4479,6 +4565,8 @@ export class CompanionExecutor implements LiveExecutor {
     error?: string,
     landing?: [number, number],
     verdict?: SafetyVerdict,
+    completedMonotonicMs?: number,
+    settledFrameSeq?: number,
   ): LiveActionResult {
     const finishedAt = Math.max(startedAt, this.#clock());
     this.#metrics?.recordCommandDispatched(ok);
@@ -4488,6 +4576,8 @@ export class CompanionExecutor implements LiveExecutor {
       ...(error !== undefined ? { error } : {}),
       startedAt,
       finishedAt,
+      ...(completedMonotonicMs !== undefined ? { completedMonotonicMs } : {}),
+      ...(settledFrameSeq !== undefined ? { settledFrameSeq } : {}),
       ...(landing !== undefined ? { landing } : {}),
       ...(verdict !== undefined ? { verdict } : {}),
     };

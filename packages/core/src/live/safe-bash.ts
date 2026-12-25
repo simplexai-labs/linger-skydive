@@ -47,14 +47,8 @@ const UNIX_DANGEROUS_PATTERNS: readonly (readonly [RegExp, string])[] = [
     /\b(?:mkfs|diskutil\s+erase|dd\s+if=.*of=\/dev\/)/i,
     "disk formatting / raw device overwrite",
   ],
-  [
-    /\b(?:shutdown|reboot|halt|poweroff)\b/i,
-    "system power command",
-  ],
-  [
-    /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
-    "fork bomb",
-  ],
+  [/\b(?:shutdown|reboot|halt|poweroff)\b/i, "system power command"],
+  [/:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/, "fork bomb"],
 ];
 
 const WIN_SEG = "[^\\n;&|]*";
@@ -190,10 +184,7 @@ export function createSafeBashRunner(
       const decodeCollected = (chunks: readonly Buffer[]): string => {
         if (chunks.length === 0) return "";
         const full = redactShellSecrets(
-          decodeShellOutputBytes(
-            Buffer.concat(chunks),
-            process.platform,
-          ),
+          decodeShellOutputBytes(Buffer.concat(chunks), process.platform),
         );
         return full.length > maxOutputChars
           ? `${full.slice(0, maxOutputChars)}\n...[truncated]`

@@ -76,7 +76,9 @@ describe("C3A: SkydiveCompanionTransport freeze, Protocol v1.0/v1.1 compat, and 
       modelAdapter: new FakeModelAdapter({
         scriptedLines(input) {
           return input.purpose === "answer_only"
-            ? ['{"task_completed":true,"should_continue":false,"next_action_plan":""}']
+            ? [
+                '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+              ]
             : ["move 300 200", 'done "Transport check passed"'];
         },
       }),
@@ -374,7 +376,9 @@ describe("C3A: SkydiveCompanionTransport freeze, Protocol v1.0/v1.1 compat, and 
       new FakeModelAdapter({
         scriptedLines(input) {
           return input.purpose === "answer_only"
-            ? ['{"task_completed":true,"should_continue":false,"next_action_plan":""}']
+            ? [
+                '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+              ]
             : ["move 420 310", 'done "Moved cleanly"'];
         },
       }),

@@ -498,4 +498,32 @@ final class SpeechHoldTests: XCTestCase {
         deliver("turn.cancel", ["reason": .string("user_barge_in")])
         XCTAssertGreaterThan(coordinator.currentInterruptionRevisionForTesting(), initial)
     }
+
+    func testTsSpeechGateSkipsOnsetCancelWhileExplicitComputerHoldCancelsAndUnlocks() {
+        let coordinator = SkydiveCoordinator(socketPath: "/tmp/offline", authToken: "fixture", shouldExitOnStop: false)
+        func deliver(_ type: String, _ data: [String: JSONValue]) {
+            coordinator.handleEnvelopeForTesting(WireEnvelope(type: type, id: "test", seq: 1, ts: 10, data: data))
+        }
+        deliver("session.created", [
+            "mode": .string("dry-run"),
+            "capabilities": .array([.string("speech_hold_v2"), .string("speech_gate_ts_v1")]),
+        ])
+        let beforeGen = coordinator.currentCancelGenerationForTesting()
+        let beforeInterrupt = coordinator.currentInterruptionRevisionForTesting()
+
+        // Physical microphone speech onset must NOT cancel active typing/execution when TS speech gate is negotiated.
+        for _ in 0..<3 { coordinator.feedMicLevelForTesting(0.45) }
+        XCTAssertEqual(coordinator.currentCancelGenerationForTesting(), beforeGen)
+        XCTAssertEqual(coordinator.currentInterruptionRevisionForTesting(), beforeInterrupt)
+        XCTAssertFalse(coordinator.isHeldForVoiceForTesting())
+
+        // Explicit spoken stop (`U4`) sends `computer.hold(true)` -> cancels active execution immediately,
+        // followed by `computer.hold(false)` -> unlocks companion for subsequent turns.
+        deliver("computer.hold", ["held": .bool(true), "hold_epoch": .int(1)])
+        XCTAssertGreaterThan(coordinator.currentCancelGenerationForTesting(), beforeGen)
+        XCTAssertTrue(coordinator.isHeldForVoiceForTesting())
+
+        deliver("computer.hold", ["held": .bool(false), "hold_epoch": .int(2)])
+        XCTAssertFalse(coordinator.isHeldForVoiceForTesting())
+    }
 }

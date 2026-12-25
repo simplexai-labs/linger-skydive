@@ -206,8 +206,8 @@ describe("linger-skydive mcp server", () => {
     });
     expect(
       JSON.parse(
-        ((actResp?.result as { content: Array<{ text: string }> }).content[0]!
-          .text),
+        (actResp?.result as { content: Array<{ text: string }> }).content[0]!
+          .text,
       ),
     ).toMatchObject({ ok: true, verb: "click" });
 
@@ -222,13 +222,13 @@ describe("linger-skydive mcp server", () => {
     });
     expect(
       JSON.parse(
-        ((openResp?.result as { content: Array<{ text: string }> }).content[0]!
-          .text),
+        (openResp?.result as { content: Array<{ text: string }> }).content[0]!
+          .text,
       ),
     ).toMatchObject({ ok: true, verb: "open_url" });
-    expect(
-      dispatchedCommands.some((m) => m.type === "computer.commands"),
-    ).toBe(true);
+    expect(dispatchedCommands.some((m) => m.type === "computer.commands")).toBe(
+      true,
+    );
 
     const recallResp = await session.handleRequest({
       jsonrpc: "2.0",
@@ -262,9 +262,8 @@ describe("linger-skydive mcp server", () => {
     );
     expect(
       JSON.parse(
-        (
-          blockedInGuide?.result as { content: Array<{ text: string }> }
-        ).content[0]!.text,
+        (blockedInGuide?.result as { content: Array<{ text: string }> })
+          .content[0]!.text,
       ),
     ).toMatchObject({ ok: false, error: "guide_mode_readonly" });
 
@@ -344,10 +343,7 @@ describe("linger-skydive mcp server", () => {
         modelName: "fake-v1",
       },
       liveModel: {
-        async *streamFast(
-          _messages: readonly unknown[],
-          signal?: AbortSignal,
-        ) {
+        async *streamFast(_messages: readonly unknown[], signal?: AbortSignal) {
           await new Promise<void>((resolve) => {
             const timer = setTimeout(resolve, 160);
             signal?.addEventListener(

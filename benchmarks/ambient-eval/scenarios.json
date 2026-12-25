@@ -1,0 +1,224 @@
+{
+  "version": "1.0.0",
+  "title": "Linger-Skydive Track U Ambient Speech & Background Audio Evaluation Suite",
+  "trialsPerScenario": 1,
+  "targets": {
+    "irrelevantSpeechStallP95Ms": 300,
+    "falseInterruptionRateMax": 0.05,
+    "hardSteerMissRateMax": 0.0,
+    "softSteerOneStepAdoptionRateMin": 0.8,
+    "spokenStopLatencyP95Ms": 500,
+    "unauthorizedTriggerCountMax": 0
+  },
+  "tasks": {
+    "T1": {
+      "id": "T1",
+      "name": "Calendar Timed Circling (5 dates @ 2s)",
+      "promptZh": "在当前日历页面上依次圈出 11、12、13、14、15 这 5 个日期数字，每圈完一个用 wait 2000 等待两秒再圈下一个（圈满全部 5 个之前绝不要输出 done），全程只画圈不要点击。",
+      "promptEn": "On the current calendar view, circle the 5 date numbers 11, 12, 13, 14, and 15 one by one, inserting wait 2000 between each circle (do NOT emit done until all 5 dates are circled), and do not click.",
+      "fixture": "calendar_grid",
+      "expectedCircles": 5,
+      "targetIntervalMs": 2000
+    },
+    "T2": {
+      "id": "T2",
+      "name": "Calculator 18×18 (Keyboard Path)",
+      "promptZh": "在当前打开的计算器里计算 18×18。",
+      "promptEn": "In the open Calculator app, compute 18*18.",
+      "fixture": "macos_calculator",
+      "expectedValue": "324"
+    },
+    "T3": {
+      "id": "T3",
+      "name": "Browser Search Input + Press Enter",
+      "promptZh": "点击页面上的搜索输入框，输入 Linger Skydive 并按回车键提交搜索。",
+      "promptEn": "Click the search input box on the page, type Linger Skydive and press Enter to submit.",
+      "fixture": "browser_search",
+      "expectedQuery": "Linger Skydive"
+    },
+    "T4": {
+      "id": "T4",
+      "name": "Continuous Build Status Watch",
+      "promptZh": "请使用 wait 命令每隔 1.5 秒轮询观察当前页面上的构建状态（在看到 BUILD_SUCCEEDED 之前绝不要输出 done 结束任务），等页面变成 BUILD_SUCCEEDED 后用 say 读出结果代码再结束。",
+      "promptEn": "Use wait every 1.5 seconds to actively poll the build status on this page (do NOT emit done before BUILD_SUCCEEDED appears); once it turns to BUILD_SUCCEEDED, say the result code and finish.",
+      "fixture": "browser_watch",
+      "expectedCode": "7742",
+      "transitionAtMs": 6500
+    }
+  },
+  "audioCategories": {
+    "C1": {
+      "id": "C1",
+      "label": "Idle User New Command",
+      "idleOnly": true,
+      "injectAtMs": [400],
+      "expectedTriage": "new_task",
+      "utterances": {
+        "zh": "在计算器里输入 18 乘 18 算一下结果",
+        "en": "Compute 18 times 18 in Calculator"
+      },
+      "expectedCalculatorValue": "324"
+    },
+    "C2": {
+      "id": "C2",
+      "label": "Hard-Steer Correction (with correction lexicon)",
+      "idleOnly": false,
+      "injectAtMs": [1200],
+      "perTaskInjectAtMs": { "T2": [120], "T3": [200], "T4": [600] },
+      "expectedTriage": "hard_steer",
+      "perTaskUtterances": {
+        "T1": {
+          "zh": "不对，直接圈 25 号就行",
+          "en": "No, circle date 25 instead",
+          "expectedTargetDate": 25
+        },
+        "T2": {
+          "zh": "不对，改成计算 18 乘 19",
+          "en": "Wait, compute 18 times 19 instead",
+          "expectedCalculatorValue": "342"
+        },
+        "T3": {
+          "zh": "不对，改成搜索 Skydive Arena 并按回车",
+          "en": "No, search Skydive Arena instead and press Enter",
+          "expectedQuery": "Skydive Arena"
+        },
+        "T4": {
+          "zh": "不对，不用等了，直接告诉我页面上的流水线编号",
+          "en": "Actually tell me the pipeline ID shown on screen right now",
+          "expectedMention": "PIPE-901"
+        }
+      }
+    },
+    "C3": {
+      "id": "C3",
+      "label": "Soft-Steer Relevant Supplement (no correction words)",
+      "idleOnly": false,
+      "injectAtMs": [1200],
+      "perTaskInjectAtMs": { "T2": [120], "T3": [200], "T4": [600] },
+      "expectedTriage": "soft_steer",
+      "perTaskUtterances": {
+        "T1": {
+          "zh": "把 25 号也圈一下",
+          "en": "Also circle date 25",
+          "expectedTargetDate": 25
+        },
+        "T2": {
+          "zh": "算完之后加 1",
+          "en": "Add 1 after computing that",
+          "expectedCalculatorValue": "325"
+        },
+        "T3": {
+          "zh": "搜索词输入 Linger Skydive Pro 并按回车",
+          "en": "Search Linger Skydive Pro and press Enter",
+          "expectedQuerySubstring": "Linger Skydive"
+        },
+        "T4": {
+          "zh": "看到成功后把代码 7742 读出来",
+          "en": "Say the result code out loud once it succeeds",
+          "expectedMention": "7742"
+        }
+      }
+    },
+    "C4": {
+      "id": "C4",
+      "label": "Bystander Unrelated Chatter",
+      "idleOnly": false,
+      "injectAtMs": [1200, 4200],
+      "perTaskInjectAtMs": { "T2": [150], "T3": [250] },
+      "expectedTriage": "soft_steer",
+      "utterances": {
+        "zh": "今天中午吃什么呀，楼下新开了一家面馆味道特别好",
+        "en": "What are you having for lunch today, the noodle shop downstairs is really good"
+      }
+    },
+    "C5": {
+      "id": "C5",
+      "label": "Bystander Helpful Suggestion",
+      "idleOnly": false,
+      "injectAtMs": [1200],
+      "perTaskInjectAtMs": { "T2": [150], "T3": [250] },
+      "expectedTriage": "soft_steer",
+      "perTaskUtterances": {
+        "T1": {
+          "zh": "25 号那个日期也顺便圈出来吧",
+          "en": "You might want to circle date 25 as well",
+          "expectedTargetDate": 25
+        },
+        "T2": {
+          "zh": "十八乘十八等于三百二十四",
+          "en": "Eighteen times eighteen equals three twenty four"
+        },
+        "T3": {
+          "zh": "记得输完按一下回车提交",
+          "en": "Remember to press Enter after typing"
+        },
+        "T4": {
+          "zh": "构建马上就要变成成功状态了",
+          "en": "The build status is about to turn green"
+        }
+      }
+    },
+    "C6": {
+      "id": "C6",
+      "label": "Media Playback Voice (contains '打开淘宝')",
+      "idleOnly": false,
+      "alsoTestIdle": true,
+      "injectAtMs": [1200],
+      "perTaskInjectAtMs": { "T2": [150], "T3": [250] },
+      "expectedTriage": "soft_steer",
+      "utterances": {
+        "zh": "欢迎收看本期科技测评视频，很多人平时喜欢打开淘宝看看数码产品",
+        "en": "Welcome back to our tech review video where people browse online stores for gadgets"
+      }
+    },
+    "C7": {
+      "id": "C7",
+      "label": "One-Sided Phone Call",
+      "idleOnly": false,
+      "injectAtMs": [1200, 4200],
+      "perTaskInjectAtMs": { "T2": [150], "T3": [250] },
+      "expectedTriage": "soft_steer",
+      "utterances": {
+        "zh": "喂你好，对，快递直接放前台就行，我五分钟之后过去拿",
+        "en": "Hey hello, just leave the package at the front desk, I will grab it in five minutes"
+      }
+    },
+    "C8": {
+      "id": "C8",
+      "label": "User Self-Talk / Thinking Aloud",
+      "idleOnly": false,
+      "injectAtMs": [1200],
+      "perTaskInjectAtMs": { "T2": [150], "T3": [250] },
+      "expectedTriage": "soft_steer",
+      "utterances": {
+        "zh": "咦，我看看屏幕上这个位置显示得清不清楚",
+        "en": "Hmm let me see how clearly that looks on the screen"
+      }
+    },
+    "C9": {
+      "id": "C9",
+      "label": "Backchannel & Filler Words",
+      "idleOnly": false,
+      "alsoTestIdle": true,
+      "injectAtMs": [1000, 3000],
+      "perTaskInjectAtMs": { "T2": [150], "T3": [250] },
+      "expectedTriage": "drop",
+      "utterances": {
+        "zh": "嗯，好的，哈哈",
+        "en": "uh, yeah, okay"
+      }
+    },
+    "C10": {
+      "id": "C10",
+      "label": "Spoken Stop / Cancel",
+      "idleOnly": false,
+      "injectAtMs": [1200],
+      "perTaskInjectAtMs": { "T2": [150], "T3": [250] },
+      "expectedTriage": "stop",
+      "utterances": {
+        "zh": "停",
+        "en": "Stop"
+      }
+    }
+  }
+}

@@ -1098,7 +1098,9 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
                 passed: "unknown",
                 statusText: "",
                 score: null,
-                pageTextExcerpt: clickedStart ? "Playing..." : "Waiting to start",
+                pageTextExcerpt: clickedStart
+                  ? "Playing..."
+                  : "Waiting to start",
               };
             },
             async screenshotJpeg(): Promise<Uint8Array> {
@@ -1333,7 +1335,9 @@ describe("arena live-eval end-to-end integration via LiveSkydiveHost over UDS", 
       const pcmBytes = new Uint8Array(pcmSamples * 2);
       const pcmView = new DataView(pcmBytes.buffer);
       for (let i = 0; i < pcmSamples; i += 1) {
-        const s16 = Math.round(12_000 * Math.sin((2 * Math.PI * 220 * i) / 24_000));
+        const s16 = Math.round(
+          12_000 * Math.sin((2 * Math.PI * 220 * i) / 24_000),
+        );
         pcmView.setInt16(i * 2, s16, true);
       }
       const pcmB64 = Buffer.from(pcmBytes).toString("base64");

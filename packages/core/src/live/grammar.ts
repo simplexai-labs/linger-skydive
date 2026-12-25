@@ -342,7 +342,10 @@ function stripInlineComment(src: string): string {
  * line carries nothing executable (blank, fence marker, bare tag).
  */
 export function normalizeLiveLine(rawLine: string): string | undefined {
-  let line = rawLine.replace(/\r/g, "").replace(/\u00a0/g, " ").trim();
+  let line = rawLine
+    .replace(/\r/g, "")
+    .replace(/\u00a0/g, " ")
+    .trim();
   if (!line) return undefined;
   if (FENCE_RE.test(line) || HR_RE.test(line)) return undefined;
   if (line.includes("DSML")) {
@@ -364,7 +367,12 @@ export function normalizeLiveLine(rawLine: string): string | undefined {
       line = line.replace(/^`+/, "").replace(/`+$/, "").trim();
     }
     line = line.replace(ACTION_LABEL_RE, "").trim();
-    if (!line || FENCE_RE.test(line) || HR_RE.test(line) || WHOLE_TAG_RE.test(line)) {
+    if (
+      !line ||
+      FENCE_RE.test(line) ||
+      HR_RE.test(line) ||
+      WHOLE_TAG_RE.test(line)
+    ) {
       return undefined;
     }
     if (line === before) break;
@@ -454,10 +462,7 @@ function tokenize(input: string): TokenizeResult {
       i += 1;
       continue;
     }
-    if (
-      QUOTE_CHARS.has(ch) ||
-      (ch === "'" && hasMatchingSingleQuote(src, i))
-    ) {
+    if (QUOTE_CHARS.has(ch) || (ch === "'" && hasMatchingSingleQuote(src, i))) {
       const q = readQuoted(src, i);
       tokens.push({ text: q.value, quoted: true });
       if (!q.terminated) unterminatedQuote = true;
@@ -491,8 +496,7 @@ function tokenize(input: string): TokenizeResult {
       }
       if (
         word.endsWith("+") &&
-        (QUOTE_CHARS.has(c) ||
-          (c === "'" && hasMatchingSingleQuote(src, j)))
+        (QUOTE_CHARS.has(c) || (c === "'" && hasMatchingSingleQuote(src, j)))
       ) {
         const q = readQuoted(src, j);
         if (!q.terminated) unterminatedQuote = true;
@@ -611,13 +615,7 @@ function pointNumberList(tokens: readonly Token[], from: number): number[] {
       values.push(Math.round(single));
       break;
     }
-    const [px, py] = coordPairAt(
-      cleanedTokens,
-      i,
-      i + 1,
-      "point",
-      "point",
-    );
+    const [px, py] = coordPairAt(cleanedTokens, i, i + 1, "point", "point");
     values.push(px, py);
   }
   return values;
@@ -878,9 +876,7 @@ function parseVerbArgs(
         .replace(/^#/, "");
       const asNum = Number(rawTarget);
       args.display =
-        rawTarget.length > 0 &&
-        Number.isInteger(asNum) &&
-        asNum > 0
+        rawTarget.length > 0 && Number.isInteger(asNum) && asNum > 0
           ? asNum
           : "next";
       return { kind: "gui", args };
@@ -911,7 +907,10 @@ function parseVerbArgs(
       const button = (
         coords[2]?.text ?? optMap.get("button")?.text
       )?.toLowerCase();
-      if (button !== undefined && !["left", "right", "middle"].includes(button)) {
+      if (
+        button !== undefined &&
+        !["left", "right", "middle"].includes(button)
+      ) {
         throw new ArgError("invalid_button");
       }
       args.button = button ?? "left";
@@ -1479,9 +1478,7 @@ function dsmlBlockToLine(verbRaw: string, inner: string): string | undefined {
   }
   if (v === "press" || v === "hotkey") {
     const val =
-      params.get("keys") ??
-      params.get("key") ??
-      params.values().next().value;
+      params.get("keys") ?? params.get("key") ?? params.values().next().value;
     if (val) return `${v} ${val}`;
   }
   if (v === "wait") {
@@ -1848,27 +1845,29 @@ const STANDALONE_PROTECTED_TARGETS = new Set<string>([
   "cmd.exe",
 ]);
 
-const STANDALONE_SITE_ALIASES: Readonly<Record<string, string>> = Object.freeze({
-  bilibili: "https://www.bilibili.com",
-  "b站": "https://www.bilibili.com",
-  哔哩哔哩: "https://www.bilibili.com",
-  "beli beli": "https://www.bilibili.com",
-  github: "https://github.com",
-  arxiv: "https://arxiv.org",
-  youtube: "https://www.youtube.com",
-  油管: "https://www.youtube.com",
-  google: "https://www.google.com",
-  谷歌: "https://www.google.com",
-  谷歌搜索: "https://www.google.com",
-  baidu: "https://www.baidu.com",
-  百度: "https://www.baidu.com",
-  gmail: "https://mail.google.com",
-  wikipedia: "https://www.wikipedia.org",
-  linear: "https://linear.app",
-  figma: "https://www.figma.com",
-  zhihu: "https://www.zhihu.com",
-  知乎: "https://www.zhihu.com",
-});
+const STANDALONE_SITE_ALIASES: Readonly<Record<string, string>> = Object.freeze(
+  {
+    bilibili: "https://www.bilibili.com",
+    b站: "https://www.bilibili.com",
+    哔哩哔哩: "https://www.bilibili.com",
+    "beli beli": "https://www.bilibili.com",
+    github: "https://github.com",
+    arxiv: "https://arxiv.org",
+    youtube: "https://www.youtube.com",
+    油管: "https://www.youtube.com",
+    google: "https://www.google.com",
+    谷歌: "https://www.google.com",
+    谷歌搜索: "https://www.google.com",
+    baidu: "https://www.baidu.com",
+    百度: "https://www.baidu.com",
+    gmail: "https://mail.google.com",
+    wikipedia: "https://www.wikipedia.org",
+    linear: "https://linear.app",
+    figma: "https://www.figma.com",
+    zhihu: "https://www.zhihu.com",
+    知乎: "https://www.zhihu.com",
+  },
+);
 
 const STANDALONE_APPS_BY_TARGET: Readonly<
   Record<LiveTargetOs, Readonly<Record<string, string>>>

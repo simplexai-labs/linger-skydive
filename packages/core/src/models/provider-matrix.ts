@@ -144,7 +144,11 @@ function isLoopbackHost(hostname: string): boolean {
 
 function isPrivateLanHost(hostname: string): boolean {
   if (hostname.endsWith(".local")) return true;
-  if (hostname.startsWith("fc") || hostname.startsWith("fd") || hostname.startsWith("fe80:")) {
+  if (
+    hostname.startsWith("fc") ||
+    hostname.startsWith("fd") ||
+    hostname.startsWith("fe80:")
+  ) {
     return true;
   }
   const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);

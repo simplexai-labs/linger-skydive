@@ -355,10 +355,16 @@ async function main() {
       throw new Error(`Standalone bundle "${cmd}" produced empty stdout`);
     }
     const report = JSON.parse(raw);
-    if (report.ok !== true || !Array.isArray(report.checks) || report.checks.length === 0) {
+    if (
+      report.ok !== true ||
+      !Array.isArray(report.checks) ||
+      report.checks.length === 0
+    ) {
       throw new Error(`Standalone bundle "${cmd}" failed: ${raw}`);
     }
-    console.log(`[smoke] linger-skydive.mjs ${cmd}: ok (${report.checks.length} checks)`);
+    console.log(
+      `[smoke] linger-skydive.mjs ${cmd}: ok (${report.checks.length} checks)`,
+    );
   }
 
   if (opts.makeArchive) {

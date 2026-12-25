@@ -4,10 +4,7 @@ export interface TokenUsage {
   readonly cachedInputTokens?: number;
 }
 
-export type ReportedTokenState =
-  | "known_positive"
-  | "observed_zero"
-  | "missing";
+export type ReportedTokenState = "known_positive" | "observed_zero" | "missing";
 
 export interface TokenPricingRates {
   readonly inputPerMillionUsd: number;
@@ -77,8 +74,7 @@ export function computeTokenUsageCost(
       : 0;
   const uncachedInput = Math.max(0, totalInput - cachedInput);
   const output = usage.outputTokens ?? 0;
-  const cachedRate =
-    rates.cachedInputPerMillionUsd ?? rates.inputPerMillionUsd;
+  const cachedRate = rates.cachedInputPerMillionUsd ?? rates.inputPerMillionUsd;
   const totalUsd =
     (uncachedInput * rates.inputPerMillionUsd +
       cachedInput * cachedRate +

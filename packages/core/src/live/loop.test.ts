@@ -53,7 +53,14 @@ function makeFrame(
   } = {},
 ): LiveFrame {
   const seed = options.byteSeed ?? seq;
-  const jpeg = new Uint8Array([0xff, 0xd8, seed & 0xff, (seed >> 8) & 0xff, 0xff, 0xd9]);
+  const jpeg = new Uint8Array([
+    0xff,
+    0xd8,
+    seed & 0xff,
+    (seed >> 8) & 0xff,
+    0xff,
+    0xd9,
+  ]);
   return {
     seq,
     ts,
@@ -138,7 +145,10 @@ class FakeExecutor implements LiveExecutor {
     cmd: LiveCommand,
     frame: LiveFrame | undefined,
     signal: AbortSignal,
-  ) => Promise<Partial<LiveActionResult> | void> | Partial<LiveActionResult> | void;
+  ) =>
+    | Promise<Partial<LiveActionResult> | void>
+    | Partial<LiveActionResult>
+    | void;
 
   constructor(clock: FakeClock) {
     this.#clock = clock;
@@ -218,7 +228,10 @@ class FakeModel implements LiveModel {
     this.#slowScript.push(...items);
   }
 
-  streamFast(messages: ChatMessage[], signal: AbortSignal): AsyncIterable<string> {
+  streamFast(
+    messages: ChatMessage[],
+    signal: AbortSignal,
+  ): AsyncIterable<string> {
     const snapshot = structuredClone(messages);
     const idx = this.fastRequests.length;
     this.fastRequests.push(snapshot);
@@ -523,7 +536,10 @@ describe("LiveLoop & SlowGear", () => {
     executor.onExecute = (cmd) => {
       if (cmd.verb === "click") {
         // A snapshot was attached before the actuator acknowledged.
-        frames.setLatest(makeFrame(2, clock.now));
+        const pending = makeFrame(2, clock.now);
+        frames.setLatest(pending);
+        // Waiting for post-ack evidence must not synthesize a new page.
+        frames.nextFreshQueue.push({ frame: pending, fresh: false });
       }
     };
     model.enqueueFast(
@@ -947,93 +963,93 @@ describe("LiveLoop & SlowGear", () => {
   it(
     "executes Slow gear recall_history and run_shell tool rounds, JSON rescue, and enforces 12-round cap (spec §16.1 case 8)",
     async () => {
-    const clock = new FakeClock();
-    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
-    const executor = new FakeExecutor(clock);
-    const model = new FakeModel();
-    const metrics = new FakeMetrics();
+      const clock = new FakeClock();
+      const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      const metrics = new FakeMetrics();
 
-    const loop = new LiveLoop({
-      model,
-      executor,
-      frames,
-      metrics,
-      clock: clock.fn,
-      sleep: fastSleep(clock),
-    });
-
-    // Seed history with an earlier turn.
-    model.enqueueFast(['say "Deployment ticket DEPLOY-42"\ndone "noted"\n']);
-    await loop.submitTask("Read the ticket ID");
-    clock.advance(15_000);
-
-    // Second task escalates to Slow gear, which runs:
-    // Round 1: fenced JSON with legacy aliases -> `recall_history last 5m`
-    // Round 2: JSON inside `reasoning` (empty content) -> `run_shell echo hi`
-    // Round 3: non-JSON reply -> triggers 1 rescue call -> completes with leading `say`
-    model.enqueueFast(['escalate "need history and shell check"\n']);
-    model.enqueueSlow(
-      {
-        content:
-          '```json\n{"task_completed": false, "need_continue": true, "next_step": "recall_history last 5m"}\n```',
-        elapsedMs: 25,
-      },
-      {
-        content: "",
-        reasoning:
-          'Checking shell output next: {"task_completed": false, "should_continue": true, "next_action_plan": "run_shell echo hi"}',
-        elapsedMs: 30,
-      },
-      {
-        content: "I see both results now, finishing up without braces.",
-        elapsedMs: 15,
-      },
-      {
-        content:
-          '{"task_completed": true, "should_continue": false, "next_action_plan": "say \\"Ticket DEPLOY-42 verified: hi\\""}',
-        elapsedMs: 20,
-      },
-    );
-
-    const completed = await loop.submitTask("Verify ticket and echo hi");
-    expect(completed.status).toBe("completed");
-    expect(metrics.counters.toolRounds).toBe(2);
-    // 1 initial + 2 tool follow-ups + 1 JSON rescue = 4 slow calls.
-    expect(model.slowRequests).toHaveLength(4);
-
-    // Confirm recall_history result (with DEPLOY-42 + recalled image) was fed to Slow round 2.
-    const round2Msgs = model.slowRequests[1]!;
-    const round2User = round2Msgs[round2Msgs.length - 1];
-    expect(extractMessageText(round2User)).toContain("DEPLOY-42");
-    expect(countMessageImages(round2User)).toBeGreaterThanOrEqual(1);
-
-    // Confirm run_shell `echo hi` stdout was fed to Slow round 3.
-    const round3Msgs = model.slowRequests[2]!;
-    const round3User = round3Msgs[round3Msgs.length - 1];
-    expect(extractMessageText(round3User)).toContain("hi");
-
-    // Confirm leading `say` from rescued decision executed.
-    const lastExec = executor.calls[executor.calls.length - 1];
-    expect(lastExec?.command.verb).toBe("say");
-    expect(lastExec?.command.args.text).toBe("Ticket DEPLOY-42 verified: hi");
-
-    // Verify hard cap at 12 tool rounds when Slow keeps emitting tool directives.
-    model.enqueueFast(['escalate "looping shell test"\n']);
-    for (let i = 0; i < 15; i += 1) {
-      model.enqueueSlow({
-        content:
-          '{"task_completed": false, "should_continue": false, "next_action_plan": "run_shell echo cap"}',
-        elapsedMs: 10,
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        metrics,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
       });
-    }
-    const capped = await loop.submitTask("Test tool round cap");
-    expect(capped.status).toBe("paused");
-    // 2 from previous task + 12 capped rounds = 14 total.
-    expect(metrics.counters.toolRounds).toBe(14);
 
-    await loop.close();
-  },
-  process.platform === "win32" ? 45_000 : 10_000,
+      // Seed history with an earlier turn.
+      model.enqueueFast(['say "Deployment ticket DEPLOY-42"\ndone "noted"\n']);
+      await loop.submitTask("Read the ticket ID");
+      clock.advance(15_000);
+
+      // Second task escalates to Slow gear, which runs:
+      // Round 1: fenced JSON with legacy aliases -> `recall_history last 5m`
+      // Round 2: JSON inside `reasoning` (empty content) -> `run_shell echo hi`
+      // Round 3: non-JSON reply -> triggers 1 rescue call -> completes with leading `say`
+      model.enqueueFast(['escalate "need history and shell check"\n']);
+      model.enqueueSlow(
+        {
+          content:
+            '```json\n{"task_completed": false, "need_continue": true, "next_step": "recall_history last 5m"}\n```',
+          elapsedMs: 25,
+        },
+        {
+          content: "",
+          reasoning:
+            'Checking shell output next: {"task_completed": false, "should_continue": true, "next_action_plan": "run_shell echo hi"}',
+          elapsedMs: 30,
+        },
+        {
+          content: "I see both results now, finishing up without braces.",
+          elapsedMs: 15,
+        },
+        {
+          content:
+            '{"task_completed": true, "should_continue": false, "next_action_plan": "say \\"Ticket DEPLOY-42 verified: hi\\""}',
+          elapsedMs: 20,
+        },
+      );
+
+      const completed = await loop.submitTask("Verify ticket and echo hi");
+      expect(completed.status).toBe("completed");
+      expect(metrics.counters.toolRounds).toBe(2);
+      // 1 initial + 2 tool follow-ups + 1 JSON rescue = 4 slow calls.
+      expect(model.slowRequests).toHaveLength(4);
+
+      // Confirm recall_history result (with DEPLOY-42 + recalled image) was fed to Slow round 2.
+      const round2Msgs = model.slowRequests[1]!;
+      const round2User = round2Msgs[round2Msgs.length - 1];
+      expect(extractMessageText(round2User)).toContain("DEPLOY-42");
+      expect(countMessageImages(round2User)).toBeGreaterThanOrEqual(1);
+
+      // Confirm run_shell `echo hi` stdout was fed to Slow round 3.
+      const round3Msgs = model.slowRequests[2]!;
+      const round3User = round3Msgs[round3Msgs.length - 1];
+      expect(extractMessageText(round3User)).toContain("hi");
+
+      // Confirm leading `say` from rescued decision executed.
+      const lastExec = executor.calls[executor.calls.length - 1];
+      expect(lastExec?.command.verb).toBe("say");
+      expect(lastExec?.command.args.text).toBe("Ticket DEPLOY-42 verified: hi");
+
+      // Verify hard cap at 12 tool rounds when Slow keeps emitting tool directives.
+      model.enqueueFast(['escalate "looping shell test"\n']);
+      for (let i = 0; i < 15; i += 1) {
+        model.enqueueSlow({
+          content:
+            '{"task_completed": false, "should_continue": false, "next_action_plan": "run_shell echo cap"}',
+          elapsedMs: 10,
+        });
+      }
+      const capped = await loop.submitTask("Test tool round cap");
+      expect(capped.status).toBe("paused");
+      // 2 from previous task + 12 capped rounds = 14 total.
+      expect(metrics.counters.toolRounds).toBe(14);
+
+      await loop.close();
+    },
+    process.platform === "win32" ? 45_000 : 10_000,
   );
 
   it("commits executed lines + '# interrupted by user', sends releaseAll, clears watches, and records cancel notice on mid-stream cancel (spec §16.1 case 9)", async () => {
@@ -1129,9 +1145,9 @@ describe("LiveLoop & SlowGear", () => {
     model.enqueueFast(['open_app "Calculator"\nclick 80 90\n']);
     const specRes = await loop.submitPartial("open calculator and click");
     expect(specRes.status).toBe("completed");
-    expect(
-      executor.calls.some((c) => c.command.verb === "open_app"),
-    ).toBe(true);
+    expect(executor.calls.some((c) => c.command.verb === "open_app")).toBe(
+      true,
+    );
     expect(executor.calls.some((c) => c.command.verb === "click")).toBe(false);
     expect(
       events.some(
@@ -1142,10 +1158,7 @@ describe("LiveLoop & SlowGear", () => {
     ).toBe(true);
 
     // 3. Interruptible `wait` woken by pushed live motion frames (sampled <= 5).
-    model.enqueueFast(
-      ["wait 2000\n"],
-      ['say "Animation done"\ndone "ok"\n'],
-    );
+    model.enqueueFast(["wait 2000\n"], ['say "Animation done"\ndone "ok"\n']);
     // Use real short sleep for the wait test so pushLive wakes an active wait.
     const realLoop = new LiveLoop({
       model,
@@ -1199,7 +1212,9 @@ describe("LiveLoop & SlowGear", () => {
   });
 
   it("parses all recall_history forms, JSON aliases, and action cycle helpers", () => {
-    expect(parseRecallDirective("recall_history 09:15:00 09:20:30 safari")).toEqual({
+    expect(
+      parseRecallDirective("recall_history 09:15:00 09:20:30 safari"),
+    ).toEqual({
       mode: "time_range",
       raw: "recall_history 09:15:00 09:20:30 safari",
       startClock: "09:15:00",
@@ -1227,11 +1242,15 @@ describe("LiveLoop & SlowGear", () => {
     const history = new LiveHistory({ clock: clock.fn });
     history.recordUserInput("Open calculator", "voice", clock.now);
     history.recordFrame(makeFrame(1, clock.advance(50)), "initial");
-    history.recordActions(1, [{ raw: "click 10 20", ok: true, at: clock.advance(50) }]);
+    history.recordActions(1, [
+      { raw: "click 10 20", ok: true, at: clock.advance(50) },
+    ]);
     history.recordUserInput("Press 5 three times", "voice", clock.advance(100));
     history.recordFrame(makeFrame(2, clock.advance(50)), "step2");
 
-    expect(history.recall("recall_history turns 1-1").totalMatchedEntries).toBe(3);
+    expect(history.recall("recall_history turns 1-1").totalMatchedEntries).toBe(
+      3,
+    );
     expect(history.recall("recall_history seq 1-2").frames).toHaveLength(2);
     expect(history.timeBounds()).toBeDefined();
     history.close();
@@ -1615,6 +1634,100 @@ describe("LiveLoop & SlowGear", () => {
 
     await loop.close();
   });
+
+  it("continues step-by-step HUD overlay + wait pacing turns without premature completion in smart reflectMode", async () => {
+    const clock = new FakeClock();
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+
+    const sleptDurations: number[] = [];
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      params: {
+        reflectMode: "smart",
+        fastBurstMaxSteps: 6,
+        waitStreamingObserveMs: 550,
+      },
+      clock: clock.fn,
+      sleep: (ms) => {
+        sleptDurations.push(ms);
+        clock.advance(ms);
+        return Promise.resolve();
+      },
+    });
+
+    // Simulate active streaming frames before task starts so `alreadyStreaming` would clamp non-pacing waits to 550ms.
+    loop.pushLive({ frame: makeFrame(2, clock.advance(100)) });
+
+    // Model circles 3 dates across 3 separate Fast turns (`circle + wait 2000` without `done` on Steps 1-2, `done` on Step 3).
+    model.enqueueFast(
+      ["circle 200 300 30 color=coral\nwait 2000\n"],
+      ["circle 300 300 30 color=coral\nwait 2000\n"],
+      ['circle 400 300 30 color=coral\ndone "circled 3 dates"\n'],
+    );
+
+    const res = await loop.submitTask("每两秒圈一个日期，共 3 个");
+    expect(res.status).toBe("completed");
+    expect(res.steps).toBe(3);
+    expect(
+      executor.calls.filter((c) => c.command.kind === "overlay"),
+    ).toHaveLength(3);
+    // Both trailing overlay-pacing `wait 2000` commands slept the full 2000ms instead of clamping to 550ms!
+    expect(sleptDurations.filter((d) => d === 2000)).toHaveLength(2);
+    expect(model.slowRequests).toHaveLength(0);
+
+    await loop.close();
+  });
+
+  it("never reuses a mid-typing frame captured before lastGui.finishedAt as a settled post-action frame", async () => {
+    const clock = new FakeClock();
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+
+    executor.onExecute = (cmd) => {
+      if (cmd.verb === "type") {
+        // Mid-typing frame arrives 40ms into typing (before `=` completes at +220ms).
+        clock.advance(40);
+        frames.setLatest(makeFrame(2, clock.now, { byteSeed: 2 }));
+        clock.advance(180);
+      }
+    };
+    frames.nextFreshQueue.push({
+      frame: makeFrame(3, clock.now + 260, { byteSeed: 3 }),
+      fresh: true,
+    });
+
+    model.enqueueFast(['type "18*18="\n'], ['say "324"\ndone "computed"\n']);
+    model.enqueueSlow({
+      content:
+        '{"goal_met": true, "keep_running": false, "next_plan": "", "user_reply": ""}',
+      elapsedMs: 10,
+    });
+
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+
+    const res = await loop.submitTask("Calculate 18*18");
+    expect(res.status).toBe("completed");
+    // Must wait for the post-completion frame (seq=3) rather than feeding mid-typing frame (seq=2) to Step 2!
+    expect(frames.waitFreshCalls).toHaveLength(1);
+    const step2Text = extractMessageText(
+      model.fastRequests[1]![model.fastRequests[1]!.length - 1],
+    );
+    expect(step2Text).toContain("seq=3");
+    expect(step2Text).not.toContain("seq=2");
+
+    await loop.close();
+  });
 });
 
 it("remembers an ineffective click through Slow and a switch away and back", async () => {
@@ -1630,9 +1743,15 @@ it("remembers an ineffective click through Slow and a switch away and back", asy
   const model = new FakeModel();
   let seq = 1;
   executor.onExecute = (cmd) => {
-    frames.setLatest(
-      page(++seq, cmd.verb === "switch_display" ? Number(cmd.args.display) : 3),
-    );
+    // The settled capture must preserve both display identity and pixels.
+    // The default fake generates a different image without a display ID.
+    const display =
+      cmd.verb === "switch_display" ? Number(cmd.args.display) : 3;
+    frames.setLatest(page(++seq, display));
+    frames.nextFreshQueue.push({
+      frame: { ...page(++seq, display), ts: clock.now + 10 },
+      fresh: true,
+    });
   };
   model.enqueueFast(
     ['click 230 275\ndone "sent"\n'],

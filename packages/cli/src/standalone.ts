@@ -403,13 +403,13 @@ export function runSetupStandaloneVoice(
   });
 }
 
-interface ManagedLocalAsr {
+export interface ManagedLocalAsr {
   readonly baseUrl: string;
   readonly model: string;
   readonly stop: () => void;
 }
 
-async function startManagedStandaloneAsr(
+export async function startManagedStandaloneAsr(
   root: string,
   status: StandaloneVoiceStatus,
 ): Promise<ManagedLocalAsr | undefined> {
