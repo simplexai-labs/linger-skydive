@@ -1108,6 +1108,53 @@ describe("bounded control through ordinary desktop inputs", () => {
       expect(events).toEqual(Array(count).fill("hold_key 2 90"));
     }
   });
+  it("requires an independent matching pair after inconsistent option sets", async () => {
+    const short = { ...menu, options: "123", names: menu.names.slice(0, 3) };
+    const stable = menuRig([
+      menu,
+      short,
+      menu,
+      menu,
+      activeScene,
+      { scene: "ended" },
+    ]);
+    await stable.run("自己玩");
+    expect(stable.events).toEqual(["hold_key 2 90", "hold_key left 230"]);
+    const recovered = menuRig([
+      short,
+      menu,
+      menu,
+      activeScene,
+      { scene: "ended" },
+    ]);
+    await recovered.run("自己玩");
+    expect(recovered.events).toEqual(["hold_key 2 90", "hold_key left 230"]);
+    const conflict = menuRig([menu, short, menu, short]);
+    expect(await conflict.run("自己玩")).toMatchObject({
+      reason: "control_selection_unverified",
+    });
+    expect(conflict.events).toEqual([]);
+    const veto = menuRig([menu, { ...short, free: false }, menu, menu]);
+    await veto.run("自己玩");
+    expect(veto.events).toEqual([]);
+  });
+  it("does not accept a different window after reviewing a destination", async () => {
+    const { session, io, events } = rig();
+    io.scope = async (_frame, _signal, expected) =>
+      expected === "reviewed" ? undefined : "replacement";
+    const route = session.steps(
+      "直接开始玩",
+      io.frames.latest(),
+      io,
+      new AbortController().signal,
+      "reviewed",
+    );
+    expect(await route.next()).toMatchObject({
+      done: true,
+      value: { status: "paused", reason: "control_target_changed" },
+    });
+    expect(events).toEqual([]);
+  });
   it("requires the same selected option and hotkey across two images even after a verification retry", async () => {
     const changed = { ...menu, names: ["dash", "power", "shield", "heal"] };
     const conflict = menuRig([menu, changed, menu, changed]);

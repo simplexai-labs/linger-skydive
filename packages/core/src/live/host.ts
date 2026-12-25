@@ -1026,7 +1026,10 @@ export class LiveSkydiveHost extends EventEmitter {
             ),
             controlEnabled: () =>
               this.#settings.mode === "drive" &&
-              !this.#settings.systemPrompt.trim(),
+              !this.#settings.systemPrompt.trim() &&
+              !this.#screenSuspended &&
+              !this.#privacyHoldActive &&
+              !this.#composition.secureInput,
             beginCascadeStep: () => this.#resetFastStepGuard(),
           }
         : {}),
@@ -5878,6 +5881,7 @@ export class LiveSkydiveHost extends EventEmitter {
       },
       spokenStop,
       () => scope(true),
+      this.#voice.isVadActive,
     );
   }
 

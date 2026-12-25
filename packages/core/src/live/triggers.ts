@@ -521,6 +521,7 @@ export class LiveTriggerRouter {
     commit: (choice: Submission) => void,
     spokenStop?: boolean,
     stableTarget?: () => string,
+    nextSegmentActive = false,
   ) {
     this.#cancelClassification("new_final");
     const raw = text.trim().replace(/[。！!.]+$/u, "");
@@ -538,7 +539,7 @@ export class LiveTriggerRouter {
     const operation = spokenRequest(raw);
     // Never start the first half of a local action without a trustworthy
     // surface, even when there is no safe scope in which to keep the text.
-    if (!bound && operation?.local && unfinishedPrefix(operation)) {
+    if (!bound && operation && unfinishedPrefix(operation)) {
       this.onStop();
       commit({ kind: "WAIT", pending: "clarify" });
       return;
@@ -701,7 +702,7 @@ export class LiveTriggerRouter {
       }
       return;
     }
-    const request = this.resolveSpokenPhrase(text, bound);
+    const request = this.resolveSpokenPhrase(text, bound, nextSegmentActive);
     commit(
       request === undefined
         ? { kind: "WAIT", pending: "query" }
@@ -716,13 +717,22 @@ export class LiveTriggerRouter {
   }
 
   /** Only the local hands-free final callback may join two utterances. */
-  resolveSpokenPhrase(text: string, scope: string): string | undefined {
+  resolveSpokenPhrase(
+    text: string,
+    scope: string,
+    nextSegmentActive = false,
+  ): string | undefined {
     const pending = this.#pendingPhrase;
     this.clearPendingPhrase();
     if (!scope || this.#escPaused || text.length > 100 || /[\r\n]/u.test(text))
       return text;
     const now = this.#clock();
-    const raw = text
+    // Only an adjacent continuation can drop a separate hesitation. Validate
+    // the remaining phrase against all the usual command and privacy checks.
+    const fragment = pending
+      ? text.replace(/^\s*(?:嗯+|呃+)[,，]\s*/u, "")
+      : text;
+    const raw = fragment
       .trim()
       .replace(/[。.!！]+$/u, "")
       .trim();
@@ -739,6 +749,9 @@ export class LiveTriggerRouter {
       this.#pendingPhrase = {
         scope,
         at: now,
+        // ASR may finalize segment N after the onset of N+1. Only live
+        // VAD counts here, never the speech hold for the previous segment.
+        started: nextSegmentActive ? now : undefined,
         web: request.web,
         prefix,
         expiry,
@@ -785,7 +798,7 @@ export class LiveTriggerRouter {
       gapMs: pending.started - pending.at,
       transcriptionMs: now - pending.started,
     });
-    return pending.prefix + text;
+    return pending.prefix + fragment;
   }
 
   // Only a confirmed non-speech event can release a parked result. It

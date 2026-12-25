@@ -14,6 +14,7 @@ import {
   observeEffect,
   sameSurface,
 } from "./action-session.js";
+import { launchCandidate, routeIntent } from "./intent-route.js";
 import { TaskProgress } from "./task-progress.js";
 import {
   type ControlIO,
@@ -23,6 +24,7 @@ import {
 } from "./control.js";
 import { resolveMacAppName } from "./companion-executor.js";
 import {
+  isBrowser,
   viewRequest,
   type ActivationRoute,
   type CascadeProposal,
@@ -2176,7 +2178,16 @@ export class LiveLoop {
             command: cmd,
             step: 0,
           });
-          const result = await this.#dispatch(handle, cmd, next, s);
+          const result = await this.#dispatch(
+            handle,
+            cmd,
+            next,
+            s,
+            () =>
+              controlRevision === this.#goalRevision &&
+              this.#controlEnabled() &&
+              cascade.permitsLaunch(next),
+          );
           this.#history.recordActionResult(0, result);
           this.#emit({
             type: "command.result",
@@ -2470,6 +2481,82 @@ export class LiveLoop {
             : outcome;
         }
         if (signal.aborted) break;
+      }
+      // Opening an explicitly requested, allowlisted application needs
+      // foreground identity, not an AX table of the app we are leaving.
+      if (
+        step === 0 &&
+        controlIO?.activate &&
+        currentFrame?.capturePid &&
+        currentFrame.frontmostApp &&
+        !currentFrame.secureInput &&
+        !this.#goalAmendments.length &&
+        !explicitRepeat &&
+        controlIO.allowed() &&
+        !handle.preparedControlApp &&
+        !/^open_app\s/i.test(goal)
+      ) {
+        let direct = standaloneInstantGoal;
+        const candidate =
+          !direct && !value && !progress.boundary && launchCandidate(goal);
+        if (candidate) {
+          progress.intent = await routeIntent(goal, cascade?.score, signal);
+          if (!controlIO.allowed())
+            return {
+              steps: 0,
+              status: handle.interruptStatus ?? "paused",
+              reason: handle.interruptReason ?? "live_speech_interrupt",
+            };
+          if (
+            progress.intent?.via === "jev" &&
+            progress.intent.effect === "open"
+          )
+            direct = candidate;
+        }
+        const launch =
+          direct ??
+          (value?.web &&
+          !isBrowser(currentFrame.frontmostApp) &&
+          !currentFrame.otherDisplayWindows?.some((w) => isBrowser(w.app))
+            ? matchStandaloneInstantCommand("打开浏览器", this.#os)
+            : undefined);
+        if (
+          launch?.verb === "open_app" &&
+          typeof launch.args.app === "string" &&
+          cascade?.permitsLaunch(currentFrame)
+        ) {
+          const active = await controlIO.activate(
+            launch.args.app,
+            currentFrame,
+            signal,
+          );
+          const latest = this.#frames.latest();
+          if (
+            !active ||
+            !latest ||
+            !active.capturePid ||
+            latest.secureInput ||
+            !sameSurface(active, latest) ||
+            !controlIO.allowed()
+          )
+            return {
+              steps: 1,
+              status: handle.interruptStatus ?? "paused",
+              reason: handle.interruptReason ?? "launch_unconfirmed",
+            };
+          this.#logger?.info("skydive.live.cascade", {
+            taskId: handle.taskId,
+            stage: direct ? "instant" : "activate-browser",
+            via: progress.intent?.via ?? "local",
+            verified: true,
+            elapsedMs: this.#clock() - taskStartedAt,
+          });
+          if (direct) progress.confirmForeground();
+          if (direct && canFinish()) return { steps: 1, status: "completed" };
+          currentFrame = latest;
+          pendingFrames = [latest];
+          appRebound = true;
+        }
       }
       step += 1;
       burst += 1;
@@ -2807,6 +2894,73 @@ export class LiveLoop {
         const prior = clickGuard;
         clickGuard = (x, y) => inside(x, y) && (!prior || prior(x, y));
       }
+      // Select the evidence for this revision once. A failed AX lookup
+      // cannot turn a request to act into a pure conversational turn.
+      if (
+        controlIO &&
+        cascade &&
+        !progress.boundary &&
+        !progress.intent &&
+        !proposal &&
+        !pendingSpeech &&
+        currentFrame &&
+        !currentFrame.secureInput &&
+        !signal.aborted &&
+        controlIO.allowed()
+      ) {
+        if (
+          value ||
+          annotationOnly ||
+          activation ||
+          standaloneInstantGoal ||
+          view
+        )
+          progress.intent = {
+            effect: value
+              ? "input"
+              : annotationOnly
+                ? "mark"
+                : activation || view
+                  ? "activate"
+                  : "open",
+            via: "local",
+          };
+        else if (step === 1)
+          progress.intent = await routeIntent(
+            valueRequest,
+            cascade.score,
+            signal,
+          );
+        if (revision !== this.#goalRevision) continue;
+        if (!controlIO.allowed())
+          return {
+            steps: step,
+            status: handle.interruptStatus ?? "paused",
+            reason: handle.interruptReason ?? "live_speech_interrupt",
+          };
+        if (progress.intent)
+          this.#logger?.info("skydive.live.intent", {
+            taskId: handle.taskId,
+            effect: progress.intent.effect,
+            via: progress.intent.via,
+          });
+      }
+      if (
+        progress.intent &&
+        !proposal &&
+        progress.missingAction &&
+        !annotationOnly
+      )
+        userText +=
+          "\nPerform the requested " +
+          progress.intent.effect +
+          " operation now. Output a real GUI command first, never an acknowledgement or promise. If you lack a safe target, escalate.";
+      if (appRebound && value?.web && !searchDispatched)
+        userText +=
+          "\nThe requested browser is already in front. Continue from this screen. Do not launch another application. Use the browser's search or address field.";
+      if (progress.intent?.delegate)
+        userText +=
+          "\nNavigate to the requested destination only. When the actual interactive surface is in front, escalate for verification. Continuous input belongs to the controller.";
       if (annotationOnly && !proposal)
         userText +=
           "\nOnly annotate the visible target using a colored overlay. No mouse, keyboard, app or navigation actions. If uncertain, ask for clarification.";
@@ -2838,8 +2992,9 @@ export class LiveLoop {
         deferEditor: !!editor,
         annotationOnly,
         feedback,
-        preventReopen: appRebound && view,
-        singleActivation: !!activation,
+        preventReopen: appRebound && (view || !!value?.web),
+        singleActivation:
+          !!activation || !!value?.commit || !!progress.intent?.delegate,
         clickGuard,
         proposal,
         handle,
@@ -3101,6 +3256,7 @@ export class LiveLoop {
       );
       const succeededGuiResults = guiResults.filter((r) => r.ok);
       const hasGuiAction = guiResults.length > 0;
+      progress.observe(stepRes.results, executionFrame);
       // Dismissing a popup or waiting is not activation. Resolve the target
       // again on the next observation instead of dropping the click guard.
       const activated = succeededGuiResults.some(
@@ -3249,7 +3405,8 @@ export class LiveLoop {
         this.#liveNotes.length === 0 &&
         guiResults.length === 1 &&
         guiResults[0]!.ok &&
-        guiResults[0]!.command.verb === standaloneInstantGoal.verb &&
+        canonicalInstantCommandKey(guiResults[0]!.command) ===
+          canonicalInstantCommandKey(standaloneInstantGoal) &&
         stepRes.results.every(
           (r) =>
             r.command.verb === standaloneInstantGoal.verb ||
@@ -3518,7 +3675,11 @@ export class LiveLoop {
         !stepHadError &&
         stepRes.results.length === 1
       ) {
-        return { steps: step, status: "completed" };
+        return {
+          steps: step,
+          status: "paused",
+          reason: "clarification_required",
+        };
       }
       const acted = guiResults.length === 1 ? guiResults[0] : undefined;
       if (
@@ -3731,6 +3892,7 @@ export class LiveLoop {
         if (handoff && verified && step === 1 && postFrame) {
           // Exactly one browser handoff, then plan from the new AX table.
           afterHandoff = true;
+          appRebound = true;
           pendingFrames = [postFrame];
           continue;
         }
@@ -3854,7 +4016,13 @@ export class LiveLoop {
       // A guarded activation consumes its point. Verify the resulting screen
       // before asking Fast for another action without the original guard.
       if (guardedClick && beforeAction) pendingNavigation = beforeAction;
+      const submitted = searchDispatched && !progress.boundary;
+      if (submitted)
+        slowWarnings.push(
+          "Submission already dispatched. Inspect the resulting view. Do not repeat the action using a different button or shortcut.",
+        );
       const stopFast =
+        submitted ||
         guardedClick ||
         needsEvidence ||
         proposal !== undefined ||
@@ -3916,7 +4084,31 @@ export class LiveLoop {
         slowWarnings.push(
           "The original request has unfinished work. Verify the new screen and address the remaining operation without repeating prior input or submission.",
         );
+      const missingAction = progress.missingAction;
+      if (missingAction) {
+        const warning =
+          "No requested operation has been executed. A spoken acknowledgement is not completion. Use the current screen to perform the request or ask for clarification if blocked.";
+        if (
+          !progress.challenged &&
+          !taskHadAnyGuiAction &&
+          !taskHadAnyError &&
+          stepRes.sawDone &&
+          !stepRes.sawEscalate &&
+          !maxStepsReached &&
+          !burstCapReached &&
+          !this.#hasPendingLiveSpeech &&
+          !this.#softPaused &&
+          stepRes.results.every((r) => r.command.verb === "say")
+        ) {
+          progress.challenged = true;
+          pendingFrames = nextMotionFrames;
+          nextTurnWarnings.push(warning);
+          continue;
+        }
+        slowWarnings.push(warning);
+      }
       const shouldCallSlow =
+        missingAction ||
         !canFinish() ||
         remainingActivation ||
         searchPending ||
@@ -3983,10 +4175,36 @@ export class LiveLoop {
         );
       }
 
-      const slowPostFrame =
+      let slowPostFrame =
         nextMotionFrames[nextMotionFrames.length - 1] ??
         postFrame ??
         currentFrame;
+      let handoffScope: string | undefined;
+      if (
+        progress.intent?.delegate &&
+        progress.effectFrame &&
+        slowPostFrame &&
+        controlIO
+      ) {
+        // Review the actual image that owns the AX binding. Older motion
+        // samples cannot identify the live window, even at the same PID.
+        const live = this.#frames.latest();
+        if (
+          live &&
+          !live.secureInput &&
+          sameSurface(slowPostFrame, live) &&
+          live.companionSeq > progress.effectFrame.companionSeq &&
+          live.companionSeq >= slowPostFrame.companionSeq &&
+          this.#diffRatio(progress.effectFrame.jpeg, live.jpeg) >= 0.012
+        ) {
+          slowPostFrame = live;
+          handoffScope = await controlIO.scope(live, signal);
+        }
+      }
+      if (progress.intent?.delegate)
+        slowWarnings.push(
+          "Verify the navigation subgoal only. Require the requested interactive destination visibly open and ready in the foreground. A launcher, search results, or another destination is insufficient. Completion hands off to the continuous controller.",
+        );
       const attachPostToSlow =
         slowPostFrame !== undefined &&
         slowPostFrame.secureInput !== true &&
@@ -4175,6 +4393,12 @@ export class LiveLoop {
         };
       }
       if (slowRes.decision.taskCompleted) {
+        if (missingAction && !searchPending)
+          return {
+            steps: step,
+            status: "paused",
+            reason: "action_unconfirmed",
+          };
         if (remainingActivation)
           return {
             steps: step,
@@ -4227,6 +4451,35 @@ export class LiveLoop {
             };
           }
         }
+        if (progress.intent?.delegate) {
+          // Bind the same window reviewed by Slow. A newer utterance,
+          // focus change or unconfirmed destination revokes the handoff.
+          const latest = this.#frames.latest();
+          if (
+            !controlIO?.allowed() ||
+            !handoffScope ||
+            !slowPostFrame ||
+            !latest ||
+            !sameSurface(slowPostFrame, latest) ||
+            latest.secureInput ||
+            !cascade
+          )
+            return {
+              steps: step,
+              status: "paused",
+              reason: "control_target_changed",
+            };
+          controller = this.#control.steps(
+            progress.intent.delegate,
+            latest,
+            controlIO,
+            signal,
+            handoffScope,
+          );
+          receipt = undefined;
+          progress.intent = undefined;
+          continue;
+        }
         const leadingSay =
           extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
           buildReplyCommand(slowRes.decision.userReply);
@@ -4265,6 +4518,8 @@ export class LiveLoop {
         };
       }
 
+      if (submitted)
+        return { steps: step, status: "paused", reason: "search_unconfirmed" };
       if (proposal?.stage === "commit" && succeededGuiResults.length > 0)
         return { steps: step, status: "paused", reason: "input_unconfirmed" };
       if (proposal?.stage === "search" && succeededGuiResults.length > 0) {

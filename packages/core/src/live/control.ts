@@ -572,6 +572,7 @@ export class ControlSession {
     frame: LiveFrame | undefined,
     io: ControlIO,
     outer: AbortSignal,
+    reviewedScope?: string,
   ): AsyncGenerator<
     ControlStep,
     Outcome | undefined,
@@ -743,7 +744,7 @@ export class ControlSession {
       // target synchronously and overlap its check with intent resolution.
       // Both must succeed before vision or dispatch, even when AX is late.
       const [initial, operator] = await Promise.all([
-        bind(origin, prior?.scope),
+        bind(origin, reviewedScope ?? prior?.scope),
         intent.kind === "semantic" ? decide(intent) : undefined,
       ]);
       await check();
@@ -1041,7 +1042,8 @@ export class ControlSession {
           // Preview is one replaceable read, never a queue of commands.
           if (
             prepared &&
-            (io.now() - prepared.seen.ts >= 650 ||
+            (io.now() - prepared.seen.ts >=
+              ("selection" in prepared.idea ? 1800 : 650) ||
               replacedView(prepared.seen, io.frames.latest()))
           )
             prepared = undefined;
@@ -1278,27 +1280,42 @@ export class ControlSession {
               if (replacement === true) continue;
               if (replacement) return replacement;
             }
-            if (
-              !verified ||
-              !("selection" in verified) ||
-              verified.options !== plan.options
-            )
+            if (!verified || !("selection" in verified)) {
+              io.note("selection_conflict", {
+                reason: !verified
+                  ? "missing"
+                  : "status" in verified
+                    ? (verified.reason ?? "veto")
+                    : "other_action",
+              });
               return pause("control_selection_unverified");
+            }
             const selected = plan.options.indexOf(plan.selection);
             const differences = verified.names.filter(
               (name, i) => name !== plan.names[i],
             ).length;
-            // A single OCR difference in an unselected item on a long menu
-            // is harmless. Re-read once if the selected name is uncertain.
             if (
+              verified.options !== plan.options ||
               verified.names[selected] !== plan.names[selected] ||
               differences > Math.floor(plan.names.length / 4) ||
               io.now() - current.ts > 1800
             ) {
-              if (menuRetries++ || !(await refresh()))
-                return pause("control_selection_unverified");
-              io.note("replan", { reason: "menu_changed", differences });
-              continue;
+              // Compare adjacent independent observations, up to four in all.
+              // A disagreement never authorizes input. The newest safe reading
+              // can become a proposal, and still needs another matching frame.
+              if (auto && menuRetries++ < 2 && io.now() - current.ts <= 1800) {
+                prepared = { idea: verified, seen: current };
+                io.note("replan", { reason: "menu_changed", differences });
+                continue;
+              }
+              if (
+                !auto &&
+                verified.options === plan.options &&
+                !menuRetries++ &&
+                (await refresh())
+              )
+                continue;
+              return pause("control_selection_unverified");
             }
             menuRetries = 0;
             route = "selection";

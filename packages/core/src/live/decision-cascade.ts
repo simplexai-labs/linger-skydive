@@ -454,7 +454,7 @@ async function choose(
   return choices[keys.indexOf(choice) - 2];
 }
 
-function isBrowser(app: string) {
+export function isBrowser(app: string) {
   return /^(?:Google Chrome(?: Canary)?|Safari(?: Technology Preview)?|Firefox|Arc|Brave Browser|Microsoft Edge|Chromium|Vivaldi)$/iu.test(
     app.trim(),
   );
@@ -885,6 +885,18 @@ export class DecisionCascade {
       const hit = fromImage([x / w, y / h, 1 / w, 1 / h], initial.meta, frame);
       return !!hit && inside(hit, current.bounds);
     };
+  }
+
+  permitsLaunch(frame: LiveFrame) {
+    const obs = this.read();
+    return (
+      !frame.secureInput &&
+      (!obs ||
+        (!obs.meta.secure_input &&
+          obs.meta.capture_pid === frame.capturePid &&
+          obs.meta.frame_gen === frame.frameGen &&
+          !obs.ax.elements.some((e) => e.in_dialog)))
+    );
   }
 
   // Diagnostics for fallbacks. Never log window titles, labels, queries or coordinates.

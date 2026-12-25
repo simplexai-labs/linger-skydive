@@ -579,12 +579,11 @@ export async function confirmHandoff(
   return result?.choice === "auto" ? result.route : undefined;
 }
 
-export async function classify(
+export async function voteIntent(
   cue: string,
   criteria: Record<string, string>,
   instructions: string,
   score: JevScorer | undefined,
-  model: LiveModel,
   signal: AbortSignal,
   app = "连续控制",
 ) {
@@ -615,6 +614,25 @@ export async function classify(
       signal.throwIfAborted();
     }
   }
+}
+export async function classify(
+  cue: string,
+  criteria: Record<string, string>,
+  instructions: string,
+  score: JevScorer | undefined,
+  model: LiveModel,
+  signal: AbortSignal,
+  app = "连续控制",
+) {
+  const vote = await voteIntent(
+    cue,
+    criteria,
+    instructions,
+    score,
+    signal,
+    app,
+  );
+  if (vote) return vote;
   const messages: ChatMessage[] = [
     {
       role: "system",

@@ -24,6 +24,31 @@ function fixture() {
 }
 
 describe("hands-free search continuation", () => {
+  it("joins an utterance already in progress when the preceding result arrived", async () => {
+    const { router, start, advance } = fixture();
+    const commit = vi.fn();
+    const first = "呃，帮我点开我的浏览器，然后然后搜索一下。";
+    expect(await router.onPartialTranscript(first)).toEqual({
+      action: "blocked_partial",
+    });
+    start(100);
+    advance(149);
+    router.routeFinal(
+      first,
+      () => "window",
+      undefined,
+      commit,
+      false,
+      undefined,
+      true,
+    );
+    advance(1479);
+    router.routeFinal("嗯，皮卡丘。", () => "window", undefined, commit);
+    expect(commit.mock.calls.flat()).toEqual([
+      { kind: "WAIT", pending: "query" },
+      { kind: "ACT", text: "在浏览器里搜索皮卡丘。" },
+    ]);
+  });
   it.each([
     ["哦，然后在里面搜索卡比兽的。", "照片。", "在里面搜索卡比兽的照片。"],
     ["请在这里查找去年的。", "预算。", "在这里查找去年的预算。"],
@@ -86,6 +111,17 @@ describe("hands-free search continuation", () => {
       expect(router.resolveSpokenPhrase("照片。", "window")).toBe("照片。");
     },
   );
+  it("does not dispatch an incomplete web request when its scope is unavailable", () => {
+    const { router } = fixture();
+    const commit = vi.fn();
+    router.routeFinal(
+      "帮我点开我的浏览器，然后然后搜索一下。",
+      () => "",
+      undefined,
+      commit,
+    );
+    expect(commit).toHaveBeenCalledWith({ kind: "WAIT", pending: "clarify" });
+  });
   it("does not start a partial task when the local owner cannot be identified", () => {
     const { router } = fixture();
     const commit = vi.fn();

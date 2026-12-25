@@ -1,3 +1,5 @@
+import { delivered, type IntentRoute } from "./intent-route.js";
+import type { LiveFrame, LiveActionResult } from "./types.js";
 import { withoutFillers, spokenRequest } from "./spoken-request.js";
 import { spokenOperation } from "./value-actions.js";
 
@@ -47,6 +49,28 @@ export class TaskProgress {
   #stage: "initial" | "submitted" | "following" | "dispatched" | "acted" =
     "initial";
   #rechecks = 0;
+  intent?: IntentRoute;
+  effectFrame?: LiveFrame;
+  challenged = false;
+  // The frame immediately before delivery is a lower bound on what the
+  // reviewer must see. Speech, failed commands and unrelated actions do
+  // not satisfy an operation, even when followed by a model "done".
+  observe(results: readonly LiveActionResult[], before?: LiveFrame) {
+    const operation = this.intent;
+    if (
+      operation &&
+      before &&
+      results.some((r) => r.ok && delivered(operation.effect, r.command))
+    )
+      this.effectFrame = before;
+  }
+  confirmForeground() {
+    if (this.intent?.effect === "open" && !this.intent.delegate)
+      this.intent = undefined;
+  }
+  get missingAction() {
+    return !!this.intent && !this.effectFrame;
+  }
   constructor(
     readonly original: string,
     readonly revision: number,
@@ -100,7 +124,12 @@ export class TaskProgress {
     return true;
   }
   canFinish(revision: number, interrupted: boolean) {
-    return revision === this.revision && !interrupted && !this.pending;
+    return (
+      revision === this.revision &&
+      !interrupted &&
+      !this.pending &&
+      !this.missingAction
+    );
   }
   recheck() {
     return this.pending && ++this.#rechecks <= 2;
