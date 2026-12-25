@@ -96,15 +96,17 @@ final class PortCOverlayAndInterruptionTests: XCTestCase {
         controller.updateSpeakingState(true)
         controller.showReplyBubble("98 × 98 = 9604")
         controller.updateState(.done, label: "Done", detail: nil)
-        try await Task.sleep(nanoseconds: 260_000_000)
+        for _ in 0..<25 where controller.displayedReplyBubbleText != "98 × 98 = 9604" {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
 
         XCTAssertTrue(controller.isReplyBubbleVisible)
         XCTAssertEqual(controller.displayedReplyBubbleText, "98 × 98 = 9604")
         try maybeSaveSnapshot(controller, name: "04-spoken-reply-9604.png")
 
-        // Wait an additional 300ms (total 560ms > 350ms auto-hide timer!) while `isSpeaking == true`:
+        // Wait an additional 420ms (> 350ms auto-hide timer!) while `isSpeaking == true`:
         // Reply bubble MUST NOT vanish while TTS is still speaking!
-        try await Task.sleep(nanoseconds: 300_000_000)
+        try await Task.sleep(nanoseconds: 420_000_000)
         XCTAssertTrue(controller.isReplyBubbleVisible, "Reply bubble must remain visible throughout TTS playback")
         XCTAssertEqual(controller.displayedReplyBubbleText, "98 × 98 = 9604")
 
