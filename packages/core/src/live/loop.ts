@@ -2799,9 +2799,12 @@ export class LiveLoop {
           ) {
             currentFrame = latest;
             pendingFrames = [latest];
-            // One expansion budget per decision. If the replacement is
-            // also partial, use its pixels now instead of waiting twice.
-            if (this.#cascade.observationStatus(latest) !== "incomplete")
+            // Never request a second tree expansion. A fresh, partial
+            // capture can still prove the viewport under the pointer.
+            if (
+              this.#cascade.observationStatus(latest) !== "incomplete" ||
+              explicitScroll(routeGoal)
+            )
               proposal = await this.#cascade.plan(
                 routeGoal,
                 latest,
@@ -3897,7 +3900,7 @@ export class LiveLoop {
         // again without sending another shortcut, insertion or submission.
         if (
           !verified &&
-          proposal.continues !== undefined &&
+          (proposal.continues !== undefined || proposal.stage === "scroll") &&
           acted?.ok &&
           !taskHadAnyError &&
           !signal.aborted &&
@@ -3906,7 +3909,11 @@ export class LiveLoop {
           postFrame &&
           sameSurface(beforeAction, postFrame)
         ) {
-          const fresh = await this.#frames.waitFresh(postFrame.ts, 450);
+          const fresh = await this.#frames.waitFresh(
+            postFrame.ts,
+            proposal.stage === "scroll" ? 150 : 450,
+            signal,
+          );
           const next = fresh.frame;
           if (
             fresh.fresh &&

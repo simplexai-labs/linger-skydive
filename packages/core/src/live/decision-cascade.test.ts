@@ -237,6 +237,115 @@ describe("closed-set navigation", () => {
   ])("does not infer a scroll from %s", (text) =>
     expect(explicitScroll(text)).toBeUndefined(),
   );
+  describe("scroll gestures at the native pointer", () => {
+    const win: AxElementEntry = {
+      n: 1,
+      role: "AXWindow",
+      name: "",
+      window_id: 42,
+      actions: [],
+      bounds: [-1000, 0, 1000, 800],
+    };
+    const pane: AxElementEntry = {
+      ...win,
+      n: 2,
+      role: "AXWebArea",
+      bounds: [-960, 80, 900, 700],
+    };
+    function rig() {
+      const state = snapshot(1, [win, pane]);
+      state.frame.capturePid = 7;
+      state.frame.activeDisplayRect = win.bounds;
+      state.meta = {
+        ...state.meta,
+        active_display_rect: win.bounds,
+        cursor: { x: -750, y: 400 },
+      };
+      state.ax = { ...state.ax, truncated: true };
+      const score = vi.fn<JevScorer>();
+      const align = vi.fn(async () => {});
+      const cascade = new DecisionCascade(() => state, score, align);
+      const ac = new AbortController();
+      const plan = (goal = "往下滑。") =>
+        cascade.plan(goal, state.frame, "norm1000", ac.signal);
+      return { state, plan, score, align, ac };
+    }
+    it("uses only the current pointer and never scores an explicit gesture", async () => {
+      const { state, plan, score, align, ac } = rig();
+      const p = await plan("然后往下滑往下滑。");
+      expect(p?.stage).toBe("scroll");
+      expect(p?.command).toMatchObject({
+        verb: "scroll",
+        args: { x: 250, y: 500, dx: 0, dy: 175 },
+        observation: { seq: 1, pid: 7, tableId: "t1" },
+      });
+      expect(p?.current()).toBe(true);
+      expect(align).toHaveBeenCalledWith(state.frame, ac.signal, 80);
+      expect((await plan("向上滑动"))?.command.args.dy).toBe(-175);
+      expect(score).not.toHaveBeenCalled();
+      state.meta = { ...state.meta, cursor: { x: -1020, y: 400 } };
+      expect(p?.current()).toBe(false);
+      expect(await plan()).toBeUndefined();
+    });
+    it.each([
+      "stale",
+      "pid",
+      "modal",
+      "edit",
+      "secure",
+      "different-window",
+      "ambiguous",
+      "no-content",
+      "no-owner",
+      "slider",
+    ])(
+      "rejects a pointer gesture without trusted viewport evidence (%s)",
+      async (kind) => {
+        const { state, plan } = rig();
+        if (kind === "stale") state.ax = { ...state.ax, frame_seq: 0 };
+        if (kind === "pid") state.frame.capturePid = 87;
+        if (kind === "secure") state.frame.secureInput = true;
+        if (kind === "edit")
+          state.ax = {
+            ...state.ax,
+            elements: [win, { ...pane, is_focused_editable: true }],
+          };
+        if (kind === "no-content") state.ax = { ...state.ax, elements: [win] };
+        if (kind === "no-owner")
+          state.ax = {
+            ...state.ax,
+            elements: [{ ...win, window_id: undefined }, pane],
+          };
+        if (kind === "different-window")
+          state.ax = {
+            ...state.ax,
+            elements: [win, { ...pane, window_id: 43 }],
+          };
+        if (["modal", "slider", "ambiguous"].includes(kind)) {
+          const role =
+            kind === "modal"
+              ? "AXDialog"
+              : kind === "slider"
+                ? "AXSlider"
+                : "AXScrollArea";
+          state.ax = {
+            ...state.ax,
+            elements: [win, pane, { ...pane, n: 3, role }],
+          };
+        }
+        expect(await plan()).toBeUndefined();
+      },
+    );
+    it.each([
+      "不往下滑",
+      "往下滑，然后点击第三项",
+      "搜索往上滑",
+      "向上滑向下滑",
+    ])("does not dispatch a fragment of %s", async (goal) => {
+      const { plan } = rig();
+      expect(await plan(goal)).toBeUndefined();
+    });
+  });
   it("requires a unique scroll area and matching scroll direction in the new observation", async () => {
     const pane: AxElementEntry = {
       n: 1,

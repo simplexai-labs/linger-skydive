@@ -1307,6 +1307,19 @@ describe("bounded control through ordinary desktop inputs", () => {
       expect(events).toEqual(valid ? ["observed"] : []);
     }
   });
+  it("checks the sign and viewport only when proving a scroll", () => {
+    const rect = [-256, 0, 256, 144] as const;
+    const a = { ...scene(1), activeDisplayRect: rect };
+    const b = { ...scene(2, 0, 36), activeDisplayRect: rect };
+    const c = { ...scene(3, 0, 0), activeDisplayRect: rect };
+    expect(estimateTranslation(a, b, "down", rect)).toBe("progress");
+    expect(estimateTranslation(a, b, "up", rect)).toBe("unconfirmed");
+    expect(estimateTranslation(b, c, "up", rect)).toBe("progress");
+    expect(estimateTranslation(a, b, "down", [-256, 0, 20, 144])).toBe(
+      "unconfirmed",
+    );
+    expect(estimateTranslation(a, c, "down", rect)).toBe("unconfirmed");
+  });
   it("distinguishes broad translation from a static frame", () => {
     const a = scene(1),
       b = scene(2, 12);

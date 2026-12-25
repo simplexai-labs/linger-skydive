@@ -1628,6 +1628,7 @@ export function estimateTranslation(
   before: LiveFrame,
   after: LiveFrame,
   axis: "up" | "down" | "left" | "right",
+  scrollArea?: readonly [number, number, number, number],
 ) {
   if (
     before.width !== after.width ||
@@ -1660,19 +1661,36 @@ export function estimateTranslation(
   const votes = new Map<number, number>();
   const right = DIFF_GRID_COLS - 1;
   const bottom = DIFF_GRID_ROWS - 1;
+  // Restrict scroll evidence to the viewport that received the wheel.
+  // An unrelated moving pane must not prove progress on this one.
+  const rect = before.activeDisplayRect;
+  if (scrollArea && !rect) return;
+  const [l, t, r, btm] =
+    scrollArea && rect
+      ? ([
+          ((scrollArea[0] - rect[0]) / rect[2]) * DIFF_GRID_COLS,
+          ((scrollArea[1] - rect[1]) / rect[3]) * DIFF_GRID_ROWS,
+          ((scrollArea[0] + scrollArea[2] - rect[0]) / rect[2]) *
+            DIFF_GRID_COLS,
+          ((scrollArea[1] + scrollArea[3] - rect[1]) / rect[3]) *
+            DIFF_GRID_ROWS,
+        ] as const)
+      : ([0, 0, right, bottom] as const);
+  const range = scrollArea ? (horizontal ? 32 : 18) : 10;
   for (let y = 4; y + 6 < bottom; y += 6)
     for (let x = 4; x + 8 < right; x += 8) {
       let base = 0,
         best = Infinity,
         shift = 0;
-      for (let delta = -10; delta <= 10; delta++) {
+      if (x < l || y < t || x + 8 > r || y + 6 > btm) continue;
+      for (let delta = -range; delta <= range; delta++) {
         const dx = horizontal ? delta : 0,
           dy = horizontal ? 0 : delta;
         if (
-          x + dx < 0 ||
-          y + dy < 2 ||
-          x + dx + 8 > right ||
-          y + dy + 6 > bottom
+          x + dx < Math.max(0, l) ||
+          y + dy < Math.max(2, t) ||
+          x + dx + 8 > Math.min(right, r) ||
+          y + dy + 6 > Math.min(bottom, btm)
         )
           continue;
         let err = 0;
@@ -1691,9 +1709,12 @@ export function estimateTranslation(
       if (base > 48 * 5 && shift && best < base * 0.65)
         votes.set(shift, (votes.get(shift) ?? 0) + 1);
     }
+  // Scrolling down moves visible content up, unlike free movement
+  // where the camera may track the subject in either direction.
+  const sign = axis === "down" || axis === "right" ? -1 : 1;
   for (const [delta, n] of votes)
     if (
-      n >= 2 &&
+      (scrollArea ? delta * sign > 0 && n >= 4 : n >= 2) &&
       n + (votes.get(delta + 1) ?? 0) + (votes.get(delta - 1) ?? 0) >= 3
     )
       return "progress";

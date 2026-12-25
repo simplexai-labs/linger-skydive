@@ -20,6 +20,8 @@ import {
   valueGoal,
   valueStep,
 } from "./value-actions.js";
+import { sameSurface } from "./action-session.js";
+import { estimateTranslation } from "./frames.js";
 import { searchRequest, withoutFillers } from "./spoken-request.js";
 import { matchStandaloneInstantCommand, parseLiveCommand } from "./grammar.js";
 import type { LiveCommand, LiveFrame } from "./types.js";
@@ -243,6 +245,30 @@ function scroll(
     amount: zh?.[3] === "半页" || en?.[2] === " half a page" ? 0.5 : 0.25,
   };
 }
+function wheelLine(
+  coords: string,
+  area: AxElementEntry,
+  direction: Direction,
+  amount: number,
+) {
+  const horizontal = direction === "left" || direction === "right";
+  const sign = direction === "left" || direction === "up" ? -1 : 1;
+  const distance = Math.round(area.bounds[horizontal ? 2 : 3] * amount);
+  // Small values (1-20) are notches, not pixels, in the companion.
+  if (!Number.isFinite(distance) || distance <= 20) return;
+  const delta = distance * sign;
+  return {
+    line: [
+      "scroll",
+      coords,
+      horizontal ? delta : 0,
+      horizontal ? 0 : delta,
+    ].join(" "),
+    horizontal,
+    sign,
+  };
+}
+
 export function explicitScroll(goal: string) {
   if (/[\r\n]/u.test(goal) || goal.length > 96) return;
   return scroll(normal(withoutFillers(goal)))?.direction;
@@ -623,6 +649,116 @@ export class DecisionCascade {
     ) => Promise<void>,
     private readonly lookup?: ScreenTextLookup,
   ) {}
+
+  private scrollVerifier(
+    frame: LiveFrame,
+    area: AxElementEntry,
+    axis: Direction,
+    signal: AbortSignal,
+  ) {
+    const owner = this.windowIdentity("launch");
+    return (after: LiveFrame) =>
+      !!owner &&
+      !signal.aborted &&
+      sameSurface(frame, after) &&
+      this.windowIdentity("launch") === owner &&
+      estimateTranslation(frame, after, axis, area.bounds) === "progress";
+  }
+
+  // A wheel gesture can be addressed to the current pointer without
+  // enumerating the full document. Never infer a unique control or a
+  // coordinate from a truncated tree. Require actual content under the
+  // pointer on this capture and keep normal lease and native hit checks.
+  private pointerScroll(
+    frame: LiveFrame,
+    space: ResolvedCoordinateSpace,
+    shift: NonNullable<ReturnType<typeof scroll>>,
+    signal: AbortSignal,
+  ): CascadeProposal | undefined {
+    const obs = this.controlObservation(frame, true);
+    if (
+      !obs ||
+      !frame.capturePid ||
+      !frame.activeDisplayId ||
+      !frame.activeDisplayRect ||
+      !matchesDisplay(obs.meta, frame) ||
+      obs.meta.seq !== frame.companionSeq ||
+      obs.ax.frame_seq !== obs.meta.seq
+    )
+      return;
+    const { ax, meta } = obs;
+    const owner = this.windowIdentity("launch");
+    if (!owner) return;
+    const table = buildAxCandidateTable({
+      userText: "",
+      frameMeta: meta,
+      axElements: ax,
+    });
+    if (!table || table.strippedSecureCount) return;
+    const nodes = table.sanitizedAx.elements;
+    const window = single(nodes.filter((e) => e.role === "AXWindow"));
+    const { x, y } = meta.cursor;
+    const spot = [x, y, 1, 1] as const;
+    if (
+      !window ||
+      !inside(spot, window.bounds) ||
+      !inside(spot, meta.active_display_rect)
+    )
+      return;
+    const hits = nodes.filter((e) => inside(spot, e.bounds));
+    if (
+      hits.some((e) =>
+        /^AX(?:Slider|Toolbar|ComboBox|TextField|TextArea|Incrementor|PopUpButton|ScrollBar)$/u.test(
+          e.role,
+        ),
+      )
+    )
+      return;
+    const area = single(
+      hits.filter(
+        (e) =>
+          (e.role === "AXWebArea" || e.role === "AXScrollArea") &&
+          e.enabled !== false &&
+          (!e.window_id || e.window_id === window.window_id) &&
+          inside(e.bounds, window.bounds),
+      ),
+    );
+    if (!area) return;
+    const [l, t, w, h] = meta.active_display_rect;
+    const [px, py] = projectActivePoint(frame, (x - l) / w, (y - t) / h, space);
+    const wheel = wheelLine(
+      [px, py].join(" "),
+      area,
+      shift.direction,
+      shift.amount,
+    );
+    const command = wheel && parseLiveCommand(wheel.line);
+    if (!command) return;
+    command.observation = {
+      tableId: ax.table_id,
+      seq: ax.frame_seq,
+      pid: ax.target_pid,
+      frameGen: meta.frame_gen,
+    };
+    const moved = this.scrollVerifier(frame, area, shift.direction, signal);
+    return {
+      stage: "scroll",
+      command,
+      current: () => {
+        const live = this.controlObservation(frame, true);
+        return (
+          !!live &&
+          !signal.aborted &&
+          live.meta.cursor.x === x &&
+          live.meta.cursor.y === y &&
+          live.ax.table_id === ax.table_id &&
+          this.windowIdentity("launch") === owner &&
+          verifyCandidateBinding(table, live.meta, live.ax).valid
+        );
+      },
+      verified: async (after) => moved(after),
+    };
+  }
 
   // A planner may locate the editor but cannot shorten the requested
   // value or substitute the browser address bar for a local destination.
@@ -1357,17 +1493,22 @@ export class DecisionCascade {
       )
     )
       return;
+    const shift = scroll(text);
     // Only a grounded request gets the longer native scan budget. Ordinary
     // conversation and complex plans must not wait for a slow browser tree.
     await this.align?.(
       frame,
       signal,
-      request || searchTerm(text) || indirect || navigationEligible ? 240 : 80,
+      !shift && (request || searchTerm(text) || indirect || navigationEligible)
+        ? 240
+        : 80,
     );
     if (signal.aborted) return;
     const obs = this.read();
     if (!obs) return;
     const table = aligned(obs, frame, request?.name ?? style ?? text);
+    if (shift && (!table || !region(table)))
+      return this.pointerScroll(frame, space, shift, signal);
     if (!table) return;
     const current = () => {
       const live = this.read();
@@ -1534,7 +1675,6 @@ export class DecisionCascade {
     const calendar = obs.ax.target_bundle_id === "com.apple.iCal";
     const controls = buttons(table, calendar);
     const pane = region(table);
-    const shift = scroll(text);
     const scene = screenObjects(table, obs.meta);
     const clarify = (question: string): CascadeProposal | undefined => {
       const command = parseLiveCommand("say " + JSON.stringify(question));
@@ -1756,22 +1896,16 @@ export class DecisionCascade {
     if (!coords) return;
     let line = "click " + coords;
     let check: (after: AxCandidateTable) => boolean;
+    let moved: ((after: LiveFrame) => boolean) | undefined;
     if ("direction" in pick) {
       const d = pick.direction;
-      const horizontal = d === "left" || d === "right";
-      const sign = d === "left" || d === "up" ? -1 : 1;
-      const delta =
-        sign *
-        Math.max(
-          1,
-          Math.round(el.bounds[horizontal ? 2 : 3] * (shift?.amount ?? 0.25)),
-        );
-      line =
-        "scroll " +
-        coords +
-        " " +
-        (horizontal ? String(delta) + " 0" : "0 " + String(delta));
+      const wheel = wheelLine(coords, el, d, shift?.amount ?? 0.25);
+      if (!wheel) return;
+      const { horizontal, sign } = wheel;
+      line = wheel.line;
       const before = offset(table, horizontal);
+      if (shift && before === undefined && frame.capturePid)
+        moved = this.scrollVerifier(frame, el, d, signal);
       check = (after) => {
         const next = offset(after, horizontal);
         const area = region(after);
@@ -1837,6 +1971,7 @@ export class DecisionCascade {
       command,
       current,
       verified: async (after) => {
+        if (moved) return moved(after);
         const fresh = await freshTable(after);
         if (!fresh) return false;
         if (
