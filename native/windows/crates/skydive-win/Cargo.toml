@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+aec3 = "0.5.0"
 skydive-proto = { path = "../skydive-proto" }
 serde_json = "1"
 
