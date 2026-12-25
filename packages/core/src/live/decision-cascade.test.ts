@@ -537,6 +537,8 @@ describe("navigation in LiveLoop", () => {
     "disabled",
     "unchanged link",
     "web promise",
+    "shortened input",
+    "different destination",
   ])("preserves fallback and avoids replay in %s", async (scenario) => {
     const score = vi.fn(async (t: JevQuestion) => vote(t, "周视图"));
     const { state, cascade } = setup(score);
@@ -555,6 +557,15 @@ describe("navigation in LiveLoop", () => {
       model: {
         async *streamFast() {
           calls.push("fast");
+          if (
+            scenario === "shortened input" ||
+            scenario === "different destination"
+          ) {
+            yield scenario === "shortened input"
+              ? 'type "卡比兽"\npress enter\n'
+              : 'open_app "Chrome"\n';
+            return;
+          }
           if (scenario === "web promise") {
             yield 'say "我来帮你搜"\ndone "ok"\n';
             return;
@@ -600,6 +611,21 @@ describe("navigation in LiveLoop", () => {
         await loop.submitPartial("换成一次能看到七天的那种");
         expect(calls).toEqual([]);
         expect(score.mock.calls[0]?.[0].state.goal).toBe("");
+      }
+      if (
+        scenario === "shortened input" ||
+        scenario === "different destination"
+      ) {
+        const event = await loop.submitTask(
+          "在里面搜索卡比兽的照片。",
+          "voice",
+        );
+        expect(event).toMatchObject({
+          status: "paused",
+          reason: "input_unconfirmed",
+        });
+        expect(calls).toEqual(["fast"]);
+        return;
       }
       if (scenario === "web promise") {
         const event = await loop.submitTask(
@@ -1033,6 +1059,41 @@ describe("browser navigation across displays", () => {
     expect(hint?.accepts?.(425, 380)).toBe(false);
   });
 
+  it("keeps local scope through fallback and never treats a truncated field as authority", async () => {
+    const { s, plan } = browser();
+    const goal = "在里面搜索卡比兽的照片。";
+    const cascade = new DecisionCascade(() => s);
+    expect(cascade.requestedValue(goal)).toMatchObject({
+      local: true,
+      value: "卡比兽的照片",
+      commit: true,
+      web: false,
+    });
+    s.ax = { ...s.ax, truncated: true };
+    expect(await plan(goal)).toBeUndefined();
+    expect(
+      (
+        await cascade.fastHint(
+          goal,
+          s.frame,
+          "norm1000",
+          new AbortController().signal,
+        )
+      )?.text,
+    ).toContain("current page");
+    s.ax = {
+      ...s.ax,
+      truncated: false,
+      elements: s.ax.elements.map((e) =>
+        e.role === "AXWindow" ? { ...e, name: "Google Search" } : e,
+      ),
+    };
+    const action = await plan(goal);
+    expect(
+      new URL(String(action?.command.args.url)).searchParams.get("q"),
+    ).toBe("卡比兽的照片");
+    expect(await action?.verified(s.frame)).toBe(false);
+  });
   it("grounds spoken search with polite prefixes, and rejects empty partials", async () => {
     const { s, plan } = browser();
     s.ax = {
@@ -1829,15 +1890,15 @@ describe("bind each input primitive to current AX evidence", () => {
     });
     const c = new DecisionCascade(() => v);
     const goal = "呃，帮我打开一下浏览器，去搜索一下AI行业新闻。";
-    expect(c.explicitWebQuery(goal)).toBe("AI行业新闻");
+    expect(c.requestedValue(goal)?.value).toBe("AI行业新闻");
     expect(await c.plan(goal, v.frame, "norm1000", ac.signal)).toMatchObject({
       stage: "focus",
       command: { verb: "hotkey" },
     });
     expect(
-      c.explicitWebQuery("打开一下浏览器，别去搜索AI行业新闻"),
+      c.requestedValue("打开一下浏览器，别去搜索AI行业新闻")?.value,
     ).toBeUndefined();
-    expect(c.explicitWebQuery("打开浏览器，去搜索去北京的车票")).toBe(
+    expect(c.requestedValue("打开浏览器，去搜索去北京的车票")?.value).toBe(
       "去北京的车票",
     );
     expect(

@@ -269,7 +269,11 @@ export function controlRequest(
   continuing = false,
 ): Intent | undefined {
   const explicit = controlIntent(raw, active);
-  if (explicit || raw.length > 120 || /[\r\n]/u.test(raw)) return explicit;
+  // Without a bound session, a resume alone confers no authority. A
+  // self-contained delegation can still request a fresh, verified session.
+  const unboundResume = !active && explicit?.kind === "resume";
+  if ((explicit && !unboundResume) || raw.length > 120 || /[\r\n]/u.test(raw))
+    return explicit;
   const text = raw
     .normalize("NFKC")
     .trim()
@@ -292,7 +296,7 @@ export function controlRequest(
     const move = controlIntent(gesture, active);
     if (move?.kind === "move") return move;
   }
-  return projectedRequest(compact, question, active, continuing);
+  return projectedRequest(compact, question, active, continuing) ?? explicit;
 }
 
 // Never send ASR spans outside the control vocabulary. Preserve gaps so
@@ -369,21 +373,11 @@ function projectedRequest(
   const allowChoice =
     choice && (active || has("你", "随便", "随意", "自己") || ongoing);
   const operation = tokens.some((t) => operations.has(t));
+  const implicitSubject = has("自己") && !has("你", "你能不能");
   const agency =
-    has("自主", "自动", "全程", "交由", "自行") ||
+    has("自主", "自动", "全程", "交由", "自行", "自己") ||
     (has("你", "你能不能") &&
-      has(
-        "自己",
-        "由",
-        "交给",
-        "负责",
-        "来",
-        "继续",
-        "接管",
-        "独立",
-        "全都",
-      )) ||
-    (has("自己") && (ongoing || has("开始")));
+      has("由", "交给", "负责", "来", "继续", "接管", "独立", "全都"));
   // A name can describe the current activity and a modifier can qualify
   // the verb. Neither can authorize acting on an arbitrary object.
   const activity = tokens.some((t) => activityNames.has(t));
@@ -404,13 +398,14 @@ function projectedRequest(
         (prefix.includes("这个") || prefix.includes("当前"))) ||
       (verb &&
         operations.has(verb) &&
-        prefix.some((t) =>
+        (prefix.some((t) =>
           ["自己", "自主", "自动", "自行", "你", "交给", "全程"].includes(t),
-        ))
+        ) ||
+          (continuing && i === 0 && tokens.length === 2)))
     );
   });
   // A previous manual command does not grant ongoing authority.
-  const delegated = (agency || (continuing && ongoing)) && operation;
+  const delegated = operation && (agency || (continuing && (ongoing || bound)));
   // Keep ordinary named selections in navigation. Do not require a
   // complete local parse to score a request that addresses the assistant.
   if (!allowChoice && !(operation && (delegated || has("你", "请", "帮我"))))
@@ -432,7 +427,12 @@ function projectedRequest(
   return {
     kind: "semantic",
     question: choice ? (operation ? "compound" : "choose") : "auto",
-    cue,
+    // In a subjectless imperative, give the classifier the conversational
+    // role rather than inserting a pronoun, a command or a missing verb.
+    cue:
+      bound && !choice && (implicitSubject || (continuing && !agency))
+        ? "对你说：" + cue
+        : cue,
     allowAuto: bound && delegated,
     allowChoice: bound && allowChoice,
     entry: entry && has("重新", "再次") ? "restart" : entry,

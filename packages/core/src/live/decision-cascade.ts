@@ -17,7 +17,7 @@ import {
   valueGoal,
   valueStep,
 } from "./value-actions.js";
-import { searchRequest } from "./search-request.js";
+import { searchRequest, withoutFillers } from "./spoken-request.js";
 import { matchStandaloneInstantCommand, parseLiveCommand } from "./grammar.js";
 import type { LiveCommand, LiveFrame } from "./types.js";
 
@@ -239,17 +239,6 @@ function scroll(
     direction: dir,
     amount: zh?.[2] === "半页" || en?.[2] === " half a page" ? 0.5 : 0.25,
   };
-}
-function withoutFillers(goal: string) {
-  return goal
-    .normalize("NFKC")
-    .trim()
-    .replace(
-      /^(?:(?:呃+|嗯+|哦+|你现在|现在|然后|请|帮我|麻烦|你帮我|please )[,，\s]*)+/u,
-      "",
-    )
-    .replace(/[。！!]+$/u, "")
-    .trim();
 }
 function navigationText(goal: string) {
   return normal(searchRequest(goal)?.text ?? withoutFillers(goal)).replace(
@@ -591,11 +580,18 @@ export class DecisionCascade {
     private readonly lookup?: ScreenTextLookup,
   ) {}
 
-  explicitWebQuery(goal: string) {
+  // A planner may locate the editor but cannot shorten the requested
+  // value or substitute the browser address bar for a local destination.
+  requestedValue(goal: string) {
     if (/[\r\n]/u.test(goal)) return;
-    goal = spokenOperation(withoutFillers(goal));
-    const request = searchRequest(goal);
-    return request?.web ? searchTerm(request.text) : undefined;
+    const operation = spokenOperation(withoutFillers(goal));
+    const request = searchRequest(operation);
+    const value = valueGoal(
+      operation,
+      request && searchTerm(request.text),
+      request?.web,
+    );
+    if (value) return { ...value, local: !!request?.local };
   }
 
   // Even when a tree is incomplete, a native focus reference can impose
@@ -623,6 +619,7 @@ export class DecisionCascade {
     if (/[\r\n]/u.test(goal)) return;
     const operation = spokenOperation(withoutFillers(goal));
     const lookup = searchRequest(operation);
+    if (lookup?.local) return;
     const value = valueGoal(
       operation,
       searchTerm(lookup?.text ?? operation),
@@ -950,7 +947,12 @@ export class DecisionCascade {
     const text = navigationText(goal);
     const snapshot = this.read();
     if (snapshot?.meta.secure_input || excluded.test(text)) return;
-    if (searchRequest(goal)?.web && searchTerm(text)) {
+    const lookup = searchRequest(goal);
+    if (lookup?.local && searchTerm(text))
+      return {
+        text: "Stay inside the current page or application. Use its own search control, preserve the entire query, submit once and verify visible results. Never switch to the address bar, a new tab or an external provider.",
+      };
+    if (lookup?.web && searchTerm(text)) {
       return {
         text: "Explicit web search. Preserve the user's query exactly. If a trusted provider is visible, open its verified HTTPS search URL with the encoded query. Otherwise bring the browser forward, open a new tab and verify address-bar focus before entering and submitting the query via the browser's default search. Never type in the current page or invent a host. Verify results before done.",
       };
@@ -1222,7 +1224,10 @@ export class DecisionCascade {
       );
     };
 
-    const destination = browserDestination(text, frame);
+    const lookup = searchRequest(goal);
+    const destination = lookup?.local
+      ? undefined
+      : browserDestination(text, frame);
     if (destination) {
       const { display_id: display, app } = destination;
       const target = frame.displays?.find((d) => d.display_id === display);
@@ -1291,7 +1296,6 @@ export class DecisionCascade {
         return;
       return aligned(live, after, request?.name ?? style ?? text);
     };
-    const lookup = searchRequest(goal);
     const query = searchTerm(lookup?.text ?? operation);
     const surface = query && searchSurface(table);
     if (query && surface) {
@@ -1329,6 +1333,8 @@ export class DecisionCascade {
       };
     }
 
+    // An explicitly local target cannot be replaced by a browser address bar.
+    if (lookup?.local) return;
     const value = valueGoal(operation, query, lookup?.web);
     if (value && current()) {
       const action = valueStep(value, table, obs.meta.active_display_rect);

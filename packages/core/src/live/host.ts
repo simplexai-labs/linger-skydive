@@ -158,6 +158,7 @@ import { DecisionCascade } from "./decision-cascade.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type { LiveTargetOs } from "./prompts.js";
 import { LiveTriggerRouter } from "./triggers.js";
+import { spokenRequest } from "./spoken-request.js";
 import type {
   ChatMessage,
   LiveActionResult,
@@ -1535,7 +1536,7 @@ export class LiveSkydiveHost extends EventEmitter {
   }
 
   hide(): void {
-    this.#triggerRouter.clearPendingSearch();
+    this.#triggerRouter.clearPendingPhrase();
     this.emit("openCancelled");
     this.#launcher.visible = false;
     this.#releaseSpeechHold();
@@ -3835,7 +3836,7 @@ export class LiveSkydiveHost extends EventEmitter {
         parseErrors: [],
       };
     }
-    this.#triggerRouter.clearPendingSearch();
+    this.#triggerRouter.clearPendingPhrase();
     const taskStartedAt = this.#clock();
     this.#triggerRouter.setEscPaused(false);
     if (
@@ -4394,15 +4395,17 @@ export class LiveSkydiveHost extends EventEmitter {
                     ? "无法确认输入框或输入结果，已暂停"
                     : event.reason === "action_unconfirmed"
                       ? "未确认操作生效，已暂停"
-                      : event.reason === "control_rebind_failed"
-                        ? "画面更新中，暂时无法确认控制窗口"
-                        : event.reason === "control_ambiguous"
-                          ? "未确认控制方式，请再说一次"
-                          : event.reason === "control_target_changed"
-                            ? "无法确认当前窗口，控制已暂停"
-                            : event.reason === "motion_unconfirmed"
-                              ? "未确认移动，控制已暂停"
-                              : "控制已暂停，等待指令",
+                      : event.reason === "control_no_session"
+                        ? "没有可恢复的控制，请明确说要我执行的操作"
+                        : event.reason === "control_rebind_failed"
+                          ? "画面更新中，暂时无法确认控制窗口"
+                          : event.reason === "control_ambiguous"
+                            ? "未确认控制方式，请再说一次"
+                            : event.reason === "control_target_changed"
+                              ? "无法确认当前窗口，控制已暂停"
+                              : event.reason === "motion_unconfirmed"
+                                ? "未确认移动，控制已暂停"
+                                : "控制已暂停，等待指令",
             });
           }
           if (this.#currentCollectorTaskId === event.taskId) {
@@ -4709,7 +4712,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }
 
       case "computer.input.nack": {
-        this.#triggerRouter.clearPendingSearch();
+        this.#triggerRouter.clearPendingPhrase();
         this.#logger.warn("skydive.live.input_nack", {
           reason: msg.data.reason,
           scope: msg.data.scope,
@@ -4753,7 +4756,7 @@ export class LiveSkydiveHost extends EventEmitter {
       case "launcher.state": {
         const wasVisible = this.#launcher.visible;
         if (this.#launcher.visible && !msg.data.visible) {
-          this.#triggerRouter.clearPendingSearch();
+          this.#triggerRouter.clearPendingPhrase();
           this.emit("openCancelled");
           this.#releaseSpeechHold();
           void this.#voice.handleAudioEnd(false);
@@ -5046,7 +5049,7 @@ export class LiveSkydiveHost extends EventEmitter {
           break;
         }
         if (msg.data.state !== "listening")
-          this.#triggerRouter.clearPendingSearch();
+          this.#triggerRouter.clearPendingPhrase();
         const prevMicState = this.#companionMicState;
         const wasSuppressed = this.#micSuppressed();
         this.#companionMicState = msg.data.state;
@@ -5241,7 +5244,7 @@ export class LiveSkydiveHost extends EventEmitter {
   ): void {
     this.#executor.setSecureInput(isSecureInput || isPrivacyProtected);
     if (isPrivacyProtected) {
-      this.#triggerRouter.clearPendingSearch();
+      this.#triggerRouter.clearPendingPhrase();
       this.#privacyHoldActive = true;
       this.#memory?.setPrivacyHold(true);
       if (!isSecureInput) {
@@ -5395,6 +5398,7 @@ export class LiveSkydiveHost extends EventEmitter {
     // ACT, STOP. A steer reuses the active desktop task, never a motion loop.
     const ownsSubmission = this.#loop.voiceSubmissionGuard();
     if (!active && !this.#loop.isSoftPaused) this.#releaseSpeechHold();
+    const localRequest = spokenRequest(trimmed)?.local === true;
     const scope = (stable = false) => {
       const meta = this.#executor.latestFrameMeta;
       if (
@@ -5414,7 +5418,6 @@ export class LiveSkydiveHost extends EventEmitter {
       if (
         ax &&
         (ax.target_pid !== meta.capture_pid ||
-          ax.truncated ||
           ax.elements.some(
             (e) =>
               e.in_dialog ||
@@ -5425,22 +5428,30 @@ export class LiveSkydiveHost extends EventEmitter {
       const owners = ax?.elements.filter(
         (e) => e.role === "AXWindow" || e.role === "AXWebArea",
       );
-      // Only an independent, already classified navigation command can
-      // survive a cosmetic title update. Keep document identity and reject
-      // ambiguous windows, stale AX, changed bounds or anonymous controls.
+      // A local continuation needs a current window, even if the tree is
+      // too large to authorize a control. Never bind it to a PID alone.
+      const windows = owners?.filter((e) => e.role === "AXWindow");
       if (
-        stable &&
-        (!owners ||
-          !ax ||
+        (localRequest || ax?.truncated || stable) &&
+        (!ax ||
           ax.frame_seq !== meta.seq ||
           !ax.target_bundle_id ||
           ax.target_bundle_id !== meta.frontmost_bundle_id ||
-          owners.filter((e) => e.role === "AXWindow").length !== 1 ||
-          owners.some((e) => !e.ax_identifier) ||
+          windows?.length !== 1 ||
+          !(windows[0]?.name || windows[0]?.ax_identifier))
+      )
+        return "";
+      // Only independent navigation can survive a cosmetic title update.
+      // This exception requires complete AX and stable document IDs.
+      if (
+        stable &&
+        (!ax ||
+          ax.truncated ||
+          owners?.some((e) => !e.ax_identifier) ||
           ax.elements.some((e) => e.is_focused_editable))
       )
         return "";
-      const windows = owners?.map((e) => [
+      const identity = owners?.map((e) => [
         e.role,
         e.ax_identifier,
         stable && e.role === "AXWindow" ? undefined : e.name,
@@ -5451,7 +5462,7 @@ export class LiveSkydiveHost extends EventEmitter {
         meta.frame_gen,
         meta.capture_pid,
         meta.display_id,
-        windows,
+        identity,
       ]);
     };
 
@@ -5494,6 +5505,7 @@ export class LiveSkydiveHost extends EventEmitter {
           active &&
           this.#loop.hasActiveTask &&
           this.#settings.mode === "drive" &&
+          !spokenRequest(decision.text) &&
           !this.#loop.handlesControlPartial(decision.text) &&
           !this.#executor.hasHeldInput
         ) {
@@ -5531,7 +5543,7 @@ export class LiveSkydiveHost extends EventEmitter {
             state: "listening",
             label:
               decision.pending === "query"
-                ? "请继续说搜索词"
+                ? "请继续说完指令"
                 : "请再说一次完整指令",
           });
           return;

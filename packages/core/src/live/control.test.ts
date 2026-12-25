@@ -638,6 +638,56 @@ describe("bounded control through ordinary desktop inputs", () => {
     expect(seen[0]!.cue).not.toContain("大胆");
     expect(events.slice(1, 3)).toEqual(["fast", "hold_key left 350"]);
   });
+  it.each([
+    "呃，你继续自己玩。",
+    "然后自己疯狂走动。",
+    "自己快速移动。",
+    "自己平稳地驾驶。",
+  ])(
+    "binds a fresh delegation once before choosing and moving: %s",
+    async (goal) => {
+      const { io, run, events } = menuRig([
+        menu,
+        menu,
+        activeScene,
+        { scene: "ended" },
+      ]);
+      const votes = vote(io, "auto");
+      await run(goal);
+      expect(votes).toHaveLength(1);
+      expect(votes[0]!.cue).not.toMatch(/疯狂|快速|平稳/u);
+      expect(events).toEqual(["hold_key 2 90", "hold_key left 230"]);
+    },
+  );
+  it("does not infer new control from an unowned continuation, speech about someone else or a rejected vote", async () => {
+    for (const phrase of [
+      "疯狂走动。",
+      "继续玩吧。",
+      "我自己快速移动。",
+      "他自己快速移动。",
+      "呃，恢复自动。",
+    ]) {
+      const { io, run, events } = rig();
+      vote(io, "auto");
+      await run(phrase);
+      expect(events).toEqual([]);
+    }
+    const { io, run, events } = rig();
+    vote(io, "plan");
+    expect((await run("你继续自己执行"))?.reason).toBe("control_ambiguous");
+    expect(events).toEqual([]);
+  });
+  it("allows a subjectless follow-up only within a continuing grant", () => {
+    const followup = "疯狂走动。";
+    expect(controlRequest(followup, true, false)).toBeUndefined();
+    expect(controlRequest(followup, true, true)).toMatchObject({
+      kind: "semantic",
+      question: "auto",
+      allowAuto: true,
+    });
+    expect(controlRequest("我自己走动。", true, true)).toBeUndefined();
+    expect(controlRequest("疯狂走动窗口。", true, true)).toBeUndefined();
+  });
   it("does not use local authorization to prune the compound vote", async () => {
     const { io, events, run } = rig();
     const seen = vote(io, "auto");

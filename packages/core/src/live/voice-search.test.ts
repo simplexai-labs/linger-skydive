@@ -8,7 +8,7 @@ function fixture() {
   let now = 0;
   const router = new LiveTriggerRouter({ clock: () => now });
   const finish = (text: string, scope = "sessionA:610:1") =>
-    router.resolveSpokenSearch(text, scope);
+    router.resolveSpokenPhrase(text, scope);
   const start = (ms: number) => {
     now = ms;
     router.onUtteranceStart();
@@ -24,6 +24,87 @@ function fixture() {
 }
 
 describe("hands-free search continuation", () => {
+  it.each([
+    ["哦，然后在里面搜索卡比兽的。", "照片。", "在里面搜索卡比兽的照片。"],
+    ["请在这里查找去年的。", "预算。", "在这里查找去年的预算。"],
+    ["筛选华东地区的。", "记录。", "筛选华东地区的记录。"],
+    ["在浏览器里搜索珊瑚的。", "分类。", "在浏览器里搜索珊瑚的分类。"],
+  ])(
+    "waits for an adjacent noun on the same surface: %s",
+    async (first, next, expected) => {
+      const { router, start, advance } = fixture();
+      const commit = vi.fn(),
+        score = vi.fn();
+      const run = (t: string) =>
+        router.routeFinal(t, () => "window", score, commit);
+      expect(await router.onPartialTranscript(first)).toEqual({
+        action: "blocked_partial",
+      });
+      run(first);
+      start(189);
+      expect(await router.onPartialTranscript(next)).toEqual({
+        action: "blocked_partial",
+      });
+      advance(896);
+      run(next);
+      expect(commit.mock.calls.flat()).toEqual([
+        { kind: "WAIT", pending: "query" },
+        { kind: "ACT", text: expected },
+      ]);
+      expect(score).not.toHaveBeenCalled();
+      run(expected);
+      expect(commit).toHaveBeenLastCalledWith({ kind: "ACT", text: expected });
+    },
+  );
+  it.each([
+    "改成别的。",
+    "停",
+    "重新搜索星星。",
+    "往右走",
+    "点击页面",
+    "打开日历",
+    "在这里筛选新记录",
+    "密码123456。",
+  ])(
+    "never appends a correction, new request or sensitive text: %s",
+    (next) => {
+      const { router, start } = fixture();
+      const commit = vi.fn();
+      router.routeFinal(
+        "在里面搜索夜晚的。",
+        () => "window",
+        undefined,
+        commit,
+      );
+      start(189);
+      router.routeFinal(next, () => "window", undefined, commit);
+      expect(commit.mock.calls[1]?.[0]).toEqual(
+        next === "停"
+          ? { kind: "STOP", takeover: false }
+          : { kind: "ACT", text: next },
+      );
+      expect(router.resolveSpokenPhrase("照片。", "window")).toBe("照片。");
+    },
+  );
+  it("does not start a partial task when the local owner cannot be identified", () => {
+    const { router } = fixture();
+    const commit = vi.fn();
+    router.routeFinal("在里面查找上周的。", () => "", undefined, commit);
+    expect(commit.mock.calls.flat()).toEqual([
+      { kind: "WAIT", pending: "clarify" },
+    ]);
+  });
+  it("discards a local object on a window change, even if the next noun arrives on time", () => {
+    const { router, start } = fixture();
+    const commit = vi.fn();
+    router.routeFinal("在里面搜索夜晚的。", () => "A", undefined, commit);
+    start(189);
+    router.routeFinal("照片。", () => "B", undefined, commit);
+    expect(commit).toHaveBeenLastCalledWith({
+      kind: "WAIT",
+      pending: "clarify",
+    });
+  });
   it.each([
     "继续玩",
     "恢复自动",
@@ -402,72 +483,92 @@ vi.mock("../voice/voice-session.js", async (load) => {
   };
 });
 
-it("dispatches just one host search for two consecutive local speech segments", async () => {
-  const decisions: unknown[] = [];
-  const host = new LiveSkydiveHost({
-    logger: {
-      info(event, fields) {
-        if (event === "skydive.live.submission") decisions.push(fields?.kind);
+it.each([
+  ["然后你帮我搜索一下。", "吉摩克。", "搜索吉摩克。", false],
+  ["哦，然后在里面搜索卡比兽的。", "照片。", "在里面搜索卡比兽的照片。", true],
+] as const)(
+  "dispatches just one host task across two local speech segments: %s",
+  async (first, second, expected, truncated) => {
+    const decisions: unknown[] = [];
+    const host = new LiveSkydiveHost({
+      logger: {
+        info(event, fields) {
+          if (event === "skydive.live.submission") decisions.push(fields?.kind);
+        },
+        warn() {},
+        error() {},
       },
-      warn() {},
-      error() {},
-    },
-    dbPath: ":memory:",
-    transport: createInMemoryCompanionTransportPair().hostTransport,
-    navigation: {},
-    targetOs: "macos",
-    enableHostDirectOpen: false,
-    enableLocalScreenCaptureFallback: false,
-    settings: { mode: "drive", voiceMode: "local-live" },
-    liveModel: {
-      async *streamFast() {
-        yield 'say "received"\ndone "ok"\n';
+      dbPath: ":memory:",
+      transport: createInMemoryCompanionTransportPair().hostTransport,
+      navigation: {},
+      targetOs: "macos",
+      enableHostDirectOpen: false,
+      enableLocalScreenCaptureFallback: false,
+      settings: { mode: "drive", voiceMode: "local-live" },
+      liveModel: {
+        async *streamFast() {
+          yield 'say "received"\ndone "ok"\n';
+        },
+        async completeSlow() {
+          throw new Error("unexpected slow call");
+        },
+        async prefill() {},
+        async detectMaxModelLen() {
+          return 8192;
+        },
       },
-      async completeSlow() {
-        throw new Error("unexpected slow call");
-      },
-      async prefill() {},
-      async detectMaxModelLen() {
-        return 8192;
-      },
-    },
-  });
-  const submit = vi.spyOn(host.loop, "submitTask");
-  try {
-    host.executor.onFrameMeta({
-      seq: 359,
-      frame_gen: 1,
-      width: 1148,
-      height: 672,
-      scale: 1,
-      display_id: 1,
-      active_display_rect: [0, 0, 1148, 672],
-      displays: [],
-      cursor: { x: 2, y: 3 },
-      capture_pid: 42,
-      frontmost_bundle_id: "com.google.Chrome",
     });
-    voice.onUtteranceStart?.(1);
-    voice.onTranscript("然后你帮我搜索一下。");
-    expect(submit).not.toHaveBeenCalled();
-    voice.onUtteranceStart?.(2);
-    voice.onSpeculativeTranscript?.("吉母。", 2);
-    voice.onTranscript("吉摩克。");
-    await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
-    expect(submit.mock.calls[0]?.slice(0, 2)).toEqual([
-      "搜索吉摩克。",
-      "voice",
-    ]);
-    await submit.mock.results[0]!.value;
-    voice.onUtteranceStart?.(3);
-    voice.onTranscript("我来");
-    expect(host.loop.manualOverride).toBe(true);
-    expect(decisions).toEqual(["WAIT", "ACT", "STOP"]);
-    expect(submit).toHaveBeenCalledTimes(1);
-  } finally {
-    await host.stop();
-  }
-});
+    const submit = vi.spyOn(host.loop, "submitTask");
+    try {
+      host.executor.onFrameMeta({
+        seq: 359,
+        frame_gen: 1,
+        width: 1148,
+        height: 672,
+        scale: 1,
+        display_id: 1,
+        active_display_rect: [0, 0, 1148, 672],
+        displays: [],
+        cursor: { x: 2, y: 3 },
+        capture_pid: 42,
+        frontmost_bundle_id: "com.google.Chrome",
+      });
+      if (truncated)
+        host.executor.onAxElements({
+          table_id: "current",
+          frame_seq: 359,
+          target_pid: 42,
+          target_bundle_id: "com.google.Chrome",
+          truncated: true,
+          elements: [
+            {
+              n: 1,
+              role: "AXWindow",
+              name: "Current",
+              bounds: [0, 0, 1148, 672],
+              actions: [],
+            },
+          ],
+        });
+      voice.onUtteranceStart?.(1);
+      voice.onTranscript(first);
+      expect(submit).not.toHaveBeenCalled();
+      voice.onUtteranceStart?.(2);
+      voice.onSpeculativeTranscript?.("吉母。", 2);
+      voice.onTranscript(second);
+      await vi.waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+      expect(submit.mock.calls[0]?.slice(0, 2)).toEqual([expected, "voice"]);
+      await submit.mock.results[0]!.value;
+      voice.onUtteranceStart?.(3);
+      voice.onTranscript("我来");
+      expect(host.loop.manualOverride).toBe(true);
+      expect(decisions).toEqual(["WAIT", "ACT", "STOP"]);
+      expect(submit).toHaveBeenCalledTimes(1);
+    } finally {
+      await host.stop();
+    }
+  },
+);
 
 it("keeps a one-character direction only while a controller owns the active task", async () => {
   const decisions: unknown[] = [];

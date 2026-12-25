@@ -19,7 +19,7 @@ import type { JevScorer } from "./decision-cascade.js";
 import { controlRequest } from "./control.js";
 import { classify } from "./control-intent.js";
 import { validDistribution } from "./decision-cascade.js";
-import { searchRequest } from "./search-request.js";
+import { spokenRequest, unfinishedPrefix } from "./spoken-request.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
@@ -413,8 +413,6 @@ export class LiveTriggerRouter {
   #consecutiveWatchNoops = 0;
   #inputGeneration = 0;
 
-  // A final that lacks its search term is not executable. Remember only
-  // the scope and timing, never a query, audio, or partial transcript.
   // The final owns the decision, not the next VAD segment. An onset
   // freezes delivery until confirmed speech supersedes it or noise clears.
   #classifying?: {
@@ -422,7 +420,10 @@ export class LiveTriggerRouter {
     held: boolean;
     flush: () => void;
   };
-  #pendingSearch?: {
+  // A single final may be retained locally across one adjacent VAD onset.
+  #pendingPhrase?: {
+    prefix: string;
+    expiry: ReturnType<typeof setTimeout>;
     scope: string;
     at: number;
     web: boolean;
@@ -518,14 +519,22 @@ export class LiveTriggerRouter {
       return;
     }
     const bound = scope();
-    const pending = this.#pendingSearch;
+    const pending = this.#pendingPhrase;
+    const operation = spokenRequest(raw);
+    // Never start the first half of a local action without a trustworthy
+    // surface, even when there is no safe scope in which to keep the text.
+    if (!bound && operation?.local && unfinishedPrefix(operation)) {
+      this.onStop();
+      commit({ kind: "WAIT", pending: "clarify" });
+      return;
+    }
     // A fragment with a lost owner may belong to a private query. It cannot
     // be lifted into a new task merely because the user changed windows.
     if (
       pending &&
       pending.scope !== bound &&
       !control &&
-      !searchRequest(raw) &&
+      !operation &&
       !isVoiceInterruption(raw) &&
       !readVoiceLaunch(raw, this.#platform) &&
       !/^(?:点击|打开|按下|切换|切到|click |open |press )/iu.test(raw)
@@ -544,7 +553,7 @@ export class LiveTriggerRouter {
       this.#clock() - pending.started <= 4000 &&
       (uncertain.test(raw) || independentNavigation.test(raw))
     ) {
-      this.clearPendingSearch();
+      this.clearPendingPhrase();
       const ac = new AbortController();
       const stable = stableTarget?.();
       const wait: Submission = { kind: "WAIT", pending: "clarify" };
@@ -654,7 +663,7 @@ export class LiveTriggerRouter {
             scoring.signal.throwIfAborted();
             return score(
               {
-                state: { app: "待补全搜索", goal: raw },
+                state: { app: "待补全指令", goal: raw },
                 instructions,
                 criteria,
               },
@@ -677,7 +686,7 @@ export class LiveTriggerRouter {
       }
       return;
     }
-    const request = this.resolveSpokenSearch(text, bound);
+    const request = this.resolveSpokenPhrase(text, bound);
     commit(
       request === undefined
         ? { kind: "WAIT", pending: "query" }
@@ -685,15 +694,16 @@ export class LiveTriggerRouter {
     );
   }
 
-  clearPendingSearch(): void {
+  clearPendingPhrase(): void {
     this.#cancelClassification();
-    this.#pendingSearch = undefined;
+    clearTimeout(this.#pendingPhrase?.expiry);
+    this.#pendingPhrase = undefined;
   }
 
   /** Only the local hands-free final callback may join two utterances. */
-  resolveSpokenSearch(text: string, scope: string): string | undefined {
-    const pending = this.#pendingSearch;
-    this.clearPendingSearch();
+  resolveSpokenPhrase(text: string, scope: string): string | undefined {
+    const pending = this.#pendingPhrase;
+    this.clearPendingPhrase();
     if (!scope || this.#escPaused || text.length > 100 || /[\r\n]/u.test(text))
       return text;
     const now = this.#clock();
@@ -701,10 +711,23 @@ export class LiveTriggerRouter {
       .trim()
       .replace(/[。.!！]+$/u, "")
       .trim();
-    const request = searchRequest(raw);
-    if (request?.empty) {
+    const request = spokenRequest(raw);
+    const prefix = unfinishedPrefix(request);
+    if (request && prefix) {
       this.onStop();
-      this.#pendingSearch = { scope, at: now, web: request.web };
+      // Never submit on a timer. Drop retained text even if no more VAD arrives.
+      const expiry = setTimeout(() => {
+        if (this.#pendingPhrase?.expiry === expiry)
+          this.#pendingPhrase = undefined;
+      }, 5200);
+      expiry.unref?.();
+      this.#pendingPhrase = {
+        scope,
+        at: now,
+        web: request.web,
+        prefix,
+        expiry,
+      };
       return;
     }
     if (
@@ -724,10 +747,11 @@ export class LiveTriggerRouter {
     // Keep the actual final ASR spelling. A new action, correction, question
     // or sensitive fragment must never be turned into a search.
     if (
+      pending.prefix.length + text.length > 100 ||
       !/^[\p{L}\p{N}][\p{L}\p{N} .+_-]{0,63}$/u.test(raw) ||
       !/\p{L}/u.test(raw) ||
       (!topic && /^open\b/iu.test(raw)) ||
-      !!searchRequest(raw) ||
+      !!request ||
       !!controlRequest(raw, true) ||
       uncertain.test(raw) ||
       independentNavigation.test(raw) ||
@@ -742,21 +766,21 @@ export class LiveTriggerRouter {
       )
     )
       return text;
-    this.#logger?.info("skydive.live.voice_search_joined", {
+    this.#logger?.info("skydive.live.voice_phrase_joined", {
       gapMs: pending.started - pending.at,
       transcriptionMs: now - pending.started,
     });
-    return (pending.web ? "在浏览器里搜索" : "搜索") + text;
+    return pending.prefix + text;
   }
 
   // Only a confirmed non-speech event can release a parked result. It
-  // cannot recreate a cancelled result or extend a pending search window.
+  // cannot recreate a cancelled result or extend a pending phrase window.
   resolveNoise() {
     // A dismissed partial must not launch anything after the hold ends.
     this.#launchGuard.finish();
     this.#instantAbort?.abort();
     this.#queuedPartial = undefined;
-    if (this.#pendingSearch) this.#pendingSearch.started = undefined;
+    if (this.#pendingPhrase) this.#pendingPhrase.started = undefined;
     const decision = this.#classifying;
     if (decision?.held) {
       decision.held = false;
@@ -774,7 +798,7 @@ export class LiveTriggerRouter {
 
   onUtteranceStart(): void {
     if (this.#classifying) this.#classifying.held = true;
-    const pending = this.#pendingSearch;
+    const pending = this.#pendingPhrase;
     if (pending) {
       const now = this.#clock();
       if (
@@ -782,7 +806,7 @@ export class LiveTriggerRouter {
         now < pending.at ||
         now - pending.at > 1200
       )
-        this.clearPendingSearch();
+        this.clearPendingPhrase();
       else pending.started = now;
     }
     this.#utteranceId += 1;
@@ -805,7 +829,7 @@ export class LiveTriggerRouter {
    */
   onStop(): void {
     this.#cancelClassification("stop");
-    this.clearPendingSearch();
+    this.clearPendingPhrase();
     this.#userSpeaking = false;
     this.#asrInFlight = false;
     this.onUtteranceStart();
@@ -863,7 +887,7 @@ export class LiveTriggerRouter {
       }
       if (
         this.#classifying ||
-        (this.#pendingSearch && this.#clock() - this.#pendingSearch.at <= 5200)
+        (this.#pendingPhrase && this.#clock() - this.#pendingPhrase.at <= 5200)
       )
         return { action: "skipped_busy" };
       if (this.#watchInFlight) {
@@ -945,7 +969,7 @@ export class LiveTriggerRouter {
       this.resetWatchBackoff();
     }
 
-    if (this.#pendingSearch || this.#classifying || this.#escPaused) {
+    if (this.#pendingPhrase || this.#classifying || this.#escPaused) {
       if (isVoiceInterruption(stripVoiceFillers(text))) this.onStop();
       return { action: "blocked_partial" };
     }
@@ -953,8 +977,11 @@ export class LiveTriggerRouter {
     const cleanedLen = Array.from(cleaned).length;
     const loop = this.#loop;
     const interrupt = isVoiceInterruption(cleaned);
+    const request = spokenRequest(text);
     const blocked =
-      blockVoicePartial(text, cleaned) || !!searchRequest(text)?.web;
+      blockVoicePartial(text, cleaned) ||
+      !!request?.web ||
+      !!unfinishedPrefix(request);
     const launch =
       !blocked && this.#instantExecutor
         ? readVoiceLaunch(cleaned, this.#platform)
@@ -1174,7 +1201,7 @@ export class LiveTriggerRouter {
     text: string,
     expectedControlPid?: number,
   ): Promise<LiveTaskCompletedEvent | undefined> {
-    this.clearPendingSearch();
+    this.clearPendingPhrase();
     this.onUtteranceStart();
     const generation = this.#utteranceId;
     if (this.#inFlightInstantPromise) await this.#inFlightInstantPromise;
