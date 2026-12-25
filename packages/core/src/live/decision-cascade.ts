@@ -720,7 +720,7 @@ export class DecisionCascade {
     ]);
   }
 
-  private controlObservation(frame: LiveFrame) {
+  private controlObservation(frame: LiveFrame, hintOnly = false) {
     const obs = this.read();
     if (
       !obs ||
@@ -733,7 +733,7 @@ export class DecisionCascade {
       obs.meta.frame_gen !== frame.frameGen ||
       (obs.meta.capture_bundle_id &&
         obs.meta.capture_bundle_id !== obs.ax.target_bundle_id) ||
-      obs.ax.truncated ||
+      (obs.ax.truncated && !hintOnly) ||
       (frame.activeDisplayRect &&
         frame.activeDisplayRect.some(
           (v, i) => v !== obs.meta.active_display_rect[i],
@@ -763,15 +763,58 @@ export class DecisionCascade {
     return this.controlWindow(frame, obs);
   }
 
+  // A cached window can constrain a subsequent scan. It can never
+  // authorize a key, click, display switch or transfer to a different owner.
   controlAnchor(frame: LiveFrame) {
-    const target = this.originalControlWindow(frame);
+    const exact = this.originalControlWindow(frame);
+    if (exact)
+      return exact.display === frame.activeDisplayId ? exact.scope : undefined;
+    const obs = this.controlObservation(frame, true);
+    if (
+      !obs ||
+      obs.meta.seq < frame.companionSeq ||
+      obs.ax.frame_seq > frame.companionSeq ||
+      !frame.capturePid
+    )
+      return;
+    const win = single(obs.ax.elements.filter((e) => e.role === "AXWindow"));
+    if (
+      !win?.window_id ||
+      !Number.isSafeInteger(win.window_id) ||
+      win.window_id < 1
+    )
+      return;
+    const target = this.controlWindow(frame, obs);
     return target && target.display === frame.activeDisplayId
       ? target.scope
       : undefined;
   }
 
+  controlDiagnostics(frame: LiveFrame) {
+    const obs = this.read();
+    if (!obs || obs.meta.secure_input || frame.secureInput) return {};
+    const windows = obs.ax.elements.filter((e) => e.role === "AXWindow");
+    return {
+      frameDelta: obs.meta.seq - frame.companionSeq,
+      axDelta: obs.ax.frame_seq - frame.companionSeq,
+      truncated: obs.ax.truncated,
+      windows: windows.length,
+      nativeWindow: windows.length === 1 && !!windows[0]?.window_id,
+      editing: obs.ax.elements.some((e) => e.is_focused_editable),
+      modal: obs.ax.elements.some(
+        (e) =>
+          e.in_dialog || /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
+      ),
+      ownerMatches:
+        obs.ax.target_pid === frame.capturePid &&
+        obs.meta.capture_pid === frame.capturePid,
+      displayMatches: obs.meta.display_id === frame.activeDisplayId,
+      generationMatches: obs.meta.frame_gen === frame.frameGen,
+    };
+  }
+
   canRefreshControl(frame: LiveFrame, expected: string): boolean {
-    const obs = this.controlObservation(frame);
+    const obs = this.controlObservation(frame, true);
     if (
       !obs ||
       obs.meta.seq <= frame.companionSeq ||
@@ -791,8 +834,16 @@ export class DecisionCascade {
   async controlScope(frame: LiveFrame, signal: AbortSignal, expected?: string) {
     if (!frame.capturePid || frame.secureInput || !frame.activeDisplayId)
       return;
+    // Capture the original native owner before awaiting a scan. Only a
+    // fresh matching table may cross the capture boundary, never the hint.
+    const initial = expected ?? this.controlAnchor(frame);
     await this.align?.(frame, signal, 240, true);
-    if (!signal.aborted) return this.currentControlScope(frame, expected);
+    if (signal.aborted) return;
+    const bound = this.currentControlScope(
+      frame,
+      expected ?? (this.controlReference(frame, true) ? initial : undefined),
+    );
+    if (!initial || initial === bound) return bound;
   }
 
   // Repeat all focus and privacy checks after synchronous command listeners.

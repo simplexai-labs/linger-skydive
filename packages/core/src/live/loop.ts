@@ -2147,6 +2147,8 @@ export class LiveLoop {
             this.#logger?.info("skydive.live.control_observation", {
               taskId: handle.taskId,
               observation: cascade.observationStatus(f),
+              ...cascade.controlDiagnostics(f),
+              pinned: !!expected,
               ageMs: this.#clock() - f.ts,
               display: f.activeDisplayId,
               owner: f.capturePid,
@@ -2308,6 +2310,12 @@ export class LiveLoop {
               controlRevision === this.#goalRevision &&
               !!scope &&
               scope === cascade.currentControlScope(frame, scope) &&
+              (command.verb !== "hold_key" ||
+                (!!command.controlWindow &&
+                  command.controlWindow.table_id ===
+                    cascade.controlReference(frame)?.table_id &&
+                  command.controlWindow.index ===
+                    cascade.controlReference(frame)?.index)) &&
               (!guard ||
                 (this.#frames.latest()?.companionSeq === frame.companionSeq &&
                   guard(Number(command.args.x), Number(command.args.y)))),
@@ -2925,7 +2933,10 @@ export class LiveLoop {
                 : activation || view
                   ? "activate"
                   : "open",
-            via: "local",
+            via:
+              !value && !annotationOnly && activation
+                ? activation.via
+                : "local",
           };
         else if (step === 1)
           progress.intent = await routeIntent(

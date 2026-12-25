@@ -2020,7 +2020,7 @@ const STANDALONE_OPEN_EN_RE =
   /^(?:(?:please|pls|can\s+you|could\s+you|would\s+you|will\s+you|help\s+me(?:\s+to)?)\s+)*(?:open|launch|start|switch\s+to|go\s+to|visit)\s+(?:up\s+)?(?:the\s+)?(.+?)(?:\s+(?:app|application|website|site|page|please))?$/iu;
 
 const STANDALONE_OPEN_ZH_RE =
-  /^(?:请|你(?:帮我|给我)?|帮我|请帮我|麻烦|麻烦帮我|给我)*(?:打开|启动|切到|切换到|进入|开一下)(?:一下)?\s*(.+?)(?:\s*(?:一下|应用|软件|程序|app))?[吧啊呢哦呀嘛]?$/iu;
+  /^(?:现在|请|你(?:帮我|给我)?|帮我|请帮我|麻烦|麻烦帮我|给我)*(?:打开|启动|切到|切换到|进入|开一下)(?:一下)?\s*(.+?)(?:\s*(?:一下|应用|软件|程序|app))?[吧啊呢哦呀嘛]?$/iu;
 
 const STANDALONE_OPEN_BA_ZH_RE =
   /^(?:请|帮我|请帮我|麻烦|麻烦帮我|给我)*把\s*(.+?)\s*(?:打开|启动)(?:一下)?[吧啊呢哦呀嘛]?$/iu;

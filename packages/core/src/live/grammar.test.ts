@@ -426,6 +426,7 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     expect(
       matchStandaloneInstantCommand("帮我打开我的计算器再算一下", "macos"),
     ).toBeUndefined();
+    expect(matchStandaloneInstantCommand("哦，现在帮我打开一下我的浏览器。", "macos")?.verb).toBe("open_app");
     // Compound multi-step utterances MUST never match as standalone instant commands.
     expect(
       matchStandaloneInstantCommand("打开计算器算 55+55", "macos"),

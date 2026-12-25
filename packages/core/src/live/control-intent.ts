@@ -19,6 +19,7 @@ type Intent =
       allowAuto: boolean;
       allowChoice: boolean;
       axes?: Direction[];
+      verifyMotion?: boolean;
       entry?: boolean | "restart";
       app?: string;
     }
@@ -344,7 +345,11 @@ function projectedRequest(
   const desktop =
     /搜索|查找|输入|发送|支付|购买|删除|转账|退出|关闭|保存|登录|授权|复制|下载|窗口|滚动|滑动|点击|按下|切换|确认|同意|充值|密码|验证码|密钥|联系人|文档|文件|邮件|账号|帐号|安装|网页|页面|链接|标签|按钮|菜单|拖|翻页|应用|https?/iu;
   if (nonCommand.test(clause) || desktop.test(clause)) return;
-  const tokens = project(compact);
+  // Separate a direction from a following light verb before greedy
+  // tokenization ("下来" also occurs in the general vocabulary).
+  const tokens = project(
+    compact.replace(/([往向朝][上下左右])来(?=一点|一下)/gu, "$1挪"),
+  );
   const has = (...terms: string[]) => terms.some((t) => tokens.includes(t));
   if (!question && has("吗", "呢", "请问")) return;
   const manual = has("我", "我来");
@@ -362,6 +367,35 @@ function projectedRequest(
     .join("");
   const directions = tokens.map(direction).filter((d): d is Direction => !!d);
   if (directions.length) {
+    // Repetition is not a second axis. When an opaque ASR span sits
+    // between two agreeing directed phrases, only explicit direction
+    // markers count. A vote still cannot turn this into a delegation.
+    const marked = [...clause.matchAll(/[往向朝]([上下左右])/gu)].map(
+      (m) => direction(m[1]!)!,
+    );
+    const repeated =
+      marked.length >= 2 &&
+      marked.length <= 5 &&
+      marked.every((d) => d === marked[0]) &&
+      /^[往向朝]/u.test(clause) &&
+      /[往向朝][上下左右](?:来|移|挪|走|移动)?(?:一点点?|一下)?$/u.test(clause);
+    if (
+      repeated &&
+      !manual &&
+      !choice &&
+      !has("打开", "接着", "再") &&
+      (active || has("走", "跑", "移", "移动", "挪", "前进"))
+    ) {
+      return {
+        kind: "semantic",
+        question: "move",
+        cue,
+        axes: [marked[0]!],
+        verifyMotion: !active || has("…"),
+        allowAuto: false,
+        allowChoice: false,
+      };
+    }
     // Give the text model one motion vote. The visual reader may choose
     // one of the spoken axes only, never infer a key from an object name.
     const horizontal = directions.some((d) => d === "left" || d === "right");
@@ -556,7 +590,11 @@ export async function resolveOperator(
   )
     return { kind: "plan", route: result.route } as const;
   if (result?.choice === "move" && intent.axes) {
-    if (intent.axes.length === 1 && !intent.cue.includes("…"))
+    if (
+      !intent.verifyMotion &&
+      intent.axes.length === 1 &&
+      !intent.cue.includes("…")
+    )
       return {
         kind: "move",
         directions: intent.axes,

@@ -1174,7 +1174,10 @@ export class CompanionExecutor implements LiveExecutor {
           sanitized.target_bundle_id === waiter.expectedBundleId &&
           sanitized.table_id !== waiter.previousTable &&
           (waiter.frameSeq === undefined ||
-            sanitized.frame_seq === waiter.frameSeq)
+            sanitized.frame_seq === waiter.frameSeq ||
+            (!!waiter.identity && sanitized.frame_seq > waiter.frameSeq &&
+              sanitized.frame_seq <= (this.#latestMeta?.seq ?? 0) &&
+              sanitized.target_pid === waiter.identity.capture_pid))
         ) {
           this.#axAlignWaiters.delete(waiter);
           clearTimeout(waiter.timer);

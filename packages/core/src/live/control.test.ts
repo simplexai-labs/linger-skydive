@@ -942,6 +942,37 @@ describe("bounded control through ordinary desktop inputs", () => {
     await run("请你稍微往左边挪一点吧");
     expect(events).toEqual(["hold_key left 220"]);
   });
+  it.each([
+    "往下来一点往下来一点。",
+    "往下移，让捉间上宠往下移。",
+    "往左移，往左移。",
+  ])(
+    "routes repeated directed speech through a masked vote and a visual check: %s",
+    async (raw) => {
+      const axis = raw.includes("左") ? "left" : "down";
+      const { run, io, events } = menuRig([{ ...activeScene, axis }]);
+      const seen = vote(io, "move");
+      const r = await run(raw);
+      expect(seen.map((q) => q.options)).toEqual([["move", "plan"]]);
+      expect(seen[0]?.cue).not.toMatch(/捉间|宠/);
+      expect(events).toEqual(["hold_key " + axis + " 230"]);
+      expect(r?.steps).toBe(1);
+    },
+  );
+  it("does not dispatch a repeated direction when visual verification disagrees", async () => {
+    const { run, io, events } = menuRig([activeScene]);
+    const seen = vote(io, "move");
+    await run("往下来一点往下来一点。");
+    expect(seen).toHaveLength(1);
+    expect(events).toEqual([]);
+    for (const raw of [
+      "往下来一点，往下滚动",
+      "不要往下移，往下移。",
+      "往下移，向上移，往下移。",
+      "往左移窗口往左移。",
+    ])
+      expect(controlRequest(raw)).toBeUndefined();
+  });
   it("accepts ASR hesitation and repeated direction tokens without granting a lasting goal", async () => {
     const { events, run } = rig();
     await run("往右往右继续往右");
@@ -1366,6 +1397,76 @@ describe("bounded control through ordinary desktop inputs", () => {
       executor.dispose();
     }
   });
+  it.each([
+    "same",
+    "owner",
+    "editing",
+    "dialog",
+    "incomplete",
+    "unknown",
+    "display",
+    "stale",
+  ])(
+    "uses earlier AX only to constrain a new live scan: %s",
+    async (scenario) => {
+      const f = scene(2);
+      const win = {
+        n: 1,
+        role: "AXWindow",
+        name: "window",
+        actions: [],
+        bounds: [0, 0, 256, 144] as const,
+        window_id: scenario === "unknown" ? undefined : 42,
+      };
+      let meta = {
+        seq: 2,
+        frame_gen: 2,
+        display_id: 2,
+        capture_pid: 42,
+        frontmost_bundle_id: "app",
+      } as MediaFrameMetaData;
+      let ax = {
+        target_pid: 42,
+        target_bundle_id: "app",
+        table_id: "earlier",
+        truncated: false,
+        frame_seq: 1,
+        elements: [win],
+      } as AxElementsData;
+      const c = new DecisionCascade(
+        () => ({ meta, ax }),
+        undefined,
+        async () => {
+          meta = {
+            ...meta,
+            seq: 4,
+            display_id: scenario === "display" ? 1 : 2,
+          };
+          ax = {
+            ...ax,
+            frame_seq: scenario === "stale" ? 1 : 3,
+            table_id: "fresh",
+            truncated: scenario === "incomplete",
+            elements: [
+              {
+                ...win,
+                window_id: scenario === "owner" ? 99 : win.window_id,
+                is_focused_editable: scenario === "editing",
+                in_dialog: scenario === "dialog",
+              },
+            ],
+          };
+        },
+      );
+      expect(c.controlReference(f)).toBeUndefined();
+      expect(c.currentControlScope(f)).toBeUndefined();
+      const bound = await c.controlScope(f, new AbortController().signal);
+      if (scenario === "same") {
+        expect(bound).toBeTruthy();
+        expect(c.controlReference(f)).toEqual({ table_id: "fresh", index: 1 });
+      } else expect(bound).toBeUndefined();
+    },
+  );
   it("checks owner, focused field and window identity for ongoing control", async () => {
     const meta = {
       seq: 2,
