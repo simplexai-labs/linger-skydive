@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 const cliEntry = fileURLToPath(new URL("../dist/cli.js", import.meta.url));
 if (!existsSync(cliEntry)) {
   process.stderr.write(
-    "open-skydive CLI is not built yet. Run `pnpm build` first.\n",
+    "linger-skydive CLI is not built yet. Run `pnpm build` first.\n",
   );
   process.exit(1);
 }

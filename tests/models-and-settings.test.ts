@@ -183,8 +183,6 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     const modeCtrl = sections[0]?.controls.find((c) => c.id === "mode");
     expect(modeCtrl?.kind).toBe("choice");
     expect(modeCtrl?.choices?.map((c) => c.value)).toEqual([
-      "dry-run",
-      "background",
       "drive",
       "guide",
     ]);

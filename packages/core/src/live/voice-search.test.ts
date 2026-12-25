@@ -258,7 +258,15 @@ vi.mock("../voice/voice-session.js", async (load) => {
 });
 
 it("dispatches just one host search for two consecutive local speech segments", async () => {
+  const decisions: unknown[] = [];
   const host = new LiveSkydiveHost({
+    logger: {
+      info(event, fields) {
+        if (event === "skydive.live.submission") decisions.push(fields?.kind);
+      },
+      warn() {},
+      error() {},
+    },
     dbPath: ":memory:",
     transport: createInMemoryCompanionTransportPair().hostTransport,
     navigation: {},
@@ -306,6 +314,11 @@ it("dispatches just one host search for two consecutive local speech segments", 
       "voice",
     ]);
     await submit.mock.results[0]!.value;
+    voice.onUtteranceStart?.(3);
+    voice.onTranscript("我来");
+    expect(host.loop.manualOverride).toBe(true);
+    expect(decisions).toEqual(["WAIT", "ACT", "STOP"]);
+    expect(submit).toHaveBeenCalledTimes(1);
   } finally {
     await host.stop();
   }

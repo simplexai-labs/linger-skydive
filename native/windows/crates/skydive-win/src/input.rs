@@ -294,7 +294,8 @@ impl Held {
             if state
                 .since
                 .is_none_or(|since| since.elapsed() > Duration::from_secs(10))
-                || unsafe { GetForegroundWindow().0 as usize } != state.owner
+                || (state.owner != 0
+                    && unsafe { GetForegroundWindow().0 as usize } != state.owner)
             {
                 signal.fetch_max(1, Ordering::SeqCst);
             }
@@ -332,7 +333,11 @@ impl Held {
         }
         inject(&[b.event(true)])?;
         state.down.push(b);
-        state.owner = guard.target.hwnd.0 as usize;
+        state.owner = if guard.target.unrestricted {
+            0
+        } else {
+            guard.target.hwnd.0 as usize
+        };
         state.cancel = Some(guard.cancel.clone());
         state.since.get_or_insert_with(Instant::now);
         Ok(())
@@ -383,6 +388,24 @@ fn point(value: &Value) -> Result<POINT> {
     })
 }
 
+fn parse_waypoints(item: &Value) -> Result<Option<Vec<POINT>>> {
+    let Some(raw) = item.get("waypoints") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let arr = raw.as_array().ok_or("invalid_waypoints")?;
+    if arr.len() < 2 || arr.len() > 512 {
+        return Err("invalid_waypoints");
+    }
+    let mut pts = Vec::with_capacity(arr.len());
+    for entry in arr {
+        pts.push(point(entry)?);
+    }
+    Ok(Some(pts))
+}
+
 fn center(element: &Value) -> Result<POINT> {
     let [x, y, w, h] = serde_json::from_value::<[i32; 4]>(element["bounds"].clone())
         .map_err(|_| "stale_context")?;
@@ -413,8 +436,11 @@ impl Guard<'_> {
     fn verify(&self, p: Option<POINT>, element: Option<&Value>) -> Result<()> {
         self.check(p)?;
         interactive()?;
+        if self.target.unrestricted && element.is_none() {
+            return self.check(p);
+        }
         let scan = self.automation.inspect(self.target, p, false)?;
-        if scan.focus != self.focus {
+        if !self.target.unrestricted && scan.focus != self.focus {
             return Err("stale_context");
         }
         if let Some(old) = element {
@@ -463,9 +489,10 @@ impl Guard<'_> {
             0,
         )])?;
         let posted = Instant::now();
-        while prior != p && cursor()? == prior && posted.elapsed() < Duration::from_millis(30) {
+        while prior != p && cursor()? == prior && posted.elapsed() < Duration::from_millis(25) {
             self.check(Some(p))?;
-            thread::sleep(Duration::from_millis(1));
+            std::hint::spin_loop();
+            thread::yield_now();
         }
         self.on_target(p)
     }
@@ -528,6 +555,38 @@ impl Guard<'_> {
         held.up(Button::Left)
     }
 
+    fn drag_waypoints(&self, held: &Held, waypoints: &[POINT]) -> Result<()> {
+        if waypoints.len() < 2 {
+            return Err("invalid_waypoints");
+        }
+        let start = waypoints[0];
+        let end = *waypoints.last().ok_or("invalid_waypoints")?;
+        if start != end {
+            self.verify(Some(end), None)?;
+        }
+        self.move_to(start)?;
+        self.wait(6)?;
+        self.verify(Some(start), None)?;
+        self.on_target(start)?;
+        held.down(Button::Left, self, Some(start))?;
+        let tail = &waypoints[1..];
+        let count = tail.len().max(1);
+        let pause_a = count / 3;
+        let pause_b = (2 * count) / 3;
+        for (idx, &pt) in tail.iter().enumerate() {
+            self.check(Some(pt))?;
+            self.move_to(pt)?;
+            if count >= 6 && (idx == pause_a || idx == pause_b) {
+                thread::sleep(Duration::from_millis(1));
+            } else {
+                thread::yield_now();
+            }
+            self.hooks.check()?;
+        }
+        self.on_target(end)?;
+        held.up(Button::Left)
+    }
+
     fn text(&self, text: &str) -> Result<()> {
         if text.is_empty() || text.len() > 64 * 1024 || text.contains('\0') {
             return Err("invalid_text");
@@ -563,19 +622,26 @@ pub fn execute(
     hooks: &Hooks,
     automation: &Automation,
     held: &Held,
+    unrestricted: bool,
 ) -> Result<()> {
     let verb = item["verb"].as_str().ok_or("invalid_command")?;
     let args = item["args"].as_array().ok_or("invalid_command")?;
     if verb == "release" {
         return held.up(Button::parse(args)?);
     }
-    let target = Target::current()?;
-    if target.pid != expected.pid
-        || target.app != expected.app_id
-        || target.scale != expected.scale
-        || target.rect() != expected.rect
-        || target.display() != expected.display_id
-    {
+    let target = Target::current_with_mode(unrestricted)?;
+    let stale_target = if unrestricted {
+        target.scale != expected.scale
+            || target.rect() != expected.rect
+            || target.display() != expected.display_id
+    } else {
+        target.pid != expected.pid
+            || target.app != expected.app_id
+            || target.scale != expected.scale
+            || target.rect() != expected.rect
+            || target.display() != expected.display_id
+    };
+    if stale_target {
         return Err("stale_display_frame");
     }
     let mut guard = Guard {
@@ -663,7 +729,13 @@ pub fn execute(
             )
         }
         "move" => guard.move_to(p()?),
-        "drag" => guard.drag(held, p()?, point(&item["end_target"])?),
+        "drag" => {
+            if let Some(waypoints) = parse_waypoints(item)? {
+                guard.drag_waypoints(held, &waypoints)
+            } else {
+                guard.drag(held, p()?, point(&item["end_target"])?)
+            }
+        }
         "scroll" => {
             let p = p()?;
             guard.move_to(p)?;
@@ -694,6 +766,9 @@ pub fn execute(
                 guard.wait(20)?;
                 guard.verify(Some(p()?), element)?;
             }
+            if target.unrestricted && automation.inspect(&target, None, false)?.focused_password {
+                return Err("secure_input");
+            }
             guard.text(args.last().and_then(Value::as_str).ok_or("invalid_text")?)
         }
         "press" => {
@@ -703,6 +778,9 @@ pub fn execute(
                 || !keys[..keys.len() - 1].iter().all(|v| modifier(*v))
             {
                 return Err("invalid_key");
+            }
+            if target.unrestricted && automation.inspect(&target, None, false)?.focused_password {
+                return Err("secure_input");
             }
             guard.verify(None, None)?;
             for &v in &keys {
@@ -834,5 +912,30 @@ mod tests {
             assert_eq!(k.dwExtraInfo, TAG);
             assert_eq!(k.dwFlags, KEYEVENTF_UNICODE);
         }
+    }
+
+    #[test]
+    fn parse_waypoints_accepts_valid_paths_and_rejects_short_or_malformed() {
+        let none_item = serde_json::json!({ "verb": "drag" });
+        assert_eq!(parse_waypoints(&none_item), Ok(None));
+
+        let valid_item = serde_json::json!({
+            "verb": "drag",
+            "waypoints": [
+                { "x": 100.4, "y": 200.6, "space": "points" },
+                { "x": 110.0, "y": 215.2, "space": "points" },
+                { "x": 120.0, "y": 230.0, "space": "points" }
+            ]
+        });
+        let parsed = parse_waypoints(&valid_item).unwrap().unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], POINT { x: 100, y: 201 });
+        assert_eq!(parsed[2], POINT { x: 120, y: 230 });
+
+        let too_short = serde_json::json!({
+            "verb": "drag",
+            "waypoints": [{ "x": 10, "y": 20 }]
+        });
+        assert_eq!(parse_waypoints(&too_short), Err("invalid_waypoints"));
     }
 }

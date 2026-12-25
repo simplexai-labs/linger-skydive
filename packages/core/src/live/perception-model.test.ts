@@ -242,7 +242,7 @@ describe("Spec §16.1 Case 1: Streaming execution & SSE usage/thinking flags", (
 
     const messages: ChatMessage[] = [
       { role: "system", content: "System prompt" },
-      { role: "user", content: "[MODE: FAST_ACTION]\nClick target" },
+      { role: "user", content: "[GEAR: REFLEX]\nClick target" },
     ];
 
     const ac = new AbortController();
@@ -665,11 +665,15 @@ describe("Spec §16.1 Case 5: Live frame push wakes wait & samples <=5 motion fr
       base,
     );
 
-    const taskStart = performance.now();
     const taskPromise = router.onTypedText("watch the moving box");
 
-    // Push 6 motion frames soon after step 1 enters `wait 2000`.
-    await sleep(30);
+    // Wait for step 1 (`wait 2000`) to stream before pushing 6 motion frames.
+    const waitDeadline = performance.now() + 2_000;
+    while (callCount < 1 && performance.now() < waitDeadline) {
+      await sleep(5);
+    }
+    await sleep(20);
+    const motionPushStart = performance.now();
     for (let i = 0; i < motion.length; i += 1) {
       await sleep(6);
       const ing = frameStore.ingestCompanionFrame(
@@ -680,10 +684,10 @@ describe("Spec §16.1 Case 5: Live frame push wakes wait & samples <=5 motion fr
     }
 
     const completed = await taskPromise;
-    const totalElapsed = performance.now() - taskStart;
+    const wakeElapsed = performance.now() - motionPushStart;
     expect(completed?.status).toBe("completed");
-    // Woke well before the 2000ms wait timeout!
-    expect(totalElapsed).toBeLessThan(700);
+    // Woke well before the 2000ms wait timeout (allows pure-JS JPEG downscale headroom on CI VMs).
+    expect(wakeElapsed).toBeLessThan(1_500);
     expect(callCount).toBe(2);
 
     // Inspect turn 2 request messages: final user turn carries <= 5 motion images, intermediates 640px!
@@ -1286,7 +1290,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     expect(modelsHits).toBe(1);
 
     const slow = await client.completeSlow(
-      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      [{ role: "user", content: "[GEAR: ARBITER]" }],
       new AbortController().signal,
     );
     expect(JSON.parse(slow.content)).toEqual({
@@ -1296,7 +1300,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     });
     expect(slow.reasoning).toContain("Thinking...");
     expect(bodies[0]).toMatchObject({
-      max_tokens: 1536,
+      max_tokens: 6144,
       temperature: 0.2,
       chat_template_kwargs: { enable_thinking: true },
       reasoning_effort: "low",
@@ -1351,7 +1355,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     expect(client.providerProfile.key).toBe("local-vllm");
 
     const slowFirst = await client.completeSlow(
-      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      [{ role: "user", content: "[GEAR: ARBITER]" }],
       new AbortController().signal,
     );
     expect(JSON.parse(slowFirst.content)).toEqual({
@@ -1385,7 +1389,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
 
     // Subsequent slow calls on the same endpoint remember that reasoning_effort is unsupported.
     const slowSecond = await client.completeSlow(
-      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      [{ role: "user", content: "[GEAR: ARBITER]" }],
       new AbortController().signal,
     );
     expect(JSON.parse(slowSecond.content).task_completed).toBe(true);
@@ -1427,7 +1431,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
         {
           role: "user",
           content: [
-            { type: "text", text: "[MODE: FAST_ACTION]\nCheck screen" },
+            { type: "text", text: "[GEAR: REFLEX]\nCheck screen" },
             { type: "image_url", image_url: { url: dataUrl } },
           ],
         },
@@ -1492,7 +1496,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     });
 
     const first = await client.completeSlow(
-      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      [{ role: "user", content: "[GEAR: ARBITER]" }],
       new AbortController().signal,
     );
     expect(JSON.parse(first.content).task_completed).toBe(true);
@@ -1509,7 +1513,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     });
 
     const second = await client.completeSlow(
-      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      [{ role: "user", content: "[GEAR: ARBITER]" }],
       new AbortController().signal,
     );
     expect(JSON.parse(second.content).task_completed).toBe(true);
@@ -1615,7 +1619,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     });
 
     const overflowRescued = await client.completeSlow(
-      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      [{ role: "user", content: "[GEAR: ARBITER]" }],
       new AbortController().signal,
     );
     expect(JSON.parse(overflowRescued.content)).toEqual({
@@ -1646,7 +1650,7 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
     );
 
     const gateway502Rescued = await client.completeSlow(
-      [{ role: "user", content: "[MODE: SLOW_REFLECT]" }],
+      [{ role: "user", content: "[GEAR: ARBITER]" }],
       new AbortController().signal,
     );
     expect(JSON.parse(gateway502Rescued.content).task_completed).toBe(true);

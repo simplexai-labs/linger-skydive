@@ -346,6 +346,8 @@ export interface ComputerCommandItem {
   readonly input_focus?: ComputerCommandElementRef;
   readonly target?: ComputerCommandTargetPoint;
   readonly end_target?: ComputerCommandTargetPoint;
+  /** Continuous curved/polyline drag path (`MouseDown(p0) -> MouseDragged(p_i)* -> MouseUp(p_N)`). */
+  readonly waypoints?: readonly ComputerCommandTargetPoint[];
   readonly click_count?: number;
   /** Request local labels on the next post-click image of this surface. */
   readonly read_labels_after?: boolean;
@@ -872,4 +874,10 @@ export type CompanionToHostMessage =
   | SkydiveEnvelope<"permissions.request", SkydivePermissionsStatus>
   | SkydiveEnvelope<"settings.get", SettingsRequestData>
   | SkydiveEnvelope<"settings.set", SettingsRequestData>
-  | SkydiveEnvelope<"capture.state", CaptureStateData>;
+  | SkydiveEnvelope<"capture.state", CaptureStateData>
+  | SkydiveEnvelope<"privacy.suppressed", PrivacySuppressedData>;
+
+export interface PrivacySuppressedData {
+  readonly active: boolean;
+  readonly reason?: string;
+}

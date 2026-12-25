@@ -1,5 +1,5 @@
 // Text-only bridge. Desktop control and chat settings stay outside this module.
-import type { JevScorer } from "@open-skydive/core";
+import type { JevScorer } from "@linger-skydive/core";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";

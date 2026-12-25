@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import {
   isAllowedProbeKind,
@@ -895,9 +896,19 @@ export class ReadOnlyProbeExecutor {
     const effectiveTimeoutMs = Math.min(requestedTimeoutMs, maxTimeoutMs);
     const maxOutputChars = this.maxShellOutputChars;
 
+    const isCmdExeSyntax =
+      process.platform === "win32" &&
+      (/^(?:dir|type|copy|move|where|ver|set|findstr|tasklist)\b/i.test(
+        command,
+      ) &&
+        !/\[Console\]|Get-|Select-|Where-Object|ForEach-Object|\$env:/i.test(
+          command,
+        ));
     const shellFile =
       process.platform === "win32"
-        ? "powershell.exe"
+        ? isCmdExeSyntax
+          ? "cmd.exe"
+          : "powershell.exe"
         : fs.existsSync("/bin/zsh")
           ? "/bin/zsh"
           : fs.existsSync("/bin/bash")
@@ -905,11 +916,13 @@ export class ReadOnlyProbeExecutor {
             : "/bin/sh";
     const shellArgs =
       process.platform === "win32"
-        ? ["-NoProfile", "-Command", command]
+        ? isCmdExeSyntax
+          ? ["/d", "/c", command]
+          : ["-NoProfile", "-Command", command]
         : shellFile.endsWith("/sh")
           ? ["-c", command]
           : ["-lc", command];
-    const cwd = probe.cwd ?? this.#options.workspaceRoot;
+    const cwd = probe.cwd ?? this.#options.workspaceRoot ?? os.homedir();
 
     return new Promise<ProbeExecutionResult>((resolve) => {
       execFile(

@@ -688,8 +688,8 @@ export class CodexAppServerClient {
       "initialize",
       {
         clientInfo: {
-          name: "open-skydive",
-          title: "Open Skydive",
+          name: "linger-skydive",
+          title: "Linger Skydive",
           version: "0.1.0",
         },
         capabilities: { experimentalApi: true },
@@ -813,7 +813,7 @@ export class CodexAppServerClient {
     } else {
       this.#reply(msg, undefined, {
         code: -32601,
-        message: "Not supported by Open Skydive",
+        message: "Not supported by Linger Skydive",
       });
     }
   }
@@ -902,7 +902,7 @@ export class CodexAppServerClient {
             }
           : {}),
       },
-      serviceName: "open-skydive",
+      serviceName: "linger-skydive",
     };
     if (this.#workDir) {
       threadParams.cwd = this.#workDir;

@@ -26,3 +26,4 @@ export {
 } from "./proactive-watch.js";
 export * from "./onset-frame-anchor.js";
 export * from "./gemini-live-provider.js";
+export * from "./utterance-triage.js";

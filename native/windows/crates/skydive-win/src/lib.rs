@@ -4,6 +4,7 @@ mod capture;
 mod hooks;
 mod input;
 mod open;
+mod overlay;
 mod startup;
 mod table;
 mod uia;
@@ -20,6 +21,8 @@ pub struct Platform {
     held: input::Held,
     capture: capture::Capture,
     automation: uia::Automation,
+    audio: audio::AudioEngine,
+    hud: overlay::HudOverlay,
     routes: Receiver<&'static str>,
     last_route: Option<&'static str>,
     active: bool,
@@ -42,6 +45,8 @@ impl Backend for Platform {
             held,
             capture: capture::Capture::new(),
             automation: uia::Automation::new()?,
+            audio: audio::AudioEngine::new(),
+            hud: overlay::HudOverlay::new(),
             routes: audio::watch(),
             last_route: None,
             active: false,
@@ -63,19 +68,58 @@ impl Backend for Platform {
     }
 
     fn capabilities(&self) -> Vec<&'static str> {
-        let mut caps = vec!["capture", "ax", "audio_route"];
+        let mut caps = vec!["capture", "ax", "audio_route", "playback_state", "audio.playback_gen"];
+        if self.audio.has_microphone() {
+            caps.extend(["mic", "mic_control"]);
+        } else {
+            caps.push("mic_control");
+        }
+        if self.hud.is_excluded_from_capture() {
+            caps.push("hud.capture_excluded");
+        }
         if self.hotkey {
             caps.push("hotkey");
         }
-        if self.active && self.hooks.check().is_ok() {
+        if self.hooks.check().is_ok() {
             caps.extend(["input", "takeover"]);
         }
         caps
     }
 
+    fn set_confirm_pending(&mut self, pending: bool) {
+        self.hooks.set_confirm_pending(pending);
+        if !pending {
+            self.hud.event("confirm.resolved", &json!({}));
+        }
+    }
+
+    fn mic_control(&mut self, action: &str) -> Result<&'static str> {
+        self.audio.mic_control(action)
+    }
+
+    fn poll_mic(&mut self) -> Vec<Vec<u8>> {
+        self.audio.poll_mic()
+    }
+
+    fn push_tts_pcm(&mut self, pcm16_le_24k: &[u8]) {
+        self.audio.push_tts_pcm(pcm16_le_24k);
+    }
+
+    fn clear_tts(&mut self) {
+        self.audio.clear_tts();
+    }
+
+    fn hud_event(&mut self, kind: &str, data: &Value) {
+        self.hud.event(kind, data);
+    }
+
     fn begin_task(&mut self) {
         self.recent = table::Recent::default();
-        self.owner = self.restricted.or(self.launcher_target.take());
+        self.owner = if self.restricted.is_some() {
+            self.restricted.or(self.launcher_target.take())
+        } else {
+            None
+        };
     }
     fn active(&mut self, enabled: bool) -> Result<()> {
         self.active = false;
@@ -120,6 +164,7 @@ impl Backend for Platform {
                 events.push(("audio.route", json!({"route":route})));
             }
         }
+        events.extend(self.audio.poll_events());
         events
     }
 
@@ -128,6 +173,47 @@ impl Backend for Platform {
     }
     fn capture(&mut self) -> Result<Frame> {
         self.check_input()?;
+        if self.restricted.is_none() {
+            let target = startup::Target::current_with_mode(true)?;
+            self.interrupted_at = None;
+            let before = self.automation.inspect(&target, None, true)?;
+            self.check_input()?;
+            let mut rgb = self.capture.image(&target)?;
+            if startup::has_visible_protected_window() {
+                return Err("privacy_suppressed");
+            }
+            self.check_input()?;
+            let rect = target.rect();
+            if !before.password_rects.is_empty() {
+                skydive_proto::image::mask_rgb_rects(
+                    &mut rgb,
+                    rect[2] as u32,
+                    rect[3] as u32,
+                    rect,
+                    &before.password_rects,
+                    4,
+                );
+            }
+            let cursor = input::cursor()?;
+            let r = target.window;
+            self.bounds = Some([r.left, r.top, r.right - r.left, r.bottom - r.top]);
+            let table = self.recent.resolve(&before.focus, before.table);
+            return Ok(Frame {
+                rgb,
+                width: rect[2] as u32,
+                height: rect[3] as u32,
+                rect,
+                display_id: target.display(),
+                scale: target.scale,
+                cursor: [cursor.x, cursor.y],
+                pid: target.pid.max(1),
+                app_id: target.app,
+                focus: before.focus,
+                elements: table.elements,
+                truncated: table.truncated,
+            });
+        }
+
         // A short foreground transition must not expose the incoming window.
         // Return to the message pump so stop and takeover remain responsive.
         let hwnd = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
@@ -185,6 +271,15 @@ impl Backend for Platform {
         if self.restricted.is_some() && !input::allowed_in_window(item) {
             return Err("window_restricted");
         }
+        if let Some(end_pt) = item.get("end_target").filter(|v| !v.is_null()) {
+            if let (Some(x), Some(y)) = (end_pt["x"].as_f64(), end_pt["y"].as_f64()) {
+                self.hud.move_ai_cursor(x.round() as i32, y.round() as i32);
+            }
+        } else if let Some(pt) = item.get("target").filter(|v| !v.is_null()) {
+            if let (Some(x), Some(y)) = (pt["x"].as_f64(), pt["y"].as_f64()) {
+                self.hud.move_ai_cursor(x.round() as i32, y.round() as i32);
+            }
+        }
         let result = input::execute(
             item,
             expected,
@@ -192,6 +287,7 @@ impl Backend for Platform {
             &self.hooks,
             &self.automation,
             &self.held,
+            self.restricted.is_none(),
         );
         if result.is_err() {
             self.release_checked()?;

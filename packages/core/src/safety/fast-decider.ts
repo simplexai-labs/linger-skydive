@@ -59,6 +59,7 @@ export interface FastDecider {
     request: FastDeciderRequest,
     signal?: AbortSignal,
   ): Promise<FastDeciderVerdict>;
+  decideSync?(request: FastDeciderRequest): FastDeciderVerdict;
 }
 
 const ELEVATED_TYPE_KEYWORDS = [
@@ -455,7 +456,7 @@ export function normalizeScoreToRisk(score0to4: number): number {
 }
 
 export class HeuristicFastDecider implements FastDecider {
-  async decide(request: FastDeciderRequest): Promise<FastDeciderVerdict> {
+  decideSync(request: FastDeciderRequest): FastDeciderVerdict {
     const { command } = request;
     const targetIdentity =
       request.targetIdentity ?? buildTargetIdentity(request);
@@ -495,6 +496,9 @@ export class HeuristicFastDecider implements FastDecider {
           reason = "low_impact_navigation";
           break;
         case "drag":
+        case "circle":
+        case "arc":
+        case "ink":
           score = 2;
           reason = "pointer_drag";
           break;
@@ -581,6 +585,10 @@ export class HeuristicFastDecider implements FastDecider {
       provenance: request.provenance,
       targetIdentity,
     };
+  }
+
+  async decide(request: FastDeciderRequest): Promise<FastDeciderVerdict> {
+    return this.decideSync(request);
   }
 }
 

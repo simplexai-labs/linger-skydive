@@ -16,6 +16,7 @@ import {
 import {
   ProtocolValidationError,
   decodeBinaryFrame,
+  encodeBinaryFrame,
   parseEnvelopeJson,
   validateCompanionMessage,
 } from "../protocol/codec.js";
@@ -185,13 +186,28 @@ export class StdioCompanionTransport
   }
 
   sendBinary(
-    _kind: SkydiveBinaryKind,
-    _ts: number,
-    _seq: number,
-    _payload: Uint8Array,
+    kind: SkydiveBinaryKind,
+    ts: number,
+    seq: number,
+    payload: Uint8Array,
   ): boolean {
-    // Windows stdio helper currently does not consume host-to-companion binary audio frames.
-    return false;
+    const stdin = this.#child?.stdin;
+    if (!stdin || stdin.destroyed || !this.#authenticated || this.#closed) {
+      return false;
+    }
+    try {
+      const encoded = encodeBinaryFrame(kind, ts, seq, payload);
+      if (encoded.byteLength > MAX_BINARY_RECORD_BYTES) {
+        return false;
+      }
+      const packet = Buffer.allocUnsafe(4 + encoded.byteLength);
+      packet.writeUInt32BE(encoded.byteLength, 0);
+      packet.set(encoded, 4);
+      stdin.write(packet);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async close(timeoutMs = 1_500): Promise<void> {

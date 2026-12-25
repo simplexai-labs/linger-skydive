@@ -62,10 +62,15 @@ const { isExternalNetworkUrl, runArenaEvaluation, verifyArenaAssetsOffline } =
 
 const {
   DEFAULT_BYOK_CONFIG_PATH,
+  DEFAULT_LADDER_LIVE_EVAL_MAX_STEPS,
+  DEFAULT_LADDER_LIVE_EVAL_TASK_TIMEOUT_MS,
+  DEFAULT_LIVE_EVAL_ARENA_MODE,
+  DEFAULT_LIVE_EVAL_AUDIO_MODE,
   DEFAULT_LIVE_EVAL_MAX_STEPS,
   DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS,
   DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS,
   createPlaywrightLiveEvalBrowser,
+  resolveSystemChromiumExecutable,
   resolveVlmEndpointConfig,
   runArenaLiveEval,
 } = await import("./live-eval.ts");
@@ -95,9 +100,14 @@ function printHelp() {
     "  --byok-config <path>           BYOK v2 credentials JSON for --mode live-eval",
     "  --base-url <url>               OpenAI-compatible VLM base URL for --mode live-eval",
     "  --api-key <key>                VLM API key for --mode live-eval (never logged)",
-    `  --max-steps <count>            Max VLM action steps per task in live-eval (default: ${DEFAULT_LIVE_EVAL_MAX_STEPS})`,
+    `  --audio-mode <acoustic-live|manifest-oracle> Audio perception pipeline in live-eval (default: ${DEFAULT_LIVE_EVAL_AUDIO_MODE})`,
+    `  --arena-mode <ladder|single>   Arena level progression mode in live-eval (default: ${DEFAULT_LIVE_EVAL_ARENA_MODE}; ladder defaults to ${DEFAULT_LADDER_LIVE_EVAL_MAX_STEPS} steps / ${DEFAULT_LADDER_LIVE_EVAL_TASK_TIMEOUT_MS}ms unless overridden)`,
+    "  --stt-base-url <url>           Optional OpenAI-compatible STT base URL for --audio-mode acoustic-live (auto-starts local SenseVoice if omitted)",
+    "  --stt-model <modelId>          Optional STT model identifier for --stt-base-url",
+    "  --stt-api-key <key>            Optional STT API key for --stt-base-url (never logged)",
+    `  --max-steps <count>            Max VLM action steps per task in live-eval (single default: ${DEFAULT_LIVE_EVAL_MAX_STEPS}, ladder default: ${DEFAULT_LADDER_LIVE_EVAL_MAX_STEPS})`,
     `  --step-timeout-ms <ms>         Per-step VLM timeout in live-eval (default: ${DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS})`,
-    `  --task-timeout-ms <ms>         Per-task timeout in live-eval / desktop-app (default: ${DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS})`,
+    `  --task-timeout-ms <ms>         Per-task timeout in live-eval / desktop-app (single default: ${DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS}, ladder default: ${DEFAULT_LADDER_LIVE_EVAL_TASK_TIMEOUT_MS})`,
     `  --linger-log-dir <dir>         Linger desktop log directory for --mode desktop-app (default: ${DEFAULT_LINGER_MAC_LOG_DIR})`,
     "  --capsule-shortcut <option+space|cmd+shift+space> Skydive capsule hotkey for --mode desktop-app (default: option+space)",
     "  --hardware <label>             Hardware descriptor for scorecard metadata",
@@ -127,9 +137,16 @@ function parseArgs(argv, env) {
     byokConfig: env.SKYDIVE_BYOK_CONFIG ?? "",
     baseUrl: env.SKYDIVE_BASE_URL ?? "",
     apiKey: "",
+    audioMode: env.SKYDIVE_AUDIO_MODE ?? DEFAULT_LIVE_EVAL_AUDIO_MODE,
+    arenaMode: env.SKYDIVE_ARENA_MODE ?? DEFAULT_LIVE_EVAL_ARENA_MODE,
+    sttBaseUrl: env.SKYDIVE_STT_BASE_URL ?? "",
+    sttModel: env.SKYDIVE_STT_MODEL ?? "",
+    sttApiKey: env.SKYDIVE_STT_API_KEY ?? "",
     maxSteps: DEFAULT_LIVE_EVAL_MAX_STEPS,
+    maxStepsExplicit: false,
     stepTimeoutMs: DEFAULT_LIVE_EVAL_STEP_TIMEOUT_MS,
     taskTimeoutMs: DEFAULT_LIVE_EVAL_TASK_TIMEOUT_MS,
+    taskTimeoutMsExplicit: false,
     lingerLogDir: env.LINGER_LOG_DIR ?? DEFAULT_LINGER_MAC_LOG_DIR,
     capsuleShortcut: "option+space",
     hardware: `${os.platform()}-${os.arch()} (${os.cpus().length} cores)`,
@@ -217,8 +234,43 @@ function parseArgs(argv, env) {
         options.apiKey = requireValue(arg, i);
         i += 1;
         break;
+      case "--audio-mode": {
+        const modeVal = requireValue(arg, i).trim().toLowerCase();
+        if (modeVal !== "acoustic-live" && modeVal !== "manifest-oracle") {
+          throw new Error(
+            `Invalid --audio-mode "${modeVal}". Expected "acoustic-live" or "manifest-oracle".`,
+          );
+        }
+        options.audioMode = modeVal;
+        i += 1;
+        break;
+      }
+      case "--arena-mode": {
+        const arenaModeVal = requireValue(arg, i).trim().toLowerCase();
+        if (arenaModeVal !== "ladder" && arenaModeVal !== "single") {
+          throw new Error(
+            `Invalid --arena-mode "${arenaModeVal}". Expected "ladder" or "single".`,
+          );
+        }
+        options.arenaMode = arenaModeVal;
+        i += 1;
+        break;
+      }
+      case "--stt-base-url":
+        options.sttBaseUrl = requireValue(arg, i);
+        i += 1;
+        break;
+      case "--stt-model":
+        options.sttModel = requireValue(arg, i);
+        i += 1;
+        break;
+      case "--stt-api-key":
+        options.sttApiKey = requireValue(arg, i);
+        i += 1;
+        break;
       case "--max-steps":
         options.maxSteps = parsePositiveInt(arg, requireValue(arg, i));
+        options.maxStepsExplicit = true;
         i += 1;
         break;
       case "--step-timeout-ms":
@@ -227,6 +279,7 @@ function parseArgs(argv, env) {
         break;
       case "--task-timeout-ms":
         options.taskTimeoutMs = parsePositiveInt(arg, requireValue(arg, i));
+        options.taskTimeoutMsExplicit = true;
         i += 1;
         break;
       case "--linger-log-dir":
@@ -296,6 +349,20 @@ function parseArgs(argv, env) {
   if (options.headless === undefined) {
     options.headless =
       options.mode === "verify" || options.mode === "live-eval";
+  }
+  if (
+    options.mode === "live-eval" &&
+    options.arenaMode === "ladder" &&
+    !options.maxStepsExplicit
+  ) {
+    options.maxSteps = DEFAULT_LADDER_LIVE_EVAL_MAX_STEPS;
+  }
+  if (
+    options.mode === "live-eval" &&
+    options.arenaMode === "ladder" &&
+    !options.taskTimeoutMsExplicit
+  ) {
+    options.taskTimeoutMs = DEFAULT_LADDER_LIVE_EVAL_TASK_TIMEOUT_MS;
   }
 
   return options;
@@ -395,14 +462,13 @@ async function loadOptionalPlaywright() {
 }
 
 async function createPlaywrightDriver(playwright, headless) {
-  const chromeCandidates = [
-    process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE?.trim(),
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-  ].filter(Boolean);
-  const existingChrome = chromeCandidates.find((p) => existsSync(p));
+  const existingChrome = resolveSystemChromiumExecutable(process.env);
   const launchOpts = {
     headless,
-    args: ["--enable-unsafe-swiftshader"],
+    args: [
+      "--enable-unsafe-swiftshader",
+      "--autoplay-policy=no-user-gesture-required",
+    ],
     ...(existingChrome ? { executablePath: existingChrome } : {}),
   };
   const browser = await playwright.chromium.launch(launchOpts);
@@ -720,6 +786,7 @@ async function main() {
     const playwright = await loadOptionalPlaywright();
     const browserFactory = await createPlaywrightLiveEvalBrowser(playwright, {
       headless: options.headless,
+      audioMode: options.audioMode,
     });
 
     const report = await runArenaLiveEval({
@@ -729,12 +796,17 @@ async function main() {
       taskCodes: options.tasks,
       lang: options.lang,
       seed: options.seed,
+      audioMode: options.audioMode,
+      arenaMode: options.arenaMode,
+      ...(options.sttBaseUrl ? { sttBaseUrl: options.sttBaseUrl } : {}),
+      ...(options.sttModel ? { sttModel: options.sttModel } : {}),
+      ...(options.sttApiKey ? { sttApiKey: options.sttApiKey } : {}),
       maxSteps: options.maxSteps,
       stepTimeoutMs: options.stepTimeoutMs,
       taskTimeoutMs: options.taskTimeoutMs,
       onTaskStart(task) {
         process.stderr.write(
-          `[live-eval] starting ${task.code} (${task.id}) [dim=${task.dimension}]...\n`,
+          `[live-eval] starting ${task.code} (${task.id}) [dim=${task.dimension}, mode=${options.arenaMode}, audio=${options.audioMode}]...\n`,
         );
       },
       onTaskComplete(res) {
@@ -743,7 +815,7 @@ async function main() {
           ? ` profile=${snap.activeProviderProfile} slow=${snap.slowGearCalls} frames=${snap.framesIngested}`
           : "";
         process.stderr.write(
-          `[live-eval] finished ${res.taskId}: passed=${String(res.passed)} steps=${res.stepsTaken} actions=${res.actionsExecuted} dedup=${res.dedupedFrames} duration=${Math.round(res.durationMs)}ms${snapNote}${res.error ? ` error=${res.error}` : ""}\n`,
+          `[live-eval] finished ${res.taskId}: passed=${String(res.passed)} score=${String(res.score ?? "-")} steps=${res.stepsTaken} actions=${res.actionsExecuted} dedup=${res.dedupedFrames} duration=${Math.round(res.durationMs)}ms${snapNote}${res.error ? ` error=${res.error}` : ""}\n`,
         );
       },
     });

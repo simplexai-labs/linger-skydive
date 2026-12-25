@@ -102,6 +102,9 @@ import { SkydiveControlServer } from "../transport/uds-server.js";
 import {
   hasExplicitDesktopActionIntent,
   hasScreenObservationIntent,
+  isRecentAgentSayEcho,
+  isAwaitingUserAnswer,
+  isAmbientBackchannelOrNonCommand,
   isSpokenStop,
   VoiceSessionController,
   type SkydiveVoiceRuntimeConfig,
@@ -116,8 +119,10 @@ import {
   captureMacLocalScreenFrame,
   drawPointerCrosshair,
   LiveFrameStore,
+  readJpegDimensions,
 } from "./frames.js";
-import { parseLiveLine } from "./grammar.js";
+import { parseLiveCommand, parseLiveLine } from "./grammar.js";
+import { LiveHistory, type LiveRecallDirective } from "./history.js";
 import {
   applyLiveHostSettingUpdate,
   settingTriggersCompanionSync,
@@ -145,6 +150,7 @@ import {
   resolveLiveModelConfig,
   type ResolvedLiveModelConfig,
 } from "./model-client.js";
+import { controlIntent } from "./control.js";
 import { DecisionCascade } from "./decision-cascade.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type { LiveTargetOs } from "./prompts.js";
@@ -460,6 +466,7 @@ export class LiveSkydiveHost extends EventEmitter {
     | undefined;
   readonly #loop: LiveLoop;
   readonly #triggerRouter: LiveTriggerRouter;
+  readonly #navigation: LiveSkydiveHostOptions["navigation"];
   readonly #voice: VoiceSessionController;
   readonly #voiceRouterShim: {
     setModel(model: VoiceRouterModel | undefined): void;
@@ -474,11 +481,22 @@ export class LiveSkydiveHost extends EventEmitter {
   #speechHoldEpoch = 0;
   #speechHeld = false;
   #pendingSpeechSeq: number | undefined;
+  #speechHoldStartedAtMs: number | undefined;
   #speechHoldWatchdogTimer: ReturnType<typeof setTimeout> | undefined;
+  #speechHoldMaxCapTimer: ReturnType<typeof setTimeout> | undefined;
+  #recentDroppedVoiceTimestamps: number[] = [];
+  #adaptiveHoldBypassUntilMs = 0;
+  #lastAgentSayText: string | undefined;
+  #lastAgentSayAtMs: number | undefined;
+  #directActionAbort: AbortController | undefined;
+  #activeDirectActionCount = 0;
+  #directActionChain: Promise<void> = Promise.resolve();
 
   #liveSpeechEpoch = 0;
   #fastStepSpeechEpoch = 0;
   #fastStepActionCount = 0;
+  #fastStepMoveCount = 0;
+  #fastStepCanvasCount = 0;
   #fastStepOverlayCount = 0;
   #fastStepPreempted = false;
   #fastStepActionPreempted = false;
@@ -689,7 +707,9 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#modelClient = new LiveModelClient({
       params: this.#params,
       settings: this.#settings,
-      enableImageDedupProbe: options.transport === undefined,
+      ...(options.frameDedup !== undefined
+        ? { frameDedup: options.frameDedup }
+        : {}),
       ...(this.#modelConfigResolver
         ? { modelConfigResolver: this.#modelConfigResolver }
         : {}),
@@ -713,7 +733,39 @@ export class LiveSkydiveHost extends EventEmitter {
       transport: this.#server,
       getMode: () => this.#settings.mode,
       getSessionId: () => this.#sessionId,
+      getActiveTurnId: () => this.#currentCollectorTaskId ?? "live-turn",
       getCoordinateSpace: () => this.#resolveEffectiveCoordinateSpace(),
+      supportsCompanionConfirm: () =>
+        this.#companionConnected &&
+        this.#companionCapabilities.has("safety_guardian_v1"),
+      onConfirmRequested: (request) => {
+        this.#hostEvents.publish({
+          kind: "safety.confirm_requested",
+          summary: request.summary,
+          metadata: {
+            confirmId: request.confirm_id,
+            cmdId: request.cmd_id,
+            checkId: request.check_id,
+            countdownSeconds: request.countdown_s,
+          },
+        });
+        this.emit("confirmRequested", request);
+      },
+      onConfirmResolved: (response) => {
+        this.#hostEvents.publish({
+          kind: "safety.confirm_resolved",
+          summary: response.approved
+            ? "Action confirmed by user"
+            : "Action confirmation cancelled",
+          metadata: {
+            confirmId: response.confirm_id,
+            cmdId: response.cmd_id,
+            checkId: response.check_id,
+            approved: response.approved,
+          },
+        });
+        this.emit("confirmResolved", response);
+      },
       leaseManager: this.#actuatorLeaseManager,
       leaseTtlMs,
       preemptLease: options.preemptActuatorLease ?? false,
@@ -858,6 +910,12 @@ export class LiveSkydiveHost extends EventEmitter {
         ? path.join(options.storagePath, "episodic-timeline.sqlite")
         : ":memory:");
 
+    const liveHistory = new LiveHistory({
+      dbPath: historyDbPath,
+      ...(options.episodicVaultKey ? { key: options.episodicVaultKey } : {}),
+      clock: this.#clock,
+    });
+
     const startupDigestLines: string[] = [];
     if (this.#memory) {
       try {
@@ -873,6 +931,14 @@ export class LiveSkydiveHost extends EventEmitter {
         }
       } catch {
         // Ignore memory read errors on startup.
+      }
+    }
+    if (startupDigestLines.length === 0) {
+      const vaultDigest = liveHistory
+        .sessionSummary({ maxTurns: 6, maxChars: 900 })
+        .trim();
+      if (vaultDigest.length > 0) {
+        startupDigestLines.push(vaultDigest);
       }
     }
     const mergedCustomInstructions = [
@@ -923,13 +989,11 @@ export class LiveSkydiveHost extends EventEmitter {
       ...(mergedCustomInstructions
         ? { customInstructions: mergedCustomInstructions }
         : {}),
-      historyOptions: {
-        dbPath: historyDbPath,
-        ...(options.episodicVaultKey ? { key: options.episodicVaultKey } : {}),
-        clock: this.#clock,
-      },
+      history: liveHistory,
+      ownsHistory: true,
       ...(options.storagePath ? { sessionDir: options.storagePath } : {}),
       ...(options.shellRunner ? { shellRunner: options.shellRunner } : {}),
+      inspectRoi: (params) => this.#inspectRoiRegion(params),
       params: this.#params,
       metrics: this.#metrics,
       logger: liveLogger,
@@ -941,6 +1005,16 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#releaseSpeechHold();
       },
       getCoordinateSpace: () => this.#resolveEffectiveCoordinateSpace(),
+      getMode: () => this.#settings.mode,
+      assessSpeculativeClick: (cmd, frame) => {
+        if (this.#settings.mode !== "drive") return false;
+        const verdict = this.#executor.assessCommandSafetySync(cmd, frame);
+        return (
+          verdict !== undefined &&
+          verdict.outcome === "allow" &&
+          verdict.risk <= 0.25
+        );
+      },
     });
 
     this.#metrics.bind({
@@ -951,6 +1025,7 @@ export class LiveSkydiveHost extends EventEmitter {
       vadBackend: () => this.#voice.vadBackend,
     });
 
+    this.#navigation = options.navigation;
     this.#triggerRouter = new LiveTriggerRouter({
       loop: this.#loop,
       platform: this.#targetOs === "windows" ? "windows" : "macos",
@@ -1063,95 +1138,7 @@ export class LiveSkydiveHost extends EventEmitter {
         this.#sendTtsBinaryChunk(pcm24k);
       },
       onTranscript: (text) => {
-        const trimmed = text.trim();
-        this.#logger.info("skydive.voice.final", { text: trimmed });
-        if (!trimmed) {
-          this.#releaseSpeechHold();
-          return;
-        }
-        this.#sendUserCaption(trimmed, true, "voice");
-        this.emit("voiceTranscript", trimmed);
-        const busy = this.isRunning || this.#loop.isSoftPaused;
-        if (isSpokenStop(trimmed, busy)) {
-          this.stopSession("user_stop");
-          return;
-        }
-        // Revoke before releasing the speech hold. An old stream must never
-        // send a buffered action while the final is being classified.
-        this.#loop.interruptControl();
-        if (busy) void this.#loop.interruptForVoice();
-        this.#releaseSpeechHold();
-        const scope = () => {
-          const meta = this.#executor.latestFrameMeta;
-          if (
-            !options.navigation ||
-            !this.#voice.isHandsFree ||
-            this.#settings.mode !== "drive" ||
-            this.#settings.systemPrompt.trim() ||
-            this.#privacyHoldActive ||
-            this.#screenSuspended ||
-            this.#micSuppressed() ||
-            meta?.secure_input ||
-            !meta?.capture_pid ||
-            busy ||
-            this.isRunning
-          )
-            return "";
-          const ax = this.#executor.latestAxElements;
-          // Local equality only. Do not log this key or include it in a JEV request.
-          if (
-            ax &&
-            (ax.target_pid !== meta.capture_pid ||
-              ax.truncated ||
-              ax.elements.some(
-                (e) =>
-                  e.in_dialog ||
-                  /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
-              ))
-          )
-            return "";
-          const windows = ax?.elements
-            .filter((e) => e.role === "AXWindow" || e.role === "AXWebArea")
-            .map((e) => [e.ax_identifier, e.name, e.bounds]);
-          return JSON.stringify([
-            this.#sessionId,
-            meta.frame_gen,
-            meta.capture_pid,
-            meta.display_id,
-            windows,
-          ]);
-        };
-        this.#triggerRouter.routeFinal(
-          trimmed,
-          scope,
-          options.navigation?.score,
-          (decision) => {
-            this.#logger.info("skydive.live.submission", {
-              kind: decision.kind,
-            });
-            if (decision.kind === "STOP") {
-              if (decision.takeover) void this.#loop.stop("user_takeover");
-              else this.stopSession("user_stop");
-              return;
-            }
-            if (decision.kind === "WAIT") {
-              this.#server.sendJson("computer.label.updated", {
-                state: "listening",
-                label:
-                  decision.pending === "query"
-                    ? "请继续说搜索词"
-                    : "请再说一次完整指令",
-              });
-              return;
-            }
-            void this.#runLiveTask(decision.text, "voice", {
-              fromSpeech: true,
-              allowSpokenReply: true,
-            }).then((res) => {
-              this.emit("turnCompleted", res);
-            });
-          },
-        );
+        this.#handleFinalVoiceUtterance(text);
       },
       onRealtimeTranscript: (text, isFinal) => {
         const trimmed = text.trim();
@@ -1243,7 +1230,15 @@ export class LiveSkydiveHost extends EventEmitter {
           req.signal?.removeEventListener("abort", onAbort);
         }
       },
-      onStopRequested: (reason) => {
+      onExecuteDirectActionLine: async (rawLine, mode) => {
+        await this.executeDirectActionLine(rawLine, { modeOverride: mode });
+      },
+      onStopRequested: (reason, automatic) => {
+        if (!automatic) {
+          this.#metrics.recordVoiceTriage("stop");
+        }
+        this.#directActionAbort?.abort();
+        this.#releaseSpeechHold();
         this.stopSession(reason);
       },
       onBargeIn: () => {
@@ -1564,6 +1559,7 @@ export class LiveSkydiveHost extends EventEmitter {
   stopSession(reason: SkydiveStopReason = "user_stop"): void {
     if (reason === "shutdown") this.#retiring = true;
     this.emit("openCancelled");
+    this.#directActionAbort?.abort();
     this.#releaseSpeechHold();
     this.#clearPlaybackEchoState();
     this.#abortStreamingTts();
@@ -2206,6 +2202,13 @@ export class LiveSkydiveHost extends EventEmitter {
     }
   }
 
+  respondToConfirmation(confirmId: string, approved: boolean): boolean {
+    return this.#executor.respondPendingConfirmationFromHost(
+      confirmId,
+      approved,
+    );
+  }
+
   getPermissions(): SkydivePermissionsStatus {
     return this.#permissions;
   }
@@ -2495,6 +2498,460 @@ export class LiveSkydiveHost extends EventEmitter {
     return this.#metrics.snapshot();
   }
 
+  /**
+   * Captures a sanitized desktop snapshot (or 4K `roi` inspect crop) for MCP / Host-Bridge callers.
+   * Fail-closed when privacy hold or `secure_input` is active.
+   */
+  async captureSnapshot(
+    options: {
+      readonly roi?: readonly [number, number, number, number];
+      readonly coordinateSpace?: ResolvedCoordinateSpace;
+      readonly waitMs?: number;
+      readonly signal?: AbortSignal;
+    } = {},
+  ): Promise<
+    | {
+        readonly ok: true;
+        readonly seq: number;
+        readonly width: number;
+        readonly height: number;
+        readonly jpegBase64: string;
+        readonly source: "full_frame" | "companion_inspect" | "frame_crop";
+        readonly frontmostBundleId?: string;
+        readonly cursor?: { readonly x: number; readonly y: number };
+        readonly axElementCount: number;
+      }
+    | {
+        readonly ok: false;
+        readonly error: string;
+      }
+  > {
+    if (this.#privacyHoldActive || this.#screenSuspended) {
+      return { ok: false, error: "privacy_suppressed" };
+    }
+    if (this.#capturePowerState !== "active") {
+      this.wakeCapture("mcp_snapshot");
+    }
+    let frame = this.#frameStore.latest();
+    const waitMs = Math.max(0, Math.min(10_000, options.waitMs ?? 1_500));
+    if (!frame && waitMs > 0) {
+      const deadline = Date.now() + waitMs;
+      while (!frame && Date.now() < deadline && !options.signal?.aborted) {
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, 25);
+          t.unref?.();
+        });
+        frame = this.#frameStore.latest();
+      }
+    }
+    if (this.#privacyHoldActive || this.#screenSuspended) {
+      return { ok: false, error: "privacy_suppressed" };
+    }
+    if (!frame) {
+      return { ok: false, error: "no_frame_available" };
+    }
+    if (frame.secureInput === true) {
+      return { ok: false, error: "secure_input" };
+    }
+
+    const meta = this.#executor.latestFrameMeta;
+    const axCount = this.#executor.latestAxElements?.elements.length ?? 0;
+
+    if (options.roi) {
+      const abortCtrl = new AbortController();
+      const sig = options.signal ?? abortCtrl.signal;
+      const roiRes = await this.#inspectRoiRegion({
+        rect: options.roi,
+        coordinateSpace:
+          options.coordinateSpace ?? this.#resolveEffectiveCoordinateSpace(),
+        frame,
+        signal: sig,
+      });
+      if (!roiRes) {
+        return { ok: false, error: "roi_inspect_unavailable" };
+      }
+      return {
+        ok: true,
+        seq: frame.seq,
+        width: roiRes.width,
+        height: roiRes.height,
+        jpegBase64: Buffer.from(
+          roiRes.jpeg.buffer,
+          roiRes.jpeg.byteOffset,
+          roiRes.jpeg.byteLength,
+        ).toString("base64"),
+        source: roiRes.source,
+        ...(meta?.frontmost_bundle_id
+          ? { frontmostBundleId: meta.frontmost_bundle_id }
+          : {}),
+        ...(meta?.cursor ? { cursor: meta.cursor } : {}),
+        axElementCount: axCount,
+      };
+    }
+
+    return {
+      ok: true,
+      seq: frame.seq,
+      width: frame.width,
+      height: frame.height,
+      jpegBase64: Buffer.from(
+        frame.jpeg.buffer,
+        frame.jpeg.byteOffset,
+        frame.jpeg.byteLength,
+      ).toString("base64"),
+      source: "full_frame",
+      ...(meta?.frontmost_bundle_id
+        ? { frontmostBundleId: meta.frontmost_bundle_id }
+        : {}),
+      ...(meta?.cursor ? { cursor: meta.cursor } : {}),
+      axElementCount: axCount,
+    };
+  }
+
+  /**
+   * Executes a single validated Skydive DSL command line directly through
+   * `CompanionExecutor` + `SafetyGate` + AX/UIA snapping without an extra VLM hop.
+   */
+  async executeDirectActionLine(
+    rawLine: string,
+    options: {
+      readonly signal?: AbortSignal;
+      readonly modeOverride?: SkydiveMode;
+    } = {},
+  ): Promise<{
+    readonly ok: boolean;
+    readonly verb?: string;
+    readonly error?: string;
+    readonly landing?: readonly [number, number];
+  }> {
+    if (this.#privacyHoldActive || this.#screenSuspended) {
+      return { ok: false, error: "privacy_suppressed" };
+    }
+    const trimmed = rawLine.trim();
+    const cmd = parseLiveCommand(trimmed);
+    if (!cmd) {
+      return { ok: false, error: "invalid_command_syntax" };
+    }
+    if (cmd.kind === "control") {
+      if (cmd.verb === "wait") {
+        const ms = Math.max(10, Math.min(10_000, Number(cmd.args.ms ?? 250)));
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, ms);
+          t.unref?.();
+        });
+        return { ok: true, verb: "wait" };
+      }
+      return { ok: true, verb: cmd.verb };
+    }
+    const effectiveMode = options.modeOverride ?? this.#settings.mode;
+    if (cmd.kind === "gui" && effectiveMode === "guide") {
+      return { ok: false, verb: cmd.verb, error: "guide_mode_readonly" };
+    }
+
+    this.#activeDirectActionCount += 1;
+    let releaseTurn!: () => void;
+    const prevChain = this.#directActionChain;
+    this.#directActionChain = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+
+    try {
+      await prevChain.catch(() => undefined);
+      if (options.signal?.aborted) {
+        return { ok: false, verb: cmd.verb, error: "aborted" };
+      }
+      if (this.#loop.state !== "idle") {
+        await this.#loop.stop("direct_action");
+      }
+      const controller = new AbortController();
+      const onExternalAbort = (): void => controller.abort();
+      options.signal?.addEventListener("abort", onExternalAbort, { once: true });
+      this.#directActionAbort = controller;
+      const exec = this.#customExecutor ?? this.#executor;
+      exec.beginTask();
+      try {
+        const res = await exec.execute(
+          cmd,
+          this.#frameStore.latest(),
+          controller.signal,
+        );
+        if (res.ok) {
+          this.#loop.history.recordActionResult(0, res);
+        }
+        return {
+          ok: res.ok,
+          verb: cmd.verb,
+          ...(res.error !== undefined ? { error: res.error } : {}),
+          ...(res.landing !== undefined ? { landing: res.landing } : {}),
+        };
+      } finally {
+        options.signal?.removeEventListener("abort", onExternalAbort);
+        await exec.endTask().catch(() => undefined);
+        if (this.#directActionAbort === controller) {
+          this.#directActionAbort = undefined;
+        }
+      }
+    } finally {
+      this.#activeDirectActionCount = Math.max(
+        0,
+        this.#activeDirectActionCount - 1,
+      );
+      releaseTurn();
+    }
+  }
+
+  /**
+   * Queries the AES-256-GCM `EpisodicTimelineVault` backing `LiveHistory`
+   * (scanning lightweight summaries only and decrypting `<= 6` matched JPEG blobs).
+   */
+  recallTimeline(
+    input:
+      | string
+      | LiveRecallDirective
+      | {
+          readonly mode?: undefined;
+          readonly query?: string;
+          readonly keyword?: string;
+          readonly lastSeconds?: number;
+          readonly start?: number | string;
+          readonly end?: number | string;
+          readonly maxFrames?: number;
+          readonly maxChars?: number;
+          readonly maxEntries?: number;
+          readonly includeFrameBase64?: boolean;
+        },
+  ): {
+    readonly text: string;
+    readonly totalMatchedEntries: number;
+    readonly totalMatchedFrames: number;
+    readonly entries: ReadonlyArray<{
+      readonly id: number;
+      readonly timestampMs: number;
+      readonly kind: string;
+      readonly summary: string;
+      readonly seq?: number;
+      readonly redacted?: boolean;
+    }>;
+    readonly frames: ReadonlyArray<{
+      readonly seq: number;
+      readonly ts: number;
+      readonly width: number;
+      readonly height: number;
+      readonly jpegBase64?: string;
+    }>;
+  } {
+    if (
+      typeof input === "string" ||
+      input.mode !== undefined
+    ) {
+      const rawQuery: string | LiveRecallDirective =
+        typeof input === "string"
+          ? /^(?:recall_history|search_history)\b/i.test(input.trim())
+            ? input.trim()
+            : `recall_history ${input.trim()}`
+          : input;
+      const recalled = this.#loop.history.recall(rawQuery);
+      return {
+        text: recalled.text,
+        totalMatchedEntries: recalled.totalMatchedEntries,
+        totalMatchedFrames: recalled.totalMatchedFrames,
+        entries: recalled.entries.map((e) => ({
+          id: e.id,
+          timestampMs: e.timestampMs,
+          kind: e.kind,
+          summary: e.summary,
+          ...(e.seq !== undefined ? { seq: e.seq } : {}),
+          ...(e.redacted !== undefined ? { redacted: e.redacted } : {}),
+        })),
+        frames: recalled.frames.map((f) => ({
+          seq: f.seq,
+          ts: f.ts,
+          width: f.width,
+          height: f.height,
+        })),
+      };
+    }
+
+    if (typeof input.query === "string" && input.query.trim().length > 0) {
+      const q = input.query.trim();
+      const directiveStr = /^(?:recall_history|search_history)\b/i.test(q)
+        ? q
+        : `recall_history ${q}`;
+      const recalled = this.#loop.history.recall(directiveStr, {
+        ...(input.maxFrames !== undefined
+          ? { maxFrames: Math.min(6, input.maxFrames) }
+          : {}),
+        ...(input.maxChars !== undefined ? { maxChars: input.maxChars } : {}),
+        ...(input.maxEntries !== undefined
+          ? { maxEntries: input.maxEntries }
+          : {}),
+      });
+      return {
+        text: recalled.text,
+        totalMatchedEntries: recalled.totalMatchedEntries,
+        totalMatchedFrames: recalled.totalMatchedFrames,
+        entries: recalled.entries.map((e) => ({
+          id: e.id,
+          timestampMs: e.timestampMs,
+          kind: e.kind,
+          summary: e.summary,
+          ...(e.seq !== undefined ? { seq: e.seq } : {}),
+          ...(e.redacted !== undefined ? { redacted: e.redacted } : {}),
+        })),
+        frames: recalled.frames.map((f) => ({
+          seq: f.seq,
+          ts: f.ts,
+          width: f.width,
+          height: f.height,
+          ...(input.includeFrameBase64
+            ? {
+                jpegBase64: Buffer.from(
+                  f.jpeg.buffer,
+                  f.jpeg.byteOffset,
+                  f.jpeg.byteLength,
+                ).toString("base64"),
+              }
+            : {}),
+        })),
+      };
+    }
+
+    const res = this.#loop.history.vault.recallWindow({
+      ...(input.start !== undefined ? { start: input.start } : {}),
+      ...(input.end !== undefined ? { end: input.end } : {}),
+      ...(input.lastSeconds !== undefined
+        ? { lastSeconds: input.lastSeconds }
+        : {}),
+      ...(input.keyword !== undefined ? { keyword: input.keyword } : {}),
+      maxImages: Math.min(6, input.maxFrames ?? 4),
+      ...(input.maxEntries !== undefined
+        ? { maxEntries: input.maxEntries }
+        : {}),
+      scanLimit: 500,
+      nowMs: this.#clock(),
+    });
+    return {
+      text: res.formatText(input.maxChars ?? 4000),
+      totalMatchedEntries: res.totalMatchedEntries,
+      totalMatchedFrames: res.totalMatchedFrames,
+      entries: res.entries.map((e) => ({
+        id: e.id,
+        timestampMs: e.timestampMs,
+        kind: e.kind,
+        summary: e.summary,
+        ...(e.seq !== undefined ? { seq: e.seq } : {}),
+        ...(e.redacted !== undefined ? { redacted: e.redacted } : {}),
+      })),
+      frames: res.frames.map((f) => ({
+        seq: f.seq,
+        ts: f.timestampMs,
+        width: f.width,
+        height: f.height,
+        ...(input.includeFrameBase64
+          ? {
+              jpegBase64: Buffer.from(
+                f.bytes.buffer,
+                f.bytes.byteOffset,
+                f.bytes.byteLength,
+              ).toString("base64"),
+            }
+          : {}),
+      })),
+    };
+  }
+
+  async #inspectRoiRegion(params: {
+    readonly rect: readonly [number, number, number, number];
+    readonly coordinateSpace: ResolvedCoordinateSpace;
+    readonly frame?: LiveFrame;
+    readonly signal: AbortSignal;
+  }): Promise<
+    | {
+        readonly jpeg: Uint8Array;
+        readonly width: number;
+        readonly height: number;
+        readonly source: "companion_inspect" | "frame_crop";
+      }
+    | undefined
+  > {
+    if (this.#privacyHoldActive || this.#screenSuspended) {
+      return undefined;
+    }
+    const refFrame = params.frame ?? this.#frameStore.latest();
+    if (refFrame?.secureInput === true) {
+      return undefined;
+    }
+
+    if (this.#companionConnected && this.#server.isClientConnected) {
+      const latestMeta = this.#executor.latestFrameMeta;
+      const displayRect =
+        refFrame?.activeDisplayRect ?? latestMeta?.active_display_rect;
+      if (displayRect && displayRect[2] > 0 && displayRect[3] > 0) {
+        const [dx, dy, dw, dh] = displayRect;
+        const [rx, ry, rw, rh] = params.rect;
+        let gx: number;
+        let gy: number;
+        let gw: number;
+        let gh: number;
+        if (params.coordinateSpace === "norm1000") {
+          gx = dx + (rx / 1000) * dw;
+          gy = dy + (ry / 1000) * dh;
+          gw = (rw / 1000) * dw;
+          gh = (rh / 1000) * dh;
+        } else {
+          const fw = Math.max(1, refFrame?.width ?? latestMeta?.width ?? dw);
+          const fh = Math.max(1, refFrame?.height ?? latestMeta?.height ?? dh);
+          gx = dx + (rx / fw) * dw;
+          gy = dy + (ry / fh) * dh;
+          gw = (rw / fw) * dw;
+          gh = (rh / fh) * dh;
+        }
+        const x0 = Math.max(dx, Math.min(dx + dw - 1, Math.round(gx)));
+        const y0 = Math.max(dy, Math.min(dy + dh - 1, Math.round(gy)));
+        const x1 = Math.max(x0 + 1, Math.min(dx + dw, Math.round(gx + gw)));
+        const y1 = Math.max(y0 + 1, Math.min(dy + dh, Math.round(gy + gh)));
+        const requestId = `roi-${randomUUID()}`;
+        const minSeq = latestMeta?.seq ?? 0;
+        const waitPromise = this.#frameRing.waitForRoiFrame(
+          (f) =>
+            f.meta.request_id === requestId ||
+            (f.seq > minSeq &&
+              (f.meta.roi_rect !== undefined || f.meta.roi_native_1x === true)),
+          650,
+          params.signal,
+        );
+        this.#server.sendJson("computer.inspect.request", {
+          request_id: requestId,
+          rect: [x0, y0, x1 - x0, y1 - y0],
+          tier: "inspect",
+        });
+        const roiFrame = await waitPromise;
+        if (roiFrame && !roiFrame.meta.secure_input) {
+          const dims = readJpegDimensions(roiFrame.roiJpeg);
+          return {
+            jpeg: roiFrame.roiJpeg,
+            width: dims?.width ?? Math.max(1, roiFrame.meta.width),
+            height: dims?.height ?? Math.max(1, roiFrame.meta.height),
+            source: "companion_inspect",
+          };
+        }
+      }
+    }
+
+    const cropped = this.#frameStore.cropLatestHighResRegion(
+      params.rect,
+      params.coordinateSpace,
+      refFrame,
+    );
+    if (!cropped) return undefined;
+    return {
+      jpeg: cropped.jpeg,
+      width: cropped.width,
+      height: cropped.height,
+      source: "frame_crop",
+    };
+  }
+
   addProactiveWatch(watchRequest: string): void {
     this.#loop.addWatch(watchRequest);
     this.#proactiveWatchEnabled = true;
@@ -2661,6 +3118,8 @@ export class LiveSkydiveHost extends EventEmitter {
   #resetFastStepGuard(): void {
     this.#fastStepSpeechEpoch = this.#liveSpeechEpoch;
     this.#fastStepActionCount = 0;
+    this.#fastStepMoveCount = 0;
+    this.#fastStepCanvasCount = 0;
     this.#fastStepOverlayCount = 0;
     this.#fastStepPreempted = false;
     this.#fastStepActionPreempted = false;
@@ -2686,8 +3145,14 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const maxActions = Math.max(1, this.#params.fastTurnMaxActions);
+    const maxWaitActions = Math.max(maxActions, 2);
+    const maxMoveActions = Math.max(maxActions, 2);
+    const maxCanvasActions = Math.max(maxActions, 24);
     const maxOverlayActions = Math.max(maxActions, 48);
-    let streamedGuiOrWait = 0;
+    let streamedGui = 0;
+    let streamedWait = 0;
+    let streamedMove = 0;
+    let streamedCanvas = 0;
     let streamedOverlay = 0;
     let streamedGuiOrOverlay = 0;
     let buffer = "";
@@ -2714,23 +3179,48 @@ export class LiveSkydiveHost extends EventEmitter {
             return { stop: true };
           }
           const isOverlay = cmd.kind === "overlay";
+          const isWait = cmd.verb === "wait";
+          const isMove = cmd.kind === "gui" && cmd.verb === "move";
+          const isCanvas =
+            cmd.kind === "gui" &&
+            (cmd.verb === "stroke" ||
+              cmd.verb === "circle" ||
+              cmd.verb === "ellipse");
           const limitReached = isOverlay
             ? streamedOverlay >= maxOverlayActions
-            : streamedGuiOrWait >= maxActions;
+            : isWait
+              ? streamedWait >= maxWaitActions
+              : isMove
+                ? streamedMove >= maxMoveActions
+                : isCanvas
+                  ? streamedGui > 0 || streamedCanvas >= maxCanvasActions
+                  : streamedCanvas > 0 || streamedGui >= maxActions;
           if (limitReached) {
             this.#fastStepPreempted = true;
             this.#fastStepActionPreempted = true;
             stepAbort.abort();
             this.#logger.warn("skydive.live.fast_burst_capped", {
-              maxActions: isOverlay ? maxOverlayActions : maxActions,
+              maxActions: isOverlay
+                ? maxOverlayActions
+                : isWait
+                  ? maxWaitActions
+                  : isCanvas
+                    ? maxCanvasActions
+                    : maxActions,
               skipped: cmd.raw,
             });
             return { stop: true };
           }
           if (isOverlay) {
             streamedOverlay += 1;
+          } else if (isWait) {
+            streamedWait += 1;
+          } else if (isMove) {
+            streamedMove += 1;
+          } else if (isCanvas) {
+            streamedCanvas += 1;
           } else {
-            streamedGuiOrWait += 1;
+            streamedGui += 1;
           }
           if (cmd.kind === "gui" || cmd.kind === "overlay") {
             streamedGuiOrOverlay += 1;
@@ -2821,7 +3311,15 @@ export class LiveSkydiveHost extends EventEmitter {
       execute: async (cmd, frame, signal): Promise<LiveActionResult> => {
         if (cmd.kind === "gui" || cmd.kind === "overlay") {
           const isOverlay = cmd.kind === "overlay";
+          const isMove = cmd.kind === "gui" && cmd.verb === "move";
+          const isCanvas =
+            cmd.kind === "gui" &&
+            (cmd.verb === "stroke" ||
+              cmd.verb === "circle" ||
+              cmd.verb === "ellipse");
           const maxCap = Math.max(1, this.#params.fastTurnMaxActions);
+          const maxMoveCap = Math.max(maxCap, 2);
+          const maxCanvasCap = Math.max(maxCap, 24);
           const maxOverlayCap = Math.max(maxCap, 48);
           let preemptReason: string | undefined;
           if (this.#fastStepPreempted) {
@@ -2829,7 +3327,13 @@ export class LiveSkydiveHost extends EventEmitter {
           } else if (
             isOverlay
               ? this.#fastStepOverlayCount >= maxOverlayCap
-              : this.#fastStepActionCount >= maxCap
+              : isMove
+                ? this.#fastStepMoveCount >= maxMoveCap
+                : isCanvas
+                  ? this.#fastStepActionCount > 0 ||
+                    this.#fastStepCanvasCount >= maxCanvasCap
+                  : this.#fastStepCanvasCount > 0 ||
+                    this.#fastStepActionCount >= maxCap
           ) {
             preemptReason = "burst_cap";
           } else if (this.#liveSpeechEpoch !== this.#fastStepSpeechEpoch) {
@@ -2856,7 +3360,7 @@ export class LiveSkydiveHost extends EventEmitter {
             this.#fastStepPreempted = true;
             this.#fastStepActionPreempted = true;
             this.#fastStepStreamAbort?.abort();
-            this.#logger.info("skydive.live.fast_action_preempted", {
+            this.#logger.info("skydive.live.reflex_preempted", {
               verb: cmd.verb,
               reason: preemptReason,
               executedInStep: this.#fastStepActionCount,
@@ -2873,6 +3377,10 @@ export class LiveSkydiveHost extends EventEmitter {
 
           if (isOverlay) {
             this.#fastStepOverlayCount += 1;
+          } else if (isMove) {
+            this.#fastStepMoveCount += 1;
+          } else if (isCanvas) {
+            this.#fastStepCanvasCount += 1;
           } else {
             this.#fastStepActionCount += 1;
           }
@@ -2919,9 +3427,10 @@ export class LiveSkydiveHost extends EventEmitter {
       completeSlow(): Promise<LiveSlowCompletion> {
         return Promise.resolve({
           content: JSON.stringify({
-            task_completed: true,
-            should_continue: false,
-            next_action_plan: "",
+            goal_met: true,
+            keep_running: false,
+            next_plan: "",
+            user_reply: "",
           }),
           elapsedMs: 1,
         });
@@ -3413,33 +3922,51 @@ export class LiveSkydiveHost extends EventEmitter {
             if (cmd.verb === "say" && typeof cmd.args.text === "string") {
               col.replies.push(cmd.args.text);
             }
+            const isPreempted =
+              typeof event.result.error === "string" &&
+              event.result.error.startsWith("preempted:");
+            const gateVerdict = event.result.verdict;
             const isDryRunPreview =
+              gateVerdict === undefined &&
               this.#settings.mode === "dry-run" &&
               cmd.kind === "gui" &&
               (cmd.verb === "press" || cmd.verb === "hotkey") &&
               String(cmd.args.keys ?? cmd.args.key ?? "")
                 .toLowerCase()
                 .includes("delete");
-            const isPreempted =
-              typeof event.result.error === "string" &&
-              event.result.error.startsWith("preempted:");
             col.records.push({
               cmdId: randomUUID(),
               command: mapLiveCommandToParsed(cmd),
-              verdict: {
-                outcome: !event.result.ok
-                  ? "block"
-                  : isDryRunPreview
-                    ? "would_confirm"
-                    : "allow",
-                risk: 0,
-                rule: cmd.kind === "gui" ? "rule4_fast_decider" : "non_acting",
-                reason: isPreempted
-                  ? event.result.error!
-                  : event.result.ok
-                    ? "executed"
-                    : (event.result.error ?? "failed"),
-              },
+              verdict:
+                gateVerdict && !isPreempted
+                  ? {
+                      ...gateVerdict,
+                      outcome: !event.result.ok
+                        ? "block"
+                        : gateVerdict.outcome === "confirm"
+                          ? "allow"
+                          : gateVerdict.outcome,
+                      reason: event.result.ok
+                        ? gateVerdict.reason
+                        : (event.result.error ?? gateVerdict.reason),
+                    }
+                  : {
+                      outcome: !event.result.ok
+                        ? "block"
+                        : isDryRunPreview
+                          ? "would_confirm"
+                          : "allow",
+                      risk: 0,
+                      rule:
+                        cmd.kind === "gui"
+                          ? "rule4_fast_decider"
+                          : "non_acting",
+                      reason: isPreempted
+                        ? event.result.error!
+                        : event.result.ok
+                          ? "executed"
+                          : (event.result.error ?? "failed"),
+                    },
               executed: event.result.ok && !isPreempted,
             });
           }
@@ -3889,6 +4416,12 @@ export class LiveSkydiveHost extends EventEmitter {
         break;
       }
 
+      case "privacy.suppressed": {
+        this.#updatePrivacyState(msg.data.active, msg.data.active);
+        this.emit("privacySuppressed", msg.data);
+        break;
+      }
+
       case "permissions.status":
       case "permissions.request": {
         const { text_only_safe: _textOnlySafe, ...status } = msg.data;
@@ -4210,14 +4743,7 @@ export class LiveSkydiveHost extends EventEmitter {
         }
 
         if (msg.data.source === "voice") {
-          this.#sendUserCaption(msg.data.text, true, "voice");
-          this.emit("voiceTranscript", msg.data.text);
-          void this.#runLiveTask(msg.data.text, "voice", {
-            fromSpeech: true,
-            allowSpokenReply: true,
-          }).then((res) => {
-            this.emit("turnCompleted", res);
-          });
+          this.#handleFinalVoiceUtterance(msg.data.text);
           break;
         }
 
@@ -4241,18 +4767,21 @@ export class LiveSkydiveHost extends EventEmitter {
         break;
       }
 
+      case "confirm.response": {
+        this.#executor.onConfirmResponse(msg.data);
+        this.emit("confirmResponse", msg.data);
+        break;
+      }
+
       case "ui.action": {
         if (msg.data.action === "stop") {
           this.stopSession("user_stop");
         } else if (msg.data.action === "toggle_mode") {
-          const order: readonly SkydiveSettingsState["mode"][] = [
-            "dry-run",
-            "background",
-            "drive",
-            "guide",
-          ];
-          const idx = order.indexOf(this.#settings.mode);
-          const next = order[(idx + 1) % order.length] ?? "dry-run";
+          const order = ["drive", "guide"] as const;
+          const idx = order.indexOf(
+            this.#settings.mode === "guide" ? "guide" : "drive",
+          );
+          const next = order[(idx + 1) % order.length] ?? "drive";
           this.updateSetting("mode", next);
         }
         const handled = this.emit("uiAction", msg.data);
@@ -4310,12 +4839,24 @@ export class LiveSkydiveHost extends EventEmitter {
     }
 
     const ingested = this.#frameStore.ingestCompanionFrame(meta, jpegBytes);
+    if (
+      !meta.secure_input &&
+      !this.#privacyHoldActive &&
+      !this.#screenSuspended
+    ) {
+      this.#voice.sendVideoFrame(ingested.frame.jpeg, {
+        lumaDiffRatio: ingested.diffRatio,
+      });
+    }
     if (ingested.deduplicated) {
       this.#metrics.recordFrameDeduped();
       return;
     }
 
-    if (!this.#proactiveWatchEnabled && this.#loop.state === "idle") {
+    if (
+      this.#loop.state === "idle" &&
+      (!this.#proactiveWatchEnabled || this.#activeDirectActionCount > 0)
+    ) {
       return;
     }
     this.#triggerRouter.onIngestedFrame(ingested);
@@ -4380,6 +4921,175 @@ export class LiveSkydiveHost extends EventEmitter {
       clearTimeout(this.#speechHoldWatchdogTimer);
       this.#speechHoldWatchdogTimer = undefined;
     }
+    if (this.#speechHoldMaxCapTimer !== undefined) {
+      clearTimeout(this.#speechHoldMaxCapTimer);
+      this.#speechHoldMaxCapTimer = undefined;
+    }
+  }
+
+  #acknowledgeCompanionHoldRelease(speechSeq?: number): void {
+    if (
+      speechSeq !== undefined &&
+      this.#server.isClientConnected &&
+      this.#companionCapabilities.has("speech_hold_v2")
+    ) {
+      this.#speechHoldEpoch += 1;
+      this.#sendComputerHold(false, speechSeq);
+    }
+  }
+
+  #handleFinalVoiceUtterance(rawText: string): void {
+    const now = this.#clock();
+    const trimmed = rawText.trim();
+    this.#logger.info("skydive.voice.final", { text: trimmed });
+    if (!trimmed) {
+      this.#releaseSpeechHold();
+      return;
+    }
+
+    const active = this.#loop.hasActiveTask;
+    const spokenStop = isSpokenStop(trimmed, active);
+    const reply = {
+      lastSayText: this.#lastAgentSayText,
+      lastSayAtMs: this.#lastAgentSayAtMs,
+      nowMs: now,
+    };
+    // Local input hygiene only. A stop or takeover always reaches L0.
+    if (
+      active &&
+      this.#settings.mode === "drive" &&
+      !spokenStop &&
+      controlIntent(trimmed, true)?.kind !== "stop" &&
+      (isRecentAgentSayEcho({ ...reply, transcript: trimmed }) ||
+        (!isAwaitingUserAnswer({
+          ...reply,
+          pendingConfirm: this.#executor.hasPendingConfirmation,
+        }) &&
+          isAmbientBackchannelOrNonCommand(trimmed, true)))
+    ) {
+      this.#metrics.recordVoiceTriage("drop");
+      const windowCutoff = now - 20_000;
+      this.#recentDroppedVoiceTimestamps =
+        this.#recentDroppedVoiceTimestamps.filter((ts) => ts >= windowCutoff);
+      this.#recentDroppedVoiceTimestamps.push(now);
+      if (this.#recentDroppedVoiceTimestamps.length >= 3) {
+        this.#adaptiveHoldBypassUntilMs = now + 20_000;
+      }
+      // Transient UI caption only: zero Vault, ledger, sessionHistory, or memory persistence.
+      this.#sendUserCaption(trimmed, true, "voice");
+      this.#releaseSpeechHold();
+      return;
+    }
+
+    this.#recentDroppedVoiceTimestamps = [];
+    this.#adaptiveHoldBypassUntilMs = 0;
+
+    this.#sendUserCaption(trimmed, true, "voice");
+    this.emit("voiceTranscript", trimmed);
+
+    // Filter echoes locally above. The only submission outcomes are WAIT,
+    // ACT, STOP. A steer reuses the active desktop task, never a motion loop.
+    const taskId = this.#loop.activeTaskId;
+    if (!active && !this.#loop.isSoftPaused) this.#releaseSpeechHold();
+    const scope = () => {
+      const meta = this.#executor.latestFrameMeta;
+      if (
+        !this.#navigation ||
+        !this.#voice.isHandsFree ||
+        this.#settings.mode !== "drive" ||
+        this.#settings.systemPrompt.trim() ||
+        this.#privacyHoldActive ||
+        this.#screenSuspended ||
+        this.#micSuppressed() ||
+        meta?.secure_input ||
+        !meta?.capture_pid
+      )
+        return "";
+      const ax = this.#executor.latestAxElements;
+      // Local equality only. Do not log this key or include it in a JEV request.
+      if (
+        ax &&
+        (ax.target_pid !== meta.capture_pid ||
+          ax.truncated ||
+          ax.elements.some(
+            (e) =>
+              e.in_dialog ||
+              /^(AXSheet|AXDialog|AXPopover|AXMenu)$/u.test(e.role),
+          ))
+      )
+        return "";
+      const windows = ax?.elements
+        .filter((e) => e.role === "AXWindow" || e.role === "AXWebArea")
+        .map((e) => [e.ax_identifier, e.name, e.bounds]);
+      return JSON.stringify([
+        this.#sessionId,
+        meta.frame_gen,
+        meta.capture_pid,
+        meta.display_id,
+        windows,
+      ]);
+    };
+
+    this.#triggerRouter.routeFinal(
+      trimmed,
+      scope,
+      this.#navigation?.score,
+      (decision) => {
+        if (taskId !== this.#loop.activeTaskId) {
+          // Never apply delayed speech to a task that acquired control later.
+          if (!this.#loop.hasActiveTask) this.#releaseSpeechHold();
+          return;
+        }
+        this.#logger.info("skydive.live.submission", { kind: decision.kind });
+        if (decision.kind === "STOP") {
+          this.#metrics.recordVoiceTriage("stop");
+          this.#directActionAbort?.abort();
+          if (decision.takeover) {
+            void this.#loop.stop("user_takeover");
+            this.#releaseSpeechHold();
+          } else this.stopSession("user_stop");
+          return;
+        }
+        if (
+          decision.kind === "ACT" &&
+          active &&
+          this.#settings.mode === "drive" &&
+          !this.#loop.handlesControlPartial(decision.text) &&
+          !this.#executor.hasHeldInput
+        ) {
+          // Revoke the previous step before waking any buffered command.
+          this.#liveSpeechEpoch++;
+          if (this.#loop.amendActiveTask(decision.text, now)) {
+            this.#metrics.recordVoiceTriage("steer");
+            this.#releaseSpeechHold();
+            return;
+          }
+        }
+        if (active || this.#loop.isSoftPaused) {
+          this.#loop.interruptControl();
+          void this.#loop.interruptForVoice();
+          this.#releaseSpeechHold();
+        }
+        if (decision.kind === "WAIT") {
+          this.#server.sendJson("computer.label.updated", {
+            state: "listening",
+            label:
+              decision.pending === "query"
+                ? "请继续说搜索词"
+                : "请再说一次完整指令",
+          });
+          return;
+        }
+        this.#metrics.recordVoiceTriage("new_task");
+        void this.#runLiveTask(decision.text, "voice", {
+          fromSpeech: true,
+          allowSpokenReply: true,
+        }).then((res) => {
+          this.emit("turnCompleted", res);
+        });
+      },
+      spokenStop,
+    );
   }
 
   #holdForSpeech(speechSeq?: number): void {
@@ -4387,17 +5097,58 @@ export class LiveSkydiveHost extends EventEmitter {
     if (this.#resolvedVoiceSttMode() === "server")
       this.#triggerRouter.onSpeechHold();
     else this.#triggerRouter.onUtteranceStart();
+    if (this.#settings.mode === "guide") {
+      // Guide mode is read-only (zero pointer/keyboard actuation), so never lock computer hold.
+      this.#acknowledgeCompanionHoldRelease(speechSeq);
+      return;
+    }
+    const now = this.#clock();
+    if (
+      this.#loop.hasActiveTask &&
+      this.#settings.mode === "drive" &&
+      !this.#loop.controlActive &&
+      !this.#executor.hasHeldInput &&
+      this.#fastStepInFlightActions === 0 &&
+      now < this.#adaptiveHoldBypassUntilMs
+    ) {
+      this.#metrics.recordSpeechHoldBypass();
+      this.#logger.info("skydive.voice.speech_hold_bypassed", {
+        speechSeq,
+        bypassUntilMs: this.#adaptiveHoldBypassUntilMs,
+      });
+      this.#acknowledgeCompanionHoldRelease(speechSeq);
+      return;
+    }
     this.#triggerRouter.setUserSpeaking(true);
     if (this.isRunning) {
       this.#loop.softPause(true);
     }
     this.#speechHoldEpoch += 1;
     this.#speechHeld = true;
+    this.#speechHoldStartedAtMs = now;
     if (speechSeq !== undefined) {
       this.#pendingSpeechSeq = speechSeq;
     }
     this.#sendComputerHold(true, this.#pendingSpeechSeq);
     this.#clearSpeechHoldWatchdog();
+
+    // Hard 2.5 s per-utterance hold cap (F6) so continuous room/TV audio can
+    // never starve an active Drive task indefinitely.
+    const capEpoch = this.#speechHoldEpoch;
+    const capTimer = setTimeout(() => {
+      this.#speechHoldMaxCapTimer = undefined;
+      if (this.#speechHoldEpoch !== capEpoch || !this.#speechHeld) {
+        return;
+      }
+      this.#logger.info("skydive.voice.speech_hold_cap_released", {
+        speechSeq,
+        holdEpoch: capEpoch,
+      });
+      this.#releaseSpeechHold();
+    }, 2_500);
+    capTimer.unref?.();
+    this.#speechHoldMaxCapTimer = capTimer;
+
     // In server-STT mode (Silero neural VAD on host + RMS VAD on companion),
     // a brief non-speech sound (mouse click, breath, desk noise) can trip the
     // companion's RMS detector and lock `speech_hold_v2` while Silero rightly
@@ -4596,6 +5347,11 @@ export class LiveSkydiveHost extends EventEmitter {
 
   #releaseSpeechHold(): void {
     this.#clearSpeechHoldWatchdog();
+    if (this.#speechHoldStartedAtMs !== undefined) {
+      const heldMs = Math.max(0, this.#clock() - this.#speechHoldStartedAtMs);
+      this.#speechHoldStartedAtMs = undefined;
+      this.#metrics.recordSpeechHoldDuration(heldMs);
+    }
     this.#triggerRouter.setUserSpeaking(false);
     this.#triggerRouter.setAsrInFlight(false);
     this.#loop.softPause(false);
@@ -4971,6 +5727,8 @@ export class LiveSkydiveHost extends EventEmitter {
   #dispatchSay(text: string, speak: boolean): void {
     const trimmed = text.trim();
     if (!trimmed) return;
+    this.#lastAgentSayText = trimmed;
+    this.#lastAgentSayAtMs = this.#clock();
     const shouldSpeak = Boolean(
       speak &&
         this.#settings.spokenRepliesEnabled &&

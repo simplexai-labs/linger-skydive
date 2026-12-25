@@ -4,7 +4,13 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { scanDirectoryForForbiddenTokens } from "../scripts/check-brand.mjs";
+import {
+  FORBIDDEN_FINGERPRINT_SHA256,
+  FORBIDDEN_TOKEN_SHA256,
+  normalizeSentenceFingerprint,
+  scanDirectoryForForbiddenTokens,
+  sha256Hex,
+} from "../scripts/check-brand.mjs";
 
 const repoRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -28,111 +34,135 @@ afterEach(() => {
   }
 });
 
-describe("check:brand hygiene gate", () => {
-  it("catches injected forbidden tokens case-insensitively with exact file and line number", () => {
+describe("check:brand SHA-256 & sentence-fingerprint full-repo hygiene gate", () => {
+  it("validates built-in SHA-256 hash tables contain valid 64-hex digests with zero plaintext", () => {
+    expect(FORBIDDEN_TOKEN_SHA256.size).toBeGreaterThanOrEqual(16);
+    expect(FORBIDDEN_FINGERPRINT_SHA256.size).toBeGreaterThanOrEqual(7);
+    for (const digest of FORBIDDEN_TOKEN_SHA256) {
+      expect(digest).toMatch(/^[0-9a-f]{64}$/);
+    }
+    for (const digest of FORBIDDEN_FINGERPRINT_SHA256) {
+      expect(digest).toMatch(/^[0-9a-f]{64}$/);
+    }
+  });
+
+  it("catches SHA-256 token digests, compound subwindows, and sentence fingerprints across full-repo directories", () => {
     const tmpRoot = createTempWorkspace();
-    const pkgDir = path.join(tmpRoot, "packages", "core", "src");
-    mkdirSync(pkgDir, { recursive: true });
+    const dirs = [
+      path.join(tmpRoot, "packages", "core", "src"),
+      path.join(tmpRoot, "benchmarks", "harness"),
+      path.join(tmpRoot, "docs"),
+      path.join(tmpRoot, "skills", "demo"),
+    ];
+    for (const d of dirs) {
+      mkdirSync(d, { recursive: true });
+    }
 
-    const tokenA = ["Mini", "Skydive"].join("");
-    const tokenB = ["X-Sky", "Dive-Session-Id"].join("").toLowerCase();
-    const tokenC = ["CONTEXT_", "32K_SLIDE"].join("");
-    const tokenD = ["skydive", "_agent"].join("").toUpperCase();
-    const tokenE = ["mig", "-nju"].join("");
+    const tokenAlpha = "syntheticbrandalpha";
+    const tokenBeta = "x-synthetic-session-id";
+    const legacySentence =
+      "Synthetic legacy sentence fingerprint that must never appear in cleanroom source";
 
-    const sampleFile = path.join(pkgDir, "sample.ts");
+    const hashAlpha = sha256Hex(tokenAlpha);
+    const hashBeta = sha256Hex(tokenBeta);
+    const fpHash = sha256Hex(normalizeSentenceFingerprint(legacySentence));
+
     writeFileSync(
-      sampleFile,
-      [
-        "export const cleanLine = true;",
-        `// leaked reference to ${tokenA} here`,
-        `export const header = "${tokenB}";`,
-        `export const mode = "${tokenC}";`,
-        `export const legacy = "${tokenD}";`,
-        `export const org = "${tokenE}";`,
-      ].join("\n"),
+      path.join(tmpRoot, "README.md"),
+      `# Project\nContains compound Prefix${tokenAlpha}OverlayApp identifier.\n`,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(tmpRoot, "benchmarks", "harness", "eval.ts"),
+      `export const hdr = "${tokenBeta.toUpperCase()}";\n`,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(tmpRoot, "docs", "guide.md"),
+      `"${legacySentence}!"\n`,
+      "utf8",
+    );
+    writeFileSync(
+      path.join(tmpRoot, "skills", "demo", `${tokenAlpha}-helper.md`),
+      "clean body\n",
       "utf8",
     );
 
-    const result = scanDirectoryForForbiddenTokens(tmpRoot);
+    const result = scanDirectoryForForbiddenTokens(tmpRoot, {
+      tokenHashes: [hashAlpha, hashBeta],
+      subwindowLengths: [tokenAlpha.length, tokenBeta.length],
+      fingerprintHashes: [fpHash],
+    });
+
     expect(result.ok).toBe(false);
-    expect(result.violations).toHaveLength(5);
-    expect(result.violations[0]).toMatchObject({
-      file: "packages/core/src/sample.ts",
-      line: 2,
-      token: ["mini", "skydive"].join(""),
-    });
-    expect(result.violations[1]).toMatchObject({
-      file: "packages/core/src/sample.ts",
-      line: 3,
-      token: ["X-Sky", "Dive-Session-Id"].join(""),
-    });
-    expect(result.violations[2]).toMatchObject({
-      file: "packages/core/src/sample.ts",
-      line: 4,
-      token: ["CONTEXT_", "32K_SLIDE"].join(""),
-    });
-    expect(result.violations[3]).toMatchObject({
-      file: "packages/core/src/sample.ts",
-      line: 5,
-      token: ["skydive", "_agent"].join(""),
-    });
-    expect(result.violations[4]).toMatchObject({
-      file: "packages/core/src/sample.ts",
-      line: 6,
-      token: ["mig", "-nju"].join(""),
-    });
+    expect(result.violations).toEqual([
+      expect.objectContaining({
+        file: "benchmarks/harness/eval.ts",
+        line: 1,
+        token: `sha256:${hashBeta.slice(0, 16)}`,
+      }),
+      expect.objectContaining({
+        file: "docs/guide.md",
+        line: 1,
+        token: `fingerprint:${fpHash.slice(0, 16)}`,
+      }),
+      expect.objectContaining({
+        file: "README.md",
+        line: 2,
+        token: `sha256:${hashAlpha.slice(0, 16)}`,
+      }),
+      expect.objectContaining({
+        file: `skills/demo/${tokenAlpha}-helper.md`,
+        line: 0,
+        token: `sha256:${hashAlpha.slice(0, 16)}`,
+      }),
+    ]);
   });
 
-  it("skips node_modules, .build, dist, .git, binary files, and self-excluded gate files", () => {
+  it("skips node_modules, .build, dist, target, dist-bundles, .git, .worktrees, and binary files", () => {
     const tmpRoot = createTempWorkspace();
-    const token = ["Mini", "Skydive"].join("");
+    const banned = "syntheticbannedtoken";
+    const bannedHash = sha256Hex(banned);
 
     for (const skippedDir of [
       "packages/node_modules/pkg",
       "native/.build/debug",
       "packages/dist",
+      "native/windows/target/release",
+      "dist-bundles/v0.3.0",
       "scripts/.git",
+      ".worktrees/old-branch",
     ]) {
       const fullDir = path.join(tmpRoot, skippedDir);
       mkdirSync(fullDir, { recursive: true });
-      writeFileSync(path.join(fullDir, "ignored.txt"), token, "utf8");
+      writeFileSync(path.join(fullDir, "ignored.txt"), banned, "utf8");
     }
 
     mkdirSync(path.join(tmpRoot, "packages", "assets"), { recursive: true });
     writeFileSync(
       path.join(tmpRoot, "packages", "assets", "blob.bin"),
-      Buffer.concat([Buffer.from([0x00, 0x01, 0x02]), Buffer.from(token)]),
+      Buffer.concat([Buffer.from([0x00, 0x01, 0x02]), Buffer.from(banned)]),
     );
     writeFileSync(
       path.join(tmpRoot, "packages", "assets", "icon.png"),
-      token,
+      banned,
       "utf8",
     );
 
-    mkdirSync(path.join(tmpRoot, "scripts"), { recursive: true });
-    writeFileSync(
-      path.join(tmpRoot, "scripts", "check-brand.mjs"),
-      token,
-      "utf8",
-    );
-    mkdirSync(path.join(tmpRoot, "tests"), { recursive: true });
-    writeFileSync(
-      path.join(tmpRoot, "tests", "brand-gate.test.ts"),
-      token,
-      "utf8",
-    );
-
-    const result = scanDirectoryForForbiddenTokens(tmpRoot);
+    const result = scanDirectoryForForbiddenTokens(tmpRoot, {
+      tokenHashes: [bannedHash],
+      subwindowLengths: [banned.length],
+    });
     expect(result).toEqual({ ok: true, violations: [] });
   });
 
-  it("exits non-zero when invoked as a CLI on a violating directory", () => {
+  it("exits non-zero when invoked as a CLI on a directory containing a forbidden brand hash", () => {
     const tmpRoot = createTempWorkspace();
     mkdirSync(path.join(tmpRoot, "packages"), { recursive: true });
+    const retiredPkg = ["@open", "skydive"].join("-");
     writeFileSync(
       path.join(tmpRoot, "packages", "leak.ts"),
-      `const x = "${["mini", "skydive"].join("")}";\n`,
+      `import "${retiredPkg}/core";\n`,
       "utf8",
     );
 
@@ -153,7 +183,7 @@ describe("check:brand hygiene gate", () => {
     expect(stderrText).toContain("packages/leak.ts:1");
   });
 
-  it("returns ok: true with 0 violations on the actual worktree root", () => {
+  it("returns ok: true with 0 violations across the entire repository root (including check-brand & brand-gate themselves)", () => {
     const result = scanDirectoryForForbiddenTokens(repoRoot);
     expect(result).toEqual({ ok: true, violations: [] });
   });

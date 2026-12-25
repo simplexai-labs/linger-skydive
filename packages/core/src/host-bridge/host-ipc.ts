@@ -470,6 +470,22 @@ export async function startHostIpcServer(
   const unsubscribeStatus = engine.onStatus(() => {
     pushStatus();
   });
+  const onConfirmRequested = (data: unknown): void => {
+    if (!active || active.destroyed) return;
+    sendLine(active, {
+      event: "event.confirm_requested",
+      data,
+    });
+  };
+  const onConfirmResolved = (data: unknown): void => {
+    if (!active || active.destroyed) return;
+    sendLine(active, {
+      event: "event.confirm_resolved",
+      data,
+    });
+  };
+  engine.on("confirmRequested", onConfirmRequested);
+  engine.on("confirmResolved", onConfirmResolved);
 
   const handleRequest = async (
     sock: Socket,
@@ -574,8 +590,52 @@ export async function startHostIpcServer(
           });
           return;
         }
+        case "confirm.respond": {
+          const confirmId =
+            typeof params.confirmId === "string" ? params.confirmId.trim() : "";
+          if (!confirmId) {
+            sendLine(sock, { id, ok: false, error: "confirm_id_required" });
+            return;
+          }
+          const approved = params.approved === true;
+          const applied = engine.respondToConfirmation(confirmId, approved);
+          sendLine(sock, { id, ok: true, result: { applied } });
+          return;
+        }
         case "permissions.query": {
           sendLine(sock, { id, ok: true, result: engine.getPermissions() });
+          return;
+        }
+        case "timeline.recall": {
+          const recalled = engine.recallTimeline({
+            ...(typeof params.query === "string"
+              ? { query: params.query }
+              : {}),
+            ...(typeof params.keyword === "string"
+              ? { keyword: params.keyword }
+              : {}),
+            ...(typeof params.lastSeconds === "number"
+              ? { lastSeconds: params.lastSeconds }
+              : {}),
+            ...(typeof params.start === "number" ||
+            typeof params.start === "string"
+              ? { start: params.start }
+              : {}),
+            ...(typeof params.end === "number" || typeof params.end === "string"
+              ? { end: params.end }
+              : {}),
+            ...(typeof params.maxFrames === "number"
+              ? { maxFrames: params.maxFrames }
+              : {}),
+            ...(typeof params.maxChars === "number"
+              ? { maxChars: params.maxChars }
+              : {}),
+            ...(typeof params.maxEntries === "number"
+              ? { maxEntries: params.maxEntries }
+              : {}),
+            includeFrameBase64: params.includeFrameBase64 === true,
+          });
+          sendLine(sock, { id, ok: true, result: recalled });
           return;
         }
         case "permissions.request": {
@@ -669,6 +729,8 @@ export async function startHostIpcServer(
     }
   } catch (error) {
     unsubscribeStatus();
+    engine.off("confirmRequested", onConfirmRequested);
+    engine.off("confirmResolved", onConfirmResolved);
     server.close();
     rmSync(location.dirPath, { recursive: true, force: true });
     throw error;
@@ -687,6 +749,8 @@ export async function startHostIpcServer(
       if (closed) return;
       closed = true;
       unsubscribeStatus();
+      engine.off("confirmRequested", onConfirmRequested);
+      engine.off("confirmResolved", onConfirmResolved);
       for (const client of clients) client.destroy();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       rmSync(location.dirPath, { recursive: true, force: true });

@@ -12,10 +12,10 @@ From the checkout, run the following commands.
 pnpm install --frozen-lockfile
 pnpm build
 bash scripts/package-macos-app.sh --profile standalone --out native/macos/.build/staged --verify
-pnpm open-skydive serve \
+pnpm linger-skydive serve \
   --provider codex-cli --model gpt-6.3-astra --mode guide \
   --launcher-shortcut Command+Shift+Space \
-  --launch native/macos/.build/staged/OpenSkydiveOverlay.app
+  --launch native/macos/.build/staged/LingerSkydiveOverlay.app
 ```
 
 Use an existing signed-in Codex CLI session. See [the adapter guide](codex-adapter.md) for configuration.
@@ -26,8 +26,8 @@ The standalone profile uses system dictation. The desktop acceptance profile als
 - `--launch` starts a companion, passes the control token through a pipe and reports readiness after authentication.
 - Omit `--launch` for a server managed by another host. Set `SKYDIVE_SETTINGS_ENABLED=1` to enable the separate settings socket in that configuration.
 - `--launcher-shortcut` overrides `SKYDIVE_LAUNCHER_SHORTCUT`. The default is Option+Space. Use distinct shortcuts when comparing two clients.
-- By default, the CLI restores tasks and pending actions from `~/Library/Application Support/OpenSkydive/skydive-account/`.
-- Set `SKYDIVE_STORAGE_PATH` to a private directory to use another profile. Keep the same override to reopen a previous directory such as `OpenSkydive/local`.
+- By default, the CLI restores tasks and pending actions from `~/Library/Application Support/LingerSkydive/skydive-account/`.
+- Set `SKYDIVE_STORAGE_PATH` to a private directory to use another profile. Keep the same override to reopen a previous directory such as `LingerSkydive/local`.
 - Set `SKYDIVE_STORAGE_PATH=:memory:` or an explicit empty value to keep session data in memory for this process only.
 - Use `--review-pending` with the same directory if an earlier action has an unknown result. Check the target application before answering yes or no.
 - Ctrl+C shuts down the host and the companion it launched.

@@ -19,7 +19,7 @@ import {
   supportsCodexCommandStream,
 } from "./index.js";
 
-describe("@open-skydive/core self-check", () => {
+describe("@linger-skydive/core self-check", () => {
   it("encodes and decodes binary frames and enforces DisplayFrameFence", () => {
     const encoded = encodeBinaryFrame(
       BINARY_KIND_JPEG,

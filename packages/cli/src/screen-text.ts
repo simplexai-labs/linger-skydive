@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import type { ScreenTextLookup } from "@open-skydive/core";
+import type { ScreenTextLookup } from "@linger-skydive/core";
 
 // Same signed companion, no new capture. Input and output stay on local pipes.
 // Never include a screenshot, user text, or OCR result in process arguments.

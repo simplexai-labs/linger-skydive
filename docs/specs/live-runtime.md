@@ -56,8 +56,8 @@ helper; changing the UDS wire protocol.
 
 ## 2. Package layout
 
-New code lives in `packages/core/src/live/` (inside `@open-skydive/core` so the
-existing `linger` sync pipeline `scripts/sync-open-skydive.mjs` carries it with
+New code lives in `packages/core/src/live/` (inside `@linger-skydive/core` so the
+existing `linger` sync pipeline `scripts/sync-linger-skydive.mjs` carries it with
 no new package plumbing). Exported from `packages/core/src/index.ts` as
 `live/*`.
 
@@ -217,8 +217,8 @@ violet, white, ink.
    `W×H` is stated in each turn; a red crosshair on post-action screenshots
    marks where the last pointer action landed—use it to correct misses.
 4. Act on what is visible; don't re-navigate if the target is visible.
-5. Two modes selected by the tag at the top of the last user turn:
-   * `[MODE: FAST_ACTION]` — output **only** command lines of §5 (no prose,
+5. Two gears selected by the tag at the top of the last user turn:
+   * `[GEAR: REFLEX]` — output **only** command lines of §5 (no prose,
      no fences). Grammar list with one-line semantics. OS tips (use
      `open_app` / `open_url` directly; keep waits 300–1500 ms). Don't guess
      unverified URLs/paths. Questions answerable from the screen → `say` +
@@ -226,10 +226,10 @@ violet, white, ink.
      Destructive/irreversible actions (delete, send, pay, purchase, submit
      forms with personal data) require a `say` asking for confirmation first
      unless the user explicitly asked for that exact action.
-   * `[MODE: SLOW_REFLECT]` — think briefly, output **only** a JSON object
-     `{ "task_completed": bool, "should_continue": bool, "next_action_plan": string }`.
-     `next_action_plan` may be a concrete plan for the next fast burst, may
-     start with a `say "…"` line for the user, or may be a tool directive:
+   * `[GEAR: ARBITER]` — think briefly, output **only** a JSON object
+     `{ "goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string }`.
+     `next_plan` may be a concrete plan for the next reflex burst, may
+     start with a `say "…"` line for the user, or may be a probe directive:
      `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` |
      `recall_history turns A-B` | `recall_history seq A-B` | `run_shell <cmd>`.
 6. Proactive mode: when a turn is triggered by a screen change, report only if
@@ -246,7 +246,7 @@ time with ms):
 | after slow decision | `Goal`, resolution, step, "screen updated while planning" note if frames were captured, live notes, `Execute the planner's next_action_plan: …`, recalled excerpts block if any |
 | speculative (partial speech) | trigger = partial speech, partial text so far, resolution; ask for ONE safe action or `noop` |
 | proactive watch | trigger = screen change with changed-area %, active watch list, ask to compare with previous screenshots |
-| slow reflect | `[MODE: SLOW_REFLECT]`, goal, step, executed lines with timestamps and ok/error, post-action frame seq + resolution, warnings (loop / stale frame / fast gave up), history time range and tool list, JSON contract |
+| arbiter reflect | `[GEAR: ARBITER]`, goal, step, executed lines with timestamps and ok/error, post-action frame seq + resolution, warnings (loop / stale frame / reflex gave up), history time range and probe list, JSON contract |
 
 ---
 
@@ -798,7 +798,7 @@ Swift companion changes.
     second model round-trip).
 * **`live/prompts.ts`**:
   * Document `hold_key KEY MS`, `key_down KEY`, and `key_up KEY` in the
-    `[MODE: FAST_ACTION]` command reference.
+    `[GEAR: REFLEX]` command reference.
 
 ### 20.3 Static-Screen Post-Hibernation Fresh Frame (`computer.inspect.request`)
 * When `SCStream` wakes from idle hibernation onto a static desktop, macOS

@@ -265,6 +265,8 @@ export interface LiveSkydiveHostOptions extends AccountStorageOptions {
   readonly allowHardwareVerifiedSpeakerFullDuplex?: boolean;
   /** Optional controlled shell runner for Slow Gear (e.g. `createSafeBashRunner()` in standalone mode). */
   readonly shellRunner?: LiveShellRunner;
+  /** Enable `linger-blob://<sha24>` session frame deduplication against a `linger-skydive dedup-gateway`. */
+  readonly frameDedup?: boolean;
   /** Execute `open_app` / `open_url` directly on macOS Host (defaults true for real UDS companion on darwin). */
   readonly enableHostDirectOpen?: boolean;
   /** Fall back to macOS `screencapture` if companion hasn't delivered a frame yet (defaults true for real UDS companion on darwin). */

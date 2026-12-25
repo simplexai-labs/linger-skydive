@@ -5,7 +5,7 @@
  *   <out>/
  *   ├── manifest.json
  *   ├── runtime/
- *   │   └── open-skydive.mjs        # Self-contained ESM bundle (core + cli + jpeg-js)
+ *   │   └── linger-skydive.mjs      # Self-contained ESM bundle (core + cli + jpeg-js)
  *   └── native/
  *       ├── LingerSkydive.app/      # darwin-arm64 / darwin-x64
  *       └── skydive-helper.exe      # win32-x64
@@ -108,7 +108,7 @@ function loadEsbuild() {
     }
   }
   throw new Error(
-    "esbuild is required to bundle runtime/open-skydive.mjs (install esbuild or set ESBUILD_PATH)",
+    "esbuild is required to bundle runtime/linger-skydive.mjs (install esbuild or set ESBUILD_PATH)",
   );
 }
 
@@ -132,7 +132,7 @@ function sha256File(filePath) {
 async function bundleRuntime(runtimeDir) {
   mkdirSync(runtimeDir, { recursive: true });
   const esbuild = loadEsbuild();
-  const outFile = path.join(runtimeDir, "open-skydive.mjs");
+  const outFile = path.join(runtimeDir, "linger-skydive.mjs");
 
   await esbuild.build({
     entryPoints: [path.join(ROOT, "packages/cli/src/cli.ts")],
@@ -171,12 +171,15 @@ function stageNative(opts, nativeDir) {
         `staged-${opts.target}`,
       );
       if (!opts.skipNativeBuild) {
+        const macArch = opts.target === "darwin-x64" ? "x86_64" : "arm64";
         execFileSync(
           "bash",
           [
             path.join(ROOT, "scripts/package-macos-app.sh"),
             "--profile",
             "linger",
+            "--arch",
+            macArch,
             "--out",
             stagedOut,
             "--verify",
@@ -299,7 +302,7 @@ async function main() {
     target: opts.target,
     builtAt: new Date().toISOString(),
     runtime: {
-      entry: "runtime/open-skydive.mjs",
+      entry: "runtime/linger-skydive.mjs",
       sha256: sha256File(bundleFile),
     },
     native: nativeMeta,
@@ -325,7 +328,7 @@ async function main() {
     if (report.ok !== true || !Array.isArray(report.checks) || report.checks.length === 0) {
       throw new Error(`Standalone bundle "${cmd}" failed: ${raw}`);
     }
-    console.log(`[smoke] open-skydive.mjs ${cmd}: ok (${report.checks.length} checks)`);
+    console.log(`[smoke] linger-skydive.mjs ${cmd}: ok (${report.checks.length} checks)`);
   }
 
   if (opts.makeArchive) {

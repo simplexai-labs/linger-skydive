@@ -487,6 +487,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
     public let inputFocus: ElementRef?
     public let target: CommandTargetPoint?
     public let endTarget: CommandTargetPoint?
+    public let waypoints: [CommandTargetPoint]?
     public let clickCount: Int?
     public let readLabelsAfter: Bool?
 
@@ -498,6 +499,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         case inputFocus = "input_focus"
         case target
         case endTarget = "end_target"
+        case waypoints
         case clickCount = "click_count"
         case readLabelsAfter = "read_labels_after"
     }
@@ -510,6 +512,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         inputFocus: ElementRef? = nil,
         target: CommandTargetPoint? = nil,
         endTarget: CommandTargetPoint? = nil,
+        waypoints: [CommandTargetPoint]? = nil,
         clickCount: Int? = nil,
         readLabelsAfter: Bool? = nil
     ) {
@@ -520,6 +523,7 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         self.inputFocus = inputFocus
         self.target = target
         self.endTarget = endTarget
+        self.waypoints = waypoints
         self.clickCount = clickCount
         self.readLabelsAfter = readLabelsAfter
     }

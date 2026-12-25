@@ -18,6 +18,7 @@ import {
 } from "./decision-cascade.js";
 import type { VoiceLaunch } from "../voice/launch-guard.js";
 import type { ResolvedCoordinateSpace } from "../display/composition.js";
+import type { SkydiveMode } from "../protocol/types.js";
 import {
   SignatureWindow,
   commandSignature,
@@ -40,6 +41,7 @@ import {
 } from "./ledger.js";
 import { clampWaitMs, resolveLiveParams, type LiveParams } from "./params.js";
 import {
+  MODE_FAST,
   afterSlowTurn,
   buildLiveSystemPrompt,
   commandFirstHistory,
@@ -57,6 +59,7 @@ import {
 import {
   SlowGear,
   sanitizeSlowPlanForFastGear,
+  type LiveRoiInspector,
   type LiveShellRunner,
   type LiveWatchCleanupResult,
 } from "./slow-gear.js";
@@ -111,10 +114,12 @@ export interface LiveLoopOptions {
   readonly systemPrompt?: string;
   readonly ledger?: LiveLedger;
   readonly history?: LiveHistory;
+  readonly ownsHistory?: boolean;
   readonly historyOptions?: LiveHistoryOptions;
   readonly slowGear?: SlowGear;
   readonly sessionDir?: string;
   readonly shellRunner?: LiveShellRunner;
+  readonly inspectRoi?: LiveRoiInspector;
   readonly parserFactory?: LiveGrammarParserFactory;
   readonly params?: Partial<LiveParams>;
   readonly metrics?: LiveMetricsSink;
@@ -128,6 +133,13 @@ export interface LiveLoopOptions {
   readonly onSoftPauseAutoResume?: () => void;
   /** Coordinate space emitted by the planner (`"pixels"` or `"norm1000"`). Defaults to `"pixels"`. */
   readonly getCoordinateSpace?: () => ResolvedCoordinateSpace;
+  /** Active surface operating mode (`"drive"` | `"guide"` | `"dry-run"`). */
+  readonly getMode?: () => SkydiveMode;
+  /** Synchronous `<0.1ms` safety check for speculative partial-speech left-clicks. */
+  readonly assessSpeculativeClick?: (
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+  ) => boolean;
 }
 
 interface ActiveRunHandle {
@@ -419,6 +431,8 @@ export class LiveLoop {
 
   #liveFrames: LiveFrame[] = [];
   #liveNotes: string[] = [];
+  #goalRevision = 0;
+  #goalAmendments: Array<{ readonly text: string; readonly ts: number }> = [];
   #hasPendingLiveSpeech = false;
   #lastLiveFrameAt = Number.NEGATIVE_INFINITY;
   #waitWaker: ((signal: WaitWakeSignal) => void) | undefined;
@@ -433,6 +447,10 @@ export class LiveLoop {
   #softPauseWaiters = new Set<() => void>();
   readonly #onSoftPauseAutoResume: (() => void) | undefined;
   readonly #getCoordinateSpace: () => ResolvedCoordinateSpace;
+  readonly #getMode: () => SkydiveMode;
+  readonly #assessSpeculativeClick:
+    | ((cmd: LiveCommand, frame: LiveFrame | undefined) => boolean)
+    | undefined;
 
   #maxModelLenChecked = false;
   #lastCommittedFrame: LiveFrame | undefined;
@@ -456,6 +474,8 @@ export class LiveLoop {
     this.#customSampleMotion = options.sampleMotion;
     this.#onSoftPauseAutoResume = options.onSoftPauseAutoResume;
     this.#getCoordinateSpace = options.getCoordinateSpace ?? (() => "pixels");
+    this.#getMode = options.getMode ?? (() => "drive");
+    this.#assessSpeculativeClick = options.assessSpeculativeClick;
     this.#isRemoteEndpoint = options.isRemoteEndpoint ?? false;
     this.#parserFactory =
       options.parserFactory ?? (() => createLiveGrammarParser());
@@ -484,7 +504,7 @@ export class LiveLoop {
 
     if (options.history) {
       this.#history = options.history;
-      this.#ownsHistory = false;
+      this.#ownsHistory = options.ownsHistory === true;
     } else {
       this.#history = new LiveHistory({
         ...options.historyOptions,
@@ -506,9 +526,13 @@ export class LiveLoop {
         ...(options.shellRunner !== undefined
           ? { shellRunner: options.shellRunner }
           : {}),
+        ...(options.inspectRoi !== undefined
+          ? { inspectRoi: options.inspectRoi }
+          : {}),
         ...(this.#metrics !== undefined ? { metrics: this.#metrics } : {}),
         clock: this.#clock,
         getCoordinateSpace: this.#getCoordinateSpace,
+        getMode: this.#getMode,
       });
   }
 
@@ -534,6 +558,20 @@ export class LiveLoop {
 
   get isSoftPaused(): boolean {
     return this.#softPaused;
+  }
+
+  get activeTaskId(): string | undefined {
+    return this.#activeRun?.kind === "task"
+      ? this.#activeRun.taskId
+      : undefined;
+  }
+
+  get hasActiveTask(): boolean {
+    return this.#activeRun?.kind === "task";
+  }
+
+  get activeGoalAmendments(): readonly string[] {
+    return this.#goalAmendments.map((item) => item.text);
   }
 
   get consecutiveWatchNoops(): number {
@@ -704,6 +742,29 @@ export class LiveLoop {
   }
 
   /**
+   * Appends a mid-task spoken steering update to the active task's goal ledger
+   * without cancelling or superseding the running `taskId`, while leaving the
+   * session System Prompt byte-constant for 100% prefix-cache preservation.
+   */
+  amendActiveTask(text: string, ts = this.#clock()): boolean {
+    if (this.#closed || this.#activeRun?.kind !== "task") {
+      return false;
+    }
+    const trimmed = text.trim();
+    if (!trimmed) return false;
+    this.#goalRevision++;
+    this.#goalAmendments.push({ text: trimmed, ts });
+    if (this.#goalAmendments.length > 6) {
+      this.#goalAmendments.splice(0, this.#goalAmendments.length - 6);
+    }
+    this.#history.recordUserInput(trimmed, "voice", ts);
+    this.pushLive({
+      speech: `[Live mic, speaker unverified] "${trimmed}" — honor this if it updates or answers the active desktop task; if it is unrelated side chatter, disregard it and proceed with the current goal.`,
+    });
+    return true;
+  }
+
+  /**
    * Records a zero-model speculative instant action (`open_app` / `open_url` / `clear`)
    * executed during partial speech so the shared KV-cache ledger stays coherent
    * and a matching standalone final utterance completes immediately without
@@ -741,7 +802,7 @@ export class LiveLoop {
     }
     this.#lastActionFinishedAt = actionRes.finishedAt;
     const userNote = [
-      "[MODE: FAST_ACTION]",
+      MODE_FAST,
       "Trigger: partial_speech (instant action)",
       `Partial user speech: ${cleaned || command.raw}`,
     ].join("\n");
@@ -1346,6 +1407,7 @@ export class LiveLoop {
     const signal = handle.abortController.signal;
     const startedAt = this.#clock();
     const watchGenAtStart = this.#watchGeneration;
+    this.#goalAmendments = [];
 
     this.#liveFrames = [];
     this.#liveNotes = [];
@@ -1666,6 +1728,7 @@ export class LiveLoop {
       partial: partialText,
       frame: toFrameDims(frame),
       coordinateSpace: this.#getCoordinateSpace(),
+      surfaceMode: this.#getMode(),
     });
 
     const stepRes = await this.#runFastStep({
@@ -1753,6 +1816,7 @@ export class LiveLoop {
       watches: watchesSnapshot,
       frame: toFrameDims(frame),
       coordinateSpace: this.#getCoordinateSpace(),
+      surfaceMode: this.#getMode(),
     });
 
     const stepRes = await this.#runFastStep({
@@ -1893,8 +1957,9 @@ export class LiveLoop {
     const inactive =
       this.#closed ||
       handle !== this.#activeRun ||
-      !this.#authority.accepts(handle.epoch, signal) ||
-      (!!this.#cascade && (this.#softPaused || this.#hasPendingLiveSpeech));
+      !this.#authority.accepts(handle.epoch, signal);
+    const speechInterrupt =
+      !!this.#cascade && (this.#softPaused || this.#hasPendingLiveSpeech);
     const changed =
       !!this.#cascade &&
       isLiveGuiCommand(command) &&
@@ -1902,12 +1967,16 @@ export class LiveLoop {
         latest?.secureInput ||
         (frame && latest && !sameSurface(frame, latest)) ||
         (stillBound && !stillBound()));
-    if (inactive || changed) {
+    if (inactive || speechInterrupt || changed) {
       const now = this.#clock();
       return {
         command,
         ok: false,
-        error: inactive ? "control_interrupted" : "control_target_changed",
+        error: inactive
+          ? "control_interrupted"
+          : speechInterrupt
+            ? "preempted:live_speech_interrupt"
+            : "control_target_changed",
         startedAt: now,
         finishedAt: now,
       };
@@ -2078,10 +2147,12 @@ export class LiveLoop {
     let consecutiveStaleContextSteps = 0;
     let firstStepTtftMs: number | undefined;
     const annotationOnly = this.#cascade?.annotationOnly(goal) === true;
-    const webSearch =
+    const webQuery = (request: string) =>
       this.#os === "macos" && this.#controlEnabled()
-        ? this.#cascade?.explicitWebQuery(goal)
+        ? this.#cascade?.explicitWebQuery(request)
         : undefined;
+    let searchRevision = this.#goalRevision;
+    let webSearch = webQuery(this.#goalAmendments.at(-1)?.text ?? goal);
     let queryEntered = false;
     let searchDispatched = false;
     const standaloneInstantGoal = webSearch
@@ -2110,13 +2181,30 @@ export class LiveLoop {
     let taskHadAnyNonWaitAction = false;
     let taskHadAnyError = false;
     const burstExecutedAccumulator: ExecutedLineInfo[] = [];
+    const resolveEffectiveGoal = (): string =>
+      this.#goalAmendments.length === 0
+        ? goal
+        : `${goal} | Live user updates: ${this.#goalAmendments
+            .map((item) => item.text)
+            .join(" -> ")}`;
 
     while (step < maxSteps && !signal.aborted) {
       step += 1;
       burst += 1;
       const stepTs = this.#clock();
+      const revision = this.#goalRevision;
+      if (revision !== searchRevision) {
+        // A receipt for an old query cannot establish a corrected search.
+        // Slow reviews the combined goal for free-form amendments.
+        searchRevision = revision;
+        webSearch = webQuery(this.#goalAmendments.at(-1)?.text ?? goal);
+        queryEntered = false;
+        searchDispatched = false;
+        activePlan = undefined;
+      }
       const pendingSpeech = this.#hasPendingLiveSpeech;
       const drainedNotes = this.#drainLiveNotes();
+      const effectiveGoal = resolveEffectiveGoal();
 
       const promptFrameDims =
         pendingFrames.length > 0
@@ -2141,27 +2229,30 @@ export class LiveLoop {
           : prevLanding;
 
       if (step === 1) {
+        const surfaceMode = this.#getMode();
         if (this.#ledger.turns.length === 0) {
           userText = firstTaskTurn({
             ts: stepTs,
-            request: goal,
+            request: effectiveGoal,
             source,
             frame: promptFrameDims,
             step: 1,
             maxSteps,
             coordinateSpace: coordSpace,
+            surfaceMode,
           });
           appendOptions = { pinned: true, tag: "first_task", ts: stepTs };
         } else {
           userText = newTaskTurn({
             ts: stepTs,
-            request: goal,
+            request: effectiveGoal,
             source,
             frame: promptFrameDims,
             step: 1,
             maxSteps,
             notes: drainedNotes,
             coordinateSpace: coordSpace,
+            surfaceMode,
           });
           appendOptions = { tag: "new_task", ts: stepTs };
         }
@@ -2171,7 +2262,7 @@ export class LiveLoop {
           .filter((d): d is FrameDims => d !== undefined);
         userText = afterSlowTurn({
           ts: stepTs,
-          goal,
+          goal: effectiveGoal,
           frame: promptFrameDims,
           step,
           maxSteps,
@@ -2182,6 +2273,7 @@ export class LiveLoop {
             ? { recalled: recalledSummary }
             : {}),
           coordinateSpace: coordSpace,
+          surfaceMode: this.#getMode(),
         });
         appendOptions = { tag: "after_slow", ts: stepTs };
         justReflected = false;
@@ -2192,7 +2284,7 @@ export class LiveLoop {
           .filter((d): d is FrameDims => d !== undefined);
         userText = fastContinuationTurn({
           ts: stepTs,
-          goal,
+          goal: effectiveGoal,
           frame: promptFrameDims,
           step,
           maxSteps,
@@ -2208,6 +2300,7 @@ export class LiveLoop {
             ? { warnings: nextTurnWarnings }
             : {}),
           coordinateSpace: coordSpace,
+          surfaceMode: this.#getMode(),
         });
         appendOptions = { tag: "fast_continuation", ts: stepTs };
       }
@@ -2223,6 +2316,7 @@ export class LiveLoop {
       let clickGuard: ((x: number, y: number) => boolean) | undefined;
       if (
         (step === 1 || afterHandoff) &&
+        !this.#goalAmendments.length &&
         this.#cascade &&
         this.#os === "macos" &&
         (!drainedNotes.length || (afterHandoff && !pendingSpeech)) &&
@@ -2276,6 +2370,7 @@ export class LiveLoop {
       }
 
       afterHandoff = false;
+      if (revision !== this.#goalRevision) continue;
       if (
         proposal?.satisfied &&
         proposal.current() &&
@@ -2321,6 +2416,16 @@ export class LiveLoop {
       }
       onStepProgress?.(step, firstStepTtftMs);
 
+      if (!signal.aborted && revision !== this.#goalRevision) {
+        activePlan = undefined;
+        prevExecutedInfos = [...stepRes.executedInfos];
+        const latest = this.#frames.latest();
+        if (latest && !latest.secureInput) {
+          currentFrame = latest;
+          pendingFrames = [latest];
+        }
+        continue;
+      }
       if (stepRes.interrupted) {
         if (stepRes.error && !signal.aborted && !handle.interruptStatus) {
           return {
@@ -2545,6 +2650,7 @@ export class LiveLoop {
         this.#params.reflectMode === "smart" &&
         step === 1 &&
         proposal?.stage !== "activate-browser" &&
+        this.#goalAmendments.length === 0 &&
         standaloneInstantGoal !== undefined &&
         (standaloneInstantGoal.verb === "open_app" ||
           standaloneInstantGoal.verb === "open_url") &&
@@ -3127,7 +3233,7 @@ export class LiveLoop {
       let slowRes;
       try {
         slowRes = await this.#slowGear.reflect({
-          goal,
+          goal: resolveEffectiveGoal(),
           step,
           maxSteps,
           executed: burstExecutedAccumulator,
@@ -3156,6 +3262,12 @@ export class LiveLoop {
         await thinkRecorderPromise;
       }
 
+      // Slow can finish after the user has corrected the goal. Do not
+      // complete the old request or enqueue its suggested action.
+      if (!signal.aborted && revision !== this.#goalRevision) {
+        activePlan = undefined;
+        continue;
+      }
       if (attachPostToSlow && slowPostFrame) {
         this.#lastCommittedFrame = slowPostFrame;
       }
@@ -3193,6 +3305,18 @@ export class LiveLoop {
 
       burstExecutedAccumulator.length = 0;
 
+      const buildReplyCommand = (
+        replyText: string | undefined,
+      ): LiveCommand | undefined => {
+        const cleaned = replyText?.trim();
+        if (!cleaned) return undefined;
+        const escaped = cleaned
+          .replace(/\\/g, "\\\\")
+          .replace(/"/g, '\\"')
+          .replace(/\r?\n/g, " ");
+        return parseLiveCommand(`say "${escaped}"`) ?? undefined;
+      };
+
       if (slowRes.decision.taskCompleted) {
         if (searchPending)
           return {
@@ -3228,9 +3352,9 @@ export class LiveLoop {
             };
           }
         }
-        const leadingSay = extractLeadingSayCommand(
-          slowRes.decision.nextActionPlan,
-        );
+        const leadingSay =
+          extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
+          buildReplyCommand(slowRes.decision.userReply);
         if (leadingSay && !signal.aborted) {
           onFirstAction(this.#clock());
           this.#emit({
@@ -3267,9 +3391,9 @@ export class LiveLoop {
         return { steps: step, status: "paused", reason: "search_unconfirmed" };
       }
       if (!slowRes.decision.shouldContinue) {
-        const leadingSay = extractLeadingSayCommand(
-          slowRes.decision.nextActionPlan,
-        );
+        const leadingSay =
+          extractLeadingSayCommand(slowRes.decision.nextActionPlan) ??
+          buildReplyCommand(slowRes.decision.userReply);
         if (leadingSay && !signal.aborted) {
           onFirstAction(this.#clock());
           this.#emit({
@@ -3531,20 +3655,50 @@ export class LiveLoop {
         if (signal.aborted || stopStepCommands) break;
 
         if (input.speculative && !isLiveSpeculativeSafe(cmd)) {
-          deferredCount += 1;
-          executedInfos.push({
-            raw: cmd.raw,
-            ok: true,
-            at: this.#clock(),
-            skipped: "deferred_until_final_speech",
-          });
-          this.#emit({
-            type: "command.deferred",
-            taskId: handle.taskId,
-            command: cmd,
-            reason: "deferred_until_final_speech",
-          });
-          continue;
+          const isLeftClick =
+            cmd.kind === "gui" &&
+            cmd.verb === "click" &&
+            (cmd.args.button === undefined || cmd.args.button === "left");
+          const allowSpeculativeClick =
+            isLeftClick &&
+            this.#params.speculativeClickPolicy === "safe_click" &&
+            this.#assessSpeculativeClick !== undefined &&
+            this.#assessSpeculativeClick(cmd, input.executionFrame);
+          if (!allowSpeculativeClick) {
+            if (
+              isLeftClick &&
+              this.#assessSpeculativeClick !== undefined &&
+              typeof cmd.args.x === "number" &&
+              typeof cmd.args.y === "number"
+            ) {
+              const hoverCmd = parseLiveCommand(
+                `move ${String(Math.round(cmd.args.x))} ${String(Math.round(cmd.args.y))}`,
+              );
+              if (hoverCmd && !signal.aborted) {
+                const hoverRes = await this.#dispatch(
+                  handle,
+                  hoverCmd,
+                  input.executionFrame,
+                  signal,
+                );
+                this.#lastActionFinishedAt = hoverRes.finishedAt;
+              }
+            }
+            deferredCount += 1;
+            executedInfos.push({
+              raw: cmd.raw,
+              ok: true,
+              at: this.#clock(),
+              skipped: "deferred_until_final_speech",
+            });
+            this.#emit({
+              type: "command.deferred",
+              taskId: handle.taskId,
+              command: cmd,
+              reason: "deferred_until_final_speech",
+            });
+            continue;
+          }
         }
 
         if (cmd.kind === "control") {
@@ -3893,7 +4047,7 @@ export class LiveLoop {
         : rawChunks.join("").trim() || "noop";
       this.#ledger.appendAssistant(commandFirstHistory(assistantText), {
         ts: this.#clock(),
-        tag: "fast_action",
+        tag: "reflex_step",
       });
       this.#history.recordAssistantReply(assistantText, this.#clock());
     }

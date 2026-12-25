@@ -41,8 +41,10 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm lint
       - run: pnpm test
-      - run: pnpm open-skydive demo
-      - run: pnpm open-skydive doctor
+      - run: pnpm check:brand
+      - run: node scripts/benchmark/desktop.mjs --smoke
+      - run: pnpm linger-skydive demo
+      - run: pnpm linger-skydive doctor
 
   macos-swift:
     name: macOS Swift Companion
@@ -50,6 +52,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash -n scripts/e2e-macos-smoke.sh
+      - name: Cache compiled SkydiveAEC3 static archive
+        uses: actions/cache@v4
+        with:
+          path: native/macos/.build/aec3-2.1
+          key: skydive-aec3-2.1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/macos/AEC3/**') }}
       - name: Build SkydiveAEC3 and run Swift unit tests (with AEC3 + fallback)
         run: |
           arch="$(uname -m)"
@@ -60,7 +67,7 @@ jobs:
       - run: swift build -c release --package-path native/macos
       - name: Verify flat zero-dependency swiftc build
         run: |
-          swiftc -O -package-name OpenSkydiveMacOS -target arm64-apple-macos14.0 \
+          swiftc -O -package-name LingerSkydiveMacOS -target arm64-apple-macos14.0 \
             native/macos/Sources/SkydiveKit/*.swift \
             native/macos/Sources/SkydiveApp/main.swift \
             -o "${RUNNER_TEMP}/linger-skydive-flat"
@@ -86,3 +93,10 @@ jobs:
         run: |
           cargo build --manifest-path native/windows/Cargo.toml --release -p skydive-helper
           ./native/windows/target/release/skydive-helper.exe --self-test-protocol
+      - name: Upload Windows release skydive-helper.exe artifact
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: skydive-helper-win32-x64
+          path: native/windows/target/release/skydive-helper.exe
+          retention-days: 7

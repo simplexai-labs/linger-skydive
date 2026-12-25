@@ -77,6 +77,7 @@ function validClickPacing(
     pause.element !== undefined ||
     pause.input_focus !== undefined ||
     pause.end_target !== undefined ||
+    pause.waypoints !== undefined ||
     pause.click_count !== undefined ||
     !isClickPacingArgs(pause.args)
   )
@@ -88,6 +89,25 @@ function validClickPacing(
     isFiniteNumber(pause.target.x) &&
     isFiniteNumber(pause.target.y)
   );
+}
+
+function validCommandWaypoints(commands: readonly unknown[]): boolean {
+  for (const cmd of commands) {
+    if (!isRecord(cmd) || cmd.waypoints === undefined) continue;
+    if (
+      typeof cmd.verb !== "string" ||
+      cmd.verb.toLowerCase() !== "drag" ||
+      !Array.isArray(cmd.waypoints) ||
+      cmd.waypoints.length < 2 ||
+      cmd.waypoints.length > 512 ||
+      !cmd.waypoints.every(
+        (pt) => isRecord(pt) && isFiniteNumber(pt.x) && isFiniteNumber(pt.y),
+      )
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function validRasterInk(d: Record<string, unknown>): boolean {
@@ -1001,6 +1021,15 @@ export function validateCompanionMessage(raw: unknown): CompanionToHostMessage {
       );
       return env as unknown as CompanionToHostMessage;
 
+    case "privacy.suppressed":
+      assertFields(
+        isBoolean(d.active) &&
+          (d.reason === undefined || typeof d.reason === "string"),
+        env.type,
+        "requires active boolean and optional reason",
+      );
+      return env as unknown as CompanionToHostMessage;
+
     default:
       throw new ProtocolValidationError(
         "UNKNOWN_MESSAGE_TYPE",
@@ -1104,7 +1133,8 @@ export function validateHostMessage(raw: unknown): HostToCompanionMessage {
           (d.lease_epoch === undefined ||
             isNonNegativeSafeInt(d.lease_epoch)) &&
           Array.isArray(d.cmds) &&
-          validClickPacing(d, d.cmds),
+          validClickPacing(d, d.cmds) &&
+          validCommandWaypoints(d.cmds),
         env.type,
         "requires cmd_id, mode, frame_seq, frame_gen, cmds[]",
       );

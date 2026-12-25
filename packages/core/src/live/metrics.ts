@@ -40,6 +40,16 @@ export interface LiveMetricsLedgerView {
   readonly cachedTokensTotal?: number;
 }
 
+export interface VoiceTriageMetricsSnapshot {
+  readonly stop: number;
+  readonly drop: number;
+  readonly steer: number;
+  readonly new_task: number;
+  readonly holdCount: number;
+  readonly holdBypassCount: number;
+  readonly holdDurationP95Ms: number;
+}
+
 export interface FullDuplexRuntimeSnapshot extends Readonly<LiveCounters> {
   readonly activeProviderProfile: ProviderProfileKey;
   readonly ledgerMessages: number;
@@ -64,6 +74,7 @@ export interface FullDuplexRuntimeSnapshot extends Readonly<LiveCounters> {
   readonly vaultRecordCount: number;
   readonly prefixLedgerMessages: number;
   readonly vadBackend?: VoiceVadBackend;
+  readonly voiceTriage: VoiceTriageMetricsSnapshot;
 }
 
 export interface LiveMetricsOptions {
@@ -107,6 +118,10 @@ export class LiveMetrics implements LiveMetricsSink {
   #framesDeduped = 0;
   #onsetAnchorsLocked = 0;
   #failoverSwitches = 0;
+  #voiceTriageCounts = { stop: 0, drop: 0, steer: 0, new_task: 0 };
+  #speechHoldCount = 0;
+  #speechHoldBypassCount = 0;
+  #speechHoldDurationsMs: number[] = [];
   #providerProfile: () => ProviderProfileKey;
   #ledgerStats: () => LiveMetricsLedgerView | undefined;
   readonly #targetOs: LiveMetricsTargetOs;
@@ -195,6 +210,38 @@ export class LiveMetrics implements LiveMetricsSink {
     if (Number.isFinite(by) && by > 0) this.#failoverSwitches += by;
   }
 
+  recordVoiceTriage(
+    decision: "stop" | "drop" | "steer" | "new_task",
+  ): void {
+    this.#voiceTriageCounts[decision] += 1;
+  }
+
+  recordSpeechHoldDuration(ms: number): void {
+    if (!Number.isFinite(ms) || ms < 0) return;
+    this.#speechHoldCount += 1;
+    this.#speechHoldDurationsMs.push(Math.round(ms));
+    if (this.#speechHoldDurationsMs.length > 128) {
+      this.#speechHoldDurationsMs.splice(
+        0,
+        this.#speechHoldDurationsMs.length - 128,
+      );
+    }
+  }
+
+  recordSpeechHoldBypass(by = 1): void {
+    if (Number.isFinite(by) && by > 0) this.#speechHoldBypassCount += by;
+  }
+
+  #computeSpeechHoldP95Ms(): number {
+    if (this.#speechHoldDurationsMs.length === 0) return 0;
+    const sorted = [...this.#speechHoldDurationsMs].sort((a, b) => a - b);
+    const idx = Math.min(
+      sorted.length - 1,
+      Math.max(0, Math.ceil(sorted.length * 0.95) - 1),
+    );
+    return sorted[idx] ?? 0;
+  }
+
   counter(name: LiveCounterName): number {
     return this.#counters[name] ?? 0;
   }
@@ -224,6 +271,10 @@ export class LiveMetrics implements LiveMetricsSink {
     this.#framesDeduped = 0;
     this.#onsetAnchorsLocked = 0;
     this.#failoverSwitches = 0;
+    this.#voiceTriageCounts = { stop: 0, drop: 0, steer: 0, new_task: 0 };
+    this.#speechHoldCount = 0;
+    this.#speechHoldBypassCount = 0;
+    this.#speechHoldDurationsMs = [];
   }
 
   snapshot(): FullDuplexRuntimeSnapshot {
@@ -299,6 +350,15 @@ export class LiveMetrics implements LiveMetricsSink {
       vaultRecordCount: vaultRecords,
       prefixLedgerMessages: ledgerMessages,
       ...(vadBackend !== undefined ? { vadBackend } : {}),
+      voiceTriage: {
+        stop: this.#voiceTriageCounts.stop,
+        drop: this.#voiceTriageCounts.drop,
+        steer: this.#voiceTriageCounts.steer,
+        new_task: this.#voiceTriageCounts.new_task,
+        holdCount: this.#speechHoldCount,
+        holdBypassCount: this.#speechHoldBypassCount,
+        holdDurationP95Ms: this.#computeSpeechHoldP95Ms(),
+      },
     };
   }
 }

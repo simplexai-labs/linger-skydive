@@ -1,19 +1,19 @@
 # Streamed Codex Adapter (`codex-cli`)
 
-This document describes the streaming protocol, local follow verification, surface invalidation, and recovery rules used when running `Linger-Skydive` (`@open-skydive/core`) against a signed-in Codex CLI (`codex app-server`).
+This document describes the streaming protocol, local follow verification, surface invalidation, and recovery rules used when running `Linger-Skydive` (`@linger-skydive/core`) against a signed-in Codex CLI (`codex app-server`).
 
 ## Starting the Server
 
 With a signed-in Codex CLI that lists the target model, start the server in `drive` mode:
 
 ```bash
-pnpm open-skydive serve --provider codex-cli --model gpt-6.3-astra --mode drive
+pnpm linger-skydive serve --provider codex-cli --model gpt-6.3-astra --mode drive
 ```
 
 Select `gpt-6.2-sol` explicitly to use the same path with Sol:
 
 ```bash
-pnpm open-skydive serve --provider codex-cli --model gpt-6.2-sol --mode drive
+pnpm linger-skydive serve --provider codex-cli --model gpt-6.2-sol --mode drive
 ```
 
 The app server must return the requested model. The adapter keeps the configured service tier and never requests priority.

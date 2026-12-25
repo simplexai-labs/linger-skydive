@@ -234,6 +234,10 @@ export interface RealtimeVoiceProviderCallbacks {
   readonly safetyGate?: GeminiLiveProviderCallbacks["safetyGate"];
   readonly getSafetyContext?: GeminiLiveProviderCallbacks["getSafetyContext"];
   readonly onModelActionLine?: GeminiLiveProviderCallbacks["onModelActionLine"];
+  /** Direct 1-hop DSL command execution hook (avoids routing raw DSL through a 2nd VLM turn). */
+  readonly onExecuteDirectActionLine?: (
+    event: GeminiGatedActionLineEvent,
+  ) => Promise<void>;
   readonly onApprovedActionLine?: GeminiLiveProviderCallbacks["onApprovedActionLine"];
   readonly onInterrupted?: GeminiLiveProviderCallbacks["onInterrupted"];
   readonly onTurnComplete?: GeminiLiveProviderCallbacks["onTurnComplete"];
@@ -260,6 +264,13 @@ export interface RealtimeVoiceProvider {
   invalidatePendingInput(reason?: "continue" | "user_takeover"): void;
   bargeIn(options?: { readonly localSpeech?: boolean }): void;
   note(text: string): void;
+  sendVideoFrame?(
+    jpeg: Uint8Array,
+    options?: {
+      readonly lumaDiffRatio?: number;
+      readonly force?: boolean;
+    },
+  ): boolean;
   shouldForwardVisualFrame(lumaDiffRatio: number): boolean;
   abort(): void;
   close(timeoutMs?: number): Promise<void>;
@@ -1891,6 +1902,10 @@ export function createRealtimeVoiceProvider(
         const verb = event.parsed.command.verb.trim().toLowerCase();
         if (verb === "stop" || verb === "cancel") {
           callbacks.onStopRequested("user_stop");
+          return;
+        }
+        if (callbacks.onExecuteDirectActionLine) {
+          await callbacks.onExecuteDirectActionLine(event);
           return;
         }
         callCounter += 1;

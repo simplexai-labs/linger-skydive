@@ -151,21 +151,10 @@ export function buildSkydiveSettingsSections(
           id: "mode",
           label: "Operating Mode",
           kind: "choice",
-          value: state.mode,
+          value: state.mode === "guide" ? "guide" : "drive",
           enabled: true,
-          hint: "Dry-run plans and animates without posting OS events; Drive requires explicit consent.",
+          hint: "Drive shares mouse & keyboard with instant user takeover; Guide provides read-only speech & screen annotations.",
           choices: [
-            {
-              value: "dry-run",
-              label: "Dry-run",
-              caption:
-                "Preview cursor, ink, and safety verdicts with zero input",
-            },
-            {
-              value: "background",
-              label: "Background",
-              caption: "App-scoped Accessibility actions only; fail-closed",
-            },
             {
               value: "drive",
               label: "Drive",

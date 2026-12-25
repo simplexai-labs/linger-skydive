@@ -6,7 +6,7 @@ import type {
   SkydiveHostProvisionPayload,
   SkydiveHostProvisionSpeech,
   SkydiveHostProvisionVisionModel,
-} from "@open-skydive/core";
+} from "@linger-skydive/core";
 
 const MAX_STATE_BYTES = 512 * 1024;
 const MAX_KEY_BYTES = 4 * 1024;

@@ -56,6 +56,8 @@ export interface LiveParams {
   readonly speculativeMinChars: number;
   readonly speculativeMinDeltaChars: number;
   readonly speculativeMaxPerUtterance: number;
+  /** Speculative left-click policy (`"safe_click"` executes SafetyGate-approved low-risk clicks; `"hover_only"` moves cursor and defers click). */
+  readonly speculativeClickPolicy: "safe_click" | "hover_only";
 
   readonly slowShellTimeoutMs: number;
   readonly slowMaxToolRounds: number;
@@ -88,15 +90,15 @@ export interface LiveParams {
 
 export const LIVE_PARAMS: LiveParams = Object.freeze({
   fastMaxTokens: T.actionMaxTokens,
-  slowMaxTokens: 1536,
+  slowMaxTokens: 6144,
   slowReasoningEffort: "low",
   reflectMode: "smart",
   maxStepsPerTask: T.maxStepsPerTask,
   fastBurstMaxSteps: T.fastBurstMaxSteps,
-  fastTurnMaxActions: 8,
+  fastTurnMaxActions: 1,
   fastBurstVisualPreemptRatio: 0,
 
-  contextWindowTokens: 48_000,
+  contextWindowTokens: 131_072,
   evictHighRatio: T.evictHighRatio,
   rolloverIdleRatio: T.rolloverIdleRatio,
   evictTargetRatio: T.evictTargetRatio,
@@ -129,6 +131,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   speculativeMinChars: T.earlyActionMinChars,
   speculativeMinDeltaChars: 4,
   speculativeMaxPerUtterance: T.earlyActionMaxPerUtterance,
+  speculativeClickPolicy: "safe_click",
 
   slowShellTimeoutMs: T.slowShellTimeoutMs,
   slowMaxToolRounds: T.slowMaxToolRounds,

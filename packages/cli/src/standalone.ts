@@ -22,7 +22,7 @@ import {
   type SkydiveHostProvisionPayload,
   type SkydiveHostProvisionSpeech,
   type SkydiveLogger,
-} from "@open-skydive/core";
+} from "@linger-skydive/core";
 import {
   buildProvisionFromLingerHome,
   defaultLingerHomeDir,
@@ -85,7 +85,7 @@ export interface StandaloneVoiceStatus {
 }
 
 export function defaultStandaloneRoot(): string {
-  return path.join(os.homedir(), ".open-skydive");
+  return path.join(os.homedir(), ".linger-skydive");
 }
 
 export function defaultStandaloneConfigPath(
@@ -126,7 +126,7 @@ export function createDefaultStandaloneConfig(
           ? "Command+Shift+Space"
           : "Ctrl+Shift+Space"),
       opensWithVoice: overrides.preferences?.opensWithVoice ?? true,
-      proactiveWatch: overrides.preferences?.proactiveWatch ?? false,
+      proactiveWatch: overrides.preferences?.proactiveWatch ?? true,
       spokenReplies: overrides.preferences?.spokenReplies ?? false,
       singleDisplay: overrides.preferences?.singleDisplay ?? false,
     },
@@ -228,7 +228,7 @@ export function formatStartupSummary(options: {
       lines.push(
         provision.speech.stt
           ? `  本地语音 (STT):  SenseVoice (${provision.speech.stt.baseUrl})`
-          : "  本地语音 (STT):  未就绪（可运行 open-skydive setup-voice 下载独立语音模型）",
+          : "  本地语音 (STT):  未就绪（可运行 linger-skydive setup-voice 下载独立语音模型）",
       );
       if (provision.speech.tts) {
         lines.push(`  本地合成 (TTS):  ${provision.speech.tts.baseUrl}`);
@@ -494,14 +494,21 @@ export function buildStandaloneProvision(options: {
     if (
       speechEnabled &&
       config.voice.backend === "local-live" &&
-      !payload.speech.stt &&
+      (!payload.speech.stt || !payload.speech.tts) &&
       managedAsr
     ) {
       return {
         ...payload,
         speech: {
           ...payload.speech,
-          stt: { baseUrl: managedAsr.baseUrl, model: managedAsr.model },
+          stt: payload.speech.stt ?? {
+            baseUrl: managedAsr.baseUrl,
+            model: managedAsr.model,
+          },
+          tts: payload.speech.tts ?? {
+            baseUrl: managedAsr.baseUrl,
+            model: "local-tts",
+          },
         },
       };
     }
@@ -544,6 +551,10 @@ export function buildStandaloneProvision(options: {
               baseUrl: managedAsr.baseUrl,
               model: managedAsr.model,
             },
+            tts: {
+              baseUrl: managedAsr.baseUrl,
+              model: "local-tts",
+            },
           }
         : {}),
       ...(speechEnabled && realtime ? { realtime } : {}),
@@ -573,7 +584,7 @@ function autoDiscoverMacCompanionApp(): string | undefined {
       "macos",
       ".build",
       "staged",
-      "OpenSkydiveOverlay.app",
+      "LingerSkydiveOverlay.app",
     ),
     "/Applications/Linger.app/Contents/Resources/skydive/native/LingerSkydive.app",
   ];
@@ -687,7 +698,7 @@ export async function runStandalone(
 
   let explicitMode: StandaloneSourceMode | undefined;
   let configure = false;
-  let watchEnabled: boolean = config.preferences.proactiveWatch ?? false;
+  let watchEnabled: boolean = config.preferences.proactiveWatch ?? true;
   let launchApp: string | undefined;
   let noCompanion = false;
   let jev = false;
@@ -903,11 +914,11 @@ export async function runStandalone(
         "MacOS",
         path.basename(resolvedApp) === "LingerSkydive.app"
           ? "linger-skydive"
-          : "OpenSkydiveOverlay",
+          : "LingerSkydiveOverlay",
       )
     : undefined;
 
-  const navigation: { score?: import("@open-skydive/core").JevScorer } = {};
+  const navigation: { score?: import("@linger-skydive/core").JevScorer } = {};
   if (jev) {
     // A cold model start must never block the original voice / vision loop.
     logger.info("skydive.jev.starting");

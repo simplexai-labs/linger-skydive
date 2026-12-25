@@ -39,11 +39,11 @@ describe("LiveLedger", () => {
       systemPrompt: "Shared system prompt",
       reserveOutputTokens: 1000,
     });
-    expect(ledger.contextWindow).toBe(48_000);
-    // Larger advertised max_model_len (e.g. 131K vLLM) stays bounded to 48K active window.
-    ledger.setMaxModelLen(131_072);
-    expect(ledger.contextWindow).toBe(48_000);
-    // Smaller advertised max_model_len clamps below 48K.
+    expect(ledger.contextWindow).toBe(131_072);
+    // Larger advertised max_model_len (e.g. 256K vLLM) stays bounded to 128K active window.
+    ledger.setMaxModelLen(262_144);
+    expect(ledger.contextWindow).toBe(131_072);
+    // Smaller advertised max_model_len clamps below 128K.
     ledger.setMaxModelLen(32_768);
     expect(ledger.contextWindow).toBe(32_768);
     expect(ledger.inputBudget).toBe(31_768);
@@ -115,7 +115,7 @@ describe("LiveLedger", () => {
       { pinned: true, tag: "first_task" },
     );
     now += 200;
-    ledger.appendAssistant('open_app "Safari"', { tag: "fast_action" });
+    ledger.appendAssistant('open_app "Safari"', { tag: "reflex_step" });
 
     expect(ledger.turns[0]?.pinned).toBe(true);
     expect(ledger.turns[1]?.pinned).toBe(true);

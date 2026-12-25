@@ -1,10 +1,12 @@
 import { runDemo, runDoctor, runServe } from "./commands.js";
+import { runDedupGateway } from "./dedup-gateway.js";
+import { runMcpServer } from "./mcp.js";
 import { runSetupStandaloneVoice, runStandalone } from "./standalone.js";
 
 function printUsage(): void {
   process.stdout.write(
     [
-      "Usage: open-skydive <command> [options]",
+      "Usage: linger-skydive <command> [options]",
       "",
       "Commands:",
       "  demo                 Run headless fake-brain UDS + safety verification",
@@ -13,6 +15,8 @@ function printUsage(): void {
       "  serve [options]      Start Skydive control socket server",
       "  standalone [options] Auto-detect ~/.simplexai or download local voice & run Skydive",
       "  setup-voice          Download standalone SenseVoice + Silero VAD models",
+      "  dedup-gateway        Start session-isolated linger-blob:// frame deduplication gateway",
+      "  mcp [options]        Start Stdio JSON-RPC 2.0 MCP server (5 desktop/memory tools)",
       "",
       "Standalone options:",
       "  --jev                       Opt into local navigation and PolyStrata text scoring",
@@ -44,7 +48,7 @@ function printUsage(): void {
       "  --print-token        Print generated token to stdout (dev only)",
       "",
       "Session memory:",
-      "  Defaults to skydive-account under OpenSkydive's user data directory.",
+      "  Defaults to skydive-account under LingerSkydive's user data directory.",
       "  Set SKYDIVE_STORAGE_PATH to a private directory, or :memory: to disable persistence.",
       "",
     ].join("\n"),
@@ -98,6 +102,16 @@ export async function main(
     return res.ok ? 0 : 1;
   }
 
+  if (command === "dedup-gateway") {
+    await runDedupGateway(rest, env);
+    return 0;
+  }
+
+  if (command === "mcp") {
+    await runMcpServer(rest, env);
+    return 0;
+  }
+
   process.stderr.write(`Unknown command: ${command}\n`);
   printUsage();
   return 1;
@@ -106,8 +120,8 @@ export async function main(
 const isMain =
   process.argv[1]?.endsWith("cli.js") ||
   process.argv[1]?.endsWith("cli.ts") ||
-  process.argv[1]?.endsWith("open-skydive.mjs") ||
-  process.argv[1]?.endsWith("open-skydive.js");
+  process.argv[1]?.endsWith("linger-skydive.mjs") ||
+  process.argv[1]?.endsWith("linger-skydive.js");
 if (isMain) {
   main().then(
     (code) => {

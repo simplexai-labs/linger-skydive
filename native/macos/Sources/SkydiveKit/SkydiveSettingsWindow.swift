@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Standalone settings snapshot persisted in `~/.open-skydive/config.json`.
+/// Standalone settings snapshot persisted in `~/.linger-skydive/config.json`.
 struct StandaloneSettingsSnapshot {
     var lingerHomeDir: String = (NSHomeDirectory() as NSString).appendingPathComponent(".simplexai")
     var visionProvider: String = "openai-compatible"
@@ -33,7 +33,7 @@ struct StandaloneSettingsSnapshot {
 
     static var configURL: URL {
         URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent(".open-skydive", isDirectory: true)
+            .appendingPathComponent(".linger-skydive", isDirectory: true)
             .appendingPathComponent("config.json")
     }
 
@@ -65,7 +65,9 @@ struct StandaloneSettingsSnapshot {
                 if let v = voice["geminiVoice"] as? String, !v.isEmpty { snap.geminiVoice = v }
             }
             if let prefs = root["preferences"] as? [String: Any] {
-                if let m = prefs["mode"] as? String, !m.isEmpty { snap.mode = m }
+                if let m = prefs["mode"] as? String {
+                    snap.mode = (m == "guide") ? "guide" : "drive"
+                }
                 if let s = prefs["launcherShortcut"] as? String, !s.isEmpty { snap.launcherShortcut = s }
                 if let v = prefs["opensWithVoice"] as? Bool { snap.opensWithVoice = v }
                 if let w = prefs["proactiveWatch"] as? Bool { snap.proactiveWatch = w }
@@ -577,7 +579,7 @@ private struct SkydiveSettingsRootView: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(LingerTheme.inkPrimary)
                 }
-                Text("~/.open-skydive/config.json")
+                Text("~/.linger-skydive/config.json")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(LingerTheme.inkFaint)
                     .lineLimit(1)
@@ -814,7 +816,6 @@ private struct SkydiveSettingsRootView: View {
                         options: [
                             LingerSegmentOption(value: "drive", label: "操作 · Drive"),
                             LingerSegmentOption(value: "guide", label: "指引 · Guide"),
-                            LingerSegmentOption(value: "dry-run", label: "演练 · Dry-Run"),
                         ],
                         selection: $vm.snapshot.mode
                     )
@@ -1116,7 +1117,6 @@ private struct SkydiveSettingsRootView: View {
     private func modeDisplayName(_ mode: String) -> String {
         switch mode {
         case "guide": return "指引模式 · Guide"
-        case "dry-run": return "演练模式 · Dry-Run"
         default: return "操作模式 · Drive"
         }
     }
@@ -1124,7 +1124,6 @@ private struct SkydiveSettingsRootView: View {
     private func modeDescription(_ mode: String) -> String {
         switch mode {
         case "guide": return "只读指引模式：仅在屏幕上绘制标注与提示，不注入鼠标或键盘操作。"
-        case "dry-run": return "安全演练模式：完整推理与规划，但跳过所有真实桌面输入。"
         default: return "人机协同模式：可直接操作鼠标、键盘与应用，你随时移动鼠标或双击 Esc 即可接管。"
         }
     }

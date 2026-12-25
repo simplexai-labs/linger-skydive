@@ -421,6 +421,7 @@ final class NativeGuardian: @unchecked Sendable {
         }
         guard let first = point(start) else { return nil }
         if verb == "drag" {
+            if let waypoints = command.waypoints, !waypoints.isEmpty { return nil }
             guard let end = command.endTarget, start.display == end.display, let last = point(end) else { return nil }
             return [first, last]
         }

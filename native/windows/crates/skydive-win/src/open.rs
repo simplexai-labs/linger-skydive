@@ -12,10 +12,64 @@ use windows::{
     },
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemApp {
+    Notepad,
+    Calculator,
+    Paint,
+    Explorer,
+    Settings,
+    Edge,
+    Chrome,
+}
+
 #[derive(Debug)]
 pub enum Destination {
     Web(Url),
     Application(String),
+    System(SystemApp),
+}
+
+pub fn resolve_system_app(text: &str) -> Option<SystemApp> {
+    match text.trim().to_lowercase().as_str() {
+        "notepad" | "记事本" => Some(SystemApp::Notepad),
+        "calculator" | "calc" | "计算器" => Some(SystemApp::Calculator),
+        "paint" | "mspaint" | "ms paint" | "画图" => Some(SystemApp::Paint),
+        "explorer" | "file explorer" | "windows explorer" | "文件资源管理器" | "资源管理器" => {
+            Some(SystemApp::Explorer)
+        }
+        "settings" | "windows settings" | "system settings" | "设置" | "系统设置" => {
+            Some(SystemApp::Settings)
+        }
+        "edge" | "microsoft edge" => Some(SystemApp::Edge),
+        "chrome" | "google chrome" => Some(SystemApp::Chrome),
+        _ => None,
+    }
+}
+
+fn find_browser_executable(app: SystemApp) -> Option<String> {
+    let candidates: &[(&str, &str)] = match app {
+        SystemApp::Chrome => &[
+            ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+            ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+            ("LOCALAPPDATA", r"Google\Chrome\Application\chrome.exe"),
+        ],
+        SystemApp::Edge => &[
+            ("ProgramFiles(x86)", r"Microsoft\Edge\Application\msedge.exe"),
+            ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
+            ("LOCALAPPDATA", r"Microsoft\Edge\Application\msedge.exe"),
+        ],
+        _ => return None,
+    };
+    for &(env_key, rel) in candidates {
+        if let Some(root) = std::env::var_os(env_key) {
+            let candidate = std::path::PathBuf::from(root).join(rel);
+            if candidate.is_file() {
+                return candidate.to_str().map(str::to_owned);
+            }
+        }
+    }
+    None
 }
 
 fn web(text: &str) -> Result<Url> {
@@ -169,6 +223,14 @@ impl Destination {
             return web(text).map(Self::Web);
         }
         application_name(text)?;
+        if let Some(sys) = resolve_system_app(text) {
+            if matches!(sys, SystemApp::Chrome | SystemApp::Edge)
+                && find_browser_executable(sys).is_none()
+            {
+                return unsafe { installed(text).map(Self::Application) };
+            }
+            return Ok(Self::System(sys));
+        }
         unsafe { installed(text).map(Self::Application) }
     }
 
@@ -177,6 +239,30 @@ impl Destination {
             match self {
                 Self::Web(url) => {
                     let target: Vec<u16> = url.as_str().encode_utf16().chain([0]).collect();
+                    let status = ShellExecuteW(
+                        None,
+                        w!("open"),
+                        PCWSTR(target.as_ptr()),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    );
+                    if status.0 as usize <= 32 {
+                        return Err("open_failed");
+                    }
+                }
+                Self::System(app) => {
+                    let target_str = match app {
+                        SystemApp::Notepad => "notepad.exe".to_owned(),
+                        SystemApp::Calculator => "calc.exe".to_owned(),
+                        SystemApp::Paint => "mspaint.exe".to_owned(),
+                        SystemApp::Explorer => "explorer.exe".to_owned(),
+                        SystemApp::Settings => "ms-settings:".to_owned(),
+                        SystemApp::Edge | SystemApp::Chrome => {
+                            find_browser_executable(*app).ok_or("application_not_found")?
+                        }
+                    };
+                    let target: Vec<u16> = target_str.encode_utf16().chain([0]).collect();
                     let status = ShellExecuteW(
                         None,
                         w!("open"),
@@ -247,5 +333,10 @@ mod tests {
             assert!(application_name(app).is_err());
         }
         assert!(application_name("Calculator").is_ok());
+        assert!(application_name("记事本").is_ok());
+        assert_eq!(resolve_system_app("Notepad"), Some(SystemApp::Notepad));
+        assert_eq!(resolve_system_app("记事本"), Some(SystemApp::Notepad));
+        assert_eq!(resolve_system_app("画图"), Some(SystemApp::Paint));
+        assert_eq!(resolve_system_app("计算器"), Some(SystemApp::Calculator));
     }
 }
