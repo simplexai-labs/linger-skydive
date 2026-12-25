@@ -972,7 +972,7 @@ mod tests {
             held.sync_active(&state);
         }
         held.clear();
-        assert!(held.has_down());
+        assert!(held.has_active_holds());
         assert_eq!(held.check(), Err("release_unverified"));
         assert_eq!(held.prior(), Ok(vec![Button::Key(VK_F20)]));
     }
