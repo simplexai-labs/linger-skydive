@@ -1589,7 +1589,17 @@ export function parseLiveLine(rawLine: string): LiveLineOutcome {
 // Incremental parser
 // ---------------------------------------------------------------------------
 
+// Some models echo the schema and append their single normalized point.
+// Only a complete Fast line can opt in. Never extract coordinates from
+// prose, guesses, competing points, speculative input or pixel commands.
+function normalizedModelLine(line: string): string {
+  const match = /^click\s+X\s+Y\s+left\s+\[(\d{1,4})\s+(\d{1,4})\]$/u.exec(stripInlineComment(line.trim()).trim());
+  if (!match || Number(match[1]) > 1000 || Number(match[2]) > 1000) return line;
+  return "click " + Number(match[1]) + " " + Number(match[2]) + " left";
+}
+
 export interface LiveLineParserOptions {
+  readonly normalizedModelOutput?: boolean;
   /** Called for every parse error as soon as it is detected. */
   readonly onError?: (error: LiveParseError) => void;
   /** Called for every comment line (`# …`, including `# state:` lines). */
@@ -1693,6 +1703,7 @@ function dsmlBlockToLine(verbRaw: string, inner: string): string | undefined {
 export class LiveLineParser implements LiveGrammarParser {
   readonly #onError?: (error: LiveParseError) => void;
   readonly #onComment?: (text: string) => void;
+  readonly #normalizedModelOutput: boolean;
   readonly #maxLineChars: number;
   #buffer = "";
   #dsmlBuffer = "";
@@ -1702,6 +1713,7 @@ export class LiveLineParser implements LiveGrammarParser {
   #commandCount = 0;
 
   constructor(options: LiveLineParserOptions = {}) {
+    this.#normalizedModelOutput = options.normalizedModelOutput === true;
     this.#onError = options.onError;
     this.#onComment = options.onComment;
     this.#maxLineChars = Math.max(256, options.maxLineChars ?? 8192);
@@ -1810,7 +1822,9 @@ export class LiveLineParser implements LiveGrammarParser {
       }
       return;
     }
-    const outcome = parseLiveLine(line);
+    const outcome = parseLiveLine(
+      this.#normalizedModelOutput ? normalizedModelLine(line) : line,
+    );
     switch (outcome.type) {
       case "command":
         this.#commandCount += 1;
@@ -2006,7 +2020,7 @@ const STANDALONE_OPEN_EN_RE =
   /^(?:(?:please|pls|can\s+you|could\s+you|would\s+you|will\s+you|help\s+me(?:\s+to)?)\s+)*(?:open|launch|start|switch\s+to|go\s+to|visit)\s+(?:up\s+)?(?:the\s+)?(.+?)(?:\s+(?:app|application|website|site|page|please))?$/iu;
 
 const STANDALONE_OPEN_ZH_RE =
-  /^(?:请|帮我|请帮我|麻烦|麻烦帮我|给我)*(?:打开|启动|切到|切换到|进入|开一下)(?:一下)?\s*(.+?)(?:\s*(?:一下|应用|软件|程序|app))?[吧啊呢哦呀嘛]?$/iu;
+  /^(?:现在|请|你(?:帮我|给我)?|帮我|请帮我|麻烦|麻烦帮我|给我)*(?:打开|启动|切到|切换到|进入|开一下)(?:一下)?\s*(.+?)(?:\s*(?:一下|应用|软件|程序|app))?[吧啊呢哦呀嘛]?$/iu;
 
 const STANDALONE_OPEN_BA_ZH_RE =
   /^(?:请|帮我|请帮我|麻烦|麻烦帮我|给我)*把\s*(.+?)\s*(?:打开|启动)(?:一下)?[吧啊呢哦呀嘛]?$/iu;
@@ -2287,7 +2301,12 @@ export function matchStandaloneInstantCommand(
 
   const resolvedTarget =
     target !== undefined ? normalizeLiveTargetOs(target) : "macos";
-  const app = STANDALONE_APPS_BY_TARGET[resolvedTarget][lowerTarget];
+  // Resolve a spoken possessive only within the application catalog.
+  // It must never transform arbitrary text into a website or URL.
+  const app =
+    STANDALONE_APPS_BY_TARGET[resolvedTarget][
+      lowerTarget.replace(/^我的\s*/u, "")
+    ];
   if (app && !isProtectedInstantAppTarget(app)) {
     return {
       verb: "open_app",

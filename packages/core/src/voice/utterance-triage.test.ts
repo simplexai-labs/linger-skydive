@@ -1,3 +1,4 @@
+import * as jpeg from "jpeg-js";
 import { describe, expect, it, vi } from "vitest";
 import { LiveSkydiveHost } from "../live/host.js";
 import { LiveLoop } from "../live/loop.js";
@@ -251,7 +252,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     ).toEqual({ decision: "new_task", reason: "dictation_passthrough" });
   });
 
-  it("integrates with LiveSkydiveHost + in-memory companion: drops backchannel without superseding or persisting, preempts stale click on steer, stops on '算了', and enters adaptive hold bypass after 3 drops", async () => {
+  it.each([false, true])("integrates with LiveSkydiveHost + in-memory companion (navigation=%s): drops backchannel without superseding or persisting, preempts stale click on steer, stops on '算了', and enters adaptive hold bypass after 3 drops", async (navigation) => {
     const dispatchedBatches: ComputerCommandsData[] = [];
     const holdMessages: Array<{
       readonly hold_epoch: number;
@@ -283,6 +284,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
 
     const host2 = new LiveSkydiveHost({
       transport: pair2.hostTransport,
+      ...(navigation ? { navigation: {}, targetOs: "macos" as const } : {}),
       storagePath: ":memory:",
       settings: { mode: "drive" },
       params: {
@@ -413,6 +415,8 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     const step3P = waitStepEntered(3);
     const turnPromise = host2.runTurn("点击页面上的按钮");
     await step1P;
+    const originalTaskId = host2.loop.activeTaskId;
+    expect(originalTaskId).toBeTruthy();
 
     // 1. Test F7 first (before 3-drop adaptive bypass):
     // Hold speech during Step 1, let model emit stale `click 200 200 left` into softPaused queue,
@@ -426,6 +430,8 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     });
 
     await step2P;
+    expect(host2.loop.activeTaskId).toBe(originalTaskId);
+    expect(host2.loop.activeGoalAmendments).toEqual(["不对，点右边"]);
     // Step 1's stale `click 200 200` was preempted and NEVER sent to the companion!
     expect(dispatchedBatches).toHaveLength(0);
 
@@ -659,7 +665,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     await provider.close();
   });
 
-  it("Track U2/U3/U4/U7: passes move/overlay immediately during speech, queues press Enter & releases on soft_steer without goalAmendments, and stops on 2x consecutive partial stop with computer.hold(true)", async () => {
+  it.each([false, true])("Track U2/U3/U4/U7: passes move/overlay immediately during speech, queues press Enter & releases on soft_steer without goalAmendments, and stops on 2x consecutive partial stop with computer.hold(true), cascade=%s", async (cascade) => {
     const pair = createInMemoryCompanionTransportPair({
       endpoint: "in-memory://track-u-phase1",
     });
@@ -687,6 +693,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
 
     const host = new LiveSkydiveHost({
       transport: pair.hostTransport,
+      ...(cascade ? { navigation: {}, targetOs: "macos" as const } : {}),
       storagePath: ":memory:",
       settings: { mode: "drive" },
       params: {
@@ -712,7 +719,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
           } else if (fastStep === 2) {
             // Step 2 runs immediately after partial "今天中午" releases `press Enter`!
             await step2StreamGate;
-            yield "move 320 220\n";
+            yield "press down\n";
           } else if (fastStep === 3) {
             // Step 3 sees the finalized soft_steer note once; Step 4 must NOT see it in Goal!
             yield "move 330 230\n";
@@ -745,6 +752,15 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
 
     const comp = pair.createCompanionClient();
     let seq = 1;
+    // A receipt alone cannot confirm a key on a static frame.
+    const frames = [24, 208].map(
+      (color) =>
+        jpeg.encode({
+          width: 1280,
+          height: 800,
+          data: Buffer.alloc(1280 * 800 * 4, color),
+        }).data,
+    );
     const pushFrame = (): void => {
       const s = seq++;
       comp.sendEnvelope("media.frame.meta", {
@@ -764,12 +780,7 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
         cursor: { x: 100, y: 100 },
         capture_monotonic_ms: s * 100,
       });
-      comp.sendBinary(
-        BINARY_KIND_JPEG,
-        Date.now(),
-        s,
-        new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
-      );
+      comp.sendBinary(BINARY_KIND_JPEG, Date.now(), s, frames[s % 2]!);
     };
     comp.on("message", (msg: HostToCompanionMessage) => {
       if (msg.type === "computer.commands") {
@@ -846,6 +857,9 @@ describe("UtteranceTriage v2 & Track 6 voice/live parity (WHI-1903)", () => {
     releaseStep2Stream?.();
 
     await s3;
+    expect(dispatchedCmds.filter((line) => line === "press down")).toHaveLength(
+      1,
+    );
     expect(seenPrompts[2]).toContain("今天中午吃什么");
     expect(seenPrompts[2]).toContain("不要输出 noop 停下");
     expect(seenPrompts[2]).not.toContain("Live user updates:");

@@ -1,8 +1,9 @@
+import { DecisionCascade } from "./decision-cascade.js";
 import { describe, expect, it } from "vitest";
 import { detectCycle, isExplicitRepeatRequest } from "./cycle.js";
 import { LiveHistory, parseRecallDirective } from "./history.js";
 import { LiveLoop } from "./loop.js";
-import { buildLiveSystemPrompt, STALE_FRAME_WARNING } from "./prompts.js";
+import { buildLiveSystemPrompt, commandFirstHistory, STALE_FRAME_WARNING } from "./prompts.js";
 import {
   parseShellDirective,
   parseSlowDecisionJson,
@@ -355,6 +356,300 @@ function countMessageImages(msg: ChatMessage | undefined): number {
 // ---------------------------------------------------------------------------
 
 describe("LiveLoop & SlowGear", () => {
+  it.each([1499, 1501, 2500, 3001])(
+    "checks the speculative capture admission limit for a %d ms still",
+    async (age) => {
+      const clock = new FakeClock(),
+        model = new FakeModel(),
+        executor = new FakeExecutor(clock);
+      const frames = new FakeFrameSource(clock, makeFrame(1, clock.now - age));
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+        recoverStaleFrame: async () => {
+          throw new Error("unexpected recovery");
+        },
+      });
+      try {
+        const result = await loop.submitPartial("please open the calendar");
+        expect(result.reason).not.toBe("screen_capture_stalled");
+        expect(frames.captureCalls).toBe(age > 1500 ? 1 : 0);
+        expect(model.fastRequests).toHaveLength(1);
+        expect(executor.calls).toHaveLength(0);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+  it("dispatches a recovered point once and keeps the canonical line in history", async () => {
+    const clock = new FakeClock(),
+      model = new FakeModel(),
+      executor = new FakeExecutor(clock);
+    const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      getCoordinateSpace: () => "norm1000",
+    });
+    model.enqueueFast(["click X Y left [125 420]\n"], ["done\n"]);
+    try {
+      await loop.submitTask("activate the selected item");
+      expect(executor.calls.map((c) => c.command.raw)).toEqual([
+        "click 125 420 left",
+      ]);
+      const messages = JSON.stringify(model.allRequests.slice(1));
+      expect(messages).toContain("click 125 420 left");
+      expect(messages).not.toContain("click X Y left");
+    } finally {
+      await loop.close();
+    }
+  });
+  it("bounds invalid-only turns, ignores a spurious done and never replays broken syntax", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const executor = new FakeExecutor(clock);
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames: new FakeFrameSource(clock, makeFrame(1, clock.now)),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    model.enqueueFast(
+      ["click X Y left [12 ?]\n"],
+      ["click X Y left [??]\ndone\n"],
+    );
+    try {
+      expect(await loop.submitTask("find an item")).toMatchObject({
+        status: "paused",
+        reason: "invalid_action_format",
+      });
+      expect(executor.calls).toEqual([]);
+      expect(model.fastRequests).toHaveLength(2);
+      expect(JSON.stringify(model.fastRequests[1])).not.toContain(
+        "click X Y left",
+      );
+      expect(extractMessageText(model.fastRequests[1]?.at(-1))).toContain(
+        "Nothing was executed",
+      );
+      expect(model.slowRequests).toHaveLength(0);
+    } finally {
+      await loop.close();
+    }
+  });
+  it("keeps a template out of Slow advice and retains independent valid actions", () => {
+    expect(
+      sanitizeSlowPlanForFastGear(
+        "click X Y left [125 420] # wrong\npress enter",
+      ),
+    ).toBe("press enter");
+    expect(
+      sanitizeSlowPlanForFastGear("click X Y left [125 420]"),
+    ).not.toContain("click X Y");
+  });
+  it("retains trailing notes, standalone state and overlay target labels", () => {
+    const withNote = "click 10 20\n# state: moving right";
+    const overlay = "# icon\ncircle 5 8 3 color=rose";
+    expect(commandFirstHistory("# state: old\n" + withNote)).toBe(withNote);
+    expect(commandFirstHistory(overlay)).toBe(overlay);
+    expect(commandFirstHistory("# state: alone")).toBe("# state: alone");
+  });
+
+  it("measures the first parsed command separately from leading notes, without logging their text", async () => {
+    const clock = new FakeClock();
+    const model = new FakeModel();
+    const log: Record<string, unknown>[] = [];
+    const loop = new LiveLoop({
+      model,
+      frames: new FakeFrameSource(clock),
+      executor: new FakeExecutor(clock),
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+      logger: {
+        info(name, data) {
+          if (name === "skydive.live.fast_step" && data) log.push(data);
+        },
+      },
+    });
+    model.enqueueFast(
+      async function* () {
+        clock.advance(50);
+        yield "# state: private\n";
+        clock.advance(100);
+        yield 'say "hi"\ndone "ok"\n';
+      },
+      ['say "hi"\ndone "ok"\n'],
+    );
+    try {
+      await loop.submitTask("hello");
+      await loop.submitTask("again");
+      expect(log[0]).toMatchObject({
+        firstCommandMs: 150,
+        leadingCommentChars: 16,
+      });
+      expect(log[1]).toMatchObject({
+        firstCommandMs: 0,
+        leadingCommentChars: 0,
+      });
+      expect(JSON.stringify(log)).not.toContain("private");
+      expect(extractMessageText(model.fastRequests[1]?.at(-2))).toBe(
+        'say "hi"\ndone "ok"',
+      );
+      for (const request of model.fastRequests) {
+        expect(extractMessageText(request.at(-1))).toContain(
+          "Start with the command immediately",
+        );
+      }
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each(["查看一下周三下午的日历", "点击一次", "点1下", "一遍", "1 times"])(
+    "keeps the cycle guard for a single request: %s",
+    (goal) => {
+      expect(isExplicitRepeatRequest(goal)).toBe(false);
+    },
+  );
+  it.each([
+    "点两下",
+    "点击十一次",
+    "点 10 次",
+    "再试几遍",
+    "click twice",
+    "press 5 three times",
+  ])("allows an explicit repeat: %s", (goal) => {
+    expect(isExplicitRepeatRequest(goal)).toBe(true);
+  });
+
+  it("rechecks a late-arriving screen instead of repeating a cross-step click", async () => {
+    const clock = new FakeClock();
+    const frames = new FakeFrameSource(clock);
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    executor.onExecute = (cmd) => {
+      if (cmd.verb === "click") {
+        // A snapshot was attached before the actuator acknowledged.
+        const pending = makeFrame(2, clock.now);
+        frames.setLatest(pending);
+        // Waiting for post-ack evidence must not synthesize a new page.
+        frames.nextFreshQueue.push({ frame: pending, fresh: false });
+      }
+    };
+    model.enqueueFast(
+      ["click 495 475\n"],
+      async function* () {
+        // The UI settles while the model is deciding on its second click.
+        frames.setLatest(makeFrame(3, clock.advance(200)));
+        yield 'click 495 475 left\npress return\ndone "bad"\n';
+      },
+      ['say "checked"\ndone "ok"\n'],
+    );
+    const loop = new LiveLoop({
+      model,
+      executor,
+      frames,
+      clock: clock.fn,
+      sleep: fastSleep(clock),
+    });
+    try {
+      const res = await loop.submitTask("查看一下明天的日历", "voice");
+      expect(res.status).toBe("completed");
+      expect(executor.calls.map((c) => c.command.verb)).toEqual([
+        "click",
+        "say",
+      ]);
+      expect(model.slowRequests).toHaveLength(1);
+      const step3 = model.fastRequests[2]!;
+      expect(extractMessageText(step3.at(-2))).toContain(
+        "duplicate click skipped",
+      );
+      const prompt = extractMessageText(step3.at(-1));
+      expect(prompt).toContain("frame seq=3");
+      expect(prompt).toContain("SKIPPED(awaiting_fresh_frame)");
+    } finally {
+      await loop.close();
+    }
+  });
+
+  it.each([false, true])(
+    "does not blind-retry when refresh times out or is private (secure=%s)",
+    async (secure) => {
+      const clock = new FakeClock();
+      const frames = new FakeFrameSource(clock);
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      frames.nextFreshQueue.push(
+        { frame: makeFrame(2, clock.now + 200, { byteSeed: 1 }), fresh: true },
+        {
+          frame: makeFrame(3, clock.now + 500, { secureInput: secure }),
+          fresh: secure,
+        },
+      );
+      model.enqueueFast(["click 495 475\n"], ["click 495 475\n"]);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      try {
+        await loop.submitTask("查看一下明天的安排");
+        expect(executor.calls).toHaveLength(1);
+        expect(frames.waitFreshCalls.at(-1)?.timeoutMs).toBe(180);
+        expect(model.slowRequests).toHaveLength(1);
+        expect(extractMessageText(model.slowRequests[0]?.at(-1))).toContain(
+          "Duplicate click skipped",
+        );
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
+  it.each([
+    ["点两下", "click 495 475", false],
+    ["查看一下", "double_click 495 475", false],
+    ["打开下一页", "click 495 475", true],
+    ["右键单击", "right_click 495 475", false],
+  ] as const)(
+    "keeps distinct or intentional input for %s",
+    async (goal, second, changed) => {
+      const clock = new FakeClock();
+      const frames = new FakeFrameSource(clock);
+      const executor = new FakeExecutor(clock);
+      const model = new FakeModel();
+      frames.nextFreshQueue.push({
+        frame: makeFrame(2, clock.now + 200, { byteSeed: changed ? 2 : 1 }),
+        fresh: true,
+      });
+      model.enqueueFast(["click 495 475\n"], [second + "\n"], ['done "ok"\n']);
+      const loop = new LiveLoop({
+        model,
+        executor,
+        frames,
+        clock: clock.fn,
+        sleep: fastSleep(clock),
+      });
+      try {
+        await loop.submitTask(goal);
+        expect(executor.calls.map((c) => c.command.raw)).toEqual([
+          "click 495 475",
+          second,
+        ]);
+      } finally {
+        await loop.close();
+      }
+    },
+  );
+
   it("dispatches the first streamed command BEFORE the Fast stream finishes (spec §16.1 case 1)", async () => {
     const clock = new FakeClock();
     const frames = new FakeFrameSource(clock, makeFrame(1, clock.now));
@@ -1433,4 +1728,148 @@ describe("LiveLoop & SlowGear", () => {
 
     await loop.close();
   });
+});
+
+it.each(["loaded", "unchanged", "secure", "other-display", "repeat"])(
+  "checks a late frame once before rejecting a duplicate after Slow (%s)",
+  async (scenario) => {
+    const clock = new FakeClock();
+    const page = (seq: number, seed: number) => ({
+      ...makeFrame(seq, clock.advance(30), { byteSeed: seed }),
+      capturePid: 7,
+      activeDisplayId: 3,
+      frontmostApp: "Chrome",
+    });
+    const frames = new FakeFrameSource(clock, page(1, 1));
+    frames.capture = async () => frames.latest()!;
+    const executor = new FakeExecutor(clock);
+    const model = new FakeModel();
+    executor.onExecute = () => {
+      frames.setLatest(page(2, 1));
+      frames.nextFreshQueue.push({ frame: page(3, 1), fresh: true });
+    };
+    model.enqueueFast(
+      ['click 230 275\ndone "sent"\n'],
+      async function* () {
+        frames.setLatest({
+          ...page(4, scenario === "unchanged" ? 1 : 2),
+          secureInput: scenario === "secure",
+          activeDisplayId: scenario === "other-display" ? 4 : 3,
+        });
+        yield "click 231 274\n";
+      },
+      [scenario === "repeat" ? "click 230 275\n" : 'done "confirmed"\n'],
+    );
+    model.enqueueSlow({
+      content:
+        '{"task_completed":false,"should_continue":true,"next_action_plan":"try the same point again"}',
+      elapsedMs: 32,
+    });
+    const loop = new LiveLoop({
+      model,
+      frames,
+      executor,
+      cascade: new DecisionCascade(() => undefined),
+      clock: clock.fn,
+      diffRatio: (a, b) => (a[2] === b[2] ? 0 : 1),
+      sleep: fastSleep(clock),
+    });
+    try {
+      const result = await loop.submitTask("打开那个条目");
+      expect(executor.calls.map((c) => c.command.verb)).toEqual(["click"]);
+      const reviewed = scenario === "loaded" || scenario === "repeat";
+      expect(model.fastRequests.length).toBe(reviewed ? 3 : 2);
+      if (reviewed)
+        expect(extractMessageText(model.fastRequests[2]!.at(-1))).toContain("frame seq=4");
+      expect(result.status).toBe(scenario === "loaded" ? "completed" : "paused");
+    } finally {
+      await loop.close();
+    }
+  },
+);
+
+it("remembers an ineffective click through Slow and a switch away and back", async () => {
+  const clock = new FakeClock();
+  const page = (seq: number, display = 3) => ({
+    ...makeFrame(seq, clock.now, { byteSeed: display }),
+    activeDisplayId: display,
+    frontmostApp: "Chrome",
+  });
+  const frames = new FakeFrameSource(clock, page(1));
+  frames.capture = async () => frames.latest()!;
+  const executor = new FakeExecutor(clock);
+  const model = new FakeModel();
+  let seq = 1;
+  executor.onExecute = (cmd) => {
+    // The settled capture must preserve both display identity and pixels.
+    // The default fake generates a different image without a display ID.
+    const display =
+      cmd.verb === "switch_display" ? Number(cmd.args.display) : 3;
+    frames.setLatest(page(++seq, display));
+    frames.nextFreshQueue.push({
+      frame: { ...page(++seq, display), ts: clock.now + 10 },
+      fresh: true,
+    });
+  };
+  model.enqueueFast(
+    ['click 230 275\ndone "sent"\n'],
+    ["switch_display 2\n"],
+    ["switch_display 3\n"],
+    ["click 231 274\n"],
+    ["click 230 275\n"],
+  );
+  model.enqueueSlow({
+    content:
+      '{"task_completed":false,"should_continue":true,"next_action_plan":"try the same point again"}',
+    elapsedMs: 32,
+  });
+  const loop = new LiveLoop({
+    model,
+    frames,
+    executor,
+    cascade: new DecisionCascade(() => undefined),
+    clock: clock.fn,
+    sleep: fastSleep(clock),
+  });
+  try {
+    const event = await loop.submitTask("打开这个游戏");
+    expect(model.slowRequests.length).toBeGreaterThan(0);
+    expect(executor.calls.map((c) => c.command.verb)).toEqual([
+      "click",
+      "switch_display",
+      "switch_display",
+    ]);
+    expect(event.status).toBe("paused");
+  } finally {
+    await loop.close();
+  }
+});
+
+it("allows an outstanding final after ordinary completion only until the next task or stop", async () => {
+  const clock = new FakeClock(),
+    model = new FakeModel(),
+    executor = new FakeExecutor(clock);
+  const loop = new LiveLoop({
+    model,
+    executor,
+    frames: new FakeFrameSource(clock),
+    clock: clock.fn,
+    sleep: fastSleep(clock),
+  });
+  const guards: (() => boolean)[] = [];
+  loop.on((e) => {
+    if (e.type === "task.started") guards.push(loop.voiceSubmissionGuard());
+  });
+  try {
+    model.enqueueFast(['say "ok"\ndone\n'], ['say "ok"\ndone\n']);
+    await loop.submitTask("first");
+    expect(guards[0]!()).toBe(true);
+    await loop.submitTask("second");
+    expect(guards[0]!()).toBe(false);
+    expect(guards[1]!()).toBe(true);
+    await loop.stop("user_takeover");
+    expect(guards[1]!()).toBe(false);
+  } finally {
+    await loop.close();
+  }
 });

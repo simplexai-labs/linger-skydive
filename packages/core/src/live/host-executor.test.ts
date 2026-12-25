@@ -1985,6 +1985,135 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
     expect(directLines).toEqual(["hold shift", "release all"]);
   });
 
+  it.each([
+    "static", "restarted", "timeout", "cancel", "old_capture", "target_changed",
+  ] as const)(
+    "gates Fast on a fresh companion frame after a 207s capture stall (%s)",
+    async (scenario) => {
+      const { hostTransport, createCompanionClient } =
+        createInMemoryCompanionTransportPair();
+      let now = Date.now();
+      const labels: string[] = [];
+      const observed: number[] = [];
+      let recoveries = 0;
+      let commands = 0;
+      let slow = 0;
+      const host = new LiveSkydiveHost({
+        transport: hostTransport,
+        targetOs: "macos",
+        params: { maxConsecutiveStaleContextSteps: 1 },
+        nowMs: () => now,
+        enableLocalScreenCaptureFallback: false,
+        liveModel: {
+          async *streamFast(): AsyncIterable<string> {
+            observed.push(host.frameStore.latest()?.companionSeq ?? -1);
+            if (scenario === "target_changed") yield 'click 120 80\n';
+            yield 'done "Done"\n';
+          },
+          async completeSlow(): Promise<LiveSlowCompletion> {
+            slow++;
+            return { content: '{"task_completed":true}', elapsedMs: 1 };
+          },
+          async prefill() {},
+          async detectMaxModelLen() {
+            return undefined;
+          },
+        },
+      });
+      await host.start();
+      try {
+        const companion = createCompanionClient();
+        let epoch = 0;
+        const jpeg = makeSolidJpeg(80, 45, 50, 70, 120);
+        const emit = (seq: number) => {
+          companion.sendEnvelope("media.frame.meta", {
+            ...makeFrameMeta(seq, {
+              frame_gen: scenario === "restarted" ? seq : 1,
+              capture_monotonic_ms:
+                scenario === "old_capture" ? 10_000 : 10_000 + seq * 100,
+            }),
+            exclusion_epoch: epoch,
+          });
+          companion.sendBinary(BINARY_KIND_JPEG, now, seq, jpeg);
+        };
+        companion.on("message", (msg: HostToCompanionMessage) => {
+          if (msg.type === "ui.excluded_windows")
+            epoch = msg.data.exclusion_epoch ?? 0;
+          if (msg.type === "capture.power" && msg.data.reason === "stale_capture")
+            recoveries++;
+          if (msg.type === "computer.label.updated")
+            labels.push(String(msg.data.label));
+          if (msg.type === "computer.commands") {
+            commands++;
+            companion.sendEnvelope("computer.command.results", {
+              cmd_id: msg.data.cmd_id,
+              ok: false,
+              status: "skipped",
+              code: "stale_context",
+              error: "stale_context",
+              lease_epoch: msg.data.lease_epoch,
+            });
+          }
+          if (msg.type !== "computer.inspect.request" || !recoveries) return;
+          if (scenario === "cancel") {
+            queueMicrotask(() => {
+              host.stopSession("user_stop");
+              emit(2);
+            });
+          } else if (scenario !== "timeout") {
+            emit(2);
+          }
+        });
+        companion.connect();
+        companion.sendEnvelope("auth", {
+          token: host.authToken,
+          protocol_version: 1,
+          protocol_minor: 1,
+          app_version: "1.0.0-test",
+          pid: 9292,
+          capabilities: [
+            "protocol.v1.1",
+            "lease.actuator_epoch",
+            "capture.idle_hibernate",
+            "capture.exclusion_epoch",
+          ],
+        });
+        emit(1);
+        expect(host.frameStore.latest()?.companionSeq).toBe(1);
+        now += 207_000;
+        const result = await host.runTurn("Describe the screen");
+        expect(recoveries).toBe(1);
+        expect(labels).toContain("正在恢复屏幕采集…");
+        if (scenario === "target_changed") {
+          expect(observed).toEqual([2]);
+          expect(commands).toBeGreaterThan(0);
+          expect(result.ok).toBe(false);
+          expect(result.error).toBe("stale_context");
+          expect(labels).toContain("画面或操作目标已变化，请确认当前窗口后重试");
+          expect(labels).not.toContain("stale_context");
+          return;
+        }
+        expect(commands).toBe(0);
+        if (scenario === "cancel") {
+          expect(result.cancelledReason).toBe("user_stop");
+          expect(labels).not.toContain("屏幕采集暂未恢复，任务已停止，请稍后重试");
+          expect(observed).toEqual([]);
+          expect(slow).toBe(0);
+        } else if (scenario === "timeout" || scenario === "old_capture") {
+          expect(result.ok).toBe(false);
+          expect(labels).toContain("屏幕采集暂未恢复，任务已停止，请稍后重试");
+          expect(observed).toEqual([]);
+          expect(slow).toBe(0);
+        } else {
+          expect(result.ok).toBe(true);
+          expect(observed).toEqual([2]);
+        }
+      } finally {
+        await host.stop("shutdown");
+      }
+    },
+  );
+
   it("§20.3: recovers from post-hibernation static-screen stale_display_frame NACK + receipt via computer.inspect.request without aborting the task or recording commandErrors", async () => {
     const { hostTransport, createCompanionClient } =
       createInMemoryCompanionTransportPair();
@@ -3286,7 +3415,18 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
       res.records.some((r) => r.executed && r.verdict.rule !== "non_acting"),
     ).toBe(true);
 
-    // An unrecovered command failure must still report command_failed.
+    // Keep capture live for this independent turn so the test isolates
+    // command_failed from an unrelated frozen-screen timeout.
+    companion.sendEnvelope(
+      "media.frame.meta",
+      makeFrameMeta(2, { capture_monotonic_ms: 2000 }),
+    );
+    companion.sendBinary(
+      BINARY_KIND_JPEG,
+      Date.now(),
+      2,
+      makeSolidJpeg(32, 32, 10, 10, 10),
+    );
     fastStep = 0;
     slowStep = 1;
     const failedRes = await host.runTurn("再次输入失败且无恢复");
@@ -3296,4 +3436,106 @@ describe("Spec §20: multi-display mosaic, timed key hold, and post-hibernation 
 
     await host.stop();
   });
+});
+
+it("routes consecutive navigation turns through the live host using only fresh bound controls", async () => {
+  const { hostTransport, createCompanionClient } =
+    createInMemoryCompanionTransportPair();
+  const calls: string[] = [];
+  const host = new LiveSkydiveHost({
+    transport: hostTransport,
+    targetOs: "macos",
+    dbPath: ":memory:",
+    navigation: {},
+    params: { fastTurnMaxActions: 1 },
+    settings: { mode: "drive" },
+    liveModel: {
+      async *streamFast() {
+        calls.push("fast");
+        yield 'done "fallback"\n';
+      },
+      async completeSlow() {
+        calls.push("slow");
+        return {
+          content:
+            '{"task_completed":true,"should_continue":false,"next_action_plan":""}',
+          elapsedMs: 0,
+        };
+      },
+      async prefill() {},
+      async detectMaxModelLen() {
+        return undefined;
+      },
+    },
+  });
+  await host.start();
+  try {
+    const client = createCompanionClient();
+    let seq = 0;
+    function publish(selected: number) {
+      seq += 1;
+      client.sendEnvelope(
+        "media.frame.meta",
+        makeFrameMeta(seq, {
+          capture_monotonic_ms: 9000 + seq * 100,
+          frontmost_bundle_id: "com.apple.iCal",
+          capture_bundle_id: "com.apple.iCal",
+          frontmost_app: "Calendar",
+        }),
+      );
+      client.sendBinary(
+        BINARY_KIND_JPEG,
+        Date.now(),
+        seq,
+        makeSolidJpeg(160, 100, seq * 60, 10, 15),
+      );
+      client.sendEnvelope("ax.elements", {
+        table_id: "tab" + String(seq),
+        frame_seq: seq,
+        truncated: false,
+        target_pid: 4242,
+        target_bundle_id: "com.apple.iCal",
+        elements: ["日视图", "周视图"].map((name, i) => ({
+          name,
+          n: i + 1,
+          role: "AXRadioButton",
+          actions: ["AXPress"],
+          bounds: [200 + 400 * i, 100, 150, 70] as const,
+          value: i + 1 === selected ? "1" : "0",
+        })),
+      });
+    }
+    client.on("message", (msg: HostToCompanionMessage) => {
+      if (msg.type !== "computer.commands") return;
+      const target = msg.data.cmds[0]?.element;
+      if (target) calls.push(target.table_id + "/" + String(target.index));
+      queueMicrotask(() => {
+        if (target) publish(target.index);
+        client.sendEnvelope("computer.command.results", {
+          cmd_id: msg.data.cmd_id,
+          ok: true,
+          status: "succeeded",
+          code: "ok",
+        });
+      });
+    });
+    client.connect();
+    client.sendEnvelope("auth", {
+      token: host.authToken,
+      protocol_version: 1,
+      protocol_minor: 1,
+      app_version: "1.0.0-test",
+      pid: 7070,
+      capabilities: ["protocol.v1.1", "lease.actuator_epoch"],
+    });
+    publish(1);
+    await vi.waitFor(() =>
+      expect(host.executor.latestAxElements?.frame_seq).toBe(1),
+    );
+    expect((await host.runTurn("点击周视图")).ok).toBe(true);
+    expect((await host.runTurn("点击日视图")).ok).toBe(true);
+    expect(calls).toEqual(["tab1/2", "tab2/1"]);
+  } finally {
+    await host.stop("shutdown");
+  }
 });

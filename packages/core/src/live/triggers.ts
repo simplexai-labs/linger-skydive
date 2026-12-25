@@ -8,6 +8,24 @@ import {
   matchSpeculativeTier0,
   type SpeculativePlatform,
 } from "../voice/speculative-preact.js";
+import {
+  blockVoicePartial,
+  isLaunchFragment,
+  isVoiceInterruption,
+  readVoiceLaunch,
+  VoiceLaunchGuard,
+  type VoiceLaunch,
+} from "../voice/launch-guard.js";
+import { isSpokenStop } from "../voice/voice-intent-router.js";
+import type { JevScorer } from "./decision-cascade.js";
+import { controlRequest } from "./control.js";
+import { classify } from "./control-intent.js";
+import { validDistribution } from "./decision-cascade.js";
+import {
+  spokenRequest,
+  unfinishedDirective,
+  unfinishedPrefix,
+} from "./spoken-request.js";
 import { matchInstantPartialPrep, quoteLiveArg } from "./grammar.js";
 import { resolveLiveParams, type LiveParams } from "./params.js";
 import type {
@@ -17,9 +35,22 @@ import type {
   LiveLogger,
   LiveLoopState,
   LiveMetricsSink,
+  LiveModel,
   LiveTaskCompletedEvent,
   LiveTaskSource,
 } from "./types.js";
+
+export type Submission =
+  | { kind: "WAIT"; pending: "query" | "clarify" }
+  | { kind: "ACT"; text: string }
+  | { kind: "STOP"; takeover: boolean };
+
+// Only this closed vocabulary may leave the device. Never send query
+// fragments, arbitrary transcripts, window titles or AX values to JEV.
+const independentNavigation =
+  /^(?:回到上一页|返回上页|翻到下一页|往后翻|回到顶部|向下滚动|下一页|上一页)$/u;
+const uncertain =
+  /^(?:再|还是|先|就|要不)?(?:继续|接着|等等|等会儿?|重来|再来|别急|停一停|算了|下一步)(?:来|一下|试试|看看|一次|吧|呢)?$/u;
 
 export interface LiveTriggerTarget {
   readonly state: LiveLoopState;
@@ -27,7 +58,11 @@ export interface LiveTriggerTarget {
   submitTask(
     text: string,
     source?: LiveTaskSource,
+    prepared?: VoiceLaunch,
+    expectedControlPid?: number,
   ): Promise<LiveTaskCompletedEvent>;
+  interruptForVoice?(): Promise<void>;
+  supersededVoice?(): LiveTaskCompletedEvent;
   submitPartial(text: string): Promise<LiveTaskCompletedEvent>;
   submitScreenWatch(
     frame: LiveFrame,
@@ -48,11 +83,14 @@ export interface LiveTriggerRouterOptions {
   readonly metrics?: LiveMetricsSink;
   readonly logger?: LiveLogger;
   readonly clock?: LiveClock;
-  /** Zero-model instant executor for unambiguous `open_app` / `open_url` / `clear` partials. */
+  readonly canDispatchVoice?: () => boolean;
+  readonly fallbackModel?: () => LiveModel;
+  /** Return true only for a confirmed instant action. Void executors cannot trim a goal. */
   readonly instantExecutor?: (
     command: LiveCommand,
     partialText: string,
-  ) => Promise<void> | void;
+    signal: AbortSignal,
+  ) => Promise<void | boolean> | void | boolean;
   /** Archive-only hook invoked after 6 consecutive idle watch `noop`s at ratio >= 0.18 (max every 5s). */
   readonly onArchiveOnlyFrame?: (frame: LiveFrame, ratio: number) => void;
   readonly isUserSpeaking?: () => boolean;
@@ -80,6 +118,7 @@ export interface LiveFrameRouteOutcome {
 }
 
 export type LivePartialRouteAction =
+  | "blocked_partial"
   | "ignored_filler_or_short"
   | "throttled_delta"
   | "pushed_live_note"
@@ -365,10 +404,14 @@ export class LiveTriggerRouter {
   readonly #metrics?: LiveMetricsSink;
   readonly #logger?: LiveLogger;
   readonly #clock: LiveClock;
-  readonly #instantExecutor?: (
-    command: LiveCommand,
-    partialText: string,
-  ) => Promise<void> | void;
+  readonly #instantExecutor: LiveTriggerRouterOptions["instantExecutor"];
+  readonly #canDispatchVoice?: () => boolean;
+  readonly #fallbackModel?: () => LiveModel;
+  readonly #launchGuard = new VoiceLaunchGuard();
+  #instantAbort?: AbortController;
+  #cutover?: Promise<void>;
+  #openedApp?: string;
+  #confirmedApp?: string;
   readonly #onArchiveOnlyFrame?: (frame: LiveFrame, ratio: number) => void;
   readonly #queryUserSpeaking?: () => boolean;
   readonly #queryAsrInFlight?: () => boolean;
@@ -385,6 +428,23 @@ export class LiveTriggerRouter {
   #consecutiveWatchNoops = 0;
   #inputGeneration = 0;
 
+  // The final owns the decision, not the next VAD segment. An onset
+  // freezes delivery until confirmed speech supersedes it or noise clears.
+  #classifying?: {
+    controller: AbortController;
+    held: boolean;
+    flush: () => void;
+  };
+  // A single final may be retained locally across one adjacent VAD onset.
+  #pendingPhrase?: {
+    prefix: string;
+    expiry: ReturnType<typeof setTimeout>;
+    scope: string;
+    at: number;
+    onsetBudget: number;
+    web: boolean;
+    started?: number;
+  };
   #utteranceId = 0;
   #speculativeCount = 0;
   #speculativeInFlight = false;
@@ -403,6 +463,8 @@ export class LiveTriggerRouter {
     this.#logger = options.logger;
     this.#clock = options.clock ?? Date.now;
     this.#instantExecutor = options.instantExecutor;
+    this.#canDispatchVoice = options.canDispatchVoice;
+    this.#fallbackModel = options.fallbackModel;
     this.#onArchiveOnlyFrame = options.onArchiveOnlyFrame;
     this.#queryUserSpeaking = options.isUserSpeaking;
     this.#queryAsrInFlight = options.isAsrInFlight;
@@ -423,6 +485,7 @@ export class LiveTriggerRouter {
 
   setEscPaused(paused: boolean): void {
     this.#escPaused = Boolean(paused);
+    if (paused) this.onStop();
   }
 
   get isEscPaused(): boolean {
@@ -446,8 +509,349 @@ export class LiveTriggerRouter {
     this.#inputGeneration += 1;
   }
 
+  #cancelClassification(reason = "cleared") {
+    const ac = this.#classifying?.controller;
+    if (!ac) return;
+    this.#classifying = undefined;
+    ac.abort();
+    // No transcript, AX title, user query or scope key in diagnostics.
+    this.#logger?.info("skydive.live.submission_cancelled", { reason });
+  }
+
+  /** Synchronous for explicit commands. A late scorer cannot submit a task. */
+  routeFinal(
+    text: string,
+    scope: () => string,
+    score: JevScorer | undefined,
+    commit: (choice: Submission) => void,
+    spokenStop?: boolean,
+    stableTarget?: () => string,
+    nextSegmentActive = false,
+  ) {
+    this.#cancelClassification("new_final");
+    const raw = text.trim().replace(/[。！!.]+$/u, "");
+    const control = controlRequest(raw, true);
+    if (
+      (spokenStop ?? isSpokenStop(text, this.#loop?.state === "running")) ||
+      control?.kind === "stop"
+    ) {
+      this.onStop();
+      commit({ kind: "STOP", takeover: /我来|我接管|我自己来/u.test(raw) });
+      return;
+    }
+    const bound = scope();
+    const pending = this.#pendingPhrase;
+    const operation = spokenRequest(raw);
+    // Never start the first half of a local action without a trustworthy
+    // surface, even when there is no safe scope in which to keep the text.
+    if (!bound && (unfinishedPrefix(operation) || unfinishedDirective(raw))) {
+      this.onStop();
+      commit({ kind: "WAIT", pending: "clarify" });
+      return;
+    }
+    // A fragment with a lost owner may belong to a private query. It cannot
+    // be lifted into a new task merely because the user changed windows.
+    if (
+      pending &&
+      pending.scope !== bound &&
+      !control &&
+      !operation &&
+      !isVoiceInterruption(raw) &&
+      !readVoiceLaunch(raw, this.#platform) &&
+      !/^(?:点击|打开|按下|切换|切到|click |open |press )/iu.test(raw)
+    ) {
+      this.onStop();
+      commit({ kind: "WAIT", pending: "clarify" });
+      return;
+    }
+    if (
+      !control &&
+      bound &&
+      pending &&
+      pending.scope === bound &&
+      pending.started !== undefined &&
+      this.#clock() >= pending.started &&
+      this.#clock() - pending.started <= 4000 &&
+      (uncertain.test(raw) || independentNavigation.test(raw))
+    ) {
+      this.clearPendingPhrase();
+      const ac = new AbortController();
+      const stable = stableTarget?.();
+      const wait: Submission = { kind: "WAIT", pending: "clarify" };
+      const startedAt = this.#clock();
+      let result: Submission | undefined;
+      const flush = () => {
+        const pending = this.#classifying;
+        if (
+          pending?.controller !== ac ||
+          pending.held ||
+          !result ||
+          ac.signal.aborted
+        )
+          return;
+        // Consume before callbacks. A callback can synchronously stop the
+        // session, enqueue a newer final, or change the active window.
+        this.#classifying = undefined;
+        ac.abort();
+        const current = scope();
+        const age = this.#clock() - startedAt;
+        if (
+          !current ||
+          age < 0 ||
+          age > 2400 ||
+          (current !== bound &&
+            !(result.kind === "ACT" && stable && stableTarget?.() === stable))
+        ) {
+          this.#logger?.info("skydive.live.submission_cancelled", {
+            reason: current !== bound ? "scope_changed" : "expired",
+          });
+          commit(wait);
+          return;
+        }
+        commit(result);
+      };
+      this.#classifying = { controller: ac, held: false, flush };
+      const finish = (decision: Submission) => {
+        if (result || ac.signal.aborted) return;
+        result = decision;
+        flush();
+      };
+      // Retain at most one result until a short sound has been resolved.
+      // No final can run on a timer while the user is still speaking.
+      const expiry = setTimeout(() => {
+        if (this.#classifying?.controller !== ac) return;
+        if (this.#classifying.held)
+          this.#cancelClassification("speech_timeout");
+        else finish(wait);
+      }, 2400);
+      expiry.unref?.();
+      ac.signal.addEventListener("abort", () => clearTimeout(expiry), {
+        once: true,
+      });
+      const criteria = {
+        WAIT: "缺少动作或仅要求等待",
+        ACT: "有明确独立目标的动作，包括移动或页面导航",
+        STOP: "明确终止任务",
+      };
+      const instructions =
+        "只看本句能否独立操作。方向、翻页、页面导航等有明确动作或目的地的请求是独立指令。只说继续、重来、等待或语义不明时等待。明确取消则停止。";
+      const accept = (choice?: string) => {
+        if (choice === "STOP" && /停|算了/u.test(raw))
+          finish({ kind: "STOP", takeover: false });
+        else if (choice === "ACT" && independentNavigation.test(raw))
+          finish({ kind: "ACT", text });
+        else finish(wait);
+      };
+      // A scorer that ignores abort must not win against a later fallback.
+      // Both model tiers receive only this public, closed vocabulary.
+      const scoring = new AbortController();
+      let settled = false;
+      const fallback = () => {
+        if (settled || ac.signal.aborted) return;
+        settled = true;
+        scoring.abort();
+        if (
+          !this.#fallbackModel ||
+          !independentNavigation.test(raw) ||
+          !scope()
+        )
+          return finish(wait);
+        void classify(
+          raw,
+          criteria,
+          instructions,
+          undefined,
+          this.#fallbackModel(),
+          ac.signal,
+        )
+          .then((r) => accept(r?.choice))
+          .catch(() => finish(wait));
+      };
+      if (!score) fallback();
+      else {
+        const deadline = setTimeout(fallback, 240);
+        deadline.unref?.();
+        ac.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(deadline);
+            scoring.abort();
+          },
+          { once: true },
+        );
+        void Promise.resolve()
+          .then(() => {
+            scoring.signal.throwIfAborted();
+            return score(
+              {
+                state: { app: "待补全指令", goal: raw },
+                instructions,
+                criteria,
+              },
+              scoring.signal,
+            );
+          })
+          .then(({ choice, probabilities }) => {
+            if (settled || ac.signal.aborted) return;
+            if (
+              !Object.hasOwn(criteria, choice) ||
+              !validDistribution(criteria, probabilities) ||
+              probabilities[choice]! < 0.9
+            )
+              return fallback();
+            settled = true;
+            accept(choice);
+          })
+          .catch(fallback)
+          .finally(() => clearTimeout(deadline));
+      }
+      return;
+    }
+    const request = this.resolveSpokenPhrase(text, bound, nextSegmentActive);
+    commit(
+      request === undefined
+        ? { kind: "WAIT", pending: "query" }
+        : { kind: "ACT", text: request },
+    );
+  }
+
+  clearPendingPhrase(): void {
+    this.#cancelClassification();
+    clearTimeout(this.#pendingPhrase?.expiry);
+    this.#pendingPhrase = undefined;
+  }
+
+  /** Only the local hands-free final callback may join two utterances. */
+  resolveSpokenPhrase(
+    text: string,
+    scope: string,
+    nextSegmentActive = false,
+  ): string | undefined {
+    const pending = this.#pendingPhrase;
+    this.clearPendingPhrase();
+    if (!scope || this.#escPaused || text.length > 100 || /[\r\n]/u.test(text))
+      return text;
+    const now = this.#clock();
+    // Only an adjacent continuation can drop a separate hesitation. Validate
+    // the remaining phrase against all the usual command and privacy checks.
+    const fragment = pending
+      ? text.replace(/^\s*(?:嗯+|呃+)[,，]\s*/u, "")
+      : text;
+    const raw = fragment
+      .trim()
+      .replace(/[。.!！]+$/u, "")
+      .trim();
+    const request = spokenRequest(raw);
+    const prefix = unfinishedPrefix(request) ?? unfinishedDirective(raw);
+    if (prefix) {
+      this.onStop();
+      // Never submit on a timer. Drop retained text even if no more VAD arrives.
+      const expiry = setTimeout(() => {
+        if (this.#pendingPhrase?.expiry === expiry)
+          this.#pendingPhrase = undefined;
+      }, 5200);
+      expiry.unref?.();
+      this.#pendingPhrase = {
+        scope,
+        at: now,
+        // A bare directive retains no private operand. Allow a brief
+        // hesitation before the destination, within the same hard expiry.
+        onsetBudget: request ? 1200 : 1800,
+        // ASR may finalize segment N after the onset of N+1. Only live
+        // VAD counts here, never the speech hold for the previous segment.
+        started: nextSegmentActive ? now : undefined,
+        web: !!request?.web,
+        prefix,
+        expiry,
+      };
+      return;
+    }
+    if (
+      !pending ||
+      pending.scope !== scope ||
+      pending.started === undefined ||
+      now < pending.started ||
+      now - pending.at > 5200 ||
+      now - pending.started > 4000
+    )
+      return text;
+    // A mixed-language noun phrase can begin with the English launch
+    // verb. Keep rejecting actual launches, including "Open <app>".
+    const topic =
+      pending.web &&
+      /^open [a-z0-9.+_-]+ *的[\p{Script=Han}]{1,16}$/iu.test(raw) &&
+      !readVoiceLaunch(raw, this.#platform);
+    // Keep the actual final ASR spelling. A new action, correction, question
+    // or sensitive fragment must never be turned into a search.
+    if (
+      pending.prefix.length + text.length > 100 ||
+      !/^[\p{L}\p{N}][\p{L}\p{N} .+_-]{0,63}$/u.test(raw) ||
+      !/\p{L}/u.test(raw) ||
+      (!topic && /^open\b/iu.test(raw)) ||
+      !!request ||
+      !!controlRequest(raw, true) ||
+      uncertain.test(raw) ||
+      independentNavigation.test(raw) ||
+      isIncompletePartialLeadIn(raw) ||
+      isVoiceInterruption(raw) ||
+      blockVoicePartial(text, raw) ||
+      /^(?:嗯|呃|哦|好[的了吧]?$|谢谢|不用|不|别|停|先|等|撤|算了|取消|重来|换|改|搜|查|请|帮我|你|我要|刚才|然后|再|点|打开|关闭|切|启动|圈|滚|滑|拖|按|输入|写|发送|复制|粘贴|删除|怎么|为什么|什么|能否|可以|\b(?:stop|no|wait|cancel|click|close|type|scroll|search|find|press|switch|instead|actually|please|why|what|how)\b)/iu.test(
+        raw,
+      ) ||
+      /(?:密码|口令|验证码|密钥|身份证|银行卡|电话|password|secret|token|api.?key|\d{6}|吗$|呢$)/iu.test(
+        raw,
+      )
+    )
+      return text;
+    this.#logger?.info("skydive.live.voice_phrase_joined", {
+      gapMs: pending.started - pending.at,
+      transcriptionMs: now - pending.started,
+    });
+    return pending.prefix + fragment;
+  }
+
+  // Only a confirmed non-speech event can release a parked result. It
+  // cannot recreate a cancelled result or extend a pending phrase window.
+  resolveNoise() {
+    // A dismissed partial must not launch anything after the hold ends.
+    this.#launchGuard.finish();
+    this.#instantAbort?.abort();
+    this.#queuedPartial = undefined;
+    if (this.#pendingPhrase) this.#pendingPhrase.started = undefined;
+    const decision = this.#classifying;
+    if (decision?.held) {
+      decision.held = false;
+      decision.flush();
+    }
+  }
+
+  // Companion RMS and host VAD can report the same onset. Count only a
+  // VAD start as a new segment, keep pending finals across either signal.
+  onSpeechHold(): void {
+    if (this.#classifying) this.#classifying.held = true;
+    this.#instantAbort?.abort();
+    this.#launchGuard.finish();
+  }
+
   onUtteranceStart(): void {
+    if (this.#classifying) this.#classifying.held = true;
+    const pending = this.#pendingPhrase;
+    if (pending) {
+      const now = this.#clock();
+      if (
+        pending.started !== undefined ||
+        now < pending.at ||
+        now - pending.at > pending.onsetBudget
+      )
+        this.clearPendingPhrase();
+      else pending.started = now;
+    }
     this.#utteranceId += 1;
+    this.#launchGuard.finish();
+    this.#instantAbort?.abort();
+    this.#cutover = undefined;
+    this.#openedApp = undefined;
+    this.#confirmedApp = undefined;
     this.#speculativeCount = 0;
     this.#queuedPartial = undefined;
     this.#lastSpeculativePartialNormalized = undefined;
@@ -461,6 +865,8 @@ export class LiveTriggerRouter {
    * explicit session stop or Esc killswitch so stale partials never re-fire.
    */
   onStop(): void {
+    this.#cancelClassification("stop");
+    this.clearPendingPhrase();
     this.#userSpeaking = false;
     this.#asrInFlight = false;
     this.onUtteranceStart();
@@ -516,6 +922,11 @@ export class LiveTriggerRouter {
       if (this.#escPaused || this.#queryEscPaused?.() === true) {
         return { action: "skipped_esc_paused" };
       }
+      if (
+        this.#classifying ||
+        (this.#pendingPhrase && this.#clock() - this.#pendingPhrase.at <= 5200)
+      )
+        return { action: "skipped_busy" };
       if (this.#watchInFlight) {
         return { action: "skipped_busy" };
       }
@@ -595,8 +1006,46 @@ export class LiveTriggerRouter {
       this.resetWatchBackoff();
     }
 
+    if (this.#pendingPhrase || this.#classifying || this.#escPaused) {
+      if (isVoiceInterruption(stripVoiceFillers(text))) this.onStop();
+      return { action: "blocked_partial" };
+    }
     const cleaned = stripVoiceFillers(text);
     const cleanedLen = Array.from(cleaned).length;
+    const loop = this.#loop;
+    const interrupt = isVoiceInterruption(cleaned);
+    const request = spokenRequest(text);
+    const blocked =
+      blockVoicePartial(text, cleaned) ||
+      !!request?.web ||
+      !!unfinishedPrefix(request) ||
+      !!unfinishedDirective(text);
+    const launch =
+      !blocked && this.#instantExecutor
+        ? readVoiceLaunch(cleaned, this.#platform)
+        : undefined;
+
+    // Short cues ("等等", "停") must arrive before the length/noise filter.
+    // Drop the queue before aborting: the old promise drains it in finally.
+    if (blocked || interrupt || launch) {
+      this.#queuedPartial = undefined;
+      if (
+        loop &&
+        (loop.state === "speculative" ||
+          loop.state === "watching" ||
+          (interrupt && loop.state === "running"))
+      ) {
+        this.#cutover = loop.interruptForVoice?.();
+      }
+    }
+    if (!launch) {
+      this.#launchGuard.finish();
+      if (!this.#openedApp) this.#instantAbort?.abort();
+    }
+    if (blocked || (interrupt && !launch) || !this.#voiceAllowed()) {
+      this.#instantAbort?.abort();
+      return { action: "blocked_partial" };
+    }
     if (
       cleanedLen < this.#params.speculativeMinChars ||
       isBackgroundMusicHallucinationPartial(cleaned) ||
@@ -605,28 +1054,12 @@ export class LiveTriggerRouter {
       return { action: "ignored_filler_or_short" };
     }
 
-    const loop = this.#loop;
-    if (!loop) {
-      // Instant executor can still run in unit tests even without a loop bound.
-      if (this.#instantExecutor) {
-        const instant = matchInstantLiveCommand(cleaned, this.#platform);
-        if (instant) {
-          if (this.#instantExecutedKeys.has(instant.key)) {
-            return {
-              action: "deduplicated_instant",
-              command: instant.command,
-            };
-          }
-          this.#instantExecutedKeys.add(instant.key);
-          await this.#runInstantTracked(instant.command, cleaned);
-          return { action: "executed_instant", command: instant.command };
-        }
-      }
-      return { action: "no_target" };
-    }
-
-    // §11.2 While a real task or proactive watch is running, partials push live speech notes.
-    if (loop.state === "running" || loop.state === "watching") {
+    // §11.2 While a real task is running, partials push live speech notes.
+    if (
+      (loop?.state === "running" || loop?.state === "watching") &&
+      !(interrupt && this.#cutover)
+    ) {
+      this.#launchGuard.finish();
       if (this.#lastLiveNoteSpeech !== cleaned) {
         this.#lastLiveNoteSpeech = cleaned;
         loop.pushLive({ speech: cleaned });
@@ -634,29 +1067,42 @@ export class LiveTriggerRouter {
       return { action: "pushed_live_note" };
     }
 
-    if (this.#speculativeCount >= this.#params.speculativeMaxPerUtterance) {
-      return { action: "cap_reached" };
+    if (this.#instantExecutor && launch) {
+      const command: LiveCommand = {
+        verb: "open_app",
+        kind: "gui",
+        args: { app: launch.app },
+        raw: `open_app ${quoteLiveArg(launch.app)}`,
+      };
+      if (this.#openedApp === launch.app) {
+        this.#launchGuard.finish();
+        return { action: "deduplicated_instant", command };
+      }
+      // After dispatch only a spoken correction may start another app early.
+      if (this.#openedApp && !launch.corrected) {
+        this.#launchGuard.finish();
+        return { action: "blocked_partial" };
+      }
+      return this.#runInstantTracked(command, cleaned, launch);
     }
-
-    // §11.2 Zero-model instant prep matcher (open_app / open_url / clear).
     if (this.#instantExecutor) {
       const instant = matchInstantLiveCommand(cleaned, this.#platform);
-      if (instant) {
+      // A substring match is not sufficient evidence for an app launch.
+      if (instant && instant.command.verb !== "open_app") {
         if (this.#instantExecutedKeys.has(instant.key)) {
-          return {
-            action: "deduplicated_instant",
-            command: instant.command,
-          };
+          return { action: "deduplicated_instant", command: instant.command };
         }
         this.#instantExecutedKeys.add(instant.key);
-        this.#logger?.info("skydive.live.speculative", {
-          chars: cleaned.length,
-          result: "instant",
-          verb: instant.command.verb,
-        });
-        await this.#runInstantTracked(instant.command, cleaned);
-        return { action: "executed_instant", command: instant.command };
+        return this.#runInstantTracked(instant.command, cleaned);
       }
+      if (isLaunchFragment(cleaned) && !isIncompletePartialLeadIn(cleaned)) {
+        this.#queuedPartial = undefined;
+        return { action: "blocked_partial" };
+      }
+    }
+    if (!loop) return { action: "no_target" };
+    if (this.#speculativeCount >= this.#params.speculativeMaxPerUtterance) {
+      return { action: "cap_reached" };
     }
 
     // Block bare polite lead-ins ("你好帮我", "请帮我") and require >= 5 chars
@@ -700,24 +1146,64 @@ export class LiveTriggerRouter {
     return { action: "started_speculative", taskPromise };
   }
 
+  #voiceAllowed(): boolean {
+    return (
+      !this.#escPaused &&
+      !this.#queryEscPaused?.() &&
+      this.#canDispatchVoice?.() !== false
+    );
+  }
+
   async #runInstantTracked(
     command: LiveCommand,
-    cleanedPartial: string,
-  ): Promise<void> {
-    if (!this.#instantExecutor) return;
-    const prev = this.#inFlightInstantPromise;
+    cleaned: string,
+    launch?: VoiceLaunch,
+  ): Promise<LivePartialRouteOutcome> {
+    const previous = this.#inFlightInstantPromise;
+    const cutover = this.#cutover;
+    const guard = launch ? this.#launchGuard.observe(launch) : undefined;
+    this.#instantAbort?.abort();
+    const controller = new AbortController();
+    this.#instantAbort = controller;
+    const { signal } = controller;
+    let executed = false;
     const run = (async () => {
-      if (prev) {
-        await prev.catch(() => undefined);
-      }
-      await this.#instantExecutor!(command, cleanedPartial);
-    })();
+      if (previous) await previous;
+      if (guard && !(await guard)) return;
+      if (cutover) await cutover;
+      if (
+        signal.aborted ||
+        !this.#voiceAllowed() ||
+        this.#loop?.state === "running" ||
+        this.#loop?.state === "stopping"
+      )
+        return;
+      this.#openedApp = launch?.app;
+      this.#confirmedApp = undefined;
+      this.#logger?.info("skydive.live.speculative", {
+        chars: cleaned.length,
+        result: "instant",
+        verb: command.verb,
+      });
+      const ok = await this.#instantExecutor!(command, cleaned, signal);
+      executed = ok !== false && !signal.aborted;
+      if (ok === true && !signal.aborted) this.#confirmedApp = launch?.app;
+    })().catch(() => {
+      this.#logger?.warn?.("skydive.live.instant_failed", {
+        verb: command.verb,
+      });
+    });
     this.#inFlightInstantPromise = run;
     try {
       await run;
+      return {
+        action: executed ? "executed_instant" : "blocked_partial",
+        command,
+      };
     } finally {
       if (this.#inFlightInstantPromise === run) {
         this.#inFlightInstantPromise = undefined;
+        this.#instantAbort = undefined;
       }
     }
   }
@@ -727,24 +1213,50 @@ export class LiveTriggerRouter {
   ): Promise<LiveTaskCompletedEvent | undefined> {
     this.#userSpeaking = false;
     this.#asrInFlight = false;
-    this.#lastSpeculativePartialNormalized = undefined;
-    if (this.#inFlightInstantPromise) {
-      await this.#inFlightInstantPromise.catch(() => undefined);
-    }
-    this.onUtteranceStart();
+    this.#queuedPartial = undefined;
+    const generation = this.#utteranceId;
     const trimmed = text.trim();
+    const cleaned = stripVoiceFillers(trimmed);
+    const candidate = readVoiceLaunch(cleaned, this.#platform);
+    const launch =
+      candidate &&
+      !blockVoicePartial(candidate.rest ? cleaned : trimmed, cleaned)
+        ? candidate
+        : undefined;
+    // A matching final can release the timer immediately. Never initiate a
+    // new action from a final-only match or infer success from dispatch.
+    const released = this.#launchGuard.finish(launch?.app);
+    if (!released && this.#openedApp && launch?.app !== this.#openedApp)
+      this.#instantAbort?.abort();
+    if (this.#inFlightInstantPromise) await this.#inFlightInstantPromise;
+    if (generation !== this.#utteranceId)
+      return this.#loop?.supersededVoice?.();
+    const prepared =
+      launch && launch.app === this.#confirmedApp ? launch : undefined;
+    this.onUtteranceStart();
     if (!trimmed || !this.#loop) return undefined;
-    return this.#loop.submitTask(trimmed, "voice");
+    return this.#loop.submitTask(trimmed, "voice", prepared);
   }
 
-  async onTypedText(text: string): Promise<LiveTaskCompletedEvent | undefined> {
-    this.#lastSpeculativePartialNormalized = undefined;
-    if (this.#inFlightInstantPromise) {
-      await this.#inFlightInstantPromise.catch(() => undefined);
-    }
+  async onTypedText(
+    text: string,
+    expectedControlPid?: number,
+  ): Promise<LiveTaskCompletedEvent | undefined> {
+    this.clearPendingPhrase();
     this.onUtteranceStart();
+    const generation = this.#utteranceId;
+    if (this.#inFlightInstantPromise) await this.#inFlightInstantPromise;
+    if (generation !== this.#utteranceId)
+      return this.#loop?.supersededVoice?.();
     const trimmed = text.trim();
     if (!trimmed || !this.#loop) return undefined;
+    if (expectedControlPid !== undefined)
+      return this.#loop.submitTask(
+        trimmed,
+        "text",
+        undefined,
+        expectedControlPid,
+      );
     return this.#loop.submitTask(trimmed, "text");
   }
 

@@ -2905,6 +2905,10 @@ public final class CommandExecutor: @unchecked Sendable {
             if mode == .drive && verb != "release" && verb != "open" {
                 guard !inputTap.ownsKeyboard else { return false }
                 if let inputPID, frontmostPIDProvider() != inputPID { return false }
+                if let expected = cmd.editGuard {
+                    guard let pid = inputPID, axBuilder.acceptsEdit(pid: pid, expected: expected),
+                          frontmostPIDProvider() == pid, canAct(), !secureInputChecker() else { return false }
+                }
             }
             let access = axBuilder.currentWindowAccess
             if let point, ["click", "double", "drag", "scroll", "hold", "press"].contains(verb),
@@ -4083,7 +4087,7 @@ public final class CommandExecutor: @unchecked Sendable {
                     code: resolved.code, flags: flags, targetPID: timedPID,
                     generation: generation, holdEpoch: currentHoldEpoch(),
                     interruption: currentInterruptionRevision(), durationMs: duration,
-                    owner: holdOwner, requireFrontmost: mode == .drive,
+                    owner: holdOwner, requireFrontmost: mode == .drive, controlWindow: cmd.controlWindow,
                     canDeliver: canDeliver, permitLive: permitLive, post: postKey
                 )
             }
@@ -4337,6 +4341,7 @@ public final class CommandExecutor: @unchecked Sendable {
         key: String, code: CGKeyCode, flags: CGEventFlags, targetPID: pid_t?,
         generation: UInt64, holdEpoch: UInt64, interruption: UInt64, durationMs: Int,
         owner: ModifierTracker.HoldOwner, requireFrontmost: Bool,
+        controlWindow: ElementRef? = nil,
         canDeliver: () -> Bool, permitLive: () -> Bool = { true },
         post: (CGKeyCode, Bool, CGEventFlags, pid_t?) -> Bool
     ) -> CommandExecutionOutcome {
@@ -4352,6 +4357,12 @@ public final class CommandExecutor: @unchecked Sendable {
                   canDeliver() else { return false }
             guard !requireFrontmost || frontmostPIDProvider() == targetPID else { return false }
             return focused?.current() ?? true
+        }
+        if let controlWindow {
+            guard requireFrontmost, let pid = targetPID, let focused,
+                  axBuilder.acceptsControlWindow(controlWindow, pid: pid, focus: focused),
+                  frontmostPIDProvider() == pid, !secureInputChecker(), !isHeldForVoice(),
+                  currentInterruptionRevision() == interruption, currentHoldEpoch() == holdEpoch else { return staleInput() }
         }
         guard beginKeyPress(.key(key), code: code, flags: flags, targetPID: targetPID,
                             generation: generation, owner: owner, permitLive: permitLive, send: post) else {

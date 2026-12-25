@@ -10,6 +10,7 @@ function printUsage(): void {
       "",
       "Commands:",
       "  demo                 Run headless fake-brain UDS + safety verification",
+      "  logits [options]     Score text candidates with PolyStrata Decision Mode (experimental)",
       "  doctor               Verify Node runtime, 0700 UDS dir, and companion path",
       "  serve [options]      Start Skydive control socket server",
       "  standalone [options] Auto-detect ~/.simplexai or download local voice & run Skydive",
@@ -18,6 +19,9 @@ function printUsage(): void {
       "  mcp [options]        Start Stdio JSON-RPC 2.0 MCP server (5 desktop/memory tools)",
       "",
       "Standalone options:",
+      "  --jev                       Opt into local navigation and PolyStrata text scoring",
+      "  --autoplay-pid <pid>      Start one bounded play session for the foreground app (macOS Drive with --jev)",
+      "  --start-hidden            Start without opening the capsule or activating the microphone",
       "  --configure               Interactive CLI setup for BYOK & optional cloud voice",
       "  --linger-home [dir]       Explicit ~/.simplexai directory to reuse models/BYOK",
       "  --no-linger               Ignore ~/.simplexai and run standalone local mode",
@@ -62,6 +66,12 @@ export async function main(
 
   if (!command || command === "--help" || command === "-h") {
     printUsage();
+    return 0;
+  }
+
+  if (command === "logits") {
+    const { runLogits } = await import("./logits.js");
+    process.stdout.write(await runLogits(rest));
     return 0;
   }
 

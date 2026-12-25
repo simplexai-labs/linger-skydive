@@ -509,7 +509,16 @@ export class LiveLedger {
   }
 
   #wireOf(turn: Turn): ChatMessage {
-    if (!turn.wire) turn.wire = toWire(turn.role, turn.text, turn.images);
+    if (!turn.wire) {
+      // Keep the audit trail intact. Model history should contain executed
+      // commands, never a synthetic interruption as an example response.
+      const text =
+        turn.tag === "interrupted"
+          ? turn.text.replace(/(?:^|\n)# interrupted by user$/u, "") ||
+            "Before cancellation no action was executed."
+          : turn.text;
+      turn.wire = toWire(turn.role, text, turn.images);
+    }
     return turn.wire;
   }
 

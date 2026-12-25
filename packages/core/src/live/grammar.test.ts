@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { isExplicitRepeatRequest } from "./cycle.js";
 import {
+  createLiveGrammarParser,
   isLiveSpeculativeSafe,
   isProtectedInstantAppTarget,
   matchInstantLiveClear,
@@ -416,6 +417,16 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       args: { url: "https://linear.app" },
     });
 
+    expect(
+      matchStandaloneInstantCommand("帮我打开一下我的计算器。", "macos"),
+    ).toMatchObject({ verb: "open_app", args: { app: "Calculator" } });
+    expect(
+      matchStandaloneInstantCommand("帮我打开我的浏览器。", "macos")?.verb,
+    ).toBe("open_app");
+    expect(
+      matchStandaloneInstantCommand("帮我打开我的计算器再算一下", "macos"),
+    ).toBeUndefined();
+    expect(matchStandaloneInstantCommand("哦，现在帮我打开一下我的浏览器。", "macos")?.verb).toBe("open_app");
     // Compound multi-step utterances MUST never match as standalone instant commands.
     expect(
       matchStandaloneInstantCommand("打开计算器算 55+55", "macos"),
@@ -629,4 +640,27 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
     }
     expect(isProtectedInstantAppTarget("Calculator")).toBe(false);
   });
+});
+
+it("accepts one complete normalized Fast point only, including across chunks", () => {
+  const parser = createLiveGrammarParser({ normalizedModelOutput: true });
+  expect(parser.feed("click X Y left [125 ")).toEqual([]);
+  expect(parser.feed("420] # select\n")).toMatchObject([
+    { raw: "click 125 420 left", args: { x: 125, y: 420, button: "left" } },
+  ]);
+  expect(createLiveGrammarParser().feed("click X Y left [125 420]\n")).toEqual(
+    [],
+  );
+  for (const line of [
+    "click X Y left [1 2] [3 4]",
+    "click X Y left [1 2] press enter",
+    "click X Y left [10 -1]",
+    "click X Y left [1001 0]",
+    "click X Y left [4.2 4]",
+    "click X Y right [4 4]",
+    "click X Y left [1]",
+  ]) {
+    expect(parser.feed(line + "\n")).toEqual([]);
+  }
+  expect(parser.drainErrors()).toHaveLength(7);
 });

@@ -266,7 +266,11 @@ public enum AXTreeCompactor {
         return node.replacing(children: out)
     }
 
+    private static let preserveImageTiles = ProcessInfo.processInfo.environment["SKYDIVE_AX_NAVIGATION"] == "1"
+
     private static func containsControl(_ node: AXRawNode) -> Bool {
+        // Keep geometry of image children when flattening pressable links.
+        (preserveImageTiles && node.role == "AXImage") ||
         selectableRoles.contains(node.role) || inputRoles.contains(node.role) ||
             node.actions.contains("AXPress") || node.children.contains(where: containsControl)
     }
@@ -438,14 +442,19 @@ public struct AXStableIDMapper: Sendable {
 enum AXTraversal {
     static let maxDepth = 18
     static let width = 96
+    static let expandedLimit = 512
     static let maxHits = 24
 
     static func children<Node: Hashable>(
-        of root: Node, nodes: [Node], depth: Int,
+        of root: Node, nodes: [Node], depth: Int, expanded: Bool = false,
         query: () -> [Node]?, checkedParent: (Node) -> Node?
     ) -> (nodes: [Node], truncated: Bool) {
         guard depth < maxDepth else { return ([], !nodes.isEmpty) }
         guard nodes.count > width else { return (nodes, false) }
+        // Still visit the actual children through the normal privacy checks.
+        if expanded && nodes.count <= expandedLimit && Set(nodes).count == nodes.count {
+            return (nodes, false)
+        }
         let fallback = (Array(nodes.prefix(width)), true)
         guard nodes.count <= 512, let hits = query(), !hits.isEmpty, hits.count <= maxHits,
               Set(hits).count == hits.count, Set(nodes).count == nodes.count else { return fallback }
@@ -640,6 +649,12 @@ struct AXObservationQueue {
         return latest
     }
 
+    func needsExpansion(_ request: Request) -> Bool {
+        guard request == latest, !request.target.background, let published else { return false }
+        return published.truncated && published.targetPID == request.target.pid &&
+            published.targetBundleID == request.target.bundleID
+    }
+
     func shouldScan(_ request: Request) -> Bool {
         request == latest
     }
@@ -696,11 +711,17 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         "AXMenuButton", "AXPopUpButton", "AXLink", "AXDisclosureTriangle",
         "AXTab", "AXMenuBarItem",
     ]
+    // Only the opt-in navigation path needs pane geometry and scroll position.
+    // Keep the default AX snapshot and its element indexes unchanged.
+    private static let navigationEnabled = ProcessInfo.processInfo.environment["SKYDIVE_AX_NAVIGATION"] == "1"
     private static let valueRoles: Set<String> = [
         "AXTextField", "AXTextArea", "AXSearchField", "AXStaticText",
         "AXComboBox", "AXCheckBox", "AXRadioButton", "AXPopUpButton",
         "AXSlider", "AXIncrementor",
     ]
+    private static func readsValue(_ role: String) -> Bool {
+        valueRoles.contains(role) || (navigationEnabled && (role == "AXScrollBar" || role == "AXTab"))
+    }
     private static let containerRoles: Set<String> = [
         "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea",
         "AXGenericElement", "AXApplication", "AXWindow", "AXWebArea",
@@ -905,11 +926,14 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
         var visited = 0
         let maxVisited = 3000
         let maxDepth = AXTraversal.maxDepth
+        let expanded = Self.navigationEnabled && maxElements == AXTraversal.expandedLimit
+        let scanStart = DispatchTime.now().uptimeNanoseconds
         let maxCandidates = maxElements * 3
         var queriedWideWebTree = false
 
         while let (el, depth, inheritedWindowBounds, inheritedWindowID, inheritedInDialog, inheritedDefault, inheritedCancel, inheritedSensitiveRow) = stack.popLast() {
-            if visited >= maxVisited || candidates.count >= maxCandidates {
+            if visited >= maxVisited || candidates.count >= maxCandidates ||
+                (expanded && DispatchTime.now().uptimeNanoseconds - scanStart >= 210_000_000) {
                 truncated = true
                 break
             }
@@ -948,7 +972,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 let ch = cachedProps[kAXChildrenAttribute as String] as CFTypeRef?
                 props = [pos, sz, title, desc, placeholder, ident, en, ch]
                 // Fetch AXValue per-node strictly AFTER secure-field stripping (P0.5).
-                if !inheritedSensitiveRow && Self.valueRoles.contains(role) {
+                if !inheritedSensitiveRow && Self.readsValue(role) {
                     var valRef: CFTypeRef?
                     let ok = AXUIElementCopyAttributeValue(el, kAXValueAttribute as CFString, &valRef) == .success
                     rawUncensoredValue = ok ? Self.truncatedValue(valRef, maxLength: 160) : nil
@@ -973,7 +997,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 var keys = [kAXPositionAttribute, kAXSizeAttribute, kAXTitleAttribute,
                             kAXDescriptionAttribute, kAXPlaceholderValueAttribute, kAXIdentifierAttribute,
                             kAXEnabledAttribute, kAXChildrenAttribute]
-                if !inheritedSensitiveRow && Self.valueRoles.contains(role) { keys.append(kAXValueAttribute) }
+                if !inheritedSensitiveRow && Self.readsValue(role) { keys.append(kAXValueAttribute) }
                 props = attributes(of: el, keys)
                 rawUncensoredValue = props.count > 8 ? Self.truncatedValue(props[8], maxLength: 160) : nil
                 if role == "AXWindow" || role == "AXSheet" || role == "AXDialog" {
@@ -1047,7 +1071,15 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 return false
             }()
             if !rowContainsSecure { selectionAllowed.insert(el) }
-            rawValue = AXSecurityFilter.sanitizeValue(rawUncensoredValue, inSensitiveRow: rowContainsSecure)
+            // Do not expose text from controls added for navigation.
+            if role == "AXScrollBar" || role == "AXTab" {
+                rawValue = rowContainsSecure ? nil : rawUncensoredValue.flatMap { text in
+                    guard let number = Double(text), (0...1).contains(number) else { return nil }
+                    return number == 1 ? "1" : (number == 0 ? "0" : String(number))
+                }
+            } else {
+                rawValue = AXSecurityFilter.sanitizeValue(rawUncensoredValue, inSensitiveRow: rowContainsSecure)
+            }
 
             let bounds = Self.bounds(position: props[0], size: props[1])
             let hasValidBounds = bounds.count == 4 && bounds[2] > 0 && bounds[3] > 0
@@ -1081,11 +1113,12 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
                 role == "AXCell" || role == "AXRow" ||
                 (actions.contains(kAXPressAction as String) && role != "AXWindow")
 
-            let isEmptyContainer = Self.containerRoles.contains(role) &&
+            let navigationGeometry = Self.navigationEnabled && (role == "AXScrollArea" || role == "AXImage" || role == "AXToolbar") && !rowContainsSecure
+            let isEmptyContainer = !navigationGeometry && Self.containerRoles.contains(role) &&
                 !isActionable && name.isEmpty && (rawValue == nil)
 
             let isInteresting = !role.isEmpty && !isEmptyContainer && (
-                isActionable ||
+                navigationGeometry || isActionable ||
                 !name.isEmpty ||
                 rawValue != nil ||
                 role == "AXWindow"
@@ -1132,7 +1165,7 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
             if !childElements.isEmpty {
                 var searchWindow: CGWindowID?
                 var viewport = CGRect.null
-                let branch = AXTraversal.children(of: el, nodes: childElements, depth: depth, query: {
+                let branch = AXTraversal.children(of: el, nodes: childElements, depth: depth, expanded: expanded, query: {
                     guard !queriedWideWebTree, !restricted, !rowContainsSecure,
                           DynamicSPI.shared.isEnabled(), currentWindowAccess == access,
                           let window = effectiveWindowBounds, let web = containingWebArea(of: el),
@@ -2284,6 +2317,33 @@ public final class AXSnapshotBuilder: @unchecked Sendable {
               let hits = result as? [AnyObject], hits.count <= AXTraversal.maxHits,
               hits.allSatisfy({ CFGetTypeID($0) == AXUIElementGetTypeID() }) else { return nil }
         return hits.map { $0 as! AXUIElement }
+    }
+
+    // Compare the actual native handle, including when two windows have the
+    // same title and bounds. An expired table cannot identify a destination.
+    func acceptsControlWindow(_ ref: ElementRef, pid: pid_t, focus: FocusedControl) -> Bool {
+        let target = focus.target
+        guard !ref.tableId.isEmpty, ref.tableId != "latest", ref.cueIndex == nil,
+              let (owner, _, stored) = lookupElement(tableId: ref.tableId, index: ref.index),
+              owner == pid, stored.role == "AXWindow", let window = target.window,
+              CFEqual(window, stored.element), !target.secure, target.pid == pid,
+              !Self.isEditingRole(target.role),
+              !["AXMenu", "AXMenuItem", "AXSheet", "AXDialog"].contains(target.role) else { return false }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.08)
+        return copyElementAttribute(app, kAXFocusedWindowAttribute as CFString) == window &&
+            currentWindowAccess.permits(window, pid: pid) && focus.current()
+    }
+
+    static func isEditingRole(_ role: String) -> Bool {
+        NativeGuardian.isEditorRole(role) || role == "AXComboBox"
+    }
+
+    // This is a veto on an already-permitted operation. No field content
+    // leaves the companion, and ambiguous focus cannot authorize overwrite.
+    func acceptsEdit(pid: pid_t, expected: String) -> Bool {
+        guard let focus = currentWindowFocus(pid: pid), Self.isEditingRole(focus.role) else { return false }
+        return expected.isEmpty || copyStringAttribute(focus.element, kAXValueAttribute as CFString) == expected
     }
 
     func isInWebArea(_ element: AXUIElement) -> Bool {

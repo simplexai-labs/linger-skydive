@@ -149,6 +149,50 @@ function decodeJpegSafe(jpeg: Uint8Array): DecodedRgbaImage | undefined {
   }
 }
 
+// Require a stable local target even when animation elsewhere changes the
+// frame. Normalized points always refer to the full active-display image.
+export function stablePoint(
+  before: LiveFrame,
+  after: LiveFrame,
+  x: number,
+  y: number,
+): boolean {
+  if (
+    !(x > 0 && y > 0 && x < 1 && y < 1) ||
+    before.width !== after.width ||
+    before.height !== after.height
+  )
+    return false;
+  if (before === after) return true;
+  const a = decodeJpegSafe(before.jpeg),
+    b = decodeJpegSafe(after.jpeg);
+  if (
+    !a ||
+    !b ||
+    a.width !== before.width ||
+    b.width !== a.width ||
+    a.height !== before.height ||
+    b.height !== a.height
+  )
+    return false;
+  const cx = Math.floor(x * a.width),
+    cy = Math.floor(y * a.height);
+  if (cx < 12 || cy < 12 || cx + 12 >= a.width || cy + 12 >= a.height)
+    return false;
+  let changed = 0;
+  for (let j = cy - 12; j <= cy + 12; j++)
+    for (let i = cx - 12; i <= cx + 12; i++) {
+      const k = (j * a.width + i) * 4;
+      for (let channel = 0; channel < 3; channel++) {
+        if (Math.abs(a.data[k + channel]! - b.data[k + channel]!) > 25) {
+          changed++;
+          break;
+        }
+      }
+    }
+  return changed <= 25;
+}
+
 function encodeRgbaToJpeg(
   image: DecodedRgbaImage,
   quality: number,
@@ -1051,7 +1095,9 @@ export class LiveFrameStore implements LiveFrameSource {
   waitFresh(
     afterTs: number,
     timeoutMs: number = this.#params.postActionFreshTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<LiveFreshFrameResult> {
+    if (signal?.aborted) return Promise.resolve({ fresh: false });
     const current = this.#latestFrame;
     if (current && isFrameFreshAfter(current, afterTs)) {
       return Promise.resolve({ frame: current, fresh: true });
@@ -1061,13 +1107,22 @@ export class LiveFrameStore implements LiveFrameSource {
     return new Promise<LiveFreshFrameResult>((resolve) => {
       const waiter: FreshFrameWaiter = {
         afterTs,
-        resolve,
+        resolve: (result) => {
+          signal?.removeEventListener("abort", cancel);
+          resolve(result);
+        },
         timer: setTimeout(() => {
           this.#waiters.delete(waiter);
-          resolve({ frame: this.#latestFrame, fresh: false });
+          waiter.resolve({ frame: this.#latestFrame, fresh: false });
         }, boundedTimeout),
       };
+      const cancel = () => {
+        this.#waiters.delete(waiter);
+        clearTimeout(waiter.timer);
+        waiter.resolve({ fresh: false });
+      };
       this.#waiters.add(waiter);
+      signal?.addEventListener("abort", cancel, { once: true });
     });
   }
 
@@ -1324,6 +1379,7 @@ export class LiveFrameStore implements LiveFrameSource {
       sourceWidth: meta.width,
       sourceHeight: meta.height,
       activeDisplayId: meta.display_id,
+      capturePid: meta.capture_pid,
       activeDisplayRect: meta.active_display_rect,
       ...(meta.displays.length > 0 ? { displays: meta.displays } : {}),
       ...(meta.other_display_windows && meta.other_display_windows.length > 0
@@ -1478,6 +1534,7 @@ export class LiveFrameStore implements LiveFrameSource {
       sourceWidth: meta.width,
       sourceHeight: meta.height,
       activeDisplayId: meta.display_id,
+      capturePid: meta.capture_pid,
       activeDisplayRect: meta.active_display_rect,
       displays: meta.displays.length > 0 ? meta.displays : undefined,
       otherDisplayWindows:
@@ -1562,4 +1619,104 @@ export class LiveFrameStore implements LiveFrameSource {
       }
     }
   }
+}
+
+// Compare textured regions along the requested axis. The subject may move
+// directly or the camera may track it, so either sign is possible. Requiring
+// agreement across separated regions excludes a blinking label or cursor.
+export function estimateTranslation(
+  before: LiveFrame,
+  after: LiveFrame,
+  axis: "up" | "down" | "left" | "right",
+  scrollArea?: readonly [number, number, number, number],
+) {
+  if (
+    before.width !== after.width ||
+    before.height !== after.height ||
+    before.activeDisplayId !== after.activeDisplayId ||
+    !!before.activeDisplayRect !== !!after.activeDisplayRect ||
+    before.activeDisplayRect?.some(
+      (v, i) => v !== after.activeDisplayRect?.[i],
+    ) ||
+    before.capturePid !== after.capturePid ||
+    before.frameGen !== after.frameGen ||
+    before.secureInput ||
+    after.secureInput ||
+    after.companionSeq <= before.companionSeq
+  )
+    return;
+  const grid = (f: LiveFrame) => {
+    const cached = lumaGridCache.get(f.jpeg);
+    if (cached) return cached;
+    const img = decodeJpegSafe(f.jpeg);
+    if (!img) return;
+    const g = buildLumaGrid(img);
+    lumaGridCache.set(f.jpeg, g);
+    return g;
+  };
+  const a = grid(before),
+    b = grid(after);
+  if (!a || !b) return;
+  const horizontal = axis === "left" || axis === "right";
+  const votes = new Map<number, number>();
+  const right = DIFF_GRID_COLS - 1;
+  const bottom = DIFF_GRID_ROWS - 1;
+  // Restrict scroll evidence to the viewport that received the wheel.
+  // An unrelated moving pane must not prove progress on this one.
+  const rect = before.activeDisplayRect;
+  if (scrollArea && !rect) return;
+  const [l, t, r, btm] =
+    scrollArea && rect
+      ? ([
+          ((scrollArea[0] - rect[0]) / rect[2]) * DIFF_GRID_COLS,
+          ((scrollArea[1] - rect[1]) / rect[3]) * DIFF_GRID_ROWS,
+          ((scrollArea[0] + scrollArea[2] - rect[0]) / rect[2]) *
+            DIFF_GRID_COLS,
+          ((scrollArea[1] + scrollArea[3] - rect[1]) / rect[3]) *
+            DIFF_GRID_ROWS,
+        ] as const)
+      : ([0, 0, right, bottom] as const);
+  const range = scrollArea ? (horizontal ? 32 : 18) : 10;
+  for (let y = 4; y + 6 < bottom; y += 6)
+    for (let x = 4; x + 8 < right; x += 8) {
+      let base = 0,
+        best = Infinity,
+        shift = 0;
+      if (x < l || y < t || x + 8 > r || y + 6 > btm) continue;
+      for (let delta = -range; delta <= range; delta++) {
+        const dx = horizontal ? delta : 0,
+          dy = horizontal ? 0 : delta;
+        if (
+          x + dx < Math.max(0, l) ||
+          y + dy < Math.max(2, t) ||
+          x + dx + 8 > Math.min(right, r) ||
+          y + dy + 6 > Math.min(bottom, btm)
+        )
+          continue;
+        let err = 0;
+        for (let j = y; j < y + 6; j++)
+          for (let i = x; i < x + 8; i++)
+            err += Math.min(
+              55,
+              Math.abs(a[j * 64 + i]! - b[(j + dy) * 64 + i + dx]!),
+            );
+        if (!delta) base = err;
+        if (err < best) {
+          best = err;
+          shift = delta;
+        }
+      }
+      if (base > 48 * 5 && shift && best < base * 0.65)
+        votes.set(shift, (votes.get(shift) ?? 0) + 1);
+    }
+  // Scrolling down moves visible content up, unlike free movement
+  // where the camera may track the subject in either direction.
+  const sign = axis === "down" || axis === "right" ? -1 : 1;
+  for (const [delta, n] of votes)
+    if (
+      (scrollArea ? delta * sign > 0 && n >= 4 : n >= 2) &&
+      n + (votes.get(delta + 1) ?? 0) + (votes.get(delta - 1) ?? 0) >= 3
+    )
+      return "progress";
+  return "unconfirmed";
 }

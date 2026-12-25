@@ -233,6 +233,84 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
     executor.dispose();
   });
 
+  it("keeps a PID-bound hold authorized past the native 60 second deadline and stops renewing on release", async () => {
+    vi.useFakeTimers();
+    const leaseManager = new DesktopActuatorLeaseManager({
+      defaultTtlMs: 60000,
+      now: Date.now,
+      wallClockNow: Date.now,
+      enableExpiryTimer: false,
+    });
+    let native: SessionLeaseData | undefined;
+    const deadlines: number[] = [];
+    const executor: CompanionExecutor = new CompanionExecutor({
+      getMode: () => "drive",
+      getSessionId: () => "test-session",
+      supportsTimedHold: () => true,
+      leaseManager,
+      leaseTtlMs: 60000,
+      transport: {
+        isClientConnected: true,
+        sendJson(type, data) {
+          if (type === "session.lease") {
+            const msg = data as unknown as SessionLeaseData;
+            if (
+              !native ||
+              (native.epoch === msg.epoch &&
+                native.lease_id === msg.lease_id &&
+                native.expires_at_ms > Date.now() &&
+                msg.expires_at_ms > native.expires_at_ms)
+            ) {
+              native = msg;
+              deadlines.push(msg.expires_at_ms);
+            }
+          }
+          if (type === "computer.commands") {
+            const cmd = data as unknown as ComputerCommandsData;
+            const ok =
+              !!native &&
+              cmd.lease_epoch === native.epoch &&
+              Date.now() < native.expires_at_ms;
+            queueMicrotask(() =>
+              executor.onCommandResult({
+                cmd_id: cmd.cmd_id,
+                ok,
+                ...(!ok ? { error: "stale_lease_epoch" } : {}),
+              }),
+            );
+          }
+          return true;
+        },
+      },
+    });
+    const hold = (seq: number) => {
+      executor.onFrameMeta({
+        ...makeFrameMeta(seq, Date.now()),
+        capture_pid: 42,
+      });
+      return executor.execute(
+        { ...parseLiveCommand("hold_key left 350")!, ownerPid: 42 },
+        { ...makeFrame(seq, Date.now()), capturePid: 42, activeDisplayId: 1 },
+        new AbortController().signal,
+      );
+    };
+    try {
+      executor.beginTask();
+      expect((await hold(1)).ok).toBe(true);
+      await vi.advanceTimersByTimeAsync(61000);
+      expect((await hold(2)).ok).toBe(true);
+      expect(deadlines.map((t) => t - deadlines[0]!)).toEqual([
+        0, 20000, 40000, 60000,
+      ]);
+      await executor.endTask();
+      await vi.advanceTimersByTimeAsync(40000);
+      expect(deadlines).toHaveLength(4);
+    } finally {
+      executor.dispose();
+      leaseManager.dispose();
+      vi.useRealTimers();
+    }
+  });
   it("auto-heartbeats across a multi-step task running past leaseTtlMs without lease_preempted", async () => {
     vi.useFakeTimers();
     try {
@@ -319,7 +397,11 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
       );
       expect(step3.ok).toBe(true);
       expect(commandEpochs).toEqual([1, 1, 1]);
-      expect(leaseMessages.length).toBeGreaterThanOrEqual(2);
+      // Every timer tick must extend the native deadline, even when the
+      // host still has more than 40% of its own current grant remaining.
+      expect(leaseMessages.map((m) => m.expires_at_ms)).toEqual([
+        3000, 4400, 5500, 6600,
+      ]);
       expect(leaseMessages.every((m) => m.epoch === 1)).toBe(true);
       expect(
         leaseMessages[leaseMessages.length - 1]!.expires_at_ms,
@@ -474,4 +556,75 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
     await executor.endTask();
     executor.dispose();
   });
+});
+
+it("recovers after uncertain input and takeover using the Mac cleanup-only payload", async () => {
+  const sent: ComputerCommandsData[] = [];
+  const session = "recovery";
+  const executor: CompanionExecutor = new CompanionExecutor({
+    getSessionId: () => session,
+    getMode: () => "drive",
+    transport: {
+      isClientConnected: true,
+      sendJson(type, data) {
+        if (type !== "computer.commands") return true;
+        const p = data as unknown as ComputerCommandsData;
+        sent.push(p);
+        // PrivacyAndFence.swift, ComputerCommandsPayload.isHeldInputCleanup.
+        const cleanup =
+          p.cmds.length === 1 &&
+          p.cmds[0]?.line === "release all" &&
+          p.input_capture_monotonic_ms === undefined &&
+          p.input_capture_ntp_ms === undefined &&
+          p.input_capture_pid === undefined &&
+          !p.stream_updates?.length;
+        const code =
+          sent.length === 1
+            ? "effect_unknown"
+            : p.cmds[0]?.verb === "release" && !cleanup
+              ? "stale_lease_epoch"
+              : "ok";
+        queueMicrotask(() =>
+          executor.onCommandResult({
+            cmd_id: p.cmd_id,
+            ok: code === "ok",
+            code,
+            status: code === "ok" ? "succeeded" : "error",
+          }),
+        );
+        return true;
+      },
+    },
+  });
+  try {
+    executor.onFrameMeta({ ...makeFrameMeta(), capture_ntp_ms: Date.now() });
+    executor.beginTask();
+    const signal = new AbortController().signal;
+    const outcome = await executor.execute(
+      parseLiveCommand('type "皮卡丘"')!,
+      makeFrame(),
+      signal,
+    );
+    expect(outcome.ok).toBe(false);
+    expect(executor.hasUnsettledInput(session)).toBe(true);
+    await executor.endTask();
+    expect(executor.hasUnsettledInput(session)).toBe(false);
+    executor.beginTask();
+    const next = await executor.execute(
+      parseLiveCommand("click 234 244")!,
+      makeFrame(),
+      signal,
+    );
+    expect(next.ok).toBe(true);
+    expect(sent.map((p) => p.cmds[0]?.verb)).toEqual([
+      "type",
+      "release",
+      "click",
+    ]);
+    expect(sent[2]?.lease_epoch).toBeGreaterThan(sent[0]!.lease_epoch!);
+    expect(sent[2]?.input_capture_monotonic_ms).toBe(1000);
+    await executor.endTask();
+  } finally {
+    executor.dispose();
+  }
 });

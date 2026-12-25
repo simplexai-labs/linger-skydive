@@ -95,6 +95,7 @@ pnpm linger-skydive serve \
 
 See the [macOS acceptance guide](docs/macos-acceptance.md) for permissions, shortcuts, local history and the isolated desktop profile.
 See [the Codex adapter guide](docs/codex-adapter.md) for streaming and recovery details.
+Run [text-only Decision Mode experiments](docs/logits.md) with `pnpm logits` and the optional PolyStrata #1025 helper.
 
 ## Embed in Your App
 

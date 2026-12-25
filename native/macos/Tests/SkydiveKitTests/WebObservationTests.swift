@@ -58,6 +58,19 @@ final class WebObservationTests: XCTestCase {
         }
     }
 
+    func testExpandedTraversalIncludesTheTailAndRetainsTruncationGuards() {
+        func walk(_ count: Int, expanded: Bool, depth: Int = 2) -> (nodes: [Int], truncated: Bool) {
+            AXTraversal.children(of: 0, nodes: Array(1...count), depth: depth, expanded: expanded,
+                                 query: { nil }, checkedParent: { _ in nil })
+        }
+        XCTAssertTrue(walk(301, expanded: false).truncated)
+        XCTAssertEqual(walk(301, expanded: false).nodes.count, 96)
+        XCTAssertEqual(walk(301, expanded: true).nodes.last, 301)
+        XCTAssertFalse(walk(512, expanded: true).truncated)
+        XCTAssertTrue(walk(513, expanded: true).truncated)
+        XCTAssertTrue(walk(301, expanded: true, depth: 18).truncated)
+    }
+
     func testDepthBudgetReportsTruncationAndDoesNotProbeBeyondBoundary() {
         for depth in [17, 18] {
             let branch = AXTraversal.children(of: 0, nodes: [1], depth: depth, query: {

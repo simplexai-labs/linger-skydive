@@ -29,6 +29,8 @@ export interface LiveFrame {
   sourceHeight?: number;
   /** Active display identifier (`meta.display_id`). */
   activeDisplayId?: number;
+  /** Native capture owner for stale pointer rejection across app switches. */
+  capturePid?: number;
   /** Active display global bounds `[x, y, width, height]` (`meta.active_display_rect`). */
   activeDisplayRect?: readonly [number, number, number, number];
   /** Connected display descriptors (`meta.displays`). */
@@ -51,7 +53,11 @@ export interface LiveFreshFrameResult {
 
 export interface LiveFrameSource {
   latest(): LiveFrame | undefined;
-  waitFresh(afterTs: number, timeoutMs: number): Promise<LiveFreshFrameResult>;
+  waitFresh(
+    afterTs: number,
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<LiveFreshFrameResult>;
   capture(): Promise<LiveFrame | undefined>;
 }
 
@@ -64,6 +70,20 @@ export type LiveCommandKind = "gui" | "overlay" | "reply" | "control";
 export type LiveCommandArgValue = string | number | boolean | number[];
 
 export interface LiveCommand {
+  /** A scoped local decision may never target the owner behind a window. */
+  ownerPid?: number;
+  editGuard?: string;
+  controlWindow?: import("../protocol/types.js").ComputerCommandElementRef;
+  /** Internal AX binding. Never parsed from model-generated commands. */
+  observation?: {
+    tableId: string;
+    destinationDisplay?: number;
+    inputIndex?: number;
+    seq: number;
+    frameGen: number;
+    pid: number;
+    index?: number;
+  };
   verb: string;
   kind: LiveCommandKind;
   args: Record<string, LiveCommandArgValue>;
@@ -159,6 +179,8 @@ export interface LiveSlowCompletion {
 }
 
 export interface LiveModel {
+  /** Read-only proposal. Never change the foreground stream guard. */
+  streamPreview?(m: ChatMessage[], s: AbortSignal): AsyncIterable<string>;
   streamFast(m: ChatMessage[], s: AbortSignal): AsyncIterable<string>;
   completeSlow(m: ChatMessage[], s: AbortSignal): Promise<LiveSlowCompletion>;
   prefill(m: ChatMessage[], s: AbortSignal): Promise<void>;
@@ -249,6 +271,11 @@ export type LiveLoopEvent =
       taskId: string;
       command: LiveCommand;
       reason: "deferred_until_final_speech";
+    }
+  | {
+      type: "task.progress";
+      taskId: string;
+      phase: "autonomous" | "correcting";
     }
   | { type: "parse_error"; taskId: string; error: LiveParseError }
   | { type: "watch"; ratio: number; result: "noop" | "acted" | "skipped" }

@@ -500,6 +500,9 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
     public let element: ElementRef?
     /// Requires the observed address field or item editor. Never retargets or moves focus.
     public let inputFocus: ElementRef?
+    /// Optional restrictions from the local controller. Never confer a permit.
+    public let controlWindow: ElementRef?
+    public let editGuard: String?
     public let target: CommandTargetPoint?
     public let endTarget: CommandTargetPoint?
     public let waypoints: [CommandTargetPoint]?
@@ -512,6 +515,8 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         case args
         case element
         case inputFocus = "input_focus"
+        case controlWindow = "control_window"
+        case editGuard = "edit_guard"
         case target
         case endTarget = "end_target"
         case waypoints
@@ -525,6 +530,8 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         args: [JSONValue] = [],
         element: ElementRef? = nil,
         inputFocus: ElementRef? = nil,
+        controlWindow: ElementRef? = nil,
+        editGuard: String? = nil,
         target: CommandTargetPoint? = nil,
         endTarget: CommandTargetPoint? = nil,
         waypoints: [CommandTargetPoint]? = nil,
@@ -536,6 +543,8 @@ public struct ComputerCommand: Codable, Equatable, Sendable {
         self.args = args
         self.element = element
         self.inputFocus = inputFocus
+        self.controlWindow = controlWindow
+        self.editGuard = editGuard
         self.target = target
         self.endTarget = endTarget
         self.waypoints = waypoints

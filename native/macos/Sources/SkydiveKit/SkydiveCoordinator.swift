@@ -287,6 +287,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var lockObserver: NSObjectProtocol?
     private var unlockObserver: NSObjectProtocol?
     private var sessionActiveObserver: NSObjectProtocol?
+    private var wakeObservers: [NSObjectProtocol] = []
     private var shouldExitOnStop = true
 
     public init(
@@ -349,6 +350,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let obs = lockObserver { DistributedNotificationCenter.default().removeObserver(obs) }
         if let obs = unlockObserver { DistributedNotificationCenter.default().removeObserver(obs) }
         if let obs = sessionActiveObserver { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
+        for obs in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(obs) }
         inputTap.stop()
         hotKeyManager.unregister()
         stopHotKey.unregister()
@@ -1197,6 +1199,16 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         }
     }
 
+    private func probeCaptureAfterWake() {
+        captureManager.checkCaptureAfterWake { [weak self] in
+            guard let self else { return false }
+            return self.stateLock.withLock {
+                self.isStarted && self.captureEnabledFromSession && self.sessionId != nil &&
+                    !self.voicePrivacy.awaitingUnlock
+            }
+        }
+    }
+
     private func observeWorkspaceActivation() {
         // A locked desktop can still produce ScreenCaptureKit frames and AX elements.
         // Reject pending work promptly, then require a new safe frame after unlock.
@@ -1219,6 +1231,12 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                                         at: SkydiveProtocolConstants.monotonicNowMs())
             }
             self.scheduleTextPrivacyProbe()
+            self.probeCaptureAfterWake()
+        }
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in self?.probeCaptureAfterWake() })
         }
         lockObserver = DistributedNotificationCenter.default().addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: onLock)
@@ -2453,15 +2471,18 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         scanAX(request, force: force)
     }
 
-    private func scanAX(_ request: AXObservationQueue.Request, force: Bool) {
+    private func scanAX(_ request: AXObservationQueue.Request, force: Bool, onDemand: Bool = false) {
         let target = request.target
         axQueue.async { [weak self] in
             guard let self, self.stateLock.withLock({ self.axObservations.shouldScan(request) }) else { return }
             // Foreground scans follow the actual active process, never an app
             // remembered from the input that triggered this observation.
+            let expand = onDemand && ProcessInfo.processInfo.environment["SKYDIVE_AX_NAVIGATION"] == "1" &&
+                self.stateLock.withLock { self.axObservations.needsExpansion(request) }
             let snapshot = self.axBuilder.captureFrontmostSnapshot(
                 frameSeq: request.frameSeq,
                 preferredPID: target.background ? target.pid : nil,
+                maxElements: expand ? AXTraversal.expandedLimit : 150,
                 windowGeneration: target.windowAccess.generation,
                 shouldPublish: { observation in
                     self.stateLock.withLock { self.axObservations.accept(observation, for: request, force: force) }
@@ -2567,7 +2588,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         if let seq = payload.axFrameSeq, payload.tier == .standard, payload.readLabels != true,
            let request = stateLock.withLock({ currentMode == .drive ? axObservations.rescan(frameSeq: seq) : nil }),
            let id = UInt32(exactly: seq), captureManager.observationTarget(for: id) == request.target {
-            scanAX(request, force: true)
+            scanAX(request, force: true, onDemand: true)
             return
         }
         let rect: CGRect?
@@ -3853,6 +3874,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
             )
         } else {
             wakeCaptureIfNeeded(reason: reason ?? "host_request", requestId: requestId)
+            if reason == "stale_capture" { probeCaptureAfterWake() }
         }
     }
 
@@ -4094,6 +4116,10 @@ public enum SkydiveAppMain {
         signal(SIGPIPE, SIG_IGN)
 
         let args = CommandLine.arguments
+        if args.dropFirst().elementsEqual(["--lookup-screen-text"]) {
+            do { try ScreenTextLookup.run() } catch { exit(2) }
+            return
+        }
         if args.dropFirst().elementsEqual(["--verify-input-idle"]) {
             let probe = DesktopActuatorFileLock()
             for _ in 0..<20 {

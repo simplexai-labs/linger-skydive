@@ -185,7 +185,7 @@ export function buildLiveSystemPrompt(options: {
     ? "All `X Y` values are integer normalized `0..1000` (`0 0` = top-left, `1000 1000` = bottom-right)."
     : "All `X Y` values are integer screenshot pixels `0..W, 0..H`.";
   const pointerDsl =
-    "- move X Y | click X Y [left|right|middle] | double_click X Y | right_click X Y";
+    "- move X Y | click <integer-x> <integer-y> [left|right|middle] | double_click X Y | right_click X Y. For both gears use two actual space-separated integers followed by an optional button. Never output placeholder letters, angle brackets, square brackets or an extra coordinate pair. Locate the point on the newest frame.";
   const dragDsl = "- drag X1 Y1 X2 Y2 | mouse_down X Y | mouse_up X Y";
   const scrollDsl = isNorm
     ? "- scroll X Y DX DY — wheel scroll at normalized X Y (DY > 0 positive number scrolls DOWN to reveal lower content; DY < 0 negative number scrolls UP to reveal upper content; typical step 3..8 wheel notches)"
@@ -206,7 +206,7 @@ export function buildLiveSystemPrompt(options: {
     coordRule,
     "",
     `### ${MODE_FAST}`,
-    `Emit strictly raw DSL lines — one command per line, zero prose, zero Markdown code fences, zero XML/tool wrappers. Lines starting with \`#\` record scratch notes (emit \`# state: ...\` before \`wait\` to track moving objects or multi-stage progress). ${reflexCoordSummary}`,
+    `Emit strictly raw DSL lines — one command per line, zero prose, zero Markdown code fences, zero XML/tool wrappers. Start with an executable command immediately. Place any short # state: note after a command. ${reflexCoordSummary}`,
     "DSL Reference:",
     '- say "text" | open_app "Name" | open_url "https://…" | switch_display <id|next>',
     pointerDsl,
@@ -292,8 +292,19 @@ function formatExecuted(line: ExecutedLineInfo): string {
   return `  ${at}${line.raw} -> ${status}`;
 }
 
+// Avoid teaching later Fast turns to imitate a state preamble. The timeline
+// still retains the original output, including the preamble. Keep trailing
+// working notes and overlay labels. Never rewrite an existing KV prefix.
+export function commandFirstHistory(text: string): string {
+  const notes = /^(?:#\s*state\s*:[^\n]*\n)+/iu.exec(text)?.[0];
+  if (!notes) return text;
+  const command = text.slice(notes.length).trimStart();
+  if (!command || command.startsWith("#")) return text;
+  return command;
+}
+
 const REFLEX_OUTPUT_CONTRACT =
-  'Emit EXACTLY ONE mutating GUI command WITHOUT done so you inspect the next frame first (never chain blind clicks); or stream a complete HUD annotation batch ending with done; or answer directly via say "…" followed by done (never reply noop to an explicit user request). Output raw DSL lines only (no prose, no thinking tags, no code fences).';
+  'Emit EXACTLY ONE mutating GUI command WITHOUT done so you inspect the next frame first (never chain blind clicks); or stream a complete HUD annotation batch ending with done; or answer directly via say "…" followed by done (never reply noop to an explicit user request). Start with the command immediately. Do not prepend notes. Output raw DSL lines only (no prose, no thinking tags, no code fences).';
 
 export function motionNote(frames: readonly FrameDims[]): string | undefined {
   if (frames.length < 2) return undefined;

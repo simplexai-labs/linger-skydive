@@ -16,6 +16,19 @@ final class TimedKeyHoldTests: XCTestCase {
         )
     }
 
+    func testStaleWindowReferenceCannotPostAKey() {
+        let executor = executor()
+        let result = executor.performTimedKeyHold(
+            key: "a", code: CGKeyCode(kVK_ANSI_A), flags: [], targetPID: 42,
+            generation: executor.currentCancellationGeneration(), holdEpoch: executor.currentHoldEpoch(),
+            interruption: executor.currentInterruptionRevision(), durationMs: 25,
+            owner: ModifierTracker.HoldOwner(mode: .drive, bundle: nil, batch: nil),
+            requireFrontmost: true, controlWindow: ElementRef(tableId: "expired", index: 1),
+            canDeliver: { true }, post: { _, _, _, _ in XCTFail("unbound hold"); return false }
+        )
+        XCTAssertFalse(result.ok)
+    }
+
     func testTimedKeyHoldReleasesAfterRequestedDuration() {
         let executor = executor()
         let generation = executor.currentCancellationGeneration()

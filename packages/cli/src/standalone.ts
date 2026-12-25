@@ -1,3 +1,4 @@
+import { createScreenTextLookup } from "./screen-text.js";
 import {
   execFile,
   execFileSync,
@@ -867,6 +868,9 @@ export async function runStandalone(
   let launchWinHelper: string | undefined;
   let logFilePath: string | undefined;
   let noCompanion = false;
+  let jev = false;
+  let startHidden = false;
+  let playPid: number | undefined;
   let configMutated = false;
 
   for (let i = 0; i < args.length; i += 1) {
@@ -943,6 +947,15 @@ export async function runStandalone(
     } else if (arg === "--launch" && next) {
       launchApp = next;
       i += 1;
+    } else if (arg === "--jev") {
+      jev = true;
+    } else if (arg === "--autoplay-pid") {
+      if (!next || !/^[1-9][0-9]{0,8}$/u.test(next))
+        throw new Error("Expected a foreground process ID");
+      playPid = Number(next);
+      i += 1;
+    } else if (arg === "--start-hidden") {
+      startHidden = true;
     } else if (arg === "--launch-win" && next) {
       launchWinHelper = next;
       i += 1;
@@ -954,6 +967,14 @@ export async function runStandalone(
     }
   }
 
+  if (
+    playPid &&
+    (!jev ||
+      noCompanion ||
+      process.platform !== "darwin" ||
+      config.preferences.mode !== "drive")
+  )
+    throw new Error("Autoplay requires macOS, Drive and --jev");
   if (logFilePath) {
     try {
       mkdirSync(path.dirname(logFilePath), { recursive: true, mode: 0o700 });
@@ -1115,6 +1136,18 @@ export async function runStandalone(
       )
     : undefined;
 
+  const navigation: { score?: import("@linger-skydive/core").JevScorer } = {};
+  if (jev) {
+    // A cold model start must never block the original voice / vision loop.
+    logger.info("skydive.jev.starting");
+    void import("./logits.js")
+      .then(({ createJevScorer }) => createJevScorer())
+      .then((score) => {
+        navigation.score = score;
+        logger.info("skydive.jev.ready");
+      })
+      .catch(() => logger.warn("skydive.jev.unavailable"));
+  }
   const resolvedWinHelper = noCompanion
     ? undefined
     : launchWinHelper
@@ -1134,6 +1167,19 @@ export async function runStandalone(
     : undefined;
 
   const engine = new LiveSkydiveHost({
+    ...(jev
+      ? {
+          navigation: {
+            ...(companion && process.platform === "darwin"
+              ? { lookup: createScreenTextLookup(companion) }
+              : {}),
+            score: (task, signal) => {
+              if (!navigation.score) throw new Error("Jev is not ready.");
+              return navigation.score(task, signal);
+            },
+          },
+        }
+      : {}),
     storagePath: storageDir,
     ...(stdioTransport ? { transport: stdioTransport } : {}),
     allowHardwareVerifiedSpeakerFullDuplex: Boolean(
@@ -1274,7 +1320,8 @@ export async function runStandalone(
 
     const hasManagedCompanion = Boolean(companion || stdioTransport);
     const announce = () => {
-      if (hasManagedCompanion) {
+      // A background restart must not reopen the mic after the user closed it.
+      if (hasManagedCompanion && !startHidden) {
         engine.open();
       }
       writeOut(
@@ -1320,6 +1367,29 @@ export async function runStandalone(
       const connected = () => {
         clearTimeout(timer);
         announce();
+        if (playPid) {
+          const expected = playPid;
+          void (async () => {
+            engine.wakeCapture("autonomous_request");
+            const f = (await engine.frameStore.waitFresh(Date.now(), 2200))
+              .frame;
+            if (
+              engine.isRunning ||
+              !f ||
+              f.secureInput ||
+              f.capturePid !== expected ||
+              Date.now() - f.ts > 650
+            ) {
+              logger.info("skydive.autoplay.unavailable", {
+                frame: !!f,
+                owner: f?.capturePid,
+                display: f?.activeDisplayId,
+              });
+              return;
+            }
+            await engine.runTurn("自己玩", { expectedControlPid: expected });
+          })().catch(() => logger.warn("skydive.autoplay.failed"));
+        }
       };
       process.once("SIGINT", shutdown);
       process.once("SIGTERM", shutdown);
@@ -1349,6 +1419,7 @@ export async function runStandalone(
           SKYDIVE_CONTROL_TOKEN_FD: "0",
           SKYDIVE_PARENT_PID: String(process.pid),
           SKYDIVE_STANDALONE_SETTINGS: "1",
+          ...(jev ? { SKYDIVE_AX_NAVIGATION: "1" } : {}),
           ...bridge?.environment,
         },
       });

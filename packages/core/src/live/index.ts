@@ -1,4 +1,5 @@
 export * from "./types.js";
+export * from "./decision-cascade.js";
 export * from "./params.js";
 export * from "./cycle.js";
 export * from "./prompts.js";
