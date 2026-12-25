@@ -1002,6 +1002,34 @@ describe("bounded control through ordinary desktop inputs", () => {
       expect(events).toEqual(missing ? ["hold_key 2 90"] : []);
     }
   });
+  it("abandons an expired choice during verification and observes the replacement instead of asking Slow about an old panel", async () => {
+    const { run, io, events } = menuRig([]);
+    const latest = io.frames.latest;
+    let replaced = false,
+      reads = 0;
+    io.frames.latest = () =>
+      replaced
+        ? {
+            ...latest()!,
+            companionSeq: latest()!.companionSeq + 3,
+            jpeg: scene(4, 16).jpeg,
+          }
+        : latest();
+    io.model.streamFast = async function* () {
+      reads++;
+      if (reads === 1) yield JSON.stringify(menu);
+      else if (reads === 2) {
+        replaced = true;
+        yield "invalid";
+      } else yield '{"scene":"ended"}';
+    };
+    const slow = vi.spyOn(io.model, "completeSlow");
+    const r = await run("自己玩");
+    expect(r?.reason).toBe("control_ended");
+    expect(slow).not.toHaveBeenCalled();
+    expect(events).toEqual([]);
+    expect(reads).toBe(3);
+  });
   it("allows back-to-back rewards only for confirmed distinct menus", async () => {
     const next = { ...menu, names: ["dash", "speed", "power", "luck"] };
     const reordered = { ...menu, names: [...menu.names].reverse() };
@@ -1782,5 +1810,31 @@ it.each(["progress", "stop", "speech", "private", "transition", "owner"])(
     } finally {
       vi.useRealTimers();
     }
+  },
+);
+
+it.each([150, 1100])(
+  "distinguishes rapid capture churn from successive scene replacements, %dms apart",
+  async (interval) => {
+    const { io, run, events } = rig();
+    const original = io.frames.latest()!;
+    let seen = original,
+      reads = 0;
+    io.now = () => seen.ts;
+    io.frames.latest = () => seen;
+    io.model.streamFast = async function* () {
+      if (++reads <= 3) {
+        seen = {
+          ...scene(1 + reads, (reads % 2) * 16),
+          ts: original.ts + reads * interval,
+        };
+        yield '{"scene":"active","surface":"interactive","axis":"up","ms":200}';
+      } else yield '{"scene":"ended"}';
+    };
+    const result = await run("自己玩");
+    expect(events).toEqual([]);
+    expect(result?.reason).toBe(
+      interval < 500 ? "control_scene_changed" : "control_ended",
+    );
   },
 );

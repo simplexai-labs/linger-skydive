@@ -61,3 +61,11 @@ it("cannot resubmit an operand by changing input primitives", () => {
   expect(f.allows(parseLiveCommand("key_up enter")!)).toBe(true);
   expect(f.allows(parseLiveCommand("click 200 100")!)).toBe(true);
 });
+
+it("keeps unsupported operations intact for the planner instead of waiting forever for a missing receipt", () => {
+  const text = "筛选蓝色然后选择第三行";
+  const goal = new TaskProgress(text, 0, () => false);
+  expect(goal.pending).toBe(false);
+  expect(goal.original).toBe(text);
+  expect(goal.current).toBeUndefined();
+});

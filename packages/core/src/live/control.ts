@@ -248,6 +248,18 @@ function parsePlan(
   }
 }
 
+// A window can keep its identity while its entire interaction surface changes.
+// Never treat that as a positive match. It only invalidates a read.
+function replacedView(before: LiveFrame, after: LiveFrame | undefined) {
+  return (
+    !!after &&
+    after.companionSeq > before.companionSeq &&
+    (after.secureInput ||
+      !sameSurface(before, after) ||
+      computeVisualDiffRatio(before.jpeg, after.jpeg) > 0.12)
+  );
+}
+
 async function visual(
   io: ControlIO,
   frame: LiveFrame,
@@ -332,10 +344,26 @@ async function visual(
     },
   ];
   let text = "";
+  const superseded = new AbortController();
   const budget = AbortSignal.any([
     signal,
+    superseded.signal,
     AbortSignal.timeout(slow ? 7000 : 3500),
   ]);
+  // Revoke read-only inference as soon as its evidence is obsolete. The
+  // owner must rebind and replan, never reuse a late result for the new view.
+  let checked = frame.companionSeq;
+  const watch =
+    !preview && !requested && !allowEntry && ctx.mode === "autonomous"
+      ? setInterval(() => {
+          const latest = io.frames.latest();
+          if (!latest || latest.companionSeq <= checked || budget.aborted)
+            return;
+          checked = latest.companionSeq;
+          if (replacedView(frame, latest)) superseded.abort();
+        }, 100)
+      : undefined;
+  watch?.unref?.();
   try {
     if (slow) text = (await io.model.completeSlow(messages, budget)).content;
     else
@@ -348,6 +376,8 @@ async function visual(
     if (!budget.aborted) return parsePlan(text, allowed, requested, allowEntry);
   } catch {
     signal.throwIfAborted();
+  } finally {
+    if (watch) clearInterval(watch);
   }
   return;
 }
@@ -827,8 +857,16 @@ export class ControlSession {
       const chooseOnce = intent.kind === "choose";
       let menuRetries = 0;
       let settling = 0;
-      let stalePlans = 0,
-        previewMisses = 0;
+      // Count churn over one plan lifetime. Legitimate transitions can
+      // occur several seconds apart with no intervening physical action.
+      let changedAt: number[] = [];
+      const changingTooFast = () => {
+        const now = io.now();
+        changedAt = changedAt.filter((at) => now - at < 1800);
+        changedAt.push(now);
+        return changedAt.length > 2;
+      };
+      let previewMisses = 0;
       let prepared: Extract<Plan, { axis: Direction }> | undefined;
       let expired = 0;
       let unconfirmed = 0,
@@ -857,6 +895,18 @@ export class ControlSession {
         const rebound = await bind(next, scope);
         if (!rebound) return false;
         current = rebound.frame;
+        return true;
+      };
+      // A replaced view is neither a refusal nor an unsuccessful command.
+      // Advance observation only. No remaining goal, action or key is consumed.
+      const reobserve = async (seen: LiveFrame) => {
+        if (!auto || !replacedView(seen, io.frames.latest())) return false;
+        if (changingTooFast()) return pause("control_scene_changed");
+        if (!(await refresh())) {
+          this.reset();
+          return pause("control_target_changed");
+        }
+        io.note("replan", { reason: "scene_changed" });
         return true;
       };
       // A text decision may outlive its image. Rebind before showing any
@@ -909,6 +959,7 @@ export class ControlSession {
         let route = "local";
         let entry: Entry | undefined;
         let reward = false;
+        let selectedNames: string[] | undefined;
         let repeat = false;
         if (continuation && !key && !requested) {
           // One short segment at most, never carry it across a new observation.
@@ -963,6 +1014,11 @@ export class ControlSession {
           prepared = undefined;
           await check();
           if (plannedRevision !== this.#speechRevision) continue;
+          if (!requested && !allowEntry) {
+            const changed = await reobserve(current);
+            if (changed === true) continue;
+            if (changed) return changed;
+          }
           if (!plan || repeatsFailedMove(plan)) {
             route = "slow";
             if (!(await refresh())) {
@@ -983,10 +1039,25 @@ export class ControlSession {
             );
           }
           await check();
+          if (route === "slow" && !requested && !allowEntry) {
+            const changed = await reobserve(current);
+            if (changed === true) continue;
+            if (changed) return changed;
+          }
           if (!plan) return pause("control_ambiguous");
           if (repeatsFailedMove(plan)) return pause("motion_blocked");
           if ("status" in plan) {
-            if (plan.status === "wait" && ++waits <= 3) {
+            // After a confirmed change, one transitional image can be blank.
+            // Observe once without sending input. Never reinterpret a dialog,
+            // explicit stop or end screen as permission to keep acting.
+            const settlingView =
+              auto &&
+              steps > 0 &&
+              !requested &&
+              waits === 0 &&
+              plan.reason === "inactive" &&
+              last?.effect === "unconfirmed: changed";
+            if ((settlingView || plan.status === "wait") && ++waits <= 3) {
               const seq = current.companionSeq;
               await io.frames.waitFresh(current.ts, 400, signal);
               await check();
@@ -1090,6 +1161,9 @@ export class ControlSession {
               return pause("control_no_feedback");
             let verified = await visual(io, current, ctx, signal, last);
             await check();
+            const changed = await reobserve(observed);
+            if (changed === true) continue;
+            if (changed) return changed;
             // Silence or malformed JSON is not a veto. Slow may inspect one
             // newer frame, never override a contrary scene or add an action.
             if (!verified) {
@@ -1109,6 +1183,9 @@ export class ControlSession {
                 true,
               );
               await check();
+              const replacement = await reobserve(observed);
+              if (replacement === true) continue;
+              if (replacement) return replacement;
             }
             if (
               !verified ||
@@ -1135,7 +1212,7 @@ export class ControlSession {
             menuRetries = 0;
             route = "reward";
             reward = true;
-            choices.last = plan.names;
+            selectedNames = plan.names;
             key = plan.reward;
             ms = 90;
           } else {
@@ -1190,14 +1267,13 @@ export class ControlSession {
           !requested &&
           !direct &&
           !entry &&
-          current.companionSeq !== plannedOn.companionSeq &&
-          computeVisualDiffRatio(plannedOn.jpeg, current.jpeg) > 0.12
+          replacedView(plannedOn, current)
         ) {
-          if (++stalePlans > 2) return pause("control_scene_changed");
+          if (changingTooFast()) return pause("control_scene_changed");
           io.note("replan", { reason: "scene_changed" });
           continue;
         }
-        stalePlans = 0;
+        changedAt = [];
         ms = Math.min(ms, deadline - io.now());
         if (ms < 80) return pause("control_budget");
         const point =
@@ -1222,6 +1298,9 @@ export class ControlSession {
           decisionMs: io.now() - begin,
           ms: entry ? 0 : ms,
         });
+        // Reserve a verified choice at dispatch, not at prediction or on a
+        // later receipt. A speech interrupt after sending cannot replay it.
+        if (selectedNames) choices.last = selectedNames;
         if (run) run.remaining--;
         if (
           auto &&

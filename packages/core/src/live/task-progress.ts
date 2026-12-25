@@ -49,9 +49,18 @@ export class TaskProgress {
   constructor(
     readonly original: string,
     readonly revision: number,
-    shortcuts = true,
+    shortcuts: false | ((head: string) => boolean) = () => true,
   ) {
-    this.boundary = shortcuts ? operationBoundary(original) : undefined;
+    const boundary = shortcuts ? operationBoundary(original) : undefined;
+    // A syntactic boundary is insufficient when this executor has no
+    // corresponding receipt. Delegate the full goal without a literal lock.
+    this.boundary =
+      boundary &&
+      !boundary.plannerOnly &&
+      shortcuts &&
+      !shortcuts(boundary.head)
+        ? { plannerOnly: true }
+        : boundary;
   }
   get current() {
     const b = this.boundary;

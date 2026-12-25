@@ -2352,7 +2352,7 @@ export class LiveLoop {
       new TaskProgress(
         this.#goalAmendments.at(-1)?.text ?? goal,
         this.#goalRevision,
-        !!controlIO,
+        controlIO && cascade ? (head) => !!cascade.requestedValue(head) : false,
       );
     let progress = goalProgress();
     const canFinish = () =>
