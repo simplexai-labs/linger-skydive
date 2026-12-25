@@ -935,8 +935,8 @@ export class DecisionCascade {
     return { goal: cue.goal, compound, via: accepted ? "jev" : "visual" };
   }
 
-  // An OCR result can restrict Fast's own click proposal but never dispatch
-  // one. Keep the point in the model's coordinate space, on the active display.
+  // A visual proposal belongs to a window and display. OCR is optional
+  // evidence about the image Fast sees, never authority to dispatch input.
   async fastHint(
     goal: string,
     frame: LiveFrame,
@@ -962,23 +962,14 @@ export class DecisionCascade {
       !req.scope &&
       frame.frontmostApp &&
       isBrowser(frame.frontmostApp) &&
-      this.lookup &&
       !gridIndex(req.name) &&
       req.name.length >= 2 &&
       req.name.length <= 64
         ? req.name
         : undefined;
-    const blocked = {
-      text: "The exact requested label is not uniquely visible. Do not click. If a popup is covering it, dismiss the popup and inspect a fresh frame. Otherwise ask for clarification.",
-      accepts: () => false,
-    };
-    // A page label can be obscured by a suggestion popup. Do not silently
-    // downgrade an explicit text target to an unguarded click.
-    const missing =
-      label && /(?:页面|网页|屏幕)上的/u.test(text) ? blocked : undefined;
-    if (!snapshot) return missing;
+    if (!snapshot) return;
     const { meta } = snapshot;
-    const owner = this.windowIdentity();
+    const owner = this.windowIdentity("window");
     const current = () => {
       const live = this.read()?.meta;
       return (
@@ -988,32 +979,41 @@ export class DecisionCascade {
         live.display_id === frame.activeDisplayId &&
         live.frame_gen === frame.frameGen &&
         live.capture_pid === meta.capture_pid &&
+        (frame.capturePid === undefined ||
+          frame.capturePid === live.capture_pid) &&
         live.frontmost_bundle_id === meta.frontmost_bundle_id &&
-        (!owner || this.windowIdentity() === owner) &&
-        matchesDisplay(live, frame) &&
-        live.seq === frame.companionSeq
+        (!owner || this.windowIdentity("window") === owner) &&
+        matchesDisplay(live, frame)
       );
     };
-    if (
-      !current() ||
-      (frame.capturePid !== undefined && frame.capturePid !== meta.capture_pid)
-    )
-      return missing;
-    if (searchTerm(text))
+    if (searchTerm(text) && current())
       return {
         text: "For a web search, if you can identify the search provider on screen, use one open_url to its HTTPS search endpoint with the exact requested query URL-encoded. Do not navigate to an unverified host. Typing without submitting is not a completed search.",
       };
-    if (!label || !this.lookup) return;
+    if (!label) return;
+    const w = space === "norm1000" ? 1000 : frame.width;
+    const h = space === "norm1000" ? 1000 : frame.height;
+    const window = owner
+      ? single(snapshot.ax.elements.filter((e) => e.role === "AXWindow"))
+      : undefined;
+    const inWindow = (x: number, y: number) => {
+      if (!current()) return false;
+      const hit = fromImage([x / w, y / h, 1 / w, 1 / h], meta, frame);
+      return !!hit && (!window || inside(hit, window.bounds));
+    };
+    const visual = {
+      text: "Locate the requested control visually. If it is obscured or ambiguous, inspect the page or ask for clarification.",
+      accepts: inWindow,
+    };
+    if (!this.lookup || !current()) return visual;
     try {
       const budget = AbortSignal.any([signal, AbortSignal.timeout(1100)]);
       const matches = await this.lookup(frame, label, budget, "label");
       if (signal.aborted) return;
-      if (budget.aborted || !current()) return blocked;
-      if (matches.length !== 1) return matches.length ? blocked : missing;
+      if (budget.aborted || !current() || matches.length !== 1) return visual;
       const b = matches[0]!;
-      if (!fromImage(b, meta, frame)) return blocked;
-      const w = space === "norm1000" ? 1000 : frame.width;
-      const h = space === "norm1000" ? 1000 : frame.height;
+      const bounds = fromImage(b, meta, frame);
+      if (!bounds || (window && !inside(bounds, window.bounds))) return visual;
       const x = (b[0] + b[2] / 2) * w,
         y = (b[1] + b[3] / 2) * h;
       return {
@@ -1023,13 +1023,20 @@ export class DecisionCascade {
           " " +
           Math.round(y) +
           " in this image. Verify it is the requested clickable control before acting. Do not reuse old coordinates.",
-        accepts: (px, py) =>
-          current() &&
-          Math.abs(px - x) <= (b[2] * w) / 2 + 1 &&
-          Math.abs(py - y) <= (b[3] * h) / 2 + 1,
+        accepts: (px, py) => {
+          if (!inWindow(px, py)) return false;
+          // The proposal and this unique label refer to the same input
+          // image, even as capture continues. Allow space around the text
+          // for button padding, but reject points on a different row.
+          const padding = (b[3] * h) / 2;
+          return (
+            Math.abs(px - x) <= (b[2] * w) / 2 + padding &&
+            Math.abs(py - y) <= (b[3] * h) / 2 + padding
+          );
+        },
       };
     } catch {
-      return signal.aborted ? undefined : missing;
+      return signal.aborted ? undefined : visual;
     }
   }
 

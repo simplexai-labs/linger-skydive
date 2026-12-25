@@ -356,7 +356,12 @@ describe("spoken activation routing", () => {
     "wrong",
     "ambiguous",
     "low",
-    "stale",
+    "missing",
+    "timeout",
+    "refresh-during-ocr",
+    "refresh-during-fast",
+    "owner-change",
+    "near-label",
   ])(
     "binds one operation to one image and preserves the remaining goal: %s",
     async (scenario) => {
@@ -398,7 +403,9 @@ describe("spoken activation routing", () => {
           expect(mode).toBe("label");
           if (popup) return [];
           if (scenario === "speech") loop.pushLive({ speech: "改成别的" });
-          if (scenario === "stale") s = page();
+          if (scenario === "refresh-during-ocr") s = page();
+          if (scenario === "missing") return [];
+          if (scenario === "timeout") throw new Error("lookup timeout");
           return scenario === "ambiguous"
             ? [
                 [0.2, 0.2, 0.1, 0.1],
@@ -423,6 +430,16 @@ describe("spoken activation routing", () => {
         model: {
           async *streamFast(messages) {
             fast++;
+            if (
+              scenario === "refresh-during-fast" ||
+              scenario === "owner-change"
+            ) {
+              s = page();
+              if (scenario === "owner-change") {
+                s.frame.capturePid = 99;
+                s.meta = { ...s.meta, capture_pid: 99 };
+              }
+            }
             if (compound) {
               expect(JSON.stringify(messages)).toContain("第二项");
               yield 'done "ok"\n';
@@ -432,6 +449,7 @@ describe("spoken activation routing", () => {
               (scenario === "popup" && fast === 2)
             )
               yield "click 250 125\n";
+            else if (scenario === "near-label") yield "click 250 302\n";
             else yield "click 250 250\n";
           },
           async completeSlow() {
@@ -490,11 +508,18 @@ describe("spoken activation routing", () => {
         } else if (scenario === "popup") {
           expect(calls).toEqual(["press escape", "click 250 250"]);
           expect(fast).toBe(3);
-        } else if (scenario === "low") expect(calls).toEqual(["click 250 250"]);
-        else {
+        } else if (scenario === "wrong") {
           expect(calls).toEqual([]);
           expect(fast).toBe(2);
           expect(result.reason).toBe("target_position_unconfirmed");
+        } else if (scenario === "owner-change") {
+          expect(calls).toEqual([]);
+          expect(result.status).not.toBe("completed");
+        } else {
+          expect(calls).toEqual([
+            scenario === "near-label" ? "click 250 302" : "click 250 250",
+          ]);
+          expect(fast).toBe(1);
         }
       } finally {
         await loop.close();
@@ -963,6 +988,49 @@ describe("browser navigation across displays", () => {
     ).toBeUndefined();
     ac.abort();
     expect(hint?.accepts?.(233, 244)).toBe(false);
+  });
+
+  it("keeps the window and display binding when visual clicks outlive a capture", async () => {
+    const { s } = browser();
+    s.frame.frontmostApp = "Google Chrome";
+    s.frame.capturePid = 7;
+    const cascade = new DecisionCascade(
+      () => s,
+      undefined,
+      undefined,
+      async () => [],
+    );
+    const original = s.meta;
+    const ac = new AbortController();
+    s.meta = { ...original, seq: 2 };
+    const hint = await cascade.fastHint(
+      "点击页面上的Journal",
+      s.frame,
+      "norm1000",
+      ac.signal,
+    );
+    expect(hint?.accepts?.(425, 380)).toBe(true);
+    s.meta = { ...original, seq: 18 };
+    expect(hint?.accepts?.(425, 380)).toBe(true);
+    for (const change of [
+      { display_id: 2 },
+      { capture_pid: 8 },
+      { frame_gen: 8 },
+      { secure_input: true },
+      { frontmost_bundle_id: "test.other" },
+      { active_display_rect: [0, 0, 1000, 800] as const },
+    ]) {
+      s.meta = { ...original, seq: 19, ...change };
+      expect(hint?.accepts?.(425, 380)).toBe(false);
+    }
+    s.meta = original;
+    s.ax = {
+      ...s.ax,
+      elements: s.ax.elements.map((e) =>
+        e.role === "AXWindow" ? { ...e, ax_identifier: "other" } : e,
+      ),
+    };
+    expect(hint?.accepts?.(425, 380)).toBe(false);
   });
 
   it("grounds spoken search with polite prefixes, and rejects empty partials", async () => {

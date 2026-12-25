@@ -4180,7 +4180,8 @@ export class LiveLoop {
           break;
         }
         if (
-          input.clickGuard &&
+          (input.clickGuard || input.singleActivation) &&
+          !input.proposal &&
           ["click", "double_click", "right_click"].includes(cmd.verb) &&
           input.executionFrame?.capturePid
         )
