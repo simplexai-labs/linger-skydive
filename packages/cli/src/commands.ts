@@ -23,6 +23,10 @@ import {
   type SkydiveMode,
   type SkydiveModelProvider,
 } from "@linger-skydive/core";
+import {
+  bindStdioCompanionLifecycle,
+  openLauncherUi,
+} from "./companion-launcher.js";
 
 export interface DemoCheckResult {
   readonly name: string;
@@ -764,7 +768,7 @@ export async function runServe(
           provision = next;
         },
         onOpenLauncher: () => {
-          bridge?.open();
+          openLauncherUi(bridge, engine);
         },
         onShutdownRequested: () => {
           requestGracefulShutdown?.();
@@ -801,6 +805,7 @@ export async function runServe(
     };
     await new Promise<void>((done, fail) => {
       let shuttingDown = false;
+      let detachStdio: (() => void) | undefined;
       const stop = (error?: Error) => {
         if (shuttingDown && !error) return;
         shuttingDown = true;
@@ -808,6 +813,7 @@ export async function runServe(
         process.off("SIGINT", shutdown);
         process.off("SIGTERM", shutdown);
         engine.off("companionAuthenticated", connected);
+        detachStdio?.();
         if (error) fail(error);
         else done();
       };
@@ -827,18 +833,18 @@ export async function runServe(
       process.once("SIGTERM", shutdown);
       if (!hasManagedCompanion) return announce();
       if (stdioTransport) {
-        stdioTransport.once("clientDisconnected", () =>
-          stop(
-            shuttingDown
-              ? undefined
-              : new Error("Windows companion exited unexpectedly"),
-          ),
-        );
-        if (stdioTransport.isClientConnected) {
-          connected();
-        } else {
-          engine.once("companionAuthenticated", connected);
-        }
+        detachStdio = bindStdioCompanionLifecycle({
+          transport: stdioTransport,
+          engine,
+          onConnected: connected,
+          onDisconnect: () =>
+            stop(
+              shuttingDown
+                ? undefined
+                : new Error("Windows companion exited unexpectedly"),
+            ),
+          onError: (err) => stop(err),
+        });
         return;
       }
       // The control token is read to EOF from stdin. Keep the host model
