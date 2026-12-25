@@ -106,7 +106,7 @@ export const LIVE_PARAMS: LiveParams = Object.freeze({
   maxStepsPerTask: T.maxStepsPerTask,
   fastBurstMaxSteps: T.fastBurstMaxSteps,
   fastTurnMaxActions: 1,
-  fastMaxCoalescedClicks: 16,
+  fastMaxCoalescedClicks: 6,
   fastBurstVisualPreemptRatio: 0,
 
   contextWindowTokens: 131_072,

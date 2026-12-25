@@ -71,8 +71,11 @@ export function hasCorrectionLexicon(text: string): boolean {
   return stripped.includes("别");
 }
 
+// Strictly utterance-initial broadcast / video intro & outro salutations.
+// Never match mid-sentence narrative clauses (e.g. "很多人喜欢", "where people browse")
+// that can appear inside legitimate idle user search commands.
 const IDLE_MEDIA_OR_NARRATIVE_CHATTER_RE =
-  /^(?:欢迎(?:收看|收听|来到|回到)|各位(?:观众|朋友|网友)|大家好[，,\s]*欢迎|感谢(?:收看|观看)|本期(?:节目|视频|测评)|welcome\s+(?:back\s+)?to\s+(?:our|my|the)\b|thanks\s+for\s+(?:watching|tuning\s+in)\b|don['’]?t\s+forget\s+to\s+like\s+and\s+subscribe\b)|(?:很多人|大家|别人|有人|他们|她们|观众|网友)(?:平时|经常|往往|一般|总|都)?(?:喜欢|习惯|爱)|(?:\b(?:many|most|some)\s+people\s+(?:like|love|often|usually|browse)\b|\bwhere\s+people\s+browse\b)/iu;
+  /^(?:欢迎(?:收看|收听|来到|回到)|各位(?:观众|朋友|网友)|大家好[，,\s]*欢迎|感谢(?:收看|观看)|本期(?:节目|视频|测评)|welcome\s+(?:back\s+)?to\s+(?:our|my|the)\b|thanks\s+for\s+(?:watching|tuning\s+in)\b|don['’]?t\s+forget\s+to\s+like\s+and\s+subscribe\b)/iu;
 
 export function isIdleBroadcastOrNarrativeNonCommand(raw: string): boolean {
   return IDLE_MEDIA_OR_NARRATIVE_CHATTER_RE.test(raw.trim());

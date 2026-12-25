@@ -1027,7 +1027,7 @@ export class CompanionExecutor implements LiveExecutor {
 
   /**
    * Captures an upfront AX/UIA geometry baseline at the start of a Fast turn
-   * for `K2` static button-grid click coalescing (up to 16 clicks). Returns
+   * for `K2` static button-grid click coalescing (up to 6 clicks). Returns
    * `undefined` (forcing fallback to 1 action/turn) when AX/UIA is unavailable,
    * secure/protected, unaligned with the latest frame, or inside a modal dialog.
    */
@@ -1102,7 +1102,8 @@ export class CompanionExecutor implements LiveExecutor {
       !hit ||
       hit.role !== "AXButton" ||
       hit.enabled === false ||
-      hit.in_dialog === true
+      hit.in_dialog === true ||
+      typeof hit.window_id !== "number"
     ) {
       return undefined;
     }
@@ -1113,17 +1114,21 @@ export class CompanionExecutor implements LiveExecutor {
       gx: pt.gx,
       gy: pt.gy,
       upfrontBounds: hit.bounds,
-      ...(hit.window_id !== undefined ? { windowId: hit.window_id } : {}),
+      windowId: hit.window_id,
     };
   }
 
   /**
    * Verifies all 4 `K2` AX/UIA geometry invariants after the previous click
-   * (`<= 250 ms` observation budget) before dispatching Click #2..#16:
+   * (`<= 250 ms` observation budget) before dispatching Click #2..#6:
    *   1. Live hit role is still `AXButton` (never comparing `name`/`title`/`value` so `AC->C` continues);
-   *   2. Same `window_id` as Click #1 and zero active modal/sheet dialogs;
+   *   2. Same non-null `window_id` as Click #1 and zero active modal/sheet dialogs;
    *   3. Button `bounds` delta `<= 2pt` vs upfront snapshot;
    *   4. Frontmost app, PID, and display unchanged (and secure input inactive).
+   *
+   * Strictly fail-closed: always waits for a fresh post-click AX/UIA snapshot
+   * (`this.#latestAx !== params.prevAxRef`) up to `maxWaitMs` and aborts
+   * remaining clicks if no fresh snapshot arrives in time.
    */
   async verifyLiveCoalescedClickInvariants(params: {
     readonly baseline: CoalescedClickBaseline;
@@ -1138,13 +1143,16 @@ export class CompanionExecutor implements LiveExecutor {
     { readonly ok: true } | { readonly ok: false; readonly reason: string }
   > {
     const budgetMs = Math.max(10, Math.min(250, params.maxWaitMs ?? 250));
+    const deadlineMs = this.#clock() + budgetMs;
+    const isFreshPostClickAx = (): boolean =>
+      this.#latestAx !== undefined &&
+      this.#latestAx !== params.prevAxRef &&
+      (params.prevMetaSeq < 0 || this.#latestAx.frame_seq > params.prevMetaSeq);
     await Promise.resolve();
-    if (
-      !params.signal.aborted &&
-      this.#latestAx === params.prevAxRef &&
-      (this.#latestMeta?.seq ?? -1) > params.prevMetaSeq
-    ) {
-      const waitMs = Math.min(45, budgetMs);
+    while (!params.signal.aborted && !isFreshPostClickAx()) {
+      const remainingMs = deadlineMs - this.#clock();
+      if (remainingMs <= 0) break;
+      let timerFired = false;
       await new Promise<void>((resolve) => {
         const done = (): void => {
           clearTimeout(timer);
@@ -1152,11 +1160,15 @@ export class CompanionExecutor implements LiveExecutor {
           params.signal.removeEventListener("abort", done);
           resolve();
         };
-        const timer = setTimeout(done, waitMs);
+        const timer = setTimeout(() => {
+          timerFired = true;
+          done();
+        }, remainingMs);
         timer.unref?.();
         this.#axUpdateWaiters.add(done);
         params.signal.addEventListener("abort", done, { once: true });
       });
+      if (timerFired) break;
     }
 
     if (params.signal.aborted) {
@@ -1170,6 +1182,9 @@ export class CompanionExecutor implements LiveExecutor {
     const liveMeta = this.#latestMeta;
     if (!liveAx || liveAx.elements.length === 0) {
       return { ok: false, reason: "ax_unavailable" };
+    }
+    if (!isFreshPostClickAx()) {
+      return { ok: false, reason: "stale_ax_timeout" };
     }
     if (
       isProtectedBundleId(liveAx.target_bundle_id) ||
@@ -1222,8 +1237,9 @@ export class CompanionExecutor implements LiveExecutor {
     if (!liveHit || liveHit.role !== "AXButton" || liveHit.enabled === false) {
       return { ok: false, reason: "target_not_button" };
     }
-    // Invariant 2b: Owning window_id unchanged.
+    // Invariant 2b: Owning window_id present and unchanged.
     if (
+      params.firstWindowId === undefined ||
       liveHit.window_id !== params.firstWindowId ||
       liveHit.in_dialog === true
     ) {
