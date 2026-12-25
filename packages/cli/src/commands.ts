@@ -662,6 +662,12 @@ export async function runServe(
           settingsDefaults: {
             mode: provision.preferences.mode,
             launcherShortcut: provision.preferences.launcherShortcut,
+            ...(provision.preferences.pointerSpeedMode
+              ? { pointerSpeedMode: provision.preferences.pointerSpeedMode }
+              : {}),
+            ...(provision.preferences.customInstructions !== undefined
+              ? { systemPrompt: provision.preferences.customInstructions }
+              : {}),
             provider: provision.visionModel?.provider ?? "openai-compatible",
             modelName: provision.visionModel?.model ?? "unconfigured",
             baseUrl: provision.visionModel?.baseUrl ?? "",
@@ -670,6 +676,12 @@ export async function runServe(
           settings: {
             mode: provision.preferences.mode,
             launcherShortcut: provision.preferences.launcherShortcut,
+            ...(provision.preferences.pointerSpeedMode
+              ? { pointerSpeedMode: provision.preferences.pointerSpeedMode }
+              : {}),
+            ...(provision.preferences.customInstructions !== undefined
+              ? { systemPrompt: provision.preferences.customInstructions }
+              : {}),
             ...(provision.visionModel
               ? {
                   provider: provision.visionModel.provider,

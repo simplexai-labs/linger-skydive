@@ -425,6 +425,7 @@ export class LiveSkydiveHost extends EventEmitter {
   readonly #composition = new MultiDisplayComposition();
   readonly #frameRing = new FrameRing(12);
   readonly #appNotes: AppNotesStore;
+  #startupDigestBlock = "";
   readonly #storage?: AccountStorageOptions;
   #memory?: SessionMemory;
 
@@ -961,11 +962,13 @@ export class LiveSkydiveHost extends EventEmitter {
         startupDigestLines.push(vaultDigest);
       }
     }
-    const mergedCustomInstructions = [
-      this.#settings.systemPrompt.trim(),
+    this.#startupDigestBlock =
       startupDigestLines.length > 0
         ? `[Recent session memory from previous runs]\n${startupDigestLines.join("\n")}`
-        : "",
+        : "";
+    const mergedCustomInstructions = [
+      this.#settings.systemPrompt.trim(),
+      this.#startupDigestBlock,
     ]
       .filter((s) => s.length > 0)
       .join("\n\n");
@@ -1713,6 +1716,10 @@ export class LiveSkydiveHost extends EventEmitter {
 
     if (normalized.canonicalIds.includes("coordinateSpace")) {
       this.#loop.syncTargetPrompt();
+    }
+
+    if (normalized.canonicalIds.includes("systemPrompt")) {
+      this.#syncLoopCustomInstructions();
     }
 
     if (
@@ -2719,11 +2726,7 @@ export class LiveSkydiveHost extends EventEmitter {
       }
       exec.beginTask();
       try {
-        const res = await exec.execute(
-          cmd,
-          frame,
-          controller.signal,
-        );
+        const res = await exec.execute(cmd, frame, controller.signal);
         if (res.ok) {
           this.#loop.history.recordActionResult(0, res);
         }
@@ -3031,9 +3034,21 @@ export class LiveSkydiveHost extends EventEmitter {
     this.#syncLauncherHistory(true);
   }
 
+  #syncLoopCustomInstructions(): void {
+    const merged = [
+      this.#settings.systemPrompt.trim(),
+      this.#startupDigestBlock,
+    ]
+      .filter((s) => s.length > 0)
+      .join("\n\n");
+    this.#loop.setCustomInstructions(merged || undefined);
+  }
+
   clearMemory(resetSettings = false): void {
     this.stopSession("user_stop");
+    this.#startupDigestBlock = "";
     this.#loop.clearMemory();
+    this.#syncLoopCustomInstructions();
     this.#sessionHistory = [];
     this.#memory?.clearMemory({ resetSettings });
     this.#syncLauncherHistory(true);
@@ -3043,6 +3058,7 @@ export class LiveSkydiveHost extends EventEmitter {
   resetAll(): void {
     this.clearMemory(true);
     this.#settings = this.#settingsDefaults;
+    this.#syncLoopCustomInstructions();
     this.#explicitAdapter = undefined;
     this.#refreshLiveModelFromSettings();
     this.#voice.setSpeculativePrefetchEnabled(

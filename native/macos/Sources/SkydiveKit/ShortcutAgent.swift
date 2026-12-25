@@ -88,11 +88,18 @@ final class ShortcutService: NSObject, NSXPCListenerDelegate {
     }
 
     private func install(_ shortcut: String) -> Bool {
+        let trimmed = shortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed.lowercased() == "none" {
+            hotKey.unregister()
+            delivery.cancelPending()
+            UserDefaults.standard.set("none", forKey: saved)
+            return true
+        }
         let previous = hotKey.current
-        guard let spec = HotKeySpec.launcher(shortcut),
+        guard let spec = HotKeySpec.launcher(trimmed),
               hotKey.register(spec: spec) else { return false }
         if previous != spec { delivery.cancelPending() }
-        UserDefaults.standard.set(shortcut, forKey: saved)
+        UserDefaults.standard.set(trimmed, forKey: saved)
         return true
     }
 
@@ -394,7 +401,17 @@ final class ShortcutLink: NSObject {
         changed(shortcut, success)
     }
 
+    private static func isDisabledShortcut(_ shortcut: String) -> Bool {
+        let trimmed = shortcut.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.isEmpty || trimmed == "none"
+    }
+
     private func installLocal(_ shortcut: String, retrying: Bool = false, waitingForRelease: Int = 0) {
+        if Self.isDisabledShortcut(shortcut) {
+            local.unregister()
+            registrationResult("none", success: true)
+            return
+        }
         guard let spec = HotKeySpec.launcher(shortcut) else { return }
         let success = local.register(spec: spec)
         // unregister() does not wait for process exit. Give the old agent
@@ -431,6 +448,20 @@ final class ShortcutLink: NSObject {
     }
 
     func install(_ shortcut: String) {
+        if Self.isDisabledShortcut(shortcut) {
+            let disabled = "none"
+            if retiring { requested = disabled; return }
+            observeApproval()
+            local.unregister()
+            requested = disabled
+            reconnect = ShortcutReconnect()
+            if enabled, let link, agentReady,
+               let agent = link.remoteObjectProxyWithErrorHandler({ _ in }) as? ShortcutAgent {
+                agent.register(shortcut: disabled) { _ in }
+            }
+            registrationResult(disabled, success: true)
+            return
+        }
         guard let spec = HotKeySpec.launcher(shortcut) else {
             changed(shortcut, false)
             return

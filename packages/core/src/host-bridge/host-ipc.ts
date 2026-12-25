@@ -8,6 +8,7 @@ import type {
   SkydiveMode,
   SkydivePermissionName,
   SkydivePermissionsStatus,
+  SkydivePointerSpeedMode,
 } from "../protocol/types.js";
 import {
   createSecureSocketDir,
@@ -63,6 +64,8 @@ export interface SkydiveHostProvisionSpeech {
 export interface SkydiveHostProvisionPreferences {
   readonly mode: "drive" | "guide" | "dry-run";
   readonly launcherShortcut: string;
+  readonly pointerSpeedMode?: SkydivePointerSpeedMode;
+  readonly customInstructions?: string;
   readonly sendSystemAudio?: boolean;
   /**
    * Optional idle capture hibernation timeout in ms.
@@ -86,6 +89,8 @@ export interface HostIpcStatusSnapshot {
   readonly companionConnected: boolean;
   readonly mode: SkydiveMode;
   readonly launcherShortcut: string;
+  readonly pointerSpeedMode?: SkydivePointerSpeedMode;
+  readonly customInstructions?: string;
   readonly activeModel?: {
     readonly source: HostVisionModelSource;
     readonly provider: "openai-compatible" | "anthropic";
@@ -272,11 +277,30 @@ export function parseHostProvisionPayload(
     rawPrefs.mode === "dry-run"
       ? rawPrefs.mode
       : "drive";
-  const launcherShortcut =
-    typeof rawPrefs.launcherShortcut === "string" &&
-    rawPrefs.launcherShortcut.trim()
+  const rawShortcut =
+    typeof rawPrefs.launcherShortcut === "string"
       ? rawPrefs.launcherShortcut.trim()
-      : "CommandOrControl+Shift+Space";
+      : undefined;
+  const launcherShortcut =
+    rawShortcut === undefined
+      ? "CommandOrControl+Shift+Space"
+      : rawShortcut === "" || rawShortcut.toLowerCase() === "none"
+        ? "none"
+        : rawShortcut;
+  const rawPointerSpeed =
+    typeof rawPrefs.pointerSpeedMode === "string"
+      ? rawPrefs.pointerSpeedMode.trim().toLowerCase()
+      : undefined;
+  const pointerSpeedMode: SkydivePointerSpeedMode | undefined =
+    rawPointerSpeed === "deliberate" ||
+    rawPointerSpeed === "balanced" ||
+    rawPointerSpeed === "fast"
+      ? rawPointerSpeed
+      : undefined;
+  const customInstructions =
+    typeof rawPrefs.customInstructions === "string"
+      ? rawPrefs.customInstructions.trim().slice(0, 8_000)
+      : undefined;
   const idleCaptureHibernateMs =
     typeof rawPrefs.idleCaptureHibernateMs === "number" &&
     Number.isFinite(rawPrefs.idleCaptureHibernateMs) &&
@@ -292,6 +316,8 @@ export function parseHostProvisionPayload(
     preferences: {
       mode,
       launcherShortcut,
+      ...(pointerSpeedMode ? { pointerSpeedMode } : {}),
+      ...(customInstructions !== undefined ? { customInstructions } : {}),
       ...(typeof rawPrefs.sendSystemAudio === "boolean"
         ? { sendSystemAudio: rawPrefs.sendSystemAudio }
         : {}),
@@ -457,6 +483,18 @@ export async function applyHostProvisionPayload(
     "launcherShortcut",
     payload.preferences.launcherShortcut,
   );
+  if (payload.preferences.pointerSpeedMode) {
+    engine.updateSetting(
+      "pointerSpeedMode",
+      payload.preferences.pointerSpeedMode,
+    );
+  }
+  if (payload.preferences.customInstructions !== undefined) {
+    engine.updateSetting(
+      "customInstructions",
+      payload.preferences.customInstructions,
+    );
+  }
   if (payload.visionModel) {
     engine.updateSetting("provider", payload.visionModel.provider);
     engine.updateSetting("modelName", payload.visionModel.model);
@@ -483,6 +521,8 @@ export function buildHostIpcStatusSnapshot(
     companionConnected: status.companionConnected,
     mode: settings.mode,
     launcherShortcut: settings.launcherShortcut,
+    pointerSpeedMode: settings.pointerSpeedMode,
+    customInstructions: settings.systemPrompt,
     ...(provision.visionModel
       ? {
           activeModel: {
@@ -646,6 +686,13 @@ export async function startHostIpcServer(
             ok: true,
             result: buildHostIpcStatusSnapshot(engine, currentProvision),
           });
+          return;
+        }
+        case "session.clear_memory": {
+          engine.clearMemory(false);
+          const snap = buildHostIpcStatusSnapshot(engine, currentProvision);
+          sendLine(sock, { id, ok: true, result: snap });
+          pushStatus();
           return;
         }
         case "session.run_turn": {

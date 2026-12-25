@@ -1078,6 +1078,9 @@ pub fn run(
                                 .as_str()
                                 .unwrap_or("CommandOrControl+Shift+Space"),
                         );
+                        if let Some(speed) = d["pointer_speed_mode"].as_str() {
+                            b.set_pointer_speed_mode(speed);
+                        }
                         b.hud_event("session.created", d);
                         if d["visible"] == true {
                             s.launcher_visible = true;
@@ -1129,6 +1132,9 @@ pub fn run(
                         }
                         if let Some(rate) = d["frame_rate"].as_u64() {
                             interval = Duration::from_millis(1000 / rate.clamp(1, 10));
+                        }
+                        if let Some(speed) = d["pointer_speed_mode"].as_str() {
+                            b.set_pointer_speed_mode(speed);
                         }
                     }
                     "capture.power" => {

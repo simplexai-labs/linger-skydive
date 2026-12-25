@@ -402,7 +402,7 @@ export class LiveLoop {
   readonly #recentInstantCommands = new Map<string, RecentInstantEntry>();
 
   #os: LiveTargetOs;
-  readonly #customInstructions: string | undefined;
+  #customInstructions: string | undefined;
   readonly #hasExplicitSystemPrompt: boolean;
 
   #softPaused = false;
@@ -546,6 +546,20 @@ export class LiveLoop {
 
   get targetOs(): LiveTargetOs {
     return this.#os;
+  }
+
+  /**
+   * Updates user-supplied custom instructions and refreshes Message 0 while
+   * preserving `prefixEpoch` when unchanged.
+   */
+  setCustomInstructions(customInstructions: string | undefined): boolean {
+    const normalized =
+      customInstructions && customInstructions.trim().length > 0
+        ? customInstructions.trim()
+        : undefined;
+    if (normalized === this.#customInstructions) return false;
+    this.#customInstructions = normalized;
+    return this.syncTargetPrompt();
   }
 
   /**
