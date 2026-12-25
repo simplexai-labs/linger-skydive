@@ -52,6 +52,7 @@ public enum SkydiveProtocolConstants {
         "hold_epoch",
         "timed_key_hold",
         "speech_hold_v2",
+        "speech_gate_ts_v1",
         "voice.partial_stop_v1",
         "safety_guardian_v1",
         "guardian_patch_v1",

@@ -125,7 +125,7 @@ const TARGET_ENVIRONMENT_PROFILES: Readonly<
     canvasDragNote:
       "real pointer-drag brush path inside an active canvas editor such as Freeform",
     environmentRules:
-      '- macOS navigation: launch applications via `open_app "App Name"` rather than `cmd+space` (which can toggle IME layouts) or Dock clicks; open web addresses directly via `open_url "https://..."`; trigger macOS shortcuts with `hotkey cmd+...` (for instance `hotkey cmd+n` in Calendar, or keyboard entry `press Escape` + `type "18+18="` in Calculator); resize or reposition windows strictly along a visible foreground border/titlebar, or `escalate` to adjust window geometry via `osascript`. Use brief `wait` intervals (300–1500 ms).',
+      '- macOS navigation: launch applications via `open_app "App Name"` rather than `cmd+space` (which can toggle IME layouts) or Dock clicks; open web addresses directly via `open_url "https://..."`; trigger macOS shortcuts with `hotkey cmd+...` (for instance `hotkey cmd+n` in Calendar, or keyboard entry `press Escape` + `type "18+18="` in Calculator — never press `=` or `Return` again once the evaluated result appears below the expression, as Calculator repeats the last operation); resize or reposition windows strictly along a visible foreground border/titlebar, or `escalate` to adjust window geometry via `osascript`. Use brief `wait` intervals (300–1500 ms).',
     hudInkBoundary:
       "on the click-through Metal HUD layer without launching `Preview`, `Freeform`, or `Notes`,",
     requestedCanvasHint: '(such as `open_app "Freeform"`, never `Preview`)',

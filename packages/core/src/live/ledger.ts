@@ -8,7 +8,12 @@
  */
 import { LIVE_PARAMS, type LiveParams } from "./params.js";
 import { formatLocalClock } from "./prompts.js";
-import type { ChatContentPart, ChatMessage, LiveClock, Usage } from "./types.js";
+import type {
+  ChatContentPart,
+  ChatMessage,
+  LiveClock,
+  Usage,
+} from "./types.js";
 
 export interface LedgerImage {
   readonly seq: number;
@@ -220,7 +225,14 @@ export class LiveLedger {
     this.#pending = undefined;
     const ts = options.ts ?? this.#clock();
     if (this.lastRole === "user") {
-      this.#push("assistant", SYNTHETIC_ASSISTANT_TEXT, [], ts, false, "synthetic");
+      this.#push(
+        "assistant",
+        SYNTHETIC_ASSISTANT_TEXT,
+        [],
+        ts,
+        false,
+        "synthetic",
+      );
     }
     const pinned = options.pinned === true && this.#allPinned();
     this.#push("user", text, [...images], ts, pinned, options.tag);
@@ -558,7 +570,10 @@ export class LiveLedger {
     return true;
   }
 
-  #buildSummary(previous: string | undefined, evicted: readonly Turn[]): string {
+  #buildSummary(
+    previous: string | undefined,
+    evicted: readonly Turn[],
+  ): string {
     const lines: string[] = [];
     if (previous) {
       for (const line of previous.split("\n").slice(1)) {

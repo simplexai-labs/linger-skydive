@@ -5597,9 +5597,31 @@ public final class CommandExecutor: @unchecked Sendable {
                       validate(), !isCancelled(generation) else { return progress }
                 post(down, targetPID)
                 progress = .partial
-                if control { usleep(expectedRev == nil ? 6_000 : 250) }
+                let isRealAscii = send == nil && ({
+                    if case .asciiKey = piece { return true }
+                    return false
+                }())
+                let isCalc = effectiveBundle == "com.apple.calculator"
+                if control {
+                    usleep(expectedRev == nil || send == nil ? 6_000 : 250)
+                } else if isRealAscii {
+                    usleep(isCalc ? 8_000 : 2_500)
+                }
                 post(up, targetPID)
-                usleep(expectedRev == nil ? (control ? 8_000 : 4_000) : 250)
+                if isRealAscii {
+                    usleep(isCalc ? 14_000 : 4_000)
+                } else {
+                    usleep(expectedRev == nil ? (control ? 8_000 : 4_000) : 250)
+                }
+            }
+            if send == nil && progress == .complete {
+                // Match Windows `paint_delay` (120 ms): allow AppKit / SwiftUI
+                // (e.g. macOS 15 Calculator expression evaluation) to paint the
+                // final typed characters before capturing the post-action frame.
+                _ = sleepInterruptible(
+                    effectiveBundle == "com.apple.calculator" ? 0.120 : 0.045,
+                    generation: generation
+                )
             }
             return .complete
         }

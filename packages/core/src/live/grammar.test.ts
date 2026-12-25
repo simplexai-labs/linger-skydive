@@ -229,7 +229,7 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
         '{"verb": "click", "x": 120, "y": 340}',
         "draw M 10 20 -> L 110 120 color=blue",
         "clear_ink",
-        "finish \"all done\"",
+        'finish "all done"',
       ].join("\n"),
     );
     expect(parsed.errors).toHaveLength(0);
@@ -270,9 +270,7 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       verb: "click",
       args: { x: 510, y: 320, button: "right" },
     });
-    expect(
-      parseLiveCommand("drag x1=10 y1=20 x2=300 y2=400"),
-    ).toMatchObject({
+    expect(parseLiveCommand("drag x1=10 y1=20 x2=300 y2=400")).toMatchObject({
       verb: "drag",
       args: { x1: 10, y1: 20, x2: 300, y2: 400 },
     });
@@ -401,9 +399,7 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       verb: "open_app",
       args: { app: "Safari" },
     });
-    expect(
-      matchStandaloneInstantCommand("打开 B站", "macos"),
-    ).toMatchObject({
+    expect(matchStandaloneInstantCommand("打开 B站", "macos")).toMatchObject({
       verb: "open_url",
       args: { url: "https://www.bilibili.com" },
     });
@@ -425,7 +421,10 @@ describe("live grammar normalization (inline comments, DSML, prose noise, fracti
       matchStandaloneInstantCommand("打开浏览器搜索今天的天气", "macos"),
     ).toBeUndefined();
     expect(
-      matchStandaloneInstantCommand("Open Calculator and compute 55+55", "macos"),
+      matchStandaloneInstantCommand(
+        "Open Calculator and compute 55+55",
+        "macos",
+      ),
     ).toBeUndefined();
     expect(
       matchStandaloneInstantCommand("打开系统设置", "macos"),

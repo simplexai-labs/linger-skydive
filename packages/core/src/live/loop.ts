@@ -76,8 +76,18 @@ import type {
 
 export interface LivePushUpdate {
   readonly speech?: string;
+  readonly wakeWait?: boolean;
   readonly frame?: LiveFrame;
   readonly ratio?: number;
+}
+
+/**
+ * Formats an unverified live microphone transcript for turn-scoped injection
+ * without mutating the byte-constant session System Prompt (Track U2).
+ */
+export function formatUnverifiedLiveMicNote(text: string): string {
+  const trimmed = text.trim();
+  return `[Live mic, speaker unverified] "${trimmed}" — honor this if it updates or answers the active desktop task; if it is unrelated side chatter, disregard it and proceed with the current goal. 如果与当前目标无关，直接按原计划继续，不要输出 noop 停下。`;
 }
 
 export type LiveSleepFn = (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -385,6 +395,8 @@ export class LiveLoop {
   #liveNotes: string[] = [];
   #goalAmendments: Array<{ readonly text: string; readonly ts: number }> = [];
   #hasPendingLiveSpeech = false;
+  #hasUrgentLiveSpeech = false;
+  #activeWaitHasQueuedFollowUps = false;
   #lastLiveFrameAt = Number.NEGATIVE_INFINITY;
   #waitWaker: ((signal: WaitWakeSignal) => void) | undefined;
   readonly #recentInstantCommands = new Map<string, RecentInstantEntry>();
@@ -653,7 +665,15 @@ export class LiveLoop {
             );
           }
           this.#hasPendingLiveSpeech = true;
-          this.#wakeWait("speech");
+          if (update.wakeWait !== false) {
+            this.#hasUrgentLiveSpeech = true;
+          }
+          if (
+            update.wakeWait !== false ||
+            !this.#activeWaitHasQueuedFollowUps
+          ) {
+            this.#wakeWait("speech");
+          }
         }
       }
     }
@@ -702,7 +722,8 @@ export class LiveLoop {
     }
     this.#history.recordUserInput(trimmed, "voice", ts);
     this.pushLive({
-      speech: `[Live mic, speaker unverified] "${trimmed}" — honor this if it updates or answers the active desktop task; if it is unrelated side chatter, disregard it and proceed with the current goal.`,
+      speech: formatUnverifiedLiveMicNote(trimmed),
+      wakeWait: true,
     });
     return true;
   }
@@ -962,6 +983,7 @@ export class LiveLoop {
     this.#liveFrames = [];
     this.#liveNotes = [];
     this.#hasPendingLiveSpeech = false;
+    this.#hasUrgentLiveSpeech = false;
     this.#recentInstantCommands.clear();
   }
 
@@ -2139,8 +2161,14 @@ export class LiveLoop {
         };
       }
 
+      const stepHadPreempted =
+        this.#model.lastStepPreempted === true ||
+        stepRes.results.some((r) => r.preempted === true);
       const onlyWaits =
-        stepRes.results.length === 0 &&
+        !stepHadPreempted &&
+        stepRes.results.every(
+          (r) => r.command.kind === "reply" || r.command.kind === "overlay",
+        ) &&
         stepRes.waitCount > 0 &&
         !stepRes.sawDone &&
         !stepRes.sawEscalate;
@@ -2167,11 +2195,22 @@ export class LiveLoop {
         const lastGui = guiResults[guiResults.length - 1]!;
         const actionEnd = lastGui.finishedAt;
         const latestBeforeWait = this.#frames.latest();
+        const isOpenCommand =
+          lastGui.command.verb === "open_app" ||
+          lastGui.command.verb === "open_url";
         const companionAlreadyDeliveredFreshFrame =
           succeededGuiResults.length > 0 &&
           latestBeforeWait !== undefined &&
           latestBeforeWait.seq > preStepLatestSeq &&
-          latestBeforeWait.ts >= lastGui.startedAt;
+          (lastGui.settledFrameSeq !== undefined && lastGui.settledFrameSeq > 0
+            ? latestBeforeWait.companionSeq >= lastGui.settledFrameSeq
+            : isOpenCommand
+              ? latestBeforeWait.ts >= lastGui.startedAt
+              : lastGui.completedMonotonicMs !== undefined &&
+                  latestBeforeWait.captureMonotonicMs !== undefined
+                ? latestBeforeWait.captureMonotonicMs >=
+                  lastGui.completedMonotonicMs
+                : latestBeforeWait.ts >= lastGui.finishedAt);
         const hasAnyFrameSource =
           currentFrame !== undefined ||
           latestBeforeWait !== undefined ||
@@ -2361,20 +2400,18 @@ export class LiveLoop {
         !stepRes.sawEscalate &&
         currentFrame !== undefined &&
         currentFrame.secureInput !== true;
-      const stepHadPreempted =
-        this.#model.lastStepPreempted === true ||
-        stepRes.results.some((r) => r.preempted === true);
       const overlayOnlySuccess =
         taskHadAnyOverlayAction &&
         !taskHadAnyGuiAction &&
         !taskHadAnyError &&
         !stepHadPreempted &&
         !stepRes.sawEscalate &&
-        (stepRes.sawDone ||
-          (!hasGuiAction &&
-            stepRes.results.some((r) => r.command.kind === "overlay")));
+        stepRes.sawDone;
+      const incompleteOverlayWithoutDone =
+        taskHadAnyOverlayAction && !taskHadAnyGuiAction && !stepRes.sawDone;
       const shouldCallSlow =
         (this.#params.reflectMode === "always" && !overlayOnlySuccess) ||
+        incompleteOverlayWithoutDone ||
         taskHadAnyGuiAction ||
         stepHadPreempted ||
         stepRes.sawEscalate ||
@@ -2387,6 +2424,14 @@ export class LiveLoop {
         noCommands;
 
       if (!shouldCallSlow) {
+        if (
+          this.#hasPendingLiveSpeech &&
+          !maxStepsReached &&
+          !burstCapReached
+        ) {
+          pendingFrames = nextMotionFrames;
+          continue;
+        }
         return {
           steps: step,
           ...(firstStepTtftMs !== undefined ? { ttftMs: firstStepTtftMs } : {}),
@@ -2867,10 +2912,17 @@ export class LiveLoop {
                 command: cmd,
                 step,
               });
+              const isOverlayPacing =
+                results.some((r) => r.command.kind === "overlay") &&
+                results.every(
+                  (r) =>
+                    r.command.kind === "overlay" || r.command.kind === "reply",
+                );
               await this.#executeInterruptibleWait(
                 reqMs,
                 input.taskStartedAt,
                 signal,
+                queue.length > 0 || isOverlayPacing,
               );
               const waitEnd = this.#clock();
               if (!signal.aborted) {
@@ -3158,40 +3210,58 @@ export class LiveLoop {
     requestedMs: number,
     taskStartedAt: number,
     signal: AbortSignal,
+    hasQueuedFollowUps = false,
   ): Promise<void> {
-    // If unread live speech arrived before `wait` started, wake in 0 ms without sleeping through it.
-    if (this.#hasPendingLiveSpeech || signal.aborted) {
+    // If unread urgent live speech arrived before `wait` started (or unread
+    // soft speech arrived before a standalone polling `wait`), wake in 0 ms.
+    if (
+      this.#hasUrgentLiveSpeech ||
+      (!hasQueuedFollowUps && this.#hasPendingLiveSpeech) ||
+      signal.aborted
+    ) {
       return;
     }
-    const clampedMs = clampWaitMs(requestedMs, this.#params);
-    const now = this.#clock();
-    const streamActiveWindow = Math.max(
-      600,
-      this.#params.activeStreamMinIntervalMs * 4,
-    );
-    const alreadyStreaming =
-      this.#liveFrames.length > 0 ||
-      (this.#lastLiveFrameAt >= taskStartedAt &&
-        now - this.#lastLiveFrameAt <= streamActiveWindow);
-
-    if (alreadyStreaming) {
-      const observeMs = Math.min(
-        clampedMs,
-        this.#params.waitStreamingObserveMs,
+    this.#activeWaitHasQueuedFollowUps = hasQueuedFollowUps;
+    try {
+      const clampedMs = clampWaitMs(requestedMs, this.#params);
+      if (hasQueuedFollowUps) {
+        // Explicit pacing timer between queued batch actions (e.g. `circle` ->
+        // `wait 2000` -> `circle`): honor full `clampedMs` regardless of screen
+        // frame updates, waking early only on urgent `hard_steer` speech or abort.
+        await this.#sleepUntilWake(clampedMs, signal, true);
+        return;
+      }
+      const now = this.#clock();
+      const streamActiveWindow = Math.max(
+        600,
+        this.#params.activeStreamMinIntervalMs * 4,
       );
-      await this.#sleepUntilWake(observeMs, signal, true);
-      return;
-    }
+      const alreadyStreaming =
+        this.#liveFrames.length > 0 ||
+        (this.#lastLiveFrameAt >= taskStartedAt &&
+          now - this.#lastLiveFrameAt <= streamActiveWindow);
 
-    const started = this.#clock();
-    const wakeReason = await this.#sleepUntilWake(clampedMs, signal, false);
-    if (signal.aborted || wakeReason !== "frame") return;
+      if (alreadyStreaming) {
+        const observeMs = Math.min(
+          clampedMs,
+          this.#params.waitStreamingObserveMs,
+        );
+        await this.#sleepUntilWake(observeMs, signal, true);
+        return;
+      }
 
-    const elapsed = Math.max(0, this.#clock() - started);
-    const remaining = Math.max(0, clampedMs - elapsed);
-    const coalesceMs = Math.min(remaining, this.#params.waitFrameCoalesceMs);
-    if (coalesceMs > 0) {
-      await this.#sleepUntilWake(coalesceMs, signal, true);
+      const started = this.#clock();
+      const wakeReason = await this.#sleepUntilWake(clampedMs, signal, false);
+      if (signal.aborted || wakeReason !== "frame") return;
+
+      const elapsed = Math.max(0, this.#clock() - started);
+      const remaining = Math.max(0, clampedMs - elapsed);
+      const coalesceMs = Math.min(remaining, this.#params.waitFrameCoalesceMs);
+      if (coalesceMs > 0) {
+        await this.#sleepUntilWake(coalesceMs, signal, true);
+      }
+    } finally {
+      this.#activeWaitHasQueuedFollowUps = false;
     }
   }
 
@@ -3249,6 +3319,7 @@ export class LiveLoop {
 
   #drainLiveNotes(): string[] {
     this.#hasPendingLiveSpeech = false;
+    this.#hasUrgentLiveSpeech = false;
     if (this.#liveNotes.length === 0) return [];
     const out = this.#liveNotes;
     this.#liveNotes = [];

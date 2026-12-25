@@ -102,6 +102,10 @@ export interface LiveActionResult {
   error?: string;
   startedAt: number;
   finishedAt: number;
+  /** Companion monotonic clock when OS input completed (`receipt.completed_monotonic_ms`). */
+  completedMonotonicMs?: number;
+  /** Companion frame seq settled by native `ActionSettler` (`receipt.post_state?.settled_frame_seq`). */
+  settledFrameSeq?: number;
   /** Pointer landing point in the attached frame's pixel space. */
   landing?: [number, number];
   /** Pre-dispatch SafetyGate verdict for acting/GUI commands. */

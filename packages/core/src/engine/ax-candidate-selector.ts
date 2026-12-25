@@ -604,8 +604,7 @@ export function computeLogprobSoftmax(
   const unnormalized = new Map<string, number>();
   for (const t of targets) {
     const lp = effectiveLogprobs.get(t)!;
-    const w =
-      lp === Number.NEGATIVE_INFINITY ? 0 : Math.exp(lp - maxLogprob);
+    const w = lp === Number.NEGATIVE_INFINITY ? 0 : Math.exp(lp - maxLogprob);
     unnormalized.set(t, w);
     denom += w;
   }
@@ -656,7 +655,10 @@ export function scoreSkyfallRouteLogprobs(
   readonly probability: number;
   readonly passedThreshold: boolean;
 } {
-  const evalRes = computeLogprobSoftmax(logprobsByTarget, SKYFALL_ROUTE_TARGETS);
+  const evalRes = computeLogprobSoftmax(
+    logprobsByTarget,
+    SKYFALL_ROUTE_TARGETS,
+  );
   if (!evalRes.valid || !evalRes.bestTarget) {
     return { route: "ask", probability: 0, passedThreshold: false };
   }
@@ -768,10 +770,7 @@ export function buildAxCandidateTable(options: {
         });
 
   const topSlice = ranked.slice(0, MAX_SKYFALL_AX_CANDIDATES);
-  const overflowCount = Math.max(
-    0,
-    ranked.length - MAX_SKYFALL_AX_CANDIDATES,
-  );
+  const overflowCount = Math.max(0, ranked.length - MAX_SKYFALL_AX_CANDIDATES);
 
   const labelCounts = new Map<string, number>();
   const candidates: AxCandidateItem[] = topSlice.map((entry, idx) => {
@@ -1283,7 +1282,9 @@ export class AXCandidateSelector {
 
   resolveModelMode(adapter: ModelAdapter): AxCandidateSelectionModelMode {
     const caps = resolveModelCapabilities(adapter);
-    return caps.supportsCandidateLogprobs ? "logprob_batch" : "constrained_index";
+    return caps.supportsCandidateLogprobs
+      ? "logprob_batch"
+      : "constrained_index";
   }
 
   async select(options: {
@@ -1368,7 +1369,7 @@ export class AXCandidateSelector {
           );
           const rejectedSelfConf = Boolean(
             scoreRes.rawTopToken &&
-              /\b(?:confidence|prob|probability)\b/i.test(scoreRes.rawTopToken),
+            /\b(?:confidence|prob|probability)\b/i.test(scoreRes.rawTopToken),
           );
           const softmax = computeLogprobSoftmax(
             scoreRes.logprobsByTarget,

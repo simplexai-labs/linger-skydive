@@ -78,7 +78,9 @@ export async function startSettingsSocket(
       return host.relaunchAfterPermissions?.();
     if (line === "open-settings") return host.openSettings?.();
     if (line === "reload-standalone-config") {
-      void Promise.resolve(host.reloadStandaloneConfig?.()).catch(() => undefined);
+      void Promise.resolve(host.reloadStandaloneConfig?.()).catch(
+        () => undefined,
+      );
       return;
     }
     if (line.startsWith("agent-ready ")) return host.onReady?.(line.slice(12));

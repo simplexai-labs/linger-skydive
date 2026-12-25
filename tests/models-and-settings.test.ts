@@ -182,10 +182,7 @@ describe("ModelAdapters, prompt fencing, and dynamic settings schema", () => {
     expect(sections.length).toBeGreaterThanOrEqual(4);
     const modeCtrl = sections[0]?.controls.find((c) => c.id === "mode");
     expect(modeCtrl?.kind).toBe("choice");
-    expect(modeCtrl?.choices?.map((c) => c.value)).toEqual([
-      "drive",
-      "guide",
-    ]);
+    expect(modeCtrl?.choices?.map((c) => c.value)).toEqual(["drive", "guide"]);
 
     const okUpdate = applySkydiveSettingUpdate(
       initial,

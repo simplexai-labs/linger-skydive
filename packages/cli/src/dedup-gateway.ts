@@ -72,16 +72,25 @@ function readRequestBody(
 }
 
 function isLoopbackHostname(hostname: string): boolean {
-  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  const lower = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
   return lower === "127.0.0.1" || lower === "localhost" || lower === "::1";
 }
 
 function validateGatewayRequestSecurity(
   req: http.IncomingMessage,
   boundHost: string,
-): { readonly ok: true } | { readonly ok: false; readonly status: number; readonly error: string } {
+):
+  | { readonly ok: true }
+  | { readonly ok: false; readonly status: number; readonly error: string } {
   const rawUrl = req.url ?? "/";
-  if (!rawUrl.startsWith("/") || rawUrl.startsWith("//") || rawUrl.includes("\\")) {
+  if (
+    !rawUrl.startsWith("/") ||
+    rawUrl.startsWith("//") ||
+    rawUrl.includes("\\")
+  ) {
     return { ok: false, status: 400, error: "invalid_request_path" };
   }
 
@@ -114,7 +123,10 @@ function validateGatewayRequestSecurity(
   return { ok: true };
 }
 
-function resolveUpstreamTargetUrl(upstreamBase: string, reqUrl: string): string {
+function resolveUpstreamTargetUrl(
+  upstreamBase: string,
+  reqUrl: string,
+): string {
   if (!reqUrl.startsWith("/") || reqUrl.startsWith("//")) {
     throw new Error("invalid_request_path");
   }

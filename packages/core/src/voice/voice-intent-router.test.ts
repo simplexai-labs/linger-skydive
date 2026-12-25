@@ -183,13 +183,19 @@ describe("voice routing diagnostics", () => {
     expect(hasExplicitDesktopActionIntent("帮我打开计算器")).toBe(true);
     expect(hasExplicitDesktopActionIntent("请点击保存按钮")).toBe(true);
     expect(hasExplicitDesktopActionIntent("在搜索框输入 hello")).toBe(true);
-    expect(hasExplicitDesktopActionIntent("Open Calculator and compute 55+55")).toBe(true);
-    expect(hasExplicitDesktopActionIntent("Please click the Submit button")).toBe(true);
+    expect(
+      hasExplicitDesktopActionIntent("Open Calculator and compute 55+55"),
+    ).toBe(true);
+    expect(
+      hasExplicitDesktopActionIntent("Please click the Submit button"),
+    ).toBe(true);
 
     expect(hasExplicitDesktopActionIntent("你好")).toBe(false);
     expect(hasExplicitDesktopActionIntent("What time is it?")).toBe(false);
     expect(hasExplicitDesktopActionIntent("如何开启屏幕录制权限")).toBe(false);
-    expect(hasExplicitDesktopActionIntent("打开计算器，算了别开了")).toBe(false);
+    expect(hasExplicitDesktopActionIntent("打开计算器，算了别开了")).toBe(
+      false,
+    );
     expect(hasExplicitDesktopActionIntent("停止")).toBe(false);
   });
 

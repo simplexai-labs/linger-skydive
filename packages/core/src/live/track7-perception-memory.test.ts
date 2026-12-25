@@ -64,9 +64,9 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
       width: 100,
       height: 150,
     });
-    expect(sanitizeSlowPlanForFastGear("roi_zoom 400 200 120 80")).not.toContain(
-      "roi_zoom",
-    );
+    expect(
+      sanitizeSlowPlanForFastGear("roi_zoom 400 200 120 80"),
+    ).not.toContain("roi_zoom");
 
     // Direct 1:1 cropJpegRegion check on a 400x300 JPEG
     const fullJpeg = createTestJpeg(400, 300, 19);
@@ -360,7 +360,9 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
       for (let i = 0; i < 250; i += 1) {
         const ts = baseTs + i * 1_000;
         const marker =
-          i === 180 ? "审批单号 INVOICE-9942 已提交" : `routine step ${String(i)}`;
+          i === 180
+            ? "审批单号 INVOICE-9942 已提交"
+            : `routine step ${String(i)}`;
         writer.recordUserInput(marker, "text", ts);
         writer.recordFrame(
           {
@@ -398,7 +400,9 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
         from: baseTs,
         to: baseTs + 249 * 1_000 + 200,
       });
-      expect(reopened.sessionSummary({ maxTurns: 6 })).toContain("routine step 249");
+      expect(reopened.sessionSummary({ maxTurns: 6 })).toContain(
+        "routine step 249",
+      );
 
       // Warm SQLite page/statement cache once, then assert `< 10ms` keyword recall on reopened Vault:
       reopened.recall('recall_history "warmup-nonexistent"', { maxFrames: 0 });
@@ -442,7 +446,10 @@ describe("Track 7: 4K roi_zoom, SettledMotionTracker, and <10ms encrypted LiveHi
               `${JSON.stringify({
                 id: "rpc-recall-1",
                 method: "timeline.recall",
-                params: { query: 'recall_history "INVOICE-9942"', maxFrames: 4 },
+                params: {
+                  query: 'recall_history "INVOICE-9942"',
+                  maxFrames: 4,
+                },
               })}\n`,
             );
           });

@@ -1289,9 +1289,7 @@ export class EpisodicTimelineVault {
     }
 
     const userCountRow = this.#sql
-      .prepare(
-        "SELECT COUNT(*) AS cnt FROM entries WHERE kind = 'user_input'",
-      )
+      .prepare("SELECT COUNT(*) AS cnt FROM entries WHERE kind = 'user_input'")
       .get() as { readonly cnt?: number } | undefined;
 
     const boundaryRows = this.#sql

@@ -291,6 +291,10 @@ export class VoiceSessionController {
   #speculativeCancelledCount = 0;
   #speculativeCancelledOnResume = 0;
   #speculativeStopPreemptions = 0;
+  #consecutiveStopPartialKey: string | undefined;
+  #consecutiveStopPartialCount = 0;
+  #busyPeekCount = 0;
+  #busySecondPeekNeeded = false;
 
   constructor(options: VoiceSessionControllerOptions) {
     this.#sttAdapter = options.sttAdapter;
@@ -313,7 +317,12 @@ export class VoiceSessionController {
       ),
     );
     this.#vadOptions = options.vadOptions;
-    this.#vad = new EnergyVAD(this.#vadOptions);
+    this.#vad = new EnergyVAD({
+      ...(this.#handsFree
+        ? { hangoverMs: 350, speculativePauseMs: 220, maxUtteranceS: 25 }
+        : {}),
+      ...this.#vadOptions,
+    });
     this.#watchdogMs = options.watchdogMs ?? DEFAULT_WATCHDOG_MS;
     this.#logger = options.logger ?? createNoopLogger();
     this.#getUserMode = options.getUserMode ?? (() => "dry-run");
@@ -590,18 +599,50 @@ export class VoiceSessionController {
     this.#speculativeStopPreemptions = 0;
   }
 
-  /** The only effect permitted from an incomplete utterance is a stop. */
+  resetPartialStopState(): void {
+    this.#consecutiveStopPartialKey = undefined;
+    this.#consecutiveStopPartialCount = 0;
+  }
+
+  /**
+   * Track U4: Requires 2 consecutive normalized-identical `isSpokenStop`
+   * partial transcripts before triggering immediate mid-utterance stop, so a
+   * pivot clause like "算了，点右边那个" never aborts on partial #1.
+   */
   handleStopPartial(text: string): boolean {
     if (
       this.#disposed ||
       this.#owner.isSwitching ||
       this.#isSpeakerEchoGated() ||
-      !this.#isAgentBusy() ||
-      !isSpokenStop(text, true)
-    )
+      !this.#isAgentBusy()
+    ) {
+      this.resetPartialStopState();
       return false;
+    }
+    if (!isSpokenStop(text, true)) {
+      this.resetPartialStopState();
+      return false;
+    }
+    const key = text
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/[\s\p{P}\p{S}]+/gu, "");
+    if (!key) {
+      this.resetPartialStopState();
+      return false;
+    }
     this.#speculativeStopPreemptions += 1;
     this.#cancelSpeculativePrefetch(true, "spoken_stop");
+    if (this.#consecutiveStopPartialKey === key) {
+      this.#consecutiveStopPartialCount += 1;
+    } else {
+      this.#consecutiveStopPartialKey = key;
+      this.#consecutiveStopPartialCount = 1;
+    }
+    if (this.#consecutiveStopPartialCount < 2) {
+      return false;
+    }
+    this.resetPartialStopState();
     this.#onStopRequested("user_stop");
     return true;
   }
@@ -740,13 +781,17 @@ export class VoiceSessionController {
     this.#xaiBargeInLatched = false;
     this.#lastSlidingSpeculativeAtUtteranceMs = 0;
     this.#lastSpeculativeAtVoicedMs = 0;
+    this.#busyPeekCount = 0;
+    this.#busySecondPeekNeeded = false;
     this.#wasEchoGated = false;
     // Hands-free PCM and the native VoiceActivityEndpointDetector must
     // agree on the end of a sentence (30 x 40 ms). An earlier pause is
     // only for speculative recognition, never for executing a partial task.
     const effectiveVadOpts: EnergyVadOptions = {
       sampleRate: this.#sampleRate,
-      ...(this.isHandsFree ? { hangoverMs: 350, maxUtteranceS: 25 } : {}),
+      ...(this.isHandsFree
+        ? { hangoverMs: 350, speculativePauseMs: 220, maxUtteranceS: 25 }
+        : {}),
       ...this.#vadOptions,
     };
     this.#vad = new EnergyVAD(effectiveVadOpts);
@@ -992,8 +1037,7 @@ export class VoiceSessionController {
     const frameDb = computeFrameDbfs(pcm);
     const speakingNow = speakingAtCapture || this.#isAgentSpeaking();
     const busyNow = busyAtCapture || this.#isAgentBusy();
-    const echoBoostThresholdDb =
-      this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST;
+    const echoBoostThresholdDb = this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST;
     const prevConsecutive = this.#consecutiveVoicedSamples;
 
     if (result.totalWindows > 0) {
@@ -1142,7 +1186,9 @@ export class VoiceSessionController {
       this.#disableNeuralVadAndFallback("predict", err);
       this.#vad = new EnergyVAD({
         sampleRate: this.#sampleRate,
-        ...(this.isHandsFree ? { hangoverMs: 350, maxUtteranceS: 25 } : {}),
+        ...(this.isHandsFree
+          ? { hangoverMs: 350, speculativePauseMs: 220, maxUtteranceS: 25 }
+          : {}),
         ...this.#vadOptions,
       });
       // Replay any pre-crash buffered frames so mid-utterance fallback never drops speech.
@@ -1166,8 +1212,7 @@ export class VoiceSessionController {
 
     const frameDb = computeFrameDbfs(pcm);
     const speakingNow = speakingAtCapture || this.#isAgentSpeaking();
-    const echoBoostThresholdDb =
-      this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST;
+    const echoBoostThresholdDb = this.#baseThresholdDb + ECHO_BARGE_IN_DB_BOOST;
     const prevConsecutive = this.#consecutiveVoicedSamples;
 
     // Gate local speech barge-in and voiced-sample accumulation strictly on
@@ -1231,6 +1276,9 @@ export class VoiceSessionController {
     if (started) {
       this.#lastSlidingSpeculativeAtUtteranceMs = 0;
       this.#lastSpeculativeAtVoicedMs = 0;
+      this.#busyPeekCount = 0;
+      this.#busySecondPeekNeeded = false;
+      this.resetPartialStopState();
       this.#onUtteranceStart?.(seq);
     }
 
@@ -1254,7 +1302,7 @@ export class VoiceSessionController {
         if (
           !this.#untilRelease &&
           evt.voicedMs >= this.#minVoicedMs &&
-          this.#speculativePrefetchEnabled &&
+          (this.#speculativePrefetchEnabled || this.#isAgentBusy()) &&
           this.#recording &&
           this.#sttAdapter
         ) {
@@ -1281,6 +1329,8 @@ export class VoiceSessionController {
         sawEnd = true;
         this.#lastSlidingSpeculativeAtUtteranceMs = 0;
         this.#lastSpeculativeAtVoicedMs = 0;
+        this.#busyPeekCount = 0;
+        this.#busySecondPeekNeeded = false;
         if (this.#untilRelease) continue;
         if (evt.reason === "limit") {
           // No silence or explicit release: the remaining words could qualify
@@ -1293,11 +1343,7 @@ export class VoiceSessionController {
         if (this.#handsFree) {
           // In handsFree mode, ONLY VAD segment completion owns submission (P1-03, A12).
           if (evt.voicedMs >= this.#minVoicedMs) {
-            void this.#transcribeAndDispatch(
-              evt.pcm,
-              captureGen,
-              evt.voicedMs,
-            );
+            void this.#transcribeAndDispatch(evt.pcm, captureGen, evt.voicedMs);
           } else {
             this.#onNoSpeech?.("too_short");
           }
@@ -1312,33 +1358,64 @@ export class VoiceSessionController {
       }
     }
 
-    // Spec §18.1: Periodic 650 ms mid-speech sliding-window partial STT.
+    // Spec §18.1 + Track U3/U4: Periodic 650 ms mid-speech sliding-window partial STT,
+    // with early 180 ms + +100 ms peeks when an active task is running so
+    // non-correction continuous background speech releases the TS speech gate <= 300 ms
+    // and single-syllable spoken stop ("停" / "Stop") gets Partial #1 on the full
+    // syllable + Partial #2 on speculative_pause (<= 300 ms from word end).
+    const busyFirstPeek = this.#isAgentBusy() && this.#busyPeekCount === 0;
+    const busySecondPeek =
+      this.#isAgentBusy() &&
+      this.#busyPeekCount === 1 &&
+      this.#busySecondPeekNeeded &&
+      this.#speculativeAbort === undefined;
     if (
       !sawEnd &&
       activeVad.isActive &&
-      activeVad.currentSilenceMs() === 0 &&
+      (activeVad.currentSilenceMs() === 0 ||
+        ((busyFirstPeek || busySecondPeek) &&
+          activeVad.currentSilenceMs() < 200)) &&
       this.#recording &&
       !this.#untilRelease &&
-      this.#speculativePrefetchEnabled &&
+      (this.#speculativePrefetchEnabled || this.#isAgentBusy()) &&
       this.#sttAdapter &&
       (this.#onSpeculativeTranscript !== undefined || this.#isAgentBusy())
     ) {
       const voicedMs = activeVad.currentVoicedMs();
       const utteranceMs = activeVad.currentUtteranceMs();
       const windowMs = this.#slidingWindowPartialSttMs;
-      if (
-        voicedMs >= this.#minVoicedMs &&
-        voicedMs - this.#lastSpeculativeAtVoicedMs >= windowMs &&
-        utteranceMs - this.#lastSlidingSpeculativeAtUtteranceMs >= windowMs
-      ) {
-        while (this.#lastSpeculativeAtVoicedMs + windowMs <= voicedMs) {
-          this.#lastSpeculativeAtVoicedMs += windowMs;
-        }
-        while (
-          this.#lastSlidingSpeculativeAtUtteranceMs + windowMs <=
-          utteranceMs
-        ) {
-          this.#lastSlidingSpeculativeAtUtteranceMs += windowMs;
+      const effectiveWindowMs = busyFirstPeek
+        ? Math.min(windowMs, 180)
+        : busySecondPeek
+          ? Math.min(windowMs, 100)
+          : windowMs;
+      const canRunBusySecondPeek =
+        busySecondPeek &&
+        utteranceMs - this.#lastSlidingSpeculativeAtUtteranceMs >=
+          effectiveWindowMs &&
+        (voicedMs > this.#lastSpeculativeAtVoicedMs ||
+          activeVad.currentSilenceMs() >= 40);
+      const canRunRegularOrFirst =
+        !busySecondPeek &&
+        voicedMs >= Math.min(this.#minVoicedMs, effectiveWindowMs) &&
+        voicedMs - this.#lastSpeculativeAtVoicedMs >= effectiveWindowMs &&
+        utteranceMs - this.#lastSlidingSpeculativeAtUtteranceMs >=
+          effectiveWindowMs;
+      if (canRunBusySecondPeek || canRunRegularOrFirst) {
+        if (busyFirstPeek || busySecondPeek) {
+          this.#busyPeekCount += 1;
+          this.#lastSpeculativeAtVoicedMs = voicedMs;
+          this.#lastSlidingSpeculativeAtUtteranceMs = utteranceMs;
+        } else {
+          while (this.#lastSpeculativeAtVoicedMs + windowMs <= voicedMs) {
+            this.#lastSpeculativeAtVoicedMs += windowMs;
+          }
+          while (
+            this.#lastSlidingSpeculativeAtUtteranceMs + windowMs <=
+            utteranceMs
+          ) {
+            this.#lastSlidingSpeculativeAtUtteranceMs += windowMs;
+          }
         }
         const snapshotPcm = activeVad.currentUtterancePcm();
         if (snapshotPcm.byteLength >= 2) {
@@ -1401,7 +1478,10 @@ export class VoiceSessionController {
     this.#xaiBargeInLatched = false;
     this.#lastSlidingSpeculativeAtUtteranceMs = 0;
     this.#lastSpeculativeAtVoicedMs = 0;
+    this.#busyPeekCount = 0;
+    this.#busySecondPeekNeeded = false;
     this.#wasEchoGated = false;
+    this.resetPartialStopState();
     this.#resetActiveVad();
     if (this.#voiceMode === "xai-live" && this.#realtimeProvider) {
       // Only an actual interruption owns the new input. A mute, privacy
@@ -1595,7 +1675,10 @@ export class VoiceSessionController {
     this.#xaiBargeInLatched = false;
     this.#lastSlidingSpeculativeAtUtteranceMs = 0;
     this.#lastSpeculativeAtVoicedMs = 0;
+    this.#busyPeekCount = 0;
+    this.#busySecondPeekNeeded = false;
     this.#wasEchoGated = false;
+    this.resetPartialStopState();
     this.#resetActiveVad();
     if (this.#inFlightStt) {
       this.#inFlightStt.abort(new Error(`voice_gen_rotated:${reason}`));
@@ -1701,9 +1784,9 @@ export class VoiceSessionController {
             this.#isSpeakerEchoGated()
           )
             return;
-          if (!isFinal && this.handleStopPartial(text)) return;
           this.#onRealtimeTranscript?.(text, isFinal);
           if (this.#disposed || this.#generation !== expectedGen) return;
+          if (!isFinal && this.handleStopPartial(text)) return;
           if (isFinal && isSpokenStop(text, this.#isAgentBusy())) {
             provider.bargeIn({ localSpeech: false });
             if (!this.#disposed && this.#generation === expectedGen)
@@ -1883,7 +1966,9 @@ export class VoiceSessionController {
       this.#neuralModel = model;
       this.#sileroVad = new SileroVAD(model, {
         sampleRate: this.#sampleRate,
-        ...(this.isHandsFree ? { hangoverMs: 350, maxUtteranceS: 25 } : {}),
+        ...(this.isHandsFree
+          ? { hangoverMs: 350, speculativePauseMs: 220, maxUtteranceS: 25 }
+          : {}),
         ...this.#vadOptions,
       });
       this.#enqueueAsyncVadStep(async () => {
@@ -1929,7 +2014,9 @@ export class VoiceSessionController {
         this.#neuralModel = resolved;
         this.#sileroVad = new SileroVAD(resolved, {
           sampleRate: this.#sampleRate,
-          ...(this.isHandsFree ? { hangoverMs: 350, maxUtteranceS: 25 } : {}),
+          ...(this.isHandsFree
+            ? { hangoverMs: 350, speculativePauseMs: 220, maxUtteranceS: 25 }
+            : {}),
           ...this.#vadOptions,
         });
         const ok = await this.#sileroVad.warmCheck();
@@ -1955,7 +2042,7 @@ export class VoiceSessionController {
   ): void {
     const adapter = this.#sttAdapter;
     if (
-      !this.#speculativePrefetchEnabled ||
+      (!this.#speculativePrefetchEnabled && !this.#isAgentBusy()) ||
       this.#disposed ||
       this.#generation !== expectedVoiceGen ||
       !adapter ||
@@ -1992,19 +2079,28 @@ export class VoiceSessionController {
           return undefined;
         }
         const text = res.text.trim();
-        if (
-          text.length === 0 ||
-          this.#isSpeakerEchoGated() ||
-          this.handleStopPartial(text)
-        )
+        if (text.length === 0 || this.#isSpeakerEchoGated()) {
           return undefined;
+        }
+        if (slidingWindow && this.#busyPeekCount === 1) {
+          const compact = text
+            .normalize("NFKC")
+            .replace(/[\s\p{P}\p{S}]+/gu, "");
+          this.#busySecondPeekNeeded =
+            Array.from(compact).length <= 2 ||
+            isSpokenStop(text, true) ||
+            isSpokenStop(text, false);
+        }
+        this.#speculativeTranscriptsEmitted += 1;
+        this.#onSpeculativeTranscript?.(text, specGen);
+        if (this.handleStopPartial(text)) {
+          return undefined;
+        }
         if (isSpokenStop(text, false)) {
           this.#speculativeStopPreemptions += 1;
           this.#onSpeculativeCancelled?.(specGen, "spoken_stop");
           return text;
         }
-        this.#speculativeTranscriptsEmitted += 1;
-        this.#onSpeculativeTranscript?.(text, specGen);
         return text;
       } catch {
         return undefined;

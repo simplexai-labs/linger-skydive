@@ -59,9 +59,9 @@ export const DEFAULT_FULL_DUPLEX_TUNING: Readonly<FullDuplexRuntimeTuning> =
     fastBurstMaxSteps: 12,
 
     // Prefix & KV cache
-    evictHighRatio: 0.90,
+    evictHighRatio: 0.9,
     rolloverIdleRatio: 0.85,
-    evictTargetRatio: 0.50,
+    evictTargetRatio: 0.5,
     prefillOnRollover: true,
     imageTokenEstimate: 900,
 

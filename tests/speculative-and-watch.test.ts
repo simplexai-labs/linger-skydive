@@ -818,9 +818,8 @@ describe("Streaming Partial ASR Lead-In, Music Hallucination & Mid-Sentence Prep
     expect(instantCommands).toHaveLength(0);
 
     // Mid-sentence safe app/site phrases trigger zero-model instant execution!
-    const vsCodeOut = await router.onPartialTranscript(
-      "你需要在VS Code打开这个项目",
-    );
+    const vsCodeOut =
+      await router.onPartialTranscript("你需要在VS Code打开这个项目");
     expect(vsCodeOut.action).toBe("executed_instant");
     expect(vsCodeOut.command?.args.app).toBe("Visual Studio Code");
 
@@ -844,7 +843,8 @@ describe("Streaming Partial ASR Lead-In, Music Hallucination & Mid-Sentence Prep
 
     // Actionable >= 5 char non-instant partial launches speculative fast step.
     router.onUtteranceStart();
-    const realPartial = await router.onPartialTranscript("点击右上角的设置按钮");
+    const realPartial =
+      await router.onPartialTranscript("点击右上角的设置按钮");
     expect(realPartial.action).toBe("started_speculative");
     await realPartial.taskPromise;
     expect(speculativeCalls).toBe(1);

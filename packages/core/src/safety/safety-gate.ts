@@ -324,7 +324,11 @@ export function isCalculatorClearOrBackspaceElement(
   const role = element.role.trim().toLowerCase();
   if (role !== "axbutton") return false;
   const normBundle = bundleId?.trim().toLowerCase() ?? "";
-  const normApp = frontmostApp?.trim().toLowerCase().replace(/\.exe$|\.app$/i, "") ?? "";
+  const normApp =
+    frontmostApp
+      ?.trim()
+      .toLowerCase()
+      .replace(/\.exe$|\.app$/i, "") ?? "";
   const isCalculator =
     normBundle === "com.apple.calculator" ||
     normBundle.includes("windowscalculator") ||
@@ -336,9 +340,7 @@ export function isCalculatorClearOrBackspaceElement(
     .toLowerCase()
     .replace(/\ball\s+clear\b/g, "allclear");
   if (!normalized) return false;
-  const tokens = normalized
-    .split(/[\s/|,;\-_]+/)
-    .filter((t) => t.length > 0);
+  const tokens = normalized.split(/[\s/|,;\-_]+/).filter((t) => t.length > 0);
   return (
     tokens.length > 0 &&
     tokens.every((token) => CALCULATOR_CLEAR_TOKENS.has(token))
@@ -1349,8 +1351,9 @@ export class TurnExecutionQueue {
           (this.#invalidatedProposalEpochs.has(
             entry.item.proposalBatchEpochKey,
           ) ||
-            this.#claimedProposalEpochs.get(entry.item.proposalBatchEpochKey) !==
-              entry.item.proposalOwnerId);
+            this.#claimedProposalEpochs.get(
+              entry.item.proposalBatchEpochKey,
+            ) !== entry.item.proposalOwnerId);
         if (epochInvalid || entry.item.isCancelled?.()) {
           if (this.#entries[0] !== entry) continue;
           this.#entries.shift();
@@ -1460,8 +1463,9 @@ export class TurnExecutionQueue {
           (this.#invalidatedProposalEpochs.has(
             entry.item.proposalBatchEpochKey,
           ) ||
-            this.#claimedProposalEpochs.get(entry.item.proposalBatchEpochKey) !==
-              entry.item.proposalOwnerId)
+            this.#claimedProposalEpochs.get(
+              entry.item.proposalBatchEpochKey,
+            ) !== entry.item.proposalOwnerId)
         ) {
           this.#entries.shift();
           entry.resolve(false);

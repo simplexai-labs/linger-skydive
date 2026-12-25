@@ -547,10 +547,7 @@ export function resolveVlmEndpointConfig(
 }
 
 function computeFrameContentKey(bytes: Uint8Array): string {
-  const hex = createHash("sha256")
-    .update(bytes)
-    .digest("hex")
-    .slice(0, 16);
+  const hex = createHash("sha256").update(bytes).digest("hex").slice(0, 16);
   return `sha256:${hex}`;
 }
 
@@ -821,7 +818,10 @@ export function buildArenaTaskUrl(
 export function mapNormalizedToViewport(
   x: number,
   y: number,
-  viewport: { readonly width: number; readonly height: number } = LIVE_EVAL_VIEWPORT,
+  viewport: {
+    readonly width: number;
+    readonly height: number;
+  } = LIVE_EVAL_VIEWPORT,
 ): { readonly x: number; readonly y: number } {
   const clampX = Math.max(0, Math.min(1000, x));
   const clampY = Math.max(0, Math.min(1000, y));
@@ -888,7 +888,10 @@ export function normalizePlaywrightKeyCombo(keys: readonly string[]): string {
 }
 
 function escapeDoubleQuoted(value: string): string {
-  return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
+  return value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n");
 }
 
 function jsonObjectToLiveLines(obj: Record<string, unknown>): string[] {
@@ -991,9 +994,7 @@ function jsonObjectToLiveLines(obj: Record<string, unknown>): string[] {
     }
     case "done": {
       const summary = String(obj.summary ?? obj.text ?? obj.reason ?? "");
-      return summary
-        ? [`done "${escapeDoubleQuoted(summary)}"`]
-        : ["done"];
+      return summary ? [`done "${escapeDoubleQuoted(summary)}"`] : ["done"];
     }
     case "noop":
       return ["noop"];
@@ -1054,9 +1055,7 @@ function liveCommandToParsedAction(cmd: LiveCommand): ParsedReflexCommand {
     case "mouse_up": {
       const hasCoords =
         typeof cmd.args.x === "number" && typeof cmd.args.y === "number";
-      const args = hasCoords
-        ? [Number(cmd.args.x), Number(cmd.args.y)]
-        : [];
+      const args = hasCoords ? [Number(cmd.args.x), Number(cmd.args.y)] : [];
       return {
         verb: cmd.verb,
         args,
@@ -1288,7 +1287,9 @@ export function parseModelActions(rawContent: string): ParsedModelActions {
  * Slow-gear JSON reflections and valid live grammar lines intact.
  */
 function normalizeFastGearContentForLiveLoop(rawContent: string): string {
-  const withoutThink = rawContent.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  const withoutThink = rawContent
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
   if (!withoutThink) {
     return rawContent;
   }
@@ -1348,7 +1349,10 @@ export interface ActionExecutionSummary {
 export async function executeReflexCommandsOnPage(
   page: LiveEvalPage,
   commands: readonly ParsedReflexCommand[],
-  viewport: { readonly width: number; readonly height: number } = LIVE_EVAL_VIEWPORT,
+  viewport: {
+    readonly width: number;
+    readonly height: number;
+  } = LIVE_EVAL_VIEWPORT,
 ): Promise<ActionExecutionSummary> {
   let executedCount = 0;
   let sawDone = false;
@@ -1407,7 +1411,8 @@ export async function executeReflexCommandsOnPage(
         break;
       }
       case "mouse_down": {
-        const hasCoords = cmd.args.length >= 2 && typeof cmd.args[0] === "number";
+        const hasCoords =
+          cmd.args.length >= 2 && typeof cmd.args[0] === "number";
         if (hasCoords) {
           const pt = mapNormalizedToViewport(
             Number(cmd.args[0]),
@@ -1424,7 +1429,8 @@ export async function executeReflexCommandsOnPage(
         break;
       }
       case "mouse_up": {
-        const hasCoords = cmd.args.length >= 2 && typeof cmd.args[0] === "number";
+        const hasCoords =
+          cmd.args.length >= 2 && typeof cmd.args[0] === "number";
         if (hasCoords) {
           const pt = mapNormalizedToViewport(
             Number(cmd.args[0]),
@@ -1684,7 +1690,9 @@ function loadArenaVoiceManifestMap(arenaRootDir: string): Map<string, string> {
     const clipList: readonly ArenaVoiceClipEntry[] = Array.isArray(rawClips)
       ? (rawClips as readonly ArenaVoiceClipEntry[])
       : rawClips && typeof rawClips === "object"
-        ? Object.values(rawClips as Readonly<Record<string, ArenaVoiceClipEntry>>)
+        ? Object.values(
+            rawClips as Readonly<Record<string, ArenaVoiceClipEntry>>,
+          )
         : [];
     for (const clip of clipList) {
       if (!clip || typeof clip !== "object") continue;
@@ -1742,7 +1750,7 @@ export function buildArenaLiveTaskPrompt(params: {
     );
   }
   lines.push(
-    "Click Start / Begin / 开始 if present, interact directly with the stage until completion, and emit `done \"summary\"` when finished.",
+    'Click Start / Begin / 开始 if present, interact directly with the stage until completion, and emit `done "summary"` when finished.',
   );
   return lines.join("\n");
 }
@@ -1859,7 +1867,8 @@ export function classifyCompletionFromSignals(signals: {
 
   // Guard against inter-level intermission screens (e.g.
   // "L1 未通过 550 / 1000 下一局 · L2 ... 4 秒后自动开始 结束并结算").
-  const nextRoundRe = /(?:下一局|下一关|下一轮|\bnext\s+(?:round|level|stage)\b)/i;
+  const nextRoundRe =
+    /(?:下一局|下一关|下一轮|\bnext\s+(?:round|level|stage)\b)/i;
   const autoStartRe = /(?:自动开始|\bauto[\s-]*start\b)/i;
   const countdownAutoStartRe =
     /(?:\d+\s*(?:秒|s)\s*后?\s*自动开始|\bauto[\s-]*start\s+in\s+\d+)/i;
@@ -2014,18 +2023,25 @@ export function formatLiveEvalReportMarkdown(
 
   for (const task of tasks) {
     const passedLabel =
-      task.passed === true ? "PASS" : task.passed === false ? "FAIL" : "UNKNOWN";
-    const scoreLabel = task.score !== null ? String(Math.round(task.score)) : "-";
+      task.passed === true
+        ? "PASS"
+        : task.passed === false
+          ? "FAIL"
+          : "UNKNOWN";
+    const scoreLabel =
+      task.score !== null ? String(Math.round(task.score)) : "-";
     const firstActionLabel =
-      task.firstActionMs !== null ? String(Math.round(task.firstActionMs)) : "-";
+      task.firstActionMs !== null
+        ? String(Math.round(task.firstActionMs))
+        : "-";
     const snap = task.runtimeSnapshot;
     const slowLabel = snap ? String(snap.slowGearCalls) : "-";
     const framesLabel = snap ? String(snap.framesIngested) : "-";
-    const cacheLabel = snap
-      ? `${(snap.cacheHitRatio * 100).toFixed(1)}%`
-      : "-";
+    const cacheLabel = snap ? `${(snap.cacheHitRatio * 100).toFixed(1)}%` : "-";
     const ttftLabel =
-      snap?.lastTtftMs !== undefined ? String(Math.round(snap.lastTtftMs)) : "-";
+      snap?.lastTtftMs !== undefined
+        ? String(Math.round(snap.lastTtftMs))
+        : "-";
     const note = (task.error ?? task.arenaStatusText ?? "")
       .replace(/\|/g, "\\|")
       .replace(/\s+/g, " ")
@@ -2141,7 +2157,8 @@ async function executeCompanionBatchOnPage(
         case "drag": {
           if (Array.isArray(item.waypoints) && item.waypoints.length >= 2) {
             const pts: Array<readonly [number, number]> = item.waypoints.map(
-              (wp) => [Math.round(Number(wp.x)), Math.round(Number(wp.y))] as const,
+              (wp) =>
+                [Math.round(Number(wp.x)), Math.round(Number(wp.y))] as const,
             );
             const firstPt = pts[0]!;
             const lastPt = pts[pts.length - 1]!;
@@ -2678,10 +2695,7 @@ export function detectYinFundamentalHz(
   let bestTau = -1;
   for (let tau = minTau; tau <= maxTau; tau += 1) {
     if ((cmnd[tau] ?? 1) < aperiodicityThreshold) {
-      while (
-        tau + 1 <= maxTau &&
-        (cmnd[tau + 1] ?? 1) < (cmnd[tau] ?? 1)
-      ) {
+      while (tau + 1 <= maxTau && (cmnd[tau + 1] ?? 1) < (cmnd[tau] ?? 1)) {
         tau += 1;
       }
       bestTau = tau;
@@ -2732,13 +2746,7 @@ export function resolveSystemChromiumExecutable(
     "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
     "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
     localAppData
-      ? path.join(
-          localAppData,
-          "Google",
-          "Chrome",
-          "Application",
-          "chrome.exe",
-        )
+      ? path.join(localAppData, "Google", "Chrome", "Application", "chrome.exe")
       : undefined,
     "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
     "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
@@ -2987,9 +2995,8 @@ async function transcribePcm24kViaVoiceSession(
       return resolved;
     }
     // Fallback direct WAV transcription if clip envelope had soft onset below EnergyVAD floor
-    const { encodePcm16ToWav } = await import(
-      "../../../packages/core/dist/index.js"
-    );
+    const { encodePcm16ToWav } =
+      await import("../../../packages/core/dist/index.js");
     const wav = encodePcm16ToWav(pcm24kBytes, 24_000, 1);
     const direct = await sttAdapter.transcribe(wav, {
       language: lang === "zh" ? "zh" : "en",
@@ -3029,7 +3036,9 @@ export async function runArenaLiveEval(
   );
 
   if (!Number.isInteger(maxSteps) || maxSteps < 1) {
-    throw new Error(`maxSteps must be a positive integer, received ${maxSteps}`);
+    throw new Error(
+      `maxSteps must be a positive integer, received ${maxSteps}`,
+    );
   }
 
   const effectiveCoordinateSpace: ResolvedCoordinateSpace =
@@ -3085,7 +3094,9 @@ export async function runArenaLiveEval(
       let pageViolations: readonly string[] = [];
       let runtimeSnapshot: FullDuplexRuntimeSnapshot | undefined;
 
-      const page = await options.browserFactory.createPage(staticServer.baseUrl);
+      const page = await options.browserFactory.createPage(
+        staticServer.baseUrl,
+      );
       const socketDir = mkdtempSync(
         path.join(
           process.platform === "win32" ? os.tmpdir() : "/tmp",
@@ -3543,7 +3554,11 @@ export async function runArenaLiveEval(
           // Background motion, spoken-cue & completion watcher for animated Arena
           // tasks (`cups`, `penguin`, `stop`, etc.) during `wait` / Slow gear.
           motionPollTimer = setInterval(() => {
-            if (busyExecutingBatch || arenaFinishedEarly || !companion?.isConnected) {
+            if (
+              busyExecutingBatch ||
+              arenaFinishedEarly ||
+              !companion?.isConnected
+            ) {
               return;
             }
             messageQueue = messageQueue
@@ -3842,7 +3857,9 @@ export async function runArenaLiveEval(
       const dimTasks = taskResults.filter((t) => t.dimension === dim);
       const passedTasks = dimTasks.filter((t) => t.passed === true).length;
       const failedTasks = dimTasks.filter((t) => t.passed === false).length;
-      const unknownTasks = dimTasks.filter((t) => t.passed === "unknown").length;
+      const unknownTasks = dimTasks.filter(
+        (t) => t.passed === "unknown",
+      ).length;
       const scoredTasks = dimTasks.filter(
         (t) => typeof t.score === "number" && Number.isFinite(t.score),
       ).length;
@@ -3938,7 +3955,10 @@ export async function runArenaLiveEval(
     totalCompletionTokens,
     totalCachedTokens,
     totalTokens: totalPromptTokens + totalCompletionTokens,
-    totalDedupedFrames: taskResults.reduce((acc, t) => acc + t.dedupedFrames, 0),
+    totalDedupedFrames: taskResults.reduce(
+      (acc, t) => acc + t.dedupedFrames,
+      0,
+    ),
     totalParseErrors: taskResults.reduce((acc, t) => acc + t.parseErrors, 0),
     totalDualGearTurns: snapshots.reduce((acc, s) => acc + s.dualGearTurns, 0),
     totalSlowGearCalls: snapshots.reduce((acc, s) => acc + s.slowGearCalls, 0),
@@ -4378,7 +4398,9 @@ export async function createPlaywrightLiveEvalBrowser(
 
                   let prevRms = 0;
                   const pitchTimer = setInterval(() => {
-                    if ((ctx as { readonly state?: string }).state === "closed") {
+                    if (
+                      (ctx as { readonly state?: string }).state === "closed"
+                    ) {
                       flushPhrase();
                       clearInterval(pitchTimer);
                       return;
@@ -4508,8 +4530,7 @@ export async function createPlaywrightLiveEvalBrowser(
                     );
                     view.setInt16(i * 2, s16, true);
                   }
-                  const rms =
-                    targetLen > 0 ? Math.sqrt(sumSq / targetLen) : 0;
+                  const rms = targetLen > 0 ? Math.sqrt(sumSq / targetLen) : 0;
 
                   if (rms >= 0.004 && targetLen >= 2_400) {
                     const nowAudioSec = this.context?.currentTime ?? 0;

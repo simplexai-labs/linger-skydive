@@ -247,10 +247,7 @@ export function computePartialNetCharChange(
     while (prefixMatch < minLen && a[prefixMatch] === b[prefixMatch]) {
       prefixMatch += 1;
     }
-    return Math.max(
-      lenDiff,
-      a.length - prefixMatch + (b.length - prefixMatch),
-    );
+    return Math.max(lenDiff, a.length - prefixMatch + (b.length - prefixMatch));
   }
 
   const m = a.length;
@@ -389,8 +386,7 @@ export class LiveTriggerRouter {
   constructor(options: LiveTriggerRouterOptions = {}) {
     this.#loop = options.loop ?? options.target;
     this.#platform =
-      options.platform ??
-      (process.platform === "win32" ? "windows" : "macos");
+      options.platform ?? (process.platform === "win32" ? "windows" : "macos");
     this.#params = resolveLiveParams(options.params);
     this.#metrics = options.metrics;
     this.#logger = options.logger;
@@ -654,7 +650,10 @@ export class LiveTriggerRouter {
       this.#params.speculativeMinChars,
       this.#speculativeCount === 0 ? 5 : this.#params.speculativeMinChars,
     );
-    if (isIncompletePartialLeadIn(cleaned) || cleanedLen < firstAttemptMinChars) {
+    if (
+      isIncompletePartialLeadIn(cleaned) ||
+      cleanedLen < firstAttemptMinChars
+    ) {
       return { action: "ignored_filler_or_short" };
     }
 

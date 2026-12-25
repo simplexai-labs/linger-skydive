@@ -393,9 +393,8 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
     });
 
     // Only after the host's process-exit + `--verify-input-idle` check confirms recovery does the barrier lift.
-    const confirmRecovery = executor.createInputRecoveryConfirm(
-      "sess-crash-barrier",
-    );
+    const confirmRecovery =
+      executor.createInputRecoveryConfirm("sess-crash-barrier");
     expect(confirmRecovery).toBeDefined();
     expect(confirmRecovery!()).toBe(true);
     expect(executor.hasUnsettledInput("sess-crash-barrier")).toBe(false);
@@ -405,6 +404,74 @@ describe("CompanionExecutor lease heartbeat & late-receipt input settlement (spe
       leaseId: "other-actuator-owner",
     });
     expect(allowedAfterRecovery.ok).toBe(true);
+    executor.dispose();
+  });
+
+  it("absorbs a single redundant press Enter immediately after type ending in '=' on Calculator while allowing follow-up arithmetic", async () => {
+    let clockMs = 1_000;
+    const sentPayloads: ComputerCommandsData[] = [];
+    const executorRef: { current?: CompanionExecutor } = {};
+    const transport = {
+      isClientConnected: true,
+      sendJson<T extends object>(type: string, data: T): boolean {
+        if (type === "computer.commands") {
+          const payload = data as unknown as ComputerCommandsData;
+          sentPayloads.push(payload);
+          queueMicrotask(() => {
+            executorRef.current?.onCommandResult({
+              cmd_id: payload.cmd_id,
+              ok: true,
+              status: "succeeded",
+              code: "ok",
+              lease_epoch: payload.lease_epoch,
+            });
+          });
+        }
+        return true;
+      },
+    };
+    const executor = new CompanionExecutor({
+      transport,
+      clock: () => clockMs,
+    });
+    executorRef.current = executor;
+    executor.onFrameMeta({
+      ...makeFrameMeta(1, clockMs),
+      frontmost_bundle_id: "com.apple.calculator",
+      frontmost_app: "Calculator",
+    });
+
+    executor.beginTask();
+    const signal = new AbortController().signal;
+    const frame = makeFrame(1, clockMs);
+
+    // 1. `type "18*18="` dispatches to Calculator and marks trailing '=' evaluated.
+    const r1 = await executor.execute(
+      parseLiveCommand('type "18*18="')!,
+      frame,
+      signal,
+    );
+    expect(r1.ok).toBe(true);
+    expect(sentPayloads).toHaveLength(1);
+
+    // 2. Habitual `press Enter` on the immediately following turn is absorbed idempotently (324 stays 324, not 5832!).
+    clockMs += 500;
+    const r2 = await executor.execute(
+      parseLiveCommand("press Enter")!,
+      frame,
+      signal,
+    );
+    expect(r2.ok).toBe(true);
+    expect(sentPayloads).toHaveLength(1);
+
+    // 3. Follow-up `type "+1"` (without '=') followed by `press Enter` dispatches BOTH commands cleanly (324 + 1 = 325).
+    clockMs += 500;
+    await executor.execute(parseLiveCommand('type "+1"')!, frame, signal);
+    expect(sentPayloads).toHaveLength(2);
+    await executor.execute(parseLiveCommand("press Enter")!, frame, signal);
+    expect(sentPayloads).toHaveLength(3);
+
+    await executor.endTask();
     executor.dispose();
   });
 });

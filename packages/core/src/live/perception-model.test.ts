@@ -30,14 +30,8 @@ import {
 } from "./grammar.js";
 import { LiveLoop } from "./loop.js";
 import { LiveMetrics } from "./metrics.js";
-import {
-  LiveModelClient,
-  resolveLiveModelConfig,
-} from "./model-client.js";
-import {
-  LiveTriggerRouter,
-  type LiveTriggerTarget,
-} from "./triggers.js";
+import { LiveModelClient, resolveLiveModelConfig } from "./model-client.js";
+import { LiveTriggerRouter, type LiveTriggerTarget } from "./triggers.js";
 import type {
   ChatMessage,
   LiveCommand,
@@ -236,8 +230,10 @@ describe("Spec §16.1 Case 1: Streaming execution & SSE usage/thinking flags", (
     expect(client.providerProfile.key).toBe("local-vllm");
 
     const parser = createLiveGrammarParser();
-    const dispatched: Array<{ readonly cmd: LiveCommand; readonly at: number }> =
-      [];
+    const dispatched: Array<{
+      readonly cmd: LiveCommand;
+      readonly at: number;
+    }> = [];
     let lastDeltaAt = 0;
 
     const messages: ChatMessage[] = [
@@ -361,15 +357,17 @@ describe("Spec §16.1 Case 4: Speculative partial routing & safe verb filtering"
     expect((await router.onPartialTranscript("um")).action).toBe(
       "ignored_filler_or_short",
     );
-    expect((await router.onPartialTranscript("\u55ef\uff0c\u554a")).action).toBe(
-      "ignored_filler_or_short",
-    );
+    expect(
+      (await router.onPartialTranscript("\u55ef\uff0c\u554a")).action,
+    ).toBe("ignored_filler_or_short");
     expect((await router.onPartialTranscript("ab")).action).toBe(
       "ignored_filler_or_short",
     );
 
     // 1) Mandarin open-calculator phrase -> zero-model instant open_app "Calculator", deduplicated per utterance.
-    const r1 = await router.onPartialTranscript("\u6253\u5f00\u8ba1\u7b97\u5668");
+    const r1 = await router.onPartialTranscript(
+      "\u6253\u5f00\u8ba1\u7b97\u5668",
+    );
     expect(r1.action).toBe("executed_instant");
     expect(instantDispatched).toHaveLength(1);
     expect(instantDispatched[0]).toMatchObject({
@@ -380,7 +378,9 @@ describe("Spec §16.1 Case 4: Speculative partial routing & safe verb filtering"
     expect(partialSubmissions).toHaveLength(0);
     expect(metrics.counter("speculativePrefetches")).toBe(0);
 
-    const r1Dup = await router.onPartialTranscript("\u55ef \u6253\u5f00\u8ba1\u7b97\u5668");
+    const r1Dup = await router.onPartialTranscript(
+      "\u55ef \u6253\u5f00\u8ba1\u7b97\u5668",
+    );
     expect(r1Dup.action).toBe("deduplicated_instant");
     expect(instantDispatched).toHaveLength(1);
 
@@ -402,9 +402,9 @@ describe("Spec §16.1 Case 4: Speculative partial routing & safe verb filtering"
     expect(metrics.counter("speculativePrefetches")).toBe(1);
 
     // Safe vs unsafe verb classification for speculative worker (§9.3.3).
-    expect(
-      isLiveSpeculativeSafe(parseLiveCommand('open_app "Notes"')!),
-    ).toBe(true);
+    expect(isLiveSpeculativeSafe(parseLiveCommand('open_app "Notes"')!)).toBe(
+      true,
+    );
     expect(
       isLiveSpeculativeSafe(parseLiveCommand("scroll 400 300 0 240")!),
     ).toBe(true);
@@ -593,7 +593,11 @@ describe("Spec §16.1 Case 5: Live frame push wakes wait & samples <=5 motion fr
       void (async () => {
         if (req.method === "GET" && req.url === "/v1/models") {
           res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ data: [{ id: "qwen-live", max_model_len: 131072 }] }));
+          res.end(
+            JSON.stringify({
+              data: [{ id: "qwen-live", max_model_len: 131072 }],
+            }),
+          );
           return;
         }
         if (req.method === "POST" && req.url === "/v1/chat/completions") {
@@ -710,7 +714,8 @@ describe("Spec §16.1 Case 5: Live frame push wakes wait & samples <=5 motion fr
       });
       expect(decoded.width).toBe(640);
     }
-    const lastB64 = imgParts[imgParts.length - 1]!.image_url!.url.split(",")[1]!;
+    const lastB64 =
+      imgParts[imgParts.length - 1]!.image_url!.url.split(",")[1]!;
     const lastDecoded = jpegJs.decode(Buffer.from(lastB64, "base64"), {
       useTArray: true,
     });
@@ -865,7 +870,9 @@ describe("Live action grammar parser (spec §5)", () => {
       button: "right",
     });
     expect(byVerb.get("double_click")?.[0]?.args).toEqual({ x: 110, y: 210 });
-    expect(byVerb.get("type")?.[0]?.args.text).toBe('<div class="box">a=1</div>');
+    expect(byVerb.get("type")?.[0]?.args.text).toBe(
+      '<div class="box">a=1</div>',
+    );
     expect(byVerb.get("hotkey")?.[0]?.args.keys).toBe("cmd+shift+p");
 
     // Wait clamping 50..2500 ms.
@@ -1049,7 +1056,12 @@ describe("LiveFrameStore, masked diffRatio, waitFresh & persistent motion (spec 
     );
 
     store.ingestCompanionFrame(
-      makeFrameMeta({ seq: 1, width: 640, height: 360, capture_monotonic_ms: mono }),
+      makeFrameMeta({
+        seq: 1,
+        width: 640,
+        height: 360,
+        capture_monotonic_ms: mono,
+      }),
       frameA,
     );
 
@@ -1076,7 +1088,13 @@ describe("LiveFrameStore, masked diffRatio, waitFresh & persistent motion (spec 
     const store = new LiveFrameStore({ clock: () => 5_000 });
     const makeGridB64 = (
       fill: number,
-      patch?: { rowStart: number; rowEnd: number; colStart: number; colEnd: number; val: number },
+      patch?: {
+        rowStart: number;
+        rowEnd: number;
+        colStart: number;
+        colEnd: number;
+        val: number;
+      },
     ): string => {
       const bytes = new Uint8Array(LUMA_GRID_64X36_BYTES).fill(fill);
       if (patch) {
@@ -1091,14 +1109,25 @@ describe("LiveFrameStore, masked diffRatio, waitFresh & persistent motion (spec 
 
     // Valid JPEG bytes (1280x800 fits within frameMaxEdge=1280)
     const jpegA = makeSolidJpeg(640, 360, [30, 30, 30], [], 65);
-    const jpegB = makeSolidJpeg(640, 360, [30, 30, 30], [{ x: 100, y: 100, w: 64, h: 64, r: 240, g: 240, b: 240 }], 65);
+    const jpegB = makeSolidJpeg(
+      640,
+      360,
+      [30, 30, 30],
+      [{ x: 100, y: 100, w: 64, h: 64, r: 240, g: 240, b: 240 }],
+      65,
+    );
     expect(readJpegDimensions(jpegA)).toEqual({ width: 640, height: 360 });
     expect(readJpegDimensions(new Uint8Array([1, 2, 3]))).toBeUndefined();
 
     // 1. First frame ingested purely via luma_grid_64x36_b64 (0 JPEG decodes)
     const gridBase = makeGridB64(30);
     const res1 = store.ingestCompanionFrame(
-      makeFrameMeta({ seq: 1, width: 640, height: 360, luma_grid_64x36_b64: gridBase }),
+      makeFrameMeta({
+        seq: 1,
+        width: 640,
+        height: 360,
+        luma_grid_64x36_b64: gridBase,
+      }),
       jpegA,
     );
     expect(res1.deduplicated).toBe(false);
@@ -1107,10 +1136,21 @@ describe("LiveFrameStore, masked diffRatio, waitFresh & persistent motion (spec 
     expect(store.jpegDecodeIngests).toBe(0);
 
     // 2. Menu-bar-only change (row 0) is masked to diffRatio === 0 without JPEG decode
-    const gridMenuOnly = makeGridB64(30, { rowStart: 0, rowEnd: 1, colStart: 0, colEnd: 64, val: 240 });
+    const gridMenuOnly = makeGridB64(30, {
+      rowStart: 0,
+      rowEnd: 1,
+      colStart: 0,
+      colEnd: 64,
+      val: 240,
+    });
     const opaqueJpegMenu = new Uint8Array([0xff, 0xd8, 0x01, 0x02]);
     const resMenu = store.ingestCompanionFrame(
-      makeFrameMeta({ seq: 2, width: 640, height: 360, luma_grid_64x36_b64: gridMenuOnly }),
+      makeFrameMeta({
+        seq: 2,
+        width: 640,
+        height: 360,
+        luma_grid_64x36_b64: gridMenuOnly,
+      }),
       opaqueJpegMenu,
     );
     expect(resMenu.diffRatio).toBe(0);
@@ -1118,9 +1158,20 @@ describe("LiveFrameStore, masked diffRatio, waitFresh & persistent motion (spec 
     expect(store.jpegDecodeIngests).toBe(0);
 
     // 3. Content-region change yields exact expected tile fraction (10x10 = 100 / (35*64))
-    const gridChanged = makeGridB64(30, { rowStart: 5, rowEnd: 15, colStart: 10, colEnd: 20, val: 240 });
+    const gridChanged = makeGridB64(30, {
+      rowStart: 5,
+      rowEnd: 15,
+      colStart: 10,
+      colEnd: 20,
+      val: 240,
+    });
     const resChanged = store.ingestCompanionFrame(
-      makeFrameMeta({ seq: 3, width: 640, height: 360, luma_grid_64x36_b64: gridChanged }),
+      makeFrameMeta({
+        seq: 3,
+        width: 640,
+        height: 360,
+        luma_grid_64x36_b64: gridChanged,
+      }),
       jpegB,
     );
     expect(resChanged.diffRatio).toBeCloseTo(100 / (35 * 64), 5);
@@ -1128,14 +1179,24 @@ describe("LiveFrameStore, masked diffRatio, waitFresh & persistent motion (spec 
     expect(store.jpegDecodeIngests).toBe(0);
 
     // 4. Subsequent computeVisualDiffRatio reuses WeakMap-cached grids with 0 JPEG decodes
-    expect(computeVisualDiffRatio(jpegA, jpegB)).toBeCloseTo(100 / (35 * 64), 5);
+    expect(computeVisualDiffRatio(jpegA, jpegB)).toBeCloseTo(
+      100 / (35 * 64),
+      5,
+    );
 
     // 5. Malformed base64 / wrong byte length safely falls back to JPEG decode
     expect(parseLumaGrid64x36Base64("not-valid!!!")).toBeUndefined();
-    expect(parseLumaGrid64x36Base64(Buffer.alloc(100).toString("base64"))).toBeUndefined();
+    expect(
+      parseLumaGrid64x36Base64(Buffer.alloc(100).toString("base64")),
+    ).toBeUndefined();
     const jpegC = makeSolidJpeg(640, 360, [90, 90, 90], [], 65);
     store.ingestCompanionFrame(
-      makeFrameMeta({ seq: 4, width: 640, height: 360, luma_grid_64x36_b64: "short" }),
+      makeFrameMeta({
+        seq: 4,
+        width: 640,
+        height: 360,
+        luma_grid_64x36_b64: "short",
+      }),
       jpegC,
     );
     expect(store.jpegDecodeIngests).toBe(1);
@@ -1463,7 +1524,9 @@ describe("LiveModelClient slow gear, detectMaxModelLen, failover & ModelAdapter 
           res.writeHead(400, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
-              error: { message: "Unsupported parameter: response_format json_object" },
+              error: {
+                message: "Unsupported parameter: response_format json_object",
+              },
             }),
           );
           return;

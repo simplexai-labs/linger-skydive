@@ -430,8 +430,7 @@ export function selectSettledMotionKeyframes<T>(
     .filter((item): item is T => item !== undefined);
 }
 
-export interface SettledMotionTrackerOptions
-  extends SettledMotionKeyframesOptions {
+export interface SettledMotionTrackerOptions extends SettledMotionKeyframesOptions {
   readonly maxHistoryFrames?: number;
   readonly diffOptions?: MaskedVisualDiffOptions;
 }

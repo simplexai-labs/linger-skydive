@@ -311,7 +311,10 @@ export class StdioCompanionTransport
       // Length-prefixed binary frame: [u32 BE length][kind][ts][seq][payload]
       if (this.#buffer.length < 4) return;
       const frameLen = this.#buffer.readUInt32BE(0);
-      if (frameLen < BINARY_HEADER_BYTES || frameLen > MAX_BINARY_RECORD_BYTES) {
+      if (
+        frameLen < BINARY_HEADER_BYTES ||
+        frameLen > MAX_BINARY_RECORD_BYTES
+      ) {
         this.#logger.warn("skydive.stdio_helper.invalid_binary_length", {
           frameLen,
         });
