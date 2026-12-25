@@ -1542,6 +1542,28 @@ describe("bind each input primitive to current AX evidence", () => {
     };
     return v;
   }
+  it("keeps app scope across a spoken connector and never overwrites an occupied editor", async () => {
+    const v = page(1, {
+      is_focused_editable: true,
+      value: "https://example.test/posts",
+    });
+    const c = new DecisionCascade(() => v);
+    const goal = "呃，帮我打开一下浏览器，去搜索一下AI行业新闻。";
+    expect(c.explicitWebQuery(goal)).toBe("AI行业新闻");
+    expect(await c.plan(goal, v.frame, "norm1000", ac.signal)).toMatchObject({
+      stage: "focus",
+      command: { verb: "hotkey" },
+    });
+    expect(
+      c.explicitWebQuery("打开一下浏览器，别去搜索AI行业新闻"),
+    ).toBeUndefined();
+    expect(c.explicitWebQuery("打开浏览器，去搜索去北京的车票")).toBe(
+      "去北京的车票",
+    );
+    expect(
+      await c.plan("填写标题", v.frame, "norm1000", ac.signal),
+    ).toBeUndefined();
+  });
   it("grounds a restarted operator, observes exact values and guards focus changes", async () => {
     let v = page(1);
     const score = vi.fn();

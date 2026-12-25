@@ -1981,14 +1981,24 @@ export class LiveLoop {
       !this.#authority.accepts(handle.epoch, signal);
     const speechInterrupt =
       !!this.#cascade && (this.#softPaused || this.#hasPendingLiveSpeech);
-    const changed =
-      !!this.#cascade &&
-      isLiveGuiCommand(command) &&
-      (frame?.secureInput ||
-        latest?.secureInput ||
-        (frame && latest && !sameSurface(frame, latest)) ||
-        (stillBound && !stillBound()));
-    if (inactive || speechInterrupt || changed) {
+    const mismatch =
+      !this.#cascade || !isLiveGuiCommand(command)
+        ? undefined
+        : frame?.secureInput || latest?.secureInput
+          ? "protected"
+          : frame && latest && !sameSurface(frame, latest)
+            ? "surface"
+            : stillBound && !stillBound()
+              ? "binding"
+              : undefined;
+    if (inactive || speechInterrupt || mismatch) {
+      if (mismatch && !inactive && !speechInterrupt)
+        this.#logger?.info("skydive.live.target_invalidated", {
+          taskId: handle.taskId,
+          verb: command.verb,
+          reason: mismatch,
+          bound: !!command.observation,
+        });
       const now = this.#clock();
       return {
         command,

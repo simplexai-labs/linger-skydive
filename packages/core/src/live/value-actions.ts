@@ -6,15 +6,23 @@ import { inside, searchField } from "./screen-objects.js";
 // arbitrary words inside the payload, or join two complete instructions.
 export function spokenOperation(text: string) {
   if (/[\r\n]/u.test(text) || text.length > 120) return text;
-  return text
-    .replace(
-      /^(?:打开|输入|填写|搜索|点击)(?:一下)?(?:呃|嗯)+[,，]\s*(?:请|帮我|你帮我)(?=输入|填写|搜索|筛选|过滤|点击)/u,
-      "",
-    )
-    .replace(
-      /^((?:输入|填写|搜索|筛选|过滤)(?:一下)?)那个(?:呃|嗯)+(?=\S)/u,
-      "$1",
-    );
+  return (
+    text
+      // A spoken connector following an explicit app lead-in belongs to
+      // the operator, never to the payload. Keep the original scope.
+      .replace(
+        /^(打开(?:一下)?[^,，\s]{1,20}[,， ]+(?:然后|再)?)去(?=\p{L})/u,
+        "$1",
+      )
+      .replace(
+        /^(?:打开|输入|填写|搜索|点击)(?:一下)?(?:呃|嗯)+[,，]\s*(?:请|帮我|你帮我)(?=输入|填写|搜索|筛选|过滤|点击)/u,
+        "",
+      )
+      .replace(
+        /^((?:输入|填写|搜索|筛选|过滤)(?:一下)?)那个(?:呃|嗯)+(?=\S)/u,
+        "$1",
+      )
+  );
 }
 
 interface ValueGoal {
@@ -146,7 +154,14 @@ export function valueStep(
     )
       return s;
   };
-  if (!field) {
+  const occupied =
+    field &&
+    field === bar &&
+    field.value &&
+    field.value !== goal.value &&
+    goal.web &&
+    /^https?:\/\//iu.test(field.value);
+  if (!field || occupied) {
     // Only a browser can expose a fresh native editor. Never move a local
     // lookup out of its application, or overwrite a populated field.
     if (
