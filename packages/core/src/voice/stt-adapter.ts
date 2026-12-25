@@ -89,7 +89,7 @@ export class OpenAiCompatibleSttAdapter implements SttAdapter {
       }
       this.#baseUrl = normalizeLoopbackApiV1BaseUrl(options.baseUrl);
       this.#model = options.model ?? "default";
-      this.preferredSampleRate = options.preferredSampleRate ?? 16_000;
+      this.preferredSampleRate = options.preferredSampleRate ?? 24_000;
       this.#fetchFn = options.fetchFn ?? loopbackFetch;
     } else {
       this.#baseUrl = (options.baseUrl ?? "https://api.openai.com/v1").replace(

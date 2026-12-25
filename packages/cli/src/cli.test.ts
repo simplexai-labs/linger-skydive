@@ -50,8 +50,10 @@ describe("@linger-skydive/cli", () => {
   it("only launches a companion from an explicit bundle path", async () => {
     expect(parseServeOptions([], {}).launchApp).toBeUndefined();
     expect(
-      parseServeOptions(["--launch", "/tmp/My App/LingerSkydiveOverlay.app"], {})
-        .launchApp,
+      parseServeOptions(
+        ["--launch", "/tmp/My App/LingerSkydiveOverlay.app"],
+        {},
+      ).launchApp,
     ).toBe("/tmp/My App/LingerSkydiveOverlay.app");
     expect(() => parseServeOptions(["--launch", "--vision"], {})).toThrow(
       ".app",
@@ -192,7 +194,9 @@ it("hydrates linger-blob:// frames end-to-end through dedup-gateway and recovers
     req.on("end", () => {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
         messages: Array<{
-          content: string | Array<{ type: string; image_url?: { url: string } }>;
+          content:
+            | string
+            | Array<{ type: string; image_url?: { url: string } }>;
         }>;
       };
       const urls: string[] = [];
@@ -213,8 +217,12 @@ it("hydrates linger-blob:// frames end-to-end through dedup-gateway and recovers
     });
   });
 
-  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
-  onTestFinished(() => new Promise<void>((resolve) => upstream.close(() => resolve())));
+  await new Promise<void>((resolve) =>
+    upstream.listen(0, "127.0.0.1", resolve),
+  );
+  onTestFinished(
+    () => new Promise<void>((resolve) => upstream.close(() => resolve())),
+  );
   const upAddr = upstream.address() as { port: number };
 
   const gateway = await startDedupGatewayServer({
@@ -224,7 +232,9 @@ it("hydrates linger-blob:// frames end-to-end through dedup-gateway and recovers
   });
   onTestFinished(() => gateway.close());
 
-  const healthResp = await fetch(`http://127.0.0.1:${String(gateway.port)}/health`);
+  const healthResp = await fetch(
+    `http://127.0.0.1:${String(gateway.port)}/health`,
+  );
   expect(healthResp.status).toBe(200);
   expect(await healthResp.json()).toMatchObject({
     ok: true,

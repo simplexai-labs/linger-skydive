@@ -293,10 +293,12 @@ function tokenizeShellSegment(segment: string): string[] {
   return tokens;
 }
 
-function unwrapCommandTokens(tokens: readonly string[]): {
-  readonly bin: string;
-  readonly args: readonly string[];
-} | undefined {
+function unwrapCommandTokens(tokens: readonly string[]):
+  | {
+      readonly bin: string;
+      readonly args: readonly string[];
+    }
+  | undefined {
   let idx = 0;
   while (idx < tokens.length) {
     const raw = stripMatchingQuotes(tokens[idx] ?? "").trim();
@@ -473,7 +475,9 @@ function hasWindowsSlashSwitch(arg: string, letter: string): boolean {
     .filter((part) => part.length > 0)
     .map((part) => part.toLowerCase());
   return switches.some(
-    (sw) => sw === letter.toLowerCase() || /^[sqfqa]+$/.test(sw) && sw.includes(letter.toLowerCase()),
+    (sw) =>
+      sw === letter.toLowerCase() ||
+      (/^[sqfqa]+$/.test(sw) && sw.includes(letter.toLowerCase())),
   );
 }
 
@@ -658,9 +662,7 @@ function inspectTokenizedCommand(
 
   if (bin === "dd") {
     for (const arg of args) {
-      if (
-        /^of=\/dev\/(?!null$|zero$|stdout$|stderr$|fd\/)/i.test(arg.trim())
-      ) {
+      if (/^of=\/dev\/(?!null$|zero$|stdout$|stderr$|fd\/)/i.test(arg.trim())) {
         return "dd_raw_device_write";
       }
     }
@@ -677,8 +679,7 @@ function inspectTokenizedCommand(
       sub === "zerodisk" ||
       sub === "randomdisk" ||
       sub === "secureerase" ||
-      (sub === "apfs" &&
-        (sub2 === "deletecontainer" || sub2 === "erasevolume"))
+      (sub === "apfs" && (sub2 === "deletecontainer" || sub2 === "erasevolume"))
     ) {
       return `diskutil_${sub}`;
     }
@@ -898,12 +899,12 @@ export class ReadOnlyProbeExecutor {
 
     const isCmdExeSyntax =
       process.platform === "win32" &&
-      (/^(?:dir|type|copy|move|where|ver|set|findstr|tasklist)\b/i.test(
+      /^(?:dir|type|copy|move|where|ver|set|findstr|tasklist)\b/i.test(
         command,
       ) &&
-        !/\[Console\]|Get-|Select-|Where-Object|ForEach-Object|\$env:/i.test(
-          command,
-        ));
+      !/\[Console\]|Get-|Select-|Where-Object|ForEach-Object|\$env:/i.test(
+        command,
+      );
     const shellFile =
       process.platform === "win32"
         ? isCmdExeSyntax

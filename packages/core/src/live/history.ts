@@ -397,7 +397,12 @@ export class LiveHistory {
       ? ` @(${String(result.landing[0])},${String(result.landing[1])})`
       : "";
     const summary = `${formatLocalClock(result.startedAt)}..${formatLocalClock(ts)} ${result.command.raw} -> ${status}${landing}`;
-    const id = this.#vault.recordActions(step, [result.command.raw], summary, ts);
+    const id = this.#vault.recordActions(
+      step,
+      [result.command.raw],
+      summary,
+      ts,
+    );
     this.#touchTimestamp(ts);
     this.#attachEntryToTurn(id, true);
     return id;
@@ -420,8 +425,7 @@ export class LiveHistory {
                 : l.ok
                   ? "OK"
                   : `ERR(${l.error ?? "unknown"})`;
-              const at =
-                l.at !== undefined ? `${formatLocalClock(l.at)} ` : "";
+              const at = l.at !== undefined ? `${formatLocalClock(l.at)} ` : "";
               return `${at}${l.raw} -> ${st}`;
             })
             .join("; ")

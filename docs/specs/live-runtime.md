@@ -31,16 +31,16 @@ this repository.
 Goal: replace the turn-based planner (`engine/planner-loop.ts`) and the
 monolithic `engine/skydive-engine.ts` with a **streaming dual-gear live loop**:
 
-* voice and screen frames continuously flow into **one append-only
+- voice and screen frames continuously flow into **one append-only
   conversation** (stable prefix → server-side KV/prefix cache reuse);
-* the **Fast gear** runs with thinking disabled and **executes each action line
+- the **Fast gear** runs with thinking disabled and **executes each action line
   the moment it is streamed**;
-* the **Slow gear** runs with low thinking to verify, plan the next burst, and
+- the **Slow gear** runs with low thinking to verify, plan the next burst, and
   run read-only tools (history recall, shell probe);
-* screen changes automatically trigger the next turn (silent screen watch);
-* partial transcripts trigger speculative safe actions before the user finishes;
-* while the Slow gear thinks, trajectory frames keep being recorded;
-* after an action the loop waits for a **monotonically fresh** frame.
+- screen changes automatically trigger the next turn (silent screen watch);
+- partial transcripts trigger speculative safe actions before the user finishes;
+- while the Slow gear thinks, trajectory frames keep being recorded;
+- after an action the loop waits for a **monotonically fresh** frame.
 
 There are **no feature flags, settings toggles or tuning-profile switches**
 that select between old and new behaviour. The live loop is the only engine.
@@ -61,21 +61,21 @@ existing `linger` sync pipeline `scripts/sync-linger-skydive.mjs` carries it wit
 no new package plumbing). Exported from `packages/core/src/index.ts` as
 `live/*`.
 
-| Module (file) | Responsibility |
-| --- | --- |
-| `live/params.ts` | Frozen constants of §3. Re-export from `engine/full-duplex-tuning.ts` values (single source of truth). |
-| `live/ledger.ts` | Append-only conversation memory (§4). May wrap/extend `context/prefix-ledger.ts`. |
-| `live/grammar.ts` | Streaming line parser for the model action grammar (§5). |
-| `live/prompts.ts` | Shared system prompt + per-mode user-turn builders (§6). |
-| `live/model-client.ts` | Multi-message streaming chat client (§7). |
-| `live/frames.ts` | Frame store: downscale, dedup, sequence, diff ratio, motion sampling, fresh-frame wait (§8). |
-| `live/loop.ts` | The live loop state machine (§9). |
-| `live/slow-gear.ts` | Verifier/planner call, JSON decision parsing, tool rounds (§10). |
-| `live/triggers.ts` | Trigger router: frames → live push / screen watch; transcripts → speculative / task (§11). |
-| `live/companion-executor.ts` | Grammar command → companion wire commands, AX targeting, overlay, say (§12). |
-| `live/history.ts` | Session history archive + recall windows (wrap `storage/episodic-timeline.ts`) (§10.3). |
-| `live/host.ts` | `LiveSkydiveHost`: drop-in replacement for the `SkydiveEngine` host API used by linger (§13). |
-| `live/metrics.ts` | Counters + `getFullDuplexRuntimeSnapshot()` (§14). |
+| Module (file)                | Responsibility                                                                                         |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `live/params.ts`             | Frozen constants of §3. Re-export from `engine/full-duplex-tuning.ts` values (single source of truth). |
+| `live/ledger.ts`             | Append-only conversation memory (§4). May wrap/extend `context/prefix-ledger.ts`.                      |
+| `live/grammar.ts`            | Streaming line parser for the model action grammar (§5).                                               |
+| `live/prompts.ts`            | Shared system prompt + per-mode user-turn builders (§6).                                               |
+| `live/model-client.ts`       | Multi-message streaming chat client (§7).                                                              |
+| `live/frames.ts`             | Frame store: downscale, dedup, sequence, diff ratio, motion sampling, fresh-frame wait (§8).           |
+| `live/loop.ts`               | The live loop state machine (§9).                                                                      |
+| `live/slow-gear.ts`          | Verifier/planner call, JSON decision parsing, tool rounds (§10).                                       |
+| `live/triggers.ts`           | Trigger router: frames → live push / screen watch; transcripts → speculative / task (§11).             |
+| `live/companion-executor.ts` | Grammar command → companion wire commands, AX targeting, overlay, say (§12).                           |
+| `live/history.ts`            | Session history archive + recall windows (wrap `storage/episodic-timeline.ts`) (§10.3).                |
+| `live/host.ts`               | `LiveSkydiveHost`: drop-in replacement for the `SkydiveEngine` host API used by linger (§13).          |
+| `live/metrics.ts`            | Counters + `getFullDuplexRuntimeSnapshot()` (§14).                                                     |
 
 Reusable modules that **must** be reused rather than rewritten: transport /
 UDS server (`transport/*`, `protocol/*`), `voice/voice-session.ts`,
@@ -95,69 +95,69 @@ imported from `planner-loop`.
 
 ## 3. Constants (baseline, not user-tunable)
 
-| Name | Value |
-| --- | --- |
-| fast max output tokens | 768 |
-| fast thinking | disabled (`enable_thinking=false` / `reasoning_effort` omitted or `none`) |
-| slow max output tokens | 6144 |
-| slow thinking | enabled, effort `low` |
-| reflect policy | `smart` (§9.7) |
-| max steps per task | 36 |
-| fast burst max steps | 12 |
-| context window | 131072 tokens, clamped to server `max_model_len` if advertised (`GET /v1/models`) |
-| evict high watermark | 0.90 of input budget |
-| idle rollover watermark | 0.85 |
-| evict target | 0.50 |
-| prefill on rollover | on |
-| image token estimate | 900 |
-| frame max edge | 1280 px, JPEG quality 60 |
-| intermediate motion frame | 640 px, JPEG quality 50 |
-| post-action settle | 180 ms |
-| post-action fresh-frame timeout | 400 ms |
-| watch min interval / min change | 600 ms / 0.03 |
-| watch post-action cooldown | 800 ms |
-| active-stream min interval / min change | 120 ms / 0.012 |
-| think-frame interval | 220 ms (never below 180 ms) |
-| motion sample max frames | 5 |
-| live frame queue cap | 24 frames; live note cap 8 |
-| speculative min chars / max per utterance | 3 / 5 |
-| slow shell timeout / max tool rounds | 30 s / 12 |
-| wait clamp | 50..2500 ms |
-| same-frame reuse window (final voice) | 2.0 s and diff < 0.015 |
-| speculative frame reuse window | 3.0 s |
-| think-recorder significance | diff ≥ 0.015 |
-| idle watch backoff | after 3 consecutive watch `noop`s: ratio ≥ 0.15 and interval ≥ 6 s; after 6: no model call, archive-only when ratio ≥ 0.18 at most every 5 s; any user input resets counter |
-| system audio capture | on |
-| default voice | xAI Live (falls back per existing voice resolver) |
+| Name                                      | Value                                                                                                                                                                       |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| fast max output tokens                    | 768                                                                                                                                                                         |
+| fast thinking                             | disabled (`enable_thinking=false` / `reasoning_effort` omitted or `none`)                                                                                                   |
+| slow max output tokens                    | 6144                                                                                                                                                                        |
+| slow thinking                             | enabled, effort `low`                                                                                                                                                       |
+| reflect policy                            | `smart` (§9.7)                                                                                                                                                              |
+| max steps per task                        | 36                                                                                                                                                                          |
+| fast burst max steps                      | 12                                                                                                                                                                          |
+| context window                            | 131072 tokens, clamped to server `max_model_len` if advertised (`GET /v1/models`)                                                                                           |
+| evict high watermark                      | 0.90 of input budget                                                                                                                                                        |
+| idle rollover watermark                   | 0.85                                                                                                                                                                        |
+| evict target                              | 0.50                                                                                                                                                                        |
+| prefill on rollover                       | on                                                                                                                                                                          |
+| image token estimate                      | 900                                                                                                                                                                         |
+| frame max edge                            | 1280 px, JPEG quality 60                                                                                                                                                    |
+| intermediate motion frame                 | 640 px, JPEG quality 50                                                                                                                                                     |
+| post-action settle                        | 180 ms                                                                                                                                                                      |
+| post-action fresh-frame timeout           | 400 ms                                                                                                                                                                      |
+| watch min interval / min change           | 600 ms / 0.03                                                                                                                                                               |
+| watch post-action cooldown                | 800 ms                                                                                                                                                                      |
+| active-stream min interval / min change   | 120 ms / 0.012                                                                                                                                                              |
+| think-frame interval                      | 220 ms (never below 180 ms)                                                                                                                                                 |
+| motion sample max frames                  | 5                                                                                                                                                                           |
+| live frame queue cap                      | 24 frames; live note cap 8                                                                                                                                                  |
+| speculative min chars / max per utterance | 3 / 5                                                                                                                                                                       |
+| slow shell timeout / max tool rounds      | 30 s / 12                                                                                                                                                                   |
+| wait clamp                                | 50..2500 ms                                                                                                                                                                 |
+| same-frame reuse window (final voice)     | 2.0 s and diff < 0.015                                                                                                                                                      |
+| speculative frame reuse window            | 3.0 s                                                                                                                                                                       |
+| think-recorder significance               | diff ≥ 0.015                                                                                                                                                                |
+| idle watch backoff                        | after 3 consecutive watch `noop`s: ratio ≥ 0.15 and interval ≥ 6 s; after 6: no model call, archive-only when ratio ≥ 0.18 at most every 5 s; any user input resets counter |
+| system audio capture                      | on                                                                                                                                                                          |
+| default voice                             | xAI Live (falls back per existing voice resolver)                                                                                                                           |
 
 ---
 
 ## 4. Ledger (append-only conversation)
 
-* Message 0 is the shared system prompt (§6), **byte-identical** for Fast and
+- Message 0 is the shared system prompt (§6), **byte-identical** for Fast and
   Slow calls and for the whole session.
-* Turns alternate `user` / `assistant`. A user turn may carry 0..N images
+- Turns alternate `user` / `assistant`. A user turn may carry 0..N images
   (data URLs), in chronological order, last image = current screen.
-* `appendUser(text, frames, {pinned, tag})`, `appendAssistant(text, {tag})`,
+- `appendUser(text, frames, {pinned, tag})`, `appendAssistant(text, {tag})`,
   `messages()`, `messagesWithEphemeralUser(text, frames)` (returns the full
   list plus an extra user turn **without** committing it), `commitEphemeral()`.
-* Token estimate = text chars/3.5 (CJK char = 1 token) + 900 per image.
-* Pinned prefix zone: system prompt + the first task's opening pair (initial
+- Token estimate = text chars/3.5 (CJK char = 1 token) + 900 per image.
+- Pinned prefix zone: system prompt + the first task's opening pair (initial
   screenshot + its reply) is never evicted.
-* Eviction: when estimate ≥ 0.90 × budget before a call, drop oldest unpinned
+- Eviction: when estimate ≥ 0.90 × budget before a call, drop oldest unpinned
   middle pairs down to 0.50 × budget and insert/update **one** compact summary
   pair right after the pinned zone (timestamps + action lines only, no images).
   Eviction happens **only** at these watermarks (hysteresis) so the prefix stays
   stable between evictions.
-* Idle rollover: after a task ends, if estimate ≥ 0.85 × budget, compact to
+- Idle rollover: after a task ends, if estimate ≥ 0.85 × budget, compact to
   target and schedule a background prefill call (max_tokens=1) of the new
   prefix; cancel it when new input arrives.
-* Remote (non-loopback, non-RFC1918) endpoints: after a task, if > 6 images are
+- Remote (non-loopback, non-RFC1918) endpoints: after a task, if > 6 images are
   attached, strip images from all but the 3 most recent image-bearing turns.
-* Record per-call usage (`prompt_tokens`, `cached_tokens` /
+- Record per-call usage (`prompt_tokens`, `cached_tokens` /
   `prompt_tokens_details.cached_tokens`, `completion_tokens`) for cache-hit
   metrics.
-* User cancel (`user_stop`, `user_esc`, `nack:*`) appends a user notice that the
+- User cancel (`user_stop`, `user_esc`, `nack:*`) appends a user notice that the
   previous task was explicitly cancelled and must not be resumed, plus a short
   assistant acknowledgement.
 
@@ -171,30 +171,30 @@ Quoted args use double quotes with `\"` escaping. Coordinates are integer
 pixel coordinates of the **latest attached screenshot** (`0 0` top-left).
 Options are `key=value` tokens.
 
-| Command | Args | Kind |
-| --- | --- | --- |
-| `say "text"` | text | reply (floating bubble + optional TTS) |
-| `open_app "Name"` | app | gui |
-| `open_url "https://…"` | url | gui |
-| `move X Y` | | gui |
-| `click X Y [left\|right\|middle]` | | gui |
-| `double_click X Y` / `right_click X Y` | | gui |
-| `drag X1 Y1 X2 Y2` | | gui |
-| `mouse_down X Y` / `mouse_up X Y` | | gui (held-input tracked) |
-| `scroll X Y DX DY` | DY>0 = down | gui |
-| `type "text"` | | gui |
-| `press KEY` / `hotkey K1+K2[+K3]` | | gui |
-| `wait MS` | clamp 50..2500 | control (interruptible, §9.4) |
-| `stroke X1 Y1 X2 Y2 …` | in-app drag brush | gui |
-| `circle CX CY R [SEGMENTS]` / `ellipse CX CY RX RY [ANGLE]` without `color=` | in-app drag | gui |
-| `pen X1 Y1 …` / `marker X1 Y1 …` `[color= width= ttl=]` | | overlay |
-| `circle CX CY R color=…` / `ellipse CX CY RX RY [ANGLE] color=…` | | overlay |
-| `label X Y "text" [color= bg=on\|off ttl=]` | | overlay |
-| `caption "text" [ttl=]` | | overlay |
-| `clear` | | overlay |
-| `escalate "reason"` | | control → forces Slow gear |
-| `noop` | | control |
-| `done "summary"` | | control |
+| Command                                                                      | Args              | Kind                                   |
+| ---------------------------------------------------------------------------- | ----------------- | -------------------------------------- |
+| `say "text"`                                                                 | text              | reply (floating bubble + optional TTS) |
+| `open_app "Name"`                                                            | app               | gui                                    |
+| `open_url "https://…"`                                                       | url               | gui                                    |
+| `move X Y`                                                                   |                   | gui                                    |
+| `click X Y [left\|right\|middle]`                                            |                   | gui                                    |
+| `double_click X Y` / `right_click X Y`                                       |                   | gui                                    |
+| `drag X1 Y1 X2 Y2`                                                           |                   | gui                                    |
+| `mouse_down X Y` / `mouse_up X Y`                                            |                   | gui (held-input tracked)               |
+| `scroll X Y DX DY`                                                           | DY>0 = down       | gui                                    |
+| `type "text"`                                                                |                   | gui                                    |
+| `press KEY` / `hotkey K1+K2[+K3]`                                            |                   | gui                                    |
+| `wait MS`                                                                    | clamp 50..2500    | control (interruptible, §9.4)          |
+| `stroke X1 Y1 X2 Y2 …`                                                       | in-app drag brush | gui                                    |
+| `circle CX CY R [SEGMENTS]` / `ellipse CX CY RX RY [ANGLE]` without `color=` | in-app drag       | gui                                    |
+| `pen X1 Y1 …` / `marker X1 Y1 …` `[color= width= ttl=]`                      |                   | overlay                                |
+| `circle CX CY R color=…` / `ellipse CX CY RX RY [ANGLE] color=…`             |                   | overlay                                |
+| `label X Y "text" [color= bg=on\|off ttl=]`                                  |                   | overlay                                |
+| `caption "text" [ttl=]`                                                      |                   | overlay                                |
+| `clear`                                                                      |                   | overlay                                |
+| `escalate "reason"`                                                          |                   | control → forces Slow gear             |
+| `noop`                                                                       |                   | control                                |
+| `done "summary"`                                                             |                   | control                                |
 
 Parser requirements: incremental `feed(delta) → commands[]` emitting a
 command as soon as its line is complete; `flush()` for the tail; tolerate
@@ -208,6 +208,7 @@ violet, white, ink.
 ## 6. Prompts (behavior, write your own wording)
 
 **Shared system prompt** must state:
+
 1. Identity: always-on desktop assistant that can both operate the computer and
    reply via a floating bubble; target OS (macOS or Windows) injected once at
    session start.
@@ -218,7 +219,7 @@ violet, white, ink.
    marks where the last pointer action landed—use it to correct misses.
 4. Act on what is visible; don't re-navigate if the target is visible.
 5. Two gears selected by the tag at the top of the last user turn:
-   * `[GEAR: REFLEX]` — output **only** command lines of §5 (no prose,
+   - `[GEAR: REFLEX]` — output **only** command lines of §5 (no prose,
      no fences). Grammar list with one-line semantics. OS tips (use
      `open_app` / `open_url` directly; keep waits 300–1500 ms). Don't guess
      unverified URLs/paths. Questions answerable from the screen → `say` +
@@ -226,7 +227,7 @@ violet, white, ink.
      Destructive/irreversible actions (delete, send, pay, purchase, submit
      forms with personal data) require a `say` asking for confirmation first
      unless the user explicitly asked for that exact action.
-   * `[GEAR: ARBITER]` — think briefly, output **only** a JSON object
+   - `[GEAR: ARBITER]` — think briefly, output **only** a JSON object
      `{ "goal_met": bool, "keep_running": bool, "next_plan": string, "user_reply": string }`.
      `next_plan` may be a concrete plan for the next reflex burst, may
      start with a `say "…"` line for the user, or may be a probe directive:
@@ -238,15 +239,15 @@ violet, white, ink.
 Per-turn user text (all begin with the mode tag, then `Timestamp:` ISO local
 time with ms):
 
-| Turn kind | Must contain |
-| --- | --- |
-| first task of session | request + source (`voice`/`text`), initial frame seq, resolution note, `Step: 1/36`, fast output contract reminder; this pair is **pinned** |
-| new task | `New user request (source)`, resolution note, step |
-| fast continuation | `Goal`, resolution note, `Step: n/36 (fast b/12)`, `Previous action:` summary with `OK`/`ERR(code)` per line and crosshair landing point, optional motion note (`k chronological frames: seq=…@ts -> …; last image is current`), stale-frame warning (§9.5), live stream notes, active plan line |
-| after slow decision | `Goal`, resolution, step, "screen updated while planning" note if frames were captured, live notes, `Execute the planner's next_action_plan: …`, recalled excerpts block if any |
-| speculative (partial speech) | trigger = partial speech, partial text so far, resolution; ask for ONE safe action or `noop` |
-| proactive watch | trigger = screen change with changed-area %, active watch list, ask to compare with previous screenshots |
-| arbiter reflect | `[GEAR: ARBITER]`, goal, step, executed lines with timestamps and ok/error, post-action frame seq + resolution, warnings (loop / stale frame / reflex gave up), history time range and probe list, JSON contract |
+| Turn kind                    | Must contain                                                                                                                                                                                                                                                                                     |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| first task of session        | request + source (`voice`/`text`), initial frame seq, resolution note, `Step: 1/36`, fast output contract reminder; this pair is **pinned**                                                                                                                                                      |
+| new task                     | `New user request (source)`, resolution note, step                                                                                                                                                                                                                                               |
+| fast continuation            | `Goal`, resolution note, `Step: n/36 (fast b/12)`, `Previous action:` summary with `OK`/`ERR(code)` per line and crosshair landing point, optional motion note (`k chronological frames: seq=…@ts -> …; last image is current`), stale-frame warning (§9.5), live stream notes, active plan line |
+| after slow decision          | `Goal`, resolution, step, "screen updated while planning" note if frames were captured, live notes, `Execute the planner's next_action_plan: …`, recalled excerpts block if any                                                                                                                  |
+| speculative (partial speech) | trigger = partial speech, partial text so far, resolution; ask for ONE safe action or `noop`                                                                                                                                                                                                     |
+| proactive watch              | trigger = screen change with changed-area %, active watch list, ask to compare with previous screenshots                                                                                                                                                                                         |
+| arbiter reflect              | `[GEAR: ARBITER]`, goal, step, executed lines with timestamps and ok/error, post-action frame seq + resolution, warnings (loop / stale frame / reflex gave up), history time range and probe list, JSON contract                                                                                 |
 
 ---
 
@@ -254,11 +255,11 @@ time with ms):
 
 `LiveModelClient` with:
 
-* `streamFast(messages, signal) → AsyncIterable<string>` — content deltas only;
+- `streamFast(messages, signal) → AsyncIterable<string>` — content deltas only;
   records `lastTtftMs`, `lastUsage`.
-* `completeSlow(messages, signal) → { content, reasoning, usage, elapsedMs }`.
-* `prefill(messages, signal)` — max_tokens 1, ignore output.
-* `detectMaxModelLen()` — once per session.
+- `completeSlow(messages, signal) → { content, reasoning, usage, elapsedMs }`.
+- `prefill(messages, signal)` — max_tokens 1, ignore output.
+- `detectMaxModelLen()` — once per session.
 
 Transport: OpenAI-compatible `POST {baseUrl}/chat/completions`, `stream:true`,
 `stream_options.include_usage:true`, full `messages` array with
@@ -284,21 +285,21 @@ URL in use**: loopback or RFC1918 (`10/8`, `172.16/12`, `192.168/16`) host ⇒
 
 Source: companion `media.frame.meta` + binary JPEG (existing frame ring).
 
-* Every complete companion frame is **ingested**: downscale to ≤1280 px q60,
+- Every complete companion frame is **ingested**: downscale to ≤1280 px q60,
   dedup by bytes, assign monotonically increasing live `seq`, keep
   `width,height,ts,companionSeq,frameGen,lastPointerMarker`. Counter
   `framesIngested++` per distinct ingested frame.
-* `diffRatio(prevJpeg, currJpeg)`: grayscale 64×36 bilinear, per-cell
+- `diffRatio(prevJpeg, currJpeg)`: grayscale 64×36 bilinear, per-cell
   |Δ| ≥ 15 counts as changed; mask row 0 (menu bar) and the bottom-center
   region (rows ≥ 76 %, cols 22–78 %, capsule/HUD area); ratio =
   changed/(35×64). Identical bytes ⇒ 0; no previous ⇒ 1.
-* `sampleMotion(frames, max=5)`: if ≤5 take all, else evenly spaced indices
+- `sampleMotion(frames, max=5)`: if ≤5 take all, else evenly spaced indices
   incl. first & last; all but the last are re-encoded at 640 px q50; the last
   stays full. `motionSamplesRecorded++` per sampled frame.
-* `waitFreshFrame(afterTs, timeout=400ms)`: resolves with the first frame whose
+- `waitFreshFrame(afterTs, timeout=400ms)`: resolves with the first frame whose
   capture time is after `afterTs` (prefer `capture_monotonic_ms`); on timeout
   returns latest frame with `fresh=false`.
-* Frames carrying `secure_input=true` are **not** attached to model turns
+- Frames carrying `secure_input=true` are **not** attached to model turns
   (privacy: password fields). They still count for change detection.
 
 ---
@@ -310,30 +311,33 @@ New task input supersedes (stops) the running one; speculative tasks are
 superseded by final input.
 
 ### 9.1 Entry points
-* `submitTask(text, source)` — final transcript or typed text.
-* `submitPartial(text)` — §11.2.
-* `submitScreenWatch(frame, ratio)` — only when idle and user not speaking.
-* `pushLive({speech?, frame?, ratio?})` — feed an active task.
-* `stop(reason)`, `softPause(bool)` (barge-in pause of dispatch without losing
+
+- `submitTask(text, source)` — final transcript or typed text.
+- `submitPartial(text)` — §11.2.
+- `submitScreenWatch(frame, ratio)` — only when idle and user not speaking.
+- `pushLive({speech?, frame?, ratio?})` — feed an active task.
+- `stop(reason)`, `softPause(bool)` (barge-in pause of dispatch without losing
   the stream; auto-resume after 6 s).
 
 ### 9.2 Initial frame
-* instant overlay clear (`clear` grammar matched from text without model) ⇒ no
+
+- instant overlay clear (`clear` grammar matched from text without model) ⇒ no
   frame, no model call.
-* watch ⇒ the trigger frame.
-* speculative ⇒ cached latest if < 3 s old, else fresh.
-* final voice ⇒ reuse latest if it was already attached, < 2 s old, and diff to
+- watch ⇒ the trigger frame.
+- speculative ⇒ cached latest if < 3 s old, else fresh.
+- final voice ⇒ reuse latest if it was already attached, < 2 s old, and diff to
   current < 0.015; else fresh.
-* otherwise fresh frame.
+- otherwise fresh frame.
 
 ### 9.3 Fast step
+
 1. Build user turn (§6). Speculative/watch first steps are **ephemeral**
    (not committed unless they produce a real action).
 2. Stream `streamFast(messages)`; feed parser; push each complete command into a
    FIFO executed by a single worker **concurrently with the stream**.
 3. Worker: honour soft pause; skip if cancelled; in speculative mode only
    execute safe verbs (`say, open_app, open_url, scroll, wait, noop, clear,
-   caption, label, pen, marker, circle(color), ellipse(color)`) — others are
+caption, label, pen, marker, circle(color), ellipse(color)`) — others are
    recorded as `deferred_until_final_speech`.
 4. On cancel/exception mid-stream: commit the executed lines plus
    `# interrupted by user` as the assistant turn (lossless interrupt commit);
@@ -342,27 +346,31 @@ superseded by final input.
 6. Increment `dualGearTurns` once per fast step that reached the model.
 
 ### 9.4 `wait`
+
 Interruptible: wakes immediately on live speech; if woken by frames, coalesce
 ≤180 ms more to gather trajectory; if frames are already streaming, observe up
 to min(ms, 550) waking on speech.
 
 ### 9.5 After the step
-* GUI action (non say/done/noop/escalate/overlay) and not pure wait ⇒ sleep
+
+- GUI action (non say/done/noop/escalate/overlay) and not pure wait ⇒ sleep
   180 ms then `waitFreshFrame(actionEnd, 400)`. Not fresh ⇒ next turn includes a
   warning not to repeat toggle actions and to `wait 600` and re-check.
-* Post frame gets the companion crosshair (`last_pointer_marker`) or, if absent,
+- Post frame gets the companion crosshair (`last_pointer_marker`) or, if absent,
   a locally drawn red crosshair at the last pointer target; summary mentions the
   landing point.
-* Cycle detection over last 8 GUI signatures (period 1,2,3).
-* Pure wait steps: allow up to 16 consecutive while motion is active (else 8)
+- Cycle detection over last 8 GUI signatures (period 1,2,3).
+- Pure wait steps: allow up to 16 consecutive while motion is active (else 8)
   and keep the burst counter from expiring during active motion.
 
 ### 9.6 Fast stop conditions
+
 No commands, `done`, `escalate`, no GUI action, repeat/cycle, burst ≥ 12, or
 step ≥ 36. Otherwise continue fast with the post frame + drained live frames
 (chronological, motion-sampled).
 
 ### 9.7 Reflect policy (`smart`)
+
 Call Slow gear if any GUI action was executed in the task, escalate, fast gave
 up with `noop` on a direct request, any error, repeat/cycle, burst cap, or empty
 stop. Skip for overlay-only successful tasks and for pure Q&A `say`+`done`.
@@ -372,6 +380,7 @@ low-think **watch cleanup** call returning
 watch list.
 
 ### 9.8 Slow phase
+
 Run §10 while a background **think recorder** samples frames every 220 ms
 (from the live queue or companion latest), keeping those with diff ≥ 0.015 to
 the previous kept frame. After the decision: `task_completed` ⇒ deliver a
@@ -380,6 +389,7 @@ else `active_plan = next_action_plan`, reset burst counters, next fast step
 attaches the think-recorded frames (motion-sampled).
 
 ### 9.9 Task end
+
 Emit `task.completed {status, steps, ttftMs, totalMs, cacheHitRatio}`;
 idle rollover/prefill (§4); queued speculative partial re-submitted.
 
@@ -388,10 +398,12 @@ idle rollover/prefill (§4); queued speculative partial re-submitted.
 ## 10. Slow gear
 
 ### 10.1 Decision
+
 JSON with aliases accepted (`need_continue`→`should_continue`,
 `next_step`→`next_action_plan`); fences stripped; first `{…}` block parsed.
 
 ### 10.2 Tool rounds (≤ 12)
+
 If `next_action_plan` is a `recall_history …` directive ⇒ query history (§10.3),
 append a user turn with matched lines and up to N frames, call slow again.
 If `run_shell <cmd>` ⇒ execute via `engine/readonly-probes.ts` (30 s timeout,
@@ -399,6 +411,7 @@ existing allow/deny policy, cwd = session dir), append result, call again.
 Shell is always available (no setting).
 
 ### 10.3 History
+
 Every action line, user input, slow decision, shell call and archived frame is
 timestamped (ms) into the session archive (episodic timeline, encrypted vault
 as today). Recall by absolute time range, last N minutes, turn range, or frame
@@ -409,31 +422,36 @@ seq range, optional keyword filter; returns lines + frames.
 ## 11. Trigger router
 
 ### 11.1 Frames
+
 For every ingested frame compute ratio vs previous ingested frame.
-* Task active: ratio ≥ 0.012 and ≥ 120 ms since last push ⇒ `pushLive(frame)`.
-* Idle: proactive watch is always on. Skip if user speaking / ASR in flight,
+
+- Task active: ratio ≥ 0.012 and ≥ 120 ms since last push ⇒ `pushLive(frame)`.
+- Idle: proactive watch is always on. Skip if user speaking / ASR in flight,
   within 800 ms of last action, Esc-paused, or backoff (§3). Ratio ≥ 0.03 and
   ≥ 600 ms since last watch ⇒ `submitScreenWatch`. `proactiveWatchChecks++`
   per submitted watch.
 
 ### 11.2 Partial transcript
+
 `voice.partial_transcript` / realtime partials:
-* Ignore fillers and text shorter than 3 chars; at most 5 speculative runs per
+
+- Ignore fillers and text shorter than 3 chars; at most 5 speculative runs per
   utterance.
-* First try the zero-model instant matcher (`voice/speculative-preact.ts`):
+- First try the zero-model instant matcher (`voice/speculative-preact.ts`):
   open app/site or clear overlay ⇒ execute directly, dedup per utterance.
-* Else if a speculative run is in flight queue only the newest partial; else
+- Else if a speculative run is in flight queue only the newest partial; else
   start a speculative task. `speculativePrefetches++` per started run.
-* While a task is running, partials are pushed as live notes (`pushLive`).
+- While a task is running, partials are pushed as live notes (`pushLive`).
 
 ### 11.3 Final transcript / typed text
+
 `submitTask`. Speech-hold behaviour from the old engine is preserved (§15).
 
 ---
 
 ## 12. Companion executor
 
-* Grammar command → `computer.commands` (`ComputerCommandsData`) with
+- Grammar command → `computer.commands` (`ComputerCommandsData`) with
   `cmd_id`, `mode` (current Skydive mode), `frame_seq` / `frame_gen` of the
   **latest companion frame**, `lease_epoch` of the task lease, and one
   `ComputerCommandItem` (`line`, `verb`, `args`) in the companion's existing
@@ -443,24 +461,24 @@ For every ingested frame compute ratio vs previous ingested frame.
   Coordinates are converted from the attached frame's pixel space to the
   companion's expected space (frame `width/height/scale`,
   `active_display_rect`).
-* **No blocking receipt pipeline**: the worker sends the command and awaits
+- **No blocking receipt pipeline**: the worker sends the command and awaits
   `computer.command.results` for at most 1500 ms solely to obtain ok/error for
   the ledger summary; the model stream is never paused for receipts.
-* **Lease**: acquire one actuator lease when a task's first GUI command is
+- **Lease**: acquire one actuator lease when a task's first GUI command is
   dispatched (drive/background modes), reuse it for the task, release at task
   end. No per-action heartbeat. If the companion replies `stale_lease_epoch`,
   re-acquire once and resend once.
-* `stale_context` from the companion ⇒ resend once with the newest frame
+- `stale_context` from the companion ⇒ resend once with the newest frame
   seq/gen.
-* AX targeting (keeps calculator-class accuracy): for `click`/`double_click`
+- AX targeting (keeps calculator-class accuracy): for `click`/`double_click`
   whose point falls inside an AX element known from the latest `ax.elements`
   snapshot, attach `element` / `target` refs (via `ax-candidate-selector`) so the
   companion clicks the element centre. Never a separate execution path.
-* Overlay verbs → `ink.draw` / `ink.clear` payloads in pixel space; `caption` →
+- Overlay verbs → `ink.draw` / `ink.clear` payloads in pixel space; `caption` →
   capsule subtitle; `say` → `say` message + TTS through voice session.
-* `finally` on task end/cancel/error: send `release all` cleanup (target-free,
+- `finally` on task end/cancel/error: send `release all` cleanup (target-free,
   allowed without lease) if any input may be held.
-* Privacy: while `secure_input` is active the executor refuses `type` and
+- Privacy: while `secure_input` is active the executor refuses `type` and
   frames are not attached; it does not pause the loop otherwise. No extra
   confirmation dialogs; destructive-action confirmation is handled by the model
   via `say` (prompt rule §6.5).
@@ -533,26 +551,27 @@ dispatched.
 
 ## 15. Old-engine behaviours that must be preserved
 
-| Behaviour | Keep? | How |
-| --- | --- | --- |
-| AX candidate targeting (calculator-class precision) | yes | §12 AX targeting |
-| Speculative control preselect | replaced | by speculative partial runs §11.2 |
-| Idle persistent-motion filter | yes | masks + diff threshold §8; ignore regions that change every frame for > 3 s while idle (blinking caret / clocks) |
-| 80 ms settler quiet window | replaced | 180 ms settle + fresh-frame wait §9.5 |
-| ROI grounding cache | no | full-frame grounding + crosshair calibration |
-| Verified requested repeat | yes | cycle detection exempts repeats explicitly requested ("press 5 three times") |
-| Carry progress across task turns | yes | shared ledger by construction |
-| Target-swap pre-down guard | yes | executor drops a `mouse_down`/`drag` whose target AX element changed identity since the attached frame (resend after fresh frame) |
-| Hardware-verified speaker full duplex | yes | reuse voice session behaviour |
-| Speech hold: release on short noise, empty transcript, STT error, native-onset-only spike | yes | reuse voice session; never leave the loop soft-paused > 6 s |
-| Held-input release in `finally` | yes | §12 |
-| `check:brand` 0 | yes | |
+| Behaviour                                                                                 | Keep?    | How                                                                                                                               |
+| ----------------------------------------------------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| AX candidate targeting (calculator-class precision)                                       | yes      | §12 AX targeting                                                                                                                  |
+| Speculative control preselect                                                             | replaced | by speculative partial runs §11.2                                                                                                 |
+| Idle persistent-motion filter                                                             | yes      | masks + diff threshold §8; ignore regions that change every frame for > 3 s while idle (blinking caret / clocks)                  |
+| 80 ms settler quiet window                                                                | replaced | 180 ms settle + fresh-frame wait §9.5                                                                                             |
+| ROI grounding cache                                                                       | no       | full-frame grounding + crosshair calibration                                                                                      |
+| Verified requested repeat                                                                 | yes      | cycle detection exempts repeats explicitly requested ("press 5 three times")                                                      |
+| Carry progress across task turns                                                          | yes      | shared ledger by construction                                                                                                     |
+| Target-swap pre-down guard                                                                | yes      | executor drops a `mouse_down`/`drag` whose target AX element changed identity since the attached frame (resend after fresh frame) |
+| Hardware-verified speaker full duplex                                                     | yes      | reuse voice session behaviour                                                                                                     |
+| Speech hold: release on short noise, empty transcript, STT error, native-onset-only spike | yes      | reuse voice session; never leave the loop soft-paused > 6 s                                                                       |
+| Held-input release in `finally`                                                           | yes      | §12                                                                                                                               |
+| `check:brand` 0                                                                           | yes      |                                                                                                                                   |
 
 ---
 
 ## 16. Acceptance
 
 ### 16.1 Unit / integration (vitest, no network)
+
 Fake model server (scripted streamed deltas, usage with cached tokens) + fake
 companion (UDS via existing transport test helpers, scripted frames and
 results). Required cases:
@@ -585,50 +604,97 @@ results). Required cases:
 14. Metrics counters all > 0 after a scripted session covering the above.
 
 ### 16.2 Real machine (local Mac, not M5)
+
 Install over `/Applications/Linger.app`; run with BYOK
 `http://192.168.10.118:3425/v1` model `gpu3-qwen4/qwen4-35b-a3b-ud-q4_k_xl`.
-* Snapshot counters `dualGearTurns, framesIngested, motionSamplesRecorded,
-  proactiveWatchChecks, speculativePrefetches` all > 0;
+
+- Snapshot counters `dualGearTurns, framesIngested, motionSamplesRecorded,
+proactiveWatchChecks, speculativePrefetches` all > 0;
   `activeProviderProfile = local-vllm`.
-* Old vs new on the same tasks (≥1 browser task, ≥1 Calculator task):
+- Old vs new on the same tasks (≥1 browser task, ≥1 Calculator task):
   firstActionMs, totalMs, cacheHitRatio from desktop logs.
-* Arena 13 tasks through the desktop execution path; report real score.
-* xAI Live voice end-to-end; settings page no error.
-* `pnpm check` green (incl. `check:brand`), `swift build` OK.
+- Arena 13 tasks through the desktop execution path; report real score.
+- xAI Live voice end-to-end; settings page no error.
+- `pnpm check` green (incl. `check:brand`), `swift build` OK.
 
 ---
 
 ## 17. Implementation split & order
 
-| Wave | Owner (fresh subagent, never read reference) | Scope | Depends on |
-| --- | --- | --- | --- |
-| 1a | Live Loop Engineer | `live/params, ledger, prompts, loop, slow-gear, history, cycle` + tests 2,3,6,7,8,9,10 (with fakes for model/executor/frames) | spec |
-| 1b | Perception & Model Engineer | `live/grammar, frames, triggers, model-client` + provider profile + tests 1,4,5,11 | spec |
-| 1c | Host & Executor Engineer | `live/companion-executor, host, metrics` + tests 12,13,14, linger wiring (`apps/desktop/src/main/skydive.ts` constructs `LiveSkydiveHost`) | spec (codes against interfaces in §2; integrates 1a/1b when ready) |
-| 2 | Coordinator | sync into linger, build, install locally, real-machine acceptance 16.2, arena | 1a–1c |
-| 3 | Removal Engineer | delete `planner-loop.ts`, `skydive-engine.ts`, `dual-gear-coordinator.ts`, `full-duplex-orchestrator.ts` and planner-only modules/tests; keep reusable modules; `pnpm check` green | 2 passes |
+| Wave | Owner (fresh subagent, never read reference) | Scope                                                                                                                                                                              | Depends on                                                         |
+| ---- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| 1a   | Live Loop Engineer                           | `live/params, ledger, prompts, loop, slow-gear, history, cycle` + tests 2,3,6,7,8,9,10 (with fakes for model/executor/frames)                                                      | spec                                                               |
+| 1b   | Perception & Model Engineer                  | `live/grammar, frames, triggers, model-client` + provider profile + tests 1,4,5,11                                                                                                 | spec                                                               |
+| 1c   | Host & Executor Engineer                     | `live/companion-executor, host, metrics` + tests 12,13,14, linger wiring (`apps/desktop/src/main/skydive.ts` constructs `LiveSkydiveHost`)                                         | spec (codes against interfaces in §2; integrates 1a/1b when ready) |
+| 2    | Coordinator                                  | sync into linger, build, install locally, real-machine acceptance 16.2, arena                                                                                                      | 1a–1c                                                              |
+| 3    | Removal Engineer                             | delete `planner-loop.ts`, `skydive-engine.ts`, `dual-gear-coordinator.ts`, `full-duplex-orchestrator.ts` and planner-only modules/tests; keep reusable modules; `pnpm check` green | 2 passes                                                           |
 
 Interface contracts between 1a/1b/1c (TypeScript, owned by 1a in
 `live/types.ts`, created first):
 
 ```ts
-interface LiveFrame { seq: number; ts: number; jpeg: Uint8Array; width: number; height: number;
-  companionSeq: number; frameGen: number; captureMonotonicMs?: number;
-  pointerMarker?: [number, number]; secureInput?: boolean; frontmostApp?: string }
-interface LiveCommand { verb: string; kind: "gui"|"overlay"|"reply"|"control";
-  args: Record<string, string|number|boolean|number[]>; raw: string }
-interface LiveActionResult { command: LiveCommand; ok: boolean; error?: string;
-  startedAt: number; finishedAt: number; landing?: [number, number] }
-interface LiveExecutor { execute(cmd: LiveCommand, frame: LiveFrame|undefined, signal: AbortSignal): Promise<LiveActionResult>;
-  releaseAll(): Promise<void>; beginTask(): void; endTask(): Promise<void> }
-interface LiveFrameSource { latest(): LiveFrame|undefined; waitFresh(afterTs: number, timeoutMs: number): Promise<{frame?: LiveFrame; fresh: boolean}>;
-  capture(): Promise<LiveFrame|undefined> }
-interface LiveModel { streamFast(m: ChatMessage[], s: AbortSignal): AsyncIterable<string>;
-  completeSlow(m: ChatMessage[], s: AbortSignal): Promise<{content: string; reasoning?: string; usage?: Usage; elapsedMs: number}>;
-  prefill(m: ChatMessage[], s: AbortSignal): Promise<void>; detectMaxModelLen(): Promise<number|undefined>;
-  readonly lastTtftMs?: number; readonly lastUsage?: Usage }
+interface LiveFrame {
+  seq: number;
+  ts: number;
+  jpeg: Uint8Array;
+  width: number;
+  height: number;
+  companionSeq: number;
+  frameGen: number;
+  captureMonotonicMs?: number;
+  pointerMarker?: [number, number];
+  secureInput?: boolean;
+  frontmostApp?: string;
+}
+interface LiveCommand {
+  verb: string;
+  kind: "gui" | "overlay" | "reply" | "control";
+  args: Record<string, string | number | boolean | number[]>;
+  raw: string;
+}
+interface LiveActionResult {
+  command: LiveCommand;
+  ok: boolean;
+  error?: string;
+  startedAt: number;
+  finishedAt: number;
+  landing?: [number, number];
+}
+interface LiveExecutor {
+  execute(
+    cmd: LiveCommand,
+    frame: LiveFrame | undefined,
+    signal: AbortSignal,
+  ): Promise<LiveActionResult>;
+  releaseAll(): Promise<void>;
+  beginTask(): void;
+  endTask(): Promise<void>;
+}
+interface LiveFrameSource {
+  latest(): LiveFrame | undefined;
+  waitFresh(
+    afterTs: number,
+    timeoutMs: number,
+  ): Promise<{ frame?: LiveFrame; fresh: boolean }>;
+  capture(): Promise<LiveFrame | undefined>;
+}
+interface LiveModel {
+  streamFast(m: ChatMessage[], s: AbortSignal): AsyncIterable<string>;
+  completeSlow(
+    m: ChatMessage[],
+    s: AbortSignal,
+  ): Promise<{
+    content: string;
+    reasoning?: string;
+    usage?: Usage;
+    elapsedMs: number;
+  }>;
+  prefill(m: ChatMessage[], s: AbortSignal): Promise<void>;
+  detectMaxModelLen(): Promise<number | undefined>;
+  readonly lastTtftMs?: number;
+  readonly lastUsage?: Usage;
+}
 ```
-
 
 ---
 
@@ -640,27 +706,27 @@ non-hold local STT).
 
 ### 18.1 Periodic Mid-Speech Sliding-Window Partial STT (650 ms)
 
-* While `vad.isActive` during an utterance on the local STT track (with
+- While `vad.isActive` during an utterance on the local STT track (with
   `sttAdapter` configured and `!untilRelease`), the voice controller samples the
   accumulated utterance PCM buffer every **650 ms** of active speech once
   `voicedMs >= minVoicedMs` (without waiting for a 380 ms breath pause).
-* Concurrency & cancellation:
-  * Starting a new sliding-window (or `speculative_pause`) STT request aborts
+- Concurrency & cancellation:
+  - Starting a new sliding-window (or `speculative_pause`) STT request aborts
     any previous still-in-flight speculative STT request (`AbortController`).
-  * Continuing to speak (`speech_resumed` or subsequent voiced chunks) must
+  - Continuing to speak (`speech_resumed` or subsequent voiced chunks) must
     **not** abort an in-flight sliding-window STT request; it is only superseded
     by the next 650 ms window, spoken stop, audio clear, or final utterance
     completion.
-  * **Full-utterance finalization guard**: each speculative STT request records
+  - **Full-utterance finalization guard**: each speculative STT request records
     the byte length of the PCM snapshot it transcribed (`pcmByteLength`). When
     the utterance ends with `finalPcm`, final dispatch may reuse an in-flight or
     completed speculative transcript **only** when
     `pending.pcmByteLength === finalPcm.byteLength`; otherwise it aborts any
     in-flight partial request and transcribes the full `finalPcm` so trailing
     words are never truncated.
-* Partial-transcript delta throttling in `LiveTriggerRouter`:
-  * Keep filler stripping, `min_chars >= 3`, and per-utterance cap `5`.
-  * After the first speculative trigger in an utterance, subsequent non-instant
+- Partial-transcript delta throttling in `LiveTriggerRouter`:
+  - Keep filler stripping, `min_chars >= 3`, and per-utterance cap `5`.
+  - After the first speculative trigger in an utterance, subsequent non-instant
     speculative triggers require at least **4 characters of net change**
     (length growth `>= 4` or character edit distance `>= 4` on the normalized
     filler-stripped text) relative to the last triggered partial in the same
@@ -668,39 +734,39 @@ non-hold local STT).
 
 ### 18.2 Silero Neural VAD with Automatic `EnergyVAD` Fallback
 
-* Local voice activity detection uses **Silero VAD** (`16 kHz`, `512`-sample /
+- Local voice activity detection uses **Silero VAD** (`16 kHz`, `512`-sample /
   `32 ms` frames, speech probability hysteresis `onset >= 0.50`,
   `offset >= 0.35`, anti-aliased resampling when input PCM is `24 kHz` or
   another rate) to separate human speech from mechanical keyboard typing, mouse
   clicks, and ambient room noise.
-* Native binding discovery:
-  * Auto-load Linger's ABI-stable N-API `@livekit/local-inference` Silero
+- Native binding discovery:
+  - Auto-load Linger's ABI-stable N-API `@livekit/local-inference` Silero
     binding (`createVad()`, `VAD_WINDOW_SAMPLES === 512`) from injected factory,
     workspace `node_modules`, or Linger's installed model-package directories
     (`~/.simplexai/instances/desktop/data/agent/models/node_modules/@livekit/local-inference-<triple>`
     and `~/.linger-canary/instances/desktop/data/agent/models/node_modules/@livekit/local-inference-<triple>`,
     plus `SIMPLEXAI_HOME` override and Windows `%USERPROFILE%` equivalent).
-  * Warm-check with one silent 512-sample frame on open. If the native binding
+  - Warm-check with one silent 512-sample frame on open. If the native binding
     is absent or throws at load or prediction time, log one warning and
     transparently fall back to `EnergyVAD` so voice startup never blocks or
     fails.
-* Barge-in noise immunity:
-  * When `SileroVAD` is active (`vadBackend === "silero"`), local barge-in and
+- Barge-in noise immunity:
+  - When `SileroVAD` is active (`vadBackend === "silero"`), local barge-in and
     voiced-sample accumulation require neural speech confirmation (not raw dBFS
     amplitude spikes alone), preventing keyboard clacks from false-interrupting
     active tasks or TTS playback.
-
 
 ---
 
 ## 19. 11-Module Parity Delta (P0 & P1 Alignment)
 
 ### 19.1 Module 6 — Non-Protected Visible Window Delivery in `drive` Mode & Monotonic Timestamps (P0)
-* Every `computer.commands` payload emitted by `CompanionExecutor` carries
+
+- Every `computer.commands` payload emitted by `CompanionExecutor` carries
   `input_capture_monotonic_ms`, `input_capture_ntp_ms`, and `batch_seq` from the
   latest `media.frame.meta`, refreshing metadata before retrying on
   `stale_context` and after `open_app` / `open_url`.
-* In macOS Swift `InputAndSafetyMonitor`, when `mode == .drive` and
+- In macOS Swift `InputAndSafetyMonitor`, when `mode == .drive` and
   `input_capture_pid == nil` (`inputPID == nil` / `captured == nil`,
   `preferredPID == nil`), coordinate `click` / `double`, `move`, `scroll`, and
   `drag` targeting any visible top-most window (`SharedPointer.foreground`) whose
@@ -711,39 +777,42 @@ non-hold local STT).
   captured-PID matching remains unchanged.
 
 ### 19.2 Module 10 — Text-Only Replies by Default & `xai-live` Silero Barge-In Gate (P0)
-* `spokenRepliesEnabled` defaults to **`false`**.
-* Whenever `spokenRepliesEnabled === false`:
-  * `say` and `done` replies render strictly as text in the floating capsule /
+
+- `spokenRepliesEnabled` defaults to **`false`**.
+- Whenever `spokenRepliesEnabled === false`:
+  - `say` and `done` replies render strictly as text in the floating capsule /
     bubble (`speak: false`) and never invoke local TTS synthesis.
-  * `LiveSkydiveHost` suppresses all downlink TTS / Realtime (`xai-live`,
+  - `LiveSkydiveHost` suppresses all downlink TTS / Realtime (`xai-live`,
     OpenAI Realtime, Gemini Live) PCM playback chunks (`onSendTtsPcmChunk`),
     keeping replies text-only.
-* In `VoiceSessionController.handleMicPcm16`, the `xai-live` branch's local
+- In `VoiceSessionController.handleMicPcm16`, the `xai-live` branch's local
   `user_barge_in` / `audio.clear` trigger is gated by `SileroVAD` neural speech
   confirmation when `vadBackend === "silero"` (plus the `+8 dB` speaker boost if
   audio is playing), automatically falling back to the energy threshold only
   when `vadBackend === "energy"`.
 
 ### 19.3 Module 11 — Fast/Slow Temperature & `local-vllm` Dual Thinking Hints (P1)
-* `streamFast` sends `temperature: 0.1` and `enable_thinking: false` (no
+
+- `streamFast` sends `temperature: 0.1` and `enable_thinking: false` (no
   `reasoning_effort`).
-* `completeSlow` sends `temperature: 0.2`, and on `local-vllm` / `polystrata`
+- `completeSlow` sends `temperature: 0.2`, and on `local-vllm` / `polystrata`
   profiles sends **both** `chat_template_kwargs: { enable_thinking: true }` and
   `reasoning_effort: "low"`. If an endpoint rejects `reasoning_effort` (HTTP
   400), `LiveModelClient` retries once without `reasoning_effort`.
 
 ### 19.4 Module 3 — Shell Directive Alias `run_bash` (P1)
-* `parseShellDirective` accepts both `run_shell <cmd>` and `run_bash <cmd>` (and
+
+- `parseShellDirective` accepts both `run_shell <cmd>` and `run_bash <cmd>` (and
   tool-round cap sanitization strips either prefix).
 
 ### 19.5 Module 7 — Slow-Gear Shell Probe Destructive Blacklist (P1)
-* `ReadOnlyProbeExecutor` blocks catastrophic destructive shell commands
+
+- `ReadOnlyProbeExecutor` blocks catastrophic destructive shell commands
   (`rm -rf /` or `~`, `mkfs*`, raw device `dd ... of=/dev/...`,
   `diskutil erase*`, `shutdown` / `reboot` / `halt` / `poweroff`, fork bombs)
   with `blocked: true, reason: "dangerous_shell_command"`, while allowing
   normal file/directory inspection, searches, and Python/Node/shell calculations
   under the `30 s` timeout and `16 KB` stdout/stderr cap.
-
 
 ---
 
@@ -753,52 +822,55 @@ Pure TypeScript `packages/core/src/live/*` additions; no new user toggles or
 Swift companion changes.
 
 ### 20.1 Single Active-Display 1:1 Capture & Multi-Monitor Navigation
-* **`live/types.ts` & `live/frames.ts`**:
-  * Every attached frame represents a 1:1 full screenshot of the currently
+
+- **`live/types.ts` & `live/frames.ts`**:
+  - Every attached frame represents a 1:1 full screenshot of the currently
     active display (`displays?: readonly DisplayInfo[]`,
     `otherDisplayWindows?: readonly OtherDisplayWindowInfo[]`,
     `activeDisplayId?: number`,
     `activeDisplayRect?: readonly [number, number, number, number]`,
     `sourceWidth?: number`, `sourceHeight?: number`).
-* **`live/companion-executor.ts`**:
-  * Project target coordinates `(x, y)` 1:1 onto `active_display_rect` and set
+- **`live/companion-executor.ts`**:
+  - Project target coordinates `(x, y)` 1:1 onto `active_display_rect` and set
     `target.display = activeDisplayId`, supporting negative multi-monitor
     coordinates and mixed `2x`/`1x` backing scales.
-  * Support `switch_display <id>` and automatic display follow after
+  - Support `switch_display <id>` and automatic display follow after
     `open_app` / `open_url`.
-* **`live/prompts.ts`**:
-  * When multiple displays are connected, `resolutionNote` lists the other
+- **`live/prompts.ts`**:
+  - When multiple displays are connected, `resolutionNote` lists the other
     connected displays and visible window inventory, instructing the model to
     call `switch_display <id>` (or `open_app`) to bring another display into view.
 
 ### 20.2 Timed Key Hold (`hold_key KEY MS`) & Split `key_down` / `key_up`
-* **`live/grammar.ts`**:
-  * Support `hold_key KEY MS` (and 2-arg numeric tail aliases `hold KEY MS` and
+
+- **`live/grammar.ts`**:
+  - Support `hold_key KEY MS` (and 2-arg numeric tail aliases `hold KEY MS` and
     `press KEY MS`), clamping `MS` to `50..10_000 ms`.
-  * Support `key_down KEY` (alias `hold KEY`) and `key_up KEY` (alias
+  - Support `key_down KEY` (alias `hold KEY`) and `key_up KEY` (alias
     `release KEY`).
-  * Track `hold_key`, `key_down`, and `hold` in `LIVE_HELD_INPUT_VERBS`
+  - Track `hold_key`, `key_down`, and `hold` in `LIVE_HELD_INPUT_VERBS`
     (`liveHeldInputDelta` `+1` for `key_down`/`hold`, `-1` for
     `key_up`/`release`) so `finally` unconditionally sends `release all` on
     abort or error.
-* **`live/companion-executor.ts`**:
-  * `key_down KEY` / `hold KEY` -> sends `computer.commands` with
+- **`live/companion-executor.ts`**:
+  - `key_down KEY` / `hold KEY` -> sends `computer.commands` with
     `verb: "hold", args: [key]` and sets `#anyHeldDuringTask = true`.
-  * `key_up KEY` / `release KEY` -> sends `verb: "release", args: [key]`.
-  * `hold_key KEY MS` -> sends `hold KEY` (`#anyHeldDuringTask = true`), waits
+  - `key_up KEY` / `release KEY` -> sends `verb: "release", args: [key]`.
+  - `hold_key KEY MS` -> sends `hold KEY` (`#anyHeldDuringTask = true`), waits
     `MS` via an `AbortSignal`-interruptible local timer (waking immediately on
     cancellation), and in `finally` unconditionally sends `release KEY` (no
     second model round-trip).
-* **`live/prompts.ts`**:
-  * Document `hold_key KEY MS`, `key_down KEY`, and `key_up KEY` in the
+- **`live/prompts.ts`**:
+  - Document `hold_key KEY MS`, `key_down KEY`, and `key_up KEY` in the
     `[GEAR: REFLEX]` command reference.
 
 ### 20.3 Static-Screen Post-Hibernation Fresh Frame (`computer.inspect.request`)
-* When `SCStream` wakes from idle hibernation onto a static desktop, macOS
+
+- When `SCStream` wakes from idle hibernation onto a static desktop, macOS
   ScreenCaptureKit does not emit a new frame until either pixels change or an
   explicit `computer.inspect.request` (`{ request_id, tier: "standard" }`) is
   sent, which otherwise leaves `frame_gen` stale (`stale_display_frame`).
-* `LiveSkydiveHost` sends `computer.inspect.request` alongside `wakeCapture`
+- `LiveSkydiveHost` sends `computer.inspect.request` alongside `wakeCapture`
   whenever `frameStore.capture()` requests a fresh frame (e.g. initial task
   frame after `> 1.5 s` idle) AND whenever `CompanionExecutor` retries after
   `stale_display_frame` or `stale_context` (waiting up to `600 ms` for the new
@@ -811,31 +883,32 @@ Swift companion changes.
 ## 21. Real-Machine Hardening & Wave 3 Legacy Engine Removal
 
 ### 21.1 Actuator Lease Heartbeat & Late-Receipt Input Settlement (`live/companion-executor.ts`)
-* **Stable Lease ID & Proactive Heartbeat**:
-  * Use a stable per-session `leaseId` (`live-skydive-${sessionId}`) rather than
+
+- **Stable Lease ID & Proactive Heartbeat**:
+  - Use a stable per-session `leaseId` (`live-skydive-${sessionId}`) rather than
     incrementing `leaseId` across tasks on the same session.
-  * Before every GUI dispatch in `#executeGui` and `#executeHoldKey` (and on a
+  - Before every GUI dispatch in `#executeGui` and `#executeHoldKey` (and on a
     periodic `Math.max(1_000, Math.floor(leaseTtlMs / 3))` background timer
     while `#taskLease` is active), call `#ensureTaskLease()`:
-    * When `#taskLease` is active, call
+    - When `#taskLease` is active, call
       `leaseManager.heartbeat(taskLease.leaseId, taskLease.epoch)`; on success,
       update `#taskLease = res.lease` and re-send `session.lease` (same `epoch`,
       refreshed `expires_at_ms`) whenever the remaining wall-clock TTL was below
       `Math.min(20_000, Math.floor(leaseTtlMs * 0.4))`.
-    * When `#taskLease` is absent or `heartbeat` reports `LEASE_EXPIRED` /
+    - When `#taskLease` is absent or `heartbeat` reports `LEASE_EXPIRED` /
       `NO_ACTIVE_LEASE` / `STALE_LEASE_EPOCH`, acquire a fresh lease via
       `#acquireTaskLease(false)`.
-* **Late-Receipt & `releaseAll` Input Reservation Settlement (Zero Permanent Lockout)**:
-  * Maintain `#unsettledByCmdId: Map<string, { sessionId: string; releaseInput: () => void }>`
+- **Late-Receipt & `releaseAll` Input Reservation Settlement (Zero Permanent Lockout)**:
+  - Maintain `#unsettledByCmdId: Map<string, { sessionId: string; releaseInput: () => void }>`
     for every `cmdId` that reserved input via `leaseManager.reserveInput(...)`.
-  * If `#waitForReceipt` resolves early due to `AbortSignal` cancellation
+  - If `#waitForReceipt` resolves early due to `AbortSignal` cancellation
     (`settledByCompanion === false`), keep `cmdId` in `#unsettledByCmdId` so
     that when the companion's `computer.command.results` (with
     `code !== "effect_unknown"` and `code !== "command_result_timeout"`) or
     `computer.input.nack` subsequently arrives, `onCommandResult` /
     `onInputNack` immediately settles `releaseInput` and removes `cmdId` from
     both `#unsettledByCmdId` and `#unsettledInputsBySession`.
-  * In `endTask()`, whenever `this.hasUnsettledInput(sessionId)` is true (even
+  - In `endTask()`, whenever `this.hasUnsettledInput(sessionId)` is true (even
     if `#mouseHeld` and `#anyHeldDuringTask` were false, e.g. a click or wait
     was aborted mid-flight), invoke `releaseAll()`; once the companion confirms
     `release all` (`receipt.ok === true`) or disconnects (`onDisconnected()` /
@@ -844,7 +917,8 @@ Swift companion changes.
     blocked with `LEASE_HELD_BY_OTHER`.
 
 ### 21.2 macOS `.drive` Non-AX Keyboard Delivery, `press` Fence Error Classification & Calculator Backspace (`InputAndSafetyMonitor.swift`, `Guardian.swift`)
-* **Window-level `.drive` `type` fallback**: In `InputAndSafetyMonitor.swift`
+
+- **Window-level `.drive` `type` fallback**: In `InputAndSafetyMonitor.swift`
   `case "type":`, when `mode == .drive`, `cmd.element == nil`,
   `cmd.inputFocus == nil`, and the frontmost owner is non-Mail, non-protected,
   and non-secure (`!mail`, `!isPIDProtected(owner)`, `!secureInputChecker()`,
@@ -854,7 +928,7 @@ Swift companion changes.
   focused editable text field), deliver Unicode text via `postUnicodeText` over
   HID events with live validation (`canAct()`, `frontmostPIDProvider() == owner`,
   non-protected, non-secure).
-* **`press` pre-start error classification**: Validate every segment of `combo`
+- **`press` pre-start error classification**: Validate every segment of `combo`
   upfront via `KeyboardLayout.shared.resolveStroke` / `ModifierTracker.normalizeModifier`
   so `"unknown_key_combo"` is returned **only** for genuinely unknown key tokens.
   When `postKeyCombo` returns `.notStarted`, classify `beforeStart` accurately:
@@ -862,19 +936,19 @@ Swift companion changes.
   `frameFence.currentSnapshot().frameGen != snapshot.frameGen`, and
   `staleInput()` otherwise (so `CompanionExecutor` automatically refreshes frame
   metadata and retries instead of failing with a spurious `ERR(cancelled)`).
-* **Calculator digit-backspace exemption**: In `Guardian.swift`, exempt
+- **Calculator digit-backspace exemption**: In `Guardian.swift`, exempt
   `com.apple.calculator` digit-backspace buttons (`role == "AXButton"`) from
   `blocksUnapprovedInput` so Calculator digit editing (`⌫` labeled `"Delete"` /
   `"删除"`) is not treated as destructive file/account deletion.
 
 ### 21.3 Wave 3 Legacy Engine Removal
-* Delete legacy turn-based planner and wrapper modules:
+
+- Delete legacy turn-based planner and wrapper modules:
   `packages/core/src/engine/{skydive-engine,planner-loop,dual-gear-coordinator,full-duplex-orchestrator,tier0-resolver,instant-commands,single-activation,context-compactor,follow,streaming-emitter,item-editor,ui-progress,calculation,timed-key,app-launch}.ts`
   and all legacy planner-bound test files.
-* Retain only shared clean-room primitives consumed by `live/*` or public
+- Retain only shared clean-room primitives consumed by `live/*` or public
   contracts (`arbiter-types.ts`, `ax-candidate-selector.ts`,
   `full-duplex-tuning.ts`, `host-event-bus.ts`, `prompt-composer.ts`,
   `readonly-probes.ts`), wire `packages/cli/src/commands.ts` directly to
   `LiveSkydiveHost`, and ensure zero feature flags, zero tuning toggles, and
   zero legacy fallback paths remain anywhere in `linger-skydive` or `linger`.
-

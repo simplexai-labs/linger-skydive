@@ -16,12 +16,7 @@ Add `linger-skydive mcp` to Claude Code, Codex CLI, Cursor, or Antigravity MCP c
   "mcpServers": {
     "linger-skydive": {
       "command": "npx",
-      "args": [
-        "linger-skydive",
-        "mcp",
-        "--mode",
-        "drive"
-      ]
+      "args": ["linger-skydive", "mcp", "--mode", "drive"]
     }
   }
 }

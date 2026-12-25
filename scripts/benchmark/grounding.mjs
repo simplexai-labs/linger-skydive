@@ -140,8 +140,14 @@ export function cropJpegNorm1000(base64Jpeg, cxNorm, cyNorm, windowNorm = 280) {
   const y0N = Math.max(0, Math.min(1000 - windowNorm, cyNorm - half));
   const px0 = Math.max(0, Math.floor((x0N / 1000) * raw.width));
   const py0 = Math.max(0, Math.floor((y0N / 1000) * raw.height));
-  const pw = Math.max(16, Math.min(raw.width - px0, Math.round((windowNorm / 1000) * raw.width)));
-  const ph = Math.max(16, Math.min(raw.height - py0, Math.round((windowNorm / 1000) * raw.height)));
+  const pw = Math.max(
+    16,
+    Math.min(raw.width - px0, Math.round((windowNorm / 1000) * raw.width)),
+  );
+  const ph = Math.max(
+    16,
+    Math.min(raw.height - py0, Math.round((windowNorm / 1000) * raw.height)),
+  );
   const cropped = new Uint8Array(pw * ph * 4);
   for (let row = 0; row < ph; row += 1) {
     const srcStart = ((py0 + row) * raw.width + px0) * 4;
@@ -171,7 +177,12 @@ export async function groundWithRoiZoom(sample, adapter) {
   if (Math.max(sample.origW, sample.origH) < 2200) {
     return { ...stage1, roi_zoom_used: false };
   }
-  const crop = cropJpegNorm1000(sample.jpeg, stage1.grid[0], stage1.grid[1], 260);
+  const crop = cropJpegNorm1000(
+    sample.jpeg,
+    stage1.grid[0],
+    stage1.grid[1],
+    260,
+  );
   const stage2 = await ground(
     {
       instruction: sample.instruction,
@@ -218,7 +229,9 @@ async function runByokJsonl(args) {
     else if (a === "--roi-zoom") useRoiZoom = true;
   }
   if (!manifestPath || !modelName) {
-    throw new Error("Usage: grounding.mjs --byok --manifest <file.jsonl> --base-url <url> --model <id> [--roi-zoom]");
+    throw new Error(
+      "Usage: grounding.mjs --byok --manifest <file.jsonl> --base-url <url> --model <id> [--roi-zoom]",
+    );
   }
   const adapter = new OpenAICompatibleModelAdapter({
     baseUrl,
@@ -250,7 +263,9 @@ async function runByokJsonl(args) {
     }
     total += 1;
     if (hit) hits += 1;
-    process.stdout.write(`${JSON.stringify({ id: item.id ?? total, hit, ...out })}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ id: item.id ?? total, hit, ...out })}\n`,
+    );
   }
   process.stderr.write(
     `[grounding-summary] hits=${String(hits)}/${String(total)} (${total > 0 ? ((hits / total) * 100).toFixed(1) : "0.0"}%) roi_zoom=${String(useRoiZoom)}\n`,

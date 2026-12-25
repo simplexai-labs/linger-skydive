@@ -217,7 +217,10 @@ export function tryLoadSileroVadBinding(
   if (target) {
     const explicitSimplexHome = options.simplexHome?.trim();
     if (explicitSimplexHome) {
-      for (const p of expandSimplexHomeCandidates(explicitSimplexHome, target)) {
+      for (const p of expandSimplexHomeCandidates(
+        explicitSimplexHome,
+        target,
+      )) {
         pushCandidate(p);
       }
     }
@@ -283,7 +286,10 @@ const RESAMPLE_24K_TO_16K_CUTOFF = 0.29;
 const RESAMPLE_24K_TO_16K_HALF_WIDTH = 12;
 const RESAMPLE_24K_TO_16K_OVERLAP = RESAMPLE_24K_TO_16K_HALF_WIDTH * 2;
 
-function buildBlackmanSincKernel(offset: number, halfWidth: number): Float64Array {
+function buildBlackmanSincKernel(
+  offset: number,
+  halfWidth: number,
+): Float64Array {
   const length = halfWidth * 2 + 1;
   const kernel = new Float64Array(length);
   let sum = 0;

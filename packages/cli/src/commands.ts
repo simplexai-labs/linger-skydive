@@ -224,7 +224,11 @@ export async function runDemo(
     // Drive mode check: serial GUI execution with receipt ack
     engine.updateSetting("mode", "drive");
     engine.setModelAdapter(
-      fastOrSlow(["move 300 300", "click 500 400 left", 'done "Drive complete"']),
+      fastOrSlow([
+        "move 300 300",
+        "click 500 400 left",
+        'done "Drive complete"',
+      ]),
     );
 
     const driveResult = await engine.runTurn("execute drive actions");
@@ -422,7 +426,9 @@ export function parseServeOptions(
       i += 1;
     } else if (arg === "--launch-win") {
       if (!next || next.startsWith("--"))
-        throw new Error("--launch-win requires a Windows helper executable path");
+        throw new Error(
+          "--launch-win requires a Windows helper executable path",
+        );
       launchWinHelper = next;
       i += 1;
     } else if (arg === "--vision") {

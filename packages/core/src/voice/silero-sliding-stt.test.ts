@@ -5,7 +5,10 @@ import path from "node:path";
 import * as jpegJs from "jpeg-js";
 import { describe, expect, it } from "vitest";
 import { LiveSkydiveHost } from "../live/host.js";
-import { computePartialNetCharChange, LiveTriggerRouter } from "../live/triggers.js";
+import {
+  computePartialNetCharChange,
+  LiveTriggerRouter,
+} from "../live/triggers.js";
 import type {
   ChatMessage,
   LiveModel,
@@ -836,7 +839,9 @@ describe("Spec §18: Periodic 650 ms Sliding-Window Partial STT & Silero Neural 
     // Also verify SileroVAD + LiveSkydiveHost auto-discover the real native binding with vadBackend === "silero".
     const sileroVad = new SileroVAD(model!, { sampleRate: 24_000 });
     expect(await sileroVad.warmCheck()).toBe(true);
-    const silenceEvents = await sileroVad.pushAsync(makeSilencePcm16(80, 24_000));
+    const silenceEvents = await sileroVad.pushAsync(
+      makeSilencePcm16(80, 24_000),
+    );
     expect(silenceEvents).toEqual([]);
     sileroVad.close();
 

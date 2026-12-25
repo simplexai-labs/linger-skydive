@@ -56,9 +56,9 @@ Evaluated head to head against [`walidboulanouar/freefall`](https://github.com/w
 ## Quickstart
 
 |                    | **Option 1: Inside [Linger Desktop](https://github.com/simplexai-labs/linger)** _(Recommended · **Coming Soon**)_       | **Option 2: Standalone CLI / Embed (`@linger-skydive/core`)** _(Available Today)_ |
-| :----------------- | :---------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------ |
-| **Experience**     | **Zero compilation** — pre-signed `.app` bundle, guided macOS permission cards, shared memory & approval cards          | Build locally with `Node >= 22`, `pnpm`, and Swift (`xcode-select --install`)   |
-| **Models & Voice** | One-click local **Qwen4-35B-A3B** ([PolyStrata](https://github.com/simplexai-labs/PolyStrata)) / BYOK + voice key reuse | Connect any OpenAI-compatible VLM, OpenAI, Anthropic, Gemini, or Codex CLI      |
+| :----------------- | :---------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------- |
+| **Experience**     | **Zero compilation** — pre-signed `.app` bundle, guided macOS permission cards, shared memory & approval cards          | Build locally with `Node >= 22`, `pnpm`, and Swift (`xcode-select --install`)     |
+| **Models & Voice** | One-click local **Qwen4-35B-A3B** ([PolyStrata](https://github.com/simplexai-labs/PolyStrata)) / BYOK + voice key reuse | Connect any OpenAI-compatible VLM, OpenAI, Anthropic, Gemini, or Codex CLI        |
 
 ### Option 1: Linger Desktop (Recommended · Coming Soon)
 

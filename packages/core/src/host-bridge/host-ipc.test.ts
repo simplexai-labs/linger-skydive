@@ -14,9 +14,18 @@ import {
 function sendHostRpc(
   socketPath: string,
   token: string,
-  requests: readonly { id: string; method: string; params?: Record<string, unknown> }[],
+  requests: readonly {
+    id: string;
+    method: string;
+    params?: Record<string, unknown>;
+  }[],
 ): Promise<{
-  responses: Array<{ id: string | null; ok: boolean; result?: unknown; error?: string }>;
+  responses: Array<{
+    id: string | null;
+    ok: boolean;
+    result?: unknown;
+    error?: string;
+  }>;
   events: Array<{ event: string; data: unknown }>;
 }> {
   return new Promise((resolve, reject) => {
@@ -198,16 +207,16 @@ describe("thin-host provision, host-ipc, and latency tuning", () => {
     const script = [
       'const rl = require("node:readline").createInterface({ input: process.stdin });',
       'rl.once("line", (line) => {',
-      '  const hello = JSON.parse(line);',
+      "  const hello = JSON.parse(line);",
       '  process.stdout.write(JSON.stringify({ id: "h-1", seq: 1, ts: Date.now(), type: "auth", data: { token: hello.token, pid: process.pid, protocol_version: 1, app_version: "0.1.0", platform: process.platform, capabilities: ["private_stdio"] } }) + "\\n");',
-      '  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);',
-      '  const hdr = Buffer.alloc(4 + 13);',
-      '  hdr.writeUInt32BE(13 + jpeg.length, 0);',
-      '  hdr.writeUInt8(1, 4);',
-      '  hdr.writeDoubleBE(Date.now(), 5);',
-      '  hdr.writeUInt32BE(7, 13);',
-      '  process.stdout.write(Buffer.concat([hdr, jpeg]));',
-      '});',
+      "  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);",
+      "  const hdr = Buffer.alloc(4 + 13);",
+      "  hdr.writeUInt32BE(13 + jpeg.length, 0);",
+      "  hdr.writeUInt8(1, 4);",
+      "  hdr.writeDoubleBE(Date.now(), 5);",
+      "  hdr.writeUInt32BE(7, 13);",
+      "  process.stdout.write(Buffer.concat([hdr, jpeg]));",
+      "});",
     ].join("\n");
 
     const transport = new StdioCompanionTransport({

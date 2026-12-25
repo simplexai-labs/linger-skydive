@@ -44,10 +44,15 @@ export interface VoiceTriageMetricsSnapshot {
   readonly stop: number;
   readonly drop: number;
   readonly steer: number;
+  readonly soft_steer: number;
+  readonly hard_steer: number;
   readonly new_task: number;
   readonly holdCount: number;
   readonly holdBypassCount: number;
   readonly holdDurationP95Ms: number;
+  readonly speechGateQueuedCount: number;
+  readonly speechGateStallMsP95: number;
+  readonly partialStopLatencyMs?: number;
 }
 
 export interface FullDuplexRuntimeSnapshot extends Readonly<LiveCounters> {
@@ -74,6 +79,9 @@ export interface FullDuplexRuntimeSnapshot extends Readonly<LiveCounters> {
   readonly vaultRecordCount: number;
   readonly prefixLedgerMessages: number;
   readonly vadBackend?: VoiceVadBackend;
+  readonly speechGateQueuedCount: number;
+  readonly speechGateStallMsP95: number;
+  readonly partialStopLatencyMs?: number;
   readonly voiceTriage: VoiceTriageMetricsSnapshot;
 }
 
@@ -118,10 +126,19 @@ export class LiveMetrics implements LiveMetricsSink {
   #framesDeduped = 0;
   #onsetAnchorsLocked = 0;
   #failoverSwitches = 0;
-  #voiceTriageCounts = { stop: 0, drop: 0, steer: 0, new_task: 0 };
+  #voiceTriageCounts = {
+    stop: 0,
+    drop: 0,
+    soft_steer: 0,
+    hard_steer: 0,
+    new_task: 0,
+  };
   #speechHoldCount = 0;
   #speechHoldBypassCount = 0;
   #speechHoldDurationsMs: number[] = [];
+  #speechGateQueuedCount = 0;
+  #speechGateStallDurationsMs: number[] = [];
+  #lastPartialStopLatencyMs: number | undefined;
   #providerProfile: () => ProviderProfileKey;
   #ledgerStats: () => LiveMetricsLedgerView | undefined;
   readonly #targetOs: LiveMetricsTargetOs;
@@ -140,9 +157,7 @@ export class LiveMetrics implements LiveMetricsSink {
   }
 
   /** Late binding: the ledger and model may be created after the sink. */
-  bind(
-    options: Omit<LiveMetricsOptions, "targetOs" | "vaultEnabled">,
-  ): void {
+  bind(options: Omit<LiveMetricsOptions, "targetOs" | "vaultEnabled">): void {
     if (options.providerProfile) {
       this.#providerProfile = options.providerProfile;
     }
@@ -211,8 +226,18 @@ export class LiveMetrics implements LiveMetricsSink {
   }
 
   recordVoiceTriage(
-    decision: "stop" | "drop" | "steer" | "new_task",
+    decision:
+      | "stop"
+      | "drop"
+      | "soft_steer"
+      | "hard_steer"
+      | "steer"
+      | "new_task",
   ): void {
+    if (decision === "steer") {
+      this.#voiceTriageCounts.hard_steer += 1;
+      return;
+    }
     this.#voiceTriageCounts[decision] += 1;
   }
 
@@ -232,14 +257,42 @@ export class LiveMetrics implements LiveMetricsSink {
     if (Number.isFinite(by) && by > 0) this.#speechHoldBypassCount += by;
   }
 
-  #computeSpeechHoldP95Ms(): number {
-    if (this.#speechHoldDurationsMs.length === 0) return 0;
-    const sorted = [...this.#speechHoldDurationsMs].sort((a, b) => a - b);
+  recordSpeechGateQueued(by = 1): void {
+    if (Number.isFinite(by) && by > 0) this.#speechGateQueuedCount += by;
+  }
+
+  recordSpeechGateStallDuration(ms: number): void {
+    if (!Number.isFinite(ms) || ms < 0) return;
+    this.#speechGateStallDurationsMs.push(Math.round(ms));
+    if (this.#speechGateStallDurationsMs.length > 128) {
+      this.#speechGateStallDurationsMs.splice(
+        0,
+        this.#speechGateStallDurationsMs.length - 128,
+      );
+    }
+  }
+
+  recordPartialStopLatency(ms: number): void {
+    if (!Number.isFinite(ms) || ms < 0) return;
+    this.#lastPartialStopLatencyMs = Math.round(ms);
+  }
+
+  #computeP95Ms(samples: readonly number[]): number {
+    if (samples.length === 0) return 0;
+    const sorted = [...samples].sort((a, b) => a - b);
     const idx = Math.min(
       sorted.length - 1,
       Math.max(0, Math.ceil(sorted.length * 0.95) - 1),
     );
     return sorted[idx] ?? 0;
+  }
+
+  #computeSpeechHoldP95Ms(): number {
+    return this.#computeP95Ms(this.#speechHoldDurationsMs);
+  }
+
+  #computeSpeechGateStallP95Ms(): number {
+    return this.#computeP95Ms(this.#speechGateStallDurationsMs);
   }
 
   counter(name: LiveCounterName): number {
@@ -271,10 +324,19 @@ export class LiveMetrics implements LiveMetricsSink {
     this.#framesDeduped = 0;
     this.#onsetAnchorsLocked = 0;
     this.#failoverSwitches = 0;
-    this.#voiceTriageCounts = { stop: 0, drop: 0, steer: 0, new_task: 0 };
+    this.#voiceTriageCounts = {
+      stop: 0,
+      drop: 0,
+      soft_steer: 0,
+      hard_steer: 0,
+      new_task: 0,
+    };
     this.#speechHoldCount = 0;
     this.#speechHoldBypassCount = 0;
     this.#speechHoldDurationsMs = [];
+    this.#speechGateQueuedCount = 0;
+    this.#speechGateStallDurationsMs = [];
+    this.#lastPartialStopLatencyMs = undefined;
   }
 
   snapshot(): FullDuplexRuntimeSnapshot {
@@ -350,14 +412,28 @@ export class LiveMetrics implements LiveMetricsSink {
       vaultRecordCount: vaultRecords,
       prefixLedgerMessages: ledgerMessages,
       ...(vadBackend !== undefined ? { vadBackend } : {}),
+      speechGateQueuedCount: this.#speechGateQueuedCount,
+      speechGateStallMsP95: this.#computeSpeechGateStallP95Ms(),
+      ...(this.#lastPartialStopLatencyMs !== undefined
+        ? { partialStopLatencyMs: this.#lastPartialStopLatencyMs }
+        : {}),
       voiceTriage: {
         stop: this.#voiceTriageCounts.stop,
         drop: this.#voiceTriageCounts.drop,
-        steer: this.#voiceTriageCounts.steer,
+        steer:
+          this.#voiceTriageCounts.soft_steer +
+          this.#voiceTriageCounts.hard_steer,
+        soft_steer: this.#voiceTriageCounts.soft_steer,
+        hard_steer: this.#voiceTriageCounts.hard_steer,
         new_task: this.#voiceTriageCounts.new_task,
         holdCount: this.#speechHoldCount,
         holdBypassCount: this.#speechHoldBypassCount,
         holdDurationP95Ms: this.#computeSpeechHoldP95Ms(),
+        speechGateQueuedCount: this.#speechGateQueuedCount,
+        speechGateStallMsP95: this.#computeSpeechGateStallP95Ms(),
+        ...(this.#lastPartialStopLatencyMs !== undefined
+          ? { partialStopLatencyMs: this.#lastPartialStopLatencyMs }
+          : {}),
       },
     };
   }

@@ -1018,7 +1018,11 @@ export class CodexAppServerClient {
       const start = params.updateTurnId
         ? this.request(
             "turn/steer",
-            { threadId, expectedTurnId: params.updateTurnId, input: steerInput },
+            {
+              threadId,
+              expectedTurnId: params.updateTurnId,
+              input: steerInput,
+            },
             5000,
           ).then(
             (raw) => {

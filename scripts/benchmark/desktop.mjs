@@ -78,8 +78,7 @@ export function desktopAction(cmd, width, height) {
       return { verb, at: pos(cmd.target) };
     case "click":
     case "double": {
-      const button =
-        typeof args[2] === "string" ? args[2] : "left";
+      const button = typeof args[2] === "string" ? args[2] : "left";
       const count = cmd.click_count ?? (verb === "double" ? 2 : 1);
       requireState(
         ["left", "right", "middle"].includes(button) &&
@@ -214,7 +213,9 @@ export async function desktopEpisode({
       height: v.shotH,
       scale: 1,
       active_display_rect: [0, 0, w, h],
-      displays: [{ display_id: 1, rect: [0, 0, w, h], scale: 1, is_active: true }],
+      displays: [
+        { display_id: 1, rect: [0, 0, w, h], scale: 1, is_active: true },
+      ],
       cursor: v.cursor ?? { x: w / 2, y: h / 2 },
       capture_pid: 1,
       capture_bundle_id: "osworld.desktop",
@@ -408,8 +409,7 @@ function makeSmokeJpegBase64(width, height, accentX) {
   for (let y = 0; y < height; y += 1) {
     for (let x = 0; x < width; x += 1) {
       const i = (y * width + x) * 4;
-      const inBox =
-        x >= accentX && x < accentX + 120 && y >= 240 && y < 320;
+      const inBox = x >= accentX && x < accentX + 120 && y >= 240 && y < 320;
       rgba[i] = inBox ? 46 : 24;
       rgba[i + 1] = inBox ? 160 : 30;
       rgba[i + 2] = inBox ? 230 : 42;
@@ -452,7 +452,8 @@ export async function runDesktopSmoke() {
   const result = await desktopEpisode({
     initial: {
       ...initialFrame,
-      instruction: "Click the blue primary button in the center of the Ubuntu desktop",
+      instruction:
+        "Click the blue primary button in the center of the Ubuntu desktop",
     },
     model: scriptedModel,
     maxSteps: 6,
@@ -504,7 +505,7 @@ if (
     })
     .catch((err) => {
       process.stderr.write(
-        `${err instanceof Error ? err.stack ?? err.message : String(err)}\n`,
+        `${err instanceof Error ? (err.stack ?? err.message) : String(err)}\n`,
       );
       process.exitCode = 1;
     });

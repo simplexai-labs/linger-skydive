@@ -312,8 +312,12 @@ export function buildProvisionVoiceConfig(
   const tts = payload.speech.tts
     ? new OpenAiCompatibleTtsAdapter({
         baseUrl: payload.speech.tts.baseUrl,
-        ...(payload.speech.tts.model ? { model: payload.speech.tts.model } : {}),
-        ...(payload.speech.tts.voice ? { voice: payload.speech.tts.voice } : {}),
+        ...(payload.speech.tts.model
+          ? { model: payload.speech.tts.model }
+          : {}),
+        ...(payload.speech.tts.voice
+          ? { voice: payload.speech.tts.voice }
+          : {}),
         ...(payload.speech.tts.apiKey
           ? { apiKey: payload.speech.tts.apiKey }
           : {}),
@@ -366,7 +370,9 @@ export function buildProvisionVoiceConfig(
     handsFree: Boolean(stt),
     ...(stt ? { sttAdapter: stt } : {}),
     ...(tts ? { ttsAdapter: tts } : {}),
-    ...(!stt ? { configError: "Local SenseVoice STT sidecar is not running." } : {}),
+    ...(!stt
+      ? { configError: "Local SenseVoice STT sidecar is not running." }
+      : {}),
     neuralVadFactory,
   };
 }

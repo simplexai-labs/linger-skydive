@@ -34,6 +34,7 @@ from email.parser import BytesParser
 from email.policy import default as email_default
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import threading
 
 DEFAULT_ROOT = Path.home() / ".linger-skydive"
 SENSEVOICE_URLS = (
@@ -262,6 +263,24 @@ def decode_wav_float32_mono(wav_bytes: bytes):
         return samples, sr
 
 
+def trim_edge_silence_float32(samples, sr: int, rel_thresh: float = 0.04, abs_floor: float = 0.008, pad_ms: int = 25):
+    import numpy as np
+
+    if len(samples) == 0:
+        return samples
+    peak = float(np.max(np.abs(samples)))
+    if peak < abs_floor:
+        return samples
+    thresh = max(abs_floor, min(0.025, peak * rel_thresh))
+    idx = np.flatnonzero(np.abs(samples) >= thresh)
+    if len(idx) == 0:
+        return samples
+    pad = max(1, int(sr * pad_ms / 1000))
+    start = max(0, int(idx[0]) - pad)
+    end = min(len(samples), int(idx[-1]) + pad + 1)
+    return samples[start:end]
+
+
 def resample_float32(samples, src_sr: int, dst_sr: int):
     import numpy as np
 
@@ -411,6 +430,7 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
         num_threads=min(4, os.cpu_count() or 2),
         provider="cpu",
     )
+    decode_lock = threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -418,11 +438,14 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
 
         def _send_json(self, code: int, payload: dict) -> None:
             raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def _send_bytes(
             self,
@@ -431,14 +454,17 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
             content_type: str,
             extra_headers: dict[str, str] | None = None,
         ) -> None:
-            self.send_response(code)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(payload)))
-            if extra_headers:
-                for k, v in extra_headers.items():
-                    self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(payload)
+            try:
+                self.send_response(code)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(payload)))
+                if extra_headers:
+                    for k, v in extra_headers.items():
+                        self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def do_GET(self):
             if self.path.rstrip("/") in ("", "/health", "/v1/models"):
@@ -503,12 +529,12 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
                     else body
                 )
                 samples, sr = decode_wav_float32_mono(wav_bytes)
-                samples_16k = resample_float32(samples, sr, 16000)
 
                 if route == "/v1/audio/vad":
                     if not has_vad:
                         self._send_json(503, {"error": "silero_vad_model_missing"})
                         return
+                    samples_16k = resample_float32(samples, sr, 16000)
                     segments = run_silero_vad_segments(sherpa_onnx, vad_path, samples_16k)
                     self._send_json(
                         200,
@@ -516,11 +542,16 @@ def run_server(root: Path, host: str, port: int, explicit_model_dir: str = "") -
                     )
                     return
 
-                stream = recognizer.create_stream()
-                stream.accept_waveform(16000, samples_16k)
-                recognizer.decode_stream(stream)
-                text = re.sub(r"<\|[^|]+\|>", "", stream.result.text).strip()
+                trimmed_samples = trim_edge_silence_float32(samples, sr)
+                with decode_lock:
+                    stream = recognizer.create_stream()
+                    stream.accept_waveform(sr, trimmed_samples)
+                    recognizer.decode_stream(stream)
+                    raw_text = stream.result.text
+                text = re.sub(r"<\|[^|]+\|>", "", raw_text).strip()
                 self._send_json(200, {"text": text})
+            except (BrokenPipeError, ConnectionResetError):
+                return
             except Exception as exc:
                 self._send_json(500, {"error": str(exc)})
 

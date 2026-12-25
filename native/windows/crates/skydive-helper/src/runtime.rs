@@ -739,6 +739,7 @@ pub fn run(
         "turn_cancel",
         "hold_epoch",
         "speech_hold_v2",
+        "speech_gate_ts_v1",
     ]);
     w.send(
         "auth",

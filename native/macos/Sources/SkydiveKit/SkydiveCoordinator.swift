@@ -221,6 +221,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
     private var sessionId: String?
     private var hasGuardianBinding = false
     private var hasSpeechHoldV2 = false
+    private var hasTsSpeechGate = false
     private var hasPartialStop = false
     private var speechStop = SpeechStopWindow()
     #if SKYDIVE_VOICE_LAB
@@ -479,6 +480,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         hostMicrophone.cancelStart()
         hasGuardianBinding = false
         hasSpeechHoldV2 = false
+        hasTsSpeechGate = false
         hasPartialStop = false
         speechStop = SpeechStopWindow()
         actuatorLease = SessionActuatorLease()
@@ -521,6 +523,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                 self.stateLock.withLock {
                     self.resetSessionLocked()
                     self.hasSpeechHoldV2 = false
+                    self.hasTsSpeechGate = false
                     self.voicePrivacy.revokeTextOnly()
                 }
                 self.settingsChannel?.state(visible: false, working: false, returning: false, sessionReady: false)
@@ -1330,10 +1333,13 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         switch vadEvent {
         case .speechStarted:
             var releaseStatus: CommandResultCode?
-            commandExecutor.bumpHoldEpochForSpeechOnset(
-                sequence: eventSeq, awaitAcknowledgement: stateLock.withLock { hasSpeechHoldV2 },
-                monotonicMs: monoMs, onUncertainRelease: { releaseStatus = $0 }
-            )
+            let tsSpeechGate = stateLock.withLock { hasTsSpeechGate }
+            if !tsSpeechGate {
+                commandExecutor.bumpHoldEpochForSpeechOnset(
+                    sequence: eventSeq, awaitAcknowledgement: stateLock.withLock { hasSpeechHoldV2 },
+                    monotonicMs: monoMs, onUncertainRelease: { releaseStatus = $0 }
+                )
+            }
             var onset: [String: JSONValue] = [
                 "seq": .int(Int64(eventSeq)), "monotonic_ms": .double(monoMs),
             ]
@@ -1360,7 +1366,9 @@ public final class SkydiveCoordinator: @unchecked Sendable {
                     nativeTranscriber.recognizeAlternateStop(sequence: eventSeq)
                 }
             }
-            cancelPendingConfirmIfAny()
+            if !tsSpeechGate {
+                cancelPendingConfirmIfAny()
+            }
             DispatchQueue.main.async { [weak self] in
                 self?.overlayController.leaveEditorForVoice()
             }
@@ -1943,6 +1951,7 @@ public final class SkydiveCoordinator: @unchecked Sendable {
         stateLock.withLock {
             sessionId = sid
             hasSpeechHoldV2 = capabilities?.contains(.string("speech_hold_v2")) == true
+            hasTsSpeechGate = capabilities?.contains(.string("speech_gate_ts_v1")) == true
             hasPartialStop = capabilities?.contains(.string("voice.partial_stop_v1")) == true
             speechStop = SpeechStopWindow()
             hasGuardianBinding = capabilities?.contains(.string("safety_guardian_v1")) == true
@@ -2726,6 +2735,10 @@ public final class SkydiveCoordinator: @unchecked Sendable {
 
     func currentCancelGenerationForTesting() -> UInt64 {
         commandExecutor.currentCancellationGeneration()
+    }
+
+    func isHeldForVoiceForTesting() -> Bool {
+        commandExecutor.isHeldForVoice()
     }
 
     func currentModesForTesting() -> (session: SkydiveMode, current: SkydiveMode) {

@@ -220,4 +220,3 @@ Use `submit-reopen` to test Command+Return, or `cancel` to send Escape.
 The probe has no command to approve actions. Its status and control summaries omit draft contents.
 Snapshots include only the board and the selected client windows. Keep them local.
 If the configuration or editor cannot be verified, the probe stops. Dispatch alone cannot prove a successful action.
-

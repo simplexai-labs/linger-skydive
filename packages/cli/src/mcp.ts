@@ -10,11 +10,7 @@ import {
   type SkydiveCoordinateSpace,
   type SkydiveMode,
 } from "@linger-skydive/core";
-import {
-  parseServeOptions,
-  serveSettings,
-  serveStorage,
-} from "./commands.js";
+import { parseServeOptions, serveSettings, serveStorage } from "./commands.js";
 
 const MCP_PROTOCOL_VERSION = "2024-11-05";
 
@@ -61,7 +57,8 @@ export const SKYDIVE_MCP_TOOLS: readonly McpToolDefinition[] = [
         coordinate_space: {
           type: "string",
           enum: ["norm1000", "pixels"],
-          description: "Coordinate space for optional roi rectangle (defaults to norm1000).",
+          description:
+            "Coordinate space for optional roi rectangle (defaults to norm1000).",
         },
       },
       additionalProperties: false,
@@ -70,7 +67,7 @@ export const SKYDIVE_MCP_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "computer_action",
     description:
-      "Execute a validated Skydive desktop action or overlay annotation (`click X Y`, `double_click X Y`, `right_click X Y`, `move X Y`, `drag X1 Y1 X2 Y2`, `scroll X Y DX DY`, `type \"text\"`, `press \"ctrl+s\"`, `wait 500`, `circle X Y R cyan`, `pen X1 Y1 X2 Y2`, `marker X1 Y1 X2 Y2`, `label X Y \"text\"`, `clear`), or run a multi-step natural-language `goal` through SafetyGate.",
+      'Execute a validated Skydive desktop action or overlay annotation (`click X Y`, `double_click X Y`, `right_click X Y`, `move X Y`, `drag X1 Y1 X2 Y2`, `scroll X Y DX DY`, `type "text"`, `press "ctrl+s"`, `wait 500`, `circle X Y R cyan`, `pen X1 Y1 X2 Y2`, `marker X1 Y1 X2 Y2`, `label X Y "text"`, `clear`), or run a multi-step natural-language `goal` through SafetyGate.',
     inputSchema: {
       type: "object",
       properties: {
@@ -139,11 +136,13 @@ export const SKYDIVE_MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         script: {
           type: "string",
-          description: "POSIX/PowerShell command or script to run in the background.",
+          description:
+            "POSIX/PowerShell command or script to run in the background.",
         },
         timeout_ms: {
           type: "number",
-          description: "Execution timeout in milliseconds (500..30000, default 10000).",
+          description:
+            "Execution timeout in milliseconds (500..30000, default 10000).",
         },
       },
       required: ["script"],
@@ -177,7 +176,9 @@ export class SkydiveMcpSession {
     );
   }
 
-  async handleRequest(req: JsonRpcRequest): Promise<JsonRpcResponse | undefined> {
+  async handleRequest(
+    req: JsonRpcRequest,
+  ): Promise<JsonRpcResponse | undefined> {
     const hasId = req.id !== undefined;
     const id = req.id ?? null;
 
@@ -289,7 +290,9 @@ export class SkydiveMcpSession {
           ) {
             return {
               isError: true,
-              content: [{ type: "text", text: "Invalid roi: expected [x, y, w, h]" }],
+              content: [
+                { type: "text", text: "Invalid roi: expected [x, y, w, h]" },
+              ],
             };
           }
           roi = [
@@ -410,8 +413,7 @@ export class SkydiveMcpSession {
       }
 
       case "computer_recall": {
-        const query =
-          typeof args.query === "string" ? args.query.trim() : "";
+        const query = typeof args.query === "string" ? args.query.trim() : "";
         if (!query) {
           return {
             isError: true,
@@ -420,7 +422,8 @@ export class SkydiveMcpSession {
         }
         const includeFrames = args.include_frames === true;
         const maxFrames =
-          typeof args.max_frames === "number" && Number.isFinite(args.max_frames)
+          typeof args.max_frames === "number" &&
+          Number.isFinite(args.max_frames)
             ? Math.max(1, Math.min(6, Math.round(args.max_frames)))
             : 3;
 
@@ -483,7 +486,8 @@ export class SkydiveMcpSession {
           };
         }
         const timeoutMs =
-          typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
+          typeof args.timeout_ms === "number" &&
+          Number.isFinite(args.timeout_ms)
             ? Math.max(500, Math.min(30_000, Math.round(args.timeout_ms)))
             : 10_000;
         const execRes = await this.#shellRunner(script, {
@@ -571,28 +575,32 @@ export function attachMcpStdioStream(
       );
       return;
     }
-    void session
-      .handleRequest(parsed as JsonRpcRequest)
-      .then((resp) => {
-        if (resp) {
-          writeResponse(resp, useContentLength);
-        }
-      });
+    void session.handleRequest(parsed as JsonRpcRequest).then((resp) => {
+      if (resp) {
+        writeResponse(resp, useContentLength);
+      }
+    });
   };
 
   const onData = (chunk: Buffer | string): void => {
     if (closed) return;
-    const bytes = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+    const bytes =
+      typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
     buf = buf.length === 0 ? bytes : Buffer.concat([buf, bytes]);
 
     while (buf.length > 0 && !closed) {
       // Skip leading blank CR/LF
-      while (buf.length > 0 && (buf[0] === 0x0a || buf[0] === 0x0d || buf[0] === 0x20)) {
+      while (
+        buf.length > 0 &&
+        (buf[0] === 0x0a || buf[0] === 0x0d || buf[0] === 0x20)
+      ) {
         buf = buf.subarray(1);
       }
       if (buf.length === 0) return;
 
-      const headAscii = buf.subarray(0, Math.min(32, buf.length)).toString("ascii");
+      const headAscii = buf
+        .subarray(0, Math.min(32, buf.length))
+        .toString("ascii");
       if (/^content-length:/i.test(headAscii)) {
         const sepIdx = buf.indexOf("\r\n\r\n");
         if (sepIdx < 0) return;
@@ -603,7 +611,11 @@ export function attachMcpStdioStream(
           continue;
         }
         const contentLen = Number(match[1]);
-        if (!Number.isSafeInteger(contentLen) || contentLen < 0 || contentLen > 16 * 1024 * 1024) {
+        if (
+          !Number.isSafeInteger(contentLen) ||
+          contentLen < 0 ||
+          contentLen > 16 * 1024 * 1024
+        ) {
           closed = true;
           return;
         }
@@ -686,7 +698,9 @@ export async function runMcpServer(
     const chosen = existsSync(altExec) ? altExec : appExec;
     if (!existsSync(chosen)) {
       await host.stop();
-      throw new Error(`Missing macOS companion executable in ${opts.launchApp}`);
+      throw new Error(
+        `Missing macOS companion executable in ${opts.launchApp}`,
+      );
     }
     macChild = spawn(chosen, ["--socket", endpoint], {
       env: { ...env, SKYDIVE_TOKEN: host.authToken },

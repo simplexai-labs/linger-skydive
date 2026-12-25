@@ -200,7 +200,9 @@ export class SonioxRealtimeSttAdapter implements SttAdapter {
         sample_rate: SONIOX_SAMPLE_RATE,
         num_channels: 1,
         enable_endpoint_detection: true,
-        ...(hints.length > 0 ? { language_hints: Array.from(new Set(hints)) } : {}),
+        ...(hints.length > 0
+          ? { language_hints: Array.from(new Set(hints)) }
+          : {}),
       });
 
       for (let offset = 0; offset < pcm.byteLength; offset += PCM_CHUNK_BYTES) {

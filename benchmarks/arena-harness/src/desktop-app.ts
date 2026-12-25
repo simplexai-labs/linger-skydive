@@ -107,8 +107,7 @@ export interface DesktopAppEvalOptions {
   readonly onTaskComplete?: (result: LiveEvalTaskResult) => void;
 }
 
-export interface DesktopAppEvalReport
-  extends Omit<LiveEvalReport, "mode"> {
+export interface DesktopAppEvalReport extends Omit<LiveEvalReport, "mode"> {
   readonly mode: "desktop-app";
   readonly lingerLogPath: string | null;
 }
@@ -214,7 +213,9 @@ function extractBalancedJsonObjectsFromLine(line: string): string[] {
 }
 
 function asFiniteNumber(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+  return typeof value === "number" && Number.isFinite(value)
+    ? value
+    : undefined;
 }
 
 function asRuntimeSnapshot(
@@ -267,9 +268,13 @@ export function parseDesktopLogLineForLiveTask(
     }
     const root = parsed as Record<string, unknown>;
     const nestedFields =
-      root.fields && typeof root.fields === "object" && !Array.isArray(root.fields)
+      root.fields &&
+      typeof root.fields === "object" &&
+      !Array.isArray(root.fields)
         ? (root.fields as Record<string, unknown>)
-        : root.data && typeof root.data === "object" && !Array.isArray(root.data)
+        : root.data &&
+            typeof root.data === "object" &&
+            !Array.isArray(root.data)
           ? (root.data as Record<string, unknown>)
           : undefined;
     const payload = nestedFields ?? root;
@@ -419,7 +424,9 @@ export async function submitPromptToLingerCapsule(
     encoding: "utf8",
   });
   if (copyRes.status !== 0) {
-    throw new Error("Failed to copy Arena prompt to macOS clipboard via pbcopy.");
+    throw new Error(
+      "Failed to copy Arena prompt to macOS clipboard via pbcopy.",
+    );
   }
 
   const triggerLine =
@@ -481,7 +488,8 @@ export async function createPlaywrightDesktopAppBrowser(
 ): Promise<LiveEvalBrowserFactory> {
   return createPlaywrightLiveEvalBrowser(playwright, {
     headless: false,
-    windowPosition: options.windowPosition ?? DEFAULT_DESKTOP_APP_WINDOW_POSITION,
+    windowPosition:
+      options.windowPosition ?? DEFAULT_DESKTOP_APP_WINDOW_POSITION,
     windowSize: options.windowSize ?? DEFAULT_DESKTOP_APP_WINDOW_SIZE,
   });
 }
@@ -544,7 +552,9 @@ export async function runArenaDesktopAppEval(
       let runtimeSnapshot: FullDuplexRuntimeSnapshot | undefined;
       let pageViolations: readonly string[] = [];
 
-      const page = await options.browserFactory.createPage(staticServer.baseUrl);
+      const page = await options.browserFactory.createPage(
+        staticServer.baseUrl,
+      );
 
       try {
         await page.setViewportSize({
@@ -726,7 +736,9 @@ export async function runArenaDesktopAppEval(
       const dimTasks = taskResults.filter((t) => t.dimension === dim);
       const passedTasks = dimTasks.filter((t) => t.passed === true).length;
       const failedTasks = dimTasks.filter((t) => t.passed === false).length;
-      const unknownTasks = dimTasks.filter((t) => t.passed === "unknown").length;
+      const unknownTasks = dimTasks.filter(
+        (t) => t.passed === "unknown",
+      ).length;
       return {
         dimension: dim,
         labelEn: meta.labelEn,

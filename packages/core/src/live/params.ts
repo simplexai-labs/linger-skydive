@@ -170,7 +170,10 @@ export function resolveLiveParams(overrides?: Partial<LiveParams>): LiveParams {
   });
 }
 
-export function clampWaitMs(ms: number, params: LiveParams = LIVE_PARAMS): number {
+export function clampWaitMs(
+  ms: number,
+  params: LiveParams = LIVE_PARAMS,
+): number {
   if (!Number.isFinite(ms)) return params.waitMinMs;
   return Math.min(params.waitMaxMs, Math.max(params.waitMinMs, Math.round(ms)));
 }

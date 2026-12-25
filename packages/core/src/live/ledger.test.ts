@@ -22,7 +22,9 @@ describe("LiveLedger", () => {
   it("estimates ASCII and CJK text tokens plus fixed image budget", () => {
     expect(estimateLiveTextTokens("abcd")).toBe(Math.ceil(4 / 3.5));
     expect(estimateLiveTextTokens("\u4f60\u597d\u4e16\u754c")).toBe(4);
-    expect(estimateLiveTextTokens("\u4f60\u597dabcd")).toBe(Math.ceil(2 + 4 / 3.5));
+    expect(estimateLiveTextTokens("\u4f60\u597dabcd")).toBe(
+      Math.ceil(2 + 4 / 3.5),
+    );
 
     const ledger = new LiveLedger({
       systemPrompt: "System prompt",
@@ -123,10 +125,9 @@ describe("LiveLedger", () => {
     // Add unpinned turns while staying below 0.90 * 10_000 = 9_000.
     for (let i = 2; i <= 8; i += 1) {
       now += 500;
-      ledger.appendUser(
-        `Goal: Open browser\nStep: ${String(i)}/36`,
-        [makeImage(i, now)],
-      );
+      ledger.appendUser(`Goal: Open browser\nStep: ${String(i)}/36`, [
+        makeImage(i, now),
+      ]);
       now += 100;
       ledger.appendAssistant(`click ${String(i * 10)} ${String(i * 20)}`);
       expect(ledger.evictIfNeeded()).toBe(false);
@@ -136,10 +137,9 @@ describe("LiveLedger", () => {
     // Push past 9_000 tokens (>= 0.90 * budget).
     for (let i = 9; i <= 11; i += 1) {
       now += 500;
-      ledger.appendUser(
-        `Goal: Open browser\nStep: ${String(i)}/36`,
-        [makeImage(i, now)],
-      );
+      ledger.appendUser(`Goal: Open browser\nStep: ${String(i)}/36`, [
+        makeImage(i, now),
+      ]);
       now += 100;
       ledger.appendAssistant(`click ${String(i * 10)} ${String(i * 20)}`);
     }
@@ -176,10 +176,9 @@ describe("LiveLedger", () => {
     // Push past 0.90 a second time and verify the single summary pair is updated in place.
     for (let i = 12; i <= 18; i += 1) {
       now += 500;
-      ledger.appendUser(
-        `Goal: Open browser\nStep: ${String(i)}/36`,
-        [makeImage(i, now)],
-      );
+      ledger.appendUser(`Goal: Open browser\nStep: ${String(i)}/36`, [
+        makeImage(i, now),
+      ]);
       now += 100;
       ledger.appendAssistant(`scroll 400 400 0 ${String(i * 5)}`);
     }
@@ -212,10 +211,7 @@ describe("LiveLedger", () => {
 
     // 8 more image turns -> 9 * 900 = 8100 + text -> put between 8500 and 8999.
     for (let i = 2; i <= 9; i += 1) {
-      ledger.appendUser(
-        `Goal: test ${"x".repeat(180)}`,
-        [makeImage(i)],
-      );
+      ledger.appendUser(`Goal: test ${"x".repeat(180)}`, [makeImage(i)]);
       ledger.appendAssistant(`move ${String(i)} ${String(i)}`);
     }
     const tokens = ledger.estimateTokens();
