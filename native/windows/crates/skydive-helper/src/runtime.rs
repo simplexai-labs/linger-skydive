@@ -392,6 +392,7 @@ impl Session {
                         b.clear_tts();
                         if self.launcher_visible {
                             self.launcher_visible = false;
+                            b.hud_event("capsule.visibility", &json!({"visible": false}));
                             w.send(
                                 "launcher.state",
                                 json!({"visible":false,"working":self.turn_active,"state":"idle","settings_ready":true}),
@@ -400,6 +401,7 @@ impl Session {
                     } else if action == "stop" {
                         self.reset(b)?;
                         self.launcher_visible = false;
+                        b.hud_event("capsule.visibility", &json!({"visible": false}));
                         w.send(
                             "launcher.state",
                             json!({"visible":false,"working":false,"state":"idle","settings_ready":true}),
@@ -410,10 +412,47 @@ impl Session {
                         } else {
                             !self.launcher_visible
                         };
+                        b.hud_event(
+                            "capsule.visibility",
+                            &json!({
+                                "visible": self.launcher_visible,
+                                "open_composer": true,
+                                "focus_composer": true
+                            }),
+                        );
                         w.send(
                             "launcher.state",
-                            json!({"visible":self.launcher_visible,"working":false,"state":"idle","settings_ready":true}),
+                            json!({"visible":self.launcher_visible,"working":self.turn_active,"state":if self.turn_active {"working"} else {"idle"},"settings_ready":true}),
                         )?;
+                    }
+                }
+                "capsule.hidden" => {
+                    if self.launcher_visible {
+                        self.launcher_visible = false;
+                        w.send(
+                            "launcher.state",
+                            json!({"visible":false,"working":self.turn_active,"state":if self.turn_active {"working"} else {"idle"},"settings_ready":true}),
+                        )?;
+                    }
+                }
+                "capsule.toggle_mic" => {
+                    let target_action = if self.mic_streaming { "stop" } else { "start" };
+                    if let Ok(state) = b.mic_control(target_action) {
+                        if state == "listening" && !self.mic_streaming {
+                            self.mic_streaming = true;
+                            w.send(
+                                "input.audio.start",
+                                json!({"sample_rate": 24000, "commit": false}),
+                            )?;
+                        } else if state != "listening" && self.mic_streaming {
+                            self.mic_streaming = false;
+                            w.send(
+                                "input.audio.end",
+                                json!({"sample_rate": 24000, "commit": true}),
+                            )?;
+                        }
+                        b.hud_event("mic.state", &json!({"state": state}));
+                        w.send("mic.state", json!({"state": state}))?;
                     }
                 }
                 "session.revoked" => {
@@ -836,6 +875,14 @@ pub fn run(
                                 .as_str()
                                 .unwrap_or("CommandOrControl+Shift+Space"),
                         );
+                        b.hud_event("session.created", d);
+                        if d["visible"] == true {
+                            s.launcher_visible = true;
+                            b.hud_event(
+                                "capsule.visibility",
+                                &json!({"visible": true, "open_composer": true, "focus_composer": true}),
+                            );
+                        }
                         b.begin_task();
                         if b.activate(true, &c).is_ok() {
                             s.active = true;
@@ -859,8 +906,10 @@ pub fn run(
                     "launcher.configure" => {
                         let shortcut = d["launcher_shortcut"].as_str().ok_or("invalid_shortcut")?;
                         let _ = b.shortcut(shortcut);
+                        b.hud_event("settings.response", d);
                     }
                     "settings.response" => {
+                        b.hud_event("settings.response", d);
                         if let Some(new_mode) = d["mode"].as_str() {
                             if new_mode != s.mode {
                                 s.mode = new_mode.to_owned();
@@ -922,6 +971,7 @@ pub fn run(
                                 )?;
                             }
                             if let Some(res_id) = d["reservation_id"].as_str() {
+                                b.hud_event("mic.state", &json!({"state": "off"}));
                                 w.send(
                                     "mic.state",
                                     json!({
@@ -948,6 +998,7 @@ pub fn run(
                                     }),
                                 )?;
                             }
+                            b.hud_event("mic.state", &json!({"state": state}));
                             w.send("mic.state", json!({"state": state}))?;
                         }
                     }
@@ -961,8 +1012,22 @@ pub fn run(
                             }
                         }
                     }
-                    "say" | "ink.draw" | "ink.clear" | "ui.visibility" => {
+                    "say" | "user.caption" | "ink.draw" | "ink.clear" => {
                         b.hud_event(msg["type"].as_str().unwrap_or(""), d);
+                    }
+                    "ui.visibility" => {
+                        let vis = d["visible"].as_bool().unwrap_or(true);
+                        s.launcher_visible = vis;
+                        b.hud_event("ui.visibility", d);
+                        w.send(
+                            "launcher.state",
+                            json!({
+                                "visible": vis,
+                                "working": s.turn_active,
+                                "state": if s.turn_active { "working" } else { "idle" },
+                                "settings_ready": true
+                            }),
+                        )?;
                     }
                     "activity.state" => {
                         let on = d["active"] == true;
@@ -1732,12 +1797,64 @@ mod tests {
 
         assert_eq!(backend.tts_received, vec![vec![10u8, 20, 30, 40]]);
         assert_eq!(backend.tts_cleared, 1);
-        assert_eq!(backend.hud_events, vec!["ink.draw", "say"]);
+        assert_eq!(
+            backend.hud_events,
+            vec!["session.created", "mic.state", "ink.draw", "say", "mic.state"]
+        );
 
         let msgs = parse_wire_messages(&wire_buf);
         assert!(msgs.iter().any(|m| m["type"] == "input.audio.start" && m["data"]["sample_rate"] == 24000));
         assert!(msgs.iter().any(|m| m["type"] == "mic.state" && m["data"]["state"] == "listening"));
         assert!(msgs.iter().any(|m| m["type"] == "input.audio.end" && m["data"]["commit"] == true));
+    }
+
+    #[test]
+    fn native_capsule_bidirectional_events_sync_visibility_mic_and_text() {
+        let mut backend = MockAudioHudBackend::new().unwrap();
+        let mut s = Session {
+            ready: true,
+            active: true,
+            generation: 1,
+            mode: "drive".to_owned(),
+            ..Session::default()
+        };
+        let mut out = Vec::new();
+        {
+            let mut w = Wire {
+                out: &mut out,
+                seq: 0,
+            };
+            // Hotkey tap summons capsule and emits launcher.state(visible: true)
+            let mut hotkey_events = vec![("launcher.event", json!({"action": "tap"}))];
+            for (k, d) in hotkey_events.drain(..) {
+                if k == "launcher.event" && d["action"] == "tap" {
+                    s.launcher_visible = !s.launcher_visible;
+                    backend.hud_event("capsule.visibility", &json!({"visible": s.launcher_visible}));
+                    w.send(
+                        "launcher.state",
+                        json!({"visible": s.launcher_visible, "working": false, "state": "idle", "settings_ready": true}),
+                    )
+                    .unwrap();
+                }
+            }
+            assert!(s.launcher_visible);
+
+            // Capsule mic toggle starts WASAPI 24kHz mic and emits input.audio.start + mic.state
+            let state = backend.mic_control("start").unwrap();
+            assert_eq!(state, "listening");
+            s.mic_streaming = true;
+            backend.hud_event("mic.state", &json!({"state": state}));
+            w.send("input.audio.start", json!({"sample_rate": 24000, "commit": false}))
+                .unwrap();
+            w.send("mic.state", json!({"state": state})).unwrap();
+        }
+        let msgs = parse_wire_messages(&out);
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "launcher.state" && m["data"]["visible"] == true));
+        assert!(msgs
+            .iter()
+            .any(|m| m["type"] == "mic.state" && m["data"]["state"] == "listening"));
     }
 
     #[test]

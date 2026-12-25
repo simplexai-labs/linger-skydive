@@ -5,6 +5,8 @@ use skydive_proto as _;
 #[cfg(windows)]
 mod audio;
 #[cfg(windows)]
+mod capsule;
+#[cfg(windows)]
 mod capture;
 #[cfg(windows)]
 mod hooks;
@@ -39,6 +41,7 @@ mod win_platform {
         automation: uia::Automation,
         audio: audio::AudioEngine,
         hud: overlay::HudOverlay,
+        capsule: Option<capsule::CapsuleUi>,
         routes: Receiver<&'static str>,
         last_route: Option<&'static str>,
         active: bool,
@@ -58,21 +61,36 @@ mod win_platform {
         fn new() -> Result<Self> {
             startup::init()?;
             let held = input::Held::default();
+            let hooks = hooks::Hooks::new(held.clone())?;
+            let restricted = std::env::var_os("SKYDIVE_RESTRICT_WINDOW")
+                .map(|v| parse_window(v.to_str().ok_or("invalid_window")?))
+                .transpose()?;
+            let capsule = if restricted.is_none()
+                && std::env::var_os("SKYDIVE_DISABLE_CAPSULE").is_none()
+            {
+                let ui = capsule::CapsuleUi::new();
+                let hwnd = ui.hwnd();
+                if hwnd != 0 {
+                    hooks.set_exempt_hwnd(hwnd);
+                }
+                Some(ui)
+            } else {
+                None
+            };
             Ok(Self {
-                hooks: hooks::Hooks::new(held.clone())?,
+                hooks,
                 held,
                 capture: capture::Capture::new(),
                 automation: uia::Automation::new()?,
                 audio: audio::AudioEngine::new(),
                 hud: overlay::HudOverlay::new(),
+                capsule,
                 routes: audio::watch(),
                 last_route: None,
                 active: false,
                 driving: false,
                 owner: None,
-                restricted: std::env::var_os("SKYDIVE_RESTRICT_WINDOW")
-                    .map(|v| parse_window(v.to_str().ok_or("invalid_window")?))
-                    .transpose()?,
+                restricted,
                 launcher_target: None,
                 interrupted_at: None,
                 bounds: None,
@@ -100,8 +118,16 @@ mod win_platform {
             } else {
                 caps.push("mic_control");
             }
-            if self.hud.is_excluded_from_capture() {
+            if self.hud.is_excluded_from_capture()
+                && self
+                    .capsule
+                    .as_ref()
+                    .is_none_or(|c| c.is_excluded_from_capture())
+            {
                 caps.push("hud.capture_excluded");
+            }
+            if self.capsule.as_ref().is_some_and(|c| c.hwnd() != 0) {
+                caps.push("native_capsule");
             }
             if self.hotkey {
                 caps.push("hotkey");
@@ -141,6 +167,9 @@ mod win_platform {
 
         fn hud_event(&mut self, kind: &str, data: &Value) {
             self.hud.event(kind, data);
+            if let Some(ref cap) = self.capsule {
+                cap.event(kind, data);
+            }
         }
 
         fn begin_task(&mut self) {
@@ -226,6 +255,9 @@ mod win_platform {
                 }
             }
             events.extend(self.audio.poll_events());
+            if let Some(ref cap) = self.capsule {
+                events.extend(cap.poll());
+            }
             events
         }
 
