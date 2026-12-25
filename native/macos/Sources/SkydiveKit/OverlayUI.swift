@@ -1214,7 +1214,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     private var replyLabel: NSTextField?
     private var replyReader: ReplyReader?
     private var replyHideWorkItem: DispatchWorkItem?
-    private var replyRevealTimer: Timer?
+    private var replyRevealTimer: DispatchSourceTimer?
     private var replyRevealState = StreamingReplyRevealState()
     private var replyIsPresented = false
     private var currentReplyText: String?
@@ -1638,7 +1638,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
     deinit {
         pendingStateWorkItem?.cancel()
         replyHideWorkItem?.cancel()
-        replyRevealTimer?.invalidate()
+        replyRevealTimer?.cancel()
         confirmTimer?.invalidate()
         bannerHideWorkItem?.cancel()
         // The final command receipt may release the coordinator on its
@@ -3104,8 +3104,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             guard let self, self.isVisible, let reader, self.replyIsPresented else { return }
             guard reader.expanded else { self.hideReplyBubbleImmediate(); return }
             self.replyHideWorkItem?.cancel()
-            self.replyRevealTimer?.invalidate()
-            self.replyRevealTimer = nil
+            self.cancelReplyRevealTimer()
             let full = self.replyRevealState.revealAllImmediately()
             self.applyReplyDisplayedText(full, newlyRevealedRange: nil,
                 isError: self.replyRevealState.isError, animatedResize: false)
@@ -3153,8 +3152,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             : NSColor.white.withAlphaComponent(0.10)).cgColor
 
         if reduceMotion || replyReader?.expanded == true || trimmed.utf16.count > 1200 {
-            replyRevealTimer?.invalidate()
-            replyRevealTimer = nil
+            cancelReplyRevealTimer()
             let full = replyRevealState.revealAllImmediately()
             applyReplyDisplayedText(full, newlyRevealedRange: nil, isError: isError, animatedResize: !wasHidden)
             shadow.isHidden = false
@@ -3186,25 +3184,30 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         if replyRevealState.hasMoreToReveal {
             startReplyRevealTimer()
         } else {
-            replyRevealTimer?.invalidate()
-            replyRevealTimer = nil
+            cancelReplyRevealTimer()
             scheduleReplyAutoHide(forLength: trimmed.count)
         }
     }
 
+    private func cancelReplyRevealTimer() {
+        replyRevealTimer?.cancel()
+        replyRevealTimer = nil
+    }
+
     private func startReplyRevealTimer() {
         if replyRevealTimer != nil { return }
-        let timer = Timer.scheduledTimer(withTimeInterval: 0.020, repeats: true) { [weak self] _ in
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
+        timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20), leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in
             self?.tickReplyReveal()
         }
-        RunLoop.main.add(timer, forMode: .common)
+        timer.resume()
         replyRevealTimer = timer
     }
 
     private func tickReplyReveal() {
         guard let shadow = replyShadowView, !shadow.isHidden else {
-            replyRevealTimer?.invalidate()
-            replyRevealTimer = nil
+            cancelReplyRevealTimer()
             return
         }
         let step = replyRevealState.advanceStep()
@@ -3215,8 +3218,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
             animatedResize: true
         )
         if step.finished {
-            replyRevealTimer?.invalidate()
-            replyRevealTimer = nil
+            cancelReplyRevealTimer()
             refreshCachedOverlayRectsOnMain()
             scheduleReplyAutoHide(forLength: step.displayed.count)
         }
@@ -3344,8 +3346,7 @@ public final class OverlayWindowController: NSObject, OverlayCommandVisuals, Cli
         deferredReplyAutoHideCharCount = nil
         replyHideWorkItem?.cancel()
         replyHideWorkItem = nil
-        replyRevealTimer?.invalidate()
-        replyRevealTimer = nil
+        cancelReplyRevealTimer()
         replyRevealState.reset()
         replyReader?.reset()
         replyLabel?.stringValue = ""
